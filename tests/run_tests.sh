@@ -154,6 +154,15 @@ if RUN --list-gpus 2>&1 | grep -q "gpu_device = "; then
     RUN -m "$W/$v.vklm" --gpu -1 --gpu-device 0 -t 2 --prompt-ids "$W/prompt_$v.txt" -n 50 --temp 0 --draft-tokens 3 --quiet 2>/dev/null > "$W/gen_on.txt"
     RUN -m "$W/$v.vklm" -t 2 --prompt-ids "$W/prompt_$v.txt" -n 50 --temp 0 --no-mtp --quiet 2>/dev/null > "$W/gen_off.txt"
     cmp -s "$W/gen_off.txt" "$W/gen_on.txt" && echo "   $v: GPU + MTP gives the same answer as the CPU" || { echo "   $v: DIFFERENT"; exit 1; }
+    # the output head and the choice of the next word on the GPU (gpu_head): the same sampled answer as with the head on the CPU
+    for o in "--temp 1 --top-k 20" "--temp 0.7 --top-k 64 --top-p 0.8" "--temp 1 --top-k 5 --presence-penalty 0"; do
+      for mt in "--no-mtp" "--draft-tokens 3"; do
+        RUN -m "$W/$v.vklm" --gpu -1 --gpu-device 0 -t 2 --prompt-ids "$W/prompt_$v.txt" -n 50 $o $mt --seed 7 --gpu-head 0 --quiet 2>/dev/null > "$W/gen_off.txt"
+        RUN -m "$W/$v.vklm" --gpu -1 --gpu-device 0 -t 2 --prompt-ids "$W/prompt_$v.txt" -n 50 $o $mt --seed 7 --quiet 2>/dev/null > "$W/gen_on.txt"
+        cmp -s "$W/gen_off.txt" "$W/gen_on.txt" || { echo "   $v ($o $mt): the GPU output head gives a DIFFERENT answer"; exit 1; }
+      done
+    done
+    echo "   $v: output head + word picking on the GPU: same sampled answers as the CPU head (6 settings)"
   done
 else
   echo "   no Vulkan device found - skipped (on Linux, 'apt install mesa-vulkan-drivers' gives a software one)"
@@ -250,6 +259,12 @@ PY
   for o in "--copy-strong 4 --copy-max 16" "--draft-gpu-layers -1" "--gpu -1 --draft-gpu-layers 1 --dflash-block 16"; do
     RUN -m "$W/$tv.vklm" --draft-model "$W/df_$v.draft" -t 2 --prompt-ids "$W/prompt_$tv.txt" -n 50 --temp 0 --quiet $o 2>/dev/null > "$W/gen_on.txt"
     cmp -s "$W/gen_off.txt" "$W/gen_on.txt" && echo "   $v, $o: same answer" || { echo "   $v $o: DIFFERENT"; exit 1; }
+  done
+  # the output head on the GPU (the draft's guesses picked there too for v1): same sampled answer as with the head on the CPU
+  for o in "--temp 0" "--temp 1 --top-k 20 --seed 7"; do
+    RUN -m "$W/$tv.vklm" --draft-model "$W/df_$v.draft" -t 2 --prompt-ids "$W/prompt_$tv.txt" -n 50 --quiet $o --gpu -1 --gpu-device 0 --draft-gpu-layers 1 --gpu-head 0 2>/dev/null > "$W/gen_off.txt"
+    RUN -m "$W/$tv.vklm" --draft-model "$W/df_$v.draft" -t 2 --prompt-ids "$W/prompt_$tv.txt" -n 50 --quiet $o --gpu -1 --gpu-device 0 --draft-gpu-layers 1 2>/dev/null > "$W/gen_on.txt"
+    cmp -s "$W/gen_off.txt" "$W/gen_on.txt" && echo "   $v, $o, output head on the GPU: same answer" || { echo "   $v $o: the GPU output head gives a DIFFERENT answer"; exit 1; }
   done
   # DFlash + GPU: the target's logits and the draft's block logits against the CPU run (skipped without a Vulkan device)
   rc=0; "$PY" tests/test_dflash_gpu.py "$EXE" "$W/$tv.vklm" "$W/df_${v}_f32.draft" "$W/ids_$tv.txt" --gpu-device 0 || rc=$?

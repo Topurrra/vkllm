@@ -183,6 +183,7 @@ Every `vkllm.ini` setting also works as `--name value` (underscores as dashes); 
 | `gpu_expert_cache` | `-1` | MB of GPU memory for the hot-expert cache (-1 automatic, up to 60% of the card; 0 off) |
 | `gpu_experts` | `-1` | MoE: whole layers of experts kept in GPU memory (-1 automatic = none while the cache is on, 0 none, N layers) |
 | `gpu_device` | `-1` | which GPU (`--list-gpus`) |
+| `gpu_head` | `-1` | the output head (final norm + lm_head) and word picking on the GPU when the whole model is there and the card has room left over (-1 automatic, 0 never): only the picked words come back, not the scores of every word |
 | `mtp`, `draft_tokens` | on, 3 | the model's own draft layer; how many words it guesses |
 | `draft_model`, `dflash_block` | empty, 4 | a DFlash / DFlash2 draft file (replaces MTP), **or a small `.vklm` model of the same family and tokenizer** (plain attention: Llama-style, MiniCPM5-1B) that guesses `draft_tokens` words ahead for the big one; words checked per step (2–16) |
 | `draft_gpu_layers` | 0 | a DFlash / DFlash2 draft in GPU memory: 0 = CPU, -1 = if it fits after the model's layers (`--auto` sets this), 1 = before them; for a draft `.vklm` model: its layers on the GPU (0 = CPU, -1 = as many as fit) |
@@ -199,6 +200,7 @@ Every `vkllm.ini` setting also works as `--name value` (underscores as dashes); 
 |---|---|
 | `-m FILE`, `-p TEXT`, `-f FILE`, `-n N`, `-c N`, `-t N`, `--temp X` | model, one question, question from a file, max tokens, context, CPU threads, temperature |
 | `--gpu N`, `--list-gpus`, `--gpu-check` | GPU layers, show GPUs, compare GPU and CPU results |
+| `--gpu-head 0` | keep the output head and word picking on the CPU (to compare speed or answers) |
 | `--decide FILE` (`-` = stdin), `--decide-max-state N`, `--decide-debug` | JEV decision mode, see [Decision Mode](#decision-mode---decide-jev) |
 | `--auto`, `--auto-write [FILE]` | look at this PC and set the settings to suit it / save them in `vkllm.ini`, see [Autopilot](#autopilot---auto-and-one-command-download---pull) |
 | `--pull REPO[:FILE]`, `--pull-dir DIR`, `--pull-only`, `--pull-dry` | download a `.vklm` model from Hugging Face and use it |

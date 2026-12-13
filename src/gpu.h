@@ -46,5 +46,17 @@ void  gpu_df_want(Gpu *g, Model *m, int force);
 int   gpu_df_setup(Gpu *g, Model *m);
 void  gpu_df_run(Gpu *g, Model *m, int crow, int cslot0, int cT, int drow, int R, int p0, const float *x, float *out);
 int   gpu_df_state(Gpu *g, Model *m, int wr, int rows, gpu_io_fn io, void *ud);
+/* Output head in GPU memory (see the end of gpu_vk.c). setup after gpu_upload and gpu_df_setup (0 on success). A request
+   makes the next gpu_run_layers that ends with the last layer also run the head on rows t0.. of its T rows: mode 1 copies
+   their logits to logits, mode 2 their K best words to pick; x gets the final-normed rows. gpu_head_served says which
+   mode the last request was served with (0 = not served: the CPU has to do it). */
+typedef struct { int mode, t0, n, K, spec, nban, ban[4]; float pen; const int *tok; float *logits, *x; Pick *pick; } GpuHeadReq;
+int   gpu_head_setup(Gpu *g, Model *m, int verbose);
+int   gpu_head_on(const Gpu *g);
+void  gpu_head_request(Gpu *g, const GpuHeadReq *r);
+int   gpu_head_served(const Gpu *g);
+void  gpu_head_seen(Gpu *g, int id);
+void  gpu_head_free(Gpu *g);
+void  gpu_df_pick(Gpu *g, int *ids);   /* the next gpu_df_run also writes the best word of each draft row to ids (the head on the GPU) */
 /* Lists GPUs to stderr; returns how many were found. */
 int   gpu_list(void);

@@ -67,15 +67,15 @@ static int vk_load_library(void) {
 /* ------------------------------------------------------------------ types */
 #define ATT_SPLIT_T 8      /* attention over a long context is split over the positions for up to this many rows ... */
 #define ATT_SPLIT_MAX 32   /* ... in at most this many parts (256+ positions each) */
-enum { PL_ATTN, PL_CONV, PL_DELTA, PL_EW, PL_IDX, PL_MM, PL_MM4, PL_MMC, PL_NORM, PL_QKPREP, PL_ROUTE, PL_INKATTN, PL_INKCONV, PL_INKMIX, PL_INKVEC, PL_DFCONV, PL_COUNT };
+enum { PL_ATTN, PL_CONV, PL_DELTA, PL_EW, PL_IDX, PL_MM, PL_MM4, PL_MMC, PL_NORM, PL_QKPREP, PL_ROUTE, PL_INKATTN, PL_INKCONV, PL_INKMIX, PL_INKVEC, PL_DFCONV, PL_PICK, PL_COUNT };
 static const uint32_t *SPV[PL_COUNT] = {SPV_ATTN, SPV_CONV, SPV_DELTA, SPV_EW, SPV_IDX, SPV_MM, SPV_MM4, SPV_MM_COOP, SPV_NORM, SPV_QKPREP, SPV_ROUTE,
-                                        SPV_INKATTN, SPV_INKCONV, SPV_INKMIX, SPV_INKVEC, SPV_DFCONV};
+                                        SPV_INKATTN, SPV_INKCONV, SPV_INKMIX, SPV_INKVEC, SPV_DFCONV, SPV_PICK};
 static const size_t SPV_SIZE[PL_COUNT] = {sizeof SPV_ATTN, sizeof SPV_CONV, sizeof SPV_DELTA, sizeof SPV_EW, sizeof SPV_IDX,
                                           sizeof SPV_MM, sizeof SPV_MM4, sizeof SPV_MM_COOP, sizeof SPV_NORM, sizeof SPV_QKPREP, sizeof SPV_ROUTE,
-                                          sizeof SPV_INKATTN, sizeof SPV_INKCONV, sizeof SPV_INKMIX, sizeof SPV_INKVEC, sizeof SPV_DFCONV};
+                                          sizeof SPV_INKATTN, sizeof SPV_INKCONV, sizeof SPV_INKMIX, sizeof SPV_INKVEC, sizeof SPV_DFCONV, sizeof SPV_PICK};
 
 typedef uint64_t Addr;
-typedef struct { VkBuffer buf; VkDeviceMemory mem; Addr addr; uint8_t *map; VkDeviceSize size; } Buf;
+typedef struct { VkBuffer buf; VkDeviceMemory mem; Addr addr; uint8_t *map; VkDeviceSize size, dl; } Buf;   /* dl: bytes of device-local memory it holds */
 typedef struct { Addr d, s, m; int type, cols; int64_t rows; } GMat;   /* m: minimums of Q3 / Q2A */
 typedef struct { GMat down, up, inj; Addr norm; } GHc;
 typedef struct {
@@ -131,6 +131,8 @@ struct Gpu {
     struct GInk *ink;            /* Inkling-2 (see the end of this file) */
     struct GDf *dfg;             /* the DFlash draft in GPU memory (see the end of this file) */
     VkDeviceSize df_need; int df_force, df_fit;   /* what the draft needs, placed before the layers, it fits (gpu_df_want / gpu_plan) */
+    VkDeviceSize dev_alloc;      /* device-local memory held by all buffers */
+    struct GHead *hd;            /* the output head in GPU memory (see the end of this file) */
 };
 
 /* ------------------------------------------------------------------ helpers */
@@ -161,6 +163,7 @@ static int buf_create(Gpu *g, Buf *b, VkDeviceSize size, int host) {
     ai.allocationSize = req.size; ai.memoryTypeIndex = (uint32_t)ti;
     if (vkAllocateMemory(g->dev, &ai, NULL, &b->mem) != VK_SUCCESS) { vkDestroyBuffer(g->dev, b->buf, NULL); b->buf = VK_NULL_HANDLE; return -1; }
     vkBindBufferMemory(g->dev, b->buf, b->mem, 0);
+    if (g->mp.memoryTypes[ti].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) { b->dl = req.size; g->dev_alloc += req.size; }
     if (g->mp.memoryTypes[ti].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
         vkMapMemory(g->dev, b->mem, 0, VK_WHOLE_SIZE, 0, (void **)&b->map);
     VkBufferDeviceAddressInfo dai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
@@ -170,6 +173,7 @@ static int buf_create(Gpu *g, Buf *b, VkDeviceSize size, int host) {
     return 0;
 }
 static void buf_free(Gpu *g, Buf *b) {
+    g->dev_alloc -= b->dl;
     if (b->buf) vkDestroyBuffer(g->dev, b->buf, NULL);
     if (b->mem) vkFreeMemory(g->dev, b->mem, NULL);
     memset(b, 0, sizeof *b);
@@ -528,7 +532,7 @@ void gpu_close(Gpu *g) {
     if (g->dbg == 3)
         for (int i = 0; i < 16; i++) if (g->mmn[i]) fprintf(stderr, "gpu mm weights ~%d KB: %6ld calls, %6.1f us each, %.2f ms per forward\n", (1 << i), g->mmn[i], 1e6 * g->mmt[i] / g->mmn[i], 1e3 * g->mmt[i] / (g->pn / 2));
     if (g->dbg > 1) {
-        static const char *nm[PL_COUNT] = {"attn", "conv", "delta", "ew", "idx", "mm", "mm4", "mmcoop", "norm", "qkprep", "route", "inkattn", "inkconv", "inkmix", "inkvec", "dfconv"};
+        static const char *nm[PL_COUNT] = {"attn", "conv", "delta", "ew", "idx", "mm", "mm4", "mmcoop", "norm", "qkprep", "route", "inkattn", "inkconv", "inkmix", "inkvec", "dfconv", "pick"};
         for (int i = 0; i < PL_COUNT; i++) if (g->pkn[i]) fprintf(stderr, "gpu kernel %-7s: %6ld calls, %7.1f us each (incl. ~50 us submit), %.2f ms per step\n", nm[i], g->pkn[i], 1e6 * g->pk[i] / g->pkn[i], 1e3 * g->pk[i] / (g->pn / 2));
     }
     if (g->dbg && g->pn)
@@ -538,6 +542,7 @@ void gpu_close(Gpu *g) {
         vkDeviceWaitIdle(g->dev);
         ink_free(g);
         df_free(g);
+        gpu_head_free(g);
         for (int l = 0; l < MAX_LAYERS; l++) { buf_free(g, &g->L[l].wbuf); buf_free(g, &g->L[l].sbuf); }
         buf_free(g, &g->scratch); buf_free(g, &g->io); buf_free(g, &g->stage);
         buf_free(g, &g->pool_gu); buf_free(g, &g->pool_dn);
@@ -1453,6 +1458,8 @@ static void mlp_hybrid(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
 }
 
 static void df_tap(Gpu *g, Model *m, Addr src, int slot, int T);
+static void head_record(Gpu *g, Model *m, int T);
+static void head_collect(Gpu *g, Model *m);
 void gpu_run_layers(Gpu *g, Model *m, int first, int last, int T) {
     int W = m->W, D = m->c[C_HIDDEN];
     DFlash *df = &m->df;
@@ -1527,10 +1534,12 @@ void gpu_run_layers(Gpu *g, Model *m, int first, int last, int T) {
             else copy_out(g, g->s[S_H], g->io_cap_off + (size_t)df->cap_after[l] * ALIGN((size_t)m->Bcap * D * 4), sizeof(float) * (size_t)T * D);
         }
     }
+    if (g->hd && last == m->c[C_LAYERS]) head_record(g, m, T);
     VkBufferCopy c3 = {g->s[S_H] - g->scratch.addr, 0, sizeof(float) * (VkDeviceSize)T * W};
     vkCmdCopyBuffer(g->cmd, g->scratch.buf, g->io.buf, 1, &c3);
     wait_gpu(g, 0);
     memcpy(m->H, g->io.map, sizeof(float) * (size_t)T * W);
+    if (g->hd && last == m->c[C_LAYERS]) head_collect(g, m);
     pool_promote(g, m);
     if (df->on && !g->dfg)   /* (a draft in GPU memory keeps its taps there) */
         for (int l = first; l < last; l++) {
@@ -1986,6 +1995,8 @@ struct GDf {
 typedef struct { Addr x, y, base, dyn; int32_t H, K, cg, R, off; } PcDfConv;
 #define GDF_R (SPEC_MAX + 1)
 
+static void head_draft(Gpu *g, Addr x, int n);
+static void head_draft_ids(Gpu *g, int n);
 static void df_free(Gpu *g) {
     struct GDf *d = g->dfg;
     if (!d) return;
@@ -2243,10 +2254,12 @@ void gpu_df_run(Gpu *g, Model *m, int crow, int cslot0, int cT, int drow, int R,
             df_norm(g, a[D_X] + 4 * (Addr)H, a[D_XN], d->norm, H, R - 1, df->eps);
             VkBufferCopy c = {a[D_XN] - d->st.addr, d->io_out, sizeof(float) * (VkDeviceSize)(R - 1) * H};
             vkCmdCopyBuffer(g->cmd, d->st.buf, d->io.buf, 1, &c);
+            head_draft(g, a[D_XN], R - 1);
         }
     }
     wait_gpu(g, 0);
     if (R > 1 && out) memcpy(out, d->io.map + d->io_out, sizeof(float) * (size_t)(R - 1) * H);
+    head_draft_ids(g, R - 1);
 }
 /* the draft cache's first `rows` rows, for snapshots (as gpu_state_layer) */
 int gpu_df_state(Gpu *g, Model *m, int wr, int rows, gpu_io_fn io, void *ud) {
@@ -2274,4 +2287,188 @@ int gpu_df_state(Gpu *g, Model *m, int wr, int rows, gpu_io_fn io, void *ud) {
         }
     buf_free(g, &tb);
     return bad ? -1 : 0;
+}
+
+/* ================================================================== the output head in GPU memory
+   The final norm (or Qwen4's final stream mix) and lm_head run right after the last layer, in the same submit. Then either the
+   logits rows come back (mode 1), or the pick shader keeps the K best words of each row (soft cap, presence penalty and up to 4
+   banned words applied first) and only those come back (mode 2): a few hundred bytes per row instead of the whole vocabulary.
+   Placed only when everything else (layers, caches, the hot-expert cache, a draft) already has its memory and the head still
+   leaves HEAD_MARGIN free; it is one buffer of its own (wb) so it can be given back later. */
+#define HEAD_ROWS (SPEC_MAX + 1)
+#define HEAD_MARGIN (256ull << 20)
+typedef struct { Addr logits, part, seen, tok, outp; int32_t V, K, chunk, nchunk, mode, spec, nban, per; float pen, cap; int32_t ban[4]; } PcPick;
+struct GHead {
+    Buf wb, st, io;              /* lm_head + final norm (device), logits + pick scratch (device), exchange area (host) */
+    GMat mat; Addr norm; GHc hc;
+    Addr logits, part, seen, tok, outp;
+    size_t io_x, io_out, io_seen, io_tok, io_log;
+    int V, chunk, nchunk, per0, per1, seen_dirty;
+    GpuHeadReq req; int served;
+    int *df_ids;                 /* gpu_df_run: the draft's best word per row goes here */
+};
+static int head_type_ok(const QMat *q) { return df_type_ok(q); }
+static VkDeviceSize head_bytes(const Model *m, int *chunk, int *nchunk, int *per0, int *per1) {
+    int V = m->c[C_VOCAB], per = 16, nc;
+    for (;;) { nc = (V + 256 * per - 1) / (256 * per); if (nc * PICK_MAX <= 256 * 32 || per >= 32) break; per *= 2; }
+    if (nc * PICK_MAX > 256 * 32) return 0;
+    if (chunk) { *chunk = 256 * per; *nchunk = nc; *per0 = per; *per1 = (nc * PICK_MAX + 255) / 256; }
+    QMat h = m->lm_head; h.rows = V;
+    VkDeviceSize w = mat_bytes(&h) + VEC(m->W);
+    if (m->HCn > 1) w += mat_bytes(&m->final_hc.down) + mat_bytes(&m->final_hc.up);
+    return w + VEC((size_t)HEAD_ROWS * V) + VEC((size_t)HEAD_ROWS * nc * PICK_MAX * 2) + VEC(V / 32 + 1) + VEC(HEAD_ROWS)
+             + VEC((size_t)HEAD_ROWS * (2 * PICK_MAX + 1));
+}
+void gpu_head_free(Gpu *g) {
+    struct GHead *h = g ? g->hd : NULL;
+    if (!h) return;
+    buf_free(g, &h->wb); buf_free(g, &h->st); buf_free(g, &h->io);
+    free(h); g->hd = NULL;
+}
+int gpu_head_setup(Gpu *g, Model *m, int verbose) {
+    int V = m->c[C_VOCAB], D = m->c[C_HIDDEN], chunk, nc, per0, per1;
+    if (!g || m->ink || m->gpu_last != m->c[C_LAYERS] || m->gpu_last <= m->gpu_first) return -1;
+    QMat lh = m->lm_head; lh.rows = V;
+    if (!head_type_ok(&lh) || m->lm_head.rows < V || (m->HCn > 1 && (!head_type_ok(&m->final_hc.down) || !head_type_ok(&m->final_hc.up)))) {
+        if (verbose) fprintf(stderr, "gpu: the output head's matrix type has no GPU code; it stays on the CPU\n");
+        return -1;
+    }
+    VkDeviceSize need = head_bytes(m, &chunk, &nc, &per0, &per1), budget = gpu_usable_bytes(g);
+    if (!need) return -1;
+    if (g->dev_alloc + need + HEAD_MARGIN > budget) {
+        if (verbose) fprintf(stderr, "gpu: the output head (%.2f GB) stays on the CPU: it would leave less than %d MB of GPU memory free next to the layers and caches\n",
+                             need / 1e9, (int)(HEAD_MARGIN >> 20));
+        return -1;
+    }
+    struct GHead *h = (struct GHead *)calloc(1, sizeof *h);
+    h->V = V; h->chunk = chunk; h->nchunk = nc; h->per0 = per0; h->per1 = per1;
+    VkDeviceSize wsz = mat_bytes(&lh) + VEC(m->W) + (m->HCn > 1 ? mat_bytes(&m->final_hc.down) + mat_bytes(&m->final_hc.up) : 0);
+    VkDeviceSize sz[5] = {VEC((size_t)HEAD_ROWS * V), VEC((size_t)HEAD_ROWS * nc * PICK_MAX * 2), VEC(V / 32 + 1), VEC(HEAD_ROWS),
+                          VEC((size_t)HEAD_ROWS * (2 * PICK_MAX + 1))};
+    VkDeviceSize ssz = sz[0] + sz[1] + sz[2] + sz[3] + sz[4];
+    size_t o = 0;
+    h->io_x = o; o += ALIGN((size_t)HEAD_ROWS * D * 4);
+    h->io_out = o; o += sz[4];
+    h->io_seen = o; o += sz[2];
+    h->io_tok = o; o += sz[3];
+    h->io_log = o; o += sz[0];
+    int made_stage = 0;
+    if (buf_create(g, &h->wb, wsz, g->uma) || buf_create(g, &h->st, ssz, 0) || buf_create(g, &h->io, o, 1)) goto fail;
+    if (!g->uma && !g->stage.buf) { if (buf_create(g, &g->stage, STAGE_SIZE, 1)) goto fail; made_stage = 1; }
+    VkDeviceSize off = 0;
+    if (upload_mat(g, &h->wb, &off, &lh, &h->mat)) goto fail;
+    if (m->HCn > 1) {
+        if (upload_mat(g, &h->wb, &off, &m->final_hc.down, &h->hc.down) || upload_mat(g, &h->wb, &off, &m->final_hc.up, &h->hc.up)) goto fail;
+        if (upload(g, &h->wb, off, m->final_hc.norm, sizeof(float) * m->W)) goto fail;
+        h->hc.norm = h->wb.addr + off;
+    } else {
+        if (upload(g, &h->wb, off, m->final_norm, sizeof(float) * D)) goto fail;
+        h->norm = h->wb.addr + off;
+    }
+    if (stage_flush(g)) goto fail;
+    if (made_stage) buf_free(g, &g->stage);
+    Addr a = h->st.addr;
+    h->logits = a; a += sz[0]; h->part = a; a += sz[1]; h->seen = a; a += sz[2]; h->tok = a; a += sz[3]; h->outp = a;
+    memset(h->io.map + h->io_seen, 0, sz[2]);
+    h->seen_dirty = 1;
+    g->hd = h;
+    if (verbose) fprintf(stderr, "gpu: output head and word picking in GPU memory (%.2f GB)\n", (wsz + ssz) / 1e9);
+    return 0;
+fail:
+    if (made_stage) buf_free(g, &g->stage);
+    g->hd = h; gpu_head_free(g);
+    if (verbose) fprintf(stderr, "gpu: could not place the output head in GPU memory; it stays on the CPU\n");
+    return -1;
+}
+int gpu_head_on(const Gpu *g) { return g && g->hd; }
+void gpu_head_request(Gpu *g, const GpuHeadReq *r) { if (g && g->hd) { g->hd->req = *r; g->hd->served = 0; } }
+int gpu_head_served(const Gpu *g) { return g && g->hd ? g->hd->served : 0; }
+void gpu_head_seen(Gpu *g, int id) {
+    struct GHead *h = g ? g->hd : NULL;
+    if (!h) return;
+    uint32_t *b = (uint32_t *)(h->io.map + h->io_seen);
+    if (id < 0) memset(b, 0, sizeof(uint32_t) * (size_t)(h->V / 32 + 1));
+    else if (id < h->V) { if (b[id >> 5] & (1u << (id & 31))) return; b[id >> 5] |= 1u << (id & 31); }
+    h->seen_dirty = 1;
+}
+static void pick(Gpu *g, struct GHead *h, int n, const GpuHeadReq *r, float cap) {
+    PcPick p = {h->logits, h->part, h->seen, h->tok, h->outp, h->V, r->K, h->chunk, h->nchunk, 0, r->spec, r->nban, h->per0, r->pen, cap, {0}};
+    for (int i = 0; i < 4; i++) p.ban[i] = i < r->nban ? r->ban[i] : -1;
+    dispatch(g, PL_PICK, &p, sizeof p, (uint32_t)h->nchunk, (uint32_t)n);
+    p.mode = 1; p.per = (h->nchunk * r->K + 255) / 256;
+    dispatch(g, PL_PICK, &p, sizeof p, (uint32_t)n, 1);
+}
+static void head_record(Gpu *g, Model *m, int T) {
+    struct GHead *h = g->hd;
+    GpuHeadReq *r = &h->req;
+    int D = m->c[C_HIDDEN], W = m->W, V = h->V, t0 = r->t0, n = T - t0;
+    if (!r->mode || n <= 0 || n > HEAD_ROWS || t0 < 0 || (r->mode == 2 && (r->K < 1 || r->K > PICK_MAX))) { r->mode = 0; return; }
+    r->n = n;
+    Addr *s = g->s;
+    if (m->HCn == 1) norm(g, s[S_H] + 4 * (Addr)t0 * W, W, 0, s[S_X], D, 0, h->norm, 0, D, 1, n, m->eps);
+    else {   /* hyper_in without the injection output */
+        int HC = m->HCn, R = m->c[C_HC_RANK];
+        norm(g, s[S_H] + 4 * (Addr)t0 * W, W, D, s[S_NRM], W, D, h->hc.norm, D, D, HC, n, m->eps);
+        mm(g, &h->hc.down, s[S_NRM], W, s[S_MID], R, n, 0, 0, 1);
+        PcEw e = {0}; e.op = 3; e.a = s[S_MID]; e.count = n * R; e.n = R; e.f = 1.0f / HC; ew(g, e);
+        mm(g, &h->hc.up, s[S_MID], R, s[S_UPB], W, n, 0, 0, 1);
+        PcEw x = {0}; x.op = 2; x.a = s[S_X]; x.b = s[S_UPB]; x.c = s[S_NRM]; x.count = n * D; x.n = D; x.as = D; x.bs = W; x.hc = HC;
+        ew(g, x);
+    }
+    mm(g, &h->mat, s[S_X], D, h->logits, V, n, 0, 0, 1);
+    VkBufferCopy cx = {s[S_X] - g->scratch.addr, h->io_x, sizeof(float) * (VkDeviceSize)n * D};
+    vkCmdCopyBuffer(g->cmd, g->scratch.buf, h->io.buf, 1, &cx);
+    if (r->mode == 1) {
+        VkBufferCopy cl = {0, h->io_log, sizeof(float) * (VkDeviceSize)n * V};
+        vkCmdCopyBuffer(g->cmd, h->st.buf, h->io.buf, 1, &cl);
+        return;
+    }
+    if (h->seen_dirty || r->spec) {   /* (before the matrix product's barrier ends, these copies are ordered by the barrier below) */
+        if (h->seen_dirty) { VkBufferCopy c = {h->io_seen, h->seen - h->st.addr, sizeof(uint32_t) * (VkDeviceSize)(V / 32 + 1)}; vkCmdCopyBuffer(g->cmd, h->io.buf, h->st.buf, 1, &c); }
+        if (r->spec) {
+            memcpy(h->io.map + h->io_tok, r->tok, sizeof(int) * (size_t)n);
+            VkBufferCopy c = {h->io_tok, h->tok - h->st.addr, sizeof(int) * (VkDeviceSize)n};
+            vkCmdCopyBuffer(g->cmd, h->io.buf, h->st.buf, 1, &c);
+        }
+        h->seen_dirty = 0;
+        barrier(g);
+    }
+    pick(g, h, n, r, m->softcap);
+    VkBufferCopy co = {h->outp - h->st.addr, h->io_out, sizeof(uint32_t) * (VkDeviceSize)n * (2 * PICK_MAX + 1)};
+    vkCmdCopyBuffer(g->cmd, h->st.buf, h->io.buf, 1, &co);
+}
+/* the DFlash draft's guesses: the best word of each of its n final-normed rows x (no penalty, no banned words) */
+static void head_draft(Gpu *g, Addr x, int n) {
+    struct GHead *h = g->hd;
+    if (!h || !h->df_ids) return;
+    GpuHeadReq r = {0}; r.K = 1;
+    mm(g, &h->mat, x, g->m->c[C_HIDDEN], h->logits, h->V, n, 0, 0, 1);
+    pick(g, h, n, &r, g->m->softcap);
+    VkBufferCopy co = {h->outp - h->st.addr, h->io_out, sizeof(uint32_t) * 3 * (VkDeviceSize)n};
+    vkCmdCopyBuffer(g->cmd, h->st.buf, h->io.buf, 1, &co);
+}
+static void head_draft_ids(Gpu *g, int n) {
+    struct GHead *h = g->hd;
+    if (!h || !h->df_ids) return;
+    const uint32_t *o = (const uint32_t *)(h->io.map + h->io_out);
+    for (int t = 0; t < n; t++) h->df_ids[t] = o[3 * t] ? (int)o[3 * t + 2] : 0;
+    h->df_ids = NULL;
+}
+void gpu_df_pick(Gpu *g, int *ids) { if (g && g->hd) g->hd->df_ids = ids; }
+static void head_collect(Gpu *g, Model *m) {
+    struct GHead *h = g->hd;
+    GpuHeadReq *r = &h->req;
+    if (!r->mode) return;
+    int D = m->c[C_HIDDEN], V = h->V, n = r->n;
+    if (r->x) memcpy(r->x, h->io.map + h->io_x, sizeof(float) * (size_t)n * D);
+    if (r->mode == 1) memcpy(r->logits, h->io.map + h->io_log, sizeof(float) * (size_t)n * V);
+    else
+        for (int t = 0; t < n; t++) {
+            const uint32_t *o = (const uint32_t *)(h->io.map + h->io_out) + (size_t)t * (2 * r->K + 1);
+            Pick *pk = &r->pick[t];
+            pk->n = (int)o[0];
+            for (int k = 0; k < pk->n; k++) { memcpy(&pk->v[k], &o[1 + 2 * k], 4); pk->id[k] = (int)o[2 + 2 * k]; }
+        }
+    h->served = r->mode;
+    r->mode = 0;
 }

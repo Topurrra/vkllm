@@ -1733,7 +1733,9 @@ static int df_draft(Model *m, int next_tok, int k, int *drafts, int cs0, int cT)
     dequant_row(&m->embed, next_tok, df->x);
     for (int t = 1; t < R; t++) dequant_row(&m->embed, df->mask, df->x + (size_t)t * H);
     PROF_START;
+    int gpick = m->df_gpu && m->head_gpu && !df->v2 && !m->df_dump;   /* v1 drafts: the best word per row, picked on the GPU */
     if (m->df_gpu) {
+        if (gpick) gpu_df_pick(m->gpu, drafts);
         gpu_df_run(m->gpu, m, df->pos, cs0, cT, df->pos + cT, R, p0, df->x, df->xn + H);
         df->pos += cT;
     } else {
@@ -1801,9 +1803,11 @@ static int df_draft(Model *m, int next_tok, int k, int *drafts, int cs0, int cT)
     }
     PROF_END(2);
     { PROF_START;
-    head_scores(m, df->xn + H, k, df->logits, m->head_c);   /* rows 1..k: the MASK slots */
-    if (df->v2) df_selector(m, next_tok, k, drafts);
-    else for (int i = 0; i < k; i++) drafts[i] = argmax(df->logits + (size_t)i * V, V);
+    if (!gpick) {
+        head_scores(m, df->xn + H, k, df->logits, m->head_c);   /* rows 1..k: the MASK slots */
+        if (df->v2) df_selector(m, next_tok, k, drafts);
+        else for (int i = 0; i < k; i++) drafts[i] = argmax(df->logits + (size_t)i * V, V);
+    }
     PROF_END(3); }
     if (m->df_dump) memcpy(m->df_dump, df->logits, sizeof(float) * (size_t)k * V);
     m->copy_last = 0;
@@ -1997,6 +2001,16 @@ static void forward_chunk(Model *m, const int *tokens, const float *embeds, cons
         for (int s = 0; s < HC; s++) memcpy(m->H + (size_t)t * W + s * D, m->X + (size_t)t * D, sizeof(float) * D);
     }
     if (m->gple_dim) gple_prepare(m, tokens, T);
+    /* the output head on the GPU: requested before the layers run, done in the same submit as the last one */
+    int t0 = (flags & FWD_ALL_LOGITS) ? 0 : T - 1, ghead = logits && !(flags & FWD_HIDDEN) && m->head_gpu && T - t0 <= SPEC_MAX + 1;
+    m->picked = 0;
+    if (ghead) {
+        GpuHeadReq r = {0};
+        r.mode = (flags & FWD_PICK) ? 2 : 1; r.t0 = t0; r.K = m->pick_K; r.spec = (flags & FWD_SPEC) != 0;
+        r.nban = m->pick_nban; memcpy(r.ban, m->pick_ban, sizeof r.ban); r.pen = m->pick_pen;
+        r.tok = tokens; r.logits = logits; r.x = m->X; r.pick = m->picks;
+        gpu_head_request(m->gpu, &r);
+    }
     m->snap_n = (flags & FWD_SPEC) ? T - 1 : 0;
     if (flags & FWD_SPEC) m->spec_base = m->pos;
     PROF_START;
@@ -2041,13 +2055,19 @@ static void forward_chunk(Model *m, const int *tokens, const float *embeds, cons
         else for (int t = 0; t < T; t++) rmsnorm(m->hidrows + (size_t)t * D, m->H + (size_t)t * D, m->final_norm, D, m->eps, 1);
     }
     if (logits) {
-        int t0 = (flags & FWD_ALL_LOGITS) ? 0 : T - 1, n = T - t0;
-        if (need_hid && !P->hc) memcpy(m->X, m->hidrows + (size_t)t0 * D, sizeof(float) * (size_t)n * D);
-        else final_mix(m, t0, n);
-        if (flags & FWD_HIDDEN) memcpy(logits, m->X + (size_t)(n - 1) * D, sizeof(float) * D);
-        else {
-            PROF_START; head_scores(m, m->X, n, logits, m->head_c); PROF_END(1);
-            if (m->softcap > 0) softcap_rows(m, logits, n);
+        int n = T - t0, served = ghead ? gpu_head_served(m->gpu) : 0;
+        if (ghead && !served) { GpuHeadReq r0 = {0}; gpu_head_request(m->gpu, &r0); }
+        if (served) {   /* m->X has the final-normed rows; logits (mode 1) or m->picks (mode 2) the result */
+            if (served == 1 && m->softcap > 0) softcap_rows(m, logits, n);
+            m->picked = served == 2;
+        } else {
+            if (need_hid && !P->hc) memcpy(m->X, m->hidrows + (size_t)t0 * D, sizeof(float) * (size_t)n * D);
+            else final_mix(m, t0, n);
+            if (flags & FWD_HIDDEN) memcpy(logits, m->X + (size_t)(n - 1) * D, sizeof(float) * D);
+            else {
+                PROF_START; head_scores(m, m->X, n, logits, m->head_c); PROF_END(1);
+                if (m->softcap > 0) softcap_rows(m, logits, n);
+            }
         }
         m->nlastx = n < SPEC_MAX + 1 ? n : SPEC_MAX + 1;
         memcpy(m->lastx, m->X, sizeof(float) * (size_t)m->nlastx * D);
@@ -2107,6 +2127,20 @@ int model_forward_mm(Model *m, const int *tokens, int n, const float *embeds, co
     }
     free(next);
     return 0;
+}
+int model_gpu_head(const Model *m) { return m->head_gpu; }
+void model_pick_config(Model *m, int K, float pen, const int *ban, int nban) {
+    m->pick_K = K < 1 ? 1 : K > PICK_MAX ? PICK_MAX : K;
+    m->pick_pen = pen;
+    m->pick_nban = nban < 0 ? 0 : nban > 4 ? 4 : nban;
+    for (int i = 0; i < 4; i++) m->pick_ban[i] = i < m->pick_nban ? ban[i] : -1;
+}
+void model_pick_seen(Model *m, int id) { if (m->head_gpu) gpu_head_seen(m->gpu, id); }
+const Pick *model_picks(const Model *m) { return m->picked ? m->picks : NULL; }
+void model_row_logits(Model *m, int row, float *logits) {
+    if (row < 0 || row >= m->nlastx) return;
+    head_scores(m, m->lastx + (size_t)row * m->c[C_HIDDEN], 1, logits, m->head_c);
+    if (m->softcap > 0) softcap_rows(m, logits, 1);
 }
 int model_rope_next(const Model *m) { return m->pos ? m->nrp[m->pos - 1] : 0; }
 int model_forward(Model *m, const int *tokens, int n, float *logits, int flags) {
@@ -2811,6 +2845,7 @@ Model *model_load(const char *path, const ModelOptions *opt) {
         m->gpu_first = m->gpu_last = 0;
     }
     if (m->gpu && df_gpu_want && gpu_df_setup(m->gpu, m) == 0) m->df_gpu = 1;
+    if (m->gpu && opt->gpu_head != 0 && !m->ink && m->gpu_last == NL && m->gpu_first < NL && gpu_head_setup(m->gpu, m, 1) == 0) m->head_gpu = 1;
     if (m->gpu && !m->df_gpu && opt->gpu_layers == 0 && !m->ink) { gpu_close(m->gpu); m->gpu = NULL; prof_gpu = NULL; }   /* opened only for the draft */
     if (P->on) {
         P->rp = (int *)aligned_alloc64(sizeof(int) * 3 * (ctx + 1));

@@ -1,0 +1,87 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// The K best words of each row of logits, for sampling without reading the logits back.
+//   mode 0: workgroup (c, r) takes words c*chunk .. c*chunk+chunk-1 of row r: soft cap, presence penalty (the seen bitmask, and with
+//     spec != 0 also the tokens tok[1..r] guessed before row r), banned words to -inf; writes its K best to part[(r*nchunk+c)*K ..].
+//   mode 1: workgroup r merges the nchunk*K candidates of row r and writes n, then the K best (id, value) pairs, largest first.
+// Equal values: the lower word id wins (as the CPU code). Only finite values are kept, so n can be < K.
+// The reductions use shared memory only (no subgroup size is assumed).
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uvec2 logits, part, seen, tok, outp;
+    int V, K, chunk, nchunk, mode, spec, nban, per;
+    float pen, cap;
+    int ban0, ban1, ban2, ban3;
+} p;
+#define LOC 32
+shared float sv[256];
+shared int si[256];
+float lv[LOC]; int li[LOC];
+const float NEG = -3.0e38;
+
+void reduce(int tid, float v, int i) {
+    sv[tid] = v; si[tid] = i;
+    barrier();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            float o = sv[tid + s]; int oi = si[tid + s];
+            if (o > sv[tid] || (o == sv[tid] && oi < si[tid])) { sv[tid] = o; si[tid] = oi; }
+        }
+        barrier();
+    }
+}
+
+void main() {
+    int tid = int(gl_LocalInvocationID.x);
+    U32 part = U32(p.part);
+    int n = 0;   // entries this thread holds
+    int r, base;
+    if (p.mode == 0) {
+        int c = int(gl_WorkGroupID.x); r = int(gl_WorkGroupID.y);
+        F32 L = F32(p.logits); U32 seen = U32(p.seen); I32 tok = I32(p.tok);
+        int w0 = c * p.chunk;
+        for (int j = 0; j < p.per; j++) {
+            int i = w0 + j * 256 + tid;
+            if (i >= p.V || i >= w0 + p.chunk) break;
+            float x = L.v[r * p.V + i];
+            if (p.cap > 0.0) x = p.cap * tanh(x / p.cap);
+            if (p.pen != 0.0) {
+                bool s = (seen.v[i >> 5] & (1u << (i & 31))) != 0u;
+                for (int k = 1; k <= r && p.spec != 0 && !s; k++) s = tok.v[k] == i;
+                if (s) x -= p.pen;
+            }
+            if (p.nban > 0 && (i == p.ban0 || (p.nban > 1 && i == p.ban1) || (p.nban > 2 && i == p.ban2) || (p.nban > 3 && i == p.ban3))) x = NEG;
+            lv[n] = x; li[n] = i; n++;
+        }
+        base = (r * p.nchunk + c) * p.K * 2;
+    } else {
+        r = int(gl_WorkGroupID.x);
+        int N = p.nchunk * p.K, b0 = r * N * 2;
+        for (int j = 0; j < p.per; j++) {
+            int e = j * 256 + tid;
+            if (e >= N) break;
+            lv[n] = uintBitsToFloat(part.v[b0 + 2 * e]); li[n] = int(part.v[b0 + 2 * e + 1]); n++;
+        }
+        base = r * (2 * p.K + 1);
+    }
+    U32 dst = p.mode == 0 ? part : U32(p.outp);
+    int off = p.mode == 0 ? base : base + 1;
+    int got = 0;
+    for (int k = 0; k < p.K; k++) {
+        float bv = NEG; int bi = 0x7fffffff, bj = -1;
+        for (int j = 0; j < n; j++)
+            if (li[j] >= 0 && (lv[j] > bv || (lv[j] == bv && li[j] < bi))) { bv = lv[j]; bi = li[j]; bj = j; }
+        reduce(tid, bv, bi);
+        float wv = sv[0]; int wi = si[0];
+        barrier();
+        if (!(wv > NEG)) break;   // nothing finite left
+        if (bj >= 0 && bi == wi) li[bj] = -1;
+        if (tid == 0) { dst.v[off + 2 * k] = floatBitsToUint(wv); dst.v[off + 2 * k + 1] = uint(wi); }
+        got++;
+    }
+    if (tid == 0) {
+        if (p.mode == 0) for (int k = got; k < p.K; k++) { dst.v[off + 2 * k] = floatBitsToUint(NEG); dst.v[off + 2 * k + 1] = 0x7fffffffu; }
+        else dst.v[base] = uint(got);
+    }
+}

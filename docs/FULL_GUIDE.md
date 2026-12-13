@@ -875,6 +875,46 @@ only in where the routed experts run agree to 0.013.)
 On a PC with both a built-in and a separate graphics card, the separate one is chosen automatically. To pick a
 card yourself, run `vkllm --list-gpus` and put its number in `gpu_device`.
 
+#### The output head and word picking on the GPU (`gpu_head`)
+
+After the last layer, every step used to copy the hidden state back to the CPU, which then ran the final norm and the
+vocabulary matrix (the "lm_head": 150,000-260,000 rows) and picked the next word from the scores. On a model that runs
+whole on the GPU that is the biggest piece of each step the GPU sits idle for. With `gpu_head = -1` (the default) the
+GPU does it in the same command buffer as the layers: final norm (or Qwen4's final hyper-connection mix), the
+vocabulary matrix, then a small kernel (`src/shaders/pick.comp`) that applies the soft cap (Gemma), the presence
+penalty, the banned words of the tool filter, and keeps the best `top_k` words of each row (at most 64). Only those
+come back, a few hundred bytes instead of 0.6-1 MB of scores per row; the CPU then does temperature, `top_p` and the
+random draw on them exactly as before, so answers with the same `--seed` are the same words as with `--gpu-head 0`.
+With MTP or a DFlash draft the checked rows are picked the same way (row *a* counts the earlier guesses as seen words,
+as the CPU does). The DFlash draft in GPU memory (DFlash v1) also picks its guesses there; DFlash2's selector still
+needs all scores and runs on the CPU.
+
+It turns itself on only when it is safe:
+- the model's last layer runs on the GPU, and the head's matrix type has GPU code;
+- the card has at least 256 MB free *after* the layers, the key/value cache and the hot-expert cache. It never moves a
+  layer to the CPU or makes the expert cache smaller to make room, so on an 8 GB card with a big MoE model it may stay
+  on the CPU (the start message says which). It is a separate allocation, so it can be given back later;
+- `top_k` is between 1 and 64 (or `temperature = 0`). With `top_k = 0` or above 64 every step falls back to the CPU head.
+
+The CPU reads all scores (the old path) whenever: the tool filter is inside a tool call it constrains, `--gpu-check`
+runs, `--decide` (JEV) runs, a draft `.vklm` model is used as the drafter (its own head), or the head does not fit.
+`--gpu-head 0` turns it off. The start of a run prints `gpu: output head and word picking in GPU memory (X GB)` when
+it is on, and the reason when it is not.
+
+The kernel's reductions use shared memory and barriers only (256 threads a workgroup, no subgroup operations), so they
+do not depend on NVIDIA's 32-lane warps. Ties go to the lower word id, as on the CPU.
+
+Not done yet: recording the decode step once and replaying it (the command buffer is still recorded each step; for
+a model that runs whole on the GPU it is already one submit per step).
+
+RTX 4060 8 GB results (to be measured: `--profile`, 256 words, greedy, same prompt):
+
+| model | `--gpu-head 0` (words/s) | default (words/s) |
+|---|---|---|
+| MiniCPM5-1B / Gemma 4 E2B | TBD | TBD |
+| Qwen3.5-4B | TBD | TBD |
+| Qwen4-35B-A3B q4 (hybrid, 8 GB) | TBD | TBD |
+
 ### Long conversations: the key/value cache (`kv_type`)
 
 Every layer that uses full attention remembers each word of the conversation in a *key/value cache*: 2 bytes per value
@@ -1223,6 +1263,9 @@ A desktop with 8+ cores and fast DDR5 should be faster.
    than skipping moves the scores (the engine is off by 0.01 x the score spread where skipping moves them by 0.3).
 4. **GPU:** the same model checks with all layers on the GPU and with only some of them, plus GPU + draft layer
    against the CPU. This runs only when a Vulkan device is found.
+   **Output head on the GPU:** with `--seed 7`, six sampling settings (temperature, `top_k` up to 64, `top_p`,
+   presence penalty, with and without 3 MTP guesses) must give the same answer with the head on the GPU as with
+   `--gpu-head 0`.
    **Control vectors:** random directions (one or two per layer) removed or added in the official `transformers`
    code with hooks on each layer, against vkllm with the same file, on the CPU and the GPU, for all four model
    families (also checks the file writer and reader of `tools/make_cvec.py`).

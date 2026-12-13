@@ -133,6 +133,9 @@ struct Model {
     int copy_max, copy_strong;                /* DFlash + copy-ahead: longest copy block; match length that prefers the copy */
     int copy_last, copy_full;                 /* the last DFlash step's copy block (0 = none); it was accepted whole */
     int df_gpu;                               /* the DFlash draft runs in GPU memory (gpu_df_run) */
+    int head_gpu, picked;                     /* the output head runs on the GPU; the last forward picked words there (picks) */
+    int pick_K, pick_nban, pick_ban[4]; float pick_pen;
+    Pick picks[SPEC_MAX + 1];
     HyperConn final_hc; const float *final_norm;
     int jev_n; const float *jev_W, *jev_b, *jev_T; const int64_t *jev_rg; float jev_cap;   /* JEV decision head (jev_n = 0: none) */
     Ink *ink;                                 /* Inkling-2 weights, state and buffers (NULL for the other families) */

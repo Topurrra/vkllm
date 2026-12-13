@@ -105,6 +105,27 @@ Every `vkllm.ini` setting also works as `--name value` (underscores as dashes); 
 
 Environment variables: `VKLLM_COOP=0` turns the tensor-core kernel off, `VKLLM_COOP_MIN=N` sets the smallest token count that uses it (default 16). For debugging: `VKLLM_GPU_PHASES=1|2|3` (GPU time per phase / kernel), `VKLLM_GPU_DEBUG=1`, `VKLLM_CHECK_CACHE=file` (keep the CPU scores of `--gpu-check`).
 
+## Pre-converted models (Hugging Face)
+
+Ready-to-run `.vklm` models (and DFlash drafts) are available on Hugging Face:
+
+* **[Topurrra/Qwen3.5-4B-VKLM](https://huggingface.co/Topurrra/Qwen3.5-4B-VKLM)** — `Qwen3.5-4B-Heretic` Q4 (~3.1 GB, fits 100% in 4 GB+ VRAM) + optional DFlash draft.
+* **[Topurrra/Qwen4-35B-A3B-VKLM](https://huggingface.co/Topurrra/Qwen4-35B-A3B-VKLM)** — `Qwen4-35B-A3B-Heretic` in `Q4` (32.7 GB), calibrated `Q3` (28.7 GB), and `IQ2mix` (26.8 GB, fits 100% in 16 GB VRAM) + optional DFlash2 draft.
+
+Quickest way to try `vkllm` (no Python conversion needed):
+
+```powershell
+hf download Topurrra/Qwen3.5-4B-VKLM --local-dir models/qwen3.5-4b
+.\bin\vkllm.exe --model models/qwen3.5-4b/Qwen3.5-4B-Heretic-Q4.vklm --gpu -1
+```
+
+Or for `Qwen4-35B-A3B` (`Q4`):
+
+```powershell
+hf download Topurrra/Qwen4-35B-A3B-VKLM config.json Qwen4-35B-A3B-Heretic-Q4.vklm --local-dir models/qwen4-35b
+.\bin\vkllm.exe --model models/qwen4-35b/Qwen4-35B-A3B-Heretic-Q4.vklm --gpu -1
+```
+
 ## More
 
 - Every setting is explained in the comments of `vkllm-example.ini`.

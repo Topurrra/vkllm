@@ -107,7 +107,7 @@ Environment variables: `VKLLM_COOP=0` turns the tensor-core kernel off, `VKLLM_C
 
 ## More
 
-- How it works, the file format and measurements: [HOW_IT_WORKS.md](HOW_IT_WORKS.md), [SPEED_PLAN.md](SPEED_PLAN.md); every setting is explained in the comments of `vkllm-example.ini`.
+- Every setting is explained in the comments of `vkllm-example.ini`.
 - The long guide (which model to pick, tools / MCP, control vectors and Heretic models, DFlash, input skipping,
   testing, file list): [docs/FULL_GUIDE.md](docs/FULL_GUIDE.md).
 - Tests: `tests/run_tests.sh` (Linux / WSL: needs torch + transformers), `python tests/test_asym.py` (Q3 / Q2 formats), `python tests/test_dflash_gpu.py EXE MODEL DRAFT`.

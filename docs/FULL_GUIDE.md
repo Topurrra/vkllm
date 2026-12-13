@@ -260,7 +260,7 @@ dflash_block = 0          ; words a DFlash block checks at once (2-16; 0 = 4, a 
 copy_ahead = on           ; when the answer repeats earlier text, guess ahead by copying it
 fast_scores = on          ; two-step word scoring (same answers, less to read per word)
 skip_inputs = 0           ; skip near-zero inputs while writing (0 = off, 0.4-0.5; needs requant.py --columns)
-gpu_layers = 0            ; 0 = CPU only, -1 = as many layers on the GPU as fit, or a number
+gpu_layers = 0            ; 0 = CPU only, -1 = as many layers on the GPU as fit (a model that does not fit whole uses at most 70% of the card, see "GPU"), or a number
 vision = on               ; allow pictures
 image_max_pixels = 1048576; bigger pictures are scaled down to this
 temperature = 1.0         ; 0 = always the most likely word
@@ -771,6 +771,9 @@ What to expect:
 
 ### GPU
 
+**Partial offload and the size of the card.** With `gpu_layers = -1` a model that fits whole is put on the GPU whole (up to 85% of the card or what the OS lets the program use). A model that does **not** fit whole (the CPU runs the rest) gets at most **70% of the card**: the desktop and a browser keep part of the card (2.3 GB of 8 GB here),
+and once this program's memory reaches that, the driver moves layers into system memory and every step crawls (Gemma 4 12B q4 on the RTX 4060 with 2.3 GB used by other programs: 36 layers 15-18 words/s, 38 layers 10, 40 layers 4, 44 layers 8). If the card is otherwise empty you can still give a number (`gpu_layers = 44`) and compare.
+
 `gpu_layers = -1` puts as many layers as fit into the graphics card's memory (it leaves ~15% free); the rest run on
 the CPU. Any number puts that many layers on the GPU (always the last ones).
 
@@ -976,6 +979,41 @@ python tests\test_server_draft.py bin\vkllm.exe big.vklm small.vklm
 A 1B model is small enough that the CPU keeps up when the conversation is short; the GPU pulls ahead for reading prompts (7-12 times faster at short prompts, 2-3 times at 4.4K tokens) and when the context grows.
 Writing after a long prompt used to be slow on the GPU for models with attention in every layer (MiniCPM5-1B: 14.7 words/s at 4.4K tokens): only 16 workgroups, one per head, did the work. For up to 8 rows
 (writing, or checking draft words) over more than 512 positions the attention is now split over the positions and merged (`tests/test_attn_split.py`: same results as the unsplit kernel, KL 0.000000), which gave 97 words/s.
+
+### Gemma 4 (text path)
+
+Gemma 4's dense models (`Gemma4ForConditionalGeneration`, `Gemma4ForCausalLM`, `gemma4_unified`) run like the other Llama-style ones: CPU, Vulkan GPU with tensor cores for prompts of 16+ words, `kv_type`, `--gpu-check`, `--auto`, `--serve`.
+**E2B / E4B** (35 / 42 layers, hidden 1536 / 2560), **12B** (`gemma4_unified`, 48 layers) and **31B** (60 layers) are supported; the vision and audio towers are not read, and the mixture-of-experts **26B-A4B** is refused by the converter.
+
+```bat
+python tools\convert.py --download google/gemma-4-E2B-it gemma4-e2b.vklm --dense q8
+python tools\convert.py --hf-dir C:\models\gemma-4-12B-it gemma4-12b.vklm --dense q4
+bin\vkllm.exe -m gemma4-e2b.vklm --gpu -1                :: add --effort on to let the model think first
+```
+
+The converter reads `config.json` (also the `text_config` of the full model), the layer pattern (five sliding-window layers, then a global one), the RoPE settings of both layer kinds (the "proportional" table of the global layers has zeros after the first quarter of the frequencies,
+so those dimensions are left as they are), the tokenizer (BPE with byte fallback and no dummy space: the same SentencePiece-style code as Llama 2 / Mistral) and the chat template. The E-models' checkpoints still hold key / value weights for the 20 / 18 layers that share the cache of earlier layers
+(transformers ignores them; so does the converter, which makes the file smaller). The embeddings and the per-layer embedding table (262,144 words x 35 layers x 256 numbers = 2.3 billion numbers for E2B) are converted with the rest, so `--dense q4` shrinks them too; the table is only read one row per word.
+
+**What the engine does** (all of it compared with transformers, see below): per layer its own head size (256 sliding, 512 global), KV heads and MLP width; q norm and k norm with their weights, a norm without weight on the values; **attention scores are not divided by sqrt(head size)**;
+the sliding layers see the last 512 (E-models) or 1,024 (12B / 31B) words; RoPE with theta 10,000 on the sliding layers and 1,000,000 with a quarter of the dimensions turning on the global ones; post norms on the attention and MLP output and a per-layer scalar; GELU (tanh) MLP; embeddings times sqrt(hidden); the output scores
+are soft-capped (30 * tanh(x / 30)); on the global layers of the 12B and 31B the value is the key (no `v_proj`); the E-models add each layer's per-layer input (gate, project, norm, add) and let the last layers read the key / value cache of the last earlier layer of their kind.
+
+**Chat.** `<bos><|turn>system\n...<turn|>\n<|turn>user\n...<turn|>\n<|turn>model\n`; the system turn exists when there is a system prompt or thinking is on. Messages are trimmed like the template does. Thinking: with `effort = on` (or `reasoning_effort` high / medium / low) vkllm writes `<|think|>` into the system turn and
+the model answers with `<|channel>thought ... <channel|>` and then the answer (gray in the console, `reasoning_content` over `--serve`); `auto` and `off` do what the template does without `enable_thinking`.
+
+**Limits.** No pictures or audio; no tools (MCP: a `--serve` request with `tools` gets HTTP 400, Gemma's tool format is not written); no GGUF (`--gguf` is for Inkling-2); no draft model tried. The sliding layers keep all positions in the cache (a long context takes the memory of a full cache; the 12B at 16K words needs 5.4 GB for f16, so prefer `kv_type = q8`).
+**Key/value cache quality:** Gemma's softmax is sharp (unscaled scores), so rounding of the cache shows: on E2B (vs transformers) f16 KL 0.00000, **q8 0.001**, **q4 0.05** (95% same top word); `kv_type = auto` can pick q4 for a very long context on a small GPU, so set `kv_type = q8` if you care. On the CPU the 8-bit rounding of activations costs more than on other models
+(E2B q8: KL 0.006-0.028; the GPU, which does not round them, 0.001-0.009; with `--dense f32` both are exact). `--gpu-check` has wider limits for Gemma (0.56 for f16 / q8 caches, 5 for q4) because the same sharpness amplifies the unavoidable CPU / GPU differences; a broken GPU shows an average near 7.
+
+**Checked.** Against the official transformers code (float32): tiny random models of both layouts (tests/test_gemma4.py), CPU and GPU, 2.3-5.8e-4 of the score spread; the real E2B with `--dense f32`: KL 0.00000 and 100% same top word on CPU and GPU (chat, multi-turn chat, plain text, and a 1,400-word text over the 512-word window; `tests/test_llama_real.py`), and 6/6 on the coding check; the real 12B (q8, against transformers in bfloat16): KL 0.006 on the CPU and 0.004 with 28 of 48 layers on the GPU, 25/25 same top word; the tokenizer on 241 texts and the chat
+prompts token for token (`tests/test_llama_chat.py`); `--serve` on the real model (`tests/test_server_llama.py`). Speed (RTX 4060 8 GB): E2B q8 prompt 560 words/s short, 636 at 3.4K, writing 51 words/s on the GPU (28 on the CPU), 37 after a 3.4K prompt; 12B q4 with 36 of 48 layers on the GPU: prompt 43 / 71, writing 15.8 / 13.2 (CPU alone 23 / 39 and 10.4 / 9.0). Run them yourself:
+
+```bat
+python tests\test_gemma4.py bin\vkllm.exe tokenizer.json                 :: tiny models + RoPE tables vs transformers (needs torch + transformers)
+python tests\test_llama_real.py bin\vkllm.exe gemma4-e2b-f32.vklm C:\models\gemma-4-E2B-it
+python tests\test_llama_chat.py bin\vkllm.exe like_gemma4.vklm C:\models\gemma-4-E2B-it    :: like_gemma4: tests\make_tiny_model.py gemma4 OUT --like C:\models\gemma-4-E2B-it, then convert.py
+```
 
 ### ARM laptops (Snapdragon)
 

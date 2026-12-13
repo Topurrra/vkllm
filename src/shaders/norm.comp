@@ -2,12 +2,14 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 // RMSNorm of `groups` groups of n values per row: y = x / rms(x) * (1 + w) (or * w).
-// one_plus = 2: control vector, remove direction w: y = x - eps * (x.w) w; one_plus = 3: y = x + eps * w.
+// one_plus = 2: control vector, remove direction w: y = x - eps * (x.w) w; one_plus = 3: y = x + eps * w;
+// one_plus = 4: Gemma 4's post norm joining the residual stream: y = (y + x / rms(x) * (1 + w)) * mul.
 layout(local_size_x = 64) in;
 layout(push_constant) uniform P {
     uvec2 x, y, w;
     int n, xs, ys, xg, yg, wg, one_plus, pad;
     float eps;
+    float mul;
 } p;
 shared float red[64];
 void main() {
@@ -34,6 +36,7 @@ void main() {
     bool hw = p.w != uvec2(0);
     for (int i = tid; i < p.n; i += 64) {
         float wv = hw ? F32(p.w).v[g * p.wg + i] : (p.one_plus != 0 ? 0.0 : 1.0);
-        Y.v[yo + i] = X.v[xo + i] * inv * (p.one_plus != 0 ? 1.0 + wv : wv);
+        float val = X.v[xo + i] * inv * (p.one_plus != 0 ? 1.0 + wv : wv);
+        Y.v[yo + i] = p.one_plus == 4 ? (Y.v[yo + i] + val) * p.mul : val;
     }
 }

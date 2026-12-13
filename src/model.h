@@ -63,7 +63,13 @@ enum { FAMILY_QWEN4 = 0, FAMILY_QWEN35 = 1, FAMILY_MINICPM5 = 2, FAMILY_INKLING2
    its chat settings reuse two of the Inkling-2 slots (that family never reads them there). */
 #define C_CHAT C_INK_LOOP_START   /* chat template: bits 0-1 style (0 = ChatML, 1 = Llama-3 headers, 2 = none: --raw only), CHAT_* flags below */
 /* style 3 = the [INST] / Zephyr family (SentencePiece-style models): the template kind is in bits CHAT_KIND_SHIFT.. */
-enum { CHAT_KIND_SHIFT = 8, CHAT_KIND_MASK = 15, CHAT_KIND_MISTRAL3 = 1, CHAT_KIND_MISTRAL1 = 2, CHAT_KIND_LLAMA2 = 3, CHAT_KIND_ZEPHYR = 4 };
+enum { CHAT_KIND_SHIFT = 8, CHAT_KIND_MASK = 15, CHAT_KIND_MISTRAL3 = 1, CHAT_KIND_MISTRAL1 = 2, CHAT_KIND_LLAMA2 = 3, CHAT_KIND_ZEPHYR = 4, CHAT_KIND_GEMMA4 = 5 };
+/* Gemma 4 (text path; FAMILY_LLAMA with these settings, which reuse more Inkling-2 slots): layer_types 1 = global attention, 2 = sliding window (C_WINDOW);
+   every layer's head size, KV heads and MLP width come from its tensors */
+#define C_G_FLAGS   C_INK_PASSES      /* bit 0: the global layers have keys = values (no v_proj), bit 1: Gemma 4, bit 2: double-wide MLP in the layers that share KV */
+#define C_G_SOFTCAP C_INK_GATE_RANK   /* final logit soft-cap * 1000 (0 = none) */
+#define C_G_PLE     C_INK_BLOCK       /* width of the per-layer embeddings of the E2B / E4B models (0 = none) */
+#define C_G_KVSHARE C_INK_NREL        /* the last n layers read the key/value cache of earlier layers */
 #define C_WINDOW C_INK_SWA        /* sliding window (positions) of the layers whose layer_types entry is 2 */
 #define C_BOS  C_INK_LOOP_END     /* id of the token that starts a conversation (<s>, <|begin_of_text|>), -1 / 0 = none (see CHAT_BOS) */
 enum { CHAT_STYLE_MASK = 3, CHAT_BOS = 4, CHAT_THINK = 8, CHAT_PREAMBLE = 16, CHAT_DATE_NOW = 32, CHAT_RAW_BOS = 64, CHAT_TOOLS_XML = 128, CHAT_TOOLS_JSON = 256 };   /* THINK: <think> control (enable_thinking); PREAMBLE: Llama 3.1+ "Cutting Knowledge Date" system header; DATE_NOW: its date is today's, RAW_BOS: the tokenizer starts every plain text with BOS, TOOLS_XML: MiniCPM5's tool format (<function name="..."><param name="...">), TOOLS_JSON: Llama 3.1+ ({"name": ..., "parameters": ...}) */

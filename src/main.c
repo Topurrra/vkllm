@@ -399,6 +399,7 @@ static int g_think_unset;   /* ... and effort = auto: write no <think> tag at al
    puts it into the last one, the server arranges that). */
 static int g_kind, g_bos_id = -1, g_eos_id = -1, g_inst = -1, g_inst_end = -1;
 static const char *g_sys_hold, *g_role = "";
+static int g_gemma_think;   /* Gemma 4 (CHAT_KIND_GEMMA4): the system turn starts with <|think|> (enable_thinking) */
 static int g_keep_lead;   /* Llama 2: the template strips (system block + question) as a whole, so a question after a system block keeps its leading spaces */
 static void kind_turn_start(Toks *t, const Tokenizer *tok, const char *role) {
     int user = !strcmp(role, "user"), asst = !strcmp(role, "assistant");
@@ -417,6 +418,9 @@ static void kind_turn_start(Toks *t, const Tokenizer *tok, const char *role) {
             if (g_sys_hold) { tk_text(t, tok, "<<SYS>>\n"); tk_text(t, tok, g_sys_hold); tk_text(t, tok, "\n<</SYS>>\n\n"); g_sys_hold = NULL; }
         } else if (asst) tk_text(t, tok, " ");
         break;
+    case CHAT_KIND_GEMMA4:     /* <|turn>user\nquestion<turn|>\n<|turn>model\nanswer<turn|>\n */
+        tk_push(t, g_inst); tk_text(t, tok, asst ? "model" : g_role); tk_text(t, tok, "\n");
+        break;
     case CHAT_KIND_ZEPHYR: {   /* <|user|>\nquestion</s><|assistant|>\nanswer</s> */
         char h[32]; snprintf(h, sizeof h, "<|%s|>\n", g_role); tk_text(t, tok, h);
         break;
@@ -429,6 +433,7 @@ static void kind_turn_end(Toks *t, const Tokenizer *tok) {
     case CHAT_KIND_MISTRAL3: tk_push(t, user ? g_inst_end : g_eos_id); break;
     case CHAT_KIND_MISTRAL1: if (user) tk_text(t, tok, " [/INST]"); else tk_push(t, g_eos_id); break;
     case CHAT_KIND_LLAMA2:   if (user) tk_text(t, tok, " [/INST]"); else { tk_text(t, tok, " "); tk_push(t, g_eos_id); } break;
+    case CHAT_KIND_GEMMA4:   tk_push(t, g_inst_end); tk_text(t, tok, "\n"); break;
     default:                 tk_push(t, g_eos_id); tk_text(t, tok, "\n"); break;   /* Zephyr: <|user|>\nquestion</s>\n */
     }
 }
@@ -456,7 +461,7 @@ static void turn_end(Toks *t, const Tokenizer *tok) {
 /* the text of a message: the Llama-3 template strips it (content | trim) */
 static void tk_content(Toks *t, const Tokenizer *tok, const char *s) {
     if (g_tools_hold && !strcmp(g_role, "user")) { tk_text(t, tok, g_tools_hold); free(g_tools_hold); g_tools_hold = NULL; }   /* Llama 3.1+: the tools go in front of the first question */
-    if (!g_llama3 && g_kind != CHAT_KIND_LLAMA2) { tk_text(t, tok, s); return; }   /* (the Llama-2 template strips it as well) */
+    if (!g_llama3 && g_kind != CHAT_KIND_LLAMA2 && g_kind != CHAT_KIND_GEMMA4) { tk_text(t, tok, s); return; }   /* (the Llama-2 and Gemma 4 templates strip it as well) */
     if (!(g_kind == CHAT_KIND_LLAMA2 && g_keep_lead)) while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
     g_keep_lead = 0;
     size_t n = strlen(s);
@@ -670,15 +675,20 @@ static void cs_mask(CallState *cs, const Tokenizer *tok, float *lg, int row) {
 typedef struct { long drafted, accepted, steps; } SpecStats;
 
 static int g_print_ids;   /* test mode: print token ids instead of text */
+static int g_gray_pending;   /* Gemma 4: the thought's gray is switched on with its first visible character (the bigger models write an empty thought block when thinking is off) */
+static int g_skip_thought;  /* Gemma 4: the thought opens with <|channel>thought\n; the word "thought" and the line break are not part of it */
 static int g_lead_strip;  /* SentencePiece-style tokenizers: the first word of an answer starts with the dummy space, which their decoder drops */
 static void show_token(const Tokenizer *tok, int id, int *thinking) {
     if (g_print_ids) { char b[16]; int n = snprintf(b, sizeof b, "%d ", id); out_write(b, (size_t)n); return; }
-    if (id == SP.think_end && *thinking) { out_write(RESET "\n", strlen(RESET) + 1); *thinking = 0; return; }
-    if (id == SP.think) { if (g_think_unset && !*thinking) { *thinking = 1; out_write(GRAY, strlen(GRAY)); } return; }   /* effort = auto: the model opens its own thought */
+    if (g_low_special && id >= 0 && tok->is_special[id] && id != SP.think && id != SP.think_end) return;   /* the template's words (SmolLM2 / Gemma 4) */
+    if (id == SP.think_end && *thinking) { if (g_gray_pending) g_gray_pending = 0; else out_write(RESET "\n", strlen(RESET) + 1); *thinking = 0; return; }
+    if (id == SP.think) { if (g_think_unset && !*thinking) { *thinking = 1; if (g_kind == CHAT_KIND_GEMMA4) { g_skip_thought = 8; g_gray_pending = 1; } else out_write(GRAY, strlen(GRAY)); } return; }   /* effort = auto: the model opens its own thought */
     if (id == SP.think_end && g_think_unset) { out_write("\n", 1); return; }   /* effort = auto: the model thought without an opening tag; this ends it */
     if (id == SP.tc && !*thinking) out_write(CYAN, strlen(CYAN));
     int len; const uint8_t *b = tok_bytes(tok, id, &len);
     if (g_lead_strip && len > 0) { g_lead_strip = 0; if (b[0] == ' ') { b++; len--; } }
+    if (g_skip_thought > 0) { int k = len < g_skip_thought ? len : g_skip_thought; b += k; len -= k; g_skip_thought -= k; }
+    if (g_gray_pending && len > 0) { out_write(GRAY, strlen(GRAY)); g_gray_pending = 0; }
     out_write((const char *)b, (size_t)len);
     if (id == SP.tc_end && !*thinking) out_write(RESET, strlen(RESET));
 }
@@ -948,7 +958,7 @@ static int run_gpu_check(const Settings *s, const ModelOptions *mo0) {
         "The quick brown fox jumps over the lazy dog. In 1969, Apollo 11 landed on the Moon; "
         "def add(a, b):\n    return a + b\nПривет, мир! 你好，世界。 The answer is 42.";
     float *res[2] = {NULL, NULL};
-    int n = 0, V = 0, tail = 8, ngpu = 0, kvt = 0;
+    int n = 0, V = 0, tail = 8, ngpu = 0, kvt = 0, gem = 0;
     /* VKLLM_CHECK_CACHE=file: keep the CPU pass's scores in a file, so repeated checks of GPU settings skip it */
     const char *cache = env_get("CHECK_CACHE");
     for (int pass = 0; pass < 2; pass++) {
@@ -971,7 +981,7 @@ static int run_gpu_check(const Settings *s, const ModelOptions *mo0) {
         mo.ctx_len = 512; mo.mtp = 0; mo.fast_scores = 0; mo.skip_inputs = 0;
         Model *m = model_load(s->model, &mo);
         if (!m) { fprintf(stderr, "cannot load %s\n", s->model); return 1; }
-        if (pass == 1) { ngpu = model_gpu_layers(m); kvt = model_kv_type(m); }
+        if (pass == 1) { ngpu = model_gpu_layers(m); kvt = model_kv_type(m); gem = model_cfg(m, C_FAMILY) == FAMILY_LLAMA && (model_cfg(m, C_G_FLAGS) & 2); }
         if (pass == 1 && !model_gpu_layers(m)) { fprintf(stderr, "\nThe GPU could not be used (see the messages above).\n"); return 1; }
         int ids[256];
         n = tok_encode(model_tokenizer(m), text, strlen(text), ids, 256);
@@ -1020,6 +1030,11 @@ static int run_gpu_check(const Settings *s, const ModelOptions *mo0) {
        raised 2.5 times for q4; a real GPU problem still shows up as an average near 1. */
     if (kvt == 2) lim *= 2.5;
     int need = ngpu > 20 ? n * 8 / 10 : n * 9 / 10;
+    /* Gemma 4 does not scale its attention scores (q and k are normalised instead), so the softmax is sharp and every small difference in the
+       key / value cache is amplified: the CPU's 8-bit activations give 0.21 with an f16 cache on E2B (q8 weights; 0.001 with f32 weights, where
+       the CPU and the GPU agree to the rounding), 0.27 with a q8 cache and 3.6 with a q4 one (f32 weights: 0.08 and 0.9; the q4 cache is
+       0.05 KL away from f16 on the real model). A broken GPU gives an average near 7 and different top words. */
+    if (gem) { lim = kvt == 2 ? 5.0 : lim * 2.5; if (kvt == 2) need = n * 6 / 10; }
     int ok = avg < lim && same >= need;
     printf("\n%d positions on %d GPU layers: average difference %.3f (normal: below %.2f%s), largest %.2f, same top word at %d/%d\n",
            n, ngpu, avg, lim, kvt == 2 ? ", with the 4-bit key/value cache" : "", worst, same, n);
@@ -1307,6 +1322,7 @@ static void assistant_start_(Toks *p, const Tokenizer *tok, int family, int thin
     if (g_kind) {   /* the answer follows [/INST]; Zephyr asks for it with <|assistant|> */
         g_role = "assistant";
         if (g_kind == CHAT_KIND_ZEPHYR) tk_text(p, tok, "<|assistant|>\n");
+        if (g_kind == CHAT_KIND_GEMMA4) turn_start(p, tok, "assistant");
         return;
     }
     turn_start(p, tok, "assistant");
@@ -1434,6 +1450,16 @@ static void tools_system_tokens(Toks *t, const Tokenizer *tok, Tools *tools, con
 }
 /* the start of a conversation without tools: <s> (MiniCPM5), the effort turn (Qwen4), the system turn */
 static void chat_start(Toks *p, const Tokenizer *tok, int family, const char *system, const char *effort_msg) {
+    if (family == FAMILY_LLAMA && g_kind == CHAT_KIND_GEMMA4) {   /* <bos>, then a system turn if there is a system prompt or thinking is on: <|turn>system\n<|think|>\nsystem<turn|>\n */
+        tk_push(p, g_bos_id);
+        if (system[0] || g_gemma_think) {
+            turn_start(p, tok, "system");
+            if (g_gemma_think) { tk_push(p, tok_special(tok, "<|think|>")); tk_text(p, tok, "\n"); }
+            tk_content(p, tok, system);
+            turn_end(p, tok);
+        }
+        return;
+    }
     if (family == FAMILY_LLAMA && g_kind) {
         g_sys_hold = system[0] ? system : NULL;
         if (g_kind == CHAT_KIND_MISTRAL3 || g_kind == CHAT_KIND_MISTRAL1) tk_push(p, g_bos_id);   /* once; Llama 2 starts every question with it */
@@ -1660,7 +1686,7 @@ static int srv_render(Srv *S, const ChatRequest *rq, Tools *tl, int thinking_on,
                 if (S->family == FAMILY_LLAMA) turn_start(P, tok, "assistant"); else assistant_start(P, tok, S->family, 0);   /* history: no think tags */
                 const char *a = content; size_t n = strlen(a);
                 if (g_tools_json && nc) { a = ""; n = 0; }   /* Llama 3.1+: a message with a tool call is just the call */
-                if (S->family != FAMILY_LLAMA || g_llama3 || g_kind == CHAT_KIND_MISTRAL3 || g_kind == CHAT_KIND_LLAMA2) {   /* the templates of Qwen, Llama-3, Mistral v0.3 and Llama 2 strip the answer; the ChatML ones of MiniCPM5-1B / SmolLM2 keep it as it is */
+                if (S->family != FAMILY_LLAMA || g_llama3 || g_kind == CHAT_KIND_MISTRAL3 || g_kind == CHAT_KIND_LLAMA2 || g_kind == CHAT_KIND_GEMMA4) {   /* the templates of Qwen, Llama-3, Mistral v0.3 and Llama 2 strip the answer; the ChatML ones of MiniCPM5-1B / SmolLM2 keep it as it is */
                     while (srv_ws((unsigned char)*a)) a++;
                     n = strlen(a); while (n && srv_ws((unsigned char)a[n - 1])) n--;
                 }
@@ -1720,6 +1746,7 @@ static int srv_render(Srv *S, const ChatRequest *rq, Tools *tl, int thinking_on,
     }
     free(sys.s);
     if (!nuser) { snprintf(err, errn, "the conversation has no user message"); return -1; }
+    tk_flush(P);   /* text waiting to be tokenized together with what follows (the line break after the last turn) belongs before the answer's span */
     *base_end = P->n;
     assistant_start(P, tok, S->family, thinking_on);
     return 0;
@@ -1755,6 +1782,7 @@ static int srv_prepare(Srv *S, const Toks *P) {
 typedef struct {
     const Tokenizer *tok; const ChatSink *sk; const char (*stop)[64]; int nstop;
     int mode, stopped, started_text, started_reason;     /* mode: 0 thinking, 1 answer, 2 inside a tool call */
+    int skip;                                            /* Gemma 4: bytes of "thought\n" still to drop from the start of the thought */
     int xml; char mh[32]; size_t nmh;                    /* MiniCPM5 tool calls: the start of a possible <function name=" is held back */
     int jsonf, jstate;                                   /* Llama 3.1+: an answer that starts with {"name" is a tool call (jstate: 0 undecided, 1 call, 2 text) */
     double t_first;
@@ -1851,12 +1879,13 @@ static void srv_tok(void *u, int id) {
     if (x->ngen == x->capg) { x->capg = x->capg ? x->capg * 2 : 256; x->gen = (int *)realloc(x->gen, sizeof(int) * (size_t)x->capg); }
     x->gen[x->ngen++] = id;
     if (x->t_first < 0) x->t_first = now_sec();
-    if (id == SP.think && id >= 0) { st_flush(x, 1); x->mode = 0; return; }
+    if (id == SP.think && id >= 0) { st_flush(x, 1); x->mode = 0; if (g_kind == CHAT_KIND_GEMMA4) x->skip = 8; return; }   /* Gemma 4: <|channel>thought\n */
     if (id == SP.think_end && id >= 0) { st_flush(x, 1); x->mode = 1; return; }
     if (id == SP.tc && id >= 0) { st_flush(x, 1); x->mode = 2; return; }
     if (id == SP.tc_end && id >= 0) { x->mode = 1; return; }
     if (id >= SP.added0 || x->mode == 2 || (g_low_special && x->tok->is_special[id])) return;
     int len; const uint8_t *b = tok_bytes(x->tok, id, &len);
+    if (x->skip > 0 && len > 0) { int k = len < x->skip ? len : x->skip; b += k; len -= k; x->skip -= k; }
     if (len <= 0) return;
     if (x->npend + (size_t)len > sizeof x->pend) { st_flush(x, 0); }
     if ((size_t)len > sizeof x->pend) { st_route(x, (const char *)b, (size_t)len); return; }
@@ -1872,6 +1901,7 @@ static void srv_effort(Srv *S, const ChatRequest *rq, int *thinking_on, char *ms
     g_think_unset = S->family == FAMILY_LLAMA && g_llama_think && !strcmp(e, "auto");   /* no <think> tag: the model decides */
     if (!strcmp(e, "auto")) off = 1;
     *thinking_on = !off && !g_ink && (S->family != FAMILY_LLAMA || g_llama_think);
+    if (g_kind == CHAT_KIND_GEMMA4) { g_gemma_think = !off; *thinking_on = 0; }   /* Gemma 4: <|think|> in the system turn; the answer itself starts outside the thought (it opens <|channel>thought itself) */
     snprintf(msg, n, "Reasoning effort is set to %s.", !strcmp(e, "on") || !strcmp(e, "medium") ? "high" : off ? "off" : e);
 }
 static int srv_tools_ok(Srv *S, const ChatRequest *rq, ChatResult *res) {
@@ -2460,7 +2490,15 @@ int main(int argc, char **argv) {
     } else if (family == FAMILY_LLAMA) {
         g_chat_flags = model_cfg(m, C_CHAT); g_chat_bos = model_cfg(m, C_BOS); g_default_system = model_chat_system(m); g_joint = 1;
         int style = g_chat_flags & CHAT_STYLE_MASK;
-        if (style == 3) {   /* the [INST] / Zephyr family */
+        if (style == 3 && ((g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK) == CHAT_KIND_GEMMA4) {   /* Gemma 4: <|turn>role\n ... <turn|> */
+            g_kind = CHAT_KIND_GEMMA4;
+            g_bos_id = g_chat_bos >= 0 ? g_chat_bos : tok_special(tok, "<bos>");
+            g_inst = tok_special(tok, "<|turn>"); g_inst_end = tok_special(tok, "<turn|>"); g_eos_id = g_inst_end;
+            if (g_bos_id < 0 || g_inst < 0 || g_inst_end < 0) { fprintf(stderr, "error: the tokenizer lacks the Gemma 4 chat tokens (<bos>, <|turn>, <turn|>)\n"); return 1; }
+            SP.im_start = -1; SP.im_end = g_inst_end; SP.eot = tok_special(tok, "<eos>");
+            SP.think = tok_special(tok, "<|channel>"); SP.think_end = tok_special(tok, "<channel|>");   /* <|channel>thought\n ... <channel|> */
+            g_accum = 1; g_low_special = 1;
+        } else if (style == 3) {   /* the [INST] / Zephyr family */
             g_kind = (g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK;
             g_bos_id = g_chat_bos >= 0 ? g_chat_bos : tok_special(tok, "<s>"); g_eos_id = tok_special(tok, "</s>");
             g_inst = tok_special(tok, "[INST]"); g_inst_end = tok_special(tok, "[/INST]");
@@ -2487,7 +2525,8 @@ int main(int argc, char **argv) {
     if (SP.im_end >= 0 && SP.im_end < SP.added0) SP.added0 = SP.im_end;
     if (g_ink) SP.added0 = tok->n_vocab - 60;   /* the control tokens */
     if (g_kind) SP.added0 = tok->n_vocab;       /* [INST] ... are not template words to hide */
-    if (family == FAMILY_LLAMA && !g_llama3 && !g_kind && SP.added0 < 256) { SP.added0 = tok->n_vocab; g_low_special = 1; }   /* ChatML words at the start (SmolLM2) */
+    if (family == FAMILY_LLAMA && !g_llama3 && !g_kind && SP.added0 < 256) { SP.added0 = tok->n_vocab; g_low_special = 1; }
+    if (g_kind == CHAT_KIND_GEMMA4) SP.added0 = tok->n_vocab;   /* ChatML words at the start (SmolLM2) */
     if (family == FAMILY_MINICPM5 || (family == FAMILY_LLAMA && !g_llama3)) added_init(tok, 0, 12);   /* <s> ... <think> </think> <tool_response> sit at the start */
     added_init(tok, SP.added0, tok->n_vocab);
     if (g_tools_xml) {   /* MiniCPM5's tool text uses more of its special tokens (<tools>, <function, </function>, <param ...): all of them are template words */
@@ -2539,6 +2578,10 @@ int main(int argc, char **argv) {
     int thinking_on = strcmp(e, "off") != 0 && !g_ink;   /* Inkling-2 (abliterated): no thinking mode */
     if (family == FAMILY_LLAMA && !g_llama_think) thinking_on = 0;   /* no <think> switch in this template */
     g_think_unset = llama_auto;
+    if (g_kind == CHAT_KIND_GEMMA4) {   /* Gemma 4: effort on -> <|think|> in the system turn; the thought is the model's own <|channel> block */
+        g_gemma_think = strcmp(e, "off") && strcmp(e, "auto") && strcmp(e, "none");
+        thinking_on = 0; g_think_unset = 1;
+    }
     char effort_msg[64];
     snprintf(effort_msg, sizeof effort_msg, "Reasoning effort is set to %s.", !strcmp(e, "on") ? "high" : e);
     if (serve) {   /* the HTTP server (see "server engine" above) */

@@ -13,12 +13,16 @@
 //  8 SiTU:        a[t*as + i] = beta tanh(g/beta) sigmoid(g) * lb tanh(u/lb), g = b[t*bs + i], u = b[t*bs + n + i], beta = f, lb = f2
 //  9 add rows:    a[t*as + i] = b[t*bs + i] + e[t*es + i]
 // 10 bias:        a[t*as + i] += b[i]                                  (Llama attention_bias / mlp_bias; n = bias length)
+// 11 GeGLU:       a[t*as + i] = gelu_tanh(b[t*bs + i]) * b[t*bs + n + i]    (Gemma 4 MLP)
+// 12 scale:       a[t*as + i] *= f                                       (Gemma 4 layer scalar)
+// 13 PLE gate:    a[t*as + i] = gelu_tanh(b[t*bs + i]) * e[t*es + i]      (Gemma 4 per-layer input)
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uvec2 a, b, c, d, e;
     int op, count, n, as_, bs, hc, es, k;
     float f, f2;
 } p;
+float gelu_tanh(float x) { return 0.5 * x * (1.0 + tanh(clamp(0.7978845608028654 * (x + 0.044715 * x * x * x), -15.0, 15.0))); }
 void main() {
     int gi = int(gl_GlobalInvocationID.x);
     if (gi >= p.count) return;
@@ -60,5 +64,11 @@ void main() {
         A.v[t * p.as_ + i] = B.v[t * p.bs + i] + F32(p.e).v[t * p.es + i];
     } else if (p.op == 10) {
         A.v[t * p.as_ + i] += B.v[i];
+    } else if (p.op == 11) {
+        A.v[t * p.as_ + i] = gelu_tanh(B.v[t * p.bs + i]) * B.v[t * p.bs + p.n + i];
+    } else if (p.op == 12) {
+        A.v[t * p.as_ + i] *= p.f;
+    } else if (p.op == 13) {
+        A.v[t * p.as_ + i] = gelu_tanh(B.v[t * p.bs + i]) * F32(p.e).v[t * p.es + i];
     }
 }

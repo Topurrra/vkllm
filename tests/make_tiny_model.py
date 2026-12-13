@@ -13,6 +13,9 @@ Variants (same architecture as the real models, only the sizes are smaller):
   llama_yarn Llama with YaRN rope_scaling (its attention factor changes the scores)
   llama_dyn  Llama with dynamic (NTK) rope scaling, llama_long: longrope with short / long factors (run with -c = the prompt length)
   mistral_swa  Mistral with sliding-window attention in every layer (window 16, prompt of 45 words)
+  gemma4     Gemma 4 text (E2B / E4B layout): sliding + global layers (global: 128-wide heads), per-layer embeddings (PLE), the last 4 layers share the
+             key / value cache of earlier ones, double-wide MLP in the sharing layers, final logit soft-cap, one KV head
+  gemma4_u   Gemma 4 unified text (12B / 31B layout): no PLE, no sharing, the global layers have keys = values (one KV head of 128), soft-cap
 
 usage: python make_tiny_model.py VARIANT OUT_DIR [--like HF_DIR]
 
@@ -27,7 +30,7 @@ from transformers.modeling_layers import MtpModel
 variant, out = sys.argv[1], sys.argv[2]
 like = sys.argv[sys.argv.index("--like") + 1] if "--like" in sys.argv else None
 like_cfg = json.load(open(os.path.join(like, "config.json"), encoding="utf-8")) if like else {}
-VOCAB = like_cfg.get("vocab_size", 512)
+VOCAB = like_cfg.get("vocab_size") or (like_cfg.get("text_config") or {}).get("vocab_size", 512)
 os.makedirs(out, exist_ok=True)
 torch.manual_seed(0)
 
@@ -105,12 +108,26 @@ elif variant.startswith("llama"):
                       num_key_value_heads=2, head_dim=64, max_position_embeddings=128 if variant in ("llama_yarn", "llama_long") else 32 if variant == "llama_dyn" else 4096,
                       rope_parameters=rp, eos_token_id=like_cfg.get("eos_token_id", 1), bos_token_id=like_cfg.get("bos_token_id", 0),
                       pad_token_id=like_cfg.get("pad_token_id") or 1, **extra)
+elif variant.startswith("gemma4"):
+    lt8 = ["sliding_attention"] * 3 + ["full_attention"]
+    kw = dict(vocab_size=VOCAB, hidden_size=128, intermediate_size=256, num_hidden_layers=8, num_attention_heads=4, head_dim=64,
+              layer_types=lt8 * 2, sliding_window=16, final_logit_softcapping=4.0, rms_norm_eps=1e-6, max_position_embeddings=4096,
+              eos_token_id=1, bos_token_id=2, pad_token_id=0, tie_word_embeddings=True, global_head_dim=128)
+    if variant == "gemma4_u":
+        from transformers.models.gemma4_unified.configuration_gemma4_unified import Gemma4UnifiedTextConfig as GCfg
+        from transformers.models.gemma4_unified.modeling_gemma4_unified import Gemma4UnifiedForCausalLM as model_cls
+        cfg = GCfg(**kw, num_key_value_heads=2, attention_k_eq_v=True, num_global_key_value_heads=1)
+    else:
+        from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig as GCfg
+        from transformers.models.gemma4.modeling_gemma4 import Gemma4ForCausalLM as model_cls
+        cfg = GCfg(**kw, num_key_value_heads=1, hidden_size_per_layer_input=32, vocab_size_per_layer_input=VOCAB, num_kv_shared_layers=4,
+                   use_double_wide_mlp=True)
 else:
     sys.exit("unknown variant " + variant)
 
 cfg._attn_implementation = "eager"
 model = model_cls(cfg).float().eval()
-mtp = MtpModel(model, 1).float().eval() if variant != "minicpm5" and not variant.startswith(("llama", "mistral")) else None
+mtp = MtpModel(model, 1).float().eval() if variant != "minicpm5" and not variant.startswith(("llama", "mistral", "gemma4")) else None
 
 
 def randomize(module):
@@ -124,7 +141,7 @@ def randomize(module):
             elif name.endswith(".bias"):
                 p.copy_(torch.randn_like(p) * 0.5)
             elif "norm" in name:
-                p.copy_(torch.randn_like(p) * 0.2 + (1.0 if "linear_attn.norm" in name else 0.0))
+                p.copy_(torch.randn_like(p) * 0.2 + (1.0 if "linear_attn.norm" in name or variant.startswith("gemma4") else 0.0))
             elif "ngram_embedding" in name or "embed_tokens" in name:
                 p.copy_(torch.randn_like(p))
             else:
@@ -132,6 +149,11 @@ def randomize(module):
 
 
 randomize(model)
+if variant.startswith("gemma4"):   # the per-layer output scalars are buffers: make them matter
+    with torch.no_grad():
+        for name, b in model.named_buffers():
+            if name.endswith("layer_scalar"):
+                b.copy_(torch.empty_like(b).uniform_(0.5, 1.5))
 if mtp is not None:
     randomize(mtp.layers)
     mtp.tie_with_main_model(model)
@@ -178,6 +200,12 @@ ids = torch.randint(2, 512, (45,), generator=g)
 ids[17] = 1
 last_layer_out = {}
 model.model.layers[-1].register_forward_hook(lambda mod, inp, o: last_layer_out.__setitem__("h", o[0] if isinstance(o, tuple) else o))
+if variant.startswith("gemma4"):
+    # Gemma 4 does not scale the attention scores (q and k are normalised instead), so the softmax is sharp and an f16 key / value cache
+    # (the engine's default) is measurably less exact than for Llama: the reference rounds K and V to f16 like the engine's cache does.
+    _mod = sys.modules[model_cls.__module__]
+    _eager = _mod.eager_attention_forward
+    _mod.eager_attention_forward = lambda module, q, k, v, *a, **kw: _eager(module, q, k.half().float(), v.half().float(), *a, **kw)
 with torch.no_grad():
     res = model(input_ids=ids[None], output_hidden_states=True)
     logits = res.logits[0]

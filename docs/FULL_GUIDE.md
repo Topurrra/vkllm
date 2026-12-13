@@ -28,6 +28,9 @@ What it can do:
 | **Two-step word scoring**: a quick rough pass picks the likely next words, only those are scored exactly | on by default (`fast_scores = on`) |
 | **Skip near-zero inputs** while writing: less to read per word, a small quality cost | `skip_inputs = 0.5` with `mtp = off`, and a model file made by `requant.py --columns` |
 | **Use a graphics card** (any GPU with a Vulkan driver: NVIDIA, AMD, Intel, Qualcomm Adreno) | `gpu_layers = -1` |
+| **Long conversations (64K-512K) on a small card**: the key/value cache stored in 8 or 4 bits | `kv_type = auto` (the default), see [below](#long-conversations-the-keyvalue-cache-kv_type) |
+| **Let vkllm pick the settings** for this PC, or **download a model in one command** | `--auto`, `--pull REPO`, see [Autopilot](#autopilot---auto-and-one-command-download---pull) |
+| **A local server** for OpenAI / Anthropic clients (Claude Code, the OpenAI SDK, ...) | `--serve`, see [Local server](#local-server---serve) |
 | Run on **ARM laptops** (Snapdragon X Elite / X Plus) | use `bin\vkllm-arm64.exe` |
 | Make **any model uncensored** (no new model file) | `tools\make_cvec.py`, then `control_vector = ...`, see [below](#control-vectors-all-models-no-new-model-file) |
 | Use an **uncensored (Heretic)** or other modified model | `convert.py ... --mtp-from`, see [below](#modified-copies-of-the-model-heretic-and-others) |
@@ -82,6 +85,10 @@ Tools (MCP servers and command-line programs) are in, for the Qwen3.5 / Qwen3.6 
 | know how fast my PC can be | `bin\vkllm.exe --bench-ram -m qwen3.5-4b.vklm` |
 | make a 4-bit copy of an 8-bit file | `python tools\requant.py old.vklm new.vklm --dense q4` |
 | see which settings are used | `--show-config` |
+| get the best settings for my PC | `bin\vkllm.exe --auto` (prints them), `--auto-write` (puts them in `vkllm.ini`) |
+| download a model and chat in one step | `bin\vkllm.exe --pull Topurrra/Qwen3.5-4B-VKLM` |
+| use a very long conversation (64K+) | keep `kv_type = auto` and set `context = 131072` |
+| talk to it from another program (OpenAI / Claude Code) | `bin\vkllm.exe -m model.vklm --serve`, then `http://127.0.0.1:8080` |
 | let it use my memory / search / documents | write a `tools.json` and set `tools = tools.json`, see [Tools](#tools-let-the-model-use-programs) |
 
 ---
@@ -252,6 +259,7 @@ vision = on               ; allow pictures
 image_max_pixels = 1048576; bigger pictures are scaled down to this
 temperature = 1.0         ; 0 = always the most likely word
 context = 16384           ; longest conversation (tokens)
+kv_type = auto            ; how the conversation is remembered: auto, f16 (exact), q8 (half the memory), q4 (a third)
 ```
 
 Any setting can be overridden for one run on the command line, using the same name with dashes:
@@ -274,6 +282,10 @@ Command-line shortcuts:
 | `--bench-ram` | measure how fast this computer reads RAM, and the speed limit that gives for a model (`-m FILE`) |
 | `--profile` | after each answer, show where the time went |
 | `--raw` | no chat template: just continue the text given with `-p` |
+| `--kv-type X` | `auto`, `f16`, `q8` or `q4`: how the key/value cache is stored (same as `kv_type`) |
+| `--auto` / `--auto-write [FILE]` | set the speed settings for this PC and the model / write them into `vkllm.ini` and exit |
+| `--pull REPO[:FILE]` | download a Hugging Face repo of `.vklm` models (once) and load it; `--pull-only`, `--pull-dry`, `--pull-dir DIR` |
+| `--serve [HOST:PORT]` | start the local OpenAI / Anthropic / decision server |
 
 Converter options (precision vs. size):
 
@@ -792,6 +804,72 @@ only in where the routed experts run agree to 0.013.)
 On a PC with both a built-in and a separate graphics card, the separate one is chosen automatically. To pick a
 card yourself, run `vkllm --list-gpus` and put its number in `gpu_device`.
 
+### Long conversations: the key/value cache (`kv_type`)
+
+Every layer that uses full attention remembers each word of the conversation in a *key/value cache*: 2 bytes per value
+in the normal f16 form. At the default 16K context that is small, but it grows with the conversation: Qwen3.5-4B needs
+32 KB per token (4.3 GB at 128K), Qwen4-35B-A3B 20 KB per token (2.7 GB at 128K, 10 GB at 512K). On an 8 GB card that
+memory competes with the weights and with the hot-expert cache. `kv_type` (or `--kv-type`) stores it smaller, on the
+CPU and on the GPU:
+
+| `kv_type` | what is stored (per group of 32 values) | size | quality |
+|---|---|---|---|
+| `f16` | 32 half floats | 1 (64 bytes) | exact |
+| `q8` | one f16 scale + 32 8-bit numbers (34 bytes) | 0.53 | almost lossless |
+| `q4` | an f16 scale, an f16 minimum and 32 4-bit numbers (20 bytes) | 0.31 | visible loss; for contexts that do not fit otherwise |
+| `auto` (default) | the most precise of the three whose cache is **under 30% of the GPU memory the program may use** (25% of the free RAM when there is no GPU) | | |
+
+The startup line tells you what was chosen: `kv: q8 1.14 GB (auto: f16 would take 2.15 GB)`. The planner counts the
+cache *before* it decides how many layers and experts go into the graphics card, so a long context does not push them
+out any more. In short: with `auto` you only set `context`; short conversations stay exact (f16), very long ones
+step down to 8 and then 4 bits. Notes:
+
+- Inkling-2-Mini always uses f16 (a note is printed if you force q8 / q4). q8 / q4 need a head size that is a multiple
+  of 64 (every supported model has 128 or 256); otherwise f16 is used with a note.
+- The server's prefix-cache snapshots, the draft layer's / DFlash's rollback of rejected words and `--gpu-check` all work
+  with every format.
+- The picture encoder, the DFlash draft's own cache and the QSA indexer are not affected.
+
+**What it costs and gives** (RTX 4060 8 GB with 2.2 GB already used by the desktop, i9-14900KF; `tests/bench_kv.py`: a
+4,400-token prompt, then 64 answer tokens):
+
+| model, context | kv_type | key/value cache | layers on the GPU | hot-expert cache | prompt | answer |
+|---|---|---|---|---|---|---|
+| Qwen3.5-4B, 64K | f16 / **q8 (auto)** / q4 | 2.15 / 1.14 / 0.67 GB | 32 | - | 282 / 267 / 269 words/s | 32.1 / 30.2 / 30.3 words/s |
+| Qwen3.5-4B, 128K | f16 / q8 / **q4 (auto)** | 4.29 / 2.28 / 1.34 GB | **29** / 32 / 32 | - | **185** / 273 / 267 | **11.0** / 30.2 / 30.6 |
+| Qwen4-35B-A3B, 64K | **f16 (auto)** / q8 / q4 | 1.34 / 0.71 / 0.42 GB | 40 | 704 / 1,059 / 1,225 experts | 139 / 151 / 150 | 23.1 / 23.9 / 22.6 |
+| Qwen4-35B-A3B, 128K | f16 / **q8 (auto)** / q4 | 2.68 / 1.43 / 0.84 GB | 40 | **none** / 599 / 931 experts | 158 / 154 / 155 | 26.5 / 24.4 / 23.2 |
+
+With f16 at 128K the 4B model no longer fits on the card: 3 layers go back to the CPU and writing falls from 30 to
+11 words/s. With q8 or q4 every layer stays on the GPU at 94-96% of the f16 speed. For Qwen4 the memory that is saved
+goes to the hot-expert cache (with f16 at 128K it is gone). Attention over a very long conversation is a few percent
+slower with q8 / q4 because the numbers are unpacked on the fly.
+
+**Quality** (`tests/test_kv_quality.py`: how far the next-word probabilities move from the f16 ones, "KL", and how
+often the most likely word stays the same, over a text of 600-1,100 words, on the GPU):
+
+| | q8 | q4 |
+|---|---|---|
+| Qwen3.5-4B | KL 0.0019, same top word 99.3% | KL 0.12, 92.7% |
+| MiniCPM5-15B-A2.5B | KL 0.0010, 98.4% | KL 0.028, 89.2% |
+| Qwen4-35B-A3B | KL 0.0072, 96.3% | KL 0.0114, 93.7% |
+
+(Qwen4's KL has a floor of ~0.007 because its experts on the CPU round their inputs to 8 bits.) So **q8 is almost free**
+and q4 costs visible accuracy on small models: use q4 only when q8 does not fit. The CPU-only path always shows a KL of
+~0.02 for *any* change, because its 8-bit rounding flips on tiny differences; judge the formats on the GPU numbers.
+`--gpu-check` (the CPU and the GPU both use the chosen format) passes for f16 / q8 / q4 on Qwen3.5-4B (average
+difference 0.020 / 0.020 / 0.050) and Qwen4-35B-A3B (0.179 / 0.190 / 0.176), and for f16 / q8 / q4 on MiniCPM5
+(0.102 / 0.109 / 0.286).
+
+The q4 number on MiniCPM5 first looked like a failure (the check's limit was 0.18), so it was investigated: the CPU
+and the GPU do not disagree about the 4-bit rows, a 4-bit cache just *amplifies* whatever small difference reaches
+it, about 3 times. Measured on MiniCPM5: two GPU runs that differ only in where a few experts run agree to 0.014 with
+f16, 0.020 with q8 and 0.041 with q4; the CPU's 8-bit rounding gives 0.102 with f16 and 0.286 with q4 (2.8 times).
+Qwen3.5-4B shows the same factor (0.020 and 0.050). And on the 4B model the CPU and the GPU agree to 0.05 with q4,
+although q4 itself moves its scores much further from f16 (KL 0.12), which they could not do if they rounded the rows
+differently. So for q4 `--gpu-check` raises its limit 2.5 times (it prints this); a real GPU fault shows up as an
+average near 1.
+
 ### 3-bit and 2-bit experts (Qwen4-35B-A3B, Qwen3.5-35B-A3B)
 
 The routed experts are 95% of a MoE model's weights, and a word reads only 8 of the 256 in each layer, so they can be
@@ -823,13 +901,108 @@ C version. Smaller experts mean the hot-expert cache holds more of them (2,378 i
 equivalents of AVX2), so it doesn't go through Windows' x64 emulation. The Adreno GPU can be used through Vulkan,
 just like on other PCs. The NPU isn't used: Windows only allows it through vendor runtimes.
 
+### Autopilot (`--auto`) and one-command download (`--pull`)
+
+**`--auto`** looks at the PC (the CPU and its instruction sets, RAM, the graphics card, its memory and how much of it
+the OS lets the program use) and sets `gpu_layers`, `gpu_experts`, `gpu_expert_cache`, `preload`, `engram_cache`, `mtp` and
+`draft_model` to suit it and the model file. Settings you give yourself (in `vkllm.ini` or on the command line) always
+win. Without a model it prints what it found and exits; with a model (`-m`, `--pull` or `model =`) it applies the
+settings and runs. `--auto-write [FILE]` writes the same settings into `vkllm.ini` (or FILE) instead, replacing existing
+`key = value` lines and keeping everything else.
+
+```
+> bin\vkllm.exe --auto
+This PC:
+  CPU   Intel(R) Core(TM) i9-14900KF, 24 cores / 32 threads, AVX2 + AVX-VNNI
+  RAM   63.8 GB (52.0 GB free)
+  GPU   NVIDIA GeForce RTX 4060, 7.8 GB VRAM (7.0 GB usable now), tensor cores
+Settings for 8-12 GB VRAM:
+  gpu_layers = -1  gpu_experts = -1  gpu_expert_cache = -1  mtp = on  preload = on  engram_cache = on  draft_model = (none)
+```
+
+| graphics memory | RAM | recommended |
+|---|---|---|
+| no GPU | any | `gpu_layers = 0`; Qwen3.5-4B; `preload` by the model's size |
+| under 6 GB (e.g. 4 GB) | 16 GB / 32 GB+ | `gpu_layers = -1`, `gpu_experts = 0`, `engram_cache = off`, `mtp = on`, `preload` off / on; Qwen3.5-4B, or Qwen4-35B with `gpu_experts = 0` (32 GB+) |
+| 8-12 GB | 32-64 GB | `gpu_layers = -1`, `gpu_expert_cache = -1`, `mtp = on`, `preload = on`, `engram_cache = on` with 60 GB+ RAM else off; Qwen4-35B Q4 |
+| 16 GB | any | Qwen4-35B-A3B **IQ2mix** (all experts in VRAM) + DFlash2, or Q4 with the hot-expert cache |
+| 24 GB+ | any | Qwen4-35B-A3B **Q4**, all experts in VRAM + DFlash2 (`draft_model`), `engram_cache = on` from 30 GB RAM |
+
+(`VKLLM_AUTO_FAKE=VRAM_GB,RAM_GB` pretends to be another PC, to see what `--auto` says for it. `kv_type` needs no
+autopilot rule: `auto` already adapts to the card.)
+
+**Why the Engram table is not put on the graphics card.** A token reads only 16 rows (~1 KB) of the 11.5 GB Engram
+table, so it is a few sparse lookups per word, not a stream: from the SSD, or from RAM through the OS file cache
+(`engram_cache = on`), that costs almost nothing, and a GPU copy would need its own gather program and ~11.5 GB of video
+memory for no gain in speed. The Q4 experts (~21 GB) + the dense part (~2.6 GB) + the Engram table (11.5 GB) are ~35 GB,
+more than a 24 GB card, so it would only matter on 48 GB cards. That is why the "GPU if 48+ GB" idea is **not
+implemented**: Engram stays on the CPU side on every card. On the 24 GB+ tier all experts sit in video memory, so
+system RAM only has to hold the Engram table (11.5 GB) and the OS; that is why `--auto` turns `engram_cache` on from
+30 GB of RAM there (and keeps it off with 24 GB, where it would push the OS out; checked with `VKLLM_AUTO_FAKE=24,30`
+and `24,24`).
+
+**`--pull REPO[:FILE]`** downloads a Hugging Face repo of `.vklm` models into `models/<repo-name>/` (`--pull-dir DIR` or
+`VKLLM_MODELS` change the folder) together with its `config.json`, skips what is already there, and then loads the model
+like `-m`, so it works with a question (`-p`), `--serve` or the chat:
+
+```
+bin\vkllm.exe --pull Topurrra/Qwen3.5-4B-VKLM                      # download once, then chat
+bin\vkllm.exe --pull Topurrra/Qwen4-35B-A3B-VKLM --auto --serve    # picks Q4 / IQ2mix for this PC, + the DFlash2 draft on 16 GB+ cards
+bin\vkllm.exe --pull Topurrra/Qwen4-35B-A3B-VKLM:Qwen4-35B-A3B-Heretic-Q3.vklm --pull-only    # a named file, download only
+bin\vkllm.exe --pull Topurrra/Qwen4-35B-A3B-VKLM --pull-dry        # show what would happen
+```
+
+vkllm has no networking code for this: it runs the Hugging Face CLI (`pip install -U huggingface_hub` gives `hf`), which
+resumes and verifies, and otherwise `curl` (built into Windows 10+, macOS and Linux); with neither it prints what to
+download by hand. `VKLLM_PULL_TOOL=hf|curl` chooses. If a repo has several model files, the one that suits this PC is
+chosen; name another with `REPO:FILE`. Gated or private repos need `hf auth login` first.
+
+### Local server (`--serve`)
+
+`bin\vkllm.exe -m qwen3.5-4b.vklm --serve` starts an HTTP server on `127.0.0.1:8080` (`--serve 0.0.0.0:9000`, `--port N`,
+`--host ADDR`) that speaks the **OpenAI** (`/v1/chat/completions`, `/v1/models`) and **Anthropic** (`/v1/messages`) APIs,
+and the JEV decision API (`/v1/decide`) for decision models. It is part of the same executable (plain sockets, no
+libraries) and the model stays loaded between requests. It serves one request at a time. The server remembers the
+conversation it just processed (on the CPU and on the GPU, in whatever `kv_type` is in use), so a follow-up that starts
+with the same text only processes the new part (`usage.prompt_tokens_details.cached_tokens`,
+`usage.cache_read_input_tokens`). With `kv_type = auto` a long `context` makes that memory cheaper as well. Examples:
+
+```
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d "{\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}],\"stream\":true}"
+
+set ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+set ANTHROPIC_AUTH_TOKEN=none
+claude
+```
+
+The README has the full list of supported request fields.
+
+### Merging a LoRA adapter
+
+A PEFT-style LoRA (`.safetensors` with `lora_A` / `lora_B`, for example a fine-tune of the attention / DeltaNet /
+shared-expert layers) is merged into the weights, `W + alpha/r * B A`, with `--lora`, either into an existing file or while
+converting:
+
+```
+python tools\requant.py qwen4-35b-q8dense.vklm qwen4-tuned-q4.vklm --lora adapter_bf16.safetensors --lora-alpha 32 --dense q4
+python tools\convert.py --hf-dir C:\models\Qwen4-35B-A3B --lora adapter_bf16.safetensors --lora-alpha 32 qwen4-tuned.vklm
+```
+
+`--lora-alpha` defaults to `adapter_config.json` next to the file, else the file's metadata, else `r`; `--lora` can be
+repeated; modules that match no tensor stop the run unless `--lora-allow-unmatched` is given. Only the matched tensors
+are re-encoded (2.5 minutes for Qwen4-35B).
+
 ---
 
 ## Speed and memory: what to expect
 
 - **Memory:** the file is memory-mapped, not loaded, so Windows keeps in RAM whatever is being used. With Qwen4 and
   default settings, that's ~21 GB of weights (plus ~0.5 GB of working memory); its 11.5 GB Engram table is read from
-  the SSD and never cached in RAM.
+  the SSD and not cached in RAM by default (`engram_cache = on` reads it through the OS file cache instead, if you have the
+  spare RAM; `--auto` decides).
+- **Long conversations:** the key/value cache grows with the context (32 KB per token for Qwen3.5-4B, 20 KB for
+  Qwen4); `kv_type = auto` stores it in 8 or 4 bits when it would take over 30% of the GPU's memory, see
+  [Long conversations](#long-conversations-the-keyvalue-cache-kv_type).
 - **Writing speed** (generating an answer) is limited by how fast weights can be read from memory. Qwen4 and the
   35B-A3B models read ~2 GB per token; the dense 4B reads ~4.5 GB per token. A GPU's memory is 5–15 times faster than a
   PC's RAM, which is why putting layers on the GPU speeds up writing.
@@ -886,43 +1059,43 @@ A desktop with 8+ cores and fast DDR5 should be faster.
 7. With `VISION_HF=folder`: the picture encoder against the official one, both on the same preprocessed patches and
    from the image file. The result is a cosine similarity of 1.00000 (max error 5e-4).
 
-All of these pass. Also checked by hand: the real Qwen3.5-0.8B gives the same answers with and without MTP and
-with and without the GPU, and with a picture it gives the same answer word for word as the official `transformers`
-code.
+All of these pass.
 
-**Not verified:**
-- The GPU code was tested only with Mesa's *software* Vulkan driver (llvmpipe), because the build machine has no
-  graphics card. The results were correct, but speed on real NVIDIA/AMD/Intel/Adreno cards hasn't been measured, and a
-  driver bug on a particular card can't be ruled out. If the output looks wrong with the GPU on, try `gpu_layers = 0`
-  and please report it.
-- The ARM64 code was tested in an emulator, not on a real Snapdragon laptop, so its speed is unknown.
-- The Windows `.exe` files are cross-compiled on Linux (MinGW-w64 for x64, zig/clang for ARM64) from the same tested
-  source, but weren't run on real Windows.
-- Tools were run on Linux with the real Qwen3.5-4B (several calls in one answer, the real OmlMemory MCP server,
-  the start-up cache). The Windows process code (starting tool programs, pipes, stopping them) is compiled but
-  wasn't run on real Windows.
-- The big models (27B, 35B, Qwen4) weren't downloaded and run end to end. The architectures are covered by the tiny
-  models, and the real 0.8B was run in full.
+**Verified on real hardware (Windows 11, Intel i9-14900KF + 64 GB DDR5 + NVIDIA RTX 4060 8 GB, native UCRT GCC build):**
+- **Vulkan GPU & Tensor Core prefill (`VK_KHR_cooperative_matrix`):** `--gpu-check` passes on real NVIDIA hardware across Qwen3.5-0.8B, Qwen3.5-4B (505–526 tok/s prefill, 60–67 tok/s decode), Qwen4-35B-A3B (`q4`, `q3`, `iq2_mix` with hot-expert VRAM cache, 34 tok/s greedy / 27–30 tok/s chat decode, 96–99 tok/s prefill), MiniCPM5-15B-A2.5B (36–42 tok/s decode, 180–212 tok/s prefill), Inkling-2-Mini (26B looped MoE, 17.2 tok/s decode, top-1 match vs llama.cpp), and JEV-9B (`--decide`, 19/19 top-1 match vs PyTorch reference, ~122–180 ms/decision).
+- **Speculative decoding, LoRA, & Local Server:** MTP, DFlash2, `--lora` merging (`convert.py` / `requant.py`), and `--serve` (OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, `/v1/decide`, CPU + GPU prefix caching and snapshots via `tests/test_server.py`) are verified end to end on Windows.
+- **Key/value cache formats (`kv_type`):** `--gpu-check` passes for f16 / q8 / q4 on Qwen3.5-4B and Qwen4-35B-A3B (and on MiniCPM5: 0.102 / 0.109 / 0.286, where q4 needs the 2.5 times higher limit explained above); `tests/test_server.py --kv-type q8` (chat, prefix cache, Anthropic, JEV) passes; `tests/test_kv_quality.py` measures the KL against f16 and `tests/bench_kv.py` the memory and speed at 64K / 128K; the CPU row functions are in `tests/test_kernels.c`. The Linux / macOS build of the new code was reviewed by hand, not compiled here.
+- **Linux / macOS CI builds:** Verified via GitHub Actions (`release.yml`) on Linux x64, Linux ARM64, macOS ARM64 (CPU), and native Windows x64 (MSYS2 UCRT64 GCC).
+
+**Not yet verified:**
+- **Non-NVIDIA GPUs:** AMD, Intel Arc, and Qualcomm Adreno Vulkan drivers have not yet been benchmarked or verified on real hardware (only NVIDIA RTX 4060 and Mesa `llvmpipe` have been tested). If output looks wrong on an AMD/Intel/Adreno GPU, run `--gpu-check` or fall back to `gpu_layers = 0` and report an issue.
+- **ARM64 Windows (`vkllm-arm64.exe`):** Tested in an emulator, not yet rebuilt or benchmarked on a real Snapdragon laptop.
+- **Windows MCP/command tool execution:** Tested on Linux with real MCP servers; Windows tool-spawning pipes are compiled and included, with broader real-world Windows MCP testing ongoing.
 
 ## Files
 
 ```
-vkllm.ini         settings (model, thinking, MTP, GPU, pictures, ...)
-src/main.c          command line, config file, chat loop, sampling, speculative decoding
-src/model.c         the forward pass (Engram, hyper-connections, DeltaNet, attention + indexer, MoE, MTP)
-src/vision.c        the picture encoder (resizing, vision transformer)
-src/kernels*.c      CPU math: shared code, AVX2 / VNNI (x86-64, kernels_x86_dot.h), NEON (ARM64)
-src/gpu_vk.c        the Vulkan GPU backend; src/shaders/ holds the GPU programs (compiled into src/gpu_shaders.h)
-src/tokenizer.c     byte-level BPE tokenizer with a hand-written pre-tokenizer (no regex library)
-src/platform.c      Windows (and Linux) services: memory mapping, unbuffered reads, thread pool, console,
-                    starting tool programs
-src/tools.c         tools: the MCP client, command tools, the call filter, reading and running calls
-src/third_party/    stb_image (picture decoding), cJSON (JSON), the Vulkan headers
-tools/convert.py    Hugging Face weights -> .vklm file
-tools/requant.py    change the precision of an existing .vklm file (e.g. 8-bit -> 4-bit)
-tools/tooleval.py   how often a model calls the test tools right (12 small tasks)
-tools.example.json  an example tools file (memory, search, documents)
-tests/              test suite (see above)
-bin/                prebuilt Windows programs (x64 and ARM64)
-SPEED_PLAN.md       speed measurements and ideas;  TOOLS_PLAN.md  tool use: what's done, what's next
+vkllm.ini             settings (model, thinking, MTP, GPU, pictures, ...)
+src/main.c              command line, config file, chat loop, sampling, speculative decoding
+src/model.c             the forward pass (Engram, hyper-connections, DeltaNet, attention + indexer, MoE, MTP)
+src/model_inkling2.inc  Inkling-2-Mini looped MoE forward pass
+src/server.c, .h        local HTTP/SSE server for OpenAI, Anthropic, and /v1/decide with prefix caching
+src/auto.c, .h          --auto: hardware tiers -> settings;  src/pull.c, .h  --pull: download a model with hf or curl
+src/vision.c            the picture encoder (resizing, vision transformer)
+src/kernels*.c          CPU math: shared code, AVX2 / VNNI (x86-64, kernels_x86_dot.h), NEON (ARM64)
+src/gpu_vk.c            the Vulkan GPU backend; src/shaders/ holds the GPU programs (compiled into src/gpu_shaders.h)
+src/tokenizer.c         byte-level BPE tokenizer with a hand-written pre-tokenizer (no regex library)
+src/platform.c          Windows (and Linux) services: memory mapping, unbuffered reads, thread pool, console,
+                        starting tool programs
+src/tools.c             tools: the MCP client, command tools, the call filter, reading and running calls
+src/third_party/        stb_image (picture decoding), cJSON (JSON), the Vulkan headers
+tools/convert.py        Hugging Face weights -> .vklm file
+tools/gguf_read.py      GGUF reader & dequantizer used by convert.py --gguf
+tools/requant.py        change the precision of an existing .vklm file (e.g. 8-bit -> 4-bit)
+tools/tooleval.py       how often a model calls the test tools right (12 small tasks)
+tools.example.json      an example tools file (memory, search, documents)
+tests/                  test suite (see above); test_server.py, test_kv_quality.py, bench_kv.py for the server and the kv_type formats
+bin/                    prebuilt Windows programs (x64 and ARM64)
+SUPPORTED_MODELS.md     up-to-date model support matrix
+SPEED_PLAN.md           speed measurements and ideas;  TOOLS_PLAN.md  tool use: what's done, what's next
 ```

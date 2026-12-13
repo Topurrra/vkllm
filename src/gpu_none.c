@@ -16,3 +16,5 @@ void gpu_ink_forward(Gpu *g, Model *m, int T, const float *cur0, const float *ta
 void gpu_ink_reset(Gpu *g) { (void)g; }
 int gpu_state_layer(Gpu *g, Model *m, int layer, int wr, int pos, gpu_io_fn io, void *ud) { (void)g; (void)m; (void)layer; (void)wr; (void)pos; (void)io; (void)ud; return -1; }
 void gpu_state_done(Gpu *g) { (void)g; }
+int gpu_probe(int device, GpuInfo *out) { (void)device; (void)out; return 0; }
+uint64_t gpu_usable_bytes(const Gpu *g) { (void)g; return 0; }

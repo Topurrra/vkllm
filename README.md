@@ -42,7 +42,8 @@ Expectation, not measured: a PC with 4 GB VRAM, 32 GB RAM and an NVMe SSD should
    (Visual Studio "Native Tools Command Prompt", or MinGW-w64 UCRT GCC: WinLibs / MSYS2 / w64devkit).
    > **Build `bin\vkllm.exe` natively on Windows** (UCRT GCC or Visual Studio). A Linux cross-build with `GCC 13-win32` (`msvcrt.dll`)
    > runs the CPU layers about 2x slower.
-2. **Model (once).** Install Python 3.10+ and then:
+2. **Model (once).** The quickest way: `bin\vkllm.exe --pull Topurrra/Qwen3.5-4B-VKLM --auto` downloads a ready-made model from Hugging Face and runs it with settings that suit this PC
+   (see [Autopilot and one-command download](#autopilot---auto-and-one-command-download---pull)). To convert a model yourself, install Python 3.10+ and then:
    ```
    pip install numpy huggingface_hub
    python tools\convert.py --download Qwen/Qwen4-35B-A3B qwen4-35b.vklm          # ~33 GB; other models: see docs\FULL_GUIDE.md
@@ -84,6 +85,90 @@ Needs gcc and `libdl`; `python3 tools/build_shaders.py` (glslangValidator) only 
 `make GPU=0` (the Makefile also does this by itself on macOS) should build the CPU version for Apple Silicon (NEON) or Intel (AVX2).
 There is no Metal backend, and I have not been able to build or run it on a Mac.
 
+## Autopilot (`--auto`) and one-command download (`--pull`)
+
+**`--auto`** looks at the PC (CPU and its instruction sets, RAM, GPU and its VRAM / what the OS lets the program use, tensor cores) and sets `gpu_layers`, `gpu_experts`, `gpu_expert_cache`, `preload`, `engram_cache`, `mtp`, `draft_model` to suit it and the model file.
+Settings you give yourself (in `vkllm.ini` or on the command line) always win. Without a model it prints what this PC has, the settings and the models that suit it, and exits:
+
+```
+> bin\vkllm.exe --auto
+This PC:
+  CPU   Intel(R) Core(TM) i9-14900KF, 24 cores / 32 threads, AVX2 + AVX-VNNI
+  RAM   63.8 GB (52.0 GB free)
+  GPU   NVIDIA GeForce RTX 4060, 7.8 GB VRAM (7.0 GB usable now), tensor cores
+Settings for 8-12 GB VRAM:
+  gpu_layers = -1  gpu_experts = -1  gpu_expert_cache = -1  mtp = on  preload = on  engram_cache = on  draft_model = (none)
+Models for this PC:
+  1. Qwen4-35B-A3B Q4 (33 GB)  --pull Topurrra/Qwen4-35B-A3B-VKLM:Qwen4-35B-A3B-Heretic-Q4.vklm  (hot-expert cache, Engram in RAM)
+  2. Qwen3.5-4B Q4 (3.1 GB)    --pull Topurrra/Qwen3.5-4B-VKLM  (fastest; fits the GPU entirely)
+```
+
+With a model (`-m FILE`, `--pull`, or `model =` in the ini) `--auto` applies the settings and runs; it reads the model's size, experts and Engram table from the file header, so the advice is for that file
+(a dense model gets no expert settings; `gpu_experts = 99` only when the experts really fit in VRAM; `preload` only when the file fits in the free RAM). **`--auto-write [FILE]`** writes the same settings into `vkllm.ini`
+(or FILE) instead, replacing existing `key = value` lines and keeping everything else, and exits. The rules:
+
+| GPU memory | RAM | recommended |
+|---|---|---|
+| no GPU | any | `gpu_layers = 0`, Qwen3.5-4B; `preload` by the model's size |
+| under 6 GB (e.g. 4 GB) | 16 GB / 32 GB+ | `gpu_layers = -1`, `gpu_experts = 0`, `engram_cache = off`, `mtp = on`, `preload` off / on; Qwen3.5-4B, or Qwen4-35B with `gpu_experts = 0` (32 GB+ RAM) |
+| 8–12 GB | 32–64 GB | `gpu_layers = -1`, `gpu_expert_cache = -1`, `mtp = on`, `preload = on`, `engram_cache = on` with 60 GB+ RAM else off, no draft model; Qwen4-35B Q4 |
+| 16 GB | any | Qwen4-35B-A3B **IQ2mix** (all experts in VRAM, `gpu_experts = 99`) + DFlash2, or Q4 with the hot-expert cache |
+| 24 GB+ | any | Qwen4-35B-A3B **Q4**, all experts in VRAM + DFlash2 (`draft_model`), `engram_cache = on` from 30 GB RAM |
+
+(`VKLLM_AUTO_FAKE=VRAM_GB,RAM_GB` pretends to be another PC, to see what `--auto` says for it.)
+
+**`--pull REPO[:FILE]`** downloads a Hugging Face repo of `.vklm` models into `models/<repo-name>/` (`--pull-dir DIR` or `VKLLM_MODELS` change the folder) together with its `config.json`, skips what is
+already there, and then loads the model like `-m` would, so it works with a question (`-p`), `--serve` or interactive chat:
+
+```
+bin\vkllm.exe --pull Topurrra/Qwen3.5-4B-VKLM                      # download once, then chat
+bin\vkllm.exe --pull Topurrra/Qwen4-35B-A3B-VKLM --auto --serve    # picks Q4 / IQ2mix for this PC, + the DFlash2 draft model on 16 GB+ cards
+bin\vkllm.exe --pull Topurrra/JEV-9B-VKLM --serve                  # a decision model
+bin\vkllm.exe --pull Topurrra/Qwen4-35B-A3B-VKLM:Qwen4-35B-A3B-Heretic-Q3.vklm --pull-only    # a named file, download only
+bin\vkllm.exe --pull Topurrra/Qwen4-35B-A3B-VKLM --pull-dry        # show what would happen
+```
+
+vkllm has no networking code of its own (it stays one ~1.3 MB file with no libraries): it runs the Hugging Face CLI (`pip install -U huggingface_hub` gives `hf`), which resumes and verifies, and otherwise `curl`
+(built into Windows 10+, macOS and Linux; the file list comes from the Hugging Face API, partial downloads resume). With neither, it prints what to download by hand. `VKLLM_PULL_TOOL=hf|curl` chooses, `HF_ENDPOINT` is honoured.
+If a repo has several model files, the one that suits this PC is chosen (the list is printed); name another with `REPO:FILE`. Gated or private repos need `hf auth login` first.
+
+## Long contexts: the key/value cache (`kv_type`)
+
+Every full-attention layer remembers each token of the conversation in a key/value cache, 2 bytes per value in f16. That is small at the default 16K context, but it grows with the context: Qwen3.5-4B needs 32 KB per token
+(4.3 GB at 128K), Qwen4-35B-A3B 20 KB per token (2.7 GB at 128K, 10 GB at 512K). On an 8 GB card that memory competes with the dense weights and the hot-expert cache. `kv_type` (or `--kv-type`) stores it smaller, on the CPU and the GPU:
+
+| `kv_type` | row of one position and kv head (hd values) | size vs f16 | quality |
+|---|---|---|---|
+| `f16` | hd half floats | 1 | exact |
+| `q8` | per block of 32 values: f16 scale + 32 int8 (34 bytes / 32 values) | 0.53 | almost lossless |
+| `q4` | per block of 32: f16 scale + f16 minimum + 16 bytes of nibbles (20 bytes / 32 values) | 0.31 | visible loss, for contexts that do not fit otherwise |
+| `auto` (default) | the most precise of the three whose cache takes **under 30% of the GPU memory the program may use** (25% of the free RAM without a GPU) | | |
+
+The startup line says what was chosen: `kv: q8 1.14 GB (auto: f16 would take 2.15 GB)`. The planner counts the cache before it decides how many layers and experts go into VRAM, so a long context no longer pushes them out.
+Not used by Inkling-2 (always f16), and q8 / q4 need a head size that is a multiple of 64 (all supported models have 128 or 256). The snapshots of the server's prefix cache, MTP / DFlash rollback and `--gpu-check` work with all three.
+
+**Memory and speed** (RTX 4060 8 GB with 2.2–2.3 GB already used by the desktop, i9-14900KF, `tests/bench_kv.py`: a 4,400-token prompt, then 64 answer tokens):
+
+| model, context | kv_type | KV cache | layers on GPU | hot-expert cache | GPU memory added | prompt | answer |
+|---|---|---|---|---|---|---|---|
+| Qwen3.5-4B, 64K | f16 / **q8 (auto)** / q4 | 2.15 / 1.14 / 0.67 GB | 32 | – | 4.9 / 3.9 / 3.5 GB | 282 / 267 / 269 tok/s | 32.1 / 30.2 / 30.3 tok/s |
+| Qwen3.5-4B, 128K | f16 / q8 / **q4 (auto)** | 4.29 / 2.28 / 1.34 GB | **29** / 32 / 32 | – | 5.4 / 4.9 / 4.0 GB | **185** / 273 / 267 tok/s | **11.0** / 30.2 / 30.6 tok/s |
+| Qwen4-35B-A3B, 64K | **f16 (auto)** / q8 / q4 | 1.34 / 0.71 / 0.42 GB | 40 | 704 / 1,059 / 1,225 slots | 4.8 / 4.8 / 4.8 GB | 139 / 151 / 150 tok/s | 23.1 / 23.9 / 22.6 tok/s |
+| Qwen4-35B-A3B, 128K | f16 / **q8 (auto)** / q4 | 2.68 / 1.43 / 0.84 GB | 40 | **none** / 599 / 931 slots | 5.0 / 4.8 / 4.8 GB | 158 / 154 / 155 tok/s | 26.5 / 24.4 / 23.2 tok/s |
+
+With f16 at 128K the 4B model no longer fits on the card (3 layers go back to the CPU: decode falls from 30 to 11 tok/s); q8 / q4 keep all layers on the GPU at 94–96% of the f16 speed. For Qwen4 the saved memory goes to the hot-expert cache (with f16 at 128K it is gone).
+Attention over a very long context is slightly slower with q8 / q4 (the values are unpacked on the fly), which is why the speed column drops a few percent.
+
+**Quality** (`tests/test_kv_quality.py`: KL divergence of the next-word probabilities against f16, and how often the most likely word is the same, over a ~1,100-token text, GPU):
+
+| | q8 | q4 |
+|---|---|---|
+| Qwen3.5-4B | KL 0.0019, same top word 99.3%, perplexity +0.08% | KL 0.12, same top word 92.7% |
+| Qwen4-35B-A3B (600 tokens; the CPU experts' own 8-bit rounding sets a floor of ~0.007) | KL 0.0072, 96.3% | KL 0.0114, 93.7% |
+
+q8 is almost free; q4 costs visible accuracy on the small dense model (perplexity of a text is a poor measure here: it can even drop while the distribution moves), so use it only when q8 does not fit. The CPU-only path always shows a KL of ~0.02 for *any* change,
+because its 8-bit activation rounding flips on tiny differences; judge the formats on the GPU numbers. `--gpu-check` passes for f16 / q8 / q4 on Qwen3.5-4B (0.020 / 0.020 / 0.050) and Qwen4-35B-A3B (0.179 / 0.190 / 0.176); on MiniCPM5 f16 / q8 / q4 give 0.102 / 0.109 / 0.286. A 4-bit cache amplifies any small difference that reaches it about 3 times (two GPU runs that differ only in where a few experts run: 0.014 / 0.020 / 0.041), so the `--gpu-check` limit is 2.5 times higher for q4 (still far below the ~1 of a real fault).
+
 ## Settings and command line
 
 Every `vkllm.ini` setting also works as `--name value` (underscores as dashes); the command line wins. `vkllm --show-config` prints the settings in effect.
@@ -101,6 +186,7 @@ Every `vkllm.ini` setting also works as `--name value` (underscores as dashes); 
 | `preload` | off | read all weights into RAM at start |
 | `effort` | auto | thinking: auto, off, on (Qwen4 also low, high, xhigh) |
 | `context`, `max_tokens`, `temperature`, `top_k`, `top_p` | 16384, 8192, 1.0, 20, 0.95 | answer settings (`temperature = 0`: always the most likely word) |
+| `kv_type` | auto | key/value cache of the attention layers: `auto` (the most precise that fits), `f16`, `q8`, `q4`; see [Long contexts](#long-contexts-the-keyvalue-cache-kv_type) |
 | `control_vector`, `control_vector_scale` | empty, 1 | steer the model with a GGUF control vector |
 | `vision`, `tools` | off, empty | pictures; an MCP tools file (`tools.example.json`) |
 
@@ -109,6 +195,8 @@ Every `vkllm.ini` setting also works as `--name value` (underscores as dashes); 
 | `-m FILE`, `-p TEXT`, `-f FILE`, `-n N`, `-c N`, `-t N`, `--temp X` | model, one question, question from a file, max tokens, context, CPU threads, temperature |
 | `--gpu N`, `--list-gpus`, `--gpu-check` | GPU layers, show GPUs, compare GPU and CPU results |
 | `--decide FILE` (`-` = stdin), `--decide-max-state N`, `--decide-debug` | JEV decision mode, see [Decision Mode](#decision-mode---decide-jev) |
+| `--auto`, `--auto-write [FILE]` | look at this PC and set the settings to suit it / save them in `vkllm.ini`, see [Autopilot](#autopilot---auto-and-one-command-download---pull) |
+| `--pull REPO[:FILE]`, `--pull-dir DIR`, `--pull-only`, `--pull-dry` | download a `.vklm` model from Hugging Face and use it |
 | `--serve [HOST:PORT]`, `--port N`, `--host ADDR` | local HTTP server (OpenAI, Anthropic, JEV), see [Local Server](#local-server---serve); default `127.0.0.1:8080` |
 | `--profile` | after each answer: where the time went (layers, GPU wait, CPU experts, expert cache hits, draft) |
 | `--imatrix-out F --imatrix-file TEXT` | record expert input statistics for `requant.py --imatrix` (CPU) |
@@ -298,19 +386,20 @@ Ready-to-run `.vklm` models (and DFlash drafts) are available on Hugging Face:
 * **[Topurrra/Qwen3.5-4B-VKLM](https://huggingface.co/Topurrra/Qwen3.5-4B-VKLM)** — `Qwen3.5-4B-Heretic` Q4 (~3.1 GB, fits 100% in 4 GB+ VRAM) + optional DFlash draft.
 * **[Topurrra/Qwen4-35B-A3B-VKLM](https://huggingface.co/Topurrra/Qwen4-35B-A3B-VKLM)** — `Qwen4-35B-A3B-Heretic` in `Q4` (32.7 GB), calibrated `Q3` (28.7 GB), and `IQ2mix` (26.8 GB, fits 100% in 16 GB VRAM) + optional DFlash2 draft.
 
-Quickest way to try `vkllm` (no Python conversion needed):
+Quickest way to try `vkllm` (no Python conversion needed; see [Autopilot and one-command download](#autopilot---auto-and-one-command-download---pull)):
 
 ```powershell
-hf download Topurrra/Qwen3.5-4B-VKLM --local-dir models/qwen3.5-4b
-.\bin\vkllm.exe --model models/qwen3.5-4b/Qwen3.5-4B-Heretic-Q4.vklm --gpu -1
+.\bin\vkllm.exe --pull Topurrra/Qwen3.5-4B-VKLM --auto
 ```
 
-Or for `Qwen4-35B-A3B` (`Q4`):
+Or for `Qwen4-35B-A3B` (it picks `Q4` or `IQ2mix` for your GPU, and fetches the DFlash2 draft on a 16 GB+ card):
 
 ```powershell
-hf download Topurrra/Qwen4-35B-A3B-VKLM config.json Qwen4-35B-A3B-Heretic-Q4.vklm --local-dir models/qwen4-35b
-.\bin\vkllm.exe --model models/qwen4-35b/Qwen4-35B-A3B-Heretic-Q4.vklm --gpu -1
+.\bin\vkllm.exe --pull Topurrra/Qwen4-35B-A3B-VKLM --auto
+.\bin\vkllm.exe --pull Topurrra/Qwen4-35B-A3B-VKLM:Qwen4-35B-A3B-Heretic-Q4.vklm --serve     # a named file
 ```
+
+By hand: `hf download Topurrra/Qwen3.5-4B-VKLM --local-dir models/qwen3.5-4b`, then `.\bin\vkllm.exe --model models/qwen3.5-4b/Qwen3.5-4B-Heretic-Q4.vklm`.
 
 ## More
 

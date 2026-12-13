@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-// Causal attention of one query head for one row (workgroup), over the f16 key/value cache,
+// Causal attention of one query head for one row (workgroup), over the key/value cache (f16, q8 or q4 rows),
 // 64 positions at a time with a running softmax. With the indexer (sparse != 0) and a long
 // context, only positions in selected blocks (flags) or in the unfinished block are used.
 // Output is multiplied by sigmoid(gate) (gated attention).
@@ -9,10 +9,58 @@ layout(local_size_x = 64) in;
 layout(push_constant) uniform P {
     uvec2 q, kc, vc, qp, ao, fl;
     int nh, nkv, hd, slot0, sparse, ratio, gb, maxg;
+    int kvt, rowb;   // cache rows: 0 = f16, 1 = q8, 2 = q4 (kv_row_bytes in kernels.h), bytes per row (position, kv head)
 } p;
 shared float qv[512];
 shared float pr[64];
 shared float red[64];
+float kv_h(U32 c, uint off) { vec2 v = unpackHalf2x16(c.v[off >> 2]); return (off & 2u) != 0u ? v.y : v.x; }
+uint kv_b(U32 c, uint off) { return bitfieldExtract(c.v[off >> 2], int(off & 3u) * 8, 8); }
+// <q, key row at byte offset ro>
+float kv_dot(U32 c, uint ro, int hd) {
+    float s = 0.0;
+    int nb = hd / 32;
+    if (p.kvt == 0) {
+        for (int i = 0; i < hd / 2; i++) { vec2 k = unpackHalf2x16(c.v[(ro >> 2) + uint(i)]); s += qv[2 * i] * k.x + qv[2 * i + 1] * k.y; }
+    } else if (p.kvt == 1) {
+        uint wd = (ro + uint(nb * 2)) >> 2;
+        for (int b = 0; b < nb; b++) {
+            float t = 0.0;
+            for (int w = 0; w < 8; w++) {
+                int u = int(c.v[wd + uint(b * 8 + w)]), o = b * 32 + w * 4;
+                t += qv[o] * float(bitfieldExtract(u, 0, 8)) + qv[o + 1] * float(bitfieldExtract(u, 8, 8)) +
+                     qv[o + 2] * float(bitfieldExtract(u, 16, 8)) + qv[o + 3] * float(bitfieldExtract(u, 24, 8));
+            }
+            s += kv_h(c, ro + uint(b * 2)) * t;
+        }
+    } else {
+        uint wd = (ro >> 2) + uint(nb);
+        for (int b = 0; b < nb; b++) {
+            vec2 dm = unpackHalf2x16(c.v[(ro >> 2) + uint(b)]);
+            float sq = 0.0, sx = 0.0;
+            for (int w = 0; w < 4; w++) {
+                uint u = c.v[wd + uint(b * 4 + w)];
+                for (int k = 0; k < 4; k++) {
+                    uint by = (u >> (8 * k)) & 255u;
+                    float ql = qv[b * 32 + w * 4 + k], qh = qv[b * 32 + 16 + w * 4 + k];
+                    sq += ql * float(by & 15u) + qh * float(by >> 4);
+                    sx += ql + qh;
+                }
+            }
+            s += dm.x * sq + dm.y * sx;
+        }
+    }
+    return s;
+}
+// element d of the value row at byte offset ro
+float kv_val(U32 c, uint ro, int hd, int d) {
+    int nb = hd / 32, b = d >> 5;
+    if (p.kvt == 0) return kv_h(c, ro + uint(2 * d));
+    if (p.kvt == 1) return kv_h(c, ro + uint(2 * b)) * float(bitfieldExtract(int(kv_b(c, ro + uint(nb * 2 + d))), 0, 8) << 24 >> 24);
+    vec2 dm = unpackHalf2x16(c.v[(ro >> 2) + uint(b)]);
+    uint by = kv_b(c, ro + uint(nb * 4 + b * 16 + (d & 15)));
+    return float((d & 16) != 0 ? by >> 4 : by & 15u) * dm.x + dm.y;
+}
 void main() {
     int h = int(gl_WorkGroupID.x), t = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x);
     int hd = p.hd, pos = p.slot0 + t, kvh = h / (p.nh / p.nkv);
@@ -24,20 +72,13 @@ void main() {
     U32 KC = U32(p.kc), VC = U32(p.vc);
     float scale = inversesqrt(float(hd)), m = -1e30, l = 0.0;
     float acc[8] = float[8](0, 0, 0, 0, 0, 0, 0, 0);
-    uint rowlen = uint(p.nkv * hd / 2);
     for (int j0 = 0; j0 <= pos; j0 += 64) {
         int j = j0 + tid;
         bool ok = j <= pos;
         if (ok && sparse && j < cg * p.ratio) ok = I32(p.fl).v[t * p.maxg + j / p.ratio] != 0;
         float s = -1e30;
         if (ok) {
-            uint base = uint(j) * rowlen + uint(kvh * hd / 2);
-            float d = 0.0;
-            for (int i = 0; i < hd / 2; i++) {
-                vec2 k = unpackHalf2x16(KC.v[base + uint(i)]);
-                d += qv[2 * i] * k.x + qv[2 * i + 1] * k.y;
-            }
-            s = d * scale;
+            s = kv_dot(KC, (uint(j) * uint(p.nkv) + uint(kvh)) * uint(p.rowb), hd) * scale;
         }
         red[tid] = s;
         barrier();
@@ -60,12 +101,11 @@ void main() {
         for (int k = 0; k < nj; k++) {
             float pk = pr[k];
             if (pk == 0.0) continue;
-            uint base = uint(j0 + k) * rowlen + uint(kvh * hd / 2);
+            uint ro = (uint(j0 + k) * uint(p.nkv) + uint(kvh)) * uint(p.rowb);
             for (int c = 0; c < 8; c++) {
                 int d = tid + c * 64;
                 if (d >= hd) break;
-                vec2 vv = unpackHalf2x16(VC.v[base + uint(d >> 1)]);
-                acc[c] += pk * ((d & 1) != 0 ? vv.y : vv.x);
+                acc[c] += pk * kv_val(VC, ro, hd, d);
             }
         }
         m = mn;

@@ -5,7 +5,7 @@ rem    (x64, or ARM64 on a Snapdragon laptop) and run build.bat
 rem  - With GCC/Clang (w64devkit, MSYS2, llvm-mingw): make sure it is on PATH and run build.bat
 rem Nothing extra is needed for GPU support: the Vulkan driver is loaded when the program runs.
 cd /d "%~dp0"
-set SRC=src\main.c src\model.c src\kernels.c src\kernels_x86.c src\kernels_arm.c src\tokenizer.c src\platform.c src\vision.c src\tools.c src\server.c src\third_party\cJSON.c src\gpu_vk.c
+set SRC=src\main.c src\model.c src\kernels.c src\kernels_x86.c src\kernels_arm.c src\tokenizer.c src\platform.c src\vision.c src\tools.c src\server.c src\auto.c src\pull.c src\third_party\cJSON.c src\gpu_vk.c
 set ARM=0
 if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set ARM=1
 if /i "%VSCMD_ARG_TGT_ARCH%"=="arm64" set ARM=1

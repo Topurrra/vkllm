@@ -1,16 +1,17 @@
 """End-to-end test of vkllm --serve (OpenAI, Anthropic and JEV endpoints, multi-turn prefix cache) with nothing but urllib.
 
-  python tests/test_server.py bin\vkllm.exe qwen3.5-4b-heretic.q4pc [jev-9b-q4.vklm] [--gpu N] [--port N]
+  python tests/test_server.py bin\vkllm.exe qwen3.5-4b-heretic.q4pc [jev-9b-q4.vklm] [--gpu N] [--port N] [--kv-type f16|q8|q4]
 
 Starts the server as a subprocess for each model, so it also checks that the program starts, answers and stops cleanly.
 """
 import json, os, socket, subprocess, sys, tempfile, time, urllib.request, urllib.error
 
-args = [a for i, a in enumerate(sys.argv[1:], 1) if not a.startswith("--") and sys.argv[i - 1] not in ("--gpu", "--port")]
+args = [a for i, a in enumerate(sys.argv[1:], 1) if not a.startswith("--") and sys.argv[i - 1] not in ("--gpu", "--port", "--kv-type")]
 opt = lambda n, d: sys.argv[sys.argv.index(n) + 1] if n in sys.argv else d
 exe, chat_model = args[0], args[1]
 jev_model = args[2] if len(args) > 2 else None
 gpu, port0 = opt("--gpu", "-1"), int(opt("--port", "18080"))
+KV = ["--kv-type", opt("--kv-type", "auto")]   # the key/value cache format the servers run with (prefix cache snapshots must work with q8 / q4 too)
 here = os.path.dirname(os.path.abspath(__file__))
 fails = []
 
@@ -34,7 +35,7 @@ class Server:
     def __init__(self, model, port, extra=()):
         self.port = port
         self.err = tempfile.NamedTemporaryFile("w+b", delete=False, suffix=".log")
-        self.p = subprocess.Popen([exe, "-m", model, "--gpu", gpu, "--serve", "127.0.0.1:%d" % port, *extra], stdout=subprocess.DEVNULL, stderr=self.err)
+        self.p = subprocess.Popen([exe, "-m", model, "--gpu", gpu, "--serve", "127.0.0.1:%d" % port, *KV, *extra], stdout=subprocess.DEVNULL, stderr=self.err)
         t0 = time.time()
         while time.time() - t0 < 600:
             if self.p.poll() is not None:
@@ -247,7 +248,7 @@ if jev_model:
     print("== JEV model: %s (--gpu %s)" % (jev_model, gpu))
     # the reference first: two copies of the 9B model on the GPU at once make Windows move the server's memory out of VRAM (slow)
     ref_in = os.path.join(here, "jev_examples.json")
-    cli = subprocess.run([exe, "-m", jev_model, "--gpu", gpu, "--quiet", "--decide", ref_in], capture_output=True)
+    cli = subprocess.run([exe, "-m", jev_model, "--gpu", gpu, *KV, "--quiet", "--decide", ref_in], capture_output=True)
     ref = json.loads(cli.stdout)
     S = Server(jev_model, free_port(port0 + 1))
     h = S.get("/health"); check(h["mode"] == "decide", "GET /health mode decide", h)

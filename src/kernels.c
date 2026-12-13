@@ -208,3 +208,66 @@ void rmsnorm(float *out, const float *x, const float *w, int n, float eps, int o
     else for (int i = 0; i < n; i++) out[i] = x[i] * inv * w[i];
 }
 
+/* ------------------------------------------------------------------ key / value cache rows (see kernels.h) */
+int kv_row_bytes(int type, int hd) {
+    int nb = hd / QBLOCK;
+    return type == KV_Q8 ? nb * 2 + hd : type == KV_Q4 ? nb * 4 + hd / 2 : hd * 2;
+}
+void kv_store(int type, uint8_t *row, const float *src, int hd) {
+    int nb = hd / QBLOCK;
+    if (type == KV_F16) { store_f16((uint16_t *)row, src, hd); return; }
+    if (type == KV_Q8) {
+        uint16_t *sc = (uint16_t *)row; int8_t *q = (int8_t *)(row + nb * 2);
+        for (int b = 0; b < nb; b++) {
+            const float *x = src + b * QBLOCK;
+            float amax = 0;
+            for (int i = 0; i < QBLOCK; i++) { float a = fabsf(x[i]); if (a > amax) amax = a; }
+            uint16_t d16 = f32_to_f16(amax / 127.0f);
+            float d = f16_to_f32(d16), inv = d > 0 ? 1.0f / d : 0.0f;   /* quantize with the scale as it will be read back */
+            sc[b] = d16;
+            for (int i = 0; i < QBLOCK; i++) { int v = (int)lrintf(x[i] * inv); q[b * QBLOCK + i] = (int8_t)(v > 127 ? 127 : v < -127 ? -127 : v); }
+        }
+        return;
+    }
+    uint16_t *sm = (uint16_t *)row; uint8_t *q = row + nb * 4;
+    for (int b = 0; b < nb; b++) {
+        const float *x = src + b * QBLOCK;
+        float mn = x[0], mx = x[0];
+        for (int i = 1; i < QBLOCK; i++) { if (x[i] < mn) mn = x[i]; if (x[i] > mx) mx = x[i]; }
+        uint16_t m16 = f32_to_f16(mn);
+        float m = f16_to_f32(m16), r = (mx - m) / 15.0f;
+        uint16_t d16 = f32_to_f16(r > 0 ? r : 0.0f);
+        float d = f16_to_f32(d16), inv = d > 0 ? 1.0f / d : 0.0f;
+        sm[2 * b] = d16; sm[2 * b + 1] = m16;
+        for (int j = 0; j < 16; j++) {
+            int lo = (int)lrintf((x[j] - m) * inv), hi = (int)lrintf((x[j + 16] - m) * inv);
+            lo = lo < 0 ? 0 : lo > 15 ? 15 : lo; hi = hi < 0 ? 0 : hi > 15 ? 15 : hi;
+            q[b * 16 + j] = (uint8_t)(lo | (hi << 4));
+        }
+    }
+}
+static void kv_dequant(int type, const uint8_t *row, int hd, float *out) {
+    int nb = hd / QBLOCK;
+    if (type == KV_Q8) {
+        const uint16_t *sc = (const uint16_t *)row; const int8_t *q = (const int8_t *)(row + nb * 2);
+        for (int b = 0; b < nb; b++) { float d = f16_to_f32(sc[b]); for (int i = 0; i < QBLOCK; i++) out[b * QBLOCK + i] = d * (float)q[b * QBLOCK + i]; }
+        return;
+    }
+    const uint16_t *sm = (const uint16_t *)row; const uint8_t *q = row + nb * 4;
+    for (int b = 0; b < nb; b++) {
+        float d = f16_to_f32(sm[2 * b]), m = f16_to_f32(sm[2 * b + 1]);
+        for (int j = 0; j < 16; j++) { out[b * QBLOCK + j] = d * (float)(q[b * 16 + j] & 15) + m; out[b * QBLOCK + 16 + j] = d * (float)(q[b * 16 + j] >> 4) + m; }
+    }
+}
+float kv_dot(int type, const float *q, const uint8_t *row, int hd) {
+    if (type == KV_F16) return dot_f32_f16(q, (const uint16_t *)row, hd);
+    float tmp[1024];
+    kv_dequant(type, row, hd, tmp);
+    return dot_f32(q, tmp, hd);
+}
+void kv_axpy(int type, float *y, float a, const uint8_t *row, int hd) {
+    if (type == KV_F16) { axpy_f16(y, a, (const uint16_t *)row, hd); return; }
+    float tmp[1024];
+    kv_dequant(type, row, hd, tmp);
+    axpy_f32(y, a, tmp, hd);
+}

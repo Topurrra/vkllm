@@ -551,10 +551,9 @@ static void att_head_task(void *v, int task, int th) {
     int n = m->nsel[t] < 0 ? p + 1 : m->nsel[t];
     const int *sel = m->nsel[t] < 0 ? NULL : m->sel + (size_t)t * (budget + ratio);
     float scale = 1.0f / sqrtf((float)hd), mx = -1e30f;
-    size_t stride = (size_t)nkv * hd;
     for (int i = 0; i < n; i++) {
         int j = sel ? sel[i] : i;
-        sc[i] = dot_f32_f16(q, L->kc + (size_t)j * stride + kvh * hd, hd) * scale;
+        sc[i] = kv_dot(m->kvt, q, L->kc + ((size_t)j * nkv + kvh) * m->kv_row, hd) * scale;
         if (sc[i] > mx) mx = sc[i];
     }
     float sum = 0;
@@ -563,7 +562,7 @@ static void att_head_task(void *v, int task, int th) {
     memset(o, 0, sizeof(float) * hd);
     for (int i = 0; i < n; i++) {
         int j = sel ? sel[i] : i;
-        axpy_f16(o, sc[i] / sum, L->vc + (size_t)j * stride + kvh * hd, hd);
+        kv_axpy(m->kvt, o, sc[i] / sum, L->vc + ((size_t)j * nkv + kvh) * m->kv_row, hd);
     }
     const float *gate = m->QP + (size_t)t * nh * hd * 2 + h * hd * 2 + hd;
     for (int i = 0; i < hd; i++) o[i] *= sigmoidf(gate[i]);
@@ -599,8 +598,8 @@ static void attention(Model *m, Layer *L, int T) {
             const float *kr = m->KP + (size_t)t * nkv * hd + g * hd;
             if (L->k_norm) rmsnorm(tmp, kr, L->k_norm, hd, m->eps, 1); else memcpy(tmp, kr, sizeof(float) * hd);
             rope3(m, tmp, p3);
-            store_f16(L->kc + (size_t)p * nkv * hd + g * hd, tmp, hd);
-            store_f16(L->vc + (size_t)p * nkv * hd + g * hd, m->VP + (size_t)t * nkv * hd + g * hd, hd);
+            kv_store(m->kvt, L->kc + ((size_t)p * nkv + g) * m->kv_row, tmp, hd);
+            kv_store(m->kvt, L->vc + ((size_t)p * nkv + g) * m->kv_row, m->VP + (size_t)t * nkv * hd + g * hd, hd);
         }
         for (int h = 0; h < nh; h++) {
             float *qh = m->QH + (size_t)t * nh * hd + h * hd;
@@ -2037,7 +2036,7 @@ static int sio_gpu(void *ud, void *p, size_t nb, int wr) { return sio_rw((SIO *)
 typedef struct {
     char magic[8];
     int32_t version, layers, vocab, hidden, width, nv, dk, dv, nkv, hd, conv_k, idx_dim, idx_ratio, ple_slots;
-    int32_t mtp, df_on;
+    int32_t mtp, df_on, kvt;
     uint64_t key;
     int32_t pos, mtp_pos, have_pend, ndx, dn_tot, dn_new, df_pos;
 } StateHdr;
@@ -2045,7 +2044,7 @@ static int state_io(Model *m, SIO *f, int wr, const StateHdr *h) {
 #define IO(ptr, bytes) do { if (sio_rw(f, (void *)(ptr), (size_t)(bytes), wr)) return -1; } while (0)
     int pos = h->pos, D = m->c[C_HIDDEN];
     int CD = 2 * m->c[C_LIN_NK] * m->c[C_LIN_DK] + m->c[C_LIN_NV] * m->c[C_LIN_DV];
-    size_t kv = (size_t)m->c[C_KV_HEADS] * m->c[C_HEAD_DIM], ssz = (size_t)m->c[C_LIN_NV] * m->c[C_LIN_DK] * m->c[C_LIN_DV];
+    size_t ssz = (size_t)m->c[C_LIN_NV] * m->c[C_LIN_DK] * m->c[C_LIN_DV];
     IO(m->hist, sizeof(int) * pos);
     IO(m->rp, sizeof(int) * 3 * pos);
     IO(m->nrp, sizeof(int) * pos);
@@ -2056,8 +2055,8 @@ static int state_io(Model *m, SIO *f, int wr, const StateHdr *h) {
         if (!L) break;
         if (l < nl && L->gpu) { if (gpu_state_layer(m->gpu, m, l, wr, pos, sio_gpu, f)) return -1; continue; }
         if (L->full) {
-            IO(L->kc, sizeof(uint16_t) * kv * pos);
-            IO(L->vc, sizeof(uint16_t) * kv * pos);
+            IO(L->kc, (size_t)m->c[C_KV_HEADS] * m->kv_row * pos);
+            IO(L->vc, (size_t)m->c[C_KV_HEADS] * m->kv_row * pos);
             if (L->has_idx) {
                 IO(L->idx_raw, sizeof(float) * idx_slots(m) * m->c[C_IDX_DIM]);
                 IO(L->idx_comp, sizeof(float) * (size_t)(pos / m->c[C_IDX_RATIO] + 1) * m->c[C_IDX_DIM]);
@@ -2093,7 +2092,7 @@ static void state_hdr(const Model *m, StateHdr *h, uint64_t key) {
     h->version = 2; h->layers = m->c[C_LAYERS]; h->vocab = m->c[C_VOCAB]; h->hidden = m->c[C_HIDDEN]; h->width = m->W;
     h->nv = m->c[C_LIN_NV]; h->dk = m->c[C_LIN_DK]; h->dv = m->c[C_LIN_DV]; h->nkv = m->c[C_KV_HEADS]; h->hd = m->c[C_HEAD_DIM];
     h->conv_k = m->c[C_CONV_K]; h->idx_dim = m->c[C_IDX_DIM]; h->idx_ratio = m->c[C_IDX_RATIO];
-    h->ple_slots = m->ple.ring ? m->ple.nslot : 0; h->mtp = m->mtp.on; h->df_on = m->df.on; h->key = key;
+    h->ple_slots = m->ple.ring ? m->ple.nslot : 0; h->mtp = m->mtp.on; h->df_on = m->df.on; h->kvt = m->kvt; h->key = key;
     h->pos = m->pos; h->mtp_pos = m->mtp.pos; h->have_pend = m->mtp.have_pend;
     h->ndx = m->dseen ? m->ndx : 0; h->dn_tot = m->dn_tot; h->dn_new = m->dn_new;
     h->df_pos = m->df.pos;
@@ -2175,7 +2174,7 @@ int model_file_has_tensor(const char *path, const char *name) {
     if (!f) return 0;
     VkllmHeader h; int found = 0;
     if (fread(&h, sizeof h, 1, f) == 1 && (!memcmp(h.magic, VKLLM_MAGIC, 8) || !memcmp(h.magic, Q4PC_MAGIC, 8)) && h.n_tensors < 100000 &&
-        fseek(f, (long)h.dir_offset, SEEK_SET) == 0) {
+        fseek64(f, (long long)h.dir_offset, SEEK_SET) == 0) {
         for (uint32_t i = 0; i < h.n_tensors && !found; i++) {
             VkllmTensor t;
             if (fread(&t, sizeof t, 1, f) != 1) break;
@@ -2185,6 +2184,35 @@ int model_file_has_tensor(const char *path, const char *name) {
     }
     fclose(f);
     return found;
+}
+
+int model_file_info(const char *path, ModelFileInfo *fi) {
+    memset(fi, 0, sizeof *fi);
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f) return 0;
+    VkllmHeader h; int ok = 0;
+    if (fread(&h, sizeof h, 1, f) == 1 && (!memcmp(h.magic, VKLLM_MAGIC, 8) || !memcmp(h.magic, Q4PC_MAGIC, 8)) && h.n_tensors < 100000 &&
+        fseek64(f, (long long)h.dir_offset, SEEK_SET) == 0) {
+        ok = 1;
+        fi->family = h.cfg[C_FAMILY]; fi->layers = h.cfg[C_LAYERS]; fi->experts = h.cfg[C_EXPERTS]; fi->topk = h.cfg[C_TOPK]; fi->hidden = h.cfg[C_HIDDEN];
+        for (uint32_t i = 0; i < h.n_tensors; i++) {
+            VkllmTensor t;
+            if (fread(&t, sizeof t, 1, f) != 1) break;
+            t.name[sizeof t.name - 1] = 0;
+            if (strstr(t.name, ".mlp.experts.")) fi->expert_bytes += t.nbytes;
+            else if (strstr(t.name, ".ple.engram")) fi->engram_bytes += t.nbytes;
+            else if (!strncmp(t.name, "visual.", 7)) fi->has_vision = 1;
+            else {
+                fi->dense_bytes += t.nbytes;
+                if (!strncmp(t.name, "layers.", 7)) fi->gpu_dense_bytes += t.nbytes;
+            }
+            if (!strncmp(t.name, "mtp.", 4)) fi->has_mtp = 1;
+            if (!strcmp(t.name, "jev.proj.weight")) fi->has_jev = 1;
+        }
+    }
+    fclose(f);
+    fi->file_bytes = file_size_utf8(path);
+    return ok;
 }
 
 /* ------------------------------------------------------------------ loading */
@@ -2245,13 +2273,13 @@ static void load_layer(Model *m, Layer *L, const char *pre, int full) {
 }
 #define AF(n) (float *)aligned_alloc64(sizeof(float) * (size_t)(n))
 static void alloc_layer_state(Model *m, Layer *L, int spec) {
-    int ctx = m->ctx, nkv = m->c[C_KV_HEADS], hd = m->c[C_HEAD_DIM];
+    int ctx = m->ctx, nkv = m->c[C_KV_HEADS];
     int nk = m->c[C_LIN_NK], nv = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV];
     int CD = 2 * nk * dk + nv * dv, id = m->c[C_IDX_DIM], ratio = m->c[C_IDX_RATIO];
     if (L->gpu) return;   /* lives in GPU memory */
     if (L->full) {
-        L->kc = (uint16_t *)aligned_alloc64(sizeof(uint16_t) * (size_t)ctx * nkv * hd);
-        L->vc = (uint16_t *)aligned_alloc64(sizeof(uint16_t) * (size_t)ctx * nkv * hd);
+        L->kc = (uint8_t *)aligned_alloc64((size_t)ctx * nkv * m->kv_row);
+        L->vc = (uint8_t *)aligned_alloc64((size_t)ctx * nkv * m->kv_row);
         if (L->has_idx) {
             L->idx_raw = AF((size_t)idx_slots(m) * id);
             L->idx_comp = AF((size_t)(ctx / ratio + 1) * id);
@@ -2261,6 +2289,32 @@ static void alloc_layer_state(Model *m, Layer *L, int spec) {
         L->S = AF((size_t)nv * dk * dv);
         if (spec) L->S_snap = AF((size_t)m->spec_cap * nv * dk * dv);
     }
+}
+
+/* The key/value cache format. Auto: the most precise one whose cache stays under 30% of the GPU memory the planner may use (25% of the
+   free RAM without a GPU), so a long context does not push the dense weights and the hot-expert cache out of VRAM. gpu: the opened GPU or NULL. */
+static void kv_pick(Model *m, const ModelOptions *opt, const Gpu *gpu) {
+    int nfull = 0, hd = m->c[C_HEAD_DIM], nkv = m->c[C_KV_HEADS];
+    for (int l = 0; l < m->c[C_LAYERS]; l++) nfull += m->layers[l].full;
+    m->kvt = KV_F16; m->kv_auto = 0;
+    double elems = (double)nfull * 2 * nkv * (double)m->ctx;   /* K and V, rows of hd values */
+    if (m->ink || !nfull || hd % 64) {
+        m->kv_row = kv_row_bytes(KV_F16, hd);
+        m->kv_gb = m->ink ? 0 : elems * m->kv_row / 1e9; m->kv_f16_gb = m->kv_gb;
+        if (opt->kv_type > 0) fprintf(stderr, "note: kv_type %s is not available for this model (%s); using f16\n", opt->kv_type == 1 ? "q8" : "q4",
+                                      m->ink ? "Inkling-2" : hd % 64 ? "head size not a multiple of 64" : "no attention layers");
+        return;
+    }
+    double gb[3];
+    for (int t = 0; t < 3; t++) gb[t] = elems * kv_row_bytes(t, hd) / 1e9;
+    if (opt->kv_type >= 0) m->kvt = opt->kv_type > 2 ? 2 : opt->kv_type;
+    else {
+        uint64_t usable = gpu ? gpu_usable_bytes(gpu) : 0;
+        double limit = usable ? 0.30 * (double)usable : 0.25 * (double)(sys_ram_avail() ? sys_ram_avail() : sys_ram_total() / 2);
+        m->kv_auto = 1;
+        m->kvt = limit <= 0 || gb[0] * 1e9 <= limit ? KV_F16 : gb[1] * 1e9 <= limit ? KV_Q8 : KV_Q4;
+    }
+    m->kv_row = kv_row_bytes(m->kvt, hd); m->kv_gb = gb[m->kvt]; m->kv_f16_gb = gb[0];
 }
 
 Model *model_load(const char *path, const ModelOptions *opt) {
@@ -2431,11 +2485,13 @@ Model *model_load(const char *path, const ModelOptions *opt) {
         m->gpu = gpu_open(opt->gpu_device);
         prof_gpu = m->gpu;
         if (m->gpu) {
+            kv_pick(m, opt, m->gpu);   /* before the plan: the caches of the full-attention layers are part of what it fits into VRAM */
             int n_gpu = gpu_plan(m->gpu, m, opt->gpu_layers, opt->gpu_experts, opt->gpu_expert_cache);
             if (n_gpu > 0) { m->gpu_first = NL - n_gpu; m->gpu_last = NL; }
             for (int l = m->gpu_first; l < m->gpu_last; l++) m->layers[l].gpu = 1;
         }
     }
+    if (!m->kv_row) kv_pick(m, opt, NULL);   /* no GPU (or Inkling-2): the cache lives in RAM */
     if (opt->control_vector && opt->control_vector[0]) cvec_load(m, opt);
     for (int l = 0; l < NL; l++) {
         m->layers[l].rp = m->rp;
@@ -2483,6 +2539,7 @@ void model_free(Model *m) {
 
 int model_pos(const Model *m) { return m->pos; }
 int model_gpu_layers(const Model *m) { return m->gpu_last - m->gpu_first; }
+int model_kv_type(const Model *m) { return m->kvt; }
 int model_ctx(const Model *m) { return m->ctx; }
 int model_vocab(const Model *m) { return m->c[C_VOCAB]; }
 int model_cfg(const Model *m, int key) { return key >= 0 && key < C_COUNT ? m->c[key] : 0; }
@@ -2513,7 +2570,13 @@ void model_print_info(const Model *m) {
         fprintf(stderr, ", engram %s (%.1f GB, %s)", tname(m->ple.table.type),
                 m->ple.table.row_bytes * (double)m->ple.table.rows / 1e9,
                 m->engram_direct ? "read directly from SSD" : "read through OS cache");
-    fprintf(stderr, "\nfile: %.1f GB memory-mapped, context %d tokens, %d CPU threads (%s)", m->mf.size / 1e9, m->ctx, m->nthreads, kernels_isa());
+    fprintf(stderr, "\nfile: %.1f GB memory-mapped, context %d tokens", m->mf.size / 1e9, m->ctx);
+    if (m->kv_gb > 0) {
+        static const char *kn[3] = {"f16", "q8", "q4"};
+        fprintf(stderr, ", kv: %s %.2f GB", kn[m->kvt], m->kv_gb);
+        if (m->kv_auto && m->kvt) fprintf(stderr, " (auto: f16 would take %.2f GB)", m->kv_f16_gb);
+    }
+    fprintf(stderr, ", %d CPU threads (%s)", m->nthreads, kernels_isa());
     if (m->mtp.on) fprintf(stderr, ", multi-token prediction on");
     if (m->df.on) fprintf(stderr, ", DFlash draft (block %d)", m->df.block);
     if (m->head2.data) fprintf(stderr, ", two-step word scoring on (+%.0f MB)", m->head2.row_bytes * (double)m->head2.rows / 1e6);

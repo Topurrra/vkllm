@@ -87,6 +87,7 @@ typedef struct {
     float cvec_scale;   /* how strongly it is applied (1 = fully) */
     int cvec_mode;      /* CVEC_PROJECT: remove the direction from the layer output; CVEC_ADD: add it */
     int cvec_first, cvec_last;  /* only layers first..last (0, 0 = every layer the file has) */
+    int kv_type;        /* key/value cache of the full-attention layers: -1 = auto (the best that fits), 0 = f16, 1 = q8, 2 = q4 */
 } ModelOptions;
 enum { CVEC_PROJECT = 0, CVEC_ADD = 1 };
 #define CVEC_MAXK 4     /* most directions per layer in a control vector */
@@ -126,6 +127,7 @@ int    model_jev_probs(const Model *m, int kind, int nopt, const float *slots, f
 void   model_imatrix_begin(Model *m);
 int    model_imatrix_write(const Model *m, const char *path);
 int    model_gpu_layers(const Model *m);   /* how many layers run on the GPU */
+int    model_kv_type(const Model *m);      /* key/value cache format in use: 0 = f16, 1 = q8, 2 = q4 */
 void   model_profile_print(void);   /* time per part since the last call (--profile) */
 /* RoPE position the next text token gets (after an image this is ahead of model_pos). */
 int    model_rope_next(const Model *m);
@@ -187,3 +189,11 @@ int    model_truncatable(const Model *m);
 int    model_truncate(Model *m, int pos);
 /* Does the .vklm file at path store a tensor called name? (reads only the directory) */
 int    model_file_has_tensor(const char *path, const char *name);
+/* What a .vklm file holds, from its header and tensor directory alone (for --auto and --pull). */
+typedef struct {
+    uint64_t file_bytes, expert_bytes, engram_bytes, dense_bytes;   /* dense: everything else except the picture encoder */
+    uint64_t gpu_dense_bytes;    /* the layers' non-expert weights: what the GPU keeps */
+    int family, layers, experts, topk, hidden;
+    int has_mtp, has_jev, has_vision;
+} ModelFileInfo;
+int    model_file_info(const char *path, ModelFileInfo *fi);   /* 1 if it is a model file */

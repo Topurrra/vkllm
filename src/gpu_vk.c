@@ -312,6 +312,60 @@ int gpu_list(void) {
     return found;
 }
 
+int gpu_probe(int device, GpuInfo *out) {
+    memset(out, 0, sizeof *out);
+    VkInstance inst = make_instance();
+    if (!inst) return 0;
+    uint32_t n = 0;
+    vkEnumeratePhysicalDevices(inst, &n, NULL);
+    VkPhysicalDevice pd[16];
+    if (n > 16) n = 16;
+    vkEnumeratePhysicalDevices(inst, &n, pd);
+    int best = -1, best_score = 0, count = 0;
+    uint32_t qfam;
+    for (uint32_t i = 0; i < n; i++) {
+        VkPhysicalDeviceProperties pr;
+        vkGetPhysicalDeviceProperties(pd[i], &pr);
+        if (!usable(pd[i], &qfam) || pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) continue;
+        count++;
+        int sc = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
+        if (device >= 0 ? (int)i == device : sc > best_score) { best = (int)i; best_score = sc; }
+    }
+    if (best < 0) { vkDestroyInstance(inst, NULL); return 0; }
+    VkPhysicalDevice p = pd[best];
+    VkPhysicalDeviceProperties pr;
+    vkGetPhysicalDeviceProperties(p, &pr);
+    snprintf(out->name, sizeof out->name, "%s", pr.deviceName);
+    out->index = best; out->count = count;
+    out->discrete = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU; out->integrated = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    out->vram = vram_of(p);
+    uint32_t ne = 0;
+    vkEnumerateDeviceExtensionProperties(p, NULL, &ne, NULL);
+    VkExtensionProperties *ep = (VkExtensionProperties *)calloc(ne ? ne : 1, sizeof *ep);
+    vkEnumerateDeviceExtensionProperties(p, NULL, &ne, ep);
+    int has_budget = 0, has_coop = 0;
+    for (uint32_t i = 0; i < ne; i++) {
+        if (!strcmp(ep[i].extensionName, "VK_EXT_memory_budget")) has_budget = 1;
+        if (!strcmp(ep[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) has_coop = 1;
+    }
+    free(ep);
+    if (has_budget && vkGetPhysicalDeviceMemoryProperties2) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT mb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 mp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &mb};
+        vkGetPhysicalDeviceMemoryProperties2(p, &mp2);
+        for (uint32_t i = 0; i < mp2.memoryProperties.memoryHeapCount; i++)
+            if ((mp2.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mb.heapBudget[i] > out->budget) out->budget = mb.heapBudget[i];
+    }
+    if (has_coop && vkGetPhysicalDeviceFeatures2) {
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR qcm = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+        VkPhysicalDeviceFeatures2 qf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &qcm};
+        vkGetPhysicalDeviceFeatures2(p, &qf);
+        out->coop = qcm.cooperativeMatrix != 0;
+    }
+    vkDestroyInstance(inst, NULL);
+    return 1;
+}
+
 Gpu *gpu_open(int device) {
     VkInstance inst = make_instance();
     if (!inst) { fprintf(stderr, "gpu: no Vulkan 1.2 driver found; using the CPU\n"); return NULL; }
@@ -552,9 +606,9 @@ static int idx_slots_g(const Model *m) { return m->c[C_IDX_RATIO] + m->Bcap + RI
 static int maxg_of(const Model *m) { return m->c[C_IDX_RATIO] > 0 ? m->ctx / m->c[C_IDX_RATIO] + 1 : 1; }
 static VkDeviceSize state_bytes(const Model *m, const Layer *L, int spec) {
     int nk = m->c[C_LIN_NK], nv = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV];
-    int CD = 2 * nk * dk + nv * dv, nkv = m->c[C_KV_HEADS], hd = m->c[C_HEAD_DIM], id = m->c[C_IDX_DIM];
+    int CD = 2 * nk * dk + nv * dv, nkv = m->c[C_KV_HEADS], id = m->c[C_IDX_DIM];
     if (L->full) {
-        VkDeviceSize s = 2 * ALIGN((VkDeviceSize)m->ctx * nkv * hd * 2);
+        VkDeviceSize s = 2 * ALIGN((VkDeviceSize)m->ctx * nkv * m->kv_row);   /* K and V (f16, q8 or q4 rows) */
         if (L->has_idx) s += VEC((size_t)idx_slots_g(m) * id) + VEC((size_t)maxg_of(m) * id);
         return s;
     }
@@ -883,10 +937,10 @@ int gpu_upload(Gpu *g, Model *m, int first, int last) {
         }
         /* per-conversation state */
         int nk = m->c[C_LIN_NK], nvh = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV];
-        int CD = 2 * nk * dk + nvh * dv, nkv = m->c[C_KV_HEADS], hd = m->c[C_HEAD_DIM], id = m->c[C_IDX_DIM];
+        int CD = 2 * nk * dk + nvh * dv, nkv = m->c[C_KV_HEADS], id = m->c[C_IDX_DIM];
         Addr a = G->sbuf.addr;
         if (L->full) {
-            VkDeviceSize kv = ALIGN((VkDeviceSize)m->ctx * nkv * hd * 2);
+            VkDeviceSize kv = ALIGN((VkDeviceSize)m->ctx * nkv * m->kv_row);
             G->kc = a; G->vc = a + kv; a += 2 * kv;
             if (L->has_idx) { G->iraw = a; a += VEC((size_t)idx_slots_g(m) * id); G->icomp = a; }
         } else {
@@ -958,6 +1012,23 @@ void gpu_restore_state(Gpu *g, int layer, int snap) {
     if (g->nrestore < MAX_LAYERS) { g->restore[g->nrestore].layer = layer; g->restore[g->nrestore].snap = snap; g->nrestore++; }
 }
 
+/* What the planner may put in GPU memory: 85% of the card, or what the OS lets this program have now minus 384 MB. */
+uint64_t gpu_usable_bytes(const Gpu *g) {
+    if (!g) return 0;
+    VkDeviceSize budget = (VkDeviceSize)(g->vram * 0.85);
+    if (g->has_budget) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT mb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 mp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &mb};
+        vkGetPhysicalDeviceMemoryProperties2(g->phys, &mp2);
+        VkDeviceSize best = 0;
+        for (uint32_t i = 0; i < mp2.memoryProperties.memoryHeapCount; i++)
+            if ((mp2.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mb.heapBudget[i] > best) best = mb.heapBudget[i];
+        VkDeviceSize reserve = 384ull << 20;
+        if (best > reserve && best - reserve < budget) budget = best - reserve;
+    }
+    return budget;
+}
+
 /* Snapshots of the conversation (see gpu.h): device buffers <-> a host-visible staging buffer <-> io() */
 static int state_region(Gpu *g, GLayer *G, Buf *tb, Addr a, size_t n, int wr, gpu_io_fn io, void *ud) {
     if (!n) return 0;
@@ -977,11 +1048,11 @@ int gpu_state_layer(Gpu *g, Model *m, int l, int wr, int pos, gpu_io_fn io, void
     GLayer *G = &g->L[l]; const Layer *L = &m->layers[l];
     if (!G->on) return -1;
     int nk = m->c[C_LIN_NK], nvh = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV], CD = 2 * nk * dk + nvh * dv;
-    size_t kv = (size_t)m->c[C_KV_HEADS] * m->c[C_HEAD_DIM], id = (size_t)m->c[C_IDX_DIM];
+    size_t id = (size_t)m->c[C_IDX_DIM];
     struct { Addr a; size_t n; } r[4]; int nr = 0;
     if (L->full) {
-        r[nr].a = G->kc; r[nr++].n = (size_t)pos * kv * 2;
-        r[nr].a = G->vc; r[nr++].n = (size_t)pos * kv * 2;
+        r[nr].a = G->kc; r[nr++].n = (size_t)pos * m->c[C_KV_HEADS] * m->kv_row;
+        r[nr].a = G->vc; r[nr++].n = (size_t)pos * m->c[C_KV_HEADS] * m->kv_row;
         if (L->has_idx) {
             r[nr].a = G->iraw; r[nr++].n = (size_t)idx_slots_g(m) * id * 4;
             r[nr].a = G->icomp; r[nr++].n = ((size_t)pos / m->c[C_IDX_RATIO] + 1) * id * 4;
@@ -1008,9 +1079,9 @@ typedef struct { Addr a, b, c, d, e; int32_t op, count, n, as, bs, hc, es, k; fl
 typedef struct { Addr logits, idx, w, bias; int32_t E, K, norm, sig; float scale; } PcRoute;   /* see route.comp */
 typedef struct { Addr qkv, ring, w; int32_t CD, K, NS, T, slot0; } PcConv;
 typedef struct { Addr qkv, ba, z, core, S, snap, alog, dtb, gnorm; int32_t nk, nv, dk, dv, T, snap_n, sig; float eps; } PcDelta;
-typedef struct { Addr x, y, w, rp, invf, v, vc; int32_t n, xs, xg, ys, yg, rot, sh, sw, slot0, mode, ring; float eps; } PcQk;
+typedef struct { Addr x, y, w, rp, invf, v, vc; int32_t n, xs, xg, ys, yg, rot, sh, sw, slot0, mode, ring; float eps; int32_t kvt, rowb; } PcQk;
 typedef struct { Addr raw, comp, w, rp, invf, iq, sc, fl; int32_t id, ih, ratio, ring, slot0, maxg, gb, rot, sh, sw, mode, T; float eps; } PcIdx;
-typedef struct { Addr q, kc, vc, qp, ao, fl; int32_t nh, nkv, hd, slot0, sparse, ratio, gb, maxg; } PcAttn;
+typedef struct { Addr q, kc, vc, qp, ao, fl; int32_t nh, nkv, hd, slot0, sparse, ratio, gb, maxg, kvt, rowb; } PcAttn;
 
 /* MiniCPM5: the routed experts' weights are multiplied by routed_scaling_factor (stored *10000; 0 = none) */
 static float route_scale(const Model *m) { return m->c[C_ROUTE_SCALE] > 0 ? (float)m->c[C_ROUTE_SCALE] / 10000.0f : 1.0f; }
@@ -1144,7 +1215,7 @@ static void attention(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
               m->slot0, 0, 0, m->eps};
     dispatch(g, PL_QKPREP, &q, sizeof q, (uint32_t)nh, (uint32_t)T);
     PcQk k = {s[S_KP], G->kc, G->k_norm, s[S_RP], s[S_INVF], s[S_VP], G->vc, hd, nkv * hd, hd, 0, nkv * hd, rot, sh, sw,
-              m->slot0, 1, 0, m->eps};
+              m->slot0, 1, 0, m->eps, m->kvt, m->kv_row};   /* K and V go into the cache as f16 / q8 / q4 rows */
     dispatch(g, PL_QKPREP, &k, sizeof k, (uint32_t)nkv, (uint32_t)T);
     group(g, 0);
     int sparse = 0;
@@ -1166,7 +1237,7 @@ static void attention(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
         }
     }
     PcAttn a = {s[S_QH], G->kc, G->vc, s[S_QP], s[S_AO], s[S_IFL], nh, nkv, hd, m->slot0, sparse, ratio > 0 ? ratio : 1,
-                ratio > 0 ? m->c[C_IDX_BUDGET] / ratio : 0, maxg};
+                ratio > 0 ? m->c[C_IDX_BUDGET] / ratio : 0, maxg, m->kvt, m->kv_row};
     dispatch(g, PL_ATTN, &a, sizeof a, (uint32_t)nh, (uint32_t)T);
     mm(g, &G->o, s[S_AO], nh * hd, s[S_Y], D, T, 0, 0, 1);
 }

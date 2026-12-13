@@ -6,8 +6,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #ifdef _WIN32
 #include <wctype.h>
+#else
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -283,6 +291,119 @@ int cpu_has_arm_dotprod(void) {
 #else
     return 0;
 #endif
+}
+
+/* ------------------------------------------------------------------ system facts (--auto) */
+#if !defined(_WIN32) && !defined(__APPLE__)
+static uint64_t meminfo_kb(const char *key) {   /* a line of /proc/meminfo, in kB */
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[160]; uint64_t v = 0; size_t kl = strlen(key);
+    while (fgets(line, sizeof line, f))
+        if (!strncmp(line, key, kl)) { v = (uint64_t)strtoull(line + kl, NULL, 10); break; }
+    fclose(f);
+    return v;
+}
+#endif
+uint64_t sys_ram_total(void) {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms; ms.dwLength = sizeof ms;
+    return GlobalMemoryStatusEx(&ms) ? (uint64_t)ms.ullTotalPhys : 0;
+#elif defined(__APPLE__)
+    uint64_t v = 0; size_t n = sizeof v;
+    return sysctlbyname("hw.memsize", &v, &n, NULL, 0) == 0 ? v : 0;
+#else
+    uint64_t kb = meminfo_kb("MemTotal:");
+    if (kb) return kb * 1024;
+    long pages = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGE_SIZE);
+    return pages > 0 && ps > 0 ? (uint64_t)pages * (uint64_t)ps : 0;
+#endif
+}
+uint64_t sys_ram_avail(void) {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms; ms.dwLength = sizeof ms;
+    return GlobalMemoryStatusEx(&ms) ? (uint64_t)ms.ullAvailPhys : 0;
+#elif defined(__APPLE__)
+    uint32_t pages = 0, ps = 0; size_t n = sizeof pages, m = sizeof ps;
+    if (sysctlbyname("vm.page_free_count", &pages, &n, NULL, 0) || sysctlbyname("hw.pagesize", &ps, &m, NULL, 0)) return 0;
+    return (uint64_t)pages * ps;
+#else
+    return meminfo_kb("MemAvailable:") * 1024;
+#endif
+}
+int cpu_threads(void) {
+#if defined(_WIN32)
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    return (int)si.dwNumberOfProcessors;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int)n : 1;
+#endif
+}
+void cpu_brand(char *buf, int cap) {
+    if (cap > 0) buf[0] = 0;
+#ifdef ARCH_X86
+    int r[4];
+    cpuid2(0x80000000, 0, r);
+    if ((unsigned)r[0] < 0x80000004u || cap < 2) return;
+    char b[49];
+    for (int i = 0; i < 3; i++) { cpuid2(0x80000002 + i, 0, r); memcpy(b + 16 * i, r, 16); }
+    b[48] = 0;
+    const char *p = b;
+    while (*p == ' ') p++;
+    snprintf(buf, (size_t)cap, "%s", p);
+    for (int n = (int)strlen(buf); n > 0 && buf[n - 1] == ' '; n--) buf[n - 1] = 0;
+#endif
+}
+const char *cpu_isa_name(void) {
+#if defined(ARCH_X86)
+    int v = cpu_x86_vnni();
+    return v == 1 ? "AVX2 + AVX-VNNI" : v == 2 ? "AVX2 + AVX512-VNNI" : cpu_has_avx2_fma_f16c() ? "AVX2" : "no AVX2 (not supported)";
+#elif defined(ARCH_ARM64)
+    return cpu_has_arm_dotprod() ? "NEON + dot product" : "NEON";
+#else
+    return "unknown";
+#endif
+}
+int fseek64(FILE *f, long long off, int whence) {
+#if defined(_WIN32)
+    return _fseeki64(f, off, whence);
+#else
+    return fseeko(f, (off_t)off, whence);
+#endif
+}
+uint64_t file_size_utf8(const char *path) {
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f) return 0;
+#if defined(_WIN32)
+    _fseeki64(f, 0, SEEK_END); long long n = _ftelli64(f);
+#else
+    fseeko(f, 0, SEEK_END); long long n = (long long)ftello(f);
+#endif
+    fclose(f);
+    return n > 0 ? (uint64_t)n : 0;
+}
+int make_dirs(const char *path) {
+    size_t n = strlen(path);
+    char *p = (char *)malloc(n + 2);
+    memcpy(p, path, n + 1);
+    int rc = 0;
+    for (size_t i = 1; i <= n && !rc; i++) {
+        if (p[i] != '/' && p[i] != '\\' && p[i] != 0) continue;
+        if (i == 2 && p[1] == ':') continue;                 /* "C:" */
+        char c = p[i]; p[i] = 0;
+#if defined(_WIN32)
+        wchar_t *w = widen(p);
+        if (!CreateDirectoryW(w, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) rc = -1;
+        free(w);
+#else
+        if (mkdir(p, 0777) != 0 && errno != EEXIST) rc = -1;
+#endif
+        p[i] = c;
+        if (!c) break;
+    }
+    free(p);
+    return rc;
 }
 
 /* ------------------------------------------------------------------ thread pool

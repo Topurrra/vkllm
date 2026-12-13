@@ -2,16 +2,20 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 // Per-head RMSNorm (1 + w; skipped when w is absent) + multimodal RoPE of one row (workgroup = group g, row t).
-// mode 0: write floats to y;  mode 1: write f16 to the cache slot of the row's position,
-// and also copy the value head (v -> vc) as f16;  mode 2: just copy x to y (indexer raw key ring).
+// mode 0: write floats to y;  mode 1: write to the cache row of the row's position (key: y, and also the value head v -> vc),
+// as f16 (kvt 0), q8 (kvt 1) or q4 (kvt 2) rows, see kv_row_bytes in kernels.h;  mode 2: just copy x to y (indexer raw key ring).
 layout(local_size_x = 64) in;
 layout(push_constant) uniform P {
     uvec2 x, y, w, rp, invf, v, vc;
     int n, xs, xg, ys, yg, rot, sh, sw, slot0, mode, ring;
     float eps;
+    int kvt, rowb;
 } p;
 shared float buf[512];
+shared float vbuf[512];
+shared uint scb[32];
 shared float red[64];
+float r16(float v) { return unpackHalf2x16(packHalf2x16(vec2(v, 0.0))).x; }   // as a f16 scale is read back
 void main() {
     int g = int(gl_WorkGroupID.x), t = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x);
     int pos = p.slot0 + t, n = p.n;
@@ -52,6 +56,54 @@ void main() {
     if (p.mode == 0) {
         int yo = t * p.ys + g * p.yg;
         for (int i = tid; i < n; i += 64) F32(p.y).v[yo + i] = buf[i];
+    } else if (p.kvt != 0) {
+        // quantized rows: one thread per block of 32 values; the row of (pos, group g) starts at (pos * groups + g) * rowb bytes
+        U32 KC = U32(p.y), VC = U32(p.vc);
+        F32 V = F32(p.v);
+        int vo = t * p.xs + g * p.xg;
+        for (int i = tid; i < n; i += 64) vbuf[i] = V.v[vo + i];
+        barrier();
+        int nb = n / 32;
+        uint ro = (uint(pos) * uint(p.yg / n) + uint(g)) * uint(p.rowb);
+        for (int kv = 0; kv < 2; kv++) {
+            U32 C = U32(kv == 0 ? p.y : p.vc);
+            if (tid < nb) {
+                float x[32];
+                float amax = 0.0, mn = 1e30, mx = -1e30;
+                for (int i = 0; i < 32; i++) {
+                    float a = kv == 0 ? buf[tid * 32 + i] : vbuf[tid * 32 + i];
+                    x[i] = a; amax = max(amax, abs(a)); mn = min(mn, a); mx = max(mx, a);
+                }
+                if (p.kvt == 1) {   // q8: [nb x f16 scale][n x int8]
+                    float d = r16(amax / 127.0), inv = d > 0.0 ? 1.0 / d : 0.0;
+                    uint wd = (ro + uint(nb * 2)) >> 2;
+                    for (int w = 0; w < 8; w++) {
+                        uint u = 0u;
+                        for (int k = 0; k < 4; k++) u |= uint(clamp(int(roundEven(x[w * 4 + k] * inv)), -127, 127) & 255) << (8 * k);
+                        C.v[wd + uint(tid * 8 + w)] = u;
+                    }
+                    scb[kv * 16 + tid] = packHalf2x16(vec2(d, 0.0)) & 0xFFFFu;
+                } else {            // q4: [nb x (f16 scale, f16 minimum)][n / 2 bytes]
+                    float m = r16(mn), d = r16(max((mx - m) / 15.0, 0.0)), inv = d > 0.0 ? 1.0 / d : 0.0;
+                    C.v[(ro >> 2) + uint(tid)] = packHalf2x16(vec2(d, m));
+                    uint wd = (ro >> 2) + uint(nb);
+                    for (int w = 0; w < 4; w++) {
+                        uint u = 0u;
+                        for (int k = 0; k < 4; k++) {
+                            int j = w * 4 + k;
+                            int lo = clamp(int(roundEven((x[j] - m) * inv)), 0, 15), hi = clamp(int(roundEven((x[j + 16] - m) * inv)), 0, 15);
+                            u |= uint(lo | (hi << 4)) << (8 * k);
+                        }
+                        C.v[wd + uint(tid * 4 + w)] = u;
+                    }
+                }
+            }
+            if (p.kvt == 1) {       // two scales share a word: written after all blocks are done
+                barrier();
+                if (tid < nb / 2) C.v[(ro >> 2) + uint(tid)] = scb[kv * 16 + 2 * tid] | (scb[kv * 16 + 2 * tid + 1] << 16);
+                barrier();
+            }
+        }
     } else {
         // cache layout: [pos][group][n] as f16 pairs
         uint base = uint((pos * p.yg + g * n) / 2);   // here yg = groups * n

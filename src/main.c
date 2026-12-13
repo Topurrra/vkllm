@@ -25,11 +25,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include "server.h"
+#include "auto.h"
+#include "pull.h"
 
 /* ================================================================ settings */
 typedef struct {
     char model[1024], system[4096], effort[16], prompt_file[1024], tools[1024], tool_approval[16], tool_log[1024], draft_model[1024];
-    char control_vector[1024], control_vector_mode[16], control_vector_layers[32];
+    char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16];
     int threads, context, batch, max_tokens, top_k, preload, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache;
     int mtp, draft_tokens, draft_words, copy_ahead, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, vision, image_max_pixels, dflash_block;
@@ -58,6 +60,7 @@ static const Opt OPTS[] = {
     {"batch", S_INT(batch), "prompt tokens processed together"},
     {"preload", S_BOOL(preload), "load all weights into RAM at start"},
     {"engram_cache", S_BOOL(engram_cache), "read the Engram table through the OS file cache"},
+    {"kv_type", S_STR(kv_type), "key/value cache of the attention layers: auto (the most precise that fits: f16, then q8, then q4), f16, q8 (half the size), q4 (a third)"},
     {"mtp", S_BOOL(mtp), "faster writing with the built-in draft layer (MTP)"},
     {"draft_tokens", S_INT(draft_tokens), "tokens the draft layer guesses ahead (1-4)"},
     {"copy_ahead", S_BOOL(copy_ahead), "when the answer repeats earlier text, guess several words ahead by copying it (with mtp)"},
@@ -91,7 +94,7 @@ static const Opt OPTS[] = {
 
 static void defaults(Settings *s) {
     memset(s, 0, sizeof *s);
-    strcpy(s->effort, "auto");
+    strcpy(s->effort, "auto"); strcpy(s->kv_type, "auto");
     s->context = 16384; s->batch = 128; s->max_tokens = 8192; s->top_k = 20;
     s->temperature = 1.0; s->top_p = 0.95; s->presence_penalty = 1.5;
     s->mtp = 1; s->draft_tokens = 2; s->draft_words = 98304; s->copy_ahead = 1; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
@@ -115,8 +118,10 @@ static int parse_bool(const char *v, int *out) {
     return -1;
 }
 
+static uint8_t g_set[64];   /* which settings the config file or the command line set (--auto leaves those alone) */
 static int set_opt(Settings *s, const Opt *o, const char *v) {
     char *p = (char *)s + o->off, *end;
+    g_set[o - OPTS] = 1;
     switch (o->type) {
     case T_STR:
         if (strlen(v) >= o->size) return -1;
@@ -197,6 +202,11 @@ static void usage(void) {
         "  --gpu-check     compare GPU results with the CPU\n"
         "  --serve [HOST:PORT]  local HTTP server (OpenAI /v1/chat/completions, Anthropic /v1/messages, JEV /v1/decide); default 127.0.0.1:8080\n"
         "  --port N / --host ADDR   same as --serve with the port / address\n"
+        "  --auto          look at this PC (CPU, RAM, GPU) and set preload, engram_cache, gpu_layers, gpu_experts, gpu_expert_cache, mtp,\n"
+        "                  draft_model to suit it and the model (settings you give yourself win). Without a model: print advice and exit\n"
+        "  --auto-write [FILE]  write those settings into vkllm.ini (or FILE), keeping the rest of the file, and exit\n"
+        "  --pull REPO[:FILE]   download a .vklm model from Hugging Face into models/<name>/ (skipped if there) and then use it,\n"
+        "                  e.g. --pull Topurrra/Qwen3.5-4B-VKLM; --pull-dir DIR, --pull-only (download, then exit), --pull-dry (show the plan)\n"
         "  --bench-ram     measure how fast this computer reads RAM (the speed limit for writing)\n"
         "  --profile       after each answer, show where the time went\n"
         "  --decide FILE   JEV decision model: answer the typed questions in FILE.json (- = stdin) in one pass each and print\n"
@@ -699,7 +709,7 @@ static int run_gpu_check(const Settings *s, const ModelOptions *mo0) {
         "The quick brown fox jumps over the lazy dog. In 1969, Apollo 11 landed on the Moon; "
         "def add(a, b):\n    return a + b\nПривет, мир! 你好，世界。 The answer is 42.";
     float *res[2] = {NULL, NULL};
-    int n = 0, V = 0, tail = 8, ngpu = 0;
+    int n = 0, V = 0, tail = 8, ngpu = 0, kvt = 0;
     /* VKLLM_CHECK_CACHE=file: keep the CPU pass's scores in a file, so repeated checks of GPU settings skip it */
     const char *cache = env_get("CHECK_CACHE");
     for (int pass = 0; pass < 2; pass++) {
@@ -722,7 +732,7 @@ static int run_gpu_check(const Settings *s, const ModelOptions *mo0) {
         mo.ctx_len = 512; mo.mtp = 0; mo.fast_scores = 0; mo.skip_inputs = 0;
         Model *m = model_load(s->model, &mo);
         if (!m) { fprintf(stderr, "cannot load %s\n", s->model); return 1; }
-        if (pass == 1) ngpu = model_gpu_layers(m);
+        if (pass == 1) { ngpu = model_gpu_layers(m); kvt = model_kv_type(m); }
         if (pass == 1 && !model_gpu_layers(m)) { fprintf(stderr, "\nThe GPU could not be used (see the messages above).\n"); return 1; }
         int ids[256];
         n = tok_encode(model_tokenizer(m), text, strlen(text), ids, 256);
@@ -764,10 +774,16 @@ static int run_gpu_check(const Settings *s, const ModelOptions *mo0) {
        0.21). Two GPU settings that differ only in where the routed experts run agree to 0.013. So the limit
        grows with the number of GPU layers. */
     double lim = 0.08 + 0.0065 * (ngpu > 13 ? ngpu - 13 : 0);
+    /* A 4-bit key/value cache amplifies whatever small difference reaches it: the same rounding of the CPU's 8-bit
+       activations that gives 0.10 with f16 gives 0.29 with q4 on MiniCPM5 (Qwen3.5-4B: 0.020 -> 0.050; two GPU runs
+       that differ only in where a few experts run: 0.014 -> 0.041). The CPU and the GPU round the cache rows with the
+       same formula (the 4B model's q4 check, 0.05, is far below its q4-vs-f16 distance, KL 0.12), so the limit is
+       raised 2.5 times for q4; a real GPU problem still shows up as an average near 1. */
+    if (kvt == 2) lim *= 2.5;
     int need = ngpu > 20 ? n * 8 / 10 : n * 9 / 10;
     int ok = avg < lim && same >= need;
-    printf("\n%d positions on %d GPU layers: average difference %.3f (normal: below %.2f), largest %.2f, same top word at %d/%d\n",
-           n, ngpu, avg, lim, worst, same, n);
+    printf("\n%d positions on %d GPU layers: average difference %.3f (normal: below %.2f%s), largest %.2f, same top word at %d/%d\n",
+           n, ngpu, avg, lim, kvt == 2 ? ", with the 4-bit key/value cache" : "", worst, same, n);
     printf(ok ? "OK: the GPU gives the same results as the CPU.\n"
               : "PROBLEM: the GPU results differ from the CPU. Please report this, and use gpu_layers = 0 for now.\n");
     return ok ? 0 : 2;
@@ -1569,6 +1585,80 @@ static char *srv_decide(void *user, cJSON *body, int *status) {
     return js;
 }
 
+/* ================================================================ autopilot (--auto) and download (--pull) */
+static int ini_line_key(const char *line, const char *key) {   /* is this line "key = value" (not a comment)? */
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '#' || *p == ';' || *p == '[') return 0;
+    char k[64]; int i = 0;
+    while (*p && *p != '=' && i < 63) { k[i++] = *p == '-' ? '_' : (char)tolower((unsigned char)*p); p++; }
+    while (i && (k[i - 1] == ' ' || k[i - 1] == '\t' || k[i - 1] == '\r')) i--;
+    k[i] = 0;
+    return *p == '=' && !strcmp(k, key);
+}
+/* Puts the plan into a settings file: existing "key = value" lines are replaced, the rest of the file stays as it is. */
+static int write_ini(const char *path, const AutoPlan *pl, const Hardware *hw, const char *model) {
+    char *old = NULL; size_t olen = 0;
+    FILE *f = fopen_utf8(path, "rb");
+    if (f) {
+        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+        old = (char *)malloc((size_t)n + 1);
+        olen = fread(old, 1, (size_t)n, f); old[olen] = 0; fclose(f);
+    }
+    int crlf = old && strstr(old, "\r\n") != NULL;
+    const char *eol = crlf ? "\r\n" : "\n";
+    int nit = pl->n + (model && model[0] ? 1 : 0);
+    char (*val)[1160] = (char (*)[1160])malloc((size_t)nit * 1160);
+    const char *key[11]; uint8_t done[11] = {0};
+    for (int i = 0; i < pl->n; i++) {
+        key[i] = pl->item[i].key;
+        if (pl->item[i].is_str) snprintf(val[i], 1160, "\"%s\"", pl->item[i].val); else snprintf(val[i], 1160, "%s", pl->item[i].val);
+    }
+    if (model && model[0]) { key[pl->n] = "model"; snprintf(val[pl->n], 1160, "\"%s\"", model); }
+    Sb out = {0};
+    char hwline[420];
+    snprintf(hwline, sizeof hwline, "# vkllm --auto-write: %s, %.1f GB VRAM, %.1f GB RAM (%s)", hw->has_gpu ? hw->gpu.name : "no GPU",
+             hw->has_gpu ? hw->gpu.vram / 1073741824.0 : 0.0, hw->ram_total / 1073741824.0, pl->tier);
+    int wrote_hw = 0;
+    for (char *ln = old; ln && *ln;) {
+        char *nl = strchr(ln, '\n');
+        size_t len = nl ? (size_t)(nl - ln) : strlen(ln);
+        char *line = (char *)malloc(len + 1); memcpy(line, ln, len); line[len] = 0;
+        if (len && line[len - 1] == '\r') line[--len] = 0;
+        int rep_ = -1;
+        for (int i = 0; i < nit; i++) if (!done[i] && ini_line_key(line, key[i])) { rep_ = i; break; }
+        if (!strncmp(line, "# vkllm --auto-write:", 21)) { sb_add(&out, hwline); sb_add(&out, eol); wrote_hw = 1; }
+        else if (rep_ >= 0) { sb_add(&out, key[rep_]); sb_add(&out, " = "); sb_add(&out, val[rep_]); sb_add(&out, eol); done[rep_] = 1; }
+        else { sb_add(&out, line); sb_add(&out, eol); }
+        free(line);
+        ln = nl ? nl + 1 : NULL;
+    }
+    int first = 1;
+    for (int i = 0; i < nit; i++) {
+        if (done[i]) continue;
+        if (first) { if (!wrote_hw) { if (out.n) sb_add(&out, eol); sb_add(&out, hwline); sb_add(&out, eol); } first = 0; }
+        sb_add(&out, key[i]); sb_add(&out, " = "); sb_add(&out, val[i]); sb_add(&out, eol);
+    }
+    f = fopen_utf8(path, "wb");
+    int ok = f && fwrite(out.s ? out.s : "", 1, out.n, f) == out.n;
+    if (f) fclose(f);
+    free(old); free(out.s); free(val);
+    return ok ? 0 : -1;
+}
+/* Applies the plan to the settings the user did not set. quiet: no listing. */
+static void auto_apply(Settings *s, const AutoPlan *pl, int quiet) {
+    for (int i = 0; i < pl->n; i++) {
+        const AutoItem *it = &pl->item[i];
+        const Opt *o = find_opt(it->key);
+        if (!o) continue;
+        int idx = (int)(o - OPTS);
+        if (g_set[idx]) { if (!quiet) fprintf(stderr, "  %-17s kept as you set it\n", it->key); continue; }
+        set_opt(s, o, it->val);
+        g_set[idx] = 0;
+        if (!quiet) fprintf(stderr, "  %-17s = %s\n", it->key, it->is_str ? (it->val[0] ? it->val : "(none)") : it->val);
+    }
+}
+
 /* ================================================================ main */
 static int attach_image(Vision *vis, const Tokenizer *tok, Toks *p, Images *im, const char *path) {
     (void)tok;
@@ -1606,6 +1696,7 @@ int main(int argc, char **argv) {
     const char *decide_file = NULL; int decide_max_state = 1024, decide_debug = 0;
     const char *imat_out = NULL, *imat_file = NULL; int imat_chunks = 64, imat_window = 256;
     int serve = 0, serve_port = 8080; char serve_host[128] = "127.0.0.1";
+    int auto_flag = 0, auto_write = 0, pull_only = 0, pull_dry = 0; const char *auto_write_path = NULL, *pull_spec = NULL, *pull_dir = NULL;
 
     /* the config file is read first, so find --config before anything else */
     for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--config")) cfg_arg = argv[i + 1];
@@ -1628,6 +1719,7 @@ int main(int argc, char **argv) {
             }
     }
 
+    char ini_model[1024]; snprintf(ini_model, sizeof ini_model, "%s", s.model);   /* what the config file says (--auto-write saves a model given on the command line) */
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
 #define NEXT (i + 1 < argc ? argv[++i] : (fprintf(stderr, "%s needs a value\n", a), exit(1), (char *)0))
@@ -1653,6 +1745,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--serve")) { serve = 1; if (i + 1 < argc && argv[i + 1][0] != '-') parse_hostport(argv[++i], serve_host, sizeof serve_host, &serve_port); }
         else if (!strcmp(a, "--port")) { serve = 1; serve_port = atoi(NEXT); }
         else if (!strcmp(a, "--host")) { serve = 1; snprintf(serve_host, sizeof serve_host, "%s", NEXT); }
+        else if (!strcmp(a, "--auto")) auto_flag = 1;
+        else if (!strcmp(a, "--auto-write")) { auto_write = 1; if (i + 1 < argc && argv[i + 1][0] != '-') auto_write_path = argv[++i]; }
+        else if (!strcmp(a, "--pull")) pull_spec = NEXT;
+        else if (!strcmp(a, "--pull-dir")) pull_dir = NEXT;
+        else if (!strcmp(a, "--pull-only")) pull_only = 1;
+        else if (!strcmp(a, "--pull-dry")) pull_dry = 1;
         else if (!strcmp(a, "--bench-ram")) bench_ram = 1;
         else if (!strcmp(a, "--show-config")) show_cfg = 1;
         else if (!strcmp(a, "--logits-test")) { logits_test = NEXT; logits_out = NEXT; }
@@ -1684,6 +1782,34 @@ int main(int argc, char **argv) {
     }
     if (show_cfg) { show_config(&s, cfg_path); return 0; }
     if (list_gpus) { gpu_list(); return 0; }
+    Hardware hw; int hw_done = 0;
+    if (pull_spec) {   /* download (or find) the model, then go on as if -m had been given */
+        hw_probe(&hw, g_set[(int)(find_opt("gpu_device") - OPTS)] ? s.gpu_device : -1); hw_done = 1;
+        char dirbuf[1000];
+        if (!pull_dir) { const char *e = getenv("VKLLM_MODELS"); snprintf(dirbuf, sizeof dirbuf, "%s", e && e[0] ? e : "models"); pull_dir = dirbuf; }
+        PullOptions po = {pull_spec, pull_dir, pull_dry, auto_flag && auto_wants_draft(&hw)};
+        char pm[1000], pd[1000];
+        if (pull_model(&po, &hw, pm, sizeof pm, pd, sizeof pd)) return 1;
+        if (pull_dry || pull_only) return 0;
+        snprintf(s.model, sizeof s.model, "%s", pm); g_set[(int)(find_opt("model") - OPTS)] = 1;
+        if (pd[0] && !g_set[(int)(find_opt("draft_model") - OPTS)]) { snprintf(s.draft_model, sizeof s.draft_model, "%s", pd); }
+    }
+    if ((auto_flag || auto_write) && !s.model[0]) {   /* no model to tune for: what this PC has and what suits it */
+        if (!hw_done) { hw_probe(&hw, g_set[(int)(find_opt("gpu_device") - OPTS)] ? s.gpu_device : -1); hw_done = 1; }
+        AutoPlan pl; auto_plan(&hw, NULL, NULL, &pl);
+        fprintf(stderr, "vkllm autopilot\n\nThis PC:\n");
+        hw_print(&hw, stderr);
+        fprintf(stderr, "\nSettings for %s:\n", pl.tier);
+        auto_print_plan(&pl, stderr, "  ");
+        fprintf(stderr, "\n");
+        auto_print_models(&hw, stderr);
+        if (auto_write) {
+            const char *ini = auto_write_path ? auto_write_path : cfg_path[0] ? cfg_path : "vkllm.ini";
+            if (write_ini(ini, &pl, &hw, NULL)) { fprintf(stderr, "\ncannot write %s\n", ini); return 1; }
+            fprintf(stderr, "\nwrote %s\n", ini);
+        } else fprintf(stderr, "\nNo model given: add -m FILE (or --pull ...) with --auto to run with these settings, or --auto-write to save them in vkllm.ini.\n");
+        return 0;
+    }
     if (!s.model[0] && !bench_ram) {
         fprintf(stderr, "No model given. Put  model = C:\\path\\to\\file.vklm  in vkllm.ini, or use -m FILE.\n\n");
         usage(); return 1;
@@ -1710,6 +1836,23 @@ int main(int argc, char **argv) {
     if (strcmp(e, "auto") && strcmp(e, "off") && strcmp(e, "on") && strcmp(e, "low") && strcmp(e, "high") && strcmp(e, "xhigh")) {
         fprintf(stderr, "effort must be auto, off, on, low, high or xhigh\n"); return 1;
     }
+    if (auto_flag || auto_write) {   /* the model is known: tune the settings to this PC and this file */
+        if (!hw_done) { hw_probe(&hw, g_set[(int)(find_opt("gpu_device") - OPTS)] ? s.gpu_device : -1); hw_done = 1; }
+        ModelFileInfo fi; int have = model_file_info(s.model, &fi);
+        AutoPlan pl; auto_plan(&hw, have ? &fi : NULL, s.model, &pl);
+        if (auto_write) {
+            fprintf(stderr, "vkllm autopilot\n\nThis PC:\n"); hw_print(&hw, stderr);
+            if (have) fprintf(stderr, "\nModel: %s (%.1f GB%s)\n", s.model, fi.file_bytes / 1e9, fi.experts ? ", mixture of experts" : "");
+            fprintf(stderr, "\nSettings for %s:\n", pl.tier); auto_print_plan(&pl, stderr, "  ");
+            const char *ini = auto_write_path ? auto_write_path : cfg_path[0] ? cfg_path : "vkllm.ini";
+            if (write_ini(ini, &pl, &hw, strcmp(s.model, ini_model) ? s.model : NULL)) { fprintf(stderr, "\ncannot write %s\n", ini); return 1; }
+            fprintf(stderr, "\nwrote %s\n", ini);
+            return 0;
+        }
+        fprintf(stderr, "autopilot: %s, %.0f GB RAM -> %s\n", hw.has_gpu ? hw.gpu.name : "no GPU", hw.ram_total / 1073741824.0, pl.tier);
+        auto_apply(&s, &pl, s.quiet);
+        for (int i = 0; i < pl.nnotes && !s.quiet; i++) fprintf(stderr, "  * %s\n", pl.notes[i]);
+    }
     const char *cpu_err = kernels_cpu_check();
     if (cpu_err) { fprintf(stderr, "error: %s\n", cpu_err); return 1; }
     console_init();
@@ -1718,6 +1861,11 @@ int main(int argc, char **argv) {
     pool_init(s.threads > 0 ? s.threads : cpu_count());
 
     ModelOptions mo; memset(&mo, 0, sizeof mo);
+    if (!strcmp(s.kv_type, "auto")) mo.kv_type = -1;
+    else if (!strcmp(s.kv_type, "f16")) mo.kv_type = 0;
+    else if (!strcmp(s.kv_type, "q8")) mo.kv_type = 1;
+    else if (!strcmp(s.kv_type, "q4")) mo.kv_type = 2;
+    else { fprintf(stderr, "kv_type must be auto, f16, q8 or q4\n"); return 1; }
     mo.ctx_len = s.context; mo.batch = s.batch; mo.engram_direct = !s.engram_cache; mo.preload = s.preload;
     mo.mtp = s.mtp || mtp_out; mo.gpu_layers = s.gpu_layers; mo.gpu_device = s.gpu_device; mo.gpu_experts = s.gpu_experts; mo.gpu_expert_cache = s.gpu_expert_cache;
     /* Two-step scoring only finds the most likely words exactly, which is all that greedy

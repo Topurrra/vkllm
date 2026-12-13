@@ -34,7 +34,7 @@ typedef struct {
     /* per-conversation state */
     float *conv_ring;                         /* DeltaNet: recent inputs of the short convolution, by position */
     float *S, *S_snap;                        /* DeltaNet: nv x dk x dv recurrent memory (+ copies for undo) */
-    uint16_t *kc, *vc;                        /* attention: fp16 key/value cache */
+    uint8_t *kc, *vc;                         /* attention: key/value cache, one row per position and kv head (m->kv_row bytes; see kv_type) */
     float *idx_raw, *idx_comp;                /* indexer: raw keys (ring by position), compressed block keys */
     int *rp;                                  /* RoPE positions of each cache slot (3 ints: t, h, w) */
     int gpu;                                  /* this layer's dense part (attention / DeltaNet / router / shared expert) runs on the GPU */
@@ -128,6 +128,7 @@ struct Model {
     RawFile raw; int engram_direct;
     float *inv_freq;
     int ctx, B, Bcap, nthreads, HCn, W;
+    int kvt, kv_row; double kv_gb, kv_f16_gb; int kv_auto;   /* key/value cache format (KV_F16 / KV_Q8 / KV_Q4), bytes per row, its size at full context, and what f16 would take */
     int pos, slot0;
     int *hist, *rp, *nrp;                     /* token ids, RoPE positions and next text position, per slot */
     int snap_n, spec_base;

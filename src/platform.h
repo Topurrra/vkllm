@@ -4,6 +4,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 
 typedef struct {
     const uint8_t *base;
@@ -34,6 +35,15 @@ int    cpu_has_avx2_fma_f16c(void);   /* x86-64 */
 int    cpu_x86_vnni(void);             /* x86-64: 1 = AVX-VNNI, 2 = AVX512-VNNI (256-bit usable), 0 = none */
 int    cpu_x86_vnni_512(void);
 int    cpu_has_arm_dotprod(void);      /* ARM64: the int8 dot-product instructions (ARMv8.2) */
+/* what --auto looks at */
+uint64_t sys_ram_total(void);          /* physical RAM in bytes (0 = unknown) */
+uint64_t sys_ram_avail(void);          /* RAM programs can use right now (0 = unknown) */
+int    cpu_threads(void);              /* logical processors */
+void   cpu_brand(char *buf, int cap);  /* "13th Gen Intel(R) Core(TM) i9-14900KF"; empty if unknown */
+const char *cpu_isa_name(void);        /* "AVX2 + AVX-VNNI", "NEON + dot product", ... */
+int    fseek64(FILE *f, long long off, int whence);   /* fseek with a 64-bit offset (long is 32 bits on Windows) */
+uint64_t file_size_utf8(const char *path);   /* bytes; 0 if the file does not exist */
+int    make_dirs(const char *path_utf8);     /* mkdir -p; 0 on success */
 
 typedef void (*task_fn)(void *ctx, int task, int thread);
 void pool_init(int nthreads);

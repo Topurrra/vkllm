@@ -98,3 +98,13 @@ void gated_delta_step(float *S, const float *q, const float *k, const float *v,
 float dot_f32_f16(const float *a, const uint16_t *b, int n);
 void  axpy_f16(float *y, float a, const uint16_t *x, int n);
 void  store_f16(uint16_t *dst, const float *src, int n);
+
+/* Key / value cache rows (one row = the hd values of one position and one kv head). kv_type: 0 = f16, 1 = q8, 2 = q4.
+   q8: [hd/32 x f16 scale][hd x int8]; value = scale * q.
+   q4: [hd/32 x (f16 scale, f16 minimum)][hd/2 bytes: element j of a block of 32 is the low nibble of byte j (j < 16) or the
+       high nibble of byte j - 16]; value = scale * nibble + minimum.  hd must be a multiple of 64 for q8 / q4 (the GPU reads whole words). */
+enum { KV_F16 = 0, KV_Q8 = 1, KV_Q4 = 2 };
+int   kv_row_bytes(int type, int hd);
+void  kv_store(int type, uint8_t *row, const float *src, int hd);
+float kv_dot(int type, const float *q, const uint8_t *row, int hd);
+void  kv_axpy(int type, float *y, float a, const uint8_t *row, int hd);

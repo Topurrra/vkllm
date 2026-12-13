@@ -5,6 +5,17 @@
 
 typedef struct Gpu Gpu;
 
+/* What --auto needs to know about a GPU, without opening it. */
+typedef struct {
+    char name[256];
+    int index, count;            /* which device was looked at, how many usable ones there are */
+    int discrete, integrated;    /* a graphics card / a built-in GPU (shares the system RAM) */
+    uint64_t vram;               /* size of the device-local memory heap, bytes */
+    uint64_t budget;             /* what the OS lets this program use now (VK_EXT_memory_budget), 0 = unknown */
+    int coop;                    /* tensor cores (VK_KHR_cooperative_matrix) */
+} GpuInfo;
+int   gpu_probe(int device, GpuInfo *out);  /* 1 if a usable GPU was found (device < 0: the one gpu_open would take) */
+uint64_t gpu_usable_bytes(const Gpu *g);   /* the GPU memory the planner may use (85% of the card, or what the OS lets this program have); 0 = no GPU */
 Gpu  *gpu_open(int device);                 /* NULL if no usable GPU (or no GPU support built in) */
 const char *gpu_name(const Gpu *g);
 /* How many trailing layers to offload (want < 0: as many as fit in GPU memory). */

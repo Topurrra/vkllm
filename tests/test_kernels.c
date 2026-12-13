@@ -218,6 +218,27 @@ int main(void) {
             }
         }
     }
+    /* key / value cache rows: round trip, and dot / axpy against the exact result on the rounded row */
+    for (int type = KV_Q8; type <= KV_Q4; type++)
+        for (int hd = 64; hd <= 512; hd *= 2) {
+            uint8_t row[2048] __attribute__((aligned(16)));
+            float v[512], q[512], rt[512], y[512], y2[512];
+            for (int i = 0; i < hd; i++) { v[i] = frand() * (1.0f + 4.0f * (i / 32 % 3)) + (type == KV_Q4 ? 0.7f : 0.0f); q[i] = frand(); }
+            kv_store(type, row, v, hd);
+            if (kv_row_bytes(type, hd) != (type == KV_Q8 ? hd / 32 * 2 + hd : hd / 32 * 4 + hd / 2)) { printf("FAIL kv_row_bytes\n"); fails++; }
+            float zero[512] = {0}; memcpy(y, zero, sizeof y);
+            kv_axpy(type, y, 1.0f, row, hd);          /* y = the row as read back */
+            memcpy(rt, y, sizeof rt);
+            double e = 0, r = 0, ex = 0;
+            for (int i = 0; i < hd; i++) { e += (double)(rt[i] - v[i]) * (rt[i] - v[i]); r += (double)v[i] * v[i]; ex += q[i] * rt[i]; }
+            double rel = sqrt(e / r), lim = type == KV_Q8 ? 0.01 : 0.12;
+            if (rel > lim) { printf("FAIL kv round trip type %d hd %d: relative error %.4f\n", type, hd, rel); fails++; }
+            check(type == KV_Q8 ? "kv_dot q8" : "kv_dot q4", kv_dot(type, q, row, hd), ex, 1e-4);
+            for (int i = 0; i < hd; i++) y2[i] = 0.5f * rt[i] + 0.25f;
+            for (int i = 0; i < hd; i++) y[i] = 0.25f;
+            kv_axpy(type, y, 0.5f, row, hd);
+            for (int i = 0; i < hd; i++) check("kv_axpy", y[i], y2[i], 1e-4);
+        }
     if (fails) printf("%d kernel checks FAILED (%s)\n", fails, kernels_isa());
     else printf("all kernel checks passed (%s)\n", kernels_isa());
     return fails != 0;

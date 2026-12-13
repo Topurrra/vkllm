@@ -491,6 +491,19 @@ Tools *tools_load(const ToolsOptions *o) {
     return T;
 }
 
+Tools *tools_from_defs(const cJSON *defs) {
+    Tools *T = (Tools *)calloc(1, sizeof *T);
+    T->quiet = 1;
+    for (const cJSON *d = cJSON_IsArray(defs) ? defs->child : NULL; d; d = d->next) {
+        const cJSON *nm = cJSON_GetObjectItemCaseSensitive(d, "name"), *ds = cJSON_GetObjectItemCaseSensitive(d, "description");
+        const cJSON *sc = cJSON_GetObjectItemCaseSensitive(d, "parameters");
+        if (!sc) sc = cJSON_GetObjectItemCaseSensitive(d, "input_schema");
+        if (!cJSON_IsString(nm)) continue;
+        add_tool(T, nm->valuestring, cJSON_IsString(ds) ? ds->valuestring : "", sc ? cJSON_Duplicate(sc, 1) : cJSON_CreateObject(), -1, -1, "tool");
+    }
+    return T;
+}
+
 void tools_free(Tools *T) {
     if (!T) return;
     while (T->n) drop_tool(T, T->n - 1);

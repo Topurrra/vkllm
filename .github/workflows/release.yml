@@ -77,8 +77,8 @@ jobs:
           gcc -O3 -mavx2 -mfma -mf16c -std=c11 -static -Isrc -Isrc/third_party \
             -o vkllm-windows-x64.exe \
             src/main.c src/model.c src/kernels.c src/kernels_x86.c src/kernels_arm.c \
-            src/tokenizer.c src/platform.c src/vision.c src/tools.c \
-            src/third_party/cJSON.c src/gpu_vk.c
+            src/tokenizer.c src/platform.c src/vision.c src/tools.c src/server.c \
+            src/third_party/cJSON.c src/gpu_vk.c -lws2_32
           ./vkllm-windows-x64.exe --show-config
 
       - uses: actions/upload-artifact@v4

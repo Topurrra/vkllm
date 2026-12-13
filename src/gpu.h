@@ -17,6 +17,12 @@ void  gpu_run_layers(Gpu *g, Model *m, int first, int last, int T);
 void  gpu_restore_state(Gpu *g, int layer, int snap);      /* undo for speculative decoding */
 void  gpu_reset(Gpu *g);
 void  gpu_close(Gpu *g);
+/* Conversation state of one layer on the GPU, for snapshots: wr = 1 copies the first `pos` positions' KV cache / the convolution
+   ring and the recurrent state out through io(ud, buf, n, 1), wr = 0 reads them back through io(ud, buf, n, 0). Returns 0 on
+   success. gpu_state_done after the last layer of a restore. */
+typedef int (*gpu_io_fn)(void *ud, void *buf, size_t n, int wr);
+int   gpu_state_layer(Gpu *g, Model *m, int layer, int wr, int pos, gpu_io_fn io, void *ud);
+void  gpu_state_done(Gpu *g);
 /* Inkling-2: all layer visits on the GPU (see the end of gpu_vk.c). setup returns 0 on success. */
 int   gpu_ink_setup(Gpu *g, Model *m, int want_cache_mb);
 void  gpu_ink_forward(Gpu *g, Model *m, int T, const float *cur0, const float *tau, int rows, int stop_after, float *out);

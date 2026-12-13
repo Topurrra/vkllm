@@ -5,7 +5,7 @@ rem    (x64, or ARM64 on a Snapdragon laptop) and run build.bat
 rem  - With GCC/Clang (w64devkit, MSYS2, llvm-mingw): make sure it is on PATH and run build.bat
 rem Nothing extra is needed for GPU support: the Vulkan driver is loaded when the program runs.
 cd /d "%~dp0"
-set SRC=src\main.c src\model.c src\kernels.c src\kernels_x86.c src\kernels_arm.c src\tokenizer.c src\platform.c src\vision.c src\tools.c src\third_party\cJSON.c src\gpu_vk.c
+set SRC=src\main.c src\model.c src\kernels.c src\kernels_x86.c src\kernels_arm.c src\tokenizer.c src\platform.c src\vision.c src\tools.c src\server.c src\third_party\cJSON.c src\gpu_vk.c
 set ARM=0
 if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set ARM=1
 if /i "%VSCMD_ARG_TGT_ARCH%"=="arm64" set ARM=1
@@ -15,7 +15,7 @@ if %ARM%==1 (
     where clang >nul 2>nul
     if not errorlevel 1 (
         echo Building for ARM64 with clang...
-        clang -O3 -march=armv8.2-a+dotprod -std=c11 -D_CRT_SECURE_NO_WARNINGS -Isrc -Isrc\third_party -o vkllm.exe %SRC%
+        clang -O3 -march=armv8.2-a+dotprod -std=c11 -D_CRT_SECURE_NO_WARNINGS -Isrc -Isrc\third_party -o vkllm.exe %SRC% -lws2_32
         goto done
     )
 )
@@ -23,9 +23,9 @@ where cl >nul 2>nul
 if %errorlevel%==0 (
     echo Building with Visual Studio ^(cl^)...
     if %ARM%==1 (
-        cl /nologo /O2 /std:c11 /D_CRT_SECURE_NO_WARNINGS /Isrc /Isrc\third_party /Fe:vkllm.exe %SRC%
+        cl /nologo /O2 /std:c11 /D_CRT_SECURE_NO_WARNINGS /Isrc /Isrc\third_party /Fe:vkllm.exe %SRC% ws2_32.lib
     ) else (
-        cl /nologo /O2 /arch:AVX2 /std:c11 /D_CRT_SECURE_NO_WARNINGS /Isrc /Isrc\third_party /Fe:vkllm.exe %SRC%
+        cl /nologo /O2 /arch:AVX2 /std:c11 /D_CRT_SECURE_NO_WARNINGS /Isrc /Isrc\third_party /Fe:vkllm.exe %SRC% ws2_32.lib
     )
     goto done
 )
@@ -33,9 +33,9 @@ where gcc >nul 2>nul
 if %errorlevel%==0 (
     echo Building with GCC...
     if %ARM%==1 (
-        gcc -O3 -march=armv8.2-a+dotprod -std=c11 -static -Isrc -Isrc\third_party -o vkllm.exe %SRC%
+        gcc -O3 -march=armv8.2-a+dotprod -std=c11 -static -Isrc -Isrc\third_party -o vkllm.exe %SRC% -lws2_32
     ) else (
-        gcc -O3 -mavx2 -mfma -mf16c -std=c11 -static -Isrc -Isrc\third_party -o vkllm.exe %SRC%
+        gcc -O3 -mavx2 -mfma -mf16c -std=c11 -static -Isrc -Isrc\third_party -o vkllm.exe %SRC% -lws2_32
     )
     goto done
 )

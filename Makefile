@@ -19,7 +19,7 @@ ifeq ($(shell uname -s),Darwin)
 endif
 
 SRC = src/main.c src/model.c src/kernels.c src/kernels_x86.c src/kernels_arm.c src/tokenizer.c \
-      src/platform.c src/vision.c src/tools.c src/third_party/cJSON.c
+      src/platform.c src/vision.c src/tools.c src/server.c src/third_party/cJSON.c
 ifeq ($(GPU),1)
   SRC += src/gpu_vk.c
 else
@@ -28,7 +28,7 @@ endif
 
 ifeq ($(OS),Windows_NT)
   EXE = vkllm.exe
-  LIBS =
+  LIBS = -lws2_32
 else
   EXE = vkllm
   LIBS = -lm -lpthread -ldl

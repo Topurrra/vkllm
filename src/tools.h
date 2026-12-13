@@ -20,6 +20,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "cJSON.h"
 typedef struct Tools Tools;
 
 typedef struct {
@@ -31,6 +32,10 @@ typedef struct {
 } ToolsOptions;
 
 Tools *tools_load(const ToolsOptions *o);   /* NULL on error (the reason is printed) */
+/* Tools defined by an API client (the server): an array of {"name", "description", "parameters" (or "input_schema")}. They are
+   only described to the model and parsed from its answer (tools_prompt / tools_json / tools_parse, the call filter); the
+   client runs them, tools_run does not work on them. */
+Tools *tools_from_defs(const cJSON *defs);
 void   tools_free(Tools *t);
 int    tools_count(const Tools *t);
 const char *tools_name(const Tools *t, int i);

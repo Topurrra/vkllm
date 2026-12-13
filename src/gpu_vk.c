@@ -958,6 +958,49 @@ void gpu_restore_state(Gpu *g, int layer, int snap) {
     if (g->nrestore < MAX_LAYERS) { g->restore[g->nrestore].layer = layer; g->restore[g->nrestore].snap = snap; g->nrestore++; }
 }
 
+/* Snapshots of the conversation (see gpu.h): device buffers <-> a host-visible staging buffer <-> io() */
+static int state_region(Gpu *g, GLayer *G, Buf *tb, Addr a, size_t n, int wr, gpu_io_fn io, void *ud) {
+    if (!n) return 0;
+    VkBufferCopy c = {0, 0, n};
+    if (wr) {
+        c.srcOffset = a - G->sbuf.addr;
+        cmd_begin(g); vkCmdCopyBuffer(g->cmd, G->sbuf.buf, tb->buf, 1, &c);
+        if (cmd_submit_wait(g)) return -1;
+        return io(ud, tb->map, n, 1);
+    }
+    if (io(ud, tb->map, n, 0)) return -1;
+    c.dstOffset = a - G->sbuf.addr;
+    cmd_begin(g); vkCmdCopyBuffer(g->cmd, tb->buf, G->sbuf.buf, 1, &c);
+    return cmd_submit_wait(g);
+}
+int gpu_state_layer(Gpu *g, Model *m, int l, int wr, int pos, gpu_io_fn io, void *ud) {
+    GLayer *G = &g->L[l]; const Layer *L = &m->layers[l];
+    if (!G->on) return -1;
+    int nk = m->c[C_LIN_NK], nvh = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV], CD = 2 * nk * dk + nvh * dv;
+    size_t kv = (size_t)m->c[C_KV_HEADS] * m->c[C_HEAD_DIM], id = (size_t)m->c[C_IDX_DIM];
+    struct { Addr a; size_t n; } r[4]; int nr = 0;
+    if (L->full) {
+        r[nr].a = G->kc; r[nr++].n = (size_t)pos * kv * 2;
+        r[nr].a = G->vc; r[nr++].n = (size_t)pos * kv * 2;
+        if (L->has_idx) {
+            r[nr].a = G->iraw; r[nr++].n = (size_t)idx_slots_g(m) * id * 4;
+            r[nr].a = G->icomp; r[nr++].n = ((size_t)pos / m->c[C_IDX_RATIO] + 1) * id * 4;
+        }
+    } else {
+        r[nr].a = G->ring; r[nr++].n = (size_t)conv_slots_g(m) * CD * 4;
+        r[nr].a = G->S; r[nr++].n = (size_t)nvh * dk * dv * 4;
+    }
+    size_t mx = 0;
+    for (int i = 0; i < nr; i++) if (r[i].n > mx) mx = r[i].n;
+    Buf tb;
+    if (buf_create(g, &tb, mx ? mx : 256, 1)) return -1;
+    int bad = 0;
+    for (int i = 0; i < nr && !bad; i++) bad = state_region(g, G, &tb, r[i].a, r[i].n, wr, io, ud);
+    buf_free(g, &tb);
+    return bad ? -1 : 0;
+}
+void gpu_state_done(Gpu *g) { if (g) { g->reset_pending = 0; g->nrestore = 0; } }
+
 /* ------------------------------------------------------------------ recording a step */
 typedef struct { Addr w, sc, x, y, idx, m; int32_t type, rows, cols, T, xs, ys, xdiv, pad; } PcMM;
 typedef struct { Addr x, y, w; int32_t n, xs, ys, xg, yg, wg, one_plus, pad; float eps; } PcNorm;

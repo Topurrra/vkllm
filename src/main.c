@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "server.h"
 
 /* ================================================================ settings */
 typedef struct {
@@ -194,6 +195,8 @@ static void usage(void) {
         "  --gpu N         run N layers on the GPU (-1 = as many as fit; setting: gpu_layers)\n"
         "  --list-gpus     show the GPUs the program can use\n"
         "  --gpu-check     compare GPU results with the CPU\n"
+        "  --serve [HOST:PORT]  local HTTP server (OpenAI /v1/chat/completions, Anthropic /v1/messages, JEV /v1/decide); default 127.0.0.1:8080\n"
+        "  --port N / --host ADDR   same as --serve with the port / address\n"
         "  --bench-ram     measure how fast this computer reads RAM (the speed limit for writing)\n"
         "  --profile       after each answer, show where the time went\n"
         "  --decide FILE   JEV decision model: answer the typed questions in FILE.json (- = stdin) in one pass each and print\n"
@@ -486,6 +489,14 @@ static void show_token(const Tokenizer *tok, int id, int *thinking) {
     if (id == SP.tc_end && !*thinking) out_write(RESET, strlen(RESET));
 }
 
+/* The server (see the end of this file) takes over the words of an answer instead of the console. */
+typedef struct { void (*tok)(void *u, int id); int (*stop)(void *u); void *u; } GenHook;
+static GenHook *g_hook;
+static struct { double prefill_s, decode_s; int n_gen; } g_gt;   /* timings of the last generate() */
+static void emit_token(const Tokenizer *tok, int id, int *thinking) {
+    if (g_hook) g_hook->tok(g_hook->u, id); else show_token(tok, id, thinking);
+}
+
 /* Feeds the prompt (text and pictures) to the model. */
 static int feed_prompt(Model *m, Toks *p, const Images *im, int D, float *logits) {
     if (!im->n) return model_forward(m, p->v, p->n, logits, 0);
@@ -526,7 +537,7 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
     if (feed_prompt(m, prompt, im, model_cfg(m, C_HIDDEN), logits)) { fprintf(stderr, "forward failed\n"); return -1; }
     double t1 = now_sec();
     int n_gen = 0, stop = 0;
-    if (thinking) out_write(GRAY, strlen(GRAY));
+    if (thinking && !g_hook) out_write(GRAY, strlen(GRAY));
     Dist *d = (Dist *)malloc(sizeof(Dist));
     uint8_t *seen = (uint8_t *)calloc(V, 1);   /* tokens already in this answer */
     if (cs) cs_start(cs, thinking);
@@ -550,8 +561,8 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
     else if (use_mtp && !is_stop(tok_id)) nd = model_mtp_draft(m, tok_id, K, drafts);
     for (;;) {
         if (is_stop(tok_id)) { stop = tok_id; break; }
-        if (ctrlc_pressed()) { fprintf(stderr, "\n[stopped]"); break; }
-        show_token(tok, tok_id, &thinking);
+        if (g_hook ? g_hook->stop(g_hook->u) : ctrlc_pressed()) { if (!g_hook) fprintf(stderr, "\n[stopped]"); break; }
+        emit_token(tok, tok_id, &thinking);
         cs_feed(cs, tok, tok_id);
         seen[tok_id] = 1;
         n_gen++;
@@ -586,7 +597,7 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
         st->drafted += nd; st->accepted += a; st->steps++;
         /* show the accepted guesses (respecting the length limit) */
         for (int j = 0; j < a; j++) {
-            show_token(tok, drafts[j], &thinking);
+            emit_token(tok, drafts[j], &thinking);
             n_gen++;
         }
         nd = use_df ? model_dflash_accept(m, a, next, is_stop(next) ? 0 : K, drafts)
@@ -596,10 +607,11 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
     ctrlc_set_writing(0);
     free(d); free(vl); free(seen);
     if (cs && cs->in_call) { if (stop) cs_end(cs); else cs->in_call = 0; }   /* a bare call ends with the answer */
-    if (thinking || (cs && cs->ncalls)) out_write(RESET, strlen(RESET));
-    out_write("\n", 1);
+    if (!g_hook && (thinking || (cs && cs->ncalls))) out_write(RESET, strlen(RESET));
+    if (!g_hook) out_write("\n", 1);
     double t2 = now_sec();
-    if (!s->quiet) {
+    g_gt.prefill_s = t1 - t0; g_gt.decode_s = t2 - t1; g_gt.n_gen = n_gen;
+    if (!s->quiet && !g_hook) {
         char extra[96] = "";
         if ((use_mtp || use_df) && st->drafted)
             snprintf(extra, sizeof extra, " | draft layer: %.0f%% of guesses right", 100.0 * st->accepted / st->drafted);
@@ -946,6 +958,19 @@ static void jev_walk(Decide *d, const cJSON *node, const cJSON *state, int depth
     } else { cJSON_AddItemToArray(d->results, jev_fail(d, NULL, "expected a JSON object or array")); d->index++; }
 }
 
+/* The same work as run_decide on an already parsed body (the server's /v1/decide): the JSON text that --decide prints. */
+static char *decide_json(Model *m, const Settings *s, const cJSON *root, int max_state, int debug, int *errors) {
+    Decide d; memset(&d, 0, sizeof d);
+    d.m = m; d.s = s; d.max_state = max_state; d.debug = debug; d.ctx = model_ctx(m); d.results = cJSON_CreateArray();
+    jev_walk(&d, root, NULL, 0);
+    cJSON *out = cJSON_CreateObject();
+    cJSON_AddItemToObject(out, "results", d.results);
+    char *js = cJSON_Print(out);
+    cJSON_Delete(out);
+    free(d.t.v); free(d.piece.v);
+    if (errors) *errors = d.errors;
+    return js;
+}
 static int run_decide(Model *m, const Settings *s, const char *path, int max_state, int debug) {
     if (!model_jev_available(m)) {
         fprintf(stderr, "error: this model file has no JEV decision head. Convert a JEV model (a folder with head.safetensors and\n"
@@ -994,8 +1019,8 @@ static void assistant_start(Toks *p, const Tokenizer *tok, int family, int think
 /* The tool answers as the model's own encoder writes them. Qwen3.5: one user turn with a
    <tool_response> block per call. Qwen4: each answer is its own "tool" turn, in the order of
    the calls. The answers stay plain text (a tool cannot fake the template's words). */
-static void add_tool_results(Toks *p, const Tokenizer *tok, char **res, int n, int family) {
-    turn_end(p, tok);
+static void tool_results_tokens(Toks *p, const Tokenizer *tok, char **res, int n, int family, int close_prev) {
+    if (close_prev) turn_end(p, tok);
     if (family == FAMILY_QWEN4) {
         for (int i = 0; i < n; i++) {
             turn_start(p, tok, "tool");
@@ -1018,6 +1043,7 @@ static void add_tool_results(Toks *p, const Tokenizer *tok, char **res, int n, i
     }
     tk_push(p, SP.im_end); tk_text(p, tok, "\n");
 }
+static void add_tool_results(Toks *p, const Tokenizer *tok, char **res, int n, int family) { tool_results_tokens(p, tok, res, n, family, 1); }
 static char *tools_system_text(Tools *tools, const char *system) {
     char *tp = tools_prompt(tools);
     const char *a = system; while (*a == ' ' || *a == '\t' || *a == '\n' || *a == '\r') a++;
@@ -1166,6 +1192,383 @@ static void tool_round(const Settings *s, Tools *tools, CallState *cs, Toks *p, 
     for (int i = 0; i < cs->ncalls; i++) free(res[i]);
 }
 
+/* ================================================================ server engine (--serve)
+   server.c turns HTTP requests into a ChatRequest; this part renders the conversation into tokens with the model's chat template,
+   reuses what the model has already read (prefix cache), generates, and splits the words into thinking, answer and tool calls. */
+#define SRV_SPANS 32
+typedef struct { char *key; int *tok; int n; } Span;
+typedef struct {
+    Model *m; Settings base; int family, tools_ok, ink, decide_max_state;
+    char effort_default[16];
+    float *logits; SpecStats st;
+    int *live; int nlive, caplive;                       /* the tokens the model has read (its state is exactly these) */
+    ModelSnap *ckpt; int *ckpt_tok; int ckpt_n;          /* a snapshot after the system prompt / tool descriptions */
+    Span spans[SRV_SPANS]; int span_next;                /* what the model wrote for earlier answers (see srv_key) */
+    long served;
+} Srv;
+
+static void sb_addn(Sb *b, const char *s, size_t n) {
+    if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2; b->s = (char *)realloc(b->s, b->cap); }
+    memcpy(b->s + b->n, s, n); b->n += n; b->s[b->n] = 0;
+}
+static int srv_ws(int c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+/* An answer is remembered by its text and calls, as a client sends it back in the next request. When that comes, the tokens the model
+   really wrote (with its thinking) are used instead of rendering the text again: then the conversation so far is exactly what the
+   model has read, and only the new turn has to be read. */
+static char *srv_key(const char *content, const cJSON *calls) {
+    Sb k = {0};
+    const char *a = content ? content : "";
+    while (srv_ws((unsigned char)*a)) a++;
+    size_t n = strlen(a);
+    while (n && srv_ws((unsigned char)a[n - 1])) n--;
+    sb_addn(&k, a, n);
+    for (const cJSON *c = cJSON_IsArray(calls) ? calls->child : NULL; c; c = c->next) {
+        const cJSON *nm = cJSON_GetObjectItemCaseSensitive(c, "name"), *ar = cJSON_GetObjectItemCaseSensitive(c, "arguments");
+        sb_addn(&k, "\x01", 1);
+        if (cJSON_IsString(nm)) sb_add(&k, nm->valuestring);
+        sb_addn(&k, "\x02", 1);
+        cJSON *j = cJSON_IsString(ar) ? cJSON_Parse(ar->valuestring) : NULL;
+        char *p = j ? cJSON_PrintUnformatted(j) : NULL;
+        sb_add(&k, p ? p : cJSON_IsString(ar) ? ar->valuestring : "");
+        free(p); cJSON_Delete(j);
+    }
+    if (!k.s) sb_add(&k, "");
+    return k.s;
+}
+static const Span *srv_find_span(const Srv *S, const char *key) {
+    for (int i = 0; i < SRV_SPANS; i++) if (S->spans[i].key && !strcmp(S->spans[i].key, key)) return &S->spans[i];
+    return NULL;
+}
+static void srv_remember(Srv *S, char *key, const int *tok, int n) {   /* takes the key */
+    Span *sp = &S->spans[S->span_next];
+    for (int i = 0; i < SRV_SPANS; i++) if (S->spans[i].key && !strcmp(S->spans[i].key, key)) sp = &S->spans[i];   /* same answer again: replace */
+    if (sp == &S->spans[S->span_next]) S->span_next = (S->span_next + 1) % SRV_SPANS;
+    free(sp->key); free(sp->tok);
+    sp->key = key; sp->tok = (int *)malloc(sizeof(int) * (size_t)(n ? n : 1)); memcpy(sp->tok, tok, sizeof(int) * (size_t)n); sp->n = n;
+}
+
+/* The conversation as the model's chat template writes it. sys_end: the end of the system prompt (and tool descriptions), base_end: the end
+   of the last message (the answer starts after it). 0 on success. */
+static int srv_render(Srv *S, const ChatRequest *rq, Tools *tl, int thinking_on, const char *effort_msg, Toks *P, int *sys_end, int *base_end,
+                      char *err, size_t errn) {
+    const Tokenizer *tok = model_tokenizer(S->m);
+    int nmsg = cJSON_GetArraySize(rq->messages), nuser = 0;
+    Sb sys = {0};
+    for (int i = 0; i < nmsg; i++) {
+        const cJSON *msg = cJSON_GetArrayItem(rq->messages, i), *r = cJSON_GetObjectItemCaseSensitive(msg, "role"), *c = cJSON_GetObjectItemCaseSensitive(msg, "content");
+        if (cJSON_IsString(r) && !strcmp(r->valuestring, "system") && cJSON_IsString(c) && c->valuestring[0]) {
+            if (sys.n) sb_add(&sys, "\n\n");
+            sb_add(&sys, c->valuestring);
+        }
+    }
+    const char *system = sys.s ? sys.s : "";
+    if (tl) tools_system_tokens(P, tok, tl, system, S->family, effort_msg); else chat_start(P, tok, S->family, system, effort_msg);
+    *sys_end = P->n;
+    for (int i = 0; i < nmsg; i++) {
+        const cJSON *msg = cJSON_GetArrayItem(rq->messages, i);
+        const cJSON *jr = cJSON_GetObjectItemCaseSensitive(msg, "role"), *jc = cJSON_GetObjectItemCaseSensitive(msg, "content");
+        const char *role = cJSON_IsString(jr) ? jr->valuestring : "", *content = cJSON_IsString(jc) ? jc->valuestring : "";
+        if (!strcmp(role, "system")) continue;
+        if (!strcmp(role, "user")) {
+            turn_start(P, tok, "user"); tk_text(P, tok, content); turn_end(P, tok); nuser++;
+        } else if (!strcmp(role, "assistant")) {
+            const cJSON *calls = cJSON_GetObjectItemCaseSensitive(msg, "tool_calls");
+            int nc = cJSON_IsArray(calls) ? cJSON_GetArraySize(calls) : 0;
+            if (nc && SP.tc < 0) { snprintf(err, errn, "this model cannot write tool calls"); free(sys.s); return -1; }
+            char *key = srv_key(content, calls);
+            const Span *sp = srv_find_span(S, key);
+            if (sp) { for (int k = 0; k < sp->n; k++) tk_push(P, sp->tok[k]); turn_end(P, tok); }
+            else {
+                assistant_start(P, tok, S->family, 0);
+                const char *a = content; while (srv_ws((unsigned char)*a)) a++;
+                size_t n = strlen(a); while (n && srv_ws((unsigned char)a[n - 1])) n--;
+                tk_text_n(P, tok, a, n);
+                for (int k = 0; k < nc; k++) {
+                    const cJSON *c = cJSON_GetArrayItem(calls, k), *nm = cJSON_GetObjectItemCaseSensitive(c, "name"), *ar = cJSON_GetObjectItemCaseSensitive(c, "arguments");
+                    cJSON *args = cJSON_IsString(ar) ? cJSON_Parse(ar->valuestring) : NULL;
+                    tk_text(P, tok, k ? "\n" : n ? "\n\n" : "");
+                    tk_push(P, SP.tc);
+                    Sb t = {0};
+                    sb_add(&t, "\n<function="); sb_add(&t, cJSON_IsString(nm) ? nm->valuestring : ""); sb_add(&t, ">\n");
+                    for (const cJSON *p = cJSON_IsObject(args) ? args->child : NULL; p; p = p->next) {
+                        sb_add(&t, "<parameter="); sb_add(&t, p->string ? p->string : ""); sb_add(&t, ">\n");
+                        if (cJSON_IsString(p)) sb_add(&t, p->valuestring);
+                        else { char *js = cJSON_PrintUnformatted(p); sb_add(&t, js); free(js); }
+                        sb_add(&t, "\n</parameter>\n");
+                    }
+                    sb_add(&t, "</function>\n");
+                    tk_text(P, tok, t.s); free(t.s); cJSON_Delete(args);
+                    tk_push(P, SP.tc_end);
+                }
+                turn_end(P, tok);
+            }
+            free(key);
+        } else if (!strcmp(role, "tool")) {
+            int j = i; char **res = NULL; int nr = 0;
+            for (; j < nmsg; j++) {
+                const cJSON *mj = cJSON_GetArrayItem(rq->messages, j), *rj = cJSON_GetObjectItemCaseSensitive(mj, "role"), *cj = cJSON_GetObjectItemCaseSensitive(mj, "content");
+                if (!cJSON_IsString(rj) || strcmp(rj->valuestring, "tool")) break;
+                res = (char **)realloc(res, sizeof(char *) * (size_t)(nr + 1));
+                res[nr++] = str_dup(cJSON_IsString(cj) ? cj->valuestring : "");
+            }
+            if (SP.tr < 0 && S->family != FAMILY_QWEN4) { snprintf(err, errn, "this model has no tool results"); free(sys.s); return -1; }
+            tool_results_tokens(P, tok, res, nr, S->family, 0);
+            for (int k = 0; k < nr; k++) free(res[k]);
+            free(res);
+            i = j - 1; nuser++;
+        } else { snprintf(err, errn, "unknown message role '%s'", role); free(sys.s); return -1; }
+    }
+    free(sys.s);
+    if (!nuser) { snprintf(err, errn, "the conversation has no user message"); return -1; }
+    *base_end = P->n;
+    assistant_start(P, tok, S->family, thinking_on);
+    return 0;
+}
+
+static int srv_lcp(const int *a, int na, const int *b, int nb) {
+    int n = na < nb ? na : nb, i = 0;
+    while (i < n && a[i] == b[i]) i++;
+    return i;
+}
+static void srv_set_live(Srv *S, const int *a, int n) {
+    if (n > S->caplive) { S->caplive = n + 4096; S->live = (int *)realloc(S->live, sizeof(int) * (size_t)S->caplive); }
+    memmove(S->live, a, sizeof(int) * (size_t)n); S->nlive = n;
+}
+/* How much of the prompt P the model has already read, after undoing whatever of its state does not belong to P. */
+static int srv_prepare(Srv *S, const Toks *P) {
+    Model *m = S->m;
+    if (model_pos(m) != S->nlive) { model_reset(m); S->nlive = 0; }
+    int L = srv_lcp(S->live, S->nlive, P->v, P->n);
+    if (L > P->n - 1) L = P->n - 1;                      /* the last token is always read again (it gives the first word's scores) */
+    if (L < 0) L = 0;
+    if (L == S->nlive) return L;                          /* the conversation continues: nothing to undo */
+    if (L > 0 && model_truncatable(m) && !model_truncate(m, L)) { S->nlive = L; return L; }   /* a plain KV cache: cut it */
+    if (S->ckpt && S->ckpt_n <= L && srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n && !model_snap_restore(m, S->ckpt)) {   /* back to the system prompt */
+        srv_set_live(S, S->ckpt_tok, S->ckpt_n);
+        return S->ckpt_n;
+    }
+    model_reset(m); S->nlive = 0;
+    return 0;
+}
+
+/* ---- the answer on its way out: thinking / answer / tool call, UTF-8 pieces, stop sequences */
+typedef struct {
+    const Tokenizer *tok; const ChatSink *sk; const char (*stop)[64]; int nstop;
+    int mode, stopped, started_text, started_reason;     /* mode: 0 thinking, 1 answer, 2 inside a tool call */
+    double t_first;
+    uint8_t pend[16]; size_t npend;                      /* the start of a character whose end has not come yet */
+    char *hold; size_t nhold, caph;                      /* answer text that might be the start of a stop sequence */
+    int *gen; int ngen, capg;
+    Sb text;                                             /* what the client got as the answer */
+} Stream;
+static size_t utf8_whole(const uint8_t *b, size_t n) {   /* how many leading bytes end on a character boundary */
+    for (size_t back = 1; back <= 4 && back <= n; back++) {
+        uint8_t c = b[n - back];
+        if ((c & 0xC0) == 0x80) continue;
+        size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        return back >= need ? n : n - back;
+    }
+    return n;
+}
+static void st_answer(Stream *x, const char *s, size_t n) {
+    if (!n) return;
+    if (!x->started_text) { while (n && srv_ws((unsigned char)*s)) { s++; n--; } if (!n) return; x->started_text = 1; }
+    sb_addn(&x->text, s, n);
+    x->sk->text(x->sk->u, s, n);
+}
+static void st_text(Stream *x, const char *s, size_t n) {   /* answer text through the stop-sequence filter */
+    if (!x->nstop) { st_answer(x, s, n); return; }
+    if (x->nhold + n + 1 > x->caph) { x->caph = (x->nhold + n + 1) * 2; x->hold = (char *)realloc(x->hold, x->caph); }
+    memcpy(x->hold + x->nhold, s, n); x->nhold += n; x->hold[x->nhold] = 0;
+    size_t cut = x->nhold; int hit = 0, maxl = 0;
+    for (int i = 0; i < x->nstop; i++) {
+        const char *f = strstr(x->hold, x->stop[i]);
+        if (f && (size_t)(f - x->hold) < cut) { cut = (size_t)(f - x->hold); hit = 1; }
+        int l = (int)strlen(x->stop[i]); if (l > maxl) maxl = l;
+    }
+    if (hit) { st_answer(x, x->hold, cut); x->nhold = 0; x->stopped = 1; return; }
+    size_t keep = 0;
+    for (size_t l = x->nhold < (size_t)maxl - 1 ? x->nhold : (size_t)maxl - 1; l > 0 && !keep; l--)
+        for (int i = 0; i < x->nstop; i++) if (!strncmp(x->hold + x->nhold - l, x->stop[i], l)) { keep = l; break; }
+    st_answer(x, x->hold, x->nhold - keep);
+    memmove(x->hold, x->hold + x->nhold - keep, keep); x->nhold = keep;
+}
+static void st_route(Stream *x, const char *s, size_t n) {
+    if (x->mode == 0) {
+        if (!x->started_reason) { while (n && srv_ws((unsigned char)*s)) { s++; n--; } if (!n) return; x->started_reason = 1; }
+        if (x->sk->reasoning) x->sk->reasoning(x->sk->u, s, n);
+    } else if (x->mode == 1) st_text(x, s, n);
+}
+static void st_flush(Stream *x, int drop_partial) {
+    if (x->npend && !drop_partial) { st_route(x, (const char *)x->pend, x->npend); }
+    x->npend = 0;
+}
+static void st_end(Stream *x) {
+    st_flush(x, 1);
+    if (x->nhold && !x->stopped) { st_answer(x, x->hold, x->nhold); }
+    x->nhold = 0;
+}
+static void srv_tok(void *u, int id) {
+    Stream *x = (Stream *)u;
+    if (x->ngen == x->capg) { x->capg = x->capg ? x->capg * 2 : 256; x->gen = (int *)realloc(x->gen, sizeof(int) * (size_t)x->capg); }
+    x->gen[x->ngen++] = id;
+    if (x->t_first < 0) x->t_first = now_sec();
+    if (id == SP.think && id >= 0) { st_flush(x, 1); x->mode = 0; return; }
+    if (id == SP.think_end && id >= 0) { st_flush(x, 1); x->mode = 1; return; }
+    if (id == SP.tc && id >= 0) { st_flush(x, 1); x->mode = 2; return; }
+    if (id == SP.tc_end && id >= 0) { x->mode = 1; return; }
+    if (id >= SP.added0 || x->mode == 2) return;
+    int len; const uint8_t *b = tok_bytes(x->tok, id, &len);
+    if (len <= 0) return;
+    if (x->npend + (size_t)len > sizeof x->pend) { st_flush(x, 0); }
+    if ((size_t)len > sizeof x->pend) { st_route(x, (const char *)b, (size_t)len); return; }
+    memcpy(x->pend + x->npend, b, (size_t)len); x->npend += (size_t)len;
+    size_t whole = utf8_whole(x->pend, x->npend);
+    if (whole) { st_route(x, (const char *)x->pend, whole); memmove(x->pend, x->pend + whole, x->npend - whole); x->npend -= whole; }
+}
+static int srv_stop(void *u) { Stream *x = (Stream *)u; return x->stopped || (x->sk->alive && !x->sk->alive(x->sk->u)); }
+
+static void srv_effort(Srv *S, const ChatRequest *rq, int *thinking_on, char *msg, size_t n) {
+    const char *e = rq->effort[0] ? rq->effort : S->effort_default;
+    int off = !strcmp(e, "off") || !strcmp(e, "none") || !strcmp(e, "minimal");
+    *thinking_on = !off && !g_ink;
+    snprintf(msg, n, "Reasoning effort is set to %s.", !strcmp(e, "on") || !strcmp(e, "medium") ? "high" : off ? "off" : e);
+}
+static int srv_tools_ok(Srv *S, const ChatRequest *rq, ChatResult *res) {
+    if (!rq->tools || !cJSON_GetArraySize(rq->tools)) return 1;
+    if (S->tools_ok) return 1;
+    res->status = 400; snprintf(res->error, sizeof res->error, "this model does not use the Qwen3.5 / Qwen4 tool format, so tools are not supported");
+    return 0;
+}
+
+static int srv_count(void *user, const ChatRequest *rq, int *n) {
+    Srv *S = (Srv *)user;
+    ChatResult tmp; memset(&tmp, 0, sizeof tmp);
+    if (!srv_tools_ok(S, rq, &tmp)) { *n = -1; return -1; }
+    Tools *tl = rq->tools && cJSON_GetArraySize(rq->tools) ? tools_from_defs(rq->tools) : NULL;
+    int thinking_on; char emsg[64], err[200];
+    srv_effort(S, rq, &thinking_on, emsg, sizeof emsg);
+    Toks P = {0}; int se, be;
+    int r = srv_render(S, rq, tl, thinking_on, emsg, &P, &se, &be, err, sizeof err);
+    *n = r ? -1 : P.n;
+    free(P.v); tools_free(tl);
+    return r;
+}
+
+static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatResult *res) {
+    Srv *S = (Srv *)user; Model *m = S->m;
+    const Tokenizer *tok = model_tokenizer(m);
+    double t_start = now_sec();
+    memset(res, 0, sizeof *res);
+    if (!srv_tools_ok(S, rq, res)) return -1;
+    Tools *tl = rq->tools && cJSON_GetArraySize(rq->tools) ? tools_from_defs(rq->tools) : NULL;
+    if (tl && !tools_count(tl)) { tools_free(tl); tl = NULL; }
+    int thinking_on; char emsg[64], err[200] = "";
+    srv_effort(S, rq, &thinking_on, emsg, sizeof emsg);
+    Toks P = {0}; int sys_end = 0, base_end = 0;
+    if (srv_render(S, rq, tl, thinking_on, emsg, &P, &sys_end, &base_end, err, sizeof err)) {
+        res->status = 400; snprintf(res->error, sizeof res->error, "%s", err); free(P.v); tools_free(tl); return -1;
+    }
+    Settings ss = S->base;
+    if (rq->temperature >= 0) ss.temperature = rq->temperature;
+    if (rq->top_p > 0) ss.top_p = rq->top_p;
+    if (rq->top_k >= 0) ss.top_k = rq->top_k;
+    if (rq->has_presence) ss.presence_penalty = rq->presence_penalty;
+    int room = model_ctx(m) - P.n - 1;
+    if (room < 1) {
+        res->status = 400; snprintf(res->error, sizeof res->error, "the prompt is %d tokens but the context is %d (start the server with --context N)", P.n, model_ctx(m));
+        free(P.v); tools_free(tl); return -1;
+    }
+    ss.max_tokens = rq->max_tokens > 0 ? rq->max_tokens : ss.max_tokens > 0 ? ss.max_tokens : room;
+    if (ss.max_tokens > room) ss.max_tokens = room;
+    ss.quiet = 1;
+    if (rq->seed >= 0) rng_state = (uint64_t)rq->seed * 0x9E3779B97F4A7C15ULL ^ 0x5DEECE66DULL;
+
+    /* what the model has read already */
+    double tp0 = now_sec();
+    int from = srv_prepare(S, &P);
+    int cached = from;
+    if (from < sys_end && sys_end >= 16 && !S->ink) {
+        /* read the system prompt / tool descriptions first and snapshot there: a later request that changes the conversation can start from it */
+        if (model_forward(m, P.v + from, sys_end - from, NULL, 0)) { res->status = 500; snprintf(res->error, sizeof res->error, "the model failed"); model_reset(m); S->nlive = 0; free(P.v); tools_free(tl); return -1; }
+        srv_set_live(S, P.v, sys_end); from = sys_end;
+        if (!(S->ckpt && S->ckpt_n == sys_end && !memcmp(S->ckpt_tok, P.v, sizeof(int) * (size_t)sys_end))) {
+            model_snap_free(S->ckpt); S->ckpt = model_snap_take(m);
+            free(S->ckpt_tok); S->ckpt_tok = NULL; S->ckpt_n = 0;
+            if (S->ckpt) { S->ckpt_tok = (int *)malloc(sizeof(int) * (size_t)sys_end); memcpy(S->ckpt_tok, P.v, sizeof(int) * (size_t)sys_end); S->ckpt_n = sys_end; }
+        }
+    }
+    double pre_s = now_sec() - tp0;
+
+    Toks suffix = {0};
+    for (int i = from; i < P.n; i++) tk_push(&suffix, P.v[i]);
+    CallState cs; memset(&cs, 0, sizeof cs);
+    cs.tools = tl; cs.m = m; cs.filter = ss.tool_filter; cs.no_calls = 0;
+    Stream x; memset(&x, 0, sizeof x);
+    x.tok = tok; x.sk = sk; x.stop = (const char (*)[64])rq->stop; x.nstop = rq->nstop; x.mode = thinking_on ? 0 : 1; x.t_first = -1;
+    GenHook hook = {srv_tok, srv_stop, &x};
+    Images noimg; memset(&noimg, 0, sizeof noimg);
+    g_hook = &hook;
+    int stop = generate(m, &ss, &suffix, &noimg, S->logits, thinking_on, &S->st, tl ? &cs : NULL);
+    g_hook = NULL;
+    st_end(&x);
+    int pos = model_pos(m);
+    res->cached_tokens = cached; res->prompt_tokens = P.n; res->completion_tokens = x.ngen;
+    res->prefill_s = pre_s + g_gt.prefill_s; res->decode_s = g_gt.decode_s;
+    res->ttft_s = (x.t_first >= 0 ? x.t_first : now_sec()) - t_start;
+    free(suffix.v);
+    if (stop < 0) {
+        res->status = 500; snprintf(res->error, sizeof res->error, "generation failed");
+        model_reset(m); S->nlive = 0;
+        goto done;
+    }
+    /* the model's state is the prompt and what it wrote (the word it did not get to read is not in it) */
+    if (pos >= P.n && pos - P.n <= x.ngen) {
+        int nl = pos;
+        if (nl > S->caplive) { S->caplive = nl + 4096; S->live = (int *)realloc(S->live, sizeof(int) * (size_t)S->caplive); }
+        memcpy(S->live, P.v, sizeof(int) * (size_t)P.n);
+        memcpy(S->live + P.n, x.gen, sizeof(int) * (size_t)(pos - P.n));
+        S->nlive = nl;
+    } else { model_reset(m); S->nlive = 0; }
+    /* tool calls */
+    cJSON *calls = cJSON_CreateArray();
+    for (int i = 0; i < cs.ncalls; i++) {
+        ToolCall c;
+        if (!tl || tools_parse(tl, cs.calls[i], &c)) {
+            if (tl) { char b[300]; snprintf(b, sizeof b, "\n[tool call not understood: %.200s]", c.error ? c.error : ""); sb_add(&x.text, b); sk->text(sk->u, b, strlen(b)); tools_call_free(&c); }
+            continue;
+        }
+        char id[40]; snprintf(id, sizeof id, "call_%08x%04x", (unsigned)(rng_next() & 0xffffffffu), (unsigned)(rng_next() & 0xffff));
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "id", id); cJSON_AddStringToObject(o, "name", tools_name(tl, c.tool)); cJSON_AddStringToObject(o, "arguments", c.args);
+        cJSON_AddItemToArray(calls, o);
+        sk->tool_call(sk->u, cJSON_GetArraySize(calls) - 1, id, tools_name(tl, c.tool), c.args);
+        tools_call_free(&c);
+    }
+    snprintf(res->finish, sizeof res->finish, "%s", cJSON_GetArraySize(calls) ? "tool_calls" : x.stopped ? "stop" : (stop == SP.im_end || stop == SP.eot) ? "stop" : "length");
+    if (!x.stopped && S->nlive == pos && pos > base_end) {   /* remember what was written for this answer */
+        char *key = srv_key(x.text.s ? x.text.s : "", calls);
+        srv_remember(S, key, S->live + base_end, pos - base_end);
+    }
+    cJSON_Delete(calls);
+done:
+    free(P.v); free(x.gen); free(x.hold); free(x.text.s);
+    for (int i = 0; i < cs.ncalls; i++) free(cs.calls[i]);
+    free(cs.buf); free(cs.ids); free(cs.mark); free(cs.val);
+    tools_free(tl);
+    S->served++;
+    return res->status ? -1 : 0;
+}
+
+static char *srv_decide(void *user, cJSON *body, int *status) {
+    Srv *S = (Srv *)user;
+    *status = 200;
+    int errors = 0;
+    char *js = decide_json(S->m, &S->base, body, S->decide_max_state, 0, &errors);
+    return js;
+}
+
 /* ================================================================ main */
 static int attach_image(Vision *vis, const Tokenizer *tok, Toks *p, Images *im, const char *path) {
     (void)tok;
@@ -1184,6 +1587,14 @@ static int attach_image(Vision *vis, const Tokenizer *tok, Toks *p, Images *im, 
     return 0;
 }
 
+/* HOST:PORT, :PORT, PORT or HOST (IPv6 in brackets) */
+static void parse_hostport(const char *a, char *host, size_t hn, int *port) {
+    char t[128]; snprintf(t, sizeof t, "%s", a);
+    char *colon = strrchr(t, ':'), *br = strrchr(t, ']');
+    if (colon && (!br || colon > br)) { *colon = 0; if (colon[1]) *port = atoi(colon + 1); if (t[0]) snprintf(host, hn, "%s", t[0] == '[' ? t + 1 : t); if (br && br < colon) { char *e = strchr(host, ']'); if (e) *e = 0; } }
+    else if (t[0] >= '0' && t[0] <= '9' && !strchr(t, '.')) *port = atoi(t);
+    else snprintf(host, hn, "%s", t);
+}
 int main(int argc, char **argv) {
     argv = utf8_argv(argc, argv);
     Settings s; defaults(&s);
@@ -1194,6 +1605,7 @@ int main(int argc, char **argv) {
     const char *vis_test[4] = {0};
     const char *decide_file = NULL; int decide_max_state = 1024, decide_debug = 0;
     const char *imat_out = NULL, *imat_file = NULL; int imat_chunks = 64, imat_window = 256;
+    int serve = 0, serve_port = 8080; char serve_host[128] = "127.0.0.1";
 
     /* the config file is read first, so find --config before anything else */
     for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--config")) cfg_arg = argv[i + 1];
@@ -1238,6 +1650,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--decide-debug")) decide_debug = 1;
         else if (!strcmp(a, "--list-gpus")) list_gpus = 1;
         else if (!strcmp(a, "--gpu-check")) gpu_check = 1;
+        else if (!strcmp(a, "--serve")) { serve = 1; if (i + 1 < argc && argv[i + 1][0] != '-') parse_hostport(argv[++i], serve_host, sizeof serve_host, &serve_port); }
+        else if (!strcmp(a, "--port")) { serve = 1; serve_port = atoi(NEXT); }
+        else if (!strcmp(a, "--host")) { serve = 1; snprintf(serve_host, sizeof serve_host, "%s", NEXT); }
         else if (!strcmp(a, "--bench-ram")) bench_ram = 1;
         else if (!strcmp(a, "--show-config")) show_cfg = 1;
         else if (!strcmp(a, "--logits-test")) { logits_test = NEXT; logits_out = NEXT; }
@@ -1334,7 +1749,8 @@ int main(int argc, char **argv) {
         }
     }
     if (hidden_dump || imat_out) { mo.gpu_layers = 0; mo.mtp = 0; s.draft_model[0] = 0; }
-    if (decide_file) {   /* decisions are one prefill each: no draft layer, a context sized for them, bigger prompt blocks */
+    int jev_serve = serve && s.model[0] && model_file_has_tensor(s.model, "jev.proj.weight");   /* a decision model served over HTTP */
+    if (decide_file || jev_serve) {   /* decisions are one prefill each: no draft layer, a context sized for them, bigger prompt blocks */
         mo.mtp = 0; s.draft_model[0] = 0; mo.draft_model = s.draft_model; mo.fast_scores = 0; mo.skip_inputs = 0;
         if (decide_max_state > 0 && mo.ctx_len > decide_max_state + 3072) mo.ctx_len = decide_max_state + 3072;
         if (mo.batch < 512 && !env_get("DECIDE_KEEP_BATCH")) mo.batch = 512;
@@ -1500,6 +1916,19 @@ int main(int argc, char **argv) {
     int thinking_on = strcmp(e, "off") != 0 && !g_ink;   /* Inkling-2 (abliterated): no thinking mode */
     char effort_msg[64];
     snprintf(effort_msg, sizeof effort_msg, "Reasoning effort is set to %s.", !strcmp(e, "on") ? "high" : e);
+    if (serve) {   /* the HTTP server (see "server engine" above) */
+        Srv *S = (Srv *)calloc(1, sizeof *S);
+        S->m = m; S->base = s; S->family = family; S->ink = g_ink; S->logits = logits; S->decide_max_state = decide_max_state;
+        S->tools_ok = (family == FAMILY_QWEN35 && SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0) || (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0);
+        snprintf(S->effort_default, sizeof S->effort_default, "%s", e);
+        static char model_id[1100];
+        { const char *b = s.model, *q; for (q = s.model; *q; q++) if (*q == '/' || *q == '\\') b = q + 1;
+          snprintf(model_id, sizeof model_id, "%s", b); char *dot = strrchr(model_id, '.'); if (dot) *dot = 0; }
+        ServerEngine eng; memset(&eng, 0, sizeof eng);
+        eng.user = S; eng.model_id = model_id; eng.jev = model_jev_available(m);
+        eng.chat = srv_chat; eng.count_tokens = srv_count; eng.decide = srv_decide;
+        return server_run(serve_host, serve_port, &eng);
+    }
     char *file_prompt = NULL;
     if (prompt_file) {
         size_t len;

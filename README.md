@@ -109,11 +109,61 @@ Every `vkllm.ini` setting also works as `--name value` (underscores as dashes); 
 | `-m FILE`, `-p TEXT`, `-f FILE`, `-n N`, `-c N`, `-t N`, `--temp X` | model, one question, question from a file, max tokens, context, CPU threads, temperature |
 | `--gpu N`, `--list-gpus`, `--gpu-check` | GPU layers, show GPUs, compare GPU and CPU results |
 | `--decide FILE` (`-` = stdin), `--decide-max-state N`, `--decide-debug` | JEV decision mode, see [Decision Mode](#decision-mode---decide-jev) |
+| `--serve [HOST:PORT]`, `--port N`, `--host ADDR` | local HTTP server (OpenAI, Anthropic, JEV), see [Local Server](#local-server---serve); default `127.0.0.1:8080` |
 | `--profile` | after each answer: where the time went (layers, GPU wait, CPU experts, expert cache hits, draft) |
 | `--imatrix-out F --imatrix-file TEXT` | record expert input statistics for `requant.py --imatrix` (CPU) |
 | `--config FILE`, `--show-config`, `--image FILE`, `--raw` | other settings file, print settings, attach a picture, no chat template |
 
 Environment variables: `VKLLM_COOP=0` turns the tensor-core kernel off, `VKLLM_COOP_MIN=N` sets the smallest token count that uses it (default 16). For debugging: `VKLLM_GPU_PHASES=1|2|3` (GPU time per phase / kernel), `VKLLM_GPU_DEBUG=1`, `VKLLM_CHECK_CACHE=file` (keep the CPU scores of `--gpu-check`).
+
+## Local Server (`--serve`)
+
+`bin\vkllm.exe -m qwen3.5-4b.vklm --serve` starts an HTTP server on `127.0.0.1:8080` (`--serve 0.0.0.0:9000`, `--port N`, `--host ADDR`) that speaks the **OpenAI** and **Anthropic**
+APIs, and the JEV decision API for decision models. It is part of the same ~1.3 MB executable: plain sockets (Winsock2 on Windows, POSIX elsewhere), no libraries, no extra process, and the model stays loaded between requests.
+
+| endpoint | |
+|---|---|
+| `GET /health` | `{"status":"ok","model":"…","mode":"chat"|"decide"}` |
+| `GET /v1/models` | OpenAI model list with the loaded file's name |
+| `POST /v1/chat/completions` | OpenAI chat: `messages`, `stream` (SSE), `temperature`, `top_p`, `top_k`, `max_tokens` / `max_completion_tokens`, `presence_penalty`, `stop`, `seed`, `reasoning_effort` (`none`/`off`/`low`/`medium`/`high`/`xhigh`; the thinking comes as `reasoning_content`), `tools` / `tool_calls`, `stream_options.include_usage`; `usage` has `prompt_tokens_details.cached_tokens` |
+| `POST /v1/messages` | Anthropic messages: `system`, `messages`, `max_tokens`, `stream` (the full event sequence), `temperature`, `top_p`, `top_k`, `stop_sequences`, `tools` / `tool_use` / `tool_result`, `thinking`; `usage.cache_read_input_tokens`. `POST /v1/messages/count_tokens` too |
+| `POST /v1/decide` | JEV models: the same JSON as `--decide FILE`, the same answer (byte for byte the same results), without starting the program each time |
+
+```
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d "{\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}],\"stream\":true}"
+
+# OpenAI Python SDK
+from openai import OpenAI
+c = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+r = c.chat.completions.create(model="qwen3.5-4b", messages=[{"role": "user", "content": "Hello!"}], reasoning_effort="none")
+print(r.choices[0].message.content, r.usage.prompt_tokens_details.cached_tokens)
+
+# Claude Code / Anthropic SDKs (a Qwen3.5 / Qwen4 model: tool use works)
+set ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+set ANTHROPIC_AUTH_TOKEN=none
+claude
+
+# a JEV decision model (bin\vkllm.exe -m jev-9b-q4.vklm --serve)
+curl http://127.0.0.1:8080/v1/decide -d @tests/jev_examples.json
+```
+
+**Prefix cache.** The server keeps the tokens the model has read. A request whose conversation continues the last one (the usual chat or agent turn) reads only the new tokens; what the model wrote
+is remembered as the model wrote it (with its thinking), so the next request matches it token for token. After the system prompt / tool descriptions the server takes a snapshot of the whole state
+(KV caches, DeltaNet and convolution state, on the CPU or the GPU), so a request that edits or retries an earlier turn starts from there instead of from zero; models that are only a KV cache
+(MiniCPM5) just cut it. `cached_tokens` and the log line on stderr show what was reused:
+
+```
+[#2] POST /v1/chat/completions -> 200 | prompt 842 tok (cached 0) | prefill 345 tok/s | decode 54.4 tok/s (12 tok) | ttft 2.44 s | total 2.66 s
+[#3] POST /v1/chat/completions -> 200 | prompt 873 tok (cached 854) | prefill 227 tok/s | decode 49.8 tok/s (12 tok) | ttft 0.09 s | total 0.32 s
+```
+
+Measured (Qwen3.5-4B, RTX 4060, 1,377-token system prompt, `tests/test_server.py`): first turn 4.1 s, the second turn 0.21 s with 1,382 tokens reused (CPU only: 7.0 s and 0.28 s).
+A `/v1/decide` call of a 43-token state takes ≈ 180 ms on this machine, the same as `--decide` itself (the HTTP part adds nothing measurable; run only one process on the GPU, a second copy of the model makes Windows move VRAM away from the first).
+
+**Limits.** One request at a time (others wait in the queue): one model, one conversation state, built for one user or agent. Text only (pictures in messages are refused with 400). Tools work with Qwen3.5 / Qwen4 models
+(the tool-call filter keeps the calls valid); other models answer `tools` with 400. The server listens on 127.0.0.1 by default; on another address it has no authentication unless you set `VKLLM_API_KEY`
+(then `Authorization: Bearer KEY` or `x-api-key` is required). The answer settings of `vkllm.ini` are the defaults for what a request leaves out.
+Test: `python tests/test_server.py bin\vkllm.exe qwen3.5-4b-heretic.q4pc jev-9b-q4.vklm`.
 
 ## Decision Mode (`--decide`, JEV)
 

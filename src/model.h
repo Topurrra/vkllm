@@ -174,3 +174,16 @@ int    model_cvec_layers(const Model *m);   /* layers a control vector is applie
    between runs). Not possible while layers run on the GPU. Return 0 on success. */
 int    model_state_save(const Model *m, const char *path, uint64_t key);
 int    model_state_load(Model *m, const char *path, uint64_t key);   /* key: what the state belongs to */
+/* In-memory snapshots of the whole conversation (CPU and GPU layers), for the server's prefix cache. NULL / -1 where the
+   model cannot do it (Inkling-2). model_truncatable: the state is only a KV cache per position (no recurrent layers, no
+   draft layer), so model_truncate(m, pos) can drop the newest tokens without a snapshot. */
+typedef struct ModelSnap ModelSnap;
+ModelSnap *model_snap_take(Model *m);
+int    model_snap_restore(Model *m, const ModelSnap *s);
+int    model_snap_pos(const ModelSnap *s);
+size_t model_snap_bytes(const ModelSnap *s);
+void   model_snap_free(ModelSnap *s);
+int    model_truncatable(const Model *m);
+int    model_truncate(Model *m, int pos);
+/* Does the .vklm file at path store a tensor called name? (reads only the directory) */
+int    model_file_has_tensor(const char *path, const char *name);

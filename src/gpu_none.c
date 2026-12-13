@@ -14,3 +14,5 @@ int gpu_list(void) { return 0; }
 int gpu_ink_setup(Gpu *g, Model *m, int want_cache_mb) { (void)g; (void)m; (void)want_cache_mb; return -1; }
 void gpu_ink_forward(Gpu *g, Model *m, int T, const float *cur0, const float *tau, int rows, int stop_after, float *out) { (void)g; (void)m; (void)T; (void)cur0; (void)tau; (void)rows; (void)stop_after; (void)out; }
 void gpu_ink_reset(Gpu *g) { (void)g; }
+int gpu_state_layer(Gpu *g, Model *m, int layer, int wr, int pos, gpu_io_fn io, void *ud) { (void)g; (void)m; (void)layer; (void)wr; (void)pos; (void)io; (void)ud; return -1; }
+void gpu_state_done(Gpu *g) { (void)g; }

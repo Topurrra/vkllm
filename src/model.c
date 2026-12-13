@@ -2014,6 +2014,26 @@ void model_rescore(Model *m, int row, const int *ids, int n, float *logits_row) 
 /* ------------------------------------------------------------------ saved state */
 /* The file holds a header with the model's sizes, then every buffer that makes up the
    conversation so far. Writing and reading go through the same function. */
+/* a file, or a growing / replayed memory block (snapshots) */
+typedef struct { FILE *f; uint8_t *buf; size_t n, cap, rd; } SIO;
+static int sio_rw(SIO *s, void *p, size_t nb, int wr) {
+    if (!nb) return 0;
+    if (s->f) return (wr ? fwrite(p, 1, nb, s->f) : fread(p, 1, nb, s->f)) == nb ? 0 : -1;
+    if (wr) {
+        if (s->n + nb > s->cap) {
+            size_t c = (s->n + nb) * 3 / 2 + 65536;
+            uint8_t *b = (uint8_t *)realloc(s->buf, c);
+            if (!b) return -1;
+            s->buf = b; s->cap = c;
+        }
+        memcpy(s->buf + s->n, p, nb); s->n += nb;
+        return 0;
+    }
+    if (s->rd + nb > s->n) return -1;
+    memcpy(p, s->buf + s->rd, nb); s->rd += nb;
+    return 0;
+}
+static int sio_gpu(void *ud, void *p, size_t nb, int wr) { return sio_rw((SIO *)ud, p, nb, wr); }
 typedef struct {
     char magic[8];
     int32_t version, layers, vocab, hidden, width, nv, dk, dv, nkv, hd, conv_k, idx_dim, idx_ratio, ple_slots;
@@ -2021,9 +2041,8 @@ typedef struct {
     uint64_t key;
     int32_t pos, mtp_pos, have_pend, ndx, dn_tot, dn_new, df_pos;
 } StateHdr;
-static int state_io(Model *m, FILE *f, int wr, const StateHdr *h) {
-#define IO(ptr, bytes) do { size_t nb_ = (size_t)(bytes); \
-        if (nb_ && (wr ? fwrite((ptr), 1, nb_, f) : fread((void *)(ptr), 1, nb_, f)) != nb_) return -1; } while (0)
+static int state_io(Model *m, SIO *f, int wr, const StateHdr *h) {
+#define IO(ptr, bytes) do { if (sio_rw(f, (void *)(ptr), (size_t)(bytes), wr)) return -1; } while (0)
     int pos = h->pos, D = m->c[C_HIDDEN];
     int CD = 2 * m->c[C_LIN_NK] * m->c[C_LIN_DK] + m->c[C_LIN_NV] * m->c[C_LIN_DV];
     size_t kv = (size_t)m->c[C_KV_HEADS] * m->c[C_HEAD_DIM], ssz = (size_t)m->c[C_LIN_NV] * m->c[C_LIN_DK] * m->c[C_LIN_DV];
@@ -2035,6 +2054,7 @@ static int state_io(Model *m, FILE *f, int wr, const StateHdr *h) {
     for (int l = 0; l <= nl; l++) {
         Layer *L = l < nl ? &m->layers[l] : (P->on ? &P->L : NULL);
         if (!L) break;
+        if (l < nl && L->gpu) { if (gpu_state_layer(m->gpu, m, l, wr, pos, sio_gpu, f)) return -1; continue; }
         if (L->full) {
             IO(L->kc, sizeof(uint16_t) * kv * pos);
             IO(L->vc, sizeof(uint16_t) * kv * pos);
@@ -2083,7 +2103,8 @@ int model_state_save(const Model *m, const char *path, uint64_t key) {
     StateHdr h; state_hdr(m, &h, key);
     FILE *f = fopen_utf8(path, "wb");
     if (!f) return -1;
-    int bad = fwrite(&h, sizeof h, 1, f) != 1 || state_io((Model *)m, f, 1, &h);
+    SIO io = {f};
+    int bad = fwrite(&h, sizeof h, 1, f) != 1 || state_io((Model *)m, &io, 1, &h);
     bad |= fclose(f) != 0;
     if (bad) remove(path);
     return bad ? -1 : 0;
@@ -2099,7 +2120,8 @@ int model_state_load(Model *m, const char *path, uint64_t key) {
     ok = ok && !memcmp(&h, &want, offsetof(StateHdr, pos)) && h.pos > 0 && h.pos < m->ctx && h.ndx >= 0 && h.ndx <= DX_MAX;
     if (ok) {
         model_reset(m);
-        ok = !state_io(m, f, 0, &h);
+        SIO io = {f};
+        ok = !state_io(m, &io, 0, &h);
         if (ok) {
             m->pos = h.pos; m->snap_n = 0;
             m->mtp.pos = h.mtp_pos; m->mtp.have_pend = h.have_pend;
@@ -2109,6 +2131,60 @@ int model_state_load(Model *m, const char *path, uint64_t key) {
     }
     fclose(f);
     return ok ? 0 : -1;
+}
+
+/* ---- snapshots in memory (the server's prefix cache) */
+struct ModelSnap { StateHdr h; SIO s; };
+ModelSnap *model_snap_take(Model *m) {
+    if (m->ink || m->snap_n) return NULL;
+    ModelSnap *p = (ModelSnap *)calloc(1, sizeof *p);
+    state_hdr(m, &p->h, 0);
+    if (state_io(m, &p->s, 1, &p->h)) { free(p->s.buf); free(p); return NULL; }
+    return p;
+}
+int model_snap_restore(Model *m, const ModelSnap *p) {
+    StateHdr want;
+    state_hdr(m, &want, 0);
+    if (m->ink || memcmp(&p->h, &want, offsetof(StateHdr, pos)) || p->h.pos <= 0 || p->h.pos >= m->ctx) return -1;
+    model_reset(m);
+    SIO io = p->s; io.rd = 0;
+    if (state_io(m, &io, 0, &p->h)) { model_reset(m); return -1; }
+    const StateHdr *h = &p->h;
+    m->pos = h->pos; m->snap_n = 0;
+    m->mtp.pos = h->mtp_pos; m->mtp.have_pend = h->have_pend;
+    m->df.pos = h->df_pos;
+    if (m->dseen) { m->ndx = h->ndx; m->dn_tot = h->dn_tot; m->dn_new = h->dn_new; }
+    if (m->gpu) gpu_state_done(m->gpu);
+    return 0;
+}
+int model_snap_pos(const ModelSnap *p) { return p->h.pos; }
+size_t model_snap_bytes(const ModelSnap *p) { return p->s.n; }
+void model_snap_free(ModelSnap *p) { if (p) { free(p->s.buf); free(p); } }
+int model_truncatable(const Model *m) {
+    if (m->ink || m->ple.ring || m->mtp.on || m->df.on) return 0;
+    for (int l = 0; l < m->c[C_LAYERS]; l++) if (!m->layers[l].full || m->layers[l].has_idx) return 0;
+    return 1;
+}
+int model_truncate(Model *m, int pos) {
+    if (!model_truncatable(m) || pos < 0 || pos > m->pos) return -1;
+    m->pos = pos; m->snap_n = 0;
+    return 0;
+}
+int model_file_has_tensor(const char *path, const char *name) {
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f) return 0;
+    VkllmHeader h; int found = 0;
+    if (fread(&h, sizeof h, 1, f) == 1 && (!memcmp(h.magic, VKLLM_MAGIC, 8) || !memcmp(h.magic, Q4PC_MAGIC, 8)) && h.n_tensors < 100000 &&
+        fseek(f, (long)h.dir_offset, SEEK_SET) == 0) {
+        for (uint32_t i = 0; i < h.n_tensors && !found; i++) {
+            VkllmTensor t;
+            if (fread(&t, sizeof t, 1, f) != 1) break;
+            t.name[sizeof t.name - 1] = 0;
+            found = !strcmp(t.name, name);
+        }
+    }
+    fclose(f);
+    return found;
 }
 
 /* ------------------------------------------------------------------ loading */

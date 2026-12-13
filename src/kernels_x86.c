@@ -1,0 +1,634 @@
+/* Kernels for x86-64 CPUs with AVX2 + FMA + F16C (Intel Haswell / AMD Zen and newer). */
+#if defined(__x86_64__) || defined(_M_X64)
+#include "kernels.h"
+#include "platform.h"
+#include "env.h"
+#include <math.h>
+#include <string.h>
+#include <stdlib.h>
+#include <immintrin.h>
+
+const char *kernels_cpu_check(void) {
+    if (!cpu_has_avx2_fma_f16c())
+        return "this CPU does not support AVX2/FMA/F16C (needs Intel Haswell (2013) / AMD Zen or newer)";
+    return NULL;
+}
+
+uint16_t f32_to_f16(float f) {
+    __m128 v = _mm_set_ss(f);
+    __m128i h = _mm_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT);
+    return (uint16_t)_mm_extract_epi16(h, 0);
+}
+
+static inline float hsum256(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v), hi = _mm256_extractf128_ps(v, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+    return _mm_cvtss_f32(lo);
+}
+
+#if defined(_MSC_VER)
+#define FORCE_INLINE static __forceinline
+#else
+#define FORCE_INLINE static inline __attribute__((always_inline))
+#endif
+
+static inline int hsum_epi32(__m256i v) {
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+    return _mm_cvtsi128_si32(s);
+}
+
+/* ---- The order of the int8 activations. Each group of 8 whole blocks (256 values) is
+   stored as 8 vectors of 32 bytes: vector 2i+h holds, in bytes 4k..4k+3, the values
+   16h+4i .. 16h+4i+3 of block k. Weights put in the same order (tr8x4: a few shuffles per
+   block, done once for all token rows) give every block its own 32-bit lane, so the 8
+   multiplies of a group leave the 8 block sums side by side: no adding across lanes per
+   block, which is what made several token rows at once (checking guesses) slow. Blocks after
+   the last whole group keep the plain order. */
+
+/* 8 pieces of 16 bytes at p, p+st, ..., p+7st -> o[i]: dword i of piece k in lane k */
+FORCE_INLINE void tr8x4(const uint8_t *p, size_t st, __m256i o[4]) {
+#define LD2(x, y) _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(x))), \
+                                          _mm_loadu_si128((const __m128i *)(y)), 1)
+    __m256i a0 = LD2(p, p + 4 * st), a1 = LD2(p + st, p + 5 * st);
+    __m256i a2 = LD2(p + 2 * st, p + 6 * st), a3 = LD2(p + 3 * st, p + 7 * st);
+#undef LD2
+    __m256i t0 = _mm256_unpacklo_epi32(a0, a1), t1 = _mm256_unpackhi_epi32(a0, a1);
+    __m256i t2 = _mm256_unpacklo_epi32(a2, a3), t3 = _mm256_unpackhi_epi32(a2, a3);
+    o[0] = _mm256_unpacklo_epi64(t0, t2); o[1] = _mm256_unpackhi_epi64(t0, t2);
+    o[2] = _mm256_unpacklo_epi64(t1, t3); o[3] = _mm256_unpackhi_epi64(t1, t3);
+}
+/* 8 blocks of 32 bytes in plain order -> the group order above */
+static void to_group_order(const uint8_t *src, uint8_t *dst) {
+    for (int h = 0; h < 2; h++) {
+        __m256i o[4];
+        tr8x4(src + 16 * h, QBLOCK, o);
+        for (int i = 0; i < 4; i++) _mm256_storeu_si256((__m256i *)(dst + (2 * i + h) * 32), o[i]);
+    }
+}
+
+void quantize_row_q8(const float *x, int8_t *q, float *d, int n) {
+    const __m256 signbit = _mm256_set1_ps(-0.0f);
+    int nb = n / QBLOCK, nb8 = nb & ~7;
+    uint8_t grp[8 * QBLOCK];
+    for (int b = 0; b < nb; b++) {
+        const float *xb = x + b * QBLOCK;
+        __m256 v0 = _mm256_loadu_ps(xb), v1 = _mm256_loadu_ps(xb + 8);
+        __m256 v2 = _mm256_loadu_ps(xb + 16), v3 = _mm256_loadu_ps(xb + 24);
+        __m256 m = _mm256_max_ps(_mm256_max_ps(_mm256_andnot_ps(signbit, v0), _mm256_andnot_ps(signbit, v1)),
+                                 _mm256_max_ps(_mm256_andnot_ps(signbit, v2), _mm256_andnot_ps(signbit, v3)));
+        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
+        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+        float amax = _mm_cvtss_f32(m4);
+        float scale = amax / 127.0f;
+        d[b] = scale;
+        __m256 inv = _mm256_set1_ps(scale > 0 ? 1.0f / scale : 0.0f);
+        __m256i i0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, inv), _MM_FROUND_TO_NEAREST_INT));
+        __m256i i1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v1, inv), _MM_FROUND_TO_NEAREST_INT));
+        __m256i i2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v2, inv), _MM_FROUND_TO_NEAREST_INT));
+        __m256i i3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v3, inv), _MM_FROUND_TO_NEAREST_INT));
+        /* pack 32-bit -> 16-bit -> 8-bit; packs interleave lanes, fix order with a permute */
+        __m256i p01 = _mm256_packs_epi32(i0, i1), p23 = _mm256_packs_epi32(i2, i3);
+        __m256i p = _mm256_packs_epi16(p01, p23);
+        p = _mm256_permutevar8x32_epi32(p, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+        d[nb + b] = (float)hsum_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), p), _mm256_set1_epi16(1)));
+        if (b >= nb8) { _mm256_storeu_si256((__m256i *)(q + b * QBLOCK), p); continue; }
+        _mm256_storeu_si256((__m256i *)(grp + (b & 7) * QBLOCK), p);
+        if ((b & 7) == 7) to_group_order(grp, (uint8_t *)q + (b - 7) * QBLOCK);
+    }
+}
+
+/* ---- dot products */
+static inline __m256i unpack_q4(const uint8_t *p) {
+    __m128i b = _mm_loadu_si128((const __m128i *)p);
+    __m256i v = _mm256_set_m128i(_mm_srli_epi16(b, 4), b);
+    v = _mm256_and_si256(v, _mm256_set1_epi8(0x0F));
+    return _mm256_sub_epi8(v, _mm256_set1_epi8(8));
+}
+
+/* block b of a Q2 row -> 32 weights (-2..1), for blocks after the last whole group of 8:
+   bits 2k..2k+1 of its 4-block group's 32 bytes, k = b%4 */
+static inline __m256i unpack_q2(const uint8_t *q, int b) {
+    __m256i g = _mm256_srl_epi16(_mm256_loadu_si256((const __m256i *)(q + (b >> 2) * 32)), _mm_cvtsi32_si128(2 * (b & 3)));
+    return _mm256_sub_epi8(_mm256_and_si256(g, _mm256_set1_epi8(3)), _mm256_set1_epi8(2));
+}
+
+/* Signed int8 x int8 for one block in plain order: |w| * (y with the sign of w) fits maddubs. */
+FORCE_INLINE __m256i dot_i8_block(__m256i w, __m256i y) {
+    __m256i p = _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(y, w));
+    return _mm256_madd_epi16(p, _mm256_set1_epi16(1));
+}
+FORCE_INLINE __m256i load_w(const uint8_t *q, int b, int mode) {
+    return mode == 1 ? unpack_q4(q + b * 16) : mode == 2 ? unpack_q2(q, b)
+                     : _mm256_loadu_si256((const __m256i *)(q + b * QBLOCK));
+}
+
+/* One group of 8 blocks of weights in the group order: w[2i+h], lane k = block k.
+   Q4 (16 bytes per block; byte j holds value j in its low half, j+16 in its high half) and
+   Q2 come out unsigned (0..15, 0..3: the offset is taken off with the activation sums),
+   Q8 signed. */
+FORCE_INLINE void group_q4(const uint8_t *q, __m256i w[8]) {
+    const __m256i m4 = _mm256_set1_epi8(0x0F);
+    __m256i p[4];
+    tr8x4(q, 16, p);
+    for (int i = 0; i < 4; i++) {
+        w[2 * i] = _mm256_and_si256(p[i], m4);
+        w[2 * i + 1] = _mm256_and_si256(_mm256_srli_epi16(p[i], 4), m4);
+    }
+}
+FORCE_INLINE void group_q8(const uint8_t *q, __m256i w[8]) {
+    __m256i p[4];
+    for (int h = 0; h < 2; h++) {
+        tr8x4(q + 16 * h, QBLOCK, p);
+        for (int i = 0; i < 4; i++) w[2 * i + h] = p[i];
+    }
+}
+/* Q2 (built at load, see quantize_row_q2): a group is two 32-byte vectors; bits 2i..2i+1 of
+   vector h hold the values of activation vector 2i+h */
+FORCE_INLINE void group_q2(const uint8_t *q, __m256i w[8]) {
+    const __m256i m3 = _mm256_set1_epi8(3);
+    __m256i g0 = _mm256_loadu_si256((const __m256i *)q), g1 = _mm256_loadu_si256((const __m256i *)(q + 32));
+    w[0] = _mm256_and_si256(g0, m3);                        w[1] = _mm256_and_si256(g1, m3);
+    w[2] = _mm256_and_si256(_mm256_srli_epi16(g0, 2), m3);  w[3] = _mm256_and_si256(_mm256_srli_epi16(g1, 2), m3);
+    w[4] = _mm256_and_si256(_mm256_srli_epi16(g0, 4), m3);  w[5] = _mm256_and_si256(_mm256_srli_epi16(g1, 4), m3);
+    w[6] = _mm256_srli_epi16(_mm256_andnot_si256(_mm256_set1_epi8(0x3F), g0), 6);
+    w[7] = _mm256_srli_epi16(_mm256_andnot_si256(_mm256_set1_epi8(0x3F), g1), 6);
+}
+/* Q3 / Q2A: the low two bits come out of group_q2's layout; Q3 adds the high bit from the third vector H (bit v of a
+   byte = the high bit of the weight that goes into w[v]). Unsigned weights 0..7 / 0..3 (the minimum is taken off with the
+   activation sums, like the offset of Q4). */
+FORCE_INLINE void group_q3(const uint8_t *q, __m256i w[8]) {
+    group_q2(q, w);
+    const __m256i H = _mm256_loadu_si256((const __m256i *)(q + 64)), one = _mm256_set1_epi8(1);
+#define HI(i) w[i] = _mm256_or_si256(w[i], _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(H, i), one), 2))
+    HI(0); HI(1); HI(2); HI(3); HI(4); HI(5); HI(6); HI(7);
+#undef HI
+}
+/* The row kernel in three versions: plain AVX2, and with the VNNI int8 multiply-add of newer
+   CPUs: AVX-VNNI (Intel 12th gen and newer, AMD Zen 5) or AVX512-VNNI on 256-bit vectors
+   (AMD Zen 4, Intel 11th gen). Chosen at start-up (kernels_init); VKLLM_ISA=avx2 forces
+   the plain one. The VNNI versions need GCC 11+ or Clang 12+ (a Visual Studio build uses
+   plain AVX2). */
+#define VARIANT avx2
+#define ATTR
+#include "kernels_x86_dot.h"
+#if (defined(__clang__) && __clang_major__ >= 12) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11)
+#define HAVE_VNNI_BUILD 1
+#define VARIANT avxvnni
+#define ATTR __attribute__((target("avx2,fma,f16c,avxvnni")))
+#define DPBUSD(acc, a, b) _mm256_dpbusd_avx_epi32(acc, a, b)
+#include "kernels_x86_dot.h"
+#define VARIANT vnni512
+#define ATTR __attribute__((target("avx2,fma,f16c,avx512vnni,avx512vl")))
+#define DPBUSD(acc, a, b) _mm256_dpbusd_epi32(acc, a, b)
+#include "kernels_x86_dot.h"
+#endif
+
+typedef void (*kq_fn)(const uint8_t *, int, int, const int8_t *, const float *, int, float *, int);
+static kq_fn g_kq = kq_dot_avx2;
+static const char *g_isa = "AVX2";
+void kernels_init_isa(void) {
+#ifdef HAVE_VNNI_BUILD
+    const char *e = env_get("ISA");
+    int v = cpu_x86_vnni();
+    if (e && !strcmp(e, "avx2")) v = 0;
+    else if (e && !strcmp(e, "avx512vnni") && v) v = cpu_x86_vnni_512() ? 2 : v;
+    if (v == 1) { g_kq = kq_dot_avxvnni; g_isa = "AVX2 + AVX-VNNI"; }
+    else if (v == 2) { g_kq = kq_dot_vnni512; g_isa = "AVX2 + AVX512-VNNI"; }
+#endif
+}
+const char *kernels_isa(void) { return g_isa; }
+
+void kq_dot_quant(const uint8_t *row, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res, int mode) {
+    g_kq(row, nb, nt, xq, xd, cols, res, mode);
+}
+
+float dot_f32(const float *a, const float *b, int n) {
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), s1);
+    }
+    for (; i + 8 <= n; i += 8) s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), s0);
+    float s = hsum256(_mm256_add_ps(s0, s1));
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
+}
+
+void axpy_f32(float *y, float a, const float *x, int n) {
+    __m256 va = _mm256_set1_ps(a);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) _mm256_storeu_ps(y + i, _mm256_fmadd_ps(va, _mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i)));
+    for (; i < n; i++) y[i] += a * x[i];
+}
+
+/* The Gated DeltaNet kernel. The 128x128 state of a head is 64 KB, so it stays in the
+   core's L2 cache; we stream over it twice per token (read pass, then update+output pass),
+   64 value columns at a time so the accumulators live in registers. */
+void gated_delta_step(float *S, const float *q, const float *k, const float *v,
+                      float decay, float beta, float *out, int dk, int dv) {
+    for (int j0 = 0; j0 < dv; j0 += 64) {
+        int w = dv - j0 < 64 ? dv - j0 : 64;
+        if (w == 64) {
+            __m256 acc[8];
+            for (int c = 0; c < 8; c++) acc[c] = _mm256_setzero_ps();
+            for (int i = 0; i < dk; i++) {
+                const float *Si = S + (size_t)i * dv + j0;
+                __m256 ki = _mm256_set1_ps(k[i]);
+                for (int c = 0; c < 8; c++) acc[c] = _mm256_fmadd_ps(_mm256_loadu_ps(Si + 8 * c), ki, acc[c]);
+            }
+            /* delta = beta * (v - decay * S^T k) */
+            __m256 vd = _mm256_set1_ps(decay), vb = _mm256_set1_ps(beta);
+            __m256 delta[8], o[8];
+            for (int c = 0; c < 8; c++) {
+                __m256 kv = _mm256_mul_ps(acc[c], vd);
+                delta[c] = _mm256_mul_ps(vb, _mm256_sub_ps(_mm256_loadu_ps(v + j0 + 8 * c), kv));
+                o[c] = _mm256_setzero_ps();
+            }
+            for (int i = 0; i < dk; i++) {
+                float *Si = S + (size_t)i * dv + j0;
+                __m256 ki = _mm256_set1_ps(k[i]), qi = _mm256_set1_ps(q[i]);
+                for (int c = 0; c < 8; c++) {
+                    __m256 s = _mm256_fmadd_ps(ki, delta[c], _mm256_mul_ps(vd, _mm256_loadu_ps(Si + 8 * c)));
+                    _mm256_storeu_ps(Si + 8 * c, s);
+                    o[c] = _mm256_fmadd_ps(qi, s, o[c]);
+                }
+            }
+            for (int c = 0; c < 8; c++) _mm256_storeu_ps(out + j0 + 8 * c, o[c]);
+        } else {
+            float kv[64], delta[64];
+            for (int j = 0; j < w; j++) kv[j] = 0;
+            for (int i = 0; i < dk; i++) for (int j = 0; j < w; j++) kv[j] += S[(size_t)i * dv + j0 + j] * k[i];
+            for (int j = 0; j < w; j++) { delta[j] = beta * (v[j0 + j] - decay * kv[j]); out[j0 + j] = 0; }
+            for (int i = 0; i < dk; i++)
+                for (int j = 0; j < w; j++) {
+                    float s = decay * S[(size_t)i * dv + j0 + j] + k[i] * delta[j];
+                    S[(size_t)i * dv + j0 + j] = s;
+                    out[j0 + j] += q[i] * s;
+                }
+        }
+    }
+}
+
+void dot4_f32(const float *a, int stride, const float *x, int n, float *out) {
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps(), s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(x + i);
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), v, s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + stride + i), v, s1);
+        s2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + 2 * stride + i), v, s2);
+        s3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + 3 * stride + i), v, s3);
+    }
+    out[0] = hsum256(s0); out[1] = hsum256(s1); out[2] = hsum256(s2); out[3] = hsum256(s3);
+    for (; i < n; i++)
+        for (int k = 0; k < 4; k++) out[k] += a[k * stride + i] * x[i];
+}
+
+void dot4x3_f32(const float *a, int stride, const float *x, int xstride, int n, float *out, int ostride) {
+    __m256 acc[4][3];
+    for (int r = 0; r < 4; r++) for (int t = 0; t < 3; t++) acc[r][t] = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 x0 = _mm256_loadu_ps(x + i), x1 = _mm256_loadu_ps(x + xstride + i), x2 = _mm256_loadu_ps(x + 2 * xstride + i);
+        for (int r = 0; r < 4; r++) {
+            __m256 w = _mm256_loadu_ps(a + (size_t)r * stride + i);
+            acc[r][0] = _mm256_fmadd_ps(w, x0, acc[r][0]);
+            acc[r][1] = _mm256_fmadd_ps(w, x1, acc[r][1]);
+            acc[r][2] = _mm256_fmadd_ps(w, x2, acc[r][2]);
+        }
+    }
+    for (int r = 0; r < 4; r++)
+        for (int t = 0; t < 3; t++) {
+            float v = hsum256(acc[r][t]);
+            for (int j = i; j < n; j++) v += a[(size_t)r * stride + j] * x[(size_t)t * xstride + j];
+            out[t * ostride + r] = v;
+        }
+}
+
+float dot_f32_f16(const float *a, const uint16_t *b, int n) {
+    __m256 s = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        s = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(b + i))), s);
+    float r = hsum256(s);
+    for (; i < n; i++) r += a[i] * f16_to_f32(b[i]);
+    return r;
+}
+void axpy_f16(float *y, float a, const uint16_t *x, int n) {
+    __m256 va = _mm256_set1_ps(a);
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(y + i, _mm256_fmadd_ps(va, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(x + i))), _mm256_loadu_ps(y + i)));
+    for (; i < n; i++) y[i] += a * f16_to_f32(x[i]);
+}
+void store_f16(uint16_t *dst, const float *src, int n) {
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm_storeu_si128((__m128i *)(dst + i), _mm256_cvtps_ph(_mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT));
+    for (; i < n; i++) dst[i] = f32_to_f16(src[i]);
+}
+/* Two-step word scoring, rough pass: the Q2 case of the row kernel, up to 4 token rows at a time */
+void q2_dot(const uint8_t *row, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res) {
+    for (int t0 = 0; t0 < nt; t0 += 4)
+        kq_dot_quant(row, nb, nt - t0 < 4 ? nt - t0 : 4, xq + (size_t)t0 * cols, xd + t0 * XD_ROW(nb), cols, res + t0, 2);
+}
+
+/* Weight row -> Q2 (the 2-bit table for two-step word scoring). Per block, three scales are
+   tried (the largest value maps to -2, -1.75 or -1.5) and the one with the smallest squared
+   error is kept. */
+void quantize_row_q2(const float *x, int n, uint8_t *out) {
+    int nb = n / QBLOCK, nb8 = nb & ~7;
+    uint8_t grp[8 * QBLOCK];
+    uint16_t *sc = (uint16_t *)out;
+    uint8_t *q = out + (size_t)nb * 2;
+    memset(q, 0, (size_t)(nb + 3) / 4 * 32);
+    const __m256 lo = _mm256_set1_ps(-2.0f), hi = _mm256_set1_ps(1.0f), half = _mm256_set1_ps(0.5f);
+    for (int b = 0; b < nb; b++) {
+        const float *xb = x + b * QBLOCK;
+        __m256 v[4];
+        for (int i = 0; i < 4; i++) v[i] = _mm256_loadu_ps(xb + 8 * i);
+        /* the value with the largest magnitude (keeping its sign) */
+        __m256 vmax = _mm256_max_ps(_mm256_max_ps(v[0], v[1]), _mm256_max_ps(v[2], v[3]));
+        __m256 vmin = _mm256_min_ps(_mm256_min_ps(v[0], v[1]), _mm256_min_ps(v[2], v[3]));
+        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+        __m128 n4 = _mm_min_ps(_mm256_castps256_ps128(vmin), _mm256_extractf128_ps(vmin, 1));
+        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4)); m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+        n4 = _mm_min_ps(n4, _mm_movehl_ps(n4, n4)); n4 = _mm_min_ss(n4, _mm_shuffle_ps(n4, n4, 1));
+        float pmax = _mm_cvtss_f32(m4), nmin = _mm_cvtss_f32(n4), mx = -nmin > pmax ? nmin : pmax;
+        /* the three scales, rounded to fp16 as stored, and their inverses, in one go */
+        __m128 d4 = _mm_cvtph_ps(_mm_cvtps_ph(_mm_mul_ps(_mm_set1_ps(mx), _mm_setr_ps(-0.5f, -1.0f / 1.75f, -1.0f / 1.5f, 1.0f)), 0));
+        float dd[4], idd[4];
+        _mm_storeu_ps(dd, d4);
+        _mm_storeu_ps(idd, _mm_div_ps(_mm_set1_ps(1.0f), d4));
+        float best_d = 0, best_err = -1;
+        for (int c = 0; c < 3 && mx != 0; c++) {
+            float d = dd[c];
+            __m256 vd = _mm256_set1_ps(d), vid = _mm256_set1_ps(idd[c]), acc = _mm256_setzero_ps();
+            for (int i = 0; i < 4; i++) {
+                __m256 k = _mm256_floor_ps(_mm256_fmadd_ps(v[i], vid, half));
+                k = _mm256_min_ps(_mm256_max_ps(k, lo), hi);
+                __m256 e = _mm256_fmsub_ps(k, vd, v[i]);
+                acc = _mm256_fmadd_ps(e, e, acc);
+            }
+            float err = hsum256(acc);
+            if (best_err < 0 || err < best_err) { best_err = err; best_d = d; }
+        }
+        sc[b] = f32_to_f16(best_d);
+        __m256 vid = _mm256_set1_ps(best_d != 0 ? 1.0f / best_d : 0.0f);
+        __m256i k[4];
+        for (int i = 0; i < 4; i++) {
+            __m256 f = _mm256_floor_ps(_mm256_fmadd_ps(v[i], vid, half));
+            k[i] = _mm256_cvtps_epi32(_mm256_add_ps(_mm256_min_ps(_mm256_max_ps(f, lo), hi), _mm256_set1_ps(2.0f)));
+        }
+        __m256i p = _mm256_packus_epi16(_mm256_packs_epi32(k[0], k[1]), _mm256_packs_epi32(k[2], k[3]));
+        p = _mm256_permutevar8x32_epi32(p, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+        if (b < nb8) {   /* whole groups of 8 blocks: the group order, see group_q2 */
+            _mm256_storeu_si256((__m256i *)(grp + (b & 7) * QBLOCK), p);
+            if ((b & 7) == 7) {
+                uint8_t *g = q + (size_t)(b - 7) * 8;
+                for (int h = 0; h < 2; h++) {
+                    __m256i o[4];
+                    tr8x4(grp + 16 * h, QBLOCK, o);   /* values <= 3: shifted, no carry between bytes */
+                    __m256i v = _mm256_or_si256(_mm256_or_si256(o[0], _mm256_slli_epi16(o[1], 2)),
+                                                _mm256_or_si256(_mm256_slli_epi16(o[2], 4), _mm256_slli_epi16(o[3], 6)));
+                    _mm256_storeu_si256((__m256i *)(g + 32 * h), v);
+                }
+            }
+            continue;
+        }
+        p = _mm256_sll_epi16(p, _mm_cvtsi32_si128(2 * (b & 3)));   /* values <= 3 << 6: no carry between bytes */
+        uint8_t *g = q + (b >> 2) * 32;
+        _mm256_storeu_si256((__m256i *)g, _mm256_or_si256(_mm256_loadu_si256((const __m256i *)g), p));
+    }
+}
+
+/* Input skipping, column pass (see cols_accum): 4 columns at a time, so each part of y is
+   loaded and stored once per 4 columns; each weight is converted to float once and used for
+   all nt rows. The scales are converted 8 at a time, already multiplied by the coefficients.
+   mode 0 = Q8, 1 = Q4. */
+static void cols_accum_f(const QMat *W, const int *idx, int n, const float *c, int cs, int nt, float *y, int ys, int b0, int b1, int mode) {
+    enum { CB = 64 };   /* blocks per chunk (2048 outputs) */
+    if (nt > 8) {
+        cols_accum_f(W, idx, n, c, cs, 8, y, ys, b0, b1, mode);
+        cols_accum_f(W, idx, n, c + 8 * cs, cs, nt - 8, y + (size_t)8 * ys, ys, b0, b1, mode);
+        return;
+    }
+    int nb = W->cols / QBLOCK;
+    size_t rb = W->row_bytes, vb = mode ? 16 : QBLOCK;
+    const __m128i m4 = _mm_set1_epi8(0x0F), e8 = _mm_set1_epi8(8);
+    float cd[8][4][CB];   /* coefficient x scale, per word, column and block */
+    for (int i0 = 0; i0 < n; i0 += 4) {
+        const uint8_t *row[4];
+        float cf[8][4];
+        for (int k = 0; k < 4; k++) {   /* a short last group repeats column 0 with coefficient 0 */
+            int ok = i0 + k < n;
+            row[k] = W->data + (size_t)idx[ok ? i0 + k : i0] * rb;
+            for (int t = 0; t < nt; t++) cf[t][k] = ok ? c[t * cs + i0 + k] : 0.0f;
+        }
+        if (i0 + 4 < n)   /* start loading the next columns (the hardware follows on from there) */
+            for (int k = 0; k < 4 && i0 + 4 + k < n; k++) {
+                const uint8_t *r = W->data + (size_t)idx[i0 + 4 + k] * rb;
+                prefetch_lines(r + (size_t)b0 * 2, (size_t)(b1 - b0) * 2);
+                size_t vlen = (size_t)(b1 - b0) * vb;
+                prefetch_lines(r + (size_t)nb * 2 + (size_t)b0 * vb, vlen < 1024 ? vlen : 1024);
+            }
+        for (int bc = b0; bc < b1; bc += CB) {
+            int be = bc + CB < b1 ? bc + CB : b1, nc = be - bc;
+            for (int k = 0; k < 4; k++) {
+                const uint16_t *sc = (const uint16_t *)row[k] + bc;
+                int b = 0;
+                for (; b + 8 <= nc; b += 8) {
+                    __m256 d = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(sc + b)));
+                    for (int t = 0; t < nt; t++) _mm256_storeu_ps(&cd[t][k][b], _mm256_mul_ps(d, _mm256_set1_ps(cf[t][k])));
+                }
+                for (; b < nc; b++)
+                    for (int t = 0; t < nt; t++) cd[t][k][b] = cf[t][k] * f16_to_f32(sc[b]);
+            }
+#define UNPACK(k, b)                                                                                     \
+            __m128i lo, hi;                                                                              \
+            if (mode == 1) {                                                                             \
+                __m128i raw = _mm_loadu_si128((const __m128i *)(row[k] + (size_t)nb * 2 + (size_t)(b) * 16)); \
+                lo = _mm_sub_epi8(_mm_and_si128(raw, m4), e8);                                           \
+                hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), m4), e8);                        \
+            } else {                                                                                     \
+                lo = _mm_loadu_si128((const __m128i *)(row[k] + (size_t)nb * 2 + (size_t)(b) * QBLOCK)); \
+                hi = _mm_loadu_si128((const __m128i *)(row[k] + (size_t)nb * 2 + (size_t)(b) * QBLOCK + 16)); \
+            }
+#define W8(v, half) _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(half ? _mm_srli_si128(v, 8) : v))
+            if (nt == 1) {   /* one word: the sums of 32 outputs stay in registers for 4 columns */
+                for (int b = bc; b < be; b++) {
+                    float *yb = y + (size_t)b * QBLOCK;
+                    __m256 a0 = _mm256_loadu_ps(yb), a1 = _mm256_loadu_ps(yb + 8), a2 = _mm256_loadu_ps(yb + 16), a3 = _mm256_loadu_ps(yb + 24);
+                    for (int k = 0; k < 4; k++) {
+                        UNPACK(k, b)
+                        __m256 s = _mm256_broadcast_ss(&cd[0][k][b - bc]);
+                        a0 = _mm256_fmadd_ps(s, W8(lo, 0), a0); a1 = _mm256_fmadd_ps(s, W8(lo, 1), a1);
+                        a2 = _mm256_fmadd_ps(s, W8(hi, 0), a2); a3 = _mm256_fmadd_ps(s, W8(hi, 1), a3);
+                    }
+                    _mm256_storeu_ps(yb, a0); _mm256_storeu_ps(yb + 8, a1); _mm256_storeu_ps(yb + 16, a2); _mm256_storeu_ps(yb + 24, a3);
+                }
+            } else {         /* several words: unpack 2 columns, then add them to each word's sums */
+                for (int b = bc; b < be; b++)
+                    for (int k = 0; k < 4; k += 2) {
+                        __m256 w[2][4];
+                        for (int u = 0; u < 2; u++) {
+                            UNPACK(k + u, b)
+                            w[u][0] = W8(lo, 0); w[u][1] = W8(lo, 1); w[u][2] = W8(hi, 0); w[u][3] = W8(hi, 1);
+                        }
+                        for (int t = 0; t < nt; t++) {
+                            float *yb = y + (size_t)t * ys + (size_t)b * QBLOCK;
+                            __m256 s0 = _mm256_broadcast_ss(&cd[t][k][b - bc]), s1 = _mm256_broadcast_ss(&cd[t][k + 1][b - bc]);
+                            for (int q = 0; q < 4; q++)
+                                _mm256_storeu_ps(yb + 8 * q, _mm256_fmadd_ps(s1, w[1][q], _mm256_fmadd_ps(s0, w[0][q], _mm256_loadu_ps(yb + 8 * q))));
+                        }
+                    }
+            }
+#undef UNPACK
+#undef W8
+        }
+    }
+}
+
+/* The same for Q4 copies, with integer arithmetic: 8 columns at a time, their coefficients
+   (coefficient x scale) are rounded to 8 bits with one shared scale per 32 outputs (finer than
+   the normal path's 8-bit inputs), the 4-bit weights of the 8 columns are interleaved so that
+   one maddubs adds up 2 columns and one madd 4, and only the sum of the 8 is converted to float.
+   Inside a call the sums of a block are kept in a shuffled order (lane 0: outputs 4i..4i+3,
+   lane 1: 16+4i..), put back in order at the end. */
+static void perm_block(float *yb, int back) {   /* natural <-> (0-3,16-19)(4-7,20-23)(8-11,24-27)(12-15,28-31) */
+    __m256 v0 = _mm256_loadu_ps(yb), v1 = _mm256_loadu_ps(yb + 8), v2 = _mm256_loadu_ps(yb + 16), v3 = _mm256_loadu_ps(yb + 24);
+    if (!back) {
+        _mm256_storeu_ps(yb, _mm256_permute2f128_ps(v0, v2, 0x20)); _mm256_storeu_ps(yb + 8, _mm256_permute2f128_ps(v0, v2, 0x31));
+        _mm256_storeu_ps(yb + 16, _mm256_permute2f128_ps(v1, v3, 0x20)); _mm256_storeu_ps(yb + 24, _mm256_permute2f128_ps(v1, v3, 0x31));
+    } else {
+        _mm256_storeu_ps(yb, _mm256_permute2f128_ps(v0, v1, 0x20)); _mm256_storeu_ps(yb + 8, _mm256_permute2f128_ps(v2, v3, 0x20));
+        _mm256_storeu_ps(yb + 16, _mm256_permute2f128_ps(v0, v1, 0x31)); _mm256_storeu_ps(yb + 24, _mm256_permute2f128_ps(v2, v3, 0x31));
+    }
+}
+static void cols_accum_q4(const QMat *W, const int *idx, int n, const float *c, int cs, int nt, float *y, int ys, int b0, int b1) {
+    enum { CB = 64 };
+    int nb = W->cols / QBLOCK;
+    size_t rb = W->row_bytes;
+    int32_t qa[8][2][CB], cr[8][CB];   /* per word and block: packed 8-bit coefficients of columns 0-3 and 4-7, 8 x their sum */
+    float sv[8][CB], dk[8][CB];        /* per word and block: the shared scale; per column and block: the weight scale */
+    const __m256i m4 = _mm256_set1_epi8(0x0F), ones = _mm256_set1_epi16(1), sh = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);
+    const __m256i tr = _mm256_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+                                        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    for (int t = 0; t < nt; t++) for (int b = b0; b < b1; b++) perm_block(y + (size_t)t * ys + (size_t)b * QBLOCK, 0);
+    for (int i0 = 0; i0 < n; i0 += 8) {
+        const uint8_t *row[8];
+        float cf[8][8];
+        for (int k = 0; k < 8; k++) {   /* a short last group repeats column 0 with coefficient 0 */
+            int ok = i0 + k < n;
+            row[k] = W->data + (size_t)idx[ok ? i0 + k : i0] * rb;
+            for (int t = 0; t < nt; t++) cf[t][k] = ok ? c[t * cs + i0 + k] : 0.0f;
+        }
+        if (i0 + 8 < n)   /* start loading the next columns (the hardware follows on from there) */
+            for (int k = 0; k < 8 && i0 + 8 + k < n; k++) {
+                const uint8_t *r = W->data + (size_t)idx[i0 + 8 + k] * rb;
+                prefetch_lines(r + (size_t)b0 * 2, (size_t)(b1 - b0) * 2);
+                size_t vlen = (size_t)(b1 - b0) * 16;
+                prefetch_lines(r + (size_t)nb * 2 + (size_t)b0 * 16, vlen < 512 ? vlen : 512);
+            }
+        for (int bc = b0; bc < b1; bc += CB) {
+            int be = bc + CB < b1 ? bc + CB : b1, nc = be - bc;
+            for (int k = 0; k < 8; k++) {   /* weight scales, 8 blocks at a time */
+                const uint16_t *sc = (const uint16_t *)row[k] + bc;
+                for (int b = 0; b < nc; b += 8) {
+                    __m128i h;
+                    if (b + 8 <= nc) h = _mm_loadu_si128((const __m128i *)(sc + b));
+                    else { uint16_t tmp[8] = {0}; memcpy(tmp, sc + b, sizeof(uint16_t) * (nc - b)); h = _mm_loadu_si128((const __m128i *)tmp); }
+                    _mm256_storeu_ps(&dk[k][b], _mm256_cvtph_ps(h));
+                }
+            }
+            for (int t = 0; t < nt; t++)   /* 8-bit coefficients, 8 blocks at a time */
+                for (int b = 0; b < nc; b += 8) {
+                    __m256 a[8], m = _mm256_setzero_ps();
+                    for (int k = 0; k < 8; k++) {
+                        a[k] = _mm256_mul_ps(_mm256_loadu_ps(&dk[k][b]), _mm256_set1_ps(cf[t][k]));
+                        m = _mm256_max_ps(m, _mm256_and_ps(a[k], absm));
+                    }
+                    __m256 nz = _mm256_cmp_ps(m, _mm256_setzero_ps(), _CMP_GT_OQ);
+                    __m256 inv = _mm256_and_ps(_mm256_div_ps(_mm256_set1_ps(127.0f), m), nz);
+                    __m256i q[8], sum = _mm256_setzero_si256();
+                    for (int k = 0; k < 8; k++) { q[k] = _mm256_cvtps_epi32(_mm256_mul_ps(a[k], inv)); sum = _mm256_add_epi32(sum, q[k]); }
+                    __m256i lo = _mm256_shuffle_epi8(_mm256_packs_epi16(_mm256_packs_epi32(q[0], q[1]), _mm256_packs_epi32(q[2], q[3])), tr);
+                    __m256i hi = _mm256_shuffle_epi8(_mm256_packs_epi16(_mm256_packs_epi32(q[4], q[5]), _mm256_packs_epi32(q[6], q[7])), tr);
+                    /* lanes are blocks b..b+3 | b+4..b+7, so the dwords are in block order (CB is a multiple of 8) */
+                    _mm256_storeu_si256((__m256i *)&qa[t][0][b], lo); _mm256_storeu_si256((__m256i *)&qa[t][1][b], hi);
+                    _mm256_storeu_si256((__m256i *)&cr[t][b], _mm256_slli_epi32(sum, 3));
+                    _mm256_storeu_ps(&sv[t][b], _mm256_mul_ps(m, _mm256_set1_ps(1.0f / 127.0f)));
+                }
+#define QUAD(g, D) {   /* columns 4g..4g+3 -> dwords holding the 4 columns' weights of one output */ \
+                __m256i a0 = _mm256_and_si256(_mm256_srlv_epi32(_mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(row[4 * (g)] + vo))), sh), m4); \
+                __m256i a1 = _mm256_and_si256(_mm256_srlv_epi32(_mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(row[4 * (g) + 1] + vo))), sh), m4); \
+                __m256i a2 = _mm256_and_si256(_mm256_srlv_epi32(_mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(row[4 * (g) + 2] + vo))), sh), m4); \
+                __m256i a3 = _mm256_and_si256(_mm256_srlv_epi32(_mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(row[4 * (g) + 3] + vo))), sh), m4); \
+                __m256i p01 = _mm256_unpacklo_epi8(a0, a1), p01h = _mm256_unpackhi_epi8(a0, a1); \
+                __m256i p23 = _mm256_unpacklo_epi8(a2, a3), p23h = _mm256_unpackhi_epi8(a2, a3); \
+                D[0] = _mm256_unpacklo_epi16(p01, p23); D[1] = _mm256_unpackhi_epi16(p01, p23); \
+                D[2] = _mm256_unpacklo_epi16(p01h, p23h); D[3] = _mm256_unpackhi_epi16(p01h, p23h); }
+            if (nt == 1) for (int b = bc; b < be; b++) {   /* one word: columns 0-3, then 4-7 added */
+                const size_t vo = (size_t)nb * 2 + (size_t)b * 16;
+                const int u = b - bc;
+                __m256i D[4], p[4];
+                QUAD(0, D)
+                __m256i c0 = _mm256_set1_epi32(qa[0][0][u]), c1 = _mm256_set1_epi32(qa[0][1][u]);
+                for (int i = 0; i < 4; i++) p[i] = _mm256_maddubs_epi16(D[i], c0);
+                QUAD(1, D)
+                __m256i corr = _mm256_set1_epi32(cr[0][u]);
+                __m256 s = _mm256_set1_ps(sv[0][u]);
+                float *yb = y + (size_t)b * QBLOCK;
+                for (int i = 0; i < 4; i++) {
+                    __m256i d = _mm256_sub_epi32(_mm256_madd_epi16(_mm256_add_epi16(p[i], _mm256_maddubs_epi16(D[i], c1)), ones), corr);
+                    _mm256_storeu_ps(yb + 8 * i, _mm256_fmadd_ps(s, _mm256_cvtepi32_ps(d), _mm256_loadu_ps(yb + 8 * i)));
+                }
+            }
+            else for (int b = bc; b < be; b++) {
+                __m256i A[8];
+                for (int k = 0; k < 8; k++) {   /* lane 0: weights 0-15 (low nibbles), lane 1: 16-31 */
+                    __m256i r = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(row[k] + (size_t)nb * 2 + (size_t)b * 16)));
+                    A[k] = _mm256_and_si256(_mm256_srlv_epi32(r, sh), m4);
+                }
+                __m256i D[2][4];   /* per group of 4 columns: dwords = the 4 columns' weights of one output */
+                for (int g = 0; g < 2; g++) {
+                    __m256i p01 = _mm256_unpacklo_epi8(A[4 * g], A[4 * g + 1]), p01h = _mm256_unpackhi_epi8(A[4 * g], A[4 * g + 1]);
+                    __m256i p23 = _mm256_unpacklo_epi8(A[4 * g + 2], A[4 * g + 3]), p23h = _mm256_unpackhi_epi8(A[4 * g + 2], A[4 * g + 3]);
+                    D[g][0] = _mm256_unpacklo_epi16(p01, p23); D[g][1] = _mm256_unpackhi_epi16(p01, p23);
+                    D[g][2] = _mm256_unpacklo_epi16(p01h, p23h); D[g][3] = _mm256_unpackhi_epi16(p01h, p23h);
+                }
+                for (int t = 0; t < nt; t++) {
+                    const int u = b - bc;
+                    __m256i c0 = _mm256_set1_epi32(qa[t][0][u]), c1 = _mm256_set1_epi32(qa[t][1][u]), corr = _mm256_set1_epi32(cr[t][u]);
+                    __m256 s = _mm256_set1_ps(sv[t][u]);
+                    float *yb = y + (size_t)t * ys + (size_t)b * QBLOCK;
+                    for (int i = 0; i < 4; i++) {
+                        __m256i p = _mm256_add_epi16(_mm256_maddubs_epi16(D[0][i], c0), _mm256_maddubs_epi16(D[1][i], c1));
+                        __m256i d = _mm256_sub_epi32(_mm256_madd_epi16(p, ones), corr);
+                        _mm256_storeu_ps(yb + 8 * i, _mm256_fmadd_ps(s, _mm256_cvtepi32_ps(d), _mm256_loadu_ps(yb + 8 * i)));
+                    }
+                }
+            }
+        }
+    }
+    for (int t = 0; t < nt; t++) for (int b = b0; b < b1; b++) perm_block(y + (size_t)t * ys + (size_t)b * QBLOCK, 1);
+}
+
+void kq_cols_accum(const QMat *W, const int *idx, int n, const float *c, int cs, int nt, float *y, int ys, int b0, int b1, int mode) {
+    if (nt > 8) {
+        kq_cols_accum(W, idx, n, c, cs, 8, y, ys, b0, b1, mode);
+        kq_cols_accum(W, idx, n, c + 8 * cs, cs, nt - 8, y + (size_t)8 * ys, ys, b0, b1, mode);
+        return;
+    }
+    if (mode == 1) cols_accum_q4(W, idx, n, c, cs, nt, y, ys, b0, b1);
+    else cols_accum_f(W, idx, n, c, cs, nt, y, ys, b0, b1, mode);
+}
+
+#endif

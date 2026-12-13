@@ -1,0 +1,52 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// MoE routing for one token: softmax over E experts, keep the top K (lowest index wins ties),
+// optionally renormalise. Writes expert ids (idx) and weights (w) for slots t*K .. t*K+K-1.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    uvec2 logits, idx, w;
+    int E, K, norm, pad;
+} p;
+shared float pr[1024];
+shared float bv[64];
+shared int bi[64];
+shared float total;
+void main() {
+    int t = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
+    F32 L = F32(p.logits);
+    for (int e = tid; e < p.E; e += 64) pr[e] = L.v[t * p.E + e];
+    barrier();
+    if (tid == 0) {
+        float mx = -1e30;
+        for (int e = 0; e < p.E; e++) mx = max(mx, pr[e]);
+        float s = 0.0;
+        for (int e = 0; e < p.E; e++) { pr[e] = exp(pr[e] - mx); s += pr[e]; }
+        total = s;
+    }
+    barrier();
+    for (int e = tid; e < p.E; e += 64) pr[e] /= total;
+    barrier();
+    float ksum = 0.0;
+    for (int k = 0; k < p.K; k++) {
+        float best = -1.0; int besti = 1 << 30;
+        for (int e = tid; e < p.E; e += 64) if (pr[e] > best) { best = pr[e]; besti = e; }
+        bv[tid] = best; bi[tid] = besti;
+        barrier();
+        for (int s = 32; s > 0; s >>= 1) {
+            if (tid < s) {
+                if (bv[tid + s] > bv[tid] || (bv[tid + s] == bv[tid] && bi[tid + s] < bi[tid])) { bv[tid] = bv[tid + s]; bi[tid] = bi[tid + s]; }
+            }
+            barrier();
+        }
+        if (tid == 0) {
+            I32(p.idx).v[t * p.K + k] = bi[0];
+            F32(p.w).v[t * p.K + k] = bv[0];
+            pr[bi[0]] = -2.0;   // taken
+        }
+        ksum += bv[0];
+        barrier();
+    }
+    if (tid == 0 && p.norm != 0)
+        for (int k = 0; k < p.K; k++) F32(p.w).v[t * p.K + k] /= ksum;
+}

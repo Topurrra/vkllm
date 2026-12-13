@@ -1,0 +1,1 @@
+Write a detailed explanation of how a hash map works internally, including collision handling, resizing, and the trade-offs between open addressing and chaining. Then give a complete implementation in C.

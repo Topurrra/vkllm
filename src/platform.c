@@ -1,0 +1,810 @@
+#ifndef _WIN32
+#define _GNU_SOURCE
+#endif
+#include "platform.h"
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <wctype.h>
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#define ARCH_X86 1
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define ARCH_ARM64 1
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__linux__)
+#include <sys/auxv.h>
+#endif
+#endif
+
+/* ------------------------------------------------------------------ atomics */
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "shell32.lib")
+#endif
+typedef volatile LONG atomic_t;
+static LONG at_load(atomic_t *p) { return InterlockedCompareExchange((LONG volatile *)p, 0, 0); }
+static LONG at_inc(atomic_t *p) { return InterlockedIncrement((LONG volatile *)p); } /* returns new */
+static LONG at_dec(atomic_t *p) { return InterlockedDecrement((LONG volatile *)p); }
+static void at_store(atomic_t *p, LONG v) { InterlockedExchange((LONG volatile *)p, v); }
+#else
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+typedef volatile int atomic_t;
+static int at_load(atomic_t *p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+static int at_inc(atomic_t *p) { return __atomic_add_fetch(p, 1, __ATOMIC_SEQ_CST); }
+static int at_dec(atomic_t *p) { return __atomic_sub_fetch(p, 1, __ATOMIC_SEQ_CST); }
+static void at_store(atomic_t *p, int v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
+#endif
+
+/* ------------------------------------------------------------------ files */
+#ifdef _WIN32
+static wchar_t *widen(const char *s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    wchar_t *w = (wchar_t *)malloc(sizeof(wchar_t) * (n > 0 ? n : 1));
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n);
+    return w;
+}
+int map_file(const char *path, MappedFile *mf) {
+    memset(mf, 0, sizeof *mf);
+    wchar_t *w = widen(path);
+    HANDLE h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, NULL);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    LARGE_INTEGER sz;
+    GetFileSizeEx(h, &sz);
+    HANDLE m = CreateFileMappingW(h, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!m) { CloseHandle(h); return -1; }
+    void *p = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+    if (!p) { CloseHandle(m); CloseHandle(h); return -1; }
+    mf->base = (const uint8_t *)p; mf->size = (uint64_t)sz.QuadPart;
+    mf->file_handle = h; mf->map_handle = m;
+    return 0;
+}
+void unmap_file(MappedFile *mf) {
+    if (mf->base) UnmapViewOfFile((void *)mf->base);
+    if (mf->map_handle) CloseHandle((HANDLE)mf->map_handle);
+    if (mf->file_handle) CloseHandle((HANDLE)mf->file_handle);
+    memset(mf, 0, sizeof *mf);
+}
+typedef struct { ULONG_PTR VirtualAddress; SIZE_T NumberOfBytes; } MY_RANGE;
+typedef BOOL(WINAPI *PrefetchFn)(HANDLE, ULONG_PTR, MY_RANGE *, ULONG);
+void prefetch_range(const void *p, size_t n) {
+    static PrefetchFn fn = NULL; static int tried = 0;
+    if (!tried) { tried = 1; fn = (PrefetchFn)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory"); }
+    if (fn) { MY_RANGE r; r.VirtualAddress = (ULONG_PTR)p; r.NumberOfBytes = n; fn(GetCurrentProcess(), 1, &r, 0); }
+}
+int raw_open(RawFile *f, const char *path, int want_direct) {
+    memset(f, 0, sizeof *f);
+    wchar_t *w = widen(path);
+    HANDLE h = INVALID_HANDLE_VALUE;
+    if (want_direct) {
+        h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                        FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS, NULL);
+        f->direct = h != INVALID_HANDLE_VALUE;
+    }
+    if (h == INVALID_HANDLE_VALUE)
+        h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    f->h = h;
+    return 0;
+}
+int raw_read(RawFile *f, void *buf, uint64_t off, uint32_t len) {
+    OVERLAPPED ov; memset(&ov, 0, sizeof ov);
+    ov.Offset = (DWORD)(off & 0xFFFFFFFFu); ov.OffsetHigh = (DWORD)(off >> 32);
+    DWORD got = 0;
+    if (!ReadFile((HANDLE)f->h, buf, len, &got, &ov)) return -1;
+    return (int)got;
+}
+void raw_close(RawFile *f) { if (f->h) CloseHandle((HANDLE)f->h); f->h = NULL; }
+#else
+int map_file(const char *path, MappedFile *mf) {
+    memset(mf, 0, sizeof *mf);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    fstat(fd, &st);
+    void *p = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) { close(fd); return -1; }
+    madvise(p, st.st_size, MADV_RANDOM);
+    mf->base = (const uint8_t *)p; mf->size = st.st_size; mf->fd = fd;
+    return 0;
+}
+void unmap_file(MappedFile *mf) {
+    if (mf->base) munmap((void *)mf->base, mf->size);
+    if (mf->fd > 0) close(mf->fd);
+    memset(mf, 0, sizeof *mf);
+}
+void prefetch_range(const void *p, size_t n) {
+    uintptr_t a = (uintptr_t)p & ~(uintptr_t)4095;
+    madvise((void *)a, n + ((uintptr_t)p - a), MADV_WILLNEED);
+}
+int raw_open(RawFile *f, const char *path, int want_direct) {
+    memset(f, 0, sizeof *f);
+    int fd = -1;
+#ifdef O_DIRECT
+    if (want_direct) { fd = open(path, O_RDONLY | O_DIRECT); f->direct = fd >= 0; }
+#endif
+    if (fd < 0) fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    f->fd = fd;
+    return 0;
+}
+int raw_read(RawFile *f, void *buf, uint64_t off, uint32_t len) {
+    ssize_t r = pread(f->fd, buf, len, (off_t)off);
+    return (int)r;
+}
+void raw_close(RawFile *f) { if (f->fd > 0) close(f->fd); f->fd = 0; }
+#endif
+
+/* ------------------------------------------------------------------ memory */
+static void *aligned_alloc_n(size_t n, size_t align) {
+    if (n == 0) n = align;
+#ifdef _WIN32
+    void *p = _aligned_malloc(n, align);
+#else
+    void *p = NULL;
+    if (posix_memalign(&p, align, n)) p = NULL;
+#endif
+    if (!p) { fprintf(stderr, "out of memory (%zu bytes)\n", n); exit(1); }
+    return p;
+}
+void *aligned_alloc64(size_t n) { void *p = aligned_alloc_n(n, 64); memset(p, 0, n); return p; }
+void *aligned_alloc4k(size_t n) { return aligned_alloc_n(n, 4096); }
+void aligned_free(void *p) {
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    free(p);
+#endif
+}
+
+/* ------------------------------------------------------------------ time, cpu */
+double now_sec(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER f; LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)f.QuadPart;
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+#endif
+}
+
+int cpu_count(void) {
+#ifdef _WIN32
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
+    if (len) {
+        char *buf = (char *)malloc(len);
+        int cores = 0;
+        if (GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) {
+            for (DWORD off = 0; off < len;) {
+                PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX e = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off);
+                cores++; off += e->Size;
+            }
+        }
+        free(buf);
+        if (cores > 0) return cores;
+    }
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    return (int)si.dwNumberOfProcessors;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int)n : 1;
+#endif
+}
+
+#ifdef ARCH_X86
+int cpu_has_avx2_fma_f16c(void) {
+    int r[4];
+#if defined(_MSC_VER)
+    __cpuid(r, 1);
+#else
+    __cpuid(1, r[0], r[1], r[2], r[3]);
+#endif
+    int fma = (r[2] >> 12) & 1, f16c = (r[2] >> 29) & 1, osxsave = (r[2] >> 27) & 1;
+    if (!fma || !f16c || !osxsave) return 0;
+#if defined(_MSC_VER)
+    __cpuidex(r, 7, 0);
+#else
+    __cpuid_count(7, 0, r[0], r[1], r[2], r[3]);
+#endif
+    return (r[1] >> 5) & 1;
+}
+/* 1: AVX-VNNI (Intel 12th gen+, AMD Zen 5); 2: AVX512-VNNI with 256-bit vectors (AMD Zen 4,
+   Intel 11th gen) and the OS saving AVX-512 registers; 0: neither */
+static void cpuid2(int leaf, int sub, int r[4]) {
+#if defined(_MSC_VER)
+    __cpuidex(r, leaf, sub);
+#else
+    __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
+#endif
+}
+int cpu_x86_vnni_512(void) {
+    int r[4];
+    cpuid2(0, 0, r);
+    if (r[0] < 7) return 0;
+    cpuid2(7, 0, r);
+    if (!((r[2] >> 11) & 1) || !((r[1] >> 31) & 1)) return 0;   /* AVX512_VNNI, AVX512VL */
+#if defined(_MSC_VER)
+    unsigned long long xcr0 = _xgetbv(0);
+#else
+    unsigned lo, hi;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    unsigned long long xcr0 = ((unsigned long long)hi << 32) | lo;
+#endif
+    return (xcr0 & 0xE6) == 0xE6;   /* YMM, opmask and ZMM state enabled */
+}
+int cpu_x86_vnni(void) {
+    int r[4];
+    cpuid2(0, 0, r);
+    if (r[0] < 7) return 0;
+    cpuid2(7, 1, r);
+    if ((r[0] >> 4) & 1) return 1;   /* AVX-VNNI */
+    return cpu_x86_vnni_512() ? 2 : 0;
+}
+#else
+int cpu_has_avx2_fma_f16c(void) { return 0; }
+int cpu_x86_vnni(void) { return 0; }
+int cpu_x86_vnni_512(void) { return 0; }
+#endif
+
+int cpu_has_arm_dotprod(void) {
+#if defined(ARCH_ARM64) && defined(_WIN32)
+    return IsProcessorFeaturePresent(43 /* PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE */) != 0;
+#elif defined(ARCH_ARM64) && defined(__linux__)
+    return (getauxval(AT_HWCAP) & (1UL << 20) /* HWCAP_ASIMDDP */) != 0;
+#elif defined(ARCH_ARM64) && defined(__APPLE__)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+/* ------------------------------------------------------------------ thread pool
+   Workers spin for a short while waiting for work (a token needs hundreds of
+   small parallel steps, so waking up must be fast), then go to sleep. */
+#define MAX_THREADS 256
+static struct {
+    int n;
+    atomic_t gen, next, remaining, quit;
+    task_fn fn; void *ctx; int ntasks;
+#ifdef _WIN32
+    CRITICAL_SECTION mu; CONDITION_VARIABLE cv;
+#else
+    pthread_mutex_t mu; pthread_cond_t cv;
+#endif
+} P;
+
+static void run_tasks(int tid) {
+    for (;;) {
+        int t = at_inc(&P.next) - 1;
+        if (t >= P.ntasks) break;
+        P.fn(P.ctx, t, tid);
+    }
+}
+
+#if defined(ARCH_X86)
+static inline void cpu_relax(void) { _mm_pause(); }
+#elif defined(ARCH_ARM64) && defined(_MSC_VER)
+static inline void cpu_relax(void) { __yield(); }
+#elif defined(ARCH_ARM64)
+static inline void cpu_relax(void) { __asm__ __volatile__("yield"); }
+#else
+static inline void cpu_relax(void) {}
+#endif
+
+#ifdef _WIN32
+static DWORD WINAPI worker(LPVOID arg)
+#else
+static void *worker(void *arg)
+#endif
+{
+    int tid = (int)(intptr_t)arg;
+    int seen = 0;
+    for (;;) {
+        int spins = 0;
+        while (at_load(&P.gen) == seen && !at_load(&P.quit)) {
+            if (++spins < 200000) { cpu_relax(); continue; }
+#ifdef _WIN32
+            EnterCriticalSection(&P.mu);
+            while (at_load(&P.gen) == seen && !at_load(&P.quit)) SleepConditionVariableCS(&P.cv, &P.mu, INFINITE);
+            LeaveCriticalSection(&P.mu);
+#else
+            pthread_mutex_lock(&P.mu);
+            while (at_load(&P.gen) == seen && !at_load(&P.quit)) pthread_cond_wait(&P.cv, &P.mu);
+            pthread_mutex_unlock(&P.mu);
+#endif
+        }
+        if (at_load(&P.quit)) break;
+        seen = at_load(&P.gen);
+        run_tasks(tid);
+        at_dec(&P.remaining);
+    }
+    return 0;
+}
+
+void pool_init(int n) {
+    if (n < 1) n = 1;
+    if (n > MAX_THREADS) n = MAX_THREADS;
+    P.n = n;
+#ifdef _WIN32
+    InitializeCriticalSection(&P.mu); InitializeConditionVariable(&P.cv);
+    for (int i = 1; i < n; i++) CreateThread(NULL, 0, worker, (LPVOID)(intptr_t)i, 0, NULL);
+#else
+    pthread_mutex_init(&P.mu, NULL); pthread_cond_init(&P.cv, NULL);
+    for (int i = 1; i < n; i++) { pthread_t th; pthread_create(&th, NULL, worker, (void *)(intptr_t)i); pthread_detach(th); }
+#endif
+}
+int pool_size(void) { return P.n; }
+
+void pool_run(task_fn fn, void *ctx, int ntasks) {
+    if (ntasks <= 0) return;
+    if (P.n == 1 || ntasks == 1) { for (int i = 0; i < ntasks; i++) fn(ctx, i, 0); return; }
+    P.fn = fn; P.ctx = ctx; P.ntasks = ntasks;
+    at_store(&P.next, 0);
+    at_store(&P.remaining, P.n - 1);
+#ifdef _WIN32
+    EnterCriticalSection(&P.mu); at_inc(&P.gen); WakeAllConditionVariable(&P.cv); LeaveCriticalSection(&P.mu);
+#else
+    pthread_mutex_lock(&P.mu); at_inc(&P.gen); pthread_cond_broadcast(&P.cv); pthread_mutex_unlock(&P.mu);
+#endif
+    run_tasks(0);
+    while (at_load(&P.remaining) > 0) cpu_relax();
+}
+
+/* ------------------------------------------------------------------ console */
+#ifdef _WIN32
+static HANDLE hout = NULL; static int out_is_console = 0;
+static HANDLE hin = NULL; static int in_is_console = 0;
+#endif
+static char obuf[1 << 16]; static size_t olen = 0;
+
+static volatile int g_writing, g_ctrlc;
+void ctrlc_set_writing(int writing) { g_ctrlc = 0; g_writing = writing; }
+int ctrlc_pressed(void) { return g_ctrlc; }
+#ifdef _WIN32
+static BOOL WINAPI ctrl_handler(DWORD type) {
+    if ((type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT) && g_writing) { g_ctrlc = 1; return TRUE; }
+    return FALSE;   /* not writing: the default action (quit) */
+}
+#else
+#include <signal.h>
+#include <unistd.h>
+static void sigint_handler(int sig) {
+    (void)sig;
+    if (g_writing) { g_ctrlc = 1; return; }
+    _exit(130);
+}
+#endif
+
+void console_init(void) {
+#ifndef _WIN32
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = sigint_handler;
+    sigaction(SIGINT, &sa, NULL);
+#endif
+#ifdef _WIN32
+    SetConsoleCtrlHandler(ctrl_handler, TRUE);
+    DWORD mode;
+    hout = GetStdHandle(STD_OUTPUT_HANDLE);
+    out_is_console = GetConsoleMode(hout, &mode);
+    if (out_is_console) SetConsoleMode(hout, mode | 0x0004 /* ENABLE_VIRTUAL_TERMINAL_PROCESSING */);
+    hin = GetStdHandle(STD_INPUT_HANDLE);
+    in_is_console = GetConsoleMode(hin, &mode);
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
+}
+
+/* length of the longest prefix of s[0..n) that ends on a complete UTF-8 character */
+static size_t utf8_complete(const char *s, size_t n) {
+    size_t i = n, k = 0;
+    while (i > 0 && k < 4) {
+        unsigned char c = (unsigned char)s[i - 1];
+        if ((c & 0xC0) == 0x80) { i--; k++; continue; }
+        size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        return (k + 1 >= need) ? n : i - 1;
+    }
+    return n;
+}
+
+void out_flush(void) {
+    size_t n = utf8_complete(obuf, olen);
+    if (!n) return;
+#ifdef _WIN32
+    if (out_is_console) {
+        int wn = MultiByteToWideChar(CP_UTF8, 0, obuf, (int)n, NULL, 0);
+        wchar_t *w = (wchar_t *)malloc(sizeof(wchar_t) * (wn + 1));
+        MultiByteToWideChar(CP_UTF8, 0, obuf, (int)n, w, wn);
+        DWORD wr; WriteConsoleW(hout, w, wn, &wr, NULL);
+        free(w);
+    } else
+#endif
+    { fwrite(obuf, 1, n, stdout); fflush(stdout); }
+    memmove(obuf, obuf + n, olen - n);
+    olen -= n;
+}
+
+void out_write(const char *s, size_t n) {
+    while (n > 0) {
+        size_t k = sizeof obuf - olen; if (k > n) k = n;
+        memcpy(obuf + olen, s, k); olen += k; s += k; n -= k;
+        if (olen > sizeof obuf / 2) out_flush();
+    }
+    out_flush();
+}
+
+int read_line_utf8(char *buf, int cap) {
+#ifdef _WIN32
+    if (in_is_console) {
+        wchar_t w[8192]; DWORD got = 0;
+        if (!ReadConsoleW(hin, w, 8191, &got, NULL) || got == 0) return -1;
+        while (got > 0 && (w[got - 1] == L'\n' || w[got - 1] == L'\r')) got--;
+        if (got == 1 && w[0] == 26) return -1; /* Ctrl+Z */
+        int n = WideCharToMultiByte(CP_UTF8, 0, w, (int)got, buf, cap - 1, NULL, NULL);
+        buf[n] = 0;
+        return n;
+    }
+#endif
+    if (!fgets(buf, cap, stdin)) return -1;
+    size_t n = strlen(buf);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = 0;
+    return (int)n;
+}
+
+char **utf8_argv(int argc, char **argv) {
+#ifdef _WIN32
+    int n = 0;
+    wchar_t **w = CommandLineToArgvW(GetCommandLineW(), &n);
+    if (!w || n != argc) return argv;
+    char **out = (char **)malloc(sizeof(char *) * (argc + 1));
+    for (int i = 0; i < argc; i++) {
+        int len = WideCharToMultiByte(CP_UTF8, 0, w[i], -1, NULL, 0, NULL, NULL);
+        out[i] = (char *)malloc(len);
+        WideCharToMultiByte(CP_UTF8, 0, w[i], -1, out[i], len, NULL, NULL);
+    }
+    out[argc] = NULL;
+    LocalFree(w);
+    return out;
+#else
+    (void)argc;
+    return argv;
+#endif
+}
+
+/* ------------------------------------------------------------------ files */
+FILE *fopen_utf8(const char *path, const char *mode) {
+#ifdef _WIN32
+    wchar_t *wp = widen(path), wm[8];
+    int i = 0;
+    for (; mode[i] && i < 7; i++) wm[i] = (wchar_t)mode[i];
+    wm[i] = 0;
+    FILE *f = _wfopen(wp, wm);
+    free(wp);
+    return f;
+#else
+    return fopen(path, mode);
+#endif
+}
+
+void exe_dir(char *buf, int cap) {
+    buf[0] = 0;
+#ifdef _WIN32
+    wchar_t w[1024];
+    DWORD n = GetModuleFileNameW(NULL, w, 1024);
+    if (n == 0 || n >= 1024) return;
+    while (n > 0 && w[n - 1] != L'\\' && w[n - 1] != L'/') n--;
+    w[n] = 0;
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, cap, NULL, NULL);
+#else
+    ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
+    if (n <= 0) { buf[0] = 0; return; }
+    while (n > 0 && buf[n - 1] != '/') n--;
+    buf[n] = 0;
+#endif
+}
+
+/* ------------------------------------------------------------------ child processes */
+#ifdef _WIN32
+struct Proc { HANDLE ph, in_w, out_r; int exited; DWORD code; };
+static HANDLE g_job = NULL;
+
+void sleep_ms(int ms) { Sleep((DWORD)ms); }
+
+/* Quotes one argument the way CommandLineToArgvW / the C runtime read it back. */
+static void wq_append(wchar_t **buf, size_t *len, size_t *cap, const wchar_t *s, int quote_always) {
+    size_t need = wcslen(s) * 2 + 4;
+    if (*len + need + 2 > *cap) { *cap = (*len + need + 2) * 2; *buf = (wchar_t *)realloc(*buf, *cap * sizeof(wchar_t)); }
+    wchar_t *o = *buf + *len;
+    int q = quote_always || !*s || wcspbrk(s, L" \t\n\v\"") != NULL;
+    if (!q) { wcscpy(o, s); *len += wcslen(s); return; }
+    *o++ = L'"';
+    for (const wchar_t *p = s;; p++) {
+        int nb = 0;
+        while (*p == L'\\') { p++; nb++; }
+        if (!*p) { for (int i = 0; i < nb * 2; i++) *o++ = L'\\'; break; }
+        if (*p == L'"') { for (int i = 0; i < nb * 2 + 1; i++) *o++ = L'\\'; *o++ = L'"'; }
+        else { for (int i = 0; i < nb; i++) *o++ = L'\\'; *o++ = *p; }
+    }
+    *o++ = L'"';
+    *len = (size_t)(o - *buf);
+}
+
+/* Finds a program on PATH (trying PATHEXT's .com/.exe/.bat/.cmd). */
+static int find_program(const wchar_t *name, wchar_t *out, DWORD cap) {
+    static const wchar_t *exts[] = {L".exe", L".com", L".cmd", L".bat", NULL};
+    const wchar_t *dot = wcsrchr(name, L'.'), *s1 = wcsrchr(name, L'\\'), *s2 = wcsrchr(name, L'/');
+    const wchar_t *sl = s1 > s2 ? s1 : s2;
+    if (dot && (!sl || dot > sl)) {   /* it has an extension: try the name as it is first */
+        if (SearchPathW(NULL, name, NULL, cap, out, NULL)) return 1;
+    }
+    for (int i = 0; exts[i]; i++) if (SearchPathW(NULL, name, exts[i], cap, out, NULL)) return 1;
+    return 0;
+}
+
+Proc *proc_start(const char *const *argv, const char *const *env, const char *cwd, int merge_err,
+                 const char *err_path, int allow_script, char *err, int errcap) {
+    if (!argv || !argv[0] || !argv[0][0]) { snprintf(err, errcap, "no command given"); return NULL; }
+    wchar_t *w0 = widen(argv[0]), prog[MAX_PATH * 2];
+    if (!find_program(w0, prog, MAX_PATH * 2)) {
+        snprintf(err, errcap, "program '%s' not found (is it installed and on PATH?)", argv[0]); free(w0); return NULL;
+    }
+    free(w0);
+    size_t pl = wcslen(prog);
+    int script = pl > 4 && (!_wcsicmp(prog + pl - 4, L".bat") || !_wcsicmp(prog + pl - 4, L".cmd"));
+    if (script && !allow_script) {
+        snprintf(err, errcap, "'%s' is a .bat/.cmd script; tools whose arguments come from the model must be programs (.exe)", argv[0]);
+        return NULL;
+    }
+    wchar_t *cmd = NULL; size_t len = 0, cap = 0;
+    wq_append(&cmd, &len, &cap, prog, 1);
+    for (int i = 1; argv[i]; i++) {
+        wchar_t *wa = widen(argv[i]);
+        cmd[len++] = L' ';
+        wq_append(&cmd, &len, &cap, wa, 0);
+        free(wa);
+    }
+    cmd[len] = 0;
+    wchar_t *full = cmd;
+    if (script) {   /* cmd.exe /d /s /c "<command line>" */
+        wchar_t comspec[MAX_PATH];
+        if (!GetEnvironmentVariableW(L"ComSpec", comspec, MAX_PATH)) wcscpy(comspec, L"cmd.exe");
+        size_t n = wcslen(comspec) + len + 32;
+        full = (wchar_t *)malloc(n * sizeof(wchar_t));
+        _snwprintf(full, n, L"\"%ls\" /d /s /c \"%ls\"", comspec, cmd);
+        free(cmd);
+    }
+    /* environment: the current one plus the extras */
+    wchar_t *envblk = NULL;
+    if (env && env[0]) {
+        wchar_t *cur = GetEnvironmentStringsW();
+        size_t cn = 0;
+        while (cur[cn] || cur[cn + 1]) cn++;
+        cn += 2;
+        size_t en = 0;
+        for (int i = 0; env[i]; i++) en += strlen(env[i]) * 2 + 2;
+        envblk = (wchar_t *)malloc((cn + en + 2) * sizeof(wchar_t));
+        size_t o = 0;
+        for (wchar_t *p = cur; *p; p += wcslen(p) + 1) {   /* keep variables not overridden */
+            int skip = 0;
+            const wchar_t *eq = wcschr(p + 1, L'=');
+            for (int i = 0; env[i] && eq && !skip; i++) {
+                const char *e2 = strchr(env[i], '=');
+                size_t kl = e2 ? (size_t)(e2 - env[i]) : strlen(env[i]);
+                if ((size_t)(eq - p) == kl) {
+                    int same = 1;
+                    for (size_t k = 0; k < kl && same; k++) same = towupper(p[k]) == (wchar_t)toupper((unsigned char)env[i][k]);
+                    skip = same;
+                }
+            }
+            if (!skip) { wcscpy(envblk + o, p); o += wcslen(p) + 1; }
+        }
+        for (int i = 0; env[i]; i++) {
+            int n = MultiByteToWideChar(CP_UTF8, 0, env[i], -1, envblk + o, (int)(en + cn - o));
+            o += n;
+        }
+        envblk[o] = 0;
+        FreeEnvironmentStringsW(cur);
+    }
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    HANDLE in_r, in_w, out_r, out_w, eh = NULL;
+    CreatePipe(&in_r, &in_w, &sa, 0); SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+    CreatePipe(&out_r, &out_w, &sa, 1 << 16); SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    if (merge_err) eh = out_w;
+    else {
+        wchar_t *ep = err_path && err_path[0] ? widen(err_path) : NULL;
+        eh = CreateFileW(ep ? ep : L"NUL", ep ? FILE_APPEND_DATA : GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                         ep ? OPEN_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (eh == INVALID_HANDLE_VALUE) eh = NULL;   /* no error output then */
+        free(ep);
+    }
+    STARTUPINFOW si; memset(&si, 0, sizeof si); si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES; si.hStdInput = in_r; si.hStdOutput = out_w; si.hStdError = eh;
+    PROCESS_INFORMATION pi;
+    wchar_t *wcwd = cwd && cwd[0] ? widen(cwd) : NULL;
+    BOOL ok = CreateProcessW(NULL, full, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, envblk, wcwd, &si, &pi);
+    DWORD le = GetLastError();
+    free(full); free(envblk); free(wcwd);
+    CloseHandle(in_r); CloseHandle(out_w);
+    if (!merge_err && eh) CloseHandle(eh);
+    if (!ok) {
+        CloseHandle(in_w); CloseHandle(out_r);
+        snprintf(err, errcap, "cannot start '%s' (Windows error %lu)", argv[0], (unsigned long)le);
+        return NULL;
+    }
+    if (!g_job) {   /* children end with this program */
+        g_job = CreateJobObjectW(NULL, NULL);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li; memset(&li, 0, sizeof li);
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (g_job) SetInformationJobObject(g_job, JobObjectExtendedLimitInformation, &li, sizeof li);
+    }
+    if (g_job) AssignProcessToJobObject(g_job, pi.hProcess);
+    CloseHandle(pi.hThread);
+    Proc *p = (Proc *)calloc(1, sizeof(Proc));
+    p->ph = pi.hProcess; p->in_w = in_w; p->out_r = out_r;
+    return p;
+}
+int proc_write(Proc *p, const char *buf, size_t n) {
+    while (n > 0) {
+        DWORD w = 0;
+        if (!p->in_w || !WriteFile(p->in_w, buf, (DWORD)(n > (1u << 30) ? (1u << 30) : n), &w, NULL)) return -1;
+        buf += w; n -= w;
+    }
+    return 0;
+}
+void proc_close_input(Proc *p) { if (p->in_w) { CloseHandle(p->in_w); p->in_w = NULL; } }
+int proc_read(Proc *p, char *buf, int cap, int timeout_ms) {
+    double t0 = now_sec();
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(p->out_r, NULL, 0, NULL, &avail, NULL)) return -1;
+        if (avail > 0) {
+            DWORD got = 0;
+            if (!ReadFile(p->out_r, buf, avail < (DWORD)cap ? avail : (DWORD)cap, &got, NULL)) return -1;
+            return (int)got;
+        }
+        if ((now_sec() - t0) * 1000 >= timeout_ms) return 0;
+        Sleep(1);
+    }
+}
+int proc_wait(Proc *p, int timeout_ms, int *code) {
+    if (!p->exited) {
+        if (WaitForSingleObject(p->ph, (DWORD)(timeout_ms < 0 ? 0 : timeout_ms)) != WAIT_OBJECT_0) return 0;
+        GetExitCodeProcess(p->ph, &p->code); p->exited = 1;
+    }
+    if (code) *code = (int)p->code;
+    return 1;
+}
+void proc_kill(Proc *p) { if (!p->exited) TerminateProcess(p->ph, 1); }
+void proc_free(Proc *p) {
+    if (!p) return;
+    proc_close_input(p);
+    if (!proc_wait(p, 0, NULL)) { proc_kill(p); WaitForSingleObject(p->ph, 2000); }
+    CloseHandle(p->out_r); CloseHandle(p->ph);
+    free(p);
+}
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/wait.h>
+#include <time.h>
+struct Proc { pid_t pid; int in_w, out_r, exited, code; };
+static Proc *g_procs[64]; static int g_nprocs;
+static void procs_atexit(void) { for (int i = 0; i < g_nprocs; i++) if (g_procs[i] && !g_procs[i]->exited) kill(g_procs[i]->pid, SIGTERM); }
+
+void sleep_ms(int ms) { struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L}; nanosleep(&ts, NULL); }
+
+Proc *proc_start(const char *const *argv, const char *const *env, const char *cwd, int merge_err,
+                 const char *err_path, int allow_script, char *err, int errcap) {
+    (void)allow_script;
+    if (!argv || !argv[0] || !argv[0][0]) { snprintf(err, errcap, "no command given"); return NULL; }
+    static int once;
+    if (!once) { once = 1; signal(SIGPIPE, SIG_IGN); atexit(procs_atexit); }
+    int pin[2], pout[2], perr[2];
+    if (pipe(pin) || pipe(pout) || pipe(perr)) { snprintf(err, errcap, "pipe: %s", strerror(errno)); return NULL; }
+    fcntl(pin[1], F_SETFD, FD_CLOEXEC); fcntl(pout[0], F_SETFD, FD_CLOEXEC);
+    fcntl(perr[0], F_SETFD, FD_CLOEXEC); fcntl(perr[1], F_SETFD, FD_CLOEXEC);
+    pid_t pid = fork();
+    if (pid < 0) { snprintf(err, errcap, "fork: %s", strerror(errno)); return NULL; }
+    if (pid == 0) {
+        dup2(pin[0], 0); dup2(pout[1], 1);
+        if (merge_err) dup2(pout[1], 2);
+        else {
+            int fd = err_path && err_path[0] ? open(err_path, O_WRONLY | O_CREAT | O_APPEND, 0644) : open("/dev/null", O_WRONLY);
+            if (fd >= 0) { dup2(fd, 2); close(fd); }
+        }
+        close(pin[0]); close(pout[1]);
+        for (int i = 0; env && env[i]; i++) putenv((char *)env[i]);
+        if (cwd && cwd[0] && chdir(cwd)) { int e = errno; if (write(perr[1], &e, sizeof e)) {} _exit(127); }
+        execvp(argv[0], (char *const *)argv);
+        int e = errno;
+        if (write(perr[1], &e, sizeof e)) {}
+        _exit(127);
+    }
+    close(pin[0]); close(pout[1]); close(perr[1]);
+    int e = 0;
+    ssize_t r;
+    do r = read(perr[0], &e, sizeof e); while (r < 0 && errno == EINTR);
+    close(perr[0]);
+    if (r == sizeof e) {
+        waitpid(pid, NULL, 0);
+        close(pin[1]); close(pout[0]);
+        if (e == ENOENT) snprintf(err, errcap, "program '%s' not found (is it installed and on PATH?)", argv[0]);
+        else snprintf(err, errcap, "cannot start '%s': %s", argv[0], strerror(e));
+        return NULL;
+    }
+    Proc *p = (Proc *)calloc(1, sizeof(Proc));
+    p->pid = pid; p->in_w = pin[1]; p->out_r = pout[0];
+    if (g_nprocs < 64) g_procs[g_nprocs++] = p;
+    return p;
+}
+int proc_write(Proc *p, const char *buf, size_t n) {
+    while (n > 0) {
+        if (p->in_w < 0) return -1;
+        ssize_t w = write(p->in_w, buf, n);
+        if (w < 0) { if (errno == EINTR) continue; return -1; }
+        buf += w; n -= (size_t)w;
+    }
+    return 0;
+}
+void proc_close_input(Proc *p) { if (p->in_w >= 0) { close(p->in_w); p->in_w = -1; } }
+int proc_read(Proc *p, char *buf, int cap, int timeout_ms) {
+    struct pollfd pf = {p->out_r, POLLIN, 0};
+    int r;
+    do r = poll(&pf, 1, timeout_ms); while (r < 0 && errno == EINTR && !ctrlc_pressed());
+    if (r == 0 || (r < 0 && errno == EINTR)) return 0;
+    if (r < 0) return -1;
+    ssize_t n;
+    do n = read(p->out_r, buf, (size_t)cap); while (n < 0 && errno == EINTR);
+    return n <= 0 ? -1 : (int)n;
+}
+int proc_wait(Proc *p, int timeout_ms, int *code) {
+    double t0 = now_sec();
+    while (!p->exited) {
+        int st;
+        pid_t r = waitpid(p->pid, &st, WNOHANG);
+        if (r == p->pid) { p->exited = 1; p->code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0); break; }
+        if (r < 0) { p->exited = 1; p->code = -1; break; }
+        if ((now_sec() - t0) * 1000 >= timeout_ms) return 0;
+        sleep_ms(2);
+    }
+    if (code) *code = p->code;
+    return 1;
+}
+void proc_kill(Proc *p) { if (!p->exited) kill(p->pid, SIGKILL); }
+void proc_free(Proc *p) {
+    if (!p) return;
+    proc_close_input(p);
+    if (!proc_wait(p, 200, NULL)) { kill(p->pid, SIGTERM); if (!proc_wait(p, 1000, NULL)) { proc_kill(p); proc_wait(p, 2000, NULL); } }
+    close(p->out_r);
+    for (int i = 0; i < g_nprocs; i++) if (g_procs[i] == p) g_procs[i] = NULL;
+    free(p);
+}
+#endif

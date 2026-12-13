@@ -1,0 +1,78 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// QSA indexer (Qwen4). mode 0: compressed key of the block a row completes (mean of `ratio`
+// raw keys -> RMSNorm -> RoPE at the block's first position); workgroup = row.
+// mode 1: block scores  s[t][g] = sum_h relu(iq[t][h] . comp[g]) / sqrt(id); invocation = (g, t).
+// mode 2: keep a block if fewer than `budget` blocks beat it (ties: lower index first).
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    uvec2 raw, comp, w, rp, invf, iq, sc, fl;
+    int id, ih, ratio, ring, slot0, maxg, gb, rot, sh, sw, mode, T;
+    float eps;
+} p;
+shared float buf[512];
+shared float red[64];
+void main() {
+    int tid = int(gl_LocalInvocationID.x);
+    if (p.mode == 0) {
+        int t = int(gl_WorkGroupID.x), pos = p.slot0 + t;
+        if ((pos + 1) % p.ratio != 0) return;
+        int g = pos / p.ratio, n = p.id;
+        F32 R = F32(p.raw);
+        float ss = 0.0;
+        for (int i = tid; i < n; i += 64) {
+            float s = 0.0;
+            for (int r = 0; r < p.ratio; r++) s += R.v[((g * p.ratio + r) % p.ring) * n + i];
+            s /= float(p.ratio);
+            buf[i] = s; ss += s * s;
+        }
+        red[tid] = ss;
+        barrier();
+        for (int s = 32; s > 0; s >>= 1) { if (tid < s) red[tid] += red[tid + s]; barrier(); }
+        float inv = inversesqrt(red[0] / float(n) + p.eps);
+        for (int i = tid; i < n; i += 64) buf[i] = buf[i] * inv * (1.0 + F32(p.w).v[i]);
+        barrier();
+        int ps = g * p.ratio;
+        I32 RP = I32(p.rp);
+        ivec3 p3 = ivec3(RP.v[3 * ps], RP.v[3 * ps + 1], RP.v[3 * ps + 2]);
+        int half_ = p.rot / 2;
+        F32 C = F32(p.comp);
+        for (int i = tid; i < n; i += 64) {
+            float v = buf[i];
+            if (i < half_) {
+                float f = float(rope_pos(p3, i, p.sh, p.sw)) * F32(p.invf).v[i];
+                v = buf[i] * cos(f) - buf[i + half_] * sin(f);
+            } else if (i < p.rot) {
+                int k = i - half_;
+                float f = float(rope_pos(p3, k, p.sh, p.sw)) * F32(p.invf).v[k];
+                v = buf[i] * cos(f) + buf[k] * sin(f);
+            }
+            C.v[g * n + i] = v;
+        }
+        return;
+    }
+    int g = int(gl_GlobalInvocationID.x), t = int(gl_GlobalInvocationID.y);
+    if (t >= p.T) return;
+    int pos = p.slot0 + t, cg = (pos + 1) / p.ratio;
+    if (g >= cg) return;
+    F32 SC = F32(p.sc);
+    if (p.mode == 1) {
+        F32 Q = F32(p.iq), C = F32(p.comp);
+        float s = 0.0;
+        for (int h = 0; h < p.ih; h++) {
+            float d = 0.0;
+            for (int i = 0; i < p.id; i++) d += Q.v[(t * p.ih + h) * p.id + i] * C.v[g * p.id + i];
+            s += max(d, 0.0);
+        }
+        SC.v[t * p.maxg + g] = s * inversesqrt(float(p.id));
+    } else {
+        float s = SC.v[t * p.maxg + g];
+        int rank = 0;
+        for (int o = 0; o < cg; o++) {
+            float so = SC.v[t * p.maxg + o];
+            if (so > s || (so == s && o < g)) rank++;
+        }
+        I32(p.fl).v[t * p.maxg + g] = rank < p.gb ? 1 : 0;
+    }
+}

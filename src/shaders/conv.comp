@@ -1,0 +1,25 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// DeltaNet short causal convolution + SiLU, one invocation per channel, rows in order.
+// The last inputs are kept in a ring indexed by position (so undone tokens never clobber them).
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uvec2 qkv, ring, w;
+    int CD, K, NS, T, slot0;
+} p;
+void main() {
+    int ch = int(gl_GlobalInvocationID.x);
+    if (ch >= p.CD) return;
+    F32 Q = F32(p.qkv), R = F32(p.ring), W = F32(p.w);
+    for (int t = 0; t < p.T; t++) {
+        int pos = p.slot0 + t;
+        float x = Q.v[t * p.CD + ch], y = W.v[ch * p.K + p.K - 1] * x;
+        for (int j = 0; j < p.K - 1; j++) {
+            int pp = pos - (p.K - 1) + j;
+            if (pp >= 0) y += W.v[ch * p.K + j] * R.v[(pp % p.NS) * p.CD + ch];
+        }
+        R.v[(pos % p.NS) * p.CD + ch] = x;
+        Q.v[t * p.CD + ch] = silu(y);
+    }
+}

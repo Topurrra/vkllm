@@ -1,0 +1,71 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+// Y[t][r] = sum_c W[r][c] * X[t][c] on the tensor cores (VK_KHR_cooperative_matrix, 16x16x16, fp16 in, fp32 out), for Q8 / Q4
+// weights and many token rows (prefill). One workgroup = 4 subgroups of 32 lanes; subgroup s takes 16 output rows, all of them
+// the same 16 tokens: 64 rows x 16 tokens. For each block of 32 columns the 128 threads convert 16 x 32 activations to fp16,
+// each subgroup dequantizes its 16 x 32 weights to fp16 in shared memory, and two coopMatMulAdd calls do the k = 32.
+// Dispatch: x = ceil(rows / 64), y = ceil(T / 16). Not for expert mode (idx) or f32 matrices.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 w, sc, x, y, idx, m;
+    int type, rows, cols, T, xs, ys, xdiv, ks;
+} p;
+shared float16_t Ws[4 * 512];    // [subgroup][row 0..15][k 0..31]
+shared float16_t Xs[16 * 32];    // [token 0..15][k 0..31]
+shared float Cs[4 * 256];        // [subgroup][token][row]
+void main() {
+    int tid = int(gl_LocalInvocationID.x), lane = tid & 31, rg = tid >> 5;
+    int r0 = int(gl_WorkGroupID.x) * 64 + rg * 16, t0 = int(gl_WorkGroupID.y) * 16;
+    F32 X = F32(p.x);
+    UV4 W = UV4(p.w); U32 S = U32(p.sc);
+    uint nb = uint(p.cols) / 32u;
+    int row = r0 + (lane >> 1), hf = lane & 1;
+    bool rv = row < p.rows;
+    uint wr = rv ? uint(row) : 0u;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    for (uint kb = 0u; kb < nb; kb++) {
+        for (int i = 0; i < 4; i++) {
+            int idx = tid + i * 128, t = idx >> 5, j = idx & 31;
+            Xs[idx] = float16_t(t0 + t < p.T ? X.v[(t0 + t) * p.xs + int(kb) * 32 + j] : 0.0);
+        }
+        int wo = rg * 512 + (lane >> 1) * 32 + hf * 16;
+        if (rv) {
+            float d = f16_at(S, wr * nb + kb);
+            if (p.type == 1) {
+                uvec4 q = W.v[wr * (uint(p.cols) / 16u) + kb * 2u + uint(hf)];
+                for (int w4 = 0; w4 < 4; w4++) {
+                    int a = int(q[w4]);
+                    for (int b = 0; b < 4; b++) Ws[wo + w4 * 4 + b] = float16_t(d * float(bitfieldExtract(a, 8 * b, 8)));
+                }
+            } else {
+                uvec4 q = W.v[wr * nb + kb];
+                for (int w4 = 0; w4 < 4; w4++) {
+                    uint a = q[w4];
+                    for (int b = 0; b < 4; b++) Ws[wo + w4 * 4 + b] = float16_t(d * (float((a >> uint(8 * b + 4 * hf)) & 15u) - 8.0));
+                }
+            }
+        } else {
+            for (int i = 0; i < 16; i++) Ws[wo + i] = float16_t(0.0);
+        }
+        barrier();
+        for (int ks = 0; ks < 2; ks++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
+            coopMatLoad(A, Ws, rg * 512 + ks * 16, 32, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(B, Xs, ks * 16, 32, gl_CooperativeMatrixLayoutColumnMajor);
+            acc = coopMatMulAdd(A, B, acc);
+        }
+        barrier();
+    }
+    coopMatStore(acc, Cs, rg * 256, 16, gl_CooperativeMatrixLayoutColumnMajor);
+    barrier();
+    F32 Y = F32(p.y);
+    for (int i = 0; i < 8; i++) {
+        int idx = lane + 32 * i, n = idx >> 4, m = idx & 15;
+        if (t0 + n < p.T && r0 + m < p.rows) Y.v[(t0 + n) * p.ys + r0 + m] = Cs[rg * 256 + idx];
+    }
+}

@@ -1,0 +1,150 @@
+/* The Qwen "DeltaNet hybrid" family: Qwen4-35B-A3B (with hyper-connections, Engram and a
+   sparse attention indexer) and the smaller Qwen3.5 / Qwen3.6 models (0.8B ... 27B dense,
+   35B-A3B MoE). One engine, with each architectural feature switched on by the model file. */
+#pragma once
+#include <stdint.h>
+#include "tokenizer.h"
+#include "kernels.h"
+
+/* ---- .vklm file layout (written by tools/convert.py) ---- */
+#define VKLLM_MAGIC "VKLLM001"
+#define Q4PC_MAGIC "QWEN4PC1"   /* the old magic: files made before the rename (.q4pc) load as they are */
+#define VKLLM_VERSION 2
+#define VKLLM_CFG_N 64
+typedef struct {
+    char magic[8];
+    uint32_t version, n_tensors;
+    uint64_t dir_offset, tok_offset, tok_size;
+    int32_t cfg[VKLLM_CFG_N];
+    float rms_eps, rope_theta;
+    uint8_t layer_types[256];          /* 0 = Gated DeltaNet, 1 = full (gated) attention */
+} VkllmHeader;
+typedef struct {
+    char name[96];
+    uint32_t type, ndim;
+    uint64_t shape[4];
+    uint64_t offset, nbytes;
+} VkllmTensor;
+
+enum {
+    C_HIDDEN, C_LAYERS, C_VOCAB, C_HEADS, C_KV_HEADS, C_HEAD_DIM, C_ROT_DIM,
+    C_LIN_NK, C_LIN_NV, C_LIN_DK, C_LIN_DV, C_CONV_K,
+    C_EXPERTS, C_TOPK, C_MOE_INTER, C_SHARED_INTER,
+    C_HC, C_HC_RANK,
+    C_PLE_LAYER, C_PLE_DIM, C_NGRAM, C_HEADS_PER_NGRAM, C_PLE_CONV_K, C_EOS,
+    C_IDX_HEADS, C_IDX_DIM, C_IDX_BUDGET, C_IDX_RATIO,
+    C_OUT_GATE_SIGMOID, C_NORM_TOPK,
+    /* version 2 */
+    C_INTER,                           /* dense MLP width (models without experts) */
+    C_MROPE_T, C_MROPE_H, C_MROPE_W,   /* multimodal RoPE sections (interleaved) */
+    C_MTP_LAYERS,                      /* multi-token-prediction layers stored in the file */
+    C_FAMILY,                          /* 0 = Qwen4, 1 = Qwen3.5/3.6, 2 = MiniCPM5 (chat template differences) */
+    C_IMG_TOKEN, C_VIS_START, C_VIS_END,
+    C_V_DEPTH, C_V_HIDDEN, C_V_HEADS, C_V_INTER, C_V_PATCH, C_V_TPATCH, C_V_MERGE, C_V_NPOS, C_V_OUT, C_V_THETA,
+    C_THINK_DEFAULT,                   /* the model's own thinking default: 1 = on, 2 = off, 0 = not stored */
+    C_ROUTER,                          /* expert scores: 0 = softmax (Qwen), 1 = sigmoid, chosen with a bias (MiniCPM5) */
+    C_ROUTE_SCALE,                     /* expert weights times this / 10000 (0 = 1) */
+    C_COUNT
+};
+enum { FAMILY_QWEN4 = 0, FAMILY_QWEN35 = 1, FAMILY_MINICPM5 = 2 };
+
+typedef struct Model Model;
+
+typedef struct {
+    int ctx_len;        /* maximum tokens in a conversation */
+    int batch;          /* prompt tokens processed together */
+    int engram_direct;  /* read the n-gram table straight from SSD (bypassing the OS cache) */
+    int preload;        /* ask the OS to load all non-Engram weights into RAM at start */
+    int mtp;            /* enable the multi-token-prediction draft head (if the file has one) */
+    int gpu_layers;     /* layers to run on the GPU (-1 = as many as fit, 0 = none) */
+    int gpu_device;     /* which GPU (index in the Vulkan device list) */
+    int gpu_experts;    /* MoE: layers whose routed experts live in GPU memory (-1 = automatic, 0 = none) */
+    int gpu_expert_cache; /* MoE: MB of GPU memory for the hot-expert cache (-1 = automatic, 0 = off) */
+    int fast_scores;    /* two-step word scoring: 0 = off, 1 = on for big vocabularies, 2 = always (tests) */
+    float skip_inputs;  /* input skipping while writing: 0 = off; 0.5 = skip the smallest half of the inputs of
+                           the down/output projections and a quarter of the others (needs column copies) */
+    int skip_all;       /* test: also skip projections where less than 20% would be left out */
+    int draft_words;    /* the draft layer guesses among the words with the lowest numbers (the common ones)
+                           and the rarer words already in the chat; 0 = all words */
+    int draft_strict;   /* test: keep to those words even when the chat brings many new rare ones */
+    int copy_ahead;     /* when the answer repeats earlier text, guess the words that followed it there */
+    const char *draft_model; /* DFlash draft file (convert.py --draft-model); empty = none */
+    int dflash_block;   /* tokens a DFlash block verifies at once (2-16; 0 = the block size of the draft) */
+    int spec_max;       /* most draft tokens to keep undo snapshots for (0 = 4) */
+    const char *control_vector; /* control vector file (GGUF, llama.cpp format: direction.N = one vector per layer) */
+    float cvec_scale;   /* how strongly it is applied (1 = fully) */
+    int cvec_mode;      /* CVEC_PROJECT: remove the direction from the layer output; CVEC_ADD: add it */
+    int cvec_first, cvec_last;  /* only layers first..last (0, 0 = every layer the file has) */
+} ModelOptions;
+enum { CVEC_PROJECT = 0, CVEC_ADD = 1 };
+#define CVEC_MAXK 4     /* most directions per layer in a control vector */
+
+enum { FWD_ALL_LOGITS = 1, FWD_SPEC = 2 };
+#define SPEC_MAX 16     /* most draft tokens verified in one step (a DFlash block needs 16) */
+
+Model *model_load(const char *path, const ModelOptions *opt);
+void   model_free(Model *m);
+void   model_reset(Model *m);
+/* Runs the model over n new tokens. If logits != NULL, writes the next-token logits of the
+   last token (or of every token with FWD_ALL_LOGITS; n * vocab floats). Returns 0 on success.
+   FWD_SPEC: verification of drafted tokens (keeps what is needed to undo some of them). */
+int    model_forward(Model *m, const int *tokens, int n, float *logits, int flags);
+/* Like model_forward, but rows with is_embed[i] != 0 take their input vector from
+   embeds (row i, hidden-size floats) instead of the token table (used for image patches),
+   and pos3 (3 ints per row, may be NULL) gives explicit multimodal RoPE positions. */
+int    model_forward_mm(Model *m, const int *tokens, int n, const float *embeds, const uint8_t *is_embed,
+                        const int *pos3, float *logits, int flags);
+int    model_pos(const Model *m);
+/* Calibration for Q3 / Q2 experts: while on, every forward pass on the CPU adds the squared inputs of each routed expert
+   (gate/up and down) per layer and expert; model_imatrix_write saves them (tools/requant.py --imatrix). */
+void   model_imatrix_begin(Model *m);
+int    model_imatrix_write(const Model *m, const char *path);
+int    model_gpu_layers(const Model *m);   /* how many layers run on the GPU */
+void   model_profile_print(void);   /* time per part since the last call (--profile) */
+/* RoPE position the next text token gets (after an image this is ahead of model_pos). */
+int    model_rope_next(const Model *m);
+int    model_ctx(const Model *m);
+int    model_vocab(const Model *m);
+int    model_cfg(const Model *m, int key);
+const Tokenizer *model_tokenizer(const Model *m);
+void   model_print_info(const Model *m);
+const uint8_t *model_file_base(const Model *m);
+/* Y[t] = W * X[t] for T rows, on all threads (used by the vision encoder). */
+void   model_matmul(const QMat *W, const float *X, int T, float *Y);
+/* Look up a tensor stored in the model file (used by the vision encoder). */
+int    model_tensor(const Model *m, const char *name, QMat *out);
+
+/* ---- multi-token prediction (speculative decoding) ----
+   After a model_forward whose logits gave the next token `next_tok`, model_mtp_draft
+   proposes up to k further tokens (k <= SPEC_MAX). The caller then runs
+   model_forward([next_tok, drafts...], FWD_SPEC | FWD_ALL_LOGITS), decides how many
+   drafts to accept (a), samples the token after them (next_tok2) and calls
+   model_spec_accept(a, next_tok2, k, drafts) which undoes the rejected tokens and
+   drafts again. Returns the number of drafts written. */
+int    model_mtp_available(const Model *m);
+int    model_has_columns(const Model *m);   /* does the file have the column copies input skipping needs? */
+void   model_print_columns(const Model *m); /* test: names of the column copies, one per line */
+int    model_mtp_draft(Model *m, int next_tok, int k, int *drafts);
+int    model_spec_accept(Model *m, int accepted, int next_tok, int k, int *drafts);
+void   model_set_mtp_dump(Model *m, float *buf);   /* test hook */
+/* ---- DFlash: a separate block-diffusion draft model (its own file) ----
+   Same verify/accept flow as MTP: model_dflash_draft proposes up to block-1 guesses after
+   the known next token; after checking them, model_dflash_accept keeps the accepted rows
+   (target state and draft KV cache) and drafts again. */
+int    model_dflash_available(const Model *m);
+int    model_dflash_block(const Model *m);
+int    model_dflash_draft(Model *m, int next_tok, int k, int *drafts);
+int    model_dflash_accept(Model *m, int accepted, int next_tok, int k, int *drafts);
+void   model_set_dflash_dump(Model *m, float *buf);   /* test hook */
+
+/* Exact scores of the words ids, written into logits_row, for row `row` of the logits the last
+   model_forward returned (with two-step scoring only the likely words have exact scores). */
+void   model_rescore(Model *m, int row, const int *ids, int n, float *logits_row);
+/* test/tool hook: after each forward, buf (layers x hidden floats) holds every layer's output for the
+   last row (the mean of the streams for Qwen4), after the control vector */
+void   model_set_hidden_dump(Model *m, float *buf);
+int    model_cvec_layers(const Model *m);   /* layers a control vector is applied to (0 = none) */
+/* Saves / restores the whole conversation state (used to keep the tools part of the prompt
+   between runs). Not possible while layers run on the GPU. Return 0 on success. */
+int    model_state_save(const Model *m, const char *path, uint64_t key);
+int    model_state_load(Model *m, const char *path, uint64_t key);   /* key: what the state belongs to */

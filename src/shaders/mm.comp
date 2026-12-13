@@ -1,0 +1,116 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Y[t][r] = sum_c W[r][c] * X[t][c]. One workgroup = 8 output rows (4 groups of 32 lanes, 2 rows each) x up to
+// 8 input rows. The lanes read the quantized weights 16 bytes at a time (what keeps the memory system busy) and
+// the activations as vec4 (xs and the buffer start must be multiples of 4 floats); each activation vector read
+// serves both rows of a group. (mm4.comp, used for more than 2 input rows, does 4 rows per group.)
+// Expert mode (idx != 0): output row s uses expert idx[s] (rows offset by e*rows) and input row s/xdiv.
+// Few rows (ks = 1): a workgroup takes 2 rows and its four groups split the columns between them, so small
+// matrices (router, hyper-connection mixers) still use many lanes. Dispatch: x = ceil(rows / (ks ? 2 : 8)), y = ceil(T / 8)
+// (expert mode: T slots).
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 w, sc, x, y, idx, m;
+    int type, rows, cols, T, xs, ys, xdiv, ks;
+} p;
+shared float red[4][2][8][32];
+vec4 i8x4(uint u) {
+    int a = int(u);
+    return vec4(bitfieldExtract(a, 0, 8), bitfieldExtract(a, 8, 8), bitfieldExtract(a, 16, 8), bitfieldExtract(a, 24, 8));
+}
+void main() {
+    bool ex = p.idx != uvec2(0);
+    int lane = int(gl_LocalInvocationID.x) & 31, rg = int(gl_LocalInvocationID.x) >> 5;
+    int ks = p.ks, r0 = ks != 0 ? int(gl_WorkGroupID.x) * 2 : int(gl_WorkGroupID.x) * 8 + rg * 2, t0 = int(gl_WorkGroupID.y) * (ex ? 1 : 8);
+    int nt = min(ex ? 1 : 8, p.T - t0);
+    if (nt <= 0) return;
+    bool v0 = r0 < p.rows, v1 = r0 + 1 < p.rows;
+    bool go = v0 && !(ex && I32(p.idx).v[t0] < 0);   // a negative expert number = not here (cache miss): nothing is read, zeros come out
+    float acc0[8] = float[8](0, 0, 0, 0, 0, 0, 0, 0);
+    float acc1[8] = float[8](0, 0, 0, 0, 0, 0, 0, 0);
+    F32 X = F32(p.x);
+    V4 XV = V4(p.x);
+    uint wr0 = 0u, wr1 = 0u;
+    if (go) {
+        uint base = ex ? uint(I32(p.idx).v[t0] * p.rows) : 0u;
+        wr0 = base + uint(r0);
+        wr1 = v1 ? wr0 + 1u : wr0;
+    }
+    int xrow0 = ex ? t0 / p.xdiv : t0;
+    uint nb = uint(p.cols) / 32u;
+    int g0 = ks != 0 ? rg : 0, gs = ks != 0 ? 4 : 1;   // first lane group / how many groups share a row
+    if (go && p.type == 0) {
+        F32 W = F32(p.w);
+        for (int c = (lane + 32 * g0) * 4; c < p.cols; c += 128 * gs) {
+            uint o0 = wr0 * uint(p.cols) + uint(c), o1 = wr1 * uint(p.cols) + uint(c);
+            vec4 wa = vec4(W.v[o0], W.v[o0 + 1u], W.v[o0 + 2u], W.v[o0 + 3u]);
+            vec4 wb = vec4(W.v[o1], W.v[o1 + 1u], W.v[o1 + 2u], W.v[o1 + 3u]);
+            for (int i = 0; i < nt; i++) {
+                uint xo = uint((xrow0 + i) * p.xs + c);
+                vec4 xv = vec4(X.v[xo], X.v[xo + 1u], X.v[xo + 2u], X.v[xo + 3u]);
+                acc0[i] += dot(wa, xv);
+                acc1[i] += dot(wb, xv);
+            }
+        }
+    } else if (go && p.type == 1) {
+        UV4 W = UV4(p.w); U32 S = U32(p.sc);
+        uint rv0 = wr0 * uint(p.cols) / 16u, rv1 = wr1 * uint(p.cols) / 16u;
+        for (int i = lane + 32 * g0; i * 16 < p.cols; i += 32 * gs) {
+            uvec4 qa = W.v[rv0 + uint(i)], qb = W.v[rv1 + uint(i)];
+            float da = f16_at(S, wr0 * nb + uint(i) / 2u), db = f16_at(S, wr1 * nb + uint(i) / 2u);
+            vec4 a0 = i8x4(qa.x), a1 = i8x4(qa.y), a2 = i8x4(qa.z), a3 = i8x4(qa.w);
+            vec4 b0 = i8x4(qb.x), b1 = i8x4(qb.y), b2 = i8x4(qb.z), b3 = i8x4(qb.w);
+            for (int k = 0; k < nt; k++) {
+                uint xo = (uint((xrow0 + k) * p.xs) >> 2) + uint(i) * 4u;
+                vec4 x0 = XV.v[xo], x1 = XV.v[xo + 1u], x2 = XV.v[xo + 2u], x3 = XV.v[xo + 3u];
+                acc0[k] += da * (dot(a0, x0) + dot(a1, x1) + dot(a2, x2) + dot(a3, x3));
+                acc1[k] += db * (dot(b0, x0) + dot(b1, x1) + dot(b2, x2) + dot(b3, x3));
+            }
+        }
+    } else if (go && p.type >= 6) {
+#define NR 2
+#define ADDACC(r, k, v) { if ((r) == 0) acc0[k] += (v); else acc1[k] += (v); }
+        uint wr[2] = uint[2](wr0, wr1);
+#include "mm_asym.glsl"
+#undef ADDACC
+#undef NR
+    } else if (go) {
+        UV4 W = UV4(p.w); U32 S = U32(p.sc);
+        for (int b = lane + 32 * g0; b < int(nb); b += 32 * gs) {   // one 32-weight block = 16 bytes per lane
+            uvec4 qa = W.v[wr0 * nb + uint(b)], qb = W.v[wr1 * nb + uint(b)];
+            float da = f16_at(S, wr0 * nb + uint(b)), db = f16_at(S, wr1 * nb + uint(b));
+            vec4 la[4], ha[4], lb[4], hb[4];   // bytes 4j..4j+3: low nibbles = weights 4j.., high nibbles = weights 16 + 4j..
+            for (int j = 0; j < 4; j++) {
+                uint wa = qa[j], wb = qb[j];
+                la[j] = vec4(float(wa & 15u), float((wa >> 8) & 15u), float((wa >> 16) & 15u), float((wa >> 24) & 15u)) - 8.0;
+                ha[j] = vec4(float((wa >> 4) & 15u), float((wa >> 12) & 15u), float((wa >> 20) & 15u), float((wa >> 28) & 15u)) - 8.0;
+                lb[j] = vec4(float(wb & 15u), float((wb >> 8) & 15u), float((wb >> 16) & 15u), float((wb >> 24) & 15u)) - 8.0;
+                hb[j] = vec4(float((wb >> 4) & 15u), float((wb >> 12) & 15u), float((wb >> 20) & 15u), float((wb >> 28) & 15u)) - 8.0;
+            }
+            for (int k = 0; k < nt; k++) {
+                uint xo = (uint((xrow0 + k) * p.xs) >> 2) + uint(b) * 8u;
+                float sa = 0.0, sb = 0.0;
+                for (int j = 0; j < 4; j++) {
+                    vec4 xl = XV.v[xo + uint(j)], xh = XV.v[xo + 4u + uint(j)];
+                    sa += dot(la[j], xl) + dot(ha[j], xh);
+                    sb += dot(lb[j], xl) + dot(hb[j], xh);
+                }
+                acc0[k] += da * sa;
+                acc1[k] += db * sb;
+            }
+        }
+    }
+    for (int i = 0; i < nt; i++) { red[rg][0][i][lane] = acc0[i]; red[rg][1][i][lane] = acc1[i]; }
+    barrier();
+    for (int s = 16; s > 0; s >>= 1) {
+        if (lane < s) for (int i = 0; i < nt; i++) { red[rg][0][i][lane] += red[rg][0][i][lane + s]; red[rg][1][i][lane] += red[rg][1][i][lane + s]; }
+        barrier();
+    }
+    if (lane < nt && (ks == 0 || rg == 0)) {
+        float y0 = red[rg][0][lane][0], y1 = red[rg][1][lane][0];
+        if (ks != 0) for (int g = 1; g < 4; g++) { y0 += red[g][0][lane][0]; y1 += red[g][1][lane][0]; }
+        if (v0) F32(p.y).v[(t0 + lane) * p.ys + r0] = y0;
+        if (v1) F32(p.y).v[(t0 + lane) * p.ys + r0 + 1] = y1;
+    }
+}

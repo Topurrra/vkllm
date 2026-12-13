@@ -1,0 +1,178 @@
+/* Kernels shared by all CPUs. The speed-critical ones are in kernels_x86.c (AVX2)
+   and kernels_arm.c (NEON, for ARM64 / Snapdragon). */
+#include "kernels.h"
+#include "platform.h"
+#include <math.h>
+#include <string.h>
+
+#if !defined(__x86_64__) && !defined(_M_X64) && !defined(__aarch64__) && !defined(_M_ARM64)
+#error "vkllm supports x86-64 (AVX2) and ARM64 CPUs"
+#endif
+
+/* implemented per CPU type */
+/* mode: 0 = Q8, 1 = Q4, 2 = Q2 */
+void kq_dot_quant(const uint8_t *row, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res, int mode);
+void kq_cols_accum(const QMat *W, const int *idx, int n, const float *c, int cs, int nt, float *y, int ys, int b0, int b1, int mode);
+
+float g_f16_table[65536];
+
+static float half_to_float_slow(uint16_t h) {
+    uint32_t sign = (uint32_t)(h >> 15) << 31, exp = (h >> 10) & 0x1F, man = h & 0x3FF, bits;
+    if (exp == 0) {
+        if (man == 0) bits = sign;
+        else { /* subnormal */
+            int e = -1;
+            do { e++; man <<= 1; } while (!(man & 0x400));
+            man &= 0x3FF;
+            bits = sign | ((uint32_t)(127 - 15 - e) << 23) | (man << 13);
+        }
+    } else if (exp == 31) bits = sign | 0x7F800000u | (man << 13);
+    else bits = sign | ((exp + 127 - 15) << 23) | (man << 13);
+    float f; memcpy(&f, &bits, 4);
+    return f;
+}
+
+void kernels_init_isa(void);   /* per CPU type: picks the kernel version */
+void kernels_init(void) {
+    for (int i = 0; i < 65536; i++) g_f16_table[i] = half_to_float_slow((uint16_t)i);
+    kernels_init_isa();
+}
+
+size_t qmat_row_bytes(int type, int cols) {
+    int nb = cols / QBLOCK;
+    switch (type) {
+    case WT_F32: return (size_t)cols * 4;
+    case WT_Q8: return (size_t)nb * 2 + cols;
+    case WT_Q4: return (size_t)nb * 2 + cols / 2;
+    case WT_F16: return (size_t)cols * 2;
+    case WT_Q2: return (size_t)nb * 2 + (size_t)(nb + 3) / 4 * 32;
+    case WT_Q3: return 4 + (size_t)nb * 2 + (size_t)(nb / 8) * 96;
+    case WT_Q2A: return 4 + (size_t)nb * 2 + (size_t)(nb / 8) * 64;
+    default: return (size_t)cols * 8;
+    }
+}
+
+/* weight code (0..7 / 0..3) j of block b of a Q3 / Q2A row */
+static int asym_code(const uint8_t *q, int type, int b, int j) {
+    int G = type == WT_Q3 ? 96 : 64, v = 2 * ((j >> 2) & 3) + (j >> 4), pos = 4 * (b & 7) + (j & 3);
+    const uint8_t *g = q + (size_t)(b >> 3) * G;
+    int c = (g[(v & 1) * 32 + pos] >> (2 * (v >> 1))) & 3;
+    if (type == WT_Q3) c |= ((g[64 + pos] >> v) & 1) << 2;
+    return c;
+}
+/* plain C version of the Q3 / Q2A row kernel: the reference for the tests, and the ARM version */
+static void dot_asym_ref(const uint8_t *row, int type, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res) {
+    float dsc = f16_to_f32(((const uint16_t *)row)[0]), dmn = f16_to_f32(((const uint16_t *)row)[1]);
+    const uint8_t *sc8 = row + 4, *mn8 = row + 4 + nb, *q = row + 4 + 2 * nb;
+    for (int t = 0; t < nt; t++) {
+        float acc = 0;
+        for (int b = 0; b < nb; b++) {
+            int s = 0;
+            for (int j = 0; j < QBLOCK; j++) s += asym_code(q, type, b, j) * (int)xq[(size_t)t * cols + xq_pos(cols, b * QBLOCK + j)];
+            float xs = xd[(size_t)t * XD_ROW(nb) + nb + b], xdb = xd[(size_t)t * XD_ROW(nb) + b];
+            acc += xdb * (dsc * sc8[b] * (float)s - dmn * mn8[b] * xs);
+        }
+        res[t] = acc;
+    }
+}
+
+void dot_asym_reference(const uint8_t *row, int type, int cols, int nt, const int8_t *xq, const float *xd, float *res) {
+    dot_asym_ref(row, type, cols / QBLOCK, nt, xq, xd, cols, res);
+}
+
+void dot_rows(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
+              const int8_t *xq, const float *xd, int x_cols, float *res) {
+    const uint8_t *row = W->data + (size_t)r * W->row_bytes;
+    switch (W->type) {
+#if defined(__x86_64__) || defined(_M_X64)
+    case WT_Q3: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 3); break;
+    case WT_Q2A: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 4); break;
+#else
+    case WT_Q3: case WT_Q2A: dot_asym_ref(row, W->type, W->cols / QBLOCK, nt, xq, xd, x_cols, res); break;
+#endif
+    case WT_Q8: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 0); break;
+    case WT_Q4: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 1); break;
+    case WT_Q2: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 2); break;
+    default:
+        for (int t = 0; t < nt; t++) res[t] = dot_f32((const float *)row, xf + (size_t)t * xf_stride, W->cols);
+    }
+}
+
+void cols_accum(const QMat *W, const int *idx, int n, const float *c, int cs, int nt, float *y, int ys, int b0, int b1) {
+    if (W->type == WT_Q8 || W->type == WT_Q4) { kq_cols_accum(W, idx, n, c, cs, nt, y, ys, b0, b1, W->type == WT_Q4); return; }
+    int o0 = b0 * QBLOCK, o1 = b1 * QBLOCK < W->cols ? b1 * QBLOCK : W->cols;
+    for (int i = 0; i < n; i++) {
+        const float *row = (const float *)(W->data + (size_t)idx[i] * W->row_bytes);
+        for (int t = 0; t < nt; t++)
+            if (c[t * cs + i] != 0) axpy_f32(y + (size_t)t * ys + o0, c[t * cs + i], row + o0, o1 - o0);
+    }
+}
+
+/* code (0..3) of value j of block b in a Q2 row. On x86 whole groups of 8 blocks are stored in
+   the order the AVX2 kernel reads (see group_q2 in kernels_x86.c); the rest in groups of 4
+   blocks: bits 2k..2k+1 of the group's 32 bytes, k = b%4. */
+static int q2_code(const uint8_t *q, int nb, int b, int j) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (b < (nb & ~7))
+        return (q[(b >> 3) * 64 + (j >> 4) * 32 + 4 * (b & 7) + (j & 3)] >> (2 * ((j >> 2) & 3))) & 3;
+#else
+    (void)nb;
+#endif
+    return (q[(b >> 2) * 32 + j] >> (2 * (b & 3))) & 3;
+}
+
+size_t xq_pos(int n, int i) {
+#if defined(__x86_64__) || defined(_M_X64)   /* whole groups of 8 blocks: see kernels_x86.c */
+    if (i < ((n / QBLOCK) & ~7) * QBLOCK) {
+        int j = i & 31;
+        return (size_t)(i >> 8) * 256 + (size_t)(2 * ((j >> 2) & 3) + (j >> 4)) * 32 + 4 * ((i >> 5) & 7) + (j & 3);
+    }
+#else
+    (void)n;
+#endif
+    return (size_t)i;
+}
+
+void dequant_row_raw(int type, const uint8_t *row, int cols, float *out) {
+    int nb = cols / QBLOCK;
+    if (type == WT_F32) { memcpy(out, row, sizeof(float) * cols); return; }
+    if (type == WT_F16) { for (int i = 0; i < cols; i++) out[i] = f16_to_f32(((const uint16_t *)row)[i]); return; }
+    if (type == WT_Q3 || type == WT_Q2A) {
+        float dsc = f16_to_f32(((const uint16_t *)row)[0]), dmn = f16_to_f32(((const uint16_t *)row)[1]);
+        for (int b = 0; b < nb; b++) {
+            float d = dsc * row[4 + b], m = dmn * row[4 + nb + b];
+            for (int j = 0; j < QBLOCK; j++) out[b * QBLOCK + j] = d * (float)asym_code(row + 4 + 2 * nb, type, b, j) - m;
+        }
+        return;
+    }
+    const uint16_t *sc = (const uint16_t *)row;
+    const uint8_t *q = row + (size_t)nb * 2;
+    for (int b = 0; b < nb; b++) {
+        float d = f16_to_f32(sc[b]);
+        if (type == WT_Q8) {
+            for (int j = 0; j < QBLOCK; j++) out[b * QBLOCK + j] = d * (float)((const int8_t *)q)[b * QBLOCK + j];
+        } else if (type == WT_Q2) {
+            for (int j = 0; j < QBLOCK; j++) out[b * QBLOCK + j] = d * (float)(q2_code(q, nb, b, j) - 2);
+        } else {
+            for (int j = 0; j < 16; j++) {
+                uint8_t v = q[b * 16 + j];
+                out[b * QBLOCK + j] = d * (float)((int)(v & 0xF) - 8);
+                out[b * QBLOCK + j + 16] = d * (float)((int)(v >> 4) - 8);
+            }
+        }
+    }
+}
+void dequant_row(const QMat *W, int64_t r, float *out) {
+    dequant_row_raw(W->type, W->data + (size_t)r * W->row_bytes, W->cols, out);
+}
+
+float sum_sq(const float *x, int n) { return dot_f32(x, x, n); }
+
+void rmsnorm(float *out, const float *x, const float *w, int n, float eps, int one_plus_w) {
+    float ss = sum_sq(x, n) / (float)n;
+    float inv = 1.0f / sqrtf(ss + eps);
+    if (!w) { for (int i = 0; i < n; i++) out[i] = x[i] * inv; return; }
+    if (one_plus_w) for (int i = 0; i < n; i++) out[i] = x[i] * inv * (1.0f + w[i]);
+    else for (int i = 0; i < n; i++) out[i] = x[i] * inv * w[i];
+}
+

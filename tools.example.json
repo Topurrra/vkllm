@@ -1,0 +1,40 @@
+{
+  "mcpServers": {
+    "memory": {
+      "command": "C:/tools/memory/OmlMemory.Cli.exe",
+      "args": ["mcp", "--dir", "C:/Users/me/.oml/memory"]
+    },
+    "codemode": {
+      "command": "C:/tools/codemode/OmlCodeMode.Cli.exe",
+      "args": ["serve"],
+      "disabled": true
+    }
+  },
+  "vkllm": {
+    "commands": {
+      "search_files": {
+        "description": "Search my documents by keywords or meaning. Returns the best matching passages with their file names.",
+        "command": "C:/tools/search/OmlSearch.Cli.exe",
+        "args": ["store", "query", "C:/Users/me/.oml/search", "{query}", "--top", "5"],
+        "parameters": {
+          "query": { "type": "string", "description": "What to look for, in a few words." }
+        },
+        "required": ["query"]
+      },
+      "read_document": {
+        "description": "Read a document (PDF, Word, Excel, PowerPoint, HTML, ...) as text.",
+        "command": "C:/tools/parser/OmlDoc.Cli.exe",
+        "args": ["convert", "{path}", "-q"],
+        "parameters": {
+          "path": { "type": "string", "description": "Full path of the file." }
+        },
+        "required": ["path"]
+      }
+    },
+    "only": ["memory_recall", "memory_add", "search_files", "read_document"],
+    "allow": ["memory_recall", "search_files"],
+    "describe": {
+      "memory_recall": "Search my notes from earlier conversations. Returns the best matches."
+    }
+  }
+}

@@ -1,0 +1,64 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Per-head RMSNorm (1 + w) + multimodal RoPE of one row (workgroup = group g, row t).
+// mode 0: write floats to y;  mode 1: write f16 to the cache slot of the row's position,
+// and also copy the value head (v -> vc) as f16;  mode 2: just copy x to y (indexer raw key ring).
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    uvec2 x, y, w, rp, invf, v, vc;
+    int n, xs, xg, ys, yg, rot, sh, sw, slot0, mode, ring;
+    float eps;
+} p;
+shared float buf[512];
+shared float red[64];
+void main() {
+    int g = int(gl_WorkGroupID.x), t = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x);
+    int pos = p.slot0 + t, n = p.n;
+    F32 X = F32(p.x);
+    int xo = t * p.xs + g * p.xg;
+    if (p.mode == 2) {
+        for (int i = tid; i < n; i += 64) F32(p.y).v[(pos % p.ring) * n + i] = X.v[xo + i];
+        return;
+    }
+    float ss = 0.0;
+    for (int i = tid; i < n; i += 64) { float a = X.v[xo + i]; buf[i] = a; ss += a * a; }
+    red[tid] = ss;
+    barrier();
+    for (int s = 32; s > 0; s >>= 1) { if (tid < s) red[tid] += red[tid + s]; barrier(); }
+    float inv = inversesqrt(red[0] / float(n) + p.eps);
+    for (int i = tid; i < n; i += 64) buf[i] = buf[i] * inv * (1.0 + F32(p.w).v[i]);
+    barrier();
+    I32 RP = I32(p.rp);
+    ivec3 p3 = ivec3(RP.v[3 * pos], RP.v[3 * pos + 1], RP.v[3 * pos + 2]);
+    int half_ = p.rot / 2;
+    float r0[8], r1[8];
+    for (int k = 0; k < 8; k++) {
+        int i = tid + k * 64;
+        if (i >= half_) break;
+        float f = float(rope_pos(p3, i, p.sh, p.sw)) * F32(p.invf).v[i];
+        float c = cos(f), s = sin(f), a = buf[i], b = buf[i + half_];
+        r0[k] = a * c - b * s; r1[k] = b * c + a * s;
+    }
+    barrier();
+    for (int k = 0; k < 8; k++) {
+        int i = tid + k * 64;
+        if (i >= half_) break;
+        buf[i] = r0[k]; buf[i + half_] = r1[k];
+    }
+    barrier();
+    if (p.mode == 0) {
+        int yo = t * p.ys + g * p.yg;
+        for (int i = tid; i < n; i += 64) F32(p.y).v[yo + i] = buf[i];
+    } else {
+        // cache layout: [pos][group][n] as f16 pairs
+        uint base = uint((pos * p.yg + g * n) / 2);   // here yg = groups * n
+        U32 KC = U32(p.y), VC = U32(p.vc);
+        F32 V = F32(p.v);
+        for (int i = tid; i < n / 2; i += 64) {
+            KC.v[base + uint(i)] = packHalf2x16(vec2(buf[2 * i], buf[2 * i + 1]));
+            int vo = t * p.xs + g * p.xg;
+            VC.v[base + uint(i)] = packHalf2x16(vec2(V.v[vo + 2 * i], V.v[vo + 2 * i + 1]));
+        }
+    }
+}

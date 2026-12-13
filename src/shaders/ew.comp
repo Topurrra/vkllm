@@ -1,0 +1,49 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Small element-wise steps. One invocation per element i of `count`; `n` = row width.
+//  0 SwiGLU:      a[t][i] = silu(b[t][i]) * b[t][n + i]          (a stride as, b stride bs)
+//  1 add:         a[t][s*n + i] += (c ? c[t*hc + s] : 1) * b[t][i]  for s < hc   (residual / mix_out)
+//  2 hc mix:      a[t][i] = mean_s sigmoid(b[t][s*n+i]) * c[t][s*n+i]
+//  3 scale silu:  a[i] = silu(a[i] * f)
+//  4 inj:         a[i] = 2 * sigmoid(b[i] * f)
+//  5 moe combine: a[t][i] = sum_k c[t*K+k] * b[(t*K+k)*bs + i] + sigmoid(d[t]) * e[t*es + i]
+//  6 copy rows:   a[t*as + i] = b[t*bs + i]
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uvec2 a, b, c, d, e;
+    int op, count, n, as_, bs, hc, es, k;
+    float f;
+} p;
+void main() {
+    int gi = int(gl_GlobalInvocationID.x);
+    if (gi >= p.count) return;
+    F32 A = F32(p.a), B = F32(p.b);
+    int t = gi / p.n, i = gi % p.n;
+    if (p.op == 0) {
+        A.v[t * p.as_ + i] = silu(B.v[t * p.bs + i]) * B.v[t * p.bs + p.n + i];
+    } else if (p.op == 1) {
+        float y = B.v[t * p.bs + i];
+        for (int s = 0; s < p.hc; s++) {
+            float w = p.c != uvec2(0) ? F32(p.c).v[t * p.hc + s] : 1.0;
+            A.v[t * p.as_ + s * p.n + i] += w * y;
+        }
+    } else if (p.op == 2) {
+        float acc = 0.0;
+        F32 C = F32(p.c);
+        for (int s = 0; s < p.hc; s++) acc += sigmoid(B.v[t * p.bs + s * p.n + i]) * C.v[t * p.bs + s * p.n + i];
+        A.v[t * p.as_ + i] = acc / float(p.hc);
+    } else if (p.op == 3) {
+        A.v[gi] = silu(A.v[gi] * p.f);
+    } else if (p.op == 4) {
+        A.v[gi] = 2.0 * sigmoid(B.v[gi] * p.f);
+    } else if (p.op == 5) {
+        F32 C = F32(p.c);
+        float acc = 0.0;
+        for (int k = 0; k < p.k; k++) acc += C.v[t * p.k + k] * B.v[(t * p.k + k) * p.bs + i];
+        acc += sigmoid(F32(p.d).v[t]) * F32(p.e).v[t * p.es + i];
+        A.v[t * p.as_ + i] = acc;
+    } else if (p.op == 6) {
+        A.v[t * p.as_ + i] = B.v[t * p.bs + i];
+    }
+}

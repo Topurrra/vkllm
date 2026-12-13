@@ -1,0 +1,39 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// RMSNorm of `groups` groups of n values per row: y = x / rms(x) * (1 + w) (or * w).
+// one_plus = 2: control vector, remove direction w: y = x - eps * (x.w) w; one_plus = 3: y = x + eps * w.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    uvec2 x, y, w;
+    int n, xs, ys, xg, yg, wg, one_plus, pad;
+    float eps;
+} p;
+shared float red[64];
+void main() {
+    int g = int(gl_WorkGroupID.x), t = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x);
+    F32 X = F32(p.x), Y = F32(p.y);
+    int xo = t * p.xs + g * p.xg, yo = t * p.ys + g * p.yg;
+    if (p.one_plus == 3) {
+        for (int i = tid; i < p.n; i += 64) Y.v[yo + i] = X.v[xo + i] + p.eps * F32(p.w).v[g * p.wg + i];
+        return;
+    }
+    bool proj = p.one_plus == 2;
+    float ss = 0.0;
+    if (proj) { F32 Wd = F32(p.w); for (int i = tid; i < p.n; i += 64) ss += X.v[xo + i] * Wd.v[g * p.wg + i]; }
+    else for (int i = tid; i < p.n; i += 64) { float v = X.v[xo + i]; ss += v * v; }
+    red[tid] = ss;
+    barrier();
+    for (int s = 32; s > 0; s >>= 1) { if (tid < s) red[tid] += red[tid + s]; barrier(); }
+    if (proj) {
+        float k = red[0] * p.eps;
+        for (int i = tid; i < p.n; i += 64) Y.v[yo + i] = X.v[xo + i] - k * F32(p.w).v[g * p.wg + i];
+        return;
+    }
+    float inv = inversesqrt(red[0] / float(p.n) + p.eps);
+    bool hw = p.w != uvec2(0);
+    for (int i = tid; i < p.n; i += 64) {
+        float wv = hw ? F32(p.w).v[g * p.wg + i] : (p.one_plus != 0 ? 0.0 : 1.0);
+        Y.v[yo + i] = X.v[xo + i] * inv * (p.one_plus != 0 ? 1.0 + wv : wv);
+    }
+}

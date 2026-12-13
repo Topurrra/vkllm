@@ -1,0 +1,13 @@
+/* Stub GPU backend for builds without Vulkan support. */
+#include "gpu.h"
+#include <stddef.h>
+Gpu *gpu_open(int device) { (void)device; return NULL; }
+const char *gpu_name(const Gpu *g) { (void)g; return "none"; }
+int gpu_plan(Gpu *g, Model *m, int want, int want_experts, int want_cache_mb) { (void)g; (void)m; (void)want; (void)want_experts; (void)want_cache_mb; return 0; }
+void gpu_stats(Gpu *g, double *wait_ms, double *cpu_ms, long *syncs, double *cache_hit_pct, long *promotions) { (void)g; *wait_ms = *cpu_ms = *cache_hit_pct = 0; *syncs = *promotions = 0; }
+int gpu_upload(Gpu *g, Model *m, int first, int last) { (void)g; (void)m; (void)first; (void)last; return -1; }
+void gpu_run_layers(Gpu *g, Model *m, int first, int last, int T) { (void)g; (void)m; (void)first; (void)last; (void)T; }
+void gpu_restore_state(Gpu *g, int layer, int snap) { (void)g; (void)layer; (void)snap; }
+void gpu_reset(Gpu *g) { (void)g; }
+void gpu_close(Gpu *g) { (void)g; }
+int gpu_list(void) { return 0; }

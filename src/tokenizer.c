@@ -1,0 +1,404 @@
+/* Byte-level BPE tokenizer, written from scratch.
+ *
+ * 1. Pre-tokenizer: splits text into pieces with the same rules as the Qwen regex
+ *    (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+ *    implemented by hand (no regex library).
+ * 2. BPE: every piece starts as single bytes, then the pair with the lowest merge
+ *    rank is merged again and again. With "ignore_merges" (Qwen4) a piece that is
+ *    already a whole token is used directly.
+ * Qwen3.5 first normalises the text to Unicode NFC (composed characters), also done here.
+ * MiniCPM5 (digits3): numbers are cut into groups of up to 3 digits first, and marks are not letters.
+ */
+#include "tokenizer.h"
+#include "unicode_tables.h"
+#include <stdlib.h>
+#include <string.h>
+
+/* ---------------------------------------------------------------- unicode */
+static int in_table(const uint32_t (*t)[2], int n, uint32_t cp) {
+    int lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        if (cp < t[mid][0]) hi = mid - 1;
+        else if (cp > t[mid][1]) lo = mid + 1;
+        else return 1;
+    }
+    return 0;
+}
+static int is_L(uint32_t c) {
+    if (c < 128) return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    return in_table(UNI_L, UNI_L_COUNT, c);
+}
+static int is_M(uint32_t c) { return c >= 0x300 && in_table(UNI_M, UNI_M_COUNT, c); }
+static int is_N(uint32_t c) {
+    if (c < 128) return c >= '0' && c <= '9';
+    return in_table(UNI_N, UNI_N_COUNT, c);
+}
+static int is_WS(uint32_t c) { /* Unicode White_Space */
+    if (c <= 0x20) return c == 0x20 || (c >= 0x09 && c <= 0x0D);
+    if (c < 0x85) return 0;
+    return c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 ||
+           c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+static int is_LM(uint32_t c) { return is_L(c) || is_M(c); }
+static int is_NL(uint32_t c) { return c == '\r' || c == '\n'; }
+static int is_P(uint32_t c) { return !is_WS(c) && !is_L(c) && !is_M(c) && !is_N(c); }
+
+/* decode one UTF-8 code point; invalid bytes come back as themselves (length 1) */
+static uint32_t utf8_at(const uint8_t *s, size_t n, size_t i, int *len) {
+    uint8_t c = s[i];
+    if (c < 0x80) { *len = 1; return c; }
+    int need = (c >= 0xF0 && c < 0xF8) ? 3 : (c >= 0xE0) ? 2 : (c >= 0xC0) ? 1 : -1;
+    if (need < 0 || i + (size_t)need >= n) { *len = 1; return 0xDC00u + c; }
+    uint32_t cp = c & (0x3F >> need);
+    for (int k = 1; k <= need; k++) {
+        uint8_t d = s[i + k];
+        if ((d & 0xC0) != 0x80) { *len = 1; return 0xDC00u + c; }
+        cp = (cp << 6) | (d & 0x3F);
+    }
+    *len = need + 1;
+    return cp;
+}
+
+/* returns the end (byte index) of the piece that starts at i */
+/* MiniCPM5's regex has \p{L} where Qwen's has [\p{L}\p{M}]: marks are not letters there */
+static int g_marks = 1;
+static int is_LX(uint32_t c) { return g_marks ? is_LM(c) : is_L(c); }
+static int is_PX(uint32_t c) { return g_marks ? is_P(c) : (!is_WS(c) && !is_L(c) && !is_N(c)); }
+static size_t next_piece(const uint8_t *s, size_t n, size_t i) {
+    int l0, l1;
+    uint32_t c0 = utf8_at(s, n, i, &l0);
+    size_t j;
+
+    /* 1: contractions, case-insensitive */
+    if (c0 == '\'' && i + 1 < n) {
+        uint8_t a = s[i + 1] | 0x20, b = (i + 2 < n) ? (s[i + 2] | 0x20) : 0;
+        if (a == 's' || a == 't' || a == 'm' || a == 'd') {
+            /* 's 't then 're 've then 'm 'll 'd : the two-letter ones never start with s/t/m/d */
+            return i + 2;
+        }
+        if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return i + 3;
+    }
+    /* 2: optional prefix char, then letters/marks */
+    if (!is_NL(c0) && !is_L(c0) && !is_N(c0) && i + l0 < n) {
+        uint32_t c1 = utf8_at(s, n, i + l0, &l1);
+        if (is_LX(c1)) {
+            j = i + l0;
+            while (j < n) { uint32_t c = utf8_at(s, n, j, &l1); if (!is_LX(c)) break; j += l1; }
+            return j;
+        }
+    }
+    if (is_LX(c0)) {
+        j = i;
+        while (j < n) { uint32_t c = utf8_at(s, n, j, &l1); if (!is_LX(c)) break; j += l1; }
+        return j;
+    }
+    /* 3: a single number */
+    if (is_N(c0)) return i + l0;
+    /* 4: optional space, punctuation run, trailing newlines */
+    {
+        size_t st = (size_t)-1;
+        if (c0 == ' ' && i + 1 < n) {
+            uint32_t c1 = utf8_at(s, n, i + 1, &l1);
+            if (is_PX(c1)) st = i + 1;
+        }
+        if (st == (size_t)-1 && is_PX(c0)) st = i;
+        if (st != (size_t)-1) {
+            j = st;
+            while (j < n) { uint32_t c = utf8_at(s, n, j, &l1); if (!is_PX(c)) break; j += l1; }
+            while (j < n && (s[j] == '\r' || s[j] == '\n')) j++;
+            return j;
+        }
+    }
+    /* 5-7: whitespace */
+    if (is_WS(c0)) {
+        size_t e = i, last_nl = (size_t)-1, last_start = i;
+        int count = 0;
+        while (e < n) {
+            uint32_t c = utf8_at(s, n, e, &l1);
+            if (!is_WS(c)) break;
+            if (is_NL(c)) last_nl = e + l1;
+            last_start = e;
+            e += l1; count++;
+        }
+        if (last_nl != (size_t)-1) return last_nl;       /* \s*[\r\n]+ */
+        if (e == n) return e;                             /* \s+(?!\S) at end of text */
+        if (count >= 2) return last_start;                /* \s+(?!\S): leave one space for the next word */
+        return e;                                         /* \s+ */
+    }
+    return i + l0;
+}
+
+/* ---------------------------------------------------------------- hashing */
+static uint32_t fnv(const uint8_t *p, int n) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
+    return h;
+}
+static uint32_t mix64(uint64_t k) {
+    k ^= k >> 33; k *= 0xff51afd7ed558ccdULL; k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ULL; k ^= k >> 33;
+    return (uint32_t)k;
+}
+static int vocab_find(const Tokenizer *t, const uint8_t *p, int n) {
+    uint32_t h = fnv(p, n) & t->vhash_mask;
+    for (;;) {
+        int32_t id = t->vhash[h];
+        if (id < 0) return -1;
+        if (t->tok_len[id] == n && memcmp(t->tok[id], p, n) == 0) return id;
+        h = (h + 1) & t->vhash_mask;
+    }
+}
+/* merges: rank packed with result id */
+static int merge_find(const Tokenizer *t, int a, int b, int *result) {
+    uint64_t key = ((uint64_t)(uint32_t)a << 32) | (uint32_t)b;
+    uint32_t h = mix64(key) & t->mhash_mask;
+    for (;;) {
+        if (t->mrank[2 * h] < 0) return -1;
+        if (t->mkeys[h] == key) { *result = t->mrank[2 * h + 1]; return t->mrank[2 * h]; }
+        h = (h + 1) & t->mhash_mask;
+    }
+}
+/* ---------------------------------------------------------------- NFC normalisation */
+static int ccc_of(uint32_t c) {
+    if (c < 0x300) return 0;
+    int lo = 0, hi = UNI_CCC_COUNT - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        if (c < UNI_CCC[mid][0]) hi = mid - 1;
+        else if (c > UNI_CCC[mid][1]) lo = mid + 1;
+        else return (int)UNI_CCC[mid][2];
+    }
+    return 0;
+}
+enum { SBase = 0xAC00, LBase = 0x1100, VBase = 0x1161, TBase = 0x11A7, LCount = 19, VCount = 21, TCount = 28,
+       NCount = VCount * TCount, SCount = LCount * NCount };
+static int decompose(uint32_t c, uint32_t *out) {
+    if (c >= SBase && c < SBase + SCount) {
+        int s = (int)(c - SBase);
+        out[0] = LBase + s / NCount; out[1] = VBase + (s % NCount) / TCount;
+        if (s % TCount) { out[2] = TBase + s % TCount; return 3; }
+        return 2;
+    }
+    if (c >= 0xC0) {
+        int lo = 0, hi = UNI_DECOMP_COUNT - 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >> 1;
+            if (c < UNI_DECOMP[mid][0]) hi = mid - 1;
+            else if (c > UNI_DECOMP[mid][0]) lo = mid + 1;
+            else { int n = (int)UNI_DECOMP[mid][2]; memcpy(out, UNI_DECOMP_DATA + UNI_DECOMP[mid][1], 4 * n); return n; }
+        }
+    }
+    out[0] = c; return 1;
+}
+static uint32_t compose(uint32_t a, uint32_t b) {
+    if (a >= LBase && a < LBase + LCount && b >= VBase && b < VBase + VCount)
+        return SBase + ((a - LBase) * VCount + (b - VBase)) * TCount;
+    if (a >= SBase && a < SBase + SCount && (a - SBase) % TCount == 0 && b > TBase && b < TBase + TCount)
+        return a + (b - TBase);
+    int lo = 0, hi = UNI_COMP_COUNT - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        if (a < UNI_COMP[mid][0] || (a == UNI_COMP[mid][0] && b < UNI_COMP[mid][1])) hi = mid - 1;
+        else if (a > UNI_COMP[mid][0] || b > UNI_COMP[mid][1]) lo = mid + 1;
+        else return UNI_COMP[mid][2];
+    }
+    return 0;
+}
+/* Returns a malloc'ed NFC copy of s (or NULL if s is already unchanged by NFC). Bytes that are
+   not valid UTF-8 are kept as they are. */
+static char *nfc(const uint8_t *s, size_t n, size_t *out_len) {
+    size_t i;
+    for (i = 0; i < n; i++) if (s[i] >= 0xCC) break;   /* everything below U+0300 is NFC-stable on its own */
+    if (i == n) return NULL;
+    uint32_t *cp = (uint32_t *)malloc(sizeof(uint32_t) * (n * 4 + 4));
+    size_t m = 0;
+    for (i = 0; i < n;) {   /* decode + fully decompose; invalid bytes become 0x110000 + byte */
+        int len; uint32_t c = utf8_at(s, n, i, &len);
+        if (c >= 0xDC00u + 0x80 && c <= 0xDC00u + 0xFF && len == 1 && s[i] >= 0x80) c = 0x110000u + s[i];
+        i += (size_t)len;
+        if (c >= 0x110000u) { cp[m++] = c; continue; }
+        m += (size_t)decompose(c, cp + m);
+    }
+    for (size_t a = 1; a < m; a++) {   /* canonical ordering of combining marks (stable) */
+        int ca = cp[a] < 0x110000u ? ccc_of(cp[a]) : 0;
+        if (!ca) continue;
+        size_t b = a;
+        while (b > 0) {
+            int cb = cp[b - 1] < 0x110000u ? ccc_of(cp[b - 1]) : 0;
+            if (cb <= ca) break;
+            uint32_t t = cp[b]; cp[b] = cp[b - 1]; cp[b - 1] = t; b--;
+        }
+    }
+    /* canonical composition: a character joins the last starter unless a character in
+       between has combining class 0 or >= its own ("blocked") */
+    size_t w = 0, starter = (size_t)-1;
+    int last_cc = -1;   /* class of the last character kept after the starter (-1: none) */
+    for (size_t a = 0; a < m; a++) {
+        uint32_t c = cp[a];
+        int cc = c < 0x110000u ? ccc_of(c) : 0;
+        if (starter != (size_t)-1 && (last_cc == -1 || (last_cc > 0 && last_cc < cc))) {
+            uint32_t k = compose(cp[starter], c);
+            if (k) { cp[starter] = k; continue; }
+        }
+        if (cc == 0) { starter = w; last_cc = -1; }
+        else last_cc = cc;
+        cp[w++] = c;
+    }
+    char *out = (char *)malloc(w * 4 + 1);
+    size_t o = 0;
+    for (size_t a = 0; a < w; a++) {
+        uint32_t c = cp[a];
+        if (c >= 0x110000u) out[o++] = (char)(c - 0x110000u);
+        else if (c < 0x80) out[o++] = (char)c;
+        else if (c < 0x800) { out[o++] = (char)(0xC0 | (c >> 6)); out[o++] = (char)(0x80 | (c & 0x3F)); }
+        else if (c < 0x10000) { out[o++] = (char)(0xE0 | (c >> 12)); out[o++] = (char)(0x80 | ((c >> 6) & 0x3F)); out[o++] = (char)(0x80 | (c & 0x3F)); }
+        else { out[o++] = (char)(0xF0 | (c >> 18)); out[o++] = (char)(0x80 | ((c >> 12) & 0x3F)); out[o++] = (char)(0x80 | ((c >> 6) & 0x3F)); out[o++] = (char)(0x80 | (c & 0x3F)); }
+    }
+    free(cp);
+    *out_len = o;
+    return out;
+}
+
+static uint32_t rd32(const uint8_t **p) { uint32_t v; memcpy(&v, *p, 4); *p += 4; return v; }
+static uint16_t rd16(const uint8_t **p) { uint16_t v; memcpy(&v, *p, 2); *p += 2; return v; }
+
+int tok_load(Tokenizer *t, const uint8_t *data, size_t size) {
+    const uint8_t *p = data, *end = data + size;
+    memset(t, 0, sizeof *t);
+    if (size < 12) return -1;
+    t->n_vocab = (int)rd32(&p);
+    t->tok = (uint8_t **)calloc(t->n_vocab, sizeof(uint8_t *));
+    t->tok_len = (uint16_t *)calloc(t->n_vocab, sizeof(uint16_t));
+    t->is_special = (uint8_t *)calloc(t->n_vocab, 1);
+    for (int i = 0; i < t->n_vocab; i++) {
+        if (p + 2 > end) return -1;
+        int n = rd16(&p);
+        t->tok[i] = (uint8_t *)p; t->tok_len[i] = (uint16_t)n; p += n;
+    }
+    uint32_t vsize = 1; while (vsize < (uint32_t)t->n_vocab * 2) vsize <<= 1;
+    t->vhash_mask = vsize - 1;
+    t->vhash = (int32_t *)malloc(sizeof(int32_t) * vsize);
+    memset(t->vhash, 0xFF, sizeof(int32_t) * vsize);
+
+    uint32_t n_merges = rd32(&p);
+    const uint8_t *merges = p; p += 8ull * n_merges;
+    uint32_t n_special = rd32(&p);
+    for (uint32_t i = 0; i < n_special; i++) { uint32_t id = rd32(&p); if ((int)id < t->n_vocab) t->is_special[id] = 1; }
+    if (p > end) return -1;
+    uint32_t flags = p + 4 <= end ? rd32(&p) : 1u;   /* older files: Qwen4 rules */
+    t->ignore_merges = (int)(flags & 1); t->nfc = (int)((flags >> 1) & 1); t->digits3 = (int)((flags >> 2) & 1);
+
+    for (int i = 0; i < t->n_vocab; i++) {
+        if (t->is_special[i] || t->tok_len[i] == 0) continue;
+        uint32_t h = fnv(t->tok[i], t->tok_len[i]) & t->vhash_mask;
+        while (t->vhash[h] >= 0) h = (h + 1) & t->vhash_mask;
+        t->vhash[h] = i;
+    }
+    for (int b = 0; b < 256; b++) { uint8_t c = (uint8_t)b; t->byte_tok[b] = vocab_find(t, &c, 1); }
+
+    uint32_t msize = 1; while (msize < n_merges * 2 + 2) msize <<= 1;
+    t->mhash_mask = msize - 1;
+    t->mkeys = (uint64_t *)calloc(msize, sizeof(uint64_t));
+    t->mrank = (int32_t *)malloc(sizeof(int32_t) * 2 * msize);
+    for (uint32_t i = 0; i < 2 * msize; i++) t->mrank[i] = -1;
+    uint8_t *buf = (uint8_t *)malloc(1 << 16);
+    for (uint32_t r = 0; r < n_merges; r++) {
+        const uint8_t *q = merges + 8ull * r;
+        int a = (int)rd32(&q), b = (int)rd32(&q);
+        if (a < 0 || b < 0 || a >= t->n_vocab || b >= t->n_vocab) continue;
+        int la = t->tok_len[a], lb = t->tok_len[b];
+        if (la + lb > (1 << 16)) continue;
+        memcpy(buf, t->tok[a], la); memcpy(buf + la, t->tok[b], lb);
+        int res = vocab_find(t, buf, la + lb);
+        if (res < 0) continue;
+        uint64_t key = ((uint64_t)(uint32_t)a << 32) | (uint32_t)b;
+        uint32_t h = mix64(key) & t->mhash_mask;
+        while (t->mrank[2 * h] >= 0) { if (t->mkeys[h] == key) break; h = (h + 1) & t->mhash_mask; }
+        if (t->mrank[2 * h] >= 0) continue; /* keep the first (lowest) rank */
+        t->mkeys[h] = key; t->mrank[2 * h] = (int32_t)r; t->mrank[2 * h + 1] = res;
+    }
+    free(buf);
+    return 0;
+}
+
+void tok_free(Tokenizer *t) {
+    free(t->tok); free(t->tok_len); free(t->is_special); free(t->vhash); free(t->mkeys); free(t->mrank);
+    memset(t, 0, sizeof *t);
+}
+
+int tok_special(const Tokenizer *t, const char *s) {
+    int n = (int)strlen(s);
+    for (int i = 0; i < t->n_vocab; i++)
+        if (t->is_special[i] && t->tok_len[i] == n && memcmp(t->tok[i], s, n) == 0) return i;
+    /* added tokens that are not marked special (e.g. <think> in Qwen3.5) sit at the end */
+    for (int i = t->n_vocab - 1; i >= 0 && i >= t->n_vocab - 1024; i--)
+        if (t->tok_len[i] == n && memcmp(t->tok[i], s, n) == 0) return i;
+    for (int i = 0; i < 1024 && i < t->n_vocab; i++)   /* ... or at the start (MiniCPM5) */
+        if (t->tok_len[i] == n && memcmp(t->tok[i], s, n) == 0) return i;
+    return -1;
+}
+
+const uint8_t *tok_bytes(const Tokenizer *t, int id, int *len) {
+    if (id < 0 || id >= t->n_vocab) { *len = 0; return (const uint8_t *)""; }
+    *len = t->tok_len[id];
+    return t->tok[id];
+}
+
+/* BPE on one piece */
+static int bpe_piece(const Tokenizer *t, const uint8_t *s, int n, int *out, int cap) {
+    int whole = t->ignore_merges ? vocab_find(t, s, n) : -1;
+    if (whole >= 0) { if (cap < 1) return -1; out[0] = whole; return 1; }
+    int *ids = (int *)malloc(sizeof(int) * n);
+    int m = 0;
+    for (int i = 0; i < n; i++) ids[m++] = t->byte_tok[s[i]];
+    for (;;) {
+        int best = -1, best_rank = 0x7fffffff, best_res = -1;
+        for (int i = 0; i + 1 < m; i++) {
+            int res, r = merge_find(t, ids[i], ids[i + 1], &res);
+            if (r >= 0 && r < best_rank) { best_rank = r; best = i; best_res = res; }
+        }
+        if (best < 0) break;
+        ids[best] = best_res;
+        memmove(ids + best + 1, ids + best + 2, sizeof(int) * (m - best - 2));
+        m--;
+    }
+    if (m > cap) { free(ids); return -1; }
+    memcpy(out, ids, sizeof(int) * m);
+    free(ids);
+    return m;
+}
+
+int tok_encode(const Tokenizer *t, const char *text, size_t len, int *out, int cap) {
+    size_t nlen = 0;
+    char *norm = t->nfc ? nfc((const uint8_t *)text, len, &nlen) : NULL;
+    const uint8_t *s = norm ? (const uint8_t *)norm : (const uint8_t *)text;
+    if (norm) len = nlen;
+    size_t i = 0;
+    int count = 0;
+    g_marks = !t->digits3;
+    while (i < len) {
+        size_t seg = len;   /* MiniCPM5: numbers are cut out first (groups of up to 3 digits) and the */
+        if (t->digits3) {   /* rules below then run on the text between them as if it ended there    */
+            int l;
+            for (size_t q = i; q < len; q += (size_t)l)
+                if (is_N(utf8_at(s, len, q, &l))) { seg = q; break; }
+            if (seg == i) {
+                size_t e = i;
+                for (int d = 0; d < 3 && e < len; d++) { if (!is_N(utf8_at(s, len, e, &l))) break; e += (size_t)l; }
+                int k = bpe_piece(t, s + i, (int)(e - i), out + count, cap - count);
+                if (k < 0) { free(norm); return -1; }
+                count += k; i = e;
+                continue;
+            }
+        }
+        while (i < seg) {
+            size_t e = next_piece(s, seg, i);
+            int k = bpe_piece(t, s + i, (int)(e - i), out + count, cap - count);
+            if (k < 0) { free(norm); return -1; }
+            count += k;
+            i = e;
+        }
+    }
+    free(norm);
+    return count;
+}

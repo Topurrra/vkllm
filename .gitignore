@@ -1,0 +1,22 @@
+# build output (the ready-made programs are in bin/)
+/vkllm
+/vkllm.exe
+/vkllm-dev*
+/qwen4pc
+/qwen4pc.exe
+# models and drafts (.q4pc = made before the rename, still loads)
+*.vklm
+*.q4pc
+*.dflash
+*.dflash2
+*.imat
+*.obj
+*.state
+hf_download_tmp/
+__pycache__/
+# your own settings (copy vkllm-example.ini to vkllm.ini; an old qwen4pc.ini still works)
+/vkllm.ini
+/qwen4pc.ini
+# benchmark / test scratch space
+/bench/*
+!/bench/prompt.txt

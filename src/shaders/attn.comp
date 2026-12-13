@@ -1,0 +1,81 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Causal attention of one query head for one row (workgroup), over the f16 key/value cache,
+// 64 positions at a time with a running softmax. With the indexer (sparse != 0) and a long
+// context, only positions in selected blocks (flags) or in the unfinished block are used.
+// Output is multiplied by sigmoid(gate) (gated attention).
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    uvec2 q, kc, vc, qp, ao, fl;
+    int nh, nkv, hd, slot0, sparse, ratio, gb, maxg;
+} p;
+shared float qv[512];
+shared float pr[64];
+shared float red[64];
+void main() {
+    int h = int(gl_WorkGroupID.x), t = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x);
+    int hd = p.hd, pos = p.slot0 + t, kvh = h / (p.nh / p.nkv);
+    F32 Qf = F32(p.q);
+    for (int i = tid; i < hd; i += 64) qv[i] = Qf.v[(t * p.nh + h) * hd + i];
+    barrier();
+    int cg = (pos + 1) / p.ratio;
+    bool sparse = p.sparse != 0 && cg > p.gb;
+    U32 KC = U32(p.kc), VC = U32(p.vc);
+    float scale = inversesqrt(float(hd)), m = -1e30, l = 0.0;
+    float acc[8] = float[8](0, 0, 0, 0, 0, 0, 0, 0);
+    uint rowlen = uint(p.nkv * hd / 2);
+    for (int j0 = 0; j0 <= pos; j0 += 64) {
+        int j = j0 + tid;
+        bool ok = j <= pos;
+        if (ok && sparse && j < cg * p.ratio) ok = I32(p.fl).v[t * p.maxg + j / p.ratio] != 0;
+        float s = -1e30;
+        if (ok) {
+            uint base = uint(j) * rowlen + uint(kvh * hd / 2);
+            float d = 0.0;
+            for (int i = 0; i < hd / 2; i++) {
+                vec2 k = unpackHalf2x16(KC.v[base + uint(i)]);
+                d += qv[2 * i] * k.x + qv[2 * i + 1] * k.y;
+            }
+            s = d * scale;
+        }
+        red[tid] = s;
+        barrier();
+        for (int st = 32; st > 0; st >>= 1) { if (tid < st) red[tid] = max(red[tid], red[tid + st]); barrier(); }
+        float mt = red[0];
+        barrier();
+        if (mt <= -1e29) continue;      // nothing allowed in this tile (uniform)
+        float mn = max(m, mt), corr = exp(m - mn);
+        pr[tid] = ok ? exp(s - mn) : 0.0;
+        barrier();
+        float ps = 0.0;
+        for (int k = 0; k < 64; k++) ps += pr[k];
+        l = l * corr + ps;
+        int nj = min(64, pos + 1 - j0);
+        for (int c = 0; c < 8; c++) {
+            int d2 = tid + c * 64;          // pair index: dims 2*d2, 2*d2+1 ... use scalar dims below
+            if (d2 >= hd) break;
+            acc[c] *= corr;
+        }
+        for (int k = 0; k < nj; k++) {
+            float pk = pr[k];
+            if (pk == 0.0) continue;
+            uint base = uint(j0 + k) * rowlen + uint(kvh * hd / 2);
+            for (int c = 0; c < 8; c++) {
+                int d = tid + c * 64;
+                if (d >= hd) break;
+                vec2 vv = unpackHalf2x16(VC.v[base + uint(d >> 1)]);
+                acc[c] += pk * ((d & 1) != 0 ? vv.y : vv.x);
+            }
+        }
+        m = mn;
+        barrier();
+    }
+    F32 QP = F32(p.qp), AO = F32(p.ao);
+    for (int c = 0; c < 8; c++) {
+        int d = tid + c * 64;
+        if (d >= hd) break;
+        float gate = QP.v[(t * p.nh + h) * hd * 2 + hd + d];
+        AO.v[(t * p.nh + h) * hd + d] = acc[c] / l * sigmoid(gate);
+    }
+}

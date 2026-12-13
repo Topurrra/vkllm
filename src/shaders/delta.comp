@@ -1,0 +1,73 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Gated DeltaNet recurrence for one value head (one workgroup), rows in order:
+//   q, k = L2-normalised (q also / sqrt(dk));  decay = exp(-exp(A_log) * softplus(a + dt_bias));
+//   beta = sigmoid(b);  S = decay*S + k (beta*(v - decay*S^T k))^T;  o = S^T q;
+//   out = rmsnorm(o) * w * gate(z).
+// Each thread owns value columns j = tid, tid+128 of the dk x dv state.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 qkv, ba, z, core, S, snap, alog, dtb, gnorm;
+    int nk, nv, dk, dv, T, snap_n, sig;
+    float eps;
+} p;
+shared float qs[512], ks[512], red[128];
+float block_sum(float v, int tid) {
+    red[tid] = v;
+    barrier();
+    for (int s = 64; s > 0; s >>= 1) { if (tid < s) red[tid] += red[tid + s]; barrier(); }
+    float r = red[0];
+    barrier();
+    return r;
+}
+void main() {
+    int h = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
+    int dk = p.dk, dv = p.dv, KD = p.nk * dk, VD = p.nv * dv, CD = 2 * KD + VD, kh = h / (p.nv / p.nk);
+    F32 Q = F32(p.qkv), BA = F32(p.ba), Z = F32(p.z), O = F32(p.core), S = F32(p.S);
+    uint ssz = uint(dk * dv), sbase = uint(h) * ssz;
+    float A = exp(F32(p.alog).v[h]), dtb = F32(p.dtb).v[h];
+    for (int t = 0; t < p.T; t++) {
+        float sq = 0.0, sk = 0.0;
+        for (int i = tid; i < dk; i += 128) {
+            float a = Q.v[t * CD + kh * dk + i], b = Q.v[t * CD + KD + kh * dk + i];
+            qs[i] = a; ks[i] = b; sq += a * a; sk += b * b;
+        }
+        sq = block_sum(sq, tid);
+        sk = block_sum(sk, tid);
+        float nq = inversesqrt(sq + 1e-6) * inversesqrt(float(dk)), nkk = inversesqrt(sk + 1e-6);
+        for (int i = tid; i < dk; i += 128) { qs[i] *= nq; ks[i] *= nkk; }
+        barrier();
+        float decay = exp(-A * softplus(BA.v[t * 2 * p.nv + p.nv + h] + dtb));
+        float beta = sigmoid(BA.v[t * 2 * p.nv + h]);
+        float o[2] = float[2](0.0, 0.0);
+        bool snap = t < p.snap_n;
+        for (int c = 0; c < 2; c++) {
+            int j = tid + c * 128;
+            if (j >= dv) break;
+            float kv = 0.0;
+            for (int i = 0; i < dk; i++) kv += S.v[sbase + uint(i * dv + j)] * ks[i];
+            float delta = beta * (Q.v[t * CD + 2 * KD + h * dv + j] - decay * kv);
+            float acc = 0.0;
+            for (int i = 0; i < dk; i++) {
+                uint si = sbase + uint(i * dv + j);
+                float s = decay * S.v[si] + ks[i] * delta;
+                S.v[si] = s;
+                if (snap) F32(p.snap).v[uint(t * p.nv) * ssz + si] = s;
+                acc += qs[i] * s;
+            }
+            o[c] = acc;
+        }
+        float ss = o[0] * o[0] + o[1] * o[1];
+        ss = block_sum(ss, tid);
+        float inv = inversesqrt(ss / float(dv) + p.eps);
+        for (int c = 0; c < 2; c++) {
+            int j = tid + c * 128;
+            if (j >= dv) break;
+            float zv = Z.v[t * VD + h * dv + j];
+            float gate = p.sig != 0 ? sigmoid(zv) : silu(zv);
+            O.v[t * VD + h * dv + j] = o[c] * inv * F32(p.gnorm).v[j] * gate;
+        }
+        barrier();
+    }
+}

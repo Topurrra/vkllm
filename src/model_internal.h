@@ -1,0 +1,142 @@
+/* Internal layout of a loaded model, shared by the CPU forward pass (model.c) and the GPU backend. */
+#pragma once
+#include "model.h"
+#include "kernels.h"
+#include "platform.h"
+#include "gpu.h"
+
+#define MAX_LAYERS 256
+#define RING_EXTRA (SPEC_MAX + 4)   /* extra history slots so undone draft tokens never clobber needed ones */
+
+typedef struct { const float *norm; QMat down, up, inj; } HyperConn;
+
+typedef struct {
+    int full, has_idx, moe;
+    HyperConn attn_hc, mlp_hc;                /* hyper-connections (Qwen4) */
+    const float *in_norm, *post_norm;         /* plain pre-norms (Qwen3.5) */
+    /* Gated DeltaNet */
+    QMat qkv, z, b, a, out;
+    const float *conv_w, *A_log, *dt_bias, *gnorm;
+    /* attention */
+    QMat q, k, v, o, idx_qk;
+    const float *q_norm, *k_norm, *idx_qn, *idx_kn;
+    const float *router_bias;   /* MiniCPM5: added to the expert scores when choosing (not when weighting) */
+    /* MLP: experts or dense */
+    QMat router, shared_gate, sh_gate, sh_up, sh_down, ex_gate_up, ex_down;
+    QMat mlp_gate, mlp_up, mlp_down;
+    /* the same weights stored column by column, for input skipping (optional, made by
+       tools/requant.py --columns): attention/DeltaNet input projections (fused), output
+       projection, MLP gate+up (fused), MLP down */
+    QMat c_in, c_out, c_gu, c_down;
+    /* per-conversation state */
+    float *conv_ring;                         /* DeltaNet: recent inputs of the short convolution, by position */
+    float *S, *S_snap;                        /* DeltaNet: nv x dk x dv recurrent memory (+ copies for undo) */
+    uint16_t *kc, *vc;                        /* attention: fp16 key/value cache */
+    float *idx_raw, *idx_comp;                /* indexer: raw keys (ring by position), compressed block keys */
+    int *rp;                                  /* RoPE positions of each cache slot (3 ints: t, h, w) */
+    int gpu;                                  /* this layer's dense part (attention / DeltaNet / router / shared expert) runs on the GPU */
+    int gpu_experts;                          /* its routed experts are resident in GPU memory too */
+    const float *cvec; int cvec_k;            /* control vector: cvec_k directions applied to this layer's output */
+} Layer;
+
+typedef struct {
+    QMat key, value;
+    const float *norm_key, *norm_query, *norm_conv, *conv_w;
+    int64_t mult[8], head_size[64], head_off[64];
+    int n_heads, head_dim, nslot;
+    QMat table;                               /* the Engram table, as mapped in memory */
+    uint64_t table_file_off;
+    float *ring;                              /* recent inputs of the dilated convolution, by position */
+} Ple;
+
+typedef struct {
+    int present, on, hc, HW;                  /* HW: width of the main model's hidden state it reads */
+    QMat fc, e_proj, h_proj;
+    const float *enorm, *hnorm, *norm;
+    HyperConn mixer;
+    Layer L;
+    int pos;                                  /* MTP cache slots filled (slot s = main position s) */
+    float *pend; int have_pend;               /* hidden state of the last main row, waiting for its next token */
+    float *spec_hid;                          /* hidden states of the rows of the last verification */
+    float *chain;                             /* output hidden of the last MTP row (for drafting further) */
+    int *rp;
+    float *logits;
+    int best;                                 /* the guess from the last row (its best word) */
+} Mtp;
+
+typedef struct {
+    const float *in_norm, *post_norm, *q_norm, *k_norm;
+    QMat q, k, v, o, gate, up, down;
+    const float *ac_base, *mc_base;      /* v2 conv base kernels [2][K][H], f32 */
+    QMat ac_proj, mc_proj;               /* v2 conv kernel_projection */
+    uint16_t *kc, *vc;                   /* context key/value cache, by absolute position */
+    int full;                            /* full attention (no sliding window) */
+} DLayer;
+
+typedef struct {
+    int present, on, v2;
+    int H, NL, nh, nkv, hd, I, block, mask, ncap, ids[8], window;
+    int sel_rank, sel_topk, conv_k, conv_group, rot;
+    float eps, theta;
+    MappedFile mf;
+    const VkllmTensor *dir; int ndir;
+    QMat fc;
+    const float *hidden_norm, *norm;
+    DLayer L[16];
+    QMat sel_proj, pred_cb, succ_cb;     /* v2 candidate selector */
+    int pos;                             /* context rows in the KV cache */
+    int cap_after[MAX_LAYERS], cap_attn[MAX_LAYERS], cap_final;   /* capture slot per layer, -1 none */
+    float *feat; int feat_n, feat_w;     /* target features of the last forward (rows x ncap*D) */
+    float *captmp;
+    float *inv_freq;
+    float *ctxproj, *x, *xn, *convx, *dyn, *q, *k, *v, *o, *gu, *hs, *logits, *hproj, *cb_a, *cb_b;
+    int8_t *qa; float *qad; size_t qmax;
+    float *scores; int scw;              /* attention softmax scratch, per thread */
+} DFlash;
+
+/* Hybrid GPU path: the routed experts of the T rows of `X` (topi / topw: T x top-k expert ids and
+   weights) whose `cpu` flag is set (NULL = all), computed on the CPU. out = T x D weighted sum. */
+void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *topi, const float *topw, const uint8_t *cpu, float *out);
+
+struct Model {
+    int c[C_COUNT];
+    float eps, theta;
+    MappedFile mf;
+    const VkllmTensor *dir; int ndir;
+    Tokenizer tok;
+    QMat embed, lm_head;
+    QMat head2; int head_c, draft_c;          /* 2-bit copy of lm_head and candidates kept (two-step scoring) */
+    float skip, skip_min;                     /* input skipping level (0 = off); the smallest share worth it */
+    int *sk_idx, sk_cs; float *sk_c, *sk_abs, *sk_y;
+    float *sk_part; size_t sk_ps;   /* each share's partial sums */
+    int *cand, *ncand, *mcand, *hsel; float *candv, *mcandv, *cthr;
+    int draft_v, *dx, ndx; uint8_t *dseen;    /* draft words: ids < draft_v, plus the rarer ones seen (dx) */
+    int dn_tot, dn_new, d_strict;             /* words seen in the chat, how many were new rarer ones; test flag */
+    int copy_on;                              /* copy-ahead guesses (see copy_ahead) */
+    HyperConn final_hc; const float *final_norm;
+    Layer layers[MAX_LAYERS];
+    Ple ple;
+    Mtp mtp;
+    DFlash df; int cap_slot, spec_cap; float *df_dump;
+    float *cvec_buf; float cvec_scale; int cvec_mode, cvec_n;   /* control vector (see model_open) */
+    float *hid_dump;                          /* test/tool hook: last row of every layer's output (NL x D) */
+    RawFile raw; int engram_direct;
+    float *inv_freq;
+    int ctx, B, Bcap, nthreads, HCn, W;
+    int pos, slot0;
+    int *hist, *rp, *nrp;                     /* token ids, RoPE positions and next text position, per slot */
+    int snap_n, spec_base;
+    float *mtp_dump;                          /* test hook: logits of every MTP row */
+    float *lastx; int nlastx;                 /* final hidden rows behind the last logits (for model_rescore) */
+    Gpu *gpu; int gpu_first, gpu_last;        /* layers [gpu_first, gpu_last) run on the GPU */
+    /* scratch */
+    float *H, *normed, *mid, *upb, *X, *Y, *inj, *injraw, *tmp;
+    int8_t *qa, *qb; float *qad, *qbd;
+    float *QKV, *Z, *BA, *CORE;
+    float *QP, *KP, *VP, *IDX, *QH, *IQ, *AO; int *sel; int *nsel; float *tscore;
+    float *RL, *SG, *Xs, *GU, *Hs, *DS; int *slot_tok; float *slot_w; int *ex_count, *ex_start; int *topi; float *topw;
+    float *E, *KB, *VB, *GV;
+    float *hidrows, *cat2;
+    uint8_t *iobuf;
+};
+

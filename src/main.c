@@ -1,0 +1,1413 @@
+/* vkllm - chat with Qwen4-35B-A3B and the smaller Qwen3.5 / Qwen3.6 models on a Windows PC
+ * (x86-64 or ARM64), with an engine written from scratch.
+ *
+ *   vkllm                                        uses the settings in vkllm.ini
+ *   vkllm -m qwen3.5-4b.vklm                     interactive chat with another model
+ *   vkllm -p "Explain DNS"                       one question, then exit
+ *   vkllm --image cat.jpg -p "What is this?"     ask about a picture
+ *   vkllm --help                                 all options
+ *
+ * Every setting can be given in the config file (vkllm.ini) or on the command line;
+ * the command line wins.
+ */
+#include "kernels.h"
+#include "model.h"
+#include "platform.h"
+#include "env.h"
+#include "vision.h"
+#include "gpu.h"
+#include "tools.h"
+#include "cJSON.h"
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ================================================================ settings */
+typedef struct {
+    char model[1024], system[4096], effort[16], prompt_file[1024], tools[1024], tool_approval[16], tool_log[1024], draft_model[1024];
+    char control_vector[1024], control_vector_mode[16], control_vector_layers[32];
+    int threads, context, batch, max_tokens, top_k, preload, engram_cache, quiet, profile, fast_scores;
+    int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache;
+    int mtp, draft_tokens, draft_words, copy_ahead, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, vision, image_max_pixels, dflash_block;
+    double temperature, top_p, presence_penalty, skip_inputs, control_vector_scale;
+    long long seed;
+} Settings;
+
+enum { T_STR, T_INT, T_BOOL, T_DBL };
+typedef struct { const char *name; int type; size_t off, size; const char *help; } Opt;
+#define S_STR(f) T_STR, offsetof(Settings, f), sizeof(((Settings *)0)->f)
+#define S_INT(f) T_INT, offsetof(Settings, f), 0
+#define S_BOOL(f) T_BOOL, offsetof(Settings, f), 0
+#define S_DBL(f) T_DBL, offsetof(Settings, f), 0
+static const Opt OPTS[] = {
+    {"model", S_STR(model), "model file made by tools/convert.py"},
+    {"system", S_STR(system), "system prompt (instructions for the assistant)"},
+    {"effort", S_STR(effort), "thinking: auto (the model's default), off, on; Qwen4 also low, high, xhigh"},
+    {"max_tokens", S_INT(max_tokens), "maximum tokens per answer"},
+    {"context", S_INT(context), "conversation length limit in tokens"},
+    {"temperature", S_DBL(temperature), "randomness (0 = always the most likely token)"},
+    {"top_k", S_INT(top_k), "sample from the K most likely tokens"},
+    {"top_p", S_DBL(top_p), "nucleus sampling threshold"},
+    {"presence_penalty", S_DBL(presence_penalty), "discourage words already used in the answer (stops loops; 0 = off)"},
+    {"seed", S_INT(seed), "random seed (0 = different every run)"},
+    {"threads", S_INT(threads), "CPU threads (0 = all physical cores)"},
+    {"batch", S_INT(batch), "prompt tokens processed together"},
+    {"preload", S_BOOL(preload), "load all weights into RAM at start"},
+    {"engram_cache", S_BOOL(engram_cache), "read the Engram table through the OS file cache"},
+    {"mtp", S_BOOL(mtp), "faster writing with the built-in draft layer (MTP)"},
+    {"draft_tokens", S_INT(draft_tokens), "tokens the draft layer guesses ahead (1-4)"},
+    {"copy_ahead", S_BOOL(copy_ahead), "when the answer repeats earlier text, guess several words ahead by copying it (with mtp)"},
+    {"draft_words", S_INT(draft_words), "the draft layer guesses among this many common words (+ rarer ones already in the chat); 0 = all"},
+    {"draft_model", S_STR(draft_model), "DFlash draft model file (convert.py --draft-model); replaces MTP drafting"},
+    {"dflash_block", S_INT(dflash_block), "tokens a DFlash block checks at once (2-16; 0 = 4, a good CPU default)"},
+    {"skip_inputs", S_DBL(skip_inputs), "while writing, skip the weights of near-zero inputs (0 = off, up to 0.5; needs a model made with requant.py --columns)"},
+    {"fast_scores", S_BOOL(fast_scores), "two-step word scoring: a quick rough pass picks the likely words (faster, same answers)"},
+    {"gpu_layers", S_INT(gpu_layers), "layers to run on the GPU (0 = none, -1 = as many as fit)"},
+    {"gpu_device", S_INT(gpu_device), "which GPU (-1 = automatic; see --list-gpus)"},
+    {"gpu_experts", S_INT(gpu_experts), "MoE models: layers whose expert weights are kept in GPU memory (-1 = automatic, 0 = none); the rest of the experts run on the CPU"},
+    {"gpu_expert_cache", S_INT(gpu_expert_cache), "MoE models: MB of GPU memory for the most used experts of all layers (-1 = automatic, 0 = off)"},
+    {"vision", S_BOOL(vision), "load the image encoder (if the model has one)"},
+    {"image_max_pixels", S_INT(image_max_pixels), "bigger pictures are scaled down to this"},
+    {"control_vector", S_STR(control_vector), "control vector file (.gguf) that steers the model, e.g. one that removes refusals; empty = none"},
+    {"control_vector_scale", S_DBL(control_vector_scale), "how strongly the control vector acts (1 = fully, 0 = off)"},
+    {"control_vector_mode", S_STR(control_vector_mode), "project (remove the direction: for refusal vectors) or add (push along it)"},
+    {"control_vector_layers", S_STR(control_vector_layers), "only these layers, e.g. 1-39 (empty = every layer the file has)"},
+    {"tools", S_STR(tools), "tools file (JSON: MCP servers and commands the model may call); empty = no tools"},
+    {"tool_approval", S_STR(tool_approval), "ask (before every tool call) or allow (run them without asking)"},
+    {"tool_max_calls", S_INT(tool_max_calls), "most tool calls per message"},
+    {"tool_result_max", S_INT(tool_result_max), "longest tool answer given to the model, in bytes (longer ones are cut)"},
+    {"tool_timeout", S_INT(tool_timeout), "seconds a tool may take"},
+    {"tool_filter", S_BOOL(tool_filter), "keep the model's tool calls in the right format (names, parameters, value kinds)"},
+    {"tool_cache", S_BOOL(tool_cache), "save the model's state after reading the tool descriptions, to start fast next time"},
+    {"tool_log", S_STR(tool_log), "file for the tool programs' error messages and the messages exchanged with them"},
+    {"quiet", S_BOOL(quiet), "do not print speed statistics"},
+    {"profile", S_BOOL(profile), "after each answer, show where the time went"},
+};
+#define N_OPTS (int)(sizeof OPTS / sizeof OPTS[0])
+
+static void defaults(Settings *s) {
+    memset(s, 0, sizeof *s);
+    strcpy(s->effort, "auto");
+    s->context = 16384; s->batch = 128; s->max_tokens = 8192; s->top_k = 20;
+    s->temperature = 1.0; s->top_p = 0.95; s->presence_penalty = 1.5;
+    s->mtp = 1; s->draft_tokens = 2; s->draft_words = 98304; s->copy_ahead = 1; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
+    s->gpu_device = -1; s->gpu_layers = 0; s->gpu_experts = -1; s->gpu_expert_cache = -1;
+    s->control_vector_scale = 1.0; strcpy(s->control_vector_mode, "project");
+    strcpy(s->tool_approval, "ask");
+    s->tool_max_calls = 10; s->tool_result_max = 6000; s->tool_timeout = 120; s->tool_filter = 1; s->tool_cache = 1;
+}
+
+static const Opt *find_opt(const char *name) {
+    char n[64]; int i = 0;
+    for (; name[i] && i < 63; i++) n[i] = name[i] == '-' ? '_' : (char)tolower((unsigned char)name[i]);
+    n[i] = 0;
+    for (int k = 0; k < N_OPTS; k++) if (!strcmp(OPTS[k].name, n)) return &OPTS[k];
+    return NULL;
+}
+
+static int parse_bool(const char *v, int *out) {
+    if (!strcmp(v, "1") || !strcmp(v, "yes") || !strcmp(v, "on") || !strcmp(v, "true")) { *out = 1; return 0; }
+    if (!strcmp(v, "0") || !strcmp(v, "no") || !strcmp(v, "off") || !strcmp(v, "false")) { *out = 0; return 0; }
+    return -1;
+}
+
+static int set_opt(Settings *s, const Opt *o, const char *v) {
+    char *p = (char *)s + o->off, *end;
+    switch (o->type) {
+    case T_STR:
+        if (strlen(v) >= o->size) return -1;
+        strcpy(p, v); return 0;
+    case T_INT: {
+        long long x = strtoll(v, &end, 10);
+        if (end == v || *end) return -1;
+        if (o->off == offsetof(Settings, seed)) *(long long *)p = x; else *(int *)p = (int)x;
+        return 0;
+    }
+    case T_DBL: *(double *)p = strtod(v, &end); return (end == v || *end) ? -1 : 0;
+    case T_BOOL: return parse_bool(v, (int *)p);
+    }
+    return -1;
+}
+
+static char *trim(char *x) {
+    while (*x == ' ' || *x == '\t') x++;
+    size_t n = strlen(x);
+    while (n && (x[n - 1] == ' ' || x[n - 1] == '\t' || x[n - 1] == '\r' || x[n - 1] == '\n')) x[--n] = 0;
+    return x;
+}
+
+/* key = value lines; # or ; start a comment; values may be "quoted"; \n in values = new line */
+static int load_config(Settings *s, const char *path) {
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f) return -1;
+    char line[8192]; int ln = 0, bad = 0;
+    while (fgets(line, sizeof line, f)) {
+        ln++;
+        char *x = line;
+        if (ln == 1 && (unsigned char)x[0] == 0xEF && (unsigned char)x[1] == 0xBB && (unsigned char)x[2] == 0xBF) x += 3;
+        x = trim(x);
+        if (!*x || *x == '#' || *x == ';' || *x == '[') continue;
+        char *eq = strchr(x, '=');
+        if (!eq) { fprintf(stderr, "%s:%d: expected key = value\n", path, ln); bad = 1; continue; }
+        *eq = 0;
+        char *k = trim(x), *v = trim(eq + 1);
+        size_t n = strlen(v);
+        if (n >= 2 && v[0] == '"' && v[n - 1] == '"') { v[n - 1] = 0; v++; }
+        else { /* strip a trailing comment */
+            char *c = strstr(v, " #"); if (!c) c = strstr(v, " ;");
+            if (c) { *c = 0; v = trim(v); }
+        }
+        for (char *r = v, *w = v;; r++) { /* \n escapes */
+            if (r[0] == '\\' && r[1] == 'n') { *w++ = '\n'; r++; } else if (!(*w++ = *r)) break;
+        }
+        const Opt *o = find_opt(k);
+        if (!o) { fprintf(stderr, "%s:%d: unknown setting '%s'\n", path, ln, k); bad = 1; continue; }
+        if (set_opt(s, o, v)) { fprintf(stderr, "%s:%d: bad value for %s: '%s'\n", path, ln, k, v); bad = 1; }
+    }
+    fclose(f);
+    return bad ? -2 : 0;
+}
+
+static int file_exists(const char *p) { FILE *f = fopen_utf8(p, "rb"); if (f) fclose(f); return f != NULL; }
+
+static void usage(void) {
+    fprintf(stderr,
+        "vkllm - Qwen4 / Qwen3.5 / Qwen3.6 / MiniCPM5 inference engine for Windows PCs (x86-64 and ARM64)\n\n"
+        "usage: vkllm [options]\n\n"
+        "Settings come from vkllm.ini (in the current folder or next to the program) and can be\n"
+        "overridden here. Every setting in the file also works as --name value (e.g. --top-k 40).\n\n"
+        "  --config FILE   use this config file\n"
+        "  -m FILE         model file (setting: model)\n"
+        "  -p TEXT         ask one question and exit (otherwise: interactive chat)\n"
+        "  -f FILE         like -p, but the question is read from a text file\n"
+        "  --image FILE    attach a picture to the first question\n"
+        "  -s TEXT         system prompt (setting: system)\n"
+        "  -n N            maximum tokens per answer (setting: max_tokens)\n"
+        "  -c N            context length (setting: context)\n"
+        "  -t N            CPU threads (setting: threads)\n"
+        "  --temp X        temperature (setting: temperature)\n"
+        "  --raw           no chat template: just continue the text given with -p\n"
+        "  --no-mtp        turn off the fast-writing draft layer (same as --mtp off)\n"
+        "  --gpu N         run N layers on the GPU (-1 = as many as fit; setting: gpu_layers)\n"
+        "  --list-gpus     show the GPUs the program can use\n"
+        "  --gpu-check     compare GPU results with the CPU\n"
+        "  --bench-ram     measure how fast this computer reads RAM (the speed limit for writing)\n"
+        "  --profile       after each answer, show where the time went\n"
+        "  --show-config   print the settings in effect and exit\n\n"
+        "All settings:\n");
+    for (int k = 0; k < N_OPTS; k++) {
+        char n[64]; int i = 0;
+        for (; OPTS[k].name[i]; i++) n[i] = OPTS[k].name[i] == '_' ? '-' : OPTS[k].name[i];
+        n[i] = 0;
+        fprintf(stderr, "  --%-17s %s\n", n, OPTS[k].help);
+    }
+    fprintf(stderr, "\nChat commands: /image FILE (attach a picture to your next message), /tools (list the tools), /reset, /exit\n");
+}
+
+static void show_config(const Settings *s, const char *cfg_path) {
+    printf("# settings in effect (config file: %s)\n", cfg_path[0] ? cfg_path : "none");
+    for (int k = 0; k < N_OPTS; k++) {
+        const char *p = (const char *)s + OPTS[k].off;
+        switch (OPTS[k].type) {
+        case T_STR: printf("%s = \"%s\"\n", OPTS[k].name, p); break;
+        case T_INT: printf("%s = %lld\n", OPTS[k].name,
+                           OPTS[k].off == offsetof(Settings, seed) ? *(const long long *)p : (long long)*(const int *)p); break;
+        case T_BOOL: printf("%s = %s\n", OPTS[k].name, *(const int *)p ? "on" : "off"); break;
+        case T_DBL: printf("%s = %g\n", OPTS[k].name, *(const double *)p); break;
+        }
+    }
+}
+
+/* ================================================================ sampling */
+static uint64_t rng_state = 0x9E3779B97F4A7C15ULL;
+static uint64_t rng_next(void) {
+    uint64_t z = (rng_state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL; z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+static float rng_float(void) { return (float)((rng_next() >> 40) * (1.0 / 16777216.0)); }
+
+typedef struct { float p; int id; } Cand;
+typedef struct { Cand c[1024]; int n; int greedy; } Dist;
+static int cand_cmp(const void *a, const void *b) {
+    float x = ((const Cand *)a)->p, y = ((const Cand *)b)->p; return (x < y) - (x > y);
+}
+/* The distribution the next token is drawn from (after temperature, top-k and top-p). */
+/* Words already in the answer (`seen`) get `presence_penalty` subtracted first, as in Qwen's settings. */
+#define PEN(i) (seen && seen[i] ? logits[i] - pen : logits[i])
+static void make_dist(const float *logits, int n, const Settings *s, const uint8_t *seen, Dist *d) {
+    float pen = (float)s->presence_penalty;
+    if (pen == 0.0f) seen = NULL;
+    if (s->temperature <= 0.0) {
+        int best = 0;
+        for (int i = 1; i < n; i++) if (PEN(i) > PEN(best)) best = i;
+        d->greedy = 1; d->n = 1; d->c[0].id = best; d->c[0].p = 1.0f;
+        return;
+    }
+    d->greedy = 0;
+    int k = s->top_k > 0 && s->top_k < n ? s->top_k : n;
+    if (k > 1024) k = 1024;
+    Cand *c = d->c; int m = 0;
+    for (int i = 0; i < n; i++) {  /* keep the k largest logits, sorted */
+        float l = PEN(i);
+        if (m < k) { c[m].p = l; c[m].id = i; m++; if (m == k) qsort(c, m, sizeof(Cand), cand_cmp); continue; }
+        if (l <= c[k - 1].p) continue;
+        int j = k - 1;
+        while (j > 0 && c[j - 1].p < l) { c[j] = c[j - 1]; j--; }
+        c[j].p = l; c[j].id = i;
+    }
+    if (m < k) qsort(c, m, sizeof(Cand), cand_cmp);
+    float mx = c[0].p, sum = 0;
+    for (int i = 0; i < m; i++) { c[i].p = expf((c[i].p - mx) / (float)s->temperature); sum += c[i].p; }
+    float cum = 0; int cut = m;
+    for (int i = 0; i < m; i++) { c[i].p /= sum; cum += c[i].p; if (cum >= s->top_p) { cut = i + 1; break; } }
+    for (int i = 0; i < cut; i++) c[i].p /= cum;
+    d->n = cut;
+}
+static float dist_prob(const Dist *d, int id) {
+    for (int i = 0; i < d->n; i++) if (d->c[i].id == id) return d->c[i].p;
+    return 0.0f;
+}
+/* Draws a token; `except` (or -1) is left out (the leftover after a rejected guess). */
+static int dist_sample(const Dist *d, int except) {
+    float tot = 0;
+    for (int i = 0; i < d->n; i++) if (d->c[i].id != except) tot += d->c[i].p;
+    if (tot <= 0) return d->c[0].id;
+    float r = rng_float() * tot, acc = 0; int last = d->c[0].id;
+    for (int i = 0; i < d->n; i++) {
+        if (d->c[i].id == except) continue;
+        acc += d->c[i].p; last = d->c[i].id;
+        if (r < acc) return last;
+    }
+    return last;
+}
+
+/* ================================================================ prompt building */
+typedef struct { int *v; int n, cap; float *emb; uint8_t *is_emb; int *pos3; int ecap, has_mm; } Toks;
+static void tk_push(Toks *t, int id) {
+    if (t->n == t->cap) { t->cap = t->cap ? t->cap * 2 : 1024; t->v = (int *)realloc(t->v, sizeof(int) * t->cap); }
+    t->v[t->n++] = id;
+}
+static void tk_text_n(Toks *t, const Tokenizer *tok, const char *s, size_t len) {
+    if (!len) return;
+    int cap = (int)len + 16;
+    int *buf = (int *)malloc(sizeof(int) * cap);
+    int n = tok_encode(tok, s, len, buf, cap);
+    for (int i = 0; i < n; i++) tk_push(t, buf[i]);
+    free(buf);
+}
+static void tk_text(Toks *t, const Tokenizer *tok, const char *s) { tk_text_n(t, tok, s, strlen(s)); }
+
+/* The chat-template words (<|im_start|>, <tool_call>, <think>, ...). In text that the chat
+   template itself writes, Hugging Face's tokenizer turns them into their single ids; tk_chat
+   does the same (text from the user or from tools goes through tk_text, where they stay text). */
+static struct { const char *s; int len, id; } g_added[64];
+static int g_nadded;
+static void added_init(const Tokenizer *tok, int first, int V) {
+    for (int id = first; id >= 0 && id < V && g_nadded < 64; id++) {
+        int len; const uint8_t *b = tok_bytes(tok, id, &len);
+        if (len > 1 && b[0] == '<') { g_added[g_nadded].s = (const char *)b; g_added[g_nadded].len = len; g_added[g_nadded].id = id; g_nadded++; }
+    }
+}
+static void tk_chat(Toks *t, const Tokenizer *tok, const char *s) {
+    const char *run = s;
+    for (const char *p = s; *p;) {
+        int best = -1;
+        if (*p == '<')
+            for (int k = 0; k < g_nadded; k++)
+                if (!strncmp(p, g_added[k].s, g_added[k].len) && (best < 0 || g_added[k].len > g_added[best].len)) best = k;
+        if (best < 0) { p++; continue; }
+        tk_text_n(t, tok, run, (size_t)(p - run));
+        tk_push(t, g_added[best].id);
+        p += g_added[best].len;
+        run = p;
+    }
+    tk_text_n(t, tok, run, strlen(run));
+}
+
+typedef struct { int im_start, im_end, eot, think, think_end, img, vstart, vend, tc, tc_end, tr, tr_end, added0; } Special;
+static Special SP;
+static int is_stop(int id) { return id == SP.im_end || id == SP.eot; }
+
+/* An image inside the prompt: rows*cols vectors that replace <|image_pad|> tokens. */
+typedef struct { int at, rows, cols; float *emb; } ImgSpan;
+typedef struct { ImgSpan s[16]; int n; } Images;
+
+static void turn_start(Toks *t, const Tokenizer *tok, const char *role) {
+    tk_push(t, SP.im_start); tk_text(t, tok, role); tk_text(t, tok, "\n");
+}
+static void turn_end(Toks *t, const Tokenizer *tok) { tk_push(t, SP.im_end); tk_text(t, tok, "\n"); }
+
+/* ================================================================ tool calls while writing */
+#define GRAY "\x1b[90m"
+#define RESET "\x1b[0m"
+#define CYAN "\x1b[36m"
+
+/* Follows the answer word by word: notices tool calls (<tool_call> ... </tool_call>, or a
+   bare <function=...> at the start of a line), keeps their text, and with the filter on
+   lets the model write only words that keep the call valid. */
+typedef struct {
+    Tools *tools; Model *m;
+    int filter, in_call, thinking, bare;
+    int no_calls;                        /* the limit of calls is reached: no new ones */
+    CallFilter f;
+    char *buf; size_t n, cap;            /* the call being written */
+    char tail[24]; int ntail;            /* the last bytes outside calls (to spot a bare <function=) */
+    char *calls[16]; int ncalls;         /* finished calls of this answer */
+    int *ids; uint8_t *mark; float *val; /* scratch for the filter */
+} CallState;
+
+static char *str_dup(const char *x) { size_t n = strlen(x) + 1; char *d = (char *)malloc(n); memcpy(d, x, n); return d; }
+static void cs_put(CallState *cs, const char *b, size_t n) {
+    if (cs->n + n + 1 > cs->cap) { cs->cap = (cs->n + n + 1) * 2 + 256; cs->buf = (char *)realloc(cs->buf, cs->cap); }
+    memcpy(cs->buf + cs->n, b, n); cs->n += n; cs->buf[cs->n] = 0;
+}
+static void cs_start(CallState *cs, int thinking) {
+    for (int i = 0; i < cs->ncalls; i++) free(cs->calls[i]);
+    cs->ncalls = 0; cs->in_call = 0; cs->thinking = thinking; cs->bare = 0;
+    cs->tail[0] = '\n'; cs->ntail = 1;
+}
+static void cs_begin(CallState *cs, int bare) {
+    cs->in_call = 1; cs->bare = bare; cs->n = 0;
+    cf_init(&cs->f);
+    if (bare) { cs_put(cs, "<function=", 10); cf_feed(&cs->f, cs->tools, "<function=", 10); }
+}
+static void cs_end(CallState *cs) {
+    if (cs->in_call && cs->ncalls < 16) { cs_put(cs, "", 0); cs->calls[cs->ncalls++] = str_dup(cs->buf); }
+    cs->in_call = 0; cs->tail[0] = '\n'; cs->ntail = 1;
+}
+/* a word that is now part of the answer */
+static void cs_feed(CallState *cs, const Tokenizer *tok, int id) {
+    if (!cs) return;
+    if (id == SP.think) { cs->thinking = 1; return; }
+    if (id == SP.think_end) { cs->thinking = 0; cs->tail[0] = '\n'; cs->ntail = 1; return; }
+    if (!cs->in_call) {
+        if (cs->thinking) return;
+        if (id == SP.tc) { if (!cs->no_calls) cs_begin(cs, 0); return; }
+        if (id >= SP.added0) { cs->ntail = 0; return; }
+        int len; const uint8_t *b = tok_bytes(tok, id, &len);
+        for (int i = 0; i < len; i++) {
+            if (cs->ntail == (int)sizeof cs->tail) { memmove(cs->tail, cs->tail + 1, sizeof cs->tail - 1); cs->ntail--; }
+            cs->tail[cs->ntail++] = (char)b[i];
+        }
+        if (cs->ntail >= 11 && !memcmp(cs->tail + cs->ntail - 11, "\n<function=", 11) && !cs->no_calls) cs_begin(cs, 1);
+        return;
+    }
+    if (id == SP.tc_end) { cs_end(cs); return; }
+    int len; const uint8_t *b = tok_bytes(tok, id, &len);
+    if (id >= SP.added0) len = 0;
+    cs_put(cs, (const char *)b, (size_t)len);
+    if (cs->f.st >= 0) cf_feed(&cs->f, cs->tools, (const char *)b, len);
+}
+/* may the model write word id now? */
+static int cs_allows(CallState *cs, const Tokenizer *tok, int id) {
+    if (id == SP.tc_end) return cf_done(&cs->f);
+    if (id == SP.im_end) return cs->bare && cf_done(&cs->f);
+    if (id >= SP.added0) return 0;
+    int len; const uint8_t *b = tok_bytes(tok, id, &len);
+    if (len <= 0) return 0;
+    CallFilter g = cs->f;
+    return cf_feed(&g, cs->tools, (const char *)b, len) == 0;
+}
+/* Keeps only the words that keep the call valid (the others get -infinity). row: which row of
+   the last model_forward these scores are (for exact scores when no likely word fits). */
+#define CHECK_MAX 4096
+static void cs_mask(CallState *cs, const Tokenizer *tok, float *lg, int row) {
+    if (!cs) return;
+    if (cs->no_calls && !cs->in_call && SP.tc >= 0) lg[SP.tc] = -INFINITY;   /* (even with the filter off) */
+    if (!cs->filter) return;
+    if (!cs->in_call) {   /* outside a call these make no sense */
+        if (SP.tc_end >= 0) lg[SP.tc_end] = -INFINITY;
+        if (SP.tr >= 0) lg[SP.tr] = -INFINITY;
+        if (SP.tr_end >= 0) lg[SP.tr_end] = -INFINITY;
+        return;
+    }
+    int V = model_vocab(cs->m), nf = 0;
+    if (!cs->ids) { cs->ids = (int *)malloc(sizeof(int) * V); cs->mark = (uint8_t *)calloc(V, 1); cs->val = (float *)malloc(sizeof(float) * V); }
+    for (int i = 0; i < V; i++) if (lg[i] > -INFINITY) cs->ids[nf++] = i;
+    /* check the CHECK_MAX best (the rest is too unlikely to matter) */
+    float thr = -INFINITY;
+    if (nf > CHECK_MAX) {
+        for (int i = 0; i < nf; i++) cs->val[i] = lg[cs->ids[i]];
+        int lo = 0, hi = nf - 1, k = CHECK_MAX - 1;   /* quickselect: the k-th largest */
+        while (lo < hi) {
+            float piv = cs->val[(lo + hi) / 2]; int i = lo, j = hi;
+            while (i <= j) {
+                while (cs->val[i] > piv) i++;
+                while (cs->val[j] < piv) j--;
+                if (i <= j) { float t = cs->val[i]; cs->val[i] = cs->val[j]; cs->val[j] = t; i++; j--; }
+            }
+            if (k <= j) hi = j; else if (k >= i) lo = i; else break;
+        }
+        thr = cs->val[k];
+    }
+    int ok = 0;
+    for (int i = 0; i < nf; i++) {
+        int id = cs->ids[i];
+        if (lg[id] >= thr && cs_allows(cs, tok, id)) { cs->mark[id] = 1; ok++; }
+    }
+    for (int i = 0; i < nf; i++) { int id = cs->ids[i]; if (!cs->mark[id]) lg[id] = -INFINITY; else cs->mark[id] = 0; }
+    if (ok) return;
+    /* none of the likely words fits: score exactly the ones that do */
+    int na = 0;
+    for (int id = 0; id < V; id++) if (cs_allows(cs, tok, id)) cs->ids[na++] = id;
+    for (int i = 0; i < V; i++) lg[i] = -INFINITY;
+    if (na) model_rescore(cs->m, row, cs->ids, na, lg);
+    else if (SP.tc_end >= 0) lg[SP.tc_end] = 0.0f;   /* cannot happen; end the call rather than get stuck */
+}
+
+/* ================================================================ generation */
+
+typedef struct { long drafted, accepted, steps; } SpecStats;
+
+static int g_print_ids;   /* test mode: print token ids instead of text */
+static void show_token(const Tokenizer *tok, int id, int *thinking) {
+    if (g_print_ids) { char b[16]; int n = snprintf(b, sizeof b, "%d ", id); out_write(b, (size_t)n); return; }
+    if (id == SP.think_end && *thinking) { out_write(RESET "\n", strlen(RESET) + 1); *thinking = 0; return; }
+    if (id == SP.think) return;
+    if (id == SP.tc && !*thinking) out_write(CYAN, strlen(CYAN));
+    int len; const uint8_t *b = tok_bytes(tok, id, &len);
+    out_write((const char *)b, (size_t)len);
+    if (id == SP.tc_end && !*thinking) out_write(RESET, strlen(RESET));
+}
+
+/* Feeds the prompt (text and pictures) to the model. */
+static int feed_prompt(Model *m, Toks *p, const Images *im, int D, float *logits) {
+    if (!im->n) return model_forward(m, p->v, p->n, logits, 0);
+    float *emb = (float *)calloc((size_t)p->n * D, sizeof(float));
+    uint8_t *ise = (uint8_t *)calloc(p->n, 1);
+    int *pos3 = (int *)malloc(sizeof(int) * 3 * p->n);
+    int tp = model_rope_next(m), k = 0;
+    for (int i = 0; i < p->n;) {
+        if (k < im->n && im->s[k].at == i) {
+            const ImgSpan *s = &im->s[k++];
+            /* Picture tokens: time = start, row = start + r, column = start + c */
+            for (int r = 0; r < s->rows; r++)
+                for (int c = 0; c < s->cols; c++, i++) {
+                    memcpy(emb + (size_t)i * D, s->emb + (size_t)(r * s->cols + c) * D, sizeof(float) * D);
+                    ise[i] = 1;
+                    pos3[3 * i] = tp; pos3[3 * i + 1] = tp + r; pos3[3 * i + 2] = tp + c;
+                }
+            tp += s->rows > s->cols ? s->rows : s->cols;
+        } else {
+            pos3[3 * i] = pos3[3 * i + 1] = pos3[3 * i + 2] = tp++;
+            i++;
+        }
+    }
+    int r = model_forward_mm(m, p->v, p->n, emb, ise, pos3, logits, 0);
+    free(emb); free(ise); free(pos3);
+    return r;
+}
+
+/* Generates an answer. Returns the stop token, 0 if the length limit was hit, -1 on error. */
+static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float *logits, int thinking, SpecStats *st, CallState *cs) {
+    const Tokenizer *tok = model_tokenizer(m);
+    int V = model_vocab(m);
+    double t0 = now_sec();
+    if (model_pos(m) + prompt->n + 1 >= model_ctx(m)) {
+        fprintf(stderr, "\n[the conversation is full (%d tokens). Type /reset to start over, or raise 'context']\n", model_ctx(m));
+        return -1;
+    }
+    if (feed_prompt(m, prompt, im, model_cfg(m, C_HIDDEN), logits)) { fprintf(stderr, "forward failed\n"); return -1; }
+    double t1 = now_sec();
+    int n_gen = 0, stop = 0;
+    if (thinking) out_write(GRAY, strlen(GRAY));
+    Dist *d = (Dist *)malloc(sizeof(Dist));
+    uint8_t *seen = (uint8_t *)calloc(V, 1);   /* tokens already in this answer */
+    if (cs) cs_start(cs, thinking);
+    cs_mask(cs, tok, logits, 0);
+    make_dist(logits, V, s, seen, d);
+    int tok_id = dist_sample(d, -1);
+    ctrlc_set_writing(1);
+    int use_df = model_dflash_available(m);   /* a DFlash draft replaces MTP drafting */
+    int use_mtp = !use_df && s->mtp && model_mtp_available(m);
+    int K;
+    if (use_df) {
+        /* default 4: measured fastest on a 4-core CPU; the full block (8/16) needs fast
+           verification and high acceptance to pay off */
+        int vb = s->dflash_block > 1 ? s->dflash_block : 4;
+        if (vb > SPEC_MAX + 1) vb = SPEC_MAX + 1;
+        K = vb - 1;
+    } else K = s->draft_tokens < 1 ? 1 : s->draft_tokens > SPEC_MAX ? SPEC_MAX : s->draft_tokens;
+    int drafts[SPEC_MAX], nd = 0, seq[SPEC_MAX + 1];
+    float *vl = (use_mtp || use_df) ? (float *)malloc(sizeof(float) * (size_t)(SPEC_MAX + 1) * V) : NULL;
+    if (use_df && !is_stop(tok_id)) nd = model_dflash_draft(m, tok_id, K, drafts);
+    else if (use_mtp && !is_stop(tok_id)) nd = model_mtp_draft(m, tok_id, K, drafts);
+    for (;;) {
+        if (is_stop(tok_id)) { stop = tok_id; break; }
+        if (ctrlc_pressed()) { fprintf(stderr, "\n[stopped]"); break; }
+        show_token(tok, tok_id, &thinking);
+        cs_feed(cs, tok, tok_id);
+        seen[tok_id] = 1;
+        n_gen++;
+        if (n_gen >= s->max_tokens) { model_forward(m, &tok_id, 1, NULL, 0); break; }  /* keep it in the conversation */
+        int room = model_ctx(m) - model_pos(m) - 1;
+        if (room < 1) { fprintf(stderr, "\n[context full]"); break; }
+        if (!use_mtp && !use_df) {
+            if (model_forward(m, &tok_id, 1, logits, 0)) break;
+            cs_mask(cs, tok, logits, 0);
+            make_dist(logits, V, s, seen, d);
+            tok_id = dist_sample(d, -1);
+            continue;
+        }
+        /* speculative step: check the guessed tokens all at once */
+        if (nd > room - 1) nd = room - 1 < 0 ? 0 : room - 1;
+        if (nd > s->max_tokens - n_gen - 1) nd = s->max_tokens - n_gen - 1 < 0 ? 0 : s->max_tokens - n_gen - 1;
+        seq[0] = tok_id;
+        memcpy(seq + 1, drafts, sizeof(int) * nd);
+        if (model_forward(m, seq, nd + 1, vl, FWD_SPEC | FWD_ALL_LOGITS)) break;
+        int a = 0, next = -1;
+        for (; a < nd; a++) {
+            cs_mask(cs, tok, vl + (size_t)a * V, a);
+            make_dist(vl + (size_t)a * V, V, s, seen, d);
+            int g = drafts[a];
+            int ok = d->greedy ? d->c[0].id == g : rng_float() < dist_prob(d, g);
+            if (!ok) { next = d->greedy ? d->c[0].id : dist_sample(d, g); break; }
+            if (is_stop(g)) { next = g; break; }   /* the answer ends here */
+            seen[g] = 1;                          /* accepted: part of the answer from here on */
+            cs_feed(cs, tok, g);
+        }
+        if (next < 0) { cs_mask(cs, tok, vl + (size_t)a * V, a); make_dist(vl + (size_t)a * V, V, s, seen, d); next = dist_sample(d, -1); }
+        st->drafted += nd; st->accepted += a; st->steps++;
+        /* show the accepted guesses (respecting the length limit) */
+        for (int j = 0; j < a; j++) {
+            show_token(tok, drafts[j], &thinking);
+            n_gen++;
+        }
+        nd = use_df ? model_dflash_accept(m, a, next, is_stop(next) ? 0 : K, drafts)
+                    : model_spec_accept(m, a, next, is_stop(next) ? 0 : K, drafts);
+        tok_id = next;
+    }
+    ctrlc_set_writing(0);
+    free(d); free(vl); free(seen);
+    if (cs && cs->in_call) { if (stop) cs_end(cs); else cs->in_call = 0; }   /* a bare call ends with the answer */
+    if (thinking || (cs && cs->ncalls)) out_write(RESET, strlen(RESET));
+    out_write("\n", 1);
+    double t2 = now_sec();
+    if (!s->quiet) {
+        char extra[96] = "";
+        if ((use_mtp || use_df) && st->drafted)
+            snprintf(extra, sizeof extra, " | draft layer: %.0f%% of guesses right", 100.0 * st->accepted / st->drafted);
+        fprintf(stderr, GRAY "[prompt: %d tokens, %.1f tok/s | answer: %d tokens, %.1f tok/s%s | context %d/%d]" RESET "\n",
+                prompt->n, prompt->n / (t1 - t0 + 1e-9), n_gen, n_gen / (t2 - t1 + 1e-9), extra, model_pos(m), model_ctx(m));
+    }
+    if (s->profile) model_profile_print();
+    prompt->n = 0;
+    for (int i = 0; i < im->n; i++) free(im->s[i].emb);
+    im->n = 0;
+    return stop;
+}
+
+/* ================================================================ test helpers */
+static int read_file(const char *path, char **out, size_t *len) {
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    *out = (char *)malloc(n + 1);
+    *len = fread(*out, 1, n, f); (*out)[*len] = 0;
+    fclose(f);
+    return 0;
+}
+static int read_ids(const char *path, Toks *t) {
+    char *txt; size_t len;
+    if (read_file(path, &txt, &len)) return -1;
+    for (char *p = txt; *p;) { char *e; long v = strtol(p, &e, 10); if (e == p) { p++; continue; } tk_push(t, (int)v); p = e; }
+    free(txt);
+    return 0;
+}
+
+/* File position as 64 bits: on Windows ftell returns a 32-bit long and overflows past 2 GB. */
+static long long tell64(FILE *f) {
+#ifdef _WIN32
+    return _ftelli64(f);
+#else
+    return (long long)ftell(f);   /* long is 64-bit on Linux/macOS */
+#endif
+}
+
+/* ================================================================ RAM speed test */
+/* Writing speed is limited by how fast weights can be read from RAM, so this is the ceiling. */
+typedef struct { const uint64_t *buf; size_t n_per; uint64_t sum[256]; } BenchCtx;
+static void bench_task(void *vc, int task, int thread) {
+    BenchCtx *c = (BenchCtx *)vc;
+    const uint64_t *p = c->buf + (size_t)task * c->n_per;
+    uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    for (size_t i = 0; i < c->n_per; i += 4) { a0 += p[i]; a1 += p[i + 1]; a2 += p[i + 2]; a3 += p[i + 3]; }
+    c->sum[thread & 255] += a0 + a1 + a2 + a3;
+}
+static int run_bench_ram(const char *model_path) {
+    size_t bytes = (size_t)1 << 30, tasks = 256;
+    uint64_t *buf = (uint64_t *)aligned_alloc64(bytes);
+    if (!buf) { fprintf(stderr, "not enough memory for the test\n"); return 1; }
+    for (size_t i = 0; i < bytes / 8; i += 512) buf[i] = i;   /* touch every page */
+    BenchCtx c; memset(&c, 0, sizeof c); c.buf = buf; c.n_per = bytes / 8 / tasks;
+    double best1 = 1e9, bestn = 1e9;
+    for (int it = 0; it < 4; it++) {
+        double t0 = now_sec();
+        for (size_t t = 0; t < tasks; t++) bench_task(&c, (int)t, 0);
+        double t1 = now_sec(); if (t1 - t0 < best1) best1 = t1 - t0;
+        pool_run(bench_task, &c, (int)tasks);
+        double t2 = now_sec(); if (t2 - t1 < bestn) bestn = t2 - t1;
+    }
+    double g1 = bytes / best1 / 1e9, gn = bytes / bestn / 1e9;
+    printf("RAM read speed: %.1f GB/s with one core, %.1f GB/s with %d threads\n", g1, gn, pool_size());
+    if (model_path) {
+        FILE *f = fopen_utf8(model_path, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END); double gb = tell64(f) / 1e9; fclose(f);
+            printf("%s is %.1f GB. A dense model reads roughly 85%% of its file per word (the picture encoder\n"
+                   "is not used while writing), so the ceiling is about %.0f words/s without the draft layer.\n"
+                   "(For mixture-of-experts models the ceiling is much higher.)\n", model_path, gb, gn / (gb * 0.85));
+        }
+    }
+    aligned_free(buf);
+    return 0;
+}
+
+/* ================================================================ GPU self-check */
+/* Runs the same text through the model on the CPU and on the GPU and compares the scores.
+   The prompt is processed in one batch and then token by token, like a real answer. */
+static int run_gpu_check(const Settings *s, const ModelOptions *mo0) {
+    static const char *text =
+        "The quick brown fox jumps over the lazy dog. In 1969, Apollo 11 landed on the Moon; "
+        "def add(a, b):\n    return a + b\nПривет, мир! 你好，世界。 The answer is 42.";
+    float *res[2] = {NULL, NULL};
+    int n = 0, V = 0, tail = 8, ngpu = 0;
+    /* VKLLM_CHECK_CACHE=file: keep the CPU pass's scores in a file, so repeated checks of GPU settings skip it */
+    const char *cache = env_get("CHECK_CACHE");
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 0 && cache) {
+            FILE *cf = fopen(cache, "rb");
+            int hn = 0, hv = 0;
+            if (cf && fread(&hn, 4, 1, cf) == 1 && fread(&hv, 4, 1, cf) == 1 && hn > 0 && hv > 0) {
+                res[0] = (float *)malloc(sizeof(float) * (size_t)hn * hv);
+                if (fread(res[0], sizeof(float), (size_t)hn * hv, cf) == (size_t)hn * hv) { n = hn; V = hv; fclose(cf); fprintf(stderr, "CPU: scores read from %s\n", cache); continue; }
+                free(res[0]); res[0] = NULL;
+            }
+            if (cf) fclose(cf);
+        }
+        ModelOptions mo = *mo0;
+        mo.gpu_layers = pass == 0 ? 0 : (mo0->gpu_layers ? mo0->gpu_layers : -1);
+        /* test hook: VKLLM_CHECK_REF_EXPERTS=N makes the reference pass a GPU run too (gpu_experts = N), to compare
+           two GPU settings that differ only in where the routed experts run */
+        const char *rex = env_get("CHECK_REF_EXPERTS");
+        if (pass == 0 && rex) { mo.gpu_layers = -1; mo.gpu_experts = atoi(rex); }
+        mo.ctx_len = 512; mo.mtp = 0; mo.fast_scores = 0; mo.skip_inputs = 0;
+        Model *m = model_load(s->model, &mo);
+        if (!m) { fprintf(stderr, "cannot load %s\n", s->model); return 1; }
+        if (pass == 1) ngpu = model_gpu_layers(m);
+        if (pass == 1 && !model_gpu_layers(m)) { fprintf(stderr, "\nThe GPU could not be used (see the messages above).\n"); return 1; }
+        int ids[256];
+        n = tok_encode(model_tokenizer(m), text, strlen(text), ids, 256);
+        V = model_vocab(m);
+        res[pass] = (float *)malloc(sizeof(float) * (size_t)n * V);
+        int bad = model_forward(m, ids, n - tail, res[pass], FWD_ALL_LOGITS);
+        for (int i = n - tail; i < n && !bad; i++) bad = model_forward(m, ids + i, 1, res[pass] + (size_t)i * V, 0);
+        if (bad) { fprintf(stderr, "the model could not run the test text\n"); return 1; }
+        fprintf(stderr, "%s: done\n", pass == 0 ? "CPU" : "GPU");
+        if (pass == 0 && cache) {
+            FILE *cf = fopen(cache, "wb");
+            if (cf) { fwrite(&n, 4, 1, cf); fwrite(&V, 4, 1, cf); fwrite(res[0], sizeof(float), (size_t)n * V, cf); fclose(cf); }
+        }
+        model_free(m);
+    }
+    double worst = 0, avg = 0; int same = 0;
+    for (int i = 0; i < n; i++) {
+        const float *a = res[0] + (size_t)i * V, *b = res[1] + (size_t)i * V;
+        double mean = 0, var = 0, err = 0, sum_err = 0; int ba = 0, bb = 0;
+        for (int j = 0; j < V; j++) mean += a[j];
+        mean /= V;
+        for (int j = 0; j < V; j++) {
+            var += (a[j] - mean) * (a[j] - mean);
+            double e = fabs((double)a[j] - b[j]); if (e > err) err = e;
+            sum_err += e;
+            if (a[j] > a[ba]) ba = j;
+            if (b[j] > b[bb]) bb = j;
+        }
+        double sd = sqrt(var / V + 1e-12), rel = err / sd;
+        if (rel > worst) worst = rel;
+        avg += sum_err / V / sd / n;
+        same += ba == bb;
+    }
+    /* The CPU rounds activations to 8 bits and the GPU doesn't, so small differences are normal
+       (Qwen3.5-0.8B: average 0.02, largest 0.4; both are equally close to the official model).
+       A real GPU problem shows up as an average near 1 and different top words. */
+    /* The CPU's rounding is in every layer it runs, so the more layers the GPU takes over, the more of that
+       rounding the comparison shows (Qwen4-35B-A3B, measured: 13 GPU layers 0.045, 30 layers 0.11, all 40 layers
+       0.21). Two GPU settings that differ only in where the routed experts run agree to 0.013. So the limit
+       grows with the number of GPU layers. */
+    double lim = 0.08 + 0.0065 * (ngpu > 13 ? ngpu - 13 : 0);
+    int need = ngpu > 20 ? n * 8 / 10 : n * 9 / 10;
+    int ok = avg < lim && same >= need;
+    printf("\n%d positions on %d GPU layers: average difference %.3f (normal: below %.2f), largest %.2f, same top word at %d/%d\n",
+           n, ngpu, avg, lim, worst, same, n);
+    printf(ok ? "OK: the GPU gives the same results as the CPU.\n"
+              : "PROBLEM: the GPU results differ from the CPU. Please report this, and use gpu_layers = 0 for now.\n");
+    return ok ? 0 : 2;
+}
+
+/* ================================================================ tools in the chat */
+static void assistant_start(Toks *p, const Tokenizer *tok, int family, int thinking_on) {
+    turn_start(p, tok, "assistant");
+    if (family == FAMILY_QWEN4) {
+        tk_push(p, SP.think);
+        if (!thinking_on) tk_push(p, SP.think_end);
+    } else {
+        tk_push(p, SP.think); tk_text(p, tok, thinking_on ? "\n" : "\n\n");
+        if (!thinking_on) { tk_push(p, SP.think_end); tk_text(p, tok, "\n\n"); }
+    }
+}
+/* The tool answers as the model's own encoder writes them. Qwen3.5: one user turn with a
+   <tool_response> block per call. Qwen4: each answer is its own "tool" turn, in the order of
+   the calls. The answers stay plain text (a tool cannot fake the template's words). */
+static void add_tool_results(Toks *p, const Tokenizer *tok, char **res, int n, int family) {
+    turn_end(p, tok);
+    if (family == FAMILY_QWEN4) {
+        for (int i = 0; i < n; i++) {
+            turn_start(p, tok, "tool");
+            tk_text(p, tok, res[i]);
+            tk_text(p, tok, "\n");
+            tk_push(p, SP.im_end); tk_text(p, tok, "\n");
+        }
+        return;
+    }
+    turn_start(p, tok, "user");
+    for (int i = 0; i < n; i++) {
+        if (i) tk_text(p, tok, "\n");
+        tk_push(p, SP.tr);
+        size_t len = strlen(res[i]);
+        char *body = (char *)malloc(len + 3);
+        body[0] = '\n'; memcpy(body + 1, res[i], len); body[len + 1] = '\n'; body[len + 2] = 0;
+        tk_text(p, tok, body);
+        free(body);
+        tk_push(p, SP.tr_end);
+    }
+    tk_push(p, SP.im_end); tk_text(p, tok, "\n");
+}
+static char *tools_system_text(Tools *tools, const char *system) {
+    char *tp = tools_prompt(tools);
+    const char *a = system; while (*a == ' ' || *a == '\t' || *a == '\n' || *a == '\r') a++;
+    size_t sn = strlen(a);
+    while (sn && (a[sn - 1] == ' ' || a[sn - 1] == '\t' || a[sn - 1] == '\n' || a[sn - 1] == '\r')) sn--;
+    size_t n = strlen(tp) + sn + 64;
+    char *t = (char *)malloc(n);
+    snprintf(t, n, "<|im_start|>system\n%s%s%.*s<|im_end|>\n", tp, sn ? "\n\n" : "", (int)sn, a);
+    free(tp);
+    return t;
+}
+/* The system turn(s) with the tool descriptions, token for token as the model's own encoder
+   writes them. Qwen3.5: one system turn, the tools then the user's system prompt. Qwen4: the
+   reasoning-effort instruction and the tools share the first system turn, and the user's
+   system prompt is a second turn. The tool JSON stays plain text: a description cannot
+   inject the template's words (Qwen4's encoder keeps it data). */
+static void tools_system_tokens(Toks *t, const Tokenizer *tok, Tools *tools, const char *system, int family, const char *effort_msg) {
+    if (family != FAMILY_QWEN4) {
+        char *text = tools_system_text(tools, system);
+        tk_chat(t, tok, text);
+        free(text);
+        return;
+    }
+    turn_start(t, tok, "system");
+    tk_text(t, tok, effort_msg);
+    tk_text(t, tok, "\n\n");
+    tk_chat(t, tok, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+    for (int i = 0; i < tools_count(tools); i++) {
+        char *j = tools_json(tools, i);
+        tk_text(t, tok, j);
+        free(j);
+        tk_text(t, tok, "\n");
+    }
+    tk_chat(t, tok, "</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+    tk_push(t, SP.tc); tk_text(t, tok, "\n");
+    tk_text(t, tok, "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n");
+    tk_push(t, SP.tc_end);
+    turn_end(t, tok);
+    if (system[0]) { turn_start(t, tok, "system"); tk_text(t, tok, system); turn_end(t, tok); }
+}
+/* the start of a conversation without tools: <s> (MiniCPM5), the effort turn (Qwen4), the system turn */
+static void chat_start(Toks *p, const Tokenizer *tok, int family, const char *system, const char *effort_msg) {
+    if (family == FAMILY_MINICPM5) {   /* MiniCPM5's template starts every conversation with <s> */
+        int bos = tok_special(tok, "<s>");
+        if (bos >= 0) tk_push(p, bos);
+    }
+    if (family == FAMILY_QWEN4) { turn_start(p, tok, "system"); tk_text(p, tok, effort_msg); turn_end(p, tok); }
+    if (system[0]) { turn_start(p, tok, "system"); tk_text(p, tok, system); turn_end(p, tok); }
+}
+static uint64_t fnv(uint64_t h, const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 0x100000001b3ULL; }
+    return h;
+}
+/* Puts the system turn with the tool descriptions into the model: from the saved state when
+   the same model, tools and system prompt were used before (reading them takes a while). */
+static int tools_system(Model *m, const Settings *s, Tools *tools, const char *state_path, const char *effort_msg) {
+    const Tokenizer *tok = model_tokenizer(m);
+    Toks t = {0};
+    tools_system_tokens(&t, tok, tools, s->system, model_cfg(m, C_FAMILY), effort_msg);
+    uint64_t key = fnv(0xcbf29ce484222325ULL, t.v, sizeof(int) * (size_t)t.n);
+    key = fnv(key, &s->batch, sizeof s->batch);
+    if (model_cvec_layers(m)) {   /* the control vector changes the saved state */
+        key = fnv(key, s->control_vector, strlen(s->control_vector));
+        key = fnv(key, &s->control_vector_scale, sizeof s->control_vector_scale);
+        key = fnv(key, s->control_vector_mode, strlen(s->control_vector_mode));
+        key = fnv(key, s->control_vector_layers, strlen(s->control_vector_layers));
+    }
+    FILE *f = fopen_utf8(s->model, "rb");   /* which model: its size and bytes from all over it */
+    if (f) {
+        fseek(f, 0, SEEK_END); long long size = tell64(f); fclose(f);
+        key = fnv(key, &size, sizeof size);
+        const uint8_t *base = model_file_base(m);
+        for (int i = 1; i <= 64 && size > 4096; i++) key = fnv(key, base + (size - 64) / 65 * i, 64);
+    }
+    int nt = tools_count(tools), use_cache = s->tool_cache && state_path[0] && !model_gpu_layers(m);
+    double t0 = now_sec();
+    if (use_cache && !model_state_load(m, state_path, key)) {
+        if (!s->quiet) fprintf(stderr, GRAY "[tools: %d, described in %d tokens; loaded from the saved state in %.1f s]" RESET "\n",
+                               nt, t.n, now_sec() - t0);
+        free(t.v);
+        return 0;
+    }
+    model_reset(m);
+    fprintf(stderr, GRAY "[tools: %d, described in %d tokens; reading them%s...]" RESET "\n", nt, t.n,
+            use_cache ? " (only this once: the result is saved)" : "");
+    if (t.n + 64 >= model_ctx(m) || model_forward(m, t.v, t.n, NULL, 0)) {
+        fprintf(stderr, "[tools: the tool descriptions do not fit in the context (%d tokens); raise 'context' or use fewer tools]\n", model_ctx(m));
+        free(t.v);
+        return -1;
+    }
+    free(t.v);
+    if (!s->quiet) fprintf(stderr, GRAY "[tools: read in %.1f s]" RESET "\n", now_sec() - t0);
+    if (use_cache && model_state_save(m, state_path, key))
+        fprintf(stderr, "[tools: could not save the state to %s]\n", state_path);
+    return 0;
+}
+/* Runs the calls of the last answer (asking first, unless allowed) and adds their answers. */
+static void tool_round(const Settings *s, Tools *tools, CallState *cs, Toks *p, const Tokenizer *tok, int *used, uint8_t *always) {
+    char *res[16];
+    for (int i = 0; i < cs->ncalls; i++) {
+        ToolCall c;
+        int failed = 0;
+        if (tools_parse(tools, cs->calls[i], &c)) {
+            res[i] = str_dup(c.error);
+            fprintf(stderr, GRAY "[the tool call was not understood: %s]" RESET "\n", c.error);
+        } else if (*used >= s->tool_max_calls) {
+            char t[200];
+            snprintf(t, sizeof t, "Not run: the limit of %d tool calls per message was reached. Answer with what you have.", s->tool_max_calls);
+            res[i] = str_dup(t);
+            fprintf(stderr, GRAY "[tool call not run: tool_max_calls = %d reached]" RESET "\n", s->tool_max_calls);
+        } else {
+            char *sum = tools_summary(tools, &c, 300);
+            int ok = !strcmp(s->tool_approval, "allow") || tools_always_allowed(tools, c.tool) || always[c.tool];
+            if (!ok) {
+                char ans[256];
+                fprintf(stderr, "\nRun " CYAN "%s" RESET "?  [y]es / [n]o / [a]lways for %s: ", sum, tools_name(tools, c.tool));
+                out_flush();
+                if (read_line_utf8(ans, sizeof ans) >= 0) {
+                    char a0 = (char)tolower((unsigned char)ans[0]);
+                    ok = a0 == 'y' || a0 == 'a';
+                    if (a0 == 'a') always[c.tool] = 1;
+                } else fprintf(stderr, "\n");
+            }
+            if (ok) {
+                fprintf(stderr, GRAY "[running %s]" RESET "\n", sum);
+                double t0 = now_sec();
+                ctrlc_set_writing(1);
+                res[i] = tools_run(tools, &c, &failed);
+                ctrlc_set_writing(0);
+                size_t n = strlen(res[i]), k = n < 300 ? n : 300;
+                while (k < n && ((unsigned char)res[i][k] >> 6) == 2) k++;
+                fprintf(stderr, GRAY "[%s%s: %zu bytes in %.1f s]\n%.*s%s" RESET "\n", tools_name(tools, c.tool), failed ? " failed" : "",
+                        n, now_sec() - t0, (int)k, res[i], k < n ? " ..." : "");
+            } else {
+                res[i] = str_dup("The user did not allow this tool call.");
+                fprintf(stderr, GRAY "[not run]" RESET "\n");
+            }
+            (*used)++;
+            free(sum);
+        }
+        tools_call_free(&c);
+    }
+    add_tool_results(p, tok, res, cs->ncalls, model_cfg(cs->m, C_FAMILY));
+    for (int i = 0; i < cs->ncalls; i++) free(res[i]);
+}
+
+/* ================================================================ main */
+static int attach_image(Vision *vis, const Tokenizer *tok, Toks *p, Images *im, const char *path) {
+    (void)tok;
+    if (!vis) { fprintf(stderr, "[this model file has no image encoder (or vision = off)]\n"); return -1; }
+    if (im->n == 16) { fprintf(stderr, "[at most 16 pictures per message]\n"); return -1; }
+    char err[256]; float *emb; int rows, cols;
+    double t0 = now_sec();
+    int n = vision_encode_file(vis, path, &emb, &rows, &cols, err, sizeof err);
+    if (n < 0) { fprintf(stderr, "[%s]\n", err); return -1; }
+    tk_push(p, SP.vstart);
+    ImgSpan *s = &im->s[im->n++];
+    s->at = p->n; s->rows = rows; s->cols = cols; s->emb = emb;
+    for (int i = 0; i < n; i++) tk_push(p, SP.img);
+    tk_push(p, SP.vend);
+    fprintf(stderr, GRAY "[picture: %d tokens (%dx%d), encoded in %.1f s]" RESET "\n", n, cols, rows, now_sec() - t0);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    argv = utf8_argv(argc, argv);
+    Settings s; defaults(&s);
+    const char *prompt = NULL, *prompt_file = NULL, *cfg_arg = NULL;
+    const char *images[16]; int n_images = 0;
+    int raw = 0, list_gpus = 0, show_cfg = 0, gpu_check = 0, bench_ram = 0, fast_always = 0, list_columns = 0, skip_all = 0, draft_strict = 0;
+    const char *logits_test = NULL, *logits_out = NULL, *tokenize_file = NULL, *mtp_out = NULL, *prompt_ids = NULL, *tools_dump = NULL, *prompt_dump = NULL, *dflash_out = NULL, *hidden_dump = NULL;
+    const char *vis_test[4] = {0};
+    const char *imat_out = NULL, *imat_file = NULL; int imat_chunks = 64, imat_window = 256;
+
+    /* the config file is read first, so find --config before anything else */
+    for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--config")) cfg_arg = argv[i + 1];
+    char cfg_path[1100] = "";
+    if (cfg_arg) {
+        snprintf(cfg_path, sizeof cfg_path, "%s", cfg_arg);
+        int r = load_config(&s, cfg_path);
+        if (r == -1) { fprintf(stderr, "cannot read config file %s\n", cfg_path); return 1; }
+        if (r == -2) return 1;
+    } else {
+        char dir[1024]; exe_dir(dir, sizeof dir);
+        char exe_new[1100], exe_old[1100];
+        snprintf(exe_new, sizeof exe_new, "%svkllm.ini", dir); snprintf(exe_old, sizeof exe_old, "%sqwen4pc.ini", dir);
+        const char *cands[4] = {"vkllm.ini", exe_new, "qwen4pc.ini", exe_old};   /* qwen4pc.ini (the old name) still works */
+        for (int c = 0; c < 4; c++)
+            if (file_exists(cands[c])) {
+                snprintf(cfg_path, sizeof cfg_path, "%s", cands[c]);
+                if (load_config(&s, cfg_path) == -2) return 1;
+                break;
+            }
+    }
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+#define NEXT (i + 1 < argc ? argv[++i] : (fprintf(stderr, "%s needs a value\n", a), exit(1), (char *)0))
+#define SETS(name, v) do { if (set_opt(&s, find_opt(name), v)) { fprintf(stderr, "bad value for %s: %s\n", a, v); return 1; } } while (0)
+        if (!strcmp(a, "--config")) { i++; }
+        else if (!strcmp(a, "-m")) SETS("model", NEXT);
+        else if (!strcmp(a, "-p")) prompt = NEXT;
+        else if (!strcmp(a, "-f")) prompt_file = NEXT;
+        else if (!strcmp(a, "-s")) SETS("system", NEXT);
+        else if (!strcmp(a, "-n")) SETS("max_tokens", NEXT);
+        else if (!strcmp(a, "-c")) SETS("context", NEXT);
+        else if (!strcmp(a, "-t")) SETS("threads", NEXT);
+        else if (!strcmp(a, "-b")) SETS("batch", NEXT);
+        else if (!strcmp(a, "--temp")) SETS("temperature", NEXT);
+        else if (!strcmp(a, "--gpu")) SETS("gpu_layers", NEXT);
+        else if (!strcmp(a, "--image")) { if (n_images < 16) images[n_images++] = NEXT; else NEXT; }
+        else if (!strcmp(a, "--raw")) raw = 1;
+        else if (!strcmp(a, "--list-gpus")) list_gpus = 1;
+        else if (!strcmp(a, "--gpu-check")) gpu_check = 1;
+        else if (!strcmp(a, "--bench-ram")) bench_ram = 1;
+        else if (!strcmp(a, "--show-config")) show_cfg = 1;
+        else if (!strcmp(a, "--logits-test")) { logits_test = NEXT; logits_out = NEXT; }
+        else if (!strcmp(a, "--prompt-ids")) prompt_ids = NEXT;   /* test: prompt as token ids, answer as ids */
+        else if (!strcmp(a, "--prompt-dump")) prompt_dump = NEXT;   /* test: write the first prompt's ids and exit */
+        else if (!strcmp(a, "--imatrix-out")) imat_out = NEXT;      /* calibration for q3/q2 experts: see tools/requant.py */
+        else if (!strcmp(a, "--imatrix-file")) imat_file = NEXT;
+        else if (!strcmp(a, "--imatrix-chunks")) imat_chunks = atoi(NEXT);
+        else if (!strcmp(a, "--imatrix-window")) imat_window = atoi(NEXT);
+        else if (!strcmp(a, "--hidden-dump")) hidden_dump = NEXT;   /* tools/make_cvec.py: layer outputs per prompt */
+        else if (!strcmp(a, "--mtp-test")) mtp_out = NEXT;
+        else if (!strcmp(a, "--dflash-test")) dflash_out = NEXT;   /* test: the draft logits for one block */
+        else if (!strcmp(a, "--fast-scores-always")) fast_always = 1;   /* test: two-step scoring even for tiny vocabularies */
+        else if (!strcmp(a, "--list-columns")) list_columns = 1;   /* test: which column copies the file has */
+        else if (!strcmp(a, "--skip-all")) skip_all = 1;           /* test: no 20% minimum for input skipping */
+        else if (!strcmp(a, "--draft-words-strict")) draft_strict = 1;   /* test: no switching to all words */
+        else if (!strcmp(a, "--tokenize-file")) tokenize_file = NEXT;
+        else if (!strcmp(a, "--tools-dump")) tools_dump = NEXT;   /* test: the prompt words of a chat with tools */
+        else if (!strcmp(a, "--vision-test")) { vis_test[0] = NEXT; vis_test[1] = NEXT; vis_test[2] = NEXT; vis_test[3] = NEXT; }
+        else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(); return 0; }
+        else if (!strncmp(a, "--no-", 5) && find_opt(a + 5) && find_opt(a + 5)->type == T_BOOL) SETS(a + 5, "off");
+        else if (!strncmp(a, "--", 2) && find_opt(a + 2)) {
+            const Opt *o = find_opt(a + 2);
+            /* on/off settings may be given without a value: --preload */
+            if (o->type == T_BOOL && (i + 1 >= argc || parse_bool(argv[i + 1], &(int){0}))) SETS(a + 2, "on");
+            else SETS(a + 2, NEXT);
+        }
+        else { fprintf(stderr, "unknown option: %s (try --help)\n", a); return 1; }
+    }
+    if (show_cfg) { show_config(&s, cfg_path); return 0; }
+    if (list_gpus) { gpu_list(); return 0; }
+    if (!s.model[0] && !bench_ram) {
+        fprintf(stderr, "No model given. Put  model = C:\\path\\to\\file.vklm  in vkllm.ini, or use -m FILE.\n\n");
+        usage(); return 1;
+    }
+    /* a relative model path in the config file is relative to the config file's folder */
+    if (s.model[0] && !file_exists(s.model) && cfg_path[0]) {
+        char alt[2200]; const char *sl = strrchr(cfg_path, '/'), *bs = strrchr(cfg_path, '\\');
+        if (bs > sl) sl = bs;
+        if (sl) {
+            snprintf(alt, sizeof alt, "%.*s%s", (int)(sl - cfg_path + 1), cfg_path, s.model);
+            if (file_exists(alt) && strlen(alt) < sizeof s.model) strcpy(s.model, alt);
+        }
+    }
+    if (s.tools[0] && !file_exists(s.tools) && cfg_path[0]) {   /* relative to the config file too */
+        char alt[2200]; const char *sl = strrchr(cfg_path, '/'), *bs = strrchr(cfg_path, '\\');
+        if (bs > sl) sl = bs;
+        if (sl) {
+            snprintf(alt, sizeof alt, "%.*s%s", (int)(sl - cfg_path + 1), cfg_path, s.tools);
+            if (file_exists(alt) && strlen(alt) < sizeof s.tools) strcpy(s.tools, alt);
+        }
+    }
+    if (strcmp(s.tool_approval, "ask") && strcmp(s.tool_approval, "allow")) { fprintf(stderr, "tool_approval must be ask or allow\n"); return 1; }
+    const char *e = s.effort;
+    if (strcmp(e, "auto") && strcmp(e, "off") && strcmp(e, "on") && strcmp(e, "low") && strcmp(e, "high") && strcmp(e, "xhigh")) {
+        fprintf(stderr, "effort must be auto, off, on, low, high or xhigh\n"); return 1;
+    }
+    const char *cpu_err = kernels_cpu_check();
+    if (cpu_err) { fprintf(stderr, "error: %s\n", cpu_err); return 1; }
+    console_init();
+    kernels_init();
+    rng_state ^= s.seed ? (uint64_t)s.seed : (uint64_t)(now_sec() * 1e6);
+    pool_init(s.threads > 0 ? s.threads : cpu_count());
+
+    ModelOptions mo; memset(&mo, 0, sizeof mo);
+    mo.ctx_len = s.context; mo.batch = s.batch; mo.engram_direct = !s.engram_cache; mo.preload = s.preload;
+    mo.mtp = s.mtp || mtp_out; mo.gpu_layers = s.gpu_layers; mo.gpu_device = s.gpu_device; mo.gpu_experts = s.gpu_experts; mo.gpu_expert_cache = s.gpu_expert_cache;
+    /* Two-step scoring only finds the most likely words exactly, which is all that greedy
+       decoding and top-k sampling (k up to 40) look at; other settings need every word. */
+    mo.fast_scores = s.fast_scores && !logits_test && (s.temperature <= 0 || (s.top_k >= 1 && s.top_k <= 40));
+    if (fast_always) mo.fast_scores = 2;
+    mo.skip_inputs = (float)s.skip_inputs; mo.skip_all = skip_all; mo.draft_words = s.draft_words; mo.draft_strict = draft_strict; mo.copy_ahead = s.copy_ahead;
+    mo.draft_model = s.draft_model; mo.dflash_block = s.dflash_block;
+    int sm = s.draft_tokens;
+    if (s.dflash_block - 1 > sm) sm = s.dflash_block - 1;
+    if (s.copy_ahead) sm += 4;   /* copy-ahead may guess further than the draft layer */
+    mo.spec_max = sm < 1 ? 1 : sm > SPEC_MAX ? SPEC_MAX : sm;
+    if (strcmp(s.control_vector_mode, "project") && strcmp(s.control_vector_mode, "add")) {
+        fprintf(stderr, "control_vector_mode must be project or add\n"); return 1;
+    }
+    if (s.control_vector[0] && !file_exists(s.control_vector) && cfg_path[0]) {   /* relative to the config file */
+        char alt[2200]; const char *sl = strrchr(cfg_path, '/'), *bs = strrchr(cfg_path, '\\');
+        if (bs > sl) sl = bs;
+        if (sl) {
+            snprintf(alt, sizeof alt, "%.*s%s", (int)(sl - cfg_path + 1), cfg_path, s.control_vector);
+            if (file_exists(alt) && strlen(alt) < sizeof s.control_vector) strcpy(s.control_vector, alt);
+        }
+    }
+    if (s.control_vector[0] && s.control_vector_scale != 0) {
+        mo.control_vector = s.control_vector; mo.cvec_scale = (float)s.control_vector_scale;
+        mo.cvec_mode = strcmp(s.control_vector_mode, "add") ? CVEC_PROJECT : CVEC_ADD;
+        if (s.control_vector_layers[0] && sscanf(s.control_vector_layers, "%d-%d", &mo.cvec_first, &mo.cvec_last) != 2) {
+            fprintf(stderr, "control_vector_layers must look like 1-39\n"); return 1;
+        }
+    }
+    if (hidden_dump || imat_out) { mo.gpu_layers = 0; mo.mtp = 0; s.draft_model[0] = 0; }
+    if (imat_out) mo.fast_scores = 0;
+    double tl = now_sec();
+    if (gpu_check) return run_gpu_check(&s, &mo);
+    if (bench_ram) return run_bench_ram(s.model[0] && file_exists(s.model) ? s.model : NULL);
+    Model *m = model_load(s.model, &mo);
+    if (!m) return 1;
+    if (list_columns) { model_print_columns(m); return 0; }
+    if (imat_out) {   /* run windows of a text through the model (CPU) and record what the routed experts see */
+        if (!imat_file) { fprintf(stderr, "--imatrix-out needs --imatrix-file TEXT\n"); return 1; }
+        char *txt; size_t tl;
+        if (read_file(imat_file, &txt, &tl)) { fprintf(stderr, "cannot read %s\n", imat_file); return 1; }
+        int cap = (int)tl + 16;
+        int *ids = (int *)malloc(sizeof(int) * (size_t)cap);
+        int nt = tok_encode(model_tokenizer(m), txt, tl, ids, cap);
+        if (imat_window < 16 || imat_window > 2048 || imat_window > s.context) imat_window = 256;
+        if (nt < imat_window) { fprintf(stderr, "the text is too short\n"); return 1; }
+        int chunks = imat_chunks < 1 ? 1 : imat_chunks;
+        long stride = chunks > 1 ? (long)(nt - imat_window) / (chunks - 1) : 0;
+        model_imatrix_begin(m);
+        double t0 = now_sec();
+        for (int c = 0; c < chunks; c++) {
+            model_reset(m);
+            if (model_forward(m, ids + (size_t)c * stride, imat_window, NULL, 0)) { fprintf(stderr, "forward failed\n"); return 1; }
+            fprintf(stderr, "\rimatrix: window %d/%d (%.0f s)", c + 1, chunks, now_sec() - t0);
+        }
+        fprintf(stderr, "\n");
+        if (model_imatrix_write(m, imat_out)) { fprintf(stderr, "cannot write %s\n", imat_out); return 1; }
+        fprintf(stderr, "wrote %s (%d windows of %d tokens of %d)\n", imat_out, chunks, imat_window, nt);
+        return 0;
+    }
+    const Tokenizer *tok = model_tokenizer(m);
+    int family = model_cfg(m, C_FAMILY);
+
+    if (tokenize_file) { /* print the token ids of a text file (tokenizer test) */
+        char *txt; size_t len;
+        if (read_file(tokenize_file, &txt, &len)) { fprintf(stderr, "cannot read %s\n", tokenize_file); return 1; }
+        int *ids = (int *)malloc(sizeof(int) * (len + 16));
+        int n = tok_encode(tok, txt, len, ids, (int)len + 16);
+        for (int i = 0; i < n; i++) printf("%d\n", ids[i]);
+        return 0;
+    }
+    if (logits_test) { /* run the model on given ids and dump all logits (model test) */
+        Toks t = {0};
+        if (read_ids(logits_test, &t)) { fprintf(stderr, "cannot read %s\n", logits_test); return 1; }
+        float *lg = (float *)malloc(sizeof(float) * (size_t)t.n * model_vocab(m));
+        float *mtp = mtp_out ? (float *)calloc((size_t)t.n * model_vocab(m), sizeof(float)) : NULL;
+        if (mtp) model_set_mtp_dump(m, mtp);
+        if (model_forward(m, t.v, t.n, lg, FWD_ALL_LOGITS)) { fprintf(stderr, "forward failed\n"); return 1; }
+        if (mtp) {
+            FILE *f = fopen_utf8(mtp_out, "wb");
+            fwrite(mtp, sizeof(float), (size_t)(t.n - 1) * model_vocab(m), f);
+            fclose(f);
+        }
+        if (dflash_out) {   /* test: draft one block after the prompt (next token = the first prompt id) */
+            if (!model_dflash_available(m)) { fprintf(stderr, "--dflash-test needs draft_model\n"); return 1; }
+            int K = model_dflash_block(m) - 1;
+            if (K > SPEC_MAX) K = SPEC_MAX;
+            float *db = (float *)malloc(sizeof(float) * (size_t)K * model_vocab(m));
+            model_set_dflash_dump(m, db);
+            int dr[SPEC_MAX];
+            model_dflash_draft(m, t.v[0], K, dr);
+            FILE *f = fopen_utf8(dflash_out, "wb");
+            fwrite(db, sizeof(float), (size_t)K * model_vocab(m), f);
+            fclose(f);
+        }
+        FILE *f = fopen_utf8(logits_out, "wb");
+        fwrite(lg, sizeof(float), (size_t)t.n * model_vocab(m), f);
+        fclose(f);
+        return 0;
+    }
+    if (vis_test[0]) { /* PATCHES.bin GRID_H GRID_W OUT.bin: run the vision encoder (vision test) */
+        Vision *v = vision_load(m, s.image_max_pixels);
+        if (!v) { fprintf(stderr, "no vision encoder\n"); return 1; }
+        float *emb; int n;
+        size_t pl = strlen(vis_test[0]);
+        if (pl > 4 && !strcmp(vis_test[0] + pl - 4, ".bin")) {   /* preprocessed patches */
+            char *buf; size_t len;
+            if (read_file(vis_test[0], &buf, &len)) { fprintf(stderr, "cannot read %s\n", vis_test[0]); return 1; }
+            n = vision_encode_patches(v, (const float *)buf, atoi(vis_test[1]), atoi(vis_test[2]), &emb);
+        } else {                                                  /* a picture file */
+            char err[256]; int r, c;
+            n = vision_encode_file(v, vis_test[0], &emb, &r, &c, err, sizeof err);
+            if (n < 0) fprintf(stderr, "%s\n", err); else fprintf(stderr, "grid %d x %d\n", r, c);
+        }
+        if (n < 0) return 1;
+        FILE *f = fopen_utf8(vis_test[3], "wb");
+        fwrite(emb, sizeof(float), (size_t)n * model_cfg(m, C_HIDDEN), f);
+        fclose(f);
+        return 0;
+    }
+
+    model_print_info(m);
+    if (s.skip_inputs > 0 && !model_has_columns(m))
+        fprintf(stderr, "note: skip_inputs needs a model file with column copies (python tools/requant.py IN OUT --columns); "
+                        "writing without it\n");
+    Vision *vis = s.vision ? vision_load(m, s.image_max_pixels) : NULL;
+    if (!s.quiet) fprintf(stderr, "loaded in %.1f s%s%s\n", now_sec() - tl, vis ? " | pictures: yes" : "",
+                          model_dflash_available(m) ? " | fast writing (DFlash): on" :
+                          s.mtp && model_mtp_available(m) ? " | fast writing (MTP): on" : "");
+    SP.im_start = tok_special(tok, "<|im_start|>"); SP.im_end = tok_special(tok, "<|im_end|>");
+    SP.eot = tok_special(tok, "<|endoftext|>"); SP.think = tok_special(tok, "<think>"); SP.think_end = tok_special(tok, "</think>");
+    SP.img = tok_special(tok, "<|image_pad|>"); SP.vstart = tok_special(tok, "<|vision_start|>");
+    SP.vend = tok_special(tok, "<|vision_end|>");
+    if (SP.im_start < 0 || SP.im_end < 0 || SP.think < 0 || SP.think_end < 0) { fprintf(stderr, "error: tokenizer lacks chat tokens\n"); return 1; }
+    if (vis && (SP.img < 0 || SP.vstart < 0 || SP.vend < 0)) { vision_free(vis); vis = NULL; }
+    SP.tc = tok_special(tok, "<tool_call>"); SP.tc_end = tok_special(tok, "</tool_call>");
+    SP.tr = tok_special(tok, "<tool_response>"); SP.tr_end = tok_special(tok, "</tool_response>");
+    SP.added0 = SP.im_start;   /* the template's words are at the end of the vocabulary */
+    if (SP.eot >= 0 && SP.eot < SP.added0) SP.added0 = SP.eot;
+    if (SP.im_end < SP.added0) SP.added0 = SP.im_end;
+    if (family == FAMILY_MINICPM5) added_init(tok, 0, 12);   /* <s> ... <think> </think> <tool_response> sit at the start */
+    added_init(tok, SP.added0, tok->n_vocab);
+
+    /* tools */
+    Tools *tools = NULL;
+    CallState cs; memset(&cs, 0, sizeof cs);
+    char state_path[1200] = "";
+    if (s.tools[0] && !raw && !prompt_ids) {
+        int fmt_ok = (family == FAMILY_QWEN35 && SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0)
+                  || (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0);
+        if (!fmt_ok)
+            fprintf(stderr, "[tools: this model does not use the Qwen3.5 / Qwen4 tool format, so tools are off]\n");
+        else {
+            ToolsOptions to = {s.tools, s.tool_timeout, s.tool_result_max, s.tool_log, s.quiet};
+            tools = tools_load(&to);
+            if (!tools) return 1;
+            if (!tools_count(tools)) { tools_free(tools); tools = NULL; }
+            else {
+                cs.tools = tools; cs.m = m; cs.filter = s.tool_filter;
+                snprintf(state_path, sizeof state_path, "%s.state", s.tools);
+            }
+        }
+    }
+    CallState *csp = tools ? &cs : NULL;
+    uint8_t *always = (uint8_t *)calloc((size_t)tools_count(tools) + 1, 1);
+
+    float *logits = (float *)malloc(sizeof(float) * model_vocab(m));
+    Toks p = {0};
+    Images im = {0};
+    SpecStats st = {0};
+    if (!strcmp(e, "auto")) {   /* what the model does by default */
+        int def = model_cfg(m, C_THINK_DEFAULT);
+        if (!def)   /* older model files: Qwen3.5-0.8B and -2B only think when asked */
+            def = model_cfg(m, C_FAMILY) == FAMILY_QWEN35 && !model_cfg(m, C_EXPERTS) && model_cfg(m, C_HIDDEN) <= 2048 ? 2 : 1;
+        e = model_cfg(m, C_FAMILY) == FAMILY_QWEN4 ? "high" : def == 2 ? "off" : "on";
+        if (!s.quiet) fprintf(stderr, "thinking: %s (the model's default; set effort = on/off to change)\n", e);
+    }
+    int thinking_on = strcmp(e, "off") != 0;
+    char effort_msg[64];
+    snprintf(effort_msg, sizeof effort_msg, "Reasoning effort is set to %s.", !strcmp(e, "on") ? "high" : e);
+    char *file_prompt = NULL;
+    if (prompt_file) {
+        size_t len;
+        if (read_file(prompt_file, &file_prompt, &len)) { fprintf(stderr, "cannot read %s\n", prompt_file); return 1; }
+        prompt = file_prompt;
+    }
+
+    if (tools_dump) {   /* test: line 1 = the first prompt, line 2 = a turn with two tool answers */
+        if (!tools) { fprintf(stderr, "--tools-dump needs tools\n"); return 1; }
+        tools_system_tokens(&p, tok, tools, s.system, family, effort_msg);
+        turn_start(&p, tok, "user"); tk_text(&p, tok, prompt ? prompt : "Hi"); turn_end(&p, tok);
+        assistant_start(&p, tok, family, thinking_on);
+        Toks q = {0};
+        char *res[2] = {"21:30", "second"};
+        add_tool_results(&q, tok, res, 2, family);
+        assistant_start(&q, tok, family, thinking_on);
+        FILE *f = fopen_utf8(tools_dump, "wb");
+        for (int i = 0; i < p.n; i++) fprintf(f, "%d%c", p.v[i], i + 1 < p.n ? ' ' : '\n');
+        for (int i = 0; i < q.n; i++) fprintf(f, "%d%c", q.v[i], i + 1 < q.n ? ' ' : '\n');
+        fclose(f);
+        tools_free(tools);
+        return 0;
+    }
+    if (hidden_dump) {   /* each line of -f is a JSON string; for each, the layer outputs at the prompt's last token */
+        if (!file_prompt) { fprintf(stderr, "--hidden-dump needs -f PROMPTS (one JSON string per line)\n"); return 1; }
+        int NL = model_cfg(m, C_LAYERS), D = model_cfg(m, C_HIDDEN);
+        float *hb = (float *)malloc(sizeof(float) * (size_t)NL * D);
+        model_set_hidden_dump(m, hb);
+        FILE *o = fopen_utf8(hidden_dump, "wb");
+        if (!o) { fprintf(stderr, "cannot write %s\n", hidden_dump); return 1; }
+        int32_t hdr[4] = {0x31444851, NL, D, 0};   /* "QHD1" */
+        fwrite(hdr, sizeof hdr, 1, o);
+        int count = 0;
+        for (char *ln = file_prompt; ln && *ln;) {
+            char *nl = strchr(ln, '\n');
+            if (nl) *nl = 0;
+            cJSON *js = cJSON_Parse(ln);
+            if (cJSON_IsString(js)) {
+                Toks q = {0};
+                chat_start(&q, tok, family, s.system, effort_msg);
+                turn_start(&q, tok, "user"); tk_text(&q, tok, js->valuestring); turn_end(&q, tok);
+                assistant_start(&q, tok, family, thinking_on);
+                model_reset(m);
+                if (q.n >= model_ctx(m) || model_forward(m, q.v, q.n, NULL, 0)) { fprintf(stderr, "prompt %d is too long\n", count + 1); return 1; }
+                fwrite(hb, sizeof(float), (size_t)NL * D, o);
+                count++;
+                free(q.v);
+                if (!s.quiet && count % 16 == 0) fprintf(stderr, "\r%d prompts", count);
+            }
+            cJSON_Delete(js);
+            ln = nl ? nl + 1 : NULL;
+        }
+        fclose(o);
+        if (!s.quiet) fprintf(stderr, "\r%d prompts done\n", count);
+        model_free(m);
+        return 0;
+    }
+    if (prompt_ids) {
+        if (read_ids(prompt_ids, &p)) { fprintf(stderr, "cannot read %s\n", prompt_ids); return 1; }
+        g_print_ids = 1;
+        generate(m, &s, &p, &im, logits, 0, &st, NULL);
+        model_free(m);
+        return 0;
+    }
+    if (raw) {
+        if (!prompt) { fprintf(stderr, "--raw needs -p or -f\n"); return 1; }
+        tk_text(&p, tok, prompt);
+        out_write(prompt, strlen(prompt));
+        generate(m, &s, &p, &im, logits, 0, &st, NULL);
+        model_free(m);
+        return 0;
+    }
+
+    int first = 1, pending_end = 0;
+    char *line = (char *)malloc(1 << 16);
+    const char *queued[16]; int n_queued = 0;
+    for (int i = 0; i < n_images; i++) queued[n_queued++] = images[i];
+    if (tools) {   /* the tool descriptions go in before the first question */
+        if (tools_system(m, &s, tools, state_path, effort_msg)) return 1;
+        first = 0;
+    }
+    if (!prompt) fprintf(stderr, "\nType a message and press Enter. Commands: /image FILE, /reset (new conversation), %s/exit\n",
+                         tools ? "/tools, " : "");
+    for (;;) {
+        const char *user;
+        if (prompt) user = prompt;
+        else {
+            out_write("\n> ", 3);
+            if (read_line_utf8(line, 1 << 16) < 0) break;
+            if (!strcmp(line, "/exit") || !strcmp(line, "/quit")) break;
+            if (!strcmp(line, "/reset")) {
+                model_reset(m); first = 1; pending_end = 0; n_queued = 0;
+                if (tools) { if (tools_system(m, &s, tools, state_path, effort_msg)) break; first = 0; }
+                fprintf(stderr, "[new conversation]\n"); continue;
+            }
+            if (!strcmp(line, "/tools")) {
+                if (!tools) fprintf(stderr, "[no tools: set tools = FILE in vkllm.ini]\n");
+                for (int i = 0; i < tools_count(tools); i++)
+                    fprintf(stderr, "  %s%s\n", tools_name(tools, i),
+                            !strcmp(s.tool_approval, "allow") || tools_always_allowed(tools, i) || always[i] ? "  (runs without asking)" : "");
+                continue;
+            }
+            if (!strncmp(line, "/image", 6)) {
+                char *path = trim(line + 6);
+                size_t n = strlen(path);
+                if (n >= 2 && path[0] == '"' && path[n - 1] == '"') { path[n - 1] = 0; path++; }
+                if (!vis) fprintf(stderr, "[this model file has no image encoder (or vision = off)]\n");
+                else if (!*path || !file_exists(path)) fprintf(stderr, "[cannot open '%s']\n", path);
+                else if (n_queued < 16) {
+                    static char keep[16][1024];
+                    snprintf(keep[n_queued], 1024, "%s", path);
+                    queued[n_queued] = keep[n_queued]; n_queued++;
+                    fprintf(stderr, "[picture attached; now type your question about it]\n");
+                }
+                continue;
+            }
+            if (!strcmp(line, "/help")) { usage(); continue; }
+            if (!line[0]) continue;
+            user = line;
+        }
+        if (pending_end) turn_end(&p, tok);
+        if (first) { chat_start(&p, tok, family, s.system, effort_msg); first = 0; }
+        turn_start(&p, tok, "user");
+        for (int i = 0; i < n_queued; i++) attach_image(vis, tok, &p, &im, queued[i]);
+        n_queued = 0;
+        tk_text(&p, tok, user);
+        turn_end(&p, tok);
+        assistant_start(&p, tok, family, thinking_on);
+        if (prompt_dump) {
+            FILE *f = fopen_utf8(prompt_dump, "wb");
+            if (!f) return 1;
+            for (int i = 0; i < p.n; i++) fprintf(f, "%d%c", p.v[i], i + 1 < p.n ? ' ' : '\n');
+            fclose(f);
+            return 0;
+        }
+        out_write("\n", 1);
+        cs.no_calls = 0;
+        int stop = generate(m, &s, &p, &im, logits, thinking_on, &st, csp);
+        int used = 0, rounds = 0;
+        while (csp && stop == SP.im_end && cs.ncalls > 0) {   /* run the tools, give the model their answers */
+            if (++rounds > s.tool_max_calls + 2) {   /* calls that never run (not understood, or written anyway) */
+                fprintf(stderr, GRAY "[stopped: the model keeps writing tool calls]" RESET "\n");
+                break;
+            }
+            tool_round(&s, tools, &cs, &p, tok, &used, always);
+            cs.no_calls = used >= s.tool_max_calls;   /* the model has to answer with what it has */
+            assistant_start(&p, tok, family, thinking_on);
+            out_write("\n", 1);
+            stop = generate(m, &s, &p, &im, logits, thinking_on, &st, csp);
+        }
+        pending_end = stop == SP.im_end || stop == 0;
+        if (stop < 0) {
+            p.n = 0;
+            for (int i = 0; i < im.n; i++) free(im.s[i].emb);
+            im.n = 0;
+        }
+        if (prompt) break;
+    }
+    if (vis) vision_free(vis);
+    tools_free(tools);
+    model_free(m);
+    return 0;
+}

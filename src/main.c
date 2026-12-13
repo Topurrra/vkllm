@@ -27,6 +27,7 @@
 #include "server.h"
 #include "auto.h"
 #include "pull.h"
+#include <time.h>
 
 /* ================================================================ settings */
 typedef struct {
@@ -34,7 +35,7 @@ typedef struct {
     char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16];
     int threads, context, batch, max_tokens, top_k, preload, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache;
-    int mtp, draft_tokens, draft_words, copy_ahead, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, vision, image_max_pixels, dflash_block;
+    int mtp, draft_tokens, draft_words, copy_ahead, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, vision, image_max_pixels, dflash_block;
     double temperature, top_p, presence_penalty, skip_inputs, control_vector_scale;
     long long seed;
 } Settings;
@@ -65,7 +66,8 @@ static const Opt OPTS[] = {
     {"draft_tokens", S_INT(draft_tokens), "tokens the draft layer guesses ahead (1-4)"},
     {"copy_ahead", S_BOOL(copy_ahead), "when the answer repeats earlier text, guess several words ahead by copying it (with mtp)"},
     {"draft_words", S_INT(draft_words), "the draft layer guesses among this many common words (+ rarer ones already in the chat); 0 = all"},
-    {"draft_model", S_STR(draft_model), "DFlash draft model file (convert.py --draft-model); replaces MTP drafting"},
+    {"draft_model", S_STR(draft_model), "a draft model: a DFlash file (convert.py --draft-model), or a small .vklm model of the same family and tokenizer (a plain-attention one: Llama-style, MiniCPM5-1B) that guesses ahead for the main model; replaces MTP drafting"},
+    {"draft_gpu_layers", S_INT(draft_gpu_layers), "layers of a draft .vklm model on the GPU (0 = none, -1 = as many as fit); draft_tokens is how many words it guesses ahead"},
     {"dflash_block", S_INT(dflash_block), "tokens a DFlash block checks at once (2-16; 0 = 4, a good CPU default)"},
     {"skip_inputs", S_DBL(skip_inputs), "while writing, skip the weights of near-zero inputs (0 = off, up to 0.5; needs a model made with requant.py --columns)"},
     {"fast_scores", S_BOOL(fast_scores), "two-step word scoring: a quick rough pass picks the likely words (faster, same answers)"},
@@ -303,28 +305,55 @@ static int dist_sample(const Dist *d, int except) {
 }
 
 /* ================================================================ prompt building */
-typedef struct { int *v; int n, cap; float *emb; uint8_t *is_emb; int *pos3; int ecap, has_mm; } Toks;
-static void tk_push(Toks *t, int id) {
+typedef struct { int *v; int n, cap; float *emb; uint8_t *is_emb; int *pos3; int ecap, has_mm; int spm_started; } Toks;
+static void tk_push_raw(Toks *t, int id) {
     if (t->n == t->cap) { t->cap = t->cap ? t->cap * 2 : 1024; t->v = (int *)realloc(t->v, sizeof(int) * t->cap); }
     t->v[t->n++] = id;
 }
-static void tk_text_n(Toks *t, const Tokenizer *tok, const char *s, size_t len) {
+static void tk_encode_raw(Toks *t, const Tokenizer *tok, const char *s, size_t len) {
     if (!len) return;
     int cap = (int)len + 16;
     int *buf = (int *)malloc(sizeof(int) * cap);
-    int n = tok_encode(tok, s, len, buf, cap);
-    for (int i = 0; i < n; i++) tk_push(t, buf[i]);
+    /* SentencePiece-style tokenizers add their dummy space only in front of the very beginning of a prompt, not after a special token such as <s> */
+    int n = tok->spm ? tok_encode_spm(tok, s, len, buf, cap, t->spm_started ? 0 : tok->spm_prefix) : tok_encode(tok, s, len, buf, cap);
+    t->spm_started = 1;
+    for (int i = 0; i < n; i++) tk_push_raw(t, buf[i]);
     free(buf);
+}
+/* Llama-style models (g_joint): the header words of a turn ("user\n", "\n\n") and the message are one piece of text for the model's own tokenizer (under
+   GPT-2 rules a newline and the spaces after it can become one token), so the header waits here until the message, or the next special token, comes. */
+/* SentencePiece-style models (g_accum) go further: all the text between two special tokens (<s>, </s>, [INST], ...) is one piece for the tokenizer, whoever wrote it. */
+static int g_joint, g_accum;
+static char *g_pend; static size_t g_pend_n, g_pend_cap; static const Tokenizer *g_pend_tok;
+static void pend_add(const Tokenizer *tok, const char *s, size_t len) {
+    if (g_pend_n + len + 1 > g_pend_cap) { g_pend_cap = (g_pend_n + len + 1) * 2 + 256; g_pend = (char *)realloc(g_pend, g_pend_cap); }
+    memcpy(g_pend + g_pend_n, s, len); g_pend_n += len; g_pend_tok = tok;
+}
+static void tk_flush(Toks *t) {
+    if (!g_pend_n) return;
+    size_t n = g_pend_n; g_pend_n = 0;
+    tk_encode_raw(t, g_pend_tok, g_pend, n);
+}
+static void tk_push(Toks *t, int id) { tk_flush(t); tk_push_raw(t, id); t->spm_started = 1; }
+static void tk_defer(Toks *t, const Tokenizer *tok, const char *s) { tk_flush(t); pend_add(tok, s, strlen(s)); }
+static void tk_text_n(Toks *t, const Tokenizer *tok, const char *s, size_t len) {
+    if (g_accum) { pend_add(tok, s, len); return; }
+    if (g_pend_n) {   /* the waiting header and this text, tokenized as one */
+        pend_add(tok, s, len);
+        tk_flush(t);
+        return;
+    }
+    tk_encode_raw(t, tok, s, len);
 }
 static void tk_text(Toks *t, const Tokenizer *tok, const char *s) { tk_text_n(t, tok, s, strlen(s)); }
 
 /* The chat-template words (<|im_start|>, <tool_call>, <think>, ...). In text that the chat
    template itself writes, Hugging Face's tokenizer turns them into their single ids; tk_chat
    does the same (text from the user or from tools goes through tk_text, where they stay text). */
-static struct { const char *s; int len, id; } g_added[64];
+static struct { const char *s; int len, id; } g_added[1024];
 static int g_nadded;
 static void added_init(const Tokenizer *tok, int first, int V) {
-    for (int id = first; id >= 0 && id < V && g_nadded < 64; id++) {
+    for (int id = first; id >= 0 && id < V && g_nadded < 1024; id++) {
         int len; const uint8_t *b = tok_bytes(tok, id, &len);
         if (len > 1 && b[0] == '<') { g_added[g_nadded].s = (const char *)b; g_added[g_nadded].len = len; g_added[g_nadded].id = id; g_nadded++; }
     }
@@ -347,7 +376,8 @@ static void tk_chat(Toks *t, const Tokenizer *tok, const char *s) {
 
 typedef struct { int im_start, im_end, eot, think, think_end, img, vstart, vend, tc, tc_end, tr, tr_end, added0; } Special;
 static Special SP;
-static int is_stop(int id) { return id == SP.im_end || id == SP.eot; }
+static int g_eom = -1;   /* Llama 3.1+: <|eom_id|> ends a message that expects a tool answer (a tool call) */
+static int is_stop(int id) { return id == SP.im_end || id == SP.eot || id == g_eom; }
 
 /* An image inside the prompt: rows*cols vectors that replace <|image_pad|> tokens. */
 typedef struct { int at, rows, cols; float *emb; } ImgSpan;
@@ -355,16 +385,84 @@ typedef struct { ImgSpan s[16]; int n; } Images;
 
 /* Inkling-2: a turn is <|message_ROLE|><|content_text|>text<|end_message|>, the model answers after <|message_model|><|content_text|> */
 static int g_ink;
+/* LlamaForCausalLM models (FAMILY_LLAMA): ChatML (MiniCPM5-1B / 2B, SmolLM, ...) or Llama-3 headers (<|start_header_id|>role<|end_header_id|>\n\n ... <|eot_id|>);
+   the converter stores which, see C_CHAT in model.h */
+static int g_llama3, g_chat_flags, g_chat_bos = -1, g_hdr_end = -1;
+static int g_tools_json;   /* Llama 3.1+: {"name": "...", "parameters": {...}} as the whole answer; the tool list is in the first user message */
+static char *g_tools_hold;  /* ... the text that goes in front of the first user message */
+static int g_env_ipython;   /* ... and "Environment: ipython" in the system header */
+static int g_llama_think;   /* the template has a <think> switch (enable_thinking) */
+static const char *g_default_system;   /* the template's own system prompt when there is none (SmolLM2) */
+static int g_low_special;   /* the template's words sit at the start of the vocabulary (SmolLM2): they are hidden by their special flag, not by their number */
+static int g_think_unset;   /* ... and effort = auto: write no <think> tag at all (what the template does without enable_thinking) */
+/* The [INST] / Zephyr templates (Mistral, Llama 2, TinyLlama). g_sys_hold: the system prompt that goes into a user turn (the first one; Mistral v0.3's template
+   puts it into the last one, the server arranges that). */
+static int g_kind, g_bos_id = -1, g_eos_id = -1, g_inst = -1, g_inst_end = -1;
+static const char *g_sys_hold, *g_role = "";
+static int g_keep_lead;   /* Llama 2: the template strips (system block + question) as a whole, so a question after a system block keeps its leading spaces */
+static void kind_turn_start(Toks *t, const Tokenizer *tok, const char *role) {
+    int user = !strcmp(role, "user"), asst = !strcmp(role, "assistant");
+    g_role = user ? "user" : asst ? "assistant" : "system";
+    switch (g_kind) {
+    case CHAT_KIND_MISTRAL3:   /* [INST] system\n\n question[/INST] answer</s> */
+        if (user) { tk_push(t, g_inst); tk_text(t, tok, " "); if (g_sys_hold) { tk_text(t, tok, g_sys_hold); tk_text(t, tok, "\n\n"); g_sys_hold = NULL; } }
+        else if (asst) tk_text(t, tok, " ");
+        break;
+    case CHAT_KIND_MISTRAL1:   /* [INST] question [/INST]answer</s> (no system prompt in this template: it goes in front of the first question) */
+        if (user) { tk_text(t, tok, "[INST] "); if (g_sys_hold) { tk_text(t, tok, g_sys_hold); tk_text(t, tok, "\n\n"); g_sys_hold = NULL; } }
+        break;
+    case CHAT_KIND_LLAMA2:     /* <s>[INST] <<SYS>>\nsystem\n<</SYS>>\n\nquestion [/INST] answer </s> */
+        if (user) {
+            tk_push(t, g_bos_id); tk_text(t, tok, "[INST] "); g_keep_lead = g_sys_hold != NULL;
+            if (g_sys_hold) { tk_text(t, tok, "<<SYS>>\n"); tk_text(t, tok, g_sys_hold); tk_text(t, tok, "\n<</SYS>>\n\n"); g_sys_hold = NULL; }
+        } else if (asst) tk_text(t, tok, " ");
+        break;
+    case CHAT_KIND_ZEPHYR: {   /* <|user|>\nquestion</s><|assistant|>\nanswer</s> */
+        char h[32]; snprintf(h, sizeof h, "<|%s|>\n", g_role); tk_text(t, tok, h);
+        break;
+    }
+    }
+}
+static void kind_turn_end(Toks *t, const Tokenizer *tok) {
+    int user = !strcmp(g_role, "user");
+    switch (g_kind) {
+    case CHAT_KIND_MISTRAL3: tk_push(t, user ? g_inst_end : g_eos_id); break;
+    case CHAT_KIND_MISTRAL1: if (user) tk_text(t, tok, " [/INST]"); else tk_push(t, g_eos_id); break;
+    case CHAT_KIND_LLAMA2:   if (user) tk_text(t, tok, " [/INST]"); else { tk_text(t, tok, " "); tk_push(t, g_eos_id); } break;
+    default:                 tk_push(t, g_eos_id); tk_text(t, tok, "\n"); break;   /* Zephyr: <|user|>\nquestion</s>\n */
+    }
+}
 static void turn_start(Toks *t, const Tokenizer *tok, const char *role) {
+    if (g_kind) { kind_turn_start(t, tok, role); return; }
+    if (g_llama3) {
+        g_role = !strcmp(role, "user") ? "user" : !strcmp(role, "assistant") ? "assistant" : "system";
+        tk_push(t, SP.im_start); tk_text(t, tok, role); tk_push(t, g_hdr_end); tk_defer(t, tok, "\n\n");
+        return;
+    }
     if (g_ink) {
         static const char *roles[][2] = {{"user", "<|message_user|>"}, {"assistant", "<|message_model|>"}, {"system", "<|message_system|>"}, {"tool", "<|message_tool|>"}};
         for (int i = 0; i < 4; i++) if (!strcmp(role, roles[i][0])) { tk_push(t, tok_special(tok, roles[i][1])); break; }
         tk_push(t, tok_special(tok, "<|content_text|>"));
         return;
     }
-    tk_push(t, SP.im_start); tk_text(t, tok, role); tk_text(t, tok, "\n");
+    tk_push(t, SP.im_start);
+    if (g_joint) { char h[48]; snprintf(h, sizeof h, "%s\n", role); tk_defer(t, tok, h); }
+    else { tk_text(t, tok, role); tk_text(t, tok, "\n"); }
 }
-static void turn_end(Toks *t, const Tokenizer *tok) { tk_push(t, SP.im_end); if (!g_ink) tk_text(t, tok, "\n"); }
+static void turn_end(Toks *t, const Tokenizer *tok) {
+    if (g_kind) { kind_turn_end(t, tok); return; }
+    tk_push(t, SP.im_end); if (!g_ink && !g_llama3) tk_text(t, tok, "\n");
+}
+/* the text of a message: the Llama-3 template strips it (content | trim) */
+static void tk_content(Toks *t, const Tokenizer *tok, const char *s) {
+    if (g_tools_hold && !strcmp(g_role, "user")) { tk_text(t, tok, g_tools_hold); free(g_tools_hold); g_tools_hold = NULL; }   /* Llama 3.1+: the tools go in front of the first question */
+    if (!g_llama3 && g_kind != CHAT_KIND_LLAMA2) { tk_text(t, tok, s); return; }   /* (the Llama-2 template strips it as well) */
+    if (!(g_kind == CHAT_KIND_LLAMA2 && g_keep_lead)) while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
+    g_keep_lead = 0;
+    size_t n = strlen(s);
+    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\n' || s[n - 1] == '\r')) n--;
+    tk_text_n(t, tok, s, n);
+}
 
 /* ================================================================ tool calls while writing */
 #define GRAY "\x1b[90m"
@@ -376,7 +474,7 @@ static void turn_end(Toks *t, const Tokenizer *tok) { tk_push(t, SP.im_end); if 
    lets the model write only words that keep the call valid. */
 typedef struct {
     Tools *tools; Model *m;
-    int filter, in_call, thinking, bare;
+    int filter, in_call, thinking, bare, started;   /* started: Llama 3.1+: the first non-blank character of the answer has been seen */
     int no_calls;                        /* the limit of calls is reached: no new ones */
     CallFilter f;
     char *buf; size_t n, cap;            /* the call being written */
@@ -385,6 +483,67 @@ typedef struct {
     int *ids; uint8_t *mark; float *val; /* scratch for the filter */
 } CallState;
 
+/* MiniCPM5's tool format: <function name="NAME"><param name="P">VALUE</param>...</function> (values with <, & or a newline in <![CDATA[...]]>). The call is
+   translated to the <function=NAME> / <parameter=P> form that tools_parse reads. */
+static int g_tools_xml;
+#define XML_OPEN "<function name=\""
+/* Llama 3.1+: {"name": "NAME", "parameters": {...}} -> the <function=NAME> / <parameter=P> form that tools_parse reads */
+static char *json_call_to_qwen(const char *s) {
+    cJSON *j = cJSON_Parse(s);
+    const cJSON *nm = j ? cJSON_GetObjectItemCaseSensitive(j, "name") : NULL, *pr = j ? cJSON_GetObjectItemCaseSensitive(j, "parameters") : NULL;
+    if (j && !pr) pr = cJSON_GetObjectItemCaseSensitive(j, "arguments");
+    if (j && !nm) {   /* small models copy the tool list's layout: {"type": "function", "function": "NAME" (or {"name": ...}), "parameters": {...}} */
+        const cJSON *fn = cJSON_GetObjectItemCaseSensitive(j, "function");
+        if (cJSON_IsString(fn)) nm = fn;
+        else if (cJSON_IsObject(fn)) { nm = cJSON_GetObjectItemCaseSensitive(fn, "name"); if (!pr) pr = cJSON_GetObjectItemCaseSensitive(fn, "parameters"); }
+    }
+    size_t cap = strlen(s) + 256, n = 0;
+    char *o = (char *)malloc(cap);
+#define PUT(p, l) do { size_t l_ = (l); if (n + l_ + 1 > cap) { cap = (n + l_ + 1) * 2; o = (char *)realloc(o, cap); } memcpy(o + n, (p), l_); n += l_; } while (0)
+    if (!cJSON_IsString(nm)) { o[0] = 0; cJSON_Delete(j); return o; }
+    PUT("<function=", 10); PUT(nm->valuestring, strlen(nm->valuestring)); PUT(">\n", 2);
+    for (const cJSON *p = cJSON_IsObject(pr) ? pr->child : NULL; p; p = p->next) {
+        PUT("<parameter=", 11); PUT(p->string, strlen(p->string)); PUT(">\n", 2);
+        if (cJSON_IsString(p)) PUT(p->valuestring, strlen(p->valuestring));
+        else { char *v = cJSON_PrintUnformatted(p); PUT(v, strlen(v)); free(v); }
+        PUT("\n</parameter>\n", 15);
+    }
+    PUT("</function>", 11);
+#undef PUT
+    o[n] = 0;
+    cJSON_Delete(j);
+    return o;
+}
+static char *xml_call_to_qwen(const char *s) {
+    size_t cap = strlen(s) + 256, n = 0;
+    char *o = (char *)malloc(cap);
+#define PUT(p, l) do { if (n + (l) + 1 > cap) { cap = (n + (l) + 1) * 2; o = (char *)realloc(o, cap); } memcpy(o + n, (p), (l)); n += (l); } while (0)
+    const char *p = strstr(s, XML_OPEN);
+    if (!p) { o[0] = 0; return o; }
+    p += strlen(XML_OPEN);
+    const char *q = strchr(p, '"');
+    PUT("<function=", 10); if (q) PUT(p, (size_t)(q - p)); PUT(">\n", 2);
+    p = q ? strchr(q, '>') : NULL;
+    if (p) p++;
+    while (p && *p) {
+        const char *pp = strstr(p, "<param name=\"");
+        const char *fe = strstr(p, "</function>");
+        if (!pp || (fe && fe < pp)) break;
+        pp += 13;
+        const char *qq = strchr(pp, '"'), *gt = qq ? strchr(qq, '>') : NULL;
+        if (!gt) break;
+        const char *v0 = gt + 1, *v1 = strstr(v0, "</param>");
+        if (!strncmp(v0, "<![CDATA[", 9)) { const char *e = strstr(v0 + 9, "]]>"); if (e) { v0 += 9; v1 = e; } }
+        const char *pe = strstr(v0, "</param>");
+        if (!v1) v1 = pe ? pe : v0 + strlen(v0);
+        PUT("<parameter=", 11); PUT(pp, (size_t)(qq - pp)); PUT(">\n", 2); PUT(v0, (size_t)(v1 - v0)); PUT("\n</parameter>\n", 15);
+        p = pe ? pe + 8 : v1 + strlen(v1);
+    }
+    PUT("</function>", 11);
+#undef PUT
+    o[n] = 0;
+    return o;
+}
 static char *str_dup(const char *x) { size_t n = strlen(x) + 1; char *d = (char *)malloc(n); memcpy(d, x, n); return d; }
 static void cs_put(CallState *cs, const char *b, size_t n) {
     if (cs->n + n + 1 > cs->cap) { cs->cap = (cs->n + n + 1) * 2 + 256; cs->buf = (char *)realloc(cs->buf, cs->cap); }
@@ -392,7 +551,7 @@ static void cs_put(CallState *cs, const char *b, size_t n) {
 }
 static void cs_start(CallState *cs, int thinking) {
     for (int i = 0; i < cs->ncalls; i++) free(cs->calls[i]);
-    cs->ncalls = 0; cs->in_call = 0; cs->thinking = thinking; cs->bare = 0;
+    cs->ncalls = 0; cs->in_call = 0; cs->thinking = thinking; cs->bare = 0; cs->started = 0;
     cs->tail[0] = '\n'; cs->ntail = 1;
 }
 static void cs_begin(CallState *cs, int bare) {
@@ -401,7 +560,12 @@ static void cs_begin(CallState *cs, int bare) {
     if (bare) { cs_put(cs, "<function=", 10); cf_feed(&cs->f, cs->tools, "<function=", 10); }
 }
 static void cs_end(CallState *cs) {
-    if (cs->in_call && cs->ncalls < 16) { cs_put(cs, "", 0); cs->calls[cs->ncalls++] = str_dup(cs->buf); }
+    if (cs->in_call && cs->ncalls < 16) {
+        cs_put(cs, "", 0);
+        char *c = cs->bare == 2 ? xml_call_to_qwen(cs->buf) : cs->bare == 3 ? json_call_to_qwen(cs->buf) : str_dup(cs->buf);
+        if (cs->bare == 3 && !c[0]) free(c);   /* JSON that is not a call */
+        else cs->calls[cs->ncalls++] = c;
+    }
     cs->in_call = 0; cs->tail[0] = '\n'; cs->ntail = 1;
 }
 /* a word that is now part of the answer */
@@ -414,17 +578,34 @@ static void cs_feed(CallState *cs, const Tokenizer *tok, int id) {
         if (id == SP.tc) { if (!cs->no_calls) cs_begin(cs, 0); return; }
         if (id >= SP.added0) { cs->ntail = 0; return; }
         int len; const uint8_t *b = tok_bytes(tok, id, &len);
+        if (g_tools_json && !cs->started) {   /* Llama 3.1+: an answer that starts with { is a tool call (it ends with the answer) */
+            for (int i = 0; i < len; i++) {
+                if (b[i] == ' ' || b[i] == '\n' || b[i] == '\t' || b[i] == '\r') continue;
+                cs->started = 1;
+                if (b[i] == '{' && !cs->no_calls) { cs->in_call = 1; cs->bare = 3; cs->n = 0; cf_init(&cs->f); cs->f.st = -1; cs_put(cs, (const char *)b + i, (size_t)(len - i)); return; }
+                break;
+            }
+        }
         for (int i = 0; i < len; i++) {
             if (cs->ntail == (int)sizeof cs->tail) { memmove(cs->tail, cs->tail + 1, sizeof cs->tail - 1); cs->ntail--; }
             cs->tail[cs->ntail++] = (char)b[i];
         }
         if (cs->ntail >= 11 && !memcmp(cs->tail + cs->ntail - 11, "\n<function=", 11) && !cs->no_calls) cs_begin(cs, 1);
+        if (g_tools_xml && cs->ntail >= 16 && !memcmp(cs->tail + cs->ntail - 16, XML_OPEN, 16) && !cs->no_calls) {   /* <function name=" */
+            cs->in_call = 1; cs->bare = 2; cs->n = 0; cf_init(&cs->f); cs->f.st = -1;
+            cs_put(cs, XML_OPEN, 16);
+        }
         return;
     }
     if (id == SP.tc_end) { cs_end(cs); return; }
     int len; const uint8_t *b = tok_bytes(tok, id, &len);
     if (id >= SP.added0) len = 0;
     cs_put(cs, (const char *)b, (size_t)len);
+    if (cs->bare == 3) return;   /* the call is the rest of the answer */
+    if (cs->bare == 2) {   /* the call ends with </function> */
+        if (cs->n >= 11 && !memcmp(cs->buf + cs->n - 11, "</function>", 11)) cs_end(cs);
+        return;
+    }
     if (cs->f.st >= 0) cf_feed(&cs->f, cs->tools, (const char *)b, len);
 }
 /* may the model write word id now? */
@@ -489,12 +670,15 @@ static void cs_mask(CallState *cs, const Tokenizer *tok, float *lg, int row) {
 typedef struct { long drafted, accepted, steps; } SpecStats;
 
 static int g_print_ids;   /* test mode: print token ids instead of text */
+static int g_lead_strip;  /* SentencePiece-style tokenizers: the first word of an answer starts with the dummy space, which their decoder drops */
 static void show_token(const Tokenizer *tok, int id, int *thinking) {
     if (g_print_ids) { char b[16]; int n = snprintf(b, sizeof b, "%d ", id); out_write(b, (size_t)n); return; }
     if (id == SP.think_end && *thinking) { out_write(RESET "\n", strlen(RESET) + 1); *thinking = 0; return; }
-    if (id == SP.think) return;
+    if (id == SP.think) { if (g_think_unset && !*thinking) { *thinking = 1; out_write(GRAY, strlen(GRAY)); } return; }   /* effort = auto: the model opens its own thought */
+    if (id == SP.think_end && g_think_unset) { out_write("\n", 1); return; }   /* effort = auto: the model thought without an opening tag; this ends it */
     if (id == SP.tc && !*thinking) out_write(CYAN, strlen(CYAN));
     int len; const uint8_t *b = tok_bytes(tok, id, &len);
+    if (g_lead_strip && len > 0) { g_lead_strip = 0; if (b[0] == ' ') { b++; len--; } }
     out_write((const char *)b, (size_t)len);
     if (id == SP.tc_end && !*thinking) out_write(RESET, strlen(RESET));
 }
@@ -536,6 +720,54 @@ static int feed_prompt(Model *m, Toks *p, const Images *im, int D, float *logits
 }
 
 /* Generates an answer. Returns the stop token, 0 if the length limit was hit, -1 on error. */
+/* ---- a small model of the same family as the draft: it reads the same words as the main model, guesses the next few (its most likely words), and the main model checks
+   them all at once, exactly like the draft layer: whatever is wrong is undone, so the answer is the same as without it. Both models must be plain attention (the draft
+   model's context is cut back with model_truncate when guesses were wrong). */
+static int draft_file_is_model(const char *path) {   /* a .vklm model (not a DFlash draft file) */
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f) return 0;
+    char mg[8] = {0};
+    size_t n = fread(mg, 1, 8, f);
+    fclose(f);
+    return n == 8 && (!memcmp(mg, "VKLLM001", 8) || !memcmp(mg, "QWEN4PC1", 8));
+}
+static Model *g_dlm;
+static int *g_dh, g_dhn, g_dhcap;   /* the words the draft model has read */
+static float *g_dlogits;
+static int dlm_sync(const Model *tm) {   /* the draft model reads what the main model has read */
+    int n = model_pos(tm);
+    if (n < 0 || n >= model_ctx(g_dlm) - 4) return -1;
+    int *th = (int *)malloc(sizeof(int) * (size_t)(n + 1));
+    model_history(tm, th, n);
+    if (model_pos(g_dlm) != g_dhn) { model_reset(g_dlm); g_dhn = 0; }
+    int l = 0;
+    while (l < n && l < g_dhn && g_dh[l] == th[l]) l++;
+    if (g_dhn > l) { if (model_truncate(g_dlm, l)) { model_reset(g_dlm); l = 0; } g_dhn = l; }
+    if (l < n) {
+        if (model_forward(g_dlm, th + l, n - l, NULL, 0)) { free(th); return -1; }
+        if (n > g_dhcap) { g_dhcap = n + 4096; g_dh = (int *)realloc(g_dh, sizeof(int) * (size_t)g_dhcap); }
+        memcpy(g_dh + l, th + l, sizeof(int) * (size_t)(n - l));
+        g_dhn = n;
+    }
+    free(th);
+    return 0;
+}
+static int dlm_draft(const Model *tm, int tok_id, int K, int *drafts) {   /* tok_id: the next word, which the main model has not read yet */
+    if (dlm_sync(tm)) return 0;
+    int V = model_vocab(g_dlm), t = tok_id, nd = 0;
+    for (int i = 0; i < K; i++) {
+        if (model_pos(g_dlm) + 2 >= model_ctx(g_dlm)) break;
+        if (model_forward(g_dlm, &t, 1, g_dlogits, 0)) break;
+        if (g_dhn + 1 > g_dhcap) { g_dhcap = g_dhn + 4096; g_dh = (int *)realloc(g_dh, sizeof(int) * (size_t)g_dhcap); }
+        g_dh[g_dhn++] = t;
+        int best = 0;
+        for (int j = 1; j < V; j++) if (g_dlogits[j] > g_dlogits[best]) best = j;
+        drafts[nd++] = best; t = best;
+        if (is_stop(best)) break;
+    }
+    return nd;
+}
+
 static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float *logits, int thinking, SpecStats *st, CallState *cs) {
     const Tokenizer *tok = model_tokenizer(m);
     int V = model_vocab(m);
@@ -547,6 +779,7 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
     if (feed_prompt(m, prompt, im, model_cfg(m, C_HIDDEN), logits)) { fprintf(stderr, "forward failed\n"); return -1; }
     double t1 = now_sec();
     int n_gen = 0, stop = 0;
+    g_lead_strip = model_tokenizer(m)->spm;
     if (thinking && !g_hook) out_write(GRAY, strlen(GRAY));
     Dist *d = (Dist *)malloc(sizeof(Dist));
     uint8_t *seen = (uint8_t *)calloc(V, 1);   /* tokens already in this answer */
@@ -556,7 +789,8 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
     int tok_id = dist_sample(d, -1);
     ctrlc_set_writing(1);
     int use_df = model_dflash_available(m);   /* a DFlash draft replaces MTP drafting */
-    int use_mtp = !use_df && s->mtp && model_mtp_available(m);
+    int use_lm = !use_df && g_dlm != NULL;   /* a draft .vklm model */
+    int use_mtp = !use_df && !use_lm && s->mtp && model_mtp_available(m);
     int K;
     if (use_df) {
         /* default 4: measured fastest on a 4-core CPU; the full block (8/16) needs fast
@@ -566,9 +800,10 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
         K = vb - 1;
     } else K = s->draft_tokens < 1 ? 1 : s->draft_tokens > SPEC_MAX ? SPEC_MAX : s->draft_tokens;
     int drafts[SPEC_MAX], nd = 0, seq[SPEC_MAX + 1];
-    float *vl = (use_mtp || use_df) ? (float *)malloc(sizeof(float) * (size_t)(SPEC_MAX + 1) * V) : NULL;
+    float *vl = (use_mtp || use_df || use_lm) ? (float *)malloc(sizeof(float) * (size_t)(SPEC_MAX + 1) * V) : NULL;
     if (use_df && !is_stop(tok_id)) nd = model_dflash_draft(m, tok_id, K, drafts);
     else if (use_mtp && !is_stop(tok_id)) nd = model_mtp_draft(m, tok_id, K, drafts);
+    else if (use_lm && !is_stop(tok_id)) nd = dlm_draft(m, tok_id, K, drafts);
     for (;;) {
         if (is_stop(tok_id)) { stop = tok_id; break; }
         if (g_hook ? g_hook->stop(g_hook->u) : ctrlc_pressed()) { if (!g_hook) fprintf(stderr, "\n[stopped]"); break; }
@@ -579,7 +814,7 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
         if (n_gen >= s->max_tokens) { model_forward(m, &tok_id, 1, NULL, 0); break; }  /* keep it in the conversation */
         int room = model_ctx(m) - model_pos(m) - 1;
         if (room < 1) { fprintf(stderr, "\n[context full]"); break; }
-        if (!use_mtp && !use_df) {
+        if (!use_mtp && !use_df && !use_lm) {
             if (model_forward(m, &tok_id, 1, logits, 0)) break;
             cs_mask(cs, tok, logits, 0);
             make_dist(logits, V, s, seen, d);
@@ -610,6 +845,10 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
             emit_token(tok, drafts[j], &thinking);
             n_gen++;
         }
+        if (use_lm) {   /* undo what the main model should not have read, then the draft model guesses again from the new word */
+            model_spec_accept(m, a, next, 0, drafts);
+            nd = is_stop(next) ? 0 : dlm_draft(m, next, K, drafts);
+        } else
         nd = use_df ? model_dflash_accept(m, a, next, is_stop(next) ? 0 : K, drafts)
                     : model_spec_accept(m, a, next, is_stop(next) ? 0 : K, drafts);
         tok_id = next;
@@ -623,8 +862,8 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
     g_gt.prefill_s = t1 - t0; g_gt.decode_s = t2 - t1; g_gt.n_gen = n_gen;
     if (!s->quiet && !g_hook) {
         char extra[96] = "";
-        if ((use_mtp || use_df) && st->drafted)
-            snprintf(extra, sizeof extra, " | draft layer: %.0f%% of guesses right", 100.0 * st->accepted / st->drafted);
+        if ((use_mtp || use_df || use_lm) && st->drafted)
+            snprintf(extra, sizeof extra, " | %s: %.0f%% of guesses right", use_lm ? "draft model" : "draft layer", 100.0 * st->accepted / st->drafted);
         fprintf(stderr, GRAY "[prompt: %d tokens, %.1f tok/s | answer: %d tokens, %.1f tok/s%s | context %d/%d]" RESET "\n",
                 prompt->n, prompt->n / (t1 - t0 + 1e-9), n_gen, n_gen / (t2 - t1 + 1e-9), extra, model_pos(m), model_ctx(m));
     }
@@ -807,6 +1046,49 @@ static void sb_add(Sb *b, const char *s) {
     size_t l = strlen(s);
     if (b->n + l + 1 > b->cap) { b->cap = (b->n + l + 1) * 2; b->s = (char *)realloc(b->s, b->cap); }
     memcpy(b->s + b->n, s, l + 1); b->n += l;
+}
+/* a value the way Python's str() writes it (what the chat template's {{ param_value }} prints) */
+static void py_repr(Sb *b, const cJSON *v) {
+    if (cJSON_IsString(v)) {
+        sb_add(b, "'");
+        for (const char *p = v->valuestring; *p; p++) { if (*p == '\'' || *p == '\\') sb_add(b, "\\"); char c[2] = {*p, 0}; sb_add(b, c); }
+        sb_add(b, "'");
+    } else if (cJSON_IsTrue(v)) sb_add(b, "True");
+    else if (cJSON_IsFalse(v)) sb_add(b, "False");
+    else if (cJSON_IsNull(v)) sb_add(b, "None");
+    else if (cJSON_IsNumber(v)) { char *j = cJSON_PrintUnformatted(v); sb_add(b, j); free(j); }
+    else if (cJSON_IsArray(v)) { sb_add(b, "["); int i = 0; for (const cJSON *e = v->child; e; e = e->next, i++) { if (i) sb_add(b, ", "); py_repr(b, e); } sb_add(b, "]"); }
+    else if (cJSON_IsObject(v)) { sb_add(b, "{"); int i = 0; for (const cJSON *e = v->child; e; e = e->next, i++) { if (i) sb_add(b, ", "); sb_add(b, "'"); sb_add(b, e->string); sb_add(b, "': "); py_repr(b, e); } sb_add(b, "}"); }
+}
+/* One call as MiniCPM5's template writes it. The words of the format are template words (single special tokens such as <function and </function>), the name and the values
+   are data; everything between two special tokens is tokenized as one run, so this works inside g_accum. */
+/* json.dumps(x, ensure_ascii=False) / json.dumps(x, indent=4) the way Python writes them (what the chat template's tojson prints): ", " and ": " separators */
+static void json_py(Sb *b, const cJSON *v, int indent, int level) {
+    if (cJSON_IsObject(v) || cJSON_IsArray(v)) {
+        int obj = cJSON_IsObject(v), n = 0;
+        for (const cJSON *e = v->child; e; e = e->next) n++;
+        sb_add(b, obj ? "{" : "[");
+        int i = 0;
+        for (const cJSON *e = v->child; e; e = e->next, i++) {
+            if (i) sb_add(b, indent ? "," : ", ");
+            if (indent) { sb_add(b, "\n"); for (int k = 0; k < indent * (level + 1); k++) sb_add(b, " "); }
+            if (obj) { char *key = cJSON_PrintUnformatted(&(cJSON){.type = cJSON_String, .valuestring = e->string}); sb_add(b, key); free(key); sb_add(b, ": "); }
+            json_py(b, e, indent, level + 1);
+        }
+        if (n && indent) { sb_add(b, "\n"); for (int k = 0; k < indent * level; k++) sb_add(b, " "); }
+        sb_add(b, obj ? "}" : "]");
+    } else { char *j = cJSON_PrintUnformatted(v); sb_add(b, j); free(j); }
+}
+static void xml_call_emit(Toks *t, const Tokenizer *tok, const char *name, const cJSON *args) {
+    tk_chat(t, tok, XML_OPEN); tk_text(t, tok, name); tk_chat(t, tok, "\">");
+    for (const cJSON *p = cJSON_IsObject(args) ? args->child : NULL; p; p = p->next) {
+        tk_chat(t, tok, "<param name=\""); tk_text(t, tok, p->string ? p->string : ""); tk_chat(t, tok, "\">");
+        if (cJSON_IsString(p) && (strchr(p->valuestring, '<') || strchr(p->valuestring, '&') || strchr(p->valuestring, '\n'))) { tk_text(t, tok, "<![CDATA["); tk_text(t, tok, p->valuestring); tk_text(t, tok, "]]>"); }
+        else if (cJSON_IsString(p)) tk_text(t, tok, p->valuestring);
+        else { Sb v = {0}; py_repr(&v, p); tk_text(t, tok, v.s ? v.s : ""); free(v.s); }
+        tk_chat(t, tok, "</param>");
+    }
+    tk_chat(t, tok, "</function>");
 }
 static int ieq(const char *a, const char *b) {
     for (; *a && *b; a++, b++) if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
@@ -1021,9 +1303,15 @@ static int run_decide(Model *m, const Settings *s, const char *path, int max_sta
 }
 
 /* ================================================================ tools in the chat */
-static void assistant_start(Toks *p, const Tokenizer *tok, int family, int thinking_on) {
+static void assistant_start_(Toks *p, const Tokenizer *tok, int family, int thinking_on) {
+    if (g_kind) {   /* the answer follows [/INST]; Zephyr asks for it with <|assistant|> */
+        g_role = "assistant";
+        if (g_kind == CHAT_KIND_ZEPHYR) tk_text(p, tok, "<|assistant|>\n");
+        return;
+    }
     turn_start(p, tok, "assistant");
     if (g_ink) return;   /* no thinking tokens */
+    if (family == FAMILY_LLAMA && (!g_llama_think || g_think_unset)) return;   /* no <think> switch, or effort = auto: the model decides */
     if (family == FAMILY_QWEN4) {
         tk_push(p, SP.think);
         if (!thinking_on) tk_push(p, SP.think_end);
@@ -1032,11 +1320,21 @@ static void assistant_start(Toks *p, const Tokenizer *tok, int family, int think
         if (!thinking_on) { tk_push(p, SP.think_end); tk_text(p, tok, "\n\n"); }
     }
 }
+static void assistant_start(Toks *p, const Tokenizer *tok, int family, int thinking_on) { assistant_start_(p, tok, family, thinking_on); tk_flush(p); }
 /* The tool answers as the model's own encoder writes them. Qwen3.5: one user turn with a
    <tool_response> block per call. Qwen4: each answer is its own "tool" turn, in the order of
    the calls. The answers stay plain text (a tool cannot fake the template's words). */
 static void tool_results_tokens(Toks *p, const Tokenizer *tok, char **res, int n, int family, int close_prev) {
     if (close_prev) turn_end(p, tok);
+    if (g_tools_json) {   /* Llama 3.1+: one ipython turn per answer, the answer as a JSON string */
+        for (int i = 0; i < n; i++) {
+            turn_start(p, tok, "ipython");
+            cJSON *sv = cJSON_CreateString(res[i]); Sb v = {0}; json_py(&v, sv, 0, 0); cJSON_Delete(sv);
+            tk_text(p, tok, v.s ? v.s : ""); free(v.s);
+            turn_end(p, tok);
+        }
+        return;
+    }
     if (family == FAMILY_QWEN4) {
         for (int i = 0; i < n; i++) {
             turn_start(p, tok, "tool");
@@ -1076,7 +1374,40 @@ static char *tools_system_text(Tools *tools, const char *system) {
    reasoning-effort instruction and the tools share the first system turn, and the user's
    system prompt is a second turn. The tool JSON stays plain text: a description cannot
    inject the template's words (Qwen4's encoder keeps it data). */
+/* MiniCPM5: the tool descriptions and the usage guidelines, as its chat template writes them (after the system prompt, in the same system turn) */
+static void tools_system_tokens_xml(Toks *t, const Tokenizer *tok, Tools *tools, const char *system) {
+    Sb b = {0};
+    sb_add(&b, "<|im_start|>system\n");
+    if (system[0]) { sb_add(&b, system); sb_add(&b, "\n\n"); }
+    sb_add(&b, "# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>");
+    for (int i = 0; i < tools_count(tools); i++) { char *j = tools_json(tools, i); sb_add(&b, "\n"); sb_add(&b, j); free(j); }
+    sb_add(&b, "\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n"
+               "- When calling a function, return an XML object within <function ... </function> using:\n"
+               "<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n"
+               "- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param><|im_end|>\n");
+    if ((g_chat_flags & CHAT_BOS) && g_chat_bos >= 0) tk_push(t, g_chat_bos);
+    tk_chat(t, tok, b.s);
+    free(b.s);
+}
+/* Llama 3.1+: "Environment: ipython" in the system header, and the tool list (json.dumps indent 4) in front of the first question */
+static void chat_start(Toks *p, const Tokenizer *tok, int family, const char *system, const char *effort_msg);
+static void tools_system_tokens_json(Toks *t, const Tokenizer *tok, Tools *tools, const char *system) {
+    g_env_ipython = 1; chat_start(t, tok, FAMILY_LLAMA, system, ""); g_env_ipython = 0;
+    Sb b = {0};
+    sb_add(&b, "Given the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.\n\n"
+               "Respond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n");
+    for (int i = 0; i < tools_count(tools); i++) {
+        char *j = tools_json(tools, i);
+        cJSON *d = cJSON_Parse(j);
+        if (d) json_py(&b, d, 4, 0);
+        cJSON_Delete(d); free(j);
+        sb_add(&b, "\n\n");
+    }
+    free(g_tools_hold); g_tools_hold = b.s;
+}
 static void tools_system_tokens(Toks *t, const Tokenizer *tok, Tools *tools, const char *system, int family, const char *effort_msg) {
+    if (g_tools_xml) { tools_system_tokens_xml(t, tok, tools, system); return; }
+    if (g_tools_json) { tools_system_tokens_json(t, tok, tools, system); return; }
     if (family != FAMILY_QWEN4) {
         char *text = tools_system_text(tools, system);
         tk_chat(t, tok, text);
@@ -1103,6 +1434,26 @@ static void tools_system_tokens(Toks *t, const Tokenizer *tok, Tools *tools, con
 }
 /* the start of a conversation without tools: <s> (MiniCPM5), the effort turn (Qwen4), the system turn */
 static void chat_start(Toks *p, const Tokenizer *tok, int family, const char *system, const char *effort_msg) {
+    if (family == FAMILY_LLAMA && g_kind) {
+        g_sys_hold = system[0] ? system : NULL;
+        if (g_kind == CHAT_KIND_MISTRAL3 || g_kind == CHAT_KIND_MISTRAL1) tk_push(p, g_bos_id);   /* once; Llama 2 starts every question with it */
+        if (g_kind == CHAT_KIND_ZEPHYR && system[0]) { g_sys_hold = NULL; turn_start(p, tok, "system"); tk_text(p, tok, system); turn_end(p, tok); }
+        return;
+    }
+    if (family == FAMILY_LLAMA) {
+        if ((g_chat_flags & CHAT_BOS) && g_chat_bos >= 0) tk_push(p, g_chat_bos);
+        if (!system[0] && g_default_system) system = g_default_system;
+        if (g_llama3 && (g_chat_flags & CHAT_PREAMBLE)) {   /* Llama 3.1+: a system header with the knowledge cut-off and the date, always */
+            char date[32] = "26 Jul 2024";
+            if (g_chat_flags & CHAT_DATE_NOW) { time_t now = time(NULL); strftime(date, sizeof date, "%d %b %Y", localtime(&now)); }
+            turn_start(p, tok, "system");
+            if (g_env_ipython) tk_text(p, tok, "Environment: ipython\n");
+            tk_text(p, tok, "Cutting Knowledge Date: December 2023\nToday Date: "); tk_text(p, tok, date); tk_text(p, tok, "\n\n");
+            tk_content(p, tok, system);
+            turn_end(p, tok);
+        } else if (system[0]) { turn_start(p, tok, "system"); tk_content(p, tok, system); turn_end(p, tok); }
+        return;
+    }
     if (family == FAMILY_MINICPM5) {   /* MiniCPM5's template starts every conversation with <s> */
         int bos = tok_special(tok, "<s>");
         if (bos >= 0) tk_push(p, bos);
@@ -1279,30 +1630,61 @@ static int srv_render(Srv *S, const ChatRequest *rq, Tools *tl, int thinking_on,
         }
     }
     const char *system = sys.s ? sys.s : "";
+    free(g_tools_hold); g_tools_hold = NULL;
     if (tl) tools_system_tokens(P, tok, tl, system, S->family, effort_msg); else chat_start(P, tok, S->family, system, effort_msg);
     *sys_end = P->n;
+    int last_user = -1;   /* Mistral v0.3's template puts the system prompt into the last question */
+    for (int i = 0; i < nmsg; i++) {
+        const cJSON *mr = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(rq->messages, i), "role");
+        if (cJSON_IsString(mr) && !strcmp(mr->valuestring, "user")) last_user = i;
+    }
+    if (g_kind == CHAT_KIND_MISTRAL3) g_sys_hold = NULL;
     for (int i = 0; i < nmsg; i++) {
         const cJSON *msg = cJSON_GetArrayItem(rq->messages, i);
         const cJSON *jr = cJSON_GetObjectItemCaseSensitive(msg, "role"), *jc = cJSON_GetObjectItemCaseSensitive(msg, "content");
         const char *role = cJSON_IsString(jr) ? jr->valuestring : "", *content = cJSON_IsString(jc) ? jc->valuestring : "";
         if (!strcmp(role, "system")) continue;
         if (!strcmp(role, "user")) {
-            turn_start(P, tok, "user"); tk_text(P, tok, content); turn_end(P, tok); nuser++;
+            if (g_kind == CHAT_KIND_MISTRAL3 && i == last_user && system[0]) g_sys_hold = system;
+            turn_start(P, tok, "user"); tk_content(P, tok, content); turn_end(P, tok); nuser++;
         } else if (!strcmp(role, "assistant")) {
             const cJSON *calls = cJSON_GetObjectItemCaseSensitive(msg, "tool_calls");
             int nc = cJSON_IsArray(calls) ? cJSON_GetArraySize(calls) : 0;
-            if (nc && SP.tc < 0) { snprintf(err, errn, "this model cannot write tool calls"); free(sys.s); return -1; }
+            if (nc && SP.tc < 0 && !g_tools_json) { snprintf(err, errn, "this model cannot write tool calls"); free(sys.s); return -1; }
             char *key = srv_key(content, calls);
             const Span *sp = srv_find_span(S, key);
             if (sp) { for (int k = 0; k < sp->n; k++) tk_push(P, sp->tok[k]); turn_end(P, tok); }
             else {
-                assistant_start(P, tok, S->family, 0);
-                const char *a = content; while (srv_ws((unsigned char)*a)) a++;
-                size_t n = strlen(a); while (n && srv_ws((unsigned char)a[n - 1])) n--;
+                int accum_before = g_accum;
+                if (g_tools_xml) g_accum = 1;   /* MiniCPM5: the answer and its tool calls are one run of text between special tokens */
+                if (S->family == FAMILY_LLAMA) turn_start(P, tok, "assistant"); else assistant_start(P, tok, S->family, 0);   /* history: no think tags */
+                const char *a = content; size_t n = strlen(a);
+                if (g_tools_json && nc) { a = ""; n = 0; }   /* Llama 3.1+: a message with a tool call is just the call */
+                if (S->family != FAMILY_LLAMA || g_llama3 || g_kind == CHAT_KIND_MISTRAL3 || g_kind == CHAT_KIND_LLAMA2) {   /* the templates of Qwen, Llama-3, Mistral v0.3 and Llama 2 strip the answer; the ChatML ones of MiniCPM5-1B / SmolLM2 keep it as it is */
+                    while (srv_ws((unsigned char)*a)) a++;
+                    n = strlen(a); while (n && srv_ws((unsigned char)a[n - 1])) n--;
+                }
                 tk_text_n(P, tok, a, n);
                 for (int k = 0; k < nc; k++) {
                     const cJSON *c = cJSON_GetArrayItem(calls, k), *nm = cJSON_GetObjectItemCaseSensitive(c, "name"), *ar = cJSON_GetObjectItemCaseSensitive(c, "arguments");
                     cJSON *args = cJSON_IsString(ar) ? cJSON_Parse(ar->valuestring) : NULL;
+                    if (g_tools_json) {   /* Llama 3.1+: {"name": "...", "parameters": {...}}, one call per message */
+                        if (k == 0) {
+                            Sb t = {0};
+                            sb_add(&t, "{\"name\": \""); sb_add(&t, cJSON_IsString(nm) ? nm->valuestring : ""); sb_add(&t, "\", \"parameters\": ");
+                            if (args) json_py(&t, args, 0, 0); else sb_add(&t, "{}");
+                            sb_add(&t, "}");
+                            tk_text(P, tok, t.s); free(t.s);
+                        }
+                        cJSON_Delete(args);
+                        continue;
+                    }
+                    if (g_tools_xml) {   /* MiniCPM5: <function name="..."><param name="...">...</param></function>, after a line break if there is something before it */
+                        tk_text(P, tok, (k || n) ? "\n" : "");
+                        xml_call_emit(P, tok, cJSON_IsString(nm) ? nm->valuestring : "", args);
+                        cJSON_Delete(args);
+                        continue;
+                    }
                     tk_text(P, tok, k ? "\n" : n ? "\n\n" : "");
                     tk_push(P, SP.tc);
                     Sb t = {0};
@@ -1318,6 +1700,7 @@ static int srv_render(Srv *S, const ChatRequest *rq, Tools *tl, int thinking_on,
                     tk_push(P, SP.tc_end);
                 }
                 turn_end(P, tok);
+                g_accum = accum_before;
             }
             free(key);
         } else if (!strcmp(role, "tool")) {
@@ -1328,7 +1711,7 @@ static int srv_render(Srv *S, const ChatRequest *rq, Tools *tl, int thinking_on,
                 res = (char **)realloc(res, sizeof(char *) * (size_t)(nr + 1));
                 res[nr++] = str_dup(cJSON_IsString(cj) ? cj->valuestring : "");
             }
-            if (SP.tr < 0 && S->family != FAMILY_QWEN4) { snprintf(err, errn, "this model has no tool results"); free(sys.s); return -1; }
+            if (SP.tr < 0 && S->family != FAMILY_QWEN4 && !g_tools_json) { snprintf(err, errn, "this model has no tool results"); free(sys.s); return -1; }
             tool_results_tokens(P, tok, res, nr, S->family, 0);
             for (int k = 0; k < nr; k++) free(res[k]);
             free(res);
@@ -1372,6 +1755,8 @@ static int srv_prepare(Srv *S, const Toks *P) {
 typedef struct {
     const Tokenizer *tok; const ChatSink *sk; const char (*stop)[64]; int nstop;
     int mode, stopped, started_text, started_reason;     /* mode: 0 thinking, 1 answer, 2 inside a tool call */
+    int xml; char mh[32]; size_t nmh;                    /* MiniCPM5 tool calls: the start of a possible <function name=" is held back */
+    int jsonf, jstate;                                   /* Llama 3.1+: an answer that starts with {"name" is a tool call (jstate: 0 undecided, 1 call, 2 text) */
     double t_first;
     uint8_t pend[16]; size_t npend;                      /* the start of a character whose end has not come yet */
     char *hold; size_t nhold, caph;                      /* answer text that might be the start of a stop sequence */
@@ -1410,11 +1795,46 @@ static void st_text(Stream *x, const char *s, size_t n) {   /* answer text throu
     st_answer(x, x->hold, x->nhold - keep);
     memmove(x->hold, x->hold + x->nhold - keep, keep); x->nhold = keep;
 }
+/* answer text that may turn into a MiniCPM5 tool call: nothing of "<function name=\"" and what follows it reaches the client as text */
+static void st_xml(Stream *x, const char *s, size_t n) {
+    if (x->jsonf && x->jstate != 2) {   /* Llama 3.1+: the first characters decide whether the answer is a call */
+        if (x->jstate == 1) return;
+        size_t h = x->nmh, len = h + n, k = 0;
+        char *all = (char *)malloc(len + 1);
+        memcpy(all, x->mh, h); memcpy(all + h, s, n); all[len] = 0;
+        while (k < len && (all[k] == ' ' || all[k] == '\n' || all[k] == '\t' || all[k] == '\r')) k++;
+        static const char *const mk[2] = {"{\"name\"", "{\"type\": \"function\""};   /* how a call starts (the second: small models copy the tool list's layout) */
+        size_t avail = len - k;
+        int call = 0, maybe = 0;
+        for (int q = 0; q < 2; q++) {
+            size_t ml = strlen(mk[q]);
+            if (avail >= ml && !strncmp(all + k, mk[q], ml)) call = 1;
+            else if (avail < ml && !strncmp(all + k, mk[q], avail)) maybe = 1;
+        }
+        if (call) { x->jstate = 1; x->mode = 2; x->nmh = 0; }
+        else if (avail == 0 || (maybe && len <= sizeof x->mh)) { memcpy(x->mh, all, len); x->nmh = len; }   /* undecided: hold */
+        else { x->jstate = 2; x->nmh = 0; st_text(x, all, len); }
+        free(all);
+        return;
+    }
+    if (!x->xml) { st_text(x, s, n); return; }
+    size_t h = x->nmh, len = h + n;
+    char *all = (char *)malloc(len + 1);
+    memcpy(all, x->mh, h); memcpy(all + h, s, n); all[len] = 0;
+    x->nmh = 0;
+    const char *f = strstr(all, XML_OPEN);
+    if (f) { st_text(x, all, (size_t)(f - all)); x->mode = 2; free(all); return; }
+    size_t keep = 0, ml = strlen(XML_OPEN);
+    for (size_t l = len < ml - 1 ? len : ml - 1; l > 0 && !keep; l--) if (!strncmp(all + len - l, XML_OPEN, l)) keep = l;
+    st_text(x, all, len - keep);
+    memcpy(x->mh, all + len - keep, keep); x->nmh = keep;
+    free(all);
+}
 static void st_route(Stream *x, const char *s, size_t n) {
     if (x->mode == 0) {
         if (!x->started_reason) { while (n && srv_ws((unsigned char)*s)) { s++; n--; } if (!n) return; x->started_reason = 1; }
         if (x->sk->reasoning) x->sk->reasoning(x->sk->u, s, n);
-    } else if (x->mode == 1) st_text(x, s, n);
+    } else if (x->mode == 1) st_xml(x, s, n);
 }
 static void st_flush(Stream *x, int drop_partial) {
     if (x->npend && !drop_partial) { st_route(x, (const char *)x->pend, x->npend); }
@@ -1422,6 +1842,7 @@ static void st_flush(Stream *x, int drop_partial) {
 }
 static void st_end(Stream *x) {
     st_flush(x, 1);
+    if ((x->xml || (x->jsonf && x->jstate == 0)) && x->mode == 1 && x->nmh) { st_text(x, x->mh, x->nmh); x->nmh = 0; }
     if (x->nhold && !x->stopped) { st_answer(x, x->hold, x->nhold); }
     x->nhold = 0;
 }
@@ -1434,7 +1855,7 @@ static void srv_tok(void *u, int id) {
     if (id == SP.think_end && id >= 0) { st_flush(x, 1); x->mode = 1; return; }
     if (id == SP.tc && id >= 0) { st_flush(x, 1); x->mode = 2; return; }
     if (id == SP.tc_end && id >= 0) { x->mode = 1; return; }
-    if (id >= SP.added0 || x->mode == 2) return;
+    if (id >= SP.added0 || x->mode == 2 || (g_low_special && x->tok->is_special[id])) return;
     int len; const uint8_t *b = tok_bytes(x->tok, id, &len);
     if (len <= 0) return;
     if (x->npend + (size_t)len > sizeof x->pend) { st_flush(x, 0); }
@@ -1448,7 +1869,9 @@ static int srv_stop(void *u) { Stream *x = (Stream *)u; return x->stopped || (x-
 static void srv_effort(Srv *S, const ChatRequest *rq, int *thinking_on, char *msg, size_t n) {
     const char *e = rq->effort[0] ? rq->effort : S->effort_default;
     int off = !strcmp(e, "off") || !strcmp(e, "none") || !strcmp(e, "minimal");
-    *thinking_on = !off && !g_ink;
+    g_think_unset = S->family == FAMILY_LLAMA && g_llama_think && !strcmp(e, "auto");   /* no <think> tag: the model decides */
+    if (!strcmp(e, "auto")) off = 1;
+    *thinking_on = !off && !g_ink && (S->family != FAMILY_LLAMA || g_llama_think);
     snprintf(msg, n, "Reasoning effort is set to %s.", !strcmp(e, "on") || !strcmp(e, "medium") ? "high" : off ? "off" : e);
 }
 static int srv_tools_ok(Srv *S, const ChatRequest *rq, ChatResult *res) {
@@ -1486,6 +1909,9 @@ static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatR
     if (srv_render(S, rq, tl, thinking_on, emsg, &P, &sys_end, &base_end, err, sizeof err)) {
         res->status = 400; snprintf(res->error, sizeof res->error, "%s", err); free(P.v); tools_free(tl); return -1;
     }
+    { const char *dump = env_get("SERVER_DUMP");   /* test hook: VKLLM_SERVER_DUMP=file keeps the ids of the last rendered prompt */
+      FILE *df = dump ? fopen_utf8(dump, "wb") : NULL;
+      if (df) { for (int i = 0; i < P.n; i++) fprintf(df, "%d%c", P.v[i], i + 1 < P.n ? ' ' : '\n'); fclose(df); } }
     Settings ss = S->base;
     if (rq->temperature >= 0) ss.temperature = rq->temperature;
     if (rq->top_p > 0) ss.top_p = rq->top_p;
@@ -1520,9 +1946,10 @@ static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatR
     Toks suffix = {0};
     for (int i = from; i < P.n; i++) tk_push(&suffix, P.v[i]);
     CallState cs; memset(&cs, 0, sizeof cs);
-    cs.tools = tl; cs.m = m; cs.filter = ss.tool_filter; cs.no_calls = 0;
+    cs.tools = tl; cs.m = m; cs.filter = (g_tools_xml || g_tools_json) ? 0 : ss.tool_filter; cs.no_calls = 0;   /* (the call filter knows only the Qwen formats) */
     Stream x; memset(&x, 0, sizeof x);
     x.tok = tok; x.sk = sk; x.stop = (const char (*)[64])rq->stop; x.nstop = rq->nstop; x.mode = thinking_on ? 0 : 1; x.t_first = -1;
+    x.xml = g_tools_xml && tl != NULL; x.jsonf = g_tools_json && tl != NULL;
     GenHook hook = {srv_tok, srv_stop, &x};
     Images noimg; memset(&noimg, 0, sizeof noimg);
     g_hook = &hook;
@@ -1562,7 +1989,7 @@ static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatR
         sk->tool_call(sk->u, cJSON_GetArraySize(calls) - 1, id, tools_name(tl, c.tool), c.args);
         tools_call_free(&c);
     }
-    snprintf(res->finish, sizeof res->finish, "%s", cJSON_GetArraySize(calls) ? "tool_calls" : x.stopped ? "stop" : (stop == SP.im_end || stop == SP.eot) ? "stop" : "length");
+    snprintf(res->finish, sizeof res->finish, "%s", cJSON_GetArraySize(calls) ? "tool_calls" : x.stopped ? "stop" : (stop == SP.im_end || stop == SP.eot || stop == g_eom) ? "stop" : "length");
     if (!x.stopped && S->nlive == pos && pos > base_end) {   /* remember what was written for this answer */
         char *key = srv_key(x.text.s ? x.text.s : "", calls);
         srv_remember(S, key, S->live + base_end, pos - base_end);
@@ -1904,11 +2331,26 @@ int main(int argc, char **argv) {
         if (mo.batch < 512 && !env_get("DECIDE_KEEP_BATCH")) mo.batch = 512;
     }
     if (imat_out) mo.fast_scores = 0;
+    char lm_path[1024] = "";   /* draft_model is a small .vklm model of the same family: it is loaded after the main model */
+    if (s.draft_model[0] && draft_file_is_model(s.draft_model)) { snprintf(lm_path, sizeof lm_path, "%s", s.draft_model); s.draft_model[0] = 0; mo.draft_model = s.draft_model; mo.mtp = 0; }
     double tl = now_sec();
     if (gpu_check) return run_gpu_check(&s, &mo);
     if (bench_ram) return run_bench_ram(s.model[0] && file_exists(s.model) ? s.model : NULL);
     Model *m = model_load(s.model, &mo);
     if (!m) return 1;
+    if (lm_path[0] && !decide_file && !jev_serve) {
+        ModelOptions dopt = mo;
+        dopt.gpu_layers = s.draft_gpu_layers; dopt.mtp = 0; dopt.draft_model = NULL; dopt.dflash_block = 0; dopt.control_vector = NULL;
+        g_dlm = model_load(lm_path, &dopt);
+        if (g_dlm && (model_vocab(g_dlm) != model_vocab(m) || !model_truncatable(g_dlm) || !model_truncatable(m))) {
+            fprintf(stderr, "note: %s cannot be a draft model for this one (it needs the same vocabulary and plain attention in both); not used\n", lm_path);
+            model_free(g_dlm); g_dlm = NULL;
+        }
+        if (g_dlm) {
+            g_dlogits = (float *)malloc(sizeof(float) * (size_t)model_vocab(g_dlm));
+            if (!s.quiet) fprintf(stderr, "draft model: %s (%d layers), it guesses %d words ahead\n", lm_path, model_cfg(g_dlm, C_LAYERS), s.draft_tokens);
+        }
+    }
     if (list_columns) { model_print_columns(m); return 0; }
     if (imat_out) {   /* run windows of a text through the model (CPU) and record what the routed experts see */
         if (!imat_file) { fprintf(stderr, "--imatrix-out needs --imatrix-file TEXT\n"); return 1; }
@@ -2015,17 +2457,45 @@ int main(int argc, char **argv) {
         SP.im_start = tok_special(tok, "<|message_user|>"); SP.im_end = tok_special(tok, "<|end_message|>");
         SP.eot = tok_special(tok, "<|content_model_end_sampling|>"); SP.think = SP.think_end = -1;
         if (SP.im_start < 0 || SP.im_end < 0 || SP.eot < 0) { fprintf(stderr, "error: tokenizer lacks the Inkling-2 chat tokens\n"); return 1; }
+    } else if (family == FAMILY_LLAMA) {
+        g_chat_flags = model_cfg(m, C_CHAT); g_chat_bos = model_cfg(m, C_BOS); g_default_system = model_chat_system(m); g_joint = 1;
+        int style = g_chat_flags & CHAT_STYLE_MASK;
+        if (style == 3) {   /* the [INST] / Zephyr family */
+            g_kind = (g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK;
+            g_bos_id = g_chat_bos >= 0 ? g_chat_bos : tok_special(tok, "<s>"); g_eos_id = tok_special(tok, "</s>");
+            g_inst = tok_special(tok, "[INST]"); g_inst_end = tok_special(tok, "[/INST]");
+            if (g_eos_id < 0 || g_bos_id < 0 || (g_kind == CHAT_KIND_MISTRAL3 && (g_inst < 0 || g_inst_end < 0))) { fprintf(stderr, "error: the tokenizer lacks the chat tokens (<s>, </s>, [INST], [/INST])\n"); return 1; }
+            SP.im_start = -1; SP.im_end = g_eos_id; SP.think = SP.think_end = -1; g_accum = 1;
+        } else if (style == 1) {   /* Llama-3 headers */
+            g_llama3 = 1;
+            SP.im_start = tok_special(tok, "<|start_header_id|>"); g_hdr_end = tok_special(tok, "<|end_header_id|>");
+            SP.im_end = tok_special(tok, "<|eot_id|>"); SP.eot = tok_special(tok, "<|end_of_text|>"); g_eom = tok_special(tok, "<|eom_id|>");
+            SP.think = SP.think_end = -1;
+            if (SP.im_start < 0 || g_hdr_end < 0 || SP.im_end < 0) { fprintf(stderr, "error: tokenizer lacks the Llama-3 chat tokens\n"); return 1; }
+        } else if (style == 0 && (SP.im_start < 0 || SP.im_end < 0)) { fprintf(stderr, "error: tokenizer lacks chat tokens\n"); return 1; }
+        g_llama_think = style == 0 && (g_chat_flags & CHAT_THINK) && SP.think >= 0 && SP.think_end >= 0;
+        if (style == 2) { SP.im_start = SP.im_end = -1; }
     } else
     if (SP.im_start < 0 || SP.im_end < 0 || SP.think < 0 || SP.think_end < 0) { fprintf(stderr, "error: tokenizer lacks chat tokens\n"); return 1; }
     if (vis && (SP.img < 0 || SP.vstart < 0 || SP.vend < 0)) { vision_free(vis); vis = NULL; }
     SP.tc = tok_special(tok, "<tool_call>"); SP.tc_end = tok_special(tok, "</tool_call>");
     SP.tr = tok_special(tok, "<tool_response>"); SP.tr_end = tok_special(tok, "</tool_response>");
-    SP.added0 = SP.im_start;   /* the template's words are at the end of the vocabulary */
+    g_tools_json = family == FAMILY_LLAMA && g_llama3 && (g_chat_flags & CHAT_TOOLS_JSON) && (g_chat_flags & CHAT_PREAMBLE);   /* Llama 3.1+'s tool format */
+    g_tools_xml = family == FAMILY_LLAMA && (g_chat_flags & CHAT_TOOLS_XML) && SP.tr >= 0 && SP.tr_end >= 0;   /* MiniCPM5's tool format */
+    SP.added0 = SP.im_start >= 0 ? SP.im_start : tok->n_vocab;   /* the template's words are at the end of the vocabulary */
     if (SP.eot >= 0 && SP.eot < SP.added0) SP.added0 = SP.eot;
-    if (SP.im_end < SP.added0) SP.added0 = SP.im_end;
+    if (SP.im_end >= 0 && SP.im_end < SP.added0) SP.added0 = SP.im_end;
     if (g_ink) SP.added0 = tok->n_vocab - 60;   /* the control tokens */
-    if (family == FAMILY_MINICPM5) added_init(tok, 0, 12);   /* <s> ... <think> </think> <tool_response> sit at the start */
+    if (g_kind) SP.added0 = tok->n_vocab;       /* [INST] ... are not template words to hide */
+    if (family == FAMILY_LLAMA && !g_llama3 && !g_kind && SP.added0 < 256) { SP.added0 = tok->n_vocab; g_low_special = 1; }   /* ChatML words at the start (SmolLM2) */
+    if (family == FAMILY_MINICPM5 || (family == FAMILY_LLAMA && !g_llama3)) added_init(tok, 0, 12);   /* <s> ... <think> </think> <tool_response> sit at the start */
     added_init(tok, SP.added0, tok->n_vocab);
+    if (g_tools_xml) {   /* MiniCPM5's tool text uses more of its special tokens (<tools>, <function, </function>, <param ...): all of them are template words */
+        for (int id = 0; id < tok->n_vocab && id < 2048 && g_nadded < 1024; id++) {
+            int len; const uint8_t *b = tok_bytes(tok, id, &len);
+            if (tok->is_special[id] && len > 1 && b[0] == '<') { g_added[g_nadded].s = (const char *)b; g_added[g_nadded].len = len; g_added[g_nadded].id = id; g_nadded++; }
+        }
+    }
 
     /* tools */
     Tools *tools = NULL;
@@ -2033,7 +2503,7 @@ int main(int argc, char **argv) {
     char state_path[1200] = "";
     if (s.tools[0] && !raw && !prompt_ids) {
         int fmt_ok = (family == FAMILY_QWEN35 && SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0)
-                  || (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0);
+                  || (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0) || g_tools_xml || g_tools_json;
         if (!fmt_ok)
             fprintf(stderr, "[tools: this model does not use the Qwen3.5 / Qwen4 tool format, so tools are off]\n");
         else {
@@ -2042,7 +2512,7 @@ int main(int argc, char **argv) {
             if (!tools) return 1;
             if (!tools_count(tools)) { tools_free(tools); tools = NULL; }
             else {
-                cs.tools = tools; cs.m = m; cs.filter = s.tool_filter;
+                cs.tools = tools; cs.m = m; cs.filter = (g_tools_xml || g_tools_json) ? 0 : s.tool_filter;
                 snprintf(state_path, sizeof state_path, "%s.state", s.tools);
             }
         }
@@ -2054,6 +2524,11 @@ int main(int argc, char **argv) {
     Toks p = {0};
     Images im = {0};
     SpecStats st = {0};
+    int llama_auto = 0;
+    if (!strcmp(e, "auto") && family == FAMILY_LLAMA) {   /* the template's own default: no <think> tag unless asked (effort = on / off) */
+        llama_auto = g_llama_think; e = "off";
+        if (!s.quiet && g_llama_think) fprintf(stderr, "thinking: the model's own choice (effort = on writes <think>, effort = off skips it)\n");
+    }
     if (!strcmp(e, "auto")) {   /* what the model does by default */
         int def = model_cfg(m, C_THINK_DEFAULT);
         if (!def)   /* older model files: Qwen3.5-0.8B and -2B only think when asked */
@@ -2062,13 +2537,16 @@ int main(int argc, char **argv) {
         if (!s.quiet && !g_ink) fprintf(stderr, "thinking: %s (the model's default; set effort = on/off to change)\n", e);
     }
     int thinking_on = strcmp(e, "off") != 0 && !g_ink;   /* Inkling-2 (abliterated): no thinking mode */
+    if (family == FAMILY_LLAMA && !g_llama_think) thinking_on = 0;   /* no <think> switch in this template */
+    g_think_unset = llama_auto;
     char effort_msg[64];
     snprintf(effort_msg, sizeof effort_msg, "Reasoning effort is set to %s.", !strcmp(e, "on") ? "high" : e);
     if (serve) {   /* the HTTP server (see "server engine" above) */
+        if (family == FAMILY_LLAMA && (g_chat_flags & CHAT_STYLE_MASK) == 2) { fprintf(stderr, "error: this model has no chat template that vkllm can write (a base model?), so it cannot be served\n"); return 1; }
         Srv *S = (Srv *)calloc(1, sizeof *S);
         S->m = m; S->base = s; S->family = family; S->ink = g_ink; S->logits = logits; S->decide_max_state = decide_max_state;
-        S->tools_ok = (family == FAMILY_QWEN35 && SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0) || (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0);
-        snprintf(S->effort_default, sizeof S->effort_default, "%s", e);
+        S->tools_ok = (family == FAMILY_QWEN35 && SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0) || (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0) || g_tools_xml || g_tools_json;
+        snprintf(S->effort_default, sizeof S->effort_default, "%s", llama_auto ? "auto" : e);
         static char model_id[1100];
         { const char *b = s.model, *q; for (q = s.model; *q; q++) if (*q == '/' || *q == '\\') b = q + 1;
           snprintf(model_id, sizeof model_id, "%s", b); char *dot = strrchr(model_id, '.'); if (dot) *dot = 0; }
@@ -2143,6 +2621,7 @@ int main(int argc, char **argv) {
     }
     if (raw) {
         if (!prompt) { fprintf(stderr, "--raw needs -p or -f\n"); return 1; }
+        if (family == FAMILY_LLAMA && (g_chat_flags & CHAT_RAW_BOS) && g_chat_bos >= 0) tk_push(&p, g_chat_bos);   /* the tokenizer of this model starts every text with its BOS token */
         tk_text(&p, tok, prompt);
         out_write(prompt, strlen(prompt));
         generate(m, &s, &p, &im, logits, 0, &st, NULL);
@@ -2150,6 +2629,10 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (family == FAMILY_LLAMA && (g_chat_flags & CHAT_STYLE_MASK) == 2) {
+        fprintf(stderr, "error: this model has no chat template that vkllm can write (a base model?): use --raw with -p or -f\n");
+        return 1;
+    }
     int first = 1, pending_end = 0;
     char *line = (char *)malloc(1 << 16);
     const char *queued[16]; int n_queued = 0;
@@ -2202,7 +2685,7 @@ int main(int argc, char **argv) {
         turn_start(&p, tok, "user");
         for (int i = 0; i < n_queued; i++) attach_image(vis, tok, &p, &im, queued[i]);
         n_queued = 0;
-        tk_text(&p, tok, user);
+        tk_content(&p, tok, user);
         turn_end(&p, tok);
         assistant_start(&p, tok, family, thinking_on);
         if (prompt_dump) {
@@ -2216,7 +2699,7 @@ int main(int argc, char **argv) {
         cs.no_calls = 0;
         int stop = generate(m, &s, &p, &im, logits, thinking_on, &st, csp);
         int used = 0, rounds = 0;
-        while (csp && stop == SP.im_end && cs.ncalls > 0) {   /* run the tools, give the model their answers */
+        while (csp && (stop == SP.im_end || (g_eom >= 0 && stop == g_eom)) && cs.ncalls > 0) {   /* run the tools, give the model their answers */
             if (++rounds > s.tool_max_calls + 2) {   /* calls that never run (not understood, or written anyway) */
                 fprintf(stderr, GRAY "[stopped: the model keeps writing tool calls]" RESET "\n");
                 break;
@@ -2227,7 +2710,7 @@ int main(int argc, char **argv) {
             out_write("\n", 1);
             stop = generate(m, &s, &p, &im, logits, thinking_on, &st, csp);
         }
-        pending_end = stop == SP.im_end || stop == 0;
+        pending_end = stop == SP.im_end || (g_eom >= 0 && stop == g_eom) || stop == 0;
         if (stop < 0) {
             p.n = 0;
             for (int i = 0; i < im.n; i++) free(im.s[i].emb);

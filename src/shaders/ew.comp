@@ -12,6 +12,7 @@
 //  7 loop control: a[t*as+i] = x - tanh(forget) x + tanh(gain) msg,  x = b[t*bs+i], forget = c[t*n+i], gain = d[t*n+i], msg = e[t*es+i]
 //  8 SiTU:        a[t*as + i] = beta tanh(g/beta) sigmoid(g) * lb tanh(u/lb), g = b[t*bs + i], u = b[t*bs + n + i], beta = f, lb = f2
 //  9 add rows:    a[t*as + i] = b[t*bs + i] + e[t*es + i]
+// 10 bias:        a[t*as + i] += b[i]                                  (Llama attention_bias / mlp_bias; n = bias length)
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uvec2 a, b, c, d, e;
@@ -57,5 +58,7 @@ void main() {
         A.v[t * p.as_ + i] = act * (p.f2 > 0.0 ? p.f2 * tanh(up / p.f2) : up);
     } else if (p.op == 9) {
         A.v[t * p.as_ + i] = B.v[t * p.bs + i] + F32(p.e).v[t * p.es + i];
+    } else if (p.op == 10) {
+        A.v[t * p.as_ + i] += B.v[i];
     }
 }

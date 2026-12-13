@@ -31,6 +31,7 @@ What it can do:
 | **Long conversations (64K-512K) on a small card**: the key/value cache stored in 8 or 4 bits | `kv_type = auto` (the default), see [below](#long-conversations-the-keyvalue-cache-kv_type) |
 | **Let vkllm pick the settings** for this PC, or **download a model in one command** | `--auto`, `--pull REPO`, see [Autopilot](#autopilot---auto-and-one-command-download---pull) |
 | **A local server** for OpenAI / Anthropic clients (Claude Code, the OpenAI SDK, ...) | `--serve`, see [Local server](#local-server---serve) |
+| **Small, fast models**: MiniCPM5-1B / 2B, Llama 3.x, SmolLM2 (`LlamaForCausalLM`) | `convert.py --download openbmb/MiniCPM5-1B ...`, see [Llama-style models](#llama-style-models-llamaforcausallm) |
 | Run on **ARM laptops** (Snapdragon X Elite / X Plus) | use `bin\vkllm-arm64.exe` |
 | Make **any model uncensored** (no new model file) | `tools\make_cvec.py`, then `control_vector = ...`, see [below](#control-vectors-all-models-no-new-model-file) |
 | Use an **uncensored (Heretic)** or other modified model | `convert.py ... --mtp-from`, see [below](#modified-copies-of-the-model-heretic-and-others) |
@@ -85,6 +86,7 @@ Tools (MCP servers and command-line programs) are in, for the Qwen3.5 / Qwen3.6 
 | know how fast my PC can be | `bin\vkllm.exe --bench-ram -m qwen3.5-4b.vklm` |
 | make a 4-bit copy of an 8-bit file | `python tools\requant.py old.vklm new.vklm --dense q4` |
 | see which settings are used | `--show-config` |
+| run a small model like MiniCPM5-1B or Llama 3.2 | `python tools\convert.py --download openbmb/MiniCPM5-1B minicpm5-1b.vklm --dense q8`, then `-m minicpm5-1b.vklm` |
 | get the best settings for my PC | `bin\vkllm.exe --auto` (prints them), `--auto-write` (puts them in `vkllm.ini`) |
 | download a model and chat in one step | `bin\vkllm.exe --pull Topurrra/Qwen3.5-4B-VKLM` |
 | use a very long conversation (64K+) | keep `kv_type = auto` and set `context = 131072` |
@@ -107,6 +109,9 @@ All of these work with the same program. Start small, then move up until it gets
 | Qwen3.5 / 3.6 35B-A3B | `Qwen/Qwen3.5-35B-A3B`, `Qwen/Qwen3.6-35B-A3B` | ~20 GB | 32 GB | big brain, but only 3B weights per word, so it's fast |
 | **Qwen4 35B-A3B** | `Qwen/Qwen4-35B-A3B` | ~33 GB (11.5 GB of it stays on the SSD) | 32 GB | the newest; has the Engram phrase memory |
 | Inkling-2-Mini (looped MoE, 26B) | GGUF only: `OBLITERATUS/Inkling-2-Mini-OBLITERATED` | 15 GB | 32 GB | CPU, or the Vulkan GPU for the dense part (about 10% faster than the CPU alone, the experts mostly stay on the CPU); no pictures, tools or thinking mode; see the README section "Inkling-2-Mini" |
+| **MiniCPM5 1B / 2B** (Llama-style) | `openbmb/MiniCPM5-1B`, `openbmb/MiniCPM5-2B` | ~1.2 GB (1B, 8-bit) / ~0.6 GB (4-bit) | 4 GB | tiny and quick: ~140-150 words/s on a GPU, ~80-115 on a fast CPU; has a thinking switch; no tools yet |
+| **Llama 3.x** | `meta-llama/Llama-3.2-1B-Instruct`, `-3B-Instruct`, `Llama-3.1-8B-Instruct`, ... | 1.3 GB (1B, 8-bit) | 4 GB (1B) | Llama-3 chat format; only the 1B was run; the larger ones use the same code. Gated on Hugging Face: `hf auth login` |
+| **SmolLM2** | `HuggingFaceTB/SmolLM2-135M-Instruct`, `-360M-`, `-1.7B-` | 0.15 GB (135M, 8-bit) | 2 GB | tiny; only the 135M was run |
 | MiniCPM5 15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B` | 9.2 GB | 16 GB | not Qwen: see below. Only 2.5B weights per word; no pictures, no draft layer, no tools yet |
 
 Sizes are with the converter's default settings. The 0.8B size is measured; the others are estimates (about 1.06
@@ -249,7 +254,8 @@ effort = auto             ; thinking first: auto (model's default), on, off; Qwe
 presence_penalty = 1.5    ; avoid repeating itself (stops loops); 0 = off
 mtp = on                  ; write faster with the built-in draft layer (answers don't change)
 draft_tokens = 2          ; how many words the draft layer guesses ahead (1-4)
-draft_model =             ; a DFlash draft file (convert.py --draft-model); replaces the draft layer
+draft_model =             ; a DFlash draft file (convert.py --draft-model; replaces the draft layer) or a small .vklm of the same family (Llama-style)
+draft_gpu_layers = 0      ; layers of a small draft .vklm on the GPU (0 = CPU, -1 = as many as fit)
 dflash_block = 0          ; words a DFlash block checks at once (2-16; 0 = 4, a good CPU default)
 copy_ahead = on           ; when the answer repeats earlier text, guess ahead by copying it
 fast_scores = on          ; two-step word scoring (same answers, less to read per word)
@@ -895,6 +901,82 @@ C version. Smaller experts mean the hot-expert cache holds more of them (2,378 i
 `iq2_mix`) and the CPU reads fewer bytes for the experts it runs. `tests/eval_quant.py` compares the quality of two files
 (KL divergence, same best word, perplexity) on text you give it.
 
+### Llama-style models (LlamaForCausalLM)
+
+Many small and mid-sized models are `LlamaForCausalLM` (`"model_type": "llama"` in `config.json`): RMSNorm, grouped-query attention with RoPE, a SwiGLU MLP, optionally tied embeddings.
+vkllm runs them like the other models, on the CPU and the GPU (tensor cores for prompts of 16+ words, `kv_type`, `--gpu-check`, `--auto`) and in `--serve`.
+That covers MiniCPM5-1B / 2B, Llama 3 / 3.1 / 3.2 / 3.3 and SmolLM2. Converting is the same one command as for Qwen:
+
+```bat
+python tools\convert.py --download openbmb/MiniCPM5-1B minicpm5-1b.vklm --dense q8
+python tools\convert.py --download openbmb/MiniCPM5-1B minicpm5-1b-q4.vklm --dense q4        :: half the size
+python tools\convert.py --hf-dir C:\models\Llama-3.2-3B-Instruct llama-3.2-3b.vklm --dense q4
+bin\vkllm.exe -m minicpm5-1b.vklm
+```
+
+The converter reads `config.json`, the tokenizer and the chat template and stores what the engine needs in the file: the tied embeddings, biases on the attention and MLP projections if the model has
+them, the `rope_scaling` of the config (plain, `linear`, `llama3` as in Llama 3.1+, or `yarn`; the frequency table is computed like transformers does), the kind of chat format (ChatML or Llama-3
+headers), and a system prompt that the model's own template adds when you give none (SmolLM2). Settings for these files work as for the others (`gpu_layers = -1`, `kv_type`, `context`, ...); there is no MTP / DFlash draft
+for them (`mtp` has nothing to turn on), but a small model of the same family can be the draft: see "A small model as the draft" below.
+
+**Chat formats.** MiniCPM5-1B writes ChatML with a `<s>` first and has a thinking switch: with `effort = auto` (the default) vkllm writes no `<think>` tag, exactly what the model's template does without
+`enable_thinking`, and the model usually starts thinking by itself; the thought then ends with `</think>` (the CLI shows it in gray; through `--serve` it is split into `reasoning_content` and `content` as for the other models). `effort = on` starts the
+answer with `<think>`, `effort = off` with an empty one. Llama 3.1+ puts "Cutting Knowledge Date: December 2023 / Today Date: ..." in a system header of every conversation: vkllm writes it too, with today's date
+for the templates that use it (3.2, 3.3) and 26 Jul 2024 for 3.1. Models without a thinking switch ignore `effort`. Tools (MCP) work for the tool formats of MiniCPM5 (XML `<function name=...>`) and Llama 3.1+ (JSON); a model with another format (Mistral's `[TOOL_CALLS]`, Llama 3's built-in tools) says so in the chat and a `--serve`
+request with `tools` gets HTTP 400.
+
+**Mistral, Llama 2, TinyLlama, Zephyr (SentencePiece).** The converter stores the SentencePiece vocabulary of Llama-2 style models (BPE over code points with the `▁` space, `<0xXX>` byte tokens; the dummy
+space is added at the very start of the prompt, and for Mistral's Metaspace only when the text does not start with a space). The chat formats are written by vkllm itself, token for token like `apply_chat_template`:
+Mistral v0.3 (`[INST]`, the system prompt goes in front of the last user message), Mistral v0.1, Llama 2 (`<<SYS>>`) and Zephyr (TinyLlama-Chat). The converter picks the format from the template and refuses
+templates it does not recognize.
+
+**Sliding window.** A Mistral config with `sliding_window` makes every layer look back only that many positions (CPU, GPU, and the split long-context attention). Like transformers, only `model_type: "mistral"`
+slides; a `llama` config ignores the key, and mixed `layer_types` patterns are not read.
+
+**`rope_scaling` dynamic and longrope.** The converter stores the factors; vkllm picks the table from the configured `context`: the scaled one when `context` is above `max_position_embeddings` (dynamic NTK) or above
+the original window (longrope's long factors). That is what transformers computes for a forward pass over that length; it does not change the table while a conversation grows.
+
+**Tools.** MiniCPM5's XML tool format and Llama 3.1+'s JSON format are written and read like the model's own template (calls, several calls, results; Python-style values for MiniCPM5), and a `--serve` request with `tools`
+returns parsed `tool_calls`. The first Llama 3 call is the answer starting with `{`; `<|eom_id|>` ends the turn. A 1B model may repeat its call instead of using the result: that is the model, the prompt is the official one.
+
+**A small model as the draft.** `draft_model = smollm2-135m-q8.vklm` (a plain-attention model of the same family and vocabulary; `draft_tokens` words ahead, `draft_gpu_layers` layers on the GPU, 0 = CPU) lets the
+small model guess and the big one check the guesses in one pass: the answer stays exactly the same (greedy tests, CPU and GPU, CLI and `--serve`). It pays off where the big model is slow: SmolLM2-1.7B q8 on the CPU
+writes 40 words/s alone and 46-60 with the draft (88 on repetitive text); on the GPU (105 words/s alone) the draft on the CPU does not help on prose. Both models must be plain attention (no sliding window, no DeltaNet).
+
+**What does not work:** Unigram SentencePiece tokenizers (Gemma, T5: the converter stops and says so), per-layer sliding patterns (Gemma-2), Mistral's `[TOOL_CALLS]` and Llama 3's built-in tools, pictures. The converter checks the
+tokenizer's pre-tokenizer rules and stops for any it does not know, instead of tokenizing wrongly in silence. A message that starts with spaces tokenizes like the model's own template (the template's words and the message are tokenized together).
+
+**Checked.** Against the official `transformers` code (PyTorch, float32): tiny random models of three kinds (plain; tied embeddings + biases + Llama-3 scaling; YaRN) on the CPU and the GPU, error 2-3e-4 of the
+spread of the scores; the real MiniCPM5-1B, Llama-3.2-1B-Instruct and SmolLM2-135M-Instruct converted with `--dense f32` give KL 0.00000-0.00001 and the same most likely word 99-100% of the time on a short
+chat, a multi-turn chat and a plain text. With `--dense q8` the difference is the 8-bit rounding: KL 0.0005-0.010. The three tokenizers give the same ids as Hugging Face's on 240 texts each, the chat prompts match
+`apply_chat_template` token for token (one turn with and without a system prompt, every thinking state, several turns through the server), `--gpu-check` passes (MiniCPM5-1B: 0.028 with an f16 cache, 0.031 q8,
+0.153 q4; Llama-3.2-1B 0.021), and `--serve` works on the real models (chat, streaming, thinking, cache reuse and cut-back on an edited conversation, Anthropic endpoint). Run them yourself:
+
+```bat
+python tests\test_llama.py bin\vkllm.exe tokenizer.json                  :: tiny models + RoPE tables vs transformers (needs torch + transformers)
+python tests\test_llama_real.py bin\vkllm.exe minicpm5-1b-f32.vklm C:\models\MiniCPM5-1B
+python tests\test_llama_chat.py bin\vkllm.exe minicpm5-1b.vklm C:\models\MiniCPM5-1B
+python tests\test_server_llama.py bin\vkllm.exe minicpm5-1b.vklm                          :: add --tools for the tool formats, --no-think for models without a thinking switch
+python tests\test_tools_llama.py bin\vkllm.exe like_mini.vklm C:\models\MiniCPM5-1B       :: tool prompts / calls vs apply_chat_template (a small model with the real tokenizer: tests\make_tiny_model.py llama OUT --like HF_DIR)
+python tests\test_draft_lm.py bin\vkllm.exe big.vklm small.vklm                          :: same answers with and without a draft model
+python tests\test_server_draft.py bin\vkllm.exe big.vklm small.vklm
+```
+
+**Speed** (RTX 4060 8 GB, i9-14900KF, greedy; "long" = a 4.4K-token prompt, writing measured right after it):
+
+| file | | prompt, short / long (words/s) | writing, short / after the long prompt (words/s) |
+|---|---|---|---|
+| MiniCPM5-1B 8-bit (1.2 GB) | GPU | 1,905 / 655 | 142 / 97 |
+| | CPU | 154 / 321 | 79 / 45 |
+| MiniCPM5-1B 4-bit (0.6 GB) | GPU | 1,654 / 610 | 152 / 100 |
+| | CPU | 248 / 326 | 116 / 56 |
+| Llama-3.2-1B 8-bit (1.3 GB) | GPU | 2,142 / 841 | 140 / 112 |
+| | CPU | 203 / 277 | 62 / 44 |
+
+A 1B model is small enough that the CPU keeps up when the conversation is short; the GPU pulls ahead for reading prompts (7-12 times faster at short prompts, 2-3 times at 4.4K tokens) and when the context grows.
+Writing after a long prompt used to be slow on the GPU for models with attention in every layer (MiniCPM5-1B: 14.7 words/s at 4.4K tokens): only 16 workgroups, one per head, did the work. For up to 8 rows
+(writing, or checking draft words) over more than 512 positions the attention is now split over the positions and merged (`tests/test_attn_split.py`: same results as the unsplit kernel, KL 0.000000), which gave 97 words/s.
+
 ### ARM laptops (Snapdragon)
 
 `bin\vkllm-arm64.exe` is a native ARM64 program. It uses the ARM's NEON and dot-product instructions (the ARM
@@ -1064,6 +1146,7 @@ All of these pass.
 **Verified on real hardware (Windows 11, Intel i9-14900KF + 64 GB DDR5 + NVIDIA RTX 4060 8 GB, native UCRT GCC build):**
 - **Vulkan GPU & Tensor Core prefill (`VK_KHR_cooperative_matrix`):** `--gpu-check` passes on real NVIDIA hardware across Qwen3.5-0.8B, Qwen3.5-4B (505–526 tok/s prefill, 60–67 tok/s decode), Qwen4-35B-A3B (`q4`, `q3`, `iq2_mix` with hot-expert VRAM cache, 34 tok/s greedy / 27–30 tok/s chat decode, 96–99 tok/s prefill), MiniCPM5-15B-A2.5B (36–42 tok/s decode, 180–212 tok/s prefill), Inkling-2-Mini (26B looped MoE, 17.2 tok/s decode, top-1 match vs llama.cpp), and JEV-9B (`--decide`, 19/19 top-1 match vs PyTorch reference, ~122–180 ms/decision).
 - **Speculative decoding, LoRA, & Local Server:** MTP, DFlash2, `--lora` merging (`convert.py` / `requant.py`), and `--serve` (OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, `/v1/decide`, CPU + GPU prefix caching and snapshots via `tests/test_server.py`) are verified end to end on Windows.
+- **Llama-style models (`LlamaForCausalLM`):** MiniCPM5-1B, Llama-3.2-1B-Instruct and SmolLM2-135M-Instruct against transformers (f32: KL <= 0.00001; q8: KL <= 0.010), tokenizers and chat templates identical to Hugging Face's, `--gpu-check` and `--serve` pass; see [above](#llama-style-models-llamaforcausallm). Not run with real weights: MiniCPM5-2B, the larger Llama 3 sizes, SmolLM2-360M / 1.7B (same code, other sizes).
 - **Key/value cache formats (`kv_type`):** `--gpu-check` passes for f16 / q8 / q4 on Qwen3.5-4B and Qwen4-35B-A3B (and on MiniCPM5: 0.102 / 0.109 / 0.286, where q4 needs the 2.5 times higher limit explained above); `tests/test_server.py --kv-type q8` (chat, prefix cache, Anthropic, JEV) passes; `tests/test_kv_quality.py` measures the KL against f16 and `tests/bench_kv.py` the memory and speed at 64K / 128K; the CPU row functions are in `tests/test_kernels.c`. The Linux / macOS build of the new code was reviewed by hand, not compiled here.
 - **Linux / macOS CI builds:** Verified via GitHub Actions (`release.yml`) on Linux x64, Linux ARM64, macOS ARM64 (CPU), and native Windows x64 (MSYS2 UCRT64 GCC).
 
@@ -1094,7 +1177,8 @@ tools/gguf_read.py      GGUF reader & dequantizer used by convert.py --gguf
 tools/requant.py        change the precision of an existing .vklm file (e.g. 8-bit -> 4-bit)
 tools/tooleval.py       how often a model calls the test tools right (12 small tasks)
 tools.example.json      an example tools file (memory, search, documents)
-tests/                  test suite (see above); test_server.py, test_kv_quality.py, bench_kv.py for the server and the kv_type formats
+tests/                  test suite (see above); test_server.py, test_kv_quality.py, bench_kv.py for the server and the kv_type formats;
+                        test_llama*.py, test_server_llama.py, test_attn_split.py for the Llama-style models
 bin/                    prebuilt Windows programs (x64 and ARM64)
 SUPPORTED_MODELS.md     up-to-date model support matrix
 SPEED_PLAN.md           speed measurements and ideas;  TOOLS_PLAN.md  tool use: what's done, what's next

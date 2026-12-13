@@ -15,6 +15,7 @@ typedef struct Ink Ink;
 
 typedef struct {
     int full, has_idx, moe;
+    int window;                               /* sliding-window attention: only the last `window` positions are visible (0 = all) */
     HyperConn attn_hc, mlp_hc;                /* hyper-connections (Qwen4) */
     const float *in_norm, *post_norm;         /* plain pre-norms (Qwen3.5) */
     /* Gated DeltaNet */
@@ -24,6 +25,8 @@ typedef struct {
     QMat q, k, v, o, idx_qk;
     const float *q_norm, *k_norm, *idx_qn, *idx_kn;
     const float *router_bias;   /* MiniCPM5: added to the expert scores when choosing (not when weighting) */
+    const float *q_b, *k_b, *v_b, *o_b;          /* Llama / Qwen2 style attention biases (NULL = none); q_b has one value per q_proj output row */
+    const float *gate_b, *up_b, *down_b;         /* dense MLP biases (Llama mlp_bias; NULL = none) */
     /* MLP: experts or dense */
     QMat router, shared_gate, sh_gate, sh_up, sh_down, ex_gate_up, ex_down;
     QMat mlp_gate, mlp_up, mlp_down;
@@ -127,6 +130,9 @@ struct Model {
     float *hid_dump;                          /* test/tool hook: last row of every layer's output (NL x D) */
     RawFile raw; int engram_direct;
     float *inv_freq;
+    char *chat_system;                        /* default system prompt of the chat template ("chat.default_system" tensor; Llama-style models), or NULL */
+    int qgate;                                /* q_proj also outputs the attention output gate (Qwen3.5 / Qwen4 / MiniCPM5-MoE: 2*hd per head); Llama: 0 */
+    float attn_mul;                           /* multiplies the attention scores' 1/sqrt(hd) (YaRN's attention factor squared; 1 = none) */
     int ctx, B, Bcap, nthreads, HCn, W;
     int kvt, kv_row; double kv_gb, kv_f16_gb; int kv_auto;   /* key/value cache format (KV_F16 / KV_Q8 / KV_Q4), bytes per row, its size at full context, and what f16 would take */
     int pos, slot0;

@@ -9,6 +9,9 @@
  * Qwen3.5 first normalises the text to Unicode NFC (composed characters), also done here.
  * MiniCPM5 (digits3): numbers are cut into groups of up to 3 digits first, and marks are not letters.
  * Inkling-2 (gpt4o): the GPT-4o regex, see next_piece_g4.
+ * Llama 3 (llama3): Qwen's rules with marks not letters and numbers in groups of up to 3 (one regex; MiniCPM5 cuts the numbers out first, digits3).
+ * Llama 2 / Mistral (spm): SentencePiece-style BPE, see tok_encode_spm.
+ * SmolLM (gpt2, digits1): the GPT-2 regex after every digit has been cut out on its own, see next_piece_gpt2.
  */
 #include "tokenizer.h"
 #include "unicode_tables.h"
@@ -64,6 +67,7 @@ static uint32_t utf8_at(const uint8_t *s, size_t n, size_t i, int *len) {
 /* returns the end (byte index) of the piece that starts at i */
 /* MiniCPM5's regex has \p{L} where Qwen's has [\p{L}\p{M}]: marks are not letters there */
 static int g_marks = 1;
+static int g_ngroup = 1;   /* digits per number piece: 1 (Qwen), 3 (Llama 3) */
 static int is_LX(uint32_t c) { return g_marks ? is_LM(c) : is_L(c); }
 static int is_PX(uint32_t c) { return g_marks ? is_P(c) : (!is_WS(c) && !is_L(c) && !is_N(c)); }
 static size_t next_piece(const uint8_t *s, size_t n, size_t i) {
@@ -94,8 +98,12 @@ static size_t next_piece(const uint8_t *s, size_t n, size_t i) {
         while (j < n) { uint32_t c = utf8_at(s, n, j, &l1); if (!is_LX(c)) break; j += l1; }
         return j;
     }
-    /* 3: a single number */
-    if (is_N(c0)) return i + l0;
+    /* 3: a number (a single digit; Llama 3: up to three) */
+    if (is_N(c0)) {
+        size_t e = i + (size_t)l0;
+        for (int k = 1; k < g_ngroup && e < n; k++) { uint32_t c = utf8_at(s, n, e, &l1); if (!is_N(c)) break; e += (size_t)l1; }
+        return e;
+    }
     /* 4: optional space, punctuation run, trailing newlines */
     {
         size_t st = (size_t)-1;
@@ -208,6 +216,41 @@ static size_t next_piece_g4(const uint8_t *s, size_t n, size_t i) {
         return e;
     }
     return i + l0;
+}
+
+/* ---------------------------------------------------------------- GPT-2 style pre-tokenizer (SmolLM, ...)
+   's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+   (contractions in lower case only) */
+static size_t next_piece_gpt2(const uint8_t *s, size_t n, size_t i) {
+    int l0, l1;
+    uint32_t c0 = utf8_at(s, n, i, &l0);
+    if (c0 == '\'' && i + 1 < n) {
+        uint8_t a = s[i + 1], b = (i + 2 < n) ? s[i + 2] : 0;
+        if (a == 's' || a == 't' || a == 'm' || a == 'd') return i + 2;
+        if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return i + 3;
+    }
+    size_t st = (c0 == ' ' && i + 1 < n) ? i + 1 : i, j;   /* the optional space */
+    uint32_t c = utf8_at(s, n, st, &l1);
+    int kind = is_L(c) ? 1 : is_N(c) ? 2 : !is_WS(c) ? 3 : 0;
+    if (kind) {
+        j = st;
+        while (j < n) {
+            uint32_t d = utf8_at(s, n, j, &l1);
+            if (kind == 1 ? !is_L(d) : kind == 2 ? !is_N(d) : (is_WS(d) || is_L(d) || is_N(d))) break;
+            j += (size_t)l1;
+        }
+        return j;
+    }
+    {   /* \s+(?!\S), then \s+ */
+        size_t e = i, last_start = i; int count = 0;
+        while (e < n) {
+            uint32_t d = utf8_at(s, n, e, &l1);
+            if (!is_WS(d)) break;
+            last_start = e; e += (size_t)l1; count++;
+        }
+        if (e == n) return e;
+        if (count >= 2) return last_start;
+        return e;
+    }
 }
 
 /* ---------------------------------------------------------------- hashing */
@@ -368,6 +411,8 @@ int tok_load(Tokenizer *t, const uint8_t *data, size_t size) {
     if (p > end) return -1;
     uint32_t flags = p + 4 <= end ? rd32(&p) : 1u;   /* older files: Qwen4 rules */
     t->ignore_merges = (int)(flags & 1); t->nfc = (int)((flags >> 1) & 1); t->digits3 = (int)((flags >> 2) & 1); t->gpt4o = (int)((flags >> 3) & 1);
+    t->gpt2 = (int)((flags >> 4) & 1); t->digits1 = (int)((flags >> 5) & 1); t->llama3 = (int)((flags >> 6) & 1);
+    t->spm = (int)((flags >> 7) & 1); t->spm_prefix = (int)((flags >> 8) & 3);
 
     for (int i = 0; i < t->n_vocab; i++) {
         if (t->is_special[i] || t->tok_len[i] == 0) continue;
@@ -376,6 +421,19 @@ int tok_load(Tokenizer *t, const uint8_t *data, size_t size) {
         t->vhash[h] = i;
     }
     for (int b = 0; b < 256; b++) { uint8_t c = (uint8_t)b; t->byte_tok[b] = vocab_find(t, &c, 1); }
+    if (t->spm) {   /* the byte tokens are written "<0xXX>" in the vocabulary */
+        t->fbv = (int16_t *)malloc(sizeof(int16_t) * t->n_vocab);
+        for (int b = 0; b < 256; b++) { t->fb[b] = -1; t->fbtab[b] = (uint8_t)b; }
+        for (int i = 0; i < t->n_vocab; i++) {
+            t->fbv[i] = -1;
+            const uint8_t *q = t->tok[i];
+            if (t->tok_len[i] == 6 && q[0] == '<' && q[1] == '0' && q[2] == 'x' && q[5] == '>') {
+                int hi = q[3] <= '9' ? q[3] - '0' : q[3] - 'A' + 10, lo = q[4] <= '9' ? q[4] - '0' : q[4] - 'A' + 10;
+                if (hi >= 0 && hi < 16 && lo >= 0 && lo < 16) { t->fb[hi * 16 + lo] = i; t->fbv[i] = (int16_t)(hi * 16 + lo); }
+            }
+        }
+        t->unk = tok_special(t, "<unk>");
+    }
 
     uint32_t msize = 1; while (msize < n_merges * 2 + 2) msize <<= 1;
     t->mhash_mask = msize - 1;
@@ -403,7 +461,7 @@ int tok_load(Tokenizer *t, const uint8_t *data, size_t size) {
 }
 
 void tok_free(Tokenizer *t) {
-    free(t->tok); free(t->tok_len); free(t->is_special); free(t->vhash); free(t->mkeys); free(t->mrank);
+    free(t->tok); free(t->tok_len); free(t->is_special); free(t->vhash); free(t->mkeys); free(t->mrank); free(t->fbv);
     memset(t, 0, sizeof *t);
 }
 
@@ -421,8 +479,89 @@ int tok_special(const Tokenizer *t, const char *s) {
 
 const uint8_t *tok_bytes(const Tokenizer *t, int id, int *len) {
     if (id < 0 || id >= t->n_vocab) { *len = 0; return (const uint8_t *)""; }
+    if (t->fbv && t->fbv[id] >= 0) { *len = 1; return &t->fbtab[t->fbv[id]]; }   /* a byte token stands for its one byte */
     *len = t->tok_len[id];
     return t->tok[id];
+}
+
+/* SentencePiece-style BPE (Llama 2, TinyLlama, Mistral): the text is cut into code points (the converter stores the vocabulary's "\u2581" as a space, so
+   text and tokens use the same bytes); each code point is a token, or its bytes are <0xXX> tokens when the vocabulary has none for it; then the pair
+   with the lowest merge rank (the leftmost on a tie) is merged again and again until none is left. The whole text is one piece (no pre-tokenizer), so
+   this uses a heap and a linked list: O(n log n). */
+typedef struct { int id, next, prev; } SpmSym;
+typedef struct { int rank, left, lid, rid; } SpmItem;
+static void spm_push(SpmItem **h, int *n, int *cap, SpmItem it) {
+    if (*n == *cap) { *cap = *cap ? *cap * 2 : 256; *h = (SpmItem *)realloc(*h, sizeof(SpmItem) * (size_t)*cap); }
+    SpmItem *a = *h; int i = (*n)++;
+    while (i > 0) {
+        int p = (i - 1) / 2;
+        if (a[p].rank < it.rank || (a[p].rank == it.rank && a[p].left <= it.left)) break;
+        a[i] = a[p]; i = p;
+    }
+    a[i] = it;
+}
+static SpmItem spm_pop(SpmItem *a, int *n) {
+    SpmItem top = a[0], it = a[--(*n)];
+    int i = 0;
+    for (;;) {
+        int c = 2 * i + 1;
+        if (c >= *n) break;
+        if (c + 1 < *n && (a[c + 1].rank < a[c].rank || (a[c + 1].rank == a[c].rank && a[c + 1].left < a[c].left))) c++;
+        if (it.rank < a[c].rank || (it.rank == a[c].rank && it.left <= a[c].left)) break;
+        a[i] = a[c]; i = c;
+    }
+    if (*n > 0) a[i] = it;
+    return top;
+}
+int tok_encode_spm(const Tokenizer *t, const char *text, size_t len, int *out, int cap, int prefix) {
+    const uint8_t *s = (const uint8_t *)text;
+    SpmSym *sym = (SpmSym *)malloc(sizeof(SpmSym) * (len * 4 + 8));   /* a code point gives at most 4 byte tokens */
+    int ns = 0;
+    if (prefix == 1 || (prefix == 2 && !(len > 0 && s[0] == ' '))) {   /* the dummy space (Mistral's Metaspace adds it only when the text does not start with a space) */
+        uint8_t sp = ' '; int id = vocab_find(t, &sp, 1); if (id >= 0) { sym[ns].id = id; ns++; }
+    }
+    for (size_t i = 0; i < len;) {
+        int l = 1;
+        uint32_t c = utf8_at(s, len, i, &l);
+        (void)c;
+        if (l < 1) l = 1;
+        int id = vocab_find(t, s + i, l);
+        if (id >= 0) { sym[ns].id = id; ns++; }
+        else for (int k = 0; k < l; k++) { int b = t->fb[s[i + k]]; sym[ns].id = b >= 0 ? b : t->unk; ns++; }
+        i += (size_t)l;
+    }
+    for (int i = 0; i < ns; i++) { sym[i].next = i + 1 < ns ? i + 1 : -1; sym[i].prev = i - 1; }
+    SpmItem *heap = NULL; int hn = 0, hc = 0;
+    for (int i = 0; i + 1 < ns; i++) {
+        int res, r = merge_find(t, sym[i].id, sym[i + 1].id, &res);
+        if (r >= 0) spm_push(&heap, &hn, &hc, (SpmItem){r, i, sym[i].id, sym[i + 1].id});
+    }
+    while (hn > 0) {
+        SpmItem it = spm_pop(heap, &hn);
+        int l = it.left, r = sym[l].next;
+        if (sym[l].id != it.lid || r < 0 || sym[r].id != it.rid) continue;   /* stale */
+        int res, rk = merge_find(t, it.lid, it.rid, &res);
+        if (rk < 0) continue;
+        sym[l].id = res; sym[l].next = sym[r].next; sym[r].id = -1;
+        if (sym[l].next >= 0) sym[sym[l].next].prev = l;
+        if (sym[l].next >= 0) {   /* the new pairs to the right and to the left */
+            int nx = sym[l].next, r2, k2 = merge_find(t, sym[l].id, sym[nx].id, &r2);
+            if (k2 >= 0) spm_push(&heap, &hn, &hc, (SpmItem){k2, l, sym[l].id, sym[nx].id});
+        }
+        if (sym[l].prev >= 0) {
+            int p = sym[l].prev, r3, k3 = merge_find(t, sym[p].id, sym[l].id, &r3);
+            if (k3 >= 0) spm_push(&heap, &hn, &hc, (SpmItem){k3, p, sym[p].id, sym[l].id});
+        }
+    }
+    free(heap);
+    int n = 0;
+    for (int i = 0; i >= 0 && ns > 0; i = sym[i].next) {
+        if (n >= cap) { free(sym); return -1; }
+        out[n++] = sym[i].id;
+        if (sym[i].next < 0) break;
+    }
+    free(sym);
+    return n;
 }
 
 /* BPE on one piece */
@@ -450,22 +589,25 @@ static int bpe_piece(const Tokenizer *t, const uint8_t *s, int n, int *out, int 
 }
 
 int tok_encode(const Tokenizer *t, const char *text, size_t len, int *out, int cap) {
+    if (t->spm) return tok_encode_spm(t, text, len, out, cap, t->spm_prefix);
     size_t nlen = 0;
     char *norm = t->nfc ? nfc((const uint8_t *)text, len, &nlen) : NULL;
     const uint8_t *s = norm ? (const uint8_t *)norm : (const uint8_t *)text;
     if (norm) len = nlen;
     size_t i = 0;
     int count = 0;
-    g_marks = !t->digits3;
+    g_marks = !(t->digits3 || t->llama3);
+    g_ngroup = t->llama3 ? 3 : 1;
     while (i < len) {
         size_t seg = len;   /* MiniCPM5: numbers are cut out first (groups of up to 3 digits) and the */
-        if (t->digits3) {   /* rules below then run on the text between them as if it ended there    */
+        int dg = t->digits1 ? 1 : t->digits3 ? 3 : 0;   /* rules below then run on the text between them as if it ended there    */
+        if (dg) {
             int l;
             for (size_t q = i; q < len; q += (size_t)l)
                 if (is_N(utf8_at(s, len, q, &l))) { seg = q; break; }
             if (seg == i) {
                 size_t e = i;
-                for (int d = 0; d < 3 && e < len; d++) { if (!is_N(utf8_at(s, len, e, &l))) break; e += (size_t)l; }
+                for (int d = 0; d < dg && e < len; d++) { if (!is_N(utf8_at(s, len, e, &l))) break; e += (size_t)l; }
                 int k = bpe_piece(t, s + i, (int)(e - i), out + count, cap - count);
                 if (k < 0) { free(norm); return -1; }
                 count += k; i = e;
@@ -473,7 +615,7 @@ int tok_encode(const Tokenizer *t, const char *text, size_t len, int *out, int c
             }
         }
         while (i < seg) {
-            size_t e = t->gpt4o ? next_piece_g4(s, seg, i) : next_piece(s, seg, i);
+            size_t e = t->gpt4o ? next_piece_g4(s, seg, i) : t->gpt2 ? next_piece_gpt2(s, seg, i) : next_piece(s, seg, i);
             int k = bpe_piece(t, s + i, (int)(e - i), out + count, cap - count);
             if (k < 0) { free(norm); return -1; }
             count += k;

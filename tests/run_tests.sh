@@ -208,6 +208,11 @@ cvec_check minicpm5
 "$PY" tests/test_tokenizer.py "$EXE" "$W/minicpm5.vklm" "$W/minicpm5_tokenizer.json"
 "$PY" tests/test_chat_template.py "$EXE" "$W/minicpm5.vklm" "$W/minicpm5_tokenizer.json" "$W/minicpm5_chat_template.jinja"
 
+echo "== 5e. Llama-style models (LlamaForCausalLM: MiniCPM5-1B / 2B, Llama 3.x, SmolLM2): RoPE tables and tiny models vs the official code, CPU and GPU"
+"$PY" tests/test_llama.py "$EXE" "$W/minicpm5_tokenizer.json" --work "$W/llama"   # includes sliding window (mistral_swa) and rope dynamic / longrope
+# The next checks need real model folders (tokenizer + chat template), so they run when LLAMA_HF (a Llama-style HF folder) is set:
+#   python tests/make_tiny_model.py llama OUT --like HF_DIR ; tests/test_llama_chat.py, test_tools_llama.py, test_draft_lm.py, test_server_draft.py (see docs/FULL_GUIDE.md)
+
 echo "== 5b. tools (MCP servers, commands, the call filter, the chat template)"
 gcc -O2 -std=c11 -Isrc/third_party tests/fake_mcp.c src/third_party/cJSON.c -lm -o "$W/fake_mcp"
 gcc -O2 -std=c11 -Isrc -Isrc/third_party tests/test_tools.c src/tools.c src/platform.c src/third_party/cJSON.c \

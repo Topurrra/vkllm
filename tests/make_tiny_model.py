@@ -8,8 +8,16 @@ Variants (same architecture as the real models, only the sizes are smaller):
   qwen35moe  Qwen3.5-35B-A3B: DeltaNet + gated attention, MoE with a shared expert
   minicpm5   MiniCPM5-15B-A2.5B: plain gated attention (no q/k norm), a dense first layer, then MoE with
              sigmoid expert scores chosen with a bias and an ungated shared expert (no MTP layer)
+  llama      LlamaForCausalLM (MiniCPM5-1B / 2B, Llama 3.x, Mistral ...): plain GQA attention with RoPE (decoupled head size), dense SwiGLU
+  llama_l3   Llama with tied embeddings, attention + MLP biases and Llama-3 rope_scaling (factor 8; the prompt is longer than the original window)
+  llama_yarn Llama with YaRN rope_scaling (its attention factor changes the scores)
+  llama_dyn  Llama with dynamic (NTK) rope scaling, llama_long: longrope with short / long factors (run with -c = the prompt length)
+  mistral_swa  Mistral with sliding-window attention in every layer (window 16, prompt of 45 words)
 
-usage: python make_tiny_model.py VARIANT OUT_DIR
+usage: python make_tiny_model.py VARIANT OUT_DIR [--like HF_DIR]
+
+--like (llama variants): a tiny model with the vocabulary size, special-token ids, tokenizer files and chat template of a real model folder, for
+tests of that model's tokenizer and chat prompts (no reference scores are written; the model itself is random).
 """
 import json, os, sys
 import torch
@@ -17,6 +25,9 @@ from safetensors.torch import save_file
 from transformers.modeling_layers import MtpModel
 
 variant, out = sys.argv[1], sys.argv[2]
+like = sys.argv[sys.argv.index("--like") + 1] if "--like" in sys.argv else None
+like_cfg = json.load(open(os.path.join(like, "config.json"), encoding="utf-8")) if like else {}
+VOCAB = like_cfg.get("vocab_size", 512)
 os.makedirs(out, exist_ok=True)
 torch.manual_seed(0)
 
@@ -65,12 +76,41 @@ elif variant == "minicpm5":
                             routed_scaling_factor=3.66, rope_parameters={"rope_type": "default", "rope_theta": 5000000.0},
                             eos_token_id=1, bos_token_id=0, pad_token_id=1, tie_word_embeddings=False,
                             first_k_dense_replace=1)
+elif variant.startswith("mistral"):
+    from transformers import MistralConfig
+    from transformers.models.mistral.modeling_mistral import MistralForCausalLM as model_cls
+    cfg = MistralConfig(vocab_size=VOCAB, hidden_size=128, intermediate_size=256, num_hidden_layers=4, num_attention_heads=4,
+                        num_key_value_heads=2, head_dim=64, max_position_embeddings=4096, sliding_window=16,
+                        rope_parameters={"rope_type": "default", "rope_theta": 10000.0}, eos_token_id=2, bos_token_id=1, pad_token_id=0)
+elif variant.startswith("llama"):
+    from transformers import LlamaConfig
+    from transformers.models.llama.modeling_llama import LlamaForCausalLM as model_cls
+    rp = {"rope_type": "default", "rope_theta": 500000.0}
+    extra = {}
+    if variant == "llama_l3":
+        rp = {"rope_type": "llama3", "rope_theta": 10000.0, "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0,
+              "original_max_position_embeddings": 32}
+        extra = dict(tie_word_embeddings=True, attention_bias=True, mlp_bias=True)
+    elif variant == "llama_dyn":
+        rp = {"rope_type": "dynamic", "rope_theta": 10000.0, "factor": 4.0}
+    elif variant == "llama_long":
+        g = torch.Generator().manual_seed(5)
+        rp = {"rope_type": "longrope", "rope_theta": 10000.0, "original_max_position_embeddings": 32,
+              "short_factor": (1 + torch.rand(32, generator=g)).tolist(), "long_factor": (1 + 6 * torch.rand(32, generator=g)).tolist()}
+    elif variant == "llama_yarn":
+        rp = {"rope_type": "yarn", "rope_theta": 10000.0, "factor": 4.0, "original_max_position_embeddings": 32}
+    if like and like_cfg.get("tie_word_embeddings"):
+        extra["tie_word_embeddings"] = True
+    cfg = LlamaConfig(vocab_size=VOCAB, hidden_size=128, intermediate_size=256, num_hidden_layers=4, num_attention_heads=4,
+                      num_key_value_heads=2, head_dim=64, max_position_embeddings=128 if variant in ("llama_yarn", "llama_long") else 32 if variant == "llama_dyn" else 4096,
+                      rope_parameters=rp, eos_token_id=like_cfg.get("eos_token_id", 1), bos_token_id=like_cfg.get("bos_token_id", 0),
+                      pad_token_id=like_cfg.get("pad_token_id") or 1, **extra)
 else:
     sys.exit("unknown variant " + variant)
 
 cfg._attn_implementation = "eager"
 model = model_cls(cfg).float().eval()
-mtp = MtpModel(model, 1).float().eval() if variant != "minicpm5" else None
+mtp = MtpModel(model, 1).float().eval() if variant != "minicpm5" and not variant.startswith(("llama", "mistral")) else None
 
 
 def randomize(module):
@@ -81,6 +121,8 @@ def randomize(module):
                 continue
             if "A_log" in name:
                 p.copy_(torch.empty_like(p).uniform_(0.01, 4).log())
+            elif name.endswith(".bias"):
+                p.copy_(torch.randn_like(p) * 0.5)
             elif "norm" in name:
                 p.copy_(torch.randn_like(p) * 0.2 + (1.0 if "linear_attn.norm" in name else 0.0))
             elif "ngram_embedding" in name or "embed_tokens" in name:
@@ -120,6 +162,14 @@ for k, v in (mtp.layers.state_dict().items() if mtp is not None else []):
     tensors[name] = v.contiguous()
 if tensors:
     save_file(tensors, os.path.join(out, "mtp.safetensors"))
+
+if like:   # the real model's tokenizer files, no reference scores
+    import shutil
+    for fn in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "special_tokens_map.json"):
+        if os.path.exists(os.path.join(like, fn)):
+            shutil.copy(os.path.join(like, fn), os.path.join(out, fn))
+    print("saved", out, "(like %s, vocabulary %d)" % (like, VOCAB))
+    sys.exit(0)
 
 # A prompt with an end-of-text token in the middle (exercises the n-gram segment logic)
 # and long enough (45 tokens) that the sparse QSA indexer really drops tokens (budget = 8).

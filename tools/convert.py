@@ -1,6 +1,7 @@
 """Convert official Qwen weights (Hugging Face safetensors) into one .vklm file for the
 vkllm engine. Supported: Qwen4-35B-A3B, and the smaller Qwen3.5 / Qwen3.6 models
-(Qwen3.5-0.8B, -2B, -4B, -9B, -27B, -35B-A3B, Qwen3.6-27B, -35B-A3B).
+(Qwen3.5-0.8B, -2B, -4B, -9B, -27B, -35B-A3B, Qwen3.6-27B, -35B-A3B), MiniCPM5 and
+Llama-style models (LlamaForCausalLM: MiniCPM5-1B / 2B, Llama 3.x, SmolLM2).
 
 Two ways to use it:
 
@@ -37,6 +38,13 @@ automatically (--jev auto|on|off). The System 1 LoRA in adapter/ is merged into 
 slot layout and per-kind temperatures (calibration.json) are stored as extra "jev.*" tensors that older engines ignore:
        python convert.py --hf-dir C:\\models\\JEV-9B --dense q4 jev-9b-q4.vklm
 Run it with: vkllm -m jev-9b-q4.vklm --decide questions.json
+
+LlamaForCausalLM models ("model_type": "llama": MiniCPM5-1B / 2B, Llama 3.x, SmolLM2, ...; also "mistral" with a byte-level tokenizer) are plain dense
+decoders and convert like the Qwen3.5 dense models (--dense q8|q4|f32; tied embeddings, q/k/v/o and MLP biases and the Llama-3 / linear / YaRN
+rope_scaling of the config are handled; the scaled RoPE table is stored as a "rope.inv_freq" tensor). The chat template is detected (ChatML or
+Llama-3 headers) and stored; SentencePiece tokenizers (Llama 2, Mistral 7B) and sliding-window attention are not supported:
+       python convert.py --download openbmb/MiniCPM5-1B minicpm5-1b.vklm --dense q8
+       python convert.py --download meta-llama/Llama-3.2-3B-Instruct llama-3.2-3b.vklm --dense q4
 
 Inkling-2-Mini (looped MoE, "inkling2_loop") comes as a llama.cpp GGUF (e.g. the abliterated
 OBLITERATUS/Inkling-2-Mini-OBLITERATED IQ4_NL file). Convert it with --gguf: the weights are dequantized and
@@ -244,10 +252,97 @@ def engram_rows(t, ple_index=0):
     return (total + div - 1) // div * div
 
 
+LLAMA_TYPES = ("llama", "mistral")   # LlamaForCausalLM-style dense decoders: MiniCPM5-1B / 2B, Llama 3.x, Mistral (v0.3 / Nemo), SmolLM ...
+
+
+def is_llama(cfg):
+    t = cfg.get("text_config", cfg)
+    return t.get("model_type", cfg.get("model_type")) in LLAMA_TYPES and "linear_num_key_heads" not in t
+
+
+def rope_table(t, rot, theta):
+    """RoPE scaling as transformers computes it (modeling_rope_utils): None for plain RoPE, else (inv_freq[rot / 2] as float32,
+    attention-score multiplier). The multiplier is YaRN's attention factor squared: transformers scales cos and sin of both q and
+    k by it, which scales every q.k by its square."""
+    rs = t.get("rope_parameters") or t.get("rope_scaling") or {}
+    typ = rs.get("rope_type") or rs.get("type") or "default"
+    if typ == "default":
+        return None
+    dim = rot
+    pos_freqs = theta ** (np.arange(0, dim, 2, dtype=np.float64) / dim)
+    inv = 1.0 / pos_freqs
+    mul = 1.0
+    if typ == "linear":
+        inv = inv / float(rs["factor"])
+    elif typ == "llama3":
+        factor, lo, hi = float(rs["factor"]), float(rs.get("low_freq_factor", 1.0)), float(rs.get("high_freq_factor", 4.0))
+        old = float(rs.get("original_max_position_embeddings", 8192))
+        wavelen = 2 * math.pi / inv
+        out = np.where(wavelen > old / lo, inv / factor, inv)
+        smooth = (old / wavelen - lo) / (hi - lo)
+        smoothed = (1 - smooth) * out / factor + smooth * out
+        medium = ~(wavelen < old / hi) & ~(wavelen > old / lo)
+        inv = np.where(medium, smoothed, out)
+    elif typ == "yarn":
+        factor = float(rs["factor"])
+        maxpos = float(t.get("max_position_embeddings", 2048))
+        old = float(rs.get("original_max_position_embeddings") or maxpos)   # (the explicit factor is used as it is, like transformers 5)
+        get_mscale = lambda s, m=1.0: 1.0 if s <= 1 else 0.1 * m * math.log(s) + 1.0
+        af = rs.get("attention_factor")
+        if af is None:
+            ms, msa = rs.get("mscale"), rs.get("mscale_all_dim")
+            af = get_mscale(factor, ms) / get_mscale(factor, msa) if ms and msa else get_mscale(factor)
+        bf, bs = float(rs.get("beta_fast") or 32), float(rs.get("beta_slow") or 1)
+        corr = lambda n: (dim * math.log(old / (n * 2 * math.pi))) / (2 * math.log(theta))
+        low, high = corr(bf), corr(bs)
+        if rs.get("truncate", True):
+            low, high = math.floor(low), math.ceil(high)
+        low, high = max(low, 0), min(high, dim - 1)
+        if low == high:
+            high += 0.001
+        ramp = np.clip((np.arange(dim // 2, dtype=np.float64) - low) / (high - low), 0, 1)
+        ext = 1 - ramp
+        inv = (1.0 / (factor * pos_freqs)) * (1 - ext) + (1.0 / pos_freqs) * ext
+        mul = float(af) ** 2
+    elif typ in ("dynamic", "longrope"):
+        return None   # length dependent: see rope_extra
+    else:
+        sys.exit("error: rope_scaling type %r is not supported (default, linear, llama3, yarn, dynamic and longrope are)" % typ)
+    return inv.astype(np.float32), mul
+
+
+def rope_extra(t, rot, theta):
+    """The length-dependent RoPE types as transformers has them (the table changes with the sequence length of a forward pass):
+    "dynamic" (NTK-aware: a bigger base once the sequence is longer than max_position_embeddings) -> ("rope.dyn", [factor, max positions]),
+    "longrope" (Phi-3 style: short or long per-frequency factors, the long ones past original_max_position_embeddings, and an attention factor)
+    -> ("rope.long", [original max positions, score multiplier, short factors..., long factors...]). The engine picks by its context setting."""
+    rs = t.get("rope_parameters") or t.get("rope_scaling") or {}
+    typ = rs.get("rope_type") or rs.get("type") or "default"
+    maxpos = float(t.get("max_position_embeddings", 2048))
+    if typ == "dynamic":
+        return "rope.dyn", np.array([float(rs["factor"]), maxpos], np.float32)
+    if typ == "longrope":
+        orig = rs.get("original_max_position_embeddings") or t.get("original_max_position_embeddings")
+        if orig:
+            factor = maxpos / float(orig)
+        else:
+            orig, factor = maxpos, float(rs.get("factor", 1.0))
+        af = rs.get("attention_factor")
+        if af is None:
+            af = 1.0 if factor <= 1 else math.sqrt(1 + math.log(factor) / math.log(float(orig)))
+        sf, lf = rs["short_factor"], rs["long_factor"]
+        if len(sf) != rot // 2 or len(lf) != rot // 2:
+            sys.exit("error: longrope short_factor / long_factor must have %d values" % (rot // 2))
+        return "rope.long", np.array([float(orig), float(af) ** 2] + list(map(float, sf)) + list(map(float, lf)), np.float32)
+    return None
+
+
 def build_cfg(cfg):
     t = cfg.get("text_config", cfg)
     g = lambda k, d=0: t.get(k, d) if t.get(k) is not None else d
     rp = t.get("rope_parameters") or {}
+    hd = t.get("head_dim") or t["hidden_size"] // t["num_attention_heads"]
+    llama = is_llama(cfg)
     prf = rp.get("partial_rotary_factor", t.get("partial_rotary_factor", 1.0))
     ple_ids = t.get("ple_layer_ids") or []
     if len(ple_ids) > 1:
@@ -267,8 +362,8 @@ def build_cfg(cfg):
     vc = cfg.get("vision_config") or {}
     vrp = vc.get("rope_parameters") or {}
     vals = [
-        t["hidden_size"], t["num_hidden_layers"], t["vocab_size"], t["num_attention_heads"], t["num_key_value_heads"],
-        t["head_dim"], int(t["head_dim"] * prf),
+        t["hidden_size"], t["num_hidden_layers"], t["vocab_size"], t["num_attention_heads"], t.get("num_key_value_heads") or t["num_attention_heads"],
+        hd, int(hd * prf),
         g("linear_num_key_heads"), g("linear_num_value_heads"), g("linear_key_head_dim"), g("linear_value_head_dim"),
         g("linear_conv_kernel_dim"),
         experts, g("num_experts_per_tok") if experts else 0, g("moe_intermediate_size") if experts else 0,
@@ -278,10 +373,10 @@ def build_cfg(cfg):
         g("heads_per_ngram", 8), g("ple_conv_kernel_size", 4), eos if eos is not None else 0,
         g("indexer_n_heads"), g("indexer_head_dim"), g("indexer_budget"), g("indexer_compress_ratio"),
         1 if gate == "sigmoid" else 0, 1 if t.get("norm_topk_prob", True) else 0,
-        g("intermediate_size") if (minicpm or not experts) else 0,   # MiniCPM5: its first layer is dense
+        g("intermediate_size") if (minicpm or llama or not experts) else 0,   # MiniCPM5: its first layer is dense
         sec[0], sec[1], sec[2],
         0,                                      # MTP layers: filled in when the tensors are found
-        2 if minicpm else 0 if "qwen4" in mt else 1,
+        4 if llama else 2 if minicpm else 0 if "qwen4" in mt else 1,
         cfg.get("image_token_id") or 0, cfg.get("vision_start_token_id") or 0, cfg.get("vision_end_token_id") or 0,
         0, vc.get("hidden_size", 0), vc.get("num_heads", 0), vc.get("intermediate_size", 0), vc.get("patch_size", 0),
         vc.get("temporal_patch_size", 0), vc.get("spatial_merge_size", 0), vc.get("num_position_embeddings", 0),
@@ -295,7 +390,12 @@ def build_cfg(cfg):
         sys.exit("unsupported vision activation " + vc.get("hidden_act"))
     lt = [1 if x in ("full_attention", "indexed_attention") else 0
           for x in (t.get("layer_types") or ["full_attention"] * t["num_hidden_layers"])]
-    return t, vals, lt, float(t.get("rms_norm_eps", 1e-6)), float(rp.get("rope_theta", t.get("rope_theta", 1e7)))
+    if llama:   # Mistral's sliding-window attention (v0.1: 4096): every layer sees only the last sliding_window positions (layer type 2, window in C_WINDOW).
+        sw = t.get("sliding_window") if t.get("model_type", cfg.get("model_type")) == "mistral" else None   # like transformers: the "llama" model ignores it
+        lt = [2 if sw else 1] * t["num_hidden_layers"]
+    rs = rp or t.get("rope_scaling") or {}
+    theta = float(rs.get("rope_theta", t.get("rope_theta", 10000.0 if llama else 1e7)))
+    return t, vals, lt, float(t.get("rms_norm_eps", 1e-6)), theta
 
 
 # ----------------------------------------------------------------------------- tokenizer
@@ -309,8 +409,65 @@ def bytes_to_unicode():
     return dict(zip(bs, map(chr, cs)))
 
 
+def gpt2_rules(tj):
+    """ByteLevel pre-tokenizer with its built-in GPT-2 regex (no Split step with an explicit pattern)."""
+    pre = tj.get("pre_tokenizer") or {}
+    steps = (pre.get("pretokenizers") or []) if pre.get("type") == "Sequence" else [pre]
+    if any(s.get("type") == "Split" for s in steps):
+        return False
+    return any(s.get("type") == "ByteLevel" and s.get("use_regex", True) for s in steps)
+
+
+def spm_kind(tj):
+    """SentencePiece-style BPE (Llama 2, TinyLlama, Mistral): returns None, or the dummy-space rule: 1 = a space in front of every text
+    (a Prepend normalizer: Llama 2), 2 = only in front of the first text of a prompt (Metaspace, prepend_scheme first: Mistral v0.3), 3 = no dummy space."""
+    mdl = tj.get("model") or {}
+    pre, norm = json.dumps(tj.get("pre_tokenizer") or {}), json.dumps(tj.get("normalizer") or {})
+    if mdl.get("type", "BPE") != "BPE" or not (mdl.get("byte_fallback") or "Metaspace" in pre or "\u2581" in norm):
+        return None
+    if "Metaspace" in pre:
+        scheme = (tj.get("pre_tokenizer") or {}).get("prepend_scheme", "always")
+        if "Sequence" in pre and "Metaspace" in pre:
+            for s in (tj["pre_tokenizer"].get("pretokenizers") or []):
+                if s.get("type") == "Metaspace":
+                    scheme = s.get("prepend_scheme", "always")
+        return {"always": 1, "first": 2, "never": 3}.get(scheme, 1)
+    return 1 if '"Prepend"' in norm else 3
+
+
+def spm_blob(tj):
+    """The tokenizer section for a SentencePiece-style BPE: tokens as UTF-8 bytes with the vocabulary's "\u2581" written as a space (so text and
+    tokens share bytes), <0xXX> byte tokens kept as written (the engine finds them by name), merges as pairs of ids."""
+    vocab = tj["model"]["vocab"]
+    added = tj.get("added_tokens", [])
+    n = max(max(vocab.values()), max([a["id"] for a in added] or [0])) + 1
+    toks = [b""] * n
+    for s, i in vocab.items():
+        toks[i] = s.encode("utf-8") if re.fullmatch(r"<0x[0-9A-F]{2}>", s) else s.replace("\u2581", " ").encode("utf-8")
+    special = []
+    for a in added:
+        toks[a["id"]] = a["content"].encode("utf-8")
+        if a.get("special", True):
+            special.append(a["id"])
+    out = [struct.pack("<I", n)]
+    for b in toks:
+        out.append(struct.pack("<H", len(b)) + b)
+    pairs = []
+    for mg in tj["model"]["merges"]:
+        a, b = mg.split(" ", 1) if isinstance(mg, str) else mg
+        pairs.append(struct.pack("<II", vocab[a], vocab[b]))
+    out.append(struct.pack("<I", len(pairs)))
+    out += pairs
+    out.append(struct.pack("<I", len(special)))
+    out += [struct.pack("<I", i) for i in special]
+    out.append(struct.pack("<I", 128 | (spm_kind(tj) % 4) << 8 if spm_kind(tj) != 3 else 128))
+    return b"".join(out)
+
+
 def tokenizer_blob(path):
     tj = json.load(open(path, encoding="utf-8"))
+    if spm_kind(tj) is not None:
+        return spm_blob(tj)
     dec = {v: k for k, v in bytes_to_unicode().items()}
     vocab = tj["model"]["vocab"]
     added = tj.get("added_tokens", [])
@@ -339,8 +496,15 @@ def tokenizer_blob(path):
     nfc = norm.get("type") == "NFC" or any(x.get("type") == "NFC" for x in norm.get("normalizers", []))
     # MiniCPM5: numbers are first cut into groups of up to 3 digits, and letters do not take marks
     pre = json.dumps(tj.get("pre_tokenizer") or {})
-    digits3 = "\\p{N}{1,3}" in pre
+    steps = (tj.get("pre_tokenizer") or {}).get("pretokenizers") or []
+    first = ((steps[0].get("pattern") or {}).get("Regex") if steps and steps[0].get("type") == "Split" else "") or ""
+    digits3 = first == "\\p{N}{1,3}"                              # MiniCPM5: a digit splitter first, then the word rules
+    llama3 = not digits3 and "\\p{N}{1,3}" in pre              # Llama 3: one regex that has the numbers in it
     flags = (1 if tj["model"].get("ignore_merges") else 0) | (2 if nfc else 0) | (4 if digits3 else 0)
+    if gpt2_rules(tj):   # GPT-2 regex (SmolLM, ...), every digit on its own if a Digits(individual_digits) step comes first
+        flags |= 16 | (32 if '"individual_digits": true' in pre else 0)
+    if llama3:
+        flags |= 64
     out.append(struct.pack("<I", flags))
     return b"".join(out)
 
@@ -489,6 +653,14 @@ class Converter:
             self.e_rows = 0; n_eb = 0
         self.w = Writer(args.out, n_eb)
         self.engram_done = 0
+        self.tok_path = tok_path
+        self.default_system = None
+        if is_llama(cfg):
+            llama_tokenizer_check(tok_path)
+            self.rope = rope_table(self.t, self.vals[6], self.theta)
+            self.rope_extra = rope_extra(self.t, self.vals[6], self.theta)
+        else:
+            self.rope = self.rope_extra = None
         self.tok = tokenizer_blob(tok_path)
         self.pending = {}  # per-expert tensors waiting to be fused (layer -> dict)
         self.seen = set()
@@ -571,6 +743,8 @@ class Converter:
         self.seen.add(name)
 
     def skip(self, name):
+        if name.endswith("rotary_emb.inv_freq"):   # old Llama checkpoints store the table; the engine computes it
+            return True
         if name.startswith("visual."):
             return self.args.no_vision or not self.vals[39]
         if name.startswith("mtp."):
@@ -642,8 +816,8 @@ class Converter:
             lora_check(name, self.lora[name], x.shape)
             x = x + lora_delta(self.lora[name])
             self.lora_used.add(name)
-        if self.vals[35] == 2 and (name.endswith("layernorm.weight") or name == "norm.weight"):
-            x = x - 1.0   # MiniCPM5 norms multiply by w; the engine multiplies by 1 + w (Qwen)
+        if self.vals[35] in (2, 4) and (name.endswith("layernorm.weight") or name == "norm.weight"):
+            x = x - 1.0   # MiniCPM5 / Llama norms multiply by w; the engine multiplies by 1 + w (Qwen)
         if x.ndim > 2 and name.startswith("visual."):
             # the patch embedding is a Conv3d with stride = kernel: really a matrix over
             # the flattened (channel, time, row, column) patch
@@ -687,6 +861,14 @@ class Converter:
         if self.ple_layer >= 0:
             self.w.dir.append(("layers.%d.ple.engram.weight" % self.ple_layer, self.engram_q, (self.e_rows, self.e_dim),
                                self.w.engram_off, self.e_rows * self.e_rb))
+        if self.default_system:   # the chat template's own system prompt: one byte per i64
+            b = np.frombuffer(self.default_system.encode("utf-8"), np.uint8).astype(np.int64)
+            self.w.add("chat.default_system", T_I64, b.shape, b.tobytes())
+        if self.rope_extra is not None:   # RoPE types that depend on the sequence length
+            self.w.add(self.rope_extra[0], T_F32, self.rope_extra[1].shape, self.rope_extra[1].tobytes())
+        if self.rope is not None:   # scaled RoPE: the table itself (+ the attention-score multiplier as its last value)
+            tab = np.concatenate([self.rope[0], np.array([self.rope[1]], np.float32)]).astype(np.float32)
+            self.w.add("rope.inv_freq", T_F32, tab.shape, tab.tobytes())
         self.w.finish(self.vals, self.lt, self.eps, self.theta, self.tok)
 
 
@@ -762,7 +944,7 @@ def mtp_tensors(src, tmp_dir):
 
 def add_mtp(conv, args):
     """--mtp-from: the MTP layer from the original model when the converted one has none."""
-    if args.no_mtp or conv.vals[35] == 2:   # MiniCPM5 has no such layer
+    if args.no_mtp or conv.vals[35] in (2, 4):   # MiniCPM5 and Llama models have no such layer
         return
     if conv.has_mtp:
         if args.mtp_from:
@@ -894,6 +1076,20 @@ def thinking_default(template):
     return 1
 
 
+def set_chat(conv, cfg, template):
+    """Chat settings of the file; returns the thinking default for slot 49."""
+    if not is_llama(cfg):
+        return thinking_default(template)
+    flags, bos = llama_chat(cfg, template, conv.tok_path)
+    while len(conv.vals) < 64:
+        conv.vals.append(0)
+    conv.vals[55], conv.vals[56] = flags, bos   # C_CHAT, C_BOS
+    if 2 in conv.lt:
+        conv.vals[60] = int(conv.t["sliding_window"])   # C_WINDOW
+    conv.default_system = default_system(template) if not flags & 1 else None
+    return 0
+
+
 def read_template(get):
     for fn in ("chat_template.jinja", "tokenizer_config.json"):
         try:
@@ -934,16 +1130,100 @@ def get_retry(get, fn, tries=6):
             time.sleep(min(60, 5 * 2 ** (attempt - 1)))
 
 
+def default_system(template):
+    """The system prompt some ChatML templates add when the conversation has none (SmolLM2:
+    {% if loop.first and messages[0]['role'] != 'system' %}{{ '<|im_start|>system\nYou are ...<|im_end|>\n' }}{% endif %}), or None."""
+    m = re.search(r"messages\[0\]\['role'\] != 'system' ?%\}\{\{ ?'<\|im_start\|>system(?:\\n|\n)(.*?)<\|im_end\|>(?:\\n|\n)' ?\}\}", template)   # the \n may be an escape or a real newline
+    return m.group(1).replace("\\n", "\n") if m else None
+
+
+def chat_kind(template):
+    """The [INST] / Zephyr templates of the SentencePiece-style models: 1 Mistral v0.3 ([INST] question[/INST] answer</s>), 2 Mistral v0.1 / v0.2
+    ([INST] question [/INST]answer</s>), 3 Llama 2 (<s>[INST] <<SYS>> ... question [/INST] answer </s>), 4 Zephyr (TinyLlama: <|user|> ... </s>), else 0."""
+    if "<<SYS>>" in template:
+        return 3
+    if "[INST]" in template:
+        return 2 if ("' [/INST]" in template or '" [/INST]' in template) else 1
+    if "<|user|>" in template and "<|assistant|>" in template and "eos_token" in template:
+        return 4
+    return 0
+
+
+def llama_chat(cfg, template, tok_path=None):
+    """Chat template -> (C_CHAT flags, C_BOS id) for a LlamaForCausalLM-style model (see model.h). Without a template (a base model) the
+    chat words are not used and only --raw works."""
+    t = cfg.get("text_config", cfg)
+    flags = 0
+    kind = chat_kind(template)
+    if kind:   # the [INST] / Zephyr family: style 3, the kind in bits 8..
+        flags |= 3 | kind << 8
+    elif "<|start_header_id|>" in template:
+        flags |= 1
+    elif not template or "<|im_start|>" not in template:
+        flags |= 2   # no chat: --raw only
+        print("warning: %s; vkllm writes only ChatML (<|im_start|>) and Llama-3 (<|start_header_id|>) prompts, so this model works with --raw only"
+              % ("the model has no chat template (a base model?)" if not template else "its chat template is not ChatML or Llama-3"), flush=True)
+    if "bos_token" in template:
+        flags |= 4
+    if "enable_thinking" in template:
+        flags |= 8
+    if "Cutting Knowledge Date" in template:
+        flags |= 16
+    if "strftime_now" in template:
+        flags |= 32
+    if '<function name="' in template and "<tool_response>" in template:   # MiniCPM5's tool format
+        flags |= 128
+    if "Given the following functions" in template and "tojson(indent=4)" in template:   # Llama 3.1+'s tool format
+        flags |= 256
+    bos = t.get("bos_token_id", cfg.get("bos_token_id"))
+    bos = bos if isinstance(bos, int) else -1
+    if tok_path and bos >= 0:   # does the tokenizer put BOS in front of every text? (a TemplateProcessing post-processor starting with it)
+        pp = json.load(open(tok_path, encoding="utf-8")).get("post_processor") or {}
+        for p in (pp.get("processors") or []) if pp.get("type") == "Sequence" else [pp]:
+            single = p.get("single") or []
+            if p.get("type") == "TemplateProcessing" and single and "SpecialToken" in single[0]:
+                ids = (p.get("special_tokens") or {}).get(single[0]["SpecialToken"]["id"], {}).get("ids") or []
+                if ids and ids[0] == bos:
+                    flags |= 64
+    return flags, bos
+
+
+def llama_tokenizer_check(path):
+    """The engine's byte-level BPE tokenizer has these pre-tokenizer rules: Qwen, MiniCPM5 / Llama-3 (numbers in groups of up to 3) and
+    GPT-4o. Anything else would tokenize wrongly without any error, so stop here."""
+    tj = json.load(open(path, encoding="utf-8"))
+    pre = json.dumps(tj.get("pre_tokenizer") or {}).replace("\\\\", "\\")   # the regexes with single backslashes
+    dec = json.dumps(tj.get("decoder") or {})
+    mdl = tj.get("model") or {}
+    if spm_kind(tj) is not None:   # SentencePiece-style BPE (Llama 2, TinyLlama, Mistral 7B)
+        return
+    if mdl.get("type", "BPE") != "BPE":
+        sys.exit("error: this model's tokenizer is a %s model (Gemma, T5, ...), not BPE; vkllm has byte-level and SentencePiece-style BPE." % mdl.get("type"))
+    if "ByteLevel" not in pre:
+        sys.exit("error: unsupported tokenizer (its pre-tokenizer is not byte-level BPE)")
+    if "\\p{N}{1,3}" not in pre and "\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]" not in pre and not gpt2_rules(tj):
+        sys.exit("error: this tokenizer's pre-tokenizer rules are not implemented: it would split text differently from the original. "
+                 "Supported: the Llama-3 / MiniCPM5 rules, the Qwen rules and the GPT-2 rules (SmolLM).")
+
+
 def check_architecture(cfg, name):
     """Stop with a clear message before anything big is downloaded: the engine only has
     code for Qwen models that mix attention and Gated DeltaNet layers, and for MiniCPM5."""
     t = cfg.get("text_config", cfg)
     if "linear_num_key_heads" in t:
         return
+    if is_llama(cfg):   # LlamaForCausalLM: MiniCPM5-1B / 2B, Llama 3.x, Mistral, SmolLM, ...
+        rs = t.get("rope_parameters") or t.get("rope_scaling") or {}
+        typ = rs.get("rope_type") or rs.get("type") or "default"
+        if typ not in ("default", "linear", "llama3", "yarn", "dynamic", "longrope"):
+            sys.exit("error: %s uses rope_scaling %r, which is not supported (default, linear, llama3, yarn, dynamic and longrope are)" % (name, typ))
+        if t.get("head_dim") and t["head_dim"] % 2:
+            sys.exit("error: odd head size")
+        return
     if "minicpm5" in cfg.get("model_type", "") + t.get("model_type", ""):   # MiniCPM5-15B-A2.5B
         return
     arch = ", ".join(cfg.get("architectures") or []) or "unknown"
-    sys.exit("%s is not a Qwen3.5 / Qwen3.6 / Qwen4 or MiniCPM5 model (model_type %s, architecture %s), so it cannot "
+    sys.exit("%s is not a Qwen3.5 / Qwen3.6 / Qwen4, MiniCPM5 or Llama-style (LlamaForCausalLM) model (model_type %s, architecture %s), so it cannot "
              "be made into a .vklm file. vkllm only runs the Qwen models listed under \"Which model?\" "
              "in README.md." % (name, t.get("model_type", "unknown"), arch))
 
@@ -1131,7 +1411,7 @@ def main():
         conv = Converter(args, cfg, tok)
         for p in args.lora:
             load_lora(p, args.lora_alpha, conv.lora)
-        conv.vals[49] = thinking_default(read_template(get))
+        conv.vals[49] = set_chat(conv, cfg, read_template(get))
         for i, fn in enumerate(files):
             print("[%d/%d] downloading %s ..." % (i + 1, len(files), fn), flush=True)
             p = get_retry(get, fn)
@@ -1165,7 +1445,7 @@ def main():
             ap.error("--jev on: head.safetensors / judge_config.json not found in " + d)
         if args.jev != "off" and has_jev:
             conv.load_jev(d)
-        conv.vals[49] = thinking_default(read_template(lambda fn: os.path.join(d, fn)))
+        conv.vals[49] = set_chat(conv, cfg, read_template(lambda fn: os.path.join(d, fn)))
         for i, fn in enumerate(files):
             print("[%d/%d] converting %s" % (i + 1, len(files), fn), flush=True)
             conv.process_file(os.path.join(d, fn))

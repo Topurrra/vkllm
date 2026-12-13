@@ -65,6 +65,8 @@ static int vk_load_library(void) {
 }
 
 /* ------------------------------------------------------------------ types */
+#define ATT_SPLIT_T 8      /* attention over a long context is split over the positions for up to this many rows ... */
+#define ATT_SPLIT_MAX 32   /* ... in at most this many parts (256+ positions each) */
 enum { PL_ATTN, PL_CONV, PL_DELTA, PL_EW, PL_IDX, PL_MM, PL_MM4, PL_MMC, PL_NORM, PL_QKPREP, PL_ROUTE, PL_INKATTN, PL_INKCONV, PL_INKMIX, PL_INKVEC, PL_COUNT };
 static const uint32_t *SPV[PL_COUNT] = {SPV_ATTN, SPV_CONV, SPV_DELTA, SPV_EW, SPV_IDX, SPV_MM, SPV_MM4, SPV_MM_COOP, SPV_NORM, SPV_QKPREP, SPV_ROUTE,
                                         SPV_INKATTN, SPV_INKCONV, SPV_INKMIX, SPV_INKVEC};
@@ -83,6 +85,7 @@ typedef struct {
     Addr in_norm, post_norm, cvec;
     GMat qkv, z, b, a, out; Addr conv_w, A_log, dt_bias, gnorm;
     GMat q, k, v, o, idx_qk; Addr q_norm, k_norm, idx_qn, idx_kn;
+    Addr q_b, k_b, v_b, o_b, gate_b, up_b, down_b;   /* biases (0 = none) */
     GMat router, shared_gate, sh_gate, sh_up, sh_down, ex_gate_up, ex_down, mlp_gate, mlp_up, mlp_down;
     Addr router_bias;             /* MiniCPM5: e_score_correction_bias (0 = none) */
     Buf wbuf, sbuf;
@@ -91,7 +94,7 @@ typedef struct {
 } GLayer;
 
 enum { S_H, S_X, S_NRM, S_MID, S_UPB, S_INJR, S_INJ, S_Y, S_QKV, S_Z, S_BA, S_CORE, S_QP, S_KP, S_VP, S_QH, S_AO,
-       S_IDX, S_IQ, S_ISC, S_IFL, S_RL, S_SG, S_TOPI, S_TOPW, S_GU, S_GUS, S_HS, S_HSS, S_DS, S_DSS, S_RP, S_INVF, S_CPUP, S_IDX2, S_W2, S_N };
+       S_IDX, S_IQ, S_ISC, S_IFL, S_RL, S_SG, S_TOPI, S_TOPW, S_GU, S_GUS, S_HS, S_HSS, S_DS, S_DSS, S_RP, S_INVF, S_CPUP, S_IDX2, S_W2, S_ATP, S_N };
 
 struct Gpu {
     VkInstance inst; VkPhysicalDevice phys; VkDevice dev; VkQueue queue; uint32_t qfam;
@@ -583,6 +586,7 @@ static int layer_refs(const Model *m, const Layer *L, GLayer *G, MatRef *mr, Vec
     VR(L->cvec, (size_t)L->cvec_k * D, G->cvec);
     if (L->full) {
         MR(q); MR(k); MR(v); MR(o);
+        VR(L->q_b, L->q.rows, G->q_b); VR(L->k_b, L->k.rows, G->k_b); VR(L->v_b, L->v.rows, G->v_b); VR(L->o_b, L->o.rows, G->o_b);
         VR(L->q_norm, hd, G->q_norm); VR(L->k_norm, hd, G->k_norm);
         if (L->has_idx) { MR(idx_qk); VR(L->idx_qn, id, G->idx_qn); VR(L->idx_kn, id, G->idx_kn); }
     } else {
@@ -594,7 +598,10 @@ static int layer_refs(const Model *m, const Layer *L, GLayer *G, MatRef *mr, Vec
         MR(router); MR(shared_gate); MR(sh_gate); MR(sh_up); MR(sh_down); if (with_ex) { MR(ex_gate_up); MR(ex_down); }
         VR(L->router_bias, m->c[C_EXPERTS], G->router_bias);
     }
-    else { MR(mlp_gate); MR(mlp_up); MR(mlp_down); }
+    else {
+        MR(mlp_gate); MR(mlp_up); MR(mlp_down);
+        VR(L->gate_b, L->mlp_gate.rows, G->gate_b); VR(L->up_b, L->mlp_up.rows, G->up_b); VR(L->down_b, L->mlp_down.rows, G->down_b);
+    }
 #undef MR
 #undef VR
     *nv = n;
@@ -644,6 +651,7 @@ static VkDeviceSize scratch_layout(const Model *m, Addr base, Addr *s) {
     n[S_RL] = (size_t)Bc * (E > 0 ? E : 1); n[S_SG] = Bc; n[S_TOPI] = (size_t)Bc * K; n[S_TOPW] = (size_t)Bc * K;
     n[S_GU] = gu; n[S_GUS] = (size_t)Bc * 2 * SI; n[S_HS] = hs; n[S_HSS] = (size_t)Bc * SI;
     n[S_DS] = (size_t)Bc * K * D; n[S_DSS] = (size_t)Bc * D; n[S_CPUP] = (size_t)Bc * D; n[S_IDX2] = (size_t)Bc * K; n[S_W2] = (size_t)Bc * K;
+    n[S_ATP] = (size_t)ATT_SPLIT_T * nh * ATT_SPLIT_MAX * (hd + 2);   /* softmax state of the position splits of a decode step (see attention) */
     n[S_RP] = (size_t)(m->ctx + 1) * 3; n[S_INVF] = (size_t)m->c[C_ROT_DIM] / 2 + 1;
     VkDeviceSize off = 0;
     for (int i = 0; i < S_N; i++) { if (s) s[i] = base + off; off += VEC(n[i] ? n[i] : 1); }
@@ -1081,7 +1089,7 @@ typedef struct { Addr qkv, ring, w; int32_t CD, K, NS, T, slot0; } PcConv;
 typedef struct { Addr qkv, ba, z, core, S, snap, alog, dtb, gnorm; int32_t nk, nv, dk, dv, T, snap_n, sig; float eps; } PcDelta;
 typedef struct { Addr x, y, w, rp, invf, v, vc; int32_t n, xs, xg, ys, yg, rot, sh, sw, slot0, mode, ring; float eps; int32_t kvt, rowb; } PcQk;
 typedef struct { Addr raw, comp, w, rp, invf, iq, sc, fl; int32_t id, ih, ratio, ring, slot0, maxg, gb, rot, sh, sw, mode, T; float eps; } PcIdx;
-typedef struct { Addr q, kc, vc, qp, ao, fl; int32_t nh, nkv, hd, slot0, sparse, ratio, gb, maxg, kvt, rowb; } PcAttn;
+typedef struct { Addr q, kc, vc, qp, ao, fl, part; int32_t nh, nkv, hd, slot0, sparse, ratio, gb, maxg, kvt, rowb, gate; float smul; int32_t nsplit, chunk, mode, window; } PcAttn;
 
 /* MiniCPM5: the routed experts' weights are multiplied by routed_scaling_factor (stored *10000; 0 = none) */
 static float route_scale(const Model *m) { return m->c[C_ROUTE_SCALE] > 0 ? (float)m->c[C_ROUTE_SCALE] / 10000.0f : 1.0f; }
@@ -1104,6 +1112,12 @@ static void norm(Gpu *g, Addr x, int xs, int xg, Addr y, int ys, int yg, Addr w,
     dispatch(g, PL_NORM, &p, sizeof p, (uint32_t)groups, (uint32_t)T);
 }
 static void ew(Gpu *g, PcEw p) { dispatch(g, PL_EW, &p, sizeof p, (uint32_t)((p.count + 255) / 256), 1); }
+/* y[t][0..n) += bias for T rows of stride `stride` (Llama attention_bias / mlp_bias) */
+static void add_bias(Gpu *g, Addr y, int stride, Addr bias, int n, int T) {
+    if (!bias) return;
+    PcEw e = {0}; e.op = 10; e.a = y; e.b = bias; e.count = T * n; e.n = n; e.as = stride;
+    ew(g, e);
+}
 static void debug_latency(Gpu *g) {   /* fixed cost of one GPU round trip, and of a dispatch chain (VKLLM_GPU_DEBUG=1) */
     for (int l = 0; l < 4 && g->m; l++) {   /* which tensors of a layer take the bytes */
         const Layer *L = &g->m->layers[g->m->c[C_LAYERS] - 1 - l];
@@ -1203,15 +1217,23 @@ static void attention(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
     int D = m->c[C_HIDDEN], nh = m->c[C_HEADS], nkv = m->c[C_KV_HEADS], hd = m->c[C_HEAD_DIM];
     int ih = m->c[C_IDX_HEADS], id = m->c[C_IDX_DIM], ratio = m->c[C_IDX_RATIO], IW = (ih + 1) * id, maxg = maxg_of(m);
     int rot = m->c[C_ROT_DIM], sh = m->c[C_MROPE_H], sw = m->c[C_MROPE_W];
+    int qm = 1 + m->qgate;   /* q_proj rows per head: hd (Llama) or 2*hd (with the output gate) */
     Addr *s = g->s;
     group(g, 1);
-    mm(g, &G->q, s[S_X], D, s[S_QP], nh * hd * 2, T, 0, 0, 1);
+    mm(g, &G->q, s[S_X], D, s[S_QP], nh * hd * qm, T, 0, 0, 1);
     mm(g, &G->k, s[S_X], D, s[S_KP], nkv * hd, T, 0, 0, 1);
     mm(g, &G->v, s[S_X], D, s[S_VP], nkv * hd, T, 0, 0, 1);
     if (L->has_idx) mm(g, &G->idx_qk, s[S_X], D, s[S_IDX], IW, T, 0, 0, 1);
     group(g, 0);
+    if (G->q_b || G->k_b || G->v_b) {
+        group(g, 1);
+        add_bias(g, s[S_QP], nh * hd * qm, G->q_b, nh * hd * qm, T);
+        add_bias(g, s[S_KP], nkv * hd, G->k_b, nkv * hd, T);
+        add_bias(g, s[S_VP], nkv * hd, G->v_b, nkv * hd, T);
+        group(g, 0);
+    }
     group(g, 1);   /* q and k/v preparation read different inputs and write different outputs */
-    PcQk q = {s[S_QP], s[S_QH], G->q_norm, s[S_RP], s[S_INVF], 0, 0, hd, nh * hd * 2, hd * 2, nh * hd, hd, rot, sh, sw,
+    PcQk q = {s[S_QP], s[S_QH], G->q_norm, s[S_RP], s[S_INVF], 0, 0, hd, nh * hd * qm, hd * qm, nh * hd, hd, rot, sh, sw,
               m->slot0, 0, 0, m->eps};
     dispatch(g, PL_QKPREP, &q, sizeof q, (uint32_t)nh, (uint32_t)T);
     PcQk k = {s[S_KP], G->kc, G->k_norm, s[S_RP], s[S_INVF], s[S_VP], G->vc, hd, nkv * hd, hd, 0, nkv * hd, rot, sh, sw,
@@ -1236,10 +1258,23 @@ static void attention(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
             sparse = 1;
         }
     }
-    PcAttn a = {s[S_QH], G->kc, G->vc, s[S_QP], s[S_AO], s[S_IFL], nh, nkv, hd, m->slot0, sparse, ratio > 0 ? ratio : 1,
-                ratio > 0 ? m->c[C_IDX_BUDGET] / ratio : 0, maxg, m->kvt, m->kv_row};
+    PcAttn a = {s[S_QH], G->kc, G->vc, s[S_QP], s[S_AO], s[S_IFL], s[S_ATP], nh, nkv, hd, m->slot0, sparse, ratio > 0 ? ratio : 1,
+                ratio > 0 ? m->c[C_IDX_BUDGET] / ratio : 0, maxg, m->kvt, m->kv_row, m->qgate, m->attn_mul, 1, 0, 0, L->window};
+    int npos = m->slot0 + T, chunk = 256, nsplit = 1;
+    if (L->window && npos > L->window + T) npos = L->window + T;   /* only that many positions are looked at */   /* few rows over a long context: one workgroup per head is far too little work to fill the GPU */
+    if (T <= ATT_SPLIT_T && npos > 2 * chunk && !L->has_idx) {
+        nsplit = (npos + chunk - 1) / chunk;
+        if (nsplit > ATT_SPLIT_MAX) { chunk = (((npos + ATT_SPLIT_MAX - 1) / ATT_SPLIT_MAX) + 63) / 64 * 64; nsplit = (npos + chunk - 1) / chunk; }
+    }
+    if (nsplit > 1) {
+        a.nsplit = nsplit; a.chunk = chunk; a.mode = 1;
+        dispatch(g, PL_ATTN, &a, sizeof a, (uint32_t)(nh * nsplit), (uint32_t)T);
+        a.mode = 2;
+        dispatch(g, PL_ATTN, &a, sizeof a, (uint32_t)nh, (uint32_t)T);
+    } else
     dispatch(g, PL_ATTN, &a, sizeof a, (uint32_t)nh, (uint32_t)T);
     mm(g, &G->o, s[S_AO], nh * hd, s[S_Y], D, T, 0, 0, 1);
+    add_bias(g, s[S_Y], D, G->o_b, D, T);
 }
 static void mlp(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
     int D = m->c[C_HIDDEN];
@@ -1248,8 +1283,11 @@ static void mlp(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
         int I = m->c[C_INTER];
         mm(g, &G->mlp_gate, s[S_X], D, s[S_GU], 2 * I, T, 0, 0, 1);
         mm(g, &G->mlp_up, s[S_X], D, s[S_GU] + 4 * (Addr)I, 2 * I, T, 0, 0, 1);
+        add_bias(g, s[S_GU], 2 * I, G->gate_b, I, T);
+        add_bias(g, s[S_GU] + 4 * (Addr)I, 2 * I, G->up_b, I, T);
         PcEw e = {0}; e.op = 0; e.a = s[S_HS]; e.b = s[S_GU]; e.count = T * I; e.n = I; e.as = I; e.bs = 2 * I; ew(g, e);
         mm(g, &G->mlp_down, s[S_HS], I, s[S_Y], D, T, 0, 0, 1);
+        add_bias(g, s[S_Y], D, G->down_b, D, T);
         return;
     }
     int E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER], NA = T * K;

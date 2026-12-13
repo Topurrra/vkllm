@@ -4,12 +4,21 @@
 // Causal attention of one query head for one row (workgroup), over the key/value cache (f16, q8 or q4 rows),
 // 64 positions at a time with a running softmax. With the indexer (sparse != 0) and a long
 // context, only positions in selected blocks (flags) or in the unfinished block are used.
-// Output is multiplied by sigmoid(gate) (gated attention).
+// Output is multiplied by sigmoid(gate) (gated attention; Llama has no gate: gate = 0).
+// Long contexts with few rows (decoding) are split over the positions so that more workgroups run (flash-decoding):
+//   mode 0: everything in one workgroup per (head, row), writes the result;
+//   mode 1: workgroup x = head + nh * split looks at positions [split * chunk, (split + 1) * chunk) and writes its softmax state
+//           (unnormalised sum of values, running max m, sum l) to part;
+//   mode 2: one workgroup per (head, row) merges the splits and writes the result.
 layout(local_size_x = 64) in;
 layout(push_constant) uniform P {
-    uvec2 q, kc, vc, qp, ao, fl;
+    uvec2 q, kc, vc, qp, ao, fl, part;
     int nh, nkv, hd, slot0, sparse, ratio, gb, maxg;
     int kvt, rowb;   // cache rows: 0 = f16, 1 = q8, 2 = q4 (kv_row_bytes in kernels.h), bytes per row (position, kv head)
+    int gate;        // 1: q_proj rows are [q, gate] per head (gated attention); 0: plain q rows (Llama)
+    float smul;      // multiplies 1/sqrt(hd) (YaRN attention factor squared; 1 = none)
+    int nsplit, chunk, mode;
+    int window;      // sliding window: only the last `window` positions (0 = all)
 } p;
 shared float qv[512];
 shared float pr[64];
@@ -62,19 +71,39 @@ float kv_val(U32 c, uint ro, int hd, int d) {
     return float((d & 16) != 0 ? by >> 4 : by & 15u) * dm.x + dm.y;
 }
 void main() {
-    int h = int(gl_WorkGroupID.x), t = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x);
+    int t = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x);
+    int h = int(gl_WorkGroupID.x), sp = 0;
+    if (p.mode == 1) { sp = h / p.nh; h = h % p.nh; }
     int hd = p.hd, pos = p.slot0 + t, kvh = h / (p.nh / p.nkv);
+    if (p.mode == 2) {   // merge the splits of (row t, head h)
+        F32 PT = F32(p.part), AO2 = F32(p.ao), QP2 = F32(p.qp);
+        int base0 = (t * p.nh + h) * p.nsplit * (hd + 2);
+        float M = -1e30, L = 0.0;
+        for (int s = 0; s < p.nsplit; s++) M = max(M, PT.v[base0 + s * (hd + 2) + hd]);
+        for (int s = 0; s < p.nsplit; s++) L += PT.v[base0 + s * (hd + 2) + hd + 1] * exp(PT.v[base0 + s * (hd + 2) + hd] - M);
+        for (int d = tid; d < hd; d += 64) {
+            float a = 0.0;
+            for (int s = 0; s < p.nsplit; s++) a += PT.v[base0 + s * (hd + 2) + d] * exp(PT.v[base0 + s * (hd + 2) + hd] - M);
+            float o = a / L;
+            if (p.gate != 0) o *= sigmoid(QP2.v[(t * p.nh + h) * hd * 2 + hd + d]);
+            AO2.v[(t * p.nh + h) * hd + d] = o;
+        }
+        return;
+    }
+    int lo = 0, hi = pos;   // the positions this workgroup looks at (inclusive)
+    if (p.window > 0) lo = max(0, pos - p.window + 1);
+    if (p.mode == 1) { lo += sp * p.chunk; hi = min(pos, lo + p.chunk - 1); }
     F32 Qf = F32(p.q);
     for (int i = tid; i < hd; i += 64) qv[i] = Qf.v[(t * p.nh + h) * hd + i];
     barrier();
     int cg = (pos + 1) / p.ratio;
     bool sparse = p.sparse != 0 && cg > p.gb;
     U32 KC = U32(p.kc), VC = U32(p.vc);
-    float scale = inversesqrt(float(hd)), m = -1e30, l = 0.0;
+    float scale = inversesqrt(float(hd)) * p.smul, m = -1e30, l = 0.0;
     float acc[8] = float[8](0, 0, 0, 0, 0, 0, 0, 0);
-    for (int j0 = 0; j0 <= pos; j0 += 64) {
+    for (int j0 = lo; j0 <= hi; j0 += 64) {
         int j = j0 + tid;
-        bool ok = j <= pos;
+        bool ok = j <= hi;
         if (ok && sparse && j < cg * p.ratio) ok = I32(p.fl).v[t * p.maxg + j / p.ratio] != 0;
         float s = -1e30;
         if (ok) {
@@ -92,7 +121,7 @@ void main() {
         float ps = 0.0;
         for (int k = 0; k < 64; k++) ps += pr[k];
         l = l * corr + ps;
-        int nj = min(64, pos + 1 - j0);
+        int nj = min(64, hi + 1 - j0);
         for (int c = 0; c < 8; c++) {
             int d2 = tid + c * 64;          // pair index: dims 2*d2, 2*d2+1 ... use scalar dims below
             if (d2 >= hd) break;
@@ -111,11 +140,23 @@ void main() {
         m = mn;
         barrier();
     }
+    if (p.mode == 1) {   // this split's softmax state
+        F32 PT = F32(p.part);
+        int base = ((t * p.nh + h) * p.nsplit + sp) * (hd + 2);
+        for (int c = 0; c < 8; c++) {
+            int d = tid + c * 64;
+            if (d >= hd) break;
+            PT.v[base + d] = acc[c];
+        }
+        if (tid == 0) { PT.v[base + hd] = m; PT.v[base + hd + 1] = l; }
+        return;
+    }
     F32 QP = F32(p.qp), AO = F32(p.ao);
     for (int c = 0; c < 8; c++) {
         int d = tid + c * 64;
         if (d >= hd) break;
-        float gate = QP.v[(t * p.nh + h) * hd * 2 + hd + d];
-        AO.v[(t * p.nh + h) * hd + d] = acc[c] / l * sigmoid(gate);
+        float o = acc[c] / l;
+        if (p.gate != 0) o *= sigmoid(QP.v[(t * p.nh + h) * hd * 2 + hd + d]);
+        AO.v[(t * p.nh + h) * hd + d] = o;
     }
 }

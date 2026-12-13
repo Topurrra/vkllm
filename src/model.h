@@ -17,7 +17,7 @@ typedef struct {
     uint64_t dir_offset, tok_offset, tok_size;
     int32_t cfg[VKLLM_CFG_N];
     float rms_eps, rope_theta;
-    uint8_t layer_types[256];          /* 0 = Gated DeltaNet, 1 = full (gated) attention */
+    uint8_t layer_types[256];          /* 0 = Gated DeltaNet, 1 = full (gated) attention, 2 = sliding-window attention (Llama-style: C_WINDOW positions) */
 } VkllmHeader;
 typedef struct {
     char name[96];
@@ -58,7 +58,15 @@ enum {
     C_INK_LOG_FLOOR,                   /* position scaling of global attention: 1 + alpha*log(max(1, (pos+1)/floor)) */
     C_COUNT
 };
-enum { FAMILY_QWEN4 = 0, FAMILY_QWEN35 = 1, FAMILY_MINICPM5 = 2, FAMILY_INKLING2 = 3 };
+enum { FAMILY_QWEN4 = 0, FAMILY_QWEN35 = 1, FAMILY_MINICPM5 = 2, FAMILY_INKLING2 = 3, FAMILY_LLAMA = 4 };
+/* FAMILY_LLAMA (LlamaForCausalLM: MiniCPM5-1B / 2B, Llama 3.x, ...) is a plain dense decoder; the 64 config slots are all in use, so
+   its chat settings reuse two of the Inkling-2 slots (that family never reads them there). */
+#define C_CHAT C_INK_LOOP_START   /* chat template: bits 0-1 style (0 = ChatML, 1 = Llama-3 headers, 2 = none: --raw only), CHAT_* flags below */
+/* style 3 = the [INST] / Zephyr family (SentencePiece-style models): the template kind is in bits CHAT_KIND_SHIFT.. */
+enum { CHAT_KIND_SHIFT = 8, CHAT_KIND_MASK = 15, CHAT_KIND_MISTRAL3 = 1, CHAT_KIND_MISTRAL1 = 2, CHAT_KIND_LLAMA2 = 3, CHAT_KIND_ZEPHYR = 4 };
+#define C_WINDOW C_INK_SWA        /* sliding window (positions) of the layers whose layer_types entry is 2 */
+#define C_BOS  C_INK_LOOP_END     /* id of the token that starts a conversation (<s>, <|begin_of_text|>), -1 / 0 = none (see CHAT_BOS) */
+enum { CHAT_STYLE_MASK = 3, CHAT_BOS = 4, CHAT_THINK = 8, CHAT_PREAMBLE = 16, CHAT_DATE_NOW = 32, CHAT_RAW_BOS = 64, CHAT_TOOLS_XML = 128, CHAT_TOOLS_JSON = 256 };   /* THINK: <think> control (enable_thinking); PREAMBLE: Llama 3.1+ "Cutting Knowledge Date" system header; DATE_NOW: its date is today's, RAW_BOS: the tokenizer starts every plain text with BOS, TOOLS_XML: MiniCPM5's tool format (<function name="..."><param name="...">), TOOLS_JSON: Llama 3.1+ ({"name": ..., "parameters": ...}) */
 
 typedef struct Model Model;
 
@@ -128,6 +136,7 @@ void   model_imatrix_begin(Model *m);
 int    model_imatrix_write(const Model *m, const char *path);
 int    model_gpu_layers(const Model *m);   /* how many layers run on the GPU */
 int    model_kv_type(const Model *m);      /* key/value cache format in use: 0 = f16, 1 = q8, 2 = q4 */
+const char *model_chat_system(const Model *m);   /* the chat template's default system prompt (used when there is none), or NULL */
 void   model_profile_print(void);   /* time per part since the last call (--profile) */
 /* RoPE position the next text token gets (after an image this is ahead of model_pos). */
 int    model_rope_next(const Model *m);
@@ -186,6 +195,8 @@ int    model_snap_pos(const ModelSnap *s);
 size_t model_snap_bytes(const ModelSnap *s);
 void   model_snap_free(ModelSnap *s);
 int    model_truncatable(const Model *m);
+/* The token ids the model has read, one per position (a draft model keeps its own context equal to the target's). Returns how many (model_pos). */
+int    model_history(const Model *m, int *out, int cap);
 int    model_truncate(Model *m, int pos);
 /* Does the .vklm file at path store a tensor called name? (reads only the directory) */
 int    model_file_has_tensor(const char *path, const char *name);

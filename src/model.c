@@ -271,6 +271,11 @@ void model_matmul(const QMat *W, const float *X, int T, float *Y) {
     pool_run(fm_task, &c, (int)((W->rows + 15) / 16));
 }
 static inline float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
+/* y[t][0..n) += b for T rows of stride `stride` (Llama attention_bias / mlp_bias) */
+static void bias_rows(float *y, int stride, const float *b, int n, int T) {
+    if (!b) return;
+    for (int t = 0; t < T; t++) { float *r = y + (size_t)t * stride; for (int i = 0; i < n; i++) r[i] += b[i]; }
+}
 static inline float siluf(float x) { return x / (1.0f + expf(-x)); }
 static inline float softplusf(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
@@ -550,31 +555,35 @@ static void att_head_task(void *v, int task, int th) {
     float *sc = m->tscore + (size_t)th * m->ctx * 2;
     int n = m->nsel[t] < 0 ? p + 1 : m->nsel[t];
     const int *sel = m->nsel[t] < 0 ? NULL : m->sel + (size_t)t * (budget + ratio);
-    float scale = 1.0f / sqrtf((float)hd), mx = -1e30f;
-    for (int i = 0; i < n; i++) {
+    float scale = m->attn_mul / sqrtf((float)hd), mx = -1e30f;
+    int i0 = L->window && !sel && n > L->window ? n - L->window : 0;   /* sliding window: the last `window` positions */
+    for (int i = i0; i < n; i++) {
         int j = sel ? sel[i] : i;
         sc[i] = kv_dot(m->kvt, q, L->kc + ((size_t)j * nkv + kvh) * m->kv_row, hd) * scale;
         if (sc[i] > mx) mx = sc[i];
     }
     float sum = 0;
-    for (int i = 0; i < n; i++) { sc[i] = expf(sc[i] - mx); sum += sc[i]; }
+    for (int i = i0; i < n; i++) { sc[i] = expf(sc[i] - mx); sum += sc[i]; }
     float *o = m->AO + (size_t)t * nh * hd + h * hd;
     memset(o, 0, sizeof(float) * hd);
-    for (int i = 0; i < n; i++) {
+    for (int i = i0; i < n; i++) {
         int j = sel ? sel[i] : i;
         kv_axpy(m->kvt, o, sc[i] / sum, L->vc + ((size_t)j * nkv + kvh) * m->kv_row, hd);
     }
-    const float *gate = m->QP + (size_t)t * nh * hd * 2 + h * hd * 2 + hd;
-    for (int i = 0; i < hd; i++) o[i] *= sigmoidf(gate[i]);
+    if (m->qgate) {
+        const float *gate = m->QP + (size_t)t * nh * hd * 2 + h * hd * 2 + hd;
+        for (int i = 0; i < hd; i++) o[i] *= sigmoidf(gate[i]);
+    }
 }
 static int idx_slots(const Model *m) { return m->c[C_IDX_RATIO] + RING_EXTRA; }
 static void attention(Model *m, Layer *L, int T) {
     int D = m->c[C_HIDDEN], nh = m->c[C_HEADS], nkv = m->c[C_KV_HEADS], hd = m->c[C_HEAD_DIM];
     int ih = m->c[C_IDX_HEADS], id = m->c[C_IDX_DIM], ratio = m->c[C_IDX_RATIO];
     int IW = (ih + 1) * id, NSI = L->has_idx ? idx_slots(m) : 1;
+    int qm = 1 + m->qgate;   /* q_proj rows per head: hd (Llama) or 2*hd (with the output gate) */
     MMJob j[4]; int nj = 0;
     if (!L->has_idx && skip_on(m, &L->c_in, T, 0.5f * m->skip)) {   /* fused columns: q (with gate) | k | v */
-        int QW = nh * hd * 2, KW = nkv * hd, O = QW + 2 * KW;
+        int QW = nh * hd * qm, KW = nkv * hd, O = QW + 2 * KW;
         skip_mm(m, &L->c_in, 0.5f * m->skip, m->X, D, T, m->sk_y, O);
         for (int t = 0; t < T; t++) {
             const float *r = m->sk_y + (size_t)t * O;
@@ -584,12 +593,15 @@ static void attention(Model *m, Layer *L, int T) {
         }
     } else {
         quant_rows(m->X, T, D, D, m->qa, m->qad);
-        j[nj++] = job(&L->q, T, m->X, D, m->qa, m->qad, m->QP, nh * hd * 2);
+        j[nj++] = job(&L->q, T, m->X, D, m->qa, m->qad, m->QP, nh * hd * qm);
         j[nj++] = job(&L->k, T, m->X, D, m->qa, m->qad, m->KP, nkv * hd);
         j[nj++] = job(&L->v, T, m->X, D, m->qa, m->qad, m->VP, nkv * hd);
         if (L->has_idx) j[nj++] = job(&L->idx_qk, T, m->X, D, m->qa, m->qad, m->IDX, IW);
         mm_run(j, nj);
     }
+    if (L->q_b) bias_rows(m->QP, nh * hd * qm, L->q_b, nh * hd * qm, T);
+    if (L->k_b) bias_rows(m->KP, nkv * hd, L->k_b, nkv * hd, T);
+    if (L->v_b) bias_rows(m->VP, nkv * hd, L->v_b, nkv * hd, T);
     float *tmp = m->tmp;
     for (int t = 0; t < T; t++) {
         int p = m->slot0 + t;
@@ -603,7 +615,7 @@ static void attention(Model *m, Layer *L, int T) {
         }
         for (int h = 0; h < nh; h++) {
             float *qh = m->QH + (size_t)t * nh * hd + h * hd;
-            const float *qr = m->QP + (size_t)t * nh * hd * 2 + h * hd * 2;
+            const float *qr = m->QP + (size_t)t * nh * hd * qm + h * hd * qm;
             if (L->q_norm) rmsnorm(qh, qr, L->q_norm, hd, m->eps, 1); else memcpy(qh, qr, sizeof(float) * hd);
             rope3(m, qh, p3);
         }
@@ -631,10 +643,11 @@ static void attention(Model *m, Layer *L, int T) {
     AttCtx c = {m, L, T};
     pool_run(att_select_task, &c, T);
     pool_run(att_head_task, &c, T * nh);
-    if (skip_on(m, &L->c_out, T, m->skip)) { skip_mm(m, &L->c_out, m->skip, m->AO, nh * hd, T, m->Y, D); return; }
+    if (skip_on(m, &L->c_out, T, m->skip)) { skip_mm(m, &L->c_out, m->skip, m->AO, nh * hd, T, m->Y, D); bias_rows(m->Y, D, L->o_b, D, T); return; }
     quant_rows(m->AO, T, nh * hd, nh * hd, m->qa, m->qad);
     j[0] = job(&L->o, T, m->AO, nh * hd, m->qa, m->qad, m->Y, D);
     mm_run(j, 1);
+    bias_rows(m->Y, D, L->o_b, D, T);
 }
 
 /* ------------------------------------------------------------------ MLP
@@ -653,15 +666,18 @@ static void dense_mlp(Model *m, Layer *L, int T) {
         j[1] = job(&L->mlp_up, T, m->X, D, m->qa, m->qad, m->GU + I, 2 * I);
         mm_run(j, 2);
     }
+    bias_rows(m->GU, 2 * I, L->gate_b, I, T);
+    bias_rows(m->GU + I, 2 * I, L->up_b, I, T);
     for (int t = 0; t < T; t++) {
         const float *g = m->GU + (size_t)t * 2 * I;
         float *h = m->Hs + (size_t)t * I;
         for (int i = 0; i < I; i++) h[i] = siluf(g[i]) * g[I + i];
     }
-    if (skip_on(m, &L->c_down, T, m->skip)) { skip_mm(m, &L->c_down, m->skip, m->Hs, I, T, m->Y, D); return; }
+    if (skip_on(m, &L->c_down, T, m->skip)) { skip_mm(m, &L->c_down, m->skip, m->Hs, I, T, m->Y, D); bias_rows(m->Y, D, L->down_b, D, T); return; }
     quant_rows(m->Hs, T, I, I, m->qb, m->qbd);
     j[0] = job(&L->mlp_down, T, m->Hs, I, m->qb, m->qbd, m->Y, D);
     mm_run(j, 1);
+    bias_rows(m->Y, D, L->down_b, D, T);
 }
 /* ---- imatrix: squared expert inputs, per layer and expert */
 static struct { int on, NL, E, D, MI; float *gu, *dn; int64_t *cnt; } g_im;
@@ -2164,6 +2180,11 @@ int model_truncatable(const Model *m) {
     for (int l = 0; l < m->c[C_LAYERS]; l++) if (!m->layers[l].full || m->layers[l].has_idx) return 0;
     return 1;
 }
+int model_history(const Model *m, int *out, int cap) {
+    int n = m->pos < cap ? m->pos : cap;
+    if (n > 0) memcpy(out, m->hist, sizeof(int) * (size_t)n);
+    return n;
+}
 int model_truncate(Model *m, int pos) {
     if (!model_truncatable(m) || pos < 0 || pos > m->pos) return -1;
     m->pos = pos; m->snap_n = 0;
@@ -2225,9 +2246,10 @@ static void load_hc(Model *m, HyperConn *hc, const char *prefix, int with_inj) {
 }
 static void load_layer(Model *m, Layer *L, const char *pre, int full) {
     char n[200];
-    L->full = full;
+    L->full = full != 0; L->window = full == 2 ? m->c[C_WINDOW] : 0;
 #define M(field, nm) snprintf(n, sizeof n, "%s%s", pre, nm); L->field = get_mat(m, n, 1)
 #define F(field, nm) snprintf(n, sizeof n, "%s%s", pre, nm); L->field = get_f32(m, n)
+#define FO(field, nm) snprintf(n, sizeof n, "%s%s", pre, nm); L->field = find_tensor(m, n) ? get_f32(m, n) : NULL   /* optional */
     if (m->HCn > 1) {
         snprintf(n, sizeof n, "%sattn_hyper_connection", pre); load_hc(m, &L->attn_hc, n, 1);
         snprintf(n, sizeof n, "%smlp_hyper_connection", pre); load_hc(m, &L->mlp_hc, n, 1);
@@ -2237,6 +2259,7 @@ static void load_layer(Model *m, Layer *L, const char *pre, int full) {
     if (full) {
         M(q, "self_attn.q_proj.weight"); M(k, "self_attn.k_proj.weight"); M(v, "self_attn.v_proj.weight");
         M(o, "self_attn.o_proj.weight");
+        FO(q_b, "self_attn.q_proj.bias"); FO(k_b, "self_attn.k_proj.bias"); FO(v_b, "self_attn.v_proj.bias"); FO(o_b, "self_attn.o_proj.bias");
         snprintf(n, sizeof n, "%sself_attn.q_norm.weight", pre);
         if (find_tensor(m, n)) { F(q_norm, "self_attn.q_norm.weight"); F(k_norm, "self_attn.k_norm.weight"); }   /* MiniCPM5 has none */
         snprintf(n, sizeof n, "%sself_attn.indexer.index_qk_proj.weight", pre);
@@ -2264,12 +2287,14 @@ static void load_layer(Model *m, Layer *L, const char *pre, int full) {
         M(ex_gate_up, "mlp.experts.gate_up_proj"); M(ex_down, "mlp.experts.down_proj");
     } else {
         M(mlp_gate, "mlp.gate_proj.weight"); M(mlp_up, "mlp.up_proj.weight"); M(mlp_down, "mlp.down_proj.weight");
+        FO(gate_b, "mlp.gate_proj.bias"); FO(up_b, "mlp.up_proj.bias"); FO(down_b, "mlp.down_proj.bias");
     }
 #define C(field, nm) snprintf(n, sizeof n, "%s%s", pre, nm); L->field = get_mat(m, n, 0)
     C(c_in, "cols.attn_in"); C(c_out, "cols.attn_out"); C(c_gu, "cols.gate_up"); C(c_down, "cols.down");
 #undef C
 #undef M
 #undef F
+#undef FO
 }
 #define AF(n) (float *)aligned_alloc64(sizeof(float) * (size_t)(n))
 static void alloc_layer_state(Model *m, Layer *L, int spec) {
@@ -2358,6 +2383,26 @@ Model *model_load(const char *path, const ModelOptions *opt) {
         snprintf(n, sizeof n, "layers.%d.", l);
         load_layer(m, &m->layers[l], n, hdr->layer_types[l]);
     }
+    m->qgate = 1; m->attn_mul = 1.0f;
+    {   /* the chat template's default system prompt, one byte per element of an i64 tensor */
+        const VkllmTensor *cs = find_tensor(m, "chat.default_system");
+        if (cs && cs->nbytes >= 8 && cs->nbytes < (1u << 20)) {
+            const int64_t *v = (const int64_t *)(m->mf.base + cs->offset);
+            size_t n = (size_t)(cs->nbytes / 8);
+            m->chat_system = (char *)malloc(n + 1);
+            for (size_t i = 0; i < n; i++) m->chat_system[i] = (char)v[i];
+            m->chat_system[n] = 0;
+        }
+    }
+    if (!m->ink)   /* is there an output gate in q_proj? (Qwen3.5 / Qwen4 / MiniCPM5-MoE yes; Llama no) */
+        for (int l = 0; l < NL; l++) {
+            const Layer *L0 = &m->layers[l];
+            if (!L0->full) continue;
+            int64_t qr = L0->q.rows, per = (int64_t)m->c[C_HEADS] * m->c[C_HEAD_DIM];
+            if (qr == per) m->qgate = 0;
+            else if (qr != 2 * per) { fprintf(stderr, "error: q_proj has %lld rows; expected %lld or %lld\n", (long long)qr, (long long)per, (long long)(2 * per)); exit(1); }
+            break;
+        }
     int pl = m->c[C_PLE_LAYER];
     if (pl >= 0) {
         Ple *P = &m->ple;
@@ -2469,6 +2514,32 @@ Model *model_load(const char *path, const ModelOptions *opt) {
     m->inv_freq = AF(m->c[C_ROT_DIM] / 2 + 1);
     for (int i = 0; i < m->c[C_ROT_DIM] / 2; i++)
         m->inv_freq[i] = (float)(1.0 / pow((double)m->theta, (2.0 * i) / (double)m->c[C_ROT_DIM]));
+    {   /* "rope.inv_freq": the converter's own table (Llama-3 / linear / YaRN scaling); its last value is the attention-score multiplier */
+        const VkllmTensor *rt = find_tensor(m, "rope.inv_freq");
+        int half = m->c[C_ROT_DIM] / 2;
+        if (rt) {
+            if (rt->nbytes != sizeof(float) * (size_t)(half + 1)) { fprintf(stderr, "error: bad rope.inv_freq in the model file\n"); exit(1); }
+            const float *f = get_f32(m, "rope.inv_freq");
+            memcpy(m->inv_freq, f, sizeof(float) * (size_t)half);
+            m->attn_mul = f[half] > 0 ? f[half] : 1.0f;
+        }
+        /* length-dependent types: the table for the configured context (transformers recomputes it from the length of each forward pass) */
+        const VkllmTensor *dyn = find_tensor(m, "rope.dyn"), *lng = find_tensor(m, "rope.long");
+        int rot = m->c[C_ROT_DIM];
+        if (dyn && dyn->nbytes == 8) {   /* NTK-aware: base * (factor * len / max - (factor - 1)) ^ (dim / (dim - 2)) once len > max */
+            const float *f = get_f32(m, "rope.dyn");
+            if ((float)m->ctx > f[1]) {
+                double base = m->theta * pow((double)f[0] * m->ctx / f[1] - (f[0] - 1.0), (double)rot / (rot - 2.0));
+                for (int i = 0; i < half; i++) m->inv_freq[i] = (float)(1.0 / pow(base, (2.0 * i) / rot));
+            }
+        }
+        if (lng && lng->nbytes == sizeof(float) * (size_t)(2 + 2 * half)) {   /* longrope: the long factors past the original window */
+            const float *f = get_f32(m, "rope.long");
+            const float *ext = (float)m->ctx > f[0] ? f + 2 + half : f + 2;
+            for (int i = 0; i < half; i++) m->inv_freq[i] = (float)(1.0 / ((double)ext[i] * pow((double)m->theta, (2.0 * i) / rot)));
+            m->attn_mul = f[1] > 0 ? f[1] : 1.0f;
+        }
+    }
     /* GPU offload */
     m->gpu_first = m->gpu_last = 0;
     if (opt->draft_model && opt->draft_model[0]) df_load(m, opt->draft_model);   /* before the GPU plan: undo snapshots */
@@ -2540,6 +2611,7 @@ void model_free(Model *m) {
 int model_pos(const Model *m) { return m->pos; }
 int model_gpu_layers(const Model *m) { return m->gpu_last - m->gpu_first; }
 int model_kv_type(const Model *m) { return m->kvt; }
+const char *model_chat_system(const Model *m) { return m->chat_system; }
 int model_ctx(const Model *m) { return m->ctx; }
 int model_vocab(const Model *m) { return m->c[C_VOCAB]; }
 int model_cfg(const Model *m, int key) { return key >= 0 && key < C_COUNT ? m->c[key] : 0; }

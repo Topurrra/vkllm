@@ -1880,7 +1880,8 @@ static void forward_chunk(Model *m, const int *tokens, const float *embeds, cons
         int t0 = (flags & FWD_ALL_LOGITS) ? 0 : T - 1, n = T - t0;
         if (need_hid && !P->hc) memcpy(m->X, m->hidrows + (size_t)t0 * D, sizeof(float) * (size_t)n * D);
         else final_mix(m, t0, n);
-        PROF_START; head_scores(m, m->X, n, logits, m->head_c); PROF_END(1);
+        if (flags & FWD_HIDDEN) memcpy(logits, m->X + (size_t)(n - 1) * D, sizeof(float) * D);
+        else { PROF_START; head_scores(m, m->X, n, logits, m->head_c); PROF_END(1); }
         m->nlastx = n < SPEC_MAX + 1 ? n : SPEC_MAX + 1;
         memcpy(m->lastx, m->X, sizeof(float) * (size_t)m->nlastx * D);
     }
@@ -1955,6 +1956,42 @@ void model_reset(Model *m) {
     m->df.pos = 0;
     if (m->dseen) { memset(m->dseen, 0, (size_t)m->c[C_VOCAB] / 8 + 1); m->ndx = m->dn_tot = m->dn_new = 0; }
     if (m->gpu) gpu_reset(m->gpu);
+}
+
+/* ------------------------------------------------------------------ JEV decisions */
+int model_jev_available(const Model *m) { return m->jev_n > 0; }
+int model_jev_nslots(const Model *m) { return m->jev_n; }
+int model_jev_slots(Model *m, const int *tokens, int n, float *slots, float *hidden) {
+    if (m->jev_n <= 0) return -10;
+    int D = m->c[C_HIDDEN];
+    float *h = hidden ? hidden : (float *)malloc(sizeof(float) * D);
+    model_reset(m);
+    int bad = model_forward(m, tokens, n, h, FWD_HIDDEN);
+    if (!bad)
+        for (int i = 0; i < m->jev_n; i++) {
+            const float *w = m->jev_W + (size_t)i * D;
+            double a = m->jev_b[i];
+            for (int j = 0; j < D; j++) a += (double)w[j] * h[j];
+            slots[i] = (float)a;
+        }
+    if (!hidden) free(h);
+    return bad;
+}
+int model_jev_probs(const Model *m, int kind, int nopt, const float *slots, float *probs) {
+    if (m->jev_n <= 0 || kind < 0 || kind >= JEV_KINDS) return -1;
+    int s = (int)m->jev_rg[2 * kind], width = (int)m->jev_rg[2 * kind + 1] - s;
+    if (nopt < 2 || nopt > width || (kind == JEV_NOUL && nopt != 2) || (kind == JEV_SCORE && nopt != width)) return -2;
+    float T = m->jev_T[kind] > 0 ? m->jev_T[kind] : 1.0f, mx = -INFINITY;
+    for (int i = 0; i < nopt; i++) {
+        float z = slots[s + i];
+        if (m->jev_cap > 0) z = m->jev_cap * tanhf(z / m->jev_cap);
+        probs[i] = z / T;
+        if (probs[i] > mx) mx = probs[i];
+    }
+    double sum = 0;
+    for (int i = 0; i < nopt; i++) { probs[i] = expf(probs[i] - mx); sum += probs[i]; }
+    for (int i = 0; i < nopt; i++) probs[i] = (float)(probs[i] / sum);
+    return 0;
 }
 
 void model_rescore(Model *m, int row, const int *ids, int n, float *logits_row) {
@@ -2168,6 +2205,18 @@ Model *model_load(const char *path, const ModelOptions *opt) {
     if (HC > 1) load_hc(m, &m->final_hc, "hyper_connection_mixer", 0);
     else m->final_norm = get_f32(m, "norm.weight");
     char n[200];
+    m->jev_n = m->c[C_JEV_SLOTS];
+    if (m->jev_n > 0) {   /* JEV decision head (see model_jev_slots) */
+        QMat w = get_mat(m, "jev.proj.weight", 1), r = get_mat(m, "jev.slot_ranges", 1);
+        if (m->jev_n > JEV_MAX_SLOTS || w.type != WT_F32 || w.rows != m->jev_n || w.cols != D || r.rows != JEV_KINDS) {
+            fprintf(stderr, "error: bad JEV decision head in the model file\n"); exit(1);
+        }
+        m->jev_W = (const float *)w.data; m->jev_b = get_f32(m, "jev.proj.bias"); m->jev_T = get_f32(m, "jev.temperature");
+        m->jev_rg = (const int64_t *)r.data;
+        for (int k = 0; k < JEV_KINDS; k++)
+            if (m->jev_rg[2 * k] < 0 || m->jev_rg[2 * k] >= m->jev_rg[2 * k + 1] || m->jev_rg[2 * k + 1] > m->jev_n) { fprintf(stderr, "error: bad JEV slot ranges\n"); exit(1); }
+        m->jev_cap = m->c[C_JEV_SOFTCAP] / 10000.0f;
+    }
     for (int l = 0; l < NL; l++) {
         snprintf(n, sizeof n, "layers.%d.", l);
         load_layer(m, &m->layers[l], n, hdr->layer_types[l]);

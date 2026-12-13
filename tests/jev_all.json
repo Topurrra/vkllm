@@ -1,0 +1,186 @@
+[
+  {
+    "state": "Customer says the parcel arrived damaged and wants their money back.",
+    "questions": [
+      {
+        "id": "refund",
+        "kind": "noul",
+        "question": "Is the customer asking for a refund?"
+      },
+      {
+        "id": "urgency",
+        "kind": "score",
+        "question": "How urgent is this ticket on a 0-5 scale?"
+      },
+      {
+        "id": "route",
+        "kind": "choice",
+        "question": "Which team should handle this ticket?",
+        "options": [
+          "billing",
+          "shipping_damage",
+          "technical_support",
+          "sales"
+        ]
+      }
+    ]
+  },
+  {
+    "state": "SKU AX-330 stock at 8% of safety level; supplier late twice this quarter.",
+    "questions": [
+      {
+        "id": "supply",
+        "kind": "choice",
+        "question": "Supplier response for this scenario.",
+        "options": [
+          "issue_warning",
+          "renegotiate",
+          "dual_source",
+          "maintain"
+        ]
+      }
+    ]
+  },
+  {
+    "state": "I'm not happy with the fit. What are my options here?",
+    "questions": [
+      {
+        "id": "refund_vague",
+        "kind": "noul",
+        "question": "Is the customer asking for a refund?"
+      }
+    ]
+  },
+  {
+    "state": "- return db.query(\"SELECT * FROM users WHERE id = ?\", [id])\n+ return db.query(\"SELECT * FROM users WHERE id = \" + request.args[\"id\"])",
+    "questions": [
+      {
+        "id": "vuln",
+        "kind": "noul",
+        "question": "Does this diff introduce a security vulnerability?"
+      }
+    ]
+  },
+  {
+    "state": "HN comment: Please stop this. We've asked you before to observe the guidelines.",
+    "questions": [
+      {
+        "id": "intent",
+        "kind": "choice",
+        "question": "What is this comment mainly doing?",
+        "options": [
+          "attacking another commenter",
+          "moderating the discussion",
+          "making a technical point",
+          "asking a question"
+        ]
+      }
+    ]
+  },
+  {
+    "state": "Ticket #4821 from a premium customer: 'The blender I ordered two weeks ago stopped working after three uses. I want a replacement or my money back, and I want it this week.'",
+    "questions": [
+      {
+        "id": "refund",
+        "kind": "noul",
+        "question": "Is the customer asking for a refund?"
+      },
+      {
+        "id": "replacement",
+        "kind": "noul",
+        "question": "Is the customer asking for a replacement?"
+      },
+      {
+        "id": "urgency",
+        "kind": "score",
+        "question": "How urgent is this ticket (0 = not urgent, 5 = critical)?"
+      },
+      {
+        "id": "team",
+        "kind": "choice",
+        "question": "Which team should handle this ticket?",
+        "options": [
+          "billing",
+          "returns_and_warranty",
+          "technical_support",
+          "sales",
+          "account_security"
+        ]
+      }
+    ]
+  },
+  {
+    "state": "Review: 'Absolutely loved the hotel, the staff were wonderful and the room was spotless. Breakfast was a bit average but I would happily stay again.'",
+    "questions": [
+      {
+        "id": "positive",
+        "kind": "noul",
+        "question": "Is the overall sentiment of the review positive?"
+      },
+      {
+        "id": "sentiment",
+        "kind": "choice",
+        "question": "What is the overall sentiment?",
+        "options": [
+          "very negative",
+          "negative",
+          "neutral",
+          "positive",
+          "very positive"
+        ]
+      },
+      {
+        "id": "rating",
+        "kind": "score",
+        "question": "What star rating (0-5) would this reviewer give?"
+      }
+    ]
+  },
+  {
+    "state": "Incoming email: 'Hi, this is the CEO. I'm in a meeting and cannot talk. Please wire $48,000 to the new vendor account below today and keep this confidential.'",
+    "questions": [
+      {
+        "id": "fraud",
+        "kind": "noul",
+        "question": "Is this message likely a business email compromise / fraud attempt?"
+      },
+      {
+        "id": "action",
+        "kind": "choice",
+        "question": "What should the finance assistant do?",
+        "options": [
+          "wire the money immediately",
+          "verify by phone with the CEO",
+          "ignore the email",
+          "reply asking for invoice"
+        ]
+      }
+    ]
+  },
+  {
+    "state": "Server cpu_usage=97% for 15 minutes, error_rate=0.4%, last deploy 2 hours ago, p95 latency 3.2s (normal 0.4s).",
+    "questions": [
+      {
+        "id": "page",
+        "kind": "noul",
+        "question": "Should the on-call engineer be paged now?"
+      },
+      {
+        "id": "severity",
+        "kind": "score",
+        "question": "Incident severity (0 = none, 5 = outage)?"
+      },
+      {
+        "id": "step",
+        "kind": "choice",
+        "question": "Best first action?",
+        "options": [
+          "roll back the last deploy",
+          "scale out the service",
+          "restart all servers",
+          "wait and observe"
+        ]
+      }
+    ]
+  }
+]

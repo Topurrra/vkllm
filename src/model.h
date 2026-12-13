@@ -44,6 +44,10 @@ enum {
     C_THINK_DEFAULT,                   /* the model's own thinking default: 1 = on, 2 = off, 0 = not stored */
     C_ROUTER,                          /* expert scores: 0 = softmax (Qwen), 1 = sigmoid, chosen with a bias (MiniCPM5) */
     C_ROUTE_SCALE,                     /* expert weights times this / 10000 (0 = 1) */
+    /* JEV decision models (tools/convert.py packs head.safetensors as "jev.*" tensors; 0 = not a JEV file) */
+    C_JEV_SLOTS,                       /* decision head outputs (24) */
+    C_JEV_TEMPLATE,                    /* prompt template: 1 = "bare-v1" */
+    C_JEV_SOFTCAP,                     /* logit soft-cap * 10000 (0 = none) */
     C_COUNT
 };
 enum { FAMILY_QWEN4 = 0, FAMILY_QWEN35 = 1, FAMILY_MINICPM5 = 2 };
@@ -79,7 +83,9 @@ typedef struct {
 enum { CVEC_PROJECT = 0, CVEC_ADD = 1 };
 #define CVEC_MAXK 4     /* most directions per layer in a control vector */
 
-enum { FWD_ALL_LOGITS = 1, FWD_SPEC = 2 };
+enum { FWD_ALL_LOGITS = 1, FWD_SPEC = 2,
+       FWD_HIDDEN = 4 };   /* write the final-normed hidden state of the last token (hidden-size floats) into logits
+                              instead of the word scores: skips the 248k-word output table (decision models) */
 #define SPEC_MAX 16     /* most draft tokens verified in one step (a DFlash block needs 16) */
 
 Model *model_load(const char *path, const ModelOptions *opt);
@@ -95,6 +101,18 @@ int    model_forward(Model *m, const int *tokens, int n, float *logits, int flag
 int    model_forward_mm(Model *m, const int *tokens, int n, const float *embeds, const uint8_t *is_embed,
                         const int *pos3, float *logits, int flags);
 int    model_pos(const Model *m);
+/* ---- JEV System 1 decisions: one prefill pass, no decoding. The head is a linear fp32 layer on the last token's
+   final-normed hidden state; each question kind owns a range of its slots (noul 0-1, score 2-7, choice 8-23). ---- */
+enum { JEV_NOUL = 0, JEV_SCORE = 1, JEV_CHOICE = 2, JEV_KINDS = 3 };
+#define JEV_MAX_SLOTS 64
+int    model_jev_available(const Model *m);
+int    model_jev_nslots(const Model *m);
+/* Resets the conversation, runs the tokens, writes the raw slot values W h + b (model_jev_nslots floats) into slots
+   and, if hidden != NULL, the hidden state (hidden-size floats). Returns 0 on success. */
+int    model_jev_slots(Model *m, const int *tokens, int n, float *slots, float *hidden);
+/* Probabilities over nopt options of a kind: soft-cap, per-kind temperature, softmax over the kind's slots (noul needs
+   2 options, score 6, choice 2-16). Returns 0 on success. */
+int    model_jev_probs(const Model *m, int kind, int nopt, const float *slots, float *probs);
 /* Calibration for Q3 / Q2 experts: while on, every forward pass on the CPU adds the squared inputs of each routed expert
    (gate/up and down) per layer and expert; model_imatrix_write saves them (tools/requant.py --imatrix). */
 void   model_imatrix_begin(Model *m);

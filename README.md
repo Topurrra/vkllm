@@ -99,11 +99,73 @@ Every `vkllm.ini` setting also works as `--name value` (underscores as dashes); 
 |---|---|
 | `-m FILE`, `-p TEXT`, `-f FILE`, `-n N`, `-c N`, `-t N`, `--temp X` | model, one question, question from a file, max tokens, context, CPU threads, temperature |
 | `--gpu N`, `--list-gpus`, `--gpu-check` | GPU layers, show GPUs, compare GPU and CPU results |
+| `--decide FILE` (`-` = stdin), `--decide-max-state N`, `--decide-debug` | JEV decision mode, see [Decision Mode](#decision-mode---decide-jev) |
 | `--profile` | after each answer: where the time went (layers, GPU wait, CPU experts, expert cache hits, draft) |
 | `--imatrix-out F --imatrix-file TEXT` | record expert input statistics for `requant.py --imatrix` (CPU) |
 | `--config FILE`, `--show-config`, `--image FILE`, `--raw` | other settings file, print settings, attach a picture, no chat template |
 
 Environment variables: `VKLLM_COOP=0` turns the tensor-core kernel off, `VKLLM_COOP_MIN=N` sets the smallest token count that uses it (default 16). For debugging: `VKLLM_GPU_PHASES=1|2|3` (GPU time per phase / kernel), `VKLLM_GPU_DEBUG=1`, `VKLLM_CHECK_CACHE=file` (keep the CPU scores of `--gpu-check`).
+
+## Decision Mode (`--decide`, JEV)
+
+`vkllm` can run **JEV** "System 1" decision models ([autotrust/JEV-9B](https://huggingface.co/autotrust/JEV-9B), Apache-2.0, Qwen3.5-9B backbone).
+A decision is **one prefill pass and no text generation**: the question is written as a fixed prompt, the last token's final hidden state goes through
+a small fp32 linear head (24 slots), and the slots of the question's kind are softmaxed with a per-kind temperature into **calibrated probabilities**.
+Kinds: `noul` (yes/no, also `boolean`), `choice` (2–16 options), `score` (0–5 scale).
+
+**Convert (once).** JEV-9B ships its System 1 as a separate LoRA next to an untouched Qwen3.5-9B, and decisions need *both*, so `convert.py`
+merges the adapter (`W + alpha/r · B·A`) while converting and stores the decision head, slot layout and temperatures from `calibration.json` as extra
+`jev.*` tensors (older engines and non-JEV files are unaffected). It detects `head.safetensors` + `judge_config.json` by itself (`--jev off` to skip):
+
+```
+hf download autotrust/JEV-9B --local-dir hf_jev9b
+python tools\convert.py --hf-dir hf_jev9b --dense q4 jev-9b-q4.vklm       # 5.1 GB, ~2 minutes; fits 100% in 8 GB VRAM
+```
+
+**Run.**
+
+```
+bin\vkllm.exe -m jev-9b-q4.vklm --gpu -1 --decide questions.json
+type questions.json | bin\vkllm.exe -m jev-9b-q4.vklm --decide -
+```
+
+```json
+{ "state": "Customer says the parcel arrived damaged and wants their money back.",
+  "questions": [
+    { "id": "refund",  "kind": "noul",   "question": "Is the customer asking for a refund?" },
+    { "id": "urgency", "kind": "score",  "question": "How urgent is this ticket (0 = not urgent, 5 = critical)?" },
+    { "id": "team",    "kind": "choice", "question": "Which team should handle this?", "options": ["billing", "shipping_damage", "technical_support", "sales"] } ] }
+```
+
+The input may also be an array of such objects, or questions carrying their own `"state"`; `kind` may be left out (`options` present = choice, else noul).
+Output on stdout (everything else, including `--profile`, goes to stderr; the exit code is 1 if any question failed, with an `"error"` in its entry):
+
+```json
+{ "results": [ { "index": 0, "id": "refund", "kind": "noul", "question": "...", "options": ["false", "true"],
+                 "probabilities": [0.01, 0.99], "decision": "true", "decision_index": 1, "confidence": 0.99, "p_true": 0.99, "tokens": 44 }, ... ] }
+```
+
+`score` entries also carry `expected_score`; `probabilities` always align with `options`. Options: `--decide-debug` adds the raw head outputs (`slot_logits`),
+`--decide-max-state N` cuts a state longer than N tokens to its first 60% + last 40% like the reference serving does (default 1024, 0 = never; the entry gets
+`"state_truncated": true`), `--profile` prints per-decision latency and prefill tok/s. Every question is a fresh pass (the recurrent DeltaNet state has no cheap
+prefix sharing, so questions about one long state each pay for the whole prompt).
+
+**Measured** (RTX 4060 8 GB, all 32 layers on the GPU, 4.3 GB VRAM, tensor cores on; `--gpu-check` passes):
+
+| prompt | latency per decision | prefill |
+|---|---|---|
+| 44 tokens (short yes/no) | **≈ 122 ms** (first decision ≈ 195 ms: GPU warm-up) | 360 tok/s |
+| 65–96 tokens (choice / score) | 125–290 ms | 330–370 tok/s |
+| 896 tokens (long state) | 2.47 s | 362 tok/s |
+
+Prefill speed is flat because prompt processing on this engine is ~360 tok/s for a 9B at Q4 on this card (the 4B model does 505 tok/s); on the CPU alone it is ~110 tok/s.
+**Accuracy** against the model card's own transformers + peft pipeline (`tests/jev_reference.py`, bf16) on 19 decisions (refund triage, sentiment, fraud,
+incident routing, structured choice, scores; `tests/jev_all.json`): top-1 agreement 19/19 on CPU and GPU; with **q4** weights max |Δp| 0.086 and mean KL 0.005 (q4 weight noise: about a quarter of the model's own KL of 0.02 to its teacher, but individual probabilities can move by several points), with **q8** weights max |Δp| 0.012, mean KL 0.0001 (9.5 GB, does not fit 8 GB VRAM fully). The model card's published values
+are reproduced by the reference to the third decimal. Run the check without torch: `python tests/test_jev.py bin\vkllm.exe jev-9b-q4.vklm`.
+
+Caveats: the converted file contains the **merged** weights, so it is a decision model; its text generation is not the original Qwen3.5-9B (the model card measures 61.6% vs 70.7%
+HumanEval for merged weights). JEV-9B mirrors its teacher's mistakes and is weaker than JEV-27B on long option lists; use confidence thresholds for anything that matters. The `softcap` field
+of `judge_config.json` is supported (applied to the raw slot values before the temperature) but is `null` for JEV-9B, so that path is untested. `--download` conversion of JEV is not supported (use `--hf-dir`).
 
 ## Pre-converted models (Hugging Face)
 

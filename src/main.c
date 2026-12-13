@@ -20,6 +20,7 @@
 #include "cJSON.h"
 #include <ctype.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -195,6 +196,10 @@ static void usage(void) {
         "  --gpu-check     compare GPU results with the CPU\n"
         "  --bench-ram     measure how fast this computer reads RAM (the speed limit for writing)\n"
         "  --profile       after each answer, show where the time went\n"
+        "  --decide FILE   JEV decision model: answer the typed questions in FILE.json (- = stdin) in one pass each and print\n"
+        "                  the probabilities as JSON (see README: Decision Mode)\n"
+        "  --decide-max-state N   cut a state longer than N tokens to its first 60%% + last 40%% (default 1024, 0 = never)\n"
+        "  --decide-debug  add the raw head outputs (slot_logits) to the decision JSON\n"
         "  --show-config   print the settings in effect and exit\n\n"
         "All settings:\n");
     for (int k = 0; k < N_OPTS; k++) {
@@ -748,6 +753,223 @@ static int run_gpu_check(const Settings *s, const ModelOptions *mo0) {
     return ok ? 0 : 2;
 }
 
+/* ================================================================ JEV decisions (--decide) */
+/* JEV System 1 (autotrust/JEV-9B and relatives): a typed question about a state is written as one bare text
+       [kind] choice
+       [state] ...
+       [question] ...
+       [options]
+       A) first option
+       ...
+       [decision]:
+   (noul: options "false" / "true"; score: "0" .. "5"; choice: "A) " .. "P) " + 2-16 free-text options), run through the
+   model in a single prefill pass, and the final-normed hidden state of the last token goes through a linear fp32 head
+   (model_jev_slots). Per kind a range of the head's slots is softmaxed (model_jev_probs). No tokens are generated. */
+static const char *const JEV_KIND_NAMES[JEV_KINDS] = {"noul", "score", "choice"};
+typedef struct { char *s; size_t n, cap; } Sb;
+static void sb_add(Sb *b, const char *s) {
+    size_t l = strlen(s);
+    if (b->n + l + 1 > b->cap) { b->cap = (b->n + l + 1) * 2; b->s = (char *)realloc(b->s, b->cap); }
+    memcpy(b->s + b->n, s, l + 1); b->n += l;
+}
+static int ieq(const char *a, const char *b) {
+    for (; *a && *b; a++, b++) if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+    return !*a && !*b;
+}
+static int jev_kind_of(const char *s) {
+    static const char *names[JEV_KINDS][8] = {
+        {"noul", "boolean", "bool", "yesno", "yes_no", "binary", "truefalse", 0},
+        {"score", "rating", "scale", "rate", 0},
+        {"choice", "select", "multiple_choice", "mcq", 0}};
+    for (int k = 0; k < JEV_KINDS; k++)
+        for (int i = 0; names[k][i]; i++) if (ieq(s, names[k][i])) return k;
+    return -1;
+}
+typedef struct {
+    Model *m; const Settings *s; int max_state, debug, index, errors, ctx;
+    Toks t, piece; cJSON *results; double total_ms; long total_tokens; int count;
+} Decide;
+
+static cJSON *jev_fail(Decide *d, const cJSON *q, const char *fmt, ...) {
+    char msg[512];
+    va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof msg, fmt, ap); va_end(ap);
+    cJSON *r = cJSON_CreateObject();
+    cJSON_AddNumberToObject(r, "index", d->index);
+    const cJSON *id = q ? cJSON_GetObjectItemCaseSensitive(q, "id") : NULL;
+    if (id) cJSON_AddItemToObject(r, "id", cJSON_Duplicate(id, 1));
+    cJSON_AddStringToObject(r, "error", msg);
+    d->errors++;
+    return r;
+}
+static double round6(double x) { return floor(x * 1e6 + 0.5) / 1e6; }
+
+/* one question about one state; returns the result object */
+static cJSON *jev_decide_one(Decide *d, const cJSON *state, const cJSON *q) {
+    Model *m = d->m;
+    const Tokenizer *tok = model_tokenizer(m);
+    if (!cJSON_IsObject(q)) return jev_fail(d, NULL, "a question must be a JSON object");
+    const cJSON *jk = cJSON_GetObjectItemCaseSensitive(q, "kind");
+    if (!jk) jk = cJSON_GetObjectItemCaseSensitive(q, "type");
+    const cJSON *jq = cJSON_GetObjectItemCaseSensitive(q, "question");
+    const cJSON *jo = cJSON_GetObjectItemCaseSensitive(q, "options");
+    const cJSON *own = cJSON_GetObjectItemCaseSensitive(q, "state");
+    if (own) state = own;
+    if (!cJSON_IsString(jq) || !jq->valuestring[0]) return jev_fail(d, q, "missing \"question\" text");
+    if (!state) return jev_fail(d, q, "missing \"state\"");
+    int kind;
+    if (jk) {
+        if (!cJSON_IsString(jk) || (kind = jev_kind_of(jk->valuestring)) < 0)
+            return jev_fail(d, q, "unknown kind (use noul / boolean, choice or score)");
+    } else kind = cJSON_IsArray(jo) ? JEV_CHOICE : JEV_NOUL;
+    int nopt = kind == JEV_NOUL ? 2 : kind == JEV_SCORE ? 6 : 0;
+    char *opt_txt[16]; Sb lines = {0};
+    if (kind == JEV_CHOICE) {
+        if (!cJSON_IsArray(jo)) return jev_fail(d, q, "a choice question needs an \"options\" array");
+        nopt = cJSON_GetArraySize(jo);
+        if (nopt < 2 || nopt > 16) return jev_fail(d, q, "a choice question takes 2-16 options (got %d)", nopt);
+        for (int i = 0; i < nopt; i++) {
+            const cJSON *o = cJSON_GetArrayItem(jo, i);
+            if (cJSON_IsString(o)) opt_txt[i] = strdup(o->valuestring);
+            else if (cJSON_IsNumber(o) || cJSON_IsBool(o)) opt_txt[i] = cJSON_PrintUnformatted(o);
+            else return jev_fail(d, q, "options must be strings");
+            char lab[8]; snprintf(lab, sizeof lab, "%c) ", 'A' + i);
+            if (i) sb_add(&lines, "\n");
+            sb_add(&lines, lab); sb_add(&lines, opt_txt[i]);
+        }
+    } else {
+        for (int i = 0; i < nopt; i++) {
+            char c[8]; snprintf(c, sizeof c, "%s", kind == JEV_NOUL ? (i ? "true" : "false") : (const char[2]){(char)('0' + i), 0});
+            opt_txt[i] = strdup(c);
+            if (i) sb_add(&lines, "\n");
+            sb_add(&lines, c);
+        }
+        if (cJSON_IsArray(jo)) {   /* only the canonical options exist for these kinds */
+            int ok = cJSON_GetArraySize(jo) == nopt;
+            for (int i = 0; ok && i < nopt; i++) { const cJSON *o = cJSON_GetArrayItem(jo, i); ok = cJSON_IsString(o) && !strcmp(o->valuestring, opt_txt[i]); }
+            if (!ok) return jev_fail(d, q, "%s questions take no custom options (they are %s .. %s)", JEV_KIND_NAMES[kind], opt_txt[0], opt_txt[nopt - 1]);
+        }
+    }
+    char *st = cJSON_IsString(state) ? strdup(state->valuestring) : cJSON_PrintUnformatted(state);
+    double t0 = now_sec();
+    /* the prompt, tokenized as one string (like the reference); a state of more than max_state tokens is cut to its
+       first 60% and last 40%, as the reference serving does */
+    char *head = (char *)malloc(strlen(JEV_KIND_NAMES[kind]) + 32), *post;
+    sprintf(head, "[kind] %s\n[state]", JEV_KIND_NAMES[kind]);
+    Sb stx = {0}; sb_add(&stx, " "); sb_add(&stx, st);
+    Sb tail = {0}; sb_add(&tail, "\n[question] "); sb_add(&tail, jq->valuestring); sb_add(&tail, "\n[options]\n"); sb_add(&tail, lines.s); sb_add(&tail, "\n[decision]:");
+    post = tail.s;
+    Toks *t = &d->t; t->n = 0;
+    int truncated = 0, n_state = 0;
+    if (d->max_state > 0) { d->piece.n = 0; tk_text_n(&d->piece, tok, stx.s, stx.n); n_state = d->piece.n; }
+    if (d->max_state > 0 && n_state > d->max_state) {
+        int nh = d->max_state * 6 / 10, nt = d->max_state - nh;
+        tk_text(t, tok, head);
+        for (int i = 0; i < nh; i++) tk_push(t, d->piece.v[i]);
+        for (int i = n_state - nt; i < n_state; i++) tk_push(t, d->piece.v[i]);
+        tk_text(t, tok, post);
+        truncated = 1;
+    } else {
+        Sb all = {0}; sb_add(&all, head); sb_add(&all, stx.s); sb_add(&all, post);
+        tk_text_n(t, tok, all.s, all.n);
+        free(all.s);
+    }
+    cJSON *r;
+    float slots[JEV_MAX_SLOTS], probs[16];
+    if (t->n + 1 >= d->ctx) r = jev_fail(d, q, "the prompt is %d tokens but the context is %d (raise --context, or cut the state)", t->n, d->ctx);
+    else if (model_jev_slots(m, t->v, t->n, slots, NULL) || model_jev_probs(m, kind, nopt, slots, probs)) r = jev_fail(d, q, "the model could not run this question");
+    else {
+        double ms = (now_sec() - t0) * 1e3;
+        d->total_ms += ms; d->total_tokens += t->n; d->count++;
+        int best = 0; double ev = 0;
+        for (int i = 1; i < nopt; i++) if (probs[i] > probs[best]) best = i;
+        r = cJSON_CreateObject();
+        cJSON_AddNumberToObject(r, "index", d->index);
+        const cJSON *id = cJSON_GetObjectItemCaseSensitive(q, "id");
+        if (id) cJSON_AddItemToObject(r, "id", cJSON_Duplicate(id, 1));
+        cJSON_AddStringToObject(r, "kind", JEV_KIND_NAMES[kind]);
+        cJSON_AddStringToObject(r, "question", jq->valuestring);
+        cJSON *jos = cJSON_CreateArray(), *jps = cJSON_CreateArray();
+        for (int i = 0; i < nopt; i++) {
+            cJSON_AddItemToArray(jos, cJSON_CreateString(opt_txt[i]));
+            cJSON_AddItemToArray(jps, cJSON_CreateNumber(round6(probs[i])));
+            ev += (double)i * probs[i];
+        }
+        cJSON_AddItemToObject(r, "options", jos);
+        cJSON_AddItemToObject(r, "probabilities", jps);
+        cJSON_AddStringToObject(r, "decision", opt_txt[best]);
+        cJSON_AddNumberToObject(r, "decision_index", best);
+        cJSON_AddNumberToObject(r, "confidence", round6(probs[best]));
+        if (kind == JEV_NOUL) cJSON_AddNumberToObject(r, "p_true", round6(probs[1]));
+        if (kind == JEV_SCORE) cJSON_AddNumberToObject(r, "expected_score", round6(ev));
+        cJSON_AddNumberToObject(r, "tokens", t->n);
+        if (truncated) cJSON_AddTrueToObject(r, "state_truncated");
+        if (d->debug) {
+            cJSON *ls = cJSON_CreateArray();
+            for (int i = 0; i < model_jev_nslots(m); i++) cJSON_AddItemToArray(ls, cJSON_CreateNumber(slots[i]));
+            cJSON_AddItemToObject(r, "slot_logits", ls);
+        }
+        if (d->s->profile) {
+            fprintf(stderr, "[decision %d: %s, %d tokens, %.1f ms (%.0f tokens/s)%s]\n", d->index, JEV_KIND_NAMES[kind], t->n, ms,
+                    t->n / (ms / 1e3), truncated ? ", state cut" : "");
+            model_profile_print();
+        }
+    }
+    for (int i = 0; i < nopt; i++) free(opt_txt[i]);
+    free(st); free(head); free(stx.s); free(tail.s); free(lines.s);
+    return r;
+}
+
+static void jev_walk(Decide *d, const cJSON *node, const cJSON *state, int depth) {
+    if (depth > 4) return;
+    if (cJSON_IsArray(node)) {
+        const cJSON *e;
+        cJSON_ArrayForEach(e, node) jev_walk(d, e, state, depth + 1);
+    } else if (cJSON_IsObject(node)) {
+        const cJSON *st = cJSON_GetObjectItemCaseSensitive(node, "state");
+        if (!st) st = state;
+        const cJSON *qs = cJSON_GetObjectItemCaseSensitive(node, "questions");
+        if (cJSON_IsArray(qs)) {
+            const cJSON *q;
+            cJSON_ArrayForEach(q, qs) { cJSON_AddItemToArray(d->results, jev_decide_one(d, st, q)); d->index++; }
+        } else if (cJSON_GetObjectItemCaseSensitive(node, "question")) {
+            cJSON_AddItemToArray(d->results, jev_decide_one(d, st, node)); d->index++;
+        } else { cJSON_AddItemToArray(d->results, jev_fail(d, NULL, "expected \"questions\" or \"question\"")); d->index++; }
+    } else { cJSON_AddItemToArray(d->results, jev_fail(d, NULL, "expected a JSON object or array")); d->index++; }
+}
+
+static int run_decide(Model *m, const Settings *s, const char *path, int max_state, int debug) {
+    if (!model_jev_available(m)) {
+        fprintf(stderr, "error: this model file has no JEV decision head. Convert a JEV model (a folder with head.safetensors and\n"
+                        "judge_config.json, e.g. autotrust/JEV-9B) with tools/convert.py, then use  -m jev-9b-q4.vklm\n");
+        return 1;
+    }
+    char *txt = NULL; size_t len = 0;
+    if (!strcmp(path, "-")) {
+        size_t cap = 1 << 16; txt = (char *)malloc(cap);
+        for (size_t n; (n = fread(txt + len, 1, cap - len - 1, stdin)) > 0;) { len += n; if (len + 1 >= cap) { cap *= 2; txt = (char *)realloc(txt, cap); } }
+        txt[len] = 0;
+    } else if (read_file(path, &txt, &len)) { fprintf(stderr, "cannot read %s\n", path); return 1; }
+    cJSON *root = cJSON_Parse(txt);
+    if (!root) {
+        const char *e = cJSON_GetErrorPtr();
+        fprintf(stderr, "error: %s is not valid JSON (near: %.40s)\n", strcmp(path, "-") ? path : "the input on stdin", e ? e : "?");
+        return 1;
+    }
+    Decide d; memset(&d, 0, sizeof d);
+    d.m = m; d.s = s; d.max_state = max_state; d.debug = debug; d.ctx = model_ctx(m); d.results = cJSON_CreateArray();
+    double t0 = now_sec();
+    jev_walk(&d, root, NULL, 0);
+    cJSON *out = cJSON_CreateObject();
+    cJSON_AddItemToObject(out, "results", d.results);
+    char *js = cJSON_Print(out);
+    fputs(js, stdout); fputc('\n', stdout); fflush(stdout);
+    if (s->profile && d.count)
+        fprintf(stderr, "[%d decisions in %.1f ms: %.1f ms each, %ld tokens, %.0f tokens/s (first one includes GPU warm-up)]\n", d.count,
+                (now_sec() - t0) * 1e3, d.total_ms / d.count, d.total_tokens, d.total_tokens / (d.total_ms / 1e3));
+    if (d.errors) fprintf(stderr, "%d of %d questions failed (see \"error\" in the output)\n", d.errors, d.index);
+    return d.errors ? 1 : 0;
+}
+
 /* ================================================================ tools in the chat */
 static void assistant_start(Toks *p, const Tokenizer *tok, int family, int thinking_on) {
     turn_start(p, tok, "assistant");
@@ -960,6 +1182,7 @@ int main(int argc, char **argv) {
     int raw = 0, list_gpus = 0, show_cfg = 0, gpu_check = 0, bench_ram = 0, fast_always = 0, list_columns = 0, skip_all = 0, draft_strict = 0;
     const char *logits_test = NULL, *logits_out = NULL, *tokenize_file = NULL, *mtp_out = NULL, *prompt_ids = NULL, *tools_dump = NULL, *prompt_dump = NULL, *dflash_out = NULL, *hidden_dump = NULL;
     const char *vis_test[4] = {0};
+    const char *decide_file = NULL; int decide_max_state = 1024, decide_debug = 0;
     const char *imat_out = NULL, *imat_file = NULL; int imat_chunks = 64, imat_window = 256;
 
     /* the config file is read first, so find --config before anything else */
@@ -1000,6 +1223,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--gpu")) SETS("gpu_layers", NEXT);
         else if (!strcmp(a, "--image")) { if (n_images < 16) images[n_images++] = NEXT; else NEXT; }
         else if (!strcmp(a, "--raw")) raw = 1;
+        else if (!strcmp(a, "--decide")) decide_file = NEXT;
+        else if (!strcmp(a, "--decide-max-state")) decide_max_state = atoi(NEXT);
+        else if (!strcmp(a, "--decide-debug")) decide_debug = 1;
         else if (!strcmp(a, "--list-gpus")) list_gpus = 1;
         else if (!strcmp(a, "--gpu-check")) gpu_check = 1;
         else if (!strcmp(a, "--bench-ram")) bench_ram = 1;
@@ -1098,6 +1324,11 @@ int main(int argc, char **argv) {
         }
     }
     if (hidden_dump || imat_out) { mo.gpu_layers = 0; mo.mtp = 0; s.draft_model[0] = 0; }
+    if (decide_file) {   /* decisions are one prefill each: no draft layer, a context sized for them, bigger prompt blocks */
+        mo.mtp = 0; s.draft_model[0] = 0; mo.draft_model = s.draft_model; mo.fast_scores = 0; mo.skip_inputs = 0;
+        if (decide_max_state > 0 && mo.ctx_len > decide_max_state + 3072) mo.ctx_len = decide_max_state + 3072;
+        if (mo.batch < 512 && !env_get("DECIDE_KEEP_BATCH")) mo.batch = 512;
+    }
     if (imat_out) mo.fast_scores = 0;
     double tl = now_sec();
     if (gpu_check) return run_gpu_check(&s, &mo);
@@ -1189,6 +1420,10 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (decide_file) {
+        if (!s.quiet) model_print_info(m);
+        return run_decide(m, &s, decide_file, decide_max_state, decide_debug);
+    }
     model_print_info(m);
     if (s.skip_inputs > 0 && !model_has_columns(m))
         fprintf(stderr, "note: skip_inputs needs a model file with column copies (python tools/requant.py IN OUT --columns); "

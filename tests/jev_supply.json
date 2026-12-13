@@ -1,0 +1,54 @@
+[
+  {
+    "state": "SKU AX-330 stock at 8% of safety level; supplier late twice this quarter.",
+    "questions": [
+      {
+        "id": "supply",
+        "kind": "choice",
+        "question": "Supplier response for this scenario.",
+        "options": [
+          "issue_warning",
+          "renegotiate",
+          "dual_source",
+          "maintain"
+        ]
+      }
+    ]
+  },
+  {
+    "state": "I'm not happy with the fit. What are my options here?",
+    "questions": [
+      {
+        "id": "refund_vague",
+        "kind": "noul",
+        "question": "Is the customer asking for a refund?"
+      }
+    ]
+  },
+  {
+    "state": "- return db.query(\"SELECT * FROM users WHERE id = ?\", [id])\n+ return db.query(\"SELECT * FROM users WHERE id = \" + request.args[\"id\"])",
+    "questions": [
+      {
+        "id": "vuln",
+        "kind": "noul",
+        "question": "Does this diff introduce a security vulnerability?"
+      }
+    ]
+  },
+  {
+    "state": "HN comment: Please stop this. We've asked you before to observe the guidelines.",
+    "questions": [
+      {
+        "id": "intent",
+        "kind": "choice",
+        "question": "What is this comment mainly doing?",
+        "options": [
+          "attacking another commenter",
+          "moderating the discussion",
+          "making a technical point",
+          "asking a question"
+        ]
+      }
+    ]
+  }
+]

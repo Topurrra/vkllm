@@ -1,0 +1,26 @@
+{
+  "state": "Customer says the parcel arrived damaged and wants their money back.",
+  "questions": [
+    {
+      "id": "refund",
+      "kind": "noul",
+      "question": "Is the customer asking for a refund?"
+    },
+    {
+      "id": "urgency",
+      "kind": "score",
+      "question": "How urgent is this ticket on a 0-5 scale?"
+    },
+    {
+      "id": "route",
+      "kind": "choice",
+      "question": "Which team should handle this ticket?",
+      "options": [
+        "billing",
+        "shipping_damage",
+        "technical_support",
+        "sales"
+      ]
+    }
+  ]
+}

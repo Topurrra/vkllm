@@ -114,6 +114,7 @@ struct Model {
     int dn_tot, dn_new, d_strict;             /* words seen in the chat, how many were new rarer ones; test flag */
     int copy_on;                              /* copy-ahead guesses (see copy_ahead) */
     HyperConn final_hc; const float *final_norm;
+    int jev_n; const float *jev_W, *jev_b, *jev_T; const int64_t *jev_rg; float jev_cap;   /* JEV decision head (jev_n = 0: none) */
     Layer layers[MAX_LAYERS];
     Ple ple;
     Mtp mtp;

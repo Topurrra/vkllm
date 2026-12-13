@@ -31,6 +31,13 @@ which drops the multi-token-prediction layer, so "fast writing" would be off. Ta
 from the original model; only its ~0.2-1.6 GB is downloaded:
        python convert.py --download someone/Qwen3.5-4B-heretic qwen3.5-4b-heretic.vklm --mtp-from Qwen/Qwen3.5-4B
 
+JEV decision models (autotrust/JEV-9B, ...): a folder with head.safetensors + judge_config.json is detected
+automatically (--jev auto|on|off). The System 1 LoRA in adapter/ is merged into the weights while converting
+(the shipped backbone is the untouched base model; decisions need backbone + adapter), and the 24-slot decision head,
+slot layout and per-kind temperatures (calibration.json) are stored as extra "jev.*" tensors that older engines ignore:
+       python convert.py --hf-dir C:\\models\\JEV-9B --dense q4 jev-9b-q4.vklm
+Run it with: vkllm -m jev-9b-q4.vklm --decide questions.json
+
 Only needs: numpy (and huggingface_hub for --download and --mtp-from with a repo).
 """
 import argparse, concurrent.futures as cf, json, math, os, re, struct, sys, time
@@ -394,6 +401,59 @@ class Converter:
         self.seen = set()
         self.has_vision = self.has_mtp = False
         self.tied = bool(cfg.get("tie_word_embeddings", self.t.get("tie_word_embeddings", False)))
+        self.jev = None                      # JEV decision head (see load_jev)
+        self.lora = {}; self.lora_scale = 0.0; self.lora_used = set()
+
+    def load_jev(self, d, merge=True):
+        """JEV (System 1) folder: decision head + judge_config + calibration, and the LoRA adapter to merge."""
+        jc = json.load(open(os.path.join(d, "judge_config.json"), encoding="utf-8"))
+        hdr, base = read_header(os.path.join(d, "head.safetensors"))
+        if "proj.weight" not in hdr:
+            sys.exit("error: head.safetensors has no proj.weight")
+        W = load_tensor(os.path.join(d, "head.safetensors"), base, hdr["proj.weight"])
+        b = load_tensor(os.path.join(d, "head.safetensors"), base, hdr["proj.bias"]) if "proj.bias" in hdr else np.zeros(W.shape[0], np.float32)
+        slots = jc["slots"]
+        ns = int(slots["num_slots"])
+        if W.shape != (ns, self.t["hidden_size"]) or b.shape != (ns,):
+            sys.exit("error: decision head shape %s does not fit hidden size %d / %d slots" % (W.shape, self.t["hidden_size"], ns))
+        if slots.get("template_version", "bare-v1") != "bare-v1":
+            sys.exit("error: unsupported JEV prompt template %r (the engine implements bare-v1)" % slots.get("template_version"))
+        rg = slots["ranges"]
+        order = ("noul", "score", "choice")     # engine kind numbers 0, 1, 2
+        if any(k not in rg for k in order):
+            sys.exit("error: judge_config.json has no slot ranges for noul / score / choice")
+        cal = {}
+        cp = os.path.join(d, "calibration.json")
+        if os.path.exists(cp):
+            cal = json.load(open(cp, encoding="utf-8")).get("per_kind", {})
+        else:
+            print("warning: no calibration.json, using temperature 1.0 for every kind")
+        self.jev = dict(W=W.astype(np.float32), b=b.astype(np.float32), n=ns,
+                        ranges=np.array([rg[k] for k in order], np.int64),
+                        temp=np.array([float(cal.get(k, 1.0)) for k in order], np.float32),
+                        ids=np.array(jc.get("verbalizer_ids", [0] * ns), np.int64),
+                        softcap=float(jc.get("softcap") or 0.0))
+        print("JEV decision head: %d slots, temperatures noul %.4f / score %.4f / choice %.4f, softcap %s"
+              % (ns, *self.jev["temp"], self.jev["softcap"] or "none"))
+        ap = os.path.join(d, jc.get("adapter_subfolder", "adapter"), "adapter_model.safetensors")
+        if jc.get("weights_mode") == "unmerged" and not (merge and os.path.exists(ap)):
+            sys.exit("error: this JEV model keeps its System 1 LoRA separate (weights_mode=unmerged), and decisions need it: "
+                     "%s is missing. The engine reads the merged weights." % ap)
+        if jc.get("weights_mode") == "unmerged" and merge:
+            acfg = json.load(open(os.path.join(os.path.dirname(ap), "adapter_config.json"), encoding="utf-8"))
+            if acfg.get("use_dora") or acfg.get("use_rslora"):
+                sys.exit("error: DoRA / rsLoRA adapters are not supported")
+            self.lora_scale = float(acfg["lora_alpha"]) / float(acfg["r"])
+            h, b0 = read_header(ap)
+            pairs = {}
+            for k, info in h.items():
+                m = re.match(r"(?:base_model\.model\.)?(.*)\.lora_([AB])\.weight$", k)
+                if not m:
+                    sys.exit("error: unexpected adapter tensor " + k)
+                pairs.setdefault(normalize(m.group(1)) + ".weight", {})[m.group(2)] = load_tensor(ap, b0, info)
+            self.lora = {n: (v["A"], v["B"]) for n, v in pairs.items()}
+            print("LoRA adapter: %d modules, r=%d, alpha=%g (scale %g), merged while converting"
+                  % (len(self.lora), acfg["r"], acfg["lora_alpha"], self.lora_scale))
 
     def qtype_for(self, name, shape, is_int=False):
         if is_int:
@@ -494,6 +554,12 @@ class Converter:
             self.seen.add(name)
             return
         x = load_tensor(path, base, info)
+        if name in self.lora:   # W + alpha/r * B A  (what peft's merge_and_unload does)
+            A, B = self.lora[name]
+            if x.shape != (B.shape[0], A.shape[1]):
+                sys.exit("error: LoRA shape %s x %s does not fit %s %s" % (B.shape, A.shape, name, x.shape))
+            x = x + np.float32(self.lora_scale) * (B @ A)
+            self.lora_used.add(name)
         if self.vals[35] == 2 and (name.endswith("layernorm.weight") or name == "norm.weight"):
             x = x - 1.0   # MiniCPM5 norms multiply by w; the engine multiplies by 1 + w (Qwen)
         if x.ndim > 2 and name.startswith("visual."):
@@ -514,6 +580,18 @@ class Converter:
     def finish(self):
         if self.pending:
             sys.exit("error: incomplete expert tensors: %s" % list(self.pending))
+        if set(self.lora) - self.lora_used:
+            sys.exit("error: %d LoRA modules matched no weight, e.g. %s" % (len(set(self.lora) - self.lora_used), sorted(set(self.lora) - self.lora_used)[:3]))
+        if self.jev:
+            j = self.jev
+            self.w.add("jev.proj.weight", T_F32, j["W"].shape, np.ascontiguousarray(j["W"]).tobytes())
+            self.w.add("jev.proj.bias", T_F32, j["b"].shape, np.ascontiguousarray(j["b"]).tobytes())
+            self.w.add("jev.temperature", T_F32, j["temp"].shape, j["temp"].tobytes())   # noul, score, choice
+            self.w.add("jev.slot_ranges", T_I64, j["ranges"].shape, j["ranges"].tobytes())   # [first, end) slot per kind
+            self.w.add("jev.verbalizer_ids", T_I64, j["ids"].shape, j["ids"].tobytes())
+            while len(self.vals) < 55:
+                self.vals.append(0)
+            self.vals[52] = j["n"]; self.vals[53] = 1; self.vals[54] = int(round(j["softcap"] * 10000))   # C_JEV_*
         if "lm_head.weight" not in self.seen and not self.tied:
             sys.exit("error: lm_head.weight not found")
         if "embed_tokens.weight" not in self.seen:
@@ -803,6 +881,8 @@ def main():
     ap.add_argument("--no-mtp", action="store_true", help="leave out the multi-token-prediction layer")
     ap.add_argument("--mtp-from", metavar="SRC", help="take the multi-token-prediction layer from this repo or folder "
                     "(for models saved without it, e.g. by Heretic)")
+    ap.add_argument("--jev", default="auto", choices=["auto", "on", "off"],
+                    help="JEV decision model: pack head.safetensors + judge_config.json and merge the adapter/ LoRA (auto = if present)")
     ap.add_argument("--draft-model", metavar="SRC", help="also convert a DFlash draft model (repo or folder) into <output>.draft")
     ap.add_argument("--draft-prec", default="q8", choices=["q4", "q8", "f32"], help="draft weight precision")
     args = ap.parse_args()
@@ -857,8 +937,13 @@ def main():
                 tok = os.path.join(d, cand)
         if not tok:
             ap.error("tokenizer.json not found, pass --tokenizer")
-        files = sorted(f for f in os.listdir(d) if f.endswith(".safetensors"))
+        files = sorted(f for f in os.listdir(d) if f.endswith(".safetensors") and f != "head.safetensors")   # head = JEV decision head
         conv = Converter(args, cfg, tok)
+        has_jev = all(os.path.exists(os.path.join(d, f)) for f in ("head.safetensors", "judge_config.json"))
+        if args.jev == "on" and not has_jev:
+            ap.error("--jev on: head.safetensors / judge_config.json not found in " + d)
+        if args.jev != "off" and has_jev:
+            conv.load_jev(d)
         conv.vals[49] = thinking_default(read_template(lambda fn: os.path.join(d, fn)))
         for i, fn in enumerate(files):
             print("[%d/%d] converting %s" % (i + 1, len(files), fn), flush=True)

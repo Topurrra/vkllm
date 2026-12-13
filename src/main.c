@@ -802,6 +802,7 @@ static cJSON *jev_fail(Decide *d, const cJSON *q, const char *fmt, ...) {
     return r;
 }
 static double round6(double x) { return floor(x * 1e6 + 0.5) / 1e6; }
+static char *jev_dup(const char *s) { size_t n = strlen(s) + 1; char *p = (char *)malloc(n); memcpy(p, s, n); return p; }
 
 /* one question about one state; returns the result object */
 static cJSON *jev_decide_one(Decide *d, const cJSON *state, const cJSON *q) {
@@ -829,7 +830,7 @@ static cJSON *jev_decide_one(Decide *d, const cJSON *state, const cJSON *q) {
         if (nopt < 2 || nopt > 16) return jev_fail(d, q, "a choice question takes 2-16 options (got %d)", nopt);
         for (int i = 0; i < nopt; i++) {
             const cJSON *o = cJSON_GetArrayItem(jo, i);
-            if (cJSON_IsString(o)) opt_txt[i] = strdup(o->valuestring);
+            if (cJSON_IsString(o)) opt_txt[i] = jev_dup(o->valuestring);
             else if (cJSON_IsNumber(o) || cJSON_IsBool(o)) opt_txt[i] = cJSON_PrintUnformatted(o);
             else return jev_fail(d, q, "options must be strings");
             char lab[8]; snprintf(lab, sizeof lab, "%c) ", 'A' + i);
@@ -839,7 +840,7 @@ static cJSON *jev_decide_one(Decide *d, const cJSON *state, const cJSON *q) {
     } else {
         for (int i = 0; i < nopt; i++) {
             char c[8]; snprintf(c, sizeof c, "%s", kind == JEV_NOUL ? (i ? "true" : "false") : (const char[2]){(char)('0' + i), 0});
-            opt_txt[i] = strdup(c);
+            opt_txt[i] = jev_dup(c);
             if (i) sb_add(&lines, "\n");
             sb_add(&lines, c);
         }
@@ -849,7 +850,7 @@ static cJSON *jev_decide_one(Decide *d, const cJSON *state, const cJSON *q) {
             if (!ok) return jev_fail(d, q, "%s questions take no custom options (they are %s .. %s)", JEV_KIND_NAMES[kind], opt_txt[0], opt_txt[nopt - 1]);
         }
     }
-    char *st = cJSON_IsString(state) ? strdup(state->valuestring) : cJSON_PrintUnformatted(state);
+    char *st = cJSON_IsString(state) ? jev_dup(state->valuestring) : cJSON_PrintUnformatted(state);
     double t0 = now_sec();
     /* the prompt, tokenized as one string (like the reference); a state of more than max_state tokens is cut to its
        first 60% and last 40%, as the reference serving does */

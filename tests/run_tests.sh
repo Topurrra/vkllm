@@ -210,6 +210,7 @@ cvec_check minicpm5
 
 echo "== 5e. Llama-style models (LlamaForCausalLM: MiniCPM5-1B / 2B, Llama 3.x, SmolLM2): RoPE tables and tiny models vs the official code, CPU and GPU"
 "$PY" tests/test_llama.py "$EXE" "$W/minicpm5_tokenizer.json" --work "$W/llama"   # includes sliding window (mistral_swa) and rope dynamic / longrope
+"$PY" tests/test_gemma4.py "$EXE" "$W/minicpm5_tokenizer.json" --work "$W/gemma4" --cpu-only   # Gemma 4 (E / unified layouts) tiny models + RoPE tables (the GPU half runs where there is a GPU: drop --cpu-only)
 # The next checks need real model folders (tokenizer + chat template), so they run when LLAMA_HF (a Llama-style HF folder) is set:
 #   python tests/make_tiny_model.py llama OUT --like HF_DIR ; tests/test_llama_chat.py, test_tools_llama.py, test_draft_lm.py, test_server_draft.py (see docs/FULL_GUIDE.md)
 

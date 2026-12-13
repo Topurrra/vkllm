@@ -260,6 +260,38 @@ def is_llama(cfg):
     return t.get("model_type", cfg.get("model_type")) in LLAMA_TYPES and "linear_num_key_heads" not in t
 
 
+GEMMA4_TYPES = ("gemma4_text", "gemma4_unified_text", "gemma4", "gemma4_unified")   # Gemma 4 (text path): sliding + global layers, PLE / KV sharing in the E-models
+
+
+def is_gemma4(cfg):
+    t = cfg.get("text_config", cfg)
+    return t.get("model_type", cfg.get("model_type")) in GEMMA4_TYPES
+
+
+def gemma_rope(t):
+    """Gemma 4's two RoPE tables as transformers computes them (float32 inv_freq of 'default' for the sliding layers and 'proportional' for the
+    global ones: only the first partial_rotary_factor * head_dim / 2 frequencies turn, the others are 0, so the rotation leaves those dims as
+    they are). Returns (sliding table[head_dim / 2], global table[global_head_dim / 2])."""
+    rp = t["rope_parameters"]
+    hd = int(t["head_dim"])
+    ghd = t.get("global_head_dim") or max([int(v.get("head_dim", hd)) for v in (t.get("per_layer_config") or {}).values()] or [hd])   # newer transformers save per_layer_config instead
+    ghd = int(ghd)
+    s = rp["sliding_attention"]
+    if s.get("rope_type", "default") != "default" or rp["full_attention"].get("rope_type") not in ("proportional", "default"):
+        sys.exit("error: unsupported Gemma 4 rope_parameters %r" % rp)
+    sl = (1.0 / (float(s["rope_theta"]) ** (np.arange(0, hd, 2, dtype=np.float32) / hd))).astype(np.float32)
+    f = rp["full_attention"]
+    base, prop = float(f["rope_theta"]), float(f.get("partial_rotary_factor", 1.0))
+    if f.get("rope_type") == "default":
+        gl = (1.0 / (base ** (np.arange(0, ghd, 2, dtype=np.float32) / ghd))).astype(np.float32)
+    else:
+        ang = int(prop * ghd // 2)
+        gl = np.zeros(ghd // 2, np.float32)
+        gl[:ang] = (1.0 / (base ** (np.arange(0, 2 * ang, 2, dtype=np.float32) / ghd))).astype(np.float32)
+        gl /= float(f.get("factor", 1.0))
+    return sl, gl
+
+
 def rope_table(t, rot, theta):
     """RoPE scaling as transformers computes it (modeling_rope_utils): None for plain RoPE, else (inv_freq[rot / 2] as float32,
     attention-score multiplier). The multiplier is YaRN's attention factor squared: transformers scales cos and sin of both q and
@@ -342,7 +374,10 @@ def build_cfg(cfg):
     g = lambda k, d=0: t.get(k, d) if t.get(k) is not None else d
     rp = t.get("rope_parameters") or {}
     hd = t.get("head_dim") or t["hidden_size"] // t["num_attention_heads"]
-    llama = is_llama(cfg)
+    gem = is_gemma4(cfg)
+    if gem and (t.get("enable_moe_block") or t.get("num_experts")):
+        sys.exit("error: Gemma 4 with a mixture-of-experts block (26B-A4B) is not supported; the dense models (E2B, E4B, 12B, 31B) are")
+    llama = is_llama(cfg) or gem
     prf = rp.get("partial_rotary_factor", t.get("partial_rotary_factor", 1.0))
     ple_ids = t.get("ple_layer_ids") or []
     if len(ple_ids) > 1:
@@ -390,11 +425,25 @@ def build_cfg(cfg):
         sys.exit("unsupported vision activation " + vc.get("hidden_act"))
     lt = [1 if x in ("full_attention", "indexed_attention") else 0
           for x in (t.get("layer_types") or ["full_attention"] * t["num_hidden_layers"])]
-    if llama:   # Mistral's sliding-window attention (v0.1: 4096): every layer sees only the last sliding_window positions (layer type 2, window in C_WINDOW).
+    if gem:     # Gemma 4: layer type 2 = sliding window (C_WINDOW), 1 = global attention; the last layer is always global
+        lt = [1 if x == "full_attention" else 2 for x in (t.get("layer_types") or ["sliding_attention"] * 5 + ["full_attention"])]
+        n_l = t["num_hidden_layers"]
+        if not t.get("layer_types"):
+            lt = [2 if (i + 1) % 6 else 1 for i in range(n_l)]
+        lt[-1] = 1
+    elif llama:   # Mistral's sliding-window attention (v0.1: 4096): every layer sees only the last sliding_window positions (layer type 2, window in C_WINDOW).
         sw = t.get("sliding_window") if t.get("model_type", cfg.get("model_type")) == "mistral" else None   # like transformers: the "llama" model ignores it
         lt = [2 if sw else 1] * t["num_hidden_layers"]
     rs = rp or t.get("rope_scaling") or {}
     theta = float(rs.get("rope_theta", t.get("rope_theta", 10000.0 if llama else 1e7)))
+    if gem:   # slots 57..61 reuse the Inkling-2 ones (model.h: C_G_*): flags, soft-cap * 1000, per-layer input width, shared KV layers
+        theta = float(rp["sliding_attention"]["rope_theta"])
+        while len(vals) < 64:
+            vals.append(0)
+        vals[57] = (1 if t.get("attention_k_eq_v") else 0) | 2 | (4 if t.get("use_double_wide_mlp") else 0)
+        vals[58] = int(round(float(t.get("final_logit_softcapping") or 0) * 1000))
+        vals[59] = int(t.get("hidden_size_per_layer_input") or 0)
+        vals[61] = int(t.get("num_kv_shared_layers") or 0)
     return t, vals, lt, float(t.get("rms_norm_eps", 1e-6)), theta
 
 
@@ -655,7 +704,13 @@ class Converter:
         self.engram_done = 0
         self.tok_path = tok_path
         self.default_system = None
-        if is_llama(cfg):
+        self.gemma = is_gemma4(cfg)
+        self.rope_g = None
+        if self.gemma:
+            llama_tokenizer_check(tok_path)
+            sl, gl = gemma_rope(self.t)
+            self.rope = (sl, 1.0); self.rope_g = gl; self.rope_extra = None
+        elif is_llama(cfg):
             llama_tokenizer_check(tok_path)
             self.rope = rope_table(self.t, self.vals[6], self.theta)
             self.rope_extra = rope_extra(self.t, self.vals[6], self.theta)
@@ -743,6 +798,13 @@ class Converter:
         self.seen.add(name)
 
     def skip(self, name):
+        if self.gemma and not re.match(r"(layers\.\d+\.|embed_tokens(_per_layer)?\.|per_layer_|norm\.weight|lm_head\.)", name):
+            return True   # Gemma 4: the vision / audio towers and their embedders (text path only)
+        if self.gemma and self.vals[59] == 0 and name.startswith(("embed_tokens_per_layer", "per_layer_")):
+            return True
+        m = re.match(r"layers\.(\d+)\.self_attn\.(k_proj|v_proj|k_norm)\.", name) if self.gemma else None
+        if m and self.vals[61] and int(m.group(1)) >= self.vals[1] - self.vals[61]:
+            return True   # layers that share the key / value cache of an earlier layer never use their own (the checkpoint still has them)
         if name.endswith("rotary_emb.inv_freq"):   # old Llama checkpoints store the table; the engine computes it
             return True
         if name.startswith("visual."):
@@ -774,6 +836,9 @@ class Converter:
                 self.w.write_engram_rows(row0 + r, self.e_rb, encode(x, self.engram_q))
             self.engram_done += rows
             return
+        if self.gemma:   # the engine's names: post_attention_layernorm is the norm in front of the MLP
+            name = name.replace("post_attention_layernorm.weight", "post_attn_out_norm.weight").replace(
+                "pre_feedforward_layernorm.weight", "post_attention_layernorm.weight").replace("post_feedforward_layernorm.weight", "post_ffn_out_norm.weight")
         name = name.replace("mlp.shared_experts.", "mlp.shared_expert.")   # MiniCPM5
         name = name.replace("ple.ple_embedding.layer_multipliers", "ple.layer_multipliers")
         name = name.replace("ple.ple_embedding.ngram_heads_vocab_sizes", "ple.head_vocab_sizes")
@@ -816,8 +881,8 @@ class Converter:
             lora_check(name, self.lora[name], x.shape)
             x = x + lora_delta(self.lora[name])
             self.lora_used.add(name)
-        if self.vals[35] in (2, 4) and (name.endswith("layernorm.weight") or name == "norm.weight"):
-            x = x - 1.0   # MiniCPM5 / Llama norms multiply by w; the engine multiplies by 1 + w (Qwen)
+        if self.vals[35] in (2, 4) and (name.endswith("norm.weight") if self.gemma else (name.endswith("layernorm.weight") or name == "norm.weight")):
+            x = x - 1.0   # MiniCPM5 / Llama / Gemma norms multiply by w; the engine multiplies by 1 + w (Qwen)
         if x.ndim > 2 and name.startswith("visual."):
             # the patch embedding is a Conv3d with stride = kernel: really a matrix over
             # the flattened (channel, time, row, column) patch
@@ -866,6 +931,8 @@ class Converter:
             self.w.add("chat.default_system", T_I64, b.shape, b.tobytes())
         if self.rope_extra is not None:   # RoPE types that depend on the sequence length
             self.w.add(self.rope_extra[0], T_F32, self.rope_extra[1].shape, self.rope_extra[1].tobytes())
+        if self.rope_g is not None:   # Gemma 4: the global layers' table
+            self.w.add("rope.inv_freq_g", T_F32, self.rope_g.shape, self.rope_g.tobytes())
         if self.rope is not None:   # scaled RoPE: the table itself (+ the attention-score multiplier as its last value)
             tab = np.concatenate([self.rope[0], np.array([self.rope[1]], np.float32)]).astype(np.float32)
             self.w.add("rope.inv_freq", T_F32, tab.shape, tab.tobytes())
@@ -1078,7 +1145,7 @@ def thinking_default(template):
 
 def set_chat(conv, cfg, template):
     """Chat settings of the file; returns the thinking default for slot 49."""
-    if not is_llama(cfg):
+    if not (is_llama(cfg) or is_gemma4(cfg)):
         return thinking_default(template)
     flags, bos = llama_chat(cfg, template, conv.tok_path)
     while len(conv.vals) < 64:
@@ -1140,6 +1207,8 @@ def default_system(template):
 def chat_kind(template):
     """The [INST] / Zephyr templates of the SentencePiece-style models: 1 Mistral v0.3 ([INST] question[/INST] answer</s>), 2 Mistral v0.1 / v0.2
     ([INST] question [/INST]answer</s>), 3 Llama 2 (<s>[INST] <<SYS>> ... question [/INST] answer </s>), 4 Zephyr (TinyLlama: <|user|> ... </s>), else 0."""
+    if "<|turn>" in template and "<turn|>" in template:   # Gemma 4: <|turn>user\n...<turn|>\n
+        return 5
     if "<<SYS>>" in template:
         return 3
     if "[INST]" in template:
@@ -1211,6 +1280,14 @@ def check_architecture(cfg, name):
     code for Qwen models that mix attention and Gated DeltaNet layers, and for MiniCPM5."""
     t = cfg.get("text_config", cfg)
     if "linear_num_key_heads" in t:
+        return
+    if is_gemma4(cfg):   # Gemma 4 (text path)
+        if t.get("enable_moe_block") or t.get("num_experts"):
+            sys.exit("error: %s has a mixture-of-experts block (Gemma 4 26B-A4B); only the dense Gemma 4 models are supported" % name)
+        if t.get("hidden_activation", "gelu_pytorch_tanh") != "gelu_pytorch_tanh":
+            sys.exit("error: unsupported Gemma 4 activation %r" % t.get("hidden_activation"))
+        if t.get("use_bidirectional_attention") == "all":
+            sys.exit("error: Gemma 4 with fully bidirectional attention is not supported")
         return
     if is_llama(cfg):   # LlamaForCausalLM: MiniCPM5-1B / 2B, Llama 3.x, Mistral, SmolLM, ...
         rs = t.get("rope_parameters") or t.get("rope_scaling") or {}

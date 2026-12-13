@@ -45,7 +45,8 @@ try:
     if "--no-think" not in sys.argv:
         r = post("/v1/chat/completions", {"messages": [{"role": "user", "content": q}], "max_tokens": 200, "temperature": 0, "reasoning_effort": "high"})
         m = r["choices"][0]["message"]
-        ok(bool(m.get("reasoning_content")), "thinking on: reasoning_content has %d characters" % len(m.get("reasoning_content") or ""))
+        rc = m.get("reasoning_content") or ""
+        ok(bool(rc) and not rc.startswith("thought"), "thinking on: reasoning_content has %d characters" % len(rc))   # (Gemma 4's "<|channel>thought\n" is not part of it)
     # streaming
     s = post("/v1/chat/completions", {"messages": [{"role": "user", "content": "Count from 1 to 5."}], "max_tokens": 40, "temperature": 0, "stream": True,
                                       "reasoning_effort": "none"}, stream=True)
@@ -64,7 +65,8 @@ try:
     msgs += [{"role": "assistant", "content": a1}, {"role": "user", "content": "And one about Mars?"}]
     r2 = post("/v1/chat/completions", {"messages": msgs, "max_tokens": 40, "temperature": 0, "reasoning_effort": "none"})
     cached = (r2["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-    ok(cached > 5, "second turn reuses the cache: %d of %d prompt tokens" % (cached, r2["usage"]["prompt_tokens"]))
+    n_new = len(msgs[-1]["content"]) // 3 + 12   # the new question, its turn words and the answer header: all the rest was already read
+    ok(cached > 5 and cached >= r2["usage"]["prompt_tokens"] - n_new - 4, "second turn reuses the cache: %d of %d prompt tokens" % (cached, r2["usage"]["prompt_tokens"]))
     # the same conversation edited in the middle: the cache is cut back and the answer is still right
     msgs2 = [{"role": "user", "content": "Tell me one fact about the Moon in a single sentence."}, {"role": "assistant", "content": "The Moon is Earth's only natural satellite."},
              {"role": "user", "content": "What is the capital of Italy? One word."}]

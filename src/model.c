@@ -296,6 +296,30 @@ static void rope3(const Model *m, float *x, const int *p3) {
     }
 }
 
+/* RoPE of one head with this layer's table and size (the model's own for most models; Gemma 4's global layers have another table) */
+static void rope_l(const Model *m, const Layer *L, float *x, const int *p3) {
+    int half = L->rot / 2, sh = m->c[C_MROPE_H], sw = m->c[C_MROPE_W];
+    const float *inv = L->inv ? L->inv : m->inv_freq;
+    for (int i = 0; i < half; i++) {
+        int p = p3[0];
+        if (i % 3 == 1 && i < 3 * sh) p = p3[1];
+        else if (i % 3 == 2 && i < 3 * sw) p = p3[2];
+        float f = (float)p * inv[i];
+        float c = cosf(f), s = sinf(f);
+        float x0 = x[i], x1 = x[i + half];
+        x[i] = x0 * c - x1 * s;
+        x[i + half] = x1 * c + x0 * s;
+    }
+}
+/* RMS normalisation without a weight (Gemma 4's value norm); out may be x */
+static void rms_plain(float *out, const float *x, int n, float eps) {
+    float ss = 0;
+    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    float r = 1.0f / sqrtf(ss / (float)n + eps);
+    for (int i = 0; i < n; i++) out[i] = x[i] * r;
+}
+static inline float gelu_tanhf(float x) { return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x))); }
+
 /* ------------------------------------------------------------------ residual stream(s)
    Qwen4: the hidden state is 4 parallel streams. Before each block, a small learned
    network decides how to blend the 4 streams into one input; after the block, its output
@@ -548,18 +572,18 @@ static void att_select_task(void *v, int t, int th) {
 }
 static void att_head_task(void *v, int task, int th) {
     AttCtx *c = (AttCtx *)v; Model *m = c->m; Layer *L = c->L;
-    int nh = m->c[C_HEADS], nkv = m->c[C_KV_HEADS], hd = m->c[C_HEAD_DIM];
+    int nh = m->c[C_HEADS], nkv = L->nkv, hd = L->hd;
     int t = task / nh, h = task % nh, kvh = h / (nh / nkv), p = m->slot0 + t;
     int budget = m->c[C_IDX_BUDGET], ratio = m->c[C_IDX_RATIO];
     const float *q = m->QH + (size_t)t * nh * hd + h * hd;
     float *sc = m->tscore + (size_t)th * m->ctx * 2;
     int n = m->nsel[t] < 0 ? p + 1 : m->nsel[t];
     const int *sel = m->nsel[t] < 0 ? NULL : m->sel + (size_t)t * (budget + ratio);
-    float scale = m->attn_mul / sqrtf((float)hd), mx = -1e30f;
+    float scale = L->scale > 0 ? L->scale : m->attn_mul / sqrtf((float)hd), mx = -1e30f;
     int i0 = L->window && !sel && n > L->window ? n - L->window : 0;   /* sliding window: the last `window` positions */
     for (int i = i0; i < n; i++) {
         int j = sel ? sel[i] : i;
-        sc[i] = kv_dot(m->kvt, q, L->kc + ((size_t)j * nkv + kvh) * m->kv_row, hd) * scale;
+        sc[i] = kv_dot(m->kvt, q, L->kc + ((size_t)j * nkv + kvh) * L->kv_row, hd) * scale;
         if (sc[i] > mx) mx = sc[i];
     }
     float sum = 0;
@@ -568,7 +592,7 @@ static void att_head_task(void *v, int task, int th) {
     memset(o, 0, sizeof(float) * hd);
     for (int i = i0; i < n; i++) {
         int j = sel ? sel[i] : i;
-        kv_axpy(m->kvt, o, sc[i] / sum, L->vc + ((size_t)j * nkv + kvh) * m->kv_row, hd);
+        kv_axpy(m->kvt, o, sc[i] / sum, L->vc + ((size_t)j * nkv + kvh) * L->kv_row, hd);
     }
     if (m->qgate) {
         const float *gate = m->QP + (size_t)t * nh * hd * 2 + h * hd * 2 + hd;
@@ -577,12 +601,13 @@ static void att_head_task(void *v, int task, int th) {
 }
 static int idx_slots(const Model *m) { return m->c[C_IDX_RATIO] + RING_EXTRA; }
 static void attention(Model *m, Layer *L, int T) {
-    int D = m->c[C_HIDDEN], nh = m->c[C_HEADS], nkv = m->c[C_KV_HEADS], hd = m->c[C_HEAD_DIM];
+    int D = m->c[C_HIDDEN], nh = m->c[C_HEADS], nkv = L->nkv, hd = L->hd;
     int ih = m->c[C_IDX_HEADS], id = m->c[C_IDX_DIM], ratio = m->c[C_IDX_RATIO];
     int IW = (ih + 1) * id, NSI = L->has_idx ? idx_slots(m) : 1;
     int qm = 1 + m->qgate;   /* q_proj rows per head: hd (Llama) or 2*hd (with the output gate) */
+    int own = L->kv_src < 0;   /* Gemma 4: a layer that shares the cache of an earlier one has only q and o */
     MMJob j[4]; int nj = 0;
-    if (!L->has_idx && skip_on(m, &L->c_in, T, 0.5f * m->skip)) {   /* fused columns: q (with gate) | k | v */
+    if (own && !L->has_idx && skip_on(m, &L->c_in, T, 0.5f * m->skip)) {   /* fused columns: q (with gate) | k | v */
         int QW = nh * hd * qm, KW = nkv * hd, O = QW + 2 * KW;
         skip_mm(m, &L->c_in, 0.5f * m->skip, m->X, D, T, m->sk_y, O);
         for (int t = 0; t < T; t++) {
@@ -594,30 +619,34 @@ static void attention(Model *m, Layer *L, int T) {
     } else {
         quant_rows(m->X, T, D, D, m->qa, m->qad);
         j[nj++] = job(&L->q, T, m->X, D, m->qa, m->qad, m->QP, nh * hd * qm);
-        j[nj++] = job(&L->k, T, m->X, D, m->qa, m->qad, m->KP, nkv * hd);
-        j[nj++] = job(&L->v, T, m->X, D, m->qa, m->qad, m->VP, nkv * hd);
+        if (own) {
+            j[nj++] = job(&L->k, T, m->X, D, m->qa, m->qad, m->KP, nkv * hd);
+            if (L->v.data) j[nj++] = job(&L->v, T, m->X, D, m->qa, m->qad, m->VP, nkv * hd);
+        }
         if (L->has_idx) j[nj++] = job(&L->idx_qk, T, m->X, D, m->qa, m->qad, m->IDX, IW);
         mm_run(j, nj);
     }
     if (L->q_b) bias_rows(m->QP, nh * hd * qm, L->q_b, nh * hd * qm, T);
-    if (L->k_b) bias_rows(m->KP, nkv * hd, L->k_b, nkv * hd, T);
-    if (L->v_b) bias_rows(m->VP, nkv * hd, L->v_b, nkv * hd, T);
+    if (own && L->k_b) bias_rows(m->KP, nkv * hd, L->k_b, nkv * hd, T);
+    if (own && L->v_b) bias_rows(m->VP, nkv * hd, L->v_b, nkv * hd, T);
     float *tmp = m->tmp;
     for (int t = 0; t < T; t++) {
         int p = m->slot0 + t;
         const int *p3 = L->rp + 3 * p;
-        for (int g = 0; g < nkv; g++) {
+        for (int g = 0; own && g < nkv; g++) {
             const float *kr = m->KP + (size_t)t * nkv * hd + g * hd;
             if (L->k_norm) rmsnorm(tmp, kr, L->k_norm, hd, m->eps, 1); else memcpy(tmp, kr, sizeof(float) * hd);
-            rope3(m, tmp, p3);
-            kv_store(m->kvt, L->kc + ((size_t)p * nkv + g) * m->kv_row, tmp, hd);
-            kv_store(m->kvt, L->vc + ((size_t)p * nkv + g) * m->kv_row, m->VP + (size_t)t * nkv * hd + g * hd, hd);
+            rope_l(m, L, tmp, p3);
+            kv_store(m->kvt, L->kc + ((size_t)p * nkv + g) * L->kv_row, tmp, hd);
+            const float *vr = L->v.data ? m->VP + (size_t)t * nkv * hd + g * hd : kr;   /* Gemma 4 without v_proj: the value is the (un-normalised) key */
+            if (L->vnorm) { rms_plain(tmp, vr, hd, m->eps); vr = tmp; }
+            kv_store(m->kvt, L->vc + ((size_t)p * nkv + g) * L->kv_row, vr, hd);
         }
         for (int h = 0; h < nh; h++) {
             float *qh = m->QH + (size_t)t * nh * hd + h * hd;
             const float *qr = m->QP + (size_t)t * nh * hd * qm + h * hd * qm;
             if (L->q_norm) rmsnorm(qh, qr, L->q_norm, hd, m->eps, 1); else memcpy(qh, qr, sizeof(float) * hd);
-            rope3(m, qh, p3);
+            rope_l(m, L, qh, p3);
         }
         if (!L->has_idx) continue;
         /* indexer: queries, and compressed keys (mean of 4 raw keys -> norm -> RoPE at block start) */
@@ -657,7 +686,7 @@ static void attention(Model *m, Layer *L, int T) {
    then every expert's down rows, then a weighted sum.
    Dense (smaller models): one SwiGLU MLP. */
 static void dense_mlp(Model *m, Layer *L, int T) {
-    int D = m->c[C_HIDDEN], I = m->c[C_INTER];
+    int D = m->c[C_HIDDEN], I = L->inter ? L->inter : m->c[C_INTER];
     MMJob j[2];
     if (skip_on(m, &L->c_gu, T, 0.5f * m->skip)) skip_mm(m, &L->c_gu, 0.5f * m->skip, m->X, D, T, m->GU, 2 * I);
     else {
@@ -671,7 +700,8 @@ static void dense_mlp(Model *m, Layer *L, int T) {
     for (int t = 0; t < T; t++) {
         const float *g = m->GU + (size_t)t * 2 * I;
         float *h = m->Hs + (size_t)t * I;
-        for (int i = 0; i < I; i++) h[i] = siluf(g[i]) * g[I + i];
+        if (m->gelu) for (int i = 0; i < I; i++) h[i] = gelu_tanhf(g[i]) * g[I + i];
+        else for (int i = 0; i < I; i++) h[i] = siluf(g[i]) * g[I + i];
     }
     if (skip_on(m, &L->c_down, T, m->skip)) { skip_mm(m, &L->c_down, m->skip, m->Hs, I, T, m->Y, D); bias_rows(m->Y, D, L->down_b, D, T); return; }
     quant_rows(m->Hs, T, I, I, m->qb, m->qbd);
@@ -871,14 +901,64 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
 }
 
 /* one decoder layer on the T rows in m->H (cache slots m->slot0 ...) */
+/* Gemma 4: the output of a block is normalised (post norm) before it joins the residual stream */
+static void post_norm_rows(Model *m, const float *w, int T) {
+    int D = m->c[C_HIDDEN];
+    for (int t = 0; t < T; t++) {
+        float *y = m->Y + (size_t)t * D;
+        rmsnorm(m->tmp, y, w, D, m->eps, 1);
+        memcpy(y, m->tmp, sizeof(float) * D);
+    }
+}
+/* Gemma 4 E-models: the per-layer inputs of the T new rows, (norm(proj(embedding) / sqrt(D)) + table row * sqrt(width)) / sqrt(2), for every layer */
+static void gple_prepare(Model *m, const int *tokens, int T) {
+    int D = m->c[C_HIDDEN], NL = m->c[C_LAYERS], pd = m->gple_dim, PW = NL * pd;
+    quant_rows(m->X, T, D, D, m->qa, m->qad);
+    MMJob j = job(&m->gple_proj, T, m->X, D, m->qa, m->qad, m->PLP, PW);
+    mm_run(&j, 1);
+    float *tab = m->PG;   /* scratch: one table row */
+    for (int t = 0; t < T; t++) {
+        dequant_row(&m->gple_embed, tokens[t], tab);
+        float *pe = m->PLI + (size_t)t * PW, *pp = m->PLP + (size_t)t * PW;
+        for (int l = 0; l < NL; l++) {
+            float *a = pp + (size_t)l * pd;
+            for (int i = 0; i < pd; i++) a[i] *= 1.0f / sqrtf((float)D);
+            rmsnorm(a, a, m->gple_norm, pd, m->eps, 1);
+            for (int i = 0; i < pd; i++) pe[(size_t)l * pd + i] = (a[i] + tab[(size_t)l * pd + i] * sqrtf((float)pd)) * 0.70710678118654752f;
+        }
+    }
+}
+static void ple_block(Model *m, Layer *L, int T) {
+    int D = m->c[C_HIDDEN], NL = m->c[C_LAYERS], pd = m->gple_dim;
+    quant_rows(m->H, T, D, D, m->qa, m->qad);
+    MMJob j = job(&L->ple_gate, T, m->H, D, m->qa, m->qad, m->PG, pd);
+    mm_run(&j, 1);
+    for (int t = 0; t < T; t++) {
+        float *g = m->PG + (size_t)t * pd;
+        const float *pli = m->PLI + ((size_t)t * NL + L->idx) * pd;
+        for (int i = 0; i < pd; i++) g[i] = gelu_tanhf(g[i]) * pli[i];
+    }
+    quant_rows(m->PG, T, pd, pd, m->qb, m->qbd);
+    j = job(&L->ple_proj, T, m->PG, pd, m->qb, m->qbd, m->Y, D);
+    mm_run(&j, 1);
+    post_norm_rows(m, L->ple_norm, T);
+    mix_out(m, T);
+}
 static void layer_forward(Model *m, Layer *L, int T) {
     mix_in(m, &L->attn_hc, L->in_norm, T);
     if (m->df.on && m->cap_slot >= 0) { df_capture(m, m->cap_slot, T, m->X); m->cap_slot = -1; }
     if (L->full) attention(m, L, T); else deltanet(m, L, T);
+    if (L->pa_norm) post_norm_rows(m, L->pa_norm, T);
     mix_out(m, T);
     mix_in(m, &L->mlp_hc, L->post_norm, T);
     if (L->moe) moe(m, L, T); else dense_mlp(m, L, T);
+    if (L->pf_norm) post_norm_rows(m, L->pf_norm, T);
     mix_out(m, T);
+    if (L->ple_gate.data) ple_block(m, L, T);
+    if (L->scalar != 0.0f) {
+        int D = m->c[C_HIDDEN];
+        for (size_t i = 0; i < (size_t)T * D; i++) m->H[i] *= L->scalar;
+    }
 }
 
 /* final mix/norm of n rows of m->H (starting at row r0) into m->X */
@@ -1895,6 +1975,14 @@ void model_set_hidden_dump(Model *m, float *buf) { m->hid_dump = buf; }
 int model_cvec_layers(const Model *m) { return m->cvec_n; }
 
 /* ------------------------------------------------------------------ forward */
+/* Gemma 4: logits = cap * tanh(logits / cap) (words the two-step scoring left out stay -infinity) */
+static void softcap_rows(const Model *m, float *x, int n) {
+    int V = m->c[C_VOCAB]; float cap = m->softcap;
+    for (int r = 0; r < n; r++) {
+        float *l = x + (size_t)r * V;
+        for (int i = 0; i < V; i++) if (l[i] > -1e30f) l[i] = cap * tanhf(l[i] / cap);
+    }
+}
 static void forward_chunk(Model *m, const int *tokens, const float *embeds, const uint8_t *is_embed, int T,
                           float *logits, int flags, const int *next_tokens) {
     int D = m->c[C_HIDDEN], HC = m->HCn, W = m->W;
@@ -1902,9 +1990,13 @@ static void forward_chunk(Model *m, const int *tokens, const float *embeds, cons
     for (int t = 0; t < T; t++) {
         m->hist[m->pos + t] = tokens[t];
         if (embeds && is_embed && is_embed[t]) memcpy(m->X + (size_t)t * D, embeds + (size_t)t * D, sizeof(float) * D);
-        else dequant_row(&m->embed, tokens[t], m->X + (size_t)t * D);
+        else {
+            dequant_row(&m->embed, tokens[t], m->X + (size_t)t * D);
+            if (m->embed_scale > 0) for (int i = 0; i < D; i++) m->X[(size_t)t * D + i] *= m->embed_scale;   /* Gemma 4: embeddings times sqrt(hidden) */
+        }
         for (int s = 0; s < HC; s++) memcpy(m->H + (size_t)t * W + s * D, m->X + (size_t)t * D, sizeof(float) * D);
     }
+    if (m->gple_dim) gple_prepare(m, tokens, T);
     m->snap_n = (flags & FWD_SPEC) ? T - 1 : 0;
     if (flags & FWD_SPEC) m->spec_base = m->pos;
     PROF_START;
@@ -1953,7 +2045,10 @@ static void forward_chunk(Model *m, const int *tokens, const float *embeds, cons
         if (need_hid && !P->hc) memcpy(m->X, m->hidrows + (size_t)t0 * D, sizeof(float) * (size_t)n * D);
         else final_mix(m, t0, n);
         if (flags & FWD_HIDDEN) memcpy(logits, m->X + (size_t)(n - 1) * D, sizeof(float) * D);
-        else { PROF_START; head_scores(m, m->X, n, logits, m->head_c); PROF_END(1); }
+        else {
+            PROF_START; head_scores(m, m->X, n, logits, m->head_c); PROF_END(1);
+            if (m->softcap > 0) softcap_rows(m, logits, n);
+        }
         m->nlastx = n < SPEC_MAX + 1 ? n : SPEC_MAX + 1;
         memcpy(m->lastx, m->X, sizeof(float) * (size_t)m->nlastx * D);
     }
@@ -2080,7 +2175,7 @@ void model_rescore(Model *m, int row, const int *ids, int n, float *logits_row) 
     for (int i = 0; i < n; i++) {
         float r;
         dot_rows(&m->lm_head, ids[i], 1, x, D, m->qa, m->qad, D, &r);
-        logits_row[ids[i]] = r;
+        logits_row[ids[i]] = m->softcap > 0 ? m->softcap * tanhf(r / m->softcap) : r;
     }
 }
 
@@ -2129,8 +2224,10 @@ static int state_io(Model *m, SIO *f, int wr, const StateHdr *h) {
         if (!L) break;
         if (l < nl && L->gpu) { if (gpu_state_layer(m->gpu, m, l, wr, pos, sio_gpu, f)) return -1; continue; }
         if (L->full) {
-            IO(L->kc, (size_t)m->c[C_KV_HEADS] * m->kv_row * pos);
-            IO(L->vc, (size_t)m->c[C_KV_HEADS] * m->kv_row * pos);
+            if (L->kv_src < 0) {
+                IO(L->kc, (size_t)L->nkv * L->kv_row * pos);
+                IO(L->vc, (size_t)L->nkv * L->kv_row * pos);
+            }
             if (L->has_idx) {
                 IO(L->idx_raw, sizeof(float) * idx_slots(m) * m->c[C_IDX_DIM]);
                 IO(L->idx_comp, sizeof(float) * (size_t)(pos / m->c[C_IDX_RATIO] + 1) * m->c[C_IDX_DIM]);
@@ -2306,6 +2403,7 @@ static void load_hc(Model *m, HyperConn *hc, const char *prefix, int with_inj) {
 static void load_layer(Model *m, Layer *L, const char *pre, int full) {
     char n[200];
     L->full = full != 0; L->window = full == 2 ? m->c[C_WINDOW] : 0;
+    L->idx = -1; L->kv_src = -1; L->hd = m->c[C_HEAD_DIM]; L->nkv = m->c[C_KV_HEADS]; L->rot = m->c[C_ROT_DIM];
 #define M(field, nm) snprintf(n, sizeof n, "%s%s", pre, nm); L->field = get_mat(m, n, 1)
 #define F(field, nm) snprintf(n, sizeof n, "%s%s", pre, nm); L->field = get_f32(m, n)
 #define FO(field, nm) snprintf(n, sizeof n, "%s%s", pre, nm); L->field = find_tensor(m, n) ? get_f32(m, n) : NULL   /* optional */
@@ -2316,11 +2414,12 @@ static void load_layer(Model *m, Layer *L, const char *pre, int full) {
         F(in_norm, "input_layernorm.weight"); F(post_norm, "post_attention_layernorm.weight");
     }
     if (full) {
-        M(q, "self_attn.q_proj.weight"); M(k, "self_attn.k_proj.weight"); M(v, "self_attn.v_proj.weight");
-        M(o, "self_attn.o_proj.weight");
+        M(q, "self_attn.q_proj.weight"); M(o, "self_attn.o_proj.weight");
+        if (m->gemma) { snprintf(n, sizeof n, "%sself_attn.k_proj.weight", pre); L->k = get_mat(m, n, 0); snprintf(n, sizeof n, "%sself_attn.v_proj.weight", pre); L->v = get_mat(m, n, 0); }   /* none in layers that share KV; no v_proj with keys = values */
+        else { M(k, "self_attn.k_proj.weight"); M(v, "self_attn.v_proj.weight"); }
         FO(q_b, "self_attn.q_proj.bias"); FO(k_b, "self_attn.k_proj.bias"); FO(v_b, "self_attn.v_proj.bias"); FO(o_b, "self_attn.o_proj.bias");
         snprintf(n, sizeof n, "%sself_attn.q_norm.weight", pre);
-        if (find_tensor(m, n)) { F(q_norm, "self_attn.q_norm.weight"); F(k_norm, "self_attn.k_norm.weight"); }   /* MiniCPM5 has none */
+        if (find_tensor(m, n)) { F(q_norm, "self_attn.q_norm.weight"); FO(k_norm, "self_attn.k_norm.weight"); }   /* MiniCPM5 has none; Gemma 4's sharing layers have no k_norm */
         snprintf(n, sizeof n, "%sself_attn.indexer.index_qk_proj.weight", pre);
         L->has_idx = m->c[C_IDX_HEADS] > 0 && find_tensor(m, n) != NULL;
         if (L->has_idx) {
@@ -2347,6 +2446,13 @@ static void load_layer(Model *m, Layer *L, const char *pre, int full) {
     } else {
         M(mlp_gate, "mlp.gate_proj.weight"); M(mlp_up, "mlp.up_proj.weight"); M(mlp_down, "mlp.down_proj.weight");
         FO(gate_b, "mlp.gate_proj.bias"); FO(up_b, "mlp.up_proj.bias"); FO(down_b, "mlp.down_proj.bias");
+        L->inter = (int)L->mlp_gate.rows;
+    }
+    if (m->gemma) {
+        FO(pa_norm, "post_attn_out_norm.weight"); FO(pf_norm, "post_ffn_out_norm.weight");
+        snprintf(n, sizeof n, "%slayer_scalar", pre);
+        L->scalar = find_tensor(m, n) ? get_f32(m, n)[0] : 0.0f;
+        if (m->c[C_G_PLE]) { M(ple_gate, "per_layer_input_gate.weight"); M(ple_proj, "per_layer_projection.weight"); F(ple_norm, "post_per_layer_input_norm.weight"); }
     }
 #define C(field, nm) snprintf(n, sizeof n, "%s%s", pre, nm); L->field = get_mat(m, n, 0)
     C(c_in, "cols.attn_in"); C(c_out, "cols.attn_out"); C(c_gu, "cols.gate_up"); C(c_down, "cols.down");
@@ -2357,13 +2463,16 @@ static void load_layer(Model *m, Layer *L, const char *pre, int full) {
 }
 #define AF(n) (float *)aligned_alloc64(sizeof(float) * (size_t)(n))
 static void alloc_layer_state(Model *m, Layer *L, int spec) {
-    int ctx = m->ctx, nkv = m->c[C_KV_HEADS];
+    int ctx = m->ctx, nkv = L->nkv;
+    L->kv_row = kv_row_bytes(m->kvt, L->hd);
     int nk = m->c[C_LIN_NK], nv = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV];
     int CD = 2 * nk * dk + nv * dv, id = m->c[C_IDX_DIM], ratio = m->c[C_IDX_RATIO];
     if (L->gpu) return;   /* lives in GPU memory */
-    if (L->full) {
-        L->kc = (uint8_t *)aligned_alloc64((size_t)ctx * nkv * m->kv_row);
-        L->vc = (uint8_t *)aligned_alloc64((size_t)ctx * nkv * m->kv_row);
+    if (L->full && L->kv_src >= 0) {   /* Gemma 4: the cache of an earlier layer */
+        L->kc = m->layers[L->kv_src].kc; L->vc = m->layers[L->kv_src].vc;
+    } else if (L->full) {
+        L->kc = (uint8_t *)aligned_alloc64((size_t)ctx * nkv * L->kv_row);
+        L->vc = (uint8_t *)aligned_alloc64((size_t)ctx * nkv * L->kv_row);
         if (L->has_idx) {
             L->idx_raw = AF((size_t)idx_slots(m) * id);
             L->idx_comp = AF((size_t)(ctx / ratio + 1) * id);
@@ -2378,19 +2487,27 @@ static void alloc_layer_state(Model *m, Layer *L, int spec) {
 /* The key/value cache format. Auto: the most precise one whose cache stays under 30% of the GPU memory the planner may use (25% of the
    free RAM without a GPU), so a long context does not push the dense weights and the hot-expert cache out of VRAM. gpu: the opened GPU or NULL. */
 static void kv_pick(Model *m, const ModelOptions *opt, const Gpu *gpu) {
-    int nfull = 0, hd = m->c[C_HEAD_DIM], nkv = m->c[C_KV_HEADS];
-    for (int l = 0; l < m->c[C_LAYERS]; l++) nfull += m->layers[l].full;
+    int nfull = 0, hd = m->c[C_HEAD_DIM], bad = 0;
+    double elems[3] = {0, 0, 0};   /* bytes of the cache at full context for f16 / q8 / q4 */
+    for (int l = 0; l < m->c[C_LAYERS]; l++) {
+        const Layer *L = &m->layers[l];
+        if (!L->full) continue;
+        nfull++;
+        if (L->hd % 64) bad = 1;
+        if (L->kv_src >= 0) continue;   /* shares the cache of an earlier layer */
+        for (int t = 0; t < 3; t++) elems[t] += 2.0 * L->nkv * (double)m->ctx * kv_row_bytes(t, L->hd);
+    }
     m->kvt = KV_F16; m->kv_auto = 0;
-    double elems = (double)nfull * 2 * nkv * (double)m->ctx;   /* K and V, rows of hd values */
-    if (m->ink || !nfull || hd % 64) {
+    if (m->ink || !nfull || bad) {
         m->kv_row = kv_row_bytes(KV_F16, hd);
-        m->kv_gb = m->ink ? 0 : elems * m->kv_row / 1e9; m->kv_f16_gb = m->kv_gb;
+        for (int l = 0; l < m->c[C_LAYERS]; l++) m->layers[l].kv_row = kv_row_bytes(KV_F16, m->layers[l].hd);
+        m->kv_gb = m->ink ? 0 : elems[0] / 1e9; m->kv_f16_gb = m->kv_gb;
         if (opt->kv_type > 0) fprintf(stderr, "note: kv_type %s is not available for this model (%s); using f16\n", opt->kv_type == 1 ? "q8" : "q4",
-                                      m->ink ? "Inkling-2" : hd % 64 ? "head size not a multiple of 64" : "no attention layers");
+                                      m->ink ? "Inkling-2" : bad ? "head size not a multiple of 64" : "no attention layers");
         return;
     }
     double gb[3];
-    for (int t = 0; t < 3; t++) gb[t] = elems * kv_row_bytes(t, hd) / 1e9;
+    for (int t = 0; t < 3; t++) gb[t] = elems[t] / 1e9;
     if (opt->kv_type >= 0) m->kvt = opt->kv_type > 2 ? 2 : opt->kv_type;
     else {
         uint64_t usable = gpu ? gpu_usable_bytes(gpu) : 0;
@@ -2399,6 +2516,7 @@ static void kv_pick(Model *m, const ModelOptions *opt, const Gpu *gpu) {
         m->kvt = limit <= 0 || gb[0] * 1e9 <= limit ? KV_F16 : gb[1] * 1e9 <= limit ? KV_Q8 : KV_Q4;
     }
     m->kv_row = kv_row_bytes(m->kvt, hd); m->kv_gb = gb[m->kvt]; m->kv_f16_gb = gb[0];
+    for (int l = 0; l < m->c[C_LAYERS]; l++) m->layers[l].kv_row = kv_row_bytes(m->kvt, m->layers[l].hd);
 }
 
 Model *model_load(const char *path, const ModelOptions *opt) {
@@ -2410,6 +2528,7 @@ Model *model_load(const char *path, const ModelOptions *opt) {
     }
     memcpy(m->c, hdr->cfg, sizeof(int) * C_COUNT);
     m->eps = hdr->rms_eps; m->theta = hdr->rope_theta;
+    m->gemma = m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 2) != 0;   /* Gemma 4 (text) */
     m->dir = (const VkllmTensor *)(m->mf.base + hdr->dir_offset); m->ndir = (int)hdr->n_tensors;
     if (tok_load(&m->tok, m->mf.base + hdr->tok_offset, hdr->tok_size)) { fprintf(stderr, "error: bad tokenizer\n"); exit(1); }
 
@@ -2441,6 +2560,7 @@ Model *model_load(const char *path, const ModelOptions *opt) {
     for (int l = 0; l < NL; l++) {
         snprintf(n, sizeof n, "layers.%d.", l);
         load_layer(m, &m->layers[l], n, hdr->layer_types[l]);
+        m->layers[l].idx = l;
     }
     m->qgate = 1; m->attn_mul = 1.0f;
     {   /* the chat template's default system prompt, one byte per element of an i64 tensor */
@@ -2453,7 +2573,42 @@ Model *model_load(const char *path, const ModelOptions *opt) {
             m->chat_system[n] = 0;
         }
     }
-    if (!m->ink)   /* is there an output gate in q_proj? (Qwen3.5 / Qwen4 / MiniCPM5-MoE yes; Llama no) */
+    /* largest sizes of any layer (buffers); Gemma 4: every layer's own head size, KV heads and the layers that share a cache */
+    m->hdm = m->c[C_HEAD_DIM]; m->nkvm = m->c[C_KV_HEADS]; m->imax = m->c[C_INTER];
+    if (m->gemma) {
+        int nh = m->c[C_HEADS], first_shared = NL - m->c[C_G_KVSHARE];
+        m->qgate = 0; m->embed_scale = sqrtf((float)D); m->gelu = 1;
+        m->softcap = m->c[C_G_SOFTCAP] / 1000.0f;
+        for (int l = 0; l < NL; l++) {
+            Layer *L = &m->layers[l];
+            if (!L->full) { fprintf(stderr, "error: bad layer types in the Gemma 4 file\n"); exit(1); }
+            if (l >= first_shared && m->c[C_G_KVSHARE] > 0) {   /* the checkpoints still carry k / v weights for the layers that share (transformers ignores them) */
+                memset(&L->k, 0, sizeof L->k); memset(&L->v, 0, sizeof L->v); L->k_norm = NULL;
+            }
+            L->hd = (int)(L->q.rows / nh); L->rot = L->hd; L->scale = 1.0f; L->vnorm = 1;
+            L->k_eq_v = L->k.data && !L->v.data;
+            if (L->k.data) L->nkv = (int)(L->k.rows / L->hd);
+            else if (l >= first_shared) {   /* shares the cache of the last earlier layer of its kind that has one */
+                for (int p = first_shared - 1; p >= 0; p--)
+                    if ((m->layers[p].window > 0) == (L->window > 0) && m->layers[p].k.data) { L->kv_src = p; L->nkv = m->layers[p].nkv; break; }
+                if (L->kv_src < 0) { fprintf(stderr, "error: Gemma 4 layer %d has no key projection and nothing to share\n", l); exit(1); }
+            } else { fprintf(stderr, "error: Gemma 4 layer %d has no key projection\n", l); exit(1); }
+        }
+        m->gple_dim = m->c[C_G_PLE];
+        if (m->gple_dim) {
+            m->gple_embed = get_mat(m, "embed_tokens_per_layer.weight", 1);
+            m->gple_proj = get_mat(m, "per_layer_model_projection.weight", 1);
+            m->gple_norm = get_f32(m, "per_layer_projection_norm.weight");
+            if (m->gple_embed.cols != (int64_t)NL * m->gple_dim || m->gple_proj.rows != (int64_t)NL * m->gple_dim) { fprintf(stderr, "error: bad per-layer embeddings in the model file\n"); exit(1); }
+        }
+    }
+    for (int l = 0; l < NL && !m->ink; l++) {
+        const Layer *L = &m->layers[l];
+        if (L->full && L->hd > m->hdm) m->hdm = L->hd;
+        if (L->full && L->nkv > m->nkvm) m->nkvm = L->nkv;
+        if (!L->moe && L->inter > m->imax) m->imax = L->inter;
+    }
+    if (!m->ink && !m->gemma)   /* is there an output gate in q_proj? (Qwen3.5 / Qwen4 / MiniCPM5-MoE yes; Llama no) */
         for (int l = 0; l < NL; l++) {
             const Layer *L0 = &m->layers[l];
             if (!L0->full) continue;
@@ -2517,10 +2672,10 @@ Model *model_load(const char *path, const ModelOptions *opt) {
     if (m->ink && opt->gpu_layers != 0 && m->B < 512) m->B = 512;   /* Inkling-2 on the GPU: the experts of a chunk run on the CPU in one pass per expert, so bigger chunks are faster (128: 43 tok/s, 512: 54, 1024: 62) */
     m->Bcap = m->B + 1;
     int B = m->Bcap, ctx = m->ctx;
-    int nh = m->c[C_HEADS], nkv = m->c[C_KV_HEADS], hd = m->c[C_HEAD_DIM];
+    int nh = m->c[C_HEADS], nkv = m->nkvm, hd = m->hdm;
     int nk = m->c[C_LIN_NK], nv = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV];
     int CD = 2 * nk * dk + nv * dv, VD = nv * dv, E = m->c[C_EXPERTS] > 0 ? m->c[C_EXPERTS] : 1, K = m->c[C_TOPK];
-    int MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER], IM = MI > SI ? MI : SI, DI = m->c[C_INTER];
+    int MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER], IM = MI > SI ? MI : SI, DI = m->imax;
     int ih = m->c[C_IDX_HEADS], id = m->c[C_IDX_DIM], ratio = m->c[C_IDX_RATIO] > 0 ? m->c[C_IDX_RATIO] : 1, budget = m->c[C_IDX_BUDGET];
     int PD = m->c[C_PLE_DIM], R = m->c[C_HC_RANK] > 0 ? m->c[C_HC_RANK] : 1;
     if (dk > 512 || dv > 512) { fprintf(stderr, "error: head too large\n"); exit(1); }
@@ -2548,6 +2703,10 @@ Model *model_load(const char *path, const ModelOptions *opt) {
     m->hidrows = AF((size_t)B * W); m->cat2 = AF((size_t)B * (2 * D > W ? 2 * D : W));
     m->iobuf = (uint8_t *)aligned_alloc4k((size_t)m->nthreads * 65536);
     m->hist = (int *)aligned_alloc64(sizeof(int) * (ctx + 1));
+    if (m->gple_dim) {   /* Gemma 4 E-models: per-layer inputs of a chunk, their projection, and a scratch row */
+        size_t PW = (size_t)NL * m->gple_dim;
+        m->PLI = AF((size_t)B * PW); m->PLP = AF((size_t)B * PW); m->PG = AF(PW > (size_t)B * m->gple_dim ? PW : (size_t)B * m->gple_dim);
+    }
     m->lastx = AF((size_t)(SPEC_MAX + 1) * D);
     if (opt->skip_inputs > 0 && model_has_columns(m)) {   /* input skipping buffers */
         int64_t imax = 0, omax = 0;
@@ -2599,6 +2758,16 @@ Model *model_load(const char *path, const ModelOptions *opt) {
             m->attn_mul = f[1] > 0 ? f[1] : 1.0f;
         }
     }
+    if (m->gemma) {   /* the global layers' RoPE table */
+        const VkllmTensor *rg = find_tensor(m, "rope.inv_freq_g");
+        if (!rg) { fprintf(stderr, "error: rope.inv_freq_g is missing in the Gemma 4 file\n"); exit(1); }
+        m->inv_freq_g = get_f32(m, "rope.inv_freq_g");
+        for (int l = 0; l < NL; l++) {
+            Layer *L = &m->layers[l];
+            if (!L->window && rg->nbytes != sizeof(float) * (size_t)(L->hd / 2)) { fprintf(stderr, "error: bad rope.inv_freq_g in the model file\n"); exit(1); }
+            L->inv = L->window ? NULL : m->inv_freq_g;
+        }
+    }
     /* GPU offload */
     m->gpu_first = m->gpu_last = 0;
     if (opt->draft_model && opt->draft_model[0]) df_load(m, opt->draft_model);   /* before the GPU plan: undo snapshots */
@@ -2624,6 +2793,8 @@ Model *model_load(const char *path, const ModelOptions *opt) {
             kv_pick(m, opt, m->gpu);   /* before the plan: the caches of the full-attention layers are part of what it fits into VRAM */
             int n_gpu = gpu_plan(m->gpu, m, opt->gpu_layers, opt->gpu_experts, opt->gpu_expert_cache);
             if (n_gpu > 0) { m->gpu_first = NL - n_gpu; m->gpu_last = NL; }
+            for (int l = m->gpu_first; m->gemma && l < m->gpu_last; l++)   /* a layer on the GPU shares the cache of a layer on the GPU */
+                if (m->layers[l].kv_src >= 0 && m->layers[l].kv_src < m->gpu_first) { m->gpu_first = m->layers[l].kv_src; l = m->gpu_first; }
             for (int l = m->gpu_first; l < m->gpu_last; l++) m->layers[l].gpu = 1;
         }
     }

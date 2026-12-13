@@ -43,6 +43,17 @@ typedef struct {
     int gpu;                                  /* this layer's dense part (attention / DeltaNet / router / shared expert) runs on the GPU */
     int gpu_experts;                          /* its routed experts are resident in GPU memory too */
     const float *cvec; int cvec_k;            /* control vector: cvec_k directions applied to this layer's output */
+    /* attention geometry of this layer (the model's values, except for Gemma 4, whose global layers have wider heads) */
+    int idx;                                  /* layer number (-1: the MTP layer) */
+    int hd, nkv, rot, kv_row;                 /* head size, KV heads, rotated dims, bytes of one cache row */
+    const float *inv;                         /* RoPE table (NULL = the model's) */
+    float scale;                              /* score multiplier (0 = attn_mul / sqrt(hd); Gemma 4: 1) */
+    int kv_src;                               /* >= 0: reads the key/value cache of that layer (Gemma 4 KV sharing; no k / v projections here) */
+    int vnorm, k_eq_v;                        /* Gemma 4: values are RMS-normalised (no weight); the value is the key projection (no v_proj) */
+    int inter;                                /* dense MLP width of this layer */
+    const float *pa_norm, *pf_norm;           /* Gemma 4: norms on the attention / MLP output before it joins the residual */
+    float scalar;                             /* Gemma 4: the residual stream is multiplied by this after the layer (0 = none) */
+    QMat ple_gate, ple_proj; const float *ple_norm;   /* Gemma 4 E-models: per-layer embedding gate / projection / norm */
 } Layer;
 
 typedef struct {
@@ -134,6 +145,11 @@ struct Model {
     RawFile raw; int engram_direct;
     float *inv_freq;
     char *chat_system;                        /* default system prompt of the chat template ("chat.default_system" tensor; Llama-style models), or NULL */
+    int gemma, gelu, hdm, nkvm, imax;         /* Gemma 4: on, GELU (tanh) MLP, the largest head size / KV heads / MLP width of any layer (buffer sizes) */
+    float embed_scale, softcap;               /* Gemma 4: embeddings times sqrt(hidden); final logits = softcap * tanh(logits / softcap) (0 = none) */
+    const float *inv_freq_g;                  /* Gemma 4: RoPE table of the global layers (the model's inv_freq is the sliding layers') */
+    int gple_dim;                             /* Gemma 4 E-models: width of the per-layer embeddings (0 = none) */
+    QMat gple_embed, gple_proj; const float *gple_norm; float *PLI, *PLP, *PG;   /* their table (vocab x layers * width), projection, norm and the scratch rows */
     int qgate;                                /* q_proj also outputs the attention output gate (Qwen3.5 / Qwen4 / MiniCPM5-MoE: 2*hd per head); Llama: 0 */
     float attn_mul;                           /* multiplies the attention scores' 1/sqrt(hd) (YaRN's attention factor squared; 1 = none) */
     int ctx, B, Bcap, nthreads, HCn, W;

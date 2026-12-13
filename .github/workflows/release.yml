@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build vkllm (Linux x64, AVX2 + Vulkan)
+        run: |
+          make
+          mv vkllm vkllm-linux-x64
+          ./vkllm-linux-x64 --show-config
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vkllm-linux-x64
+          path: vkllm-linux-x64
+
+  build-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build vkllm (Linux ARM64, NEON + Vulkan)
+        run: |
+          make
+          mv vkllm vkllm-linux-arm64
+          ./vkllm-linux-arm64 --show-config
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vkllm-linux-arm64
+          path: vkllm-linux-arm64
+
+  build-macos-arm64:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build vkllm (macOS ARM64, CPU-only)
+        run: |
+          make CC=clang GPU=0
+          mv vkllm vkllm-macos-arm64
+          ./vkllm-macos-arm64 --show-config
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vkllm-macos-arm64
+          path: vkllm-macos-arm64
+
+  build-windows-x64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc
+
+      - name: Build vkllm (Windows x64, UCRT64 GCC + AVX2 + Vulkan)
+        run: |
+          gcc -O3 -mavx2 -mfma -mf16c -std=c11 -static -Isrc -Isrc/third_party \
+            -o vkllm-windows-x64.exe \
+            src/main.c src/model.c src/kernels.c src/kernels_x86.c src/kernels_arm.c \
+            src/tokenizer.c src/platform.c src/vision.c src/tools.c \
+            src/third_party/cJSON.c src/gpu_vk.c
+          ./vkllm-windows-x64.exe --show-config
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vkllm-windows-x64
+          path: vkllm-windows-x64.exe
+
+  release:
+    needs: [build-linux-x64, build-linux-arm64, build-macos-arm64, build-windows-x64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Package config and checksums
+        run: |
+          cp vkllm-example.ini dist/vkllm-example.ini
+          cp bin/vkllm-arm64.exe dist/vkllm-windows-arm64.exe
+          chmod +x dist/vkllm-linux-x64 dist/vkllm-linux-arm64 dist/vkllm-macos-arm64
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          ls -lh dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "vkllm ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --notes "Pure C11 + Vulkan local LLM inference engine (~1 MB, zero dependencies).
+
+          ### Pre-converted models (Hugging Face)
+          - [Topurrra/Qwen3.5-4B-VKLM](https://huggingface.co/Topurrra/Qwen3.5-4B-VKLM)
+          - [Topurrra/Qwen4-35B-A3B-VKLM](https://huggingface.co/Topurrra/Qwen4-35B-A3B-VKLM)"

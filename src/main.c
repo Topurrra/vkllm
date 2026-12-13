@@ -35,7 +35,7 @@ typedef struct {
     char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16];
     int threads, context, batch, max_tokens, top_k, preload, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache;
-    int mtp, draft_tokens, draft_words, copy_ahead, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, vision, image_max_pixels, dflash_block;
+    int mtp, draft_tokens, draft_words, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, vision, image_max_pixels, dflash_block;
     double temperature, top_p, presence_penalty, skip_inputs, control_vector_scale;
     long long seed;
 } Settings;
@@ -64,10 +64,12 @@ static const Opt OPTS[] = {
     {"kv_type", S_STR(kv_type), "key/value cache of the attention layers: auto (the most precise that fits: f16, then q8, then q4), f16, q8 (half the size), q4 (a third)"},
     {"mtp", S_BOOL(mtp), "faster writing with the built-in draft layer (MTP)"},
     {"draft_tokens", S_INT(draft_tokens), "tokens the draft layer guesses ahead (1-4)"},
-    {"copy_ahead", S_BOOL(copy_ahead), "when the answer repeats earlier text, guess several words ahead by copying it (with mtp)"},
+    {"copy_ahead", S_BOOL(copy_ahead), "when the answer repeats earlier text, guess several words ahead by copying it (with mtp or a DFlash draft)"},
+    {"copy_max", S_INT(copy_max), "with a DFlash draft: the most words copy_ahead guesses in one step (up to 16)"},
+    {"copy_strong", S_INT(copy_strong), "with a DFlash draft: a copy that matches at least this many earlier words is guessed even when it is no longer than the draft's block, and after a fully accepted copy the draft forward is skipped (-1 = never)"},
     {"draft_words", S_INT(draft_words), "the draft layer guesses among this many common words (+ rarer ones already in the chat); 0 = all"},
     {"draft_model", S_STR(draft_model), "a draft model: a DFlash file (convert.py --draft-model), or a small .vklm model of the same family and tokenizer (a plain-attention one: Llama-style, MiniCPM5-1B) that guesses ahead for the main model; replaces MTP drafting"},
-    {"draft_gpu_layers", S_INT(draft_gpu_layers), "layers of a draft .vklm model on the GPU (0 = none, -1 = as many as fit); draft_tokens is how many words it guesses ahead"},
+    {"draft_gpu_layers", S_INT(draft_gpu_layers), "a DFlash draft: 0 = on the CPU, -1 = in GPU memory if it fits after the model's layers, 1 = in GPU memory before them. A .vklm draft model: layers on the GPU (0 = none, -1 = as many as fit); draft_tokens is how many words it guesses ahead"},
     {"dflash_block", S_INT(dflash_block), "tokens a DFlash block checks at once (2-16; 0 = 4, a good CPU default)"},
     {"skip_inputs", S_DBL(skip_inputs), "while writing, skip the weights of near-zero inputs (0 = off, up to 0.5; needs a model made with requant.py --columns)"},
     {"fast_scores", S_BOOL(fast_scores), "two-step word scoring: a quick rough pass picks the likely words (faster, same answers)"},
@@ -99,7 +101,7 @@ static void defaults(Settings *s) {
     strcpy(s->effort, "auto"); strcpy(s->kv_type, "auto");
     s->context = 16384; s->batch = 128; s->max_tokens = 8192; s->top_k = 20;
     s->temperature = 1.0; s->top_p = 0.95; s->presence_penalty = 1.5;
-    s->mtp = 1; s->draft_tokens = 2; s->draft_words = 98304; s->copy_ahead = 1; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
+    s->mtp = 1; s->draft_tokens = 2; s->draft_words = 98304; s->copy_ahead = 1; s->copy_max = 16; s->copy_strong = 8; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
     s->gpu_device = -1; s->gpu_layers = 0; s->gpu_experts = -1; s->gpu_expert_cache = -1;
     s->control_vector_scale = 1.0; strcpy(s->control_vector_mode, "project");
     strcpy(s->tool_approval, "ask");
@@ -969,6 +971,7 @@ static int run_gpu_check(const Settings *s, const ModelOptions *mo0) {
         const char *rex = env_get("CHECK_REF_EXPERTS");
         if (pass == 0 && rex) { mo.gpu_layers = -1; mo.gpu_experts = atoi(rex); }
         mo.ctx_len = 512; mo.mtp = 0; mo.fast_scores = 0; mo.skip_inputs = 0;
+        if (pass == 0) mo.draft_gpu_layers = 0;
         Model *m = model_load(s->model, &mo);
         if (!m) { fprintf(stderr, "cannot load %s\n", s->model); return 1; }
         if (pass == 1) { ngpu = model_gpu_layers(m); kvt = model_kv_type(m); }
@@ -2301,6 +2304,7 @@ int main(int argc, char **argv) {
     if (fast_always) mo.fast_scores = 2;
     mo.skip_inputs = (float)s.skip_inputs; mo.skip_all = skip_all; mo.draft_words = s.draft_words; mo.draft_strict = draft_strict; mo.copy_ahead = s.copy_ahead;
     mo.draft_model = s.draft_model; mo.dflash_block = s.dflash_block;
+    mo.copy_max = s.copy_max; mo.copy_strong = s.copy_strong; mo.draft_gpu_layers = s.draft_gpu_layers;
     int sm = s.draft_tokens;
     if (s.dflash_block - 1 > sm) sm = s.dflash_block - 1;
     if (s.copy_ahead) sm += 4;   /* copy-ahead may guess further than the draft layer */

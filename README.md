@@ -6,7 +6,7 @@ compute backend, one ~1 MB program (`bin\vkllm.exe`), no Python at run time, no 
 
 - **Sparse MoE on a small GPU.** The GPU runs the dense part of *every* layer (attention / DeltaNet, router, shared expert). The
   routed experts are split: a **hot-expert VRAM cache** keeps the most used ones of all layers on the GPU, the CPU runs the rest at the same time.
-- **Fast writing, same answers.** MTP (the model's own draft layer) and **DFlash2** (a separate block draft) guess several words per step; wrong guesses are undone.
+- **Fast writing, same answers.** MTP (the model's own draft layer) and **DFlash2** (a separate block draft, on the CPU or in GPU memory) guess several words per step, and copy-ahead copies repeated text up to 16 words at a time; wrong guesses are undone.
 - **Smaller experts.** Q4, asymmetric **Q3** and **`iq2_mix`** (Q2 gate/up + Q3 down), made from a Q4 file with an activation-weighted calibration (`tools/requant.py --imatrix`).
 - **Qwen4's 11 GB Engram table is read straight from the SSD**, not held in RAM.
 - Also: control vectors (steer / "uncensor" without a new file), pictures (vision encoder), MCP tools.
@@ -183,7 +183,8 @@ Every `vkllm.ini` setting also works as `--name value` (underscores as dashes); 
 | `gpu_device` | `-1` | which GPU (`--list-gpus`) |
 | `mtp`, `draft_tokens` | on, 3 | the model's own draft layer; how many words it guesses |
 | `draft_model`, `dflash_block` | empty, 4 | a DFlash / DFlash2 draft file (replaces MTP), **or a small `.vklm` model of the same family and tokenizer** (plain attention: Llama-style, MiniCPM5-1B) that guesses `draft_tokens` words ahead for the big one; words checked per step (2–16) |
-| `draft_gpu_layers` | 0 | layers of a draft `.vklm` model on the GPU (0 = CPU, -1 = as many as fit) |
+| `draft_gpu_layers` | 0 | a DFlash / DFlash2 draft in GPU memory: 0 = CPU, -1 = if it fits after the model's layers (`--auto` sets this), 1 = before them; for a draft `.vklm` model: its layers on the GPU (0 = CPU, -1 = as many as fit) |
+| `copy_ahead`, `copy_max`, `copy_strong` | on, 16, 8 | when the answer repeats earlier text, guess by copying it; with DFlash: up to `copy_max` words in one step, used even when the draft disagrees once the match is `copy_strong` words long (-1 = never) |
 | `engram_cache` | off | Qwen4: read the 11 GB Engram table through the Windows file cache (needs spare RAM) |
 | `preload` | off | read all weights into RAM at start |
 | `effort` | auto | thinking: auto, off, on (Qwen4 also low, high, xhigh; Llama-style models: only MiniCPM5 has a switch, auto writes no `<think>` tag) |

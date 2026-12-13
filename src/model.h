@@ -88,6 +88,9 @@ typedef struct {
                            and the rarer words already in the chat; 0 = all words */
     int draft_strict;   /* test: keep to those words even when the chat brings many new rare ones */
     int copy_ahead;     /* when the answer repeats earlier text, guess the words that followed it there */
+    int copy_max;       /* with DFlash: the longest copy block (0 = 16, at most SPEC_MAX) */
+    int copy_strong;    /* with DFlash: a match of this many words makes the copy block win over the draft (0 = 8; -1 = never) */
+    int draft_gpu_layers; /* DFlash draft in GPU memory: 0 = no (CPU), -1 = if it fits, > 0 = yes, placed before the model's layers */
     const char *draft_model; /* DFlash draft file (convert.py --draft-model); empty = none */
     int dflash_block;   /* tokens a DFlash block verifies at once (2-16; 0 = the block size of the draft) */
     int spec_max;       /* most draft tokens to keep undo snapshots for (0 = 4) */

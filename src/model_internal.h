@@ -119,6 +119,9 @@ struct Model {
     int draft_v, *dx, ndx; uint8_t *dseen;    /* draft words: ids < draft_v, plus the rarer ones seen (dx) */
     int dn_tot, dn_new, d_strict;             /* words seen in the chat, how many were new rarer ones; test flag */
     int copy_on;                              /* copy-ahead guesses (see copy_ahead) */
+    int copy_max, copy_strong;                /* DFlash + copy-ahead: longest copy block; match length that prefers the copy */
+    int copy_last, copy_full;                 /* the last DFlash step's copy block (0 = none); it was accepted whole */
+    int df_gpu;                               /* the DFlash draft runs in GPU memory (gpu_df_run) */
     HyperConn final_hc; const float *final_norm;
     int jev_n; const float *jev_W, *jev_b, *jev_T; const int64_t *jev_rg; float jev_cap;   /* JEV decision head (jev_n = 0: none) */
     Ink *ink;                                 /* Inkling-2 weights, state and buffers (NULL for the other families) */

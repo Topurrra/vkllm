@@ -1,0 +1,23 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// DFlash2 grouped dynamic causal conv over the R rows of the noise block (df_conv_prepare / df_conv_finish in model.c):
+//   y[t][c] = sum over o < K, o <= t of (base[(off + o) * H + c] + dyn[t * dw + (off + o) * groups + c / cg]) * x[t - o][c]
+// with dw = 2 * K * groups; off = 0 before attention / the MLP, off = K on their output.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uvec2 x, y, base, dyn;
+    int H, K, cg, R, off;
+} p;
+void main() {
+    int gi = int(gl_GlobalInvocationID.x);
+    if (gi >= p.R * p.H) return;
+    int t = gi / p.H, c = gi % p.H, groups = p.H / p.cg, dw = 2 * p.K * groups, g = c / p.cg;
+    F32 X = F32(p.x), B = F32(p.base), DY = F32(p.dyn);
+    float acc = 0.0;
+    for (int o = 0; o < p.K && o <= t; o++) {
+        int k = p.off + o;
+        acc += (B.v[k * p.H + c] + DY.v[t * dw + k * groups + g]) * X.v[(t - o) * p.H + c];
+    }
+    F32(p.y).v[t * p.H + c] = acc;
+}

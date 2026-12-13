@@ -117,6 +117,7 @@ void auto_plan(const Hardware *h, const ModelFileInfo *fi, const char *model_pat
         if (dm[0]) add(p, "draft_model", dm, 1, "DFlash2 drafts several words per step (this GPU has the speed to check them)");
         else note(p, "DFlash2 draft model (faster writing on this class of GPU): vkllm --pull %s --auto  fetches Qwen4-35B-A3B.dflash2 and sets draft_model", "Topurrra/Qwen4-35B-A3B-VKLM");
     } else if (t == TIER_MID && is_q4) add(p, "draft_model", "", 1, "no draft model: on a smaller GPU the MTP draft layer is the better choice");
+    if (t != TIER_CPU) addi(p, "draft_gpu_layers", -1, "a draft model goes in GPU memory when it fits after the model's layers (else it runs on the CPU)");
 
     if (ram > 0 && ram < 24 && (!fi || fi->file_bytes > (uint64_t)(0.8 * h->ram_total)))
         note(p, "The %.0f GB of RAM is small for a 27-33 GB model: it would be read from the SSD all the time. Qwen3.5-4B (3.1 GB) runs well here.", ram);

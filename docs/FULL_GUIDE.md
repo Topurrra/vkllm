@@ -255,9 +255,11 @@ presence_penalty = 1.5    ; avoid repeating itself (stops loops); 0 = off
 mtp = on                  ; write faster with the built-in draft layer (answers don't change)
 draft_tokens = 2          ; how many words the draft layer guesses ahead (1-4)
 draft_model =             ; a DFlash draft file (convert.py --draft-model; replaces the draft layer) or a small .vklm of the same family (Llama-style)
-draft_gpu_layers = 0      ; layers of a small draft .vklm on the GPU (0 = CPU, -1 = as many as fit)
+draft_gpu_layers = 0      ; DFlash draft: 0 = CPU, -1 = GPU memory if it fits, 1 = GPU first; small .vklm draft: its layers on the GPU
 dflash_block = 0          ; words a DFlash block checks at once (2-16; 0 = 4, a good CPU default)
 copy_ahead = on           ; when the answer repeats earlier text, guess ahead by copying it
+copy_max = 16             ; with DFlash: the most words copied in one step (up to 16)
+copy_strong = 8           ; with DFlash: a match this long is copied even when the draft disagrees (-1 = never)
 fast_scores = on          ; two-step word scoring (same answers, less to read per word)
 skip_inputs = 0           ; skip near-zero inputs while writing (0 = off, 0.4-0.5; needs requant.py --columns)
 gpu_layers = 0            ; 0 = CPU only, -1 = as many layers on the GPU as fit, or a number
@@ -638,7 +640,8 @@ Three things make the guesses cheap:
   or Georgian text) it switches to all words by itself.
 - **Copy-ahead** (`copy_ahead = on`): when the answer repeats earlier text (code being edited, names, quotes), the
   engine guesses several words ahead by copying what followed the same words before. It only does this when the
-  draft layer agrees on the first word, so it doesn't waste checks.
+  draft layer agrees on the first word, so it doesn't waste checks. With a DFlash draft it copies up to 16 words
+  and can also take over from the draft (see [two drafters](#two-drafters-copy-ahead--dflash)).
 
 Measured on Qwen3.5-4B, 4-bit, on a 4-core CPU (words/s; `--temp 0`, 300 words):
 
@@ -657,9 +660,10 @@ A **DFlash draft** is a small separate model that guesses a whole block of words
 conditioned on the hidden states of the big model. The big model checks the block in one step, exactly like
 the built-in draft layer: wrong guesses are thrown away, so **the answers are exactly the same** (tested word
 for word with `temperature = 0`, and the same probabilities with sampling). When a DFlash draft is loaded it
-replaces the built-in draft layer (`mtp`); copy-ahead still works. The draft itself runs on the CPU, but the big
-model it speaks for can run on the GPU (`gpu_layers`): the GPU hands the hidden states the draft reads back to the
-CPU, and undoes wrong guesses in its own memory.
+replaces the built-in draft layer (`mtp`); copy-ahead still works (see [two drafters](#two-drafters-copy-ahead--dflash)).
+The draft runs on the CPU by default, or in GPU memory with `draft_gpu_layers = -1` (see
+[the draft in GPU memory](#the-dflash-draft-in-gpu-memory)); the big model it speaks for can run on the GPU
+(`gpu_layers`) either way, and undoes wrong guesses in its own memory.
 
 Draft models (Apache-2.0):
 
@@ -702,6 +706,64 @@ The draft file's weights are 8-bit by default (`--draft-prec q4` makes it smalle
 word for word, and the speed is 5.4 → 5.1 words/s — no gain. In a mixture-of-experts model every extra checked
 word wakes other experts, so checking a block is not much cheaper than writing the words one by one; the gain
 is small there, as expected. The 4B dense model is where a block draft can pay off.
+
+#### The DFlash draft in GPU memory
+
+With `draft_gpu_layers = -1` the draft's weights, its own cache and the hidden states it reads all stay in GPU
+memory. On the CPU path the GPU copies the hidden states of every checked word back to the CPU, and the draft
+then runs its block on the CPU; in GPU memory the big model's layers write those states straight into the
+draft's input, and one round trip per step does both the draft's cache update and its block. Only the words'
+scores (the output table) and, for DFlash2, the candidate selector stay on the CPU, as do hidden states of layers
+that themselves run on the CPU (for DFlash2 the final mix, always).
+
+- `-1`: placed after the model's layers, when it fits in what is left (`--auto` sets this on a PC with a GPU).
+- `1` (any number above 0): placed before the model's layers, so it always gets in and one layer less may.
+- `0`: on the CPU. It also falls back to the CPU by itself when it does not fit or uses a matrix type the GPU code
+  does not have (the start-up messages say which).
+
+It works with the model on the CPU too (`gpu_layers = 0`): then only the draft is on the GPU. The answers are the
+same as with the draft on the CPU; the draft's own guesses can differ in rare near-ties, because the GPU does not
+round the draft's activations to 8 bits. The server's prefix-cache snapshots and the saved tool state carry the
+draft's GPU cache too.
+
+#### Two drafters: copy-ahead + DFlash
+
+With a DFlash draft, `copy_ahead = on` looks for the earlier text that matches the most of the latest words (3 to
+64 of them; the latest place wins a tie), and the words that followed it there become a guess of up to
+`copy_max` words (16 at most, the largest block the engine checks). A repeating pattern continues past the end of
+the text. Each step then picks one of the two guesses:
+
+1. the copy, when it is longer than the DFlash block and starts with the draft's first guess;
+2. the copy, when the match is at least `copy_strong` words long (default 8) and the copy is at least as long as
+   the block, even if the draft guesses otherwise;
+3. otherwise the DFlash block.
+
+After a copied block was accepted whole and the next match is long again, the step skips the draft's own pass
+and only updates its cache, so code editing and quotes of earlier text cost almost nothing to guess. The big
+model checks every guess as before, so the answers stay exactly the same at `temperature = 0` and the
+probabilities are unchanged when sampling: each rule only decides which words are guessed, from the text so far.
+`copy_strong = -1` keeps only rule 1. `--profile` shows how many words were copied in how many steps, and how
+many steps needed no draft pass.
+
+**RTX 4060 (8 GB) measurements.** To be filled in from these runs (`--profile`, `--temp 0`, the same prompt for
+each column; prose = an explanation, code = "rewrite this function with these renames" with the function in
+the prompt):
+
+| | draft on the CPU, copy-ahead off | draft on the CPU | draft in GPU memory, copy-ahead off | draft in GPU memory |
+|---|---|---|---|---|
+| Qwen3.5-4B + DFlash, prose: draft ms / step, % right, words/s | | | | |
+| Qwen3.5-4B + DFlash, code edit | | | | |
+| Qwen4-35B-A3B + DFlash2, prose | | | | |
+| Qwen4-35B-A3B + DFlash2, code edit | | | | |
+
+```bat
+bin\vkllm.exe -m qwen3.5-4b.vklm --draft-model qwen3.5-4b.dflash --gpu -1 --temp 0 --profile -f prose.txt --draft-gpu-layers 0 --copy-ahead off
+bin\vkllm.exe -m qwen3.5-4b.vklm --draft-model qwen3.5-4b.dflash --gpu -1 --temp 0 --profile -f prose.txt --draft-gpu-layers 0
+bin\vkllm.exe -m qwen3.5-4b.vklm --draft-model qwen3.5-4b.dflash --gpu -1 --temp 0 --profile -f prose.txt --draft-gpu-layers -1 --copy-ahead off
+bin\vkllm.exe -m qwen3.5-4b.vklm --draft-model qwen3.5-4b.dflash --gpu -1 --temp 0 --profile -f prose.txt --draft-gpu-layers -1
+```
+
+(the same with `-f code.txt`, and with `-m Qwen4-35B-A3B-q4.vklm --draft-model Qwen4-35B-A3B.dflash2`).
 
 ### Two-step word scoring
 
@@ -1116,7 +1178,9 @@ A desktop with 8+ cores and fast DDR5 should be faster.
    **Two-step word scoring** must give exactly the same scores for its candidates and the same answers.
    **DFlash draft:** tiny random DFlash and DFlash2 drafts are built (`tests/make_tiny_draft.py`); the scores
    of one draft block must match a torch reference of the draft (`tests/ref_dflash.py`), and the greedy answer
-   with the draft (blocks 4 and 8) must be identical to the answer without it, for Qwen3.5 and Qwen4.
+   with the draft (blocks 4 and 8, copy-ahead taking over on long matches, the draft in GPU memory) must be
+   identical to the answer without it, for Qwen3.5 and Qwen4. `tests/test_dflash_gpu.py` compares the draft's
+   block scores with the draft in GPU memory (the model on the CPU and on the GPU) against the CPU run.
    **Input skipping:** the same inputs are zeroed in the official code, and the engine must be much closer to that
    than skipping moves the scores (the engine is off by 0.01 x the score spread where skipping moves them by 0.3).
 4. **GPU:** the same model checks with all layers on the GPU and with only some of them, plus GPU + draft layer

@@ -245,8 +245,13 @@ PY
     RUN -m "$W/$tv.vklm" --draft-model "$W/df_$v.draft" --dflash-block $b -t 2 --prompt-ids "$W/prompt_$tv.txt" -n 50 --temp 0 --quiet 2>/dev/null > "$W/gen_on.txt"
     cmp -s "$W/gen_off.txt" "$W/gen_on.txt" && echo "   $v, block $b: same answer" || { echo "   $v block $b: DIFFERENT"; exit 1; }
   done
+  # two drafters (copy-ahead takes over on long matches) and the draft in GPU memory (the CPU without a GPU): same answer
+  for o in "--copy-strong 4 --copy-max 16" "--draft-gpu-layers -1" "--gpu -1 --draft-gpu-layers 1 --dflash-block 16"; do
+    RUN -m "$W/$tv.vklm" --draft-model "$W/df_$v.draft" -t 2 --prompt-ids "$W/prompt_$tv.txt" -n 50 --temp 0 --quiet $o 2>/dev/null > "$W/gen_on.txt"
+    cmp -s "$W/gen_off.txt" "$W/gen_on.txt" && echo "   $v, $o: same answer" || { echo "   $v $o: DIFFERENT"; exit 1; }
+  done
   # DFlash + GPU: the target's logits and the draft's block logits against the CPU run (skipped without a Vulkan device)
-  rc=0; "$PY" tests/test_dflash_gpu.py "$EXE" "$W/$tv.vklm" "$W/df_${v}_f32.draft" "$W/ids_$tv.txt" || rc=$?
+  rc=0; "$PY" tests/test_dflash_gpu.py "$EXE" "$W/$tv.vklm" "$W/df_${v}_f32.draft" "$W/ids_$tv.txt" --gpu-device 0 || rc=$?
   [ "$rc" = 0 ] || [ "$rc" = 77 ] || { echo "   $v: DFlash + GPU differs from the CPU"; exit 1; }
 done
 

@@ -879,6 +879,59 @@ although q4 itself moves its scores much further from f16 (KL 0.12), which they 
 differently. So for q4 `--gpu-check` raises its limit 2.5 times (it prints this); a real GPU fault shows up as an
 average near 1.
 
+### MoE prompts and GPU memory (`moe_prefill_gpu`, `prompt_refill`, `kv_initial`)
+
+These three settings are for MoE models whose routed experts do not all fit on the card, so a hot-expert cache holds
+the most used ones (Qwen4-35B-A3B and Qwen3.5-35B-A3B on 8-12 GB cards, MiniCPM5-15B). All three are on by default.
+
+**Grouped expert prefill** (`moe_prefill_gpu`, default 1). While answering, a step has one token, and each of its
+8 experts is a small piece of work: the cache serves some, the CPU the rest. A prompt chunk is different: 512 tokens
+choose about 4,000 experts, and most experts are chosen by many tokens. So for chunks of 16 or more tokens, each
+layer sorts the chunk's tokens by expert and runs one matrix product per expert over all of its tokens. The weights
+are read once, and the card's tensor cores are used where it has them. This covers:
+
+- the experts in the cache, read from there;
+- experts that are not cached but were chosen by enough tokens. The CPU threads lay them out side by side, and they
+  are copied over PCIe into cache slots that answering does not need yet (a quarter of the cache, at most one layer's
+  worth of experts);
+- the rest, chosen by only a few tokens each. These run on the CPU while the GPU works, as before.
+
+Where the line falls ("enough tokens") is measured as the program runs: it compares what copying one expert costs with
+what one token's use of an expert costs on the CPU. `--profile` shows the share of expert work the GPU did and how
+many experts were copied in. Each token's experts are still added up in the router's order, so the result is the same
+sum as before, computed in a different place. With grouped prefill on, MoE models on the GPU read prompts in chunks
+of at least 512 tokens, so that each expert gets more tokens per pass. `moe_prefill_gpu = 0` restores the old path:
+the router on the GPU, and every expert that is not cached on the CPU.
+
+**Prompt refill** (`prompt_refill`, default 1). While reading the prompt, the program counts how often each expert of
+each layer was chosen. Before the first word of the answer, the most used ones go into the cache. They fill the slots
+the prompt borrowed first, then replace experts that are used less. Text of one kind tends to keep choosing the same
+experts, so the answer starts with a warm cache instead of filling it a few experts per word. The prompt's counts
+also count towards the normal promotion rule, at half weight, as a guess about the next 256 words.
+
+**A growing key/value cache** (`kv_initial`, default 8,192 positions). On the GPU, the key/value cache of the attention
+layers starts small and grows when the conversation needs more positions. It grows by half each time (or to what one
+chunk needs), and the positions it holds are copied into the new, larger cache. The planner still places layers as if
+the whole context were there, so a long conversation never pushes layers back to the CPU. The memory the cache does
+not use yet goes to the hot-expert cache. When the key/value cache grows into it, the expert cache gives slots back,
+keeping its hottest experts. `kv_initial = 0` reserves the whole context at the start, as before. The prefix-cache
+snapshots of the server, MTP / DFlash rollback and `--gpu-check` work with a cache of any size.
+
+**Measured on an RTX 4060 8 GB** (`--profile`; before = `--moe-prefill-gpu 0 --prompt-refill 0 --kv-initial 0`):
+
+| model, prompt | prompt tok/s before / after | answer tok/s before / after | expert cache hits in the first 64 answer words, before / after | cache slots before / after |
+|---|---|---|---|---|
+| Qwen4-35B-A3B Q4, 260 tokens | not measured yet | not measured yet | not measured yet | not measured yet |
+| Qwen4-35B-A3B Q4, 2K tokens | not measured yet | not measured yet | not measured yet | not measured yet |
+| MiniCPM5-15B-A2.5B, 2K tokens | not measured yet | not measured yet | not measured yet | not measured yet |
+
+Environment variables for testing: `VKLLM_XP=0/1` (grouped prefill off / on), `VKLLM_XP_MIN=N` (stream experts chosen
+by N or more tokens, instead of the measured cutoff), `VKLLM_XP_T=N` (smallest chunk that is grouped, default 16),
+`VKLLM_XP_SLOTS=N` (cache slots lent to a prompt), `VKLLM_XP_STAGE_MB=N` (host staging, default 256),
+`VKLLM_PROMPT_REFILL=0/N/-1` (off / at most N experts / no limit), `VKLLM_KV_INITIAL=N`, `VKLLM_KV_STEP=N` (round
+growth to N positions, default 1024), `VKLLM_KV_SQUEEZE=1` (every growth has to shrink the expert cache) and
+`VKLLM_MOE_STATS=1` (a summary line at exit).
+
 ### 3-bit and 2-bit experts (Qwen4-35B-A3B, Qwen3.5-35B-A3B)
 
 The routed experts are 95% of a MoE model's weights, and a word reads only 8 of the 256 in each layer, so they can be

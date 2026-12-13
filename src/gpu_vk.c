@@ -92,6 +92,7 @@ typedef struct {
     Buf wbuf, sbuf;
     Addr ring, S, snap, kc, vc, iraw, icomp;
     VkDeviceSize ring_sz, S_sz, snap_stride;
+    Buf kvbuf;                    /* attention: the key/value cache, kv_cap positions (grows with the conversation) */
 } GLayer;
 
 enum { S_H, S_X, S_NRM, S_MID, S_UPB, S_INJR, S_INJ, S_Y, S_QKV, S_Z, S_BA, S_CORE, S_QP, S_KP, S_VP, S_QH, S_AO,
@@ -116,6 +117,20 @@ struct Gpu {
     Buf pool_gu, pool_dn; GMat pgu, pdn; int pool_tg, pool_td;   /* the types of the cached gate_up and down matrices */
     int16_t *pool_where; int32_t *pool_key; uint32_t *pool_heat; uint8_t *pool_seen;   /* (layer*E+e) -> slot; slot -> key; uses; seen */
     int *cand, ncand; long steps, hits, uses, promos; uint8_t *ptmp; uint8_t *cpuflag;
+    /* prompt-informed refill: how often the prompt chose each (layer, expert). Before the first decoding step the
+       experts it used most (and the ones the prefill lent out, see below) go into the cache, so decoding starts warm. */
+    uint32_t *pc; long pc_tok; int pc_pending, refill_max; long refilled;
+    /* grouped expert prefill: in prompt chunks of xp_T or more rows the routed experts run on the GPU, one matrix
+       product per expert over all the rows that chose it. Experts the cache lacks are streamed into the top xp_n slots
+       of the cache, which decoding lends to the prefill (xp_lent) and gets back, refilled, before the first decoding step. */
+    int xp_on, xp_T, xp_lo, xp_n, xp_min, xp_fixed, xp_lent;
+    Buf xstage, xg; int xcap;                    /* host-visible staging for xcap whole experts (non-UMA); xg: rows in expert order */
+    VkDeviceSize xs_off[2][3];                   /* in xstage: data / scales / minimums parts of gate_up and down */
+    int *xcnt, *xstart, *xfill, *xperm, *xslot, *xlist, *xkeys, *xslots; VkBufferCopy *xreg;
+    long xp_layers, xp_streamed, xp_gpu_uses, xp_cpu_uses; double xp_tsplit, xp_tuse;   /* seconds to stage one expert / to run one use on the CPU */
+    /* elastic key/value cache: kv_cap positions are allocated (kv_start at first) and grow when the conversation does.
+       vram_used / vram_limit: what the plan has in GPU memory now / may have; the cache gives memory back when needed. */
+    int kv_start, kv_cap; VkDeviceSize vram_used, vram_limit;
     int bound, defer;            /* defer: no barrier after a dispatch (a group of independent dispatches; see group()) */
     double t_wait, t_cpu; long nsync;
     uint32_t *heat; long heat_total;   /* VKLLM_GPU_PHASES: how often each (layer, expert) was chosen while decoding */
@@ -528,14 +543,17 @@ void gpu_close(Gpu *g) {
         static const char *nm[PL_COUNT] = {"attn", "conv", "delta", "ew", "idx", "mm", "mm4", "mmcoop", "norm", "qkprep", "route", "inkattn", "inkconv", "inkmix", "inkvec"};
         for (int i = 0; i < PL_COUNT; i++) if (g->pkn[i]) fprintf(stderr, "gpu kernel %-7s: %6ld calls, %7.1f us each (incl. ~50 us submit), %.2f ms per step\n", nm[i], g->pkn[i], 1e6 * g->pk[i] / g->pkn[i], 1e3 * g->pk[i] / (g->pn / 2));
     }
+    if (env_get("MOE_STATS"))   /* test hook */
+        fprintf(stderr, "gpu moe: %ld grouped layer chunks, %ld/%ld expert uses on the GPU, %ld experts streamed (min %d rows), %ld refilled, kv %d positions, cache %d slots (%d used)\n",
+                g->xp_layers, g->xp_gpu_uses, g->xp_gpu_uses + g->xp_cpu_uses, g->xp_streamed, g->xp_min, g->refilled, g->kv_cap, g->pool_n, g->pool_used);
     if (g->dbg && g->pn)
         fprintf(stderr, "gpu phases (ms per step, %ld steps): DeltaNet %.2f, attention %.2f, router+experts %.2f, mixing %.2f\n", g->pn,
                 1e3 * g->pt[0] / g->pn, 1e3 * g->pt[1] / g->pn, 1e3 * g->pt[2] / g->pn, 1e3 * g->pt[3] / g->pn);
     if (g->dev) {
         vkDeviceWaitIdle(g->dev);
         ink_free(g);
-        for (int l = 0; l < MAX_LAYERS; l++) { buf_free(g, &g->L[l].wbuf); buf_free(g, &g->L[l].sbuf); }
-        buf_free(g, &g->scratch); buf_free(g, &g->io); buf_free(g, &g->stage);
+        for (int l = 0; l < MAX_LAYERS; l++) { buf_free(g, &g->L[l].wbuf); buf_free(g, &g->L[l].sbuf); buf_free(g, &g->L[l].kvbuf); }
+        buf_free(g, &g->scratch); buf_free(g, &g->io); buf_free(g, &g->stage); buf_free(g, &g->xstage); buf_free(g, &g->xg);
         buf_free(g, &g->pool_gu); buf_free(g, &g->pool_dn);
         for (int i = 0; i < PL_COUNT; i++) if (g->pipe[i]) vkDestroyPipeline(g->dev, g->pipe[i], NULL);
         if (g->layout) vkDestroyPipelineLayout(g->dev, g->layout, NULL);
@@ -667,10 +685,34 @@ static VkDeviceSize scratch_layout(const Model *m, Addr base, Addr *s) {
 }
 
 static VkDeviceSize expert_bytes(const Layer *L) { return mat_bytes(&L->ex_gate_up) + mat_bytes(&L->ex_down); }
+/* bytes per row of the GPU layout's parts: quantized data, scales, minimums (Q3 / Q2A only) */
+typedef struct { VkDeviceSize d, s, m; } RowSz;
+static RowSz row_sz(int type, int cols) {
+    int nb = cols / QBLOCK;
+    RowSz r = {0, 0, 0};
+    if (type == WT_Q3 || type == WT_Q2A) { r.d = (VkDeviceSize)(nb / 8) * asym_G(type); r.s = 4 + (VkDeviceSize)nb; r.m = (VkDeviceSize)nb; }
+    else { r.d = type == WT_Q8 ? (VkDeviceSize)cols : (VkDeviceSize)cols / 2; r.s = (VkDeviceSize)nb * 2; }
+    return r;
+}
+/* expert e (rows_e rows) of q, split into the parts of the GPU layout */
+static void expert_split(const QMat *q, int e, int rows_e, uint8_t *d, uint8_t *s, uint8_t *mn) {
+    RowSz z = row_sz(q->type, q->cols);
+    for (int r = 0; r < rows_e; r++) {
+        const uint8_t *row = q->data + (size_t)((int64_t)e * rows_e + r) * q->row_bytes;
+        memcpy(s + r * z.s, row, (size_t)z.s);
+        if (z.m) { memcpy(mn + r * z.m, row + z.s, (size_t)z.m); memcpy(d + r * z.d, row + z.s + z.m, (size_t)z.d); }
+        else memcpy(d + r * z.d, row + z.s, (size_t)z.d);
+    }
+}
+static VkDeviceSize kv_bytes(const Layer *L, int cap) { return 2 * ALIGN((VkDeviceSize)cap * L->nkv * L->kv_row); }
 void gpu_stats(Gpu *g, double *wait_ms, double *cpu_ms, long *syncs, double *cache_hit_pct, long *promotions) {
     *wait_ms = g->t_wait * 1e3; *cpu_ms = g->t_cpu * 1e3; *syncs = g->nsync;
     *cache_hit_pct = g->pool_n && g->uses ? 100.0 * g->hits / g->uses : -1; *promotions = g->promos;
     g->t_wait = g->t_cpu = 0; g->nsync = 0; g->hits = g->uses = g->promos = 0;
+}
+void gpu_moe_stats(Gpu *g, long *xp_layers, long *streamed, long *gpu_uses, long *cpu_uses, long *refilled, int *kv_cap) {
+    *xp_layers = g->xp_layers; *streamed = g->xp_streamed; *gpu_uses = g->xp_gpu_uses; *cpu_uses = g->xp_cpu_uses; *refilled = g->refilled; *kv_cap = g->kv_cap;
+    g->xp_layers = g->xp_streamed = g->xp_gpu_uses = g->xp_cpu_uses = g->refilled = 0;
 }
 
 /* Decides what goes into GPU memory. Dense weights (attention / DeltaNet / hyper-connections / router /
@@ -698,6 +740,7 @@ int gpu_plan(Gpu *g, Model *m, int want, int want_ex, int want_cache_mb) {
         fprintf(stderr, "gpu: %.1f GB of GPU memory, the system lets this program use %.1f GB\n", g->vram / 1e9, best / 1e9);
     }
     VkDeviceSize used0 = scratch_layout(m, 0, NULL) + 64 * 1024 * 1024, used = used0;  /* + staging */
+    if (g->xp_on && m->c[C_EXPERTS] > 0) used0 += (VkDeviceSize)m->Bcap * m->c[C_TOPK] * m->c[C_HIDDEN] * 4;   /* grouped prefill rows (xp_setup) */
     int spec = m->mtp.present || m->df.present, n = 0;
     for (int pass = 0; pass < 2; pass++) {
         used = used0; n = 0;
@@ -743,6 +786,18 @@ int gpu_plan(Gpu *g, Model *m, int want, int want_ex, int want_cache_mb) {
         if ((want_ex > 0 && nex >= want_ex) || used + eb > budget || (want_ex < 0 && used + eb > (VkDeviceSize)(g->vram * 0.60))) break;
         used += eb; g->L[l].ex_res = 1; nex++;
     }
+    /* Layers are placed as if each attention cache had the whole context; the cache starts at kv_start positions
+       and grows with the conversation (kv_grow), so until then the difference can hold experts (given back when needed) */
+    VkDeviceSize spare = 0;
+    g->kv_cap = m->ctx;
+    if (g->kv_start > 0 && g->kv_start < m->ctx) {
+        g->kv_cap = g->kv_start;
+        for (int l = NL - 1; l >= NL - n; l--) {
+            const Layer *L = &m->layers[l];
+            if (L->full && L->kv_src < 0) spare += kv_bytes(L, m->ctx) - kv_bytes(L, g->kv_cap);
+        }
+    }
+    used -= spare;
     g->pool_n = 0;
     if (cache_ok) {
         VkDeviceSize slot = (mat_bytes(&LM->ex_gate_up) + mat_bytes(&LM->ex_down)) / E;
@@ -759,7 +814,16 @@ int gpu_plan(Gpu *g, Model *m, int want, int want_ex, int want_cache_mb) {
                 g->L[l].cacheable = m->layers[l].moe && m->layers[l].ex_gate_up.type == g->pool_tg && m->layers[l].ex_down.type == g->pool_td;
         }
     }
+    g->vram_used = used; g->vram_limit = budget > used ? budget : used;
     return n;
+}
+void gpu_moe_options(Gpu *g, int prefill, int refill, int kv_initial) {
+    if (!g) return;
+    const char *e;
+    g->xp_on = prefill; g->refill_max = refill ? 0 : -1; g->kv_start = kv_initial;
+    if ((e = env_get("XP"))) g->xp_on = atoi(e);
+    if ((e = env_get("PROMPT_REFILL"))) g->refill_max = atoi(e) > 0 ? atoi(e) : (atoi(e) < 0 ? 0 : -1);
+    if ((e = env_get("KV_INITIAL"))) g->kv_start = atoi(e);
 }
 
 /* ------------------------------------------------------------------ uploads */
@@ -843,12 +907,10 @@ static int upload_mat(Gpu *g, Buf *b, VkDeviceSize *off, const QMat *q, GMat *ou
 
 
 /* ------------------------------------------------------------------ hot-expert cache */
-static int pool_create(Gpu *g, Model *m) {
-    int NL = m->c[C_LAYERS], E = m->c[C_EXPERTS], D = m->c[C_HIDDEN], MI = m->c[C_MOE_INTER];
-    const Layer *LM = NULL;
-    for (int l = g->last - 1; l >= g->first && !LM; l--) if (m->layers[l].moe) LM = &m->layers[l];
+static VkDeviceSize pool_slot_bytes(const Gpu *g) { return g->pool_n ? (g->pool_gu.size + g->pool_dn.size) / (VkDeviceSize)(g->pool_n + 1) : 0; }
+static int pool_bufs(Gpu *g, Model *m) {
+    int D = m->c[C_HIDDEN], MI = m->c[C_MOE_INTER];
     int P = g->pool_n + 1;      /* the last slot stays zero: it takes the uses that miss */
-    (void)LM;
     struct { Buf *b; GMat *gm; int rows, cols, type; } mat[2] = {{&g->pool_gu, &g->pgu, P * 2 * MI, D, g->pool_tg}, {&g->pool_dn, &g->pdn, P * D, MI, g->pool_td}};
     for (int i = 0; i < 2; i++) {
         int type = mat[i].type, nbi = mat[i].cols / QBLOCK;
@@ -867,7 +929,11 @@ static int pool_create(Gpu *g, Model *m) {
     cmd_begin(g);
     vkCmdFillBuffer(g->cmd, g->pool_gu.buf, 0, VK_WHOLE_SIZE, 0);
     vkCmdFillBuffer(g->cmd, g->pool_dn.buf, 0, VK_WHOLE_SIZE, 0);
-    if (cmd_submit_wait(g)) return -1;
+    return cmd_submit_wait(g);
+}
+static int pool_create(Gpu *g, Model *m) {
+    int NL = m->c[C_LAYERS], E = m->c[C_EXPERTS], D = m->c[C_HIDDEN], MI = m->c[C_MOE_INTER];
+    if (pool_bufs(g, m)) return -1;
     size_t nk = (size_t)NL * E;
     g->pool_where = (int16_t *)malloc(nk * sizeof(int16_t));
     for (size_t i = 0; i < nk; i++) g->pool_where[i] = -1;
@@ -879,31 +945,26 @@ static int pool_create(Gpu *g, Model *m) {
     g->ptmp = (uint8_t *)malloc((size_t)(2 * MI > D ? 2 * MI : D) * ((size_t)(D > MI ? D : MI) * 17 / 16 + 64));
     return 0;
 }
-/* the rows of expert e (rows_e rows) of q, into slot `slot` of buffer b (data of all rows, then all f16 scales) */
+/* the rows of expert e (rows_e rows) of q, into slot `slot` of buffer b (data of all rows, then all scales, then minimums) */
 static int pool_put(Gpu *g, Buf *b, const GMat *gm, const QMat *q, int e, int rows_e, int slot) {
-    int nb = q->cols / QBLOCK;
-    if (q->type == WT_Q3 || q->type == WT_Q2A) {
-        VkDeviceSize dsz = (VkDeviceSize)(nb / 8) * asym_G(q->type), ssz = 4 + (VkDeviceSize)nb, msz = nb;
-        uint8_t *dat = g->ptmp, *sr = dat + (size_t)rows_e * dsz, *mn = sr + (size_t)rows_e * ssz;
-        for (int r = 0; r < rows_e; r++) {
-            const uint8_t *row = q->data + (size_t)((int64_t)e * rows_e + r) * q->row_bytes;
-            memcpy(sr + (size_t)r * ssz, row, (size_t)ssz); memcpy(mn + (size_t)r * msz, row + ssz, (size_t)msz); memcpy(dat + (size_t)r * dsz, row + ssz + msz, (size_t)dsz);
-        }
-        VkDeviceSize d0 = gm->d - b->addr + (VkDeviceSize)slot * rows_e * dsz, s0 = gm->s - b->addr + (VkDeviceSize)slot * rows_e * ssz, m0 = gm->m - b->addr + (VkDeviceSize)slot * rows_e * msz;
-        return upload(g, b, d0, dat, (VkDeviceSize)rows_e * dsz) || upload(g, b, s0, sr, (VkDeviceSize)rows_e * ssz) || upload(g, b, m0, mn, (VkDeviceSize)rows_e * msz);
-    }
-    VkDeviceSize dsz = q->type == WT_Q8 ? (VkDeviceSize)q->cols : (VkDeviceSize)q->cols / 2;
-    uint8_t *dat = g->ptmp, *sc = g->ptmp + (size_t)rows_e * dsz;
-    for (int r = 0; r < rows_e; r++) {
-        const uint8_t *row = q->data + (size_t)((int64_t)e * rows_e + r) * q->row_bytes;
-        memcpy(sc + (size_t)r * nb * 2, row, (size_t)nb * 2);
-        memcpy(dat + (size_t)r * dsz, row + (size_t)nb * 2, (size_t)dsz);
-    }
-    VkDeviceSize d0 = gm->d - b->addr + (VkDeviceSize)slot * rows_e * dsz, s0 = gm->s - b->addr + (VkDeviceSize)slot * rows_e * nb * 2;
-    return upload(g, b, d0, dat, (VkDeviceSize)rows_e * dsz) || upload(g, b, s0, sc, (VkDeviceSize)rows_e * nb * 2);
+    RowSz z = row_sz(q->type, q->cols);
+    uint8_t *dat = g->ptmp, *sc = dat + (size_t)rows_e * z.d, *mn = sc + (size_t)rows_e * z.s;
+    expert_split(q, e, rows_e, dat, sc, mn);
+    VkDeviceSize n = (VkDeviceSize)rows_e, d0 = gm->d - b->addr + slot * n * z.d, s0 = gm->s - b->addr + slot * n * z.s;
+    if (upload(g, b, d0, dat, n * z.d) || upload(g, b, s0, sc, n * z.s)) return -1;
+    return z.m ? upload(g, b, gm->m - b->addr + slot * n * z.m, mn, n * z.m) : 0;
 }
 static const uint32_t *cmp_heat;
 static int cmp_cand(const void *a, const void *b) { uint32_t x = cmp_heat[*(const int *)a], y = cmp_heat[*(const int *)b]; return (x < y) - (x > y); }
+/* the slots the cache may use now: all, or those below the ones lent to the prompt (see xp_lend) */
+static int pool_lim(const Gpu *g) { return g->xp_lent ? g->xp_lo : g->pool_n; }
+static int pool_coldest(const Gpu *g, uint32_t *heat) {
+    int lim = pool_lim(g), n = g->pool_used < lim ? g->pool_used : lim, slot = -1;
+    uint32_t mn = 0xffffffffu;
+    for (int sl = 0; sl < n; sl++) { uint32_t h = g->pool_heat[g->pool_key[sl]]; if (h < mn) { mn = h; slot = sl; } }
+    *heat = mn;
+    return slot;
+}
 /* After a step (the GPU is idle): experts that missed and are used more than the coldest cached one take its slot.
    Few per step, so the copies (1.7 MB each) cost little; the cache fills fast at first. Heats halve every 256 steps. */
 static void pool_promote(Gpu *g, Model *m) {
@@ -911,16 +972,16 @@ static void pool_promote(Gpu *g, Model *m) {
     int E = m->c[C_EXPERTS], MI = m->c[C_MOE_INTER], D = m->c[C_HIDDEN];
     g->steps++;
     if (g->ncand > 1) { cmp_heat = g->pool_heat; qsort(g->cand, (size_t)g->ncand, sizeof(int), cmp_cand); }
-    int budget = g->pool_used < g->pool_n ? 16 : 4, done = 0;
+    int budget = g->pool_used < pool_lim(g) ? 16 : 4, done = 0;
     for (int c = 0; c < g->ncand; c++) {
         int key = g->cand[c];
         g->pool_seen[key] = 0;
         if (done >= budget || g->pool_where[key] >= 0 || g->pool_heat[key] < 3) continue;
         int slot;
-        if (g->pool_used < g->pool_n) slot = g->pool_used++;
+        if (g->pool_used < pool_lim(g)) slot = g->pool_used++;
         else {
-            uint32_t mn = 0xffffffffu; slot = -1;
-            for (int sl = 0; sl < g->pool_n; sl++) { uint32_t h = g->pool_heat[g->pool_key[sl]]; if (h < mn) { mn = h; slot = sl; } }
+            uint32_t mn;
+            slot = pool_coldest(g, &mn);
             if (slot < 0 || g->pool_heat[key] <= 2 * mn + 2) continue;   /* hysteresis: a swap costs a 1.7 MB copy */
             g->pool_where[g->pool_key[slot]] = -1;
         }
@@ -935,11 +996,258 @@ static void pool_promote(Gpu *g, Model *m) {
     if ((g->steps & 255) == 0) for (size_t i = 0; i < (size_t)m->c[C_LAYERS] * E; i++) g->pool_heat[i] >>= 1;
 }
 
+/* Many experts at once into the cache: the CPU threads split them into the GPU layout side by side - into xstage
+   (then one copy per part) or, where the cache is in host-visible memory (UMA), straight into the cache. */
+typedef struct { Gpu *g; Model *m; const int *keys, *slots; int sbase; } FillJob;
+static void fill_task(void *ctx, int j, int thread) {
+    FillJob *f = (FillJob *)ctx; Gpu *g = f->g; Model *m = f->m;
+    int E = m->c[C_EXPERTS], key = f->keys[j], e = key % E;
+    const Layer *L = &m->layers[key / E];
+    const QMat *q[2] = {&L->ex_gate_up, &L->ex_down};
+    const Buf *pb[2] = {&g->pool_gu, &g->pool_dn};
+    const GMat *pm[2] = {&g->pgu, &g->pdn};
+    int rows[2] = {2 * m->c[C_MOE_INTER], m->c[C_HIDDEN]};
+    (void)thread;
+    for (int i = 0; i < 2; i++) {
+        RowSz z = row_sz(q[i]->type, q[i]->cols);
+        VkDeviceSize n = (VkDeviceSize)rows[i];
+        uint8_t *d, *s, *mn;
+        if (g->uma) {
+            int slot = f->slots[j];
+            d = pb[i]->map + (pm[i]->d - pb[i]->addr) + slot * n * z.d;
+            s = pb[i]->map + (pm[i]->s - pb[i]->addr) + slot * n * z.s;
+            mn = pb[i]->map + (pm[i]->m - pb[i]->addr) + slot * n * z.m;
+        } else {
+            int js = f->sbase + j;
+            d = g->xstage.map + g->xs_off[i][0] + js * n * z.d;
+            s = g->xstage.map + g->xs_off[i][1] + js * n * z.s;
+            mn = g->xstage.map + g->xs_off[i][2] + js * n * z.m;
+        }
+        expert_split(q[i], e, rows[i], d, s, mn);
+    }
+}
+static int pool_can_fill(const Gpu *g) { return g->uma ? g->pool_gu.map && g->pool_dn.map : g->xcap > 0; }
+/* records the copies of n experts, split into xstage slots sbase.. by fill_task, to their cache slots */
+static void fill_copies(Gpu *g, Model *m, const int *slots, int n, int sbase) {
+    if (g->uma || !n) return;
+    const Buf *pb[2] = {&g->pool_gu, &g->pool_dn};
+    const GMat *pm[2] = {&g->pgu, &g->pdn};
+    int rows[2] = {2 * m->c[C_MOE_INTER], m->c[C_HIDDEN]}, types[2] = {g->pool_tg, g->pool_td}, cols[2] = {m->c[C_HIDDEN], m->c[C_MOE_INTER]};
+    for (int i = 0; i < 2; i++) {
+        RowSz z = row_sz(types[i], cols[i]);
+        VkDeviceSize sz[3] = {z.d, z.s, z.m}, base[3] = {pm[i]->d - pb[i]->addr, pm[i]->s - pb[i]->addr, pm[i]->m - pb[i]->addr};
+        int nr = 0;
+        for (int j = 0; j < n; j++) {
+            int run = 1;   /* neighbouring slots go in one copy */
+            while (j + run < n && slots[j + run] == slots[j] + run) run++;
+            for (int p = 0; p < 3; p++) {
+                if (!sz[p]) continue;
+                VkDeviceSize per = (VkDeviceSize)rows[i] * sz[p];
+                VkBufferCopy c = {g->xs_off[i][p] + (VkDeviceSize)(sbase + j) * per, base[p] + (VkDeviceSize)slots[j] * per, per * (VkDeviceSize)run};
+                g->xreg[nr++] = c;
+            }
+            j += run - 1;
+        }
+        vkCmdCopyBuffer(g->cmd, g->xstage.buf, pb[i]->buf, (uint32_t)nr, g->xreg);
+    }
+}
+/* experts keys[0..n) into cache slots slots[0..n); the GPU is idle */
+static int pool_fill(Gpu *g, Model *m, const int *keys, const int *slots, int n) {
+    if (!n) return 0;
+    if (!pool_can_fill(g)) {
+        int E = m->c[C_EXPERTS], MI = m->c[C_MOE_INTER], D = m->c[C_HIDDEN];
+        for (int j = 0; j < n; j++) {
+            const Layer *L = &m->layers[keys[j] / E];
+            if (pool_put(g, &g->pool_gu, &g->pgu, &L->ex_gate_up, keys[j] % E, 2 * MI, slots[j]) ||
+                pool_put(g, &g->pool_dn, &g->pdn, &L->ex_down, keys[j] % E, D, slots[j])) return -1;
+        }
+        return stage_flush(g);
+    }
+    int step = g->uma ? n : g->xcap;
+    for (int j0 = 0; j0 < n; j0 += step) {
+        int k = n - j0 < step ? n - j0 : step;
+        FillJob f = {g, m, keys + j0, slots + j0, 0};
+        pool_run(fill_task, &f, k);
+        if (g->uma) continue;
+        cmd_begin(g);
+        fill_copies(g, m, slots + j0, k, 0);
+        if (cmd_submit_wait(g)) return -1;
+    }
+    return 0;
+}
+/* Prefill lends the top xp_n cache slots to the experts it streams in (xp_layer). Their experts leave the cache;
+   pool_refill gives the slots back before the first decoding step. */
+static void xp_lend(Gpu *g) {
+    if (g->xp_lent) return;
+    for (int sl = g->xp_lo; sl < g->pool_used; sl++) g->pool_where[g->pool_key[sl]] = -1;
+    if (g->pool_used > g->xp_lo) g->pool_used = g->xp_lo;
+    g->xp_lent = 1;
+}
+/* Before the first decoding step after a prompt: the experts the prompt chose most go into the cache (they are likely
+   to be chosen while answering it), into free slots first and then in place of colder ones. */
+static void pool_refill(Gpu *g, Model *m) {
+    g->xp_lent = 0;
+    g->pc_pending = 0;
+    if (!g->pool_n || !g->pc || g->pc_tok <= 0) return;
+    int NL = m->c[C_LAYERS], E = m->c[C_EXPERTS];
+    size_t nk = (size_t)NL * E;
+    int nc = 0, cap = g->refill_max > 0 ? g->refill_max : g->pool_n;
+    int *sel = (int *)malloc(sizeof(int) * (size_t)g->pool_n * 2), *ssl = sel + g->pool_n;
+    int *cl = (int *)malloc(sizeof(int) * nk);
+    for (size_t k = 0; k < nk; k++) {
+        if (g->pc[k] < 2) continue;
+        g->pool_heat[k] += (uint32_t)(128.0 * g->pc[k] / g->pc_tok + 0.5);   /* a guess at its uses in the next 256 steps, at half weight */
+        if (g->pool_where[k] < 0) cl[nc++] = (int)k;
+    }
+    if (nc > 1) { cmp_heat = g->pool_heat; qsort(cl, (size_t)nc, sizeof(int), cmp_cand); }
+    int budget = (g->pool_n - g->pool_used) + g->pool_n / 4;
+    if (budget > cap) budget = cap;
+    int ns = 0;
+    for (int c = 0; c < nc && ns < budget; c++) {
+        int key = cl[c], slot;
+        if (g->pool_used < g->pool_n) slot = g->pool_used++;
+        else {
+            uint32_t mn;
+            slot = pool_coldest(g, &mn);
+            if (slot < 0 || g->pool_heat[key] <= 2 * mn + 2) break;   /* sorted: no later candidate passes either */
+            g->pool_where[g->pool_key[slot]] = -1;
+        }
+        g->pool_key[slot] = key; g->pool_where[key] = (int16_t)slot;
+        sel[ns] = key; ssl[ns] = slot; ns++;
+    }
+    if (pool_fill(g, m, sel, ssl, ns)) { fprintf(stderr, "gpu: expert cache upload failed\n"); exit(1); }
+    g->refilled += ns; g->promos += ns;
+    memset(g->pc, 0, nk * 4); g->pc_tok = 0;
+    free(sel); free(cl);
+}
+/* Gives cache memory back (for a growing key/value cache): keeps the new_n hottest experts. */
+static int pool_resize(Gpu *g, Model *m, int new_n) {
+    int keep = 0, used = g->pool_used;
+    int *keys = (int *)malloc(sizeof(int) * (size_t)(used + 1)), *slots = (int *)malloc(sizeof(int) * (size_t)(used + 1));
+    for (int sl = 0; sl < used; sl++) keys[keep++] = g->pool_key[sl];
+    if (keep > 1) { cmp_heat = g->pool_heat; qsort(keys, (size_t)keep, sizeof(int), cmp_cand); }
+    for (int sl = 0; sl < used; sl++) g->pool_where[g->pool_key[sl]] = -1;
+    VkDeviceSize before = g->pool_gu.size + g->pool_dn.size;
+    buf_free(g, &g->pool_gu); buf_free(g, &g->pool_dn);
+    g->pool_used = 0; g->xp_lent = 0;
+    if (new_n < 16) {
+        fprintf(stderr, "gpu: the hot-expert cache is switched off to make room for the conversation\n");
+        g->pool_n = 0; g->vram_used -= before;
+        free(keys); free(slots);
+        return 0;
+    }
+    g->pool_n = new_n;
+    if (pool_bufs(g, m)) { g->pool_n = 0; free(keys); free(slots); return -1; }
+    g->vram_used = g->vram_used - before + g->pool_gu.size + g->pool_dn.size;
+    g->xp_n = g->xp_n < g->pool_n / 4 ? g->xp_n : g->pool_n / 4;
+    if (g->xp_n > g->xcap && !g->uma) g->xp_n = g->xcap;
+    g->xp_lo = g->pool_n - g->xp_n;
+    if (keep > g->xp_lo) keep = g->xp_lo;
+    for (int j = 0; j < keep; j++) { slots[j] = j; g->pool_key[j] = keys[j]; g->pool_where[keys[j]] = (int16_t)j; }
+    g->pool_used = keep;
+    int r = pool_fill(g, m, keys, slots, keep);
+    fprintf(stderr, "gpu: hot-expert cache shrunk to %d slots to make room for the conversation\n", g->pool_n);
+    free(keys); free(slots);
+    return r;
+}
+
+/* Staging and bookkeeping of the prompt-informed refill and the grouped expert prefill (xp_layer) */
+static int xp_setup(Gpu *g, Model *m) {
+    int NL = m->c[C_LAYERS], E = m->c[C_EXPERTS], K = m->c[C_TOPK], D = m->c[C_HIDDEN], MI = m->c[C_MOE_INTER];
+    const char *e;
+    if (g->refill_max >= 0) g->pc = (uint32_t *)calloc((size_t)NL * E, 4);
+    int rows[2] = {2 * MI, D}, types[2] = {g->pool_tg, g->pool_td}, cols[2] = {D, MI};
+    const GMat *pm[2] = {&g->pgu, &g->pdn};
+    for (int i = 0; i < 2 && g->xp_on; i++) {   /* the matrix kernels read 16-byte words: an expert's parts must start on one */
+        RowSz z = row_sz(types[i], cols[i]);
+        if (((VkDeviceSize)rows[i] * z.d) % 16 || ((VkDeviceSize)rows[i] * z.s) % 16 || ((VkDeviceSize)rows[i] * z.m) % 16 ||
+            pm[i]->d % 16 || pm[i]->s % 16 || pm[i]->m % 16) g->xp_on = 0;
+    }
+    if (g->pool_n < 64) g->xp_on = 0;
+    g->xp_T = (e = env_get("XP_T")) ? atoi(e) : 16;
+    if (g->xp_T < 9) g->xp_T = 9;   /* fewer rows are decoding steps, which the cache serves */
+    g->xp_min = 4; g->xp_fixed = 0;
+    if ((e = env_get("XP_MIN"))) { g->xp_min = atoi(e) > 0 ? atoi(e) : 1; g->xp_fixed = 1; }
+    g->xp_n = E < g->pool_n / 4 ? E : g->pool_n / 4;
+    if ((e = env_get("XP_SLOTS")) && atoi(e) >= 0 && atoi(e) <= g->pool_n / 2) g->xp_n = atoi(e);
+    if (!g->xp_on) g->xp_n = 0;
+    if (!g->xp_on && !g->pc) return 0;
+    if (!g->uma) {   /* host-visible staging for xcap experts, at most XP_STAGE_MB (256 MB) */
+        VkDeviceSize per[2][3], one = 0;
+        for (int i = 0; i < 2; i++) {
+            RowSz z = row_sz(types[i], cols[i]);
+            per[i][0] = (VkDeviceSize)rows[i] * z.d; per[i][1] = (VkDeviceSize)rows[i] * z.s; per[i][2] = (VkDeviceSize)rows[i] * z.m;
+            one += per[i][0] + per[i][1] + per[i][2];
+        }
+        VkDeviceSize mb = (e = env_get("XP_STAGE_MB")) ? (VkDeviceSize)atoi(e) : 256;
+        int want = g->xp_on ? g->xp_n : 64;
+        if ((VkDeviceSize)want * one > (mb << 20)) want = (int)((mb << 20) / one);
+        for (g->xcap = want; g->xcap > 0; g->xcap /= 2) {
+            VkDeviceSize o = 0;
+            for (int i = 0; i < 2; i++) for (int p = 0; p < 3; p++) { g->xs_off[i][p] = o; o += ALIGN(per[i][p] * (VkDeviceSize)g->xcap); }
+            if (!buf_create(g, &g->xstage, o, 1) && g->xstage.map) break;
+            buf_free(g, &g->xstage);
+        }
+        if (g->xp_n > g->xcap) g->xp_n = g->xcap;
+        if (g->xp_n < 8) { g->xp_on = 0; g->xp_n = 0; }
+    }
+    if (g->xp_on && buf_create(g, &g->xg, (VkDeviceSize)m->Bcap * K * D * 4, 0)) { g->xp_on = 0; g->xp_n = 0; }
+    g->xp_lo = g->pool_n - g->xp_n;
+    size_t na = (size_t)m->Bcap * K;
+    g->xcnt = (int *)malloc(sizeof(int) * (size_t)E * 5); g->xstart = g->xcnt + E; g->xfill = g->xstart + E; g->xslot = g->xfill + E; g->xlist = g->xslot + E;
+    g->xperm = (int *)malloc(sizeof(int) * na);
+    g->xkeys = (int *)malloc(sizeof(int) * (size_t)E * 2); g->xslots = g->xkeys + E;
+    size_t nr = 3 * (size_t)(g->xcap + 1) > na ? 3 * (size_t)(g->xcap + 1) : na;
+    g->xreg = (VkBufferCopy *)malloc(sizeof(VkBufferCopy) * nr);
+    return 0;
+}
+/* The key/value caches hold kv_cap positions; a conversation that needs more gets bigger ones (half again, at least
+   `need`), the positions so far copied over. Memory the plan counted for the whole context and lent to the hot-expert
+   cache comes back from it first. The GPU is idle. */
+static void kv_grow(Gpu *g, Model *m, int need) {
+    if (need <= g->kv_cap || g->kv_cap >= m->ctx) return;
+    const char *e = env_get("KV_STEP");
+    int step = e && atoi(e) > 0 ? atoi(e) : 1024, nc = g->kv_cap + g->kv_cap / 2, oc = g->kv_cap;
+    if (nc < need) nc = need;
+    nc = (nc + step - 1) / step * step;
+    if (nc > m->ctx) nc = m->ctx;
+    VkDeviceSize delta = 0;
+    for (int l = g->first; l < g->last; l++) {
+        const Layer *L = &m->layers[l];
+        if (g->L[l].on && L->full && L->kv_src < 0) delta += kv_bytes(L, nc) - kv_bytes(L, oc);
+    }
+    if (g->pool_n && g->vram_used + delta > g->vram_limit) {
+        VkDeviceSize over = g->vram_used + delta - g->vram_limit, sb = pool_slot_bytes(g);
+        if (pool_resize(g, m, g->pool_n - (int)((over + sb - 1) / sb))) { fprintf(stderr, "gpu: expert cache upload failed\n"); exit(1); }
+    }
+    for (int l = g->first; l < g->last; l++) {
+        const Layer *L = &m->layers[l]; GLayer *G = &g->L[l];
+        if (!G->on || !L->full || L->kv_src >= 0) continue;
+        Buf nb;
+        while (buf_create(g, &nb, kv_bytes(L, nc), 0)) {
+            if (!g->pool_n) { fprintf(stderr, "gpu: out of GPU memory for the conversation (%d positions)\n", nc); exit(1); }
+            if (pool_resize(g, m, g->pool_n / 2)) { fprintf(stderr, "gpu: expert cache upload failed\n"); exit(1); }
+        }
+        VkDeviceSize row = (VkDeviceSize)L->nkv * L->kv_row, oh = ALIGN((VkDeviceSize)oc * row), nh = ALIGN((VkDeviceSize)nc * row);
+        VkBufferCopy c[2] = {{0, 0, (VkDeviceSize)oc * row}, {oh, nh, (VkDeviceSize)oc * row}};
+        cmd_begin(g);
+        vkCmdCopyBuffer(g->cmd, G->kvbuf.buf, nb.buf, 2, c);
+        if (cmd_submit_wait(g)) { fprintf(stderr, "gpu: the GPU stopped responding\n"); exit(1); }
+        buf_free(g, &G->kvbuf);
+        G->kvbuf = nb; G->kc = nb.addr; G->vc = nb.addr + nh;
+    }
+    for (int l = g->first; l < g->last; l++)   /* Gemma 4: layers that read an earlier layer's cache */
+        if (g->L[l].on && m->layers[l].full && m->layers[l].kv_src >= 0) { g->L[l].kc = g->L[m->layers[l].kv_src].kc; g->L[l].vc = g->L[m->layers[l].kv_src].vc; }
+    g->vram_used += delta; g->kv_cap = nc;
+    fprintf(stderr, "gpu: key/value cache grown to %d positions\n", nc);
+}
+
 static void debug_latency(Gpu *g);
 int gpu_upload(Gpu *g, Model *m, int first, int last) {
     g->m = m; g->first = first; g->last = last;
     double t0 = now_sec();
     if (!g->uma && buf_create(g, &g->stage, STAGE_SIZE, 1)) return -1;
+    if (g->kv_cap <= 0 || g->kv_cap > m->ctx) g->kv_cap = m->ctx;
     VkDeviceSize total = 0;
     for (int l = first; l < last; l++) {
         Layer *L = &m->layers[l];
@@ -948,7 +1256,9 @@ int gpu_upload(Gpu *g, Model *m, int first, int last) {
         int with_ex = G->ex_res || !L->moe;
         int nm = layer_refs(m, L, G, mr, vr, &nv, with_ex);
         VkDeviceSize wsz = layer_bytes(m, L, with_ex), ssz = state_bytes(m, L, m->mtp.present || m->df.present);
-        if (buf_create(g, &G->wbuf, wsz, g->uma) || buf_create(g, &G->sbuf, ssz, 0)) {
+        int own_kv = L->full && L->kv_src < 0;
+        if (own_kv) ssz -= kv_bytes(L, m->ctx);   /* the key/value cache has a buffer of its own, which grows (kv_grow) */
+        if (buf_create(g, &G->wbuf, wsz, g->uma) || buf_create(g, &G->sbuf, ssz, 0) || (own_kv && buf_create(g, &G->kvbuf, kv_bytes(L, g->kv_cap), 0))) {
             fprintf(stderr, "gpu: out of GPU memory at layer %d\n", l);
             return -1;
         }
@@ -966,8 +1276,7 @@ int gpu_upload(Gpu *g, Model *m, int first, int last) {
         if (L->full && L->kv_src >= 0) {   /* Gemma 4: the cache of an earlier layer (planned onto the GPU with it) */
             G->kc = g->L[L->kv_src].kc; G->vc = g->L[L->kv_src].vc;
         } else if (L->full) {
-            VkDeviceSize kv = ALIGN((VkDeviceSize)m->ctx * nkv * L->kv_row);
-            G->kc = a; G->vc = a + kv; a += 2 * kv;
+            G->kc = G->kvbuf.addr; G->vc = G->kc + ALIGN((VkDeviceSize)g->kv_cap * nkv * L->kv_row);
             if (L->has_idx) { G->iraw = a; a += VEC((size_t)idx_slots_g(m) * id); G->icomp = a; }
         } else {
             G->ring_sz = VEC((size_t)conv_slots_g(m) * CD); G->S_sz = VEC((size_t)nvh * dk * dv);
@@ -975,7 +1284,7 @@ int gpu_upload(Gpu *g, Model *m, int first, int last) {
             G->snap_stride = (VkDeviceSize)nvh * dk * dv * 4;
         }
         G->on = 1; L->gpu_experts = L->moe && G->ex_res;
-        total += wsz + ssz;
+        total += wsz + ssz + (own_kv ? G->kvbuf.size : 0);
     }
     VkDeviceSize ssz = scratch_layout(m, 0, NULL);
     if (buf_create(g, &g->scratch, ssz, 0)) { fprintf(stderr, "gpu: out of GPU memory\n"); return -1; }
@@ -1001,6 +1310,7 @@ int gpu_upload(Gpu *g, Model *m, int first, int last) {
     if (upload(g, &g->scratch, invf_off, m->inv_freq, sizeof(float) * (m->c[C_ROT_DIM] / 2))) return -1;
     if (m->gemma && upload(g, &g->scratch, g->s[S_INVFG] - g->scratch.addr, m->inv_freq_g, sizeof(float) * (m->hdm / 2))) return -1;
     if (g->pool_n && pool_create(g, m)) return -1;
+    if (g->pool_n && xp_setup(g, m)) return -1;
     if (g->pool_n && env_get("CACHE_PRELOAD")) {   /* test hook: fill the cache with experts 0, 1, 2... of every layer, so short runs use it */
         int E = m->c[C_EXPERTS], MI = m->c[C_MOE_INTER], D = m->c[C_HIDDEN];
         for (int e = 0; e < E && g->pool_used < g->pool_n; e++)
@@ -1013,6 +1323,7 @@ int gpu_upload(Gpu *g, Model *m, int first, int last) {
     }
     if (stage_flush(g)) return -1;
     if (g->stage.buf && !g->pool_n) buf_free(g, &g->stage);   /* the cache keeps it for promotions */
+    if (env_get("KV_SQUEEZE")) g->vram_limit = g->vram_used;   /* test hook: growing the key/value cache has to shrink the expert cache */
     g->reset_pending = 1;
     g->dbg = env_get("GPU_PHASES") ? atoi(env_get("GPU_PHASES")) : 0;
     if (g->dbg == 3) {
@@ -1058,45 +1369,46 @@ uint64_t gpu_usable_bytes(const Gpu *g) {
 }
 
 /* Snapshots of the conversation (see gpu.h): device buffers <-> a host-visible staging buffer <-> io() */
-static int state_region(Gpu *g, GLayer *G, Buf *tb, Addr a, size_t n, int wr, gpu_io_fn io, void *ud) {
+static int state_region(Gpu *g, const Buf *b, Buf *tb, Addr a, size_t n, int wr, gpu_io_fn io, void *ud) {
     if (!n) return 0;
     VkBufferCopy c = {0, 0, n};
     if (wr) {
-        c.srcOffset = a - G->sbuf.addr;
-        cmd_begin(g); vkCmdCopyBuffer(g->cmd, G->sbuf.buf, tb->buf, 1, &c);
+        c.srcOffset = a - b->addr;
+        cmd_begin(g); vkCmdCopyBuffer(g->cmd, b->buf, tb->buf, 1, &c);
         if (cmd_submit_wait(g)) return -1;
         return io(ud, tb->map, n, 1);
     }
     if (io(ud, tb->map, n, 0)) return -1;
-    c.dstOffset = a - G->sbuf.addr;
-    cmd_begin(g); vkCmdCopyBuffer(g->cmd, tb->buf, G->sbuf.buf, 1, &c);
+    c.dstOffset = a - b->addr;
+    cmd_begin(g); vkCmdCopyBuffer(g->cmd, tb->buf, b->buf, 1, &c);
     return cmd_submit_wait(g);
 }
 int gpu_state_layer(Gpu *g, Model *m, int l, int wr, int pos, gpu_io_fn io, void *ud) {
     GLayer *G = &g->L[l]; const Layer *L = &m->layers[l];
     if (!G->on) return -1;
+    if (!wr && L->full && pos > g->kv_cap) kv_grow(g, m, pos);
     int nk = m->c[C_LIN_NK], nvh = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV], CD = 2 * nk * dk + nvh * dv;
     size_t id = (size_t)m->c[C_IDX_DIM];
-    struct { Addr a; size_t n; } r[4]; int nr = 0;
+    struct { const Buf *b; Addr a; size_t n; } r[4]; int nr = 0;
     if (L->full) {
         if (L->kv_src < 0) {   /* a layer that shares a cache has none of its own */
-            r[nr].a = G->kc; r[nr++].n = (size_t)pos * L->nkv * L->kv_row;
-            r[nr].a = G->vc; r[nr++].n = (size_t)pos * L->nkv * L->kv_row;
+            r[nr].b = &G->kvbuf; r[nr].a = G->kc; r[nr++].n = (size_t)pos * L->nkv * L->kv_row;
+            r[nr].b = &G->kvbuf; r[nr].a = G->vc; r[nr++].n = (size_t)pos * L->nkv * L->kv_row;
         }
         if (L->has_idx) {
-            r[nr].a = G->iraw; r[nr++].n = (size_t)idx_slots_g(m) * id * 4;
-            r[nr].a = G->icomp; r[nr++].n = ((size_t)pos / m->c[C_IDX_RATIO] + 1) * id * 4;
+            r[nr].b = &G->sbuf; r[nr].a = G->iraw; r[nr++].n = (size_t)idx_slots_g(m) * id * 4;
+            r[nr].b = &G->sbuf; r[nr].a = G->icomp; r[nr++].n = ((size_t)pos / m->c[C_IDX_RATIO] + 1) * id * 4;
         }
     } else {
-        r[nr].a = G->ring; r[nr++].n = (size_t)conv_slots_g(m) * CD * 4;
-        r[nr].a = G->S; r[nr++].n = (size_t)nvh * dk * dv * 4;
+        r[nr].b = &G->sbuf; r[nr].a = G->ring; r[nr++].n = (size_t)conv_slots_g(m) * CD * 4;
+        r[nr].b = &G->sbuf; r[nr].a = G->S; r[nr++].n = (size_t)nvh * dk * dv * 4;
     }
     size_t mx = 0;
     for (int i = 0; i < nr; i++) if (r[i].n > mx) mx = r[i].n;
     Buf tb;
     if (buf_create(g, &tb, mx ? mx : 256, 1)) return -1;
     int bad = 0;
-    for (int i = 0; i < nr && !bad; i++) bad = state_region(g, G, &tb, r[i].a, r[i].n, wr, io, ud);
+    for (int i = 0; i < nr && !bad; i++) bad = state_region(g, r[i].b, &tb, r[i].a, r[i].n, wr, io, ud);
     buf_free(g, &tb);
     return bad ? -1 : 0;
 }
@@ -1361,6 +1673,123 @@ static void copy_out(Gpu *g, Addr src, size_t io_off, size_t bytes) {
     VkBufferCopy c = {src - g->scratch.addr, io_off, bytes};
     vkCmdCopyBuffer(g->cmd, g->scratch.buf, g->io.buf, 1, &c);
 }
+/* the rows of the expert in cache slot `slot` of a cache matrix, as a matrix of its own */
+static GMat pool_sub(const GMat *p, int slot, int rows_e) {
+    RowSz z = row_sz(p->type, p->cols);
+    GMat w = *p;
+    VkDeviceSize n = (VkDeviceSize)slot * rows_e;
+    w.d += n * z.d; w.s += n * z.s; if (z.m) w.m += n * z.m;
+    w.rows = rows_e;
+    return w;
+}
+static const int *cmp_cnt;
+static int cmp_count(const void *a, const void *b) { int x = cmp_cnt[*(const int *)a], y = cmp_cnt[*(const int *)b]; return (x < y) - (x > y); }
+/* Grouped expert prefill: a prompt chunk's rows sorted by expert, one matrix product per expert over all of its rows
+   (weights read once, tensor cores where the GPU has them) - cached experts, and the most used of the others streamed
+   into the slots the cache lends (xp_lend). The rest, chosen by few rows, run on the CPU meanwhile, as in mlp_hybrid.
+   The weighted sum over each row's experts keeps the router's order (ew op 5), as everywhere else. */
+static void xp_layer(Gpu *g, Model *m, Layer *L, GLayer *G, int T, double t0) {
+    int D = m->c[C_HIDDEN], E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER];
+    int layer = (int)(L - m->layers), NA = T * K;
+    Addr *s = g->s;
+    int *cnt = g->xcnt, *start = g->xstart, *fill = g->xfill, *slot = g->xslot, *list = g->xlist;
+    xp_lend(g);
+    memset(cnt, 0, sizeof(int) * (size_t)E);
+    for (int i = 0; i < NA; i++) cnt[m->topi[i]]++;
+    int nl = 0;
+    for (int e = 0; e < E; e++) {
+        slot[e] = cnt[e] ? g->pool_where[layer * E + e] : -1;
+        if (cnt[e] && slot[e] < 0 && cnt[e] >= g->xp_min) list[nl++] = e;
+    }
+    if (nl > 1) { cmp_cnt = cnt; qsort(list, (size_t)nl, sizeof(int), cmp_count); }
+    if (nl > g->xp_n) nl = g->xp_n;
+    int nhit = 0;
+    for (int e = 0; e < E; e++) if (slot[e] >= 0) nhit += cnt[e];
+    for (int j = 0; j < nl; j++) { slot[list[j]] = g->xp_lo + j; g->xkeys[j] = layer * E + list[j]; g->xslots[j] = g->xp_lo + j; }
+    double ts = now_sec();
+    if (nl) { FillJob f = {g, m, g->xkeys, g->xslots, 0}; pool_run(fill_task, &f, nl); }
+    if (nl) g->xp_tsplit = (now_sec() - ts) / nl + (double)pool_slot_bytes(g) / 12e9;   /* + the copy over PCIe (~12 GB/s) */
+    int ngpu = 0, ncpu = 0;
+    for (int e = 0; e < E; e++) if (slot[e] >= 0 && cnt[e]) { start[e] = fill[e] = ngpu; ngpu += cnt[e]; }
+    float *w2 = (float *)(g->io.map + g->io_w2_off + (size_t)layer * g->io_layer_stride);
+    uint8_t *cpu = g->cpuflag;
+    for (int i = 0; i < NA; i++) {
+        int e = m->topi[i];
+        if (slot[e] >= 0) { w2[i] = m->topw[i]; cpu[i] = 0; g->xperm[fill[e]++] = i; }
+        else { w2[i] = 0.0f; cpu[i] = 1; ncpu++; }
+    }
+    g->uses += NA; g->hits += nhit;
+    g->xp_layers++; g->xp_streamed += nl; g->xp_gpu_uses += ngpu; g->xp_cpu_uses += ncpu;
+    g->t_cpu += now_sec() - t0;
+    cmd_begin(g);
+    fill_copies(g, m, g->xslots, nl, 0);
+    VkDeviceSize sb = g->scratch.addr;
+    if (ngpu) {
+        VkBufferCopy cw = {g->io_w2_off + (size_t)layer * g->io_layer_stride, s[S_W2] - sb, sizeof(float) * (VkDeviceSize)NA};
+        vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &cw);
+        if (ncpu) vkCmdFillBuffer(g->cmd, g->scratch.buf, s[S_DS] - sb, sizeof(float) * (VkDeviceSize)NA * D, 0);
+        for (int o = 0; o < ngpu; o++) {   /* the rows, in expert order */
+            VkBufferCopy c = {s[S_X] - sb + (VkDeviceSize)(g->xperm[o] / K) * D * 4, (VkDeviceSize)o * D * 4, (VkDeviceSize)D * 4};
+            g->xreg[o] = c;
+        }
+        vkCmdCopyBuffer(g->cmd, g->scratch.buf, g->xg.buf, (uint32_t)ngpu, g->xreg);
+    }
+    barrier(g);
+    group(g, 1);
+    if (G->shared_gate.rows) mm(g, &G->shared_gate, s[S_X], D, s[S_SG], 1, T, 0, 0, 1);
+    mm(g, &G->sh_gate, s[S_X], D, s[S_GUS], 2 * SI, T, 0, 0, 1);
+    mm(g, &G->sh_up, s[S_X], D, s[S_GUS] + 4 * (Addr)SI, 2 * SI, T, 0, 0, 1);
+    for (int e = 0; e < E; e++) {
+        if (slot[e] < 0 || !cnt[e]) continue;
+        GMat w = pool_sub(&g->pgu, slot[e], 2 * MI);
+        mm(g, &w, g->xg.addr + (Addr)start[e] * D * 4, D, s[S_GU] + (Addr)start[e] * 2 * MI * 4, 2 * MI, cnt[e], 0, 0, 1);
+    }
+    group(g, 0);
+    group(g, 1);
+    PcEw f = {0}; f.op = 0; f.a = s[S_HSS]; f.b = s[S_GUS]; f.count = T * SI; f.n = SI; f.as = SI; f.bs = 2 * SI; ew(g, f);
+    if (ngpu) { PcEw e = {0}; e.op = 0; e.a = s[S_HS]; e.b = s[S_GU]; e.count = ngpu * MI; e.n = MI; e.as = MI; e.bs = 2 * MI; ew(g, e); }
+    group(g, 0);
+    group(g, 1);
+    mm(g, &G->sh_down, s[S_HSS], SI, s[S_DSS], D, T, 0, 0, 1);
+    for (int e = 0; e < E; e++) {
+        if (slot[e] < 0 || !cnt[e]) continue;
+        GMat w = pool_sub(&g->pdn, slot[e], D);
+        mm(g, &w, s[S_HS] + (Addr)start[e] * MI * 4, MI, g->xg.addr + (Addr)start[e] * D * 4, D, cnt[e], 0, 0, 1);
+    }
+    group(g, 0);
+    if (ngpu) {   /* back into the router's order */
+        for (int o = 0; o < ngpu; o++) {
+            VkBufferCopy c = {(VkDeviceSize)o * D * 4, s[S_DS] - sb + (VkDeviceSize)g->xperm[o] * D * 4, (VkDeviceSize)D * 4};
+            g->xreg[o] = c;
+        }
+        vkCmdCopyBuffer(g->cmd, g->xg.buf, g->scratch.buf, (uint32_t)ngpu, g->xreg);
+        barrier(g);
+    }
+    PcEw cb = {0}; cb.op = 5; cb.a = s[S_Y]; cb.b = s[S_DS]; cb.c = ngpu ? s[S_W2] : s[S_TOPW]; cb.d = G->shared_gate.rows ? s[S_SG] : 0; cb.e = s[S_DSS];
+    cb.count = T * D; cb.n = D; cb.as = D; cb.bs = D; cb.es = D; cb.k = ngpu ? K : 0;
+    ew(g, cb);
+    if (!ncpu) return;
+    if (cmd_submit(g)) { fprintf(stderr, "gpu: the GPU stopped responding\n"); exit(1); }
+    double tc = now_sec();
+    model_moe_cpu(m, L, T, m->X, m->topi, m->topw, ngpu ? cpu : NULL, m->Y);
+    memcpy(g->io.map + g->io_cp_off, m->Y, sizeof(float) * (size_t)T * D);
+    double t1 = now_sec();
+    g->t_cpu += t1 - tc;
+    g->xp_tuse = (t1 - tc) / ncpu;
+    if (!g->xp_fixed && g->xp_tsplit > 0 && g->xp_tuse > 0) {   /* stream an expert when that costs less than running its rows on the CPU */
+        int want = (int)ceil(g->xp_tsplit / g->xp_tuse);
+        want = want < 2 ? 2 : want > 64 ? 64 : want;
+        g->xp_min = (3 * g->xp_min + want + 3) / 4;
+    }
+    if (cmd_wait(g)) { fprintf(stderr, "gpu: the GPU stopped responding\n"); exit(1); }
+    g->t_wait += now_sec() - t1;
+    cmd_begin(g);
+    VkBufferCopy cp = {g->io_cp_off, s[S_CPUP] - sb, sizeof(float) * (VkDeviceSize)T * D};
+    vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &cp);
+    barrier(g);
+    PcEw ad = {0}; ad.op = 1; ad.a = s[S_Y]; ad.b = s[S_CPUP]; ad.count = T * D; ad.n = D; ad.as = D; ad.bs = D; ad.hc = 1;
+    ew(g, ad);
+}
 static void mlp_hybrid(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
     int D = m->c[C_HIDDEN], E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER];
     int layer = (int)(L - m->layers), NA = T * K;
@@ -1379,6 +1808,9 @@ static void mlp_hybrid(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
     memcpy(m->X, g->io.map + g->io_x_off, sizeof(float) * (size_t)T * D);
     memcpy(m->topi, g->io.map + g->io_topi_off, sizeof(int) * (size_t)T * K);
     memcpy(m->topw, g->io.map + g->io_topw_off, sizeof(float) * (size_t)T * K);
+    int pre = !m->snap_n && T > 8;   /* a prompt chunk (not a decoding step or a check of drafted tokens) */
+    if (pre && g->pc && G->cacheable && g->pool_n) for (int i = 0; i < NA; i++) g->pc[layer * E + m->topi[i]]++;
+    if (pre && g->xp_on && g->pool_n && G->cacheable && T >= g->xp_T) { xp_layer(g, m, L, G, T, t0); return; }
     /* which of the chosen experts are in the cache: those run on the GPU (slot number; weight 0 and the zero slot for
        the others), the rest on the CPU */
     int *idx2 = (int *)(g->io.map + g->io_idx_off + (size_t)layer * g->io_layer_stride);
@@ -1447,6 +1879,9 @@ void gpu_run_layers(Gpu *g, Model *m, int first, int last, int T) {
     int W = m->W, D = m->c[C_HIDDEN];
     DFlash *df = &m->df;
     g->pn++;
+    if (m->slot0 + T > g->kv_cap) kv_grow(g, m, m->slot0 + T);
+    if (!m->snap_n && T > 8) { if (g->pc && g->pool_n) { g->pc_pending = 1; g->pc_tok += T; } }
+    else if (g->pc_pending || g->xp_lent) pool_refill(g, m);   /* the prompt is in: decoding starts with its experts cached */
     cmd_begin(g);
     /* pending resets / undo of drafted tokens */
     if (g->reset_pending) {

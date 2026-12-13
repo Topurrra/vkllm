@@ -38,12 +38,14 @@ void kernels_init(void) {
     kernels_init_isa();
 }
 
+const int8_t IQ4NL_VALUES[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
 size_t qmat_row_bytes(int type, int cols) {
     int nb = cols / QBLOCK;
     switch (type) {
     case WT_F32: return (size_t)cols * 4;
     case WT_Q8: return (size_t)nb * 2 + cols;
-    case WT_Q4: return (size_t)nb * 2 + cols / 2;
+    case WT_Q4: case WT_IQ4NL: return (size_t)nb * 2 + cols / 2;
     case WT_F16: return (size_t)cols * 2;
     case WT_Q2: return (size_t)nb * 2 + (size_t)(nb + 3) / 4 * 32;
     case WT_Q3: return 4 + (size_t)nb * 2 + (size_t)(nb / 8) * 96;
@@ -80,6 +82,28 @@ void dot_asym_reference(const uint8_t *row, int type, int cols, int nt, const in
     dot_asym_ref(row, type, cols / QBLOCK, nt, xq, xd, cols, res);
 }
 
+/* plain C version of the IQ4_NL row kernel: the reference for the tests, and the ARM version */
+static void dot_iq4nl_ref(const uint8_t *row, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res) {
+    const uint16_t *sc = (const uint16_t *)row;
+    const uint8_t *q = row + (size_t)nb * 2;
+    for (int t = 0; t < nt; t++) {
+        float acc = 0;
+        for (int b = 0; b < nb; b++) {
+            int s = 0;
+            for (int j = 0; j < 16; j++) {
+                uint8_t v = q[b * 16 + j];
+                s += IQ4NL_VALUES[v & 15] * (int)xq[(size_t)t * cols + xq_pos(cols, b * QBLOCK + j)];
+                s += IQ4NL_VALUES[v >> 4] * (int)xq[(size_t)t * cols + xq_pos(cols, b * QBLOCK + j + 16)];
+            }
+            acc += f16_to_f32(sc[b]) * xd[(size_t)t * XD_ROW(nb) + b] * (float)s;
+        }
+        res[t] = acc;
+    }
+}
+void dot_iq4nl_reference(const uint8_t *row, int cols, int nt, const int8_t *xq, const float *xd, float *res) {
+    dot_iq4nl_ref(row, cols / QBLOCK, nt, xq, xd, cols, res);
+}
+
 void dot_rows(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
               const int8_t *xq, const float *xd, int x_cols, float *res) {
     const uint8_t *row = W->data + (size_t)r * W->row_bytes;
@@ -87,7 +111,9 @@ void dot_rows(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
 #if defined(__x86_64__) || defined(_M_X64)
     case WT_Q3: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 3); break;
     case WT_Q2A: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 4); break;
+    case WT_IQ4NL: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 5); break;
 #else
+    case WT_IQ4NL: dot_iq4nl_ref(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res); break;
     case WT_Q3: case WT_Q2A: dot_asym_ref(row, W->type, W->cols / QBLOCK, nt, xq, xd, x_cols, res); break;
 #endif
     case WT_Q8: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 0); break;
@@ -153,6 +179,12 @@ void dequant_row_raw(int type, const uint8_t *row, int cols, float *out) {
             for (int j = 0; j < QBLOCK; j++) out[b * QBLOCK + j] = d * (float)((const int8_t *)q)[b * QBLOCK + j];
         } else if (type == WT_Q2) {
             for (int j = 0; j < QBLOCK; j++) out[b * QBLOCK + j] = d * (float)(q2_code(q, nb, b, j) - 2);
+        } else if (type == WT_IQ4NL) {
+            for (int j = 0; j < 16; j++) {
+                uint8_t v = q[b * 16 + j];
+                out[b * QBLOCK + j] = d * (float)IQ4NL_VALUES[v & 0xF];
+                out[b * QBLOCK + j + 16] = d * (float)IQ4NL_VALUES[v >> 4];
+            }
         } else {
             for (int j = 0; j < 16; j++) {
                 uint8_t v = q[b * 16 + j];

@@ -49,9 +49,9 @@ int main(void) {
     }
     check("quantize_row_q8 error bound", maxerr < 20.0 / 127 ? 0 : maxerr, 0, 1e-9);
     check("quantize_row_q8 block sums", bad_sum, 0, 1e-9);
-    /* Q8 / Q4 / Q2 dot products vs scalar on the same quantized numbers */
-    static const int types[3] = {WT_Q8, WT_Q4, WT_Q2};
-    for (int ti = 0; ti < 3; ti++) {
+    /* Q8 / Q4 / Q2 / IQ4_NL dot products vs scalar on the same quantized numbers */
+    static const int types[4] = {WT_Q8, WT_Q4, WT_Q2, WT_IQ4NL};
+    for (int ti = 0; ti < 4; ti++) {
         int type = types[ti];
         size_t rb = qmat_row_bytes(type, cols);
         uint8_t *row = malloc(rb);
@@ -67,7 +67,12 @@ int main(void) {
             for (int t = 0; t < nt; t++) {
                 double ref = 0;
                 for (int i = 0; i < cols; i++) ref += (double)w[i] * xd[t * XD_ROW(nb) + i / 32] * xq[t * cols + xq_pos(cols, i)];
-                check(type == WT_Q8 ? "dot q8" : type == WT_Q4 ? "dot q4" : "dot q2", res[t], ref, 1e-4);
+                check(type == WT_Q8 ? "dot q8" : type == WT_Q4 ? "dot q4" : type == WT_IQ4NL ? "dot iq4_nl" : "dot q2", res[t], ref, 1e-4);
+            }
+            if (type == WT_IQ4NL) {   /* and the plain C kernel (what ARM uses) agrees with the vector one */
+                float r2[4];
+                dot_iq4nl_reference(row, cols, nt, xq, xd, r2);
+                for (int t = 0; t < nt; t++) check("dot iq4_nl vs C reference", res[t], r2[t], 1e-4);
             }
         }
         free(row);

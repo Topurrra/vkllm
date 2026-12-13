@@ -1907,9 +1907,12 @@ static void forward_chunk(Model *m, const int *tokens, const float *embeds, cons
     free(hb); free(nn);
 }
 
+#include "model_inkling2.inc"
+
 int model_forward_mm(Model *m, const int *tokens, int n, const float *embeds, const uint8_t *is_embed,
                      const int *pos3, float *logits, int flags) {
     if (n <= 0) return 0;
+    if (m->ink && embeds) return -4;   /* no pictures */
     if (m->pos + n > m->ctx) return -1;
     for (int i = 0; i < n; i++) if (tokens[i] < 0 || tokens[i] >= m->c[C_VOCAB]) return -2;
     draft_note(m, tokens, is_embed, n);
@@ -1930,7 +1933,8 @@ int model_forward_mm(Model *m, const int *tokens, int n, const float *embeds, co
         if (logits && (flags & FWD_ALL_LOGITS)) lg = logits + (size_t)i * m->c[C_VOCAB];
         else if (logits && last) lg = logits;
         for (int t = 0; t < T; t++) next[t] = i + t + 1 < n ? tokens[i + t + 1] : -1;
-        forward_chunk(m, tokens + i, embeds ? embeds + (size_t)i * m->c[C_HIDDEN] : NULL, is_embed ? is_embed + i : NULL,
+        if (m->ink) ink_forward(m, tokens + i, T, lg, flags);
+        else forward_chunk(m, tokens + i, embeds ? embeds + (size_t)i * m->c[C_HIDDEN] : NULL, is_embed ? is_embed + i : NULL,
                       T, lg, flags, next);
     }
     free(next);
@@ -1955,6 +1959,7 @@ void model_reset(Model *m) {
     m->mtp.pos = 0; m->mtp.have_pend = 0;
     m->df.pos = 0;
     if (m->dseen) { memset(m->dseen, 0, (size_t)m->c[C_VOCAB] / 8 + 1); m->ndx = m->dn_tot = m->dn_new = 0; }
+    if (m->ink) ink_reset(m);
     if (m->gpu) gpu_reset(m->gpu);
 }
 
@@ -2217,6 +2222,8 @@ Model *model_load(const char *path, const ModelOptions *opt) {
             if (m->jev_rg[2 * k] < 0 || m->jev_rg[2 * k] >= m->jev_rg[2 * k + 1] || m->jev_rg[2 * k + 1] > m->jev_n) { fprintf(stderr, "error: bad JEV slot ranges\n"); exit(1); }
         m->jev_cap = m->c[C_JEV_SOFTCAP] / 10000.0f;
     }
+    if (m->c[C_FAMILY] == FAMILY_INKLING2) ink_load(m);
+    else
     for (int l = 0; l < NL; l++) {
         snprintf(n, sizeof n, "layers.%d.", l);
         load_layer(m, &m->layers[l], n, hdr->layer_types[l]);
@@ -2273,6 +2280,7 @@ Model *model_load(const char *path, const ModelOptions *opt) {
     if (m->spec_cap > SPEC_MAX) m->spec_cap = SPEC_MAX;
     m->B = opt->batch > 0 ? opt->batch : 1;
     if (m->B < SPEC_MAX + 1) m->B = SPEC_MAX + 1;
+    if (m->ink && opt->gpu_layers != 0 && m->B < 512) m->B = 512;   /* Inkling-2 on the GPU: the experts of a chunk run on the CPU in one pass per expert, so bigger chunks are faster (128: 43 tok/s, 512: 54, 1024: 62) */
     m->Bcap = m->B + 1;
     int B = m->Bcap, ctx = m->ctx;
     int nh = m->c[C_HEADS], nkv = m->c[C_KV_HEADS], hd = m->c[C_HEAD_DIM];
@@ -2334,9 +2342,16 @@ Model *model_load(const char *path, const ModelOptions *opt) {
     /* GPU offload */
     m->gpu_first = m->gpu_last = 0;
     if (opt->draft_model && opt->draft_model[0]) df_load(m, opt->draft_model);   /* before the GPU plan: undo snapshots */
-    if (opt->gpu_layers != 0 && m->c[C_FAMILY] == FAMILY_MINICPM5)
-        fprintf(stderr, "note: the GPU path does not support MiniCPM5 yet; running on the CPU\n");
-    else if (opt->gpu_layers != 0) {
+    if (opt->gpu_layers != 0 && m->ink) {   /* Inkling-2: all 48 layer visits on the GPU (gpu_ink_setup) */
+        m->gpu = gpu_open(opt->gpu_device);
+        prof_gpu = m->gpu;
+        if (m->gpu) {
+            if (gpu_ink_setup(m->gpu, m, opt->gpu_expert_cache) == 0) {
+                m->ink->gpu_on = 1; m->gpu_first = 0; m->gpu_last = NL;
+                for (int l = 0; l < NL; l++) m->layers[l].gpu = 1;
+            } else { gpu_close(m->gpu); m->gpu = NULL; prof_gpu = NULL; }
+        }
+    } else if (opt->gpu_layers != 0) {
         m->gpu = gpu_open(opt->gpu_device);
         prof_gpu = m->gpu;
         if (m->gpu) {
@@ -2348,9 +2363,10 @@ Model *model_load(const char *path, const ModelOptions *opt) {
     if (opt->control_vector && opt->control_vector[0]) cvec_load(m, opt);
     for (int l = 0; l < NL; l++) {
         m->layers[l].rp = m->rp;
-        alloc_layer_state(m, &m->layers[l], P->on || m->df.on);
+        if (!m->ink) alloc_layer_state(m, &m->layers[l], P->on || m->df.on);
     }
-    if (m->gpu && m->gpu_last > m->gpu_first && gpu_upload(m->gpu, m, m->gpu_first, m->gpu_last)) {
+    if (m->ink) ink_alloc(m);
+    if (m->gpu && !m->ink && m->gpu_last > m->gpu_first && gpu_upload(m->gpu, m, m->gpu_first, m->gpu_last)) {
         fprintf(stderr, "warning: GPU setup failed, running on the CPU only\n");
         for (int l = m->gpu_first; l < m->gpu_last; l++) { m->layers[l].gpu = 0; m->layers[l].gpu_experts = 0; alloc_layer_state(m, &m->layers[l], P->on || m->df.on); }
         m->gpu_first = m->gpu_last = 0;
@@ -2397,15 +2413,18 @@ int model_cfg(const Model *m, int key) { return key >= 0 && key < C_COUNT ? m->c
 const Tokenizer *model_tokenizer(const Model *m) { return &m->tok; }
 const uint8_t *model_file_base(const Model *m) { return m->mf.base; }
 
-static const char *tname(int t) { return t == WT_F32 ? "f32" : t == WT_Q8 ? "q8" : t == WT_Q4 ? "q4" : t == WT_Q3 ? "q3" : t == WT_Q2A ? "q2" : "?"; }
+static const char *tname(int t) { return t == WT_F32 ? "f32" : t == WT_Q8 ? "q8" : t == WT_Q4 ? "q4" : t == WT_IQ4NL ? "iq4_nl" : t == WT_Q3 ? "q3" : t == WT_Q2A ? "q2" : "?"; }
 void model_print_info(const Model *m) {
     int nfull = 0;
     for (int l = 0; l < m->c[C_LAYERS]; l++) nfull += m->layers[l].full;
+    if (m->ink) ink_print_info(m);
+    else {
     fprintf(stderr, "model: %d layers (%d DeltaNet + %d attention), hidden %d", m->c[C_LAYERS], m->c[C_LAYERS] - nfull, nfull, m->c[C_HIDDEN]);
     if (m->HCn > 1) fprintf(stderr, " x %d streams", m->HCn);
     if (m->c[C_EXPERTS] > 0) fprintf(stderr, ", %d experts (top %d)", m->c[C_EXPERTS], m->c[C_TOPK]);
     else fprintf(stderr, ", dense MLP %d", m->c[C_INTER]);
     fprintf(stderr, ", vocab %d\n", m->c[C_VOCAB]);
+    }
     const Layer *L0 = &m->layers[m->c[C_LAYERS] - 1];   /* the last: MiniCPM5's first layer is dense */
     {   /* experts: the types of the middle layer (a mixed file has other ones at its ends) */
         const Layer *Lm = &m->layers[m->c[C_LAYERS] / 2];

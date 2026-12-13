@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-// Per-head RMSNorm (1 + w) + multimodal RoPE of one row (workgroup = group g, row t).
+// Per-head RMSNorm (1 + w; skipped when w is absent) + multimodal RoPE of one row (workgroup = group g, row t).
 // mode 0: write floats to y;  mode 1: write f16 to the cache slot of the row's position,
 // and also copy the value head (v -> vc) as f16;  mode 2: just copy x to y (indexer raw key ring).
 layout(local_size_x = 64) in;
@@ -23,11 +23,13 @@ void main() {
     }
     float ss = 0.0;
     for (int i = tid; i < n; i += 64) { float a = X.v[xo + i]; buf[i] = a; ss += a * a; }
-    red[tid] = ss;
-    barrier();
-    for (int s = 32; s > 0; s >>= 1) { if (tid < s) red[tid] += red[tid + s]; barrier(); }
-    float inv = inversesqrt(red[0] / float(n) + p.eps);
-    for (int i = tid; i < n; i += 64) buf[i] = buf[i] * inv * (1.0 + F32(p.w).v[i]);
+    if (p.w != uvec2(0)) {   // no weights (MiniCPM5 has no q/k norm): rotate the head as it is
+        red[tid] = ss;
+        barrier();
+        for (int s = 32; s > 0; s >>= 1) { if (tid < s) red[tid] += red[tid + s]; barrier(); }
+        float inv = inversesqrt(red[0] / float(n) + p.eps);
+        for (int i = tid; i < n; i += 64) buf[i] = buf[i] * inv * (1.0 + F32(p.w).v[i]);
+    }
     barrier();
     I32 RP = I32(p.rp);
     ivec3 p3 = ivec3(RP.v[3 * pos], RP.v[3 * pos + 1], RP.v[3 * pos + 2]);

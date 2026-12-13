@@ -1,0 +1,41 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Inkling-2 per-vector steps on n <= 128 values (workgroup = vector g of token t):
+//   op 0: y = clip(x * scale[g][i], thr)   (scaled down to an L2 norm of at most thr; scale may be absent)
+//   op 1: y = x / sqrt(mean(x^2) + eps)    (RMS norm without weights)
+// then optionally y *= tau[t], and the result goes to a float buffer (mode 0) or, as fp16, to a key/value cache row (mode 1).
+// Cache: element (slot, g, i) at slot * rowf + g * n + i; slot = pos % ring (ring = 0: pos). n is even.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    uvec2 x, y, scale, tau;
+    int n, xs, xg, ys, yg, op, mode, ring, pos0, rowf;
+    float thr, eps;
+} p;
+shared float red[64];
+void main() {
+    int g = int(gl_WorkGroupID.x), t = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x);
+    F32 X = F32(p.x);
+    int xo = t * p.xs + g * p.xg;
+    float v0 = 0.0, v1 = 0.0;
+    int i0 = 2 * tid;
+    if (i0 < p.n) {
+        v0 = X.v[xo + i0]; v1 = X.v[xo + i0 + 1];
+        if (p.scale != uvec2(0)) { v0 *= F32(p.scale).v[g * p.n + i0]; v1 *= F32(p.scale).v[g * p.n + i0 + 1]; }
+    }
+    red[tid] = v0 * v0 + v1 * v1;
+    barrier();
+    for (int s = 32; s > 0; s >>= 1) { if (tid < s) red[tid] += red[tid + s]; barrier(); }
+    float f;
+    if (p.op == 0) { float nrm = sqrt(red[0]); f = p.thr / max(nrm, p.thr); }
+    else f = inversesqrt(red[0] / float(p.n) + p.eps);
+    if (p.tau != uvec2(0)) f *= F32(p.tau).v[t];
+    v0 *= f; v1 *= f;
+    if (i0 >= p.n) return;
+    if (p.mode == 0) {
+        F32(p.y).v[t * p.ys + g * p.yg + i0] = v0; F32(p.y).v[t * p.ys + g * p.yg + i0 + 1] = v1;
+    } else {
+        int pos = p.pos0 + t, slot = p.ring != 0 ? pos % p.ring : pos;
+        U32(p.y).v[(slot * p.rowf + g * p.n + i0) / 2] = packHalf2x16(vec2(v0, v1));
+    }
+}

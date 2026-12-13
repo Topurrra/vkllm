@@ -10,6 +10,7 @@
 #include "model_internal.h"
 #include "env.h"
 #include "gpu_shaders.h"
+#include "ink.h"
 #define VK_NO_PROTOTYPES
 #include "vulkan/vulkan_core.h"
 #include <math.h>
@@ -64,10 +65,12 @@ static int vk_load_library(void) {
 }
 
 /* ------------------------------------------------------------------ types */
-enum { PL_ATTN, PL_CONV, PL_DELTA, PL_EW, PL_IDX, PL_MM, PL_MM4, PL_MMC, PL_NORM, PL_QKPREP, PL_ROUTE, PL_COUNT };
-static const uint32_t *SPV[PL_COUNT] = {SPV_ATTN, SPV_CONV, SPV_DELTA, SPV_EW, SPV_IDX, SPV_MM, SPV_MM4, SPV_MM_COOP, SPV_NORM, SPV_QKPREP, SPV_ROUTE};
+enum { PL_ATTN, PL_CONV, PL_DELTA, PL_EW, PL_IDX, PL_MM, PL_MM4, PL_MMC, PL_NORM, PL_QKPREP, PL_ROUTE, PL_INKATTN, PL_INKCONV, PL_INKMIX, PL_INKVEC, PL_COUNT };
+static const uint32_t *SPV[PL_COUNT] = {SPV_ATTN, SPV_CONV, SPV_DELTA, SPV_EW, SPV_IDX, SPV_MM, SPV_MM4, SPV_MM_COOP, SPV_NORM, SPV_QKPREP, SPV_ROUTE,
+                                        SPV_INKATTN, SPV_INKCONV, SPV_INKMIX, SPV_INKVEC};
 static const size_t SPV_SIZE[PL_COUNT] = {sizeof SPV_ATTN, sizeof SPV_CONV, sizeof SPV_DELTA, sizeof SPV_EW, sizeof SPV_IDX,
-                                          sizeof SPV_MM, sizeof SPV_MM4, sizeof SPV_MM_COOP, sizeof SPV_NORM, sizeof SPV_QKPREP, sizeof SPV_ROUTE};
+                                          sizeof SPV_MM, sizeof SPV_MM4, sizeof SPV_MM_COOP, sizeof SPV_NORM, sizeof SPV_QKPREP, sizeof SPV_ROUTE,
+                                          sizeof SPV_INKATTN, sizeof SPV_INKCONV, sizeof SPV_INKMIX, sizeof SPV_INKVEC};
 
 typedef uint64_t Addr;
 typedef struct { VkBuffer buf; VkDeviceMemory mem; Addr addr; uint8_t *map; VkDeviceSize size; } Buf;
@@ -81,6 +84,7 @@ typedef struct {
     GMat qkv, z, b, a, out; Addr conv_w, A_log, dt_bias, gnorm;
     GMat q, k, v, o, idx_qk; Addr q_norm, k_norm, idx_qn, idx_kn;
     GMat router, shared_gate, sh_gate, sh_up, sh_down, ex_gate_up, ex_down, mlp_gate, mlp_up, mlp_down;
+    Addr router_bias;             /* MiniCPM5: e_score_correction_bias (0 = none) */
     Buf wbuf, sbuf;
     Addr ring, S, snap, kc, vc, iraw, icomp;
     VkDeviceSize ring_sz, S_sz, snap_stride;
@@ -120,6 +124,7 @@ struct Gpu {
     /* work to do before the next run */
     int reset_pending; int nrestore; struct { int layer, snap; } restore[MAX_LAYERS];
     Model *m; int first, last;
+    struct GInk *ink;            /* Inkling-2 (see the end of this file) */
 };
 
 /* ------------------------------------------------------------------ helpers */
@@ -444,6 +449,7 @@ Gpu *gpu_open(int device) {
 const char *gpu_name(const Gpu *g) { return g ? g->props.deviceName : "none"; }
 
 int cmp_desc_u32(const void *a, const void *b) { uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; return (x < y) - (x > y); }
+static void ink_free(Gpu *g);
 void gpu_close(Gpu *g) {
     if (!g) return;
     if (g->dbg && g->heat) {   /* what share of the expert uses the N hottest (layer, expert) pairs would have covered */
@@ -461,7 +467,7 @@ void gpu_close(Gpu *g) {
     if (g->dbg == 3)
         for (int i = 0; i < 16; i++) if (g->mmn[i]) fprintf(stderr, "gpu mm weights ~%d KB: %6ld calls, %6.1f us each, %.2f ms per forward\n", (1 << i), g->mmn[i], 1e6 * g->mmt[i] / g->mmn[i], 1e3 * g->mmt[i] / (g->pn / 2));
     if (g->dbg > 1) {
-        static const char *nm[PL_COUNT] = {"attn", "conv", "delta", "ew", "idx", "mm", "mm4", "mmcoop", "norm", "qkprep", "route"};
+        static const char *nm[PL_COUNT] = {"attn", "conv", "delta", "ew", "idx", "mm", "mm4", "mmcoop", "norm", "qkprep", "route", "inkattn", "inkconv", "inkmix", "inkvec"};
         for (int i = 0; i < PL_COUNT; i++) if (g->pkn[i]) fprintf(stderr, "gpu kernel %-7s: %6ld calls, %7.1f us each (incl. ~50 us submit), %.2f ms per step\n", nm[i], g->pkn[i], 1e6 * g->pk[i] / g->pkn[i], 1e3 * g->pk[i] / (g->pn / 2));
     }
     if (g->dbg && g->pn)
@@ -469,6 +475,7 @@ void gpu_close(Gpu *g) {
                 1e3 * g->pt[0] / g->pn, 1e3 * g->pt[1] / g->pn, 1e3 * g->pt[2] / g->pn, 1e3 * g->pt[3] / g->pn);
     if (g->dev) {
         vkDeviceWaitIdle(g->dev);
+        ink_free(g);
         for (int l = 0; l < MAX_LAYERS; l++) { buf_free(g, &g->L[l].wbuf); buf_free(g, &g->L[l].sbuf); }
         buf_free(g, &g->scratch); buf_free(g, &g->io); buf_free(g, &g->stage);
         buf_free(g, &g->pool_gu); buf_free(g, &g->pool_dn);
@@ -496,7 +503,7 @@ static VkDeviceSize mat_bytes(const QMat *q) {
     switch (q->type) {
     case WT_F32: return ALIGN((VkDeviceSize)q->rows * q->cols * 4);
     case WT_Q8: return ALIGN((VkDeviceSize)q->rows * q->cols) + ALIGN((VkDeviceSize)q->rows * nb * 2 + 2);
-    case WT_Q4: return ALIGN((VkDeviceSize)q->rows * q->cols / 2) + ALIGN((VkDeviceSize)q->rows * nb * 2 + 2);
+    case WT_Q4: case WT_IQ4NL: return ALIGN((VkDeviceSize)q->rows * q->cols / 2) + ALIGN((VkDeviceSize)q->rows * nb * 2 + 2);
     case WT_Q3: case WT_Q2A: return mat_bytes_asym(q->type, q->rows, q->cols);
     }
     return 0;
@@ -529,7 +536,10 @@ static int layer_refs(const Model *m, const Layer *L, GLayer *G, MatRef *mr, Vec
         VR(L->conv_w, (size_t)CD * K, G->conv_w); VR(L->A_log, nvh, G->A_log); VR(L->dt_bias, nvh, G->dt_bias);
         VR(L->gnorm, dv, G->gnorm);
     }
-    if (L->moe) { MR(router); MR(shared_gate); MR(sh_gate); MR(sh_up); MR(sh_down); if (with_ex) { MR(ex_gate_up); MR(ex_down); } }
+    if (L->moe) {
+        MR(router); MR(shared_gate); MR(sh_gate); MR(sh_up); MR(sh_down); if (with_ex) { MR(ex_gate_up); MR(ex_down); }
+        VR(L->router_bias, m->c[C_EXPERTS], G->router_bias);
+    }
     else { MR(mlp_gate); MR(mlp_up); MR(mlp_down); }
 #undef MR
 #undef VR
@@ -567,7 +577,9 @@ static VkDeviceSize scratch_layout(const Model *m, Addr base, Addr *s) {
     int ih = m->c[C_IDX_HEADS], id = m->c[C_IDX_DIM], IW = (ih + 1) * id, maxg = maxg_of(m);
     int E = m->c[C_EXPERTS], K = m->c[C_TOPK] > 0 ? m->c[C_TOPK] : 1, MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER];
     int I = m->c[C_INTER];
-    size_t gu = E > 0 ? (size_t)Bc * K * 2 * MI : (size_t)Bc * 2 * I, hs = E > 0 ? (size_t)Bc * K * MI : (size_t)Bc * I;
+    /* MoE layers write K expert rows per token, a dense MLP (also MiniCPM5's first layer, in a MoE model) one row of 2*I / I */
+    size_t gu = (size_t)Bc * (E > 0 && (size_t)K * 2 * MI > (size_t)2 * I ? (size_t)K * 2 * MI : (size_t)2 * I);
+    size_t hs = (size_t)Bc * (E > 0 && (size_t)K * MI > (size_t)I ? (size_t)K * MI : (size_t)I);
     size_t n[S_N] = {0};
     n[S_H] = (size_t)Bc * W; n[S_X] = (size_t)Bc * D; n[S_NRM] = (size_t)Bc * W; n[S_MID] = (size_t)Bc * R;
     n[S_UPB] = (size_t)Bc * W; n[S_INJR] = (size_t)Bc * HC; n[S_INJ] = (size_t)Bc * HC; n[S_Y] = (size_t)Bc * D;
@@ -640,7 +652,7 @@ int gpu_plan(Gpu *g, Model *m, int want, int want_ex, int want_cache_mb) {
             if (c > best) { best = c; LM = &m->layers[l]; }
         }
     }
-#define CACHE_TYPE(t) ((t) == WT_Q4 || (t) == WT_Q8 || (t) == WT_Q3 || (t) == WT_Q2A)
+#define CACHE_TYPE(t) ((t) == WT_Q4 || (t) == WT_Q8 || (t) == WT_Q3 || (t) == WT_Q2A || (t) == WT_IQ4NL)
     int cache_ok = LM && E > 0 && CACHE_TYPE(LM->ex_gate_up.type) && CACHE_TYPE(LM->ex_down.type) && want_cache_mb != 0;
     /* the hot-expert cache takes the memory that whole layers of experts would (unless gpu_experts asks for some) */
     if (want_ex < 0 && cache_ok) want_ex = 0;
@@ -949,18 +961,21 @@ void gpu_restore_state(Gpu *g, int layer, int snap) {
 /* ------------------------------------------------------------------ recording a step */
 typedef struct { Addr w, sc, x, y, idx, m; int32_t type, rows, cols, T, xs, ys, xdiv, pad; } PcMM;
 typedef struct { Addr x, y, w; int32_t n, xs, ys, xg, yg, wg, one_plus, pad; float eps; } PcNorm;
-typedef struct { Addr a, b, c, d, e; int32_t op, count, n, as, bs, hc, es, k; float f; } PcEw;
-typedef struct { Addr logits, idx, w; int32_t E, K, norm, pad; } PcRoute;
+typedef struct { Addr a, b, c, d, e; int32_t op, count, n, as, bs, hc, es, k; float f, f2; } PcEw;
+typedef struct { Addr logits, idx, w, bias; int32_t E, K, norm, sig; float scale; } PcRoute;   /* see route.comp */
 typedef struct { Addr qkv, ring, w; int32_t CD, K, NS, T, slot0; } PcConv;
 typedef struct { Addr qkv, ba, z, core, S, snap, alog, dtb, gnorm; int32_t nk, nv, dk, dv, T, snap_n, sig; float eps; } PcDelta;
 typedef struct { Addr x, y, w, rp, invf, v, vc; int32_t n, xs, xg, ys, yg, rot, sh, sw, slot0, mode, ring; float eps; } PcQk;
 typedef struct { Addr raw, comp, w, rp, invf, iq, sc, fl; int32_t id, ih, ratio, ring, slot0, maxg, gb, rot, sh, sw, mode, T; float eps; } PcIdx;
 typedef struct { Addr q, kc, vc, qp, ao, fl; int32_t nh, nkv, hd, slot0, sparse, ratio, gb, maxg; } PcAttn;
 
+/* MiniCPM5: the routed experts' weights are multiplied by routed_scaling_factor (stored *10000; 0 = none) */
+static float route_scale(const Model *m) { return m->c[C_ROUTE_SCALE] > 0 ? (float)m->c[C_ROUTE_SCALE] / 10000.0f : 1.0f; }
+
 /* Y[t] = W X[t] (rows of W: all, or rows of one expert per slot with idx) */
 static void mm(Gpu *g, const GMat *W, Addr x, int xs, Addr y, int ys, int T, Addr idx, int rows_per_expert, int xdiv) {
     PcMM p = {W->d, W->s, x, y, idx, W->m, W->type, idx ? rows_per_expert : (int)W->rows, W->cols, T, xs, ys, xdiv, 0};
-    if (g->has_coop && !idx && T >= g->coop_min && (W->type == WT_Q8 || W->type == WT_Q4)) {   /* prefill: tensor cores, 64 rows x 16 tokens per workgroup */
+    if (g->has_coop && !idx && T >= g->coop_min && (W->type == WT_Q8 || W->type == WT_Q4 || W->type == WT_IQ4NL)) {   /* prefill: tensor cores, 64 rows x 16 tokens per workgroup */
         uint32_t gx = (uint32_t)((p.rows + 63) / 64);
         dispatch(g, PL_MMC, &p, sizeof p, gx, (uint32_t)((T + 15) / 16));
         return;
@@ -1126,13 +1141,12 @@ static void mlp(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
     int E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER], NA = T * K;
     group(g, 1);
     mm(g, &G->router, s[S_X], D, s[S_RL], E, T, 0, 0, 1);
-    mm(g, &G->shared_gate, s[S_X], D, s[S_SG], 1, T, 0, 0, 1);
+    if (G->shared_gate.rows) mm(g, &G->shared_gate, s[S_X], D, s[S_SG], 1, T, 0, 0, 1);   /* none: the shared expert is always fully on */
     mm(g, &G->sh_gate, s[S_X], D, s[S_GUS], 2 * SI, T, 0, 0, 1);
     mm(g, &G->sh_up, s[S_X], D, s[S_GUS] + 4 * (Addr)SI, 2 * SI, T, 0, 0, 1);
     group(g, 0);
     group(g, 1);
-    PcRoute r = {s[S_RL], s[S_TOPI], s[S_TOPW], E, K, m->c[C_NORM_TOPK], 0};
-    dispatch(g, PL_ROUTE, &r, sizeof r, (uint32_t)T, 1);
+    dispatch(g, PL_ROUTE, &(PcRoute){s[S_RL], s[S_TOPI], s[S_TOPW], G->router_bias, E, K, m->c[C_NORM_TOPK], m->c[C_ROUTER] == 1, route_scale(m)}, sizeof(PcRoute), (uint32_t)T, 1);
     PcEw f = {0}; f.op = 0; f.a = s[S_HSS]; f.b = s[S_GUS]; f.count = T * SI; f.n = SI; f.as = SI; f.bs = 2 * SI; ew(g, f);
     group(g, 0);
     mm(g, &G->ex_gate_up, s[S_X], D, s[S_GU], 2 * MI, NA, s[S_TOPI], 2 * MI, K);
@@ -1141,7 +1155,7 @@ static void mlp(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
     mm(g, &G->ex_down, s[S_HS], MI, s[S_DS], D, NA, s[S_TOPI], D, 1);
     mm(g, &G->sh_down, s[S_HSS], SI, s[S_DSS], D, T, 0, 0, 1);
     group(g, 0);
-    PcEw c = {0}; c.op = 5; c.a = s[S_Y]; c.b = s[S_DS]; c.c = s[S_TOPW]; c.d = s[S_SG]; c.e = s[S_DSS];
+    PcEw c = {0}; c.op = 5; c.a = s[S_Y]; c.b = s[S_DS]; c.c = s[S_TOPW]; c.d = G->shared_gate.rows ? s[S_SG] : 0; c.e = s[S_DSS];
     c.count = T * D; c.n = D; c.as = D; c.bs = D; c.es = D; c.k = K;
     ew(g, c);
 }
@@ -1173,10 +1187,9 @@ static void mlp_hybrid(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
     /* part 1: what the CPU needs to know - the router's choice */
     group(g, 1);
     mm(g, &G->router, s[S_X], D, s[S_RL], E, T, 0, 0, 1);
-    mm(g, &G->shared_gate, s[S_X], D, s[S_SG], 1, T, 0, 0, 1);
+    if (G->shared_gate.rows) mm(g, &G->shared_gate, s[S_X], D, s[S_SG], 1, T, 0, 0, 1);
     group(g, 0);
-    PcRoute r = {s[S_RL], s[S_TOPI], s[S_TOPW], E, K, m->c[C_NORM_TOPK], 0};
-    dispatch(g, PL_ROUTE, &r, sizeof r, (uint32_t)T, 1);
+    dispatch(g, PL_ROUTE, &(PcRoute){s[S_RL], s[S_TOPI], s[S_TOPW], G->router_bias, E, K, m->c[C_NORM_TOPK], m->c[C_ROUTER] == 1, route_scale(m)}, sizeof(PcRoute), (uint32_t)T, 1);
     copy_out(g, s[S_X], g->io_x_off, sizeof(float) * (size_t)T * D);
     copy_out(g, s[S_TOPI], g->io_topi_off, sizeof(int) * (size_t)T * K);
     copy_out(g, s[S_TOPW], g->io_topw_off, sizeof(float) * (size_t)T * K);
@@ -1228,7 +1241,7 @@ static void mlp_hybrid(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
     mm(g, &G->sh_down, s[S_HSS], SI, s[S_DSS], D, T, 0, 0, 1);
     if (nhit) mm(g, &g->pdn, s[S_HS], MI, s[S_DS], D, NA, s[S_IDX2], D, 1);
     group(g, 0);
-    PcEw cb = {0}; cb.op = 5; cb.a = s[S_Y]; cb.b = s[S_DS]; cb.c = nhit ? s[S_W2] : s[S_TOPW]; cb.d = s[S_SG]; cb.e = s[S_DSS];
+    PcEw cb = {0}; cb.op = 5; cb.a = s[S_Y]; cb.b = s[S_DS]; cb.c = nhit ? s[S_W2] : s[S_TOPW]; cb.d = G->shared_gate.rows ? s[S_SG] : 0; cb.e = s[S_DSS];
     cb.count = T * D; cb.n = D; cb.as = D; cb.bs = D; cb.es = D; cb.k = nhit ? K : 0;
     ew(g, cb);
     if (!nmiss) return;   /* everything ran on the GPU: no wait, the next layer continues in the same command buffer */
@@ -1315,4 +1328,423 @@ void gpu_run_layers(Gpu *g, Model *m, int first, int last, int T) {
                     memcpy(df->feat + (size_t)t * df->feat_w + (size_t)sl[i] * D, src + (size_t)t * D, sizeof(float) * D);
             }
         }
+}
+
+/* ================================================================== Inkling-2 (looped MoE) on the GPU
+   Every layer visit (48 of them) runs here: the attention over the depth ("block attention residuals"), the loop
+   controllers, attention with the learned relative bias, the convolutions, the router and the cached experts. Each visit
+   has its own KV cache and convolution state in GPU memory. The routed experts the hot-expert cache does not hold run on the
+   CPU (as in mlp_hybrid). The embedding, the output matrix and the soft cap stay on the CPU (model_inkling2.inc). */
+typedef struct {
+    GMat wq, wk, wv, wo, wgate, wrel, wsink, kcp, vcp, router, cdown[4], cgain[4], cforget[4];
+    Addr attn_norm, q_inp_norm, k_inp_norm, v_inp_norm, ffn_norm, q_clip, rel_clip, rel_bias, k_conv, v_conv, post_conv, ffn_conv,
+         attn_res, ffn_res, router_bias, msg_query;
+} GInkL;
+typedef struct { Buf b; Addr kc, vc, conv; int ring; VkDeviceSize conv_off, conv_bytes; } GInkV;
+enum { I_CUR0, I_CUR1, I_PRE, I_BOUTN, I_CURN, I_FF, I_OB, I_OC, I_GAIN, I_FORGET, I_IN0, I_IN1, I_IN2, I_XN0, I_XN1, I_XN2, I_MIXED, I_MSG,
+       I_GIN, I_G64, I_Q, I_GT, I_AO, I_KB, I_VB, I_KC, I_VC, I_RB, I_DYNK, I_DYNV, I_SK, I_TAU, I_BLK, I_N };
+typedef struct GInk GInk;
+struct GInk {
+    GInkL L[MAX_LAYERS]; GInkV V[INK_MAXV];
+    Buf sc, wb; Addr out_res, out_norm, a[I_N];
+    int reset_pending, pool_t;   /* pool_t: the cached experts are used for up to this many rows (more: all experts on the CPU, which batches them) */
+};
+typedef struct { Addr arr, extra, query, out; int32_t D, nq, ns_arr, stride; int32_t sl[10]; } PcIMix;
+typedef struct { Addr x, w, dyn, hist, out; int32_t ch, T, nheads, xs; float scale; } PcIConv;
+typedef struct { Addr x, y, scale, tau; int32_t n, xs, xg, ys, yg, op, mode, ring, pos0, rowf; float thr, eps; } PcIVec;
+typedef struct { Addr q, r, sink, kc, vc, bias, gate, out; int32_t nh, nkv, nrel, extent, pos0, swa, ring, rowf; } PcIAttn;
+typedef struct { int slot[INK_POOL]; int cnt; } IBl;
+
+static void ink_free(Gpu *g) {
+    GInk *gi = g->ink;
+    if (!gi) return;
+    for (int v = 0; v < INK_MAXV; v++) buf_free(g, &gi->V[v].b);
+    buf_free(g, &gi->sc); buf_free(g, &gi->wb);
+    free(gi); g->ink = NULL;
+}
+void gpu_ink_reset(Gpu *g) { if (g && g->ink) g->ink->reset_pending = 1; }
+
+static int ink_refs(const Model *m, int ip, GInkL *GL, MatRef *mr, VecRef *vr, int *nvec) {
+    const Ink *k = m->ink; const InkLayer *IL = &k->L[ip];
+    int nm = 0, n = 0, D = k->D, KV = k->nkv * k->hd;
+#define IMR(f) do { mr[nm].m = &IL->f; mr[nm].g = &GL->f; nm++; } while (0)
+#define IVR(f, cnt) do { if (IL->f) { vr[n].p = IL->f; vr[n].n = (size_t)(cnt); vr[n].g = &GL->f; n++; } } while (0)
+    IMR(wq); IMR(wk); IMR(wv); IMR(wo); IMR(wgate); IMR(wrel); IMR(wsink); IMR(router);
+    if (!IL->swa) { IMR(kcp); IMR(vcp); }
+    if (IL->looped) for (int c = 0; c < 4; c++) { IMR(cdown[c]); IMR(cgain[c]); IMR(cforget[c]); }
+    IVR(attn_norm, D); IVR(q_inp_norm, D); IVR(k_inp_norm, D); IVR(v_inp_norm, D); IVR(ffn_norm, D);
+    IVR(q_clip, k->nh * k->hd); IVR(rel_clip, k->nh * k->nrel); IVR(rel_bias, (size_t)k->extent * k->nrel);
+    IVR(k_conv, KV * INK_NCV); IVR(v_conv, KV * INK_NCV); IVR(post_conv, D * INK_NCV); IVR(ffn_conv, D * INK_NCV);
+    IVR(attn_res, IL->nres * D); IVR(ffn_res, D); IVR(router_bias, k->E); IVR(msg_query, 4 * D);
+#undef IMR
+#undef IVR
+    *nvec = n;
+    return nm;
+}
+static VkDeviceSize ink_layer_bytes(const Model *m, int ip) {
+    GInkL tmp; MatRef mr[40]; VecRef vr[24]; int nv;
+    int nm = ink_refs(m, ip, &tmp, mr, vr, &nv);
+    VkDeviceSize s = 0;
+    for (int i = 0; i < nm; i++) s += mat_bytes(mr[i].m);
+    for (int i = 0; i < nv; i++) s += VEC(vr[i].n);
+    return s;
+}
+static VkDeviceSize ink_scratch(const Model *m, Addr base, Addr *a) {
+    const Ink *k = m->ink;
+    size_t B = (size_t)m->Bcap, D = (size_t)k->D, R = (size_t)m->c[C_INK_GATE_RANK], KV = (size_t)k->nkv * k->hd, QH = (size_t)k->nh * k->hd;
+    size_t n[I_N] = {0};
+    n[I_CUR0] = n[I_CUR1] = n[I_PRE] = n[I_BOUTN] = n[I_CURN] = n[I_FF] = n[I_OB] = n[I_OC] = n[I_GAIN] = n[I_FORGET] = B * D;
+    n[I_IN0] = n[I_IN1] = n[I_IN2] = n[I_XN0] = n[I_XN1] = n[I_XN2] = B * D;
+    n[I_MIXED] = n[I_MSG] = B * 4 * D; n[I_GIN] = B * 2 * D; n[I_G64] = B * R;
+    n[I_Q] = n[I_GT] = n[I_AO] = B * QH; n[I_KB] = n[I_VB] = n[I_KC] = n[I_VC] = B * KV;
+    n[I_RB] = B * k->nh * k->nrel; n[I_DYNK] = n[I_DYNV] = B * k->nkv * INK_NCV; n[I_SK] = B * k->nh; n[I_TAU] = B;
+    n[I_BLK] = (size_t)INK_POOL * B * D;
+    VkDeviceSize off = 0;
+    for (int i = 0; i < I_N; i++) { if (a) a[i] = base + off; off += VEC(n[i] ? n[i] : 1); }
+    return off;
+}
+static int ink_phys(const Ink *k, int il) { return il < k->NP ? il : k->start + (il - k->NP) % (k->end - k->start); }
+static int ink_ring(const Model *m, int ip) {   /* ring length of a local layer's cache; 0 = linear (global layers, or a context that fits) */
+    const Ink *k = m->ink;
+    if (!k->L[ip].swa) return 0;
+    int r = k->swa + m->Bcap;
+    return r < m->ctx ? r : 0;
+}
+static VkDeviceSize ink_visit_bytes(const Model *m, int il, int *rows_out) {
+    const Ink *k = m->ink; int ip = ink_phys(k, il), ring = ink_ring(m, ip), rows = ring ? ring : m->ctx, KV = k->nkv * k->hd;
+    if (rows_out) *rows_out = rows;
+    return 2 * ALIGN((VkDeviceSize)rows * KV * 2) + VEC((size_t)k->nch * (INK_NCV - 1));
+}
+
+int gpu_ink_setup(Gpu *g, Model *m, int want_cache_mb) {
+    Ink *k = m->ink;
+    int NL = k->NP, D = k->D, E = k->E, K = k->K, MI = k->MI;
+    int nblk = NL / k->block, npool = nblk + (k->passes - 1) * ((k->end - k->start) / k->block);
+    if (k->hd != 128 || k->nrel < 2 || k->nrel > 16 || (k->nrel & 1) || D % 4 || (k->nkv * k->hd) % 4 || k->nh % k->nkv || E > 1024 || K > 32 ||
+        NL > MAX_LAYERS || m->c[C_INK_GATE_RANK] % 4 || nblk + 1 > 9 || npool > INK_POOL || k->nvis > INK_MAXV) {
+        fprintf(stderr, "gpu: this Inkling-2 layout is not supported by the GPU code; using the CPU\n");
+        return -1;
+    }
+    GInk *gi = (GInk *)calloc(1, sizeof *gi);
+    g->ink = gi; g->m = m; g->first = 0; g->last = NL;
+    gi->pool_t = env_get("INK_POOL_T") ? atoi(env_get("INK_POOL_T")) : 8;
+    VkDeviceSize budget = (VkDeviceSize)(g->vram * 0.85);
+    if (g->has_budget) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT mb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 mp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &mb};
+        vkGetPhysicalDeviceMemoryProperties2(g->phys, &mp2);
+        VkDeviceSize best = 0;
+        for (uint32_t i = 0; i < mp2.memoryProperties.memoryHeapCount; i++)
+            if ((mp2.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mb.heapBudget[i] > best) best = mb.heapBudget[i];
+        VkDeviceSize reserve = 384ull << 20;
+        if (best > reserve && best - reserve < budget) budget = best - reserve;
+        fprintf(stderr, "gpu: %.1f GB of GPU memory, the system lets this program use %.1f GB\n", g->vram / 1e9, best / 1e9);
+    }
+    VkDeviceSize dense = 0, states = 0;
+    for (int ip = 0; ip < NL; ip++) dense += ink_layer_bytes(m, ip);
+    for (int il = 0; il < k->nvis; il++) states += ink_visit_bytes(m, il, NULL);
+    VkDeviceSize used = scratch_layout(m, 0, NULL) + ink_scratch(m, 0, NULL) + 64ull * 1024 * 1024 + dense + states + 2 * VEC(D);
+    if (used > budget) { fprintf(stderr, "gpu: the dense weights and caches of this model need %.2f GB, more than the GPU has free\n", used / 1e9); ink_free(g); return -1; }
+    /* the hot-expert cache takes what is left (automatic: up to 60% of the card, like gpu_plan) */
+    const Layer *LM = &m->layers[0];
+    int uniform = 1;
+    for (int ip = 0; ip < NL; ip++) if (m->layers[ip].ex_gate_up.type != LM->ex_gate_up.type || m->layers[ip].ex_down.type != LM->ex_down.type) uniform = 0;
+    g->pool_n = 0;
+    if (CACHE_TYPE(LM->ex_gate_up.type) && CACHE_TYPE(LM->ex_down.type) && want_cache_mb != 0) {
+        VkDeviceSize slot = (mat_bytes(&LM->ex_gate_up) + mat_bytes(&LM->ex_down)) / E;
+        VkDeviceSize cap = (VkDeviceSize)(g->vram * 0.60);
+        cap = cap > used ? cap - used : 0;
+        if (want_cache_mb > 0) cap = (VkDeviceSize)want_cache_mb << 20;
+        if (used + cap > budget) cap = budget > used ? budget - used : 0;
+        long np = (long)(cap / slot) - 1;
+        if (np > (long)E * NL) np = (long)E * NL;
+        if (np >= 16) { g->pool_n = (int)np; used += (VkDeviceSize)(np + 1) * slot; g->pool_tg = LM->ex_gate_up.type; g->pool_td = LM->ex_down.type; }
+    }
+    (void)uniform;
+    double t0 = now_sec();
+    if (!g->uma && buf_create(g, &g->stage, STAGE_SIZE, 1)) return -1;
+    for (int ip = 0; ip < NL; ip++) {
+        GInkL *GL = &gi->L[ip]; GLayer *G = &g->L[ip];
+        MatRef mr[40]; VecRef vr[24]; int nv;
+        int nm = ink_refs(m, ip, GL, mr, vr, &nv);
+        if (buf_create(g, &G->wbuf, ink_layer_bytes(m, ip), g->uma)) { fprintf(stderr, "gpu: out of GPU memory at layer %d\n", ip); return -1; }
+        VkDeviceSize off = 0;
+        for (int i = 0; i < nm; i++) if (upload_mat(g, &G->wbuf, &off, mr[i].m, mr[i].g)) return -1;
+        for (int i = 0; i < nv; i++) {
+            if (upload(g, &G->wbuf, off, vr[i].p, vr[i].n * 4)) return -1;
+            *vr[i].g = G->wbuf.addr + off; off += VEC(vr[i].n);
+        }
+        G->on = 1; G->ex_res = 0;
+        G->cacheable = g->pool_n && m->layers[ip].ex_gate_up.type == g->pool_tg && m->layers[ip].ex_down.type == g->pool_td;
+    }
+    if (buf_create(g, &gi->wb, 2 * VEC(D), g->uma)) return -1;
+    if (upload(g, &gi->wb, 0, k->out_res, (size_t)D * 4) || upload(g, &gi->wb, VEC(D), k->out_norm, (size_t)D * 4)) return -1;
+    gi->out_res = gi->wb.addr; gi->out_norm = gi->wb.addr + VEC(D);
+    for (int il = 0; il < k->nvis; il++) {
+        GInkV *V = &gi->V[il]; int rows;
+        VkDeviceSize sz = ink_visit_bytes(m, il, &rows), kb = ALIGN((VkDeviceSize)rows * k->nkv * k->hd * 2);
+        if (buf_create(g, &V->b, sz, 0)) { fprintf(stderr, "gpu: out of GPU memory for the caches\n"); return -1; }
+        V->kc = V->b.addr; V->vc = V->b.addr + kb; V->conv = V->b.addr + 2 * kb; V->conv_off = 2 * kb; V->conv_bytes = VEC((size_t)k->nch * (INK_NCV - 1));
+        V->ring = ink_ring(m, ink_phys(k, il));
+    }
+    if (buf_create(g, &g->scratch, scratch_layout(m, 0, NULL), 0) || buf_create(g, &gi->sc, ink_scratch(m, 0, NULL), 0)) { fprintf(stderr, "gpu: out of GPU memory\n"); return -1; }
+    scratch_layout(m, g->scratch.addr, g->s);
+    ink_scratch(m, gi->sc.addr, gi->a);
+    {   /* host-visible exchange area (as in gpu_upload) */
+        size_t Bc = (size_t)m->Bcap, Kk = (size_t)K, W = (size_t)(m->W > D ? m->W : D);
+        size_t o = ALIGN(Bc * W * 4);
+        g->io_rp_off = o; o += ALIGN((Bc + 1) * 12);
+        g->io_x_off = o; o += ALIGN(Bc * D * 4);
+        g->io_topi_off = o; o += ALIGN(Bc * Kk * 4);
+        g->io_topw_off = o; o += ALIGN(Bc * Kk * 4);
+        g->io_cp_off = o; o += ALIGN(Bc * D * 4);
+        g->io_layer_stride = ALIGN(Bc * Kk * 4);
+        g->io_idx_off = o; o += g->io_layer_stride * (size_t)NL;
+        g->io_w2_off = o; o += g->io_layer_stride * (size_t)NL;
+        if (buf_create(g, &g->io, o + 256, 1)) return -1;
+    }
+    if (g->pool_n && pool_create(g, m)) return -1;
+    if (g->pool_n && env_get("CACHE_PRELOAD")) {   /* test hook: fill the cache with experts 0, 1, 2... of every layer */
+        for (int e = 0; e < E && g->pool_used < g->pool_n; e++)
+            for (int l = 0; l < NL && g->pool_used < g->pool_n; l++) {
+                if (!g->L[l].cacheable) continue;
+                int slot = g->pool_used++, key = l * E + e;
+                if (pool_put(g, &g->pool_gu, &g->pgu, &m->layers[l].ex_gate_up, e, 2 * MI, slot) || pool_put(g, &g->pool_dn, &g->pdn, &m->layers[l].ex_down, e, D, slot)) return -1;
+                g->pool_key[slot] = key; g->pool_where[key] = (int16_t)slot;
+            }
+    }
+    if (stage_flush(g)) return -1;
+    if (g->stage.buf && !g->pool_n) buf_free(g, &g->stage);
+    gi->reset_pending = 1;
+    g->dbg = env_get("GPU_PHASES") ? atoi(env_get("GPU_PHASES")) : 0;
+    fprintf(stderr, "gpu: %s, Inkling-2 %d layers (%.2f GB dense weights, %.2f GB caches) uploaded in %.1f s", g->props.deviceName, NL, dense / 1e9, states / 1e9, now_sec() - t0);
+    if (g->has_coop) fprintf(stderr, "; coop-matrix on (tensor cores for %d or more tokens)", g->coop_min);
+    if (g->pool_n) fprintf(stderr, "; hot-expert cache: %d of %d experts (%.2f GB), the rest run on the CPU", g->pool_n, NL * E, (g->pool_gu.size + g->pool_dn.size) / 1e9);
+    fprintf(stderr, "\n");
+    return 0;
+}
+
+/* ---- recording helpers */
+static void inorm(Gpu *g, Addr x, int xs, Addr y, int ys, Addr w, int n, int T) {   /* RMS norm (times w if given) of T rows */
+    PcNorm p = {x, y, w, n, xs, ys, 0, 0, 0, 0, 0, INK_EPS};
+    dispatch(g, PL_NORM, &p, sizeof p, 1, (uint32_t)T);
+}
+static void imix(Gpu *g, const IBl *bl, int row0, Addr extra, Addr query, Addr out, int nq, int T) {
+    const Ink *k = g->m->ink; PcIMix p; memset(&p, 0, sizeof p);
+    p.arr = g->ink->a[I_BLK] + (Addr)row0 * k->D * 4; p.extra = extra; p.query = query; p.out = out;
+    p.D = k->D; p.nq = nq; p.ns_arr = bl->cnt; p.stride = g->m->Bcap * k->D;
+    for (int i = 0; i < bl->cnt; i++) p.sl[i] = bl->slot[i];
+    dispatch(g, PL_INKMIX, &p, sizeof p, (uint32_t)T, 1);
+}
+static void icopy(Gpu *g, Addr dst, Addr src, int T) {
+    int D = g->m->ink->D; PcEw e = {0}; e.op = 6; e.a = dst; e.b = src; e.count = T * D; e.n = D; e.as = D; e.bs = D; ew(g, e);
+}
+static void iconv(Gpu *g, Addr x, Addr w, Addr dyn, Addr hist, Addr out, int ch, int T, int nheads, float scale) {
+    PcIConv p = {x, w, dyn, hist, out, ch, T, nheads, ch, scale};
+    dispatch(g, PL_INKCONV, &p, sizeof p, (uint32_t)((ch + 63) / 64), 1);
+}
+static void ivec(Gpu *g, int op, Addr x, int xs, int xg, Addr y, int ys, int yg, int n, int groups, int T, Addr scale, Addr tau, float thr, int mode, int ring, int pos0, int rowf) {
+    PcIVec p = {x, y, scale, tau, n, xs, xg, ys, yg, op, mode, ring, pos0, rowf, thr, INK_EPS};
+    dispatch(g, PL_INKVEC, &p, sizeof p, (uint32_t)groups, (uint32_t)T);
+}
+#define MMX(Wm, x, y) mm(g, &(Wm), (x), D, (y), (int)(Wm).rows, T, 0, 0, 1)
+/* x = x - tanh(forget) x + tanh(gain) msg, with the gates computed from the RMS-normalised x and msg */
+static void ictl(Gpu *g, const GInkL *GL, int c, int T, Addr x, int xs, Addr msg, int ms, Addr out) {
+    const Ink *k = g->m->ink; const GInk *gi = g->ink; int D = k->D, R = g->m->c[C_INK_GATE_RANK];
+    group(g, 1);
+    inorm(g, x, xs, gi->a[I_GIN], 2 * D, 0, D, T);
+    inorm(g, msg, ms, gi->a[I_GIN] + 4 * (Addr)D, 2 * D, 0, D, T);
+    group(g, 0);
+    mm(g, &GL->cdown[c], gi->a[I_GIN], 2 * D, gi->a[I_G64], R, T, 0, 0, 1);
+    group(g, 1);
+    mm(g, &GL->cgain[c], gi->a[I_G64], R, gi->a[I_GAIN], D, T, 0, 0, 1);
+    mm(g, &GL->cforget[c], gi->a[I_G64], R, gi->a[I_FORGET], D, T, 0, 0, 1);
+    group(g, 0);
+    PcEw e = {0}; e.op = 7; e.a = out; e.b = x; e.c = gi->a[I_FORGET]; e.d = gi->a[I_GAIN]; e.e = msg;
+    e.count = T * D; e.n = D; e.as = D; e.bs = xs; e.es = ms; ew(g, e);
+}
+
+/* the routed experts of the T rows in g->s[S_X]: the router runs here, the experts of the cache here, the others on the CPU */
+static void ink_moe_gpu(Gpu *g, Model *m, int ip, int T) {
+    Ink *k = m->ink; const GInkL *GL = &g->ink->L[ip];
+    int D = k->D, E = k->E, K = k->K, MI = k->MI, NA = T * K;
+    Addr *s = g->s;
+    group(g, 1);
+    mm(g, &GL->router, s[S_X], D, s[S_RL], E, T, 0, 0, 1);
+    group(g, 0);
+    PcRoute pr = {s[S_RL], s[S_TOPI], s[S_TOPW], GL->router_bias, E, K, 1, 1, route_scale(m)};
+    dispatch(g, PL_ROUTE, &pr, sizeof pr, (uint32_t)T, 1);
+    copy_out(g, s[S_X], g->io_x_off, sizeof(float) * (size_t)T * D);
+    copy_out(g, s[S_TOPI], g->io_topi_off, sizeof(int) * (size_t)T * K);
+    copy_out(g, s[S_TOPW], g->io_topw_off, sizeof(float) * (size_t)T * K);
+    wait_gpu(g, 1);
+    double t0 = now_sec();
+    memcpy(m->X, g->io.map + g->io_x_off, sizeof(float) * (size_t)T * D);
+    memcpy(m->topi, g->io.map + g->io_topi_off, sizeof(int) * (size_t)T * K);
+    memcpy(m->topw, g->io.map + g->io_topw_off, sizeof(float) * (size_t)T * K);
+    int *idx2 = (int *)(g->io.map + g->io_idx_off + (size_t)ip * g->io_layer_stride);
+    float *w2 = (float *)(g->io.map + g->io_w2_off + (size_t)ip * g->io_layer_stride);
+    uint8_t *cpu = g->cpuflag;
+    int usep = g->pool_n && g->L[ip].cacheable && T <= g->ink->pool_t, nhit = 0, nmiss = 0;
+    for (int i = 0; i < NA; i++) {
+        int key = ip * E + m->topi[i], sl = usep ? g->pool_where[key] : -1;
+        if (usep && T <= 8) g->pool_heat[key]++;
+        if (sl >= 0) { idx2[i] = sl; w2[i] = m->topw[i]; if (cpu) cpu[i] = 0; nhit++; }
+        else {
+            idx2[i] = -1; w2[i] = 0.0f; if (cpu) cpu[i] = 1; nmiss++;
+            if (usep && T <= 8 && !g->pool_seen[key] && g->ncand < 8192) { g->pool_seen[key] = 1; g->cand[g->ncand++] = key; }
+        }
+    }
+    g->uses += NA; g->hits += nhit;
+    g->t_cpu += now_sec() - t0;
+    cmd_begin(g);
+    if (nhit) {
+        VkBufferCopy c1 = {g->io_idx_off + (size_t)ip * g->io_layer_stride, s[S_IDX2] - g->scratch.addr, sizeof(int) * (VkDeviceSize)NA};
+        VkBufferCopy c2 = {g->io_w2_off + (size_t)ip * g->io_layer_stride, s[S_W2] - g->scratch.addr, sizeof(float) * (VkDeviceSize)NA};
+        vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &c1);
+        vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &c2);
+        barrier(g);
+        mm(g, &g->pgu, s[S_X], D, s[S_GU], 2 * MI, NA, s[S_IDX2], 2 * MI, K);
+        PcEw e = {0}; e.op = 8; e.a = s[S_HS]; e.b = s[S_GU]; e.count = NA * MI; e.n = MI; e.as = MI; e.bs = 2 * MI; e.f = k->situ_b; e.f2 = k->situ_lb; ew(g, e);
+        mm(g, &g->pdn, s[S_HS], MI, s[S_DS], D, NA, s[S_IDX2], D, 1);
+    }
+    PcEw cb = {0}; cb.op = 5; cb.a = s[S_Y]; cb.b = s[S_DS]; cb.c = s[S_W2];
+    cb.count = T * D; cb.n = D; cb.as = D; cb.bs = D; cb.es = D; cb.k = nhit ? K : 0;
+    ew(g, cb);
+    if (!nmiss) return;
+    if (cmd_submit(g)) { fprintf(stderr, "gpu: the GPU stopped responding\n"); exit(1); }
+    t0 = now_sec();
+    model_ink_moe_cpu(m, ip, T, m->X, m->topi, m->topw, nhit ? cpu : NULL, m->Y);
+    memcpy(g->io.map + g->io_cp_off, m->Y, sizeof(float) * (size_t)T * D);
+    double t1 = now_sec();
+    g->t_cpu += t1 - t0;
+    if (cmd_wait(g)) { fprintf(stderr, "gpu: the GPU stopped responding\n"); exit(1); }
+    g->t_wait += now_sec() - t1;
+    cmd_begin(g);
+    VkBufferCopy cp = {g->io_cp_off, s[S_CPUP] - g->scratch.addr, sizeof(float) * (VkDeviceSize)T * D};
+    vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &cp);
+    barrier(g);
+    PcEw ad = {0}; ad.op = 1; ad.a = s[S_Y]; ad.b = s[S_CPUP]; ad.count = T * D; ad.n = D; ad.as = D; ad.bs = D; ad.hc = 1;
+    ew(g, ad);
+}
+
+/* One visit of physical layer ip (cache slot il) on the T rows at cur; the layer output goes to out. Mirrors ink_layer on the CPU. */
+static void ink_visit(Gpu *g, Model *m, int ip, int il, int T, Addr cur, Addr out, IBl *bl, int *npool, Addr msg) {
+    Ink *k = m->ink; GInk *gi = g->ink; Addr *a = gi->a;
+    const InkLayer *IL = &k->L[ip]; const GInkL *GL = &gi->L[ip]; const GInkV *V = &gi->V[il];
+    int D = k->D, nh = k->nh, nkv = k->nkv, hd = k->hd, nrel = k->nrel, KV = nkv * hd, QH = nh * hd, pos0 = m->slot0, B = m->Bcap;
+    Addr conv_k = V->conv, conv_v = conv_k + 4 * (Addr)KV * 3, conv_a = conv_k + 4 * (Addr)2 * KV * 3, conv_f = conv_k + 4 * (Addr)(2 * KV + D) * 3;
+    Addr inp[3] = {cur, cur, cur}; int ins[3] = {D, D, D};
+    const float s5 = 1.0f / sqrtf((float)(INK_NCV + 1)), s9 = 1.0f / sqrtf((float)(2 * INK_NCV + 1));
+    if (IL->nres) {
+        inorm(g, cur, D, a[I_CURN], D, 0, D, T);
+        imix(g, bl, 0, a[I_CURN], GL->attn_res, a[I_MIXED], IL->nres, T);
+        for (int j = 0; j < 3; j++) { inp[j] = a[I_MIXED] + 4 * (Addr)(IL->swa ? 0 : j) * D; ins[j] = IL->nres * D; }
+    }
+    if (msg)
+        for (int j = 0; j < 3; j++) { ictl(g, GL, INK_CTL_Q + j, T, inp[j], ins[j], msg + 4 * (Addr)j * D, 4 * D, a[I_IN0 + j]); inp[j] = a[I_IN0 + j]; ins[j] = D; }
+    Addr xn[3];
+    group(g, 1);
+    if (IL->swa && msg) { for (int j = 0; j < 3; j++) { inorm(g, inp[j], ins[j], a[I_XN0 + j], D, GL->attn_norm, D, T); xn[j] = a[I_XN0 + j]; } }
+    else if (IL->swa) { inorm(g, inp[0], ins[0], a[I_XN0], D, GL->attn_norm, D, T); xn[0] = xn[1] = xn[2] = a[I_XN0]; }
+    else {
+        Addr nw[3] = {GL->q_inp_norm, GL->k_inp_norm, GL->v_inp_norm};
+        for (int j = 0; j < 3; j++) { inorm(g, inp[j], ins[j], a[I_XN0 + j], D, nw[j], D, T); xn[j] = a[I_XN0 + j]; }
+    }
+    group(g, 0);
+    group(g, 1);
+    MMX(GL->wq, xn[0], a[I_Q]); MMX(GL->wgate, xn[0], a[I_GT]); MMX(GL->wrel, xn[0], a[I_RB]); MMX(GL->wsink, xn[0], a[I_SK]);
+    MMX(GL->wk, xn[1], a[I_KB]); MMX(GL->wv, xn[2], a[I_VB]);
+    if (!IL->swa) { MMX(GL->kcp, xn[1], a[I_DYNK]); MMX(GL->vcp, xn[2], a[I_DYNV]); }
+    group(g, 0);
+    group(g, 1);
+    iconv(g, a[I_KB], GL->k_conv, IL->swa ? 0 : a[I_DYNK], conv_k, a[I_KC], KV, T, nkv, IL->swa ? s5 : s9);
+    iconv(g, a[I_VB], GL->v_conv, IL->swa ? 0 : a[I_DYNV], conv_v, a[I_VC], KV, T, nkv, IL->swa ? s5 : s9);
+    group(g, 0);
+    Addr tau = IL->swa ? 0 : a[I_TAU];
+    group(g, 1);
+    ivec(g, 0, a[I_Q], QH, hd, a[I_Q], QH, hd, hd, nh, T, GL->q_clip, tau, k->qk_clip, 0, 0, 0, 0);
+    ivec(g, 0, a[I_RB], nh * nrel, nrel, a[I_RB], nh * nrel, nrel, nrel, nh, T, GL->rel_clip, tau, k->rel_clip_max, 0, 0, 0, 0);
+    ivec(g, 0, a[I_KC], KV, hd, V->kc, 0, 0, hd, nkv, T, 0, 0, k->qk_clip, 1, V->ring, pos0, KV);
+    ivec(g, 1, a[I_VC], KV, hd, V->vc, 0, 0, hd, nkv, T, 0, 0, 0, 1, V->ring, pos0, KV);
+    group(g, 0);
+    PcIAttn pa = {a[I_Q], a[I_RB], a[I_SK], V->kc, V->vc, GL->rel_bias, a[I_GT], a[I_AO], nh, nkv, nrel, k->extent, pos0, IL->swa ? k->swa : 0, V->ring, KV};
+    dispatch(g, PL_INKATTN, &pa, sizeof pa, (uint32_t)nh, (uint32_t)T);
+    mm(g, &GL->wo, a[I_AO], QH, a[I_OB], D, T, 0, 0, 1);
+    iconv(g, a[I_OB], GL->post_conv, 0, conv_a, a[I_OC], D, T, 0, s5);
+    if (ip % k->block == 0) {   /* the first layer of a block starts a new stream */
+        int sl = (*npool)++; Addr b = a[I_BLK] + (Addr)sl * B * D * 4;
+        inorm(g, cur, D, b, D, 0, D, T);
+        bl->slot[bl->cnt++] = sl;
+        icopy(g, out, a[I_OC], T);
+    } else { PcEw e = {0}; e.op = 9; e.a = out; e.b = cur; e.e = a[I_OC]; e.count = T * D; e.n = D; e.as = D; e.bs = D; e.es = D; ew(g, e); }
+    inorm(g, out, D, a[I_CURN], D, 0, D, T);
+    imix(g, bl, 0, a[I_CURN], GL->ffn_res, a[I_FF], 1, T);
+    if (msg) ictl(g, GL, INK_CTL_FFN, T, a[I_FF], D, msg + 4 * (Addr)INK_CTL_FFN * D, 4 * D, a[I_FF]);
+    inorm(g, a[I_FF], D, g->s[S_X], D, GL->ffn_norm, D, T);
+    ink_moe_gpu(g, m, ip, T);
+    iconv(g, g->s[S_Y], GL->ffn_conv, 0, conv_f, a[I_OC], D, T, 0, s5);
+    PcEw e = {0}; e.op = 9; e.a = out; e.b = out; e.e = a[I_OC]; e.count = T * D; e.n = D; e.as = D; e.bs = D; e.es = D; ew(g, e);
+}
+
+/* The T rows (embedded and normalised on the CPU: cur0, positions' tau) through all visits. rows > 0: the last rows' final hidden state
+   (after the output norm) goes to out (rows x D); stop_after > 0: stop after that many visits and return the layer output instead. */
+void gpu_ink_forward(Gpu *g, Model *m, int T, const float *cur0, const float *tau, int rows, int stop_after, float *out) {
+    Ink *k = m->ink; GInk *gi = g->ink; Addr *a = gi->a;
+    int D = k->D;
+    size_t db = (size_t)D * 4;
+    g->pn++;
+    memcpy(g->io.map, cur0, (size_t)T * db);
+    memcpy(g->io.map + g->io_rp_off, tau, sizeof(float) * (size_t)T);
+    cmd_begin(g);
+    if (gi->reset_pending) {
+        for (int v = 0; v < k->nvis; v++) vkCmdFillBuffer(g->cmd, gi->V[v].b.buf, gi->V[v].conv_off, gi->V[v].conv_bytes, 0);
+        gi->reset_pending = 0;
+    }
+    VkBufferCopy c1 = {0, a[I_CUR0] - gi->sc.addr, (VkDeviceSize)T * db};
+    VkBufferCopy c2 = {g->io_rp_off, a[I_TAU] - gi->sc.addr, sizeof(float) * (VkDeviceSize)T};
+    vkCmdCopyBuffer(g->cmd, g->io.buf, gi->sc.buf, 1, &c1);
+    vkCmdCopyBuffer(g->cmd, g->io.buf, gi->sc.buf, 1, &c2);
+    barrier(g);
+    IBl bl; memset(&bl, 0, sizeof bl);
+    IBl bank; memset(&bank, 0, sizeof bank);
+    int npool = 0, vis = 0, stopped = 0;
+    Addr cur = a[I_CUR0], oth = a[I_CUR1];
+#define VISIT(ip_, il_, msg_) do { ink_visit(g, m, (ip_), (il_), T, cur, oth, &bl, &npool, (msg_)); Addr s_ = cur; cur = oth; oth = s_; \
+                                   if (stop_after > 0 && ++vis >= stop_after) { stopped = 1; goto done; } } while (0)
+    for (int ip = 0; ip < k->start; ip++) VISIT(ip, ip, 0);
+    icopy(g, a[I_PRE], cur, T);
+    int nprelude = bl.cnt;
+    for (int pass = 0; pass < k->passes; pass++) {
+        if (pass > 0) {
+            inorm(g, cur, D, a[I_BOUTN], D, 0, D, T);
+            bank.cnt = 0;
+            for (int b = nprelude + 1; b < bl.cnt; b++) bank.slot[bank.cnt++] = bl.slot[b];
+            icopy(g, cur, a[I_PRE], T);
+            bl.cnt = nprelude;
+        }
+        for (int ip = k->start; ip < k->end; ip++) {
+            int il = pass == 0 ? ip : k->NP + (pass - 1) * (k->end - k->start) + (ip - k->start);
+            if (pass > 0) imix(g, &bank, 0, a[I_BOUTN], gi->L[ip].msg_query, a[I_MSG], 4, T);
+            VISIT(ip, il, pass > 0 ? a[I_MSG] : 0);
+        }
+    }
+    for (int ip = k->end; ip < k->NP; ip++) VISIT(ip, ip, 0);
+done:
+#undef VISIT
+    if (rows > 0) {
+        int t0 = T - rows;
+        if (stopped) {
+            VkBufferCopy cs = {cur + (Addr)t0 * db - gi->sc.addr, 0, (VkDeviceSize)rows * db};
+            vkCmdCopyBuffer(g->cmd, gi->sc.buf, g->io.buf, 1, &cs);
+        } else {
+            inorm(g, cur + (Addr)t0 * db, D, a[I_CURN], D, 0, D, rows);
+            imix(g, &bl, t0, a[I_CURN], gi->out_res, a[I_FF], 1, rows);
+            inorm(g, a[I_FF], D, g->s[S_X], D, gi->out_norm, D, rows);
+            copy_out(g, g->s[S_X], 0, (size_t)rows * db);
+        }
+    }
+    wait_gpu(g, 0);
+    if (rows > 0) memcpy(out, g->io.map, (size_t)rows * db);
+    pool_promote(g, m);
 }

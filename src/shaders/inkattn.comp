@@ -1,0 +1,83 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Inkling-2 attention for one query token and head (workgroup = (head h, token t)), hd = 128 values per head:
+//   z_j = <q, k_j> / sqrt(hd) + bias(p - j) - sink          for the keys j in the window, p = position of the token
+//   out = sum_j softmax(z, 0)_j v_j * sigmoid(gate)          (the sink adds a logit 0 to the softmax, with no value)
+// bias(d) = <rel_bias[d], r> for d < extent, else 0. Keys: all j <= p (global layers) or the last "swa" ones (local layers).
+// K and V are fp16 caches (element (slot, kvhead, i) at slot * rowf + kvhead * hd + i; slot = j % ring, ring = 0: j).
+// Online softmax over tiles of 256 keys; thread d owns output value d.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 q, r, sink, kc, vc, bias, gate, out_;
+    int nh, nkv, nrel, extent, pos0, swa, ring, rowf;
+} p;
+shared float qs[128];
+shared float sc[256];
+shared float rs[16];
+shared float red[128];
+float half_at(U32 c, uint e) { vec2 v = unpackHalf2x16(c.v[e >> 1]); return (e & 1u) != 0u ? v.y : v.x; }
+void main() {
+    int h = int(gl_WorkGroupID.x), t = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x);
+    int g = h / (p.nh / p.nkv), pos = p.pos0 + t;
+    F32 Q = F32(p.q), R = F32(p.r), RB = F32(p.bias);
+    U32 KC = U32(p.kc), VC = U32(p.vc);
+    UV4 KV = UV4(p.kc);
+    qs[tid] = Q.v[(t * p.nh + h) * 128 + tid];
+    if (tid < p.nrel) rs[tid] = R.v[(t * p.nh + h) * p.nrel + tid];
+    float sink = F32(p.sink).v[t * p.nh + h];
+    barrier();
+    int lo = p.swa != 0 ? max(0, pos - (p.swa - 1)) : 0;
+    float m = 0.0, l = 1.0, acc = 0.0;   // the sink: logit 0 (after the subtraction of z), no value
+    float scale = inversesqrt(128.0);
+    for (int js = lo; js <= pos; js += 256) {
+        float tm = -1e30;
+        for (int u = 0; u < 2; u++) {
+            int k = tid + u * 128, j = js + k;
+            float z = -1e30;
+            if (j <= pos) {
+                int slot = p.ring != 0 ? j % p.ring : j;
+                uint base = (uint(slot) * uint(p.rowf) + uint(g) * 128u) / 8u;   // uvec4 = 8 halves
+                float d = 0.0;
+                for (int c = 0; c < 16; c++) {
+                    uvec4 w = KV.v[base + uint(c)];
+                    vec2 a0 = unpackHalf2x16(w.x), a1 = unpackHalf2x16(w.y), a2 = unpackHalf2x16(w.z), a3 = unpackHalf2x16(w.w);
+                    int o = c * 8;
+                    d += a0.x * qs[o] + a0.y * qs[o + 1] + a1.x * qs[o + 2] + a1.y * qs[o + 3] + a2.x * qs[o + 4] + a2.y * qs[o + 5] + a3.x * qs[o + 6] + a3.y * qs[o + 7];
+                }
+                int dist = pos - j;
+                float b = 0.0;
+                if (dist < p.extent) for (int i = 0; i < p.nrel; i++) b += RB.v[dist * p.nrel + i] * rs[i];
+                z = d * scale + b - sink;
+            }
+            sc[k] = z;
+            tm = max(tm, z);
+        }
+        red[tid] = tm;
+        barrier();
+        for (int s = 64; s > 0; s >>= 1) { if (tid < s) red[tid] = max(red[tid], red[tid + s]); barrier(); }
+        float mn = max(m, red[0]);
+        float f = exp(m - mn);
+        float ls = 0.0;
+        for (int u = 0; u < 2; u++) {
+            int k = tid + u * 128;
+            float e = sc[k] > -1e29 ? exp(sc[k] - mn) : 0.0;
+            sc[k] = e; ls += e;
+        }
+        barrier();   // sc holds the probabilities; red is free again
+        red[tid] = ls;
+        barrier();
+        for (int s = 64; s > 0; s >>= 1) { if (tid < s) red[tid] += red[tid + s]; barrier(); }
+        l = l * f + red[0];
+        acc *= f;
+        int cnt = min(256, pos - js + 1);
+        for (int k = 0; k < cnt; k++) {
+            int j = js + k, slot = p.ring != 0 ? j % p.ring : j;
+            acc += sc[k] * half_at(VC, uint(slot) * uint(p.rowf) + uint(g) * 128u + uint(tid));
+        }
+        m = mn;
+        barrier();
+    }
+    float gt = F32(p.gate).v[(t * p.nh + h) * 128 + tid];
+    F32(p.out_).v[(t * p.nh + h) * 128 + tid] = acc / l * (1.0 / (1.0 + exp(-gt)));
+}

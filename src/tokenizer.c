@@ -8,6 +8,7 @@
  *    already a whole token is used directly.
  * Qwen3.5 first normalises the text to Unicode NFC (composed characters), also done here.
  * MiniCPM5 (digits3): numbers are cut into groups of up to 3 digits first, and marks are not letters.
+ * Inkling-2 (gpt4o): the GPT-4o regex, see next_piece_g4.
  */
 #include "tokenizer.h"
 #include "unicode_tables.h"
@@ -125,6 +126,86 @@ static size_t next_piece(const uint8_t *s, size_t n, size_t i) {
         if (e == n) return e;                             /* \s+(?!\S) at end of text */
         if (count >= 2) return last_start;                /* \s+(?!\S): leave one space for the next word */
         return e;                                         /* \s+ */
+    }
+    return i + l0;
+}
+
+/* ---------------------------------------------------------------- GPT-4o style pre-tokenizer (Inkling-2)
+   [^\r\n\p{L}\p{N}]?[Upper]*[Lower]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+   |[^\r\n\p{L}\p{N}]?[Upper]+[Lower]*(?i:'s|...)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+   with the case classes the way llama.cpp adapts them (the reference implementation of this model): letters and marks
+   that are not ASCII a-z are "upper", those that are not ASCII A-Z are "lower" (so every non-ASCII letter is both).
+   Backtracking of the regex is done by hand. */
+static int g4_up(uint32_t c) { return is_LM(c) && !(c >= 'a' && c <= 'z'); }
+static int g4_lo(uint32_t c) { return is_LM(c) && !(c >= 'A' && c <= 'Z'); }
+static int g4_px(uint32_t c) { return !is_WS(c) && !is_L(c) && !is_N(c); }
+static size_t g4_contraction(const uint8_t *s, size_t n, size_t j) {
+    if (j + 1 >= n || s[j] != '\'') return 0;
+    uint8_t a = s[j + 1] | 0x20, b = (j + 2 < n) ? (s[j + 2] | 0x20) : 0;
+    if (a == 's' || a == 't' || a == 'm' || a == 'd') return 2;
+    if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return 3;
+    return 0;
+}
+/* alt 1 (U* L+) or alt 2 (U+ L*) from p; end of the match or (size_t)-1 */
+static size_t g4_core(const uint8_t *s, size_t n, size_t p, int alt) {
+    int l; size_t ue = p, last_both = (size_t)-1, q;
+    while (ue < n) {
+        uint32_t c = utf8_at(s, n, ue, &l);
+        if (!g4_up(c)) break;
+        if (g4_lo(c)) last_both = ue;
+        ue += (size_t)l;
+    }
+    if (alt == 2) {
+        if (ue == p) return (size_t)-1;
+        q = ue;
+    } else {
+        if (ue < n && g4_lo(utf8_at(s, n, ue, &l))) q = ue;      /* L+ right after the maximal U run */
+        else if (last_both != (size_t)-1) q = last_both;         /* give back U characters until an L one is next */
+        else return (size_t)-1;
+    }
+    while (q < n) { uint32_t c = utf8_at(s, n, q, &l); if (!g4_lo(c)) break; q += (size_t)l; }
+    return q;
+}
+static size_t next_piece_g4(const uint8_t *s, size_t n, size_t i) {
+    int l0, l1;
+    uint32_t c0 = utf8_at(s, n, i, &l0);
+    int prefix = !is_NL(c0) && !is_L(c0) && !is_N(c0);
+    for (int alt = 1; alt <= 2; alt++) {
+        size_t e = (size_t)-1;
+        if (prefix && i + l0 < n) e = g4_core(s, n, i + l0, alt);
+        if (e == (size_t)-1) e = g4_core(s, n, i, alt);
+        if (e != (size_t)-1) return e + g4_contraction(s, n, e);
+    }
+    if (is_N(c0)) {   /* up to three digits */
+        size_t j = i; int k = 0;
+        while (j < n && k < 3) { uint32_t c = utf8_at(s, n, j, &l1); if (!is_N(c)) break; j += (size_t)l1; k++; }
+        return j;
+    }
+    {   /* optional space, run of symbols, trailing newlines and slashes */
+        size_t st = (size_t)-1, j;
+        if (c0 == ' ' && i + 1 < n && g4_px(utf8_at(s, n, i + 1, &l1))) st = i + 1;
+        else if (g4_px(c0)) st = i;
+        if (st != (size_t)-1) {
+            j = st;
+            while (j < n) { uint32_t c = utf8_at(s, n, j, &l1); if (!g4_px(c)) break; j += (size_t)l1; }
+            while (j < n && (s[j] == '\r' || s[j] == '\n' || s[j] == '/')) j++;
+            return j;
+        }
+    }
+    if (is_WS(c0)) {
+        size_t e = i, last_nl = (size_t)-1, last_start = i;
+        int count = 0;
+        while (e < n) {
+            uint32_t c = utf8_at(s, n, e, &l1);
+            if (!is_WS(c)) break;
+            if (is_NL(c)) last_nl = e + l1;
+            last_start = e;
+            e += l1; count++;
+        }
+        if (last_nl != (size_t)-1) return last_nl;
+        if (e == n) return e;
+        if (count >= 2) return last_start;
+        return e;
     }
     return i + l0;
 }
@@ -286,7 +367,7 @@ int tok_load(Tokenizer *t, const uint8_t *data, size_t size) {
     for (uint32_t i = 0; i < n_special; i++) { uint32_t id = rd32(&p); if ((int)id < t->n_vocab) t->is_special[id] = 1; }
     if (p > end) return -1;
     uint32_t flags = p + 4 <= end ? rd32(&p) : 1u;   /* older files: Qwen4 rules */
-    t->ignore_merges = (int)(flags & 1); t->nfc = (int)((flags >> 1) & 1); t->digits3 = (int)((flags >> 2) & 1);
+    t->ignore_merges = (int)(flags & 1); t->nfc = (int)((flags >> 1) & 1); t->digits3 = (int)((flags >> 2) & 1); t->gpt4o = (int)((flags >> 3) & 1);
 
     for (int i = 0; i < t->n_vocab; i++) {
         if (t->is_special[i] || t->tok_len[i] == 0) continue;
@@ -392,7 +473,7 @@ int tok_encode(const Tokenizer *t, const char *text, size_t len, int *out, int c
             }
         }
         while (i < seg) {
-            size_t e = next_piece(s, seg, i);
+            size_t e = t->gpt4o ? next_piece_g4(s, seg, i) : next_piece(s, seg, i);
             int k = bpe_piece(t, s + i, (int)(e - i), out + count, cap - count);
             if (k < 0) { free(norm); return -1; }
             count += k;

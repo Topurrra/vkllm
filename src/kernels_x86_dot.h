@@ -72,7 +72,8 @@ FORCE_INLINE ATTR void V(dot_asym)(const uint8_t *row, int nb, const int8_t *xq,
 
 /* NT token rows (1..4) at once: each group of weights is put in order once and used NT times. */
 FORCE_INLINE ATTR void V(dot_g)(const uint8_t *row, int nb, const int8_t *xq, const float *xd, int cols, float *res, const int mode, const int NT) {
-    if (mode >= 3) { V(dot_asym)(row, nb, xq, xd, cols, res, mode, NT); return; }
+    if (mode == 3 || mode == 4) { V(dot_asym)(row, nb, xq, xd, cols, res, mode, NT); return; }
+    const int sgn = mode == 0 || mode == 5;   /* signed weights (Q8, IQ4_NL); the others are unsigned with an offset */
     const uint16_t *sc = (const uint16_t *)row;
     const uint8_t *q = row + (size_t)nb * 2;
     const size_t xr = XD_ROW(nb);
@@ -84,13 +85,14 @@ FORCE_INLINE ATTR void V(dot_g)(const uint8_t *row, int nb, const int8_t *xq, co
         __m256i w[8];
         if (mode == 1) group_q4(q + (size_t)b * 16, w);
         else if (mode == 2) group_q2(q + (size_t)b * 8, w);
+        else if (mode == 5) group_iq4nl(q + (size_t)b * 16, w);
         else group_q8(q + (size_t)b * QBLOCK, w);
         __m256 dw = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(sc + b)));
         for (int t = 0; t < NT; t++) {
             const int8_t *y = xq + (size_t)t * cols + (size_t)b * QBLOCK;
             const float *dx = xd + t * xr + b;
-            __m256 v = _mm256_cvtepi32_ps(mode == 0 ? V(gsum_s)(w, y) : V(gsum_u)(w, y));
-            if (mode != 0) v = _mm256_fnmadd_ps(off, _mm256_loadu_ps(dx + nb), v);
+            __m256 v = _mm256_cvtepi32_ps(sgn ? V(gsum_s)(w, y) : V(gsum_u)(w, y));
+            if (!sgn) v = _mm256_fnmadd_ps(off, _mm256_loadu_ps(dx + nb), v);
             acc[t] = _mm256_fmadd_ps(v, _mm256_mul_ps(dw, _mm256_loadu_ps(dx)), acc[t]);
         }
     }
@@ -116,7 +118,7 @@ static ATTR void V(kq_dot)(const uint8_t *row, int nb, int nt, const int8_t *xq,
     case 3: V(dot_g)(row, nb, xq, xd, cols, res, M, 3); break; \
     default: V(dot_g)(row, nb, xq, xd, cols, res, M, 4); break; \
     }
-    if (mode == 1) { KQ_MODE(1) } else if (mode == 2) { KQ_MODE(2) } else if (mode == 3) { KQ_MODE(3) } else if (mode == 4) { KQ_MODE(4) } else { KQ_MODE(0) }
+    if (mode == 1) { KQ_MODE(1) } else if (mode == 2) { KQ_MODE(2) } else if (mode == 3) { KQ_MODE(3) } else if (mode == 4) { KQ_MODE(4) } else if (mode == 5) { KQ_MODE(5) } else { KQ_MODE(0) }
 #undef KQ_MODE
 }
 

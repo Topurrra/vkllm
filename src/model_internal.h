@@ -10,6 +10,9 @@
 
 typedef struct { const float *norm; QMat down, up, inj; } HyperConn;
 
+/* Inkling-2 (looped MoE): see model_inkling2.inc */
+typedef struct Ink Ink;
+
 typedef struct {
     int full, has_idx, moe;
     HyperConn attn_hc, mlp_hc;                /* hyper-connections (Qwen4) */
@@ -115,6 +118,7 @@ struct Model {
     int copy_on;                              /* copy-ahead guesses (see copy_ahead) */
     HyperConn final_hc; const float *final_norm;
     int jev_n; const float *jev_W, *jev_b, *jev_T; const int64_t *jev_rg; float jev_cap;   /* JEV decision head (jev_n = 0: none) */
+    Ink *ink;                                 /* Inkling-2 weights, state and buffers (NULL for the other families) */
     Layer layers[MAX_LAYERS];
     Ple ple;
     Mtp mtp;

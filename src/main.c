@@ -340,10 +340,18 @@ static int is_stop(int id) { return id == SP.im_end || id == SP.eot; }
 typedef struct { int at, rows, cols; float *emb; } ImgSpan;
 typedef struct { ImgSpan s[16]; int n; } Images;
 
+/* Inkling-2: a turn is <|message_ROLE|><|content_text|>text<|end_message|>, the model answers after <|message_model|><|content_text|> */
+static int g_ink;
 static void turn_start(Toks *t, const Tokenizer *tok, const char *role) {
+    if (g_ink) {
+        static const char *roles[][2] = {{"user", "<|message_user|>"}, {"assistant", "<|message_model|>"}, {"system", "<|message_system|>"}, {"tool", "<|message_tool|>"}};
+        for (int i = 0; i < 4; i++) if (!strcmp(role, roles[i][0])) { tk_push(t, tok_special(tok, roles[i][1])); break; }
+        tk_push(t, tok_special(tok, "<|content_text|>"));
+        return;
+    }
     tk_push(t, SP.im_start); tk_text(t, tok, role); tk_text(t, tok, "\n");
 }
-static void turn_end(Toks *t, const Tokenizer *tok) { tk_push(t, SP.im_end); tk_text(t, tok, "\n"); }
+static void turn_end(Toks *t, const Tokenizer *tok) { tk_push(t, SP.im_end); if (!g_ink) tk_text(t, tok, "\n"); }
 
 /* ================================================================ tool calls while writing */
 #define GRAY "\x1b[90m"
@@ -974,6 +982,7 @@ static int run_decide(Model *m, const Settings *s, const char *path, int max_sta
 /* ================================================================ tools in the chat */
 static void assistant_start(Toks *p, const Tokenizer *tok, int family, int thinking_on) {
     turn_start(p, tok, "assistant");
+    if (g_ink) return;   /* no thinking tokens */
     if (family == FAMILY_QWEN4) {
         tk_push(p, SP.think);
         if (!thinking_on) tk_push(p, SP.think_end);
@@ -1437,6 +1446,12 @@ int main(int argc, char **argv) {
     SP.eot = tok_special(tok, "<|endoftext|>"); SP.think = tok_special(tok, "<think>"); SP.think_end = tok_special(tok, "</think>");
     SP.img = tok_special(tok, "<|image_pad|>"); SP.vstart = tok_special(tok, "<|vision_start|>");
     SP.vend = tok_special(tok, "<|vision_end|>");
+    if (family == FAMILY_INKLING2) {
+        g_ink = 1;
+        SP.im_start = tok_special(tok, "<|message_user|>"); SP.im_end = tok_special(tok, "<|end_message|>");
+        SP.eot = tok_special(tok, "<|content_model_end_sampling|>"); SP.think = SP.think_end = -1;
+        if (SP.im_start < 0 || SP.im_end < 0 || SP.eot < 0) { fprintf(stderr, "error: tokenizer lacks the Inkling-2 chat tokens\n"); return 1; }
+    } else
     if (SP.im_start < 0 || SP.im_end < 0 || SP.think < 0 || SP.think_end < 0) { fprintf(stderr, "error: tokenizer lacks chat tokens\n"); return 1; }
     if (vis && (SP.img < 0 || SP.vstart < 0 || SP.vend < 0)) { vision_free(vis); vis = NULL; }
     SP.tc = tok_special(tok, "<tool_call>"); SP.tc_end = tok_special(tok, "</tool_call>");
@@ -1444,6 +1459,7 @@ int main(int argc, char **argv) {
     SP.added0 = SP.im_start;   /* the template's words are at the end of the vocabulary */
     if (SP.eot >= 0 && SP.eot < SP.added0) SP.added0 = SP.eot;
     if (SP.im_end < SP.added0) SP.added0 = SP.im_end;
+    if (g_ink) SP.added0 = tok->n_vocab - 60;   /* the control tokens */
     if (family == FAMILY_MINICPM5) added_init(tok, 0, 12);   /* <s> ... <think> </think> <tool_response> sit at the start */
     added_init(tok, SP.added0, tok->n_vocab);
 
@@ -1479,9 +1495,9 @@ int main(int argc, char **argv) {
         if (!def)   /* older model files: Qwen3.5-0.8B and -2B only think when asked */
             def = model_cfg(m, C_FAMILY) == FAMILY_QWEN35 && !model_cfg(m, C_EXPERTS) && model_cfg(m, C_HIDDEN) <= 2048 ? 2 : 1;
         e = model_cfg(m, C_FAMILY) == FAMILY_QWEN4 ? "high" : def == 2 ? "off" : "on";
-        if (!s.quiet) fprintf(stderr, "thinking: %s (the model's default; set effort = on/off to change)\n", e);
+        if (!s.quiet && !g_ink) fprintf(stderr, "thinking: %s (the model's default; set effort = on/off to change)\n", e);
     }
-    int thinking_on = strcmp(e, "off") != 0;
+    int thinking_on = strcmp(e, "off") != 0 && !g_ink;   /* Inkling-2 (abliterated): no thinking mode */
     char effort_msg[64];
     snprintf(effort_msg, sizeof effort_msg, "Reasoning effort is set to %s.", !strcmp(e, "on") ? "high" : e);
     char *file_prompt = NULL;

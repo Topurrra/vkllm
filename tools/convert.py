@@ -38,6 +38,21 @@ slot layout and per-kind temperatures (calibration.json) are stored as extra "je
        python convert.py --hf-dir C:\\models\\JEV-9B --dense q4 jev-9b-q4.vklm
 Run it with: vkllm -m jev-9b-q4.vklm --decide questions.json
 
+Inkling-2-Mini (looped MoE, "inkling2_loop") comes as a llama.cpp GGUF (e.g. the abliterated
+OBLITERATUS/Inkling-2-Mini-OBLITERATED IQ4_NL file). Convert it with --gguf: the weights are dequantized and
+quantized again (--experts for the 128 experts per layer, --dense for the rest; norms, convolutions, routers and
+the loop controllers stay f32). "iq4nl" keeps the IQ4_NL tensors exactly as they are in the file (no second quantization,
+the same size as q4; other tensor types become q8):
+       python convert.py --gguf Inkling-2-Mini-OBLITERATED-v2e-IQ4_NL.gguf --experts iq4nl --dense iq4nl inkling-2-mini.vklm
+
+LoRA adapters (any PEFT-style adapter_model.safetensors / adapter_bf16.safetensors with lora_A / lora_B tensors of linear layers)
+are merged into the weights while converting, from the original BF16 weights, so nothing is rounded twice:
+  --lora FILE.safetensors    merge W + (alpha / r) * B A into every tensor the adapter names (repeat for several adapters)
+  --lora-alpha FLOAT         lora_alpha; default: adapter_config.json next to the file, else the file's metadata, else r (scale 1)
+  --lora-allow-unmatched     only warn about adapter modules that match no weight (default: stop with an error)
+       python convert.py --hf-dir C:\\models\\Qwen4-35B-A3B --lora adapter.safetensors --lora-alpha 32 qwen4-tuned.vklm
+tools/requant.py does the same on a .vklm file you already have (only the matched tensors are re-encoded).
+
 Only needs: numpy (and huggingface_hub for --download and --mtp-from with a repo).
 """
 import argparse, concurrent.futures as cf, json, math, os, re, struct, sys, time
@@ -45,6 +60,7 @@ import numpy as np
 
 T_F32, T_Q8, T_Q4, T_I64, T_F16 = 0, 1, 2, 3, 4
 T_Q3, T_Q2A = 6, 7   # routed experts only: asymmetric 3 / 2-bit blocks (see src/kernels.h)
+T_IQ4NL = 8          # llama.cpp's IQ4_NL kept as it is (Inkling-2 GGUF files only): Q4 layout, nibble = index into a value table
 QB = 32
 CFG_N = 64
 HEADER_FMT = "<8sII3Q64i2f256s"
@@ -199,7 +215,7 @@ def encode(x, qtype, imp=None):
 
 def row_bytes(qtype, cols):
     nb = cols // QB
-    return {T_F32: cols * 4, T_Q8: nb * 2 + cols, T_Q4: nb * 2 + cols // 2, T_I64: cols * 8, T_F16: cols * 2,
+    return {T_F32: cols * 4, T_Q8: nb * 2 + cols, T_Q4: nb * 2 + cols // 2, T_IQ4NL: nb * 2 + cols // 2, T_I64: cols * 8, T_F16: cols * 2,
             T_Q3: 4 + nb * 2 + nb // 8 * 96, T_Q2A: 4 + nb * 2 + nb // 8 * 64}[qtype]
 
 
@@ -380,6 +396,83 @@ def normalize(name):
     return name
 
 
+# ----------------------------------------------------------------------------- LoRA adapters
+LORA_KEY = re.compile(r"^(?:base_model\.model\.)?(.*)\.lora_([AB])(?:\.\w+)?(?:\.weight)?$")
+
+
+def load_lora(path, alpha=None, into=None):
+    """Reads a PEFT-style LoRA adapter (safetensors with <module>.lora_A / <module>.lora_B, optionally with a
+    "base_model.model." prefix and a ".weight" / ".default.weight" suffix). Returns (and extends) {weight name as in the .vklm
+    file: [(A [r, in], B [out, r], scale), ...]} with scale = alpha / r (peft's merge_and_unload).
+    alpha: --lora-alpha, else lora_alpha of an adapter_config.json next to the file, else "alpha" of the file's metadata, else r."""
+    into = {} if into is None else into
+    with open(path, "rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        meta = json.loads(f.read(n)).get("__metadata__") or {}
+    h, base = read_header(path)
+    cfg_path = os.path.join(os.path.dirname(os.path.abspath(path)), "adapter_config.json")
+    cfg = json.load(open(cfg_path, encoding="utf-8")) if os.path.exists(cfg_path) else {}
+    if cfg.get("use_dora"):
+        sys.exit("error: DoRA adapters are not supported (%s)" % path)
+    if cfg.get("alpha_pattern") or cfg.get("rank_pattern"):
+        sys.exit("error: adapters with alpha_pattern / rank_pattern are not supported (%s)" % path)
+    src = "--lora-alpha"
+    if alpha is None and cfg.get("lora_alpha") is not None:
+        alpha, src = float(cfg["lora_alpha"]), "adapter_config.json"
+    if alpha is None:
+        for k in ("alpha", "lora_alpha"):
+            if meta.get(k) is not None:
+                alpha, src = float(meta[k]), "file metadata"
+                break
+    pairs = {}
+    for k, info in h.items():
+        m = LORA_KEY.match(k)
+        if not m:
+            sys.exit("error: unexpected tensor in the adapter %s: %s (only lora_A / lora_B of linear layers are supported)" % (path, k))
+        pairs.setdefault(normalize(m.group(1)) + ".weight", {})[m.group(2)] = load_tensor(path, base, info)
+    ranks = set()
+    for name, ab in sorted(pairs.items()):
+        if set(ab) != {"A", "B"}:
+            sys.exit("error: the adapter has only lora_%s for %s" % ("/".join(ab), name))
+        A, B = ab["A"], ab["B"]
+        if A.ndim != 2 or B.ndim != 2 or A.shape[0] != B.shape[1]:
+            sys.exit("error: inconsistent LoRA shapes for %s: A %s, B %s" % (name, A.shape, B.shape))
+        r = A.shape[0]; ranks.add(r)
+        a = float(alpha) if alpha is not None else float(r)
+        scale = a / math.sqrt(r) if cfg.get("use_rslora") else a / r
+        into.setdefault(name, []).append((A.astype(np.float32, copy=False), B.astype(np.float32, copy=False), scale))
+    if alpha is None:
+        src = "defaults to r"
+    print("LoRA adapter %s: %d modules, r=%s, alpha=%s (%s), scale %s" % (
+        os.path.basename(path), len(pairs), "/".join(map(str, sorted(ranks))), "r" if alpha is None else "%g" % alpha, src,
+        "/".join(sorted({"%g" % v[0][2] for v in into.values()}))), flush=True)
+    return into
+
+
+def lora_check(name, mods, shape):
+    for A, B, _ in mods:
+        if tuple(shape) != (B.shape[0], A.shape[1]):
+            sys.exit("error: LoRA %s x %s does not fit %s %s" % (B.shape, A.shape, name, tuple(shape)))
+
+
+def lora_delta(mods, rows=None):
+    """sum of scale * B A over the adapters of one tensor (rows = (r0, r1): only those output rows)."""
+    d = None
+    for A, B, s in mods:
+        t = np.float32(s) * ((B if rows is None else B[rows[0]:rows[1]]) @ A)
+        d = t if d is None else d + t
+    return d
+
+
+def lora_unmatched(lora, used, allow):
+    left = sorted(set(lora) - set(used))
+    if left:
+        msg = "%d LoRA modules matched no weight, e.g. %s" % (len(left), ", ".join(left[:3]))
+        if not allow:
+            sys.exit("error: " + msg + " (--lora-allow-unmatched skips them)")
+        print("warning: " + msg + "; skipped", flush=True)
+
+
 class Converter:
     def __init__(self, args, cfg, tok_path):
         self.args = args
@@ -402,7 +495,7 @@ class Converter:
         self.has_vision = self.has_mtp = False
         self.tied = bool(cfg.get("tie_word_embeddings", self.t.get("tie_word_embeddings", False)))
         self.jev = None                      # JEV decision head (see load_jev)
-        self.lora = {}; self.lora_scale = 0.0; self.lora_used = set()
+        self.lora = {}; self.lora_used = set()   # {weight name: [(A, B, scale)]} (see load_lora)
 
     def load_jev(self, d, merge=True):
         """JEV (System 1) folder: decision head + judge_config + calibration, and the LoRA adapter to merge."""
@@ -440,20 +533,7 @@ class Converter:
             sys.exit("error: this JEV model keeps its System 1 LoRA separate (weights_mode=unmerged), and decisions need it: "
                      "%s is missing. The engine reads the merged weights." % ap)
         if jc.get("weights_mode") == "unmerged" and merge:
-            acfg = json.load(open(os.path.join(os.path.dirname(ap), "adapter_config.json"), encoding="utf-8"))
-            if acfg.get("use_dora") or acfg.get("use_rslora"):
-                sys.exit("error: DoRA / rsLoRA adapters are not supported")
-            self.lora_scale = float(acfg["lora_alpha"]) / float(acfg["r"])
-            h, b0 = read_header(ap)
-            pairs = {}
-            for k, info in h.items():
-                m = re.match(r"(?:base_model\.model\.)?(.*)\.lora_([AB])\.weight$", k)
-                if not m:
-                    sys.exit("error: unexpected adapter tensor " + k)
-                pairs.setdefault(normalize(m.group(1)) + ".weight", {})[m.group(2)] = load_tensor(ap, b0, info)
-            self.lora = {n: (v["A"], v["B"]) for n, v in pairs.items()}
-            print("LoRA adapter: %d modules, r=%d, alpha=%g (scale %g), merged while converting"
-                  % (len(self.lora), acfg["r"], acfg["lora_alpha"], self.lora_scale))
+            load_lora(ap, None, self.lora)   # adapter_config.json next to it gives r / alpha
 
     def qtype_for(self, name, shape, is_int=False):
         if is_int:
@@ -549,16 +629,18 @@ class Converter:
             chunks = []
             for r in range(0, shape[0], step):
                 x = load_tensor(path, base, info, (r, min(shape[0], r + step)))
+                if name in self.lora:
+                    lora_check(name, self.lora[name], shape)
+                    x = x + lora_delta(self.lora[name], (r, min(shape[0], r + step)))
+                    self.lora_used.add(name)
                 chunks.append(encode(x.reshape(-1, shape[-1]), qt))
             self.w.add(name, qt, shape, b"".join(chunks))
             self.seen.add(name)
             return
         x = load_tensor(path, base, info)
         if name in self.lora:   # W + alpha/r * B A  (what peft's merge_and_unload does)
-            A, B = self.lora[name]
-            if x.shape != (B.shape[0], A.shape[1]):
-                sys.exit("error: LoRA shape %s x %s does not fit %s %s" % (B.shape, A.shape, name, x.shape))
-            x = x + np.float32(self.lora_scale) * (B @ A)
+            lora_check(name, self.lora[name], x.shape)
+            x = x + lora_delta(self.lora[name])
             self.lora_used.add(name)
         if self.vals[35] == 2 and (name.endswith("layernorm.weight") or name == "norm.weight"):
             x = x - 1.0   # MiniCPM5 norms multiply by w; the engine multiplies by 1 + w (Qwen)
@@ -580,8 +662,9 @@ class Converter:
     def finish(self):
         if self.pending:
             sys.exit("error: incomplete expert tensors: %s" % list(self.pending))
-        if set(self.lora) - self.lora_used:
-            sys.exit("error: %d LoRA modules matched no weight, e.g. %s" % (len(set(self.lora) - self.lora_used), sorted(set(self.lora) - self.lora_used)[:3]))
+        if self.lora:
+            lora_unmatched(self.lora, self.lora_used, self.args.lora_allow_unmatched)
+            print("LoRA: %d modules merged" % len(self.lora_used), flush=True)
         if self.jev:
             j = self.jev
             self.w.add("jev.proj.weight", T_F32, j["W"].shape, np.ascontiguousarray(j["W"]).tobytes())
@@ -865,17 +948,139 @@ def check_architecture(cfg, name):
              "in README.md." % (name, t.get("model_type", "unknown"), arch))
 
 
+# ----------------------------------------------------------------------------- GGUF (Inkling-2)
+def gguf_tokenizer_blob(g, vocab_n):
+    """The tokenizer section from a GGUF byte-level BPE tokenizer (tokens in the GPT-2 byte/unicode alphabet)."""
+    toks = g.array("tokenizer.ggml.tokens")[:vocab_n]
+    types = g.array("tokenizer.ggml.token_type")[:vocab_n]
+    merges = g.array("tokenizer.ggml.merges")
+    dec = {v: k for k, v in bytes_to_unicode().items()}
+    raw, special, ids = [], [], {}
+    for i, (t, ty) in enumerate(zip(toks, types)):
+        if int(ty) in (3, 4):     # control / user defined: the text as it is
+            raw.append(t.encode("utf-8")); special.append(i)
+        else:
+            raw.append(bytes(dec[c] for c in t)); ids.setdefault(t, i)
+    out = [struct.pack("<I", len(raw))]
+    for b in raw:
+        out.append(struct.pack("<H", len(b)) + b)
+    pairs = []
+    for mg in merges:
+        a, b = mg.split(" ", 1)
+        pairs.append(struct.pack("<II", ids[a], ids[b]))
+    out.append(struct.pack("<I", len(pairs))); out += pairs
+    out.append(struct.pack("<I", len(special))); out += [struct.pack("<I", i) for i in special]
+    pre = g.kv.get("tokenizer.ggml.pre", "")
+    if pre != "inkling2":
+        sys.exit("error: unsupported tokenizer pre-tokenizer %r (the engine implements inkling2)" % pre)
+    flags = 1 | 8     # ignore_merges, GPT-4o style pre-tokenizer
+    out.append(struct.pack("<I", flags))
+    return b"".join(out)
+
+
+def convert_inkling2(args):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from gguf_read import GGUF, F32, F16, BF16, IQ4_NL
+    t0 = time.time()
+    g = GGUF(args.gguf)
+    kv = g.kv
+    if kv.get("general.architecture") != "inkling2_loop":
+        sys.exit("error: %s is a %r model; only inkling2_loop GGUF files are supported" % (args.gguf, kv.get("general.architecture")))
+    P = "inkling2_loop."
+    heads, kvh = g.array(P + "attention.head_count"), g.array(P + "attention.kv_head_count") if (P + "attention.kv_head_count") in g.arrays else g.array(P + "attention.head_count_kv")
+    if len(set(int(x) for x in heads)) != 1 or len(set(int(x) for x in kvh)) != 1:
+        sys.exit("error: per-layer head counts differ; not supported")
+    swa = [bool(x) for x in g.array(P + "attention.sliding_window_pattern")]
+    NL = int(kv[P + "block_count"])
+    V = int(kv[P + "vocab_size_unpadded"])
+    vals = [0] * CFG_N
+    vals[0] = int(kv[P + "embedding_length"]); vals[1] = NL; vals[2] = V
+    vals[3] = int(heads[0]); vals[4] = int(kvh[0]); vals[5] = int(kv[P + "attention.key_length"])
+    if int(kv[P + "attention.value_length"]) != vals[5] or int(kv[P + "attention.key_length_swa"]) != vals[5]:
+        sys.exit("error: key/value lengths differ; not supported")
+    vals[11] = int(kv[P + "shortconv.l_cache"])
+    vals[12] = int(kv[P + "expert_count"]); vals[13] = int(kv[P + "expert_used_count"]); vals[14] = int(kv[P + "expert_feed_forward_length"])
+    vals[16] = 1; vals[18] = -1; vals[20] = 3; vals[21] = 8; vals[22] = 4
+    vals[23] = int(kv["tokenizer.ggml.eos_token_id"]); vals[29] = 1
+    vals[35] = 3                       # FAMILY_INKLING2
+    vals[50] = 1                       # sigmoid router + bias
+    vals[51] = int(round(float(kv[P + "expert_weights_scale"]) * 10000))
+    vals[55] = int(kv[P + "loop.start"]); vals[56] = int(kv[P + "loop.end"]); vals[57] = int(kv[P + "loop.count"])
+    vals[58] = int(kv[P + "loop.gate_rank"]); vals[59] = int(kv[P + "attn_res.block_size"]); vals[60] = int(kv[P + "attention.sliding_window"])
+    vals[61] = int(kv[P + "attention.relative_length"]); vals[62] = int(kv[P + "attention.relative_extent"]); vals[63] = int(kv[P + "attention.log_scale_floor"])
+    if kv.get(P + "loop.varying"):
+        sys.exit("error: variable-pass loops are not supported")
+    lt = [0 if x else 1 for x in swa]  # 1 = global attention layer, 0 = sliding window
+    eps = float(kv[P + "attention.layer_norm_rms_epsilon"])
+    params = np.array([kv[P + "activation.situ_beta"], kv[P + "activation.situ_linear_beta"], kv[P + "attention.qk_clip"],
+                       kv[P + "attention.relative_clip"], kv[P + "attention.log_scale_alpha"], kv.get(P + "final_logit_softcapping", 0.0), 1e-6, 0.0],
+                      np.float32)
+    qd = {"q4": T_Q4, "q8": T_Q8, "f32": T_F32, "iq4nl": T_IQ4NL}
+    q_dense, q_exp = qd[args.dense], qd[args.experts]
+    fallback_noted = set()
+    w = Writer(args.out, 0)
+    w.add("ink.params", T_F32, params.shape, params.tobytes())
+    names = {"token_embd.weight": "embed_tokens.weight", "token_embd_norm.weight": "embed_norm.weight", "output.weight": "lm_head.weight",
+             "output_norm.weight": "norm.weight", "output_res_query.weight": "output_res_query.weight"}
+    lay_map = {"ffn_gate_up_exps.weight": "mlp.experts.gate_up_proj", "ffn_down_exps.weight": "mlp.experts.down_proj",
+               "ffn_gate_inp.weight": "mlp.gate.weight", "exp_probs_b.bias": "mlp.gate.e_score_correction_bias"}
+    todo = []
+    for n, t in g.tensors.items():
+        m = re.match(r"blk\.(\d+)\.(.+)$", n)
+        out = ("layers.%s.%s" % (m.group(1), lay_map.get(m.group(2), m.group(2)))) if m else names.get(n)
+        if out is None:
+            sys.exit("error: unexpected tensor " + n)
+        todo.append((out, n, t))
+    # embeddings and output head first (the engine reads them the most), then layer by layer
+    todo.sort(key=lambda x: (x[0].startswith("layers."), [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", x[0])]))
+    nq = 0
+    for i, (out, n, t) in enumerate(todo):
+        rows = V if n in ("token_embd.weight", "output.weight") else t.rows   # the padded vocabulary rows are dropped
+        shape = list(t.shape)
+        if n in ("token_embd.weight", "output.weight"):
+            shape[0] = V
+        if t.qtype in (F32, F16, BF16):
+            data = np.ascontiguousarray(g.read(n, 0, rows), dtype=np.float32).tobytes()
+            w.add(out, T_F32, shape, data)
+            continue
+        qt = q_exp if ".mlp.experts." in out else q_dense
+        if qt == T_IQ4NL and t.qtype != IQ4_NL:   # only IQ4_NL tensors can be kept as they are
+            if t.qtype not in fallback_noted:
+                print("note: tensors stored as type %d in the GGUF (e.g. %s) are converted to q8, not iq4nl" % (t.qtype, n), flush=True)
+                fallback_noted.add(t.qtype)
+            qt = T_Q8
+        if t.cols % QB:
+            qt = T_F32
+        if qt == T_IQ4NL:   # same 18-byte blocks as the GGUF [f16 scale][16 bytes]: scales first, then the nibbles (the Q4 layout)
+            parts = []
+            for r in range(0, rows, 1 << 16):
+                b = g.raw(n, r, min(rows, r + (1 << 16))).reshape(-1, t.cols // QB, 18)
+                nr = b.shape[0]
+                parts.append(np.concatenate([b[..., 0:2].reshape(nr, -1), b[..., 2:18].reshape(nr, -1)], axis=1).tobytes())
+            w.add(out, T_IQ4NL, shape, b"".join(parts))
+            nq += 1
+            continue
+        step = max(1, (1 << 24) // t.cols)
+        w.add(out, qt, shape, b"".join(encode(g.read(n, r, min(rows, r + step)), qt) for r in range(0, rows, step)))
+        nq += 1
+        if nq % 12 == 0:
+            print("  %d / %d tensors (%s)" % (i + 1, len(todo), out), flush=True)
+    w.finish(vals, lt, eps, 0.0, gguf_tokenizer_blob(g, V))
+    print("done: %s (%.1f GB) in %.0f min" % (args.out, os.path.getsize(args.out) / 1e9, (time.time() - t0) / 60))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out", help="output .vklm file")
     ap.add_argument("--hf-dir", help="folder with config.json and *.safetensors")
+    ap.add_argument("--gguf", metavar="FILE", help="a llama.cpp GGUF file (Inkling-2-Mini); see the top of this file")
     ap.add_argument("--download", metavar="REPO", help="download from Hugging Face, e.g. Qwen/Qwen4-35B-A3B")
     ap.add_argument("--tmp-dir", default="hf_download_tmp", help="where shards are downloaded (with --download)")
     ap.add_argument("--keep", action="store_true", help="keep downloaded shards")
     ap.add_argument("--tokenizer", help="tokenizer.json to use (default: from the model folder)")
-    ap.add_argument("--experts", default="q4", choices=["q4", "q8", "f32"])
+    ap.add_argument("--experts", default="q4", choices=["q4", "q8", "f32", "iq4nl"])
     ap.add_argument("--engram", default="q4", choices=["q4", "q8", "f32"])
-    ap.add_argument("--dense", default="q8", choices=["q4", "q8", "f32"])
+    ap.add_argument("--dense", default="q8", choices=["q4", "q8", "f32", "iq4nl"])
     ap.add_argument("--vision", default="f16", choices=["f16", "q8", "f32"], help="image encoder precision")
     ap.add_argument("--no-vision", action="store_true", help="leave out the image encoder")
     ap.add_argument("--no-mtp", action="store_true", help="leave out the multi-token-prediction layer")
@@ -883,11 +1088,23 @@ def main():
                     "(for models saved without it, e.g. by Heretic)")
     ap.add_argument("--jev", default="auto", choices=["auto", "on", "off"],
                     help="JEV decision model: pack head.safetensors + judge_config.json and merge the adapter/ LoRA (auto = if present)")
+    ap.add_argument("--lora", metavar="FILE", action="append", default=[], help="merge this LoRA adapter (.safetensors with lora_A / lora_B) into the weights; repeatable")
+    ap.add_argument("--lora-alpha", type=float, help="lora_alpha for --lora (default: adapter_config.json next to the file, else the file's metadata, else r)")
+    ap.add_argument("--lora-allow-unmatched", action="store_true", help="only warn about adapter modules that match no weight")
     ap.add_argument("--draft-model", metavar="SRC", help="also convert a DFlash draft model (repo or folder) into <output>.draft")
     ap.add_argument("--draft-prec", default="q8", choices=["q4", "q8", "f32"], help="draft weight precision")
     args = ap.parse_args()
     t0 = time.time()
 
+    if "iq4nl" in (args.experts, args.dense) and not args.gguf:
+        ap.error("iq4nl keeps llama.cpp's IQ4_NL weights as they are: it needs --gguf")
+    if args.lora and (args.gguf or (args.draft_model and not args.download and not args.hf_dir)):
+        ap.error("--lora merges into the original safetensors weights: use it with --hf-dir or --download (for a finished .vklm file use tools/requant.py --lora)")
+    if args.lora_alpha is not None and not args.lora:
+        ap.error("--lora-alpha needs --lora")
+    if args.gguf:
+        convert_inkling2(args)
+        return
     if args.draft_model and not args.download and not args.hf_dir:
         convert_draft(args.draft_model, args.out, args.draft_prec, tmp_dir=args.tmp_dir, keep=args.keep)
         return
@@ -912,6 +1129,8 @@ def main():
         except Exception:   # small models come as one file without an index
             files = ["model.safetensors"]
         conv = Converter(args, cfg, tok)
+        for p in args.lora:
+            load_lora(p, args.lora_alpha, conv.lora)
         conv.vals[49] = thinking_default(read_template(get))
         for i, fn in enumerate(files):
             print("[%d/%d] downloading %s ..." % (i + 1, len(files), fn), flush=True)
@@ -939,6 +1158,8 @@ def main():
             ap.error("tokenizer.json not found, pass --tokenizer")
         files = sorted(f for f in os.listdir(d) if f.endswith(".safetensors") and f != "head.safetensors")   # head = JEV decision head
         conv = Converter(args, cfg, tok)
+        for p in args.lora:
+            load_lora(p, args.lora_alpha, conv.lora)
         has_jev = all(os.path.exists(os.path.join(d, f)) for f in ("head.safetensors", "judge_config.json"))
         if args.jev == "on" and not has_jev:
             ap.error("--jev on: head.safetensors / judge_config.json not found in " + d)

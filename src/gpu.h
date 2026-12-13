@@ -17,5 +17,9 @@ void  gpu_run_layers(Gpu *g, Model *m, int first, int last, int T);
 void  gpu_restore_state(Gpu *g, int layer, int snap);      /* undo for speculative decoding */
 void  gpu_reset(Gpu *g);
 void  gpu_close(Gpu *g);
+/* Inkling-2: all layer visits on the GPU (see the end of gpu_vk.c). setup returns 0 on success. */
+int   gpu_ink_setup(Gpu *g, Model *m, int want_cache_mb);
+void  gpu_ink_forward(Gpu *g, Model *m, int T, const float *cur0, const float *tau, int rows, int stop_after, float *out);
+void  gpu_ink_reset(Gpu *g);
 /* Lists GPUs to stderr; returns how many were found. */
 int   gpu_list(void);

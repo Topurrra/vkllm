@@ -11,3 +11,6 @@ void gpu_restore_state(Gpu *g, int layer, int snap) { (void)g; (void)layer; (voi
 void gpu_reset(Gpu *g) { (void)g; }
 void gpu_close(Gpu *g) { (void)g; }
 int gpu_list(void) { return 0; }
+int gpu_ink_setup(Gpu *g, Model *m, int want_cache_mb) { (void)g; (void)m; (void)want_cache_mb; return -1; }
+void gpu_ink_forward(Gpu *g, Model *m, int T, const float *cur0, const float *tau, int rows, int stop_after, float *out) { (void)g; (void)m; (void)T; (void)cur0; (void)tau; (void)rows; (void)stop_after; (void)out; }
+void gpu_ink_reset(Gpu *g) { (void)g; }

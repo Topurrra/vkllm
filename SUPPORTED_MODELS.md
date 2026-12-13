@@ -1,0 +1,43 @@
+# Supported Models in `vkllm`
+
+This file tracks every model family supported by **`vkllm`** and what features work on each. Update this table whenever a new model or backend capability is added.
+
+---
+
+## Currently Supported
+
+| Model Family | Variants / Examples | CPU | Vulkan GPU | Tensor Core Prefill | Speculative Decoding | Extra Features | Pre-converted (`.vklm`) |
+| :--- | :--- | :---: | :---: | :---: | :--- | :--- | :--- |
+| **Qwen4-35B-A3B** *(MoE + DeltaNet + Engram)* | Base, Heretic, Swift | Yes | Yes *(40 dense + hot-expert cache)* | Yes *(16+ tok)* | MTP + DFlash2 | SSD Engram, Vision, Control Vectors, Q4 / Q3 / IQ2mix | [Topurrra/Qwen4-35B-A3B-VKLM](https://huggingface.co/Topurrra/Qwen4-35B-A3B-VKLM) |
+| **Qwen3.5 / Qwen3.6** *(Dense & MoE)* | `0.8B`, `2B`, `4B`, `9B`, `27B`, `35B-A3B` (Base / Heretic) | Yes | Yes | Yes *(16+ tok)* | MTP + DFlash | Vision, MCP Tools, Control Vectors | [Topurrra/Qwen3.5-4B-VKLM](https://huggingface.co/Topurrra/Qwen3.5-4B-VKLM) |
+| **JEV (Decision Models)** | `autotrust/JEV-9B` (`Qwen3.5-9B` + merged LoRA + decision head) | Yes | Yes | Yes *(all decisions)* | N/A *(single-pass)* | `--decide` JSON probabilities (`noul`, `choice`, `score`) | [Topurrra/JEV-9B-VKLM](https://huggingface.co/Topurrra/JEV-9B-VKLM) |
+| **Inkling-2-Mini** *(looped MoE, 26B)* | `inkling2_loop`: `OBLITERATUS/Inkling-2-Mini-OBLITERATED` (IQ4_NL GGUF) | Yes | Yes *(all 24 layers / 48 visits: dense part + hot-expert cache, other experts on the CPU)* | Yes *(16+ tok: dense matmuls; the experts of a prompt chunk run on the CPU)* | None | GGUF import (`convert.py --gguf`, native IQ4_NL weights), 24 layers / 48 visits with per-visit KV + conv state, attention residuals, relative-position attention with sinks, SiTU MoE, Inkling chat template | — |
+| **MiniCPM5-15B** *(MoE, full attention)* | `MiniCPM5-15B-A2.5B` | Yes | Yes *(28 layers' dense part + hot-expert cache)* | Yes *(16+ tok)* | None *(the model has no MTP / draft layer)* | Sigmoid router + score bias + routed scale, dense layer 0, no q/k norm, ungated shared expert | — |
+
+---
+
+## In Progress / Next Up
+
+| Model | Architecture | Target Support |
+| :--- | :--- | :--- |
+| **Inkling-2-Mini** *(prompt speed on the GPU)* | `inkling2_loop` | Stream the routed experts of a prompt chunk to the GPU and run them on the tensor cores (today they run on the CPU: prompt 59 tok/s vs 52 on the CPU alone, decode 17 vs 15 tok/s); tune the attention / f32 controller kernels |
+
+---
+
+## Converting Any Supported Model
+
+```powershell
+python tools\convert.py --download Qwen/Qwen3.5-4B qwen3.5-4b.vklm --dense q4
+```
+
+Inkling-2-Mini is converted from its llama.cpp GGUF (there are no Hugging Face safetensors for the abliterated model):
+
+```powershell
+python tools\convert.py --gguf Inkling-2-Mini-OBLITERATED-v2e-IQ4_NL.gguf --experts iq4nl --dense iq4nl inkling-2-mini-q4.vklm
+```
+
+Or from a local Hugging Face folder (`--hf-dir`):
+
+```powershell
+python tools\convert.py --hf-dir path\to\hf_model model.vklm --dense q4
+```

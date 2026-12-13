@@ -99,6 +99,7 @@ All of these work with the same program. Start small, then move up until it gets
 | Qwen3.5 / 3.6 27B | `Qwen/Qwen3.5-27B`, `Qwen/Qwen3.6-27B` | ~29 GB (~16 GB with `--dense q4`) | 32 GB | smart but slow on a CPU; a GPU helps a lot |
 | Qwen3.5 / 3.6 35B-A3B | `Qwen/Qwen3.5-35B-A3B`, `Qwen/Qwen3.6-35B-A3B` | ~20 GB | 32 GB | big brain, but only 3B weights per word, so it's fast |
 | **Qwen4 35B-A3B** | `Qwen/Qwen4-35B-A3B` | ~33 GB (11.5 GB of it stays on the SSD) | 32 GB | the newest; has the Engram phrase memory |
+| Inkling-2-Mini (looped MoE, 26B) | GGUF only: `OBLITERATUS/Inkling-2-Mini-OBLITERATED` | 15 GB | 32 GB | CPU, or the Vulkan GPU for the dense part (about 10% faster than the CPU alone, the experts mostly stay on the CPU); no pictures, tools or thinking mode; see the README section "Inkling-2-Mini" |
 | MiniCPM5 15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B` | 9.2 GB | 16 GB | not Qwen: see below. Only 2.5B weights per word; no pictures, no draft layer, no tools yet |
 
 Sizes are with the converter's default settings. The 0.8B size is measured; the others are estimates (about 1.06
@@ -115,8 +116,14 @@ On a 4-core test machine (no GPU) it wrote 15.5 tokens/s, about as fast as Qwen3
 the draft layer) and with a much bigger model behind it. The first answer after starting is slower while Windows
 reads the file from the SSD. Converting it takes about 9 GB of RAM.
 
-What it doesn't have (yet): pictures, the draft layer (so `mtp` does nothing), the GPU path (it runs on the CPU)
-and tools (its tool-call format is different from Qwen's). Thinking works as with Qwen3.5 (`effort = off` turns it
+It runs on the GPU like the other MoE models: the attention, the first (dense) layer and the routers of all 28 layers go to
+the GPU, the hot-expert cache keeps the most used of the 160 experts per layer in VRAM and the CPU runs the rest at the
+same time; prompts of 16 or more tokens use the tensor cores. Measured on an RTX 4060 8 GB (Q4 experts, 8-bit dense, 9.2 GB):
+36-42 tok/s writing against 34-36 on the CPU alone (the cache holds 58-71% of the expert uses after a few answers),
+prompt 180-212 tok/s against 140-163 (the CPU still computes most experts while the prompt is read, see README).
+
+What it doesn't have (yet): pictures, the draft layer (so `mtp` does nothing) and tools (its tool-call format is
+different from Qwen's). Thinking works as with Qwen3.5 (`effort = off` turns it
 off).
 
 Only the models in this table can be converted: Qwen3.5, Qwen3.6, Qwen4 and MiniCPM5 (and modified copies of

@@ -16,6 +16,7 @@ typedef struct {
     int ignore_merges;      /* a piece that is a whole token is used directly (Qwen4) */
     int nfc;                /* normalise text to Unicode NFC first (Qwen3.5) */
     int digits3;            /* MiniCPM5 rules: numbers in groups of up to 3 digits, marks are not letters */
+    int gpt4o;              /* Inkling-2: GPT-4o style pre-tokenizer (case-aware words, numbers in groups of up to 3) */
 } Tokenizer;
 
 /* Load from the tokenizer section of a .vklm file (memory block). Returns 0 on success. */

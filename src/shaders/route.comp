@@ -1,36 +1,52 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-// MoE routing for one token: softmax over E experts, keep the top K (lowest index wins ties),
-// optionally renormalise. Writes expert ids (idx) and weights (w) for slots t*K .. t*K+K-1.
+// MoE routing for one token. Writes expert ids (idx) and weights (w) for slots t*K .. t*K+K-1; the K best are kept
+// (lowest index wins ties), optionally renormalised.
+//   sig == 0 (Qwen): scores = softmax over the E experts; the best are chosen by score and weighted by it.
+//   sig == 1 (MiniCPM5): scores = sigmoid(logit); the best are chosen by score + bias[e] (bias may be absent) but weighted
+//     by the score alone. Renormalising adds 1e-20 to the sum (as the CPU code does).
+// Last, the weights are multiplied by scale (MiniCPM5: routed_scaling_factor; 1 otherwise).
 layout(local_size_x = 64) in;
 layout(push_constant) uniform P {
-    uvec2 logits, idx, w;
-    int E, K, norm, pad;
+    uvec2 logits, idx, w, bias;
+    int E, K, norm, sig;
+    float scale;
 } p;
-shared float pr[1024];
+shared float pk[1024];   // what the experts are chosen by
+shared float sc[1024];   // what they are weighted by
 shared float bv[64];
 shared int bi[64];
 shared float total;
 void main() {
     int t = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
     F32 L = F32(p.logits);
-    for (int e = tid; e < p.E; e += 64) pr[e] = L.v[t * p.E + e];
-    barrier();
-    if (tid == 0) {
-        float mx = -1e30;
-        for (int e = 0; e < p.E; e++) mx = max(mx, pr[e]);
-        float s = 0.0;
-        for (int e = 0; e < p.E; e++) { pr[e] = exp(pr[e] - mx); s += pr[e]; }
-        total = s;
+    if (p.sig != 0) {
+        bool hb = p.bias != uvec2(0);
+        for (int e = tid; e < p.E; e += 64) {
+            float s = 1.0 / (1.0 + exp(-L.v[t * p.E + e]));
+            sc[e] = s;
+            pk[e] = s + (hb ? F32(p.bias).v[e] : 0.0);
+        }
+        barrier();
+    } else {
+        for (int e = tid; e < p.E; e += 64) pk[e] = L.v[t * p.E + e];
+        barrier();
+        if (tid == 0) {
+            float mx = -1e30;
+            for (int e = 0; e < p.E; e++) mx = max(mx, pk[e]);
+            float s = 0.0;
+            for (int e = 0; e < p.E; e++) { pk[e] = exp(pk[e] - mx); s += pk[e]; }
+            total = s;
+        }
+        barrier();
+        for (int e = tid; e < p.E; e += 64) { pk[e] /= total; sc[e] = pk[e]; }
+        barrier();
     }
-    barrier();
-    for (int e = tid; e < p.E; e += 64) pr[e] /= total;
-    barrier();
-    float ksum = 0.0;
+    float ksum = p.sig != 0 ? 1e-20 : 0.0;
     for (int k = 0; k < p.K; k++) {
-        float best = -1.0; int besti = 1 << 30;
-        for (int e = tid; e < p.E; e += 64) if (pr[e] > best) { best = pr[e]; besti = e; }
+        float best = -2e30; int besti = 1 << 30;
+        for (int e = tid; e < p.E; e += 64) if (pk[e] > best) { best = pk[e]; besti = e; }
         bv[tid] = best; bi[tid] = besti;
         barrier();
         for (int s = 32; s > 0; s >>= 1) {
@@ -39,14 +55,19 @@ void main() {
             }
             barrier();
         }
+        float wgt = sc[bi[0]];
         if (tid == 0) {
             I32(p.idx).v[t * p.K + k] = bi[0];
-            F32(p.w).v[t * p.K + k] = bv[0];
-            pr[bi[0]] = -2.0;   // taken
+            F32(p.w).v[t * p.K + k] = wgt;
+            pk[bi[0]] = -1e30;   // taken
         }
-        ksum += bv[0];
+        ksum += wgt;
         barrier();
     }
-    if (tid == 0 && p.norm != 0)
-        for (int k = 0; k < p.K; k++) F32(p.w).v[t * p.K + k] /= ksum;
+    if (tid == 0)
+        for (int k = 0; k < p.K; k++) {
+            float v = F32(p.w).v[t * p.K + k];
+            if (p.norm != 0) v /= ksum;
+            F32(p.w).v[t * p.K + k] = v * p.scale;
+        }
 }

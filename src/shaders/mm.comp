@@ -68,7 +68,7 @@ void main() {
                 acc1[k] += db * (dot(b0, x0) + dot(b1, x1) + dot(b2, x2) + dot(b3, x3));
             }
         }
-    } else if (go && p.type >= 6) {
+    } else if (go && (p.type == 6 || p.type == 7)) {
 #define NR 2
 #define ADDACC(r, k, v) { if ((r) == 0) acc0[k] += (v); else acc1[k] += (v); }
         uint wr[2] = uint[2](wr0, wr1);
@@ -83,6 +83,7 @@ void main() {
             vec4 la[4], ha[4], lb[4], hb[4];   // bytes 4j..4j+3: low nibbles = weights 4j.., high nibbles = weights 16 + 4j..
             for (int j = 0; j < 4; j++) {
                 uint wa = qa[j], wb = qb[j];
+                if (p.type == 8) { la[j] = iq4_lo(wa); ha[j] = iq4_hi(wa); lb[j] = iq4_lo(wb); hb[j] = iq4_hi(wb); continue; }
                 la[j] = vec4(float(wa & 15u), float((wa >> 8) & 15u), float((wa >> 16) & 15u), float((wa >> 24) & 15u)) - 8.0;
                 ha[j] = vec4(float((wa >> 4) & 15u), float((wa >> 12) & 15u), float((wa >> 20) & 15u), float((wa >> 28) & 15u)) - 8.0;
                 lb[j] = vec4(float(wb & 15u), float((wb >> 8) & 15u), float((wb >> 16) & 15u), float((wb >> 24) & 15u)) - 8.0;

@@ -7,13 +7,16 @@
 //  2 hc mix:      a[t][i] = mean_s sigmoid(b[t][s*n+i]) * c[t][s*n+i]
 //  3 scale silu:  a[i] = silu(a[i] * f)
 //  4 inj:         a[i] = 2 * sigmoid(b[i] * f)
-//  5 moe combine: a[t][i] = sum_k c[t*K+k] * b[(t*K+k)*bs + i] + sigmoid(d[t]) * e[t*es + i]
+//  5 moe combine: a[t][i] = sum_k c[t*K+k] * b[(t*K+k)*bs + i] + (d ? sigmoid(d[t]) : 1) * e[t*es + i]   (no gate d: MiniCPM5)
 //  6 copy rows:   a[t*as + i] = b[t*bs + i]
+//  7 loop control: a[t*as+i] = x - tanh(forget) x + tanh(gain) msg,  x = b[t*bs+i], forget = c[t*n+i], gain = d[t*n+i], msg = e[t*es+i]
+//  8 SiTU:        a[t*as + i] = beta tanh(g/beta) sigmoid(g) * lb tanh(u/lb), g = b[t*bs + i], u = b[t*bs + n + i], beta = f, lb = f2
+//  9 add rows:    a[t*as + i] = b[t*bs + i] + e[t*es + i]
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uvec2 a, b, c, d, e;
     int op, count, n, as_, bs, hc, es, k;
-    float f;
+    float f, f2;
 } p;
 void main() {
     int gi = int(gl_GlobalInvocationID.x);
@@ -41,9 +44,18 @@ void main() {
         F32 C = F32(p.c);
         float acc = 0.0;
         for (int k = 0; k < p.k; k++) acc += C.v[t * p.k + k] * B.v[(t * p.k + k) * p.bs + i];
-        acc += sigmoid(F32(p.d).v[t]) * F32(p.e).v[t * p.es + i];
+        if (p.e != uvec2(0)) acc += (p.d != uvec2(0) ? sigmoid(F32(p.d).v[t]) : 1.0) * F32(p.e).v[t * p.es + i];   // no shared expert: e absent
         A.v[t * p.as_ + i] = acc;
     } else if (p.op == 6) {
         A.v[t * p.as_ + i] = B.v[t * p.bs + i];
+    } else if (p.op == 7) {
+        float x = B.v[t * p.bs + i];
+        A.v[t * p.as_ + i] = x - tanh(F32(p.c).v[t * p.n + i]) * x + tanh(F32(p.d).v[t * p.n + i]) * F32(p.e).v[t * p.es + i];
+    } else if (p.op == 8) {
+        float gt = B.v[t * p.bs + i], up = B.v[t * p.bs + p.n + i];
+        float act = p.f * tanh(gt / p.f) * sigmoid(gt);
+        A.v[t * p.as_ + i] = act * (p.f2 > 0.0 ? p.f2 * tanh(up / p.f2) : up);
+    } else if (p.op == 9) {
+        A.v[t * p.as_ + i] = B.v[t * p.bs + i] + F32(p.e).v[t * p.es + i];
     }
 }

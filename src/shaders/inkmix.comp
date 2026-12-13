@@ -1,0 +1,55 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Inkling-2 "attention over the depth": for one token (workgroup = token t), for each of nq learned queries
+//   out[t][q] = sum_s softmax_s(<state_s[t], query_q> / sqrt(D)) * state_s[t]
+// The states are RMS-normalised rows: ns_arr of them in an array (state s = arr + sl[s] * stride floats, row t at t * D),
+// plus one more (extra). out is T x nq x D.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 arr, extra, query, out_;
+    int D, nq, ns_arr, stride;
+    int sl[10];
+} p;
+shared float part[4 * 10 * 128];   // [q][s][thread]
+shared float wgt[4 * 10];
+void main() {
+    int t = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
+    int ns = p.ns_arr + 1;
+    F32 A = F32(p.arr), E = F32(p.extra), Q = F32(p.query);
+    for (int q = 0; q < p.nq; q++)
+        for (int s = 0; s < ns; s++) {
+            float acc = 0.0;
+            for (int i = tid; i < p.D; i += 128) {
+                float x = s < p.ns_arr ? A.v[p.sl[s] * p.stride + t * p.D + i] : E.v[t * p.D + i];
+                acc += x * Q.v[q * p.D + i];
+            }
+            part[(q * 10 + s) * 128 + tid] = acc;
+        }
+    barrier();
+    // thread j sums the 128 partial results of pair j (at most 40 pairs)
+    if (tid < p.nq * ns) {
+        int q = tid / ns, s = tid % ns, b = (q * 10 + s) * 128;
+        float a = 0.0;
+        for (int i = 0; i < 128; i++) a += part[b + i];
+        wgt[q * 10 + s] = a * inversesqrt(float(p.D));
+    }
+    barrier();
+    if (tid < p.nq) {
+        float mx = -1e30, sum = 0.0;
+        for (int s = 0; s < ns; s++) mx = max(mx, wgt[tid * 10 + s]);
+        for (int s = 0; s < ns; s++) { float e = exp(wgt[tid * 10 + s] - mx); wgt[tid * 10 + s] = e; sum += e; }
+        for (int s = 0; s < ns; s++) wgt[tid * 10 + s] /= sum;
+    }
+    barrier();
+    F32 O = F32(p.out_);
+    for (int q = 0; q < p.nq; q++)
+        for (int i = tid; i < p.D; i += 128) {
+            float acc = 0.0;
+            for (int s = 0; s < ns; s++) {
+                float x = s < p.ns_arr ? A.v[p.sl[s] * p.stride + t * p.D + i] : E.v[t * p.D + i];
+                acc += wgt[q * 10 + s] * x;
+            }
+            O.v[(t * p.nq + q) * p.D + i] = acc;
+        }
+}

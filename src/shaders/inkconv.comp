@@ -1,0 +1,35 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Inkling-2 short convolution: causal, depthwise, 4 taps, with a residual:
+//   out[t][c] = (x[t][c] + sum_k w[c][k] * xin(t - 3 + k) + sum_lag dyn[t][head(c)][lag] * xin(t - lag)) * scale
+// xin(j) = x[j] (j >= 0) or the history of the channel (the last 3 inputs of the previous call). One thread per channel
+// walks over the tokens in order, so it can also write the new history without a race. dyn (input-dependent taps, one
+// set of 4 per head) may be absent.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    uvec2 x, w, dyn, hist, out_;
+    int ch, T, nheads, xs;
+    float scale;
+} p;
+void main() {
+    int c = int(gl_GlobalInvocationID.x);
+    if (c >= p.ch) return;
+    F32 X = F32(p.x), W = F32(p.w), H = F32(p.hist), O = F32(p.out_);
+    bool hd = p.dyn != uvec2(0);
+    F32 Dy = F32(p.dyn);
+    int per = hd ? p.ch / p.nheads : 1, head = c / per;
+    float w0 = W.v[c * 4], w1 = W.v[c * 4 + 1], w2 = W.v[c * 4 + 2], w3 = W.v[c * 4 + 3];
+    float a = H.v[c * 3], b = H.v[c * 3 + 1], d = H.v[c * 3 + 2];   // inputs at t-3, t-2, t-1
+    for (int t = 0; t < p.T; t++) {
+        float cur = X.v[t * p.xs + c];
+        float acc = w0 * a + w1 * b + w2 * d + w3 * cur;
+        if (hd) {
+            int o = t * p.nheads * 4 + head * 4;
+            acc += cur * Dy.v[o] + d * Dy.v[o + 1] + b * Dy.v[o + 2] + a * Dy.v[o + 3];
+        }
+        O.v[t * p.ch + c] = (cur + acc) * p.scale;
+        a = b; b = d; d = cur;
+    }
+    H.v[c * 3] = a; H.v[c * 3 + 1] = b; H.v[c * 3 + 2] = d;
+}

@@ -12,12 +12,20 @@ Options (only the parts you name are changed; everything else is copied as it is
   --imatrix FILE    importance of each expert input channel (made by  vkllm --imatrix-out FILE --imatrix-file TEXT):
                     the q3 / q2 rounding then minimizes the error that the experts' real inputs see
   --engram  q4|q8   Qwen4's n-gram table
+  --lora FILE       merge a LoRA adapter (PEFT-style .safetensors with lora_A / lora_B; repeatable) into the dense weights it
+                    names: each matched tensor is dequantized, gets W + (alpha / r) * B A and is encoded again (at the precision
+                    the file has, or the one --dense asks for); everything else is copied byte for byte, so it takes seconds.
+                    From an 8-bit file the result is within ~0.6% of merging into the original BF16 weights; from a 4-bit
+                    file the matched weights are rounded twice (merge into the 8-bit file, then use --dense q4 in the same run)
+  --lora-alpha X    lora_alpha (default: adapter_config.json next to the adapter, else the adapter file's metadata, else r)
+  --lora-allow-unmatched   only warn about adapter modules that match no tensor (default: stop with an error)
   --columns         also store each layer's big projections column by column, for input
                     skipping (skip_inputs in vkllm.ini; dense models only). The file gets
                     ~65% bigger. Make it from the 8-bit file: from a 4-bit one the weights
                     are rounded twice.
 
     python tools\\requant.py qwen3.5-4b.vklm qwen3.5-4b-skip.vklm --dense q4 --columns
+    python tools\\requant.py qwen4-35b.vklm qwen4-tuned-q4.vklm --lora adapter.safetensors --lora-alpha 32 --dense q4
 
 Going from 8-bit to 4-bit gives almost the same result as converting the original weights
 to 4-bit directly (8-bit is within ~0.6% of the original). Going from 4-bit back to 8-bit
@@ -117,16 +125,20 @@ def quant_experts(raw, qt, cols, E, nt, name, imat):
     return b"".join(C.POOL.map(one, range(E)))
 
 
-def read_tensor(f, entry):
-    """A stored 2D tensor as float32 [rows, cols]."""
+def read_tensor(f, entry, lora=None):
+    """A stored 2D tensor as float32 [rows, cols] (with the LoRA adapters' W + scale * B A merged in, if it has some)."""
     name, qt, shape, off, nb = entry
     f.seek(off)
     raw = f.read(nb)
     if qt == C.T_F32:
-        return np.frombuffer(raw, dtype=np.float32).reshape(-1, shape[-1]).copy()
-    if qt == C.T_F16:
-        return np.frombuffer(raw, dtype=np.float16).reshape(-1, shape[-1]).astype(np.float32)
-    return dequant(raw, qt, shape[-1])
+        x = np.frombuffer(raw, dtype=np.float32).reshape(-1, shape[-1]).copy()
+    elif qt == C.T_F16:
+        x = np.frombuffer(raw, dtype=np.float16).reshape(-1, shape[-1]).astype(np.float32)
+    else:
+        x = dequant(raw, qt, shape[-1])
+    if lora and name in lora:
+        x = x + C.lora_delta(lora[name])
+    return x
 
 
 # Projections that share an input are stored fused (their outputs side by side), in the
@@ -142,7 +154,7 @@ COLUMN_GROUPS = [
 ]
 
 
-def add_columns(f, w, entries, qtype):
+def add_columns(f, w, entries, qtype, lora=None):
     """For input skipping: each layer's projections again, transposed (one row per input)."""
     by_name = {e[0]: e for e in entries}
     layers = sorted({int(n.split(".")[1]) for n in by_name if n.startswith("layers.") and n.split(".")[1].isdigit()})
@@ -158,7 +170,7 @@ def add_columns(f, w, entries, qtype):
             names = [pre + p for p in parts]
             if not all(n in by_name for n in names):
                 continue
-            mats = [read_tensor(f, by_name[n]) for n in names]
+            mats = [read_tensor(f, by_name[n], lora) for n in names]
             full = np.concatenate(mats, axis=0)              # [outputs, inputs]
             if full.shape[0] % C.QB:
                 print("  %s%s: %d outputs is not a multiple of %d, left out" % (pre, out_name, full.shape[0], C.QB))
@@ -192,14 +204,22 @@ def main():
     ap.add_argument("--imatrix", help="expert input importance file (vkllm --imatrix-out)")
     ap.add_argument("--engram", choices=("q4", "q8"))
     ap.add_argument("--columns", action="store_true", help="add column copies for input skipping")
+    ap.add_argument("--lora", metavar="FILE", action="append", default=[], help="merge this LoRA adapter (.safetensors with lora_A / lora_B); repeatable")
+    ap.add_argument("--lora-alpha", type=float, help="lora_alpha (default: adapter_config.json next to the adapter, else its metadata, else r)")
+    ap.add_argument("--lora-allow-unmatched", action="store_true", help="only warn about adapter modules that match no tensor")
     args = ap.parse_args()
     if os.path.abspath(args.src) == os.path.abspath(args.dst):
         sys.exit("the new file must have a different name")
     target = {k: QNAMES[v] for k, v in (("dense", args.dense), ("experts", args.experts), ("engram", args.engram)) if v and v in QNAMES}
     iq2 = args.experts == "iq2_mix"
     imat = load_imatrix(args.imatrix) if args.imatrix else None
-    if not target and not iq2 and not args.columns:
-        sys.exit("nothing to change: give --dense, --experts, --engram and/or --columns")
+    if not target and not iq2 and not args.columns and not args.lora:
+        sys.exit("nothing to change: give --dense, --experts, --engram, --columns and/or --lora")
+    if args.lora_alpha is not None and not args.lora:
+        sys.exit("--lora-alpha needs --lora")
+    lora = {}
+    for p in args.lora:
+        C.load_lora(p, args.lora_alpha, lora)
     t0 = time.time()
 
     f = open(args.src, "rb")
@@ -222,6 +242,16 @@ def main():
         entries.append((name, e[1], tuple(e[3:3 + nd]), e[7], e[8]))
 
     NL = cfg[1]
+    if lora:   # every adapter module must name a stored 2D weight of the right size (checked before anything is written)
+        by = {e[0]: e for e in entries}
+        for n in sorted(lora):
+            if n in by:
+                if len(by[n][2]) != 2 or category(n) != "dense":
+                    sys.exit("error: the adapter targets %s, which is not a plain dense weight (routed experts / engram are not supported)" % n)
+                C.lora_check(n, lora[n], by[n][2])
+        C.lora_unmatched(lora, [n for n in lora if n in by], args.lora_allow_unmatched)
+        lora = {n: v for n, v in lora.items() if n in by}
+        print("LoRA: %d adapter modules match tensors of %s; they are merged, all other tensors are copied" % (len(lora), os.path.basename(args.src)), flush=True)
 
     def new_type(name, qt):
         cat = category(name)
@@ -259,6 +289,13 @@ def main():
         rows = nb // rb_in
         step = max(1, (64 << 20) // rb_in)   # ~64 MB at a time
         pos = start
+        merged = name in lora
+        if merged:   # W + alpha/r * B A on the dequantized weight, encoded at the file's (or the requested) precision
+            if nt not in (C.T_Q8, C.T_Q4, C.T_F32, C.T_F16):
+                sys.exit("error: %s: cannot merge a LoRA into a tensor of this type" % name)
+            out = C.encode(read_tensor(f, (name, qt, shape, off, nb), lora), nt)
+            w.f.seek(pos); w.f.write(out); pos += len(out)
+            step = rows + 1
         if nt in (C.T_Q3, C.T_Q2A):
             if cols % 256 or len(shape) < 3:
                 sys.exit("%s: Q3/Q2 need experts with a width that is a multiple of 256" % name)
@@ -267,7 +304,7 @@ def main():
             w.f.seek(pos); w.f.write(out); pos += len(out)
             step = rows + 1   # nothing left for the loop below
         for r in range(0, rows, step if nt not in (C.T_Q3, C.T_Q2A) else rows + 1):
-            if nt in (C.T_Q3, C.T_Q2A):
+            if nt in (C.T_Q3, C.T_Q2A) or merged:
                 break
             raw = f.read(min(step, rows - r) * rb_in)
             out = raw if nt == qt else C.encode(dequant(raw, qt, cols), nt)
@@ -278,13 +315,15 @@ def main():
         w.dir.append((name, nt, shape, start, size))
         done += nb
         if nt != qt:
-            print("  %-60s %s -> %s" % (name[:60], TNAMES[qt], TNAMES[nt]), flush=True)
+            print("  %-60s %s -> %s%s" % (name[:60], TNAMES[qt], TNAMES[nt], " + LoRA" if merged else ""), flush=True)
         elif nb > (256 << 20):
             print("  %-60s copied" % name[:60], flush=True)
     if args.columns:
-        add_columns(f, w, entries, target.get("dense"))
+        add_columns(f, w, entries, target.get("dense"), lora)
     f.close()
     w.finish(cfg, lt, eps, theta, tok)
+    if lora:
+        print("LoRA: %d tensors merged" % len(lora))
     print("done: %s (%.2f GB, was %.2f GB) in %.0f s" % (args.dst, os.path.getsize(args.dst) / 1e9,
                                                        os.path.getsize(args.src) / 1e9, time.time() - t0))
 

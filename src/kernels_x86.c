@@ -110,6 +110,17 @@ static inline __m256i unpack_q4(const uint8_t *p) {
     return _mm256_sub_epi8(v, _mm256_set1_epi8(8));
 }
 
+/* IQ4_NL: a nibble is an index into a table of 16 signed int8 values; the weights come out signed (like Q8) */
+static inline __m256i iq4nl_table(void) {
+    return _mm256_setr_epi8(-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+                            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+}
+static inline __m256i unpack_iq4nl(const uint8_t *p) {
+    __m128i b = _mm_loadu_si128((const __m128i *)p);
+    __m256i v = _mm256_set_m128i(_mm_srli_epi16(b, 4), b);
+    return _mm256_shuffle_epi8(iq4nl_table(), _mm256_and_si256(v, _mm256_set1_epi8(0x0F)));
+}
+
 /* block b of a Q2 row -> 32 weights (-2..1), for blocks after the last whole group of 8:
    bits 2k..2k+1 of its 4-block group's 32 bytes, k = b%4 */
 static inline __m256i unpack_q2(const uint8_t *q, int b) {
@@ -123,7 +134,7 @@ FORCE_INLINE __m256i dot_i8_block(__m256i w, __m256i y) {
     return _mm256_madd_epi16(p, _mm256_set1_epi16(1));
 }
 FORCE_INLINE __m256i load_w(const uint8_t *q, int b, int mode) {
-    return mode == 1 ? unpack_q4(q + b * 16) : mode == 2 ? unpack_q2(q, b)
+    return mode == 1 ? unpack_q4(q + b * 16) : mode == 2 ? unpack_q2(q, b) : mode == 5 ? unpack_iq4nl(q + b * 16)
                      : _mm256_loadu_si256((const __m256i *)(q + b * QBLOCK));
 }
 
@@ -139,6 +150,11 @@ FORCE_INLINE void group_q4(const uint8_t *q, __m256i w[8]) {
         w[2 * i] = _mm256_and_si256(p[i], m4);
         w[2 * i + 1] = _mm256_and_si256(_mm256_srli_epi16(p[i], 4), m4);
     }
+}
+FORCE_INLINE void group_iq4nl(const uint8_t *q, __m256i w[8]) {   /* signed, like group_q8 */
+    group_q4(q, w);
+    const __m256i lut = iq4nl_table();
+    for (int i = 0; i < 8; i++) w[i] = _mm256_shuffle_epi8(lut, w[i]);
 }
 FORCE_INLINE void group_q8(const uint8_t *q, __m256i w[8]) {
     __m256i p[4];

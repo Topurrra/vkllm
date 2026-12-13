@@ -1,0 +1,542 @@
+/* Inkling-2-Mini ("inkling2_loop"): CPU forward pass. Included by model.c (it uses the matmul / MoE helpers that are static there).
+
+   The graph (checked against llama.cpp's src/models/inkling2.cpp and inkling2-loop.cpp):
+   - 24 physical layers; layers [start, end) (the loop core) run "passes" times. Every visit has its own KV cache and
+     convolution state (48 of them), the weights are shared.
+   - no RoPE: a per-head learned relative-position bias (a table of "extent" distances x nrel values, mixed by a per-token
+     per-head vector R) is added to the attention scores; global layers scale q and R by 1 + alpha*log(max(1, (pos+1)/floor)).
+     Local layers look back "swa" tokens. Attention sinks: a per-token per-head logit with no value.
+   - q, k (per head) and R are clipped to a maximum L2 norm; v is RMS-normalised per head.
+   - K, V, the attention output and the FFN output go through a causal depthwise convolution of length 4 with a residual
+     (K and V of global layers also have input-dependent taps per head).
+   - "block attention residuals": layers do not add to one residual stream. Every "block" layers a new stream starts and the
+     layer inputs are softmax mixes over the normalised earlier block inputs and the current state (learned queries).
+   - pass > 0 of the loop core: the layer inputs get a message from the previous pass (a mix over its blocks and output)
+     through gated controllers: x = x - tanh(forget)*x + tanh(gain)*message.
+   - MoE: sigmoid router + bias for the choice, 8 of 128, weights normalised and scaled, SiTU activation, no shared expert.
+   - the output is a mix over the blocks, an RMS norm, the output matrix and a soft cap. */
+#include "ink.h"
+
+static void ink_rms(float *out, const float *x, int n) {   /* RMS norm without weights */
+    float inv = 1.0f / sqrtf(sum_sq(x, n) / (float)n + INK_EPS);
+    for (int i = 0; i < n; i++) out[i] = x[i] * inv;
+}
+static void ink_rmsw(float *out, const float *x, const float *w, int n) {
+    float inv = 1.0f / sqrtf(sum_sq(x, n) / (float)n + INK_EPS);
+    for (int i = 0; i < n; i++) out[i] = x[i] * inv * w[i];
+}
+/* Y (T rows of W->rows) = W X, several matrices of the same input at once (one quantization, one parallel run) */
+static void ink_mm_n(Model *m, const float *X, int T, int cols, const QMat **W, float **Y, int n) {
+    MMJob jobs[8]; int quant = 0;
+    for (int i = 0; i < n; i++) if (W[i]->type != WT_F32) quant = 1;
+    if (quant) quant_rows(X, T, cols, cols, m->qa, m->qad);
+    for (int i = 0; i < n; i++) jobs[i] = job(W[i], T, X, cols, quant ? m->qa : NULL, quant ? m->qad : NULL, Y[i], (int)W[i]->rows);
+    mm_run(jobs, n);
+}
+static void ink_mm(Model *m, const QMat *W, const float *X, int T, float *Y) { const QMat *w[1] = {W}; float *y[1] = {Y}; ink_mm_n(m, X, T, W->cols, w, y, 1); }
+
+typedef struct { int T, D, ns, nq; const float *const *st; const float *query; float *out; } InkMixCtx;
+static void ink_mix_task(void *v, int t, int th) {
+    (void)th; InkMixCtx *c = (InkMixCtx *)v;
+    float sc[INK_POOL + 4], inv = 1.0f / sqrtf((float)c->D);
+    for (int q = 0; q < c->nq; q++) {
+        float mx = -1e30f, sum = 0;
+        for (int s = 0; s < c->ns; s++) { sc[s] = dot_f32(c->st[s] + (size_t)t * c->D, c->query + (size_t)q * c->D, c->D) * inv; if (sc[s] > mx) mx = sc[s]; }
+        for (int s = 0; s < c->ns; s++) { sc[s] = expf(sc[s] - mx); sum += sc[s]; }
+        float *o = c->out + ((size_t)t * c->nq + q) * c->D;
+        memset(o, 0, sizeof(float) * c->D);
+        for (int s = 0; s < c->ns; s++) axpy_f32(o, sc[s] / sum, c->st[s] + (size_t)t * c->D, c->D);
+    }
+}
+/* attention over the depth: out[t][q] = sum_s softmax_s(<state_s[t], query_q> / sqrt(D)) state_s[t]  (states are RMS-normalised) */
+static void ink_mix(int T, int D, const float *const *st, int ns, const float *query, int nq, float *out) {
+    InkMixCtx c = {T, D, ns, nq, st, query, out};
+    pool_run(ink_mix_task, &c, T);
+}
+
+/* x = x - tanh(forget) x + tanh(gain) message, gates from the RMS-normalised x and message (in place on x allowed) */
+static void ink_control(Model *m, const InkLayer *IL, int c, int T, const float *x, const float *msg, float *out) {
+    Ink *k = m->ink; int D = k->D, R = m->c[C_INK_GATE_RANK];
+    for (int t = 0; t < T; t++) { ink_rms(k->gin + (size_t)t * 2 * D, x + (size_t)t * D, D); ink_rms(k->gin + (size_t)t * 2 * D + D, msg + (size_t)t * D, D); }
+    ink_mm(m, &IL->cdown[c], k->gin, T, k->g64);
+    const QMat *w[2] = {&IL->cgain[c], &IL->cforget[c]}; float *y[2] = {k->gain, k->forget};
+    ink_mm_n(m, k->g64, T, R, w, y, 2);
+    for (size_t i = 0; i < (size_t)T * D; i++) out[i] = x[i] - tanhf(k->forget[i]) * x[i] + tanhf(k->gain[i]) * msg[i];
+}
+
+/* causal depthwise convolution of length 4 over time with a residual; dyn: per-head input-dependent taps (T x nheads x 4) */
+static void ink_conv(int T, int ch, const float *x, const float *w, const float *dyn, int nheads, float *hist, float *out) {
+    float sc = 1.0f / sqrtf((float)((dyn ? 2 : 1) * INK_NCV + 1));
+    int per = dyn ? ch / nheads : 1;
+    for (int c = 0; c < ch; c++) {
+        const float *wc = w + (size_t)c * INK_NCV; float *hc = hist + (size_t)c * (INK_NCV - 1), nh[INK_NCV - 1];
+        for (int t = 0; t < T; t++) {
+            float acc = 0, xin[INK_NCV];
+            for (int q = 0; q < INK_NCV; q++) { int j = t - (INK_NCV - 1) + q; xin[q] = j >= 0 ? x[(size_t)j * ch + c] : hc[(INK_NCV - 1) + j]; acc += wc[q] * xin[q]; }
+            if (dyn) { const float *dt = dyn + (size_t)t * nheads * INK_NCV + (size_t)(c / per) * INK_NCV; for (int lag = 0; lag < INK_NCV; lag++) acc += xin[INK_NCV - 1 - lag] * dt[lag]; }
+            out[(size_t)t * ch + c] = (x[(size_t)t * ch + c] + acc) * sc;
+        }
+        for (int i = 0; i < INK_NCV - 1; i++) { int j = T - (INK_NCV - 1) + i; nh[i] = j >= 0 ? x[(size_t)j * ch + c] : hc[(INK_NCV - 1) + j]; }
+        memcpy(hc, nh, sizeof nh);
+    }
+}
+/* x *= scale (if any), then scaled down to an L2 norm of at most thr */
+static void ink_clip(float *x, int n, const float *scale, float thr) {
+    if (scale) for (int i = 0; i < n; i++) x[i] *= scale[i];
+    float nrm = sqrtf(sum_sq(x, n)), f = thr / (nrm > thr ? nrm : thr);
+    for (int i = 0; i < n; i++) x[i] *= f;
+}
+
+typedef struct { Model *m; Ink *k; const InkLayer *IL; const InkVisit *V; int T, pos0; } InkAttCtx;
+static void ink_att_task(void *v, int task, int th) {
+    InkAttCtx *c = (InkAttCtx *)v; Model *m = c->m; Ink *k = c->k; const InkLayer *IL = c->IL;
+    int nh = k->nh, nkv = k->nkv, hd = k->hd, nrel = k->nrel;
+    int t = task / nh, h = task % nh, g = h / (nh / nkv), p = c->pos0 + t;
+    const float *q = k->Q + ((size_t)t * nh + h) * hd, *r = k->Rb + ((size_t)t * nh + h) * nrel;
+    float sink = k->Sk[(size_t)t * nh + h], scale = 1.0f / sqrtf((float)hd);
+    int lo = IL->swa ? (p - (k->swa - 1) > 0 ? p - (k->swa - 1) : 0) : 0;
+    float *sc = m->tscore + (size_t)th * m->ctx * 2, mx = 0.0f;   /* the sink's logit is 0 after subtracting it from every score */
+    size_t stride = (size_t)nkv * hd;
+    for (int j = lo; j <= p; j++) {
+        int d = p - j;
+        float bias = d < k->extent ? dot_f32(IL->rel_bias + (size_t)d * nrel, r, nrel) : 0.0f;
+        float z = dot_f32_f16(q, c->V->kc + (size_t)j * stride + g * hd, hd) * scale + bias - sink;
+        sc[j - lo] = z; if (z > mx) mx = z;
+    }
+    float sum = expf(-mx);
+    for (int j = lo; j <= p; j++) { sc[j - lo] = expf(sc[j - lo] - mx); sum += sc[j - lo]; }
+    float *o = k->AO + ((size_t)t * nh + h) * hd;
+    memset(o, 0, sizeof(float) * hd);
+    for (int j = lo; j <= p; j++) axpy_f16(o, sc[j - lo] / sum, c->V->vc + (size_t)j * stride + g * hd, hd);
+}
+
+/* MoE of one layer: m->X (T rows, already normalised) -> m->Y. Same steps as moe() above: sigmoid scores, the best K by
+   score + bias, weights = scores renormalised and scaled; SiTU instead of SwiGLU; no shared expert. */
+static void ink_moe(Model *m, const InkLayer *IL, int T) {
+    Ink *k = m->ink;
+    int D = m->c[C_HIDDEN], E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], nb = D / QBLOCK;
+    float scale = m->c[C_ROUTE_SCALE] > 0 ? (float)m->c[C_ROUTE_SCALE] / 10000.0f : 1.0f;
+    MMJob j0 = job(&IL->router, T, m->X, D, NULL, NULL, m->RL, E);
+    mm_run(&j0, 1);
+    float *pick = m->tmp;
+    for (int t = 0; t < T; t++) {
+        float *r = m->RL + (size_t)t * E;
+        for (int e = 0; e < E; e++) { r[e] = 1.0f / (1.0f + expf(-r[e])); pick[e] = r[e] + (IL->router_bias ? IL->router_bias[e] : 0); }
+        int *ti = m->topi + t * K; float *tw = m->topw + t * K;
+        for (int kk = 0; kk < K; kk++) {
+            int best = -1;
+            for (int e = 0; e < E; e++) {
+                int used = 0;
+                for (int q = 0; q < kk; q++) if (ti[q] == e) { used = 1; break; }
+                if (!used && (best < 0 || pick[e] > pick[best])) best = e;
+            }
+            ti[kk] = best; tw[kk] = r[best];
+        }
+        if (k->dbg_margin) {   /* gap between the weakest chosen expert and the best one left out */
+            float p8 = 1e30f, p9 = -1e30f;
+            for (int kk = 0; kk < K; kk++) if (pick[ti[kk]] < p8) p8 = pick[ti[kk]];
+            for (int e = 0; e < E; e++) { int used = 0; for (int q = 0; q < K; q++) if (ti[q] == e) used = 1; if (!used && pick[e] > p9) p9 = pick[e]; }
+            if (p8 - p9 < k->min_margin[t]) { k->min_margin[t] = p8 - p9; k->min_visit[t] = k->cur_il; }
+        }
+        float s = 1e-20f; for (int kk = 0; kk < K; kk++) s += tw[kk];
+        for (int kk = 0; kk < K; kk++) tw[kk] = tw[kk] / s * scale;
+    }
+    memset(m->ex_count, 0, sizeof(int) * E);
+    for (int i = 0; i < T * K; i++) m->ex_count[m->topi[i]]++;
+    int acc = 0;
+    for (int e = 0; e < E; e++) { m->ex_start[e] = acc; acc += m->ex_count[e]; m->ex_count[e] = 0; }
+    int NA = T * K;
+    quant_rows(m->X, T, D, D, m->qb, m->qbd);
+    for (int t = 0; t < T; t++)
+        for (int kk = 0; kk < K; kk++) {
+            int e = m->topi[t * K + kk], s = m->ex_start[e] + m->ex_count[e]++;
+            m->slot_tok[s] = t; m->slot_w[s] = m->topw[t * K + kk];
+        }
+    for (int s = 0; s < NA; s++) {
+        int t = m->slot_tok[s];
+        memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
+        memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
+    }
+    MMJob *jobs = (MMJob *)malloc(sizeof(MMJob) * (E + 1));
+    int nj = 0;
+    for (int e = 0; e < E; e++) {
+        int n = m->ex_count[e], s0 = m->ex_start[e];
+        if (!n) continue;
+        QMat w = sub_rows(&IL->ex_gate_up, (int64_t)e * 2 * MI, 2 * MI);
+        jobs[nj++] = job(&w, n, m->Xs + (size_t)s0 * D, D, m->qa + (size_t)s0 * D, m->qad + s0 * XD_ROW(nb), m->GU + (size_t)s0 * 2 * MI, 2 * MI);
+    }
+    mm_run(jobs, nj);
+    const float beta = k->situ_b, lb = k->situ_lb;
+    for (int s = 0; s < NA; s++) {
+        const float *g = m->GU + (size_t)s * 2 * MI;
+        float *h = m->Hs + (size_t)s * MI;
+        for (int i = 0; i < MI; i++) {
+            float gate = g[i], up = g[MI + i];
+            float act = beta * tanhf(gate / beta) * (1.0f / (1.0f + expf(-gate)));
+            h[i] = act * (lb > 0 ? lb * tanhf(up / lb) : up);
+        }
+    }
+    quant_rows(m->Hs, NA, MI, MI, m->qb, m->qbd);
+    nj = 0;
+    for (int e = 0; e < E; e++) {
+        int n = m->ex_count[e], s0 = m->ex_start[e];
+        if (!n) continue;
+        QMat w = sub_rows(&IL->ex_down, (int64_t)e * D, D);
+        jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * MI, MI, m->qb + (size_t)s0 * MI, m->qbd + s0 * XD_ROW(MI / QBLOCK), m->DS + (size_t)s0 * D, D);
+    }
+    mm_run(jobs, nj);
+    free(jobs);
+    memset(m->Y, 0, sizeof(float) * (size_t)T * D);
+    for (int s = 0; s < NA; s++) axpy_f32(m->Y + (size_t)m->slot_tok[s] * D, m->slot_w[s], m->DS + (size_t)s * D, D);
+}
+
+/* Hybrid GPU path: like ink_moe for the assignments of the T rows of X (topi / topw from the GPU's router) whose cpu flag is set */
+void model_ink_moe_cpu(Model *m, int ip, int T, const float *X, const int *topi, const float *topw, const uint8_t *cpu, float *out) {
+    Ink *k = m->ink; const InkLayer *IL = &k->L[ip];
+    int D = k->D, E = k->E, K = k->K, MI = k->MI, nb = D / QBLOCK;
+    memset(out, 0, sizeof(float) * (size_t)T * D);
+    memset(m->ex_count, 0, sizeof(int) * E);
+    int NA = 0;
+    for (int i = 0; i < T * K; i++) if (!cpu || cpu[i]) { m->ex_count[topi[i]]++; NA++; }
+    if (!NA) return;
+    int acc = 0;
+    for (int e = 0; e < E; e++) { m->ex_start[e] = acc; acc += m->ex_count[e]; m->ex_count[e] = 0; }
+    quant_rows(X, T, D, D, m->qb, m->qbd);
+    for (int t = 0; t < T; t++)
+        for (int kk = 0; kk < K; kk++) {
+            if (cpu && !cpu[t * K + kk]) continue;
+            int e = topi[t * K + kk], s = m->ex_start[e] + m->ex_count[e]++;
+            m->slot_tok[s] = t; m->slot_w[s] = topw[t * K + kk];
+        }
+    for (int s = 0; s < NA; s++) {
+        int t = m->slot_tok[s];
+        memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
+        memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
+    }
+    MMJob *jobs = (MMJob *)malloc(sizeof(MMJob) * (E + 1));
+    int nj = 0;
+    for (int e = 0; e < E; e++) {
+        int n = m->ex_count[e], s0 = m->ex_start[e];
+        if (!n) continue;
+        QMat w = sub_rows(&IL->ex_gate_up, (int64_t)e * 2 * MI, 2 * MI);
+        jobs[nj++] = job(&w, n, m->Xs + (size_t)s0 * D, D, m->qa + (size_t)s0 * D, m->qad + s0 * XD_ROW(nb), m->GU + (size_t)s0 * 2 * MI, 2 * MI);
+    }
+    mm_run(jobs, nj);
+    const float beta = k->situ_b, lb = k->situ_lb;
+    for (int s = 0; s < NA; s++) {
+        const float *g = m->GU + (size_t)s * 2 * MI;
+        float *h = m->Hs + (size_t)s * MI;
+        for (int i = 0; i < MI; i++) {
+            float gate = g[i], up = g[MI + i];
+            float act = beta * tanhf(gate / beta) * (1.0f / (1.0f + expf(-gate)));
+            h[i] = act * (lb > 0 ? lb * tanhf(up / lb) : up);
+        }
+    }
+    quant_rows(m->Hs, NA, MI, MI, m->qb, m->qbd);
+    nj = 0;
+    for (int e = 0; e < E; e++) {
+        int n = m->ex_count[e], s0 = m->ex_start[e];
+        if (!n) continue;
+        QMat w = sub_rows(&IL->ex_down, (int64_t)e * D, D);
+        jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * MI, MI, m->qb + (size_t)s0 * MI, m->qbd + s0 * XD_ROW(MI / QBLOCK), m->DS + (size_t)s0 * D, D);
+    }
+    mm_run(jobs, nj);
+    free(jobs);
+    for (int s = 0; s < NA; s++) axpy_f32(out + (size_t)m->slot_tok[s] * D, m->slot_w[s], m->DS + (size_t)s * D, D);
+}
+
+typedef struct { const float *n[INK_POOL]; int cnt; } InkBlocks;   /* normalised block inputs */
+
+/* One visit of a physical layer ip (cache slot il) on T rows. cur -> out. msg: the loop message mix (T x 4 x D) or NULL. */
+static void ink_layer(Model *m, int ip, int il, const float *cur, float *out, int T, InkBlocks *bl, const float *msg) {
+    Ink *k = m->ink; const InkLayer *IL = &k->L[ip]; InkVisit *V = &k->V[il];
+    k->cur_il = il;
+    int D = k->D, nh = k->nh, nkv = k->nkv, hd = k->hd, nrel = k->nrel, pos0 = m->slot0, KV = nkv * hd;
+    float *conv_k = V->conv, *conv_v = V->conv + (size_t)KV * (INK_NCV - 1), *conv_a = V->conv + (size_t)2 * KV * (INK_NCV - 1),
+          *conv_f = V->conv + (size_t)(2 * KV + D) * (INK_NCV - 1);
+    const float *inp[3] = {cur, cur, cur};
+    /* attention inputs */
+    if (IL->nres) {
+        for (int t = 0; t < T; t++) ink_rms(k->curn + (size_t)t * D, cur + (size_t)t * D, D);
+        const float *st[INK_POOL + 1]; int ns = 0;
+        for (int b = 0; b < bl->cnt; b++) st[ns++] = bl->n[b];
+        st[ns++] = k->curn;
+        ink_mix(T, D, st, ns, IL->attn_res, IL->nres, k->mixed);
+        for (int j = 0; j < 3; j++) {
+            for (int t = 0; t < T; t++) memcpy(k->in[j] + (size_t)t * D, k->mixed + ((size_t)t * IL->nres + (IL->swa ? 0 : j)) * D, sizeof(float) * D);
+            inp[j] = k->in[j];
+        }
+    }
+    if (msg) {
+        for (int j = 0; j < 3; j++) {
+            for (int t = 0; t < T; t++) memcpy(k->msgc + (size_t)t * D, msg + ((size_t)t * 4 + j) * D, sizeof(float) * D);
+            ink_control(m, IL, INK_CTL_Q + j, T, inp[j], k->msgc, k->in[j]);
+            inp[j] = k->in[j];
+        }
+    }
+    /* norms */
+    const float *xn[3];
+    if (IL->swa && msg) {
+        for (int j = 0; j < 3; j++) { for (int t = 0; t < T; t++) ink_rmsw(k->xn[j] + (size_t)t * D, inp[j] + (size_t)t * D, IL->attn_norm, D); xn[j] = k->xn[j]; }
+    } else if (IL->swa) {
+        for (int t = 0; t < T; t++) ink_rmsw(k->xn[0] + (size_t)t * D, inp[0] + (size_t)t * D, IL->attn_norm, D);
+        xn[0] = xn[1] = xn[2] = k->xn[0];
+    } else {
+        const float *nw[3] = {IL->q_inp_norm, IL->k_inp_norm, IL->v_inp_norm};
+        for (int j = 0; j < 3; j++) { for (int t = 0; t < T; t++) ink_rmsw(k->xn[j] + (size_t)t * D, inp[j] + (size_t)t * D, nw[j], D); xn[j] = k->xn[j]; }
+    }
+    /* projections: the q input also feeds the gate, R and the sink; k and v have their own inputs when the layer is global or looped */
+    {
+        const QMat *w0[6] = {&IL->wq, &IL->wgate, &IL->wrel, &IL->wsink}; float *y0[6] = {k->Q, k->Gt, k->Rb, k->Sk}; int n0 = 4;
+        int shared = xn[1] == xn[0];
+        if (shared) { w0[n0] = &IL->wk; y0[n0++] = k->Kb; w0[n0] = &IL->wv; y0[n0++] = k->Vb; }
+        ink_mm_n(m, xn[0], T, D, w0, y0, n0);
+        if (!shared) {
+            const QMat *w1[2] = {&IL->wk, &IL->kcp}; float *y1[2] = {k->Kb, k->dynK};
+            ink_mm_n(m, xn[1], T, D, w1, y1, IL->swa ? 1 : 2);
+            const QMat *w2[2] = {&IL->wv, &IL->vcp}; float *y2[2] = {k->Vb, k->dynV};
+            ink_mm_n(m, xn[2], T, D, w2, y2, IL->swa ? 1 : 2);
+        } else if (!IL->swa) {
+            const QMat *w1[2] = {&IL->kcp, &IL->vcp}; float *y1[2] = {k->dynK, k->dynV};
+            ink_mm_n(m, xn[0], T, D, w1, y1, 2);
+        }
+    }
+    ink_conv(T, KV, k->Kb, IL->k_conv, IL->swa ? NULL : k->dynK, nkv, conv_k, k->Kc);
+    ink_conv(T, KV, k->Vb, IL->v_conv, IL->swa ? NULL : k->dynV, nkv, conv_v, k->Vc);
+    for (int t = 0; t < T; t++) {
+        for (int h = 0; h < nh; h++) {
+            ink_clip(k->Q + ((size_t)t * nh + h) * hd, hd, IL->q_clip + (size_t)h * hd, k->qk_clip);
+            ink_clip(k->Rb + ((size_t)t * nh + h) * nrel, nrel, IL->rel_clip + (size_t)h * nrel, k->rel_clip_max);
+        }
+        for (int g = 0; g < nkv; g++) {
+            ink_clip(k->Kc + ((size_t)t * nkv + g) * hd, hd, NULL, k->qk_clip);
+            float *v = k->Vc + ((size_t)t * nkv + g) * hd;
+            ink_rms(v, v, hd);
+        }
+        if (!IL->swa) {
+            float tau = k->tau[t];
+            for (int i = 0; i < nh * hd; i++) k->Q[(size_t)t * nh * hd + i] *= tau;
+            for (int i = 0; i < nh * nrel; i++) k->Rb[(size_t)t * nh * nrel + i] *= tau;
+        }
+        store_f16(V->kc + (size_t)(pos0 + t) * KV, k->Kc + (size_t)t * KV, KV);
+        store_f16(V->vc + (size_t)(pos0 + t) * KV, k->Vc + (size_t)t * KV, KV);
+    }
+    InkAttCtx ac = {m, k, IL, V, T, pos0};
+    pool_run(ink_att_task, &ac, T * nh);
+    for (size_t i = 0; i < (size_t)T * nh * hd; i++) k->AO[i] *= 1.0f / (1.0f + expf(-k->Gt[i]));
+    ink_mm(m, &IL->wo, k->AO, T, k->Ob);
+    ink_conv(T, D, k->Ob, IL->post_conv, NULL, 0, conv_a, k->Oc);
+    /* residual: the first layer of a block starts a new stream */
+    if (ip % k->block == 0) {
+        float *b = k->pool[k->npool++];
+        for (int t = 0; t < T; t++) ink_rms(b + (size_t)t * D, cur + (size_t)t * D, D);
+        bl->n[bl->cnt++] = b;
+        memcpy(out, k->Oc, sizeof(float) * (size_t)T * D);
+    } else {
+        for (size_t i = 0; i < (size_t)T * D; i++) out[i] = cur[i] + k->Oc[i];
+    }
+    /* feed-forward */
+    for (int t = 0; t < T; t++) ink_rms(k->curn + (size_t)t * D, out + (size_t)t * D, D);
+    {
+        const float *st[INK_POOL + 1]; int ns = 0;
+        for (int b = 0; b < bl->cnt; b++) st[ns++] = bl->n[b];
+        st[ns++] = k->curn;
+        ink_mix(T, D, st, ns, IL->ffn_res, 1, k->Ff);
+    }
+    if (msg) {
+        for (int t = 0; t < T; t++) memcpy(k->msgc + (size_t)t * D, msg + ((size_t)t * 4 + INK_CTL_FFN) * D, sizeof(float) * D);
+        ink_control(m, IL, INK_CTL_FFN, T, k->Ff, k->msgc, k->Ff);
+    }
+    for (int t = 0; t < T; t++) ink_rmsw(m->X + (size_t)t * D, k->Ff + (size_t)t * D, IL->ffn_norm, D);
+    ink_moe(m, IL, T);
+    ink_conv(T, D, m->Y, IL->ffn_conv, NULL, 0, conv_f, k->Oc);
+    for (size_t i = 0; i < (size_t)T * D; i++) out[i] += k->Oc[i];
+}
+
+/* m->X holds the final hidden rows (n of them): debugging dump, scores, soft cap */
+static void ink_head(Model *m, int n, float *logits, int flags) {
+    Ink *k = m->ink; int D = k->D;
+    const char *dump = getenv("VKLLM_INK_HIDDEN");   /* debugging: append the final hidden rows (n x D floats) to this file */
+    if (dump) { FILE *df = fopen(dump, "ab"); if (df) { fwrite(m->X, sizeof(float), (size_t)n * D, df); fclose(df); } }
+    if (flags & FWD_HIDDEN) memcpy(logits, m->X + (size_t)(n - 1) * D, sizeof(float) * D);
+    else if (k->stop_after) memset(logits, 0, sizeof(float) * (size_t)n * m->c[C_VOCAB]);   /* VKLLM_INK_STOP: no scores, only the dump */
+    else {
+        { PROF_START; head_scores(m, m->X, n, logits, m->head_c); PROF_END(1); }
+        size_t V = (size_t)m->c[C_VOCAB];
+        if (k->softcap > 0)
+            for (size_t i = 0; i < (size_t)n * V; i++) if (isfinite(logits[i])) logits[i] = k->softcap * tanhf(logits[i] / k->softcap);
+    }
+    m->nlastx = n < SPEC_MAX + 1 ? n : SPEC_MAX + 1;
+    memcpy(m->lastx, m->X, sizeof(float) * (size_t)m->nlastx * D);
+}
+
+static void ink_forward(Model *m, const int *tokens, int T, float *logits, int flags) {
+    Ink *k = m->ink; int D = k->D;
+    PROF_START;
+    m->slot0 = m->pos;
+    k->npool = 0;
+    for (int t = 0; t < T; t++) {
+        m->hist[m->pos + t] = tokens[t];
+        dequant_row(&m->embed, tokens[t], k->tmp1);
+        ink_rmsw(k->cur[0] + (size_t)t * D, k->tmp1, k->embed_norm, D);
+        float v = (float)(m->pos + t + 1) / (float)k->log_floor;
+        k->tau[t] = 1.0f + k->alpha * logf(v < 1.0f ? 1.0f : v);
+    }
+    if (k->gpu_on) {   /* the visits run on the GPU */
+        int tg = (flags & FWD_ALL_LOGITS) ? 0 : T - 1, ng = T - tg;
+        gpu_ink_forward(m->gpu, m, T, k->cur[0], k->tau, logits ? ng : 0, k->stop_after, m->X);
+        PROF_END(0);
+        if (logits) ink_head(m, ng, logits, flags);
+        m->pos += T;
+        return;
+    }
+    InkBlocks bl; bl.cnt = 0;
+    int vis = 0;
+    float *cur = k->cur[0], *oth = k->cur[1];
+    if (k->dbg_margin) for (int t = 0; t < T; t++) { k->min_margin[t] = 1e30f; k->min_visit[t] = -1; }
+    for (int ip = 0; ip < k->start; ip++) { ink_layer(m, ip, ip, cur, oth, T, &bl, NULL); float *s = cur; cur = oth; oth = s; if (k->stop_after && ++vis >= k->stop_after) goto stopped; }
+    memcpy(k->pre, cur, sizeof(float) * (size_t)T * D);
+    int nprelude = bl.cnt;
+    InkBlocks bank; bank.cnt = 0;
+    for (int pass = 0; pass < k->passes; pass++) {
+        if (pass > 0) {
+            memcpy(k->bank_out, cur, sizeof(float) * (size_t)T * D);
+            for (int t = 0; t < T; t++) ink_rms(k->bank_outn + (size_t)t * D, k->bank_out + (size_t)t * D, D);
+            bank.cnt = 0;
+            for (int b = nprelude + 1; b < bl.cnt; b++) bank.n[bank.cnt++] = bl.n[b];
+            memcpy(cur, k->pre, sizeof(float) * (size_t)T * D);
+            bl.cnt = nprelude;
+        }
+        for (int ip = k->start; ip < k->end; ip++) {
+            int il = pass == 0 ? ip : k->NP + (pass - 1) * (k->end - k->start) + (ip - k->start);
+            if (pass > 0) {   /* every layer of the core has its own message queries */
+                const float *st[INK_POOL + 1]; int ns = 0;
+                for (int b = 0; b < bank.cnt; b++) st[ns++] = bank.n[b];
+                st[ns++] = k->bank_outn;
+                ink_mix(T, D, st, ns, k->L[ip].msg_query, 4, k->msg);
+            }
+            ink_layer(m, ip, il, cur, oth, T, &bl, pass > 0 ? k->msg : NULL);
+            float *s = cur; cur = oth; oth = s;
+            if (k->stop_after && ++vis >= k->stop_after) goto stopped;
+        }
+    }
+    for (int ip = k->end; ip < k->NP; ip++) {
+        ink_layer(m, ip, ip, cur, oth, T, &bl, NULL);   /* the coda uses the cache slots of its physical layers */
+        float *s = cur; cur = oth; oth = s;
+        if (k->stop_after && ++vis >= k->stop_after) goto stopped;
+    }
+stopped:;
+    PROF_END(0);
+    /* output: mix over the blocks, norm, head, soft cap */
+    int t0 = (flags & FWD_ALL_LOGITS) ? 0 : T - 1, n = T - t0;
+    if (logits) {
+        if (k->stop_after && vis >= k->stop_after) memcpy(m->X, cur + (size_t)t0 * D, sizeof(float) * (size_t)n * D);   /* debugging: the layer output */
+        else {
+            for (int t = t0; t < T; t++) ink_rms(k->curn + (size_t)t * D, cur + (size_t)t * D, D);
+            const float *st[INK_POOL + 1]; int ns = 0;
+            for (int b = 0; b < bl.cnt; b++) st[ns++] = bl.n[b];
+            st[ns++] = k->curn;
+            /* mix only the rows needed */
+            InkMixCtx c = {n, D, ns, 1, NULL, k->out_res, k->Ff};
+            const float *sto[INK_POOL + 1];
+            for (int s = 0; s < ns; s++) sto[s] = st[s] + (size_t)t0 * D;
+            c.st = sto;
+            pool_run(ink_mix_task, &c, n);
+            for (int t = 0; t < n; t++) ink_rmsw(m->X + (size_t)t * D, k->Ff + (size_t)t * D, k->out_norm, D);
+        }
+        ink_head(m, n, logits, flags);
+    }
+    if (k->dbg_margin) for (int t = 0; t < T; t++) fprintf(stderr, "[router] token %d: smallest margin %.5f at visit %d\n", m->pos + t, k->min_margin[t], k->min_visit[t]);
+    m->pos += T;
+}
+
+static void ink_reset(Model *m) {
+    Ink *k = m->ink;
+    if (k->gpu_on) { gpu_ink_reset(m->gpu); return; }
+    for (int v = 0; v < k->nvis; v++) memset(k->V[v].conv, 0, sizeof(float) * (size_t)k->nch * (INK_NCV - 1));
+}
+
+static void ink_load(Model *m) {
+    Ink *k = (Ink *)calloc(1, sizeof(Ink)); m->ink = k;
+    const VkllmHeader *hdr = (const VkllmHeader *)m->mf.base;
+    char n[200];
+    k->NP = m->c[C_LAYERS]; k->D = m->c[C_HIDDEN]; k->nh = m->c[C_HEADS]; k->nkv = m->c[C_KV_HEADS]; k->hd = m->c[C_HEAD_DIM];
+    k->start = m->c[C_INK_LOOP_START]; k->end = m->c[C_INK_LOOP_END]; k->passes = m->c[C_INK_PASSES]; k->block = m->c[C_INK_BLOCK];
+    k->swa = m->c[C_INK_SWA]; k->nrel = m->c[C_INK_NREL]; k->extent = m->c[C_INK_EXTENT]; k->log_floor = m->c[C_INK_LOG_FLOOR];
+    k->MI = m->c[C_MOE_INTER]; k->K = m->c[C_TOPK]; k->E = m->c[C_EXPERTS];
+    if (k->NP > MAX_LAYERS || k->block <= 0 || k->start <= 0 || k->start >= k->end || k->end > k->NP || k->passes < 1 ||
+        k->start % k->block || k->end % k->block || k->passes > 8 || k->nrel <= 0 || m->c[C_CONV_K] != INK_NCV) {
+        fprintf(stderr, "error: unsupported Inkling-2 layout in the model file\n"); exit(1);
+    }
+    k->nvis = k->NP + (k->passes - 1) * (k->end - k->start);
+    if (k->nvis > INK_MAXV) { fprintf(stderr, "error: too many layer visits\n"); exit(1); }
+    k->nch = 2 * k->nkv * k->hd + 2 * k->D;
+    QMat p = get_mat(m, "ink.params", 1); const float *pf = (const float *)p.data;
+    k->situ_b = pf[0]; k->situ_lb = pf[1]; k->qk_clip = pf[2]; k->rel_clip_max = pf[3]; k->alpha = pf[4]; k->softcap = pf[5];
+    k->embed_norm = get_f32(m, "embed_norm.weight"); k->out_res = get_f32(m, "output_res_query.weight"); k->out_norm = get_f32(m, "norm.weight");
+#define IM_(f, nm) do { snprintf(n, sizeof n, "layers.%d.%s", ip, nm); IL->f = get_mat(m, n, 1); } while (0)
+#define IF_(f, nm) do { snprintf(n, sizeof n, "layers.%d.%s", ip, nm); IL->f = get_f32(m, n); } while (0)
+    for (int ip = 0; ip < k->NP; ip++) {
+        InkLayer *IL = &k->L[ip];
+        IL->swa = !hdr->layer_types[ip];
+        IM_(wq, "attn_q.weight"); IM_(wk, "attn_k.weight"); IM_(wv, "attn_v.weight"); IM_(wo, "attn_output.weight");
+        IM_(wgate, "attn_gate.weight"); IM_(wrel, "attn_rel.weight"); IM_(wsink, "attn_sink_proj.weight");
+        IF_(q_clip, "attn_q_clip.weight"); IF_(rel_clip, "attn_rel_clip.weight"); IF_(rel_bias, "attn_rel_bias.weight");
+        IF_(k_conv, "attn_k_conv.weight"); IF_(v_conv, "attn_v_conv.weight"); IF_(post_conv, "attn_post_conv.weight"); IF_(ffn_conv, "ffn_post_conv.weight");
+        if (IL->swa) { IF_(attn_norm, "attn_norm.weight"); }
+        else {
+            IF_(q_inp_norm, "attn_q_inp_norm.weight"); IF_(k_inp_norm, "attn_k_inp_norm.weight"); IF_(v_inp_norm, "attn_v_inp_norm.weight");
+            IM_(kcp, "attn_k_conv_proj.weight"); IM_(vcp, "attn_v_conv_proj.weight");
+        }
+        if (ip > 0) { snprintf(n, sizeof n, "layers.%d.attn_res_query.weight", ip); QMat q = get_mat(m, n, 1); IL->attn_res = (const float *)q.data; IL->nres = (int)q.rows; }
+        IF_(ffn_res, "ffn_res_query.weight"); IF_(ffn_norm, "ffn_norm.weight");
+        IM_(router, "mlp.gate.weight"); IL->router_bias = NULL;
+        snprintf(n, sizeof n, "layers.%d.mlp.gate.e_score_correction_bias", ip); if (find_tensor(m, n)) IL->router_bias = get_f32(m, n);
+        IM_(ex_gate_up, "mlp.experts.gate_up_proj"); IM_(ex_down, "mlp.experts.down_proj");
+        if (ip >= k->start && ip < k->end) {
+            static const char *cn[4] = {"q", "k", "v", "ffn"};
+            IL->looped = 1; IF_(msg_query, "loop_msg_query.weight");
+            for (int c = 0; c < 4; c++) {
+                snprintf(n, sizeof n, "layers.%d.loop_%s_ctrl_down.weight", ip, cn[c]); IL->cdown[c] = get_mat(m, n, 1);
+                snprintf(n, sizeof n, "layers.%d.loop_%s_ctrl_gain.weight", ip, cn[c]); IL->cgain[c] = get_mat(m, n, 1);
+                snprintf(n, sizeof n, "layers.%d.loop_%s_ctrl_forget.weight", ip, cn[c]); IL->cforget[c] = get_mat(m, n, 1);
+            }
+        }
+        Layer *L = &m->layers[ip];   /* what the generic code (info, GPU planning) looks at */
+        L->full = 1; L->moe = 1; L->router = IL->router; L->router_bias = IL->router_bias; L->ex_gate_up = IL->ex_gate_up; L->ex_down = IL->ex_down;
+    }
+#undef IM_
+#undef IF_
+}
+
+static void ink_alloc(Model *m) {
+    Ink *k = m->ink; int B = m->Bcap, D = k->D, nh = k->nh, nkv = k->nkv, hd = k->hd, ctx = m->ctx, R = m->c[C_INK_GATE_RANK];
+    k->B = B;
+#define AFB(n) (float *)aligned_alloc64(sizeof(float) * (size_t)(n))
+    for (int i = 0; i < 2; i++) k->cur[i] = AFB((size_t)B * D);
+    k->pre = AFB((size_t)B * D); k->bank_out = AFB((size_t)B * D); k->bank_outn = AFB((size_t)B * D); k->curn = AFB((size_t)B * D);
+    for (int i = 0; i < INK_POOL; i++) k->pool[i] = AFB((size_t)B * D);
+    for (int i = 0; i < 3; i++) { k->in[i] = AFB((size_t)B * D); k->xn[i] = AFB((size_t)B * D); }
+    k->Q = AFB((size_t)B * nh * hd); k->Kb = AFB((size_t)B * nkv * hd); k->Vb = AFB((size_t)B * nkv * hd);
+    k->Kc = AFB((size_t)B * nkv * hd); k->Vc = AFB((size_t)B * nkv * hd); k->Rb = AFB((size_t)B * nh * k->nrel);
+    k->dynK = AFB((size_t)B * nkv * INK_NCV); k->dynV = AFB((size_t)B * nkv * INK_NCV); k->Sk = AFB((size_t)B * nh);
+    k->AO = AFB((size_t)B * nh * hd); k->Gt = AFB((size_t)B * nh * hd); k->Ob = AFB((size_t)B * D); k->Oc = AFB((size_t)B * D); k->Ff = AFB((size_t)B * D);
+    k->mixed = AFB((size_t)B * 3 * D); k->msg = AFB((size_t)B * 4 * D); k->msgc = AFB((size_t)B * D);
+    k->gin = AFB((size_t)B * 2 * D); k->g64 = AFB((size_t)B * R); k->gain = AFB((size_t)B * D); k->forget = AFB((size_t)B * D);
+    k->tau = AFB(B); k->tmp1 = AFB(D);
+    k->dbg_margin = getenv("VKLLM_INK_MARGIN") != NULL;
+    k->min_margin = (float *)malloc(sizeof(float) * (size_t)B); k->min_visit = (int *)malloc(sizeof(int) * (size_t)B);
+#undef AFB
+    k->stop_after = getenv("VKLLM_INK_STOP") ? atoi(getenv("VKLLM_INK_STOP")) : 0;
+    for (int v = 0; v < k->nvis && !k->gpu_on; v++) {
+        k->V[v].kc = (uint16_t *)aligned_alloc64(sizeof(uint16_t) * (size_t)ctx * nkv * hd);
+        k->V[v].vc = (uint16_t *)aligned_alloc64(sizeof(uint16_t) * (size_t)ctx * nkv * hd);
+        k->V[v].conv = (float *)aligned_alloc64(sizeof(float) * (size_t)k->nch * (INK_NCV - 1));
+    }
+}
+
+static void ink_print_info(const Model *m) {
+    const Ink *k = m->ink;
+    fprintf(stderr, "model: Inkling-2 looped MoE, %d layers (layers %d-%d run %d times = %d visits, each with its own KV cache), hidden %d, %d experts (top %d), vocab %d\n",
+            k->NP, k->start, k->end - 1, k->passes, k->nvis, k->D, k->E, k->K, m->c[C_VOCAB]);
+}

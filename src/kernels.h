@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-enum { WT_F32 = 0, WT_Q8 = 1, WT_Q4 = 2, WT_I64 = 3, WT_F16 = 4, WT_Q2 = 5, WT_Q3 = 6, WT_Q2A = 7 };   /* F16: vision encoder; Q2: quick word scores; Q3, Q2A: routed experts */
+enum { WT_F32 = 0, WT_Q8 = 1, WT_Q4 = 2, WT_I64 = 3, WT_F16 = 4, WT_Q2 = 5, WT_Q3 = 6, WT_Q2A = 7, WT_IQ4NL = 8 };   /* F16: vision encoder; Q2: quick word scores; Q3, Q2A: routed experts */
 #define QBLOCK 32   /* weights share one scale per 32 values */
 
 /* A weight matrix. Quantized rows are stored as [scales (f16, one per 32)] [packed values].
@@ -12,6 +12,9 @@ enum { WT_F32 = 0, WT_Q8 = 1, WT_Q4 = 2, WT_I64 = 3, WT_F16 = 4, WT_Q2 = 5, WT_Q
    Q2 (built in memory, never stored in files): the values come in groups of 4 blocks, 32
    bytes per group (the last group may be partial): byte i of group g holds weight i of block
    4g+k in bits 2k..2k+1, stored as value+2 (values -2..1). One load gives 4 blocks. */
+/* IQ4NL (llama.cpp's IQ4_NL, kept as it is in the Inkling-2 files): laid out like Q4 (scales, then 16 bytes per block of 32:
+   low nibble = weight j, high nibble = weight j+16) but a nibble is an index into IQ4NL_VALUES, and weight = scale * value. */
+extern const int8_t IQ4NL_VALUES[16];
 /* Q3 and Q2A (stored in files, for the routed experts of MoE models; the width must be a multiple of 256):
    asymmetric 3-bit / 2-bit blocks of 32, value = d_b * q - m_b with q = 0..7 / 0..3. A row is
      [f16 dsc, f16 dmn] [u8 sc8 x nb] [u8 mn8 x nb] [groups of 8 blocks = 256 weights: 96 bytes (Q3) / 64 bytes (Q2A)]
@@ -73,6 +76,7 @@ void dot_rows(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
 void dequant_row(const QMat *W, int64_t r, float *out);
 /* test hook: the plain C row kernel for Q3 / Q2A (type WT_Q3 / WT_Q2A) */
 void dot_asym_reference(const uint8_t *row, int type, int cols, int nt, const int8_t *xq, const float *xd, float *res);
+void dot_iq4nl_reference(const uint8_t *row, int cols, int nt, const int8_t *xq, const float *xd, float *res);
 void dequant_row_raw(int type, const uint8_t *row, int cols, float *out);
 
 /* vector helpers */

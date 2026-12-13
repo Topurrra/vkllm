@@ -68,7 +68,7 @@ void main() {
                 for (int r = 0; r < NR; r++) acc[r][k] += d[r] * (dot(w[r][0], x0) + dot(w[r][1], x1) + dot(w[r][2], x2) + dot(w[r][3], x3));
             }
         }
-    } else if (go && p.type >= 6) {
+    } else if (go && (p.type == 6 || p.type == 7)) {
 #define ADDACC(r, k, v) acc[r][k] += (v)
 #include "mm_asym.glsl"
 #undef ADDACC
@@ -81,6 +81,7 @@ void main() {
                 d[r] = f16_at(S, wr[r] * nb + uint(b));
                 for (int j = 0; j < 4; j++) {
                     uint wd = q[j];
+                    if (p.type == 8) { lo[r][j] = iq4_lo(wd); hi[r][j] = iq4_hi(wd); continue; }
                     lo[r][j] = vec4(float(wd & 15u), float((wd >> 8) & 15u), float((wd >> 16) & 15u), float((wd >> 24) & 15u)) - 8.0;
                     hi[r][j] = vec4(float((wd >> 4) & 15u), float((wd >> 12) & 15u), float((wd >> 20) & 15u), float((wd >> 28) & 15u)) - 8.0;
                 }

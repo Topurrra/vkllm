@@ -48,9 +48,17 @@ enum {
     C_JEV_SLOTS,                       /* decision head outputs (24) */
     C_JEV_TEMPLATE,                    /* prompt template: 1 = "bare-v1" */
     C_JEV_SOFTCAP,                     /* logit soft-cap * 10000 (0 = none) */
+    /* Inkling-2 (looped MoE, tools/convert.py --gguf; more parameters are floats in the "ink.params" tensor) */
+    C_INK_LOOP_START, C_INK_LOOP_END,  /* layers [start, end) are the loop core */
+    C_INK_PASSES,                      /* passes through the core (each pass has its own KV cache / conv state) */
+    C_INK_GATE_RANK,                   /* width of the loop controllers */
+    C_INK_BLOCK,                       /* attention-residual block size (layers) */
+    C_INK_SWA,                         /* sliding window of the local attention layers */
+    C_INK_NREL, C_INK_EXTENT,          /* learned relative-position bias: values per head, distances covered */
+    C_INK_LOG_FLOOR,                   /* position scaling of global attention: 1 + alpha*log(max(1, (pos+1)/floor)) */
     C_COUNT
 };
-enum { FAMILY_QWEN4 = 0, FAMILY_QWEN35 = 1, FAMILY_MINICPM5 = 2 };
+enum { FAMILY_QWEN4 = 0, FAMILY_QWEN35 = 1, FAMILY_MINICPM5 = 2, FAMILY_INKLING2 = 3 };
 
 typedef struct Model Model;
 

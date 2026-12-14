@@ -1,0 +1,36 @@
+name: Something is wrong
+description: A crash, a wrong or strange answer, or an error message.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: vkllm version
+      placeholder: v1.7.2
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: The command you ran and its full output
+      description: Including the lines vkllm prints at start (model, file, gpu).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: dryrun
+    attributes:
+      label: "Your PC: output of  vkllm --dry-run -m MODEL.vklm"
+      render: text
+  - type: textarea
+    id: gpucheck
+    attributes:
+      label: "If a GPU is involved: output of  vkllm --gpu-check -m MODEL.vklm"
+      render: text

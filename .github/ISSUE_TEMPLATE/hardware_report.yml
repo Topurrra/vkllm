@@ -1,0 +1,47 @@
+name: Speed or GPU report
+description: How vkllm runs on your PC (any GPU, or CPU only). Numbers from GPUs we cannot test help the most.
+title: "[report] <GPU or CPU>, <model>"
+labels: ["hardware report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you! Three commands, run from the folder with your model. Paste their output below; it takes about two minutes.
+        Nothing here contains personal data, but have a quick look before you send it.
+  - type: input
+    id: version
+    attributes:
+      label: vkllm version
+      description: The release you downloaded (e.g. v1.7.2) or the git commit.
+      placeholder: v1.7.2
+    validations:
+      required: true
+  - type: textarea
+    id: dryrun
+    attributes:
+      label: 1. What --auto picks
+      description: "Run: vkllm --dry-run -m MODEL.vklm"
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: gpucheck
+    attributes:
+      label: 2. GPU check (skip if you have no GPU)
+      description: "Run: vkllm --gpu-check -m MODEL.vklm"
+      render: text
+  - type: textarea
+    id: profile
+    attributes:
+      label: 3. Speed
+      description: |
+        Run: vkllm --auto --profile --temp 0 -m MODEL.vklm -p "Explain how a bicycle works in five sentences."
+        Paste the last lines (they start with [prompt: ... and time spent:).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Settings you changed, a wrong answer, a crash message, or the speed you expected.

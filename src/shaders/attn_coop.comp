@@ -1,0 +1,240 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+// Causal attention for prompt chunks on the tensor cores (VK_KHR_cooperative_matrix, 16x16x16, fp16 in, fp32 accumulate),
+// flash-attention-2 style. One workgroup = 4 subgroups of 32 lanes = BR (16) rows that read the same kv head: hpw query heads
+// of one GQA group times tpw consecutive tokens (row r = head r % hpw, token t0 + r / hpw), as in attn_tile.comp.
+// Per tile of BC (64) positions: the key rows are decoded (f16 / q8 / q4) to fp16 into shared memory in chunks of up to DC
+// (128) dimensions; S = Q K^T with fp32 sums (Q in fp16, kept in shared memory for hd <= 256, loaded per chunk for hd 512),
+// subgroup s computing positions s * 16 (RB = 1). S goes through shared memory to the threads (8 per row) for the online
+// softmax in fp32: scale, causal mask, sliding window (per row, so rows of different tokens may share a workgroup), running
+// max and sum; P = exp(S - max) is rounded to fp16, the running sum adds the rounded values. O (fp32, in registers; subgroup
+// s holds dims s * dc / 4 .. of every chunk) is multiplied by the per-row correction element by element; the row of each
+// accumulator element is found once by loading a matrix of row indices (elements of one coopmat type map to lanes the same
+// way). Then the value rows are decoded like the keys and O += P V. At the end O / sum, the output gate and the store.
+// NOT bit-identical to attn.comp / attn_tile.comp: Q, K and V (q8 / q4: decoded values), and P are rounded to fp16, and the
+// sums run in tensor-core order. Logits move by about the f16 kv-cache rounding; greedy output may diverge on long prompts.
+// Needs hd = 64, 128, 256 or 512, rows of whole words, subgroups of 32, no sparse selection (the host uses attn_tile.comp
+// when Qwen4's indexer is active). The replay position buffer (dyn) is honoured like in attn.comp.
+// Accumulator arrays are only indexed in [[unroll]]ed loops (indexed by a loop variable they went to local memory, see mm_coopw).
+// Measured on an RTX 4060 (Qwen3.5-4B, 2K prompt, 128-row chunks): RB 1 beats RB 2 (6.4 ms per step: half the workgroups),
+// DC 128 beats DC 256 (7.0 ms, 49 KB of shared memory: fewer workgroups per SM) and DC 64 (6.5 ms); reading the cache rows
+// 8 values per thread and step instead of 4 halved the time.
+// Dispatch: x = nkv * (heads per group / hpw), y = ceil(T / tpw); hpw * tpw <= BR.
+#define RB 1           // blocks of 16 rows per workgroup (1 or 2; attention() in gpu_vk.c must use 16 * RB rows)
+#define BR (16 * RB)   // rows per workgroup
+#define BC 64          // positions per tile
+#define NT 128         // threads: 4 subgroups
+#define TPR (NT / BR)  // softmax threads per row
+#define SPT (BC / TPR) // positions per softmax thread
+#define HQ 256         // largest hd whose Q stays in shared memory
+#define HMAX 512       // largest hd
+#define DC 128         // largest chunk of dimensions decoded at once
+#define NCM (HMAX / DC)     // most chunks of dimensions
+#define NPM (DC * RB / 64)  // most O tiles per subgroup and chunk
+#define LQ (HQ + 8)    // row strides in halves / floats (padding against bank conflicts; rows stay 16-byte aligned)
+#define LK (DC + 8)
+#define LS (BC + 4)
+#define LP (BC + 8)
+layout(local_size_x = NT) in;
+layout(push_constant) uniform P {
+    uvec2 q, kc, vc, qp, ao, fl;
+    int nh, nkv, hd, slot0, sparse, ratio, gb, maxg;
+    int kvt, rowb;   // cache rows: 0 = f16, 1 = q8, 2 = q4, bytes per row (a multiple of 4 here)
+    int gate;
+    float smul;
+    int window;
+    int hpw, tpw, T; // heads and tokens per workgroup, rows of the chunk
+    int pad;
+    uvec2 dyn;
+} p;
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+int slot0() { bool d = p.dyn != uvec2(0); int v = I32(d ? p.dyn : p.q).v[0]; return d ? v : p.slot0; }
+shared f16vec4 Qs[BR * LQ / 4];   // [row][dim]
+shared f16vec4 Ks[BC * LK / 4];   // [position][dim of the chunk]: keys, then values
+shared float Ss[BR * LS];         // [row][position]: scores; also row indices and the output staging
+shared f16vec4 Ps[BR * LP / 4];   // [row][position]: probabilities
+shared float cs[BR], rl[BR];      // per-row correction of this tile, final sums
+// decode dims d0 .. d0 + dc of the cache rows of positions j0 .. j0 + BC - 1 (zeros after last) to fp16 into Ks
+// (8 values per thread and step; v16: the cache rows can be read as uvec4)
+void load_kv(U32 c, UV4 c4, bool v16, int j0, int last, int kvh, int rw, int d0, int dc) {
+    int l8 = findLSB(dc >> 3), n = BC << l8, nb = p.hd >> 5;
+    for (int i = int(gl_LocalInvocationID.x); i < n; i += NT) {
+        int r = i >> l8, v = i & ((1 << l8) - 1), d = d0 + v * 8, j = j0 + r;
+        f16vec4 x0 = f16vec4(0.0), x1 = f16vec4(0.0);
+        if (j <= last) {
+            uint base = uint(j * p.nkv + kvh) * uint(rw);
+            if (p.kvt == 0) {
+                uint o = base + uint(d >> 1);
+                uvec4 w = v16 ? c4.v[o >> 2] : uvec4(c.v[o], c.v[o + 1u], c.v[o + 2u], c.v[o + 3u]);
+                x0 = f16vec4(unpackFloat2x16(w.x), unpackFloat2x16(w.y));
+                x1 = f16vec4(unpackFloat2x16(w.z), unpackFloat2x16(w.w));
+            } else if (p.kvt == 1) {
+                int b = d >> 5;
+                vec2 sc = unpackHalf2x16(c.v[base + uint(b >> 1)]);
+                float s = (b & 1) != 0 ? sc.y : sc.x;
+                uint o = base + uint(nb >> 1) + uint(d >> 2);
+                int w = int(c.v[o]), w2 = int(c.v[o + 1u]);
+                x0 = f16vec4(s * vec4(bitfieldExtract(w, 0, 8), bitfieldExtract(w, 8, 8), bitfieldExtract(w, 16, 8), bitfieldExtract(w, 24, 8)));
+                x1 = f16vec4(s * vec4(bitfieldExtract(w2, 0, 8), bitfieldExtract(w2, 8, 8), bitfieldExtract(w2, 16, 8), bitfieldExtract(w2, 24, 8)));
+            } else {
+                int b = d >> 5, k = d & 31;
+                vec2 dm = unpackHalf2x16(c.v[base + uint(b)]);
+                uint o = base + uint(nb + b * 4 + ((k & 15) >> 2)), sh = k >= 16 ? 4u : 0u;
+                uint w = c.v[o] >> sh, w2 = c.v[o + 1u] >> sh;
+                x0 = f16vec4(vec4(float(w & 15u), float((w >> 8) & 15u), float((w >> 16) & 15u), float((w >> 24) & 15u)) * dm.x + dm.y);
+                x1 = f16vec4(vec4(float(w2 & 15u), float((w2 >> 8) & 15u), float((w2 >> 16) & 15u), float((w2 >> 24) & 15u)) * dm.x + dm.y);
+            }
+        }
+        int so = (r * LK + v * 8) >> 2;
+        Ks[so] = x0;
+        Ks[so + 1] = x1;
+    }
+}
+// q of the workgroup's rows, dims d0 .. d0 + nd, to fp16 into Qs (columns 0 .. nd; zeros for rows past nrow)
+void load_q(int kvh, int hb, int t0, int nrow, int d0, int nd) {
+    F32 Q = F32(p.q);
+    int g = p.nh / p.nkv, n4 = nd >> 2;
+    for (int i = int(gl_LocalInvocationID.x); i < BR * n4; i += NT) {
+        int r = i / n4, d4 = i - r * n4;
+        vec4 v = vec4(0.0);
+        if (r < nrow) {
+            int h = kvh * g + hb * p.hpw + r % p.hpw, t = t0 + r / p.hpw, o = (t * p.nh + h) * p.hd + d0 + d4 * 4;
+            v = vec4(Q.v[o], Q.v[o + 1], Q.v[o + 2], Q.v[o + 3]);
+        }
+        Qs[(r * LQ + d4 * 4) >> 2] = f16vec4(v);
+    }
+}
+void main() {
+    int tid = int(gl_LocalInvocationID.x), lane = tid & 31, sg = tid >> 5;
+    int g = p.nh / p.nkv, nhb = g / p.hpw;
+    int kvh = int(gl_WorkGroupID.x) / nhb, hb = int(gl_WorkGroupID.x) - kvh * nhb;
+    int t0 = int(gl_WorkGroupID.y) * p.tpw;
+    int nrow = p.hpw * min(p.tpw, p.T - t0);
+    int hd = p.hd, s0 = slot0();
+    int last = s0 + t0 + (nrow - 1) / p.hpw;    // the last row's position: the tiles end there
+    int lo = p.window > 0 ? max(0, s0 + t0 - p.window + 1) : 0;   // the first row's first position
+    int dc = min(hd, DC), nch = hd / dc, npc = dc * RB / 64;   // chunks of dimensions; O tiles per subgroup and chunk
+    int rb = (sg % RB) * 16, pb = (sg / RB) * 16 * RB, db = (sg / RB) * (dc * RB / 4);
+    bool qres = hd <= HQ;   // Q stays in shared memory; hd 512: chunk c of Q is loaded with chunk c of the keys
+    if (qres) load_q(kvh, hb, t0, nrow, 0, hd);
+    for (int i = tid; i < 256; i += NT) Ss[(i >> 4) * LS + (i & 15)] = float(i >> 4);
+    barrier();
+    ACC ridx;   // element e of every accumulator of this lane lies in row ridx[e] of its tile
+    coopMatLoad(ridx, Ss, 0, LS, gl_CooperativeMatrixLayoutRowMajor);
+    // softmax: thread = row sr, positions sq * SPT ..
+    int sr = tid / TPR, sq = tid % TPR;
+    bool act = sr < nrow;
+    int pos = s0 + t0 + sr / p.hpw, plo = p.window > 0 ? max(0, pos - p.window + 1) : 0;
+    float m = -1e30, l = 0.0;
+    float scale = inversesqrt(float(hd)) * p.smul;
+    U32 KC = U32(p.kc), VC = U32(p.vc);
+    UV4 KC4 = UV4(p.kc), VC4 = UV4(p.vc);
+    int rw = p.rowb >> 2;
+    bool k16 = (p.kc.x & 15u) == 0u && (rw & 3) == 0, v16 = (p.vc.x & 15u) == 0u && (rw & 3) == 0;
+    ACC O[NCM * NPM];   // [chunk * NPM + n]: rows rb.., dims chunk * dc + db + n * 16..
+    [[unroll]] for (int i = 0; i < NCM * NPM; i++) O[i] = ACC(0.0);
+    for (int j0 = lo; j0 <= last; j0 += BC) {
+        ACC S[RB];
+        [[unroll]] for (int n = 0; n < RB; n++) S[n] = ACC(0.0);
+        [[unroll]] for (int c = 0; c < NCM; c++) {
+            if (c < nch) {
+                barrier();                      // Ks is no longer read
+                load_kv(KC, KC4, k16, j0, last, kvh, rw, c * dc, dc);
+                if (!qres) load_q(kvh, hb, t0, nrow, c * dc, dc);
+                barrier();
+                int qc = qres ? c * dc : 0;
+                for (int kk = 0; kk < (dc >> 4); kk++) {
+                    MA A;
+                    coopMatLoad(A, Qs, (rb * LQ + qc + kk * 16) >> 2, LQ / 4, gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (int n = 0; n < RB; n++) {
+                        MB B;
+                        coopMatLoad(B, Ks, ((pb + n * 16) * LK + kk * 16) >> 2, LK / 4, gl_CooperativeMatrixLayoutColumnMajor);
+                        S[n] = coopMatMulAdd(A, B, S[n]);
+                    }
+                }
+            }
+        }
+        [[unroll]] for (int n = 0; n < RB; n++) coopMatStore(S[n], Ss, rb * LS + pb + n * 16, LS, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        {   // online softmax of row sr, positions sq * SPT .. + SPT - 1
+            float sv[SPT];
+            float mx = -1e30;
+            [[unroll]] for (int k = 0; k < SPT; k++) {
+                int j = j0 + sq * SPT + k;
+                bool ok = act && j >= plo && j <= pos;
+                sv[k] = ok ? Ss[sr * LS + sq * SPT + k] * scale : -1e30;
+                mx = max(mx, sv[k]);
+            }
+            [[unroll]] for (int x = 1; x < TPR; x <<= 1) mx = max(mx, subgroupShuffleXor(mx, x));
+            float cr = 1.0;
+            f16vec4 ph[SPT / 4];
+            [[unroll]] for (int k = 0; k < SPT / 4; k++) ph[k] = f16vec4(0.0);
+            if (mx > -1e29) {
+                float mn = max(m, mx), sum = 0.0;
+                cr = exp(m - mn);
+                m = mn;
+                [[unroll]] for (int k = 0; k < SPT; k++) {
+                    float16_t e = float16_t(sv[k] > -1e29 ? exp(sv[k] - mn) : 0.0);
+                    ph[k >> 2][k & 3] = e;
+                    sum += float(e);
+                }
+                l = l * cr + sum;
+            }
+            [[unroll]] for (int k = 0; k < SPT / 4; k++) Ps[(sr * LP + sq * SPT + k * 4) >> 2] = ph[k];
+            if (sq == 0) cs[sr] = cr;
+        }
+        barrier();
+        [[unroll]] for (int e = 0; e < ridx.length(); e++) {   // O *= correction of its row
+            float cv = cs[rb + int(ridx[e])];
+            [[unroll]] for (int i = 0; i < NCM * NPM; i++)
+                if (i / NPM < nch && i % NPM < npc) O[i][e] *= cv;
+        }
+        [[unroll]] for (int c = 0; c < NCM; c++) {
+            if (c < nch) {
+                barrier();
+                load_kv(VC, VC4, v16, j0, last, kvh, rw, c * dc, dc);
+                barrier();
+                [[unroll]] for (int kk = 0; kk < BC / 16; kk++) {
+                    MA A;
+                    coopMatLoad(A, Ps, (rb * LP + kk * 16) >> 2, LP / 4, gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (int n = 0; n < NPM; n++) {
+                        if (n < npc) {
+                            MB B;
+                            coopMatLoad(B, Ks, (kk * 16 * LK + db + n * 16) >> 2, LK / 4, gl_CooperativeMatrixLayoutRowMajor);
+                            O[c * NPM + n] = coopMatMulAdd(A, B, O[c * NPM + n]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    [[unroll]] for (int x = 1; x < TPR; x <<= 1) l += subgroupShuffleXor(l, x);
+    if (sq == 0) rl[sr] = l;
+    barrier();
+    F32 QP = F32(p.qp), AO = F32(p.ao);
+    [[unroll]] for (int i = 0; i < NCM * NPM; i++) {
+        if (i / NPM < nch && i % NPM < npc) {
+            coopMatStore(O[i], Ss, sg * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+            for (int e = 0; e < 8; e++) {
+                int idx = lane + 32 * e, r = rb + (idx >> 4);
+                if (r < nrow) {
+                    int d = (i / NPM) * dc + db + (i % NPM) * 16 + (idx & 15);
+                    int h = kvh * g + hb * p.hpw + r % p.hpw, t = t0 + r / p.hpw;
+                    float o = Ss[sg * 256 + idx] / rl[r];
+                    if (p.gate != 0) o *= sigmoid(QP.v[(t * p.nh + h) * hd * 2 + hd + d]);
+                    AO.v[(t * p.nh + h) * hd + d] = o;
+                }
+            }
+            barrier();
+        }
+    }
+}

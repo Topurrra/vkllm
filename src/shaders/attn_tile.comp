@@ -1,0 +1,225 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+// Causal attention for prompt chunks (many rows): attn.comp mode 0 for NR rows (query head, token) per workgroup that
+// read the same kv head: hpw query heads of one GQA group times tpw consecutive tokens. Every row gets exactly attn.comp's
+// arithmetic in the same order (64-position tiles from the same start, the same score / max / exp / sum / accumulation
+// order, the same key / value decoding); what changes is who computes it: the key and value rows of a tile are copied
+// from the cache into shared memory once for all rows, a thread computes the scores of one position for two rows and
+// accumulates two value dimensions for up to 8 rows, so each shared-memory read feeds several rows.
+// Rows of one workgroup must share the first position: the host sets tpw = 1 when a sliding window can cut positions.
+// Needs hd = 64, 128, 256 or 512 and rows of whole words. The replay position buffer (dyn) is honoured like in attn.comp.
+#define NR 8          // rows per workgroup
+#define NT 256        // threads: 4 groups of 64 positions x 2 rows for the scores
+#define QMAX 2048     // floats of q in shared memory: the host keeps hpw * tpw * hd <= QMAX
+#define KVW 8448      // words of the key / value tile (rows padded to an odd word stride against bank conflicts)
+layout(local_size_x = NT) in;
+layout(push_constant) uniform P {
+    uvec2 q, kc, vc, qp, ao, fl;
+    int nh, nkv, hd, slot0, sparse, ratio, gb, maxg;
+    int kvt, rowb;   // cache rows: 0 = f16, 1 = q8, 2 = q4, bytes per row (a multiple of 4 here)
+    int gate;
+    float smul;
+    int window;
+    int hpw, tpw, T; // heads and tokens per workgroup, rows of the chunk
+    int pad;
+    uvec2 dyn;
+} p;
+int slot0() { bool d = p.dyn != uvec2(0); int v = I32(d ? p.dyn : p.q).v[0]; return d ? v : p.slot0; }
+shared vec2 qv[QMAX / 2];   // row r's q at r * hd / 2
+shared uint kv[KVW];
+shared float sp[NR * 64];   // scores of the tile, then exp(score - max) in place
+shared float red[NR * 32];
+shared float rm[NR], rl[NR];
+float kv_h(uint off) { vec2 v = unpackHalf2x16(kv[off >> 2]); return (off & 2u) != 0u ? v.y : v.x; }
+uint kv_b(uint off) { return bitfieldExtract(kv[off >> 2], int(off & 3u) * 8, 8); }
+float qf(uint i) { vec2 v = qv[i >> 1]; return (i & 1u) != 0u ? v.y : v.x; }
+// attn.comp's kv_dot for two rows (q at float offsets qa, qb) and the key row at byte offset ro of kv
+vec2 kv_dot2(uint qa, uint qb, uint ro, int hd) {
+    float s = 0.0, s2 = 0.0;
+    int nb = hd / 32;
+    if (p.kvt == 0) {
+        for (int i = 0; i < hd / 2; i++) {
+            vec2 k = unpackHalf2x16(kv[(ro >> 2) + uint(i)]), a = qv[(qa >> 1) + uint(i)], b = qv[(qb >> 1) + uint(i)];
+            s += a.x * k.x + a.y * k.y;
+            s2 += b.x * k.x + b.y * k.y;
+        }
+    } else if (p.kvt == 1) {
+        uint wd = (ro + uint(nb * 2)) >> 2;
+        for (int b = 0; b < nb; b++) {
+            float t = 0.0, t2 = 0.0;
+            for (int w = 0; w < 8; w++) {
+                int u = int(kv[wd + uint(b * 8 + w)]), o = b * 32 + w * 4;
+                float k0 = float(bitfieldExtract(u, 0, 8)), k1 = float(bitfieldExtract(u, 8, 8)), k2 = float(bitfieldExtract(u, 16, 8)), k3 = float(bitfieldExtract(u, 24, 8));
+                vec2 a0 = qv[(qa + uint(o)) >> 1], a1 = qv[(qa + uint(o) + 2u) >> 1], b0 = qv[(qb + uint(o)) >> 1], b1 = qv[(qb + uint(o) + 2u) >> 1];
+                t += a0.x * k0 + a0.y * k1 + a1.x * k2 + a1.y * k3;
+                t2 += b0.x * k0 + b0.y * k1 + b1.x * k2 + b1.y * k3;
+            }
+            float d = kv_h(ro + uint(b * 2));
+            s += d * t;
+            s2 += d * t2;
+        }
+    } else {
+        uint wd = (ro >> 2) + uint(nb);
+        for (int b = 0; b < nb; b++) {
+            vec2 dm = unpackHalf2x16(kv[(ro >> 2) + uint(b)]);
+            float sq = 0.0, sx = 0.0, sq2 = 0.0, sx2 = 0.0;
+            for (int w = 0; w < 4; w++) {
+                uint u = kv[wd + uint(b * 4 + w)];
+                for (int k = 0; k < 4; k++) {
+                    uint by = (u >> (8 * k)) & 255u;
+                    float lo = float(by & 15u), hi = float(by >> 4);
+                    uint o = uint(b * 32 + w * 4 + k);
+                    float ql = qf(qa + o), qh = qf(qa + o + 16u), ql2 = qf(qb + o), qh2 = qf(qb + o + 16u);
+                    sq += ql * lo + qh * hi;
+                    sx += ql + qh;
+                    sq2 += ql2 * lo + qh2 * hi;
+                    sx2 += ql2 + qh2;
+                }
+            }
+            s += dm.x * sq + dm.y * sx;
+            s2 += dm.x * sq2 + dm.y * sx2;
+        }
+    }
+    return vec2(s, s2);
+}
+// attn.comp's kv_val: element d of the value row at byte offset ro of kv
+float kv_val(uint ro, int hd, int d) {
+    int nb = hd / 32, b = d >> 5;
+    if (p.kvt == 0) return kv_h(ro + uint(2 * d));
+    if (p.kvt == 1) return kv_h(ro + uint(2 * b)) * float(bitfieldExtract(int(kv_b(ro + uint(nb * 2 + d))), 0, 8) << 24 >> 24);
+    vec2 dm = unpackHalf2x16(kv[(ro >> 2) + uint(b)]);
+    uint by = kv_b(ro + uint(nb * 4 + b * 16 + (d & 15)));
+    return float((d & 16) != 0 ? by >> 4 : by & 15u) * dm.x + dm.y;
+}
+// copy cache rows (positions j0 + i, i < np, kv head kvh) to kv with word stride st
+void load_tile(U32 c, int j0, int np, int kvh, int rw, int st) {
+    int n = np * rw;
+    for (int i = int(gl_LocalInvocationID.x); i < n; i += NT) {
+        int r = i / rw, w = i - r * rw;
+        kv[r * st + w] = c.v[uint((j0 + r) * p.nkv + kvh) * uint(rw) + uint(w)];
+    }
+}
+void main() {
+    int tid = int(gl_LocalInvocationID.x);
+    int g = p.nh / p.nkv, nhb = g / p.hpw;
+    int kvh = int(gl_WorkGroupID.x) / nhb, hb = int(gl_WorkGroupID.x) - kvh * nhb;
+    int t0 = int(gl_WorkGroupID.y) * p.tpw;
+    int nrow = p.hpw * min(p.tpw, p.T - t0);   // rows of this workgroup (the last one may have fewer tokens)
+    int hd = p.hd, s0 = slot0();
+    int last = s0 + t0 + (nrow - 1) / p.hpw;    // the last row's position: the tiles end there
+    int lo = 0;
+    if (p.window > 0) lo = max(0, s0 + t0 - p.window + 1);   // the same for every row (tpw = 1 when it can be > 0)
+    // row r: head kvh * g + hb * hpw + r % hpw, token t0 + r / hpw, position s0 + token
+    for (int i = tid; i < nrow * hd; i += NT) {
+        int r = i / hd, h = kvh * g + hb * p.hpw + r % p.hpw, t = t0 + r / p.hpw;
+        float v = F32(p.q).v[(t * p.nh + h) * hd + i - r * hd];
+        if ((i & 1) == 0) qv[i >> 1].x = v; else qv[i >> 1].y = v;
+    }
+    if (tid < NR) { rm[tid] = -1e30; rl[tid] = 0.0; }
+    // scores: position ps of the tile for rows ra, ra + 1
+    int ps = tid & 63, ra = (tid >> 6) * 2;
+    bool acta = ra < nrow, actb = ra + 1 < nrow;
+    int ta = t0 + ra / p.hpw, tb = t0 + (ra + 1) / p.hpw, posa = s0 + ta, posb = s0 + tb;
+    int cga = (posa + 1) / p.ratio, cgb = (posb + 1) / p.ratio;
+    bool spa = p.sparse != 0 && cga > p.gb, spb = p.sparse != 0 && cgb > p.gb;
+    // values: dimension pair dp for rows r0 + rs * k, k < RPT
+    int npair = hd / 2, rs = NT / npair, dp = tid % npair, r0 = tid / npair;
+    float l = 0.0;                              // thread r < NR: row r's softmax sum
+    U32 KC = U32(p.kc), VC = U32(p.vc);
+    int rw = p.rowb >> 2, st = rw | 1;
+    int np = 64;                                // positions per copied part of a tile
+    while (np * st > KVW) np >>= 1;
+    float scale = inversesqrt(float(hd)) * p.smul;
+    float acc[NR][2];
+    [[unroll]] for (int k = 0; k < NR; k++) { acc[k][0] = 0.0; acc[k][1] = 0.0; }
+    for (int j0 = lo; j0 <= last; j0 += 64) {
+        int j = j0 + ps;
+        bool oka = acta && j <= posa, okb = actb && j <= posb;
+        if (oka && spa && j < cga * p.ratio) oka = I32(p.fl).v[ta * p.maxg + j / p.ratio] != 0;
+        if (okb && spb && j < cgb * p.ratio) okb = I32(p.fl).v[tb * p.maxg + j / p.ratio] != 0;
+        vec2 s = vec2(-1e30);
+        for (int b0 = 0; b0 < 64 && j0 + b0 <= last; b0 += np) {
+            barrier();                          // the previous part / tile is no longer read
+            load_tile(KC, j0 + b0, min(np, last + 1 - j0 - b0), kvh, rw, st);
+            barrier();
+            if ((oka || okb) && ps >= b0 && ps < b0 + np) {
+                vec2 d = kv_dot2(uint(ra * hd), uint((ra + 1) * hd), uint((ps - b0) * st) * 4u, hd);
+                if (oka) s.x = d.x * scale;
+                if (okb) s.y = d.y * scale;
+            }
+        }
+        sp[ra * 64 + ps] = s.x;
+        sp[(ra + 1) * 64 + ps] = s.y;
+        barrier();
+        {   // the maximum of every row (8 rows x 32 threads)
+            int r = tid >> 5, i = tid & 31;
+            red[tid] = max(sp[r * 64 + i], sp[r * 64 + i + 32]);
+            barrier();
+            for (int sr = 16; sr > 0; sr >>= 1) { if (i < sr) red[tid] = max(red[tid], red[tid + sr]); barrier(); }
+        }
+        bool any = false;
+        for (int i = 0; i < NR; i++) any = any || red[i * 32] > -1e29;
+        if (!any) continue;                     // no row uses this tile (uniform)
+        // rows whose tile has an allowed position (attn.comp skips the others): exp(score - new max)
+        float mta = red[ra * 32], mtb = red[(ra + 1) * 32];
+        if (acta && mta > -1e29) sp[ra * 64 + ps] = exp(s.x - max(rm[ra], mta));
+        if (actb && mtb > -1e29) sp[(ra + 1) * 64 + ps] = exp(s.y - max(rm[ra + 1], mtb));
+        float corr[NR];
+        bool run[NR];
+        [[unroll]] for (int k = 0; k < NR; k++) {
+            int r = r0 + rs * k;
+            run[k] = false; corr[k] = 1.0;
+            if (k * rs < NR && r < nrow) {
+                float mt = red[r * 32];
+                run[k] = mt > -1e29;
+                corr[k] = exp(rm[r] - max(rm[r], mt));
+            }
+        }
+        barrier();                              // sp holds the exps; rm is read
+        if (tid < nrow) {                       // the softmax state of row tid
+            float mt = red[tid * 32];
+            if (mt > -1e29) {
+                float mn = max(rm[tid], mt), c = exp(rm[tid] - mn), sum = 0.0;
+                for (int k = 0; k < 64; k++) sum += sp[tid * 64 + k];
+                l = l * c + sum;
+                rm[tid] = mn;                   // read again only after the next tile's barriers
+            }
+        }
+        [[unroll]] for (int k = 0; k < NR; k++)
+            if (run[k]) { acc[k][0] *= corr[k]; acc[k][1] *= corr[k]; }
+        int nj = min(64, last + 1 - j0);
+        for (int b0 = 0; b0 < 64 && j0 + b0 <= last; b0 += np) {
+            barrier();
+            load_tile(VC, j0 + b0, min(np, last + 1 - j0 - b0), kvh, rw, st);
+            barrier();
+            int ke = min(nj, b0 + np);
+            for (int k = b0; k < ke; k++) {
+                uint ro = uint((k - b0) * st) * 4u;
+                float v0 = kv_val(ro, hd, 2 * dp), v1 = kv_val(ro, hd, 2 * dp + 1);
+                [[unroll]] for (int q = 0; q < NR; q++) {
+                    if (!run[q]) continue;
+                    float pk = sp[(r0 + rs * q) * 64 + k];
+                    if (pk == 0.0) continue;
+                    acc[q][0] += pk * v0;
+                    acc[q][1] += pk * v1;
+                }
+            }
+        }
+    }
+    if (tid < nrow) rl[tid] = l;
+    barrier();
+    F32 QP = F32(p.qp), AO = F32(p.ao);
+    [[unroll]] for (int k = 0; k < NR; k++) {
+        int r = r0 + rs * k;
+        if (k * rs >= NR || r >= nrow) continue;
+        int h = kvh * g + hb * p.hpw + r % p.hpw, t = t0 + r / p.hpw;
+        [[unroll]] for (int e = 0; e < 2; e++) {
+            int d = 2 * dp + e;
+            float o = acc[k][e] / rl[r];
+            if (p.gate != 0) o *= sigmoid(QP.v[(t * p.nh + h) * hd * 2 + hd + d]);
+            AO.v[(t * p.nh + h) * hd + d] = o;
+        }
+    }
+}

@@ -1,0 +1,111 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+// Gated DeltaNet recurrence for one value head (one workgroup), the same arithmetic as delta.comp in the same order
+// (not bit-identical all the same: NVIDIA's compiler rounds delta.comp's rolled dk loops differently from unrolled
+// ones, even delta.comp itself with [[unroll]]; the difference is at rounding level), but the dk x dv state lives
+// in registers: thread j owns value column j (dk = 128 floats) for the whole call, so the state is read from and written to global memory once per call instead of 3x per token.
+// Tokens go in blocks of TB: (A) q / k / v of the block into shared memory, the q / k L2 norms of all its tokens
+// as the same 128-wide tree sums as delta.comp; (B) every thread runs its column through the block's tokens with no
+// barrier; (C) the output RMS norms of the block's tokens (same tree), gate, store.
+// Needs dk == dv == 128 (the host falls back to delta.comp otherwise). Every loop over st[] is [[unroll]], else the
+// array goes to local memory.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 qkv, ba, z, core, S, snap, alog, dtb, gnorm;
+    int nk, nv, dk, dv, T, snap_n, sig;
+    float eps;
+} p;
+#define DK 128
+#define TB 16
+shared vec4 qs[TB][DK / 4], ks[TB][DK / 4];
+shared float vs[TB][128], ra[TB][128], rb[TB][128];   // ra / rb: tree sums of q / k, then ra = outputs, rb = their squares
+shared float nq[TB], nkk[TB], dec[TB], bet[TB], inv[TB];
+void tree(int nb, int tid, bool two) {   // ra[t][0] (and rb[t][0]) = delta.comp's block_sum order over 128 partial sums
+    for (int s = 64; s > 0; s >>= 1) {
+        for (int x = tid; x < nb * s; x += 128) {
+            int t = x / s, i = x - t * s;
+            if (two) ra[t][i] += ra[t][i + s];
+            rb[t][i] += rb[t][i + s];
+        }
+        barrier();
+    }
+}
+void main() {
+    int h = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
+    int dk = DK, dv = 128, KD = p.nk * dk, VD = p.nv * dv, CD = 2 * KD + VD, kh = h / (p.nv / p.nk);
+    F32 Q = F32(p.qkv), BA = F32(p.ba), Z = F32(p.z), O = F32(p.core), S = F32(p.S);
+    uint ssz = uint(dk * dv), sbase = uint(h) * ssz;
+    float A = exp(F32(p.alog).v[h]), dtb = F32(p.dtb).v[h];
+    float st[DK];
+    [[unroll]] for (int i = 0; i < DK; i++) st[i] = S.v[sbase + uint(i * dv + tid)];
+    for (int t0 = 0; t0 < p.T; t0 += TB) {
+        int nb = min(TB, p.T - t0);
+        // (A) q, k, v of the block; q / k sums of squares (dk == 128: one element per partial sum, as in delta.comp)
+        for (int x = tid; x < nb * 128; x += 128) {
+            int t = x >> 7, i = x & 127, r = (t0 + t) * CD;
+            float a = Q.v[r + kh * dk + i], b = Q.v[r + KD + kh * dk + i];
+            float sq = 0.0, sk = 0.0;
+            sq += a * a; sk += b * b;
+            qs[t][i >> 2][i & 3] = a; ks[t][i >> 2][i & 3] = b;
+            ra[t][i] = sq; rb[t][i] = sk;
+            vs[t][i] = Q.v[r + 2 * KD + h * dv + i];
+        }
+        barrier();
+        tree(nb, tid, true);
+        if (tid < nb) {
+            int t = t0 + tid;
+            nq[tid] = inversesqrt(ra[tid][0] + 1e-6) * inversesqrt(float(p.dk));   // p.dk, not the constant: a folded rsqrt rounds differently
+            nkk[tid] = inversesqrt(rb[tid][0] + 1e-6);
+            dec[tid] = exp(-A * softplus(BA.v[t * 2 * p.nv + p.nv + h] + dtb));
+            bet[tid] = sigmoid(BA.v[t * 2 * p.nv + h]);
+        }
+        barrier();
+        for (int x = tid; x < nb * 128; x += 128) {
+            int t = x >> 7, i = x & 127;
+            qs[t][i >> 2][i & 3] *= nq[t];
+            ks[t][i >> 2][i & 3] *= nkk[t];
+        }
+        barrier();
+        // (B) column tid through the block's tokens
+        for (int t = 0; t < nb; t++) {
+            float decay = dec[t], beta = bet[t];
+            float kv = 0.0;
+            [[unroll]] for (int i4 = 0; i4 < DK / 4; i4++) {
+                vec4 k4 = ks[t][i4];
+                kv += st[4 * i4] * k4.x; kv += st[4 * i4 + 1] * k4.y; kv += st[4 * i4 + 2] * k4.z; kv += st[4 * i4 + 3] * k4.w;
+            }
+            float delta = beta * (vs[t][tid] - decay * kv);
+            float acc = 0.0;
+            [[unroll]] for (int i4 = 0; i4 < DK / 4; i4++) {
+                vec4 k4 = ks[t][i4], q4 = qs[t][i4];
+                [[unroll]] for (int c = 0; c < 4; c++) {
+                    float s = decay * st[4 * i4 + c] + k4[c] * delta;
+                    st[4 * i4 + c] = s;
+                    acc += q4[c] * s;
+                }
+            }
+            if (t0 + t < p.snap_n) {
+                uint sb = uint((t0 + t) * p.nv) * ssz + sbase + uint(tid);
+                [[unroll]] for (int i = 0; i < DK; i++) F32(p.snap).v[sb + uint(i * dv)] = st[i];
+            }
+            ra[t][tid] = acc;
+            float o1 = 0.0;
+            rb[t][tid] = acc * acc + o1 * o1;
+        }
+        barrier();
+        // (C) output RMS norm over dv, gate, store
+        tree(nb, tid, false);
+        if (tid < nb) inv[tid] = inversesqrt(rb[tid][0] / float(p.dv) + p.eps);
+        barrier();
+        for (int t = 0; t < nb; t++) {
+            int j = tid, r = (t0 + t) * VD + h * dv + j;
+            float zv = Z.v[r];
+            float gate = p.sig != 0 ? sigmoid(zv) : silu(zv);
+            O.v[r] = ra[t][j] * inv[t] * F32(p.gnorm).v[j] * gate;
+        }
+        barrier();
+    }
+    [[unroll]] for (int i = 0; i < DK; i++) S.v[sbase + uint(i * dv + tid)] = st[i];
+}

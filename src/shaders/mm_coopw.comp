@@ -1,0 +1,125 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+// The wide-tile form of mm_coop.comp for long prompts: Y[t][r] = sum_c W[r][c] * X[t][c] on the tensor cores (16x16x16, fp16 in,
+// fp32 out) for Q8 / Q4 / IQ4_NL weights. One workgroup = 4 subgroups of 32 lanes = RW rows x 64 tokens; subgroup s takes RW/4 rows
+// (NA A tiles) and all 64 tokens (4 B tiles). Each step covers KB2 blocks of 32 columns. The shared tiles are double-buffered:
+// while the tensor cores multiply step st, the threads convert step st+1 (loaded into registers one step earlier) into the other
+// buffer and issue the global loads of step st+2, with one barrier per step. Every output is summed exactly as in mm_coop (same
+// fp16 conversions, same k order of 16-deep products), so the two kernels give identical results.
+// The loops over the accumulator array must stay [[unroll]]: indexed by a loop variable, the coopmat array went to local memory
+// and the kernel was 4x slower. Measured on an RTX 4060 at 128-token chunks: RW 64 / KB2 1 is best (RW 128: -25%, fewer workgroups;
+// KB2 2: -35%, more shared memory per workgroup).
+// Dispatch: x = ceil(rows / RW), y = ceil(T / 64). Not for expert mode (idx) or f32 matrices.
+#define RW 64            // rows per workgroup (64 or 128; gpu_vk.c MMCW_ROWS must match)
+#define KB2 1            // blocks of 32 columns per step (1 or 2)
+#define NA (RW / 64)     // A tiles (16 rows) per subgroup
+#define KW (32 * KB2)    // columns per step
+#define LD (KW + 8)      // shared row stride in halves (padding against bank conflicts; rows stay 16-byte aligned)
+#define WSZ (RW * LD / 4)
+#define XSZ (64 * LD / 4)
+#define UPT (RW * 2 * KB2 / 128)   // weight units (16 values of one row) per thread and step
+#define XPT (64 * KW / 4 / 128)    // activation vec4 per thread and step
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 w, sc, x, y, idx, m;
+    int type, rows, cols, T, xs, ys, xdiv, ks;
+} p;
+shared f16vec4 Ws[2 * WSZ];      // [buffer][row][k], 4 halves per element (coopMatLoad offsets and strides count elements)
+shared f16vec4 Xs[2 * XSZ];      // [buffer][token][k]
+shared float Cs[4 * 256];        // [subgroup][token][row], one 16 x 16 tile at a time
+void main() {
+    int tid = int(gl_LocalInvocationID.x), lane = tid & 31, rg = tid >> 5;
+    int rb = int(gl_WorkGroupID.x) * RW, t0 = int(gl_WorkGroupID.y) * 64;
+    F32 X = F32(p.x); V4 X4 = V4(p.x);
+    UV4 W = UV4(p.w); U32 S = U32(p.sc);
+    bool x4 = (p.xs & 3) == 0 && (p.x.x & 15u) == 0u;
+    uint nb = uint(p.cols) / 32u, nst = (nb + uint(KB2) - 1u) / uint(KB2);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[NA * 4];   // [a * 4 + n]: rows a*16.., tokens n*16..
+    [[unroll]] for (int i = 0; i < NA * 4; i++) acc[i] =coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    uvec4 q[UPT];
+    float d[UPT];
+    vec4 xv[XPT];
+    // the global loads of step st into registers; unit u = (row u / (2*KB2), block (u / 2) % KB2, half u & 1)
+#define LOAD(st) { \
+        [[unroll]] for (int i = 0; i < UPT; i++) { \
+            int u = tid + i * 128, r = rb + u / (2 * KB2), hf = u & 1; \
+            uint kb = (st) * uint(KB2) + uint((u >> 1) % KB2); \
+            q[i] = uvec4(0u); d[i] = 0.0; \
+            if (r < p.rows && kb < nb) { \
+                d[i] = f16_at(S, uint(r) * nb + kb); \
+                q[i] = p.type == 1 ? W.v[uint(r) * (uint(p.cols) / 16u) + kb * 2u + uint(hf)] : W.v[uint(r) * nb + kb]; \
+            } \
+        } \
+        [[unroll]] for (int i = 0; i < XPT; i++) { \
+            int v = tid + i * 128, t = v / (KW / 4), j4 = v % (KW / 4); \
+            int c =int(st) * KW + j4 * 4; \
+            if (t0 + t >= p.T || c >= p.cols) xv[i] = vec4(0.0); \
+            else { \
+                int o = (t0 + t) * p.xs + c; \
+                xv[i] = x4 ? X4.v[o >> 2] : vec4(X.v[o], X.v[o + 1], X.v[o + 2], X.v[o + 3]); \
+            } \
+        } \
+    }
+    // the registers converted to fp16 into shared buffer bf (same conversions as mm_coop)
+#define STORE(bf) { \
+        [[unroll]] for (int i = 0; i < XPT; i++) { \
+            int v = tid + i * 128, t = v / (KW / 4), j4 = v % (KW / 4); \
+            Xs[(bf) * XSZ + (t * LD >> 2) + j4] = f16vec4(xv[i]); \
+        } \
+        [[unroll]] for (int i = 0; i < UPT; i++) { \
+            int u = tid + i * 128, hf = u & 1; \
+            int wo = (bf) * WSZ + (((u / (2 * KB2)) * LD + ((u >> 1) % KB2) * 32 + hf * 16) >> 2); \
+            float dd = d[i]; \
+            if (p.type == 1) { \
+                for (int w4 = 0; w4 < 4; w4++) { \
+                    int a = int(q[i][w4]); \
+                    Ws[wo + w4] = f16vec4(dd * vec4(bitfieldExtract(a, 0, 8), bitfieldExtract(a, 8, 8), bitfieldExtract(a, 16, 8), bitfieldExtract(a, 24, 8))); \
+                } \
+            } else { \
+                for (int w4 = 0; w4 < 4; w4++) { \
+                    uvec4 n = (uvec4(q[i][w4]) >> uvec4(4 * hf, 8 + 4 * hf, 16 + 4 * hf, 24 + 4 * hf)) & 15u; \
+                    vec4 v = p.type == 8 ? vec4(iq4nl(n.x), iq4nl(n.y), iq4nl(n.z), iq4nl(n.w)) : vec4(n) - 8.0; \
+                    Ws[wo + w4] = f16vec4(dd * v); \
+                } \
+            } \
+        } \
+    }
+    LOAD(0u)
+    STORE(0)
+    if (nst > 1u) LOAD(1u)
+    barrier();
+    for (uint st = 0u; st < nst; st++) {
+        int bf = int(st & 1u);
+        [[unroll]] for (int ks = 0; ks < 2 * KB2; ks++) {
+            if (st * uint(KB2) + uint(ks >> 1) < nb) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A[NA];
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B[4];
+                [[unroll]] for (int a = 0; a < NA; a++) coopMatLoad(A[a], Ws, bf * WSZ + (((rg * NA * 16 + a * 16) * LD + ks * 16) >> 2), LD / 4, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (int n = 0; n < 4; n++) coopMatLoad(B[n], Xs, bf * XSZ + ((n * 16 * LD + ks * 16) >> 2), LD / 4, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (int n = 0; n < 4; n++)
+                    [[unroll]] for (int a = 0; a < NA; a++) acc[a * 4 + n] = coopMatMulAdd(A[a], B[n], acc[a * 4 + n]);
+            }
+        }
+        if (st + 1u < nst) {
+            STORE(bf ^ 1)
+            if (st + 2u < nst) LOAD(st + 2u)
+        }
+        barrier();
+    }
+    F32 Y = F32(p.y);
+    [[unroll]] for (int i = 0; i < NA * 4; i++) {
+        coopMatStore(acc[i], Cs, rg * 256, 16, gl_CooperativeMatrixLayoutColumnMajor);
+        barrier();
+        int r0 = rb + rg * NA * 16 + (i >> 2) * 16, tn = t0 + (i & 3) * 16;
+        for (int e = 0; e < 8; e++) {
+            int idx = lane + 32 * e, c = idx >> 4, m = idx & 15;
+            if (tn + c < p.T && r0 + m < p.rows) Y.v[(tn + c) * p.ys + r0 + m] = Cs[rg * 256 + idx];
+        }
+        barrier();
+    }
+}

@@ -152,5 +152,27 @@ for hw in ("ram=16,gpu=none", "ram=32,gpu=integrated", "ram=64,gpu=discrete,vram
     r = subprocess.run([EXE, "--config", EMPTY, "--auto"], env=dict(os.environ, VKLLM_AUTO_HW=hw), capture_output=True, text=True, timeout=30)
     check(f"no model {hw}", r.returncode == 0 and "Models for this PC" in r.stderr, r.stderr[-300:])
 
+# ---- the GPU self-test (VKLLM_AUTO_SELFTEST: 0 = never, 2 = always, a debug way to see it on any GPU)
+def real_pc(extra=(), **env):
+    e = {k: v for k, v in os.environ.items() if k not in ("VKLLM_AUTO_HW", "VKLLM_AUTO_FAKE", "VKLLM_AUTO_SELFTEST")}
+    e.update(env)
+    r = subprocess.run([EXE, "--config", EMPTY, "-m", M4B, *extra, "--auto", "--dry-run"], env=e, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    return r.stderr + r.stdout
+
+ST = re.compile(r"self-test: GPU [0-9.]+ GB/s, CPU [0-9.]+ GB/s -> (GPU|CPU)")
+fake = dict(os.environ, VKLLM_AUTO_HW="ram=40,gpu=integrated", VKLLM_AUTO_SELFTEST="2")
+r = subprocess.run([EXE, "--config", EMPTY, "-m", M4B, "--auto", "--dry-run"], env=fake, capture_output=True, text=True, timeout=30)
+check("pretend PC (VKLLM_AUTO_HW) never runs the self-test", r.returncode == 0 and "self-test" not in r.stderr and "guessed no faster" in r.stderr, r.stderr[-400:])
+out = real_pc()
+check("not run by default on a card with tensor cores", "tensor cores" not in out or "self-test" not in out, out[-300:])
+out = real_pc(VKLLM_AUTO_SELFTEST="0")
+check("VKLLM_AUTO_SELFTEST=0 skips it", "self-test" not in out, out[-300:])
+if "none found" not in real_pc(VKLLM_AUTO_SELFTEST="0"):   # this PC has a Vulkan GPU: the forced self-test must run and print its numbers
+    out = real_pc(VKLLM_AUTO_SELFTEST="2")
+    check("VKLLM_AUTO_SELFTEST=2 runs it and prints both speeds", ST.search(out) is not None, out[-400:])
+    out = real_pc(("--gpu", "0"), VKLLM_AUTO_SELFTEST="2")
+    check("gpu_layers set by the user: no self-test", "self-test" not in out, out[-400:])
+
 print(f"{checks - fails}/{checks} checks passed")
 sys.exit(1 if fails else 0)

@@ -1,6 +1,7 @@
 /* Model autopilot (--auto): hardware probe, tiers, recommended settings and models. See auto.h. */
 #include "auto.h"
 #include "platform.h"
+#include "kernels.h"
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,7 @@ static int hw_from_env(Hardware *h, const char *spec) {
         else if (!strcmp(k, "gpu")) kind = !strcmp(v, "integrated") ? 1 : !strcmp(v, "discrete") ? 2 : 0;
     }
     if (ram <= 0) return 0;
+    h->fake = 1;
     h->ram_total = (uint64_t)(ram * GIB); h->ram_avail = (uint64_t)((freeg >= 0 ? freeg : ram) * GIB);
     if (cores > 0) { h->cores = cores; h->threads = threads > 0 ? threads : 2 * cores; }
     snprintf(h->cpu, sizeof h->cpu, "pretend CPU");
@@ -53,6 +55,7 @@ void hw_probe(Hardware *h, int gpu_device) {
     if (fake) {
         double v = 0, r = 0;
         if (sscanf(fake, "%lf,%lf", &v, &r) == 2) {
+            h->fake = 1;
             h->ram_total = (uint64_t)(r * GIB); h->ram_avail = (uint64_t)(r * GIB * 0.8);
             h->has_gpu = v > 0;
             if (h->has_gpu) { memset(&h->gpu, 0, sizeof h->gpu); snprintf(h->gpu.name, sizeof h->gpu.name, "pretend GPU"); h->gpu.discrete = 1; h->gpu.vram = (uint64_t)(v * GIB); h->gpu.budget = (uint64_t)(v * GIB * 0.92); h->gpu.coop = 1; h->gpu.count = 1; }
@@ -74,6 +77,77 @@ void hw_print(const Hardware *h, FILE *f) {
     if (h->gpu.count > 1) fprintf(f, "  [%d GPUs: --list-gpus, gpu_device]", h->gpu.count);
     fprintf(f, "\n");
 }
+
+/* ---- GPU self-test. Decode speed is how fast the weights are read, so: does the GPU's one-token q4 matrix-vector kernel (the one
+   gpu_run_layers uses) read the same bytes faster than the CPU's (dot_rows on pool_size() threads, as the model runs it)? Both read
+   NMATS matrices of 4096 x 4096 in turn (~9.4 MB each, past every cache), a warm-up quarter and 3 timed passes, the median. */
+#define ST_ROWS GST_ROWS
+#define ST_COLS GST_COLS
+#define ST_CHUNK 16   /* rows per task, as model.c's ROW_CHUNK */
+typedef struct { QMat m; const int8_t *xq; const float *xd; const float *xf; volatile float sink[64]; } StCtx;
+static void st_task(void *vc, int task, int thread) {
+    StCtx *c = (StCtx *)vc;
+    int per = ST_ROWS / ST_CHUNK, mat = task / per, r0 = (task % per) * ST_CHUNK;
+    QMat w = c->m; w.data += (size_t)mat * ST_ROWS * w.row_bytes;
+    float res[4], acc = 0;
+    for (int r = r0; r < r0 + ST_CHUNK; r++) {
+        if (r + 1 < r0 + ST_CHUNK) prefetch_lines(w.data + (size_t)(r + 1) * w.row_bytes, w.row_bytes);
+        dot_rows(&w, r, 1, c->xf, ST_COLS, c->xq, c->xd, ST_COLS, res);
+        acc += res[0];
+    }
+    c->sink[thread & 63] = acc;
+}
+static int st_cmp(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+/* the CPU's weight bytes per second in GB/s, or 0 if there was no memory for the test */
+static double st_cpu(int nmats) {
+    size_t row_bytes = qmat_row_bytes(WT_Q4, ST_COLS), bytes = (size_t)nmats * ST_ROWS * row_bytes;
+    uint8_t *buf = (uint8_t *)aligned_alloc64(bytes);
+    float *x = (float *)aligned_alloc64(sizeof(float) * ST_COLS);
+    int8_t *xq = (int8_t *)aligned_alloc64(ST_COLS);
+    float *xd = (float *)aligned_alloc64(sizeof(float) * XD_ROW(ST_COLS / QBLOCK));
+    StCtx *c = (StCtx *)aligned_alloc64(sizeof *c);
+    if (!buf || !x || !xq || !xd || !c) { aligned_free(buf); aligned_free(x); aligned_free(xq); aligned_free(xd); aligned_free(c); return 0; }
+    memset(buf, 0x38, bytes);   /* touches every page: scales about 0.5, nibbles 8 and 3 */
+    for (int i = 0; i < ST_COLS; i++) x[i] = 1.0f;
+    quantize_row_q8(x, xq, xd, ST_COLS);
+    c->m.data = buf; c->m.type = WT_Q4; c->m.rows = ST_ROWS; c->m.cols = ST_COLS; c->m.row_bytes = row_bytes;
+    c->xq = xq; c->xd = xd; c->xf = x;
+    double t[3]; int n = 0, slow = 0;
+    int per = ST_ROWS / ST_CHUNK;
+    for (int pass = 0; pass < 4; pass++) {
+        int k = pass == 0 ? (nmats + 3) / 4 : nmats;
+        double t0 = now_sec();
+        pool_run(st_task, c, k * per);
+        double dt = now_sec() - t0;
+        if (pass == 0) { slow = dt * 4 > 0.08; continue; }
+        t[n++] = dt;
+        if (slow) break;
+    }
+    qsort(t, (size_t)n, sizeof t[0], st_cmp);
+    double r = (double)bytes / t[n / 2] / 1e9;
+    aligned_free(buf); aligned_free(x); aligned_free(xq); aligned_free(xd); aligned_free(c);
+    return r;
+}
+int auto_selftest_wanted(const Hardware *h) {
+    const char *e = getenv("VKLLM_AUTO_SELFTEST");
+    if (h->fake || !h->has_gpu || (e && e[0] == '0')) return 0;
+    if (e && e[0] == '2') return 1;
+    return h->gpu.integrated && !h->gpu.coop;
+}
+void auto_selftest(Hardware *h) {
+    AutoSelfTest *st = &h->st;
+    memset(st, 0, sizeof *st);
+    double t0 = now_sec(), avail = h->ram_avail ? (double)h->ram_avail : 4e9;
+    size_t one = (size_t)ST_ROWS * qmat_row_bytes(WT_Q4, ST_COLS);
+    int nmats = (int)(avail / 16 / (double)one);   /* two copies of the weights are never over an eighth of the free RAM */
+    nmats = nmats > 13 ? 13 : nmats < 4 ? 4 : nmats;
+    double g = 0;
+    if (gpu_selftest(h->gpu.index >= 0 ? h->gpu.index : -1, nmats, &g, st->err, (int)sizeof st->err)) return;
+    double c = st_cpu(nmats);
+    if (c <= 0) { snprintf(st->err, sizeof st->err, "not enough memory for the CPU side"); return; }
+    st->gpu_gbs = g; st->cpu_gbs = c; st->ran = 1; st->ms = (now_sec() - t0) * 1e3;
+}
+#define ST_WIN 1.2   /* the GPU must read at least this much faster than the CPU to be taken */
 
 enum { TIER_CPU, TIER_IGPU, TIER_SMALL, TIER_MID, TIER_HIGH, TIER_HUGE };
 static int tier_of(const Hardware *h) {
@@ -196,7 +270,10 @@ void auto_plan(const Hardware *h, const ModelFileInfo *fi0, const char *model_pa
     m.kv_in_ram = !(gpu && !igpu && dense_fits);   /* the key/value cache of layers on a graphics card is in its memory */
     /* a built-in GPU without matrix units (no cooperative matrix: older Intel and AMD parts) is a guess, not a measurement: it
        is taken to be no faster than the CPU, and its weight copy would take shared RAM. Newer ones help the prompt (compute bound). */
-    m.gpu_on = igpu && h->gpu.coop;
+    /* ... unless the self-test ran (auto_selftest): then it is measured, and the GPU is taken when it reads the weights clearly faster */
+    int st_decides = igpu && !h->gpu.coop && h->st.ran;
+    double st_ratio = h->st.ran && h->st.cpu_gbs > 0 ? h->st.gpu_gbs / h->st.cpu_gbs : 0;
+    m.gpu_on = igpu && (h->gpu.coop || (st_decides && st_ratio > ST_WIN));
     double room = ram > 0 ? (ram - OS_GB < avail ? ram - OS_GB : avail) : 1e9;
     int shed_eng = 0, shed_gpu = 0, shed_kv = 0, shed_ctx = 0, shed_pre = 0;
     while (need_gb(&m) > room) {
@@ -221,9 +298,15 @@ void auto_plan(const Hardware *h, const ModelFileInfo *fi0, const char *model_pa
     /* GPU layers and experts */
     if (!gpu) addi(p, "gpu_layers", 0, "no usable GPU");
     else if (!igpu) addi(p, "gpu_layers", -1, "as many layers as fit in VRAM");
-    else if (m.gpu_on) {
+    else if (m.gpu_on && st_decides) {
+        snprintf(why, sizeof why, "built-in GPU without matrix units, measured: it reads weights at %.1f GB/s, the CPU at %.1f GB/s (%.2fx); its %.1f GB weight copy fits in the shared RAM", h->st.gpu_gbs, h->st.cpu_gbs, st_ratio, m.copy);
+        addi(p, "gpu_layers", -1, why);
+    } else if (m.gpu_on) {
         snprintf(why, sizeof why, "built-in GPU with matrix units: its %.1f GB weight copy fits in the shared RAM; decode is no faster (same RAM bandwidth), prompts gain", m.copy);
         addi(p, "gpu_layers", -1, why);
+    } else if (!h->gpu.coop && !shed_gpu && st_decides) {
+        snprintf(why, sizeof why, "built-in GPU without matrix units, measured: it reads weights at %.1f GB/s, the CPU at %.1f GB/s (%.2fx, it needs over %.1fx); a %.1f GB weight copy would also take shared RAM", h->st.gpu_gbs, h->st.cpu_gbs, st_ratio, ST_WIN, m.copy);
+        addi(p, "gpu_layers", 0, why);
     } else if (!h->gpu.coop && !shed_gpu) {
         snprintf(why, sizeof why, "built-in GPU without matrix units: guessed no faster than the CPU, and a %.1f GB weight copy would take shared RAM", m.copy);
         addi(p, "gpu_layers", 0, why);
@@ -231,6 +314,9 @@ void auto_plan(const Hardware *h, const ModelFileInfo *fi0, const char *model_pa
         snprintf(why, sizeof why, "RAM is short: the built-in GPU's %.1f GB weight copy (shared RAM) would not fit", m.copy);
         addi(p, "gpu_layers", 0, why);
     }
+    if (h->st.ran) note(p, "self-test: GPU %.1f GB/s, CPU %.1f GB/s -> %s (%.0f ms%s)", h->st.gpu_gbs, h->st.cpu_gbs, st_ratio > ST_WIN ? "GPU" : "CPU", h->st.ms,
+                        st_decides ? "" : "; shown only, this GPU's plan does not use it");
+    else if (h->st.err[0]) note(p, "self-test could not run (%s): the guess stays", h->st.err);
     if (moe && gpu_used) {
         if (igpu) {
             addi(p, "gpu_experts", 0, "the experts stay in RAM for the CPU: a copy in the built-in GPU's memory is the same RAM twice");

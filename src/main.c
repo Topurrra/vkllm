@@ -2201,6 +2201,17 @@ static void auto_apply(Settings *s, const AutoPlan *pl, int quiet) {
     }
 }
 
+/* --auto only: the GPU self-test (auto.c) when the GPU is a built-in one without matrix units and the user left gpu_layers alone.
+   It needs the kernels and the thread pool, so they are started here (with the thread count the run will use); *pool_ready
+   tells main not to start them again. */
+static void auto_run_selftest(Hardware *hw, const Settings *s, int *pool_ready) {
+    if (g_set[(int)(find_opt("gpu_layers") - OPTS)] || !auto_selftest_wanted(hw) || kernels_cpu_check()) return;
+    kernels_init();
+    pool_init(s->threads > 0 ? s->threads : cpu_count());
+    *pool_ready = 1;
+    auto_selftest(hw);
+}
+
 /* ================================================================ main */
 static int attach_image(Vision *vis, const Tokenizer *tok, Toks *p, Images *im, const char *path) {
     (void)tok;
@@ -2325,7 +2336,7 @@ int main(int argc, char **argv) {
     }
     if (show_cfg) { show_config(&s, cfg_path); return 0; }
     if (list_gpus) { gpu_list(); return 0; }
-    Hardware hw; int hw_done = 0;
+    Hardware hw; int hw_done = 0, pool_ready = 0;
     if (pull_spec) {   /* download (or find) the model, then go on as if -m had been given */
         hw_probe(&hw, g_set[(int)(find_opt("gpu_device") - OPTS)] ? s.gpu_device : -1); hw_done = 1;
         char dirbuf[1000];
@@ -2339,6 +2350,7 @@ int main(int argc, char **argv) {
     }
     if ((auto_flag || auto_write) && !s.model[0]) {   /* no model to tune for: what this PC has and what suits it */
         if (!hw_done) { hw_probe(&hw, g_set[(int)(find_opt("gpu_device") - OPTS)] ? s.gpu_device : -1); hw_done = 1; }
+        auto_run_selftest(&hw, &s, &pool_ready);
         AutoPlan pl; auto_plan(&hw, NULL, NULL, NULL, &pl);
         fprintf(stderr, "vkllm autopilot\n\nThis PC:\n");
         hw_print(&hw, stderr);
@@ -2382,6 +2394,7 @@ int main(int argc, char **argv) {
     if (auto_flag || auto_write) {   /* the model is known: tune the settings to this PC and this file */
         if (!hw_done) { hw_probe(&hw, g_set[(int)(find_opt("gpu_device") - OPTS)] ? s.gpu_device : -1); hw_done = 1; }
         ModelFileInfo fi; int have = model_file_info(s.model, &fi);
+        auto_run_selftest(&hw, &s, &pool_ready);
         AutoPlan pl; auto_plan(&hw, have ? &fi : NULL, s.model, s.draft_model, &pl);
         if (auto_write || auto_dry) {
             fprintf(stderr, "vkllm autopilot\n\nThis PC:\n"); hw_print(&hw, stderr);
@@ -2401,9 +2414,9 @@ int main(int argc, char **argv) {
     const char *cpu_err = kernels_cpu_check();
     if (cpu_err) { fprintf(stderr, "error: %s\n", cpu_err); return 1; }
     console_init();
-    kernels_init();
+    if (!pool_ready) kernels_init();
     rng_state ^= s.seed ? (uint64_t)s.seed : (uint64_t)(now_sec() * 1e6);
-    pool_init(s.threads > 0 ? s.threads : cpu_count());
+    if (!pool_ready) pool_init(s.threads > 0 ? s.threads : cpu_count());
 
     ModelOptions mo; memset(&mo, 0, sizeof mo);
     if (!strcmp(s.kv_type, "auto")) mo.kv_type = -1;

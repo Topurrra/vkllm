@@ -407,13 +407,58 @@ int make_dirs(const char *path) {
 }
 
 /* ------------------------------------------------------------------ thread pool
-   Workers spin for a short while waiting for work (a token needs hundreds of
-   small parallel steps, so waking up must be fast), then go to sleep. */
+   A token needs hundreds of small parallel steps (pool_run calls), so waking up
+   must be fast: idle workers spin for a short while, then sleep.
+
+   A step is finished when all of its TASKS are finished, not when every worker
+   has checked in: the caller and whichever workers are awake take all tasks, and
+   a worker the OS has not scheduled (other programs using the CPU) simply misses
+   the step instead of holding everyone up for a whole time slice.
+
+   Claiming a task. P.work = (generation << 32) | tasks not claimed yet. A task
+   is claimed with a compare-and-swap that lowers the count by one while the
+   generation is unchanged, so a late worker (one that saw generation g, then
+   was preempted) can never claim a task of generation g+1 with g's function:
+   its CAS on a word carrying g fails once the caller has stored g+1, and a CAS
+   that succeeds proves g still had an unclaimed task, i.e. g is not finished,
+   so the caller is still inside pool_run(g) and has not overwritten fn / ctx /
+   ntasks. That is why they are read after the claim, never before. A plain
+   fetch-and-add could not be used: a stale worker's increment would land on
+   the next generation's counter and skip one of its tasks.
+   The caller resets P.done and stores the job before it publishes P.work
+   (full barriers), and returns only when P.done == ntasks; every increment of
+   P.done belongs to the current generation, because a task is counted after it
+   has run and all of the previous generation's tasks were counted before the
+   caller moved on. After its increment a worker touches only P.work, so the
+   caller's ctx (often on its stack) is not read after pool_run returns.
+   The generation wraps after 2^32 steps; a worker would have to sleep through
+   exactly that many steps between its load and its CAS to be fooled.
+
+   Results do not depend on which thread ran which task: the thread index only
+   selects per-thread scratch memory, and every task writes its own outputs. The
+   thread index stays in [0, n) and is unique among tasks running at once. */
 #define MAX_THREADS 256
+#ifdef _WIN32
+typedef volatile LONG64 atomic64_t;
+static long long at64_cas(atomic64_t *p, long long cmp, long long v) { return InterlockedCompareExchange64(p, v, cmp); } /* returns the old value */
+static void at64_store(atomic64_t *p, long long v) { InterlockedExchange64(p, v); }
+#else
+typedef volatile long long atomic64_t;
+static long long at64_cas(atomic64_t *p, long long cmp, long long v) {
+    __atomic_compare_exchange_n(p, &cmp, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return cmp;
+}
+static void at64_store(atomic64_t *p, long long v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
+#endif
+/* A plain (unordered) read, for spinning only: what it returns is used as a hint and
+   then confirmed by a CAS or an at_load, so no locked instruction hammers the cache
+   line that other threads are writing. */
+#define PEEK(x) (*(x))
 static struct {
     int n;
-    atomic_t gen, next, remaining, quit;
-    task_fn fn; void *ctx; int ntasks;
+    atomic64_t work;            /* (generation << 32) | tasks not claimed yet */
+    atomic_t done, sleepers;
+    unsigned gen;               /* the caller's generation counter */
+    task_fn fn; void *ctx; int ntasks;   /* the current generation's job: read only after a claim */
 #ifdef _WIN32
     CRITICAL_SECTION mu; CONDITION_VARIABLE cv;
 #else
@@ -421,11 +466,22 @@ static struct {
 #endif
 } P;
 
-static void run_tasks(int tid) {
+static int g_spin = 2000;     /* pause loops an idle worker spins before it sleeps */
+static int g_wait = 50000;    /* pause loops the caller spins on unfinished tasks before it yields */
+
+#define WORK_GEN(w) ((unsigned)((unsigned long long)(w) >> 32))
+#define WORK_LEFT(w) ((int)((w) & 0xffffffffLL))
+
+/* Claims and runs tasks of generation gen until it has none left to claim. */
+static void run_tasks(int tid, unsigned gen) {
+    long long w = PEEK(&P.work);
     for (;;) {
-        int t = at_inc(&P.next) - 1;
-        if (t >= P.ntasks) break;
-        P.fn(P.ctx, t, tid);
+        if (WORK_GEN(w) != gen || WORK_LEFT(w) <= 0) return;
+        long long old = at64_cas(&P.work, w, w - 1);
+        if (old != w) { w = old; continue; }
+        P.fn(P.ctx, P.ntasks - WORK_LEFT(w), tid);   /* claimed: g is unfinished, so the job is g's */
+        at_inc(&P.done);
+        w = PEEK(&P.work);
     }
 }
 
@@ -446,25 +502,27 @@ static void *worker(void *arg)
 #endif
 {
     int tid = (int)(intptr_t)arg;
-    int seen = 0;
+    unsigned seen = 0;
     for (;;) {
         int spins = 0;
-        while (at_load(&P.gen) == seen && !at_load(&P.quit)) {
-            if (++spins < 200000) { cpu_relax(); continue; }
+        while (WORK_GEN(PEEK(&P.work)) == seen) {
+            if (++spins < g_spin) { cpu_relax(); continue; }
+            /* Sleep. Lost-wakeup proof: sleepers is raised (a full barrier) before the
+               generation is read again, and pool_run stores the generation (a full
+               barrier) before it reads sleepers, so either this thread sees the new
+               generation or pool_run sees a sleeper and wakes it under the lock. */
 #ifdef _WIN32
-            EnterCriticalSection(&P.mu);
-            while (at_load(&P.gen) == seen && !at_load(&P.quit)) SleepConditionVariableCS(&P.cv, &P.mu, INFINITE);
-            LeaveCriticalSection(&P.mu);
+            EnterCriticalSection(&P.mu); at_inc(&P.sleepers);
+            while (WORK_GEN(at64_cas(&P.work, 0, 0)) == seen) SleepConditionVariableCS(&P.cv, &P.mu, INFINITE);
+            at_dec(&P.sleepers); LeaveCriticalSection(&P.mu);
 #else
-            pthread_mutex_lock(&P.mu);
-            while (at_load(&P.gen) == seen && !at_load(&P.quit)) pthread_cond_wait(&P.cv, &P.mu);
-            pthread_mutex_unlock(&P.mu);
+            pthread_mutex_lock(&P.mu); at_inc(&P.sleepers);
+            while (WORK_GEN(at64_cas(&P.work, 0, 0)) == seen) pthread_cond_wait(&P.cv, &P.mu);
+            at_dec(&P.sleepers); pthread_mutex_unlock(&P.mu);
 #endif
         }
-        if (at_load(&P.quit)) break;
-        seen = at_load(&P.gen);
-        run_tasks(tid);
-        at_dec(&P.remaining);
+        seen = WORK_GEN(PEEK(&P.work));
+        run_tasks(tid, seen);
     }
     return 0;
 }
@@ -473,6 +531,11 @@ void pool_init(int n) {
     if (n < 1) n = 1;
     if (n > MAX_THREADS) n = MAX_THREADS;
     P.n = n;
+    { const char *e = getenv("VKLLM_POOL_SPIN"); if (e) g_spin = atoi(e); }
+    { const char *e = getenv("VKLLM_POOL_WAIT"); if (e) g_wait = atoi(e); }
+#ifdef _WIN32
+    { const char *e = getenv("VKLLM_POOL_PRIO"); SetThreadPriority(GetCurrentThread(), e ? atoi(e) : 1); }
+#endif
 #ifdef _WIN32
     InitializeCriticalSection(&P.mu); InitializeConditionVariable(&P.cv);
     for (int i = 1; i < n; i++) CreateThread(NULL, 0, worker, (LPVOID)(intptr_t)i, 0, NULL);
@@ -487,15 +550,27 @@ void pool_run(task_fn fn, void *ctx, int ntasks) {
     if (ntasks <= 0) return;
     if (P.n == 1 || ntasks == 1) { for (int i = 0; i < ntasks; i++) fn(ctx, i, 0); return; }
     P.fn = fn; P.ctx = ctx; P.ntasks = ntasks;
-    at_store(&P.next, 0);
-    at_store(&P.remaining, P.n - 1);
+    at_store(&P.done, 0);
+    unsigned g = ++P.gen;
+    at64_store(&P.work, (long long)(((unsigned long long)g << 32) | (unsigned)ntasks));
+    if (at_load(&P.sleepers) > 0) {
 #ifdef _WIN32
-    EnterCriticalSection(&P.mu); at_inc(&P.gen); WakeAllConditionVariable(&P.cv); LeaveCriticalSection(&P.mu);
+        EnterCriticalSection(&P.mu); WakeAllConditionVariable(&P.cv); LeaveCriticalSection(&P.mu);
 #else
-    pthread_mutex_lock(&P.mu); at_inc(&P.gen); pthread_cond_broadcast(&P.cv); pthread_mutex_unlock(&P.mu);
+        pthread_mutex_lock(&P.mu); pthread_cond_broadcast(&P.cv); pthread_mutex_unlock(&P.mu);
 #endif
-    run_tasks(0);
-    while (at_load(&P.remaining) > 0) cpu_relax();
+    }
+    run_tasks(0, g);
+    /* The tasks still running belong to workers; one of them may have been preempted,
+       so after a short spin give the CPU away instead of burning it. */
+    for (int spins = 0; !(PEEK(&P.done) == ntasks && at_load(&P.done) == ntasks); spins++) {
+        if (spins < g_wait) cpu_relax();
+#ifdef _WIN32
+        else SwitchToThread();
+#else
+        else sched_yield();
+#endif
+    }
 }
 
 /* ------------------------------------------------------------------ console */

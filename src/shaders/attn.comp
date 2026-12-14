@@ -19,7 +19,10 @@ layout(push_constant) uniform P {
     float smul;      // multiplies 1/sqrt(hd) (YaRN attention factor squared; 1 = none)
     int nsplit, chunk, mode;
     int window;      // sliding window: only the last `window` positions (0 = all)
+    uvec2 dyn;   // replayed decode step: slot0 is read from here (0 = use slot0)
 } p;
+// (the load always goes to a valid address: a compiler may do it before the test)
+int slot0() { bool d = p.dyn != uvec2(0); int v = I32(d ? p.dyn : p.q).v[0]; return d ? v : p.slot0; }
 shared float qv[512];
 shared float pr[64];
 shared float red[64];
@@ -74,7 +77,7 @@ void main() {
     int t = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x);
     int h = int(gl_WorkGroupID.x), sp = 0;
     if (p.mode == 1) { sp = h / p.nh; h = h % p.nh; }
-    int hd = p.hd, pos = p.slot0 + t, kvh = h / (p.nh / p.nkv);
+    int hd = p.hd, pos = slot0() + t, kvh = h / (p.nh / p.nkv);
     if (p.mode == 2) {   // merge the splits of (row t, head h)
         F32 PT = F32(p.part), AO2 = F32(p.ao), QP2 = F32(p.qp);
         int base0 = (t * p.nh + h) * p.nsplit * (hd + 2);

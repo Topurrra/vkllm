@@ -35,7 +35,7 @@ typedef struct {
     char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16];
     int threads, context, batch, max_tokens, top_k, preload, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache;
-    int mtp, draft_tokens, draft_words, copy_ahead, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, vision, image_max_pixels, dflash_block;
+    int mtp, draft_tokens, draft_words, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, vision, image_max_pixels, dflash_block;
     double temperature, top_p, presence_penalty, skip_inputs, control_vector_scale;
     long long seed;
 } Settings;
@@ -64,10 +64,12 @@ static const Opt OPTS[] = {
     {"kv_type", S_STR(kv_type), "key/value cache of the attention layers: auto (the most precise that fits: f16, then q8, then q4), f16, q8 (half the size), q4 (a third)"},
     {"mtp", S_BOOL(mtp), "faster writing with the built-in draft layer (MTP)"},
     {"draft_tokens", S_INT(draft_tokens), "tokens the draft layer guesses ahead (1-4)"},
-    {"copy_ahead", S_BOOL(copy_ahead), "when the answer repeats earlier text, guess several words ahead by copying it (with mtp)"},
+    {"copy_ahead", S_BOOL(copy_ahead), "when the answer repeats earlier text, guess several words ahead by copying it (with mtp or a DFlash draft)"},
+    {"copy_max", S_INT(copy_max), "with a DFlash draft: the most words copy_ahead guesses in one step (up to 16)"},
+    {"copy_strong", S_INT(copy_strong), "with a DFlash draft: a copy that matches at least this many earlier words is guessed even when it is no longer than the draft's block, and after a fully accepted copy the draft forward is skipped (-1 = never)"},
     {"draft_words", S_INT(draft_words), "the draft layer guesses among this many common words (+ rarer ones already in the chat); 0 = all"},
     {"draft_model", S_STR(draft_model), "a draft model: a DFlash file (convert.py --draft-model), or a small .vklm model of the same family and tokenizer (a plain-attention one: Llama-style, MiniCPM5-1B) that guesses ahead for the main model; replaces MTP drafting"},
-    {"draft_gpu_layers", S_INT(draft_gpu_layers), "layers of a draft .vklm model on the GPU (0 = none, -1 = as many as fit); draft_tokens is how many words it guesses ahead"},
+    {"draft_gpu_layers", S_INT(draft_gpu_layers), "a DFlash draft: 0 = on the CPU, -1 = in GPU memory if it fits after the model's layers, 1 = in GPU memory before them. A .vklm draft model: layers on the GPU (0 = none, -1 = as many as fit); draft_tokens is how many words it guesses ahead"},
     {"dflash_block", S_INT(dflash_block), "tokens a DFlash block checks at once (2-16; 0 = 4, a good CPU default)"},
     {"skip_inputs", S_DBL(skip_inputs), "while writing, skip the weights of near-zero inputs (0 = off, up to 0.5; needs a model made with requant.py --columns)"},
     {"fast_scores", S_BOOL(fast_scores), "two-step word scoring: a quick rough pass picks the likely words (faster, same answers)"},
@@ -75,6 +77,9 @@ static const Opt OPTS[] = {
     {"gpu_device", S_INT(gpu_device), "which GPU (-1 = automatic; see --list-gpus)"},
     {"gpu_experts", S_INT(gpu_experts), "MoE models: layers whose expert weights are kept in GPU memory (-1 = automatic, 0 = none); the rest of the experts run on the CPU"},
     {"gpu_expert_cache", S_INT(gpu_expert_cache), "MoE models: MB of GPU memory for the most used experts of all layers (-1 = automatic, 0 = off)"},
+    {"gpu_head", S_INT(gpu_head), "the output layer (word scores) and choosing the next word on the GPU: -1 = when all layers are on the GPU and it fits in the memory left over (it never takes memory from layers or the expert cache), 0 = on the CPU"},
+    {"gpu_replay", S_INT(gpu_replay), "record a decode step on the GPU once and submit it again for the next tokens, so the CPU does not rebuild thousands of GPU commands per word (0 = rebuild every step)"},
+    {"gpu_sample", S_INT(gpu_sample), "with the output head on the GPU: temperature, top_p and the draw there too, so only the word comes back (0 = on the CPU)"},
     {"vision", S_BOOL(vision), "load the image encoder (if the model has one)"},
     {"image_max_pixels", S_INT(image_max_pixels), "bigger pictures are scaled down to this"},
     {"control_vector", S_STR(control_vector), "control vector file (.gguf) that steers the model, e.g. one that removes refusals; empty = none"},
@@ -99,8 +104,8 @@ static void defaults(Settings *s) {
     strcpy(s->effort, "auto"); strcpy(s->kv_type, "auto");
     s->context = 16384; s->batch = 128; s->max_tokens = 8192; s->top_k = 20;
     s->temperature = 1.0; s->top_p = 0.95; s->presence_penalty = 1.5;
-    s->mtp = 1; s->draft_tokens = 2; s->draft_words = 98304; s->copy_ahead = 1; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
-    s->gpu_device = -1; s->gpu_layers = 0; s->gpu_experts = -1; s->gpu_expert_cache = -1;
+    s->mtp = 1; s->draft_tokens = 2; s->draft_words = 98304; s->copy_ahead = 1; s->copy_max = 16; s->copy_strong = 8; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
+    s->gpu_device = -1; s->gpu_layers = 0; s->gpu_experts = -1; s->gpu_expert_cache = -1; s->gpu_head = -1; s->gpu_sample = 1; s->gpu_replay = 1;
     s->control_vector_scale = 1.0; strcpy(s->control_vector_mode, "project");
     strcpy(s->tool_approval, "ask");
     s->tool_max_calls = 10; s->tool_result_max = 6000; s->tool_timeout = 120; s->tool_filter = 1; s->tool_cache = 1;
@@ -251,6 +256,7 @@ static float rng_float(void) { return (float)((rng_next() >> 40) * (1.0 / 167772
 
 typedef struct { float p; int id; } Cand;
 typedef struct { Cand c[1024]; int n; int greedy; } Dist;
+static void dist_finish(Dist *d, int m, const Settings *s);
 static int cand_cmp(const void *a, const void *b) {
     float x = ((const Cand *)a)->p, y = ((const Cand *)b)->p; return (x < y) - (x > y);
 }
@@ -279,6 +285,20 @@ static void make_dist(const float *logits, int n, const Settings *s, const uint8
         c[j].p = l; c[j].id = i;
     }
     if (m < k) qsort(c, m, sizeof(Cand), cand_cmp);
+    dist_finish(d, m, s);
+}
+/* make_dist from the words picked on the GPU (penalty and banned words already applied, largest first) */
+static void pick_dist(const Pick *p, const Settings *s, Dist *d) {
+    int m = p->n;
+    if (s->temperature <= 0.0 || m <= 0) { d->greedy = 1; d->n = 1; d->c[0].id = m > 0 ? p->id[0] : 0; d->c[0].p = 1.0f; return; }
+    d->greedy = 0;
+    if (s->top_k > 0 && m > s->top_k) m = s->top_k;
+    for (int i = 0; i < m; i++) { d->c[i].p = p->v[i]; d->c[i].id = p->id[i]; }
+    dist_finish(d, m, s);
+}
+/* temperature and top-p over the m candidates c[0..m) (sorted, largest first) */
+static void dist_finish(Dist *d, int m, const Settings *s) {
+    Cand *c = d->c;
     float mx = c[0].p, sum = 0;
     for (int i = 0; i < m; i++) { c[i].p = expf((c[i].p - mx) / (float)s->temperature); sum += c[i].p; }
     float cum = 0; int cut = m;
@@ -778,6 +798,47 @@ static int dlm_draft(const Model *tm, int tok_id, int K, int *drafts) {   /* tok
     return nd;
 }
 
+static float gpu_top_p(const Settings *s) {   /* the GPU compares a float sum with it: round up so the cut falls where the CPU's double compare puts it */
+    float tp = (float)s->top_p;
+    return (double)tp < s->top_p ? nextafterf(tp, 2.0f) : tp;
+}
+/* Words picked on the GPU (model_picks) stand in for the full logits only when the call filter does not need every word:
+   inside a tool call it does (the next step reads the logits back). Returns 1 and sets up the words to ban (as cs_mask) if picking works. */
+static int pick_setup(Model *m, const Settings *s, CallState *cs) {
+    if (!model_gpu_head(m) || (s->temperature > 0 && (s->top_k < 1 || s->top_k > PICK_MAX))) return 0;
+    if (cs && cs->filter && cs->in_call) return 0;
+    int ban[4], nb = 0;
+    if (cs && cs->no_calls && !cs->in_call && SP.tc >= 0) ban[nb++] = SP.tc;
+    if (cs && cs->filter) {
+        if (SP.tc_end >= 0) ban[nb++] = SP.tc_end;
+        if (SP.tr >= 0) ban[nb++] = SP.tr;
+        if (SP.tr_end >= 0 && nb < 4) ban[nb++] = SP.tr_end;
+    }
+    model_pick_config(m, s->temperature <= 0 ? 1 : s->top_k, (float)s->presence_penalty, ban, nb);
+    model_sample_config(m, !s->gpu_sample ? 0.0f : s->temperature <= 0 ? -1.0f : (float)s->temperature, gpu_top_p(s), NULL, 0);
+    return 1;
+}
+/* the random numbers the draws of the next n rows will use, without taking them from the stream yet (gpu_take does) */
+static void gpu_rand(Model *m, const Settings *s, int n) {
+    if (!s->gpu_sample || s->temperature <= 0) return;
+    float u[SPEC_MAX + 1];
+    uint64_t keep = rng_state;
+    for (int i = 0; i < n; i++) u[i] = rng_float();
+    rng_state = keep;
+    model_sample_config(m, (float)s->temperature, gpu_top_p(s), u, n);
+}
+static void gpu_take(int k) { while (k-- > 0) rng_float(); }
+static int in_filtered_call(const CallState *cs) { return cs && cs->filter && cs->in_call; }
+/* the distribution for row a of the last forward: from the picked words, or from the logits (cs_mask first). A row whose call
+   state changed into a filtered call after the forward gets its full logits from the CPU (model_row_logits). */
+static void row_dist(Model *m, const Settings *s, CallState *cs, const Pick *pk, float *lg, int a, const uint8_t *seen, Dist *d) {
+    const Tokenizer *tok = model_tokenizer(m);
+    if (pk && !in_filtered_call(cs)) { pick_dist(&pk[a], s, d); return; }
+    if (pk || model_draws(m)) model_row_logits(m, a, lg);
+    cs_mask(cs, tok, lg, a);
+    make_dist(lg, model_vocab(m), s, seen, d);
+}
+static void mark_seen(Model *m, uint8_t *seen, int id) { seen[id] = 1; model_pick_seen(m, id); }
 static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float *logits, int thinking, SpecStats *st, CallState *cs) {
     const Tokenizer *tok = model_tokenizer(m);
     int V = model_vocab(m);
@@ -793,6 +854,7 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
     if (thinking && !g_hook) out_write(GRAY, strlen(GRAY));
     Dist *d = (Dist *)malloc(sizeof(Dist));
     uint8_t *seen = (uint8_t *)calloc(V, 1);   /* tokens already in this answer */
+    model_pick_seen(m, -1);
     if (cs) cs_start(cs, thinking);
     cs_mask(cs, tok, logits, 0);
     make_dist(logits, V, s, seen, d);
@@ -819,15 +881,18 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
         if (g_hook ? g_hook->stop(g_hook->u) : ctrlc_pressed()) { if (!g_hook) fprintf(stderr, "\n[stopped]"); break; }
         emit_token(tok, tok_id, &thinking);
         cs_feed(cs, tok, tok_id);
-        seen[tok_id] = 1;
+        mark_seen(m, seen, tok_id);
         n_gen++;
         if (n_gen >= s->max_tokens) { model_forward(m, &tok_id, 1, NULL, 0); break; }  /* keep it in the conversation */
         int room = model_ctx(m) - model_pos(m) - 1;
         if (room < 1) { fprintf(stderr, "\n[context full]"); break; }
         if (!use_mtp && !use_df && !use_lm) {
-            if (model_forward(m, &tok_id, 1, logits, 0)) break;
-            cs_mask(cs, tok, logits, 0);
-            make_dist(logits, V, s, seen, d);
+            int pick = pick_setup(m, s, cs);
+            if (pick) gpu_rand(m, s, 1);
+            if (model_forward(m, &tok_id, 1, logits, pick ? FWD_PICK : 0)) break;
+            const int *dw = model_draws(m);
+            if (dw) { tok_id = dw[0]; gpu_take(1); continue; }
+            row_dist(m, s, cs, model_picks(m), logits, 0, seen, d);
             tok_id = dist_sample(d, -1);
             continue;
         }
@@ -836,19 +901,31 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
         if (nd > s->max_tokens - n_gen - 1) nd = s->max_tokens - n_gen - 1 < 0 ? 0 : s->max_tokens - n_gen - 1;
         seq[0] = tok_id;
         memcpy(seq + 1, drafts, sizeof(int) * nd);
-        if (model_forward(m, seq, nd + 1, vl, FWD_SPEC | FWD_ALL_LOGITS)) break;
+        int pick = pick_setup(m, s, cs);
+        if (pick) gpu_rand(m, s, nd + 1);
+        if (model_forward(m, seq, nd + 1, vl, FWD_SPEC | FWD_ALL_LOGITS | (pick ? FWD_PICK : 0))) break;
+        const Pick *pk = model_picks(m);
+        const int *dw = model_draws(m);   /* drawn on the GPU with the same random numbers (see gpu_rand) */
+        int sampled = s->temperature > 0;
         int a = 0, next = -1;
         for (; a < nd; a++) {
-            cs_mask(cs, tok, vl + (size_t)a * V, a);
-            make_dist(vl + (size_t)a * V, V, s, seen, d);
-            int g = drafts[a];
-            int ok = d->greedy ? d->c[0].id == g : rng_float() < dist_prob(d, g);
-            if (!ok) { next = d->greedy ? d->c[0].id : dist_sample(d, g); break; }
+            int g = drafts[a], ok;
+            if (dw && !in_filtered_call(cs)) {
+                const int *w = dw + 4 * a;
+                gpu_take(sampled);
+                ok = w[1];
+                if (!ok) { next = w[2]; gpu_take(sampled && w[3]); break; }
+            } else {
+                row_dist(m, s, cs, pk, vl + (size_t)a * V, a, seen, d);
+                ok = d->greedy ? d->c[0].id == g : rng_float() < dist_prob(d, g);
+                if (!ok) { next = d->greedy ? d->c[0].id : dist_sample(d, g); break; }
+            }
             if (is_stop(g)) { next = g; break; }   /* the answer ends here */
-            seen[g] = 1;                          /* accepted: part of the answer from here on */
+            mark_seen(m, seen, g);                /* accepted: part of the answer from here on */
             cs_feed(cs, tok, g);
         }
-        if (next < 0) { cs_mask(cs, tok, vl + (size_t)a * V, a); make_dist(vl + (size_t)a * V, V, s, seen, d); next = dist_sample(d, -1); }
+        if (next < 0 && dw && !in_filtered_call(cs)) { next = dw[4 * a]; gpu_take(1); }
+        if (next < 0) { row_dist(m, s, cs, pk, vl + (size_t)a * V, a, seen, d); next = dist_sample(d, -1); }
         st->drafted += nd; st->accepted += a; st->steps++;
         /* show the accepted guesses (respecting the length limit) */
         for (int j = 0; j < a; j++) {
@@ -978,7 +1055,8 @@ static int run_gpu_check(const Settings *s, const ModelOptions *mo0) {
            two GPU settings that differ only in where the routed experts run */
         const char *rex = env_get("CHECK_REF_EXPERTS");
         if (pass == 0 && rex) { mo.gpu_layers = -1; mo.gpu_experts = atoi(rex); }
-        mo.ctx_len = 512; mo.mtp = 0; mo.fast_scores = 0; mo.skip_inputs = 0;
+        mo.ctx_len = 512; mo.mtp = 0; mo.fast_scores = 0; mo.skip_inputs = 0; mo.gpu_head = 0;   /* the check compares full logits read back to the CPU */
+        if (pass == 0) mo.draft_gpu_layers = 0;
         Model *m = model_load(s->model, &mo);
         if (!m) { fprintf(stderr, "cannot load %s\n", s->model); return 1; }
         if (pass == 1) { ngpu = model_gpu_layers(m); kvt = model_kv_type(m); gem = model_cfg(m, C_FAMILY) == FAMILY_LLAMA && (model_cfg(m, C_G_FLAGS) & 2); }
@@ -2324,13 +2402,14 @@ int main(int argc, char **argv) {
     else if (!strcmp(s.kv_type, "q4")) mo.kv_type = 2;
     else { fprintf(stderr, "kv_type must be auto, f16, q8 or q4\n"); return 1; }
     mo.ctx_len = s.context; mo.batch = s.batch; mo.engram_direct = !s.engram_cache; mo.preload = s.preload;
-    mo.mtp = s.mtp || mtp_out; mo.gpu_layers = s.gpu_layers; mo.gpu_device = s.gpu_device; mo.gpu_experts = s.gpu_experts; mo.gpu_expert_cache = s.gpu_expert_cache;
+    mo.mtp = s.mtp || mtp_out; mo.gpu_layers = s.gpu_layers; mo.gpu_device = s.gpu_device; mo.gpu_experts = s.gpu_experts; mo.gpu_expert_cache = s.gpu_expert_cache; mo.gpu_head = s.gpu_head; mo.gpu_replay = s.gpu_replay;
     /* Two-step scoring only finds the most likely words exactly, which is all that greedy
        decoding and top-k sampling (k up to 40) look at; other settings need every word. */
     mo.fast_scores = s.fast_scores && !logits_test && (s.temperature <= 0 || (s.top_k >= 1 && s.top_k <= 40));
     if (fast_always) mo.fast_scores = 2;
     mo.skip_inputs = (float)s.skip_inputs; mo.skip_all = skip_all; mo.draft_words = s.draft_words; mo.draft_strict = draft_strict; mo.copy_ahead = s.copy_ahead;
     mo.draft_model = s.draft_model; mo.dflash_block = s.dflash_block;
+    mo.copy_max = s.copy_max; mo.copy_strong = s.copy_strong; mo.draft_gpu_layers = s.draft_gpu_layers;
     int sm = s.draft_tokens;
     if (s.dflash_block - 1 > sm) sm = s.dflash_block - 1;
     if (s.copy_ahead) sm += 4;   /* copy-ahead may guess further than the draft layer */
@@ -2370,7 +2449,7 @@ int main(int argc, char **argv) {
     if (!m) return 1;
     if (lm_path[0] && !decide_file && !jev_serve) {
         ModelOptions dopt = mo;
-        dopt.gpu_layers = s.draft_gpu_layers; dopt.mtp = 0; dopt.draft_model = NULL; dopt.dflash_block = 0; dopt.control_vector = NULL;
+        dopt.gpu_layers = s.draft_gpu_layers; dopt.mtp = 0; dopt.gpu_head = 0; dopt.draft_model = NULL; dopt.dflash_block = 0; dopt.control_vector = NULL;
         g_dlm = model_load(lm_path, &dopt);
         if (g_dlm && (model_vocab(g_dlm) != model_vocab(m) || !model_truncatable(g_dlm) || !model_truncatable(m))) {
             fprintf(stderr, "note: %s cannot be a draft model for this one (it needs the same vocabulary and plain attention in both); not used\n", lm_path);

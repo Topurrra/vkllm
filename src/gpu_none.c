@@ -18,3 +18,17 @@ int gpu_state_layer(Gpu *g, Model *m, int layer, int wr, int pos, gpu_io_fn io, 
 void gpu_state_done(Gpu *g) { (void)g; }
 int gpu_probe(int device, GpuInfo *out) { (void)device; (void)out; return 0; }
 uint64_t gpu_usable_bytes(const Gpu *g) { (void)g; return 0; }
+uint64_t gpu_df_bytes(const Model *m) { (void)m; return 0; }
+void gpu_df_want(Gpu *g, Model *m, int force) { (void)g; (void)m; (void)force; }
+int gpu_df_setup(Gpu *g, Model *m) { (void)g; (void)m; return -1; }
+void gpu_df_run(Gpu *g, Model *m, int crow, int cslot0, int cT, int drow, int R, int p0, const float *x, float *out) { (void)g; (void)m; (void)crow; (void)cslot0; (void)cT; (void)drow; (void)R; (void)p0; (void)x; (void)out; }
+int gpu_df_state(Gpu *g, Model *m, int wr, int rows, gpu_io_fn io, void *ud) { (void)g; (void)m; (void)wr; (void)rows; (void)io; (void)ud; return -1; }
+int gpu_head_setup(Gpu *g, Model *m, int verbose) { (void)g; (void)m; (void)verbose; return -1; }
+int gpu_head_on(const Gpu *g) { (void)g; return 0; }
+void gpu_head_request(Gpu *g, const GpuHeadReq *r) { (void)g; (void)r; }
+int gpu_head_served(const Gpu *g) { (void)g; return 0; }
+void gpu_head_seen(Gpu *g, int id) { (void)g; (void)id; }
+void gpu_head_free(Gpu *g) { (void)g; }
+void gpu_df_pick(Gpu *g, int *ids) { (void)g; (void)ids; }
+void gpu_set_replay(Gpu *g, int on) { (void)g; (void)on; }
+void gpu_replay_stats(const Gpu *g, long *runs, long *replayed, long *recorded) { (void)g; *runs = *replayed = *recorded = 0; }

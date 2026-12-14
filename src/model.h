@@ -94,6 +94,9 @@ typedef struct {
                            and the rarer words already in the chat; 0 = all words */
     int draft_strict;   /* test: keep to those words even when the chat brings many new rare ones */
     int copy_ahead;     /* when the answer repeats earlier text, guess the words that followed it there */
+    int copy_max;       /* with DFlash: the longest copy block (0 = 16, at most SPEC_MAX) */
+    int copy_strong;    /* with DFlash: a match of this many words makes the copy block win over the draft (0 = 8; -1 = never) */
+    int draft_gpu_layers; /* DFlash draft in GPU memory: 0 = no (CPU), -1 = if it fits, > 0 = yes, placed before the model's layers */
     const char *draft_model; /* DFlash draft file (convert.py --draft-model); empty = none */
     int dflash_block;   /* tokens a DFlash block verifies at once (2-16; 0 = the block size of the draft) */
     int spec_max;       /* most draft tokens to keep undo snapshots for (0 = 4) */
@@ -102,14 +105,21 @@ typedef struct {
     int cvec_mode;      /* CVEC_PROJECT: remove the direction from the layer output; CVEC_ADD: add it */
     int cvec_first, cvec_last;  /* only layers first..last (0, 0 = every layer the file has) */
     int kv_type;        /* key/value cache of the full-attention layers: -1 = auto (the best that fits), 0 = f16, 1 = q8, 2 = q4 */
+    int gpu_head;       /* output head (final norm + lm_head) and word picking on the GPU: -1 = when all layers are there and
+                           it fits in the GPU memory left over (never at the cost of layers or the hot-expert cache), 0 = never */
+    int gpu_replay;     /* record a decode step on the GPU once and submit it again for the next tokens (0 = record every step) */
 } ModelOptions;
 enum { CVEC_PROJECT = 0, CVEC_ADD = 1 };
 #define CVEC_MAXK 4     /* most directions per layer in a control vector */
 
 enum { FWD_ALL_LOGITS = 1, FWD_SPEC = 2,
-       FWD_HIDDEN = 4 };   /* write the final-normed hidden state of the last token (hidden-size floats) into logits
+       FWD_HIDDEN = 4,     /* write the final-normed hidden state of the last token (hidden-size floats) into logits
                               instead of the word scores: skips the 248k-word output table (decision models) */
+       FWD_PICK = 8 };     /* with the output head on the GPU: keep only the K best words per row (model_pick_config) and
+                              leave logits untouched; model_picks says whether that happened */
 #define SPEC_MAX 16     /* most draft tokens verified in one step (a DFlash block needs 16) */
+#define PICK_MAX 64     /* most words kept per row by FWD_PICK */
+typedef struct { int n; int id[PICK_MAX]; float v[PICK_MAX]; } Pick;   /* largest first; v: logit after soft cap, penalty and bans */
 
 Model *model_load(const char *path, const ModelOptions *opt);
 void   model_free(Model *m);
@@ -124,6 +134,19 @@ int    model_forward(Model *m, const int *tokens, int n, float *logits, int flag
 int    model_forward_mm(Model *m, const int *tokens, int n, const float *embeds, const uint8_t *is_embed,
                         const int *pos3, float *logits, int flags);
 int    model_pos(const Model *m);
+/* ---- output head on the GPU */
+int    model_gpu_head(const Model *m);          /* 1 if the output head runs on the GPU */
+/* For FWD_PICK: keep the K best words (1..PICK_MAX) of each row after subtracting pen from the words marked with model_pick_seen
+   (and, with FWD_SPEC, row r also from tokens 1..r of that forward: the guesses before it) and setting the nban words of ban to -inf. */
+void   model_pick_config(Model *m, int K, float pen, const int *ban, int nban);
+void   model_pick_seen(Model *m, int id);       /* id < 0: forget all */
+const Pick *model_picks(const Model *m);        /* the rows of the last forward if it picked on the GPU, else NULL */
+/* FWD_PICK can also draw the word on the GPU: temp > 0 temperature (then top_p, then a draw with u[row] as main.c's
+   dist_sample), temp < 0 the best word, 0 off (only picks). model_draws then gives 4 ints a row: the word drawn, whether
+   the forward's token row+1 (a guess) passes, the word drawn without that guess (with u[row + 1]), whether it used u[row + 1]. */
+void   model_sample_config(Model *m, float temp, float top_p, const float *u, int n);
+const int *model_draws(const Model *m);
+void   model_row_logits(Model *m, int row, float *logits);   /* the full logits of row `row` of the last forward, on the CPU */
 /* ---- JEV System 1 decisions: one prefill pass, no decoding. The head is a linear fp32 layer on the last token's
    final-normed hidden state; each question kind owns a range of its slots (noul 0-1, score 2-7, choice 8-23). ---- */
 enum { JEV_NOUL = 0, JEV_SCORE = 1, JEV_CHOICE = 2, JEV_KINDS = 3 };

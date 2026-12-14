@@ -38,5 +38,28 @@ void  gpu_state_done(Gpu *g);
 int   gpu_ink_setup(Gpu *g, Model *m, int want_cache_mb);
 void  gpu_ink_forward(Gpu *g, Model *m, int T, const float *cur0, const float *tau, int rows, int stop_after, float *out);
 void  gpu_ink_reset(Gpu *g);
+/* DFlash draft in GPU memory (see the end of gpu_vk.c). gpu_df_want before gpu_plan (force: place it before the
+   layers); gpu_df_setup after gpu_upload (0 on success). gpu_df_run appends cT context rows to the draft cache at row
+   crow and, with R > 0, runs the noise block x (R x hidden) at rows drow..; out gets the final-normed rows 1..R-1. */
+uint64_t gpu_df_bytes(const Model *m);
+void  gpu_df_want(Gpu *g, Model *m, int force);
+int   gpu_df_setup(Gpu *g, Model *m);
+void  gpu_df_run(Gpu *g, Model *m, int crow, int cslot0, int cT, int drow, int R, int p0, const float *x, float *out);
+int   gpu_df_state(Gpu *g, Model *m, int wr, int rows, gpu_io_fn io, void *ud);
+/* Output head in GPU memory (see the end of gpu_vk.c). setup after gpu_upload and gpu_df_setup (0 on success). A request
+   makes the next gpu_run_layers that ends with the last layer also run the head on rows t0.. of its T rows: mode 1 copies
+   their logits to logits, mode 2 their K best words to pick (temp != 0: the drawn words to draw instead, 4 ints a row, see
+   pick.comp; u: a random number per row); x gets the final-normed rows. gpu_head_served says which mode the last request
+   was served with (0 = not served: the CPU has to do it). */
+typedef struct { int mode, t0, n, K, spec, nban, ban[4]; float pen, temp, topp; const int *tok; const float *u; float *logits, *x; Pick *pick; int *draw; } GpuHeadReq;
+int   gpu_head_setup(Gpu *g, Model *m, int verbose);
+int   gpu_head_on(const Gpu *g);
+void  gpu_head_request(Gpu *g, const GpuHeadReq *r);
+int   gpu_head_served(const Gpu *g);
+void  gpu_head_seen(Gpu *g, int id);
+void  gpu_head_free(Gpu *g);
+void  gpu_set_replay(Gpu *g, int on);   /* record a decode step once and submit it again for the next tokens (see run_replay) */
+void  gpu_replay_stats(const Gpu *g, long *runs, long *replayed, long *recorded);
+void  gpu_df_pick(Gpu *g, int *ids);   /* the next gpu_df_run also writes the best word of each draft row to ids (the head on the GPU) */
 /* Lists GPUs to stderr; returns how many were found. */
 int   gpu_list(void);

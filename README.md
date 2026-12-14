@@ -6,7 +6,7 @@ compute backend, one ~1 MB program (`bin\vkllm.exe`), no Python at run time, no 
 
 - **Sparse MoE on a small GPU.** The GPU runs the dense part of *every* layer (attention / DeltaNet, router, shared expert). The
   routed experts are split: a **hot-expert VRAM cache** keeps the most used ones of all layers on the GPU, the CPU runs the rest at the same time.
-- **Fast writing, same answers.** MTP (the model's own draft layer) and **DFlash2** (a separate block draft) guess several words per step; wrong guesses are undone.
+- **Fast writing, same answers.** MTP (the model's own draft layer) and **DFlash2** (a separate block draft, on the CPU or in GPU memory) guess several words per step, and copy-ahead copies repeated text up to 16 words at a time; wrong guesses are undone.
 - **Smaller experts.** Q4, asymmetric **Q3** and **`iq2_mix`** (Q2 gate/up + Q3 down), made from a Q4 file with an activation-weighted calibration (`tools/requant.py --imatrix`).
 - **Qwen4's 11 GB Engram table is read straight from the SSD**, not held in RAM.
 - Also: control vectors (steer / "uncensor" without a new file), pictures (vision encoder), MCP tools.
@@ -183,9 +183,13 @@ Every `vkllm.ini` setting also works as `--name value` (underscores as dashes); 
 | `gpu_expert_cache` | `-1` | MB of GPU memory for the hot-expert cache (-1 automatic, up to 60% of the card; 0 off) |
 | `gpu_experts` | `-1` | MoE: whole layers of experts kept in GPU memory (-1 automatic = none while the cache is on, 0 none, N layers) |
 | `gpu_device` | `-1` | which GPU (`--list-gpus`) |
+| `gpu_sample` | `1` | with the output head on the GPU, temperature, `top_p`, the presence penalty and the random draw run there too and only the word comes back (0: the CPU does the draw); same words for the same `--seed` |
+| `gpu_replay` | `1` | record a decode step's GPU commands once and submit them again for the next words; recorded again when the rows, the sampling settings or the attention split change (0: rebuild every step) |
+| `gpu_head` | `-1` | the output head (final norm + lm_head) and word picking on the GPU when the whole model is there and the card has room left over (-1 automatic, 0 never): only the picked words come back, not the scores of every word |
 | `mtp`, `draft_tokens` | on, 3 | the model's own draft layer; how many words it guesses |
 | `draft_model`, `dflash_block` | empty, 4 | a DFlash / DFlash2 draft file (replaces MTP), **or a small `.vklm` model of the same family and tokenizer** (plain attention: Llama-style, MiniCPM5-1B) that guesses `draft_tokens` words ahead for the big one; words checked per step (2–16) |
-| `draft_gpu_layers` | 0 | layers of a draft `.vklm` model on the GPU (0 = CPU, -1 = as many as fit) |
+| `draft_gpu_layers` | 0 | a DFlash / DFlash2 draft in GPU memory: 0 = CPU, -1 = if it fits after the model's layers (`--auto` sets this), 1 = before them; for a draft `.vklm` model: its layers on the GPU (0 = CPU, -1 = as many as fit) |
+| `copy_ahead`, `copy_max`, `copy_strong` | on, 16, 8 | when the answer repeats earlier text, guess by copying it; with DFlash: up to `copy_max` words in one step, used even when the draft disagrees once the match is `copy_strong` words long (-1 = never) |
 | `engram_cache` | off | Qwen4: read the 11 GB Engram table through the Windows file cache (needs spare RAM) |
 | `preload` | off | read all weights into RAM at start |
 | `effort` | auto | thinking: auto, off, on (Qwen4 also low, high, xhigh; Llama-style models: only MiniCPM5 has a switch, auto writes no `<think>` tag) |
@@ -198,6 +202,9 @@ Every `vkllm.ini` setting also works as `--name value` (underscores as dashes); 
 |---|---|
 | `-m FILE`, `-p TEXT`, `-f FILE`, `-n N`, `-c N`, `-t N`, `--temp X` | model, one question, question from a file, max tokens, context, CPU threads, temperature |
 | `--gpu N`, `--list-gpus`, `--gpu-check` | GPU layers, show GPUs, compare GPU and CPU results |
+| `--gpu-head 0` | keep the output head and word picking on the CPU (to compare speed or answers) |
+| `--gpu-sample 0` | the GPU sends back its best `top_k` words and the CPU does temperature, `top_p` and the draw |
+| `--gpu-replay 0` | rebuild the GPU commands of every decode step (to compare speed or answers) |
 | `--decide FILE` (`-` = stdin), `--decide-max-state N`, `--decide-debug` | JEV decision mode, see [Decision Mode](#decision-mode---decide-jev) |
 | `--auto`, `--auto-write [FILE]` | look at this PC and set the settings to suit it / save them in `vkllm.ini`, see [Autopilot](#autopilot---auto-and-one-command-download---pull) |
 | `--pull REPO[:FILE]`, `--pull-dir DIR`, `--pull-only`, `--pull-dry` | download a `.vklm` model from Hugging Face and use it |

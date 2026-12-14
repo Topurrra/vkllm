@@ -10,13 +10,16 @@ layout(push_constant) uniform P {
     uvec2 raw, comp, w, rp, invf, iq, sc, fl;
     int id, ih, ratio, ring, slot0, maxg, gb, rot, sh, sw, mode, T;
     float eps;
+    uvec2 dyn;   // replayed decode step: slot0 is read from here (0 = use slot0)
 } p;
+// (the load always goes to a valid address: a compiler may do it before the test)
+int slot0() { bool d = p.dyn != uvec2(0); int v = I32(d ? p.dyn : p.rp).v[0]; return d ? v : p.slot0; }
 shared float buf[512];
 shared float red[64];
 void main() {
     int tid = int(gl_LocalInvocationID.x);
     if (p.mode == 0) {
-        int t = int(gl_WorkGroupID.x), pos = p.slot0 + t;
+        int t = int(gl_WorkGroupID.x), pos = slot0() + t;
         if ((pos + 1) % p.ratio != 0) return;
         int g = pos / p.ratio, n = p.id;
         F32 R = F32(p.raw);
@@ -54,7 +57,7 @@ void main() {
     }
     int g = int(gl_GlobalInvocationID.x), t = int(gl_GlobalInvocationID.y);
     if (t >= p.T) return;
-    int pos = p.slot0 + t, cg = (pos + 1) / p.ratio;
+    int pos = slot0() + t, cg = (pos + 1) / p.ratio;
     if (g >= cg) return;
     F32 SC = F32(p.sc);
     if (p.mode == 1) {

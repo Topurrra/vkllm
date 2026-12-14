@@ -1180,7 +1180,7 @@ static int argmax(const float *x, int n) {
 
 /* ------------------------------------------------------------------ profile (--profile) */
 static double prof_t[4]; static long prof_n[4];   /* layers, output head, draft layer, draft head */
-static long prof_copy[2];                         /* copy-ahead: times used, words guessed */
+static long prof_copy[3];                         /* copy-ahead: times used, words guessed, DFlash forwards it made unneeded */
 static const char *prof_name[4] = {"layers", "word scores (output head)", "draft layer (MTP/DFlash)", "draft word scores"};
 #define PROF_START double prof_t0 = now_sec()
 #define PROF_END(i) do { prof_t[i] += now_sec() - prof_t0; prof_n[i]++; } while (0)
@@ -1196,8 +1196,15 @@ void model_profile_print(void) {
         gpu_stats(prof_gpu, &wait, &cpu, &n, &hit, &promo);
         if (n) fprintf(stderr, " gpu: %.1f ms waiting on the GPU + %.1f ms of CPU experts in %ld round trips |", wait, cpu, n);
         if (hit >= 0) fprintf(stderr, " expert cache: %.0f%% of expert uses in GPU memory (%ld promotions) |", hit, promo);
+        long runs, rep, rec;
+        gpu_replay_stats(prof_gpu, &runs, &rep, &rec);
+        if (rep) fprintf(stderr, " replayed GPU steps: %ld of %ld (%ld recorded) |", rep - rec, runs, rec);
     }
-    if (prof_copy[0]) fprintf(stderr, " copy-ahead: %ld words guessed in %ld steps |", prof_copy[1], prof_copy[0]);
+    if (prof_copy[0]) {
+        fprintf(stderr, " copy-ahead: %ld words guessed in %ld steps", prof_copy[1], prof_copy[0]);
+        if (prof_copy[2]) fprintf(stderr, " (%ld without a draft forward)", prof_copy[2]);
+        fprintf(stderr, " |");
+    }
     fprintf(stderr, "\n");
     memset(prof_t, 0, sizeof prof_t); memset(prof_n, 0, sizeof prof_n); memset(prof_copy, 0, sizeof prof_copy);
 }
@@ -1292,6 +1299,28 @@ static int copy_ahead(const Model *m, int next_tok, int kmax, int *out) {
         if (k > 0) return k;
     }
     return 0;
+}
+/* For DFlash: the earlier occurrence that matches the most of the latest words (at least 3, up to 64; the latest one
+   on a tie). *len gets the match length; returns how many of the words that followed it were copied to out. The copy
+   may run into the words it copies, as in LZ77, so a repeating pattern continues past the end of the text. */
+static int copy_match(const Model *m, int next_tok, int kmax, int *out, int *len) {
+    const int *h = m->hist;
+    int n = m->pos, best = -1, bl = 0;
+    *len = 0;
+    if (n < 3) return 0;
+    for (int i = n - 1; i >= 2; i--) {   /* h[i-2..i] == h[n-2] h[n-1] next_tok */
+        if (h[i] != next_tok || h[i - 1] != h[n - 1] || h[i - 2] != h[n - 2]) continue;
+        int L = 3;
+        while (L < 64 && i - L >= 0 && h[i - L] == h[n - L]) L++;
+        if (L > bl) { bl = L; best = i; if (L == 64) break; }
+    }
+    if (best < 0) return 0;
+    for (int k = 0; k < kmax; k++) {
+        int j = best + 1 + k;
+        out[k] = j < n ? h[j] : j == n ? next_tok : out[j - n - 1];
+    }
+    *len = bl;
+    return kmax;
 }
 static int copy_or_chain(Model *m, int slot, int next_tok, int k, int *drafts) {
     int c[SPEC_MAX];
@@ -1673,11 +1702,33 @@ static void df_selector(Model *m, int anchor, int k, int *drafts) {
     }
 }
 
-/* Draft up to k guesses after the known next token: one forward of the whole noise block
-   [next_tok, MASK x k]. Returns the number of guesses written. */
-int model_dflash_draft(Model *m, int next_tok, int k, int *drafts) {
+/* Draft up to k guesses after the known next token: one forward of the whole noise block [next_tok, MASK x k]. First the
+   draft cache gets the cT context rows of target positions cs0.. (what the last verification kept). Returns the number of
+   guesses written.
+   Two drafters: copy-ahead looks for the earlier text that matches the most of the latest words. Its block replaces the
+   draft's guesses when it is longer and starts with the draft's first guess, or when the match is long (copy_strong words)
+   and the block is at least as long as the draft's; after a copy block was accepted whole, a long match skips the draft
+   forward altogether. Every choice here only decides which
+   words are guessed: the target checks them all, so the output is the same as without any draft. */
+static int df_draft(Model *m, int next_tok, int k, int *drafts, int cs0, int cT) {
     DFlash *df = &m->df;
-    if (!df->on || k < 1) return 0;
+    int c[SPEC_MAX], len = 0, cmax = m->copy_max < m->spec_cap ? m->copy_max : m->spec_cap;
+    int nc = m->copy_on && k > 0 ? copy_match(m, next_tok, cmax, c, &len) : 0;
+    int strong = m->copy_strong > 0 && len >= m->copy_strong;
+    if (k < 1 || (nc > k && strong && m->copy_full)) {   /* no draft forward: only the cache rows */
+        if (cT > 0) {
+            PROF_START;
+            if (m->df_gpu) { gpu_df_run(m->gpu, m, df->pos, cs0, cT, 0, 0, 0, NULL, NULL); df->pos += cT; }
+            else df_commit(m, cs0, cT);
+            prof_t[2] += now_sec() - prof_t0;
+        }
+        m->copy_last = 0;
+        if (k < 1) return 0;
+        memcpy(drafts, c, sizeof(int) * nc);
+        prof_copy[0]++; prof_copy[1] += nc; prof_copy[2]++;
+        m->copy_last = nc;
+        return nc;
+    }
     if (k > df->block - 1) k = df->block - 1;
     if (k > SPEC_MAX) k = SPEC_MAX;
     int R = k + 1, H = df->H, nh = df->nh, nkv = df->nkv, hd = df->hd, V = m->c[C_VOCAB];
@@ -1685,81 +1736,95 @@ int model_dflash_draft(Model *m, int next_tok, int k, int *drafts) {
     dequant_row(&m->embed, next_tok, df->x);
     for (int t = 1; t < R; t++) dequant_row(&m->embed, df->mask, df->x + (size_t)t * H);
     PROF_START;
-    for (int l = 0; l < df->NL; l++) {
-        DLayer *L = &df->L[l];
-        for (int t = 0; t < R; t++) rmsnorm(df->xn + (size_t)t * H, df->x + (size_t)t * H, L->in_norm, H, df->eps, 0);
-        const float *ain = df->xn;
-        if (df->v2) { df_conv_prepare(df, &L->ac_proj, L->ac_base, df->xn, df->convx, df->dyn, R); ain = df->convx; }
-        if (L->q.type != WT_F32) quant_rows(ain, R, H, H, df->qa, df->qad);
-        MMJob j[3];
-        j[0] = job(&L->q, R, ain, H, df->qa, df->qad, df->q, nh * hd);
-        j[1] = job(&L->k, R, ain, H, df->qa, df->qad, df->k, nkv * hd);
-        j[2] = job(&L->v, R, ain, H, df->qa, df->qad, df->v, nkv * hd);
-        mm_run(j, 3);
-        for (int t = 0; t < R; t++) {
-            for (int h = 0; h < nh; h++) {
-                float *qh = df->q + (size_t)t * nh * hd + h * hd;
-                rmsnorm(df->convx, qh, L->q_norm, hd, df->eps, 0);
-                df_rope(df, df->convx, p0 + t);
-                memcpy(qh, df->convx, sizeof(float) * hd);
+    int gpick = m->df_gpu && m->head_gpu && !df->v2 && !m->df_dump;   /* v1 drafts: the best word per row, picked on the GPU */
+    if (m->df_gpu) {
+        if (gpick) gpu_df_pick(m->gpu, drafts);
+        gpu_df_run(m->gpu, m, df->pos, cs0, cT, df->pos + cT, R, p0, df->x, df->xn + H);
+        df->pos += cT;
+    } else {
+        if (cT > 0) df_commit(m, cs0, cT);
+        for (int l = 0; l < df->NL; l++) {
+            DLayer *L = &df->L[l];
+            for (int t = 0; t < R; t++) rmsnorm(df->xn + (size_t)t * H, df->x + (size_t)t * H, L->in_norm, H, df->eps, 0);
+            const float *ain = df->xn;
+            if (df->v2) { df_conv_prepare(df, &L->ac_proj, L->ac_base, df->xn, df->convx, df->dyn, R); ain = df->convx; }
+            if (L->q.type != WT_F32) quant_rows(ain, R, H, H, df->qa, df->qad);
+            MMJob j[3];
+            j[0] = job(&L->q, R, ain, H, df->qa, df->qad, df->q, nh * hd);
+            j[1] = job(&L->k, R, ain, H, df->qa, df->qad, df->k, nkv * hd);
+            j[2] = job(&L->v, R, ain, H, df->qa, df->qad, df->v, nkv * hd);
+            mm_run(j, 3);
+            for (int t = 0; t < R; t++) {
+                for (int h = 0; h < nh; h++) {
+                    float *qh = df->q + (size_t)t * nh * hd + h * hd;
+                    rmsnorm(df->convx, qh, L->q_norm, hd, df->eps, 0);
+                    df_rope(df, df->convx, p0 + t);
+                    memcpy(qh, df->convx, sizeof(float) * hd);
+                }
+                for (int g = 0; g < nkv; g++) {
+                    float *kh = df->k + (size_t)t * nkv * hd + g * hd;
+                    rmsnorm(df->convx, kh, L->k_norm, hd, df->eps, 0);
+                    df_rope(df, df->convx, p0 + t);
+                    memcpy(kh, df->convx, sizeof(float) * hd);
+                }
             }
-            for (int g = 0; g < nkv; g++) {
-                float *kh = df->k + (size_t)t * nkv * hd + g * hd;
-                rmsnorm(df->convx, kh, L->k_norm, hd, df->eps, 0);
-                df_rope(df, df->convx, p0 + t);
-                memcpy(kh, df->convx, sizeof(float) * hd);
+            DFACtx ac = {m, L, R, p0};
+            pool_run(df_att_task, &ac, R * nh);
+            if (L->o.type != WT_F32) quant_rows(df->o, R, nh * hd, nh * hd, df->qa, df->qad);
+            MMJob jo = job(&L->o, R, df->o, nh * hd, df->qa, df->qad, df->xn, H);
+            mm_run(&jo, 1);
+            if (df->v2) {
+                df_conv_finish(df, L->ac_base, df->xn, df->convx, df->dyn, R);
+                for (int t = 0; t < R; t++) axpy_f32(df->x + (size_t)t * H, 1.0f, df->convx + (size_t)t * H, H);
+            } else {
+                for (int t = 0; t < R; t++) axpy_f32(df->x + (size_t)t * H, 1.0f, df->xn + (size_t)t * H, H);
+            }
+            for (int t = 0; t < R; t++) rmsnorm(df->xn + (size_t)t * H, df->x + (size_t)t * H, L->post_norm, H, df->eps, 0);
+            const float *min = df->xn;
+            if (df->v2) { df_conv_prepare(df, &L->mc_proj, L->mc_base, df->xn, df->convx, df->dyn, R); min = df->convx; }
+            if (L->gate.type != WT_F32) quant_rows(min, R, H, H, df->qa, df->qad);
+            MMJob jm[2];
+            jm[0] = job(&L->gate, R, min, H, df->qa, df->qad, df->gu, 2 * df->I);
+            jm[1] = job(&L->up, R, min, H, df->qa, df->qad, df->gu + df->I, 2 * df->I);
+            mm_run(jm, 2);
+            for (int t = 0; t < R; t++) {
+                const float *g = df->gu + (size_t)t * 2 * df->I;
+                float *h = df->hs + (size_t)t * df->I;
+                for (int i = 0; i < df->I; i++) h[i] = siluf(g[i]) * g[df->I + i];
+            }
+            if (L->down.type != WT_F32) quant_rows(df->hs, R, df->I, df->I, df->qa, df->qad);
+            MMJob jd = job(&L->down, R, df->hs, df->I, df->qa, df->qad, df->xn, H);
+            mm_run(&jd, 1);
+            if (df->v2) {
+                df_conv_finish(df, L->mc_base, df->xn, df->convx, df->dyn, R);
+                for (int t = 0; t < R; t++) axpy_f32(df->x + (size_t)t * H, 1.0f, df->convx + (size_t)t * H, H);
+            } else {
+                for (int t = 0; t < R; t++) axpy_f32(df->x + (size_t)t * H, 1.0f, df->xn + (size_t)t * H, H);
             }
         }
-        DFACtx ac = {m, L, R, p0};
-        pool_run(df_att_task, &ac, R * nh);
-        if (L->o.type != WT_F32) quant_rows(df->o, R, nh * hd, nh * hd, df->qa, df->qad);
-        MMJob jo = job(&L->o, R, df->o, nh * hd, df->qa, df->qad, df->xn, H);
-        mm_run(&jo, 1);
-        if (df->v2) {
-            df_conv_finish(df, L->ac_base, df->xn, df->convx, df->dyn, R);
-            for (int t = 0; t < R; t++) axpy_f32(df->x + (size_t)t * H, 1.0f, df->convx + (size_t)t * H, H);
-        } else {
-            for (int t = 0; t < R; t++) axpy_f32(df->x + (size_t)t * H, 1.0f, df->xn + (size_t)t * H, H);
-        }
-        for (int t = 0; t < R; t++) rmsnorm(df->xn + (size_t)t * H, df->x + (size_t)t * H, L->post_norm, H, df->eps, 0);
-        const float *min = df->xn;
-        if (df->v2) { df_conv_prepare(df, &L->mc_proj, L->mc_base, df->xn, df->convx, df->dyn, R); min = df->convx; }
-        if (L->gate.type != WT_F32) quant_rows(min, R, H, H, df->qa, df->qad);
-        MMJob jm[2];
-        jm[0] = job(&L->gate, R, min, H, df->qa, df->qad, df->gu, 2 * df->I);
-        jm[1] = job(&L->up, R, min, H, df->qa, df->qad, df->gu + df->I, 2 * df->I);
-        mm_run(jm, 2);
-        for (int t = 0; t < R; t++) {
-            const float *g = df->gu + (size_t)t * 2 * df->I;
-            float *h = df->hs + (size_t)t * df->I;
-            for (int i = 0; i < df->I; i++) h[i] = siluf(g[i]) * g[df->I + i];
-        }
-        if (L->down.type != WT_F32) quant_rows(df->hs, R, df->I, df->I, df->qa, df->qad);
-        MMJob jd = job(&L->down, R, df->hs, df->I, df->qa, df->qad, df->xn, H);
-        mm_run(&jd, 1);
-        if (df->v2) {
-            df_conv_finish(df, L->mc_base, df->xn, df->convx, df->dyn, R);
-            for (int t = 0; t < R; t++) axpy_f32(df->x + (size_t)t * H, 1.0f, df->convx + (size_t)t * H, H);
-        } else {
-            for (int t = 0; t < R; t++) axpy_f32(df->x + (size_t)t * H, 1.0f, df->xn + (size_t)t * H, H);
-        }
+        for (int t = 1; t < R; t++) rmsnorm(df->xn + (size_t)t * H, df->x + (size_t)t * H, df->norm, H, df->eps, 0);
     }
     PROF_END(2);
-    for (int t = 0; t < R; t++) rmsnorm(df->xn + (size_t)t * H, df->x + (size_t)t * H, df->norm, H, df->eps, 0);
     { PROF_START;
-    head_scores(m, df->xn + H, k, df->logits, m->head_c);   /* rows 1..k: the MASK slots */
-    if (df->v2) df_selector(m, next_tok, k, drafts);
-    else for (int i = 0; i < k; i++) drafts[i] = argmax(df->logits + (size_t)i * V, V);
+    if (!gpick) {
+        head_scores(m, df->xn + H, k, df->logits, m->head_c);   /* rows 1..k: the MASK slots */
+        if (df->v2) df_selector(m, next_tok, k, drafts);
+        else for (int i = 0; i < k; i++) drafts[i] = argmax(df->logits + (size_t)i * V, V);
+    }
     PROF_END(3); }
     if (m->df_dump) memcpy(m->df_dump, df->logits, sizeof(float) * (size_t)k * V);
-    int c[SPEC_MAX];
-    int nc = m->copy_on ? copy_ahead(m, next_tok, m->spec_cap, c) : 0;
-    if (nc > k && c[0] == drafts[0]) {
+    m->copy_last = 0;
+    if ((nc > k && c[0] == drafts[0]) || (strong && nc >= k)) {
         memcpy(drafts, c, sizeof(int) * nc);
         prof_copy[0]++; prof_copy[1] += nc;
+        m->copy_last = nc;
         return nc;
     }
     return k;
+}
+int model_dflash_draft(Model *m, int next_tok, int k, int *drafts) {
+    if (!m->df.on) return 0;
+    return df_draft(m, next_tok, k, drafts, 0, 0);
 }
 
 int model_dflash_available(const Model *m) { return m->df.on; }
@@ -1767,10 +1832,9 @@ int model_dflash_block(const Model *m) { return m->df.block; }
 void model_set_dflash_dump(Model *m, float *buf) { m->df_dump = buf; }
 /* Keep the accepted rows of the last verification (target state and draft KV), then draft again. */
 int model_dflash_accept(Model *m, int accepted, int next_tok, int k, int *drafts) {
+    m->copy_full = m->copy_last > 0 && accepted >= m->copy_last;
     rollback(m, accepted + 1);
-    df_commit(m, m->spec_base, accepted + 1);
-    if (k < 1) return 0;
-    return model_dflash_draft(m, next_tok, k, drafts);
+    return df_draft(m, next_tok, k, drafts, m->spec_base, accepted + 1);
 }
 /* ------------------------------------------------------------------ control vectors
    A control vector file (GGUF, the llama.cpp format) holds one direction per layer, named
@@ -1940,6 +2004,17 @@ static void forward_chunk(Model *m, const int *tokens, const float *embeds, cons
         for (int s = 0; s < HC; s++) memcpy(m->H + (size_t)t * W + s * D, m->X + (size_t)t * D, sizeof(float) * D);
     }
     if (m->gple_dim) gple_prepare(m, tokens, T);
+    /* the output head on the GPU: requested before the layers run, done in the same submit as the last one */
+    int t0 = (flags & FWD_ALL_LOGITS) ? 0 : T - 1, ghead = logits && !(flags & FWD_HIDDEN) && m->head_gpu && T - t0 <= SPEC_MAX + 1;
+    m->picked = m->drew = 0;
+    if (ghead) {
+        GpuHeadReq r = {0};
+        r.mode = (flags & FWD_PICK) ? 2 : 1; r.t0 = t0; r.K = m->pick_K; r.spec = (flags & FWD_SPEC) != 0;
+        r.nban = m->pick_nban; memcpy(r.ban, m->pick_ban, sizeof r.ban); r.pen = m->pick_pen;
+        r.tok = tokens; r.logits = logits; r.x = m->X; r.pick = m->picks;
+        if (flags & FWD_PICK) { r.temp = m->samp_temp; r.topp = m->samp_topp; r.u = m->samp_u; r.draw = m->draws; }
+        gpu_head_request(m->gpu, &r);
+    }
     m->snap_n = (flags & FWD_SPEC) ? T - 1 : 0;
     if (flags & FWD_SPEC) m->spec_base = m->pos;
     PROF_START;
@@ -1984,19 +2059,27 @@ static void forward_chunk(Model *m, const int *tokens, const float *embeds, cons
         else for (int t = 0; t < T; t++) rmsnorm(m->hidrows + (size_t)t * D, m->H + (size_t)t * D, m->final_norm, D, m->eps, 1);
     }
     if (logits) {
-        int t0 = (flags & FWD_ALL_LOGITS) ? 0 : T - 1, n = T - t0;
-        if (need_hid && !P->hc) memcpy(m->X, m->hidrows + (size_t)t0 * D, sizeof(float) * (size_t)n * D);
-        else final_mix(m, t0, n);
-        if (flags & FWD_HIDDEN) memcpy(logits, m->X + (size_t)(n - 1) * D, sizeof(float) * D);
-        else {
-            PROF_START; head_scores(m, m->X, n, logits, m->head_c); PROF_END(1);
-            if (m->softcap > 0) softcap_rows(m, logits, n);
+        int n = T - t0, served = ghead ? gpu_head_served(m->gpu) : 0;
+        if (ghead && !served) { GpuHeadReq r0 = {0}; gpu_head_request(m->gpu, &r0); }
+        if (served) {   /* m->X has the final-normed rows; logits (mode 1) or m->picks (mode 2) the result */
+            if (served == 1 && m->softcap > 0) softcap_rows(m, logits, n);
+            m->drew = served == 2 && (flags & FWD_PICK) && m->samp_temp != 0;
+            m->picked = served == 2 && !m->drew;
+        } else {
+            if (need_hid && !P->hc) memcpy(m->X, m->hidrows + (size_t)t0 * D, sizeof(float) * (size_t)n * D);
+            else final_mix(m, t0, n);
+            if (flags & FWD_HIDDEN) memcpy(logits, m->X + (size_t)(n - 1) * D, sizeof(float) * D);
+            else {
+                PROF_START; head_scores(m, m->X, n, logits, m->head_c); PROF_END(1);
+                if (m->softcap > 0) softcap_rows(m, logits, n);
+            }
         }
         m->nlastx = n < SPEC_MAX + 1 ? n : SPEC_MAX + 1;
         memcpy(m->lastx, m->X, sizeof(float) * (size_t)m->nlastx * D);
     }
     if (m->df.on) {
         if (flags & FWD_SPEC) m->df.feat_n = T;   /* kept until model_dflash_accept */
+        else if (m->df_gpu) { gpu_df_run(m->gpu, m, m->df.pos, m->pos, T, 0, 0, 0, NULL, NULL); m->df.pos += T; }
         else df_commit(m, m->pos, T);
     }
     m->pos += T;
@@ -2050,6 +2133,26 @@ int model_forward_mm(Model *m, const int *tokens, int n, const float *embeds, co
     free(next);
     return 0;
 }
+int model_gpu_head(const Model *m) { return m->head_gpu; }
+void model_pick_config(Model *m, int K, float pen, const int *ban, int nban) {
+    m->pick_K = K < 1 ? 1 : K > PICK_MAX ? PICK_MAX : K;
+    m->pick_pen = pen;
+    m->pick_nban = nban < 0 ? 0 : nban > 4 ? 4 : nban;
+    for (int i = 0; i < 4; i++) m->pick_ban[i] = i < m->pick_nban ? ban[i] : -1;
+}
+void model_pick_seen(Model *m, int id) { if (m->head_gpu) gpu_head_seen(m->gpu, id); }
+const Pick *model_picks(const Model *m) { return m->picked ? m->picks : NULL; }
+void model_sample_config(Model *m, float temp, float top_p, const float *u, int n) {
+    m->samp_temp = temp; m->samp_topp = top_p;
+    if (n > SPEC_MAX + 1) n = SPEC_MAX + 1;
+    for (int i = 0; i < n; i++) m->samp_u[i] = u ? u[i] : 0.0f;
+}
+const int *model_draws(const Model *m) { return m->drew ? m->draws : NULL; }
+void model_row_logits(Model *m, int row, float *logits) {
+    if (row < 0 || row >= m->nlastx) return;
+    head_scores(m, m->lastx + (size_t)row * m->c[C_HIDDEN], 1, logits, m->head_c);
+    if (m->softcap > 0) softcap_rows(m, logits, 1);
+}
 int model_rope_next(const Model *m) { return m->pos ? m->nrp[m->pos - 1] : 0; }
 int model_forward(Model *m, const int *tokens, int n, float *logits, int flags) {
     if ((flags & FWD_SPEC) && n > SPEC_MAX + 1) return -3;
@@ -2067,7 +2170,7 @@ void model_reset(Model *m) {
     }
     if (m->ple.ring) memset(m->ple.ring, 0, sizeof(float) * m->ple.nslot * m->W);
     m->mtp.pos = 0; m->mtp.have_pend = 0;
-    m->df.pos = 0;
+    m->df.pos = 0; m->copy_last = m->copy_full = 0;
     if (m->dseen) { memset(m->dseen, 0, (size_t)m->c[C_VOCAB] / 8 + 1); m->ndx = m->dn_tot = m->dn_new = 0; }
     if (m->ink) ink_reset(m);
     if (m->gpu) gpu_reset(m->gpu);
@@ -2184,7 +2287,8 @@ static int state_io(Model *m, SIO *f, int wr, const StateHdr *h) {
         IO(P->rp, sizeof(int) * 3 * (pos + 1));
         IO(P->pend, sizeof(float) * P->HW);
     }
-    if (m->df.on) {
+    if (m->df.on && m->df_gpu) { if (gpu_df_state(m->gpu, m, wr, pos, sio_gpu, f)) return -1; }
+    else if (m->df.on) {
         size_t kvd = (size_t)m->df.nkv * m->df.hd;
         for (int l = 0; l < m->df.NL; l++) {
             IO(m->df.L[l].kc, sizeof(uint16_t) * kvd * pos);
@@ -2712,6 +2816,11 @@ Model *model_load(const char *path, const ModelOptions *opt) {
     /* GPU offload */
     m->gpu_first = m->gpu_last = 0;
     if (opt->draft_model && opt->draft_model[0]) df_load(m, opt->draft_model);   /* before the GPU plan: undo snapshots */
+    m->copy_max = opt->copy_max > 0 ? opt->copy_max : 16;
+    if (m->copy_max > SPEC_MAX) m->copy_max = SPEC_MAX;
+    m->copy_strong = opt->copy_strong ? opt->copy_strong : 8;
+    if (m->df.present && opt->copy_ahead && m->spec_cap < m->copy_max) m->spec_cap = m->copy_max;   /* room for a copy block */
+    int df_gpu_want = m->df.present && opt->draft_gpu_layers != 0 && !m->ink;
     if (opt->gpu_layers != 0 && m->ink) {   /* Inkling-2: all 48 layer visits on the GPU (gpu_ink_setup) */
         m->gpu = gpu_open(opt->gpu_device);
         prof_gpu = m->gpu;
@@ -2721,10 +2830,11 @@ Model *model_load(const char *path, const ModelOptions *opt) {
                 for (int l = 0; l < NL; l++) m->layers[l].gpu = 1;
             } else { gpu_close(m->gpu); m->gpu = NULL; prof_gpu = NULL; }
         }
-    } else if (opt->gpu_layers != 0) {
+    } else if (opt->gpu_layers != 0 || df_gpu_want) {
         m->gpu = gpu_open(opt->gpu_device);
         prof_gpu = m->gpu;
-        if (m->gpu) {
+        if (m->gpu && df_gpu_want) gpu_df_want(m->gpu, m, opt->draft_gpu_layers > 0);
+        if (m->gpu && opt->gpu_layers != 0) {
             kv_pick(m, opt, m->gpu);   /* before the plan: the caches of the full-attention layers are part of what it fits into VRAM */
             int n_gpu = gpu_plan(m->gpu, m, opt->gpu_layers, opt->gpu_experts, opt->gpu_expert_cache);
             if (n_gpu > 0) { m->gpu_first = NL - n_gpu; m->gpu_last = NL; }
@@ -2745,6 +2855,10 @@ Model *model_load(const char *path, const ModelOptions *opt) {
         for (int l = m->gpu_first; l < m->gpu_last; l++) { m->layers[l].gpu = 0; m->layers[l].gpu_experts = 0; alloc_layer_state(m, &m->layers[l], P->on || m->df.on); }
         m->gpu_first = m->gpu_last = 0;
     }
+    if (m->gpu && df_gpu_want && gpu_df_setup(m->gpu, m) == 0) m->df_gpu = 1;
+    if (m->gpu && opt->gpu_head != 0 && !m->ink && m->gpu_last == NL && m->gpu_first < NL && gpu_head_setup(m->gpu, m, 1) == 0) m->head_gpu = 1;
+    if (m->gpu) gpu_set_replay(m->gpu, opt->gpu_replay);
+    if (m->gpu && !m->df_gpu && opt->gpu_layers == 0 && !m->ink) { gpu_close(m->gpu); m->gpu = NULL; prof_gpu = NULL; }   /* opened only for the draft */
     if (P->on) {
         P->rp = (int *)aligned_alloc64(sizeof(int) * 3 * (ctx + 1));
         P->L.rp = P->rp;

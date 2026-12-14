@@ -108,7 +108,7 @@ All of these work with the same program. Start small, then move up until it gets
 | Qwen3.5 / 3.6 35B-A3B | `Qwen/Qwen3.5-35B-A3B`, `Qwen/Qwen3.6-35B-A3B` | ~20 GB | 32 GB | big brain, but only 3B weights per word, so it's fast |
 | **Qwen4 35B-A3B** | `Qwen/Qwen4-35B-A3B` | ~33 GB (11.5 GB of it stays on the SSD) | 32 GB | the newest; has the Engram phrase memory |
 | Inkling-2-Mini (looped MoE, 26B) | GGUF only: `OBLITERATUS/Inkling-2-Mini-OBLITERATED` | 15 GB | 32 GB | CPU, or the Vulkan GPU for the dense part (about 10% faster than the CPU alone, the experts mostly stay on the CPU); no pictures, tools or thinking mode; see [Inkling-2-Mini](#inkling-2-mini-looped-moe-cpu--vulkan-gpu) |
-| **MiniCPM5 1B / 2B** (Llama-style) | `openbmb/MiniCPM5-1B`, `openbmb/MiniCPM5-2B` | ~1.2 GB (1B, 8-bit) / ~0.6 GB (4-bit) | 4 GB | tiny and quick: ~140-150 words/s on a GPU, ~80-115 on a fast CPU; has a thinking switch; no tools yet |
+| **MiniCPM5 1B / 2B** (Llama-style) | `openbmb/MiniCPM5-1B`, `openbmb/MiniCPM5-2B` | ~1.2 GB (1B, 8-bit) / ~0.6 GB (4-bit) | 4 GB | tiny and quick: ~140-150 words/s on a GPU, ~80-115 on a fast CPU; has a thinking switch; tools in MiniCPM5's format |
 | **Llama 3.x** | `meta-llama/Llama-3.2-1B-Instruct`, `-3B-Instruct`, `Llama-3.1-8B-Instruct`, ... | 1.3 GB (1B, 8-bit) | 4 GB (1B) | Llama-3 chat format; only the 1B was run; the larger ones use the same code. Gated on Hugging Face: `hf auth login` |
 | **SmolLM2** | `HuggingFaceTB/SmolLM2-135M-Instruct`, `-360M-`, `-1.7B-` | 0.15 GB (135M, 8-bit) | 2 GB | tiny; only the 135M was run |
 | MiniCPM5 15B-A2.5B | `openbmb/MiniCPM5-15B-A2.5B` | 9.2 GB | 16 GB | not Qwen: see below. Only 2.5B weights per word; no pictures, no draft layer, no tools yet |
@@ -137,10 +137,11 @@ What it doesn't have (yet): pictures, the draft layer (so `mtp` does nothing) an
 different from Qwen's). Thinking works as with Qwen3.5 (`effort = off` turns it
 off).
 
-Only the models in this table can be converted: Qwen3.5, Qwen3.6, Qwen4 and MiniCPM5 (and modified copies of
-them). The engine has code for their exact structure, so another model of a similar size (Llama, Mistral, Gemma,
-Nanbeige, ...) cannot be made into a `.vklm` file. `convert.py` reads the model's
-config first and says so before it downloads the weights.
+Only the model types in [SUPPORTED_MODELS.md](../SUPPORTED_MODELS.md) can be converted: Qwen3.5, Qwen3.6, Qwen4,
+MiniCPM5, Llama-style models (Llama 2 / 3.x, Mistral, SmolLM2, TinyLlama), Gemma 4 (text) and Inkling-2 (and modified
+copies of them). The engine has code for their exact structure, so another model of a similar size (Nanbeige, ...)
+cannot be made into a `.vklm` file. `convert.py` reads the model's config first and says so before it downloads the
+weights.
 
 ---
 
@@ -607,7 +608,8 @@ On the command line: `--tools tools.json`, `--tool-approval allow`, and so on.
 
 ### Limits
 
-- Qwen3.5 / Qwen3.6 only; Qwen4 models chat without tools.
+- Models with tools: Qwen3.5 / Qwen3.6, Qwen4, MiniCPM5 1B / 2B and Llama 3.1+ (each in its own tool-call format).
+  No tools on MiniCPM5 15B-A2.5B, Gemma 4, Inkling-2 or Mistral (`[TOOL_CALLS]`); they chat without them.
 - MCP servers that run as programs (stdio) only, not web (`url`) ones. Tools only, not MCP "resources" or "prompts".
 - Pictures returned by a tool are not shown to the model (it's told there was one).
 - A tool runs with your permissions. Use `ask` (the default) for anything that writes, deletes or sends, and put

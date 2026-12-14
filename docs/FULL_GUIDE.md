@@ -66,7 +66,7 @@ Tools (MCP servers and command-line programs) are in, for the Qwen3.5 / Qwen3.6 
 - keep the laptop plugged in, with the Windows power mode on "Best performance";
 - try `bin\vkllm.exe --profile --draft-tokens 1`, then `2` and `3` on the same question, and put the fastest in
   `vkllm.ini`;
-- with a graphics card: set `gpu_layers = -1`, then run `bin\vkllm.exe --gpu-check` once.
+- with a graphics card: nothing to set (`gpu_layers = -1` is the default since v1.7.0); run `bin\vkllm.exe --gpu-check` once.
 
 **Every day:**
 
@@ -258,11 +258,11 @@ draft_model =             ; a DFlash draft file (convert.py --draft-model; repla
 draft_gpu_layers = 0      ; DFlash draft: 0 = CPU, -1 = GPU memory if it fits, 1 = GPU first; small .vklm draft: its layers on the GPU
 dflash_block = 0          ; words a DFlash block checks at once (2-16; 0 = 4, a good CPU default)
 copy_ahead = on           ; when the answer repeats earlier text, guess ahead by copying it
-copy_max = 16             ; with DFlash: the most words copied in one step (up to 16)
-copy_strong = 8           ; with DFlash: a match this long is copied even when the draft disagrees (-1 = never)
+copy_max = 16             ; with DFlash: the most words copied in one step (up to 16; adapts below that)
+copy_strong = 8           ; with DFlash: after a whole accepted copy, a match this long is copied even when the draft disagrees (-1 = never)
 fast_scores = on          ; two-step word scoring (same answers, less to read per word)
 skip_inputs = 0           ; skip near-zero inputs while writing (0 = off, 0.4-0.5; needs requant.py --columns)
-gpu_layers = 0            ; 0 = CPU only, -1 = as many layers on the GPU as fit (a model that does not fit whole uses at most 70% of the card, see "GPU"), or a number
+gpu_layers = -1           ; the default: as many layers on the GPU as fit; 0 = CPU only (a model that does not fit whole uses at most 70% of the card, see "GPU"), or a number
 vision = on               ; allow pictures
 image_max_pixels = 1048576; bigger pictures are scaled down to this
 temperature = 1.0         ; 0 = always the most likely word
@@ -731,12 +731,17 @@ draft's GPU cache too.
 With a DFlash draft, `copy_ahead = on` looks for the earlier text that matches the most of the latest words (3 to
 64 of them; the latest place wins a tie), and the words that followed it there become a guess of up to
 `copy_max` words (16 at most, the largest block the engine checks). A repeating pattern continues past the end of
-the text. Each step then picks one of the two guesses:
+the text. How long the copy is follows how copies are doing: the length doubles after a copy was accepted whole and
+halves after one that was not, between the DFlash block and `copy_max` (every checked word costs time, and on a MoE
+model it wakes experts). Each step then picks one of the two guesses:
 
-1. the copy, when it is longer than the DFlash block and starts with the draft's first guess;
-2. the copy, when the match is at least `copy_strong` words long (default 8) and the copy is at least as long as
-   the block, even if the draft guesses otherwise;
+1. the copy, when it is longer than the DFlash block and agrees with **all** of the draft's guesses;
+2. the copy, when the last copy was accepted whole, the match is at least `copy_strong` words long (default 8) and
+   the copy is at least as long as the block, even if the draft guesses otherwise;
 3. otherwise the DFlash block.
+
+(v1.6.0 used the copy when it agreed with the draft's first guess only, or on a long match alone, always 16 words. In
+a code edit with renames the copy then overrode the draft at every renamed word: see the measurements below.)
 
 After a copied block was accepted whole and the next match is long again, the step skips the draft's own pass
 and only updates its cache, so code editing and quotes of earlier text cost almost nothing to guess. The big
@@ -745,16 +750,25 @@ probabilities are unchanged when sampling: each rule only decides which words ar
 `copy_strong = -1` keeps only rule 1. `--profile` shows how many words were copied in how many steps, and how
 many steps needed no draft pass.
 
-**RTX 4060 (8 GB) measurements.** To be filled in from these runs (`--profile`, `--temp 0`, the same prompt for
-each column; prose = an explanation, code = "rewrite this function with these renames" with the function in
-the prompt):
+**RTX 4060 (8 GB) measurements** (v1.6.0, `--profile`, `--temp 0 --effort off`, 256 words, medians of 3; prose =
+an explanation, 65 prompt tokens; code = "rewrite this function with these renames" with a 49-line function in the
+prompt, 1,010 tokens). Each cell: draft ms per step, % of guesses right, words/s.
 
-| | draft on the CPU, copy-ahead off | draft on the CPU | draft in GPU memory, copy-ahead off | draft in GPU memory |
-|---|---|---|---|---|
-| Qwen3.5-4B + DFlash, prose: draft ms / step, % right, words/s | | | | |
-| Qwen3.5-4B + DFlash, code edit | | | | |
-| Qwen4-35B-A3B + DFlash2, prose | | | | |
-| Qwen4-35B-A3B + DFlash2, code edit | | | | |
+| | draft on the CPU, copy-ahead off | draft on the CPU | draft in GPU memory, copy-ahead off | draft in GPU memory | MTP only, no draft |
+|---|---|---|---|---|---|
+| Qwen3.5-4B + DFlash, prose | not measured (no draft file on the test PC) | | | | |
+| Qwen3.5-4B + DFlash, code edit | not measured | | | | |
+| Qwen4-35B-A3B + DFlash2, prose | 5.8 ms, 38%, 30.0 | 5.6 ms, 38%, 29.2 | 2.9 ms, 36%, 29.8 | 2.9 ms, 36%, 30.6 | 1.3 ms, 73%, 35.4 |
+| Qwen4-35B-A3B + DFlash2, code edit | 6.6 ms, 96%, 43.4 | 7.2 ms, 45%, 37.8 | 4.2 ms, 96%, **44.8** | 3.6 ms, 45%, 39.5 | 4.7 ms, 68%, 40.8 |
+
+On Qwen4-35B with 8 GB: the draft in GPU memory halves the draft's time, but takes 227 hot-expert cache slots (1295 →
+1068), so words/s barely move (+3% on code). DFlash2 beats MTP only on the code edit (+10%); on prose MTP is faster.
+**Changed in v1.7.0: v1.6.0's two-drafter rules made the code edit slower** (the table above): with copy-ahead on,
+copies replaced draft blocks the draft would have got right (96% → 45% right), 44.8 → 39.5 words/s. The rules above
+(full agreement, a strong match only after a whole accepted copy, a copy length that adapts) replace them. v1.7.0 on
+the 4060, draft in GPU memory, code edit: Qwen4-35B + DFlash2 copy-ahead off / on 54.8 / 55.0 words/s (copy-ahead no
+longer costs anything); Qwen3.5-4B + DFlash 86.6 / 85.5 (MTP alone 81.9; on prose MTP stays faster, 59 vs 49).
+The draft-on-CPU rows of that run were disturbed by other programs on the PC and are not reported.
 
 ```bat
 bin\vkllm.exe -m qwen3.5-4b.vklm --draft-model qwen3.5-4b.dflash --gpu -1 --temp 0 --profile -f prose.txt --draft-gpu-layers 0 --copy-ahead off
@@ -929,13 +943,24 @@ snapshots for MTP / DFlash. `--profile` prints `replayed GPU steps: X of Y (Z re
 whose experts run on the CPU (they need round trips in the middle of the step, so the Qwen4-35B hybrid on 8 GB keeps
 rebuilding), the prompt in big chunks, and debug timing runs. `--gpu-replay 0` rebuilds every step.
 
-RTX 4060 8 GB results (to be measured: `--profile`, 256 words, greedy, same prompt):
+RTX 4060 8 GB results (v1.6.0, `--profile`, 256 words, greedy, a 49–65 token prompt, medians of 3):
 
-| model | `--gpu-head 0 --gpu-replay 0` (words/s) | default (words/s) |
-|---|---|---|
-| MiniCPM5-1B / Gemma 4 E2B | TBD | TBD |
-| Qwen3.5-4B | TBD | TBD |
-| Qwen4-35B-A3B q4 (hybrid, 8 GB) | TBD | TBD |
+| model | `--gpu-head 0 --gpu-replay 0` (words/s) | default (words/s) | replayed steps |
+|---|---|---|---|
+| MiniCPM5-1B q8 | 135.8 | 149.6 (+10%) | 152 of 154 |
+| Gemma 4 E2B q4 | 44.9 | 53.6 (+19%) | 254 of 257 |
+| Qwen3.5-4B q4 (MTP) | 55.7 | 60.6 (+9%) | 123 of 128 |
+| Qwen4-35B-A3B q4 (hybrid, 8 GB, MTP) | 34.2 | 37.5 (+10%, from the head only) | none, as expected |
+
+`--gpu-sample 0` was as fast as the default on every model. **Fixed in v1.7.0: replay was slower after a long
+prompt.** Qwen3.5-4B after a 2,026-token prompt, 128 words, 5 runs each: v1.6.0 44.3–48.2 words/s, `--gpu-replay 0`
+58.1–61.1. Every kernel took the same time in both (timed with `VKLLM_GPU_PHASES=3`); the NVIDIA driver ran the
+reused command buffer slower unless it is recorded with `VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT`. With the flag:
+56.4 / 61.1 words/s (first measurement, not yet the full test).
+
+The greedy answer with the head on the GPU is not always the same text as with `--gpu-head 0` on these real models
+(MiniCPM5-1B, Qwen3.5-4B and Qwen4-35B changed within 256 words; Gemma 4 E2B did not): the GPU computes the scores in
+another order, so a near-tie between two words can go the other way. `--gpu-sample 0` vs 1 gave identical answers.
 
 ### Long conversations: the key/value cache (`kv_type`)
 
@@ -1020,8 +1045,12 @@ are read once, and the card's tensor cores are used where it has them. This cove
   worth of experts);
 - the rest, chosen by only a few tokens each. These run on the CPU while the GPU works, as before.
 
-Where the line falls ("enough tokens") is measured as the program runs: it compares what copying one expert costs with
-what one token's use of an expert costs on the CPU. `--profile` shows the share of expert work the GPU did and how
+Where the line falls ("enough tokens") is the setting `moe_prefill_min` (default 32). It must not depend on timings:
+the GPU and the CPU round differently, so an expert that moves between them changes the numbers slightly, and the
+answer must be the same every run. 32 is where v1.6.0's timing loop (it compared what copying one expert costs with
+what one token's use of an expert costs on the CPU) settled for Qwen4-35B and Qwen3.6-35B on an RTX 4060 +
+i9-14900KF; `moe_prefill_min = -1` brings that loop back, at the price of answers that can change between runs. On
+a PC with a much faster or slower PCIe link or CPU, try 16 and 64 with `--profile`. `--profile` shows the share of expert work the GPU did and how
 many experts were copied in. Each token's experts are still added up in the router's order, so the result is the same
 sum as before, computed in a different place. With grouped prefill on, MoE models on the GPU read prompts in chunks
 of at least 512 tokens, so that each expert gets more tokens per pass. `moe_prefill_gpu = 0` restores the old path:
@@ -1045,12 +1074,33 @@ snapshots of the server, MTP / DFlash rollback and `--gpu-check` work with a cac
 
 | model, prompt | prompt tok/s before / after | answer tok/s before / after | expert cache hits in the first 64 answer words, before / after | cache slots before / after |
 |---|---|---|---|---|
-| Qwen4-35B-A3B Q4, 260 tokens | not measured yet | not measured yet | not measured yet | not measured yet |
-| Qwen4-35B-A3B Q4, 2K tokens | not measured yet | not measured yet | not measured yet | not measured yet |
-| MiniCPM5-15B-A2.5B, 2K tokens | not measured yet | not measured yet | not measured yet | not measured yet |
+| Qwen4-35B-A3B Q4, 273 tokens | 108 / 114 | 36.3 / 32.6 | 6% / 12% | 1313 / 1295 |
+| Qwen4-35B-A3B Q4, 2,037 tokens | 165 / 186 | 24.7 / 23.7 | 1% / 2% | 1313 / 1295 |
+| Qwen3.6-35B-A3B Q4, 2,026 tokens | 186 / 213 | 41.3 / 32.4 | 1% / 2% | 1452 / 1459 |
+| MiniCPM5-15B-A2.5B, 2K tokens | not measured (no file on the test PC) | | | |
 
-Environment variables for testing: `VKLLM_XP=0/1` (grouped prefill off / on), `VKLLM_XP_MIN=N` (stream experts chosen
-by N or more tokens, instead of the measured cutoff), `VKLLM_XP_T=N` (smallest chunk that is grouped, default 16),
+v1.6.0, i9-14900KF + 64 GB, medians of 3 runs after a warm-up, `--temp 0 --effort off --preload on`, MTP on, 64 answer
+words, default 16K context; the hit column is the `expert cache:` figure of `--profile`. Grouped prefill makes prompts
+7–22% faster, well short of the 300–500 tok/s aimed for. The first answer words are not faster: the answers differ
+from run to run with grouped prefill on (next paragraph), so those columns compare slightly different texts, and on
+Qwen3.6 the answer is clearly slower (runs 28.0 / 32.4 / 33.8 vs 36.0 / 41.3 / 43.1 tok/s). At 16K the cache gets no
+more slots, because the grouped prefill's work space takes what `kv_initial` frees; at 128K it does: Qwen4-35B keeps
+1190 slots instead of 596 and answers 18% faster (35.9 vs 30.5 tok/s, against the build before v1.6.0).
+
+**Fixed in v1.7.0:** with grouped prefill on, v1.6.0 could give a different answer to the same prompt at `--temp 0`
+on each run, because the cutoff was tuned from measured times (3 different answers in 4 runs on Qwen4-35B; a fixed
+cutoff gave 4 of 4 the same). The cutoff is now `moe_prefill_min`, fixed unless set to -1. The table above was
+measured with v1.6.0's timed cutoff.
+
+**v1.7.0** measured the whole 2K prompt again: the biggest serial cost was not the expert copies (they already overlap
+the CPU experts) but the CPU reading the router results back from uncached memory (~2.5 s per 2K prompt on Qwen4-35B).
+That memory is now host-cached on graphics cards, and the CPU lays out the experts the previous chunk streamed while the
+GPU runs up to the router. Same answers; Qwen4-35B 2K prompt 176 → 420 tok/s together with the new prompt kernels
+(README, "v1.7.0 on the same PC"), MiniCPM5-15B grouped prefill off → on 231 → 635 tok/s.
+
+Environment variables for testing: `VKLLM_IO_CACHED=0` (the old uncached readback memory), `VKLLM_XP_AHEAD=0` (no
+layout ahead), `VKLLM_XP=0/1` (grouped prefill off / on), `VKLLM_XP_MIN=N` (stream experts chosen
+by N or more tokens; overrides `moe_prefill_min`), `VKLLM_XP_T=N` (smallest chunk that is grouped, default 16),
 `VKLLM_XP_SLOTS=N` (cache slots lent to a prompt), `VKLLM_XP_STAGE_MB=N` (host staging, default 256),
 `VKLLM_PROMPT_REFILL=0/N/-1` (off / at most N experts / no limit), `VKLLM_KV_INITIAL=N`, `VKLLM_KV_STEP=N` (round
 growth to N positions, default 1024), `VKLLM_KV_SQUEEZE=1` (every growth has to shrink the expert cache) and
@@ -1220,13 +1270,24 @@ Settings for 8-12 GB VRAM:
 | graphics memory | RAM | recommended |
 |---|---|---|
 | no GPU | any | `gpu_layers = 0`; Qwen3.5-4B; `preload` by the model's size |
+| built-in GPU (shares the RAM) | 16 / 32 / 40+ GB | without matrix units `gpu_layers = 0` (a guess, not measured: same RAM bandwidth as the CPU, and its weight copy would take shared RAM); with them `gpu_layers = -1` for prompts but `gpu_experts = 0` and `gpu_expert_cache = 0` (a cache in shared memory is the same RAM twice); `preload` and `engram_cache` by the RAM plan |
 | under 6 GB (e.g. 4 GB) | 16 GB / 32 GB+ | `gpu_layers = -1`, `gpu_experts = 0`, `engram_cache = off`, `mtp = on`, `preload` off / on; Qwen3.5-4B, or Qwen4-35B with `gpu_experts = 0` (32 GB+) |
 | 8-12 GB | 32-64 GB | `gpu_layers = -1`, `gpu_expert_cache = -1`, `mtp = on`, `preload = on`, `engram_cache = on` with 60 GB+ RAM else off; Qwen4-35B Q4 |
 | 16 GB | any | Qwen4-35B-A3B **IQ2mix** (all experts in VRAM) + DFlash2, or Q4 with the hot-expert cache |
 | 24 GB+ | any | Qwen4-35B-A3B **Q4**, all experts in VRAM + DFlash2 (`draft_model`), `engram_cache = on` from 30 GB RAM |
 
-(`VKLLM_AUTO_FAKE=VRAM_GB,RAM_GB` pretends to be another PC, to see what `--auto` says for it. `kv_type` needs no
-autopilot rule: `auto` already adapts to the card.)
+**RAM plan (v1.7.0).** Every plan prints a line like `RAM plan: 19.7 GB weights + 10.7 Engram + 0.3 key/value cache
+(16384 tokens) + 4 OS = 34.8 of 38.0 GB usable`. The weights read at start, the Engram table if it is cached, a built-in
+GPU's weight copy and the key/value cache must fit in the smaller of (RAM − 4 GB) and the RAM free now; when they do not,
+these go off in this order: Engram cache, the built-in GPU's copy, f16 key/value cache (→ q8), context (→ 8192 → 4096),
+preload. Before v1.7.0 a built-in GPU was treated like a small graphics card and got up to 60% of "its" memory (which is
+system RAM) as an expert cache, on top of the preloaded weights. For Qwen4-35B on a graphics card that gets no DFlash2
+draft (under 16 GB) `--auto` also sets `draft_tokens = 4` (tuned by hand on the RTX 4060).
+
+`--dry-run` prints the plan with a reason for every line and exits without running or writing anything (alone it means
+`--auto --dry-run`). `VKLLM_AUTO_HW="ram=40,free=30,gpu=none|integrated|discrete,vram=8,cores=8,threads=16,coop=0|1"`
+pretends to be another PC (the older `VKLLM_AUTO_FAKE=VRAM_GB,RAM_GB` still works); `tests/test_auto.py` checks the plans
+for a table of such PCs. `kv_type` needs no autopilot rule: `auto` already adapts to the card.
 
 **Why the Engram table is not put on the graphics card.** A token reads only 16 rows (~1 KB) of the 11.5 GB Engram
 table, so it is a few sparse lookups per word, not a stream: from the SSD, or from RAM through the OS file cache

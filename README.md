@@ -21,7 +21,7 @@ run-to-run noise is about ±1 tok/s, prompt speed varies more (50–59 tok/s) wi
 | Qwen4-35B-A3B **Q4** | 32.7 GB | **34 tok/s** | **31.6 tok/s** | 4.9 GB (2.6 dense + 2.3 cache) | was 24 tok/s with whole layers on the GPU |
 | Qwen4-35B-A3B **q3** experts | 28.7 GB | 31.9 tok/s | 31.3 tok/s | 4.9 GB, cache 1,677 slots (Q4: 1,316) | perplexity +3.2% vs Q4 |
 | Qwen4-35B-A3B **iq2_mix** experts | 26.8 GB | 31.6 tok/s | 31.6 tok/s | 4.9 GB, cache 2,068 slots | perplexity +9.2% vs Q4; experts 11.4 GB, all of them in VRAM needs ~14 GB (not measured) |
-| Qwen3.5-4B Q4 | 3.1 GB | not measured | 31 tok/s (short test) | whole model on the GPU | |
+| Qwen3.5-4B Q4 | 3.1 GB | **59–62 tok/s** (v1.7.0) | DFlash draft on the GPU (v1.7.0): 49 tok/s prose, **87 tok/s** code edit (MTP alone: 82) | whole model on the GPU | 2K prompt 1,412 tok/s (v1.7.0) |
 | Inkling-2-Mini 26B (IQ4_NL) | 14.9 GiB | none: **17.2 tok/s** on the GPU (CPU alone 15.3–15.9, llama.cpp CPU 16.5) | – | 0.5 GB dense + 0.8 GB caches + 3.3 GB expert cache | 80% of the experts still run on the CPU; prompt 59 tok/s on the GPU (CPU 52, llama.cpp CPU 86) |
 | MiniCPM5-1B (Llama-style, 8-bit / 4-bit) | 1.2 / 0.6 GB | none: **142 / 152 tok/s** on the GPU at a short context, **97 / 100** at 4.4K tokens (CPU alone 79 / 116 and 45 / 56) | – | 1.2 / 0.9 GB + KV cache | prompt 4.4K tokens: 655 / 610 tok/s on the GPU (CPU 321 / 326); see [Llama-style models](#llama-style-models-llamaforcausallm) |
 | Gemma 4 E2B (8-bit / 4-bit) | 4.9 / 3 GB | none: **51 / 53 tok/s** on the GPU at a short context, 37 / 38 at 3.4K tokens (CPU alone 28 / 41 and 23 / 34) | – | 2.1 GB + KV cache (8-bit) | prompt 3.4K tokens: 636 / 533 tok/s on the GPU (CPU 130 / 151); real weights match transformers (KL 0.00000 with f32); see [Gemma 4](#gemma-4-text-gemma4forconditionalgeneration--gemma4forcausallm--gemma4_unified) |
@@ -32,6 +32,7 @@ run-to-run noise is about ±1 tok/s, prompt speed varies more (50–59 tok/s) wi
 have them (NVIDIA RTX; AMD RDNA 3/4 and Intel Arc should work but are untested), and the older shader otherwise. Measured on the RTX 4060: Qwen3.5-4B,
 260-token prompt **181 -> 505 tok/s** (31-token prompt 147 -> 398); Qwen4-35B-A3B Q4, 260-token prompt 86 -> 96–99 tok/s (the GPU part of prefill
 dropped from 1,045 to 684 ms, but the experts running on the CPU still take ~1,450 ms). Decoding is unchanged (it uses 1–8 tokens at a time).
+v1.7.0 reads prompts 2.4–5.4x faster than v1.6.0 (new prompt kernels and a faster MoE readback): see [the v1.7.0 table](#moe-prompts-and-gpu-memory-moe_prefill_gpu-prompt_refill-kv_initial).
 
 The cache hit rate is 48–55% for all three Qwen4 files. The smaller experts hold more slots but did **not** make decoding faster
 here: the CPU kernels spend their time unpacking 3- and 2-bit weights, not waiting for RAM. Quality of q3 / iq2_mix: same 5/6 on a
@@ -113,12 +114,15 @@ With a model (`-m FILE`, `--pull`, or `model =` in the ini) `--auto` applies the
 | GPU memory | RAM | recommended |
 |---|---|---|
 | no GPU | any | `gpu_layers = 0`, Qwen3.5-4B; `preload` by the model's size |
+| built-in GPU (shares the RAM) | 16 / 32 / 40+ GB | without matrix units `gpu_layers = 0` (a guess: same RAM bandwidth as the CPU, and its weight copy takes shared RAM); with them `gpu_layers = -1` for prompts, but `gpu_experts = 0` and `gpu_expert_cache = 0` (a cache in shared memory is the same RAM twice). `preload` and `engram_cache` by the RAM plan below |
 | under 6 GB (e.g. 4 GB) | 16 GB / 32 GB+ | `gpu_layers = -1`, `gpu_experts = 0`, `engram_cache = off`, `mtp = on`, `preload` off / on; Qwen3.5-4B, or Qwen4-35B with `gpu_experts = 0` (32 GB+ RAM) |
 | 8–12 GB | 32–64 GB | `gpu_layers = -1`, `gpu_expert_cache = -1`, `mtp = on`, `preload = on`, `engram_cache = on` with 60 GB+ RAM else off, no draft model; Qwen4-35B Q4 |
 | 16 GB | any | Qwen4-35B-A3B **IQ2mix** (all experts in VRAM, `gpu_experts = 99`) + DFlash2, or Q4 with the hot-expert cache |
 | 24 GB+ | any | Qwen4-35B-A3B **Q4**, all experts in VRAM + DFlash2 (`draft_model`), `engram_cache = on` from 30 GB RAM |
 
-(`VKLLM_AUTO_FAKE=VRAM_GB,RAM_GB` pretends to be another PC, to see what `--auto` says for it.)
+**RAM plan** (printed with every plan): weights read at start + the Engram table if cached + a built-in GPU's weight copy + the key/value cache + 4 GB for the OS must fit in the smaller of (RAM − 4 GB) and the RAM free now; when it does not, these go off in this order: Engram cache, the built-in GPU's copy, f16 key/value cache (→ q8), context (→ 8192 → 4096), preload. For Qwen4-35B on a graphics card that gets no DFlash2 draft (under 16 GB) it also sets `draft_tokens = 4` (tuned by hand on the RTX 4060; not measured on other cards).
+
+**`--dry-run`** prints the plan with the reasons and exits without running or writing anything (alone it means `--auto --dry-run`). `VKLLM_AUTO_HW="ram=40,free=30,gpu=none|integrated|discrete,vram=8,cores=8,threads=16,coop=0|1"` pretends to be another PC (the older `VKLLM_AUTO_FAKE=VRAM_GB,RAM_GB` still works); `tests/test_auto.py` checks the plans for a table of such PCs.
 
 **`--pull REPO[:FILE]`** downloads a Hugging Face repo of `.vklm` models into `models/<repo-name>/` (`--pull-dir DIR` or `VKLLM_MODELS` change the folder) together with its `config.json`, skips what is
 already there, and then loads the model like `-m` would, so it works with a question (`-p`), `--serve` or interactive chat:
@@ -176,7 +180,7 @@ because its 8-bit activation rounding flips on tiny differences; judge the forma
 
 Three things make a MoE model with a hot-expert cache (Qwen4-35B-A3B, Qwen3.5-35B-A3B, MiniCPM5-15B) read prompts faster and use the card's memory better. All three are on by default and only matter when the model's routed experts do not all fit in GPU memory.
 
-- **Grouped expert prefill** (`moe_prefill_gpu = 1`). In a prompt chunk of 16 or more tokens, the tokens are sorted by the expert they chose, and each expert runs once over all of its tokens on the GPU (tensor cores where the card has them). Cached experts run from the cache. Experts used by several tokens of the chunk are copied in for it, into cache slots that answering does not need yet; the CPU threads prepare them side by side while the GPU works. Experts chosen by only a few tokens still run on the CPU at the same time. The program measures which is cheaper and sets the cutoff itself. Each token's experts are added up in the router's order, as before. With it on, MoE models on the GPU read prompts in chunks of at least 512 tokens. `0` runs a prompt's experts the old way: the CPU computes every one that is not cached.
+- **Grouped expert prefill** (`moe_prefill_gpu = 1`). In a prompt chunk of 16 or more tokens, the tokens are sorted by the expert they chose, and each expert runs once over all of its tokens on the GPU (tensor cores where the card has them). Cached experts run from the cache. Experts used by several tokens of the chunk are copied in for it, into cache slots that answering does not need yet; the CPU threads prepare them side by side while the GPU works. Experts chosen by fewer than `moe_prefill_min` tokens (default 32) still run on the CPU at the same time. Each token's experts are added up in the router's order, as before. With it on, MoE models on the GPU read prompts in chunks of at least 512 tokens. `0` runs a prompt's experts the old way: the CPU computes every one that is not cached.
 - **Prompt refill** (`prompt_refill = 1`). While a prompt is read, the program counts which experts it chose in every layer. Before the first word of the answer, the most used of them go into the hot-expert cache, filling the slots lent to the prompt first and then replacing colder experts. The answer starts with a warm cache instead of filling it a few experts per word.
 - **A growing key/value cache** (`kv_initial = 8192`). On the GPU the cache of the attention layers starts with 8,192 positions and grows by half when a conversation needs more, keeping what it holds. The planner still places the layers as if the whole context were there, so nothing moves back to the CPU later. The memory not used yet goes to the hot-expert cache, which gives it back (its coldest experts first) when the conversation grows. `0` reserves the whole context at the start, as before.
 
@@ -186,9 +190,28 @@ Three things make a MoE model with a hot-expert cache (Qwen4-35B-A3B, Qwen3.5-35
 
 | model, prompt | before: prompt | after: prompt | before: first 64 answer words | after: first 64 answer words | hot-expert cache slots before / after |
 |---|---|---|---|---|---|
-| Qwen4-35B-A3B Q4, 260 tokens | not measured yet | not measured yet | not measured yet | not measured yet | not measured yet |
-| Qwen4-35B-A3B Q4, 2K tokens | not measured yet | not measured yet | not measured yet | not measured yet | not measured yet |
-| MiniCPM5-15B-A2.5B, 2K tokens | not measured yet | not measured yet | not measured yet | not measured yet | not measured yet |
+| Qwen4-35B-A3B Q4, 273 tokens | 108 tok/s | 114 tok/s | 36.3 tok/s | 32.6 tok/s | 1313 / 1295 |
+| Qwen4-35B-A3B Q4, 2,037 tokens | 165 tok/s | 186 tok/s | 24.7 tok/s | 23.7 tok/s | 1313 / 1295 |
+| Qwen3.6-35B-A3B Q4, 2,026 tokens | 186 tok/s | 213 tok/s | 41.3 tok/s | 32.4 tok/s | 1452 / 1459 |
+| MiniCPM5-15B-A2.5B, 2K tokens | not measured in v1.6.0 (no file on the test PC) | | | | |
+
+**v1.7.0 on the same PC** (`bench/v160/run.py`, medians of 3, `--temp 0 --effort off --preload on`; v1.6.0 run in the same session):
+
+| model, test | v1.6.0 | v1.7.0 |
+|---|---|---|
+| Qwen4-35B-A3B Q4, 2,037-token prompt | 176 tok/s, 3 different answers in 3 runs | **420 tok/s**, the same answer every run |
+| Qwen4-35B-A3B Q4, grouped prefill off → on (2K) | 165 → 186 tok/s | 141 → 412 tok/s |
+| MiniCPM5-15B-A2.5B, grouped prefill off → on (2K) | – | 231 → 635 tok/s |
+| Qwen3.5-4B, 2,026-token prompt / answer | 364 / 42.8 tok/s | **1,412 / 61.5 tok/s** (same answer) |
+| Qwen3.5-4B, short prompt at 128K context (q8 cache) | 308 / 62.0 tok/s | 862 / 62.6 tok/s |
+| MiniCPM5-1B Q8, 2K prompt | ~1,180 tok/s | ~6,400 tok/s |
+| Gemma 4 E2B Q4, 2K prompt | ~1,030 tok/s | ~2,970 tok/s |
+
+What made it faster: four new prompt kernels (wide tensor-core matmul `mm_coopw`, DeltaNet with its state in registers `delta_reg`, tiled attention `attn_tile`, tensor-core attention `attn_coop`), MoE router results read from cached memory, and the experts of the next chunk laid out while the GPU works (see the environment variables under [Settings and command line](#settings-and-command-line) to turn each one off). With no settings file the program now uses the GPU (`gpu_layers = -1`); before, it ran on the CPU and was 5-9x slower at prompts.
+
+v1.6.0, i9-14900KF + 64 GB, medians of 3 runs after a warm-up, `--temp 0 --effort off --preload on`, MTP on, default 16K context. Prompts read 7–22% faster. The first answer words are not faster yet: with grouped prefill the answer can differ from run to run (see below), so the two answer columns compare slightly different texts, and on Qwen3.6 the answer is clearly slower (28.0 / 32.4 / 33.8 vs 36.0 / 41.3 / 43.1). The cache gets no more slots at 16K: the memory `kv_initial` frees is taken by the grouped prefill's work space. At 128K context it does help: Qwen4-35B keeps 1190 slots instead of 596, and answers 18% faster (35.9 vs 30.5 tok/s).
+
+**Fixed in v1.7.0:** in v1.6.0 the same prompt at `--temp 0` could give a different answer on each run, because the cutoff between experts copied to the GPU and experts run on the CPU was tuned from measured times, and the two compute slightly different numbers (3 different answers in 4 runs on Qwen4-35B). The cutoff is now the setting `moe_prefill_min` (default 32, the value the timing loop settled on for Qwen4-35B and Qwen3.6-35B on the test PC). `moe_prefill_min = -1` brings back the timing loop.
 
 ## Settings and command line
 
@@ -197,27 +220,28 @@ Every `vkllm.ini` setting also works as `--name value` (underscores as dashes); 
 | setting | default | meaning |
 |---|---|---|
 | `model` | – | the `.vklm` file |
-| `gpu_layers` | `-1` | layers on the GPU: 0 none, -1 as many as fit. For MoE models: layers whose dense part runs on the GPU |
+| `gpu_layers` | `-1` | layers on the GPU: 0 none, -1 as many as fit. With no usable GPU the program says so in one line and runs on the CPU. Before v1.7.0 the default was 0, so without a settings file everything ran on the CPU (RTX 4060: prompts 5-9x and answers up to 2x slower). For MoE models: layers whose dense part runs on the GPU |
 | `gpu_expert_cache` | `-1` | MB of GPU memory for the hot-expert cache (-1 automatic, up to 60% of the card; 0 off) |
 | `gpu_experts` | `-1` | MoE: whole layers of experts kept in GPU memory (-1 automatic = none while the cache is on, 0 none, N layers) |
 | `moe_prefill_gpu` | `1` | MoE on the GPU: prompt chunks run their experts grouped on the GPU, the rarely chosen ones on the CPU (0 = the CPU runs all experts that are not cached) |
+| `moe_prefill_min` | `32` | with `moe_prefill_gpu`: an expert the cache lacks is copied to the GPU when at least this many tokens of a chunk chose it (-1 = tuned from timings: the same prompt can then give a different answer each run) |
 | `prompt_refill` | `1` | MoE on the GPU: before answering, put the experts the prompt used most into the hot-expert cache (0 off) |
 | `kv_initial` | `8192` | GPU: positions the key/value cache starts with; it grows when the conversation needs more, and until then the memory serves the hot-expert cache (0 = the whole context at once) |
 | `gpu_device` | `-1` | which GPU (`--list-gpus`) |
 | `gpu_sample` | `1` | with the output head on the GPU, temperature, `top_p`, the presence penalty and the random draw run there too and only the word comes back (0: the CPU does the draw); same words for the same `--seed` |
 | `gpu_replay` | `1` | record a decode step's GPU commands once and submit them again for the next words; recorded again when the rows, the sampling settings or the attention split change (0: rebuild every step) |
 | `gpu_head` | `-1` | the output head (final norm + lm_head) and word picking on the GPU when the whole model is there and the card has room left over (-1 automatic, 0 never): only the picked words come back, not the scores of every word |
-| `mtp`, `draft_tokens` | on, 3 | the model's own draft layer; how many words it guesses |
+| `mtp`, `draft_tokens` | on, 2 | the model's own draft layer; how many words it guesses |
 | `draft_model`, `dflash_block` | empty, 4 | a DFlash / DFlash2 draft file (replaces MTP), **or a small `.vklm` model of the same family and tokenizer** (plain attention: Llama-style, MiniCPM5-1B) that guesses `draft_tokens` words ahead for the big one; words checked per step (2–16) |
 | `draft_gpu_layers` | 0 | a DFlash / DFlash2 draft in GPU memory: 0 = CPU, -1 = if it fits after the model's layers (`--auto` sets this), 1 = before them; for a draft `.vklm` model: its layers on the GPU (0 = CPU, -1 = as many as fit) |
-| `copy_ahead`, `copy_max`, `copy_strong` | on, 16, 8 | when the answer repeats earlier text, guess by copying it; with DFlash: up to `copy_max` words in one step, used even when the draft disagrees once the match is `copy_strong` words long (-1 = never) |
+| `copy_ahead`, `copy_max`, `copy_strong` | on, 16, 8 | when the answer repeats earlier text, guess by copying it; with DFlash: up to `copy_max` words in one step (fewer while copies are not accepted whole), used when it agrees with all of the draft's guesses, or after a whole accepted copy when the match is `copy_strong` words long (-1 = never) |
 | `engram_cache` | off | Qwen4: read the 11 GB Engram table through the Windows file cache (needs spare RAM) |
 | `preload` | off | read all weights into RAM at start |
 | `effort` | auto | thinking: auto, off, on (Qwen4 also low, high, xhigh; Llama-style models: only MiniCPM5 has a switch, auto writes no `<think>` tag) |
 | `context`, `max_tokens`, `temperature`, `top_k`, `top_p` | 16384, 8192, 1.0, 20, 0.95 | answer settings (`temperature = 0`: always the most likely word) |
 | `kv_type` | auto | key/value cache of the attention layers: `auto` (the most precise that fits), `f16`, `q8`, `q4`; see [Long contexts](#long-contexts-the-keyvalue-cache-kv_type) |
 | `control_vector`, `control_vector_scale` | empty, 1 | steer the model with a GGUF control vector |
-| `vision`, `tools` | off, empty | pictures; an MCP tools file (`tools.example.json`) |
+| `vision`, `tools` | on, empty | pictures; an MCP tools file (`tools.example.json`) |
 
 | command line | |
 |---|---|
@@ -234,7 +258,7 @@ Every `vkllm.ini` setting also works as `--name value` (underscores as dashes); 
 | `--imatrix-out F --imatrix-file TEXT` | record expert input statistics for `requant.py --imatrix` (CPU) |
 | `--config FILE`, `--show-config`, `--image FILE`, `--raw` | other settings file, print settings, attach a picture, no chat template |
 
-Environment variables: `VKLLM_COOP=0` turns the tensor-core kernel off, `VKLLM_COOP_MIN=N` sets the smallest token count that uses it (default 16). For debugging: `VKLLM_GPU_PHASES=1|2|3` (GPU time per phase / kernel), `VKLLM_GPU_DEBUG=1`, `VKLLM_CHECK_CACHE=file` (keep the CPU scores of `--gpu-check`).
+Environment variables: `VKLLM_COOP=0` turns the tensor-core kernel off, `VKLLM_COOP_MIN=N` sets the smallest token count that uses it (default 16), `VKLLM_COOP_WIDE=N` the smallest that uses the wide one (64 rows x 64 tokens per workgroup, `mm_coopw`; default 32, 0 = never). The wide kernel computes the same sums in the same order, so answers are identical; on an RTX 4060 it reads a 2,026-token prompt on Qwen3.5-4B at 672 tok/s instead of 327, MiniCPM5-1B +11%, Qwen4-35B-A3B +23% (v1.7.0; medians of 3; each number below is against the build just before that change). `VKLLM_DELTA_REG=N`: from N tokens on, the DeltaNet layers use the kernel that keeps each head's state in registers (`delta_reg`, default 1 = always where dk = dv = 128; 0 = the old kernel). It is 12-15x faster per call: Qwen3.5-4B reads a 2,026-token prompt at 936 tok/s instead of 664, Qwen4-35B-A3B at 241 instead of 209. Same arithmetic, but the GPU compiler rounds its unrolled loops slightly differently, so a long answer can differ at a near-tie (Qwen4-35B: after ~5 words of a 2K-prompt answer; Qwen3.5-4B: identical in our runs); `--gpu-check` passes (0.020 / 0.209). `VKLLM_ATTN_TILE=N`: from N tokens on (default 9, i.e. every prompt chunk; 0 = never), attention reads each 64-position block of the key/value cache once for 8 query rows that share it (`attn_tile`) instead of once per row. Same arithmetic in the same order: logits bit-identical on Qwen3.5-4B (f16 / q8 / q4 cache), MiniCPM5-1B and Gemma 4 E2B (past its sliding window). 2K prompts: Qwen3.5-4B 934 → 1,180 tok/s, MiniCPM5-1B 1,320 → 2,230, Gemma 4 E2B 1,033 → 1,672; a 9.5K prompt on Qwen3.5-4B 325 → 600; writing speed unchanged. MoE prompts on a graphics card: the router results are read back from cached host memory (`VKLLM_IO_CACHED=0` = the old uncached kind, which cost ~2.5 s per 2K prompt on Qwen4-35B), and `VKLLM_XP_AHEAD=0` turns off laying out the likely experts while the GPU works; answers identical, Qwen4-35B 2K prompt ~250 → 330-390 tok/s, MiniCPM5-15B 326 → 463. `VKLLM_ATTN_COOP=N`: from N tokens on (default 9; 0 = never) prompt attention runs on the tensor cores (`attn_coop`: 16 rows per workgroup, fp16 Q/K/V and weights, fp32 sums and softmax). Not bit-identical to `attn_tile` (largest logit difference 0.09 with an f16 cache, up to ~1 with a q4 cache); `--gpu-check` stays within its limits and the greedy 2K-prompt answers we compared were identical. 2K prompts: Qwen3.5-4B 1,225 → 1,439 tok/s, MiniCPM5-1B 2,310 → 6,400, Gemma 4 E2B 1,713 → 2,967; Qwen3.5-4B at 9.5K tokens 549 → 816. `VKLLM_ATTN_COOP=0` gives the exact kernel back. For debugging: `VKLLM_GPU_PHASES=1|2|3` (GPU time per phase / kernel), `VKLLM_GPU_DEBUG=1`, `VKLLM_CHECK_CACHE=file` (keep the CPU scores of `--gpu-check`).
 
 ## Local Server (`--serve`)
 

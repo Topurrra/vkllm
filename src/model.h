@@ -107,6 +107,7 @@ typedef struct {
     int kv_type;        /* key/value cache of the full-attention layers: -1 = auto (the best that fits), 0 = f16, 1 = q8, 2 = q4 */
     int gpu_head;       /* output head (final norm + lm_head) and word picking on the GPU: -1 = when all layers are there and
                            it fits in the GPU memory left over (never at the cost of layers or the hot-expert cache), 0 = never */
+    int gpu_replay;     /* record a decode step on the GPU once and submit it again for the next tokens (0 = record every step) */
 } ModelOptions;
 enum { CVEC_PROJECT = 0, CVEC_ADD = 1 };
 #define CVEC_MAXK 4     /* most directions per layer in a control vector */
@@ -140,6 +141,11 @@ int    model_gpu_head(const Model *m);          /* 1 if the output head runs on 
 void   model_pick_config(Model *m, int K, float pen, const int *ban, int nban);
 void   model_pick_seen(Model *m, int id);       /* id < 0: forget all */
 const Pick *model_picks(const Model *m);        /* the rows of the last forward if it picked on the GPU, else NULL */
+/* FWD_PICK can also draw the word on the GPU: temp > 0 temperature (then top_p, then a draw with u[row] as main.c's
+   dist_sample), temp < 0 the best word, 0 off (only picks). model_draws then gives 4 ints a row: the word drawn, whether
+   the forward's token row+1 (a guess) passes, the word drawn without that guess (with u[row + 1]), whether it used u[row + 1]. */
+void   model_sample_config(Model *m, float temp, float top_p, const float *u, int n);
+const int *model_draws(const Model *m);
 void   model_row_logits(Model *m, int row, float *logits);   /* the full logits of row `row` of the last forward, on the CPU */
 /* ---- JEV System 1 decisions: one prefill pass, no decoding. The head is a linear fp32 layer on the last token's
    final-normed hidden state; each question kind owns a range of its slots (noul 0-1, score 2-7, choice 8-23). ---- */

@@ -1196,6 +1196,9 @@ void model_profile_print(void) {
         gpu_stats(prof_gpu, &wait, &cpu, &n, &hit, &promo);
         if (n) fprintf(stderr, " gpu: %.1f ms waiting on the GPU + %.1f ms of CPU experts in %ld round trips |", wait, cpu, n);
         if (hit >= 0) fprintf(stderr, " expert cache: %.0f%% of expert uses in GPU memory (%ld promotions) |", hit, promo);
+        long runs, rep, rec;
+        gpu_replay_stats(prof_gpu, &runs, &rep, &rec);
+        if (rep) fprintf(stderr, " replayed GPU steps: %ld of %ld (%ld recorded) |", rep - rec, runs, rec);
     }
     if (prof_copy[0]) {
         fprintf(stderr, " copy-ahead: %ld words guessed in %ld steps", prof_copy[1], prof_copy[0]);
@@ -2003,12 +2006,13 @@ static void forward_chunk(Model *m, const int *tokens, const float *embeds, cons
     if (m->gple_dim) gple_prepare(m, tokens, T);
     /* the output head on the GPU: requested before the layers run, done in the same submit as the last one */
     int t0 = (flags & FWD_ALL_LOGITS) ? 0 : T - 1, ghead = logits && !(flags & FWD_HIDDEN) && m->head_gpu && T - t0 <= SPEC_MAX + 1;
-    m->picked = 0;
+    m->picked = m->drew = 0;
     if (ghead) {
         GpuHeadReq r = {0};
         r.mode = (flags & FWD_PICK) ? 2 : 1; r.t0 = t0; r.K = m->pick_K; r.spec = (flags & FWD_SPEC) != 0;
         r.nban = m->pick_nban; memcpy(r.ban, m->pick_ban, sizeof r.ban); r.pen = m->pick_pen;
         r.tok = tokens; r.logits = logits; r.x = m->X; r.pick = m->picks;
+        if (flags & FWD_PICK) { r.temp = m->samp_temp; r.topp = m->samp_topp; r.u = m->samp_u; r.draw = m->draws; }
         gpu_head_request(m->gpu, &r);
     }
     m->snap_n = (flags & FWD_SPEC) ? T - 1 : 0;
@@ -2059,7 +2063,8 @@ static void forward_chunk(Model *m, const int *tokens, const float *embeds, cons
         if (ghead && !served) { GpuHeadReq r0 = {0}; gpu_head_request(m->gpu, &r0); }
         if (served) {   /* m->X has the final-normed rows; logits (mode 1) or m->picks (mode 2) the result */
             if (served == 1 && m->softcap > 0) softcap_rows(m, logits, n);
-            m->picked = served == 2;
+            m->drew = served == 2 && (flags & FWD_PICK) && m->samp_temp != 0;
+            m->picked = served == 2 && !m->drew;
         } else {
             if (need_hid && !P->hc) memcpy(m->X, m->hidrows + (size_t)t0 * D, sizeof(float) * (size_t)n * D);
             else final_mix(m, t0, n);
@@ -2137,6 +2142,12 @@ void model_pick_config(Model *m, int K, float pen, const int *ban, int nban) {
 }
 void model_pick_seen(Model *m, int id) { if (m->head_gpu) gpu_head_seen(m->gpu, id); }
 const Pick *model_picks(const Model *m) { return m->picked ? m->picks : NULL; }
+void model_sample_config(Model *m, float temp, float top_p, const float *u, int n) {
+    m->samp_temp = temp; m->samp_topp = top_p;
+    if (n > SPEC_MAX + 1) n = SPEC_MAX + 1;
+    for (int i = 0; i < n; i++) m->samp_u[i] = u ? u[i] : 0.0f;
+}
+const int *model_draws(const Model *m) { return m->drew ? m->draws : NULL; }
 void model_row_logits(Model *m, int row, float *logits) {
     if (row < 0 || row >= m->nlastx) return;
     head_scores(m, m->lastx + (size_t)row * m->c[C_HIDDEN], 1, logits, m->head_c);
@@ -2846,6 +2857,7 @@ Model *model_load(const char *path, const ModelOptions *opt) {
     }
     if (m->gpu && df_gpu_want && gpu_df_setup(m->gpu, m) == 0) m->df_gpu = 1;
     if (m->gpu && opt->gpu_head != 0 && !m->ink && m->gpu_last == NL && m->gpu_first < NL && gpu_head_setup(m->gpu, m, 1) == 0) m->head_gpu = 1;
+    if (m->gpu) gpu_set_replay(m->gpu, opt->gpu_replay);
     if (m->gpu && !m->df_gpu && opt->gpu_layers == 0 && !m->ink) { gpu_close(m->gpu); m->gpu = NULL; prof_gpu = NULL; }   /* opened only for the draft */
     if (P->on) {
         P->rp = (int *)aligned_alloc64(sizeof(int) * 3 * (ctx + 1));

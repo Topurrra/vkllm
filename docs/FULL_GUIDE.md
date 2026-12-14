@@ -883,8 +883,16 @@ whole on the GPU that is the biggest piece of each step the GPU sits idle for. W
 GPU does it in the same command buffer as the layers: final norm (or Qwen4's final hyper-connection mix), the
 vocabulary matrix, then a small kernel (`src/shaders/pick.comp`) that applies the soft cap (Gemma), the presence
 penalty, the banned words of the tool filter, and keeps the best `top_k` words of each row (at most 64). Only those
-come back, a few hundred bytes instead of 0.6-1 MB of scores per row; the CPU then does temperature, `top_p` and the
-random draw on them exactly as before, so answers with the same `--seed` are the same words as with `--gpu-head 0`.
+come back, a few hundred bytes instead of 0.6-1 MB of scores per row.
+
+With `gpu_sample = 1` (the default) the same kernel then does what the CPU did with those words: temperature,
+`top_p`, renormalising and the random draw, so only the word id comes back. With MTP or DFlash it also does the check
+of each guessed word (accept it with its probability, or draw again without it). The random numbers still come from
+the CPU's generator: before a step the CPU takes the numbers the step may need, sends them with the step, and afterwards
+moves its generator on by exactly as many as the CPU path would have used. So the same `--seed` gives the same words
+as `--gpu-sample 0`, `--gpu-head 0` and `--gpu 0`; the only possible difference is a random number that falls within
+float rounding of the edge between two words (the GPU's `exp` is not bit-identical to the CPU's). With
+`--gpu-sample 0` the GPU sends back its best `top_k` words and the CPU does temperature, `top_p` and the draw.
 With MTP or a DFlash draft the checked rows are picked the same way (row *a* counts the earlier guesses as seen words,
 as the CPU does). The DFlash draft in GPU memory (DFlash v1) also picks its guesses there; DFlash2's selector still
 needs all scores and runs on the CPU.
@@ -904,12 +912,25 @@ it is on, and the reason when it is not.
 The kernel's reductions use shared memory and barriers only (256 threads a workgroup, no subgroup operations), so they
 do not depend on NVIDIA's 32-lane warps. Ties go to the lower word id, as on the CPU.
 
-Not done yet: recording the decode step once and replaying it (the command buffer is still recorded each step; for
-a model that runs whole on the GPU it is already one submit per step).
+#### Replaying the decode step (`gpu_replay`)
+
+A decode step records thousands of GPU commands (a few per layer per kernel), and the CPU spent a good part of each
+step building them again with a new position. With `gpu_replay = 1` (the default) a step with few rows (one word, or a
+word plus its MTP / DFlash guesses) is recorded once into a command buffer of its own and submitted again for the
+following words. The attention, DeltaNet convolution and indexer kernels read the position from a 16-byte GPU buffer
+that a tiny command written just before the step fills, and the new rows' data comes through the same upload as
+before, so the step is one submit and the CPU does almost nothing while the GPU runs it.
+
+A step is recorded again (up to 4 shapes are kept) when something that changes its commands changes: the number of
+rows, the split of long attention (from 512 positions on, every 256 positions), the indexer's sparse grid (Qwen4,
+every 64 x ratio positions), the head's request (rows, `top_k`, penalty, temperature, banned words) or the DeltaNet
+snapshots for MTP / DFlash. `--profile` prints `replayed GPU steps: X of Y (Z recorded)`. Not replayed: MoE layers
+whose experts run on the CPU (they need round trips in the middle of the step, so the Qwen4-35B hybrid on 8 GB keeps
+rebuilding), the prompt in big chunks, and debug timing runs. `--gpu-replay 0` rebuilds every step.
 
 RTX 4060 8 GB results (to be measured: `--profile`, 256 words, greedy, same prompt):
 
-| model | `--gpu-head 0` (words/s) | default (words/s) |
+| model | `--gpu-head 0 --gpu-replay 0` (words/s) | default (words/s) |
 |---|---|---|
 | MiniCPM5-1B / Gemma 4 E2B | TBD | TBD |
 | Qwen3.5-4B | TBD | TBD |
@@ -1265,7 +1286,8 @@ A desktop with 8+ cores and fast DDR5 should be faster.
    against the CPU. This runs only when a Vulkan device is found.
    **Output head on the GPU:** with `--seed 7`, six sampling settings (temperature, `top_k` up to 64, `top_p`,
    presence penalty, with and without 3 MTP guesses) must give the same answer with the head on the GPU as with
-   `--gpu-head 0`.
+   `--gpu-head 0`, with the draw on the GPU as with `--gpu-sample 0`, and with replayed steps as with `--gpu-replay 0`
+   (also over more than 512 positions, where the attention split changes).
    **Control vectors:** random directions (one or two per layer) removed or added in the official `transformers`
    code with hooks on each layer, against vkllm with the same file, on the CPU and the GPU, for all four model
    families (also checks the file writer and reader of `tools/make_cvec.py`).

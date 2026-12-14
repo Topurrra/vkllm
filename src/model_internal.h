@@ -136,6 +136,7 @@ struct Model {
     int head_gpu, picked;                     /* the output head runs on the GPU; the last forward picked words there (picks) */
     int pick_K, pick_nban, pick_ban[4]; float pick_pen;
     Pick picks[SPEC_MAX + 1];
+    float samp_temp, samp_topp, samp_u[SPEC_MAX + 2]; int drew, draws[4 * (SPEC_MAX + 1)];
     HyperConn final_hc; const float *final_norm;
     int jev_n; const float *jev_W, *jev_b, *jev_T; const int64_t *jev_rg; float jev_cap;   /* JEV decision head (jev_n = 0: none) */
     Ink *ink;                                 /* Inkling-2 weights, state and buffers (NULL for the other families) */

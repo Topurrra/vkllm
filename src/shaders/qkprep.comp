@@ -11,7 +11,10 @@ layout(push_constant) uniform P {
     float eps;
     int kvt, rowb;
     int vn;     // mode 1: normalise the value head (RMS, no weight; Gemma 4)
+    uvec2 dyn;   // replayed decode step: slot0 is read from here (0 = use slot0)
 } p;
+// (the load always goes to a valid address: a compiler may do it before the test)
+int slot0() { bool d = p.dyn != uvec2(0); int v = I32(d ? p.dyn : p.x).v[0]; return d ? v : p.slot0; }
 shared float buf[512];
 shared float vbuf[512];
 shared uint scb[32];
@@ -19,7 +22,7 @@ shared float red[64];
 float r16(float v) { return unpackHalf2x16(packHalf2x16(vec2(v, 0.0))).x; }   // as a f16 scale is read back
 void main() {
     int g = int(gl_WorkGroupID.x), t = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x);
-    int pos = p.slot0 + t, n = p.n;
+    int pos = slot0() + t, n = p.n;
     F32 X = F32(p.x);
     int xo = t * p.xs + g * p.xg;
     if (p.mode == 2) {

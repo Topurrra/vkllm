@@ -1,4 +1,4 @@
-> The complete user guide (the short README is [../README.md](../README.md)). Everything below is the long-form text: tools / MCP, control vectors, DFlash, input skipping, testing notes.
+> The complete user guide (the short README is [../README.md](../README.md); every setting and environment variable is in [SETTINGS.md](SETTINGS.md)). Everything below is the long-form text: tools / MCP, control vectors, DFlash, input skipping, testing notes, and the details moved out of the README ([benchmarks](#benchmarks-full-table), [Decision mode](#decision-mode---decide-jev), [Inkling-2-Mini](#inkling-2-mini-looped-moe-cpu--vulkan-gpu)).
 
 # vkllm
 
@@ -39,9 +39,8 @@ What it can do:
 | Settings in a **config file** | edit `vkllm.ini` |
 
 The math is checked against the official Hugging Face `transformers` code (see [Testing](#testing)).
-For a plain-language explanation of how everything works, read **[HOW_IT_WORKS.md](HOW_IT_WORKS.md)**.
 Tools (MCP servers and command-line programs) are in, for the Qwen3.5 / Qwen3.6 / Qwen4 models; see
-[Tools](#tools-let-the-model-use-programs). What's done and what's next is in **[TOOLS_PLAN.md](TOOLS_PLAN.md)**.
+[Tools](#tools-let-the-model-use-programs).
 
 ---
 
@@ -108,7 +107,7 @@ All of these work with the same program. Start small, then move up until it gets
 | Qwen3.5 / 3.6 27B | `Qwen/Qwen3.5-27B`, `Qwen/Qwen3.6-27B` | ~29 GB (~16 GB with `--dense q4`) | 32 GB | smart but slow on a CPU; a GPU helps a lot |
 | Qwen3.5 / 3.6 35B-A3B | `Qwen/Qwen3.5-35B-A3B`, `Qwen/Qwen3.6-35B-A3B` | ~20 GB | 32 GB | big brain, but only 3B weights per word, so it's fast |
 | **Qwen4 35B-A3B** | `Qwen/Qwen4-35B-A3B` | ~33 GB (11.5 GB of it stays on the SSD) | 32 GB | the newest; has the Engram phrase memory |
-| Inkling-2-Mini (looped MoE, 26B) | GGUF only: `OBLITERATUS/Inkling-2-Mini-OBLITERATED` | 15 GB | 32 GB | CPU, or the Vulkan GPU for the dense part (about 10% faster than the CPU alone, the experts mostly stay on the CPU); no pictures, tools or thinking mode; see the README section "Inkling-2-Mini" |
+| Inkling-2-Mini (looped MoE, 26B) | GGUF only: `OBLITERATUS/Inkling-2-Mini-OBLITERATED` | 15 GB | 32 GB | CPU, or the Vulkan GPU for the dense part (about 10% faster than the CPU alone, the experts mostly stay on the CPU); no pictures, tools or thinking mode; see [Inkling-2-Mini](#inkling-2-mini-looped-moe-cpu--vulkan-gpu) |
 | **MiniCPM5 1B / 2B** (Llama-style) | `openbmb/MiniCPM5-1B`, `openbmb/MiniCPM5-2B` | ~1.2 GB (1B, 8-bit) / ~0.6 GB (4-bit) | 4 GB | tiny and quick: ~140-150 words/s on a GPU, ~80-115 on a fast CPU; has a thinking switch; no tools yet |
 | **Llama 3.x** | `meta-llama/Llama-3.2-1B-Instruct`, `-3B-Instruct`, `Llama-3.1-8B-Instruct`, ... | 1.3 GB (1B, 8-bit) | 4 GB (1B) | Llama-3 chat format; only the 1B was run; the larger ones use the same code. Gated on Hugging Face: `hf auth login` |
 | **SmolLM2** | `HuggingFaceTB/SmolLM2-135M-Instruct`, `-360M-`, `-1.7B-` | 0.15 GB (135M, 8-bit) | 2 GB | tiny; only the 135M was run |
@@ -132,7 +131,7 @@ It runs on the GPU like the other MoE models: the attention, the first (dense) l
 the GPU, the hot-expert cache keeps the most used of the 160 experts per layer in VRAM and the CPU runs the rest at the
 same time; prompts of 16 or more tokens use the tensor cores. Measured on an RTX 4060 8 GB (Q4 experts, 8-bit dense, 9.2 GB):
 36-42 tok/s writing against 34-36 on the CPU alone (the cache holds 58-71% of the expert uses after a few answers),
-prompt 180-212 tok/s against 140-163 (the CPU still computes most experts while the prompt is read, see README).
+prompt 180-212 tok/s against 140-163 (the CPU still computes most experts while the prompt is read, see [Benchmarks](#benchmarks-full-table)).
 
 What it doesn't have (yet): pictures, the draft layer (so `mtp` does nothing) and tools (its tool-call format is
 different from Qwen's). Thinking works as with Qwen3.5 (`effort = off` turns it
@@ -344,8 +343,7 @@ can either read less per word or read faster:
    default) skipping is now slower than not skipping.
 
 `vkllm --bench-ram -m model.vklm` tells you your RAM speed and the resulting speed limit for that model.
-`--profile` shows where the time goes. Ideas for going further, with measurements, are in
-[SPEED_PLAN.md](SPEED_PLAN.md).
+`--profile` shows where the time goes.
 
 ## If the model goes in circles
 
@@ -1096,7 +1094,7 @@ measured with v1.6.0's timed cutoff.
 the CPU experts) but the CPU reading the router results back from uncached memory (~2.5 s per 2K prompt on Qwen4-35B).
 That memory is now host-cached on graphics cards, and the CPU lays out the experts the previous chunk streamed while the
 GPU runs up to the router. Same answers; Qwen4-35B 2K prompt 176 → 420 tok/s together with the new prompt kernels
-(README, "v1.7.0 on the same PC"), MiniCPM5-15B grouped prefill off → on 231 → 635 tok/s.
+([v1.7.0 on the same PC](#v170-on-the-same-pc-and-what-changed)), MiniCPM5-15B grouped prefill off → on 231 → 635 tok/s.
 
 Environment variables for testing: `VKLLM_IO_CACHED=0` (the old uncached readback memory), `VKLLM_XP_AHEAD=0` (no
 layout ahead), `VKLLM_XP=0/1` (grouped prefill off / on), `VKLLM_XP_MIN=N` (stream experts chosen
@@ -1333,7 +1331,7 @@ set ANTHROPIC_AUTH_TOKEN=none
 claude
 ```
 
-The README has the full list of supported request fields.
+The full list of supported request fields, the prefix cache and the limits are in [Local server: request fields, prefix cache, limits](#local-server-request-fields-prefix-cache-limits).
 
 ### Merging a LoRA adapter
 
@@ -1349,6 +1347,321 @@ python tools\convert.py --hf-dir C:\models\Qwen4-35B-A3B --lora adapter_bf16.saf
 `--lora-alpha` defaults to `adapter_config.json` next to the file, else the file's metadata, else `r`; `--lora` can be
 repeated; modules that match no tensor stop the run unless `--lora-allow-unmatched` is given. Only the matched tensors
 are re-encoded (2.5 minutes for Qwen4-35B).
+
+---
+
+## Reference: details moved here from the README
+
+The README is short. These parts used to be in it.
+
+### Benchmarks (full table)
+
+RTX 4060 8 GB, i9-14900KF (24 threads, AVX-VNNI), 64 GB DDR5, Windows 11. Greedy, one 400-token answer, `--preload --profile`;
+run-to-run noise is about ±1 tok/s, prompt speed varies more (50–59 tok/s) with background load.
+
+| model file | size | decode, MTP | decode, DFlash2 block 4 | VRAM used | notes |
+|---|---|---|---|---|---|
+| Qwen4-35B-A3B **Q4** | 32.7 GB | **34 tok/s** | **31.6 tok/s** | 4.9 GB (2.6 dense + 2.3 cache) | was 24 tok/s with whole layers on the GPU |
+| Qwen4-35B-A3B **q3** experts | 28.7 GB | 31.9 tok/s | 31.3 tok/s | 4.9 GB, cache 1,677 slots (Q4: 1,316) | perplexity +3.2% vs Q4 |
+| Qwen4-35B-A3B **iq2_mix** experts | 26.8 GB | 31.6 tok/s | 31.6 tok/s | 4.9 GB, cache 2,068 slots | perplexity +9.2% vs Q4; experts 11.4 GB, all of them in VRAM needs ~14 GB (not measured) |
+| Qwen3.5-4B Q4 | 3.1 GB | **59–62 tok/s** (v1.7.0) | DFlash draft on the GPU (v1.7.0): 49 tok/s prose, **87 tok/s** code edit (MTP alone: 82) | whole model on the GPU | 2K prompt 1,412 tok/s (v1.7.0) |
+| Inkling-2-Mini 26B (IQ4_NL) | 14.9 GiB | none: **17.2 tok/s** on the GPU (CPU alone 15.3–15.9, llama.cpp CPU 16.5) | – | 0.5 GB dense + 0.8 GB caches + 3.3 GB expert cache | 80% of the experts still run on the CPU; prompt 59 tok/s on the GPU (CPU 52, llama.cpp CPU 86) |
+| MiniCPM5-1B (Llama-style, 8-bit / 4-bit) | 1.2 / 0.6 GB | none: **142 / 152 tok/s** on the GPU at a short context, **97 / 100** at 4.4K tokens (CPU alone 79 / 116 and 45 / 56) | – | 1.2 / 0.9 GB + KV cache | prompt 4.4K tokens: 655 / 610 tok/s on the GPU (CPU 321 / 326); see [Llama-style models](#llama-style-models-llamaforcausallm) |
+| Gemma 4 E2B (8-bit / 4-bit) | 4.9 / 3 GB | none: **51 / 53 tok/s** on the GPU at a short context, 37 / 38 at 3.4K tokens (CPU alone 28 / 41 and 23 / 34) | – | 2.1 GB + KV cache (8-bit) | prompt 3.4K tokens: 636 / 533 tok/s on the GPU (CPU 130 / 151); real weights match transformers (KL 0.00000 with f32); see [Gemma 4](#gemma-4-text-path) |
+| Gemma 4 12B (4-bit) | 6.7 GB | none: **15.8 tok/s** with 36 of 48 layers on the GPU (CPU alone 10.4), 13.2 after a 3.4K prompt (CPU 9.0) | – | 5.7 GB + KV cache | prompt 3.4K tokens: 71 tok/s (CPU 39); real weights checked against transformers (KL 0.004-0.006 vs bfloat16) |
+| MiniCPM5-15B-A2.5B (Q4 experts, 8-bit dense) | 9.2 GB | none (the model has no draft layer): **36–42 tok/s** (CPU alone 34–36) | – | 5.0 GB (1.5 dense + 3.5 cache) | expert cache hit rate 58% after the first answer, 67–71% later; prompt 180–212 tok/s (CPU 140–163) |
+
+**Prompt processing** uses the GPU's tensor cores (`VK_KHR_cooperative_matrix`, fp16 x fp16 -> fp32) for 16 or more tokens at a time on GPUs that
+have them (NVIDIA RTX; AMD RDNA 3/4 and Intel Arc should work but are untested), and the older shader otherwise. Measured on the RTX 4060: Qwen3.5-4B,
+260-token prompt **181 -> 505 tok/s** (31-token prompt 147 -> 398); Qwen4-35B-A3B Q4, 260-token prompt 86 -> 96–99 tok/s (the GPU part of prefill
+dropped from 1,045 to 684 ms, but the experts running on the CPU still take ~1,450 ms). Decoding is unchanged (it uses 1–8 tokens at a time).
+v1.7.0 reads prompts 2.4–5.4x faster than v1.6.0 (new prompt kernels and a faster MoE readback): see the v1.7.0 table in [MoE prompts](#moe-prompts-and-gpu-memory-moe_prefill_gpu-prompt_refill-kv_initial).
+
+The cache hit rate is 48–55% for all three Qwen4 files. The smaller experts hold more slots but did **not** make decoding faster
+here: the CPU kernels spend their time unpacking 3- and 2-bit weights, not waiting for RAM. Quality of q3 / iq2_mix: same 5/6 on a
+small coding check as Q4 (`tests/code_sanity.py`), KL 0.095 / 0.208 against Q4 on held-out text (`tests/eval_quant.py`).
+Expectation, not measured: a PC with 4 GB VRAM, 32 GB RAM and an NVMe SSD should run Qwen4-35B-A3B with `gpu_layers = -1`,
+`gpu_experts = 0`, `gpu_expert_cache = 0` and `engram_cache = off` (the dense part is ~3 GB).
+
+### Coming from qwen4pc
+
+The project was renamed (`qwen4pc.exe` -> `vkllm.exe`, `.q4pc` -> `.vklm`). Nothing has to be converted again:
+existing `.q4pc` files load as they are (`convert.py` and `requant.py` now write the new `VKLLM001` header and read both), a `qwen4pc.ini` is
+used when there is no `vkllm.ini`, `QWEN4PC_*` environment variables still work next to `VKLLM_*`, and a tools file may keep its `"qwen4pc"` key.
+`bin\vkllm-arm64.exe` is the previous ARM64 build under its new name (there is no ARM64 compiler here to rebuild it); it still reads `qwen4pc.ini`
+and `QWEN4PC_*`.
+
+### Linux and macOS
+
+```
+make            # CPU + Vulkan (the Vulkan driver is loaded at run time; x86-64 AVX2 or ARM64 NEON)
+make GPU=0      # CPU only
+./vkllm -m qwen4-35b.vklm
+```
+
+Needs gcc and `libdl`; `python3 tools/build_shaders.py` (glslangValidator) only after editing `src/shaders`. Model conversion is the same as on Windows.
+
+**macOS (CPU only, untested):** `make GPU=0` (the Makefile also does this by itself on macOS) should build the CPU version for Apple Silicon (NEON) or Intel (AVX2).
+There is no Metal backend, and it has not been built or run on a Mac.
+
+The GPU code was written and tested on an NVIDIA RTX 4060; other Vulkan 1.2 GPUs (AMD, Intel, Adreno) should work but are less tested. If the GPU output looks wrong, use `gpu_layers = 0`.
+
+Tests: `tests/run_tests.sh` (Linux / WSL: needs torch + transformers), `python tests/test_asym.py` (Q3 / Q2 formats), `python tests/test_dflash_gpu.py EXE MODEL DRAFT`.
+
+### Converting: smaller experts, LoRA, draft models
+
+Smaller experts (Q4 file in, new file out; 15 minutes): see [3-bit and 2-bit experts](#3-bit-and-2-bit-experts-qwen4-35b-a3b-qwen35-35b-a3b). `--dense q4` shrinks a model that was converted with 8-bit dense weights. LoRA adapters: [Merging a LoRA adapter](#merging-a-lora-adapter). Merge into an 8-bit file (or the BF16 weights) and let `--dense q4` round once: merging into a 4-bit file rounds the matched weights twice. Routed experts are not touched. Draft models: `python tools\convert.py qwen4-35b.dflash2 --draft-model <repo>`. `python tools\convert.py --download Qwen/Qwen4-35B-A3B qwen4-35b.vklm` is about 33 GB.
+
+### v1.7.0 on the same PC, and what changed
+
+The v1.7.0 table (`bench/v160/run.py`, medians of 3, `--temp 0 --effort off --preload on`; v1.6.0 run in the same session) is also in the README.
+
+| model, test | v1.6.0 | v1.7.0 |
+|---|---|---|
+| Qwen4-35B-A3B Q4, 2,037-token prompt | 176 tok/s, 3 different answers in 3 runs | **420 tok/s**, the same answer every run |
+| Qwen4-35B-A3B Q4, grouped prefill off → on (2K) | 165 → 186 tok/s | 141 → 412 tok/s |
+| MiniCPM5-15B-A2.5B, grouped prefill off → on (2K) | – | 231 → 635 tok/s |
+| Qwen3.5-4B, 2,026-token prompt / answer | 364 / 42.8 tok/s | **1,412 / 61.5 tok/s** (same answer) |
+| Qwen3.5-4B, short prompt at 128K context (q8 cache) | 308 / 62.0 tok/s | 862 / 62.6 tok/s |
+| MiniCPM5-1B Q8, 2K prompt | ~1,180 tok/s | ~6,400 tok/s |
+| Gemma 4 E2B Q4, 2K prompt | ~1,030 tok/s | ~2,970 tok/s |
+
+What made it faster: four new prompt kernels (wide tensor-core matmul `mm_coopw`, DeltaNet with its state in registers `delta_reg`, tiled attention `attn_tile`, tensor-core attention `attn_coop`), MoE router results read from cached memory, and the experts of the next chunk laid out while the GPU works (the environment variables in [SETTINGS.md](SETTINGS.md#environment-variables) turn each one off). With no settings file the program now uses the GPU (`gpu_layers = -1`); before, it ran on the CPU and was 5-9x slower at prompts.
+
+### Key/value cache: one more number
+
+Qwen3.5-4B with a q8 cache: perplexity +0.08% (KL 0.0019, same top word 99.3%).
+
+### Autopilot: more detail
+
+A model given with `-m FILE`, `--pull` or `model =` makes `--auto` read the model's size, experts and Engram table from the file header, so the advice is for that file: a dense model gets no expert settings; `gpu_experts = 99` only when the experts really fit in VRAM; `preload` only when the file fits in the free RAM. Without a model, `--auto` also lists the models that suit this PC:
+
+```
+Models for this PC:
+  1. Qwen4-35B-A3B Q4 (33 GB)  --pull Topurrra/Qwen4-35B-A3B-VKLM:Qwen4-35B-A3B-Heretic-Q4.vklm  (hot-expert cache, Engram in RAM)
+  2. Qwen3.5-4B Q4 (3.1 GB)    --pull Topurrra/Qwen3.5-4B-VKLM  (fastest; fits the GPU entirely)
+```
+
+Rules by tier: under 6 GB VRAM with 16 GB RAM: Qwen3.5-4B; with 32 GB+: Qwen4-35B with `gpu_experts = 0`. 16 GB VRAM: Qwen4-35B-A3B **IQ2mix** (all experts in VRAM, `gpu_experts = 99`) + DFlash2, or Q4 with the hot-expert cache. 8-12 GB: no draft model. `--pull` examples: `bin\vkllm.exe --pull Topurrra/JEV-9B-VKLM --serve` (a decision model).
+`--pull` uses the Hugging Face CLI or `curl`, so vkllm stays one ~1.3 MB file with no libraries; with `curl` the file list comes from the Hugging Face API and partial downloads resume. `HF_ENDPOINT` is honoured.
+
+### Decision mode (`--decide`, JEV)
+
+`vkllm` can run **JEV** "System 1" decision models ([autotrust/JEV-9B](https://huggingface.co/autotrust/JEV-9B), Apache-2.0, Qwen3.5-9B backbone).
+A decision is **one prefill pass and no text generation**: the question is written as a fixed prompt, the last token's final hidden state goes through
+a small fp32 linear head (24 slots), and the slots of the question's kind are softmaxed with a per-kind temperature into **calibrated probabilities**.
+Kinds: `noul` (yes/no, also `boolean`), `choice` (2–16 options), `score` (0–5 scale).
+
+**Convert (once).** JEV-9B ships its System 1 as a separate LoRA next to an untouched Qwen3.5-9B, and decisions need *both*, so `convert.py`
+merges the adapter (`W + alpha/r · B·A`) while converting and stores the decision head, slot layout and temperatures from `calibration.json` as extra
+`jev.*` tensors (older engines and non-JEV files are unaffected). It detects `head.safetensors` + `judge_config.json` by itself (`--jev off` to skip):
+
+```
+hf download autotrust/JEV-9B --local-dir hf_jev9b
+python tools\convert.py --hf-dir hf_jev9b --dense q4 jev-9b-q4.vklm       # 5.1 GB, ~2 minutes; fits 100% in 8 GB VRAM
+```
+
+**Run.**
+
+```
+bin\vkllm.exe -m jev-9b-q4.vklm --gpu -1 --decide questions.json
+type questions.json | bin\vkllm.exe -m jev-9b-q4.vklm --decide -
+```
+
+```json
+{ "state": "Customer says the parcel arrived damaged and wants their money back.",
+  "questions": [
+    { "id": "refund",  "kind": "noul",   "question": "Is the customer asking for a refund?" },
+    { "id": "urgency", "kind": "score",  "question": "How urgent is this ticket (0 = not urgent, 5 = critical)?" },
+    { "id": "team",    "kind": "choice", "question": "Which team should handle this?", "options": ["billing", "shipping_damage", "technical_support", "sales"] } ] }
+```
+
+The input may also be an array of such objects, or questions carrying their own `"state"`; `kind` may be left out (`options` present = choice, else noul).
+Output on stdout (everything else, including `--profile`, goes to stderr; the exit code is 1 if any question failed, with an `"error"` in its entry):
+
+```json
+{ "results": [ { "index": 0, "id": "refund", "kind": "noul", "question": "...", "options": ["false", "true"],
+                 "probabilities": [0.01, 0.99], "decision": "true", "decision_index": 1, "confidence": 0.99, "p_true": 0.99, "tokens": 44 }, ... ] }
+```
+
+`score` entries also carry `expected_score`; `probabilities` always align with `options`. Options: `--decide-debug` adds the raw head outputs (`slot_logits`),
+`--decide-max-state N` cuts a state longer than N tokens to its first 60% + last 40% like the reference serving does (default 1024, 0 = never; the entry gets
+`"state_truncated": true`), `--profile` prints per-decision latency and prefill tok/s. Every question is a fresh pass (the recurrent DeltaNet state has no cheap
+prefix sharing, so questions about one long state each pay for the whole prompt).
+
+**Measured** (RTX 4060 8 GB, all 32 layers on the GPU, 4.3 GB VRAM, tensor cores on; `--gpu-check` passes):
+
+| prompt | latency per decision | prefill |
+|---|---|---|
+| 44 tokens (short yes/no) | **≈ 122 ms** (first decision ≈ 195 ms: GPU warm-up) | 360 tok/s |
+| 65–96 tokens (choice / score) | 125–290 ms | 330–370 tok/s |
+| 896 tokens (long state) | 2.47 s | 362 tok/s |
+
+Prefill speed is flat because prompt processing on this engine is ~360 tok/s for a 9B at Q4 on this card (the 4B model does 505 tok/s); on the CPU alone it is ~110 tok/s.
+**Accuracy** against the model card's own transformers + peft pipeline (`tests/jev_reference.py`, bf16) on 19 decisions (refund triage, sentiment, fraud,
+incident routing, structured choice, scores; `tests/jev_all.json`): top-1 agreement 19/19 on CPU and GPU; with **q4** weights max |Δp| 0.086 and mean KL 0.005 (q4 weight noise: about a quarter of the model's own KL of 0.02 to its teacher, but individual probabilities can move by several points), with **q8** weights max |Δp| 0.012, mean KL 0.0001 (9.5 GB, does not fit 8 GB VRAM fully). The model card's published values
+are reproduced by the reference to the third decimal. Run the check without torch: `python tests/test_jev.py bin\vkllm.exe jev-9b-q4.vklm`.
+
+Caveats: the converted file contains the **merged** weights, so it is a decision model; its text generation is not the original Qwen3.5-9B (the model card measures 61.6% vs 70.7%
+HumanEval for merged weights). JEV-9B mirrors its teacher's mistakes and is weaker than JEV-27B on long option lists; use confidence thresholds for anything that matters. The `softcap` field
+of `judge_config.json` is supported (applied to the raw slot values before the temperature) but is `null` for JEV-9B, so that path is untested. `--download` conversion of JEV is not supported (use `--hf-dir`).
+
+### Inkling-2-Mini (looped MoE, CPU + Vulkan GPU)
+
+`inkling2_loop` (Thinking Machines' Inkling-2-Mini, 26B in total; here the abliterated `OBLITERATUS/Inkling-2-Mini-OBLITERATED`) runs on the **CPU** and, by default, with the dense part on the **Vulkan GPU** (details below). It is not a Qwen variant, so it has its own forward pass
+(`src/model_inkling2.inc` on the CPU, the end of `src/gpu_vk.c` on the GPU): 24 layers, of which 6–17 run three times (**48 visits**, each with its own KV cache and convolution state; the weights are shared),
+no RoPE (a learned relative-position bias plus attention sinks instead), sliding-window attention on 20 layers, short convolutions on K, V and both layer outputs,
+"block attention residuals" (softmax mixes over earlier block inputs instead of one residual stream), gated message controllers between the loop passes, and 128 experts
+(top 8, sigmoid router with bias, SiTU activation, no shared expert). It was written from llama.cpp's `inkling2` graph and checked against it (below).
+
+**Convert (once).** There is no safetensors release of the abliterated weights, only the IQ4_NL GGUF, so `convert.py` reads GGUF files (`tools/gguf_read.py`, its dequantizers
+match the official `gguf` package bit for bit: `python tests/test_gguf_read.py FILE.gguf`):
+
+```
+python tools\convert.py --gguf Inkling-2-Mini-OBLITERATED-v2e-IQ4_NL.gguf --experts iq4nl --dense iq4nl inkling-2-mini-q4.vklm   # 14.9 GiB, ~1 minute
+```
+
+`iq4nl` keeps llama.cpp's IQ4_NL tensors exactly as they are (a new weight type of the engine, same 4.5 bits per weight as q4, a 16-entry value table instead of a linear grid); only the
+few tensors that are Q5_1 / Q6_K in the GGUF (six expert down-projections, the output matrix) become q8. `--experts q4 --dense q8` quantizes everything again instead (14.5 GiB) and
+`--experts q8` gives 27 GiB; both are measurably less exact (table below). Norms, convolutions, routers and the loop controllers are kept in f32.
+
+**Run.** `bin\vkllm.exe -m inkling-2-mini-q4.vklm` (chat) or `-p "question"`. The chat template is
+`<|message_user|><|content_text|>…<|end_message|><|message_model|><|content_text|>`, the answer ends at `<|end_message|>` or `<|content_model_end_sampling|>`. The abliteration disables the
+thinking mode, so `effort` has no effect. No pictures, tools or draft model. KV cache: about 196 KB per token for all 48 visits (3.2 GB at the default `context = 16384`).
+
+**Speed** (i9-14900KF, 24 threads, RTX 4060 8 GB; the same GGUF in llama.cpp b13171 on the CPU, measured with `llama-bench` on the same machine):
+
+| | vkllm CPU (`--gpu 0`) | vkllm GPU (default) | llama.cpp CPU |
+|---|---|---|---|
+| decode (300 tokens after a 1,231-token prompt) | 15.3 tok/s | **17.2 tok/s** | 16.5 tok/s |
+| decode (600 tokens, short prompt) | 15.9 tok/s | 17.7 tok/s | – |
+| prompt (1,231 tokens) | 52 tok/s | **59 tok/s** (batch 512; 43 at batch 128, 62 at 1,024) | 86 tok/s |
+
+Decode is on par with llama.cpp on the CPU and about 12% faster with the GPU; reading a long prompt is still slower than llama.cpp's CPU.
+
+**GPU path** (`src/gpu_vk.c`, new shaders `inkmix`, `inkconv`, `inkvec`, `inkattn`; `mm` / `mm4` / `mm_coop` got the IQ4_NL table lookup): all 48 layer visits run on the GPU: the depth mixing, the loop
+controllers, the convolutions, the attention with the relative-position bias and sinks (local layers use a ring buffer of window + batch rows), the router and the cached experts. The dense weights (0.5 GB), the per-visit
+KV caches and convolution states (0.8 GB at the default context and batch) and a hot-expert cache (what is left up to 60% of the card, 558 of the 3,072 experts on an RTX 4060, shared by the three passes of the loop) live in
+GPU memory. The embedding, the output matrix and the experts that miss the cache stay on the CPU, as in the Qwen4 MoE path (one GPU round trip per layer visit). The dense matrices use the tensor cores (`mm_coop`) from
+16 tokens. For prompts with more than 8 tokens all routed experts run on the CPU, which batches them per expert; `VKLLM_INK_POOL_T=n` raises that limit.
+
+**Why it is only ~10% faster.** The 14 GB of experts are 70+% of the work and only about a fifth of them fit in 8 GB, so the CPU still reads the rest from RAM (decode is memory-bound at ~27 GB/s); the GPU takes the dense part, but every
+one of the 48 visits costs a GPU round trip (the router's choice has to reach the CPU). The measured cache hit rate is only 11% over 600 tokens: this model's routing is flat, there are no clearly hot experts.
+For prompts the GPU's dense part still takes 5.8–8.5 s of the 20 s (the attention and the f32 controller matrices are not tuned); a real prompt speed-up needs the experts of a chunk streamed to the GPU and run on the tensor
+cores (about 28 GB over PCIe per chunk, roughly 2 s per chunk regardless of its size), which is not done.
+
+**Checked against llama.cpp** (same GGUF, same token ids; KL over llama.cpp's top-64 next-token log-probabilities, `tests/inkling_compare.py`; the tokenizer gives
+identical ids on 16 tricky texts, `tests/inkling_compare_tok.py`; the new kernel has unit tests in `tests/test_kernels.c`):
+
+| prompt | requantized q4 | q8 | **iq4nl (shipped)** |
+|---|---|---|---|
+| 12 / 17 / 15 / 24 / 34 tokens (5 prompts) | 0.0000–0.024 | 0.0000–0.0038 | **0.0001–0.0018** |
+| 1,222 tokens | 0.044 | 0.0098 | 0.0126 |
+| 1,966 tokens | 0.195 (top-1 differs) | 0.0184 | **0.0043** |
+| "Translate to German…" (24 tokens) | 0.150 | 0.169 | 0.160 |
+
+The top-1 token agrees on every prompt except the requantized q4 at 1,966 tokens. The German prompt stays at 0.16 with any weights, and that is llama.cpp's own instability, not the engine's: the first token of a chat
+(`<|message_user|>`) is numerically chaotic in this model (llama.cpp evaluates it differently as a single token than inside a batch: 24% different hidden state), and every later token attends to it. In general the model
+amplifies small differences strongly: the same engine with q4 vs q8 weights differs by ~15% in the final hidden state. Error by position shows no step at the 1,024-token window.
+**GPU against the CPU and llama.cpp.** `--gpu-check` (58 positions, 24 GPU layers): average difference 0.087, top word the same at 56/58, identical with the expert cache on (preloaded) and off (`--gpu-expert-cache 0`).
+KL against llama.cpp (`INK_GPU=-1 python tests/inkling_compare.py bin\vkllm.exe inkling-2-mini-q4.vklm`): the five short prompts 0.00001–0.0034, the German prompt 0.22 (CPU 0.16, same instability), 1,222 tokens 0.0122,
+1,220 / 1,964 tokens of plain text 0.0050 / 0.039, 1,966 tokens 0.038 (CPU 0.0043); the top-1 token agrees everywhere. The CPU's 8-bit rounding of the activations is the same one llama.cpp's CPU kernels do, so the CPU
+tracks llama.cpp more closely at the last token; the per-token final hidden state of the GPU and of the CPU is equally far from llama.cpp (mean relative error 0.28 for both over 1,966 tokens, no step at position 1,024:
+`tests/inkling_compare_hidden.py`, `INK_GPU=-1` selects the GPU). The same two tools were used to bisect CPU against GPU after N visits: `VKLLM_INK_STOP=N` stops after N visits and dumps that layer output (`tests/inkling_bisect.py`).
+
+Debugging aids: `VKLLM_INK_HIDDEN=file` appends the final hidden rows of a `--logits-test` run to a file (`tests/inkling_compare_hidden.py`), `VKLLM_INK_MARGIN=1` prints each token's smallest router margin (CPU), `VKLLM_INK_STOP=n` stops after n visits.
+
+### Local server: request fields, prefix cache, limits
+
+| endpoint | |
+|---|---|
+| `GET /health` | `{"status":"ok","model":"…","mode":"chat"\|"decide"}` |
+| `GET /v1/models` | OpenAI model list with the loaded file's name |
+| `POST /v1/chat/completions` | OpenAI chat: `messages`, `stream` (SSE), `temperature`, `top_p`, `top_k`, `max_tokens` / `max_completion_tokens`, `presence_penalty`, `stop`, `seed`, `reasoning_effort` (`none`/`off`/`low`/`medium`/`high`/`xhigh`; the thinking comes as `reasoning_content`), `tools` / `tool_calls`, `stream_options.include_usage`; `usage` has `prompt_tokens_details.cached_tokens` |
+| `POST /v1/messages` | Anthropic messages: `system`, `messages`, `max_tokens`, `stream` (the full event sequence), `temperature`, `top_p`, `top_k`, `stop_sequences`, `tools` / `tool_use` / `tool_result`, `thinking`; `usage.cache_read_input_tokens`. `POST /v1/messages/count_tokens` too |
+| `POST /v1/decide` | JEV models: the same JSON as `--decide FILE`, the same answer (byte for byte the same results), without starting the program each time |
+
+The server is part of the same ~1.3 MB executable: plain sockets (Winsock2 on Windows, POSIX elsewhere), no libraries, no extra process, and the model stays loaded between requests.
+
+```
+# OpenAI Python SDK
+from openai import OpenAI
+c = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+r = c.chat.completions.create(model="qwen3.5-4b", messages=[{"role": "user", "content": "Hello!"}], reasoning_effort="none")
+print(r.choices[0].message.content, r.usage.prompt_tokens_details.cached_tokens)
+
+# Claude Code / Anthropic SDKs (a Qwen3.5 / Qwen4 model: tool use works)
+set ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+set ANTHROPIC_AUTH_TOKEN=none
+claude
+
+# a JEV decision model (bin\vkllm.exe -m jev-9b-q4.vklm --serve)
+curl http://127.0.0.1:8080/v1/decide -d @tests/jev_examples.json
+```
+
+**Prefix cache.** The server keeps the tokens the model has read. A request whose conversation continues the last one (the usual chat or agent turn) reads only the new tokens; what the model wrote
+is remembered as the model wrote it (with its thinking), so the next request matches it token for token. After the system prompt / tool descriptions the server takes a snapshot of the whole state
+(KV caches, DeltaNet and convolution state, on the CPU or the GPU), so a request that edits or retries an earlier turn starts from there instead of from zero; models that are only a KV cache
+(MiniCPM5) just cut it. `cached_tokens` and the log line on stderr show what was reused:
+
+```
+[#2] POST /v1/chat/completions -> 200 | prompt 842 tok (cached 0) | prefill 345 tok/s | decode 54.4 tok/s (12 tok) | ttft 2.44 s | total 2.66 s
+[#3] POST /v1/chat/completions -> 200 | prompt 873 tok (cached 854) | prefill 227 tok/s | decode 49.8 tok/s (12 tok) | ttft 0.09 s | total 0.32 s
+```
+
+Measured (Qwen3.5-4B, RTX 4060, 1,377-token system prompt, `tests/test_server.py`): first turn 4.1 s, the second turn 0.21 s with 1,382 tokens reused (CPU only: 7.0 s and 0.28 s).
+A `/v1/decide` call of a 43-token state takes ≈ 180 ms on this machine, the same as `--decide` itself (the HTTP part adds nothing measurable; run only one process on the GPU, a second copy of the model makes Windows move VRAM away from the first).
+
+**Limits.** One request at a time (others wait in the queue): one model, one conversation state, built for one user or agent. Text only (pictures in messages are refused with 400). Tools work with Qwen3.5 / Qwen4 models
+(the tool-call filter keeps the calls valid); other models answer `tools` with 400. The server listens on 127.0.0.1 by default; on another address it has no authentication unless you set `VKLLM_API_KEY`
+(then `Authorization: Bearer KEY` or `x-api-key` is required). The answer settings of `vkllm.ini` are the defaults for what a request leaves out.
+Test: `python tests/test_server.py bin\vkllm.exe qwen3.5-4b-heretic.q4pc jev-9b-q4.vklm`.
+
+### Llama-style models and Gemma 4: detailed checks
+
+**Llama-style, the additions** (all against transformers 5.27 / Hugging Face `tokenizers`, CPU and GPU):
+
+- Sliding window: a tiny Mistral with a window (`tests/test_llama.py`, variant `mistral_swa`) 2e-4 of the score spread; the window changes the output by 0.5x the spread, so it is really in use; with the split attention (long context) the GPU with 64 and with 4 rows agree exactly (KL 0).
+- `rope_scaling` dynamic and longrope (variants `llama_dyn`, `llama_long`): 2-3e-4; the same models with plain RoPE are off by 6e-3 to 2e-2, so the check can see the difference.
+- SentencePiece: tokenizers 241/241 (TinyLlama, Llama-2-7b-chat, Mistral-7B-Instruct-v0.3); chat prompts of the four formats, token for token (`tests/test_llama_chat.py`, tiny models with the real tokenizer and template; Mistral 7B and Llama-2-7B weights themselves were too big to download here); the real TinyLlama-1.1B-Chat: KL 0.00000 with f32, at most 0.0021 with q8, 99-100% same top word, CPU and GPU, and `--serve` (`tests/test_server_llama.py`).
+- Tools: MiniCPM5 8 and Llama 3.2 4 conversations, token for token (`tests/test_tools_llama.py`); live with the real MiniCPM5-1B (call parsed, no call text in the answer, answer uses the result, streaming) and Llama-3.2-1B (call parsed and run over `--serve` and the CLI; the 1B model then tends to repeat the call instead of answering, the prompt is the official one).
+- Draft model (`tests/test_draft_lm.py`, `tests/test_server_draft.py`): the answers are identical with and without the draft (temperature 0, K = 1 and 4, CPU and GPU, CLI and `--serve` with prefix reuse, a cut-back conversation and streaming); SmolLM2-1.7B q8 with SmolLM2-135M q8 as the draft: 50-100% of the guesses right. Writing speed, K = 4: **CPU 40 -> 46-60 words/s on prose, 88 on repetitive text** (up to 2.2x); **GPU 105 -> 74-101 on prose, 130 on repetitive text** (the draft runs on the CPU and the GPU target is already fast: use `draft_model` for a CPU or a big model that does not fit the GPU; `draft_gpu_layers = -1` puts the draft on the GPU too).
+- A bug found on the way: through `--serve` a SmolLM2 answer came back empty (its `<|im_start|>` ... words sit at the start of the vocabulary, the server hid every word above the first one); fixed, `tests/test_server_llama.py --no-think` covers it.
+- Leading spaces: the template's words and the message are tokenized together, so a message that starts with spaces tokenizes like the model's own template (tested on MiniCPM5, Llama 3 and SmolLM2, odd spacing included).
+- Tokenizer pre-tokenizer rules: byte-level BPE with the Llama-3, MiniCPM5, Qwen or GPT-2 (SmolLM) rules; the converter stops with a message for anything else. Chat templates tested: MiniCPM5-1B (f32, q8, q4 with real weights), Llama-3.2-1B-Instruct (f32, q8), SmolLM2-135M-Instruct (f32, q8); MiniCPM5-2B not downloaded; Llama 3 3B / 3.1-8B / 3.3-70B and SmolLM2 360M / 1.7B use the same code.
+
+**Llama-style, verification** (transformers 5.27, PyTorch CPU, as the reference):
+
+- Tiny random models built with the official code (`tests/test_llama.py`): plain, tied embeddings + attention and MLP biases + Llama-3 scaling (prompt longer than the original window), and YaRN, on the CPU (batches 1 / 7 / 64) and the GPU (all layers, and 2 layers): error 2-3e-4 of the score spread, same top word everywhere. The converter's RoPE tables (llama3, linear, two YaRN settings) match transformers' to 4e-7.
+- Real models, next-word scores of a short chat, a multi-turn chat and a plain text (`tests/test_llama_real.py`): MiniCPM5-1B, Llama-3.2-1B-Instruct and SmolLM2-135M-Instruct converted with `--dense f32`: KL 0.00000-0.00001, 100% same top word (99% once), largest score difference 0.003-0.013 of the spread, on the CPU and the GPU. With `--dense q8` (the quantization error): KL 0.0005-0.010, 94-100% same top word.
+- Tokenizers against Hugging Face `tokenizers` on 240 texts each (`tests/test_tokenizer.py`): Llama-3.2 241/241, MiniCPM5-1B 240/240, SmolLM2 241/241 identical. Chat prompts against `apply_chat_template`, token for token (`tests/test_llama_chat.py`): one turn with and without a system prompt, all three thinking states, and several turns through the server, for the three template styles.
+- `--gpu-check` (tensor cores on): MiniCPM5-1B f16 / q8 / q4 KV cache 0.028 / 0.031 / 0.153, Llama-3.2-1B 0.021.
+- `--serve` on the real models (`tests/test_server_llama.py`, GPU with q8 KV cache and CPU): chat, streaming, thinking, prefix-cache reuse on a longer conversation, a conversation edited in the middle (cache cut back), the Anthropic endpoint, `count_tokens`. The existing `tests/test_server.py` (with JEV), `tests/test_jev.py` and the tiny Qwen4 / Qwen3.5 / MiniCPM5-MoE models against transformers show no regression.
+- The Qwen4 indexer path (sparse attention) is unchanged by the split attention. A small GPU gains less than a big model does: a 1B model is limited by the ~24 dispatches per step, not by memory, so the CPU is not far behind at a short context. (`tests/test_attn_split.py` compares the split attention with the unsplit kernel: KL 0.000000 on MiniCPM5-1B and on the gated Qwen3.5-4B.)
+
+**Gemma 4, details:**
+
+- What the engine does like transformers (checked op by op): two kinds of layers (sliding window of 512 / 1024 words, and global attention with 512-wide heads and "proportional" RoPE that turns only a quarter of the dimensions), q / k norms and a weight-free norm on the values, **no 1 / sqrt(d) on the attention scores**, four norms per layer plus a per-layer output scalar, GELU (tanh) MLP, embeddings times sqrt(hidden), final logit soft-cap (30), keys = values on the global layers of the 12B and 31B, and the E-models' extras: **per-layer embeddings** (a 262,144-word table of 35 x 256 numbers per word that feeds every layer), the last 20 layers **sharing the key/value cache** of two earlier layers (and a double-wide MLP there). Chat: `<|turn>user\n...<turn|>\n<|turn>model\n`, the system prompt in a `system` turn, `effort = on` adds `<|think|>` and the model writes its thought in a `<|channel>thought` block (gray in the console; `reasoning_content` over `--serve`).
+- Bigger models on a PC with a small GPU: the 12B in q4 (6.7 GB) puts 44 of its 48 layers on an 8 GB card with a 4K context; the 31B (60 layers, hidden 5,376) needs about 17 GB as q4 (not tried here). The output table (262,144 words) is always scored on the CPU. E2B converting needs a PC with 16 GB RAM or more (q8 4.9 GB, q4 about 3 GB).
+- Not supported: the 26B-A4B (mixture-of-experts layers; the converter says so), pictures / audio, tools / MCP (a request with `tools` gets HTTP 400), GGUF files (`--gguf` is for Inkling-2 only; use the safetensors folder). A draft model (`draft_model`) was not tried with Gemma 4. `kv_type = q8` costs 0.001 KL on E2B, `q4` 0.05: prefer f16 / q8.
+- Tiny random models built with the official code (`tests/test_gemma4.py`: E-layout with per-layer embeddings + shared caches + double-wide MLP, and unified layout with keys = values), 45-word prompt over a window of 16, CPU (batches 1 / 7 / 64) and GPU (all layers, and partial offloads that cut through the shared caches): error 2.3-5.8e-4 of the score spread, same top word everywhere. (The reference rounds K and V to f16 like the engine's cache; against a pure float32 reference the same models differ by up to 2.5e-3, because the unscaled attention amplifies f16 rounding.) The two RoPE tables match transformers' to 1.5e-8.
+- **Real Gemma 4 E2B** (`tests/test_llama_real.py`: a chat, a 3-round chat, a plain text): with `--dense f32` **KL 0.00000, 100% same top word, CPU and GPU** (largest score difference 0.003-0.014 of the spread). A 1,400-word text, so the 512-word window really cuts (batches of 64 and 512, CPU and GPU, f32 file): KL 0.00000, 100% same top word. With `--dense q8`: GPU KL 0.001-0.009 (97-100% same top word), CPU 0.006-0.028 (the CPU rounds its activations to 8 bits and Gemma's residual stream has a few very large values, so it is the less exact of the two; all answers are right).
+- **Real Gemma 4 12B** (`gemma4_unified`: 48 layers, keys = values on the global layers, 8 KV heads of 256 on the sliding ones, 1 of 512 on the global ones; 24 GB download): the q8 file against transformers in bfloat16 (a 21-word chat prompt, so the reference is itself only bf16-exact): **KL 0.006 on the CPU, 0.004 with 28 of 48 layers on the GPU, 25/25 same top word**, both write "Paris" like transformers; the q4 file answers a prompt and a poem correctly. (f32 was not possible: 12B in float32 does not fit this PC's RAM next to the engine.)
+- The coding check (`tests/code_sanity.py`, E2B q8 file on the GPU): 6/6 functions run correctly.
+- Tokenizer against Hugging Face `tokenizers`: 241/241 texts identical (BPE with byte fallback, no dummy space). Chat prompts against `apply_chat_template`, token for token (`tests/test_llama_chat.py`): one turn with / without a system prompt in all three thinking states, and several turns through the server.
+- `--gpu-check` on E2B (q8 file): f16 cache 0.21 (limit 0.56 for Gemma), q8 cache 0.27; `--serve` on the real model (`tests/test_server_llama.py`): chat, streaming, thinking (`reasoning_content`), prefix-cache reuse and cut-back, the Anthropic endpoint.
+- Speed table (RTX 4060 8 GB, i9-14900KF, greedy; "long" = a 3.4K-token prompt, writing measured right after it):
+
+| file | | prompt, short / 3.4K tokens (tok/s) | writing, short / after the long prompt (tok/s) |
+|---|---|---|---|
+| E2B q8 (4.9 GB) | GPU | 560 / **636** | **51** / 37 |
+| | CPU | 61 / 130 | 28 / 23 |
+| E2B q4 (3 GB) | GPU | 496 / 533 | **53** / 38 |
+| | CPU | 84 / 151 | 41 / 34 |
+| 12B q4 (6.7 GB) | GPU (36 of 48 layers) | 43 / 71 | **15.8** / 13.2 |
+| | CPU | 23 / 39 | 10.4 / 9.0 |
+
+(E2B has 35 layers, each with about 17 small GPU steps, and a 262K-word output table on the CPU; writing is limited by the number of steps, not by memory speed. The 12B does not fit the 8 GB card whole: the 36 layers on the GPU are what leaves room for the desktop, see "GPU"; 8 more layers made it slower, 4-8 words/s, because the driver spilled them into system memory.)
 
 ---
 
@@ -1463,5 +1776,5 @@ tests/                  test suite (see above); test_server.py, test_kv_quality.
                         test_llama*.py, test_server_llama.py, test_attn_split.py for the Llama-style models
 bin/                    prebuilt Windows programs (x64 and ARM64)
 SUPPORTED_MODELS.md     up-to-date model support matrix
-SPEED_PLAN.md           speed measurements and ideas;  TOOLS_PLAN.md  tool use: what's done, what's next
+docs/SETTINGS.md        every setting, command-line option and environment variable
 ```

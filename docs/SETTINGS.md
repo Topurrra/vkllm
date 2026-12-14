@@ -1,0 +1,223 @@
+# vkllm settings reference
+
+Every setting of `vkllm.ini` (copy of [`../vkllm-example.ini`](../vkllm-example.ini)), every command-line option and every environment variable.
+
+- vkllm reads `vkllm.ini` from the folder you start it in, or else from the folder the program is in. `--config FILE` uses another file.
+- Lines starting with `;` or `#` are comments.
+- Every setting also works on the command line as `--name value` (underscores as dashes): `--gpu-layers 20`, `--no-mtp`, `--effort off`. The command line wins.
+- `vkllm --show-config` prints the settings in effect.
+- A relative path in a setting is relative to the settings file's folder.
+- Long-form text for each feature: [FULL_GUIDE.md](FULL_GUIDE.md).
+
+Contents: [Model and answers](#model-and-answers) | [Key/value cache](#keyvalue-cache) | [Writing faster](#writing-faster) | [Pictures](#pictures) | [GPU](#gpu) | [Tools](#tools) | [CPU and memory](#cpu-and-memory) | [Control vector](#control-vector) | [Command line](#command-line) | [Environment variables](#environment-variables)
+
+## Model and answers
+
+| setting | default | what it does |
+|---|---|---|
+| `model` | empty | The `.vklm` file made by `tools/convert.py`. Smaller models load faster and need less memory (see FULL_GUIDE, "Which model?"). Or pass `-m FILE`. |
+| `effort` | `auto` | Thinking before answering. `auto` = what the model does by default (Qwen3.5-0.8B and -2B: off, the other models: on). Or `off`, `on`. Qwen4 also has `low`, `high`, `xhigh`. Llama-style models (MiniCPM5-1B / 2B, Llama 3.x, SmolLM2): only MiniCPM5 has a `<think>` switch; with `auto` no `<think>` tag is written, as in its own template (the model thinks by itself); the others ignore `effort`. |
+| `system` | empty | Instructions for the assistant (optional). Use `\n` for a line break. |
+| `max_tokens` | `8192` | Longest answer, in tokens. |
+| `context` | `16384` | Longest conversation, in tokens. Each 1000 tokens takes a little memory. |
+| `temperature` | `1.0` | `0` = always pick the most likely word (repeatable). 0.6-1.0 = more varied. |
+| `top_k` | `20` | Pick among the `top_k` most likely words. |
+| `top_p` | `0.95` | Pick among the most likely words whose probabilities add up to `top_p`. |
+| `presence_penalty` | `1.5` | Makes the model avoid words it already used in this answer, which stops it from going in circles. 1.5 is Qwen's recommended value; 0 = off (Qwen suggests 0 for precise coding). |
+| `seed` | `0` | 0 = a different random answer each time. |
+| `fast_scores` | `on` | Two-step word scoring: a quick rough pass over the whole vocabulary (with a 2-bit copy of the output table, +200 MB of RAM) picks the ~1000 most likely next words, and only those are scored exactly. Same answers, less to read for every word. Used when `top_k` is 1-40 or `temperature` is 0. |
+| `skip_inputs` | `0` | While writing, leave out the weights of each layer's inputs that are close to zero for the current word: 0.5 skips the smallest half of the inputs of the down/output projections and a quarter of the others (a third less to read per word, perplexity about +4%; 0.4: about +3%). 0 = off. Needs a model file with column copies, made once with `python tools\requant.py qwen3.5-4b.vklm qwen3.5-4b-skip.vklm --dense q4 --columns`. Only worth it with `mtp = off`: with the draft layer on, not skipping is faster. |
+| `quiet` | `off` | Print less. |
+
+## Key/value cache
+
+The attention layers remember every token of the conversation in a key/value cache that grows with the context: Qwen3.5-4B needs 32 KB per token (4 GB at 128K tokens), Qwen4-35B 20 KB per token (10 GB at 512K).
+
+| setting | default | what it does |
+|---|---|---|
+| `kv_type` | `auto` | `f16` = full precision (2 bytes per value). `q8` = about half the size, almost no loss (the usual choice). `q4` = about a third of the size, a visible loss: only for very long contexts that do not fit otherwise. `auto` = the most precise one whose cache takes under 30% of the GPU memory the program may use (25% of the free RAM without a GPU), so a long context does not push the dense weights and the hot-expert cache out of VRAM. The startup line says which one it picked (`kv: q8 1.07 GB (auto: f16 would take 2.15 GB)`). Not used by Inkling-2 (always f16). Gemma 4: its attention scores are not scaled, so the cache rounding shows more (E2B vs the official code: q8 KL 0.001, q4 0.05): use f16 or q8, not q4. |
+| `kv_initial` | `8192` | GPU key/value cache: positions it starts with. It grows (by half, keeping its contents) when a conversation needs more, up to `context`; until then the memory it would take serves the hot-expert cache, which gives it back. 0 = reserve the whole context at the start. |
+
+Details and measurements: [FULL_GUIDE, kv_type](FULL_GUIDE.md#long-conversations-the-keyvalue-cache-kv_type).
+
+## Writing faster
+
+### MTP (the model's own draft layer)
+
+The model has a small built-in "draft" layer that guesses the next word(s); the big model checks the guesses all at once. The answers are exactly the same, just faster.
+
+| setting | default | what it does |
+|---|---|---|
+| `mtp` | `on` | Use the draft layer. |
+| `draft_tokens` | `2` | (`vkllm-example.ini` sets 3.) How many words to guess ahead (1-4). Try 1, 2 and 3 with `--profile` and keep the fastest. |
+| `draft_words` | `98304` | The draft layer guesses among this many of the most common words (plus rarer words already in the chat); scoring fewer words makes each guess cheaper. 0 = all words. It switches to all words by itself when the chat keeps bringing new rare ones (e.g. Chinese or Georgian text). |
+| `copy_ahead` | `on` | When the answer repeats earlier text (code being edited, names, quotes), guess several words ahead by copying what came next there. |
+
+### DFlash draft and small draft models
+
+A DFlash draft is a separate small model that guesses a whole block of words in one pass, conditioned on the hidden states of the big model. When loaded it replaces the built-in draft layer (`mtp`); the answers stay exactly the same. Make the draft file once, e.g. `python tools\convert.py qwen3.5-4b.dflash --draft-model z-lab/Qwen3.5-4B-DFlash`.
+
+| setting | default | what it does |
+|---|---|---|
+| `draft_model` | empty | A DFlash / DFlash2 draft file (e.g. `qwen4-35b.dflash2`), **or**, for a Llama-style model (MiniCPM5-1B, Llama 3, SmolLM2, Mistral), a small `.vklm` model of the same family and vocabulary (e.g. `smollm2-135m-q8.vklm`) that guesses `draft_tokens` words ahead for the big one (plain attention only; the answers stay the same). Helps most on the CPU. |
+| `draft_gpu_layers` | `0` | Where the draft runs. A DFlash / DFlash2 draft: 0 = on the CPU, -1 = in GPU memory when it fits after the model's layers (its weights, its cache and the hidden states it reads stay there: no copies to the CPU per step; it falls back to the CPU by itself when VRAM is short), 1 = in GPU memory before the model's layers. A small `.vklm` draft model: its layers on the GPU (0 = CPU, -1 = as many as fit). `--auto` sets -1 on a GPU. |
+| `dflash_block` | `0` | (`vkllm-example.ini` sets 4.) How many words to check at once (2-16). 0 = 4, measured fastest on a 4-core CPU. Bigger blocks (the drafts themselves use 16 for the 4B, 8 for Qwen4) only pay off when checking is cheap and most guesses are right; try 4, 8 and 16 with `--profile` and keep the fastest. |
+| `copy_max` | `16` | Two drafters (with `copy_ahead = on`): when the answer repeats earlier text, the earlier occurrence that matches the most of the latest words is copied as the guess, up to `copy_max` words (16 at most; fewer while copies are not accepted whole) instead of the DFlash block. It is used when it is longer than the block and agrees with all of the draft's guesses, or, after a copy was accepted whole, when it matches at least `copy_strong` earlier words. |
+| `copy_strong` | `8` | After a copied block was accepted whole, a long match (at least this many earlier words) skips the draft's own pass. The answers stay exactly the same (the big model checks every guess). -1 = only the first rule. |
+
+## Pictures
+
+| setting | default | what it does |
+|---|---|---|
+| `vision` | `on` | (`vkllm-example.ini` sets off, which saves the picture encoder's memory.) Lets you attach pictures (`--image FILE`, or `/image FILE` in the chat). |
+| `image_max_pixels` | `1048576` | Bigger pictures are scaled down to about this many pixels. Fewer = faster, less detail. |
+
+## GPU
+
+| setting | default | what it does |
+|---|---|---|
+| `gpu_layers` | `-1` | How many layers to run on the graphics card (Vulkan): 0 = none (CPU only), -1 = as many as fit in its memory, or a number. With no usable GPU the program says so in one line and runs on the CPU. Before v1.7.0 the default was 0, so without a settings file everything ran on the CPU (RTX 4060: prompts 5-9x and answers up to 2x slower). For MoE models: layers whose dense part runs on the GPU. |
+| `gpu_device` | `-1` | Which GPU: -1 = automatic (a separate graphics card if there is one), or the number that `vkllm --list-gpus` shows. |
+| `gpu_head` | `-1` | The output head (final norm + the vocabulary matrix) and the choice of the next word on the GPU, so each step sends back a few word ids instead of the scores of every word. Only when the last layer runs on the GPU and the card still has 256 MB free after the layers, the key/value cache and the expert cache (it never takes their place). -1 = automatic, 0 = never (the CPU does it, as before). |
+| `gpu_sample` | `1` | With the output head on the GPU: temperature, `top_p`, the presence penalty and the random draw there too, so only the chosen word comes back. The same `--seed` gives the same words as on the CPU. 0 = the GPU sends back its best `top_k` words and the CPU does the rest. |
+| `gpu_replay` | `1` | Record a decode step's GPU commands once and submit them again for the following words (the position is read from GPU memory), instead of rebuilding thousands of commands on the CPU every word. Recorded again when the number of rows, the sampling settings or the attention split (every 256 positions from 512 on) change. 0 = rebuild every step. |
+
+### MoE models on the GPU (Qwen4-35B-A3B, Qwen3.5/3.6-35B-A3B, MiniCPM5-15B)
+
+The GPU keeps the small dense part of EVERY layer (attention / DeltaNet, hyper-connections, router, shared expert: ~3 GB in total for Qwen4-35B-A3B) and runs it there; what is left of the GPU's memory holds the 432 MB routed-expert blocks of whole layers. The experts of the other layers run on the CPU, which only has to read the 8 experts a word picks (~14 MB a layer) instead of the whole layer. `gpu_layers = -1` does it.
+
+| setting | default | what it does |
+|---|---|---|
+| `gpu_experts` | `-1` | Layers whose experts are kept in GPU memory: -1 = as many as fit (automatic = none while the hot-expert cache is on), 0 = none (all experts on the CPU: frees ~3.5 GB of GPU memory), or a number. |
+| `gpu_expert_cache` | `-1` | Hot-expert cache: the routed experts used most often (of any layer) are kept in GPU memory, up to this many MB; the others run on the CPU while the GPU works on the cached ones. -1 = automatic (what is left up to 60% of the card's memory, ~2 GB on 8 GB cards; with `gpu_experts = -1` the cache replaces whole layers of experts), 0 = off. |
+| `moe_prefill_gpu` | `1` | Prompts of MoE models on the GPU: the experts of a prompt chunk run grouped on the GPU (one pass per expert over all the tokens that chose it); experts not in the cache are copied in for it if enough tokens chose them, the others run on the CPU meanwhile. 1 = on (prompts are then read in chunks of at least 512 tokens), 0 = off (the CPU runs every expert that is not cached, as while answering). |
+| `moe_prefill_min` | `32` | With `moe_prefill_gpu`: an expert the hot-expert cache lacks is copied to the GPU for a prompt chunk when at least this many of the chunk's tokens chose it; the CPU runs the rest. Fixed, so the same prompt always gives the same answer. -1 = tune it from measured times while running (can be faster, but answers can then change between runs). |
+| `prompt_refill` | `1` | Before the first word of an answer, put the experts the prompt used most into the hot-expert cache. 1 = on, 0 = off. |
+
+Details: [FULL_GUIDE, MoE prompts](FULL_GUIDE.md#moe-prompts-and-gpu-memory-moe_prefill_gpu-prompt_refill-kv_initial) and [GPU](FULL_GUIDE.md#gpu).
+
+## Tools
+
+Programs the model may use: memory, search, documents, code, ... (Qwen3.5 / Qwen3.6 models). See [FULL_GUIDE, Tools](FULL_GUIDE.md#tools-let-the-model-use-programs) and `tools.example.json`.
+
+| setting | default | what it does |
+|---|---|---|
+| `tools` | empty | A JSON file listing the tools, in the usual "mcpServers" format (e.g. `tools.json`). Empty = no tools. A relative path is relative to the settings file's folder. |
+| `tool_approval` | `ask` | `ask` = ask before every call ([y]es / [n]o / [a]lways for that tool), `allow` = never ask. Tools listed under "allow" in the tools file always run without asking. |
+| `tool_max_calls` | `10` | At most this many tool calls for one message of yours. |
+| `tool_result_max` | `6000` | Longer tool answers are cut to this many bytes (a small model reads long answers poorly). |
+| `tool_timeout` | `120` | Seconds a tool may take before it is stopped. |
+| `tool_filter` | `on` | Keep the model's tool calls in the right form: only real tool and parameter names, numbers where a number is expected, all required parameters given. |
+| `tool_cache` | `on` | Save the model's state after it has read the tool descriptions (next to the tools file, as `tools.json.state`), so the next start skips reading them again. CPU only. |
+| `tool_log` | empty | File for the tool programs' error messages and the messages exchanged with them (empty = none). |
+
+## CPU and memory
+
+| setting | default | what it does |
+|---|---|---|
+| `threads` | `0` | 0 = use all physical cores. |
+| `batch` | `128` | Prompt tokens processed together (bigger = faster reading, a bit more memory). |
+| `preload` | `off` | Read all weights into RAM at the start instead of on demand. |
+| `engram_cache` | `off` | Qwen4 only: read the 11 GB Engram table through Windows' file cache (needs spare RAM). |
+
+## Control vector
+
+Steers the model while it runs, without changing the model file ("uncensored"). A refusal vector removes the direction the model moves along when it decides to refuse, so it answers instead. Make one for your model once (a few minutes), see [FULL_GUIDE, control vectors](FULL_GUIDE.md#uncensored-control-vectors-heretic-and-other-modified-models):
+
+```
+python tools\make_cvec.py --model qwen3.5-4b.vklm --out qwen3.5-4b-refusal.gguf --test 32
+```
+
+For Qwen4-35B-A3B there is a ready one (`qwen4-35b-a3b-cvec-nht.gguf` from `alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF`); use it with `control_vector_layers = 1-39`. It works best with thinking off (`effort = off`): with thinking on, a small model may still think its way to a polite non-answer.
+
+| setting | default | what it does |
+|---|---|---|
+| `control_vector` | empty | The control vector file. Empty = off (the original model). |
+| `control_vector_scale` | `1` | 1 = fully. Lower it if answers get worse; raise it (up to about 1.5) if the model still refuses. |
+| `control_vector_mode` | `project` | `project` = remove the direction (refusal vectors); `add` = push along it (other kinds of vectors). |
+| `control_vector_layers` | empty | Only these layers, e.g. `1-39`. Empty = every layer the file has. |
+
+## Command line
+
+| option | what it does |
+|---|---|
+| `-m FILE`, `-p TEXT`, `-f FILE`, `-n N`, `-c N`, `-t N`, `--temp X` | model, one question, question from a file, max tokens, context, CPU threads, temperature |
+| `--gpu N`, `--list-gpus`, `--gpu-check` | GPU layers, show GPUs, compare GPU and CPU results |
+| `--gpu-head 0` | keep the output head and word picking on the CPU (to compare speed or answers) |
+| `--gpu-sample 0` | the GPU sends back its best `top_k` words and the CPU does temperature, `top_p` and the draw |
+| `--gpu-replay 0` | rebuild the GPU commands of every decode step (to compare speed or answers) |
+| `--decide FILE` (`-` = stdin), `--decide-max-state N`, `--decide-debug` | JEV decision mode, see [FULL_GUIDE, Decision mode](FULL_GUIDE.md#decision-mode---decide-jev) |
+| `--auto`, `--auto-write [FILE]`, `--dry-run` | look at this PC and set the settings to suit it / save them in `vkllm.ini` / show the plan only, see [FULL_GUIDE, Autopilot](FULL_GUIDE.md#autopilot---auto-and-one-command-download---pull) |
+| `--pull REPO[:FILE]`, `--pull-dir DIR`, `--pull-only`, `--pull-dry` | download a `.vklm` model from Hugging Face and use it |
+| `--serve [HOST:PORT]`, `--port N`, `--host ADDR` | local HTTP server (OpenAI, Anthropic, JEV); default `127.0.0.1:8080`, see [FULL_GUIDE, Local server](FULL_GUIDE.md#local-server---serve) |
+| `--profile` | after each answer: where the time went (layers, GPU wait, CPU experts, expert cache hits, draft) |
+| `--imatrix-out F --imatrix-file TEXT` | record expert input statistics for `requant.py --imatrix` (CPU) |
+| `--config FILE`, `--show-config`, `--image FILE`, `--raw` | other settings file, print settings, attach a picture, no chat template |
+
+## Environment variables
+
+Defaults are right for almost everyone. Most of these switch one kernel off so you can compare speed or answers. Speed numbers are RTX 4060, v1.7.0, medians of 3; each number is against the build just before that change.
+
+### Hugging Face download and server
+
+| variable | default | effect |
+|---|---|---|
+| `VKLLM_MODELS` | `models/` | Folder `--pull` downloads into (same as `--pull-dir`). |
+| `VKLLM_PULL_TOOL` | automatic | `hf` or `curl`: which tool `--pull` uses. `HF_ENDPOINT` is honoured. |
+| `VKLLM_API_KEY` | unset | `--serve` on an address other than 127.0.0.1 has no authentication unless this is set; then `Authorization: Bearer KEY` or `x-api-key` is required. |
+| `VKLLM_AUTO_HW` | unset | Pretend to be another PC for `--auto`: `"ram=40,free=30,gpu=none\|integrated\|discrete,vram=8,cores=8,threads=16,coop=0\|1"`. The older `VKLLM_AUTO_FAKE=VRAM_GB,RAM_GB` still works. |
+| `QWEN4PC_*` | | Old names of the `VKLLM_*` variables; they still work. |
+
+### Prompt kernels (GPU)
+
+| variable | default | effect |
+|---|---|---|
+| `VKLLM_COOP` | on | `0` turns the tensor-core kernel off. |
+| `VKLLM_COOP_MIN` | `16` | Smallest token count that uses the tensor-core kernel. |
+| `VKLLM_COOP_WIDE` | `32` | Smallest token count that uses the wide kernel (`mm_coopw`: 64 rows x 64 tokens per workgroup); 0 = never. Computes the same sums in the same order, so answers are identical. A 2,026-token prompt on Qwen3.5-4B: 672 tok/s instead of 327; MiniCPM5-1B +11%; Qwen4-35B-A3B +23%. |
+| `VKLLM_DELTA_REG` | `1` | From N tokens on, the DeltaNet layers use the kernel that keeps each head's state in registers (`delta_reg`; 1 = always where dk = dv = 128; 0 = the old kernel). 12-15x faster per call: Qwen3.5-4B reads a 2,026-token prompt at 936 tok/s instead of 664, Qwen4-35B-A3B at 241 instead of 209. Same arithmetic, but the GPU compiler rounds its unrolled loops slightly differently, so a long answer can differ at a near-tie (Qwen4-35B: after ~5 words of a 2K-prompt answer; Qwen3.5-4B: identical in our runs); `--gpu-check` passes (0.020 / 0.209). |
+| `VKLLM_ATTN_TILE` | `9` | From N tokens on (9 = every prompt chunk; 0 = never), attention reads each 64-position block of the key/value cache once for 8 query rows that share it (`attn_tile`) instead of once per row. Same arithmetic in the same order: logits bit-identical on Qwen3.5-4B (f16 / q8 / q4 cache), MiniCPM5-1B and Gemma 4 E2B (past its sliding window). 2K prompts: Qwen3.5-4B 934 -> 1,180 tok/s, MiniCPM5-1B 1,320 -> 2,230, Gemma 4 E2B 1,033 -> 1,672; a 9.5K prompt on Qwen3.5-4B 325 -> 600; writing speed unchanged. |
+| `VKLLM_ATTN_COOP` | `9` | From N tokens on (0 = never) prompt attention runs on the tensor cores (`attn_coop`: 16 rows per workgroup, fp16 Q/K/V and weights, fp32 sums and softmax). Not bit-identical to `attn_tile` (largest logit difference 0.09 with an f16 cache, up to ~1 with a q4 cache); `--gpu-check` stays within its limits and the greedy 2K-prompt answers we compared were identical. 2K prompts: Qwen3.5-4B 1,225 -> 1,439 tok/s, MiniCPM5-1B 2,310 -> 6,400, Gemma 4 E2B 1,713 -> 2,967; Qwen3.5-4B at 9.5K tokens 549 -> 816. `0` gives the exact kernel back. |
+
+### MoE prompts (GPU)
+
+| variable | default | effect |
+|---|---|---|
+| `VKLLM_IO_CACHED` | on | `0` = the old uncached memory for router results (cost ~2.5 s per 2K prompt on Qwen4-35B). With it on, the router results are read back from cached host memory. |
+| `VKLLM_XP_AHEAD` | on | `0` turns off laying out the likely experts while the GPU works. With both on (answers identical): Qwen4-35B 2K prompt ~250 -> 330-390 tok/s, MiniCPM5-15B 326 -> 463. |
+| `VKLLM_XP` | on | `0` / `1`: grouped prefill off / on. |
+| `VKLLM_XP_MIN` | `32` | Stream experts chosen by N or more tokens; overrides `moe_prefill_min`. |
+| `VKLLM_XP_T` | `16` | Smallest chunk that is grouped. |
+| `VKLLM_XP_SLOTS` | | Cache slots lent to a prompt. |
+| `VKLLM_XP_STAGE_MB` | `256` | Host staging memory, MB. |
+| `VKLLM_PROMPT_REFILL` | | `0` / N / `-1`: off / at most N experts / no limit. |
+| `VKLLM_KV_INITIAL` | | Same as `kv_initial`. |
+| `VKLLM_KV_STEP` | `1024` | Round the growth of the GPU key/value cache to N positions. |
+| `VKLLM_KV_SQUEEZE` | off | `1` = every growth has to shrink the expert cache. |
+| `VKLLM_MOE_STATS` | off | `1` = print a summary line at exit. |
+
+### CPU thread pool
+
+A step of the CPU thread pool ends when its tasks are done (it used to wait for every helper thread, so one thread paused by Windows stalled it), idle helpers sleep sooner, and the main thread runs at above-normal priority. With the PC 55-100% busy with other work, Qwen3.5-4B writes at 59 tok/s instead of 4.4 and Qwen4-35B at 20 instead of 0.5.
+
+| variable | default | effect |
+|---|---|---|
+| `VKLLM_POOL_PRIO` | on | `0` turns off the above-normal priority of the main thread. |
+| `VKLLM_POOL_SPIN`, `VKLLM_POOL_WAIT` | | Set the spin lengths of the thread pool. |
+
+### Inkling-2-Mini
+
+| variable | default | effect |
+|---|---|---|
+| `VKLLM_INK_POOL_T` | `8` | For prompts with more than 8 tokens all routed experts run on the CPU, which batches them per expert; this raises that limit. |
+| `VKLLM_INK_HIDDEN` | | `file`: append the final hidden rows of a `--logits-test` run to a file (`tests/inkling_compare_hidden.py`). |
+| `VKLLM_INK_MARGIN` | off | `1` prints each token's smallest router margin (CPU). |
+| `VKLLM_INK_STOP` | | `n`: stop after n visits and dump that layer output (`tests/inkling_bisect.py`). |
+
+### Debugging
+
+| variable | effect |
+|---|---|
+| `VKLLM_GPU_PHASES=1\|2\|3` | GPU time per phase / kernel. |
+| `VKLLM_GPU_DEBUG=1` | GPU debug output. |
+| `VKLLM_CHECK_CACHE=file` | Keep the CPU scores of `--gpu-check`, so repeated checks skip the CPU pass. |

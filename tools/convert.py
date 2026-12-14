@@ -1301,8 +1301,8 @@ def check_architecture(cfg, name):
         return
     arch = ", ".join(cfg.get("architectures") or []) or "unknown"
     sys.exit("%s is not a Qwen3.5 / Qwen3.6 / Qwen4, MiniCPM5 or Llama-style (LlamaForCausalLM) model (model_type %s, architecture %s), so it cannot "
-             "be made into a .vklm file. vkllm only runs the Qwen models listed under \"Which model?\" "
-             "in README.md." % (name, t.get("model_type", "unknown"), arch))
+             "be made into a .vklm file. The models vkllm runs are listed in SUPPORTED_MODELS.md and under "
+             "\"Which model?\" in docs/FULL_GUIDE.md." % (name, t.get("model_type", "unknown"), arch))
 
 
 # ----------------------------------------------------------------------------- GGUF (Inkling-2)

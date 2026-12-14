@@ -172,6 +172,24 @@ Attention over a very long context is slightly slower with q8 / q4 (the values a
 q8 is almost free; q4 costs visible accuracy on the small dense model (perplexity of a text is a poor measure here: it can even drop while the distribution moves), so use it only when q8 does not fit. The CPU-only path always shows a KL of ~0.02 for *any* change,
 because its 8-bit activation rounding flips on tiny differences; judge the formats on the GPU numbers. `--gpu-check` passes for f16 / q8 / q4 on Qwen3.5-4B (0.020 / 0.020 / 0.050) and Qwen4-35B-A3B (0.179 / 0.190 / 0.176); on MiniCPM5 f16 / q8 / q4 give 0.102 / 0.109 / 0.286. A 4-bit cache amplifies any small difference that reaches it about 3 times (two GPU runs that differ only in where a few experts run: 0.014 / 0.020 / 0.041), so the `--gpu-check` limit is 2.5 times higher for q4 (still far below the ~1 of a real fault).
 
+## MoE prompts and GPU memory (`moe_prefill_gpu`, `prompt_refill`, `kv_initial`)
+
+Three things make a MoE model with a hot-expert cache (Qwen4-35B-A3B, Qwen3.5-35B-A3B, MiniCPM5-15B) read prompts faster and use the card's memory better. All three are on by default and only matter when the model's routed experts do not all fit in GPU memory.
+
+- **Grouped expert prefill** (`moe_prefill_gpu = 1`). In a prompt chunk of 16 or more tokens, the tokens are sorted by the expert they chose, and each expert runs once over all of its tokens on the GPU (tensor cores where the card has them). Cached experts run from the cache. Experts used by several tokens of the chunk are copied in for it, into cache slots that answering does not need yet; the CPU threads prepare them side by side while the GPU works. Experts chosen by only a few tokens still run on the CPU at the same time. The program measures which is cheaper and sets the cutoff itself. Each token's experts are added up in the router's order, as before. With it on, MoE models on the GPU read prompts in chunks of at least 512 tokens. `0` runs a prompt's experts the old way: the CPU computes every one that is not cached.
+- **Prompt refill** (`prompt_refill = 1`). While a prompt is read, the program counts which experts it chose in every layer. Before the first word of the answer, the most used of them go into the hot-expert cache, filling the slots lent to the prompt first and then replacing colder experts. The answer starts with a warm cache instead of filling it a few experts per word.
+- **A growing key/value cache** (`kv_initial = 8192`). On the GPU the cache of the attention layers starts with 8,192 positions and grows by half when a conversation needs more, keeping what it holds. The planner still places the layers as if the whole context were there, so nothing moves back to the CPU later. The memory not used yet goes to the hot-expert cache, which gives it back (its coldest experts first) when the conversation grows. `0` reserves the whole context at the start, as before.
+
+`--profile` shows them at work: `grouped prefill: N layer chunks, X% of their expert uses on the GPU, N experts streamed in | prompt refill: N experts | kv cache: N positions`. `--gpu-check` covers both prefill paths.
+
+**Measured on an RTX 4060 8 GB** (`--profile`, before = `--moe-prefill-gpu 0 --prompt-refill 0 --kv-initial 0`):
+
+| model, prompt | before: prompt | after: prompt | before: first 64 answer words | after: first 64 answer words | hot-expert cache slots before / after |
+|---|---|---|---|---|---|
+| Qwen4-35B-A3B Q4, 260 tokens | not measured yet | not measured yet | not measured yet | not measured yet | not measured yet |
+| Qwen4-35B-A3B Q4, 2K tokens | not measured yet | not measured yet | not measured yet | not measured yet | not measured yet |
+| MiniCPM5-15B-A2.5B, 2K tokens | not measured yet | not measured yet | not measured yet | not measured yet | not measured yet |
+
 ## Settings and command line
 
 Every `vkllm.ini` setting also works as `--name value` (underscores as dashes); the command line wins. `vkllm --show-config` prints the settings in effect.
@@ -182,6 +200,9 @@ Every `vkllm.ini` setting also works as `--name value` (underscores as dashes); 
 | `gpu_layers` | `-1` | layers on the GPU: 0 none, -1 as many as fit. For MoE models: layers whose dense part runs on the GPU |
 | `gpu_expert_cache` | `-1` | MB of GPU memory for the hot-expert cache (-1 automatic, up to 60% of the card; 0 off) |
 | `gpu_experts` | `-1` | MoE: whole layers of experts kept in GPU memory (-1 automatic = none while the cache is on, 0 none, N layers) |
+| `moe_prefill_gpu` | `1` | MoE on the GPU: prompt chunks run their experts grouped on the GPU, the rarely chosen ones on the CPU (0 = the CPU runs all experts that are not cached) |
+| `prompt_refill` | `1` | MoE on the GPU: before answering, put the experts the prompt used most into the hot-expert cache (0 off) |
+| `kv_initial` | `8192` | GPU: positions the key/value cache starts with; it grows when the conversation needs more, and until then the memory serves the hot-expert cache (0 = the whole context at once) |
 | `gpu_device` | `-1` | which GPU (`--list-gpus`) |
 | `gpu_sample` | `1` | with the output head on the GPU, temperature, `top_p`, the presence penalty and the random draw run there too and only the word comes back (0: the CPU does the draw); same words for the same `--seed` |
 | `gpu_replay` | `1` | record a decode step's GPU commands once and submit them again for the next words; recorded again when the rows, the sampling settings or the attention split change (0: rebuild every step) |

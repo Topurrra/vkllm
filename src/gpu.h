@@ -20,6 +20,13 @@ Gpu  *gpu_open(int device);                 /* NULL if no usable GPU (or no GPU 
 const char *gpu_name(const Gpu *g);
 /* How many trailing layers to offload (want < 0: as many as fit in GPU memory). */
 int   gpu_plan(Gpu *g, Model *m, int want, int want_experts, int want_cache_mb);
+/* MoE prompt and memory features, before gpu_plan: prefill = run a prompt chunk's experts grouped on the GPU,
+   refill = fill the hot-expert cache with the prompt's experts before decoding, kv_initial = positions the key/value
+   cache starts with (it grows; 0 = the whole context at once) */
+void  gpu_moe_options(Gpu *g, int prefill, int refill, int kv_initial);
+/* since the last call: prompt chunk layers run grouped, experts streamed in for them, their expert uses on the GPU /
+   CPU, experts put into the cache from prompts; kv_cap: positions the key/value cache holds now */
+void  gpu_moe_stats(Gpu *g, long *xp_layers, long *streamed, long *gpu_uses, long *cpu_uses, long *refilled, int *kv_cap);
 /* ms spent waiting for the GPU / computing routed experts on the CPU, and CPU round trips, since the last call */
 void  gpu_stats(Gpu *g, double *wait_ms, double *cpu_ms, long *syncs, double *cache_hit_pct, long *promotions);
 int   gpu_upload(Gpu *g, Model *m, int first, int last);   /* 0 on success */

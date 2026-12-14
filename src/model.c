@@ -1199,6 +1199,11 @@ void model_profile_print(void) {
         long runs, rep, rec;
         gpu_replay_stats(prof_gpu, &runs, &rep, &rec);
         if (rep) fprintf(stderr, " replayed GPU steps: %ld of %ld (%ld recorded) |", rep - rec, runs, rec);
+        long xl, xs, xg, xc, rf; int kc;
+        gpu_moe_stats(prof_gpu, &xl, &xs, &xg, &xc, &rf, &kc);
+        if (xl) fprintf(stderr, " grouped prefill: %ld layer chunks, %.0f%% of their expert uses on the GPU, %ld experts streamed in |", xl, 100.0 * xg / (xg + xc > 0 ? xg + xc : 1), xs);
+        if (rf) fprintf(stderr, " prompt refill: %ld experts |", rf);
+        if (kc) fprintf(stderr, " kv cache: %d positions |", kc);
     }
     if (prof_copy[0]) {
         fprintf(stderr, " copy-ahead: %ld words guessed in %ld steps", prof_copy[1], prof_copy[0]);
@@ -2715,6 +2720,7 @@ Model *model_load(const char *path, const ModelOptions *opt) {
     m->B = opt->batch > 0 ? opt->batch : 1;
     if (m->B < SPEC_MAX + 1) m->B = SPEC_MAX + 1;
     if (m->ink && opt->gpu_layers != 0 && m->B < 512) m->B = 512;   /* Inkling-2 on the GPU: the experts of a chunk run on the CPU in one pass per expert, so bigger chunks are faster (128: 43 tok/s, 512: 54, 1024: 62) */
+    if (!m->ink && m->c[C_EXPERTS] > 0 && opt->gpu_layers != 0 && opt->moe_prefill_gpu && m->B < 512) m->B = 512;   /* grouped expert prefill: more rows per expert per chunk */
     m->Bcap = m->B + 1;
     int B = m->Bcap, ctx = m->ctx;
     int nh = m->c[C_HEADS], nkv = m->nkvm, hd = m->hdm;
@@ -2835,6 +2841,7 @@ Model *model_load(const char *path, const ModelOptions *opt) {
         prof_gpu = m->gpu;
         if (m->gpu && df_gpu_want) gpu_df_want(m->gpu, m, opt->draft_gpu_layers > 0);
         if (m->gpu && opt->gpu_layers != 0) {
+            gpu_moe_options(m->gpu, opt->moe_prefill_gpu, opt->prompt_refill, opt->kv_initial);
             kv_pick(m, opt, m->gpu);   /* before the plan: the caches of the full-attention layers are part of what it fits into VRAM */
             int n_gpu = gpu_plan(m->gpu, m, opt->gpu_layers, opt->gpu_experts, opt->gpu_expert_cache);
             if (n_gpu > 0) { m->gpu_first = NL - n_gpu; m->gpu_last = NL; }

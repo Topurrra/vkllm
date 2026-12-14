@@ -35,7 +35,7 @@ typedef struct {
     char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16];
     int threads, context, batch, max_tokens, top_k, preload, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache;
-    int mtp, draft_tokens, draft_words, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, vision, image_max_pixels, dflash_block;
+    int mtp, draft_tokens, draft_words, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, moe_prefill_gpu, prompt_refill, kv_initial, vision, image_max_pixels, dflash_block;
     double temperature, top_p, presence_penalty, skip_inputs, control_vector_scale;
     long long seed;
 } Settings;
@@ -80,6 +80,9 @@ static const Opt OPTS[] = {
     {"gpu_head", S_INT(gpu_head), "the output layer (word scores) and choosing the next word on the GPU: -1 = when all layers are on the GPU and it fits in the memory left over (it never takes memory from layers or the expert cache), 0 = on the CPU"},
     {"gpu_replay", S_INT(gpu_replay), "record a decode step on the GPU once and submit it again for the next tokens, so the CPU does not rebuild thousands of GPU commands per word (0 = rebuild every step)"},
     {"gpu_sample", S_INT(gpu_sample), "with the output head on the GPU: temperature, top_p and the draw there too, so only the word comes back (0 = on the CPU)"},
+    {"moe_prefill_gpu", S_INT(moe_prefill_gpu), "MoE models on the GPU: run a prompt's experts on the GPU, grouped by expert (those not in the hot-expert cache are copied in for it); 0 = on the CPU as while answering"},
+    {"prompt_refill", S_INT(prompt_refill), "MoE models on the GPU: before answering, fill the hot-expert cache with the experts the prompt used most (0 = off)"},
+    {"kv_initial", S_INT(kv_initial), "GPU: the key/value cache starts with this many positions and grows with the conversation; until then the memory serves the hot-expert cache (0 = the whole context from the start)"},
     {"vision", S_BOOL(vision), "load the image encoder (if the model has one)"},
     {"image_max_pixels", S_INT(image_max_pixels), "bigger pictures are scaled down to this"},
     {"control_vector", S_STR(control_vector), "control vector file (.gguf) that steers the model, e.g. one that removes refusals; empty = none"},
@@ -106,6 +109,7 @@ static void defaults(Settings *s) {
     s->temperature = 1.0; s->top_p = 0.95; s->presence_penalty = 1.5;
     s->mtp = 1; s->draft_tokens = 2; s->draft_words = 98304; s->copy_ahead = 1; s->copy_max = 16; s->copy_strong = 8; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
     s->gpu_device = -1; s->gpu_layers = 0; s->gpu_experts = -1; s->gpu_expert_cache = -1; s->gpu_head = -1; s->gpu_sample = 1; s->gpu_replay = 1;
+    s->moe_prefill_gpu = 1; s->prompt_refill = 1; s->kv_initial = 8192;
     s->control_vector_scale = 1.0; strcpy(s->control_vector_mode, "project");
     strcpy(s->tool_approval, "ask");
     s->tool_max_calls = 10; s->tool_result_max = 6000; s->tool_timeout = 120; s->tool_filter = 1; s->tool_cache = 1;
@@ -2403,6 +2407,7 @@ int main(int argc, char **argv) {
     else { fprintf(stderr, "kv_type must be auto, f16, q8 or q4\n"); return 1; }
     mo.ctx_len = s.context; mo.batch = s.batch; mo.engram_direct = !s.engram_cache; mo.preload = s.preload;
     mo.mtp = s.mtp || mtp_out; mo.gpu_layers = s.gpu_layers; mo.gpu_device = s.gpu_device; mo.gpu_experts = s.gpu_experts; mo.gpu_expert_cache = s.gpu_expert_cache; mo.gpu_head = s.gpu_head; mo.gpu_replay = s.gpu_replay;
+    mo.moe_prefill_gpu = s.moe_prefill_gpu; mo.prompt_refill = s.prompt_refill; mo.kv_initial = s.kv_initial;
     /* Two-step scoring only finds the most likely words exactly, which is all that greedy
        decoding and top-k sampling (k up to 40) look at; other settings need every word. */
     mo.fast_scores = s.fast_scores && !logits_test && (s.temperature <= 0 || (s.top_k >= 1 && s.top_k <= 40));

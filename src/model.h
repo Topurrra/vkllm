@@ -88,6 +88,8 @@ typedef struct {
     int gpu_expert_cache; /* MoE: MB of GPU memory for the hot-expert cache (-1 = automatic, 0 = off) */
     int moe_prefill_gpu;  /* MoE: prompt chunks run their experts grouped on the GPU (cached ones and streamed ones) */
     int prompt_refill;    /* MoE: the experts a prompt used most go into the hot-expert cache before the answer */
+    int moe_prefill_min;  /* MoE grouped prefill: stream an uncached expert chosen by at least this many rows of a chunk
+                             (0 = built-in default 32, -1 = tuned from timings: answers can then differ between runs) */
     int kv_initial;       /* GPU key/value cache: positions to start with, grown as needed (0 = the whole context) */
     int fast_scores;    /* two-step word scoring: 0 = off, 1 = on for big vocabularies, 2 = always (tests) */
     float skip_inputs;  /* input skipping while writing: 0 = off; 0.5 = skip the smallest half of the inputs of

@@ -24,6 +24,10 @@ int   gpu_plan(Gpu *g, Model *m, int want, int want_experts, int want_cache_mb);
    refill = fill the hot-expert cache with the prompt's experts before decoding, kv_initial = positions the key/value
    cache starts with (it grows; 0 = the whole context at once) */
 void  gpu_moe_options(Gpu *g, int prefill, int refill, int kv_initial);
+/* Grouped prefill, before gpu_plan: an expert the cache lacks is streamed to the GPU when at least min_rows rows of a
+   chunk chose it (0 = the built-in default). -1 = tune the cutoff from measured times, as v1.6.0 did: it can be faster,
+   but the same prompt can then give a different answer on each run (the GPU and the CPU round differently). */
+void  gpu_moe_min(Gpu *g, int min_rows);
 /* since the last call: prompt chunk layers run grouped, experts streamed in for them, their expert uses on the GPU /
    CPU, experts put into the cache from prompts; kv_cap: positions the key/value cache holds now */
 void  gpu_moe_stats(Gpu *g, long *xp_layers, long *streamed, long *gpu_uses, long *cpu_uses, long *refilled, int *kv_cap);

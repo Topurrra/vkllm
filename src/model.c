@@ -1195,6 +1195,7 @@ void model_profile_print(void) {
         double wait, cpu, hit; long n, promo;
         gpu_stats(prof_gpu, &wait, &cpu, &n, &hit, &promo);
         if (n) fprintf(stderr, " gpu: %.1f ms waiting on the GPU + %.1f ms of CPU experts in %ld round trips |", wait, cpu, n);
+        else if (wait > 0) fprintf(stderr, " gpu: %.1f ms waiting on the GPU |", wait);
         if (hit >= 0) fprintf(stderr, " expert cache: %.0f%% of expert uses in GPU memory (%ld promotions) |", hit, promo);
         long runs, rep, rec;
         gpu_replay_stats(prof_gpu, &runs, &rep, &rec);
@@ -1710,14 +1711,18 @@ static void df_selector(Model *m, int anchor, int k, int *drafts) {
 /* Draft up to k guesses after the known next token: one forward of the whole noise block [next_tok, MASK x k]. First the
    draft cache gets the cT context rows of target positions cs0.. (what the last verification kept). Returns the number of
    guesses written.
-   Two drafters: copy-ahead looks for the earlier text that matches the most of the latest words. Its block replaces the
-   draft's guesses when it is longer and starts with the draft's first guess, or when the match is long (copy_strong words)
-   and the block is at least as long as the draft's; after a copy block was accepted whole, a long match skips the draft
-   forward altogether. Every choice here only decides which
-   words are guessed: the target checks them all, so the output is the same as without any draft. */
+   Two drafters: copy-ahead looks for the earlier text that matches the most of the latest words. Its block (at most
+   copy_cap words) replaces the draft's guesses when it is longer and agrees with ALL of the draft's guesses, or when the
+   match is long (copy_strong words), the last copy was accepted whole and the block is at least as long as the draft's.
+   After a copy block was accepted whole, a long match skips the draft forward altogether. (v1.6.0 took the copy when it
+   agreed with the draft's first guess only, or on a long match alone: in a code edit with renames the copy then
+   overrode a draft that was right 96% of the time, at the renamed words.) Every choice here depends only on the text,
+   never on timings, and only decides which words are guessed: the target checks them all, so the output is the same
+   as without any draft. */
 static int df_draft(Model *m, int next_tok, int k, int *drafts, int cs0, int cT) {
     DFlash *df = &m->df;
     int c[SPEC_MAX], len = 0, cmax = m->copy_max < m->spec_cap ? m->copy_max : m->spec_cap;
+    if (m->copy_cap > 0 && cmax > m->copy_cap) cmax = m->copy_cap;
     int nc = m->copy_on && k > 0 ? copy_match(m, next_tok, cmax, c, &len) : 0;
     int strong = m->copy_strong > 0 && len >= m->copy_strong;
     if (k < 1 || (nc > k && strong && m->copy_full)) {   /* no draft forward: only the cache rows */
@@ -1819,7 +1824,9 @@ static int df_draft(Model *m, int next_tok, int k, int *drafts, int cs0, int cT)
     PROF_END(3); }
     if (m->df_dump) memcpy(m->df_dump, df->logits, sizeof(float) * (size_t)k * V);
     m->copy_last = 0;
-    if ((nc > k && c[0] == drafts[0]) || (strong && nc >= k)) {
+    int agree = 0;   /* how many of the draft's guesses the copy repeats */
+    while (agree < k && agree < nc && c[agree] == drafts[agree]) agree++;
+    if ((nc > k && agree == k) || (strong && m->copy_full && nc >= k)) {
         memcpy(drafts, c, sizeof(int) * nc);
         prof_copy[0]++; prof_copy[1] += nc;
         m->copy_last = nc;
@@ -1838,6 +1845,12 @@ void model_set_dflash_dump(Model *m, float *buf) { m->df_dump = buf; }
 /* Keep the accepted rows of the last verification (target state and draft KV), then draft again. */
 int model_dflash_accept(Model *m, int accepted, int next_tok, int k, int *drafts) {
     m->copy_full = m->copy_last > 0 && accepted >= m->copy_last;
+    if (m->copy_last > 0) {   /* the copy length follows how well copies are doing: every checked row costs (MoE: experts) */
+        int lo = m->df.block > 2 ? m->df.block : 2;
+        m->copy_cap = m->copy_full ? 2 * m->copy_cap : m->copy_cap / 2;
+        if (m->copy_cap > m->copy_max) m->copy_cap = m->copy_max;
+        if (m->copy_cap < lo) m->copy_cap = lo;
+    }
     rollback(m, accepted + 1);
     return df_draft(m, next_tok, k, drafts, m->spec_base, accepted + 1);
 }
@@ -2175,7 +2188,7 @@ void model_reset(Model *m) {
     }
     if (m->ple.ring) memset(m->ple.ring, 0, sizeof(float) * m->ple.nslot * m->W);
     m->mtp.pos = 0; m->mtp.have_pend = 0;
-    m->df.pos = 0; m->copy_last = m->copy_full = 0;
+    m->df.pos = 0; m->copy_last = m->copy_full = 0; m->copy_cap = m->copy_max;
     if (m->dseen) { memset(m->dseen, 0, (size_t)m->c[C_VOCAB] / 8 + 1); m->ndx = m->dn_tot = m->dn_new = 0; }
     if (m->ink) ink_reset(m);
     if (m->gpu) gpu_reset(m->gpu);
@@ -2825,6 +2838,7 @@ Model *model_load(const char *path, const ModelOptions *opt) {
     m->copy_max = opt->copy_max > 0 ? opt->copy_max : 16;
     if (m->copy_max > SPEC_MAX) m->copy_max = SPEC_MAX;
     m->copy_strong = opt->copy_strong ? opt->copy_strong : 8;
+    m->copy_cap = m->copy_max;
     if (m->df.present && opt->copy_ahead && m->spec_cap < m->copy_max) m->spec_cap = m->copy_max;   /* room for a copy block */
     int df_gpu_want = m->df.present && opt->draft_gpu_layers != 0 && !m->ink;
     if (opt->gpu_layers != 0 && m->ink) {   /* Inkling-2: all 48 layer visits on the GPU (gpu_ink_setup) */
@@ -2842,6 +2856,7 @@ Model *model_load(const char *path, const ModelOptions *opt) {
         if (m->gpu && df_gpu_want) gpu_df_want(m->gpu, m, opt->draft_gpu_layers > 0);
         if (m->gpu && opt->gpu_layers != 0) {
             gpu_moe_options(m->gpu, opt->moe_prefill_gpu, opt->prompt_refill, opt->kv_initial);
+            gpu_moe_min(m->gpu, opt->moe_prefill_min);
             kv_pick(m, opt, m->gpu);   /* before the plan: the caches of the full-attention layers are part of what it fits into VRAM */
             int n_gpu = gpu_plan(m->gpu, m, opt->gpu_layers, opt->gpu_experts, opt->gpu_expert_cache);
             if (n_gpu > 0) { m->gpu_first = NL - n_gpu; m->gpu_last = NL; }

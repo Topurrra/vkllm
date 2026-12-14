@@ -67,12 +67,12 @@ static int vk_load_library(void) {
 /* ------------------------------------------------------------------ types */
 #define ATT_SPLIT_T 8      /* attention over a long context is split over the positions for up to this many rows ... */
 #define ATT_SPLIT_MAX 32   /* ... in at most this many parts (256+ positions each) */
-enum { PL_ATTN, PL_CONV, PL_DELTA, PL_EW, PL_IDX, PL_MM, PL_MM4, PL_MMC, PL_NORM, PL_QKPREP, PL_ROUTE, PL_INKATTN, PL_INKCONV, PL_INKMIX, PL_INKVEC, PL_DFCONV, PL_PICK, PL_COUNT };
+enum { PL_ATTN, PL_CONV, PL_DELTA, PL_EW, PL_IDX, PL_MM, PL_MM4, PL_MMC, PL_NORM, PL_QKPREP, PL_ROUTE, PL_INKATTN, PL_INKCONV, PL_INKMIX, PL_INKVEC, PL_DFCONV, PL_PICK, PL_MMCW, PL_DELTAR, PL_ATTNT, PL_ATTNC, PL_COUNT };
 static const uint32_t *SPV[PL_COUNT] = {SPV_ATTN, SPV_CONV, SPV_DELTA, SPV_EW, SPV_IDX, SPV_MM, SPV_MM4, SPV_MM_COOP, SPV_NORM, SPV_QKPREP, SPV_ROUTE,
-                                        SPV_INKATTN, SPV_INKCONV, SPV_INKMIX, SPV_INKVEC, SPV_DFCONV, SPV_PICK};
+                                        SPV_INKATTN, SPV_INKCONV, SPV_INKMIX, SPV_INKVEC, SPV_DFCONV, SPV_PICK, SPV_MM_COOPW, SPV_DELTA_REG, SPV_ATTN_TILE, SPV_ATTN_COOP};
 static const size_t SPV_SIZE[PL_COUNT] = {sizeof SPV_ATTN, sizeof SPV_CONV, sizeof SPV_DELTA, sizeof SPV_EW, sizeof SPV_IDX,
                                           sizeof SPV_MM, sizeof SPV_MM4, sizeof SPV_MM_COOP, sizeof SPV_NORM, sizeof SPV_QKPREP, sizeof SPV_ROUTE,
-                                          sizeof SPV_INKATTN, sizeof SPV_INKCONV, sizeof SPV_INKMIX, sizeof SPV_INKVEC, sizeof SPV_DFCONV, sizeof SPV_PICK};
+                                          sizeof SPV_INKATTN, sizeof SPV_INKCONV, sizeof SPV_INKMIX, sizeof SPV_INKVEC, sizeof SPV_DFCONV, sizeof SPV_PICK, sizeof SPV_MM_COOPW, sizeof SPV_DELTA_REG, sizeof SPV_ATTN_TILE, sizeof SPV_ATTN_COOP};
 
 typedef uint64_t Addr;
 typedef struct { VkBuffer buf; VkDeviceMemory mem; Addr addr; uint8_t *map; VkDeviceSize size, dl; } Buf;   /* dl: bytes of device-local memory it holds */
@@ -106,6 +106,7 @@ struct Gpu {
     int uma;                     /* GPU memory is CPU-visible (integrated GPU): no staging copies */
     int has_budget;              /* VK_EXT_memory_budget is enabled */
     int has_coop, coop_min;      /* VK_KHR_cooperative_matrix (tensor cores) is enabled; the smallest token count that uses it */
+    int coop_wide;               /* the smallest token count that uses the wide-tile tensor-core kernel (mm_coopw) */
     VkDeviceSize vram;
     GLayer L[MAX_LAYERS];
     Buf scratch, io, stage;
@@ -124,10 +125,15 @@ struct Gpu {
        product per expert over all the rows that chose it. Experts the cache lacks are streamed into the top xp_n slots
        of the cache, which decoding lends to the prefill (xp_lent) and gets back, refilled, before the first decoding step. */
     int xp_on, xp_T, xp_lo, xp_n, xp_min, xp_fixed, xp_lent;
+    int xp_min_opt;                              /* gpu_moe_min: 0 = XP_MIN_DEFAULT, N = fixed cutoff, -1 = tuned from timings */
     Buf xstage, xg; int xcap;                    /* host-visible staging for xcap whole experts (non-UMA); xg: rows in expert order */
     VkDeviceSize xs_off[2][3];                   /* in xstage: data / scales / minimums parts of gate_up and down */
     int *xcnt, *xstart, *xfill, *xperm, *xslot, *xlist, *xkeys, *xslots; VkBufferCopy *xreg;
     long xp_layers, xp_streamed, xp_gpu_uses, xp_cpu_uses; double xp_tsplit, xp_tuse;   /* seconds to stage one expert / to run one use on the CPU */
+    /* xp_ahead: while the GPU runs a layer up to its router, the CPU lays out into xstage the experts the previous
+       chunk streamed for that layer (xpred: per layer, by rows; xs_key: what staging slot p holds, xs_npre slots);
+       xs_busy: copies out of xstage are recorded but not yet finished, so it must not be written */
+    int xp_ahead, *xpred, *xpred_n, *xs_key, *xs_src, *xs_mk, *xs_ms, xs_npre, xs_busy; uint8_t *xs_used; long xp_pre, xp_prehit;
     /* elastic key/value cache: kv_cap positions are allocated (kv_start at first) and grow when the conversation does.
        vram_used / vram_limit: what the plan has in GPU memory now / may have; the cache gives memory back when needed. */
     int kv_start, kv_cap; VkDeviceSize vram_used, vram_limit;
@@ -169,7 +175,11 @@ static int buf_create(Gpu *g, Buf *b, VkDeviceSize size, int host) {
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(g->dev, b->buf, &req);
     int ti = -1;
-    if (host) ti = find_mem(g, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+    /* host 2: memory the CPU reads back (a discrete GPU's results); prefer the CPU-cached kind: plain reads from the
+       uncached (write-combined) kind ran at ~0.3 GB/s on an RTX 4060 + i9-14900KF */
+    if (host == 2 && !g->uma) ti = find_mem(g, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                                                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (host && ti < 0) ti = find_mem(g, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
                                                        (g->uma ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0));
     if (host && ti < 0) ti = find_mem(g, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (!host) ti = find_mem(g, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -195,6 +205,13 @@ static void buf_free(Gpu *g, Buf *b) {
     if (b->mem) vkFreeMemory(g->dev, b->mem, NULL);
     memset(b, 0, sizeof *b);
 }
+/* the io exchange area (hidden state, router choice, CPU experts' sums): the CPU reads megabytes of it back per prompt
+   chunk and layer (16 ms per 512-row MoE layer from uncached memory, ~2.5 s of a 2K prompt on Qwen4-35B), so it goes into
+   CPU-cached memory where there is some; VKLLM_IO_CACHED=0 keeps the old kind */
+static int io_host(void) {
+    const char *e = env_get("IO_CACHED");
+    return e && atoi(e) == 0 ? 1 : 2;
+}
 static void cmd_begin(Gpu *g) {
     vkResetCommandBuffer(g->cmd, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -216,13 +233,14 @@ static int cmd_submit(Gpu *g) {   /* start the GPU on what was recorded; cmd_wai
 }
 static int cmd_wait(Gpu *g) {
     int r = vkWaitForFences(g->dev, 1, &g->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS ? 0 : -1;
+    if (!r) g->xs_busy = 0;   /* everything recorded before the last submit is done, copies out of xstage included */
     if (g->dbg == 3 && g->qp && g->nq > 1) {
         static uint64_t ts[4096];
         vkGetQueryPoolResults(g->dev, g->qp, 0, (uint32_t)g->nq, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
         for (int i = 1; i < g->nq; i++) {
             double dt = (double)(ts[i] - ts[i - 1]) * g->tsper * 1e-9;
             g->pk[g->qpl[i]] += dt; g->pkn[g->qpl[i]]++;
-            if (g->qpl[i] == PL_MM || g->qpl[i] == PL_MM4 || g->qpl[i] == PL_MMC) {
+            if (g->qpl[i] == PL_MM || g->qpl[i] == PL_MM4 || g->qpl[i] == PL_MMC || g->qpl[i] == PL_MMCW) {
                 int c = 0; for (int32_t kb = g->qsz[i] / 1024; kb > 1 && c < 15; kb >>= 1) c++;
                 g->mmt[c] += dt; g->mmn[c]++;
             }
@@ -248,7 +266,7 @@ static void dispatch(Gpu *g, int pl, const void *pc, uint32_t size, uint32_t x, 
     if (!g->defer) barrier(g);
     if (g->dbg == 3 && g->qp && g->nq < 4096) {
         vkCmdWriteTimestamp(g->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->qp, (uint32_t)g->nq);
-        g->qpl[g->nq] = (uint8_t)pl; g->qsz[g->nq] = (pl == PL_MM || pl == PL_MM4 || pl == PL_MMC) ? (int32_t)(((const PcMMHead *)pc)->rows * (int64_t)((const PcMMHead *)pc)->cols / 2) : 0;
+        g->qpl[g->nq] = (uint8_t)pl; g->qsz[g->nq] = (pl == PL_MM || pl == PL_MM4 || pl == PL_MMC || pl == PL_MMCW) ? (int32_t)(((const PcMMHead *)pc)->rows * (int64_t)((const PcMMHead *)pc)->cols / 2) : 0;
         g->nq++;
     }
     if (g->dbg == 2) {   /* VKLLM_GPU_PHASES=2: time every dispatch on its own */
@@ -489,6 +507,7 @@ Gpu *gpu_open(int device) {
         }
     }
     g->coop_min = env_get("COOP_MIN") ? atoi(env_get("COOP_MIN")) : 16;
+    g->coop_wide = env_get("COOP_WIDE") ? atoi(env_get("COOP_WIDE")) : 32;   /* VKLLM_COOP_WIDE; 0 or less = never. RTX 4060: even at 16-31 tokens, 2.8x faster at 32-63 */
     if (g->has_budget) exts[nexts++] = budget_ext;
     if (g->has_coop) exts[nexts++] = coop_ext;
     dci.enabledExtensionCount = nexts; dci.ppEnabledExtensionNames = exts;
@@ -504,7 +523,7 @@ Gpu *gpu_open(int device) {
     lci.pushConstantRangeCount = 1; lci.pPushConstantRanges = &pr;
     vkCreatePipelineLayout(g->dev, &lci, NULL, &g->layout);
     for (int i = 0; i < PL_COUNT; i++) {
-        if (i == PL_MMC && !g->has_coop) continue;   /* its SPIR-V needs the tensor-core features */
+        if ((i == PL_MMC || i == PL_MMCW || i == PL_ATTNC) && !g->has_coop) continue;   /* their SPIR-V needs the tensor-core features */
         VkShaderModuleCreateInfo sci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         sci.codeSize = SPV_SIZE[i]; sci.pCode = SPV[i];
         VkShaderModule sm;
@@ -550,7 +569,7 @@ void gpu_close(Gpu *g) {
     if (g->dbg == 3)
         for (int i = 0; i < 16; i++) if (g->mmn[i]) fprintf(stderr, "gpu mm weights ~%d KB: %6ld calls, %6.1f us each, %.2f ms per forward\n", (1 << i), g->mmn[i], 1e6 * g->mmt[i] / g->mmn[i], 1e3 * g->mmt[i] / (g->pn / 2));
     if (g->dbg > 1) {
-        static const char *nm[PL_COUNT] = {"attn", "conv", "delta", "ew", "idx", "mm", "mm4", "mmcoop", "norm", "qkprep", "route", "inkattn", "inkconv", "inkmix", "inkvec", "dfconv", "pick"};
+        static const char *nm[PL_COUNT] = {"attn", "conv", "delta", "ew", "idx", "mm", "mm4", "mmcoop", "norm", "qkprep", "route", "inkattn", "inkconv", "inkmix", "inkvec", "dfconv", "pick", "mmcoopw", "deltareg", "attntile", "attncoop"};
         for (int i = 0; i < PL_COUNT; i++) if (g->pkn[i]) fprintf(stderr, "gpu kernel %-7s: %6ld calls, %7.1f us each (incl. ~50 us submit), %.2f ms per step\n", nm[i], g->pkn[i], 1e6 * g->pk[i] / g->pkn[i], 1e3 * g->pk[i] / (g->pn / 2));
     }
     if (env_get("MOE_STATS"))   /* test hook */
@@ -565,6 +584,7 @@ void gpu_close(Gpu *g) {
         df_free(g);
         gpu_head_free(g);
         free(g->rep); g->rep = NULL;   /* (its command buffers go with the pool) */
+        free(g->xpred); free(g->xs_used); g->xpred = NULL; g->xs_used = NULL;
         for (int l = 0; l < MAX_LAYERS; l++) { buf_free(g, &g->L[l].wbuf); buf_free(g, &g->L[l].sbuf); buf_free(g, &g->L[l].kvbuf); }
         buf_free(g, &g->scratch); buf_free(g, &g->io); buf_free(g, &g->stage); buf_free(g, &g->xstage); buf_free(g, &g->xg);
         buf_free(g, &g->pool_gu); buf_free(g, &g->pool_dn);
@@ -843,6 +863,8 @@ void gpu_moe_options(Gpu *g, int prefill, int refill, int kv_initial) {
     if ((e = env_get("PROMPT_REFILL"))) g->refill_max = atoi(e) > 0 ? atoi(e) : (atoi(e) < 0 ? 0 : -1);
     if ((e = env_get("KV_INITIAL"))) g->kv_start = atoi(e);
 }
+#define XP_MIN_DEFAULT 32   /* grouped prefill: stream an uncached expert when this many rows of a chunk chose it */
+void gpu_moe_min(Gpu *g, int min_rows) { if (g) g->xp_min_opt = min_rows < 0 ? -1 : min_rows; }
 
 /* ------------------------------------------------------------------ uploads */
 #define STAGE_SIZE (64u << 20)
@@ -1016,7 +1038,7 @@ static void pool_promote(Gpu *g, Model *m) {
 
 /* Many experts at once into the cache: the CPU threads split them into the GPU layout side by side - into xstage
    (then one copy per part) or, where the cache is in host-visible memory (UMA), straight into the cache. */
-typedef struct { Gpu *g; Model *m; const int *keys, *slots; int sbase; } FillJob;
+typedef struct { Gpu *g; Model *m; const int *keys, *slots; int sbase; const int *sslot; } FillJob;   /* sslot: xstage slot per expert (NULL: sbase + j) */
 static void fill_task(void *ctx, int j, int thread) {
     FillJob *f = (FillJob *)ctx; Gpu *g = f->g; Model *m = f->m;
     int E = m->c[C_EXPERTS], key = f->keys[j], e = key % E;
@@ -1036,7 +1058,7 @@ static void fill_task(void *ctx, int j, int thread) {
             s = pb[i]->map + (pm[i]->s - pb[i]->addr) + slot * n * z.s;
             mn = pb[i]->map + (pm[i]->m - pb[i]->addr) + slot * n * z.m;
         } else {
-            int js = f->sbase + j;
+            int js = f->sslot ? f->sslot[j] : f->sbase + j;
             d = g->xstage.map + g->xs_off[i][0] + js * n * z.d;
             s = g->xstage.map + g->xs_off[i][1] + js * n * z.s;
             mn = g->xstage.map + g->xs_off[i][2] + js * n * z.m;
@@ -1045,8 +1067,8 @@ static void fill_task(void *ctx, int j, int thread) {
     }
 }
 static int pool_can_fill(const Gpu *g) { return g->uma ? g->pool_gu.map && g->pool_dn.map : g->xcap > 0; }
-/* records the copies of n experts, split into xstage slots sbase.. by fill_task, to their cache slots */
-static void fill_copies(Gpu *g, Model *m, const int *slots, int n, int sbase) {
+/* records the copies of n experts, split into xstage slots sbase.. (or src[j]) by fill_task, to their cache slots */
+static void fill_copies(Gpu *g, Model *m, const int *slots, int n, int sbase, const int *src) {
     if (g->uma || !n) return;
     const Buf *pb[2] = {&g->pool_gu, &g->pool_dn};
     const GMat *pm[2] = {&g->pgu, &g->pdn};
@@ -1056,18 +1078,19 @@ static void fill_copies(Gpu *g, Model *m, const int *slots, int n, int sbase) {
         VkDeviceSize sz[3] = {z.d, z.s, z.m}, base[3] = {pm[i]->d - pb[i]->addr, pm[i]->s - pb[i]->addr, pm[i]->m - pb[i]->addr};
         int nr = 0;
         for (int j = 0; j < n; j++) {
-            int run = 1;   /* neighbouring slots go in one copy */
-            while (j + run < n && slots[j + run] == slots[j] + run) run++;
+            int run = 1, sj = src ? src[j] : sbase + j;   /* neighbouring slots go in one copy */
+            while (j + run < n && slots[j + run] == slots[j] + run && (src ? src[j + run] : sbase + j + run) == sj + run) run++;
             for (int p = 0; p < 3; p++) {
                 if (!sz[p]) continue;
                 VkDeviceSize per = (VkDeviceSize)rows[i] * sz[p];
-                VkBufferCopy c = {g->xs_off[i][p] + (VkDeviceSize)(sbase + j) * per, base[p] + (VkDeviceSize)slots[j] * per, per * (VkDeviceSize)run};
+                VkBufferCopy c = {g->xs_off[i][p] + (VkDeviceSize)sj * per, base[p] + (VkDeviceSize)slots[j] * per, per * (VkDeviceSize)run};
                 g->xreg[nr++] = c;
             }
             j += run - 1;
         }
         vkCmdCopyBuffer(g->cmd, g->xstage.buf, pb[i]->buf, (uint32_t)nr, g->xreg);
     }
+    g->xs_busy = 1;
 }
 /* experts keys[0..n) into cache slots slots[0..n); the GPU is idle */
 static int pool_fill(Gpu *g, Model *m, const int *keys, const int *slots, int n) {
@@ -1088,7 +1111,7 @@ static int pool_fill(Gpu *g, Model *m, const int *keys, const int *slots, int n)
         pool_run(fill_task, &f, k);
         if (g->uma) continue;
         cmd_begin(g);
-        fill_copies(g, m, slots + j0, k, 0);
+        fill_copies(g, m, slots + j0, k, 0, NULL);
         if (cmd_submit_wait(g)) return -1;
     }
     return 0;
@@ -1185,7 +1208,11 @@ static int xp_setup(Gpu *g, Model *m) {
     if (g->pool_n < 64) g->xp_on = 0;
     g->xp_T = (e = env_get("XP_T")) ? atoi(e) : 16;
     if (g->xp_T < 9) g->xp_T = 9;   /* fewer rows are decoding steps, which the cache serves */
-    g->xp_min = 4; g->xp_fixed = 0;
+    /* Which experts run on the GPU and which on the CPU must not depend on timings: the two round differently, so a
+       cutoff tuned from measured times gave a different answer to the same prompt on each run. The default is the
+       cutoff the timing loop settled on (30-33 rows on an RTX 4060 + i9-14900KF, Qwen4-35B and Qwen3.6-35B, 2K prompt). */
+    if (g->xp_min_opt < 0) { g->xp_min = 4; g->xp_fixed = 0; }   /* the timing loop below adjusts it */
+    else { g->xp_min = g->xp_min_opt > 0 ? g->xp_min_opt : XP_MIN_DEFAULT; g->xp_fixed = 1; }
     if ((e = env_get("XP_MIN"))) { g->xp_min = atoi(e) > 0 ? atoi(e) : 1; g->xp_fixed = 1; }
     g->xp_n = E < g->pool_n / 4 ? E : g->pool_n / 4;
     if ((e = env_get("XP_SLOTS")) && atoi(e) >= 0 && atoi(e) <= g->pool_n / 2) g->xp_n = atoi(e);
@@ -1218,6 +1245,16 @@ static int xp_setup(Gpu *g, Model *m) {
     g->xkeys = (int *)malloc(sizeof(int) * (size_t)E * 2); g->xslots = g->xkeys + E;
     size_t nr = 3 * (size_t)(g->xcap + 1) > na ? 3 * (size_t)(g->xcap + 1) : na;
     g->xreg = (VkBufferCopy *)malloc(sizeof(VkBufferCopy) * nr);
+    g->xp_ahead = g->xp_on && !g->uma && g->xcap > 0;   /* UMA lays experts straight into the cache slots: nothing to stage ahead */
+    if ((e = env_get("XP_AHEAD")) && atoi(e) == 0) g->xp_ahead = 0;
+    if (g->xp_ahead) {
+        g->xpred = (int *)malloc(sizeof(int) * ((size_t)NL * E + NL + 4 * (size_t)g->xcap));
+        g->xpred_n = g->xpred + (size_t)NL * E; g->xs_key = g->xpred_n + NL; g->xs_src = g->xs_key + g->xcap;
+        g->xs_mk = g->xs_src + g->xcap; g->xs_ms = g->xs_mk + g->xcap;   /* xs_src / xs_mk / xs_ms: per streamed expert, nl <= xp_n <= xcap */
+        g->xs_used = (uint8_t *)malloc((size_t)g->xcap);
+        if (!g->xpred || !g->xs_used) g->xp_ahead = 0;
+        else memset(g->xpred_n, 0, sizeof(int) * (size_t)NL);
+    }
     return 0;
 }
 /* The key/value caches hold kv_cap positions; a conversation that needs more gets bigger ones (half again, at least
@@ -1324,7 +1361,7 @@ int gpu_upload(Gpu *g, Model *m, int first, int last) {
         g->io_idx_off = o; o += g->io_layer_stride * (size_t)m->c[C_LAYERS];
         g->io_w2_off = o; o += g->io_layer_stride * (size_t)m->c[C_LAYERS];
         g->io_cap_off = o; o += m->df.present ? (size_t)m->df.ncap * ALIGN(Bc * D * 4) : 0;
-        if (buf_create(g, &g->io, o + 256, 1)) return -1;
+        if (buf_create(g, &g->io, o + 256, io_host())) return -1;
     }
     /* rope frequency table */
     VkDeviceSize invf_off = g->s[S_INVF] - g->scratch.addr;
@@ -1445,16 +1482,20 @@ typedef struct { Addr qkv, ba, z, core, S, snap, alog, dtb, gnorm; int32_t nk, n
 typedef struct { Addr x, y, w, rp, invf, v, vc; int32_t n, xs, xg, ys, yg, rot, sh, sw, slot0, mode, ring; float eps; int32_t kvt, rowb, vn; Addr dyn; } PcQk;
 typedef struct { Addr raw, comp, w, rp, invf, iq, sc, fl; int32_t id, ih, ratio, ring, slot0, maxg, gb, rot, sh, sw, mode, T; float eps; Addr dyn; } PcIdx;
 typedef struct { Addr q, kc, vc, qp, ao, fl, part; int32_t nh, nkv, hd, slot0, sparse, ratio, gb, maxg, kvt, rowb, gate; float smul; int32_t nsplit, chunk, mode, window; Addr dyn; } PcAttn;
+typedef struct { Addr q, kc, vc, qp, ao, fl; int32_t nh, nkv, hd, slot0, sparse, ratio, gb, maxg, kvt, rowb, gate; float smul; int32_t window, hpw, tpw, T, pad; Addr dyn; } PcAttnT;
 
 /* MiniCPM5: the routed experts' weights are multiplied by routed_scaling_factor (stored *10000; 0 = none) */
 static float route_scale(const Model *m) { return m->c[C_ROUTE_SCALE] > 0 ? (float)m->c[C_ROUTE_SCALE] / 10000.0f : 1.0f; }
 
+#define MMCW_ROWS 64   /* weight rows per workgroup of mm_coopw.comp (its RW) */
 /* Y[t] = W X[t] (rows of W: all, or rows of one expert per slot with idx) */
 static void mm(Gpu *g, const GMat *W, Addr x, int xs, Addr y, int ys, int T, Addr idx, int rows_per_expert, int xdiv) {
     PcMM p = {W->d, W->s, x, y, idx, W->m, W->type, idx ? rows_per_expert : (int)W->rows, W->cols, T, xs, ys, xdiv, 0};
     if (g->has_coop && !idx && T >= g->coop_min && (W->type == WT_Q8 || W->type == WT_Q4 || W->type == WT_IQ4NL)) {   /* prefill: tensor cores, 64 rows x 16 tokens per workgroup */
-        uint32_t gx = (uint32_t)((p.rows + 63) / 64);
-        dispatch(g, PL_MMC, &p, sizeof p, gx, (uint32_t)((T + 15) / 16));
+        if (g->coop_wide > 0 && T >= g->coop_wide)   /* 32+ tokens: MMCW_ROWS rows x 64 tokens, the same sums (see mm_coopw.comp) */
+            dispatch(g, PL_MMCW, &p, sizeof p, (uint32_t)((p.rows + MMCW_ROWS - 1) / MMCW_ROWS), (uint32_t)((T + 63) / 64));
+        else
+            dispatch(g, PL_MMC, &p, sizeof p, (uint32_t)((p.rows + 63) / 64), (uint32_t)((T + 15) / 16));
         return;
     }
     int four = !idx && T > 2, nr = four ? 4 : 2;   /* more than 2 tokens: 4 rows per lane group, so each activation read serves 4 rows */
@@ -1570,7 +1611,11 @@ static void deltanet(Gpu *g, Model *m, GLayer *G, int T) {
     dispatch(g, PL_CONV, &c, sizeof c, (uint32_t)((CD + 255) / 256), 1);
     PcDelta d = {s[S_QKV], s[S_BA], s[S_Z], s[S_CORE], G->S, G->snap, G->A_log, G->dt_bias, G->gnorm,
                  nk, nv, dk, dv, T, m->snap_n, m->c[C_OUT_GATE_SIGMOID], m->eps};
-    dispatch(g, PL_DELTA, &d, sizeof d, (uint32_t)nv, 1);
+    /* VKLLM_DELTA_REG: from this many tokens on, the register-state kernel (delta_reg.comp: the same arithmetic, but NVIDIA's compiler rounds its unrolled loops slightly differently from delta.comp's rolled ones, so long outputs can differ in near-ties; needs dk = dv = 128); 0 or less = never */
+    static int reg_min = -1000;
+    if (reg_min == -1000) { const char *e = env_get("DELTA_REG"); reg_min = e ? atoi(e) : 1; }
+    int reg = reg_min > 0 && T >= reg_min && dk == 128 && dv == 128;
+    dispatch(g, reg ? PL_DELTAR : PL_DELTA, &d, sizeof d, (uint32_t)nv, 1);
     mm(g, &G->out, s[S_CORE], VD, s[S_Y], D, T, 0, 0, 1);
 }
 /* Few rows over a long context: one workgroup per head is far too little work to fill the GPU, so attention is split over
@@ -1638,7 +1683,34 @@ static void attention(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
     PcAttn a = {s[S_QH], G->kc, G->vc, s[S_QP], s[S_AO], s[S_IFL], s[S_ATP], nh, nkv, hd, m->slot0, sparse, ratio > 0 ? ratio : 1,
                 ratio > 0 ? m->c[C_IDX_BUDGET] / ratio : 0, maxg, m->kvt, kvrow, m->qgate, L->scale > 0 ? L->scale * sqrtf((float)hd) : m->attn_mul, 1, 0, 0, L->window, g->dyn};
     int chunk, nsplit = att_split(m, L, T, &chunk);
-    if (nsplit > 1) {
+    /* VKLLM_ATTN_TILE: from this many rows on (prompt chunks), attn_tile.comp: up to 8 rows (query heads of one kv head x
+       consecutive tokens) per workgroup share each key / value tile in shared memory, with attn.comp's per-row arithmetic
+       and order; 0 or less = never */
+    static int tile_min = -1000;
+    if (tile_min == -1000) { const char *e = env_get("ATTN_TILE"); tile_min = e ? atoi(e) : ATT_SPLIT_T + 1; }
+    int grp = nkv > 0 && nh % nkv == 0 ? nh / nkv : 0, nrmax = hd > 0 ? 2048 / hd : 0, hpw = 0;   /* 2048: QMAX of attn_tile.comp */
+    if (nrmax > 8) nrmax = 8;   /* NR */
+    for (int d = nrmax; d >= 1 && grp; d--) if (grp % d == 0) { hpw = d; break; }
+    /* VKLLM_ATTN_COOP: from this many rows on, attn_coop.comp (tensor cores, 16 rows per workgroup, fp16 Q / K / V / P: not
+       bit-identical to attn_tile.comp); 0 or less = never. Not with Qwen4's sparse selection, not for the split modes.
+       Default 9 (every prompt chunk): on an RTX 4060 it was faster than attn_tile.comp at every chunk size tried (12-128). */
+    static int coop_amin = -1000;
+    if (coop_amin == -1000) { const char *e = env_get("ATTN_COOP"); coop_amin = e ? atoi(e) : ATT_SPLIT_T + 1; }
+    const int crows = 16;   /* BR of attn_coop.comp */
+    int hpc = 0;
+    for (int d = crows; d >= 1 && grp; d--) if (grp % d == 0) { hpc = d; break; }
+    if (g->has_coop && coop_amin > 0 && T >= coop_amin && T > ATT_SPLIT_T && nsplit == 1 && !sparse && hpc > 0 &&
+        (hd == 64 || hd == 128 || hd == 256 || hd == 512) && kvrow % 4 == 0 && m->kvt >= 0 && m->kvt <= 2) {
+        PcAttnT b = {a.q, a.kc, a.vc, a.qp, a.ao, a.fl, a.nh, a.nkv, a.hd, a.slot0, a.sparse, a.ratio, a.gb, a.maxg, a.kvt, a.rowb,
+                     a.gate, a.smul, a.window, hpc, crows / hpc, T, 0, a.dyn};
+        dispatch(g, PL_ATTNC, &b, sizeof b, (uint32_t)(nkv * (grp / hpc)), (uint32_t)((T + b.tpw - 1) / b.tpw));
+    } else if (nsplit == 1 && tile_min > 0 && T >= tile_min && T > ATT_SPLIT_T && hpw > 0 && hd % 32 == 0 && hd <= 512 && kvrow % 4 == 0) {
+        int tpw = nrmax / hpw;
+        if (L->window && m->slot0 + T > L->window) tpw = 1;   /* rows of a workgroup must start at the same position */
+        PcAttnT b = {a.q, a.kc, a.vc, a.qp, a.ao, a.fl, a.nh, a.nkv, a.hd, a.slot0, a.sparse, a.ratio, a.gb, a.maxg, a.kvt, a.rowb,
+                     a.gate, a.smul, a.window, hpw, tpw, T, 0, a.dyn};
+        dispatch(g, PL_ATTNT, &b, sizeof b, (uint32_t)(nkv * (grp / hpw)), (uint32_t)((T + tpw - 1) / tpw));
+    } else if (nsplit > 1) {
         a.nsplit = nsplit; a.chunk = chunk; a.mode = 1;
         dispatch(g, PL_ATTN, &a, sizeof a, (uint32_t)(nh * nsplit), (uint32_t)T);
         a.mode = 2;
@@ -1715,6 +1787,23 @@ static GMat pool_sub(const GMat *p, int slot, int rows_e) {
 }
 static const int *cmp_cnt;
 static int cmp_count(const void *a, const void *b) { int x = cmp_cnt[*(const int *)a], y = cmp_cnt[*(const int *)b]; return (x < y) - (x > y); }
+/* Runs while the GPU computes the layer up to its router (the CPU would only wait): lays out into xstage the experts
+   the previous chunk streamed for this layer, which the next one mostly streams again. xp_layer uses the ones the
+   router picks and lays out only the rest. A guess saves time only: the streamed experts, their slots and the bytes
+   copied into those slots are the same as without it. */
+static void xp_ahead_fill(Gpu *g, Model *m, int layer) {
+    int E = m->c[C_EXPERTS], n = 0, np = g->xpred_n[layer];
+    g->xs_npre = 0;
+    if (g->xs_busy || !np) return;   /* xs_busy: the GPU may still be copying out of xstage */
+    for (int j = 0; j < np && n < g->xcap; j++) {
+        int key = layer * E + g->xpred[(size_t)layer * E + j];
+        if (g->pool_where[key] < 0) g->xs_key[n++] = key;
+    }
+    if (!n) return;
+    FillJob f = {g, m, g->xs_key, NULL, 0, NULL};
+    pool_run(fill_task, &f, n);
+    g->xs_npre = n; g->xp_pre += n;
+}
 /* Grouped expert prefill: a prompt chunk's rows sorted by expert, one matrix product per expert over all of its rows
    (weights read once, tensor cores where the GPU has them) - cached experts, and the most used of the others streamed
    into the slots the cache lends (xp_lend). The rest, chosen by few rows, run on the CPU meanwhile, as in mlp_hybrid.
@@ -1733,12 +1822,35 @@ static void xp_layer(Gpu *g, Model *m, Layer *L, GLayer *G, int T, double t0) {
         if (cnt[e] && slot[e] < 0 && cnt[e] >= g->xp_min) list[nl++] = e;
     }
     if (nl > 1) { cmp_cnt = cnt; qsort(list, (size_t)nl, sizeof(int), cmp_count); }
+    if (g->xp_ahead) {   /* the guess for this layer of the next chunk: the experts this one streams, most rows first */
+        int np = nl < g->xcap ? nl : g->xcap;
+        memcpy(g->xpred + (size_t)layer * E, list, sizeof(int) * (size_t)np);
+        g->xpred_n[layer] = np;
+    }
     if (nl > g->xp_n) nl = g->xp_n;
     int nhit = 0;
     for (int e = 0; e < E; e++) if (slot[e] >= 0) nhit += cnt[e];
     for (int j = 0; j < nl; j++) { slot[list[j]] = g->xp_lo + j; g->xkeys[j] = layer * E + list[j]; g->xslots[j] = g->xp_lo + j; }
     double ts = now_sec();
-    if (nl) { FillJob f = {g, m, g->xkeys, g->xslots, 0}; pool_run(fill_task, &f, nl); }
+    const int *src = NULL;   /* xstage slot of each streamed expert (NULL: slot j) */
+    if (nl && g->xs_npre) {   /* some are laid out already (xp_ahead_fill): lay out only the others, into free slots */
+        int nmiss = 0, p = 0;
+        memset(g->xs_used, 0, (size_t)g->xcap);
+        for (int j = 0; j < nl; j++) {
+            g->xs_src[j] = -1;
+            for (int q = 0; q < g->xs_npre; q++) if (g->xs_key[q] == g->xkeys[j]) { g->xs_src[j] = q; g->xs_used[q] = 1; break; }
+        }
+        for (int j = 0; j < nl; j++) {
+            if (g->xs_src[j] >= 0) continue;
+            while (g->xs_used[p]) p++;   /* nl <= xcap: there is a free slot */
+            g->xs_used[p] = 1; g->xs_src[j] = p;
+            g->xs_mk[nmiss] = g->xkeys[j]; g->xs_ms[nmiss] = p; nmiss++;
+        }
+        g->xp_prehit += nl - nmiss;
+        if (nmiss) { FillJob f = {g, m, g->xs_mk, NULL, 0, g->xs_ms}; pool_run(fill_task, &f, nmiss); }
+        src = g->xs_src;
+    } else if (nl) { FillJob f = {g, m, g->xkeys, g->xslots, 0, NULL}; pool_run(fill_task, &f, nl); }
+    g->xs_npre = 0;
     if (nl) g->xp_tsplit = (now_sec() - ts) / nl + (double)pool_slot_bytes(g) / 12e9;   /* + the copy over PCIe (~12 GB/s) */
     int ngpu = 0, ncpu = 0;
     for (int e = 0; e < E; e++) if (slot[e] >= 0 && cnt[e]) { start[e] = fill[e] = ngpu; ngpu += cnt[e]; }
@@ -1753,7 +1865,7 @@ static void xp_layer(Gpu *g, Model *m, Layer *L, GLayer *G, int T, double t0) {
     g->xp_layers++; g->xp_streamed += nl; g->xp_gpu_uses += ngpu; g->xp_cpu_uses += ncpu;
     g->t_cpu += now_sec() - t0;
     cmd_begin(g);
-    fill_copies(g, m, g->xslots, nl, 0);
+    fill_copies(g, m, g->xslots, nl, 0, src);
     VkDeviceSize sb = g->scratch.addr;
     if (ngpu) {
         VkBufferCopy cw = {g->io_w2_off + (size_t)layer * g->io_layer_stride, s[S_W2] - sb, sizeof(float) * (VkDeviceSize)NA};
@@ -1834,14 +1946,22 @@ static void mlp_hybrid(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
     copy_out(g, s[S_X], g->io_x_off, sizeof(float) * (size_t)T * D);
     copy_out(g, s[S_TOPI], g->io_topi_off, sizeof(int) * (size_t)T * K);
     copy_out(g, s[S_TOPW], g->io_topw_off, sizeof(float) * (size_t)T * K);
-    wait_gpu(g, 1);
+    int pre = !m->snap_n && T > 8;   /* a prompt chunk (not a decoding step or a check of drafted tokens) */
+    int xp = pre && g->xp_on && g->pool_n && G->cacheable && T >= g->xp_T;
+    if (xp && g->xp_ahead) {   /* as wait_gpu, with the guessed experts laid out while the GPU runs */
+        if (cmd_submit(g)) { fprintf(stderr, "gpu: the GPU stopped responding\n"); exit(1); }
+        double ta = now_sec();
+        xp_ahead_fill(g, m, layer);
+        double tb = now_sec();
+        if (cmd_wait(g)) { fprintf(stderr, "gpu: the GPU stopped responding\n"); exit(1); }
+        g->t_cpu += tb - ta; g->t_wait += now_sec() - tb; g->nsync++;
+    } else wait_gpu(g, 1);
     double t0 = now_sec();
     memcpy(m->X, g->io.map + g->io_x_off, sizeof(float) * (size_t)T * D);
     memcpy(m->topi, g->io.map + g->io_topi_off, sizeof(int) * (size_t)T * K);
     memcpy(m->topw, g->io.map + g->io_topw_off, sizeof(float) * (size_t)T * K);
-    int pre = !m->snap_n && T > 8;   /* a prompt chunk (not a decoding step or a check of drafted tokens) */
     if (pre && g->pc && G->cacheable && g->pool_n) for (int i = 0; i < NA; i++) g->pc[layer * E + m->topi[i]]++;
-    if (pre && g->xp_on && g->pool_n && G->cacheable && T >= g->xp_T) { xp_layer(g, m, L, G, T, t0); return; }
+    if (xp) { xp_layer(g, m, L, G, T, t0); return; }
     /* which of the chosen experts are in the cache: those run on the GPU (slot number; weight 0 and the zero slot for
        the others), the rest on the CPU */
     int *idx2 = (int *)(g->io.map + g->io_idx_off + (size_t)layer * g->io_layer_stride);
@@ -2180,7 +2300,7 @@ int gpu_ink_setup(Gpu *g, Model *m, int want_cache_mb) {
         g->io_layer_stride = ALIGN(Bc * Kk * 4);
         g->io_idx_off = o; o += g->io_layer_stride * (size_t)NL;
         g->io_w2_off = o; o += g->io_layer_stride * (size_t)NL;
-        if (buf_create(g, &g->io, o + 256, 1)) return -1;
+        if (buf_create(g, &g->io, o + 256, io_host())) return -1;
     }
     if (g->pool_n && pool_create(g, m)) return -1;
     if (g->pool_n && env_get("CACHE_PRELOAD")) {   /* test hook: fill the cache with experts 0, 1, 2... of every layer */
@@ -3026,6 +3146,10 @@ static void run_replay(Gpu *g, Model *m, int first, int last, int T) {
         g->cmd = R->cb[i];
         vkResetCommandBuffer(g->cmd, 0);
         VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        /* Measured: without this flag the NVIDIA driver (617.42, RTX 4060) ran a replayed step ~12 ms slower after a 2K
+           prompt with MTP rows (Qwen3.5-4B: 44 vs 60 tok/s), although every kernel took the same time. The step is
+           never pending twice (each submit is waited for), so the flag changes nothing else. */
+        bi.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
         vkBeginCommandBuffer(g->cmd, &bi);
         g->bound = -1; g->dyn = g->s[S_DYN];
         run_body(g, m, first, last, T);

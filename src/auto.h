@@ -11,13 +11,17 @@ typedef struct {
     char cpu[96]; const char *isa;
     int has_gpu; GpuInfo gpu;
 } Hardware;
+/* Probes this PC. Test hook, read only here (so only by --auto and --pull): VKLLM_AUTO_HW="ram=40,free=30,gpu=integrated,vram=4,cores=8,coop=0"
+   pretends to be another PC (ram, free and vram in GB; gpu = none | integrated | discrete; free defaults to ram, coop to 0 for
+   integrated and 1 for discrete GPUs, threads to 2 x cores). An integrated GPU with vram=0 gets half the RAM as its memory. */
 void hw_probe(Hardware *h, int gpu_device);
 void hw_print(const Hardware *h, FILE *f);
 
-typedef struct { char key[24]; char val[1100]; char why[200]; int is_str; } AutoItem;
+#define AUTO_MAX_ITEMS 16
+typedef struct { char key[24]; char val[1100]; char why[240]; int is_str; } AutoItem;
 typedef struct {
     const char *tier;
-    AutoItem item[10]; int n;
+    AutoItem item[AUTO_MAX_ITEMS]; int n;
     char notes[8][300]; int nnotes;
 } AutoPlan;
 /* Settings for this PC. fi (may be NULL) tunes them to that model file; model_path tells where a draft model might lie beside it. */

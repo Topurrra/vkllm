@@ -19,7 +19,7 @@ if [ ! -x "$W/venv/bin/python" ]; then
 fi
 PY="$W/venv/bin/python"
 "$PY" -c "import jinja2" 2>/dev/null || "$W/venv/bin/pip" install -q jinja2   # venvs made before the tools tests
-: > "$W/empty.ini"                       # ignore any vkllm.ini with personal settings
+printf 'gpu_layers = 0\n' > "$W/empty.ini"   # ignore any vkllm.ini with personal settings; the CPU unless a test passes --gpu
 make -s
 EXE=./vkllm
 RUN() { "$EXE" --config "$W/empty.ini" "$@"; }
@@ -229,6 +229,10 @@ echo "== 5e. Llama-style models (LlamaForCausalLM: MiniCPM5-1B / 2B, Llama 3.x, 
 "$PY" tests/test_gemma4.py "$EXE" "$W/minicpm5_tokenizer.json" --work "$W/gemma4" --cpu-only   # Gemma 4 (E / unified layouts) tiny models + RoPE tables (the GPU half runs where there is a GPU: drop --cpu-only)
 # The next checks need real model folders (tokenizer + chat template), so they run when LLAMA_HF (a Llama-style HF folder) is set:
 #   python tests/make_tiny_model.py llama OUT --like HF_DIR ; tests/test_llama_chat.py, test_tools_llama.py, test_draft_lm.py, test_server_draft.py (see docs/FULL_GUIDE.md)
+
+echo "== 5f. --auto: the settings it picks for pretend PCs (no GPU, built-in GPU 16-40 GB, cards 4-24 GB; reads only the model headers)"
+if [ -f qwen3.5-4b-heretic.q4pc ] && [ -f qwen4-35b-heretic-fable5-q4.vklm ]; then "$PY" tests/test_auto.py "$EXE"
+else echo "   skipped: needs qwen3.5-4b-heretic.q4pc and qwen4-35b-heretic-fable5-q4.vklm in the repo folder"; fi
 
 echo "== 5b. tools (MCP servers, commands, the call filter, the chat template)"
 gcc -O2 -std=c11 -Isrc/third_party tests/fake_mcp.c src/third_party/cJSON.c -lm -o "$W/fake_mcp"

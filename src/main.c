@@ -35,7 +35,7 @@ typedef struct {
     char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16];
     int threads, context, batch, max_tokens, top_k, preload, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache;
-    int mtp, draft_tokens, draft_words, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, moe_prefill_gpu, prompt_refill, kv_initial, vision, image_max_pixels, dflash_block;
+    int mtp, draft_tokens, draft_words, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, moe_prefill_gpu, moe_prefill_min, prompt_refill, kv_initial, vision, image_max_pixels, dflash_block;
     double temperature, top_p, presence_penalty, skip_inputs, control_vector_scale;
     long long seed;
 } Settings;
@@ -65,15 +65,15 @@ static const Opt OPTS[] = {
     {"mtp", S_BOOL(mtp), "faster writing with the built-in draft layer (MTP)"},
     {"draft_tokens", S_INT(draft_tokens), "tokens the draft layer guesses ahead (1-4)"},
     {"copy_ahead", S_BOOL(copy_ahead), "when the answer repeats earlier text, guess several words ahead by copying it (with mtp or a DFlash draft)"},
-    {"copy_max", S_INT(copy_max), "with a DFlash draft: the most words copy_ahead guesses in one step (up to 16)"},
-    {"copy_strong", S_INT(copy_strong), "with a DFlash draft: a copy that matches at least this many earlier words is guessed even when it is no longer than the draft's block, and after a fully accepted copy the draft forward is skipped (-1 = never)"},
+    {"copy_max", S_INT(copy_max), "with a DFlash draft: the most words copy_ahead guesses in one step (up to 16; the length used doubles after a copy is accepted whole and halves after one that is not)"},
+    {"copy_strong", S_INT(copy_strong), "with a DFlash draft: after a copy was accepted whole, a copy that matches at least this many earlier words is guessed even when the draft disagrees, and when it is longer the draft forward is skipped (-1 = never)"},
     {"draft_words", S_INT(draft_words), "the draft layer guesses among this many common words (+ rarer ones already in the chat); 0 = all"},
     {"draft_model", S_STR(draft_model), "a draft model: a DFlash file (convert.py --draft-model), or a small .vklm model of the same family and tokenizer (a plain-attention one: Llama-style, MiniCPM5-1B) that guesses ahead for the main model; replaces MTP drafting"},
     {"draft_gpu_layers", S_INT(draft_gpu_layers), "a DFlash draft: 0 = on the CPU, -1 = in GPU memory if it fits after the model's layers, 1 = in GPU memory before them. A .vklm draft model: layers on the GPU (0 = none, -1 = as many as fit); draft_tokens is how many words it guesses ahead"},
     {"dflash_block", S_INT(dflash_block), "tokens a DFlash block checks at once (2-16; 0 = 4, a good CPU default)"},
     {"skip_inputs", S_DBL(skip_inputs), "while writing, skip the weights of near-zero inputs (0 = off, up to 0.5; needs a model made with requant.py --columns)"},
     {"fast_scores", S_BOOL(fast_scores), "two-step word scoring: a quick rough pass picks the likely words (faster, same answers)"},
-    {"gpu_layers", S_INT(gpu_layers), "layers to run on the GPU (0 = none, -1 = as many as fit)"},
+    {"gpu_layers", S_INT(gpu_layers), "layers to run on the GPU (0 = none, -1 = as many as fit; default -1)"},
     {"gpu_device", S_INT(gpu_device), "which GPU (-1 = automatic; see --list-gpus)"},
     {"gpu_experts", S_INT(gpu_experts), "MoE models: layers whose expert weights are kept in GPU memory (-1 = automatic, 0 = none); the rest of the experts run on the CPU"},
     {"gpu_expert_cache", S_INT(gpu_expert_cache), "MoE models: MB of GPU memory for the most used experts of all layers (-1 = automatic, 0 = off)"},
@@ -81,6 +81,7 @@ static const Opt OPTS[] = {
     {"gpu_replay", S_INT(gpu_replay), "record a decode step on the GPU once and submit it again for the next tokens, so the CPU does not rebuild thousands of GPU commands per word (0 = rebuild every step)"},
     {"gpu_sample", S_INT(gpu_sample), "with the output head on the GPU: temperature, top_p and the draw there too, so only the word comes back (0 = on the CPU)"},
     {"moe_prefill_gpu", S_INT(moe_prefill_gpu), "MoE models on the GPU: run a prompt's experts on the GPU, grouped by expert (those not in the hot-expert cache are copied in for it); 0 = on the CPU as while answering"},
+    {"moe_prefill_min", S_INT(moe_prefill_min), "MoE grouped prefill: an expert the hot-expert cache lacks is copied to the GPU when at least this many tokens of a prompt chunk chose it, otherwise the CPU runs it (-1 = tune it from timings: can be faster, but the same prompt can then give a different answer each run)"},
     {"prompt_refill", S_INT(prompt_refill), "MoE models on the GPU: before answering, fill the hot-expert cache with the experts the prompt used most (0 = off)"},
     {"kv_initial", S_INT(kv_initial), "GPU: the key/value cache starts with this many positions and grows with the conversation; until then the memory serves the hot-expert cache (0 = the whole context from the start)"},
     {"vision", S_BOOL(vision), "load the image encoder (if the model has one)"},
@@ -108,8 +109,8 @@ static void defaults(Settings *s) {
     s->context = 16384; s->batch = 128; s->max_tokens = 8192; s->top_k = 20;
     s->temperature = 1.0; s->top_p = 0.95; s->presence_penalty = 1.5;
     s->mtp = 1; s->draft_tokens = 2; s->draft_words = 98304; s->copy_ahead = 1; s->copy_max = 16; s->copy_strong = 8; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
-    s->gpu_device = -1; s->gpu_layers = 0; s->gpu_experts = -1; s->gpu_expert_cache = -1; s->gpu_head = -1; s->gpu_sample = 1; s->gpu_replay = 1;
-    s->moe_prefill_gpu = 1; s->prompt_refill = 1; s->kv_initial = 8192;
+    s->gpu_device = -1; s->gpu_layers = -1;   /* the GPU by default (5-9x faster prompts on an RTX 4060); no usable GPU: the CPU, with one line saying so */ s->gpu_experts = -1; s->gpu_expert_cache = -1; s->gpu_head = -1; s->gpu_sample = 1; s->gpu_replay = 1;
+    s->moe_prefill_gpu = 1; s->moe_prefill_min = 32; s->prompt_refill = 1; s->kv_initial = 8192;
     s->control_vector_scale = 1.0; strcpy(s->control_vector_mode, "project");
     strcpy(s->tool_approval, "ask");
     s->tool_max_calls = 10; s->tool_result_max = 6000; s->tool_timeout = 120; s->tool_filter = 1; s->tool_cache = 1;
@@ -208,14 +209,16 @@ static void usage(void) {
         "  --temp X        temperature (setting: temperature)\n"
         "  --raw           no chat template: just continue the text given with -p\n"
         "  --no-mtp        turn off the fast-writing draft layer (same as --mtp off)\n"
-        "  --gpu N         run N layers on the GPU (-1 = as many as fit; setting: gpu_layers)\n"
+        "  --gpu N         run N layers on the GPU (-1 = as many as fit, the default; 0 = CPU only; setting: gpu_layers)\n"
         "  --list-gpus     show the GPUs the program can use\n"
         "  --gpu-check     compare GPU results with the CPU\n"
         "  --serve [HOST:PORT]  local HTTP server (OpenAI /v1/chat/completions, Anthropic /v1/messages, JEV /v1/decide); default 127.0.0.1:8080\n"
         "  --port N / --host ADDR   same as --serve with the port / address\n"
         "  --auto          look at this PC (CPU, RAM, GPU) and set preload, engram_cache, gpu_layers, gpu_experts, gpu_expert_cache, mtp,\n"
-        "                  draft_model to suit it and the model (settings you give yourself win). Without a model: print advice and exit\n"
+        "                  draft_model, draft_tokens, kv_type, context to suit it and the model (settings you give yourself win).\n"
+        "                  Without a model: print advice and exit\n"
         "  --auto-write [FILE]  write those settings into vkllm.ini (or FILE), keeping the rest of the file, and exit\n"
+        "  --dry-run       with --auto: print the settings and why, then exit (nothing is run or written)\n"
         "  --pull REPO[:FILE]   download a .vklm model from Hugging Face into models/<name>/ (skipped if there) and then use it,\n"
         "                  e.g. --pull Topurrra/Qwen3.5-4B-VKLM; --pull-dir DIR, --pull-only (download, then exit), --pull-dry (show the plan)\n"
         "  --bench-ram     measure how fast this computer reads RAM (the speed limit for writing)\n"
@@ -2148,7 +2151,7 @@ static int write_ini(const char *path, const AutoPlan *pl, const Hardware *hw, c
     const char *eol = crlf ? "\r\n" : "\n";
     int nit = pl->n + (model && model[0] ? 1 : 0);
     char (*val)[1160] = (char (*)[1160])malloc((size_t)nit * 1160);
-    const char *key[11]; uint8_t done[11] = {0};
+    const char *key[AUTO_MAX_ITEMS + 1]; uint8_t done[AUTO_MAX_ITEMS + 1] = {0};
     for (int i = 0; i < pl->n; i++) {
         key[i] = pl->item[i].key;
         if (pl->item[i].is_str) snprintf(val[i], 1160, "\"%s\"", pl->item[i].val); else snprintf(val[i], 1160, "%s", pl->item[i].val);
@@ -2235,7 +2238,7 @@ int main(int argc, char **argv) {
     const char *decide_file = NULL; int decide_max_state = 1024, decide_debug = 0;
     const char *imat_out = NULL, *imat_file = NULL; int imat_chunks = 64, imat_window = 256;
     int serve = 0, serve_port = 8080; char serve_host[128] = "127.0.0.1";
-    int auto_flag = 0, auto_write = 0, pull_only = 0, pull_dry = 0; const char *auto_write_path = NULL, *pull_spec = NULL, *pull_dir = NULL;
+    int auto_flag = 0, auto_write = 0, auto_dry = 0, pull_only = 0, pull_dry = 0; const char *auto_write_path = NULL, *pull_spec = NULL, *pull_dir = NULL;
 
     /* the config file is read first, so find --config before anything else */
     for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--config")) cfg_arg = argv[i + 1];
@@ -2285,6 +2288,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--port")) { serve = 1; serve_port = atoi(NEXT); }
         else if (!strcmp(a, "--host")) { serve = 1; snprintf(serve_host, sizeof serve_host, "%s", NEXT); }
         else if (!strcmp(a, "--auto")) auto_flag = 1;
+        else if (!strcmp(a, "--dry-run")) auto_dry = auto_flag = 1;   /* without --auto it means --auto, so it can never run a model by surprise */
         else if (!strcmp(a, "--auto-write")) { auto_write = 1; if (i + 1 < argc && argv[i + 1][0] != '-') auto_write_path = argv[++i]; }
         else if (!strcmp(a, "--pull")) pull_spec = NEXT;
         else if (!strcmp(a, "--pull-dir")) pull_dir = NEXT;
@@ -2379,10 +2383,12 @@ int main(int argc, char **argv) {
         if (!hw_done) { hw_probe(&hw, g_set[(int)(find_opt("gpu_device") - OPTS)] ? s.gpu_device : -1); hw_done = 1; }
         ModelFileInfo fi; int have = model_file_info(s.model, &fi);
         AutoPlan pl; auto_plan(&hw, have ? &fi : NULL, s.model, &pl);
-        if (auto_write) {
+        if (auto_write || auto_dry) {
             fprintf(stderr, "vkllm autopilot\n\nThis PC:\n"); hw_print(&hw, stderr);
-            if (have) fprintf(stderr, "\nModel: %s (%.1f GB%s)\n", s.model, fi.file_bytes / 1e9, fi.experts ? ", mixture of experts" : "");
+            if (have) fprintf(stderr, "\nModel: %s (%.1f GB%s; experts %.1f, Engram table %.1f, rest %.1f)\n", s.model, fi.file_bytes / 1e9, fi.experts ? ", mixture of experts" : "",
+                              fi.expert_bytes / 1e9, fi.engram_bytes / 1e9, fi.dense_bytes / 1e9);
             fprintf(stderr, "\nSettings for %s:\n", pl.tier); auto_print_plan(&pl, stderr, "  ");
+            if (!auto_write) return 0;
             const char *ini = auto_write_path ? auto_write_path : cfg_path[0] ? cfg_path : "vkllm.ini";
             if (write_ini(ini, &pl, &hw, strcmp(s.model, ini_model) ? s.model : NULL)) { fprintf(stderr, "\ncannot write %s\n", ini); return 1; }
             fprintf(stderr, "\nwrote %s\n", ini);
@@ -2407,7 +2413,7 @@ int main(int argc, char **argv) {
     else { fprintf(stderr, "kv_type must be auto, f16, q8 or q4\n"); return 1; }
     mo.ctx_len = s.context; mo.batch = s.batch; mo.engram_direct = !s.engram_cache; mo.preload = s.preload;
     mo.mtp = s.mtp || mtp_out; mo.gpu_layers = s.gpu_layers; mo.gpu_device = s.gpu_device; mo.gpu_experts = s.gpu_experts; mo.gpu_expert_cache = s.gpu_expert_cache; mo.gpu_head = s.gpu_head; mo.gpu_replay = s.gpu_replay;
-    mo.moe_prefill_gpu = s.moe_prefill_gpu; mo.prompt_refill = s.prompt_refill; mo.kv_initial = s.kv_initial;
+    mo.moe_prefill_gpu = s.moe_prefill_gpu; mo.moe_prefill_min = s.moe_prefill_min; mo.prompt_refill = s.prompt_refill; mo.kv_initial = s.kv_initial;
     /* Two-step scoring only finds the most likely words exactly, which is all that greedy
        decoding and top-k sampling (k up to 40) look at; other settings need every word. */
     mo.fast_scores = s.fast_scores && !logits_test && (s.temperature <= 0 || (s.top_k >= 1 && s.top_k <= 40));
@@ -2438,6 +2444,7 @@ int main(int argc, char **argv) {
         }
     }
     if (hidden_dump || imat_out) { mo.gpu_layers = 0; mo.mtp = 0; s.draft_model[0] = 0; }
+    if (tokenize_file || list_columns || tools_dump || prompt_dump) { mo.gpu_layers = 0; mo.draft_gpu_layers = 0; }   /* these only read the tokenizer or the file: no model upload to the GPU */
     int jev_serve = serve && s.model[0] && model_file_has_tensor(s.model, "jev.proj.weight");   /* a decision model served over HTTP */
     if (decide_file || jev_serve) {   /* decisions are one prefill each: no draft layer, a context sized for them, bigger prompt blocks */
         mo.mtp = 0; s.draft_model[0] = 0; mo.draft_model = s.draft_model; mo.fast_scores = 0; mo.skip_inputs = 0;

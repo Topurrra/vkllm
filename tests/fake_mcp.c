@@ -9,6 +9,8 @@
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
+#include <io.h>
+#include <fcntl.h>
 static void sleep_s(int s) { Sleep((DWORD)s * 1000); }
 #else
 #include <unistd.h>
@@ -45,6 +47,10 @@ static cJSON *text_result(const char *text, int is_error) {
 static char line[1 << 20];
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);   /* "\n" stays "\n": the tests compare the bytes, as on Linux */
+    _setmode(_fileno(stdin), _O_BINARY);
+#endif
     if (argc > 1 && !strcmp(argv[1], "--echo")) {
         for (int i = 2; i < argc; i++) printf("%s%s", i > 2 ? " " : "", argv[i]);
         printf("\n");

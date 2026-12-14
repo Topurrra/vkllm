@@ -11,6 +11,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("VKLLM_EXE", os.path.join(ROOT, "vkllm.exe"))
 M4B = os.path.join(ROOT, "qwen3.5-4b-heretic.q4pc")
 M35 = os.path.join(ROOT, "qwen4-35b-heretic-fable5-q4.vklm")
+M4B_Q8 = os.path.join(ROOT, "bench", "q4b-q8.vklm")   # Qwen3.5-4B with 8-bit weights (only the header is read)
+DFLASH = os.path.join(ROOT, "qwen3.5-4b.dflash")       # a DFlash draft (magic DFLASH1)
 EMPTY = os.path.join(tempfile.gettempdir(), "vkllm_auto_test_empty.ini")
 open(EMPTY, "w").close()
 
@@ -18,10 +20,10 @@ fails = 0
 checks = 0
 
 
-def plan(hw, model):
+def plan(hw, model, extra=()):
     env = dict(os.environ, VKLLM_AUTO_HW=hw)
     t0 = time.time()
-    r = subprocess.run([EXE, "--config", EMPTY, "-m", model, "--auto", "--dry-run"], env=env, capture_output=True, text=True, timeout=30)
+    r = subprocess.run([EXE, "--config", EMPTY, "-m", model, *extra, "--auto", "--dry-run"], env=env, capture_output=True, text=True, timeout=30)
     dt = time.time() - t0
     assert r.returncode == 0, (hw, r.returncode, r.stderr)
     out = r.stderr + r.stdout
@@ -117,6 +119,33 @@ txt = open(scratch).read() if os.path.exists(scratch) else ""
 check("--auto-write keeps working", r.returncode == 0 and re.search(r"^gpu_layers = 0$", txt, re.M) is not None, txt)
 if os.path.exists(scratch):
     os.remove(scratch)
+
+# ---- notes for a PC that runs everything on the CPU: a DFlash draft, and 8-bit weights
+LAPTOP = "ram=40,free=36,gpu=integrated,vram=0,cores=4,threads=8,coop=0"
+DF_NOTE, Q8_NOTE = "A DFlash draft is set", "This file has 8-bit weights"
+for name, hw in (("no GPU", "ram=16,gpu=none,cores=4"), ("built-in GPU without matrix units", LAPTOP)):
+    _, out, _, _ = plan(hw, M4B, ["--draft-model", DFLASH])
+    check(f"{name}: DFlash note", DF_NOTE in out and "comment out draft_model" in out, out)
+    check(f"{name}: DFlash draft kept as set", "draft_model" not in re.findall(r"^  ([a-z_]+)\s+=", out, re.M), out)
+    _, out, _, _ = plan(hw, M4B)
+    check(f"{name}: no draft set -> no DFlash note", DF_NOTE not in out, out)
+    _, out, _, _ = plan(hw, M4B, ["--draft-model", M4B_Q8])
+    check(f"{name}: a .vklm draft model is not a DFlash draft", DF_NOTE not in out, out)
+    _, out, _, _ = plan(hw, M4B_Q8)
+    check(f"{name}: 8-bit note, with the 4-bit 4B repo", Q8_NOTE in out and "Topurrra/Qwen3.5-4B-VKLM" in out and "both were changed together" in out, out)
+    _, out, _, _ = plan(hw, M4B)
+    check(f"{name}: 4-bit file -> no 8-bit note", Q8_NOTE not in out, out)
+_, out, _, _ = plan("ram=40,free=36,gpu=integrated,vram=0,cores=4,coop=1", M4B_Q8, ["--draft-model", DFLASH])
+check("built-in GPU with matrix units (GPU used): no CPU notes", DF_NOTE not in out and Q8_NOTE not in out, out)
+_, out, _, _ = plan("ram=64,gpu=discrete,vram=8", M4B_Q8, ["--draft-model", DFLASH])
+check("8 GB card: no DFlash note, no 8-bit note", DF_NOTE not in out and Q8_NOTE not in out, out)
+_, out, _, _ = plan(LAPTOP, os.path.join(ROOT, "bench", "minicpm5-1b-q8.vklm"))
+check("another 8-bit model: note, but not the 4B repo", Q8_NOTE in out and "Topurrra" not in out, out)
+# the short banner a real run prints before it starts (--auto without --dry-run) shows the same notes. The 1B 8-bit file does not
+# match the 4B DFlash draft, so the run stops with an error right after the banner (it prints first).
+r = subprocess.run([EXE, "--config", EMPTY, "-m", os.path.join(ROOT, "bench", "minicpm5-1b-q8.vklm"), "--draft-model", DFLASH, "--auto", "-p", "x", "-n", "1"],
+                   env=dict(os.environ, VKLLM_AUTO_HW=LAPTOP), capture_output=True, text=True, timeout=120, input="")
+check("banner of a real run has both notes", r.stderr.count("autopilot:") == 1 and DF_NOTE in r.stderr and Q8_NOTE in r.stderr, r.stderr[:600])
 
 # ---- no model: advice only, for each tier
 for hw in ("ram=16,gpu=none", "ram=32,gpu=integrated", "ram=64,gpu=discrete,vram=8", "ram=64,gpu=discrete,vram=24"):

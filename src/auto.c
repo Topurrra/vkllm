@@ -126,11 +126,41 @@ static double kv_f16_per_pos(const char *path) {
     return r;
 }
 
+/* Is the file at path a DFlash / DFlash2 draft (the "DFLASH1" magic, as model.c checks), not a small .vklm draft model? */
+static int is_dflash_draft(const char *path) {
+    char mg[8];
+    FILE *f = path && path[0] ? fopen_utf8(path, "rb") : NULL;
+    if (!f) return 0;
+    int ok = fread(mg, 1, 8, f) == 8 && !memcmp(mg, "DFLASH1\0", 8);
+    fclose(f);
+    return ok;
+}
+
+/* Are the model's dense weights 8-bit? Same test as the "weights: ... dense q8" line a run prints: the type of lm_head.weight, or of
+   embed_tokens.weight when the two are tied. Reads the header and the tensor directory only. */
+static int dense_is_q8(const char *path) {
+    FILE *f = path && path[0] ? fopen_utf8(path, "rb") : NULL;
+    if (!f) return 0;
+    VkllmHeader hd; int head = -1, emb = -1;
+    if (fread(&hd, sizeof hd, 1, f) == 1 && (!memcmp(hd.magic, VKLLM_MAGIC, 8) || !memcmp(hd.magic, Q4PC_MAGIC, 8)) && hd.n_tensors < 100000 &&
+        fseek64(f, (long long)hd.dir_offset, SEEK_SET) == 0) {
+        for (uint32_t i = 0; i < hd.n_tensors; i++) {
+            VkllmTensor t;
+            if (fread(&t, sizeof t, 1, f) != 1) break;
+            t.name[sizeof t.name - 1] = 0;
+            if (!strcmp(t.name, "lm_head.weight")) head = (int)t.type;
+            else if (!strcmp(t.name, "embed_tokens.weight")) emb = (int)t.type;
+        }
+    }
+    fclose(f);
+    return (head >= 0 ? head : emb) == WT_Q8;
+}
+
 typedef struct { double W, E, copy, kv_pos; int preload, eng, gpu_on, q8, ctx, kv_in_ram; } MemPlan;
 static double kv_gb(const MemPlan *m) { return m->kv_in_ram ? m->kv_pos * m->ctx * (m->q8 ? Q8_KV_RATIO : 1.0) / GIB : 0; }
 static double need_gb(const MemPlan *m) { return (m->preload ? m->W : 0) + (m->eng ? m->E : 0) + (m->gpu_on ? m->copy : 0) + kv_gb(m); }
 
-void auto_plan(const Hardware *h, const ModelFileInfo *fi0, const char *model_path, AutoPlan *p) {
+void auto_plan(const Hardware *h, const ModelFileInfo *fi0, const char *model_path, const char *draft_path, AutoPlan *p) {
     memset(p, 0, sizeof *p);
     int t = tier_of(h);
     p->tier = tier_name(t);
@@ -266,6 +296,17 @@ void auto_plan(const Hardware *h, const ModelFileInfo *fi0, const char *model_pa
         else note(p, "DFlash2 draft model (faster writing on this class of GPU): vkllm --pull %s --auto  fetches Qwen4-35B-A3B.dflash2 and sets draft_model", "Topurrra/Qwen4-35B-A3B-VKLM");
     } else if (t == TIER_MID && is_q4) add(p, "draft_model", "", 1, "no draft model: on a smaller GPU the MTP draft layer is the better choice");
     if (gpu && !igpu) addi(p, "draft_gpu_layers", -1, "a draft model goes in GPU memory when it fits after the model's layers (else it runs on the CPU)");
+
+    /* everything on the CPU: two things that cost speed there (notes only: the user's settings are not changed) */
+    if (!gpu_used) {
+        if (is_dflash_draft(draft_path))
+            note(p, "A DFlash draft is set (draft_model). On this PC it runs on the CPU, and in our test on a 4-core laptop it was slower than the built-in draft layer (4-bit Qwen3.5-4B: 8-9 against 10-11 words a second). To turn it off, comment out draft_model.");
+        if (known && !moe && dense_is_q8(model_path)) {
+            int is4b = fi->hidden == 2560 && fi->layers == 32 && fi->has_mtp;   /* Qwen3.5-4B */
+            note(p, "This file has 8-bit weights. A 4-bit file reads about half as much per word, and the CPU is limited by what it reads. On our laptop, 8-bit + DFlash gave 4.7-5.8 words a second and 4-bit + built-in draft 10-11, but both were changed together.%s",
+                 is4b ? " A 4-bit Qwen3.5-4B: Topurrra/Qwen3.5-4B-VKLM." : "");
+        }
+    }
 
     if (ram > 0 && ram < 24 && (!known || fi->file_bytes > (uint64_t)(0.8 * h->ram_total)))
         note(p, "The %.0f GB of RAM is small for a 27-33 GB model: it would be read from the SSD all the time. Qwen3.5-4B (3.1 GB) runs well here.", ram);

@@ -2339,7 +2339,7 @@ int main(int argc, char **argv) {
     }
     if ((auto_flag || auto_write) && !s.model[0]) {   /* no model to tune for: what this PC has and what suits it */
         if (!hw_done) { hw_probe(&hw, g_set[(int)(find_opt("gpu_device") - OPTS)] ? s.gpu_device : -1); hw_done = 1; }
-        AutoPlan pl; auto_plan(&hw, NULL, NULL, &pl);
+        AutoPlan pl; auto_plan(&hw, NULL, NULL, NULL, &pl);
         fprintf(stderr, "vkllm autopilot\n\nThis PC:\n");
         hw_print(&hw, stderr);
         fprintf(stderr, "\nSettings for %s:\n", pl.tier);
@@ -2382,7 +2382,7 @@ int main(int argc, char **argv) {
     if (auto_flag || auto_write) {   /* the model is known: tune the settings to this PC and this file */
         if (!hw_done) { hw_probe(&hw, g_set[(int)(find_opt("gpu_device") - OPTS)] ? s.gpu_device : -1); hw_done = 1; }
         ModelFileInfo fi; int have = model_file_info(s.model, &fi);
-        AutoPlan pl; auto_plan(&hw, have ? &fi : NULL, s.model, &pl);
+        AutoPlan pl; auto_plan(&hw, have ? &fi : NULL, s.model, s.draft_model, &pl);
         if (auto_write || auto_dry) {
             fprintf(stderr, "vkllm autopilot\n\nThis PC:\n"); hw_print(&hw, stderr);
             if (have) fprintf(stderr, "\nModel: %s (%.1f GB%s; experts %.1f, Engram table %.1f, rest %.1f)\n", s.model, fi.file_bytes / 1e9, fi.experts ? ", mixture of experts" : "",

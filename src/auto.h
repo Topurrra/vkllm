@@ -22,10 +22,11 @@ typedef struct { char key[24]; char val[1100]; char why[240]; int is_str; } Auto
 typedef struct {
     const char *tier;
     AutoItem item[AUTO_MAX_ITEMS]; int n;
-    char notes[8][300]; int nnotes;
+    char notes[8][420]; int nnotes;
 } AutoPlan;
-/* Settings for this PC. fi (may be NULL) tunes them to that model file; model_path tells where a draft model might lie beside it. */
-void auto_plan(const Hardware *h, const ModelFileInfo *fi, const char *model_path, AutoPlan *p);
+/* Settings for this PC. fi (may be NULL) tunes them to that model file; model_path tells where a draft model might lie beside it.
+   draft_path (may be NULL or "") is the draft_model the user set: it is only read, for notes (it is never changed). */
+void auto_plan(const Hardware *h, const ModelFileInfo *fi, const char *model_path, const char *draft_path, AutoPlan *p);
 void auto_print_plan(const AutoPlan *p, FILE *f, const char *indent);
 void auto_print_models(const Hardware *h, FILE *f);
 /* The index of the .vklm file (of the names of one repo) that suits this PC. */

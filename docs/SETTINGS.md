@@ -166,6 +166,7 @@ Defaults are right for almost everyone. Most of these switch one kernel off so y
 | `VKLLM_PULL_TOOL` | automatic | `hf` or `curl`: which tool `--pull` uses. `HF_ENDPOINT` is honoured. |
 | `VKLLM_API_KEY` | unset | `--serve` on an address other than 127.0.0.1 has no authentication unless this is set; then `Authorization: Bearer KEY` or `x-api-key` is required. |
 | `VKLLM_AUTO_HW` | unset | Pretend to be another PC for `--auto`: `"ram=40,free=30,gpu=none\|integrated\|discrete,vram=8,cores=8,threads=16,coop=0\|1"`. The older `VKLLM_AUTO_FAKE=VRAM_GB,RAM_GB` still works. |
+| `VKLLM_AUTO_SELFTEST` | automatic | `--auto` on a PC whose GPU is built-in and has no matrix units runs a ~100 ms self-test (the GPU's and the CPU's q4 matrix-vector kernels read the same ~120 MB of weights; the GPU is used when it is over 1.2x faster) and prints both speeds. `0` never runs it, `2` always runs it (to see the numbers on any GPU; the plan only uses them for such a built-in GPU). Skipped when `gpu_layers` is set by you or `VKLLM_AUTO_HW` pretends. Nothing is cached. |
 | `QWEN4PC_*` | | Old names of the `VKLLM_*` variables; they still work. |
 
 ### Prompt kernels (GPU)
@@ -187,6 +188,12 @@ Defaults are right for almost everyone. Most of these switch one kernel off so y
 | `VKLLM_XP_AHEAD` | on | `0` turns off laying out the likely experts while the GPU works. With both on (answers identical): Qwen4-35B 2K prompt ~250 -> 330-390 tok/s, MiniCPM5-15B 326 -> 463. |
 | `VKLLM_XP` | on | `0` / `1`: grouped prefill off / on. |
 | `VKLLM_XP_MIN` | `32` | Stream experts chosen by N or more tokens; overrides `moe_prefill_min`. |
+| `VKLLM_XP_KEEP` | on | `0` = v1.7.2: streamed experts only borrow cache slots. On: while the hot-expert cache has free slots (an even share per layer), streamed experts stay in it, so the prompt's later chunks run them on the GPU without copying them again and the refill before the answer copies less (Qwen4-35B 2K prompt: 6005 -> 3625 experts copied, first answer step ~320 -> ~90 ms). Changes the answer slightly (GPU rounding), the same every run. With `moe_prefill_min = 32` and `VKLLM_XP_KEEP=0` the prefill is exactly v1.7.2's. |
+| `VKLLM_XP_BAL` | off | Experiment: N > 0 streams, per layer and chunk, the most chosen experts while fixed time estimates say the GPU finishes before the CPU (N = one copy's cost in CPU rows; 47 was balanced on an RTX 4060). Deterministic, but not measurably faster than the default. |
+| `VKLLM_XP_PROF` | | `1`: prints where grouped prefill time goes (CPU layout, CPU experts, waits, GPU copies and expert products from GPU timestamps); `2`: also one line per layer and chunk. |
+| `VKLLM_EC_ASYNC` | `1` | MoE decoding on a discrete GPU with a copy-only queue: the hot-expert cache's promotions are laid out while the GPU runs up to each layer's router and copied by the copy queue beside the computing (usable from the next step). `0` = the old synchronous copies after each step (and the old policy). `VKLLM_EC_DMA=0` leaves the copy queue out entirely. |
+| `VKLLM_EC_POLICY` | `1` with the side queue | Replacement policy of the hot-expert cache while decoding: `1` = a missed expert replaces the coldest one when its heat is higher by 2, up to 16 per step, heats halve every 64 steps, the prompt refill weighs 16; `0` = the old one (2x + 2, 4 per step, 256 steps, 128). Single numbers: `VKLLM_EC_HMUL`, `VKLLM_EC_HADD`, `VKLLM_EC_BUD`, `VKLLM_EC_HALVE`, `VKLLM_EC_RW`; `VKLLM_EC_PL` = copies per layer step (1-4, default 1). |
+| `VKLLM_EC_PROF` | | `1`: prints where decoding MoE layer time goes (router wait, CPU experts, wait after, promotions) and distinct hit / missed experts per layer step; `2`: also per-layer hit rates and CPU time by missed count; `3`: also writes the router's choices to `ec_trace.txt` in the current folder (for replaying cache policies). |
 | `VKLLM_XP_T` | `16` | Smallest chunk that is grouped. |
 | `VKLLM_XP_SLOTS` | | Cache slots lent to a prompt. |
 | `VKLLM_XP_STAGE_MB` | `256` | Host staging memory, MB. |

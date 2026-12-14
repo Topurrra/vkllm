@@ -72,5 +72,11 @@ void  gpu_head_free(Gpu *g);
 void  gpu_set_replay(Gpu *g, int on);   /* record a decode step once and submit it again for the next tokens (see run_replay) */
 void  gpu_replay_stats(const Gpu *g, long *runs, long *replayed, long *recorded);
 void  gpu_df_pick(Gpu *g, int *ids);   /* the next gpu_df_run also writes the best word of each draft row to ids (the head on the GPU) */
+/* --auto's self-test (see auto.c): reads nmats (1..64) Q4 matrices of GST_ROWS x GST_COLS with the GPU's one-token matrix-vector
+   kernel and gives the weight bytes per second the median of 3 timed passes reached (gbs, GB/s). 0 on success, else -1 with a
+   reason in err (the stub for builds without a GPU backend always fails). Opens and closes its own device. */
+#define GST_ROWS 4096
+#define GST_COLS 4096
+int   gpu_selftest(int device, int nmats, double *gbs, char *err, int errn);
 /* Lists GPUs to stderr; returns how many were found. */
 int   gpu_list(void);

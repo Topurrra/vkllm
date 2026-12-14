@@ -1090,6 +1090,18 @@ on each run, because the cutoff was tuned from measured times (3 different answe
 cutoff gave 4 of 4 the same). The cutoff is now `moe_prefill_min`, fixed unless set to -1. The table above was
 measured with v1.6.0's timed cutoff.
 
+**v1.7.3, RTX 4060 (busy PC, alternating runs, medians):**
+- *Kept experts:* while the hot-expert cache has free slots (a first prompt), experts copied in for a prompt chunk stay
+  there, so later chunks and the answer find them (6,005 → 3,625 copies per 2K Qwen4 prompt). MiniCPM5-15B 2K prompt
+  ~650 → ~900 tok/s; Qwen4-35B 2K prompt unchanged within noise (441-444 vs 427-446: PCIe copies, not the GPU, are the
+  limit, so moving more experts to the GPU does not pay); the first answer word after a 2K prompt 320 → 90 ms.
+- *Cache policy while writing:* a missed expert replaces the coldest one sooner, heats fade faster, and promotions are
+  copied by the GPU's copy engine while it computes. Hit rate 44% → 55%; Qwen4-35B prose 32.3 → 34.75 tok/s, code
+  33.7 → 34.0 (noise), MiniCPM5-15B 39.4 → 41.5. A GPU expert step has a ~300 µs floor, so more hits buy less from here.
+- Answers change slightly against v1.7.2 (more experts on the GPU, which rounds differently), stay the same on every run,
+  and `--gpu-check` stays within its limits. `VKLLM_XP_KEEP=0` and `VKLLM_EC_ASYNC=0 VKLLM_EC_POLICY=0` give v1.7.2's
+  behaviour (see [SETTINGS.md](SETTINGS.md)).
+
 **v1.7.0** measured the whole 2K prompt again: the biggest serial cost was not the expert copies (they already overlap
 the CPU experts) but the CPU reading the router results back from uncached memory (~2.5 s per 2K prompt on Qwen4-35B).
 That memory is now host-cached on graphics cards, and the CPU lays out the experts the previous chunk streamed while the
@@ -1268,7 +1280,7 @@ Settings for 8-12 GB VRAM:
 | graphics memory | RAM | recommended |
 |---|---|---|
 | no GPU | any | `gpu_layers = 0`; Qwen3.5-4B; `preload` by the model's size |
-| built-in GPU (shares the RAM) | 16 / 32 / 40+ GB | without matrix units `gpu_layers = 0` (a guess, not measured: same RAM bandwidth as the CPU, and its weight copy would take shared RAM); with them `gpu_layers = -1` for prompts but `gpu_experts = 0` and `gpu_expert_cache = 0` (a cache in shared memory is the same RAM twice); `preload` and `engram_cache` by the RAM plan |
+| built-in GPU (shares the RAM) | 16 / 32 / 40+ GB | without matrix units a ~100 ms self-test (since v1.7.3) times the GPU's and the CPU's q4 matrix-vector product on the same 120 MB: `gpu_layers = -1` only if the GPU reads more than 1.2x faster and its weight copy fits in RAM, else `0`; the numbers show in `--dry-run` (`VKLLM_AUTO_SELFTEST=0` skips it and keeps the old guess, `0`; the 1.2x rule is not yet checked on a real built-in GPU); with them `gpu_layers = -1` for prompts but `gpu_experts = 0` and `gpu_expert_cache = 0` (a cache in shared memory is the same RAM twice); `preload` and `engram_cache` by the RAM plan |
 | under 6 GB (e.g. 4 GB) | 16 GB / 32 GB+ | `gpu_layers = -1`, `gpu_experts = 0`, `engram_cache = off`, `mtp = on`, `preload` off / on; Qwen3.5-4B, or Qwen4-35B with `gpu_experts = 0` (32 GB+) |
 | 8-12 GB | 32-64 GB | `gpu_layers = -1`, `gpu_expert_cache = -1`, `mtp = on`, `preload = on`, `engram_cache = on` with 60 GB+ RAM else off; Qwen4-35B Q4 |
 | 16 GB | any | Qwen4-35B-A3B **IQ2mix** (all experts in VRAM) + DFlash2, or Q4 with the hot-expert cache |

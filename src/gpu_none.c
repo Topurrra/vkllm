@@ -1,6 +1,7 @@
 /* Stub GPU backend for builds without Vulkan support. */
 #include "gpu.h"
 #include <stddef.h>
+#include <stdio.h>
 Gpu *gpu_open(int device) { (void)device; return NULL; }
 const char *gpu_name(const Gpu *g) { (void)g; return "none"; }
 int gpu_plan(Gpu *g, Model *m, int want, int want_experts, int want_cache_mb) { (void)g; (void)m; (void)want; (void)want_experts; (void)want_cache_mb; return 0; }
@@ -14,6 +15,7 @@ void gpu_restore_state(Gpu *g, int layer, int snap) { (void)g; (void)layer; (voi
 void gpu_reset(Gpu *g) { (void)g; }
 void gpu_close(Gpu *g) { (void)g; }
 int gpu_list(void) { return 0; }
+int gpu_selftest(int device, int nmats, double *gbs, char *err, int errn) { (void)device; (void)nmats; (void)gbs; if (errn > 0) snprintf(err, (size_t)errn, "not available (built without a GPU backend)"); return -1; }
 int gpu_ink_setup(Gpu *g, Model *m, int want_cache_mb) { (void)g; (void)m; (void)want_cache_mb; return -1; }
 void gpu_ink_forward(Gpu *g, Model *m, int T, const float *cur0, const float *tau, int rows, int stop_after, float *out) { (void)g; (void)m; (void)T; (void)cur0; (void)tau; (void)rows; (void)stop_after; (void)out; }
 void gpu_ink_reset(Gpu *g) { (void)g; }

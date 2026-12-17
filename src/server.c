@@ -24,6 +24,7 @@ typedef SOCKET sock_t;
 #  include <netdb.h>
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
+#  include <errno.h>
 #  include <signal.h>
 #  include <unistd.h>
 #  include <pthread.h>   /* worker threads and the serialized engine lock */
@@ -409,6 +410,8 @@ static int parse_anthropic(const cJSON *j, ChatRequest *rq, char *err, size_t en
 typedef struct {
     sock_t s; int anthropic, stream, headers, dead, include_usage, want_reasoning;
     double last_check;
+    /* do_chat entry to first callback, including the lock wait once; negative means not seen. */
+    double request_start, first_answer_s, first_tool_s;
     const char *model; char id[48]; long created;
     Buf text, reasoning; cJSON *calls;
     int role_sent, blocks, cur;   /* Anthropic block index counter; cur: 0 none, 1 thinking, 2 text, 3 tool_use */
@@ -442,12 +445,22 @@ static void oa_chunk(Out *o, cJSON *delta, const char *finish, cJSON *timings) {
     sse(o, NULL, j);
 }
 /* the per-request timings sent with the answer (extra keys: clients that do not know them ignore them) */
-static cJSON *timings_json(const ChatResult *r) {
+static cJSON *timings_json(const ChatResult *r, const Out *o) {
     cJSON *t = cJSON_CreateObject();
     int fresh = r->prompt_tokens > r->cached_tokens ? r->prompt_tokens - r->cached_tokens : 0;
     cJSON_AddNumberToObject(t, "prefill_s", r->prefill_s);
     cJSON_AddNumberToObject(t, "decode_s", r->decode_s);
     cJSON_AddNumberToObject(t, "ttft_s", r->ttft_s);
+    cJSON_AddNumberToObject(t, "queue_s", r->queue_s);
+    cJSON_AddNumberToObject(t, "restore_s", r->restore_s);
+    cJSON_AddNumberToObject(t, "fresh_prefill_s", r->fresh_prefill_s);
+    if (r->first_internal_s < 0) cJSON_AddNullToObject(t, "first_internal_s");
+    else cJSON_AddNumberToObject(t, "first_internal_s", r->first_internal_s);
+    cJSON_AddNumberToObject(t, "total_s", r->total_s);
+    if (o->first_answer_s < 0) cJSON_AddNullToObject(t, "first_answer_s");
+    else cJSON_AddNumberToObject(t, "first_answer_s", o->first_answer_s);
+    if (o->first_tool_s < 0) cJSON_AddNullToObject(t, "first_tool_s");
+    else cJSON_AddNumberToObject(t, "first_tool_s", o->first_tool_s);
     cJSON_AddNumberToObject(t, "prefill_tok_per_s", r->prefill_s > 0 ? fresh / r->prefill_s : 0);
     cJSON_AddNumberToObject(t, "decode_tok_per_s", r->decode_s > 0 ? r->completion_tokens / r->decode_s : 0);
     cJSON_AddNumberToObject(t, "prompt_tokens", r->prompt_tokens);
@@ -512,6 +525,7 @@ static void an_begin(Out *o) {
 
 static void cb_text(void *u, const char *s, size_t n) {
     Out *o = (Out *)u;
+    if (n && o->first_answer_s < 0) o->first_answer_s = now_sec() - o->request_start;
     if (!o->stream) { buf_add(&o->text, s, n); return; }
     if (o->anthropic) { an_begin(o); an_start(o, 2, NULL, NULL); an_delta(o, "text_delta", "text", s, n); return; }
     oa_role(o);
@@ -531,6 +545,7 @@ static void cb_reasoning(void *u, const char *s, size_t n) {
 }
 static void cb_tool_call(void *u, int index, const char *id, const char *name, const char *args) {
     Out *o = (Out *)u;
+    if (o->first_tool_s < 0) o->first_tool_s = now_sec() - o->request_start;
     if (!o->stream) {
         if (!o->calls) o->calls = cJSON_CreateArray();
         cJSON *c = cJSON_CreateObject();
@@ -546,22 +561,34 @@ static void cb_tool_call(void *u, int index, const char *id, const char *name, c
     cJSON_AddItemToObject(c, "function", f); cJSON_AddItemToArray(arr, c); cJSON_AddItemToObject(d, "tool_calls", arr);
     oa_chunk(o, d, NULL, NULL);
 }
+/* Read only a pending socket error, never the input stream. Readability or a
+   TCP FIN alone does not prove abandonment: a client may shutdown(SHUT_WR)
+   after its request and still read the response. Silent/graceful departures
+   can therefore remain indistinguishable from a live client until a write
+   fails. SO_ERROR is a local nonblocking query; an inconclusive result permits
+   admission. Each socket has one connection worker. */
+static int peer_failed(sock_t s) {
+    int err = 0;
+#if defined(_WIN32)
+    int len = (int)sizeof err;
+    if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&err, &len) != 0) return 0;
+    return err == WSAECONNRESET || err == WSAECONNABORTED ||
+           err == WSAENETRESET || err == WSAENOTCONN || err == WSAETIMEDOUT;
+#else
+    socklen_t len = (socklen_t)sizeof err;
+    if (getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len) != 0) return 0;
+    return err == ECONNRESET || err == ECONNABORTED || err == ENETRESET ||
+           err == ENOTCONN || err == EPIPE || err == ETIMEDOUT;
+#endif
+}
+
 static int cb_alive(void *u) {
     Out *o = (Out *)u;
     if (o->dead) return 0;
     double t = now_sec();
     if (t - o->last_check < 0.25) return 1;
     o->last_check = t;
-    if (wait_readable(o->s, 0) > 0) {   /* readable: either more request data or the client closed */
-        char c;
-        int k = (int)recv(o->s, &c, 1, MSG_PEEK);
-        if (k == 0) o->dead = 1;
-#if defined(_WIN32)
-        else if (k < 0 && WSAGetLastError() != WSAEWOULDBLOCK) o->dead = 1;
-#else
-        else if (k < 0) o->dead = 1;
-#endif
-    }
+    if (peer_failed(o->s)) o->dead = 1;
     return !o->dead;
 }
 
@@ -581,7 +608,7 @@ static void finish_out(Out *o, const ChatRequest *rq, const ChatResult *r) {
             cJSON_AddNumberToObject(u, "input_tokens", r->prompt_tokens - r->cached_tokens); cJSON_AddNumberToObject(u, "output_tokens", r->completion_tokens);
             cJSON_AddNumberToObject(u, "cache_read_input_tokens", r->cached_tokens);
             cJSON_AddItemToObject(j, "usage", u);
-            cJSON_AddItemToObject(j, "timings", timings_json(r));
+            cJSON_AddItemToObject(j, "timings", timings_json(r, o));
             sse(o, "message_delta", j);
             j = cJSON_CreateObject(); cJSON_AddStringToObject(j, "type", "message_stop");
             sse(o, "message_stop", j);
@@ -611,7 +638,7 @@ static void finish_out(Out *o, const ChatRequest *rq, const ChatResult *r) {
         cJSON_AddNumberToObject(u, "input_tokens", r->prompt_tokens - r->cached_tokens); cJSON_AddNumberToObject(u, "output_tokens", r->completion_tokens);
         cJSON_AddNumberToObject(u, "cache_read_input_tokens", r->cached_tokens);
         cJSON_AddItemToObject(j, "usage", u);
-        cJSON_AddItemToObject(j, "timings", timings_json(r));
+        cJSON_AddItemToObject(j, "timings", timings_json(r, o));
         respond_json(o->s, 200, j);
         return;
     }
@@ -621,13 +648,13 @@ static void finish_out(Out *o, const ChatRequest *rq, const ChatResult *r) {
     cJSON_AddNumberToObject(det, "cached_tokens", r->cached_tokens); cJSON_AddItemToObject(usage, "prompt_tokens_details", det);
     if (o->stream) {
         oa_role(o);
-        oa_chunk(o, cJSON_CreateObject(), r->finish, timings_json(r));
+        oa_chunk(o, cJSON_CreateObject(), r->finish, timings_json(r, o));
         if (o->include_usage) {
             cJSON *j = cJSON_CreateObject();
             cJSON_AddStringToObject(j, "id", o->id); cJSON_AddStringToObject(j, "object", "chat.completion.chunk");
             cJSON_AddNumberToObject(j, "created", (double)o->created); cJSON_AddStringToObject(j, "model", o->model);
             cJSON_AddItemToObject(j, "choices", cJSON_CreateArray()); cJSON_AddItemToObject(j, "usage", usage);
-            cJSON_AddItemToObject(j, "timings", timings_json(r));
+            cJSON_AddItemToObject(j, "timings", timings_json(r, o));
             sse(o, NULL, j);
         } else cJSON_Delete(usage);
         write_raw(o, "data: [DONE]\n\n", 14);
@@ -651,7 +678,7 @@ static void finish_out(Out *o, const ChatRequest *rq, const ChatResult *r) {
     }
     cJSON_AddNumberToObject(c0, "index", 0); cJSON_AddItemToObject(c0, "message", msg); cJSON_AddStringToObject(c0, "finish_reason", r->finish);
     cJSON_AddItemToArray(ch, c0); cJSON_AddItemToObject(j, "choices", ch); cJSON_AddItemToObject(j, "usage", usage);
-    cJSON_AddItemToObject(j, "timings", timings_json(r));
+    cJSON_AddItemToObject(j, "timings", timings_json(r, o));
     (void)rq;
     respond_json(o->s, 200, j);
 }
@@ -678,16 +705,31 @@ static void do_chat(sock_t s, const ServerEngine *eng, const Req *rq, int anthro
         respond_error(s, 400, anthropic, err); cJSON_Delete(j); log_request(n, rq, 400, NULL, now_sec() - t0); return;
     }
     Out o; memset(&o, 0, sizeof o);
+    o.request_start = t0;
+    o.first_answer_s = o.first_tool_s = -1.0;
     o.s = s; o.anthropic = anthropic; o.stream = req.stream; o.model = eng->model_id; o.created = (long)time(NULL);
     o.include_usage = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(j, "stream_options"), "include_usage"));
     o.want_reasoning = req.want_reasoning;
     snprintf(o.id, sizeof o.id, "%s%08lx%04x", anthropic ? "msg_" : "chatcmpl-", (unsigned long)n * 2654435761ul + (unsigned long)time(NULL), (unsigned)(rand() & 0xffff));
     ChatSink sk = {&o, cb_text, cb_reasoning, cb_tool_call, cb_alive};
     ChatResult res; memset(&res, 0, sizeof res);
-    eng_lock();   /* the engine is one model: requests queue here, in accept order */
+    const char *stage = "before engine wait";
+    if (peer_failed(s)) goto abandoned;
+    double wait_start = now_sec();
+    eng_lock();   /* exclusive model access; lock acquisition need not be FIFO */
+    double queue_s = now_sec() - wait_start;
+    if (peer_failed(s)) { eng_unlock(); stage = "after engine wait"; goto abandoned; }
+    double engine_start = now_sec();
     int rc = eng->chat(eng->user, &req, &sk, &res);
+    res.total_s = now_sec() - t0;  /* do_chat entry to engine completion, not the final network flush */
+    if (res.first_internal_s >= 0) res.first_internal_s += engine_start - t0;
     eng_unlock();
+    res.queue_s = queue_s;   /* chat initializes res; the wait is not part of engine TTFT */
     int status = 200;
+    if (res.status == 499) {
+        fprintf(stderr, "[#%ld] %s %s cancelled during engine work (%.0f ms)\n", n, rq->method, rq->path, res.total_s * 1e3);
+        goto cleanup;  /* confirmed dead: do not try to write an HTTP error */
+    }
     if (rc || res.status) {
         status = res.status ? res.status : 500;
         if (!o.headers) respond_error(s, status, anthropic, res.error[0] ? res.error : "the request failed");
@@ -698,6 +740,11 @@ static void do_chat(sock_t s, const ServerEngine *eng, const Req *rq, int anthro
         }
     } else finish_out(&o, &req, &res);
     log_request(n, rq, status, &res, now_sec() - t0);
+    goto cleanup;
+abandoned:
+    fprintf(stderr, "[#%ld] %s %s cancelled %s (%.0f ms); engine not invoked\n",
+            n, rq->method, rq->path, stage, (now_sec() - t0) * 1e3);
+cleanup:
     free(o.text.s); free(o.reasoning.s); cJSON_Delete(o.calls);
     free_rq(&req); cJSON_Delete(j);
 }

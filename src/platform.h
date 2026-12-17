@@ -57,6 +57,30 @@ int    cpu_has_arm_dotprod(void);      /* ARM64: the int8 dot-product instructio
 /* what --auto looks at */
 uint64_t sys_ram_total(void);          /* physical RAM in bytes (0 = unknown) */
 uint64_t sys_ram_avail(void);          /* RAM programs can use right now (0 = unknown) */
+/* Opt-in, read-only point observations in bytes for the host and this process.
+   Each bit in valid independently distinguishes a measured zero from unknown;
+   the fields are not an atomic snapshot, allocation guarantees or cgroup limits.
+   Resident includes resident shared/mapped pages: never add mapping sizes to it.
+   Private commit is not residency. Do not substitute host_free for host_available. */
+enum {
+    SYS_MEM_HOST_TOTAL     = 1u << 0,
+    SYS_MEM_HOST_AVAILABLE = 1u << 1,
+    SYS_MEM_RSS_CURRENT    = 1u << 2,
+    SYS_MEM_RSS_PEAK       = 1u << 3,
+    SYS_MEM_PRIVATE_COMMIT = 1u << 4,
+    SYS_MEM_HOST_FREE      = 1u << 5  /* macOS free-page bytes, not reclaimable RAM */
+};
+typedef struct {
+    unsigned valid;
+    uint64_t host_total_bytes, host_available_bytes, host_free_bytes;
+    uint64_t rss_current_bytes, rss_peak_bytes, private_commit_bytes;
+} SysMemorySnapshot;
+/* Windows: GlobalMemoryStatusEx + kernel32 process counters (working sets,
+   PrivateUsage). Linux: one scan each of /proc/meminfo (MemAvailable estimate)
+   and /proc/self/status (approximate VmRSS/VmHWM); private commit is unknown.
+   macOS: sysctls + Mach task info; available and private commit are unknown.
+   No polling, GPU calls or allocation changes; call off the per-token path. */
+void sys_memory_snapshot(SysMemorySnapshot *out); /* overwrites out; NULL is a no-op */
 int    cpu_threads(void);              /* logical processors */
 void   cpu_brand(char *buf, int cap);  /* "13th Gen Intel(R) Core(TM) i9-14900KF"; empty if unknown */
 const char *cpu_isa_name(void);        /* "AVX2 + AVX-VNNI", "NEON + dot product", ... */
@@ -106,3 +130,63 @@ int   proc_wait(Proc *p, int timeout_ms, int *code);
 void  proc_kill(Proc *p);
 void  proc_free(Proc *p);   /* kills the child if it still runs */
 void  sleep_ms(int ms);
+
+/* Internal GPU discovery transport, separate from MCP. Integration must dispatch
+   argv[1] == GPU_HELPER_ARG before config, discovery or ordinary CLI handling.
+   argv[2] is "list" or "probe"; argv[3] is an ASCII decimal device index.
+   LIST requires -1; PROBE accepts -1 (default) or a nonnegative device index.
+   Child: stdout = exactly GPU_HELPER_FRAME + nonempty single-line payload + LF
+   (CRLF also accepted), then exit 0. Encode control characters in the payload.
+   A valid GPU failure is data in that payload, not a transport crash. Stdin and
+   stderr are discarded; put only machine-readable results on stdout. */
+#define GPU_HELPER_ARG   "--internal-vkllm-gpu-v1"
+#define GPU_HELPER_FRAME "VKLLM_GPU/1 "
+#define GPU_HELPER_MAX_WIRE 16384u /* bytes including prefix and line ending */
+typedef enum { GPU_HELPER_LIST, GPU_HELPER_PROBE } GpuHelperMode;
+typedef enum {
+    GPU_HELPER_OK, GPU_HELPER_ARGUMENT, GPU_HELPER_UNAVAILABLE, GPU_HELPER_BUSY,
+    GPU_HELPER_LAUNCH, GPU_HELPER_IO, GPU_HELPER_TIMEOUT, GPU_HELPER_CRASH,
+    GPU_HELPER_BAD_EXIT, GPU_HELPER_LIMIT, GPU_HELPER_PROTOCOL
+} GpuHelperStatus;
+typedef struct {
+    char payload[GPU_HELPER_MAX_WIRE + 1];
+    size_t len; /* payload bytes, excluding NUL; zero on every failure */
+    uint32_t child_code; /* exit code, POSIX signal or Windows exception; meaningful on
+                            OK/BAD_EXIT/CRASH (Windows fatal NTSTATUS is classified as crash) */
+} GpuHelperReply;
+/* Synchronous. Positive timeout_ms covers setup, stdout and exit against one
+   monotonic deadline. OS launch/handle syscalls and OS scheduling cannot be
+   preempted. No unbounded child wait on the caller. Structural framing only:
+   the caller must check schema, device identity, probe result and finite speed.
+   Windows requires creation-time job assignment (Win10+) and keeps the helper
+   hidden. Linux requires /proc/self/exe. Linux/macOS need default SIGCHLD and
+   exclusive waitpid ownership; POSIX serializes helpers and reserves exit 127
+   for pre-exec failure. Linux also requests parent-death SIGKILL; macOS
+   cannot guarantee cleanup after abrupt parent death. The fixed helper must
+   not launch descendants. Unsupported platforms/errors never authorize GPU use. */
+GpuHelperStatus gpu_helper_run(GpuHelperMode mode, int device, int timeout_ms,
+                               GpuHelperReply *out);
+
+/* Atomic same-directory production replacement; on error existing bytes stay intact.
+   Multi-writer merging/locking is the caller's responsibility. */
+int atomic_write_utf8(const char *path, const void *bytes, size_t len);
+
+/* Calibration-only, process-start APIs. Start the ordinary pool OR this pool,
+   exactly once. Width changes are only between completed jobs in calibration. */
+int calibration_pool_init(int limit);
+void calibration_pool_width(int width);
+/* User-local vkllm history directory. An absent read-only lookup creates nothing.
+   Writers serialize with the same fixed, nonblocking, OS-released lock file. */
+int history_dir(char *out, size_t cap, int create); /* 0 ready, 1 absent, -1 error */
+typedef struct { void *handle; int fd; } HistoryLock;
+int history_lock(const char *dir, HistoryLock *lock);
+void history_unlock(HistoryLock *lock);
+int history_unlink(const char *path); /* ENOENT is success */
+int history_power(void); /* 0 unknown, 1 AC, 2 battery */
+
+uint64_t history_build_stamp(void); /* engine image identity; zero if unavailable */
+
+void *calibration_alloc64(size_t n); /* NULL on OOM; release with aligned_free */
+
+/* Read regular, bounded local history only; 0 OK, 1 absent, -1 unavailable, -2 invalid. */
+int history_read_bytes(const char *path,char *buf,size_t cap,size_t *len);

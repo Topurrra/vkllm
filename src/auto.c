@@ -1,7 +1,10 @@
 /* Model autopilot (--auto): hardware probe, tiers, recommended settings and models. See auto.h. */
 #include "auto.h"
+#include <limits.h>
 #include "platform.h"
 #include "kernels.h"
+#include <limits.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,31 +16,158 @@ extern void gpu_print_caps(FILE *f);
 #define GIB 1073741824.0
 static double gib(uint64_t b) { return (double)b / GIB; }
 
+/* Policy only. No access to hw_probe, driver state, environment or I/O.
+   The caller validates the framing and device identity before normalization;
+   still reject mismatched indices, contradictory success and unknown states. */
+static const char *gpu_transport_error(AutoGpuTransport t) {
+    switch (t) {
+    case AUTO_GPU_NOT_RUN: case AUTO_GPU_REPLY: return NULL;
+    case AUTO_GPU_TIMEOUT:     return "GPU helper timed out";
+    case AUTO_GPU_CRASH:       return "GPU helper crashed or exited unsuccessfully";
+    case AUTO_GPU_BAD_REPLY:   return "invalid GPU helper reply";
+    case AUTO_GPU_IO_FAILURE:  return "GPU helper launch or I/O failed";
+    case AUTO_GPU_UNAVAILABLE: return "GPU backend or helper transport unavailable";
+    default:                   return "unknown GPU helper status";
+    }
+}
+
+AutoGpuDecision auto_gpu_resolve(const AutoGpuPins *p, int list_gpus, const AutoGpuEvidence *e) {
+    AutoGpuDecision d = {0};
+    const char *why;
+    d.device = -1;
+    if (!p || p->layers.value < -1 || p->device.value < -1 || p->draft_layers.value < -1 ||
+        (p->prefill_only.value != 0 && p->prefill_only.value != 1)) {
+        d.conflict = 1; d.reason = "invalid GPU setting (layers/device must be >= -1; prefill-only must be off/on)";
+        return d;
+    }
+    d.device = p->device.value;
+    /* A listing is observational: it overrides CPU-only's discovery skip, not
+       the CPU execution pin. Never authorize a plan from the list result. */
+    if (list_gpus) {
+        d.action = AUTO_GPU_LIST;
+        d.device = -1;  /* list the whole inventory regardless of a runtime selector */
+        d.reason = "explicit GPU listing; no execution paths authorized";
+        if (e) {
+            why = gpu_transport_error(e->transport);
+            if (why || e->transport != AUTO_GPU_REPLY) {
+                d.conflict = 1; d.reason = why ? why : "explicit GPU listing was not performed";
+            } else if (e->q4 == AUTO_Q4_NO_DEVICE) {
+                d.reason = "GPU enumeration completed; no usable device";
+            } else if (e->q4 != AUTO_Q4_UNPROBED) {
+                d.conflict = 1; d.reason = "GPU enumeration failed or returned non-list evidence";
+            }
+        }
+        return d;
+    }
+
+    const int no_target = p->layers.pinned && p->layers.value == 0;
+    const int prompt_only = p->prefill_only.pinned && p->prefill_only.value;
+    const int draft_request = p->draft_layers.pinned && p->draft_layers.value != 0;
+    if (!no_target && !prompt_only) d.candidates |= AUTO_GPU_DECODE;
+    if (prompt_only || (!no_target && !p->prefill_only.pinned)) d.candidates |= AUTO_GPU_PREFILL_ONLY;
+    if (draft_request || (!no_target && !prompt_only && !p->draft_layers.pinned)) d.candidates |= AUTO_GPU_DRAFT;
+    if (!no_target && !prompt_only && p->layers.pinned) d.required |= AUTO_GPU_DECODE;
+    if (prompt_only)   d.required |= AUTO_GPU_PREFILL_ONLY;
+    if (draft_request) d.required |= AUTO_GPU_DRAFT;
+    if (!d.candidates) {
+        d.reason = "CPU target pinned; no explicit GPU prefill-only or draft request";
+        return d;
+    }
+    d.action = AUTO_GPU_INSPECT;
+    if (!e) { d.reason = "inspect selected GPU before choosing target, draft or memory budgets"; return d; }
+    if (e->transport == AUTO_GPU_NOT_RUN) d.action = AUTO_GPU_SKIP;
+
+    why = gpu_transport_error(e->transport);
+    if (!why) {
+        switch (e->q4) {
+        case AUTO_Q4_UNPROBED:  why = "selected device has no Q4 result"; break;
+        case AUTO_Q4_DISABLED:  why = "GPU measurement explicitly disabled; no validated device"; break;
+        case AUTO_Q4_SYNTHETIC: why = "synthetic hardware is for planning only, not live execution"; break;
+        case AUTO_Q4_NO_DEVICE: why = "no usable GPU found"; break;
+        case AUTO_Q4_FAILED:    why = "selected GPU failed its Q4 probe; all offload barred"; break;
+        case AUTO_Q4_PASSED:
+            if (e->transport != AUTO_GPU_REPLY) why = "Q4 success lacks a completed helper reply";
+            else if (e->device < 0 || (d.device >= 0 && d.device != e->device))
+                why = "validated result does not identify the requested GPU";
+            else if ((e->prefill_validated != 0 && e->prefill_validated != 1) ||
+                     (unsigned)e->comparison > AUTO_GPU_FAST) why = "invalid normalized GPU evidence";
+            break;
+        default: why = "unknown GPU probe state"; break;
+        }
+    }
+    if (why) {
+        d.unsatisfied = d.required;
+        d.conflict = d.required != 0 || (p->device.pinned && d.device >= 0);
+        d.reason = why;
+        return d;  /* no GPU headroom and no permitted paths, even for pinned values */
+    }
+
+    d.device = e->device;
+    d.allowed = d.candidates;
+    if (!e->prefill_validated) d.allowed &= ~(unsigned)AUTO_GPU_PREFILL_ONLY;
+    d.unsatisfied = d.required & ~d.allowed;
+    if (d.unsatisfied) {
+        d.allowed = 0; d.conflict = 1;
+        d.reason = "explicit prefill-only request lacks independent prefill validation";
+    } else if (e->comparison == AUTO_GPU_CPU_TIMING_FAILED) {
+        d.reason = "Q4 passed; CPU timing failed, so relative speed is unknown";
+    } else if (e->comparison == AUTO_GPU_SLOW) {
+        d.reason = "Q4 passed; GPU was slow relative to CPU, not incorrect";
+    } else if (e->comparison == AUTO_GPU_FAST) {
+        d.reason = "Q4 passed with a favorable CPU comparison";
+    } else {
+        d.reason = "Q4 passed without a CPU speed comparison";
+    }
+    return d;
+}
+
+/* Legacy, zero-initialized callers expressed 'unknown' as zero. A modern
+   collector may explicitly report a known zero. Never cross-fill one metric
+   from another (in particular RSS, private commit or iGPU heap bytes). */
+static int have_ram_total(const Hardware *h) { return h->ram_total_valid || h->ram_total != 0; }
+static int have_ram_avail(const Hardware *h) { return h->ram_avail_valid || h->ram_avail != 0; }
+static int representable_gib(double n) { return isfinite(n) && n >= 0.0 && n < 0x1p34; }
+
+/* The literal 'unknown' is separate from an explicit numeric zero in a
+   synthetic profile. Malformed numbers are never converted into observations. */
+static int profile_gib(const char *s, double *value) {
+    if (!strcmp(s, "unknown")) { *value = -1; return 1; }
+    char *end;
+    double v = strtod(s, &end);
+    if (!*s || *end || !representable_gib(v)) return 0;
+    *value = v; return 1;
+}
+
 /* VKLLM_AUTO_HW: see auto.h. Returns 1 if the description was applied. */
 static int hw_from_env(Hardware *h, const char *spec) {
-    char buf[256]; snprintf(buf, sizeof buf, "%s", spec);
-    double ram = 0, freeg = -1, vram = 0; int cores = 0, threads = 0, coop = -1, kind = 0;   /* kind: 0 none, 1 integrated, 2 discrete */
+    char buf[256]; if (strlen(spec) >= sizeof buf) return 0;
+    memcpy(buf, spec, strlen(spec) + 1);
+    int got_ram = 0, got_free = 0;
+    double ram = -1, freeg = -1, vram = 0; int cores = 0, threads = 0, coop = -1, kind = 0;   /* kind: 0 none, 1 integrated, 2 discrete */
     for (char *tok = strtok(buf, ", "); tok; tok = strtok(NULL, ", ")) {
         char *eq = strchr(tok, '=');
         if (!eq) continue;
         *eq = 0; const char *k = tok, *v = eq + 1;
-        if (!strcmp(k, "ram")) ram = atof(v);
-        else if (!strcmp(k, "free")) freeg = atof(v);
-        else if (!strcmp(k, "vram")) vram = atof(v);
+        if (!strcmp(k, "ram")) { if (!profile_gib(v, &ram)) return 0; got_ram = 1; }
+        else if (!strcmp(k, "free")) { if (!profile_gib(v, &freeg)) return 0; got_free = 1; }
+        else if (!strcmp(k, "vram")) { if (!profile_gib(v, &vram) || vram < 0) return 0; }
         else if (!strcmp(k, "cores")) cores = atoi(v);
         else if (!strcmp(k, "threads")) threads = atoi(v);
         else if (!strcmp(k, "coop")) coop = atoi(v);
         else if (!strcmp(k, "gpu")) kind = !strcmp(v, "integrated") ? 1 : !strcmp(v, "discrete") ? 2 : 0;
     }
-    if (ram <= 0) return 0;
+    if (!got_ram) return 0;
+    if (!got_free) freeg = ram; /* compatibility: synthetic default, not a real observation */
     h->fake = 1;
-    h->ram_total = (uint64_t)(ram * GIB); h->ram_avail = (uint64_t)((freeg >= 0 ? freeg : ram) * GIB);
+    h->ram_total_valid = ram >= 0; h->ram_avail_valid = freeg >= 0;
+    h->ram_total = h->ram_total_valid ? (uint64_t)(ram * GIB) : 0;
+    h->ram_avail = h->ram_avail_valid ? (uint64_t)(freeg * GIB) : 0;
     if (cores > 0) { h->cores = cores; h->threads = threads > 0 ? threads : 2 * cores; }
     snprintf(h->cpu, sizeof h->cpu, "pretend CPU");
     h->has_gpu = kind != 0;
     memset(&h->gpu, 0, sizeof h->gpu);
     if (h->has_gpu) {
-        if (kind == 1 && vram <= 0) vram = ram / 2;
+        if (kind == 1 && vram <= 0 && ram > 0) vram = ram / 2;
         snprintf(h->gpu.name, sizeof h->gpu.name, kind == 1 ? "pretend built-in GPU" : "pretend GPU");
         h->gpu.integrated = kind == 1; h->gpu.discrete = kind == 2;
         h->gpu.vram = (uint64_t)(vram * GIB); h->gpu.budget = (uint64_t)(vram * GIB * 0.92);
@@ -46,19 +176,34 @@ static int hw_from_env(Hardware *h, const char *spec) {
     return 1;
 }
 
-void hw_probe(Hardware *h, int gpu_device) {
+/* Reasons for not attempting the Q4 dispatch must not look like driver failures. */
+static AutoQ4State q4_initial_state(const Hardware *h) {
+    const char *mode = getenv("VKLLM_AUTO_SELFTEST");
+    if (h->fake) return AUTO_Q4_SYNTHETIC;
+    if (!h->has_gpu) return AUTO_Q4_NO_DEVICE;
+    if (mode && mode[0] == '0') return AUTO_Q4_DISABLED;
+    return AUTO_Q4_UNPROBED;
+}
+
+/* Host facts and the two existing hypothetical profiles only. Must not enter Vulkan. */
+static void hw_host(Hardware *h) {
     memset(h, 0, sizeof *h);
-    h->ram_total = sys_ram_total(); h->ram_avail = sys_ram_avail();
+    SysMemorySnapshot mem;
+    sys_memory_snapshot(&mem);
+    h->ram_total_valid = !!(mem.valid & SYS_MEM_HOST_TOTAL);
+    h->ram_avail_valid = !!(mem.valid & SYS_MEM_HOST_AVAILABLE);
+    h->ram_total = h->ram_total_valid ? mem.host_total_bytes : 0;
+    h->ram_avail = h->ram_avail_valid ? mem.host_available_bytes : 0;
     h->cores = cpu_count(); h->threads = cpu_threads();
     cpu_brand(h->cpu, sizeof h->cpu);
     h->isa = cpu_isa_name();
-    h->has_gpu = gpu_probe(gpu_device, &h->gpu);
     const char *hwenv = getenv("VKLLM_AUTO_HW");
-    if (hwenv && hw_from_env(h, hwenv)) return;
+    if (hwenv && hw_from_env(h, hwenv)) { h->st.q4_state = AUTO_Q4_SYNTHETIC; return; }
     const char *fake = getenv("VKLLM_AUTO_FAKE");   /* older test hook: "VRAM_GB,RAM_GB" (VRAM 0 = no GPU) pretends to be another PC */
     if (fake) {
         double v = 0, r = 0;
-        if (sscanf(fake, "%lf,%lf", &v, &r) == 2) {
+        if (sscanf(fake, "%lf,%lf", &v, &r) == 2 && representable_gib(r) && representable_gib(v)) {
+            h->ram_total_valid = h->ram_avail_valid = 1;
             h->fake = 1;
             h->ram_total = (uint64_t)(r * GIB); h->ram_avail = (uint64_t)(r * GIB * 0.8);
             h->has_gpu = v > 0;
@@ -67,13 +212,20 @@ void hw_probe(Hardware *h, int gpu_device) {
     }
 }
 
+void hw_probe(Hardware *h, int gpu_device) {
+    hw_host(h);
+    if (!h->fake) h->has_gpu = gpu_probe(gpu_device, &h->gpu);
+    h->st.q4_state = q4_initial_state(h);
+}
+
 void hw_print(const Hardware *h, FILE *f) {
     fprintf(f, "  CPU   %s%s%d cores / %d threads, %s\n", h->cpu, h->cpu[0] ? ", " : "", h->cores, h->threads, h->isa);
-    if (h->ram_total) {
-        fprintf(f, "  RAM   %.1f GB", gib(h->ram_total));
-        if (h->ram_avail) fprintf(f, " (%.1f GB free)", gib(h->ram_avail));
-        fprintf(f, "\n");
-    } else fprintf(f, "  RAM   unknown\n");
+    fprintf(f, "  RAM   ");
+    if (have_ram_total(h)) fprintf(f, "%.1f GiB total", gib(h->ram_total));
+    else fprintf(f, "total unknown");
+    if (have_ram_avail(h)) fprintf(f, ", %.1f GiB available", gib(h->ram_avail));
+    else fprintf(f, ", available unknown");
+    fprintf(f, "%s\n", h->fake ? " (simulated)" : "");
     if (!h->has_gpu) { fprintf(f, "  GPU   none found (no Vulkan 1.2 driver or GPU): the CPU does everything\n"); return; }
     fprintf(f, "  GPU   %s, %.1f GB %s", h->gpu.name, gib(h->gpu.vram), h->gpu.integrated ? "shared with the system RAM" : "VRAM");
     if (h->gpu.budget) fprintf(f, " (%.1f GB usable now)", gib(h->gpu.budget));
@@ -103,7 +255,7 @@ static void st_task(void *vc, int task, int thread) {
     c->sink[thread & 63] = acc;
 }
 static int st_cmp(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
-/* the CPU's weight bytes per second in GB/s, or 0 if there was no memory for the test */
+/* CPU weight bytes per second in GB/s; zero if allocation or the clock made measurement unavailable. */
 static double st_cpu(int nmats) {
     size_t row_bytes = qmat_row_bytes(WT_Q4, ST_COLS), bytes = (size_t)nmats * ST_ROWS * row_bytes;
     uint8_t *buf = (uint8_t *)aligned_alloc64(bytes);
@@ -124,39 +276,225 @@ static double st_cpu(int nmats) {
         double t0 = now_sec();
         pool_run(st_task, c, k * per);
         double dt = now_sec() - t0;
+        if (!isfinite(dt) || dt <= 0) { n = 0; break; }
         if (pass == 0) { slow = dt * 4 > 0.08; continue; }
         t[n++] = dt;
         if (slow) break;
     }
     qsort(t, (size_t)n, sizeof t[0], st_cmp);
-    double r = (double)bytes / t[n / 2] / 1e9;
+    double r = n > 0 ? (double)bytes / t[n / 2] / 1e9 : 0;
     aligned_free(buf); aligned_free(x); aligned_free(xq); aligned_free(xd); aligned_free(c);
     return r;
 }
 int auto_selftest_wanted(const Hardware *h) {
     const char *e = getenv("VKLLM_AUTO_SELFTEST");
-    if (h->fake || !h->has_gpu || (e && e[0] == '0')) return 0;
+    if (q4_initial_state(h) != AUTO_Q4_UNPROBED) return 0;
     if (e && e[0] == '2') return 1;
     return h->gpu.integrated && !h->gpu.coop;
 }
 void auto_selftest(Hardware *h) {
     AutoSelfTest *st = &h->st;
     memset(st, 0, sizeof *st);
-    double t0 = now_sec(), avail = h->ram_avail ? (double)h->ram_avail : 4e9;
+    st->q4_state = q4_initial_state(h);
+    if (st->q4_state != AUTO_Q4_UNPROBED) return;
+    double t0 = now_sec();
     size_t one = (size_t)ST_ROWS * qmat_row_bytes(WT_Q4, ST_COLS);
-    int nmats = (int)(avail / 16 / (double)one);   /* two copies of the weights are never over an eighth of the free RAM */
-    nmats = nmats > 13 ? 13 : nmats < 4 ? 4 : nmats;
+    /* Legacy in-process measurement, removed from startup in 4.8.7. A zero
+       or unavailable reading cannot justify its temporary weight allocations. */
+    uint64_t capacity = one ? h->ram_avail / 16u / one : 0;
+    if (!have_ram_avail(h) || capacity < 4) {
+        snprintf(st->err, sizeof st->err, "insufficient or unknown available RAM for measurement");
+        return; /* not attempted; not a Q4 correctness failure */
+    }
+    int nmats = capacity > 13 ? 13 : (int)capacity;
     double g = 0;
-    if (gpu_selftest(h->gpu.index >= 0 ? h->gpu.index : -1, nmats, &g, st->err, (int)sizeof st->err)) return;
+    st->gpu_rc = gpu_selftest(h->gpu.index >= 0 ? h->gpu.index : -1, nmats, &g, st->err, (int)sizeof st->err);
+    if (st->gpu_rc != GPU_PROBE_OK) {
+        st->q4_state = AUTO_Q4_FAILED;
+        if (!st->err[0]) snprintf(st->err, sizeof st->err, "GPU probe returned %d", st->gpu_rc);
+        return;  /* retain the GPU reason and exact code; no speed, no CPU comparison */
+    }
+    if (!isfinite(g) || g <= 0) {
+        st->q4_state = AUTO_Q4_FAILED; st->gpu_rc = GPU_PROBE_TIMING;
+        snprintf(st->err, sizeof st->err, "GPU probe returned no finite positive rate"); return;
+    }
+    st->q4_state = AUTO_Q4_PASSED; st->gpu_gbs = g;
     double c = st_cpu(nmats);
-    if (c <= 0) { snprintf(st->err, sizeof st->err, "not enough memory for the CPU side"); return; }
-    st->gpu_gbs = g; st->cpu_gbs = c; st->ran = 1; st->ms = (now_sec() - t0) * 1e3;
+    st->ms = (now_sec() - t0) * 1e3;
+    if (!isfinite(c) || c <= 0) {
+        snprintf(st->err, sizeof st->err, "CPU allocation or timing unavailable"); return;
+    }
+    st->cpu_gbs = c; st->ran = 1;
 }
 #define ST_WIN 1.2   /* the GPU must read at least this much faster than the CPU to be taken */
 
+/* Parent-side collection only; never call the legacy hw_probe/auto_selftest here.
+   PROBE includes its own complete catalog and verifies identity on reopen in the
+   child. Thus no list-then-probe race, repeated budget, or cross-child index join. */
+static AutoGpuTransport helper_transport(GpuHelperStatus s) {
+    switch (s) {
+    case GPU_HELPER_OK: return AUTO_GPU_REPLY;
+    case GPU_HELPER_TIMEOUT: return AUTO_GPU_TIMEOUT;
+    case GPU_HELPER_CRASH: case GPU_HELPER_BAD_EXIT: return AUTO_GPU_CRASH;
+    case GPU_HELPER_LIMIT: case GPU_HELPER_PROTOCOL: return AUTO_GPU_BAD_REPLY;
+    case GPU_HELPER_UNAVAILABLE: return AUTO_GPU_UNAVAILABLE;
+    default: return AUTO_GPU_IO_FAILURE;
+    }
+}
+
+static const char *result_label(GpuResultKind k) {
+    switch (k) {
+    case GPU_RESULT_LISTED: return "catalog";
+    case GPU_RESULT_Q4_OK: return "Q4 passed";
+    case GPU_RESULT_NO_DEVICE: return "no matching device";
+    case GPU_RESULT_NO_BACKEND: return "no backend";
+    case GPU_RESULT_DRIVER_ERROR: return "driver error";
+    case GPU_RESULT_Q4_FAILED: return "Q4 failed";
+    case GPU_RESULT_LIMIT: return "catalog exceeded limit";
+    default: return "no semantic result";
+    }
+}
+
+/* Matched CPU sample is optional. In particular the early startup caller must
+   not time the legacy CPU kernel before pool_init, or compare its usual 13
+   matrices with the helper's fixed four. Slow is not a correctness failure. */
+static void compare_sample(const AutoGpuCpuSample *cpu, AutoGpuCollection *o) {
+    if (!cpu || cpu->state == AUTO_CPU_UNMEASURED || cpu->pool_threads <= 0 ||
+        cpu->matrices != GPU_HELPER_Q4_MATRICES) return;
+    if (cpu->state != AUTO_CPU_MEASURED || !isfinite(cpu->gbs) || cpu->gbs <= 0) {
+        o->evidence.comparison = AUTO_GPU_CPU_TIMING_FAILED;
+        return;
+    }
+    o->hw.st.cpu_gbs = cpu->gbs;
+    o->hw.st.ran = 1;
+    o->evidence.comparison = o->result.q4_gbs / cpu->gbs > ST_WIN ? AUTO_GPU_FAST : AUTO_GPU_SLOW;
+}
+
+static void publish_target_gpu(AutoGpuCollection *o) {
+    const GpuHelperResult *r = &o->result;
+    const GpuCatalogDevice *dev = &r->devices.dev[r->selected]; /* strictly decoded raw index */
+    GpuInfo *g = &o->hw.gpu;
+    g->index = dev->raw_index;
+    g->discrete = dev->kind == 2;
+    g->integrated = dev->kind == 1;
+    g->coop = (int)dev->coop;
+    g->vram = dev->vram; g->budget = dev->budget;
+    for (int i = 0; i < r->devices.count; ++i)
+        g->count += r->devices.dev[i].usable_index >= 0;
+    memcpy(g->name, dev->name, sizeof g->name);
+    o->hw.has_gpu = 1;
+}
+
+int auto_gpu_collect(const AutoGpuPins *pins, int list_gpus, double deadline_s,
+                     const AutoGpuCpuSample *cpu, AutoGpuCollection *o) {
+    if (!o) return -1;
+    memset(o, 0, sizeof *o);
+    o->evidence.device = o->result.selected = o->hw.gpu.index = -1;
+    o->result.q4_rc = GPU_HELPER_Q4_NOT_RUN;
+    o->decision = auto_gpu_resolve(pins, list_gpus, NULL);
+    if (!pins || !isfinite(deadline_s) || (list_gpus != 0 && list_gpus != 1)) {
+        o->decision.conflict = 1; o->decision.reason = "invalid Auto GPU collector arguments";
+        snprintf(o->diagnostic, sizeof o->diagnostic, "%s", o->decision.reason);
+        return -1;
+    }
+    hw_host(&o->hw);
+    if (o->hw.fake) {
+        o->simulated_gpu = o->hw.gpu;
+        /* Even a hypothetical GPU must never reach a real pull/load budget. */
+        o->hw.has_gpu = 0;
+        memset(&o->hw.gpu, 0, sizeof o->hw.gpu);
+        o->evidence.q4 = AUTO_Q4_SYNTHETIC;
+    }
+    o->hw.gpu.index = -1;
+    if (!o->decision.conflict && o->decision.action != AUTO_GPU_SKIP && !o->hw.fake) {
+        const char *setting = getenv("VKLLM_AUTO_SELFTEST");
+        if (o->decision.action != AUTO_GPU_LIST && setting && setting[0] == '0') {
+            /* LIST is observational and does not require or perform Q4 timing. */
+            o->evidence.q4 = AUTO_Q4_DISABLED;
+        } else {
+            double start = now_sec(), left_ms = (deadline_s - start) * 1000.0;
+            if (!isfinite(start) || !(left_ms >= 1.0)) {
+                o->deadline_expired = 1; o->evidence.transport = AUTO_GPU_TIMEOUT;
+            } else {
+                int ms = left_ms >= INT_MAX ? INT_MAX : (int)left_ms; /* floor, never extend */
+                GpuHelperReply wire = {0};
+                o->mode = list_gpus ? GPU_HELPER_LIST : GPU_HELPER_PROBE;
+                o->helper_attempted = 1;
+                o->helper_status = gpu_helper_run(o->mode, o->decision.device, ms, &wire);
+                o->child_code = wire.child_code;
+                o->evidence.transport = helper_transport(o->helper_status);
+                if (o->helper_status == GPU_HELPER_OK) {
+                    if (gpu_helper_decode(o->mode, o->decision.device, wire.payload, wire.len, &o->result)) {
+                        o->payload = AUTO_PAYLOAD_INVALID;
+                        o->evidence.transport = AUTO_GPU_BAD_REPLY;
+                    } else {
+                        const GpuHelperResult *r = &o->result;
+                        o->payload = AUTO_PAYLOAD_VALID;
+                        o->evidence.device = r->selected;
+                        switch (r->kind) {
+                        case GPU_RESULT_LISTED: o->evidence.q4 = AUTO_Q4_UNPROBED; break;
+                        case GPU_RESULT_NO_DEVICE: o->evidence.q4 = AUTO_Q4_NO_DEVICE; break;
+                        case GPU_RESULT_Q4_OK:
+                            if (r->selected >= 0 && r->selected < r->devices.count &&
+                                gpu_open_identity_valid(r->selected, &r->devices.dev[r->selected]))
+                                o->evidence.q4 = AUTO_Q4_PASSED;
+                            else o->evidence.transport = AUTO_GPU_BAD_REPLY;
+                            break;
+                        default: o->evidence.q4 = AUTO_Q4_FAILED; break;
+                        }
+                    }
+                }
+                double end = now_sec();
+                if (!isfinite(end) || end < start || end >= deadline_s || o->helper_status == GPU_HELPER_TIMEOUT) {
+                    o->deadline_expired = 1;
+                    /* Preserve raw transport, payload and semantic result for diagnosis;
+                       do not replace a known crash/malformed reply by generic timeout. */
+                    if (o->evidence.transport == AUTO_GPU_REPLY) o->evidence.transport = AUTO_GPU_TIMEOUT;
+                }
+                if (isfinite(end) && end >= start) o->hw.st.ms = (end - start) * 1000.0;
+            }
+        }
+    }
+    if (gpu_transport_error(o->evidence.transport)) o->evidence.q4 = AUTO_Q4_FAILED;
+    o->hw.st.q4_state = o->evidence.q4;
+    o->hw.st.gpu_rc = o->result.q4_rc; /* NOT_RUN when no attempted Q4 result */
+    if (o->evidence.q4 == AUTO_Q4_PASSED) {
+        o->hw.st.gpu_gbs = o->result.q4_gbs;
+        compare_sample(cpu, o);
+    }
+    o->decision = auto_gpu_resolve(pins, list_gpus, &o->evidence);
+    if (!o->decision.conflict && (o->decision.allowed & AUTO_GPU_DECODE))
+        publish_target_gpu(o);
+    snprintf(o->diagnostic, sizeof o->diagnostic,
+             "%s; %s; requested_raw=%d, selected_raw=%d, catalog=%d, Q4 rc=%d",
+             o->decision.reason, result_label(o->result.kind), list_gpus ? -1 : pins->device.value, o->result.selected,
+             o->result.devices.count, o->result.q4_rc);
+    if (o->evidence.q4 == AUTO_Q4_FAILED || o->evidence.comparison == AUTO_GPU_CPU_TIMING_FAILED)
+        snprintf(o->hw.st.err, sizeof o->hw.st.err, "%s: %s", o->decision.reason, result_label(o->result.kind));
+    return 0;
+}
+
+void auto_gpu_compare_cpu(const AutoGpuPins *pins, AutoGpuCollection *o, int initialized_threads) {
+    if (!pins || !o || initialized_threads <= 0 || o->decision.conflict ||
+        o->evidence.transport != AUTO_GPU_REPLY || o->evidence.q4 != AUTO_Q4_PASSED) return;
+    size_t one = (size_t)ST_ROWS * qmat_row_bytes(WT_Q4, ST_COLS);
+    if (!one || !have_ram_avail(&o->hw) || o->hw.ram_avail / 16u / one < GPU_HELPER_Q4_MATRICES) {
+        snprintf(o->hw.st.err, sizeof o->hw.st.err, "insufficient or unknown host headroom for matched sample");
+        return;
+    }
+    AutoGpuCpuSample cpu = {AUTO_CPU_MEASURED, GPU_HELPER_Q4_MATRICES, initialized_threads, st_cpu(GPU_HELPER_Q4_MATRICES)};
+    compare_sample(&cpu, o);
+    o->decision = auto_gpu_resolve(pins, 0, &o->evidence);
+    snprintf(o->diagnostic, sizeof o->diagnostic, "%s; selected_raw=%d; Q4 rc=%d", o->decision.reason,
+             o->result.selected, o->result.q4_rc);
+    if (o->evidence.comparison == AUTO_GPU_CPU_TIMING_FAILED)
+        snprintf(o->hw.st.err, sizeof o->hw.st.err, "matched CPU sample unavailable");
+}
+
 enum { TIER_CPU, TIER_IGPU, TIER_SMALL, TIER_MID, TIER_HIGH, TIER_HUGE };
 static int tier_of(const Hardware *h) {
-    if (!h->has_gpu) return TIER_CPU;
+    /* All capacity, model selection and draft recommendations share this admission gate. */
+    if (!h->has_gpu || h->st.q4_state == AUTO_Q4_FAILED) return TIER_CPU;
     double v = gib(h->gpu.vram);
     if (h->gpu.integrated) return TIER_IGPU;
     return v < 6 ? TIER_SMALL : v < 14 ? TIER_MID : v < 22 ? TIER_HIGH : TIER_HUGE;
@@ -166,19 +504,61 @@ static const char *tier_name(int t) {
     return n[t];
 }
 
-static void add(AutoPlan *p, const char *key, const char *val, int is_str, const char *why) {
-    if (p->n >= AUTO_MAX_ITEMS) return;
-    AutoItem *it = &p->item[p->n++];
-    snprintf(it->key, sizeof it->key, "%s", key); snprintf(it->val, sizeof it->val, "%s", val); snprintf(it->why, sizeof it->why, "%s", why);
-    it->is_str = is_str;
+_Static_assert(sizeof(AutoPlan) <= 40 * 1024, "keep stack-allocated AutoPlan within its budget");
+
+/* The first failure invalidates the entire plan; later additions cannot revive a prefix. Keep
+   both counts safe even for legacy readers that only iterate them (write_ini also indexes by n). */
+static void plan_fail(AutoPlan *p, const char *diagnostic) {
+    if (p->error) return;
+    p->error = p->tier = diagnostic;
+    p->n = p->nnotes = 0;
 }
-static void addi(AutoPlan *p, const char *key, int v, const char *why) { char b[24]; snprintf(b, sizeof b, "%d", v); add(p, key, b, 0, why); }
+
+/* Return bytes actually stored, never snprintf's would-have-written length: callers that
+   append with this count always leave a valid buffer and at least one byte for the NUL. */
+static size_t plan_fmt(AutoPlan *p, char *dst, size_t cap, const char *fmt, ...) {
+    if (p->error) { dst[0] = 0; return 0; }
+    va_list ap; va_start(ap, fmt);
+    int n = vsnprintf(dst, cap, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= cap) {
+        dst[0] = 0;
+        plan_fail(p, "incomplete Auto plan: formatted setting or explanation did not fit");
+        return 0;
+    }
+    return (size_t)n;
+}
+
+static void add(AutoPlan *p, const char *key, const char *val, int is_str, const char *why) {
+    if (p->error) return;
+    /* Require registry spelling, so write_ini and auto_apply agree about uniqueness
+       (the CLI accepts aliases, but the planner must not emit them as independent keys). */
+    if (!*key || strspn(key, "abcdefghijklmnopqrstuvwxyz0123456789_") != strlen(key)) {
+        plan_fail(p, "incomplete Auto plan: noncanonical setting key"); return;
+    }
+    for (int i = 0; i < p->n; ++i) if (!strcmp(key, p->item[i].key)) {
+        plan_fail(p, "incomplete Auto plan: duplicate setting key"); return;
+    }
+    if (p->n >= AUTO_MAX_ITEMS) { plan_fail(p, "incomplete Auto plan: item capacity exceeded"); return; }
+    AutoItem *it = &p->item[p->n];
+    size_t k = strlen(key), v = strlen(val), w = strlen(why);
+    if (k >= sizeof it->key || v >= sizeof it->val || w >= sizeof it->why) {
+        plan_fail(p, "incomplete Auto plan: setting key, value or explanation is too long"); return;
+    }
+    memcpy(it->key, key, k + 1); memcpy(it->val, val, v + 1); memcpy(it->why, why, w + 1);
+    it->is_str = is_str; it->origin = AUTO_SRC_RULE;
+    ++p->n;
+}
+static void addi(AutoPlan *p, const char *key, int v, const char *why) { char b[24]; plan_fmt(p, b, sizeof b, "%d", v); add(p, key, b, 0, why); }
 static void addb(AutoPlan *p, const char *key, int v, const char *why) { add(p, key, v ? "on" : "off", 0, why); }
 static void note(AutoPlan *p, const char *fmt, ...) {
-    if (p->nnotes >= 8) return;
+    if (p->error) return;
+    if (p->nnotes >= AUTO_MAX_NOTES) { plan_fail(p, "incomplete Auto plan: note capacity exceeded"); return; }
     va_list ap; va_start(ap, fmt);
-    vsnprintf(p->notes[p->nnotes++], sizeof p->notes[0], fmt, ap);
+    int n = vsnprintf(p->notes[p->nnotes], sizeof p->notes[0], fmt, ap);
     va_end(ap);
+    if (n < 0 || (size_t)n >= sizeof p->notes[0]) { plan_fail(p, "incomplete Auto plan: note did not fit"); return; }
+    ++p->nnotes;
 }
 
 /* Memory accounting. RAM needed = preloaded weights + (built-in GPU: its copy of the weights; its cache is always 0 here) + the Engram
@@ -190,19 +570,15 @@ static void note(AutoPlan *p, const char *fmt, ...) {
 #define CTX_DEFAULT 16384
 #define Q8_KV_RATIO 0.53   /* a q8 row is 34 bytes for every 64 f16 bytes */
 
-/* Bytes of f16 key/value cache per context position, from the file's header. An upper bound: sliding-window layers and layers that
-   share a cache are counted as full. A file with no attention layers gives 0; a file that cannot be read, -1. */
-static double kv_f16_per_pos(const char *path) {
-    FILE *f = path && path[0] ? fopen_utf8(path, "rb") : NULL;
-    if (!f) return -1;
-    VkllmHeader hd; double r = -1;
-    if (fread(&hd, sizeof hd, 1, f) == 1 && (!memcmp(hd.magic, VKLLM_MAGIC, 8) || !memcmp(hd.magic, Q4PC_MAGIC, 8))) {
-        int nl = hd.cfg[C_LAYERS] < 256 ? hd.cfg[C_LAYERS] : 256, n = 0;
-        for (int l = 0; l < nl; l++) if (hd.layer_types[l] == 1 || hd.layer_types[l] == 2) n++;
-        r = (double)n * 2.0 * hd.cfg[C_KV_HEADS] * hd.cfg[C_HEAD_DIM] * 2.0;
-    }
-    fclose(f);
-    return r;
+/* Existing coarse KV estimate from one validated view. Counts every attention
+   layer at nominal geometry/full context; sliding, shared or tensor-specific
+   geometry and other allocations need the later per-model budget. */
+static double kv_f16_per_pos(const ModelMeta *meta) {
+    const VkllmHeader *hd = model_meta_header(meta);
+    int n = 0;
+    for (int l = 0; l < hd->cfg[C_LAYERS]; ++l)
+        n += hd->layer_types[l] == 1 || hd->layer_types[l] == 2;
+    return (double)n * 4.0 * hd->cfg[C_KV_HEADS] * hd->cfg[C_HEAD_DIM];
 }
 
 /* Is the file at path a DFlash / DFlash2 draft (the "DFLASH1" magic, as model.c checks), not a small .vklm draft model? */
@@ -215,42 +591,65 @@ static int is_dflash_draft(const char *path) {
     return ok;
 }
 
-/* Are the model's dense weights 8-bit? Same test as the "weights: ... dense q8" line a run prints: the type of lm_head.weight, or of
-   embed_tokens.weight when the two are tied. Reads the header and the tensor directory only. */
-static int dense_is_q8(const char *path) {
-    FILE *f = path && path[0] ? fopen_utf8(path, "rb") : NULL;
-    if (!f) return 0;
-    VkllmHeader hd; int head = -1, emb = -1;
-    if (fread(&hd, sizeof hd, 1, f) == 1 && (!memcmp(hd.magic, VKLLM_MAGIC, 8) || !memcmp(hd.magic, Q4PC_MAGIC, 8)) && hd.n_tensors < 100000 &&
-        fseek64(f, (long long)hd.dir_offset, SEEK_SET) == 0) {
-        for (uint32_t i = 0; i < hd.n_tensors; i++) {
-            VkllmTensor t;
-            if (fread(&t, sizeof t, 1, f) != 1) break;
-            t.name[sizeof t.name - 1] = 0;
-            if (!strcmp(t.name, "lm_head.weight")) head = (int)t.type;
-            else if (!strcmp(t.name, "embed_tokens.weight")) emb = (int)t.type;
-        }
-    }
-    fclose(f);
-    return (head >= 0 ? head : emb) == WT_Q8;
+/* The loader uses the embedding as lm_head when its distinct matrix is absent. */
+static int dense_is_q8(const ModelMeta *meta) {
+    const VkllmTensor *t = model_meta_find(meta, "lm_head.weight");
+    if (!t) t = model_meta_find(meta, "embed_tokens.weight");
+    return t && t->type == WT_Q8;
 }
 
-typedef struct { double W, E, copy, kv_pos; int preload, eng, gpu_on, q8, ctx, kv_in_ram; } MemPlan;
-static double kv_gb(const MemPlan *m) { return m->kv_in_ram ? m->kv_pos * m->ctx * (m->q8 ? Q8_KV_RATIO : 1.0) / GIB : 0; }
-static double need_gb(const MemPlan *m) { return (m->preload ? m->W : 0) + (m->eng ? m->E : 0) + (m->gpu_on ? m->copy : 0) + kv_gb(m); }
+typedef struct { double W, E, copy, kv_pos, batch_min, kv_copies; int preload, eng, gpu_on, q8, ctx, kv_in_ram; } MemPlan;
+static double kv_gb(const MemPlan *m) { return m->kv_in_ram ? m->kv_pos * m->ctx * m->kv_copies * (m->q8 == 2 ? 0.32 : m->q8 == 1 ? Q8_KV_RATIO : 1.0) / GIB : 0; }
+static double need_gb(const MemPlan *m) { return (m->preload ? m->W : 0) + (m->eng ? m->E : 0) + (m->gpu_on ? m->copy : 0) + kv_gb(m) + m->batch_min; }
 
-void auto_plan(const Hardware *h, const ModelFileInfo *fi0, const char *model_path, const char *draft_path, AutoPlan *p) {
+/* Reserve 4 GiB of total capacity for the OS and leave 10% of observed
+   availability unallocated. Missing metrics never create evidence for optional
+   residency. A bounded fallback only sizes the baseline working context. */
+static double host_room_gib(const Hardware *h) {
+    int t = have_ram_total(h), a = have_ram_avail(h);
+    double total_room = fmax(0.0, gib(h->ram_total) - OS_GB);
+    if (t && a) return fmin(total_room, gib(h->ram_avail) * 0.90);
+    if (a) return gib(h->ram_avail) * 0.5;
+    if (t) return fmin(total_room, fmin(4.0, gib(h->ram_total) * 0.25));
+    return 0.0;
+}
+
+static void plan_from_view(const Hardware *h, const ModelFileInfo *fi0, const ModelMeta *meta,
+                           const char *model_path, const char *draft_path, const AutoInputs *in, AutoPlan *p) {
     memset(p, 0, sizeof *p);
     int t = tier_of(h);
-    p->tier = tier_name(t);
+    const int gpu_failed = h->st.q4_state == AUTO_Q4_FAILED;
+    p->tier = gpu_failed ? "CPU (GPU excluded by Q4 probe)" : tier_name(t);
     int gpu = t != TIER_CPU, igpu = t == TIER_IGPU, known = fi0 != NULL;
-    double ram = gib(h->ram_total), avail = h->ram_avail ? gib(h->ram_avail) : ram * 0.7;
+    double ram = gib(h->ram_total), room = host_room_gib(h);
+    int measured_room = have_ram_total(h) && have_ram_avail(h);
+    int optional_ram = measured_room && room > 0 && meta != NULL;
+    if (!measured_room)
+        note(p, "Host memory %s%s unavailable; %.2f GiB is a conservative fallback budget, not observed headroom. No automatic host preload or cache.",
+             !have_ram_total(h) ? "total" : "", !have_ram_avail(h) ? (!have_ram_total(h) ? " and available" : "available") : "", room);
+    else
+        note(p, "%s host memory: %.2f GiB total, %.2f GiB available; budget %.2f GiB after capacity reserve and availability margin.",
+             h->fake ? "Simulated" : "Reported", ram, gib(h->ram_avail), room);
+    if (!meta) note(p, "%s: KV geometry and resident working set are estimates only; no automatic host preload or Engram cache.",
+                    known ? "Summary only, no validated directory" : "No model supplied; nominal Qwen4 model");
     ModelFileInfo nominal;   /* no model file given: plan for the biggest one, Qwen4-35B-A3B Q4 */
     memset(&nominal, 0, sizeof nominal);
     nominal.family = FAMILY_QWEN4; nominal.experts = 256; nominal.has_mtp = 1;
     nominal.file_bytes = 32700000000ull; nominal.engram_bytes = 11000000000ull; nominal.expert_bytes = 19000000000ull;
     nominal.dense_bytes = nominal.gpu_dense_bytes = 2700000000ull;
     const ModelFileInfo *fi = known ? fi0 : &nominal;
+    if (in && (in->context.value < 1 || in->context.value > INT_MAX - 4096 ||
+               in->kv.value < -1 || in->kv.value > 2 || in->batch.value < 0 ||
+               in->ram_budget < 0 || !isfinite(in->ram_budget) ||
+               (in->admission && in->admission->conflict))) {
+        plan_fail(p, "no Auto plan: invalid context, batch, KV, host budget or GPU intent"); return;
+    }
+    int fixed_ctx = in && in->context.origin >= AUTO_SRC_PROFILE;
+    int fixed_kv = in && in->kv.origin >= AUTO_SRC_PROFILE;
+    int fixed_pre = in && in->preload.origin >= AUTO_SRC_PROFILE;
+    int fixed_eng = in && in->engram.origin >= AUTO_SRC_PROFILE;
+    int fixed_gpu = in && ((in->layers.origin >= AUTO_SRC_PROFILE && in->layers.value != 0) ||
+                           (in->prefill.origin >= AUTO_SRC_PROFILE && in->prefill.value));
     int moe = fi->experts > 0;
     int is_q4 = fi->family == FAMILY_QWEN4;
 
@@ -261,7 +660,7 @@ void auto_plan(const Hardware *h, const ModelFileInfo *fi0, const char *model_pa
         usable = gib(h->gpu.vram) * 0.85;
         if (h->gpu.budget && gib(h->gpu.budget) - 0.375 < usable) usable = gib(h->gpu.budget) - 0.375;
         dense_fits = gib(moe ? fi->gpu_dense_bytes : fi->dense_bytes) * 1.08 + 1.0 <= usable;
-        experts_fit = known ? gib(fi->gpu_dense_bytes) * 1.08 + 1.0 + gib(fi->expert_bytes) * 1.03 <= usable : t >= TIER_HIGH;
+        experts_fit = meta && fi->expert_bytes && gib(fi->gpu_dense_bytes) * 1.08 + 1.0 + gib(fi->expert_bytes) * 1.03 <= usable;
     }
 
     /* memory plan: the wishes first, then what has to go */
@@ -269,71 +668,102 @@ void auto_plan(const Hardware *h, const ModelFileInfo *fi0, const char *model_pa
     m.W = gib(fi->file_bytes > fi->engram_bytes ? fi->file_bytes - fi->engram_bytes : fi->file_bytes);
     m.E = gib(fi->engram_bytes);
     m.copy = igpu ? gib(moe ? fi->gpu_dense_bytes : fi->dense_bytes) * 1.08 : 0;
-    double kvp = known ? kv_f16_per_pos(model_path) : -1;
+    if (in && in->ram_budget > 0) m.W = fmin(m.W, in->ram_budget);
+    int slots = in && in->server_snapshots ? in->slots.value : 1;
+    slots = slots < 1 ? 1 : slots > 16 ? 16 : slots;
+    /* Snapshots coexist with the live state. Charge full host KV for each saved
+       conversation; hybrid and non-attention state still require a peak forecast. */
+    m.kv_copies = slots > 1 ? slots + 1 : 1;
+    int batch = in ? in->batch.value : 128;
+    if (batch < SPEC_MAX + 1) batch = SPEC_MAX + 1;
+    if (moe && gpu && batch < 512) batch = 512; /* conservative GPU grouped scratch */
+    m.batch_min = fi->hidden > 0 ? (double)batch * fi->hidden * sizeof(float) / GIB : 0;
+    double kvp = meta ? kv_f16_per_pos(meta) : -1;
     m.kv_pos = kvp >= 0 ? kvp : 20480;
-    m.preload = 1; m.eng = fi->engram_bytes > 0 || !known; m.q8 = 0; m.ctx = CTX_DEFAULT;
-    m.kv_in_ram = !(gpu && !igpu && dense_fits);   /* the key/value cache of layers on a graphics card is in its memory */
+    m.preload = optional_ram; m.eng = optional_ram && fi->engram_bytes > 0; m.q8 = 0; m.ctx = CTX_DEFAULT;
+    if (fixed_pre) m.preload = !!in->preload.value;
+    if (fixed_eng) m.eng = !!in->engram.value && fi->engram_bytes > 0;
+    if (in) { m.ctx = in->context.value; m.q8 = in->kv.value > 0 ? in->kv.value : 0; }
+    /* A partial decode or prompt-only route leaves live CPU state. Do not
+       grant any VRAM discount to pinned constraints without a per-layer fit. */
+    m.kv_in_ram = in ? 1 : !(gpu && !igpu && dense_fits);   /* the key/value cache of layers on a graphics card is in its memory */
     /* a built-in GPU without matrix units (no cooperative matrix: older Intel and AMD parts) is a guess, not a measurement: it
        is taken to be no faster than the CPU, and its weight copy would take shared RAM. Newer ones help the prompt (compute bound). */
     /* ... unless the self-test ran (auto_selftest): then it is measured, and the GPU is taken when it reads the weights clearly faster */
-    int st_decides = igpu && !h->gpu.coop && h->st.ran;
-    double st_ratio = h->st.ran && h->st.cpu_gbs > 0 ? h->st.gpu_gbs / h->st.cpu_gbs : 0;
-    m.gpu_on = igpu && (h->gpu.coop || (st_decides && st_ratio > ST_WIN));
-    double room = ram > 0 ? (ram - OS_GB < avail ? ram - OS_GB : avail) : 1e9;
+    int compared = !gpu_failed && h->st.ran && isfinite(h->st.cpu_gbs) && h->st.cpu_gbs > 0 &&
+                   isfinite(h->st.gpu_gbs) && h->st.gpu_gbs > 0;
+    int st_decides = igpu && !h->gpu.coop && compared;
+    double st_ratio = compared ? h->st.gpu_gbs / h->st.cpu_gbs : 0;
+    m.gpu_on = measured_room && room > 0 && igpu && (h->gpu.coop || (st_decides && st_ratio > ST_WIN));
+    if (in && igpu && fixed_gpu) m.gpu_on = 1;
+    if (in && igpu && in->layers.origin >= AUTO_SRC_PROFILE && !in->layers.value &&
+        !(in->prefill.origin >= AUTO_SRC_PROFILE && in->prefill.value)) m.gpu_on = 0;
     int shed_eng = 0, shed_gpu = 0, shed_kv = 0, shed_ctx = 0, shed_pre = 0;
     while (need_gb(&m) > room) {
-        if (m.eng) { m.eng = 0; shed_eng = 1; }
-        else if (m.gpu_on) { m.gpu_on = 0; shed_gpu = 1; }
-        else if (!m.q8 && kv_gb(&m) > 0.2) { m.q8 = 1; shed_kv = 1; }
-        else if (m.ctx > 4096) { m.ctx = m.ctx > 8192 ? 8192 : 4096; shed_ctx = 1; }
-        else if (m.preload) { m.preload = 0; shed_pre = 1; }
+        if (m.eng && !fixed_eng) { m.eng = 0; shed_eng = 1; }
+        else if (m.gpu_on && !fixed_gpu) { m.gpu_on = 0; shed_gpu = 1; }
+        else if (!fixed_kv && !m.q8 && kv_gb(&m) > 0.2) { m.q8 = 1; shed_kv = 1; }
+        else if (!fixed_ctx && m.ctx > 4096) { m.ctx = m.ctx > 8192 ? 8192 : 4096; shed_ctx = 1; }
+        else if (m.preload && !fixed_pre) { m.preload = 0; shed_pre = 1; }
         else break;
     }
     if (shed_pre) {   /* the weights were what did not fit: a smaller key/value cache or context would not have helped, so give them back */
-        m.q8 = 0; m.ctx = CTX_DEFAULT; shed_kv = shed_ctx = 0;
+        m.q8 = fixed_kv && in->kv.value > 0 ? in->kv.value : 0;
+        m.ctx = in ? in->context.value : CTX_DEFAULT; shed_kv = shed_ctx = 0;
         while (need_gb(&m) > room) {
-            if (!m.q8 && kv_gb(&m) > 0.2) { m.q8 = 1; shed_kv = 1; }
-            else if (m.ctx > 4096) { m.ctx = m.ctx > 8192 ? 8192 : 4096; shed_ctx = 1; }
+            if (!fixed_kv && !m.q8 && kv_gb(&m) > 0.2) { m.q8 = 1; shed_kv = 1; }
+            else if (!fixed_ctx && m.ctx > 4096) { m.ctx = m.ctx > 8192 ? 8192 : 4096; shed_ctx = 1; }
             else break;
         }
     }
+    if (in && meta && measured_room && need_gb(&m) > room) {
+        plan_fail(p, "no Auto plan: selected constraints exceed the conservative host memory budget"); return;
+    }
+    if (in) note(p, "Constraints: %d context, %d active slot(s), batch %d (budgeted rows %d), KV %s; batch workspace lower bound %.3f GiB. No peak fit guarantee.",
+                 m.ctx, slots, in->batch.value, batch, m.q8 == 2 ? "q4" : m.q8 ? "q8" : "f16 budget", m.batch_min);
     int gpu_used = gpu && (!igpu || m.gpu_on);
     char why[240];
 
     /* GPU layers and experts */
-    if (!gpu) addi(p, "gpu_layers", 0, "no usable GPU");
+    if (!gpu) addi(p, "gpu_layers", 0, gpu_failed ? "failed GPU Q4 probe: plan using CPU and system RAM only" : "no usable GPU");
     else if (!igpu) addi(p, "gpu_layers", -1, "as many layers as fit in VRAM");
     else if (m.gpu_on && st_decides) {
-        snprintf(why, sizeof why, "built-in GPU without matrix units, measured: it reads weights at %.1f GB/s, the CPU at %.1f GB/s (%.2fx); its %.1f GB weight copy fits in the shared RAM", h->st.gpu_gbs, h->st.cpu_gbs, st_ratio, m.copy);
+        plan_fmt(p, why, sizeof why, "built-in GPU without matrix units, measured: it reads weights at %.1f GB/s, the CPU at %.1f GB/s (%.2fx); its %.1f GB weight copy fits in the shared RAM", h->st.gpu_gbs, h->st.cpu_gbs, st_ratio, m.copy);
         addi(p, "gpu_layers", -1, why);
     } else if (m.gpu_on) {
-        snprintf(why, sizeof why, "built-in GPU with matrix units: its %.1f GB weight copy fits in the shared RAM; decode is no faster (same RAM bandwidth), prompts gain", m.copy);
+        plan_fmt(p, why, sizeof why, "built-in GPU with matrix units: its %.1f GB weight copy fits in the shared RAM; decode is no faster (same RAM bandwidth), prompts gain", m.copy);
         addi(p, "gpu_layers", -1, why);
     } else if (!h->gpu.coop && !shed_gpu && st_decides) {
-        snprintf(why, sizeof why, "built-in GPU without matrix units, measured: it reads weights at %.1f GB/s, the CPU at %.1f GB/s (%.2fx, it needs over %.1fx); a %.1f GB weight copy would also take shared RAM", h->st.gpu_gbs, h->st.cpu_gbs, st_ratio, ST_WIN, m.copy);
+        plan_fmt(p, why, sizeof why, "built-in GPU without matrix units, measured: it reads weights at %.1f GB/s, the CPU at %.1f GB/s (%.2fx, it needs over %.1fx); a %.1f GB weight copy would also take shared RAM", h->st.gpu_gbs, h->st.cpu_gbs, st_ratio, ST_WIN, m.copy);
         addi(p, "gpu_layers", 0, why);
     } else if (!h->gpu.coop && !shed_gpu) {
-        snprintf(why, sizeof why, "built-in GPU without matrix units: guessed no faster than the CPU, and a %.1f GB weight copy would take shared RAM", m.copy);
+        plan_fmt(p, why, sizeof why, "built-in GPU without matrix units: guessed no faster than the CPU, and a %.1f GB weight copy would take shared RAM", m.copy);
         addi(p, "gpu_layers", 0, why);
     } else {
-        snprintf(why, sizeof why, "RAM is short: the built-in GPU's %.1f GB weight copy (shared RAM) would not fit", m.copy);
+        plan_fmt(p, why, sizeof why, "RAM is short: the built-in GPU's %.1f GB weight copy (shared RAM) would not fit", m.copy);
         addi(p, "gpu_layers", 0, why);
     }
-    /* With the layers staying on the CPU (gpu_layers = 0 above), the built-in GPU's compute units can still prefill: prompt
-       chunks (16+ tokens) are compute-bound on the CPU, while decode is RAM-bound and stays there (gpu_prefill_only). */
-    if (igpu && !m.gpu_on && !shed_gpu && !h->gpu.coop)
-        addb(p, "gpu_prefill_only", 1, "prompt chunks are compute-bound on the CPU; the built-in GPU prefills them, decode stays on the CPU");
+    /* A one-token Q4 dispatch neither proves prompt kernels correct nor measures their speed. */
+    if (gpu_failed) addb(p, "gpu_prefill_only", 0, "failed GPU candidate cannot prefill");
+    else if (igpu && !m.gpu_on && !shed_gpu && !h->gpu.coop)
+        addb(p, "gpu_prefill_only", 0, "prefill-only is not auto-enabled without independent prompt-kernel validation");
     else if (igpu && m.gpu_on)
         addb(p, "gpu_prefill_only", 0, "every layer already runs on the built-in GPU (gpu_layers = -1)");
-    if (h->st.ran) note(p, "self-test: GPU %.1f GB/s, CPU %.1f GB/s -> %s (%.0f ms%s)", h->st.gpu_gbs, h->st.cpu_gbs, st_ratio > ST_WIN ? "GPU" : "CPU", h->st.ms,
-                        st_decides ? "" : "; shown only, this GPU's plan does not use it");
-    else if (h->st.err[0]) note(p, "self-test could not run (%s): the guess stays", h->st.err);
+    if (gpu_failed) note(p, "Q4 GPU probe failed (code %d: %s); no automatic GPU decode, prefill or draft", h->st.gpu_rc, h->st.err);
+    else if (compared) note(p, "Q4 decode probe passed: GPU %.1f GB/s, CPU %.1f GB/s (%s the %.1fx decode threshold; %.0f ms%s); prefill not measured",
+                           h->st.gpu_gbs, h->st.cpu_gbs, st_ratio > ST_WIN ? "above" : "at or below", ST_WIN, h->st.ms,
+                           st_decides ? "" : "; comparison not used for this GPU class");
+    else if (h->st.q4_state == AUTO_Q4_PASSED)
+        note(p, "Q4 GPU probe passed (%.1f GB/s); CPU comparison unavailable (%s); no measured CPU/GPU ratio", h->st.gpu_gbs, *h->st.err ? h->st.err : "not measured");
+    else if (h->fake) note(p, "synthetic hardware: no GPU discovery or Q4 measurement");
+    else if (h->st.q4_state == AUTO_Q4_DISABLED) note(p, "Q4 probe disabled by VKLLM_AUTO_SELFTEST; GPU policy is unmeasured");
+    else if (h->has_gpu) note(p, "Q4 probe not attempted; GPU policy is unmeasured");
     if (moe && gpu_used) {
         if (igpu) {
             addi(p, "gpu_experts", 0, "the experts stay in RAM for the CPU: a copy in the built-in GPU's memory is the same RAM twice");
             addi(p, "gpu_expert_cache", 0, "a cache in shared memory would only take RAM from the weights and the file cache");
         } else {
-            if (experts_fit) addi(p, "gpu_experts", 99, "all experts fit in VRAM: no CPU round trips");
+            if (experts_fit) addi(p, "gpu_experts", 99, "estimated dense and expert bytes within VRAM planning allowance (not a peak guarantee)");
             else if (t == TIER_SMALL) addi(p, "gpu_experts", 0, "VRAM is small: dense part + a hot-expert cache, the rest of the experts on the CPU");
             else addi(p, "gpu_experts", -1, "automatic: the hot-expert cache takes the free VRAM");
             addi(p, "gpu_expert_cache", -1, "automatic: up to 60% of the card");
@@ -342,48 +772,55 @@ void auto_plan(const Hardware *h, const ModelFileInfo *fi0, const char *model_pa
 
     /* system RAM */
     addb(p, "mtp", 1, known && !fi->has_mtp ? "this file has no draft layer (nothing to turn on)" : "the model's own draft layer writes faster");
-    if (moe && is_q4 && gpu && !igpu && fi->has_mtp && !auto_wants_draft(h))
-        addi(p, "draft_tokens", 4, "4 was the fastest with Qwen4-35B on an RTX 4060 (tuned by hand); not measured on other cards");
+    double partial_preload = 0;
     if (m.preload) {
-        snprintf(why, sizeof why, "the %.1f GB of weights fit in RAM with the rest (see the memory line): read them at start", m.W);
+        plan_fmt(p, why, sizeof why, "estimated %.1f GiB of weights within the modeled host budget: read them at start (not a residency guarantee)", m.W);
         addb(p, "preload", 1, why);
     } else if (shed_pre) {   /* the RAM tier: preload what fits instead of leaving everything to the page cache */
-        double wspace = room - ((m.eng ? m.E : 0) + (m.gpu_on ? m.copy : 0) + kv_gb(&m));
-        if (fi && wspace >= gib(fi->dense_bytes)) {
-            snprintf(why, sizeof why, "RAM is short: preload what fits (ram_budget %.1f GB): the dense weights and a tier of experts in RAM, the rest of the experts read from the SSD on demand", wspace);
+        double wspace = room - ((m.eng ? m.E : 0) + (m.gpu_on ? m.copy : 0) + kv_gb(&m) + m.batch_min);
+        /* ram_budget=0 means automatic/unbounded by this recommendation. Round
+           DOWN to its emitted precision and never round a positive cap to zero. */
+        wspace = floor(wspace * 10.0) / 10.0;
+        if ((!in || in->budget_origin < AUTO_SRC_PROFILE) && optional_ram && wspace > 0 && fi->dense_bytes && wspace >= gib(fi->dense_bytes)) {
+            plan_fmt(p, why, sizeof why, "RAM is short: preload what fits (ram_budget %.1f GB): the dense weights and a tier of experts in RAM, the rest of the experts read from the SSD on demand", wspace);
             addb(p, "preload", 1, why);
-            char b[64]; snprintf(b, sizeof b, "%.1f", wspace);
+            partial_preload = wspace;
+            char b[64]; plan_fmt(p, b, sizeof b, "%.1f", wspace);
             add(p, "ram_budget", b, 0, why);
         } else {
-            snprintf(why, sizeof why, "the %.1f GB of weights do not fit in the %.1f GB of RAM left after the OS: read on demand (memory-mapped)", m.W, room);
+            plan_fmt(p, why, sizeof why, "the %.1f GB of weights do not fit in the %.1f GB of RAM left after the OS: read on demand (memory-mapped)", m.W, room);
             addb(p, "preload", 0, why);
         }
+    } else {
+        addb(p, "preload", 0, "no positive, supported host budget for automatic preload; leave weights demand-mapped");
     }
     if (m.eng) {
-        snprintf(why, sizeof why, "enough RAM to keep the %.0f GB Engram table in the OS file cache", m.E);
+        plan_fmt(p, why, sizeof why, "enough RAM to keep the %.0f GB Engram table in the OS file cache", m.E);
         addb(p, "engram_cache", 1, why);
     } else if (fi->engram_bytes > 0 || !known) {
-        snprintf(why, sizeof why, "RAM is short: the %.0f GB Engram table is read from the SSD (a few rows per word)", m.E);
+        plan_fmt(p, why, sizeof why, "RAM is short: the %.0f GB Engram table is read from the SSD (a few rows per word)", m.E);
         addb(p, "engram_cache", 0, why);
     }
-    if (m.q8) { snprintf(why, sizeof why, "RAM is short: half-size key/value cache (f16 would take %.1f GB)", m.kv_pos * m.ctx / GIB); add(p, "kv_type", "q8", 0, why); }
-    if (m.ctx != CTX_DEFAULT) { snprintf(why, sizeof why, "RAM is short: a shorter conversation limit (default %d)", CTX_DEFAULT); addi(p, "context", m.ctx, why); }
+    if (m.q8 && !fixed_kv) { plan_fmt(p, why, sizeof why, "RAM is short: half-size key/value cache (f16 would take %.1f GB)", m.kv_pos * m.ctx / GIB); add(p, "kv_type", "q8", 0, why); }
+    if (!fixed_ctx && m.ctx != CTX_DEFAULT) { plan_fmt(p, why, sizeof why, "RAM is short: a shorter conversation limit (default %d)", CTX_DEFAULT); addi(p, "context", m.ctx, why); }
     {   /* the sum, so that every choice above can be checked by hand */
-        char b[300]; int n = 0;
-        n += snprintf(b + n, sizeof b - n, "RAM plan: %s%.1f GB weights", m.preload ? "" : "(on demand, not counted) ", m.W);
-        if (m.eng) n += snprintf(b + n, sizeof b - n, " + %.1f Engram", m.E);
-        if (m.gpu_on) n += snprintf(b + n, sizeof b - n, " + %.1f built-in GPU copy", m.copy);
-        n += snprintf(b + n, sizeof b - n, " + %.1f key/value cache (%d tokens%s) + %.0f OS = %.1f of %.1f GB usable",
-                      kv_gb(&m), m.ctx, m.q8 ? ", q8" : "", OS_GB, (m.preload ? m.W : 0) + (m.eng ? m.E : 0) + (m.gpu_on ? m.copy : 0) + kv_gb(&m) + OS_GB, room + OS_GB);
-        (void)n;
+        char b[300]; size_t n = 0;
+        n += plan_fmt(p, b + n, sizeof b - n, "RAM estimate: %.1f GiB for preloading (%.1f GiB eligible weights)",
+                      m.preload ? m.W : partial_preload, m.W);
+        if (m.eng) n += plan_fmt(p, b + n, sizeof b - n, " + %.1f Engram", m.E);
+        if (m.gpu_on) n += plan_fmt(p, b + n, sizeof b - n, " + %.1f built-in GPU copy", m.copy);
+        n += plan_fmt(p, b + n, sizeof b - n, " + %.2f KV (%d tokens%s); %.2f GiB host budget. Not a peak or fit guarantee.",
+                      kv_gb(&m), m.ctx, m.q8 == 2 ? ", q4" : m.q8 ? ", q8" : "", room);
         note(p, "%s", b);
+        if (need_gb(&m) > room)
+            note(p, "Even the minimum modeled working set exceeds the host budget. Demand mapping is not a fit guarantee; review model and context or available RAM.");
         if (shed_eng || shed_gpu || shed_kv || shed_ctx || shed_pre) {
-            char l[160] = ""; int k = 0;
-            if (shed_eng) k += snprintf(l + k, sizeof l - k, "%sEngram cache", k ? ", " : "");
-            if (shed_gpu) k += snprintf(l + k, sizeof l - k, "%sbuilt-in GPU copy", k ? ", " : "");
-            if (shed_kv) k += snprintf(l + k, sizeof l - k, "%sf16 key/value cache", k ? ", " : "");
-            if (shed_ctx) k += snprintf(l + k, sizeof l - k, "%sshorter context", k ? ", " : "");
-            if (shed_pre) k += snprintf(l + k, sizeof l - k, "%spreload", k ? ", " : "");
+            char l[160] = ""; size_t k = 0;
+            if (shed_eng) k += plan_fmt(p, l + k, sizeof l - k, "%sEngram cache", k ? ", " : "");
+            if (shed_gpu) k += plan_fmt(p, l + k, sizeof l - k, "%sbuilt-in GPU copy", k ? ", " : "");
+            if (shed_kv) k += plan_fmt(p, l + k, sizeof l - k, "%sf16 key/value cache", k ? ", " : "");
+            if (shed_ctx) k += plan_fmt(p, l + k, sizeof l - k, "%sshorter context", k ? ", " : "");
+            if (shed_pre) k += plan_fmt(p, l + k, sizeof l - k, "%spreload", k ? ", " : "");
             note(p, "It did not all fit, so these went off, in this order: %s", l);
         }
     }
@@ -393,20 +830,27 @@ void auto_plan(const Hardware *h, const ModelFileInfo *fi0, const char *model_pa
         char dm[1100] = "";
         if (model_path && model_path[0]) {
             const char *sl = strrchr(model_path, '/'), *bs = strrchr(model_path, '\\');
-            if (bs > sl) sl = bs;
-            snprintf(dm, sizeof dm, "%.*sQwen4-35B-A3B.dflash2", sl ? (int)(sl - model_path + 1) : 0, model_path);
+            if (bs && (!sl || bs > sl)) sl = bs;
+            static const char name[] = "Qwen4-35B-A3B.dflash2";
+            size_t dir = sl ? (size_t)(sl - model_path) + 1 : 0;
+            if (dir > sizeof dm - sizeof name) {
+                plan_fail(p, "incomplete Auto plan: draft path is too long");
+                return;
+            }
+            memcpy(dm, model_path, dir); memcpy(dm + dir, name, sizeof name);
             if (!file_size_utf8(dm)) dm[0] = 0;
         }
         if (dm[0]) add(p, "draft_model", dm, 1, "DFlash2 drafts several words per step (this GPU has the speed to check them)");
         else note(p, "DFlash2 draft model (faster writing on this class of GPU): vkllm --pull %s --auto  fetches Qwen4-35B-A3B.dflash2 and sets draft_model", "Topurrra/Qwen4-35B-A3B-VKLM");
-    } else if (t == TIER_MID && is_q4) add(p, "draft_model", "", 1, "no draft model: on a smaller GPU the MTP draft layer is the better choice");
-    if (gpu && !igpu) addi(p, "draft_gpu_layers", -1, "a draft model goes in GPU memory when it fits after the model's layers (else it runs on the CPU)");
+    } else if (!h->forbid_auto_draft && t == TIER_MID && is_q4) add(p, "draft_model", "", 1, "no draft model: on a smaller GPU the MTP draft layer is the better choice");
+    if (gpu_failed) addi(p, "draft_gpu_layers", 0, "failed GPU candidate cannot offload a draft model");
+    else if (gpu && !igpu) addi(p, "draft_gpu_layers", -1, "a draft model goes in GPU memory when it fits after the model's layers (else it runs on the CPU)");
 
     /* everything on the CPU: two things that cost speed there (notes only: the user's settings are not changed) */
     if (!gpu_used) {
         if (is_dflash_draft(draft_path))
             note(p, "A DFlash draft is set (draft_model). On this PC it runs on the CPU, and in our test on a 4-core laptop it was slower than the built-in draft layer (4-bit Qwen3.5-4B: 8-9 against 10-11 words a second). To turn it off, comment out draft_model.");
-        if (known && !moe && dense_is_q8(model_path)) {
+        if (meta && !moe && dense_is_q8(meta)) {
             int is4b = fi->hidden == 2560 && fi->layers == 32 && fi->has_mtp;   /* Qwen3.5-4B */
             note(p, "This file has 8-bit weights. A 4-bit file reads about half as much per word, and the CPU is limited by what it reads. On our laptop, 8-bit + DFlash gave 4.7-5.8 words a second and 4-bit + built-in draft 10-11, but both were changed together.%s",
                  is4b ? " A 4-bit Qwen3.5-4B: Topurrra/Qwen3.5-4B-VKLM." : "");
@@ -417,43 +861,98 @@ void auto_plan(const Hardware *h, const ModelFileInfo *fi0, const char *model_pa
         note(p, "The %.0f GB of RAM is small for a 27-33 GB model: it would be read from the SSD all the time. Qwen3.5-4B (3.1 GB) runs well here.", ram);
 }
 
+void auto_plan_effective(const Hardware *h, const ModelMeta *meta, const char *model_path,
+                         const char *draft_path, const AutoInputs *in, AutoPlan *p) {
+    if (!meta && (!model_path || !*model_path)) {
+        plan_from_view(h, NULL, NULL, NULL, draft_path, in, p); return;
+    }
+    if (!meta || !model_meta_info(meta) || !model_meta_find(meta, "embed_tokens.weight")) {
+        memset(p, 0, sizeof *p);
+        plan_fail(p, "no Auto plan: missing validated model metadata or required embedding descriptor");
+        return;
+    }
+    plan_from_view(h, model_meta_info(meta), meta, model_path, draft_path, in, p);
+}
+
+void auto_plan_meta(const Hardware *h, const ModelMeta *meta, const char *model_path,
+                    const char *draft_path, AutoPlan *p) {
+    if (!meta) { memset(p, 0, sizeof *p); plan_fail(p, "no Auto plan: missing validated metadata"); return; }
+    auto_plan_effective(h, meta, model_path, draft_path, NULL, p);
+}
+
+void auto_plan(const Hardware *h, const ModelFileInfo *fi, const char *model_path,
+               const char *draft_path, AutoPlan *p) {
+    if (!model_path || !*model_path) {
+        plan_from_view(h, fi, NULL, NULL, draft_path, NULL, p);  /* no local model was supplied */
+        return;
+    }
+    ModelMeta *meta = NULL;
+    ModelMetaStatus rc = model_meta_open(model_path, &meta, NULL, 0);
+    if (rc != MODEL_META_OK) {
+        memset(p, 0, sizeof *p);
+        const char *msg = rc == MODEL_META_ABSENT ? "no Auto plan: supplied model file not found" :
+                          rc == MODEL_META_UNSUPPORTED ? "no Auto plan: unsupported model metadata" :
+                          rc == MODEL_META_MALFORMED ? "no Auto plan: malformed or incomplete model metadata" :
+                          rc == MODEL_META_NOMEM ? "no Auto plan: model directory allocation failed" :
+                          "no Auto plan: cannot read supplied model directory";
+        plan_fail(p, msg); return;
+    }
+    auto_plan_meta(h, meta, model_path, draft_path, p);
+    model_meta_free(meta);
+}
+
+const char *auto_origin_name(AutoOrigin origin) {
+    switch (origin) {
+        case AUTO_SRC_CLI: return "CLI pin";
+        case AUTO_SRC_INI: return "manual INI pin";
+        case AUTO_SRC_PROFILE: return "compatible profile";
+        case AUTO_SRC_RULE: return "hardware rule";
+        case AUTO_SRC_SAVED: return "saved generated value";
+        default: return "built-in default";
+    }
+}
 void auto_print_plan(const AutoPlan *p, FILE *f, const char *ind) {
+    if (p->error) { fprintf(f, "%s%s; no recommendations were retained\n", ind, p->error); return; }
     for (int i = 0; i < p->n; i++) {
         const AutoItem *it = &p->item[i];
-        fprintf(f, "%s%-17s = %-9s # %s\n", ind, it->key, it->is_str ? (it->val[0] ? "(file)" : "(none)") : it->val, it->why);
-        if (it->is_str && it->val[0]) fprintf(f, "%s%-17s   %s\n", ind, "", it->val);
+        fprintf(f, "%s%-17s = %s%s%s  [%s] %s\n", ind, it->key, it->is_str ? "\"" : "",
+                it->val, it->is_str ? "\"" : "", auto_origin_name(it->origin), it->why);
     }
     for (int i = 0; i < p->nnotes; i++) fprintf(f, "%s* %s\n", ind, p->notes[i]);
 }
 
-int auto_wants_draft(const Hardware *h) { return tier_of(h) >= TIER_HIGH; }
+int auto_wants_draft(const Hardware *h) { return !h->forbid_auto_draft && tier_of(h) >= TIER_HIGH; }
 
 void auto_print_models(const Hardware *h, FILE *f) {
     int t = tier_of(h);
     double ram = gib(h->ram_total);
     const char *r4 = "Topurrra/Qwen4-35B-A3B-VKLM", *r35 = "Topurrra/Qwen3.5-4B-VKLM";
     fprintf(f, "Models for this PC (vkllm --pull REPO[:FILE] --auto downloads and runs one):\n");
-    if (ram > 0 && ram < 24) {
+    if (!have_ram_total(h) || !have_ram_avail(h) || host_room_gib(h) <= 0) {
+        fprintf(f, "  Host headroom unavailable or zero: no model fit established. Inspect local metadata and available RAM before selecting.\n");
+        return;
+    }
+    if (ram < 24) {
         fprintf(f, "  1. Qwen3.5-4B Q4 (3.1 GB)       --pull %s\n", r35);
         fprintf(f, "     (the Qwen4-35B-A3B files are 27-33 GB: too big for %.0f GB of RAM)\n", ram);
         return;
     }
     switch (t) {
     case TIER_CPU: case TIER_IGPU: case TIER_SMALL:
-        fprintf(f, "  1. Qwen3.5-4B Q4 (3.1 GB)       --pull %s%s\n", r35, t == TIER_SMALL ? "   (fits the GPU entirely)" : "");
+        fprintf(f, "  1. Qwen3.5-4B Q4 (3.1 GB)       --pull %s%s\n", r35, t == TIER_SMALL ? "   (check actual GPU budget)" : "");
         if (ram >= 32) fprintf(f, "  2. Qwen4-35B-A3B Q4 (33 GB)     --pull %s:Qwen4-35B-A3B-Heretic-Q4.vklm   (gpu_experts = 0; slower, needs the RAM)\n", r4);
         break;
     case TIER_MID:
         if (ram >= 32) fprintf(f, "  1. Qwen4-35B-A3B Q4 (33 GB)     --pull %s:Qwen4-35B-A3B-Heretic-Q4.vklm   (hot-expert cache%s)\n", r4, ram >= 60 ? ", Engram in RAM" : "");
-        fprintf(f, "  %d. Qwen3.5-4B Q4 (3.1 GB)       --pull %s   (fastest; fits the GPU entirely)\n", ram >= 32 ? 2 : 1, r35);
+        fprintf(f, "  %d. Qwen3.5-4B Q4 (3.1 GB)       --pull %s   (smaller GPU candidate; verify budget)\n", ram >= 32 ? 2 : 1, r35);
         if (ram >= 32) fprintf(f, "  3. Qwen4-35B-A3B Q3 (29 GB)     --pull %s:Qwen4-35B-A3B-Heretic-Q3.vklm   (smaller, perplexity +3%%)\n", r4);
         break;
     case TIER_HIGH:
-        fprintf(f, "  1. Qwen4-35B-A3B IQ2mix (27 GB) --pull %s:Qwen4-35B-A3B-Heretic-IQ2mix.vklm --auto   (all experts in VRAM, + DFlash2)\n", r4);
+        fprintf(f, "  1. Qwen4-35B-A3B IQ2mix (27 GB) --pull %s:Qwen4-35B-A3B-Heretic-IQ2mix.vklm --auto   (check expert fit%s)\n", r4, auto_wants_draft(h) ? ", DFlash2 candidate" : "");
         fprintf(f, "  2. Qwen4-35B-A3B Q4 (33 GB)     --pull %s:Qwen4-35B-A3B-Heretic-Q4.vklm --auto   (hot-expert cache, best quality)\n", r4);
         break;
     default:
-        fprintf(f, "  1. Qwen4-35B-A3B Q4 (33 GB)     --pull %s:Qwen4-35B-A3B-Heretic-Q4.vklm --auto   (all experts in VRAM, + DFlash2)\n", r4);
+        fprintf(f, "  1. Qwen4-35B-A3B Q4 (33 GB)     --pull %s:Qwen4-35B-A3B-Heretic-Q4.vklm --auto   (check expert fit%s)\n", r4, auto_wants_draft(h) ? ", DFlash2 candidate" : "");
         break;
     }
     fprintf(f, "  decisions (JEV): JEV-9B Q4 (5.1 GB)  --pull Topurrra/JEV-9B-VKLM --serve\n");
@@ -476,4 +975,271 @@ int auto_pick_variant(const Hardware *h, const char *const *names, int n) {
             }
         }
     return 0;
+}
+
+/* Opt-in, bounded synthetic calibration. Never load a model, enter Vulkan,
+   download anything or turn this slice of CPU throughput into model tok/s. */
+#include <time.h>
+#include <errno.h>
+#include <inttypes.h>
+#define CAL_TEXT_MAX 8192
+#define CAL_MAX_RATE UINT64_C(100000000000000)
+#define CAL_COLS 512
+#define CAL_BATCH_ROWS 512
+#define CAL_DECODE_ROWS 8192
+static const char *const profile_names[]={"balanced","speed","battery","quality"};
+const char *auto_profile_name(AutoProfile p) {return (unsigned)p<4?profile_names[p]:"invalid";}
+int auto_profile_parse(const char *s,AutoProfile *p) {
+    for(int i=0;i<4;++i) if(!strcmp(s,profile_names[i])) {*p=(AutoProfile)i;return 0;}
+    return -1;
+}
+const char *auto_cal_status(AutoCalStatus s) {
+    static const char *const names[]={"matched","missing; hardware rules","stale or incompatible; hardware rules",
+                                     "invalid; hardware rules","unavailable; hardware rules"};
+    return (unsigned)s<5?names[s]:"unknown";
+}
+static uint64_t cal_hash(uint64_t h,const void *data,size_t n) {
+    const unsigned char *p=data; while(n--) {h^=*p++;h*=UINT64_C(1099511628211);}return h;
+}
+static uint64_t cal_key(const AutoGpuCollection *g,AutoProfile profile) {
+    const Hardware *h=&g->hw;
+    if(h->fake || h->cores<=0 || h->threads<=0 || !h->isa || !h->ram_total_valid) return 0;
+    const char rev[]="vkllm.cal/1 cpuq4-512-8192-512-raw64 v1 " __DATE__ " " __TIME__;
+    uint64_t x=cal_hash(UINT64_C(14695981039346656037),rev,sizeof rev);
+    x=cal_hash(x,h->cpu,strlen(h->cpu));x=cal_hash(x,h->isa,strlen(h->isa));
+    const uint64_t scope[]={h->ram_total,(unsigned)h->cores,(unsigned)h->threads,(unsigned)history_power(),
+         (unsigned)profile,g->decision.allowed,(unsigned)g->evidence.q4,history_build_stamp()};
+    if(!scope[7]) return 0;
+    x=cal_hash(x,scope,sizeof scope);
+    if(g->decision.allowed) {
+        int i=g->result.selected;
+        if(g->payload!=AUTO_PAYLOAD_VALID || g->result.kind!=GPU_RESULT_Q4_OK || i<0 || i>=g->result.devices.count) return 0;
+        const GpuCatalogDevice *d=&g->result.devices.dev[i];
+        const uint32_t id[]={d->vendor,d->product,d->kind,d->driver_version,d->driver_id,d->api_version,d->subgroup};
+        x=cal_hash(x,id,sizeof id);x=cal_hash(x,d->uuid,sizeof d->uuid);
+    }
+    /* ISA dispatch can be tuned without changing the nominal hardware. */
+    const char *const vars[]={"VKLLM_POOL_SPIN","VKLLM_POOL_WAIT","VKLLM_POOL_PRIO"};
+    for(size_t i=0;i<sizeof vars/sizeof *vars;++i) {
+        const char *v=getenv(vars[i]);x=cal_hash(x,v?v:"",v?strlen(v)+1:1);
+    }
+    return x?x:1;
+}
+static int cal_path(char *dst,size_t cap,const char *dir,AutoProfile p) {
+    if((unsigned)p>3) return -1;
+    int n=snprintf(dst,cap,"%s/cal-v1-%s.txt",dir,profile_names[p]); return n>=0 && (size_t)n<cap?0:-1;
+}
+/* Strict integers, fixed ASCII grammar, no unbounded sscanf conversions. */
+static int cal_uint(const char **pp,uint64_t *v,char delim) {
+    const char *p=*pp; uint64_t x=0;
+    if(*p<'0'||*p>'9') return -1;
+    do {unsigned d=(unsigned)(*p++-'0');if(x>(UINT64_MAX-d)/10) return -1;x=x*10+d;} while(*p>='0'&&*p<='9');
+    if(*p!=delim) return -1;
+    *pp=p+1;*v=x;return 0;
+}
+static int cal_decode(const char *p,AutoCalRecord *r) {
+    uint64_t h[6];
+    if(strncmp(p,"VKCAL1 ",7)) return -1;
+    p+=7;
+    for(int i=0;i<6;++i) if(cal_uint(&p,h+i,i==5?'\n':' ')) return -1;
+    if(!h[0]||h[1]>3||!h[2]||h[3]>(UINT64_C(64)<<20)||h[3]<(UINT64_C(4)<<20)||
+       h[3]%(UINT64_C(1)<<20)||h[5]<1 || h[5]>48) return -1;
+    r->key=h[0];r->profile=(int)h[1];r->utc=h[2];r->raw_bytes=h[3];r->elapsed_ms=h[4];r->nrows=(int)h[5];
+    for(int i=0;i<r->nrows;++i) {
+        uint64_t v[6];
+        for(int j=0;j<6;++j) if(cal_uint(&p,v+j,j==5?'\n':' ')) return -1;
+        if(v[0]<CAL_STREAM||v[0]>CAL_DOWNLOAD||v[1]>256||v[2]>256||!v[3]||v[3]>3||
+           !v[4]||v[4]>CAL_MAX_RATE||v[5]>CAL_MAX_RATE||(v[3]==1&&v[5]))return -1;
+        if(v[0]<=CAL_Q4_PACKED) {
+            if(!v[1] || (v[0]==CAL_STREAM?v[2]!=0:
+                !(v[2]==1||v[2]==32||v[2]==64||v[2]==128||v[2]==256)))return -1;
+        } else if(v[1] || (v[0]==CAL_GPU_Q4?v[2]!=1:v[2]!=0)) return -1;
+        for(int k=0;k<i;++k) if(r->rows[k].kind==(int)v[0]&&r->rows[k].width==(int)v[1]&&r->rows[k].batch==(int)v[2])return -1;
+        r->rows[i]=(AutoCalRow){(int)v[0],(int)v[1],(int)v[2],(int)v[3],v[4],v[5]};
+    }
+    return *p?-1:0;
+}
+AutoCalStatus auto_cal_read(const AutoGpuCollection *g,AutoProfile profile,AutoCalRecord *out) {
+    if(!out || !g || (unsigned)profile>3) return CAL_UNAVAILABLE;
+    memset(out,0,sizeof *out);
+    uint64_t key=cal_key(g,profile); if(!key) return CAL_UNAVAILABLE;
+    char dir[4096],path[4352],buf[CAL_TEXT_MAX+1];int d=history_dir(dir,sizeof dir,0);
+    if(d || cal_path(path,sizeof path,dir,profile))return d==1?CAL_MISSING:CAL_UNAVAILABLE;
+    size_t n=0;int io=history_read_bytes(path,buf,sizeof buf,&n);
+    if(io)return io==1?CAL_MISSING:io==-2?CAL_INVALID:CAL_UNAVAILABLE;
+    if(!n||n>CAL_TEXT_MAX||memchr(buf,0,n))return CAL_INVALID;
+    buf[n]=0;AutoCalRecord tmp={0};if(cal_decode(buf,&tmp))return CAL_INVALID;
+    time_t t=time(NULL);if(t==(time_t)-1 || tmp.utc>(uint64_t)t || (uint64_t)t-tmp.utc>14*86400 ||
+       tmp.key!=key || tmp.profile!=(int)profile)return CAL_STALE;
+    *out=tmp;return CAL_MATCH;
+}
+static int cal_write(const char *path,const AutoCalRecord *r) {
+    char buf[CAL_TEXT_MAX];int n=snprintf(buf,sizeof buf,"VKCAL1 %"PRIu64" %d %"PRIu64" %"PRIu64" %"PRIu64" %d\n",
+        r->key,r->profile,r->utc,r->raw_bytes,r->elapsed_ms,r->nrows);
+    if(n<0||(size_t)n>=sizeof buf)return -1;
+    for(int i=0;i<r->nrows;++i) {
+        const AutoCalRow *v=r->rows+i;
+        int k=snprintf(buf+n,sizeof buf-(size_t)n,"%d %d %d %d %"PRIu64" %"PRIu64"\n",v->kind,v->width,v->batch,v->n,v->mean_Bps,v->sd_Bps);
+        if(k<0 || (size_t)k>=sizeof buf-(size_t)n)return -1;
+        n+=k;
+    }
+    return atomic_write_utf8(path,buf,(size_t)n);
+}
+int auto_cal_reset(void) {
+    char dir[4096],path[4352];int d=history_dir(dir,sizeof dir,0);
+    if(d==1)return 0;
+    HistoryLock l;if(d || history_lock(dir,&l)) return -1;
+    int rc=0;for(int p=0;p<4;++p) if(cal_path(path,sizeof path,dir,(AutoProfile)p)||history_unlink(path))rc=-1;
+    /* No forecast history file exists in v1. Future writers must register their
+       exact filenames here, never recursively remove this or a user directory. */
+    history_unlock(&l);return rc;
+}
+int auto_cal_threads(const AutoCalRecord *r,AutoProfile p,int cap) {
+    if(!r || r->profile!=(int)p || r->nrows<1 || r->nrows>48 || cap<=0) return 0;
+    uint64_t best=0;int count=0;
+    for(int i=0;i<r->nrows;++i) {
+        const AutoCalRow *v=r->rows+i;
+        if(v->kind==CAL_Q4_FOUR && v->batch==1 && v->width<=cap &&
+           v->n==3 && v->sd_Bps<=v->mean_Bps/8) {++count;if(v->mean_Bps>best)best=v->mean_Bps;}
+    }
+    if(count<2) return 0;
+    int pick=0;
+    for(int i=0;i<r->nrows;++i) {
+        const AutoCalRow *v=r->rows+i;
+        if(v->kind==CAL_Q4_FOUR&&v->batch==1&&v->width<=cap&&v->n==3&&v->sd_Bps<=v->mean_Bps/8&&
+           (double)v->mean_Bps>=(double)best*(p==CAL_SPEED?0.97:p==CAL_BATTERY?0.85:0.92)&&(!pick||v->width<pick))pick=v->width;
+    }
+    return pick;
+}
+uint64_t auto_stream_sum(const uint64_t *p,size_t n) {
+    uint64_t a=0,b=0,c=0,d=0;
+    for(size_t i=0;i<n;i+=4){a+=p[i];b+=p[i+1];c+=p[i+2];d+=p[i+3];}return a+b+c+d;
+}
+
+typedef struct {
+    QMat w; uint8_t *mem; size_t bytes; float *xf,*xd; int8_t *xq;
+    int kind,batch; volatile double sink[256];
+} CalWork;
+static void cal_job(void *arg,int task,int tid) {
+    CalWork *c=arg;
+    if(c->kind==CAL_STREAM) {
+        size_t n=c->bytes/(256*sizeof(uint64_t));
+        c->sink[tid]=(double)auto_stream_sum((const uint64_t *)c->mem+(size_t)task*n,n);
+        return;
+    }
+    /* Tasks have 16 weight rows like the engine; no model buffers, weights
+       from disk, or synthetic generation. Batches really visit each activation. */
+    double sum=0;
+    for(int r=task*16;r<task*16+16;r+=4) {
+        for(int t=0;t<c->batch;t+=4) {
+            int nt=c->batch==1?1:4;
+            const float *xf=c->xf+(size_t)t*CAL_COLS,*xd=c->xd+t*XD_ROW(CAL_COLS/QBLOCK);
+            const int8_t *xq=c->xq+(size_t)t*CAL_COLS;
+            float res[16];
+            if(c->kind==CAL_Q4_ROW)
+                for(int k=0;k<4;++k)dot_rows(&c->w,r+k,nt,xf,CAL_COLS,xq,xd,CAL_COLS,res+k*nt);
+            else dot_rows4(&c->w,r,nt,xf,CAL_COLS,xq,xd,CAL_COLS,res);
+            sum+=res[0]+res[4*nt-1];
+        }
+    }
+    c->sink[tid]=sum;
+}
+static int cal_sample(CalWork *c,AutoCalRecord *r,int kind,int width,int batch,double deadline) {
+    if(r->nrows>=48)return -1;
+    c->kind=kind;c->batch=batch;
+    int rows=batch>1?CAL_BATCH_ROWS:CAL_DECODE_ROWS;
+    c->w.rows=rows;c->w.type=WT_Q4;
+#if defined(__x86_64__) || defined(_M_X64)
+    /* Same private tag as model.c/kernels.c. All fixture bytes are 0x33:
+       transposing the groups/nibbles leaves the Q4 matrix unchanged. */
+    if(kind==CAL_Q4_PACKED)c->w.type=41;
+#else
+    if(kind==CAL_Q4_PACKED)return 0;
+#endif
+    int tasks=kind==CAL_STREAM?256:rows/16;
+    double bytes=kind==CAL_STREAM?(double)c->bytes:(double)c->w.row_bytes*rows*batch;
+    double mean=0,m2=0;
+    for(int i=0;i<=3;++i) {
+        if(ctrlc_pressed() || now_sec()>=deadline)return -1;
+        double t=now_sec();pool_run(cal_job,c,tasks);double dt=now_sec()-t;
+        if(!(dt>0) || !isfinite(dt) || !(bytes/dt>=1) || bytes/dt>CAL_MAX_RATE)return 0;
+        if(i) {double value=bytes/dt,d=value-mean;mean+=d/i;m2+=d*(value-mean);}
+    }
+    r->rows[r->nrows++]=(AutoCalRow){kind,width,batch,3,(uint64_t)(mean+0.5),(uint64_t)(sqrt(fmax(0,m2/2))+0.5)};
+    return 1;
+}
+static const char *cal_kind(int k) {
+    static const char *const s[]={"?","stream-read","Q4 row","Q4 four-row","Q4 packed-four","GPU Q4","upload","download"};
+    return k>=1&&k<=7?s[k]:"?";
+}
+int auto_calibrate(const AutoGpuCollection *g,AutoProfile p,int pin,FILE *f) {
+    if(!g || !f || (unsigned)p>3)return 1;
+    const Hardware *h=&g->hw; uint64_t key=cal_key(g,p);
+    if(!key || !h->ram_avail_valid || h->ram_avail<(UINT64_C(128)<<20) || kernels_cpu_check()) {
+        fputs("calibration unavailable: real compatible CPU, known memory headroom and engine identity required; existing history retained\n",f);return 1;
+    }
+    int limit=h->threads<64?h->threads:64;
+    uint64_t memlimit=h->ram_avail/(UINT64_C(32)<<20);
+    if((uint64_t)limit>memlimit)limit=(int)memlimit;
+    if(pin<0 || pin>limit){fputs("calibration: pinned threads outside bounded calibration capacity; unchanged\n",f);return 1;}
+    if(pin)limit=pin;
+    char dir[4096],path[4352];HistoryLock l;
+    if(history_dir(dir,sizeof dir,1)||cal_path(path,sizeof path,dir,p)||history_lock(dir,&l)) {
+        fputs("calibration unavailable: local history busy or inaccessible; unchanged\n",f);return 1;
+    }
+    double start=now_sec(),deadline=start+30;int rc=1;
+    AutoCalRecord r={0};r.key=key;r.profile=p;
+    uint64_t mib=h->ram_avail/(UINT64_C(32)<<20);if(mib>64)mib=64;
+    CalWork c={0};c.bytes=(size_t)mib<<20;r.raw_bytes=c.bytes;
+    c.mem=calibration_alloc64(c.bytes);c.xf=calibration_alloc64(256*CAL_COLS*sizeof(float));
+    c.xq=calibration_alloc64(256*CAL_COLS);c.xd=calibration_alloc64(256*XD_ROW(CAL_COLS/QBLOCK)*sizeof(float));
+    if(!c.mem||!c.xf||!c.xq||!c.xd)goto done;
+    kernels_init();c.w=(QMat){c.mem,WT_Q4,CAL_DECODE_ROWS,CAL_COLS,qmat_row_bytes(WT_Q4,CAL_COLS)};
+    if(c.w.row_bytes*CAL_DECODE_ROWS>c.bytes)goto done;
+    for(size_t at=0;at<c.bytes;at+=(size_t)1<<20){
+        if(ctrlc_pressed())goto done;
+        memset(c.mem+at,0x33,(size_t)1<<20);
+    }
+    for(int t=0;t<256;++t) {
+        float *x=c.xf+t*CAL_COLS;
+        for(int j=0;j<CAL_COLS;++j)x[j]=(float)(((t+j)%31)-15)*0.0625f;
+        quantize_row_q8(x,c.xq+t*CAL_COLS,c.xd+t*XD_ROW(CAL_COLS/QBLOCK),CAL_COLS);
+    }
+    limit=calibration_pool_init(limit);
+    if(pin>limit)goto done;
+    int widths[]={1,h->cores/2,h->cores,limit};
+    for(int i=0;i<4;++i) {
+        int w=pin?pin:widths[i];
+        if(w<=0||w>limit || (pin&&i))continue;
+        int dup=0;for(int j=0;!pin&&j<i;++j)if(widths[j]==w)dup=1;
+        if(dup)continue;
+        calibration_pool_width(w);
+        int ks[]={CAL_STREAM,CAL_Q4_ROW,CAL_Q4_FOUR,CAL_Q4_PACKED,CAL_Q4_FOUR,CAL_Q4_FOUR,CAL_Q4_FOUR,CAL_Q4_FOUR};
+        int bs[]={0,1,1,1,32,64,128,256};
+        for(int j=0;j<8;++j)if(cal_sample(&c,&r,ks[j],w,bs[j],deadline)<0) goto done;
+    }
+    if(!r.nrows || ctrlc_pressed() || now_sec()>=deadline) goto done;
+    if(g->decision.allowed && g->payload==AUTO_PAYLOAD_VALID && g->result.kind==GPU_RESULT_Q4_OK &&
+       g->result.q4_gbs*1e9>=1 && g->result.q4_gbs*1e9<=CAL_MAX_RATE)
+        r.rows[r.nrows++]=(AutoCalRow){CAL_GPU_Q4,0,1,1,(uint64_t)(g->result.q4_gbs*1e9+0.5),0};
+    time_t utc=time(NULL); if(utc==(time_t)-1 || cal_key(g,p)!=key)goto done;
+    r.utc=(uint64_t)utc;r.elapsed_ms=(uint64_t)((now_sec()-start)*1000+0.5);
+    if(ctrlc_pressed() || cal_write(path,&r))goto done;
+    fprintf(f,"calibration %s: %"PRIu64" ms CPU phase, raw streaming set %"PRIu64" MiB (may fit cache); effective Q4 rates are logical bytes, not physical DRAM or model tokens/s\n",
+            auto_profile_name(p),r.elapsed_ms,r.raw_bytes>>20);
+    for(int i=0;i<r.nrows;++i) {
+        const AutoCalRow *v=r.rows+i;
+        fprintf(f,"  %s width=%d batch=%d n=%d mean=%.3f GB/s sample-sd=%.3f GB/s variance=",
+            cal_kind(v->kind),v->width,v->batch,v->n,(double)v->mean_Bps/1e9,(double)v->sd_Bps/1e9);
+        if(v->n>1)fprintf(f,"%.6g (GB/s)^2%s\n",pow((double)v->sd_Bps/1e9,2),v->sd_Bps>v->mean_Bps/8?" (noisy)":"");
+        else fputs("unknown (single observation)\n",f);
+    }
+    if(!g->decision.allowed)fputs("  GPU Q4: unknown (no approved route)\n",f);
+    fputs("  GPU prefill and H2D/D2H: unknown (no isolated timing contract); no model-specific or energy evidence\n",f);
+    rc=0;
+done:
+    aligned_free(c.mem);aligned_free(c.xf);aligned_free(c.xq);aligned_free(c.xd);
+    if(rc){if(ctrlc_pressed()){rc=130;fputs("calibration cancelled; previous history retained\n",f);}
+        else fputs("calibration incomplete, expired or not persisted; previous history retained\n",f);}
+    history_unlock(&l);return rc;
 }

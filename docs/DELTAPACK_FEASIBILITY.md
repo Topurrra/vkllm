@@ -1,0 +1,67 @@
+# DeltaPack feasibility: when is a shared routed-expert base worth reading?
+
+**Task 4.17.1 | Design study only | Baseline: v1.8.0 (`adec3e7`)**
+
+**Decision: hold the prototype pending owner evidence.** Gate/up is the first candidate: every selected expert sees the same token input, so a common matrix-vector product can replace repeated work. Down is a separate decision: each expert produces a different intermediate, and the existing quantization boundary makes folding less faithful than the algebra suggests. No checkpoint was inspected or factored. The rank required by any actual vkllm model, its quality loss, and its speed are unknown.
+
+## 1. What the current CPU implementation actually does
+
+Use column vectors in the equations below. Let `d = C_HIDDEN`, `m = C_MOE_INTER`, `E = C_EXPERTS`, and `k = C_TOPK`. A matrix is stored as output rows by input columns.
+
+- [Converter](../tools/convert.py), per-expert branch in `handle`: consecutive gate and up output rows are concatenated **on axis 0**, gate first, then stacked in expert-ID order. Gate/up is `[E, 2m, d]`; down is `[E, d, m]`. `emit_sliced` flattens the leading axes, preserves the last axis as columns, and encodes by rows. The Ink GGUF mapping names the routed tensors `mlp.experts.gate_up_proj` and `mlp.experts.down_proj`; a name match alone does not establish that a new backend supports this representation.
+- [CPU execution](../src/model.c), `moe`, `sub_rows`, `job`, `mm_run`: the router selects and weights experts per token. Slots are grouped by expert across the batch; each active expert already receives a multirow activation job. Gate/up starts at weight row `e*2*m`; down starts at `e*d`. The input is quantized once per token then copied into slots. Per slot, vkllm computes `h = SiLU(gate) * up`, quantizes the intermediate for quantized down jobs, then accumulates the down outputs with `slot_w`. Do not replace weighted routing with an average, or change MiniCPM's selection bias, optional normalization, or route scale.
+- The actual shared expert is **not** the base below. Its own gate/up/down weights, intermediate width, and scalar gate (or unit weight) stay separate. In the hybrid helper `model_moe_cpu`, only CPU-selected assignments are computed; the GPU supplies the other routes and shared expert. Folding an all-route base in each backend would double count its contribution. First candidate: ordinary CPU-routed layers only; no hybrid, Ink-specific, or GPU compatibility claims.
+
+## 2. Exact algebra first; approximation is a separate choice
+
+For one layer and one routed expert `e`, write its stacked gate/up matrix as `G_e = B_g + U_ge V_ge` and its down matrix as `D_e = B_d + U_de V_de`. For a projection with `o` outputs, `i` inputs and residual rank `r`, the factors are `U: [o,r]` and `V: [r,i]`. Bases are shared **across expert IDs in the same layer and projection**, not across tokens, layers or gate/down families.
+
+1. For token `x_t`, compute `z_t = B_g x_t` once. For each selected expert, compute `[g_te; u_te] = z_t + U_ge(V_ge x_t)`. Compute `h_te = SiLU(g_te) * u_te` elementwise **for each expert separately**. Do not apply SwiGLU once to a weighted average. Stacking both projections allows one joint residual; separate ranks for gate and up are legitimate only if both sets of factors and their cost are counted.
+2. For actual route weights `a_te` and selected experts `S_t`, let `s_t = sum_e a_te h_te`. The routed down output is
+   `B_d s_t + sum_e a_te U_de(V_de h_te)`.
+   This follows by distributivity; no assumption that the weights sum to one is needed. Compute the first term **per token**, never once per batch. Distinct base groups, if introduced, require a separate weighted sum and base read/product per active group.
+3. This identity is exact over real arithmetic **for the matrices and activations being represented**. Truncation, quantizing the base/factors, another intermediate requantization, and floating-point reassociation all change the reference. For quantized legacy down, each expert effectively sees its own quantized/dequantized `h_te`: quantizing a sum is not summing its quantizations. Even summing already dequantized slot inputs can incur another error if the folded base uses quantized activation kernels. Quantized factor intermediates create a second such boundary. Neither bit equality nor greedy token identity follows. Compare to the **current quantized** model as well as the source checkpoint.
+
+## 3. Break-even: count the bytes the backend will really read
+
+For a projection `W[o,i]`, let `S_W` be its current **encoded bytes per expert**, `S_B` the encoded base, and `S_F(e) = bytes(U_e) + bytes(V_e) + expert metadata/alignment`. Charge directory entries, scales, zeros, padding, and actual precision; not just nominal bits per weight. Use actual byte spans for each layout. For supported widths, [qmat_row_bytes](../src/kernels.c) and [converter row_bytes](../tools/convert.py) give, with `n = columns/32`:
+
+- Q4: `2n + columns/2` bytes per row; Q8: `2n + columns`. Q3 and Q2A (whole groups of eight blocks): `4 + 2n + (n/8)*96` and `4 + 2n + (n/8)*64`. F32 is `4*columns`. Each factor has its own output-row count and input width. If the rank is padded to meet a block or kernel constraint, charge the **stored and executed rank**, or select a supported higher-precision layout and recalculate.
+
+| Scope | Existing routed projection | Proposed, one base |
+|---|---|---|
+| File, one layer | sum of all E experts' encoded sizes | base + all E factor pairs + new global metadata; **add** baseline bytes if retaining originals alongside |
+| Cold active weights, one decode row | sum over k selected expert matrices | base once + their k factor pairs |
+| Ideal cold group of T rows | sum over **u distinct** active expert matrices | base once + those u factor pairs; per-row activations and multiple kernel passes are additional |
+| Matrix work, over T rows with N assignments | `N*o*i` multiply-accumulates (MACs) | `T*o*i + sum_assignments r_e*(i+o)` MACs before combine/quantization; use CPU-active tokens and assignments for CPU-only subsets |
+
+For equal-sized experts and one token, let `H` be the **net extra nonweight bytes** at the memory boundary under study (scratch spills, extra scale reads, indirection, reductions, etc., minus displaced baseline traffic), excluding bytes already counted. Necessary traffic win in this cold-stream model: **`S_B + k*S_F + H < k*S_W`**. If `S_B=S_W`, ignored overhead yields the roadmap's `1/k + S_F/S_W` traffic ratio. It is a ratio for **these projections**, not whole-model throughput. At `k=1`, there is no sharing dividend for equal-size bases. A smaller file across E experts need not improve the k-active path.
+
+With effective factor byte rates `b_U,b_V` per element and metadata/extra traffic `M` not included in those rates, a uniform-rank bound is `r < (k*S_W - S_B - M)/(k*(o*b_U + i*b_V))`. Nonpositive numerator: stop. For grouped prefill, use the **observed u**, not `T*k`, for ideal unique weight bytes; use `N=T*k` for projection work. At steady state neither lower bound is necessarily DRAM traffic: baseline hot experts may hit cache, a base can be evicted, and grouping/tiling may reread rows. Track base, factors and original separately rather than assuming one side stays hot.
+
+Independent arithmetic screen: `T*o*i + sum r_e*(i+o) + C_extra < N*o*i`, where `C_extra` is **MAC-equivalent** cost only if calibrated. Otherwise report actual extra operations separately. For gate/up, budget up to `N*2m` scalar additions of base to residual, token-to-slot access, rank activation quantization, and extra dispatches. For down, budget weighted reductions of `N*m` intermediate elements, the residual-output weighted reduction (baseline already combines `N*d`), and merging `T*d` base outputs; avoid charging the existing reduction twice. Tiling rank temporaries can trade storage for weight reloads. A straightforward scheme holds gate base outputs `T*2m`, intermediates up to `N*r`, and folded down accumulators `T*m` plus base output, all in addition to any simultaneously live baseline buffers. Evaluate **peak live bytes**, not just file size. MACs, bytes and elapsed time are different units; a smaller factor payload can still lose to small-matrix dispatch, requantization, or scratch traffic.
+
+## 4. Hypothetical arithmetic only (not a checkpoint or a benchmark)
+
+Suppose `d=2048, m=512, k=4, T=1`, a Q4 original and base, two Q8 factors of rank 128 for every expert, and one base per projection. All widths fit 32-element blocks; include 2-byte scales per block but exclude directory/padding beyond row alignment, activation buffers, caching and conversion. MiB = 2^20 bytes. MACs exclude additions, routing, activations and requantization.
+
+| Projection [o,i] | Original active MiB | Base + 4 factor pairs MiB | Original MACs | Factored MACs |
+|---|---:|---:|---:|---:|
+| gate/up [1024,2048] | 4.50000 | 1.125 + 4 x 0.3984375 = 2.71875 | 8,388,608 | 3,670,016 |
+| down [2048,512] | 2.25000 | 0.5625 + 4 x 0.33203125 = 1.890625 | 4,194,304 | 2,359,296 |
+
+The example leaves 39.6% of gate/up's old weight traffic as savings but only 16.0% on down. Before extra traffic and width rounding, break-even ranks are **strictly below** 271.1 and 162.7 respectively (unrounded: about 271.06 and 162.64); a padded Q8 down rank of 192 loses on bytes. Nothing shows rank 128 preserves either projection's output. A high-rank outlier can retain the original expert; charge its full bytes and work, and only fold the base over assignments using the factored representation. Never silently drop the correction or include a legacy expert twice.
+
+## 5. Conversion, evidence, and the go/no-go gate
+
+**Conversion budget.** A weighted mean of expert matrices is a candidate base, not evidence of shared low rank. Freeze base selection, target baseline (source or decoded baseline), factor format and calibration split. Compute per-expert residuals against the **serialized/dequantized** base, then score the **serialized** factors. Compare joint gate/up against separately chosen ranks. A layer-streamed base mean costs order `E*o*i` reads/arithmetic; residual fitting needs another pass or temporary storage. A truncated randomized factorization with sketch width `l>=r` and `p` power iterations costs order `E*(p+1)*o*i*l` arithmetic plus orthogonalization/small solves; exact SVD can be more expensive. Record actual input passes, elapsed conversion time, peak host RAM, scratch disk, output size and whether originals are kept. The existing converter stages per-expert parts when fusing, so slicing emitted rows alone is not proof that fitting stays bounded. If conversion must amortize for the owner, minimum use volume is `conversion_seconds / observed_seconds_saved_per_token`, and only meaningful for a positive, workload-matched saving.
+
+**Evidence the owner/architect needs, in order:**
+
+1. Select a routed CPU checkpoint and the owner's actual baseline quantization. Fix quality tolerances, machine, operating mode and representative prompt/decode workloads *before* comparing. Sample early/middle/late layers, hot and rare experts, and cover outliers. Record routing frequencies, per-token `k`, and distinct `u` by prefill group. Dense layers do not qualify.
+2. Supply rank-versus-error curves for gate/up **first**: per-expert serialized residual error, activation-weighted error on held-out inputs, and per-expert SwiGLU output error including poorly routed/rare cases. Source singular-value energy alone is insufficient. For down separately compare reference per-slot down, a reconstructed unfurled projection, and folded execution to separate factor error from the changed accumulation/quantization boundary.
+3. Enter exact per-tensor dimensions, stored widths, rank padding, quant formats, factor/base byte spans, fallback experts, scratch traffic and peak live memory in the equations above. Require margin at the working ranks for the actual CPU workloads and conversion budget, not just aggregate file savings. If the necessary bounds fail or evidence is missing, **park**, do not add a format.
+4. Only after that paper/evidence gate and the other prerequisites should the architect consider authorizing 4.17.2. A later owner-run prototype must compare agreed held-out quality (e.g. logit drift, task quality or perplexity and downstream router stability), peak memory, conversion cost, active bytes, sustained decode time and representative prefill against the unmodified quantized model on the same machine. Revert to legacy per layer/model or reject if the quality, memory, or latency budget fails. Do not accept an isolated expert microkernel win as an application speedup.
+5. If approved later, use a versioned, optional CPU representation with explicit layer, projection, base identity, expert IDs, ranks, orientation, types, offsets and validated dimensions. Default remains legacy; unsupported backends use complete originals when present or reject a factor-only artifact clearly **before** inference. No silent reinterpretation, dense-model change, mandatory conversion or automatic activation. Do not expand dense corrections at startup to imply a memory win.
+
+**Dependency status:** this note supplies the study for 4.17.1 only. Task 4.17.2 remains waiting for architect review, owner evidence, 4.13.2 and 4.16.2. No code/format change, performance measurement, or new test coverage is implied.

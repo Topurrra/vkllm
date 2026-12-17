@@ -19,6 +19,9 @@
 #include "tools.h"
 #include "cJSON.h"
 #include <ctype.h>
+#include <errno.h>
+#include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -83,7 +86,7 @@ static const Opt OPTS[] = {
     {"max_slots", S_INT(max_slots), "server: independent conversations kept as snapshots, restored per request (1 = one conversation, the old behavior; larger: least recently used reused)"},
     {"prefix_cache", S_BOOL(prefix_cache), "server: reuse the token prefix a request shares with an earlier conversation (system prompt, tool descriptions, turns) instead of prefilling it again; off = prefills the whole prompt every time"},
     {"skip_inputs", S_DBL(skip_inputs), "while writing, skip the weights of near-zero inputs (0 = off, up to 0.5; needs a model made with requant.py --columns)"},
-    {"fast_scores", S_BOOL(fast_scores), "two-step word scoring: a quick rough pass picks the likely words (faster, same answers)"},
+    {"fast_scores", S_BOOL(fast_scores), "allow approximate two-step target scoring for unmasked greedy or small top-k requests"},
     {"gpu_layers", S_INT(gpu_layers), "layers to run on the GPU (0 = none, -1 = as many as fit; default -1)"},
     {"gpu_device", S_INT(gpu_device), "which GPU (-1 = automatic; see --list-gpus)"},
     {"gpu_experts", S_INT(gpu_experts), "MoE models: layers whose expert weights are kept in GPU memory (-1 = automatic, 0 = none); the rest of the experts run on the CPU"},
@@ -128,12 +131,15 @@ static void defaults(Settings *s) {
     s->tool_max_calls = 10; s->tool_result_max = 6000; s->tool_timeout = 120; s->tool_filter = 1; s->tool_cache = 1;
 }
 
-static const Opt *find_opt(const char *name) {
+/* Return a registry index, never a pointer that callers must subtract from OPTS. */
+static int find_opt(const char *name) {
     char n[64]; int i = 0;
-    for (; name[i] && i < 63; i++) n[i] = name[i] == '-' ? '_' : (char)tolower((unsigned char)name[i]);
+    if (!name) return -1;
+    for (; i < (int)sizeof n - 1 && name[i]; i++) n[i] = name[i] == '-' ? '_' : (char)tolower((unsigned char)name[i]);
+    if (name[i]) return -1;
     n[i] = 0;
-    for (int k = 0; k < N_OPTS; k++) if (!strcmp(OPTS[k].name, n)) return &OPTS[k];
-    return NULL;
+    for (int k = 0; k < N_OPTS; k++) if (!strcmp(OPTS[k].name, n)) return k;
+    return -1;
 }
 
 static int parse_bool(const char *v, int *out) {
@@ -142,24 +148,60 @@ static int parse_bool(const char *v, int *out) {
     return -1;
 }
 
-static uint8_t g_set[64];   /* which settings the config file or the command line set (--auto leaves those alone) */
-static int set_opt(Settings *s, const Opt *o, const char *v) {
+/* A pin records a successful explicit assignment, not a nonzero value. */
+static AutoOrigin g_set[N_OPTS];
+static int opt_is_set(int idx) { return idx >= 0 && idx < N_OPTS && g_set[idx] >= AUTO_SRC_INI; }
+#define OPT_DERIVED AUTO_SRC_RULE
+#define OPT_EXPLICIT AUTO_SRC_CLI
+static int format_opt(const Settings *s, int i, char *dst, size_t n) {
+    const Opt *o = &OPTS[i]; const char *v = (const char *)s + o->off;
+    int k = o->type == T_STR ? snprintf(dst,n,"%s",v) :
+            o->type == T_BOOL ? snprintf(dst,n,"%s",*(const int *)v ? "on" : "off") :
+            o->type == T_DBL ? snprintf(dst,n,"%.17g",*(const double *)v) :
+            snprintf(dst,n,"%lld",o->off == offsetof(Settings,seed) ? *(const long long *)v : (long long)*(const int *)v);
+    return k < 0 || (size_t)k >= n ? -1 : 0;
+}
+
+static int parse_opt(Settings *s, int idx, const char *v) {
+    if (idx < 0 || idx >= N_OPTS || !v) return -1;
+    const Opt *o = &OPTS[idx];
     char *p = (char *)s + o->off, *end;
-    g_set[o - OPTS] = 1;
     switch (o->type) {
     case T_STR:
         if (strlen(v) >= o->size) return -1;
-        strcpy(p, v); return 0;
+        strcpy(p, v); break;
     case T_INT: {
+        errno = 0;
         long long x = strtoll(v, &end, 10);
-        if (end == v || *end) return -1;
-        if (o->off == offsetof(Settings, seed)) *(long long *)p = x; else *(int *)p = (int)x;
-        return 0;
+        if (end == v || *end || errno == ERANGE) return -1;
+        if (o->off == offsetof(Settings, seed)) *(long long *)p = x;
+        else {
+            if (x < INT_MIN || x > INT_MAX) return -1;
+            *(int *)p = (int)x;
+        }
+        break;
     }
-    case T_DBL: *(double *)p = strtod(v, &end); return (end == v || *end) ? -1 : 0;
-    case T_BOOL: return parse_bool(v, (int *)p);
+    case T_DBL: {
+        errno = 0;
+        double x = strtod(v, &end);
+        if (end == v || *end || errno == ERANGE || !isfinite(x)) return -1;
+        *(double *)p = x; break;
     }
-    return -1;
+    case T_BOOL:
+        if (parse_bool(v, (int *)p)) return -1;
+        break;
+    default: return -1;
+    }
+    return 0;
+}
+/* 4.9.2: once compatibility is established, use AUTO_SRC_PROFILE before planning.
+   Failed conversion never promotes an origin; manual zero/off/empty are pins. */
+static int set_opt(Settings *s, int idx, const char *v, AutoOrigin origin) {
+    if (idx < 0 || idx >= N_OPTS) return -1;
+    if (origin < g_set[idx]) return 0;
+    if (parse_opt(s, idx, v)) return -1;
+    g_set[idx] = origin;
+    return 0;
 }
 
 static char *trim(char *x) {
@@ -169,38 +211,50 @@ static char *trim(char *x) {
     return x;
 }
 
-/* key = value lines; # or ; start a comment; values may be "quoted"; \n in values = new line */
-static int load_config(Settings *s, const char *path) {
-    FILE *f = fopen_utf8(path, "rb");
-    if (!f) return -1;
-    char line[8192]; int ln = 0, bad = 0;
-    while (fgets(line, sizeof line, f)) {
-        ln++;
-        char *x = line;
-        if (ln == 1 && (unsigned char)x[0] == 0xEF && (unsigned char)x[1] == 0xBB && (unsigned char)x[2] == 0xBF) x += 3;
-        x = trim(x);
-        if (!*x || *x == '#' || *x == ';' || *x == '[') continue;
-        char *eq = strchr(x, '=');
-        if (!eq) { fprintf(stderr, "%s:%d: expected key = value\n", path, ln); bad = 1; continue; }
-        *eq = 0;
-        char *k = trim(x), *v = trim(eq + 1);
-        size_t n = strlen(v);
-        if (n >= 2 && v[0] == '"' && v[n - 1] == '"') { v[n - 1] = 0; v++; }
-        else { /* strip a trailing comment */
-            char *c = strstr(v, " #"); if (!c) c = strstr(v, " ;");
-            if (c) { *c = 0; v = trim(v); }
-        }
-        for (char *r = v, *w = v;; r++) { /* \n escapes */
-            if (r[0] == '\\' && r[1] == 'n') { *w++ = '\n'; r++; } else if (!(*w++ = *r)) break;
-        }
-        const Opt *o = find_opt(k);
-        if (!o) { fprintf(stderr, "%s:%d: unknown setting '%s'\n", path, ln, k); bad = 1; continue; }
-        if (set_opt(s, o, v)) { fprintf(stderr, "%s:%d: bad value for %s: '%s'\n", path, ln, k, v); bad = 1; }
+/* A marker applies ONLY to the immediately following byte-identical assignment.
+   Editing the value (even to zero/off/empty) turns it into a manual pin. */
+#define AUTO_MARK "# vkllm:auto-v1 "
+static void strip_eol(char *s) { s[strcspn(s,"\r\n")] = 0; }
+static char *ini_bom(char *s) { return strncmp(s,"\xEF\xBB\xBF",3) ? s : s+3; }
+static int ini_parse(char *line, int *idx, char **value) {
+    char *x = trim(line);
+    if (!*x || *x=='#' || *x==';' || *x=='[') return 0;
+    char *eq = strchr(x,'='); if (!eq) return -1;
+    *eq = 0;
+    *idx = find_opt(trim(x)); if (*idx < 0) return -1;
+    char *v = trim(eq+1);
+    if (*v == '"') {
+        char *end = strrchr(v+1,'"');
+        if (end && (!*trim(end+1) || *trim(end+1)=='#' || *trim(end+1)==';')) { *end=0; ++v; }
+    } else {
+        char *c = strstr(v," #"), *d = strstr(v," ;");
+        if (d && (!c || d<c)) c=d;
+        if (c) { *c=0; v=trim(v); }
     }
-    fclose(f);
+    /* Only the free-form prompt needs newline expansion. Never corrupt a Windows
+       model/tools/cache path just because a component starts with 'n'. */
+    if (OPTS[*idx].off == offsetof(Settings,system)) {
+        for (char *r=v,*w=v;;++r) { if (r[0]=='\\' && r[1]=='n') { *w++='\n'; ++r; } else if (!(*w++=*r)) break; }
+    }
+    *value=v; return 1;
+}
+static int load_config(Settings *s, const char *path) {
+    FILE *f=fopen_utf8(path,"rb"); if (!f) return -1;
+    char line[8192], marker[8192]=""; int ln=0,bad=0;
+    while (fgets(line,sizeof line,f)) {
+        ++ln;
+        if (!strchr(line,'\n') && !feof(f)) { bad=1; break; }
+        strip_eol(line); char *x=ln==1 ? ini_bom(line) : line;
+        int generated=marker[0] && !strcmp(marker,x); marker[0]=0;
+        if (!strncmp(x,AUTO_MARK,sizeof AUTO_MARK-1)) { strcpy(marker,x+sizeof AUTO_MARK-1); continue; }
+        int idx; char *v; int r=ini_parse(x,&idx,&v);
+        if (r<0 || (r && set_opt(s,idx,v,generated ? AUTO_SRC_SAVED : AUTO_SRC_INI))) { bad=1; break; }
+    }
+    if (ferror(f)) bad=1;
+    if (fclose(f)) bad=1;
+    if (bad) fprintf(stderr,"%s:%d: unreadable or invalid configuration\n",path,ln);
     return bad ? -2 : 0;
 }
-
 static int file_exists(const char *p) { FILE *f = fopen_utf8(p, "rb"); if (f) fclose(f); return f != NULL; }
 
 static void usage(void) {
@@ -230,7 +284,12 @@ static void usage(void) {
         "  --auto          look at this PC (CPU, RAM, GPU) and set preload, engram_cache, gpu_layers, gpu_experts, gpu_expert_cache, gpu_prefill_only,\n"
         "                  mtp, draft_model, draft_tokens, kv_type, context to suit it and the model (settings you give yourself win).\n"
         "                  Without a model: print advice and exit\n"
+        "  --auto-explain  explain the effective Auto plan before normal operation\n"
+        "  --auto-unpin KEY restore automatic selection for this invocation\n"
         "  --auto-write [FILE]  write those settings into vkllm.ini (or FILE), keeping the rest of the file, and exit\n"
+        "  --calibrate     separately measure bounded hardware kernels and save local history; Ctrl+C cancels\n"
+        "  --auto-profile balanced|speed|battery|quality   select Auto preferences (manual settings win)\n"
+        "  --auto-reset    remove only vkllm local Auto history, then exit\n"
         "  --dry-run       with --auto: print the settings and why, then exit (nothing is run or written)\n"
         "  --pull REPO[:FILE]   download a .vklm model from Hugging Face into models/<name>/ (skipped if there) and then use it,\n"
         "                  e.g. --pull Topurrra/Qwen3.5-4B-VKLM; --pull-dir DIR, --pull-only (download, then exit), --pull-dry (show the plan)\n"
@@ -275,54 +334,84 @@ static uint64_t rng_next(void) {
 static float rng_float(void) { return (float)((rng_next() >> 40) * (1.0 / 16777216.0)); }
 
 typedef struct { float p; int id; } Cand;
-typedef struct { Cand c[1024]; int n; int greedy; } Dist;
+typedef struct { Cand *c; int cap, n, greedy; } Dist; /* one allocation per generation, reused for every row */
 static void dist_finish(Dist *d, int m, const Settings *s);
-static int cand_cmp(const void *a, const void *b) {
-    float x = ((const Cand *)a)->p, y = ((const Cand *)b)->p; return (x < y) - (x > y);
+static int cand_better(Cand a, Cand b) {
+    return a.p > b.p || (a.p == b.p && a.id < b.id);
 }
-/* The distribution the next token is drawn from (after temperature, top-k and top-p). */
-/* Words already in the answer (`seen`) get `presence_penalty` subtracted first, as in Qwen's settings. */
-#define PEN(i) (seen && seen[i] ? logits[i] - pen : logits[i])
+static int cand_cmp(const void *a, const void *b) {
+    Cand x = *(const Cand *)a, y = *(const Cand *)b;
+    return cand_better(y, x) - cand_better(x, y);
+}
+/* Heap root is the least desirable kept word. Restrict i before 2*i+1. */
+static void cand_sink(Cand *c, int n, int i) {
+    Cand x = c[i];
+    while (i < n / 2) {
+        int j = 2*i + 1;
+        if (j+1 < n && cand_better(c[j], c[j+1])) ++j;
+        if (!cand_better(x, c[j])) break;
+        c[i] = c[j]; i = j;
+    }
+    c[i] = x;
+}
+/* Mask first, then penalize once per seen id, top-k by (score desc, id asc),
+   then normalize and apply top-p. Unrestricted sampling sorts V once; bounded
+   top-k maintains a worst-first heap in O(V log k), using at most k entries. */
 static void make_dist(const float *logits, int n, const Settings *s, const uint8_t *seen, Dist *d) {
+    const int k = d->cap;
     float pen = (float)s->presence_penalty;
-    if (pen == 0.0f) seen = NULL;
-    if (s->temperature <= 0.0) {
-        int best = 0;
-        for (int i = 1; i < n; i++) if (PEN(i) > PEN(best)) best = i;
-        d->greedy = 1; d->n = 1; d->c[0].id = best; d->c[0].p = 1.0f;
-        return;
-    }
-    d->greedy = 0;
-    int k = s->top_k > 0 && s->top_k < n ? s->top_k : n;
-    if (k > 1024) k = 1024;
     Cand *c = d->c; int m = 0;
-    for (int i = 0; i < n; i++) {  /* keep the k largest logits, sorted */
-        float l = PEN(i);
-        if (m < k) { c[m].p = l; c[m].id = i; m++; if (m == k) qsort(c, m, sizeof(Cand), cand_cmp); continue; }
-        if (l <= c[k - 1].p) continue;
-        int j = k - 1;
-        while (j > 0 && c[j - 1].p < l) { c[j] = c[j - 1]; j--; }
-        c[j].p = l; c[j].id = i;
+    d->greedy = s->temperature <= 0.0;
+    for (int i = 0; i < n; ++i) {
+        if (!isfinite(logits[i])) continue;    /* never admit a masked word */
+        Cand x = { seen[i] ? logits[i] - pen : logits[i], i };
+        if (!isfinite(x.p)) continue;
+        if (m < k) {
+            c[m++] = x;
+            if (m == k && k < n) for (int j = k/2; j > 0; --j) cand_sink(c, k, j-1);
+        } else if (cand_better(x, c[0])) { c[0] = x; cand_sink(c, k, 0); }
     }
-    if (m < k) qsort(c, m, sizeof(Cand), cand_cmp);
+    d->n = m;
+    if (!m) return;   /* report failure rather than sampling a banned id */
+    if (d->greedy) { c[0].p = 1.0f; return; }
+    if (m > 1) qsort(c, (size_t)m, sizeof *c, cand_cmp);
     dist_finish(d, m, s);
 }
 /* make_dist from the words picked on the GPU (penalty and banned words already applied, largest first) */
 static void pick_dist(const Pick *p, const Settings *s, Dist *d) {
     int m = p->n;
-    if (s->temperature <= 0.0 || m <= 0) { d->greedy = 1; d->n = 1; d->c[0].id = m > 0 ? p->id[0] : 0; d->c[0].p = 1.0f; return; }
+    if (m <= 0 || m > PICK_MAX) { d->n = 0; return; }
+    if (s->temperature <= 0.0) { d->greedy = 1; d->n = 1; d->c[0].id = p->id[0]; d->c[0].p = 1.0f; return; }
     d->greedy = 0;
     if (s->top_k > 0 && m > s->top_k) m = s->top_k;
+    if (m > d->cap) { d->n = 0; return; }
     for (int i = 0; i < m; i++) { d->c[i].p = p->v[i]; d->c[i].id = p->id[i]; }
     dist_finish(d, m, s);
 }
 /* temperature and top-p over the m candidates c[0..m) (sorted, largest first) */
 static void dist_finish(Dist *d, int m, const Settings *s) {
     Cand *c = d->c;
+    /* Accumulate wide vocabularies in double so small admissible weights are
+       not discarded just because the running FP32 sum stopped changing. */
+    if (m > 1024 || s->temperature > FLT_MAX || (float)s->temperature == 0.0f) {
+        double mx = c[0].p, sum = 0, cum = 0;
+        int cut = m;
+        for (int i = 0; i < m; ++i) {
+            c[i].p = (float)exp(((double)c[i].p - mx) / s->temperature);
+            sum += c[i].p;
+        }
+        for (int i = 0; i < m; ++i) {
+            cum += c[i].p;
+            if (s->top_p < 1.0 && cum >= sum * s->top_p) { cut = i+1; break; }
+        }
+        for (int i = 0; i < cut; ++i) c[i].p = (float)(c[i].p / cum);
+        d->n = cut;
+        return;
+    }
     float mx = c[0].p, sum = 0;
     for (int i = 0; i < m; i++) { c[i].p = expf((c[i].p - mx) / (float)s->temperature); sum += c[i].p; }
     float cum = 0; int cut = m;
-    for (int i = 0; i < m; i++) { c[i].p /= sum; cum += c[i].p; if (cum >= s->top_p) { cut = i + 1; break; } }
+    for (int i = 0; i < m; i++) { c[i].p /= sum; cum += c[i].p; if (s->top_p < 1.0 && cum >= s->top_p) { cut = i + 1; break; } }
     for (int i = 0; i < cut; i++) c[i].p /= cum;
     d->n = cut;
 }
@@ -332,6 +421,17 @@ static float dist_prob(const Dist *d, int id) {
 }
 /* Draws a token; `except` (or -1) is left out (the leftover after a rejected guess). */
 static int dist_sample(const Dist *d, int except) {
+    if (d->n > 1024) {
+        double sum = 0, acc = 0;
+        for (int i = 0; i < d->n; ++i) if (d->c[i].id != except) sum += d->c[i].p;
+        if (sum <= 0) return d->c[0].id;
+        double r = rng_float() * sum; int last = d->c[0].id;
+        for (int i = 0; i < d->n; ++i) if (d->c[i].id != except) {
+            acc += d->c[i].p; last = d->c[i].id;
+            if (r < acc) break;
+        }
+        return last;
+    }
     float tot = 0;
     for (int i = 0; i < d->n; i++) if (d->c[i].id != except) tot += d->c[i].p;
     if (tot <= 0) return d->c[0].id;
@@ -525,7 +625,6 @@ typedef struct {
     char *buf; size_t n, cap;            /* the call being written */
     char tail[24]; int ntail;            /* the last bytes outside calls (to spot a bare <function=) */
     char *calls[16]; int ncalls;         /* finished calls of this answer */
-    int *ids; uint8_t *mark; float *val; /* scratch for the filter */
 } CallState;
 
 /* MiniCPM5's tool format: <function name="NAME"><param name="P">VALUE</param>...</function> (values with <, & or a newline in <![CDATA[...]]>). The call is
@@ -663,62 +762,39 @@ static int cs_allows(CallState *cs, const Tokenizer *tok, int id) {
     CallFilter g = cs->f;
     return cf_feed(&g, cs->tools, (const char *)b, len) == 0;
 }
-/* Keeps only the words that keep the call valid (the others get -infinity). row: which row of
-   the last model_forward these scores are (for exact scores when no likely word fits). */
-#define CHECK_MAX 4096
-static void cs_mask(CallState *cs, const Tokenizer *tok, float *lg, int row) {
+/* Constrained requests score a full target head. Never prune to CHECK_MAX
+   before checking legality: admissible low-rank words can carry nucleus mass. */
+static void cs_mask(CallState *cs, const Tokenizer *tok, float *lg) {
     if (!cs) return;
-    if (cs->no_calls && !cs->in_call && SP.tc >= 0) lg[SP.tc] = -INFINITY;   /* (even with the filter off) */
+    if (cs->no_calls && !cs->in_call && SP.tc >= 0) lg[SP.tc] = -INFINITY;
     if (!cs->filter) return;
-    if (!cs->in_call) {   /* outside a call these make no sense */
+    if (!cs->in_call) {
         if (SP.tc_end >= 0) lg[SP.tc_end] = -INFINITY;
         if (SP.tr >= 0) lg[SP.tr] = -INFINITY;
         if (SP.tr_end >= 0) lg[SP.tr_end] = -INFINITY;
         return;
     }
-    int V = model_vocab(cs->m), nf = 0;
-    if (!cs->ids) { cs->ids = (int *)malloc(sizeof(int) * V); cs->mark = (uint8_t *)calloc(V, 1); cs->val = (float *)malloc(sizeof(float) * V); }
-    for (int i = 0; i < V; i++) if (lg[i] > -INFINITY) cs->ids[nf++] = i;
-    /* check the CHECK_MAX best (the rest is too unlikely to matter) */
-    float thr = -INFINITY;
-    if (nf > CHECK_MAX) {
-        for (int i = 0; i < nf; i++) cs->val[i] = lg[cs->ids[i]];
-        int lo = 0, hi = nf - 1, k = CHECK_MAX - 1;   /* quickselect: the k-th largest */
-        while (lo < hi) {
-            float piv = cs->val[(lo + hi) / 2]; int i = lo, j = hi;
-            while (i <= j) {
-                while (cs->val[i] > piv) i++;
-                while (cs->val[j] < piv) j--;
-                if (i <= j) { float t = cs->val[i]; cs->val[i] = cs->val[j]; cs->val[j] = t; i++; j--; }
-            }
-            if (k <= j) hi = j; else if (k >= i) lo = i; else break;
-        }
-        thr = cs->val[k];
-    }
-    int ok = 0;
-    for (int i = 0; i < nf; i++) {
-        int id = cs->ids[i];
-        if (lg[id] >= thr && cs_allows(cs, tok, id)) { cs->mark[id] = 1; ok++; }
-    }
-    for (int i = 0; i < nf; i++) { int id = cs->ids[i]; if (!cs->mark[id]) lg[id] = -INFINITY; else cs->mark[id] = 0; }
-    if (ok) return;
-    /* none of the likely words fits: score exactly the ones that do */
-    int na = 0;
-    for (int id = 0; id < V; id++) if (cs_allows(cs, tok, id)) cs->ids[na++] = id;
-    for (int i = 0; i < V; i++) lg[i] = -INFINITY;
-    if (na) model_rescore(cs->m, row, cs->ids, na, lg);
-    else if (SP.tc_end >= 0) lg[SP.tc_end] = 0.0f;   /* cannot happen; end the call rather than get stuck */
+    for (int i = 0, V = model_vocab(cs->m); i < V; ++i)
+        if (isfinite(lg[i]) && !cs_allows(cs, tok, i)) lg[i] = -INFINITY;
 }
 
 /* ================================================================ generation */
 
 typedef struct { long drafted, accepted, steps; } SpecStats;
 
+/* Generation timestamps are monotonic; negatives mean no such event. Serialized by the engine lock. */
+static struct { double prefill_s, decode_s, first_internal, first_answer, start; int n_gen; } g_gt;
+static int g_cli_depth, g_cli_utf8_left;
+static double g_cli_start;
+static void cli_begin(void) {
+    if (g_cli_depth++ == 0) { ctrlc_set_writing(1); g_cli_start = now_sec(); }
+}
+static void cli_end(void) { if (--g_cli_depth == 0) ctrlc_set_writing(0); }
 static int g_print_ids;   /* test mode: print token ids instead of text */
 static int g_gray_pending;   /* Gemma 4: the thought's gray is switched on with its first visible character (the bigger models write an empty thought block when thinking is off) */
 static int g_skip_thought;  /* Gemma 4: the thought opens with <|channel>thought\n; the word "thought" and the line break are not part of it */
 static int g_lead_strip;  /* SentencePiece-style tokenizers: the first word of an answer starts with the dummy space, which their decoder drops */
-static void show_token(const Tokenizer *tok, int id, int *thinking) {
+static void show_token(const Tokenizer *tok, int id, int *thinking, int tool) {
     if (g_print_ids) { char b[16]; int n = snprintf(b, sizeof b, "%d ", id); out_write(b, (size_t)n); return; }
     if (g_low_special && id >= 0 && tok->is_special[id] && id != SP.think && id != SP.think_end) return;   /* the template's words (SmolLM2 / Gemma 4) */
     if (id == SP.think_end && *thinking) { if (g_gray_pending) g_gray_pending = 0; else out_write(RESET "\n", strlen(RESET) + 1); *thinking = 0; return; }
@@ -730,15 +806,26 @@ static void show_token(const Tokenizer *tok, int id, int *thinking) {
     if (g_skip_thought > 0) { int k = len < g_skip_thought ? len : g_skip_thought; b += k; len -= k; g_skip_thought -= k; }
     if (g_gray_pending && len > 0) { out_write(GRAY, strlen(GRAY)); g_gray_pending = 0; }
     out_write((const char *)b, (size_t)len);
+    /* out_write holds incomplete UTF-8. Timestamp a complete answer character,
+       not a leading fragment, ANSI control sequence or thinking/tool marker. */
+    if (!*thinking && !tool && id != SP.tc && id != SP.tc_end && g_gt.first_answer < 0) {
+        for (int i=0; i<len; ++i) {
+            unsigned c=b[i];
+            if ((c & 0xc0) == 0x80) { if (g_cli_utf8_left > 0) --g_cli_utf8_left; }
+            else g_cli_utf8_left = c < 0x80 ? 0 : c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+            if (!g_cli_utf8_left) { g_gt.first_answer=now_sec(); break; }
+        }
+    }
     if (id == SP.tc_end && !*thinking) out_write(RESET, strlen(RESET));
 }
 
 /* The server (see the end of this file) takes over the words of an answer instead of the console. */
 typedef struct { void (*tok)(void *u, int id); int (*stop)(void *u); void *u; } GenHook;
 static GenHook *g_hook;
-static struct { double prefill_s, decode_s; int n_gen; } g_gt;   /* timings of the last generate() */
-static void emit_token(const Tokenizer *tok, int id, int *thinking) {
-    if (g_hook) g_hook->tok(g_hook->u, id); else show_token(tok, id, thinking);
+static int gen_stopped(void) { return g_hook ? g_hook->stop(g_hook->u) : ctrlc_pressed(); }
+static int request_stop(void *unused) { (void)unused; return gen_stopped(); }
+static void emit_token(const Tokenizer *tok, int id, int *thinking, CallState *cs) {
+    if (g_hook) g_hook->tok(g_hook->u, id); else show_token(tok, id, thinking, cs && cs->in_call);
 }
 
 /* ---- thinking loop guard (loop_guard) ---- */
@@ -824,10 +911,11 @@ static void think_tag(ThinkGuard *g, int *td, int id) {
 
 /* Feeds the prompt (text and pictures) to the model. */
 static int feed_prompt(Model *m, Toks *p, const Images *im, int D, float *logits) {
-    if (!im->n) return model_forward(m, p->v, p->n, logits, 0);
+    if (!im->n) return model_prefill_mm(m, p->v, p->n, NULL, NULL, NULL, logits, request_stop, NULL);
     float *emb = (float *)calloc((size_t)p->n * D, sizeof(float));
     uint8_t *ise = (uint8_t *)calloc(p->n, 1);
     int *pos3 = (int *)malloc(sizeof(int) * 3 * p->n);
+    if (!emb || !ise || !pos3) { free(emb); free(ise); free(pos3); return -1; }
     int tp = model_rope_next(m), k = 0;
     for (int i = 0; i < p->n;) {
         if (k < im->n && im->s[k].at == i) {
@@ -845,7 +933,7 @@ static int feed_prompt(Model *m, Toks *p, const Images *im, int D, float *logits
             i++;
         }
     }
-    int r = model_forward_mm(m, p->v, p->n, emb, ise, pos3, logits, 0);
+    int r = model_prefill_mm(m, p->v, p->n, emb, ise, pos3, logits, request_stop, NULL);
     free(emb); free(ise); free(pos3);
     return r;
 }
@@ -869,13 +957,16 @@ static int dlm_sync(const Model *tm) {   /* the draft model reads what the main 
     int n = model_pos(tm);
     if (n < 0 || n >= model_ctx(g_dlm) - 4) return -1;
     int *th = (int *)malloc(sizeof(int) * (size_t)(n + 1));
+    if (!th) return -1;
     model_history(tm, th, n);
     if (model_pos(g_dlm) != g_dhn) { model_reset(g_dlm); g_dhn = 0; }
     int l = 0;
     while (l < n && l < g_dhn && g_dh[l] == th[l]) l++;
     if (g_dhn > l) { if (model_truncate(g_dlm, l)) { model_reset(g_dlm); l = 0; } g_dhn = l; }
     if (l < n) {
-        if (model_forward(g_dlm, th + l, n - l, NULL, 0)) { free(th); return -1; }
+        if (model_prefill_mm(g_dlm, th+l, n-l, NULL, NULL, NULL, NULL, request_stop, NULL)) {
+            model_reset(g_dlm); g_dhn = 0; free(th); return -1;
+        }
         if (n > g_dhcap) { g_dhcap = n + 4096; g_dh = (int *)realloc(g_dh, sizeof(int) * (size_t)g_dhcap); }
         memcpy(g_dh + l, th + l, sizeof(int) * (size_t)(n - l));
         g_dhn = n;
@@ -887,7 +978,7 @@ static int dlm_draft(const Model *tm, int tok_id, int K, int *drafts) {   /* tok
     if (dlm_sync(tm)) return 0;
     int V = model_vocab(g_dlm), t = tok_id, nd = 0;
     for (int i = 0; i < K; i++) {
-        if (model_pos(g_dlm) + 2 >= model_ctx(g_dlm)) break;
+        if (gen_stopped() || model_pos(g_dlm) + 2 >= model_ctx(g_dlm)) break;
         if (model_forward(g_dlm, &t, 1, g_dlogits, 0)) break;
         if (g_dhn + 1 > g_dhcap) { g_dhcap = g_dhn + 4096; g_dh = (int *)realloc(g_dh, sizeof(int) * (size_t)g_dhcap); }
         g_dh[g_dhn++] = t;
@@ -900,22 +991,17 @@ static int dlm_draft(const Model *tm, int tok_id, int K, int *drafts) {   /* tok
 }
 
 static float gpu_top_p(const Settings *s) {   /* the GPU compares a float sum with it: round up so the cut falls where the CPU's double compare puts it */
+    if (s->top_p >= 1.0) return INFINITY;   /* include all kept ids despite float cumulative rounding */
     float tp = (float)s->top_p;
     return (double)tp < s->top_p ? nextafterf(tp, 2.0f) : tp;
 }
-/* Words picked on the GPU (model_picks) stand in for the full logits only when the call filter does not need every word:
-   inside a tool call it does (the next step reads the logits back). Returns 1 and sets up the words to ban (as cs_mask) if picking works. */
+/* A bounded GPU pick is valid only if it can represent the requested K and
+   no per-token CPU legality mask can change between verification rows. */
 static int pick_setup(Model *m, const Settings *s, CallState *cs) {
-    if (!model_gpu_head(m) || (s->temperature > 0 && (s->top_k < 1 || s->top_k > PICK_MAX))) return 0;
-    if (cs && cs->filter && cs->in_call) return 0;
-    int ban[4], nb = 0;
-    if (cs && cs->no_calls && !cs->in_call && SP.tc >= 0) ban[nb++] = SP.tc;
-    if (cs && cs->filter) {
-        if (SP.tc_end >= 0) ban[nb++] = SP.tc_end;
-        if (SP.tr >= 0) ban[nb++] = SP.tr;
-        if (SP.tr_end >= 0 && nb < 4) ban[nb++] = SP.tr_end;
-    }
-    model_pick_config(m, s->temperature <= 0 ? 1 : s->top_k, (float)s->presence_penalty, ban, nb);
+    if (!model_gpu_head(m) || (cs && (cs->filter || cs->no_calls))) return 0;
+    if (s->temperature > 0 &&
+        (s->top_k < 1 || s->top_k > PICK_MAX || (float)s->temperature == 0.0f || s->temperature > FLT_MAX)) return 0;
+    model_pick_config(m, s->temperature <= 0 ? 1 : s->top_k, (float)s->presence_penalty, NULL, 0);
     model_sample_config(m, !s->gpu_sample ? 0.0f : s->temperature <= 0 ? -1.0f : (float)s->temperature, gpu_top_p(s), NULL, 0);
     return 1;
 }
@@ -936,11 +1022,23 @@ static void row_dist(Model *m, const Settings *s, CallState *cs, const Pick *pk,
     const Tokenizer *tok = model_tokenizer(m);
     if (pk && !in_filtered_call(cs)) { pick_dist(&pk[a], s, d); return; }
     if (pk || model_draws(m)) model_row_logits(m, a, lg);
-    cs_mask(cs, tok, lg, a);
+    cs_mask(cs, tok, lg);
     make_dist(lg, model_vocab(m), s, seen, d);
 }
 static void mark_seen(Model *m, uint8_t *seen, int id) { seen[id] = 1; model_pick_seen(m, id); }
-static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float *logits, int thinking, SpecStats *st, CallState *cs) {
+enum { GEN_SS_ERROR = -2, GEN_SCORE_ERROR = -3, GEN_CANCELLED = -4, GEN_FORWARD_ERROR = -5 };
+static void discard_turn(Model *m) {
+    model_reset(m);
+    if (g_dlm) { model_reset(g_dlm); g_dhn = 0; }
+}
+/* remaining includes the already sampled, not-yet-emitted current token. */
+static int ss_propose(Model *m, int tok, int k, int remaining, int *drafts, int *nd) {
+    *nd = 0;
+    if (remaining <= 1 || is_stop(tok) || gen_stopped()) return 0;
+    return model_ss_draft_checked(m, tok, k < remaining ? k : remaining-1, drafts, nd);
+}
+static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im, float *logits, int thinking,
+                           SpecStats *st, CallState *cs, Dist *d, uint8_t *seen, float *vl) {
     const Tokenizer *tok = model_tokenizer(m);
     int V = model_vocab(m);
     double t0 = now_sec();
@@ -948,19 +1046,26 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
         fprintf(stderr, "\n[the conversation is full (%d tokens). Type /reset to start over, or raise 'context']\n", model_ctx(m));
         return -1;
     }
-    if (feed_prompt(m, prompt, im, model_cfg(m, C_HIDDEN), logits)) { fprintf(stderr, "forward failed\n"); return -1; }
+    int pre = feed_prompt(m, prompt, im, model_cfg(m, C_HIDDEN), logits);
+    if (pre || gen_stopped()) {
+        if (pre == MODEL_PREFILL_CANCELLED || gen_stopped()) return GEN_CANCELLED;
+        fprintf(stderr, "forward failed\n"); return GEN_FORWARD_ERROR;
+    }
     double t1 = now_sec();
     int n_gen = 0, stop = 0;
     g_lead_strip = model_tokenizer(m)->spm;
     if (thinking && !g_hook) out_write(GRAY, strlen(GRAY));
-    Dist *d = (Dist *)malloc(sizeof(Dist));
-    uint8_t *seen = (uint8_t *)calloc(V, 1);   /* tokens already in this answer */
     model_pick_seen(m, -1);
     if (cs) cs_start(cs, thinking);
-    cs_mask(cs, tok, logits, 0);
-    make_dist(logits, V, s, seen, d);
-    int tok_id = dist_sample(d, -1);
-    ctrlc_set_writing(1);
+    int tok_id = -1;
+    if (s->max_tokens > 0) {
+        cs_mask(cs, tok, logits);
+        make_dist(logits, V, s, seen, d);
+        if (gen_stopped()) return GEN_CANCELLED;
+        if (!d->n) { fprintf(stderr, "no finite admissible target scores\n"); return GEN_SCORE_ERROR; }
+        tok_id = dist_sample(d, -1);
+        g_gt.first_internal = now_sec();
+    }
     int use_df = model_dflash_available(m);   /* a DFlash draft replaces MTP drafting */
     int use_lm = !use_df && g_dlm != NULL;   /* a draft .vklm model */
     int use_ss = !use_df && !use_lm && model_ss_ok(m);   /* SoloSpec: the model drafts with its own weights + LoRA */
@@ -988,16 +1093,12 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
         if (K > 1) { mtp_adapt = 1; adapt_kmin = 1; adapt_kmax = K; }
     }
     int drafts[SPEC_MAX], nd = 0, seq[SPEC_MAX + 1];
-    float *vl = (use_mtp || use_df || use_lm || use_ss) ? (float *)malloc(sizeof(float) * (size_t)(SPEC_MAX + 1) * V) : NULL;
-    if (use_df && !is_stop(tok_id)) nd = model_dflash_draft(m, tok_id, K, drafts);
-    else if (use_mtp && !is_stop(tok_id)) nd = model_mtp_draft(m, tok_id, K, drafts);
-    else if (use_lm && !is_stop(tok_id)) nd = dlm_draft(m, tok_id, K, drafts);
-    else if (use_ss && !is_stop(tok_id)) nd = model_ss_draft(m, tok_id, K, drafts);
+    int first_proposal = 1;
     ThinkGuard tgd; tgd.n = 0;
     int td = thinking, td_copies = 0;   /* the thinking state mirrored across both output paths */
-    for (;;) {
+    while (n_gen < s->max_tokens) {
+        if (gen_stopped()) goto cancelled;
         if (is_stop(tok_id)) { stop = tok_id; break; }
-        if (g_hook ? g_hook->stop(g_hook->u) : ctrlc_pressed()) { if (!g_hook) fprintf(stderr, "\n[stopped]"); break; }
         if (s->loop_guard && SP.think_end >= 0) {   /* a short cycle in the thinking: end it and force the answer */
             int tag = tok_id == SP.think || tok_id == SP.think_end;
             think_tag(&tgd, &td, tok_id);
@@ -1012,20 +1113,90 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
                 }
             }
         }
-        emit_token(tok, tok_id, &thinking);
+        emit_token(tok, tok_id, &thinking, cs);
         cs_feed(cs, tok, tok_id);
         mark_seen(m, seen, tok_id);
         n_gen++;
-        if (n_gen >= s->max_tokens) { model_forward(m, &tok_id, 1, NULL, 0); break; }  /* keep it in the conversation */
+        if (gen_stopped()) goto cancelled;   /* includes stop strings found while routing */
+        if (n_gen >= s->max_tokens) {
+            if (model_forward(m, &tok_id, 1, NULL, 0)) goto forward_failed;
+            break;
+        }
         int room = model_ctx(m) - model_pos(m) - 1;
-        if (room < 1) { fprintf(stderr, "\n[context full]"); break; }
+        if (room < 1) {
+            if (model_pos(m) >= model_ctx(m) || model_forward(m,&tok_id,1,NULL,0)) goto forward_failed;
+            fprintf(stderr, "\n[context full]"); break;
+        }
+        /* The sampled token has passed stop, routing and output-budget checks.
+           Only now may the *first* proposal (including external catch-up) start. */
+        if (first_proposal || use_ss) {
+            first_proposal = 0;
+            int k = K; /* keep the draft distribution and seeded verification sequence unchanged */
+            if (use_df) nd = model_dflash_draft(m, tok_id, k, drafts);
+            else if (use_mtp) nd = model_mtp_draft(m, tok_id, k, drafts);
+            else if (use_lm) nd = dlm_draft(m, tok_id, k, drafts);
+            else if (use_ss && vl && ss_propose(m, tok_id, k, s->max_tokens - n_gen + 1, drafts, &nd)) goto ss_failed;
+            if (gen_stopped()) goto cancelled;
+        }
+        if (use_ss) {
+            /* The target draws once for each consumed output row. A deterministic
+               adapter guess only decides whether the next row can be reused. */
+            int left = s->max_tokens - n_gen, avail = model_ctx(m) - model_pos(m);
+            if (nd > avail-1) nd = avail-1;
+            if (nd > left) nd = left;
+            if (!nd) {   /* includes failed snapshot allocation and replaced loop-guard tokens */
+                if (model_forward(m, &tok_id, 1, logits, 0)) goto ss_failed;
+                if (gen_stopped()) goto cancelled;
+                row_dist(m, s, cs, NULL, logits, 0, seen, d);
+                if (!d->n) goto score_failed;
+                tok_id = dist_sample(d, -1);
+            } else {
+                seq[0] = tok_id;
+                memcpy(seq+1, drafts, (size_t)nd * sizeof *drafts);
+                if (model_ss_verify(m, seq, nd+1, vl)) goto ss_failed;
+                int a = 0, next = -1;
+                while (n_gen < s->max_tokens && 1+a < avail && !gen_stopped()) {
+                    row_dist(m, s, cs, NULL, vl + (size_t)a * V, a, seen, d);
+                    if (!d->n) goto score_failed;
+                    next = dist_sample(d, -1);
+                    if (a == nd || is_stop(next) || next != drafts[a]) break;
+                    if (s->loop_guard && SP.think_end >= 0) {
+                        int tag = next == SP.think || next == SP.think_end;
+                        think_tag(&tgd, &td, next);
+                        if (!tag && td) {
+                            think_feed(&tgd, next);
+                            if (think_loop(tok, prompt, &tgd, &td_copies)) {
+                                fprintf(stderr, GRAY "[loop guard: ending repeated thinking]" RESET "\n");
+                                td = 0; tgd.n = 0; next = SP.think_end; break;
+                            }
+                        }
+                    }
+                    if (gen_stopped()) goto cancelled;
+                    emit_token(tok, next, &thinking, cs);
+                    cs_feed(cs, tok, next);
+                    mark_seen(m, seen, next);
+                    a++; n_gen++; next = -1;
+                }
+                /* Rewind before the correction/redraft, or before leaving on a stop.
+                   Keep only the emitted prefix even when a callback just canceled. */
+                if (gen_stopped()) goto cancelled;
+                if (model_ss_commit(m, a)) goto ss_failed;
+                st->drafted += nd; st->accepted += a; st->steps++;
+                if (next < 0) break;
+                tok_id = next;
+            }
+            nd = 0;
+            continue;
+        }
         if (!use_mtp && !use_df && !use_lm) {
             int pick = pick_setup(m, s, cs);
             if (pick) gpu_rand(m, s, 1);
-            if (model_forward(m, &tok_id, 1, logits, pick ? FWD_PICK : 0)) break;
+            if (model_forward(m, &tok_id, 1, logits, pick ? FWD_PICK : 0)) goto forward_failed;
+            if (gen_stopped()) goto cancelled;
             const int *dw = model_draws(m);
             if (dw) { tok_id = dw[0]; gpu_take(1); continue; }
             row_dist(m, s, cs, model_picks(m), logits, 0, seen, d);
+            if (!d->n) goto score_failed;
             tok_id = dist_sample(d, -1);
             continue;
         }
@@ -1036,12 +1207,14 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
         memcpy(seq + 1, drafts, sizeof(int) * nd);
         int pick = pick_setup(m, s, cs);
         if (pick) gpu_rand(m, s, nd + 1);
-        if (model_forward(m, seq, nd + 1, vl, FWD_SPEC | FWD_ALL_LOGITS | (pick ? FWD_PICK : 0))) break;
+        if (model_forward(m, seq, nd + 1, vl, FWD_SPEC | FWD_ALL_LOGITS | (pick ? FWD_PICK : 0))) goto forward_failed;
+        if (gen_stopped()) goto cancelled;
         const Pick *pk = model_picks(m);
         const int *dw = model_draws(m);   /* drawn on the GPU with the same random numbers (see gpu_rand) */
         int sampled = s->temperature > 0;
-        int a = 0, next = -1;
+        int a = 0, next = -1, t_end = 0;
         for (; a < nd; a++) {
+            if (gen_stopped()) goto cancelled;
             int g = drafts[a], ok;
             if (dw && !in_filtered_call(cs)) {
                 const int *w = dw + 4 * a;
@@ -1050,15 +1223,28 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
                 if (!ok) { next = w[2]; gpu_take(sampled && w[3]); break; }
             } else {
                 row_dist(m, s, cs, pk, vl + (size_t)a * V, a, seen, d);
+                if (!d->n) goto score_failed;
                 ok = d->greedy ? d->c[0].id == g : rng_float() < dist_prob(d, g);
                 if (!ok) { next = d->greedy ? d->c[0].id : dist_sample(d, g); break; }
             }
             if (is_stop(g)) { next = g; break; }   /* the answer ends here */
-            mark_seen(m, seen, g);                /* accepted: part of the answer from here on */
+            if (!t_end && s->loop_guard && SP.think_end >= 0) {
+                int tag = g == SP.think || g == SP.think_end;
+                think_tag(&tgd,&td,g);
+                if (!tag && td) {
+                    think_feed(&tgd,g);
+                    if (think_loop(tok,prompt,&tgd,&td_copies)) t_end = 1;
+                }
+            }
+            if (gen_stopped()) goto cancelled;
+            emit_token(tok,g,&thinking,cs);
+            n_gen++;
+            if (gen_stopped()) goto cancelled; /* discard verified-but-unemitted state, no further sampling */
+            mark_seen(m, seen, g);
             cs_feed(cs, tok, g);
         }
         if (next < 0 && dw && !in_filtered_call(cs)) { next = dw[4 * a]; gpu_take(1); }
-        if (next < 0) { row_dist(m, s, cs, pk, vl + (size_t)a * V, a, seen, d); next = dist_sample(d, -1); }
+        if (next < 0) { row_dist(m, s, cs, pk, vl + (size_t)a * V, a, seen, d); if (!d->n) goto score_failed; next = dist_sample(d, -1); }
         st->drafted += nd; st->accepted += a; st->steps++;
         if (mtp_adapt && nd > 0) {   /* grow/shrink the MTP depth with the recent acceptance rate */
             double r = (double)a / nd;
@@ -1078,54 +1264,110 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
             if (adapt_good >= DFLASH_ADAPT_STEPS && K < adapt_kmax) { K++; adapt_good = 0; }
             if (adapt_bad >= DFLASH_ADAPT_STEPS && K > adapt_kmin) { K--; adapt_bad = 0; }
         }
-        /* show the accepted guesses (respecting the length limit) */
-        int t_end = 0;
-        for (int j = 0; j < a; j++) {
-            if (!t_end && s->loop_guard && SP.think_end >= 0) {
-                int tag = drafts[j] == SP.think || drafts[j] == SP.think_end;
-                think_tag(&tgd, &td, drafts[j]);
-                if (!tag && td) {
-                    think_feed(&tgd, drafts[j]);
-                    if (think_loop(tok, prompt, &tgd, &td_copies)) t_end = 1;
-                }
-            }
-            emit_token(tok, drafts[j], &thinking);
-            n_gen++;
-        }
         if (t_end) {   /* keep the accepted prefix; close the thinking instead of continuing it */
             fprintf(stderr, GRAY "[loop guard: the model repeated the same phrase %d times in a row while thinking; ending it]" RESET "\n", td_copies);
             td = 0; tgd.n = 0;
             next = SP.think_end;
         }
+        if (gen_stopped()) goto cancelled;
+        int redraft = (is_stop(next) || s->max_tokens - n_gen <= 1) ? 0 : K;
         if (use_lm) {   /* undo what the main model should not have read, then the draft model guesses again from the new word */
             model_spec_accept(m, a, next, 0, drafts);
-            nd = is_stop(next) ? 0 : dlm_draft(m, next, K, drafts);
+            nd = redraft && !gen_stopped() ? dlm_draft(m, next, redraft, drafts) : 0;
         } else
-        nd = use_df ? model_dflash_accept(m, a, next, is_stop(next) ? 0 : K, drafts)
-                    : model_spec_accept(m, a, next, is_stop(next) ? 0 : K, drafts);
+        nd = use_df ? model_dflash_accept(m, a, next, redraft, drafts)
+                    : model_spec_accept(m, a, next, redraft, drafts);
         tok_id = next;
     }
-    ctrlc_set_writing(0);
-    free(d); free(vl); free(seen);
-    if (cs && cs->in_call) { if (stop) cs_end(cs); else cs->in_call = 0; }   /* a bare call ends with the answer */
+    if (gen_stopped()) goto cancelled;
+    goto gen_cleanup;
+cancelled:
+    stop = GEN_CANCELLED;
+    if (!g_hook) fprintf(stderr, "\n[stopped; interrupted state discarded]");
+    goto gen_cleanup;
+forward_failed:
+    stop = GEN_FORWARD_ERROR;
+    goto gen_cleanup;
+score_failed:
+    fprintf(stderr, "\n[no finite admissible target scores; discarding generation]\n");
+    stop = GEN_SCORE_ERROR;
+    goto gen_cleanup;
+ss_failed:
+    fprintf(stderr, "\n[solospec: generation aborted; target state cannot be reused]\n");
+    stop = GEN_SS_ERROR;
+gen_cleanup:
+    if (cs && cs->in_call) { if (stop > 0) cs_end(cs); else cs->in_call = 0; }   /* never finalize a tool call on failure */
     if (!g_hook && (thinking || (cs && cs->ncalls))) out_write(RESET, strlen(RESET));
     if (!g_hook) out_write("\n", 1);
     double t2 = now_sec();
     g_gt.prefill_s = t1 - t0; g_gt.decode_s = t2 - t1; g_gt.n_gen = n_gen;
     if (!s->quiet && !g_hook) {
         char extra[128] = "";
-        if ((use_mtp || use_df || use_lm) && st->drafted)
+        if ((use_mtp || use_df || use_lm || use_ss) && st->drafted)
             snprintf(extra, sizeof extra, " | %s: %.0f%% of guesses right", use_lm ? "draft model" : use_ss ? "solospec" : "draft layer", 100.0 * st->accepted / st->drafted);
         if (mtp_adapt) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | adaptive mtp: %d", K);
         if (adapt) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | adaptive block: %d (last steps: %.0f%% right)", K + 1, 100.0 * adapt_rate);
         fprintf(stderr, GRAY "[prompt: %d tokens, %.1f tok/s | answer: %d tokens, %.1f tok/s%s | context %d/%d]" RESET "\n",
                 prompt->n, prompt->n / (t1 - t0 + 1e-9), n_gen, n_gen / (t2 - t1 + 1e-9), extra, model_pos(m), model_ctx(m));
     }
+    if (!s->quiet && !g_hook) {
+        char visible[32] = "n/a", internal[32] = "n/a";
+        if (g_gt.first_internal >= 0) snprintf(internal,sizeof internal,"%.3f",g_gt.first_internal-g_gt.start);
+        if (g_gt.first_answer >= 0) snprintf(visible, sizeof visible, "%.3f", g_gt.first_answer-g_gt.start);
+        fprintf(stderr, "[seconds: fresh prefill %.3f | first sampled %s | first answer %s | decode %.3f | total %.3f]\n",
+                g_gt.prefill_s, internal, visible, g_gt.decode_s, t2-g_gt.start);
+    }
     if (s->profile) model_profile_print();
     prompt->n = 0;
     for (int i = 0; i < im->n; i++) free(im->s[i].emb);
     im->n = 0;
     return stop;
+}
+
+/* Install target policy after all CLI/HTTP overrides and before the first scored row.
+   Keep draft-only pruning independent. Scoring full native rows is exact relative to
+   this backend's logits; Q2 candidate selection is explicitly approximate even for
+   greedy/small-k (presence penalties apply after that approximation). A tool filter
+   can change *within* a verification batch, so require full rows for the whole turn. */
+static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float *logits, int thinking, SpecStats *st, CallState *cs) {
+    int V = model_vocab(m);
+    g_gt.prefill_s = g_gt.decode_s = 0; g_gt.n_gen = 0;
+    g_gt.first_answer = g_gt.first_internal = -1.0; g_cli_utf8_left = 0;
+    if (V <= 0 || !logits || prompt->n <= 0) {
+        fprintf(stderr, "cannot score an empty prompt or vocabulary\n");
+        return GEN_SCORE_ERROR;
+    }
+    if (!isfinite(s->temperature) || !isfinite(s->top_p) ||
+        !isfinite(s->presence_penalty) || fabs(s->presence_penalty) > FLT_MAX) {
+        fprintf(stderr, "sampling settings outside numeric range\n");
+        return GEN_SCORE_ERROR;
+    }
+    int k = s->temperature <= 0 ? 1 : s->top_k > 0 && s->top_k < V ? s->top_k : V;
+    int spec = model_dflash_available(m) || g_dlm || model_ss_ok(m) || (s->mtp && model_mtp_available(m));
+    if ((size_t)k > SIZE_MAX / sizeof(Cand) ||
+        (spec && (size_t)V > SIZE_MAX / sizeof(float) / (SPEC_MAX + 1))) {
+        fprintf(stderr, "request scoring scratch exceeds addressable memory\n");
+        return GEN_SCORE_ERROR;
+    }
+    Dist d = { NULL, k, 0, 0 };
+    d.c = (Cand *)malloc((size_t)k * sizeof *d.c);
+    uint8_t *seen = (uint8_t *)calloc((size_t)V, 1);
+    float *vl = spec ? (float *)malloc((size_t)V * (SPEC_MAX + 1) * sizeof *vl) : NULL;
+    int rc = GEN_SCORE_ERROR;
+    if (d.c && seen && (!spec || vl)) {
+        int approx = s->fast_scores && !(cs && (cs->filter || cs->no_calls)) && s->presence_penalty >= 0.0 &&
+                     (s->temperature <= 0 || (s->top_k >= 1 && s->top_k <= 40 && s->top_k < V));
+        int prev = model_target_shortlist(m, approx);
+        if (!g_hook) cli_begin();
+        g_gt.start = g_hook ? now_sec() : g_cli_start;
+        rc = generate_scoped(m, s, prompt, im, logits, thinking, st, cs, &d, seen, vl);
+        if (rc >= 0 && gen_stopped()) rc = GEN_CANCELLED;
+        model_target_shortlist(m, prev);
+        if (rc < 0) discard_turn(m);  /* errors can leave verified suffixes in either model */
+        if (!g_hook) cli_end();
+    } else fprintf(stderr, "unable to allocate request scoring scratch\n");
+    free(vl); free(seen); free(d.c);
+    return rc;
 }
 
 /* ================================================================ test helpers */
@@ -1161,9 +1403,7 @@ typedef struct { const uint64_t *buf; size_t n_per; uint64_t sum[256]; } BenchCt
 static void bench_task(void *vc, int task, int thread) {
     BenchCtx *c = (BenchCtx *)vc;
     const uint64_t *p = c->buf + (size_t)task * c->n_per;
-    uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-    for (size_t i = 0; i < c->n_per; i += 4) { a0 += p[i]; a1 += p[i + 1]; a2 += p[i + 2]; a3 += p[i + 3]; }
-    c->sum[thread & 255] += a0 + a1 + a2 + a3;
+    c->sum[thread & 255] += auto_stream_sum(p,c->n_per);
 }
 static int run_bench_ram(const char *model_path) {
     size_t bytes = (size_t)1 << 30, tasks = 256;
@@ -1739,7 +1979,7 @@ static uint64_t fnv(uint64_t h, const void *p, size_t n) {
 }
 /* Puts the system turn with the tool descriptions into the model: from the saved state when
    the same model, tools and system prompt were used before (reading them takes a while). */
-static int tools_system(Model *m, const Settings *s, Tools *tools, const char *state_path, const char *effort_msg) {
+static int tools_system_scoped(Model *m, const Settings *s, Tools *tools, const char *state_path, const char *effort_msg) {
     const Tokenizer *tok = model_tokenizer(m);
     Toks t = {0};
     tools_system_tokens(&t, tok, tools, s->system, model_cfg(m, C_FAMILY), effort_msg);
@@ -1761,6 +2001,7 @@ static int tools_system(Model *m, const Settings *s, Tools *tools, const char *s
     int nt = tools_count(tools), use_cache = s->tool_cache && state_path[0] && (!model_gpu_layers(m) || model_gpu_prefill_only(m));   /* prefill-only keeps the CPU state authoritative: snapshots still work */
     double t0 = now_sec();
     if (use_cache && !model_state_load(m, state_path, key)) {
+        if (gen_stopped()) { free(t.v); model_reset(m); return -1; }
         if (!s->quiet) fprintf(stderr, GRAY "[tools: %d, described in %d tokens; loaded from the saved state in %.1f s]" RESET "\n",
                                nt, t.n, now_sec() - t0);
         free(t.v);
@@ -1769,21 +2010,29 @@ static int tools_system(Model *m, const Settings *s, Tools *tools, const char *s
     model_reset(m);
     fprintf(stderr, GRAY "[tools: %d, described in %d tokens; reading them%s...]" RESET "\n", nt, t.n,
             use_cache ? " (only this once: the result is saved)" : "");
-    if (t.n + 64 >= model_ctx(m) || model_forward(m, t.v, t.n, NULL, 0)) {
+    if (t.n + 64 >= model_ctx(m) || model_prefill_mm(m,t.v,t.n,NULL,NULL,NULL,NULL,request_stop,NULL) || gen_stopped()) {
+        if (gen_stopped()) { free(t.v); model_reset(m); return -1; }
         fprintf(stderr, "[tools: the tool descriptions do not fit in the context (%d tokens); raise 'context' or use fewer tools]\n", model_ctx(m));
         free(t.v);
         return -1;
     }
     free(t.v);
     if (!s->quiet) fprintf(stderr, GRAY "[tools: read in %.1f s]" RESET "\n", now_sec() - t0);
-    if (use_cache && model_state_save(m, state_path, key))
+    if (!gen_stopped() && use_cache && model_state_save(m, state_path, key))
         fprintf(stderr, "[tools: could not save the state to %s]\n", state_path);
     return 0;
+}
+static int tools_system(Model *m, const Settings *s, Tools *tools, const char *path, const char *effort) {
+    cli_begin();   /* this preparatory prefill precedes the first question */
+    int r = tools_system_scoped(m, s, tools, path, effort);
+    cli_end();
+    return r;
 }
 /* Runs the calls of the last answer (asking first, unless allowed) and adds their answers. */
 static void tool_round(const Settings *s, Tools *tools, CallState *cs, Toks *p, const Tokenizer *tok, int *used, uint8_t *always) {
     char *res[16];
     for (int i = 0; i < cs->ncalls; i++) {
+        if (gen_stopped()) { for (int j=0; j<i; ++j) free(res[j]); return; }
         ToolCall c;
         int failed = 0;
         if (tools_parse(tools, cs->calls[i], &c)) {
@@ -1807,12 +2056,10 @@ static void tool_round(const Settings *s, Tools *tools, CallState *cs, Toks *p, 
                     if (a0 == 'a') always[c.tool] = 1;
                 } else fprintf(stderr, "\n");
             }
-            if (ok) {
+            if (ok && !gen_stopped()) {
                 fprintf(stderr, GRAY "[running %s]" RESET "\n", sum);
                 double t0 = now_sec();
-                ctrlc_set_writing(1);
                 res[i] = tools_run(tools, &c, &failed);
-                ctrlc_set_writing(0);
                 size_t n = strlen(res[i]), k = n < 300 ? n : 300;
                 while (k < n && ((unsigned char)res[i][k] >> 6) == 2) k++;
                 fprintf(stderr, GRAY "[%s%s: %zu bytes in %.1f s]\n%.*s%s" RESET "\n", tools_name(tools, c.tool), failed ? " failed" : "",
@@ -2049,7 +2296,7 @@ static int srv_prepare(Srv *S, const Toks *P) {
             }
         }
         model_reset(m); S->nlive = 0; S->cur_slot = -1;
-        if (S->ckpt && srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n && !model_snap_restore(m, S->ckpt)) {
+        if (S->ckpt && S->ckpt_n < P->n && srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n && !model_snap_restore(m, S->ckpt)) {
             srv_set_live(S, S->ckpt_tok, S->ckpt_n);
             return S->ckpt_n;
         }
@@ -2184,7 +2431,8 @@ static void srv_tok(void *u, int id) {
     size_t whole = utf8_whole(x->pend, x->npend);
     if (whole) { st_route(x, (const char *)x->pend, whole); memmove(x->pend, x->pend + whole, x->npend - whole); x->npend -= whole; }
 }
-static int srv_stop(void *u) { Stream *x = (Stream *)u; return x->stopped || (x->sk->alive && !x->sk->alive(x->sk->u)); }
+static int sink_gone(void *u) { const ChatSink *s = (const ChatSink *)u; return s->alive && !s->alive(s->u); }
+static int srv_stop(void *u) { Stream *x = (Stream *)u; return x->stopped || sink_gone((void *)x->sk); }
 
 static void srv_effort(Srv *S, const ChatRequest *rq, int *thinking_on, char *msg, size_t n) {
     const char *e = rq->effort[0] ? rq->effort : S->effort_default;
@@ -2251,15 +2499,28 @@ static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatR
     /* what the model has read already */
     double tp0 = now_sec();
     int from = srv_prepare(S, &P);
+    double restored = now_sec();
     int cached = from;
-    if (S->prefix_cache && from < sys_end && sys_end >= 16 && !S->ink) {
+    double fresh_prefix_s = 0;
+    ModelSnap *candidate = NULL;  /* unpublished until this request succeeds */
+    if (sink_gone((void *)sk)) {
+        discard_turn(m); S->nlive = 0; S->cur_slot = -1;
+        res->status = 499; free(P.v); tools_free(tl); return -1;
+    }
+    if (S->prefix_cache && from < sys_end && sys_end >= 16 && sys_end < P.n && !S->ink) {
         /* read the system prompt / tool descriptions first and snapshot there: a later request that changes the conversation can start from it */
-        if (model_forward(m, P.v + from, sys_end - from, NULL, 0)) { res->status = 500; snprintf(res->error, sizeof res->error, "the model failed"); model_reset(m); S->nlive = 0; free(P.v); tools_free(tl); return -1; }
-        srv_set_live(S, P.v, sys_end); from = sys_end;
+        /* The generation hook does not yet exist: poll this request's own sink. */
+        double pf0 = now_sec();
+        int pref = model_prefill_mm(m, P.v+from, sys_end-from, NULL,NULL,NULL,NULL,sink_gone,(void *)sk);
+        fresh_prefix_s = now_sec() - pf0;
+        if (pref || sink_gone((void *)sk)) {
+            res->status = pref == MODEL_PREFILL_CANCELLED || sink_gone((void *)sk) ? 499 : 500;
+            snprintf(res->error,sizeof res->error,"prefix prefill interrupted or failed");
+            discard_turn(m); S->nlive=0; S->cur_slot=-1; free(P.v); tools_free(tl); return -1;
+        }
+        from = sys_end;
         if (!(S->ckpt && S->ckpt_n == sys_end && !memcmp(S->ckpt_tok, P.v, sizeof(int) * (size_t)sys_end))) {
-            model_snap_free(S->ckpt); S->ckpt = model_snap_take(m);
-            free(S->ckpt_tok); S->ckpt_tok = NULL; S->ckpt_n = 0;
-            if (S->ckpt) { S->ckpt_tok = (int *)malloc(sizeof(int) * (size_t)sys_end); memcpy(S->ckpt_tok, P.v, sizeof(int) * (size_t)sys_end); S->ckpt_n = sys_end; }
+            candidate = model_snap_take(m);
         }
     }
     double pre_s = now_sec() - tp0;
@@ -2276,15 +2537,26 @@ static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatR
     g_hook = &hook;
     int stop = generate(m, &ss, &suffix, &noimg, S->logits, thinking_on, &S->st, tl ? &cs : NULL);
     g_hook = NULL;
-    st_end(&x);
+    if (stop >= 0 && !srv_stop(&x)) st_end(&x);   /* never flush held answer text after a hard failure */
     int pos = model_pos(m);
     res->cached_tokens = cached; res->prompt_tokens = P.n; res->completion_tokens = x.ngen;
     res->prefill_s = pre_s + g_gt.prefill_s; res->decode_s = g_gt.decode_s;
+    res->restore_s = restored - tp0;
+    res->fresh_prefill_s = fresh_prefix_s + g_gt.prefill_s;   /* excludes prefix snapshot creation */
+    res->first_internal_s = g_gt.first_internal >= 0 ? g_gt.first_internal - t_start : -1;
     res->ttft_s = (x.t_first >= 0 ? x.t_first : now_sec()) - t_start;
     free(suffix.v);
+    if (stop == GEN_CANCELLED || (stop >= 0 && srv_stop(&x))) {
+        /* A textual stop is a successful completion, unlike a dead peer. Neither
+           may publish a partial turn, pending MTP row, tool call or cache slot. */
+        discard_turn(m); S->nlive=0; S->cur_slot=-1;
+        if (x.stopped && !sink_gone((void *)sk)) snprintf(res->finish,sizeof res->finish,"stop");
+        else { res->status=499; snprintf(res->error,sizeof res->error,"client disconnected"); }
+        goto done;
+    }
     if (stop < 0) {
-        res->status = 500; snprintf(res->error, sizeof res->error, "generation failed");
-        model_reset(m); S->nlive = 0;
+        res->status = 500; snprintf(res->error, sizeof res->error, "%s", stop == GEN_SS_ERROR ? "SoloSpec generation failed; model state discarded" : "generation failed");
+        model_reset(m); S->nlive = 0; S->cur_slot = -1;
         goto done;
     }
     /* the model's state is the prompt and what it wrote (the word it did not get to read is not in it) */
@@ -2298,6 +2570,7 @@ static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatR
     /* tool calls */
     cJSON *calls = cJSON_CreateArray();
     for (int i = 0; i < cs.ncalls; i++) {
+        if (sink_gone((void *)sk)) break;
         ToolCall c;
         if (!tl || tools_parse(tl, cs.calls[i], &c)) {
             if (tl) { char b[300]; snprintf(b, sizeof b, "\n[tool call not understood: %.200s]", c.error ? c.error : ""); sb_add(&x.text, b); sk->text(sk->u, b, strlen(b)); tools_call_free(&c); }
@@ -2311,6 +2584,17 @@ static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatR
         tools_call_free(&c);
     }
     snprintf(res->finish, sizeof res->finish, "%s", cJSON_GetArraySize(calls) ? "tool_calls" : x.stopped ? "stop" : (stop == SP.im_end || stop == SP.eot || stop == g_eom) ? "stop" : "length");
+    if (sink_gone((void *)sk)) {
+        cJSON_Delete(calls); discard_turn(m); S->nlive=0; S->cur_slot=-1; res->status=499; goto done;
+    }
+    if (candidate) {
+        int *ids = (int *)malloc(sizeof *ids * (size_t)sys_end);
+        if (ids) {
+            memcpy(ids,P.v,sizeof *ids * (size_t)sys_end);
+            free(S->ckpt_tok); model_snap_free(S->ckpt);
+            S->ckpt_tok=ids; S->ckpt_n=sys_end; S->ckpt=candidate; candidate=NULL;
+        }
+    }
     if (!x.stopped && S->nlive == pos && pos > base_end) {   /* remember what was written for this answer */
         char *key = srv_key(x.text.s ? x.text.s : "", calls);
         srv_remember(S, key, S->live + base_end, pos - base_end);
@@ -2338,9 +2622,10 @@ static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatR
     }
     cJSON_Delete(calls);
 done:
+    model_snap_free(candidate);
     free(P.v); free(x.gen); free(x.hold); free(x.text.s);
     for (int i = 0; i < cs.ncalls; i++) free(cs.calls[i]);
-    free(cs.buf); free(cs.ids); free(cs.mark); free(cs.val);
+    free(cs.buf);
     tools_free(tl);
     S->served++;
     return res->status ? -1 : 0;
@@ -2355,88 +2640,237 @@ static char *srv_decide(void *user, cJSON *body, int *status) {
 }
 
 /* ================================================================ autopilot (--auto) and download (--pull) */
-static int ini_line_key(const char *line, const char *key) {   /* is this line "key = value" (not a comment)? */
-    const char *p = line;
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p == '#' || *p == ';' || *p == '[') return 0;
-    char k[64]; int i = 0;
-    while (*p && *p != '=' && i < 63) { k[i++] = *p == '-' ? '_' : (char)tolower((unsigned char)*p); p++; }
-    while (i && (k[i - 1] == ' ' || k[i - 1] == '\t' || k[i - 1] == '\r')) i--;
-    k[i] = 0;
-    return *p == '=' && !strcmp(k, key);
+/* A checked builder only for persistence. Never publish a partial allocation.
+   Keep untouched lines byte-for-byte (including a BOM and mixed line endings). */
+typedef struct { char *p; size_t n, cap; } IniBuf;
+static int ini_put(IniBuf *b, const void *v, size_t n) {
+    if (n >= SIZE_MAX-b->n) return -1;
+    size_t need=b->n+n+1;
+    if (need>b->cap) {
+        size_t cap=b->cap && b->cap<=SIZE_MAX/2 ? b->cap*2 : need;
+        if (cap<need) cap=need;
+        char *p=realloc(b->p,cap); if (!p) return -1;
+        b->p=p; b->cap=cap;
+    }
+    memcpy(b->p+b->n,v,n); b->n+=n; b->p[b->n]=0; return 0;
 }
-/* Puts the plan into a settings file: existing "key = value" lines are replaced, the rest of the file stays as it is. */
-static int write_ini(const char *path, const AutoPlan *pl, const Hardware *hw, const char *model) {
-    char *old = NULL; size_t olen = 0;
-    FILE *f = fopen_utf8(path, "rb");
+static int ini_string(IniBuf *b,const char *s) { return ini_put(b,s,strlen(s)); }
+
+/* Caller supplies a fully validated effective plan. A different manual value in
+   the destination is a conflict, never permission to rewrite an owner's line. */
+static int write_ini(const char *path,const AutoPlan *plan,const Settings *effective,const char *model_locator) {
+    if (!path || !*path || !plan || plan->error) return -1;
+    enum { INI_CAP=16*1024*1024 };
+    IniBuf old={0},out={0}; int rc=-1, seen[N_OPTS]={0};
+    const AutoItem *items[N_OPTS]={0};
+    Settings manual; defaults(&manual);
+    for(int i=0;i<plan->n;++i) { int k=find_opt(plan->item[i].key); if(k<0) goto done; items[k]=&plan->item[i]; }
+    int mk=find_opt("model");
+    FILE *f=fopen_utf8(path,"rb");
+    if (!f && errno!=ENOENT) goto done;
     if (f) {
-        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-        old = (char *)malloc((size_t)n + 1);
-        olen = fread(old, 1, (size_t)n, f); old[olen] = 0; fclose(f);
+        char buf[8192]; size_t n; int ok=1;
+        while ((n=fread(buf,1,sizeof buf,f))!=0)
+            if (memchr(buf,0,n) || n>INI_CAP-old.n || ini_put(&old,buf,n)) { ok=0; break; }
+        if(ferror(f)) ok=0;
+        if(fclose(f)) ok=0;
+        if(!ok) goto done;
     }
-    int crlf = old && strstr(old, "\r\n") != NULL;
-    const char *eol = crlf ? "\r\n" : "\n";
-    int nit = pl->n + (model && model[0] ? 1 : 0);
-    char (*val)[1160] = (char (*)[1160])malloc((size_t)nit * 1160);
-    const char *key[AUTO_MAX_ITEMS + 1]; uint8_t done[AUTO_MAX_ITEMS + 1] = {0};
-    for (int i = 0; i < pl->n; i++) {
-        key[i] = pl->item[i].key;
-        if (pl->item[i].is_str) snprintf(val[i], 1160, "\"%s\"", pl->item[i].val); else snprintf(val[i], 1160, "%s", pl->item[i].val);
+    const char *eol=old.p && strstr(old.p,"\r\n") ? "\r\n" : "\n";
+    const char *p=old.p ? old.p : "";
+    if(!strncmp(p,"\xEF\xBB\xBF",3)) { if(ini_put(&out,p,3)) goto done; p+=3; }
+    while(*p) {
+        const char *nl=strchr(p,'\n'); size_t raw=nl ? (size_t)(nl+1-p) : strlen(p), len=raw;
+        while(len && (p[len-1]=='\n'||p[len-1]=='\r')) --len;
+        char ln[8192]; if(len>=sizeof ln) goto done;
+        memcpy(ln,p,len); ln[len]=0;
+        if(!strncmp(ln,AUTO_MARK,sizeof AUTO_MARK-1) && nl && nl[1]) {
+            const char *q=nl+1,*next=strchr(q,'\n');
+            size_t raw2=next ? (size_t)(next+1-q) : strlen(q), len2=raw2;
+            while(len2 && (q[len2-1]=='\r'||q[len2-1]=='\n')) --len2;
+            const char *stamp=ln+sizeof AUTO_MARK-1;
+            if(strlen(stamp)==len2 && !memcmp(stamp,q,len2)) { p=q+raw2; continue; }
+        }
+        int k; char *v; int kind=ini_parse(ln,&k,&v);
+        if(kind<0 || (kind>0 && parse_opt(&manual,k,v))) goto done;
+        if(kind>0) seen[k]=1;
+        if(ini_put(&out,p,raw)) goto done;
+        p+=raw;
     }
-    if (model && model[0]) { key[pl->n] = "model"; snprintf(val[pl->n], 1160, "\"%s\"", model); }
-    Sb out = {0};
-    char hwline[420];
-    snprintf(hwline, sizeof hwline, "# vkllm --auto-write: %s, %.1f GB VRAM, %.1f GB RAM (%s)", hw->has_gpu ? hw->gpu.name : "no GPU",
-             hw->has_gpu ? hw->gpu.vram / 1073741824.0 : 0.0, hw->ram_total / 1073741824.0, pl->tier);
-    int wrote_hw = 0;
-    for (char *ln = old; ln && *ln;) {
-        char *nl = strchr(ln, '\n');
-        size_t len = nl ? (size_t)(nl - ln) : strlen(ln);
-        char *line = (char *)malloc(len + 1); memcpy(line, ln, len); line[len] = 0;
-        if (len && line[len - 1] == '\r') line[--len] = 0;
-        int rep_ = -1;
-        for (int i = 0; i < nit; i++) if (!done[i] && ini_line_key(line, key[i])) { rep_ = i; break; }
-        if (!strncmp(line, "# vkllm --auto-write:", 21)) { sb_add(&out, hwline); sb_add(&out, eol); wrote_hw = 1; }
-        else if (rep_ >= 0) { sb_add(&out, key[rep_]); sb_add(&out, " = "); sb_add(&out, val[rep_]); sb_add(&out, eol); done[rep_] = 1; }
-        else { sb_add(&out, line); sb_add(&out, eol); }
-        free(line);
-        ln = nl ? nl + 1 : NULL;
+    for(int k=0;k<N_OPTS;++k) {
+        const AutoItem *it=items[k];
+        if(!it && (k!=mk || !effective->model[0])) continue;
+        char want[1160],prior[1160],line[1300];
+        if(format_opt(effective,k,want,sizeof want)) goto done;
+        if(k==mk && model_locator) { if(strlen(model_locator)>=sizeof want) goto done; strcpy(want,model_locator); }
+        if(strpbrk(want,"\r\n")) goto done;
+        if(seen[k]) {
+            if(format_opt(&manual,k,prior,sizeof prior) || strcmp(prior,want)) {
+                fprintf(stderr,"auto-write: manual destination value for %s differs; no changes made\n",OPTS[k].name);
+                goto done;
+            }
+            continue;
+        }
+        int n=snprintf(line,sizeof line,OPTS[k].type==T_STR ? "%s = \"%s\"" : "%s = %s",OPTS[k].name,want);
+        if(n<0 || (size_t)n>=sizeof line) goto done;
+        if(out.n && out.p[out.n-1]!='\n' && !(out.n==3 && !memcmp(out.p,"\xEF\xBB\xBF",3)) && ini_string(&out,eol)) goto done;
+        if(g_set[k]<AUTO_SRC_INI &&
+           (ini_string(&out,AUTO_MARK)||ini_string(&out,line)||ini_string(&out,eol))) goto done;
+        if(ini_string(&out,line)||ini_string(&out,eol)) goto done;
     }
-    int first = 1;
-    for (int i = 0; i < nit; i++) {
-        if (done[i]) continue;
-        if (first) { if (!wrote_hw) { if (out.n) sb_add(&out, eol); sb_add(&out, hwline); sb_add(&out, eol); } first = 0; }
-        sb_add(&out, key[i]); sb_add(&out, " = "); sb_add(&out, val[i]); sb_add(&out, eol);
-    }
-    f = fopen_utf8(path, "wb");
-    int ok = f && fwrite(out.s ? out.s : "", 1, out.n, f) == out.n;
-    if (f) fclose(f);
-    free(old); free(out.s); free(val);
-    return ok ? 0 : -1;
+    rc=atomic_write_utf8(path,out.p,out.n);
+done:
+    free(old.p);free(out.p);return rc;
 }
-/* Applies the plan to the settings the user did not set. quiet: no listing. */
-static void auto_apply(Settings *s, const AutoPlan *pl, int quiet) {
-    for (int i = 0; i < pl->n; i++) {
-        const AutoItem *it = &pl->item[i];
-        const Opt *o = find_opt(it->key);
-        if (!o) continue;
-        int idx = (int)(o - OPTS);
-        if (g_set[idx]) { if (!quiet) fprintf(stderr, "  %-17s kept as you set it\n", it->key); continue; }
-        set_opt(s, o, it->val);
-        g_set[idx] = 0;
-        if (!quiet) fprintf(stderr, "  %-17s = %s\n", it->key, it->is_str ? (it->val[0] ? it->val : "(none)") : it->val);
+
+/* Escape opaque driver bytes even when the destination is an INI comment. */
+static void gpu_text(char *out, size_t cap, const char *in) {
+    static const char hex[] = "0123456789abcdef";
+    size_t n = 0;
+    for (; *in && n + 1 < cap; ++in) {
+        unsigned char c = (unsigned char)*in;
+        if (c >= 32 && c < 127 && c != '\\') out[n++] = (char)c;
+        else {
+            if (cap - n < 5) break;
+            out[n++] = '\\'; out[n++] = 'x'; out[n++] = hex[c >> 4]; out[n++] = hex[c & 15];
+        }
+    }
+    out[n] = 0;
+}
+
+static void print_gpu_catalog(const GpuHelperResult *r) {
+    for (int i = 0; i < r->devices.count; ++i) {
+        const GpuCatalogDevice *d = &r->devices.dev[i];
+        char name[1024], driver[1024];
+        gpu_text(name, sizeof name, d->name); gpu_text(driver, sizeof driver, d->driver);
+        printf("GPU raw %d: %s; driver %s; kind %u; %.2f GiB; %s\n", d->raw_index, name, driver,
+               (unsigned)d->kind, d->vram / 1073741824.0, d->usable_index >= 0 ? "compute" : "not usable");
+    }
+    if (!r->devices.count) puts("No Vulkan devices in catalog.");
+}
+static void print_managed_hw(const Hardware *h) {
+    fprintf(stderr, "  CPU   %s, %d cores / %d threads, %s\n  RAM   ", h->cpu, h->cores, h->threads, h->isa);
+    if (h->ram_total_valid) fprintf(stderr, "%.1f GiB total", h->ram_total / 1073741824.0); else fputs("total unknown", stderr);
+    if (h->ram_avail_valid) fprintf(stderr, ", %.1f GiB available", h->ram_avail / 1073741824.0); else fputs(", available unknown", stderr);
+    if (h->fake) fputs(" (simulated host profile)", stderr);
+    fprintf(stderr, "\n  Target GPU   %s\n", h->has_gpu ? h->gpu.name : "none authorized");
+    if (h->st.q4_state == AUTO_Q4_PASSED) {
+        fprintf(stderr, "  Q4 sample   GPU %.1f GB/s; ", h->st.gpu_gbs);
+        if (h->st.ran) fprintf(stderr, "matched CPU %.1f GB/s\n", h->st.cpu_gbs);
+        else fputs("CPU comparison unavailable\n", stderr);
     }
 }
 
-/* --auto only: the GPU self-test (auto.c) when the GPU is a built-in one without matrix units and the user left gpu_layers alone.
-   It needs the kernels and the thread pool, so they are started here (with the thread count the run will use); *pool_ready
-   tells main not to start them again. */
-static void auto_run_selftest(Hardware *hw, const Settings *s, int *pool_ready) {
-    if (g_set[(int)(find_opt("gpu_layers") - OPTS)] || !auto_selftest_wanted(hw) || kernels_cpu_check()) return;
-    kernels_init();
-    pool_init(s->threads > 0 ? s->threads : cpu_count());
-    *pool_ready = 1;
-    auto_selftest(hw);
+/* Turn path ceilings into effective values BEFORE either showing, saving, or
+   applying a plan. Respect real zero pins. The writer does not use auto_apply. */
+static void bind_plan_key(AutoPlan *p, const char *key, AutoGpuOption opt, int allowed) {
+    if (p->error || (allowed && !opt.pinned)) return;
+    int i = 0;
+    while (i < p->n && strcmp(p->item[i].key, key)) ++i;
+    if (i == p->n) {
+        if (i >= AUTO_MAX_ITEMS) { p->error = "incomplete Auto plan: GPU settings exceeded capacity"; p->n = p->nnotes = 0; return; }
+        memset(&p->item[i], 0, sizeof p->item[i]); ++p->n;
+        p->item[i].origin = AUTO_SRC_RULE;
+        snprintf(p->item[i].key, sizeof p->item[i].key, "%s", key);
+    }
+    char candidate[48]; snprintf(candidate,sizeof candidate,"%.47s",p->item[i].val);
+    int value = allowed ? opt.value : 0;
+    if (!strcmp(key, "gpu_prefill_only")) snprintf(p->item[i].val, sizeof p->item[i].val, "%s", value ? "on" : "off");
+    else snprintf(p->item[i].val, sizeof p->item[i].val, "%d", value);
+    snprintf(p->item[i].why, sizeof p->item[i].why, "%s%s%s",
+             allowed ? "explicit selector" : "route not authorized by isolated GPU decision",
+             *candidate && strcmp(candidate,p->item[i].val) ? "; rejected candidate " : "",
+             *candidate && strcmp(candidate,p->item[i].val) ? candidate : "");
+}
+static int bind_gpu_plan(AutoPlan *p, const AutoGpuPins *pins, const AutoGpuDecision *d) {
+    bind_plan_key(p, "gpu_layers", pins->layers, d->allowed & AUTO_GPU_DECODE);
+    bind_plan_key(p, "gpu_prefill_only", pins->prefill_only, d->allowed & AUTO_GPU_PREFILL_ONLY);
+    bind_plan_key(p, "draft_gpu_layers", pins->draft_layers, d->allowed & AUTO_GPU_DRAFT);
+    bind_plan_key(p, "gpu_device", pins->device, 1);
+    if (p->error) { fprintf(stderr, "autopilot: %s\n", p->error); return -1; }
+    return 0;
+}
+
+/* One plan transaction for preview, printing, persistence and use. Apply to a
+   private settings copy, validate every key/value, and only then publish it. */
+static int resolve_auto(Settings *s, const Hardware *hw, const ModelMeta *meta,
+                        const AutoGpuPins *pins,const AutoGpuDecision *gate,int serve,int decision_mode,int max_state,AutoPlan *p) {
+    AutoInputs in={0};
+#define INPUT(out,field) in.out=(AutoInputInt){s->field,g_set[find_opt(#field)]}
+    INPUT(context,context); INPUT(slots,max_slots); INPUT(batch,batch);
+    INPUT(preload,preload); INPUT(engram,engram_cache); INPUT(layers,gpu_layers); INPUT(prefill,gpu_prefill_only);
+#undef INPUT
+    in.kv=(AutoInputInt){!strcmp(s->kv_type,"auto") ? -1 : !strcmp(s->kv_type,"f16") ? 0 :
+                        !strcmp(s->kv_type,"q8") ? 1 : !strcmp(s->kv_type,"q4") ? 2 : -2,g_set[find_opt("kv_type")]};
+    in.ram_budget=s->ram_budget; in.budget_origin=g_set[find_opt("ram_budget")];
+    in.server_snapshots=serve && s->prefix_cache; in.admission=gate;
+    int cap_ctx=decision_mode && max_state>0 && max_state<INT_MAX-3072 ? max_state+3072 : INT_MAX;
+    int min_batch=decision_mode && !env_get("DECIDE_KEEP_BATCH") ? 512 : 0;
+    if (decision_mode) {
+        if ((s->context>cap_ctx && opt_is_set(find_opt("context"))) ||
+            (s->batch<min_batch && opt_is_set(find_opt("batch"))) ||
+            (s->mtp && opt_is_set(find_opt("mtp"))) ||
+            (s->draft_model[0] && opt_is_set(find_opt("draft_model"))) ||
+            (s->fast_scores && opt_is_set(find_opt("fast_scores"))) ||
+            (s->skip_inputs!=0 && opt_is_set(find_opt("skip_inputs")))) {
+            fprintf(stderr,"autopilot: explicit context, batch, or drafting/scoring setting conflicts with decision mode\n");
+            return -1;
+        }
+        if (in.context.value>cap_ctx) in.context.value=cap_ctx;
+        if (in.batch.value<min_batch) in.batch.value=min_batch;
+    }
+    auto_plan_effective(hw,meta,s->model,s->draft_model,&in,p);
+    if(bind_gpu_plan(p,pins,gate)) return -1;
+    const char *tracked[]={"context","batch","threads","max_slots","kv_type","ram_budget","preload","engram_cache",
+        "gpu_layers","gpu_device","gpu_prefill_only","draft_gpu_layers","draft_model","gpu_experts","gpu_expert_cache","mtp","draft_tokens","fast_scores","skip_inputs"};
+    for(size_t j=0;j<sizeof tracked/sizeof tracked[0];++j) {
+        int i=0,k=find_opt(tracked[j]); while(i<p->n && strcmp(tracked[j],p->item[i].key)) ++i;
+        if(i<p->n) continue;
+        if(k<0 || i>=AUTO_MAX_ITEMS) goto fail;
+        AutoItem *it=&p->item[p->n++]; memset(it,0,sizeof *it);
+        snprintf(it->key,sizeof it->key,"%s",tracked[j]);
+        if(format_opt(s,k,it->val,sizeof it->val)) goto fail;
+        it->is_str=OPTS[k].type==T_STR; it->origin=g_set[k];
+        snprintf(it->why,sizeof it->why,"%s; no hardware rule replaces this setting",auto_origin_name(it->origin));
+    }
+    Settings staged=*s; AutoOrigin origins[N_OPTS]; memcpy(origins,g_set,sizeof origins);
+    for(int i=0;i<p->n;++i) {
+        AutoItem *it=&p->item[i]; int k=find_opt(it->key); if(k<0) goto fail;
+        if(g_set[k]>=AUTO_SRC_PROFILE) {
+            char chosen[sizeof it->val]; if(format_opt(s,k,chosen,sizeof chosen)) goto fail;
+            if(strcmp(chosen,it->val))
+                snprintf(it->why,sizeof it->why,"%s takes precedence over candidate %.110s",auto_origin_name(g_set[k]),it->val[0]?it->val:"(empty)");
+            else if (!strstr(it->why,"candidate") && !strstr(it->why,"route not authorized"))
+                snprintf(it->why,sizeof it->why,"%s retained; used as a planning constraint",auto_origin_name(g_set[k]));
+            strcpy(it->val,chosen); it->origin=g_set[k];
+        }
+        if(decision_mode) {
+            const char *forced=NULL; char number[32];
+            if(!strcmp(it->key,"context") && strtoll(it->val,NULL,10)>cap_ctx) { snprintf(number,sizeof number,"%d",cap_ctx); forced=number; }
+            if(!strcmp(it->key,"batch") && strtoll(it->val,NULL,10)<min_batch) { snprintf(number,sizeof number,"%d",min_batch); forced=number; }
+            if(!strcmp(it->key,"mtp") || !strcmp(it->key,"fast_scores")) forced="off";
+            if(!strcmp(it->key,"draft_model")) forced="";
+            if(!strcmp(it->key,"skip_inputs")) forced="0";
+            if(forced && strcmp(forced,it->val)) {
+                snprintf(it->why,sizeof it->why,"decision workload rejects candidate %.108s",it->val[0]?it->val:"(empty)");
+                strcpy(it->val,forced); it->origin=AUTO_SRC_RULE;
+            }
+        }
+        it->is_str=OPTS[k].type==T_STR;
+        if(parse_opt(&staged,k,it->val)) goto fail;
+        origins[k]=it->origin;
+    }
+    if((staged.gpu_layers && !(gate->allowed&AUTO_GPU_DECODE)) ||
+       (staged.gpu_prefill_only && !(gate->allowed&AUTO_GPU_PREFILL_ONLY)) ||
+       (staged.draft_gpu_layers && !(gate->allowed&AUTO_GPU_DRAFT))) goto fail;
+    if (p->nnotes >= AUTO_MAX_NOTES) goto fail;
+    snprintf(p->notes[p->nnotes++],sizeof p->notes[0],"GPU admission: %s. Allowed decode=%d, prompt-only=%d, draft=%d; loader verifies device identity before live use.",
+             gate->reason ? gate->reason : "no evidence",!!(gate->allowed&AUTO_GPU_DECODE),
+             !!(gate->allowed&AUTO_GPU_PREFILL_ONLY),!!(gate->allowed&AUTO_GPU_DRAFT));
+    *s=staged; memcpy(g_set,origins,sizeof origins); return 0;
+fail:
+    p->tier=p->error="incomplete or unauthorized effective Auto plan"; p->n=p->nnotes=0;
+    fprintf(stderr,"autopilot: %s\n",p->error);return -1;
 }
 
 /* ================================================================ main */
@@ -2467,6 +2901,7 @@ static void parse_hostport(const char *a, char *host, size_t hn, int *port) {
 }
 int main(int argc, char **argv) {
     argv = utf8_argv(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], GPU_HELPER_ARG)) return gpu_helper_child(argc, argv);
     Settings s; defaults(&s);
     const char *prompt = NULL, *prompt_file = NULL, *cfg_arg = NULL;
     const char *images[16]; int n_images = 0;
@@ -2476,7 +2911,8 @@ int main(int argc, char **argv) {
     const char *decide_file = NULL; int decide_max_state = 1024, decide_debug = 0;
     const char *imat_out = NULL, *imat_file = NULL; int imat_chunks = 64, imat_window = 256;
     int serve = 0, serve_port = 8080; char serve_host[128] = "127.0.0.1";
-    int auto_flag = 0, auto_write = 0, auto_dry = 0, pull_only = 0, pull_dry = 0; const char *auto_write_path = NULL, *pull_spec = NULL, *pull_dir = NULL;
+    AutoProfile profile=CAL_BALANCED;int profile_cli=0,calibrate=0,reset_history=0;
+    int auto_explain = 0, auto_flag = 0, auto_write = 0, auto_dry = 0, pull_only = 0, pull_dry = 0; const char *auto_write_path = NULL, *pull_spec = NULL, *pull_dir = NULL;
 
     /* the config file is read first, so find --config before anything else */
     for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--config")) cfg_arg = argv[i + 1];
@@ -2494,16 +2930,18 @@ int main(int argc, char **argv) {
         for (int c = 0; c < 4; c++)
             if (file_exists(cands[c])) {
                 snprintf(cfg_path, sizeof cfg_path, "%s", cands[c]);
-                if (load_config(&s, cfg_path) == -2) return 1;
+                if (load_config(&s, cfg_path)) return 1;
                 break;
             }
     }
 
-    char ini_model[1024]; snprintf(ini_model, sizeof ini_model, "%s", s.model);   /* what the config file says (--auto-write saves a model given on the command line) */
+    /* Static model selection is already represented by g_set. */   /* what the config file says (--auto-write saves a model given on the command line) */
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
+        int idx;
 #define NEXT (i + 1 < argc ? argv[++i] : (fprintf(stderr, "%s needs a value\n", a), exit(1), (char *)0))
-#define SETS(name, v) do { if (set_opt(&s, find_opt(name), v)) { fprintf(stderr, "bad value for %s: %s\n", a, v); return 1; } } while (0)
+#define SET_AT(index_, value_) do { const char *arg_value_ = (value_); if (set_opt(&s, (index_), arg_value_, OPT_EXPLICIT)) { fprintf(stderr, "bad value for %s: %s\n", a, arg_value_); return 1; } } while (0)
+#define SETS(name, v) SET_AT(find_opt(name), v)
         if (!strcmp(a, "--config")) { i++; }
         else if (!strcmp(a, "-m")) SETS("model", NEXT);
         else if (!strcmp(a, "-p")) prompt = NEXT;
@@ -2527,6 +2965,22 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--port")) { serve = 1; serve_port = atoi(NEXT); }
         else if (!strcmp(a, "--host")) { serve = 1; snprintf(serve_host, sizeof serve_host, "%s", NEXT); }
         else if (!strcmp(a, "--auto")) auto_flag = 1;
+        else if (!strcmp(a, "--calibrate")) calibrate=1;
+        else if (!strcmp(a, "--auto-reset")) reset_history=1;
+        else if (!strcmp(a, "--auto-profile")) {
+            const char *name=NEXT;
+            if(auto_profile_parse(name,&profile)){fputs("--auto-profile expects balanced, speed, battery or quality\n",stderr);return 1;}
+            profile_cli=1;auto_flag=1;
+        }
+        else if (!strcmp(a, "--auto-explain")) auto_explain = auto_flag = 1;
+        else if (!strcmp(a, "--auto-unpin")) {
+            int k=find_opt(NEXT); Settings d; defaults(&d);
+            if (k<0) { fprintf(stderr,"unknown key for --auto-unpin\n"); return 1; }
+            g_set[k]=AUTO_SRC_BUILTIN; const Opt *o=&OPTS[k];
+            size_t z=o->type==T_STR ? o->size : o->type==T_DBL ? sizeof(double) :
+                     o->off==offsetof(Settings,seed) ? sizeof(long long) : sizeof(int);
+            memcpy((char *)&s+o->off,(char *)&d+o->off,z); auto_flag=1;
+        }
         else if (!strcmp(a, "--dry-run")) auto_dry = auto_flag = 1;   /* without --auto it means --auto, so it can never run a model by surprise */
         else if (!strcmp(a, "--auto-write")) { auto_write = 1; if (i + 1 < argc && argv[i + 1][0] != '-') auto_write_path = argv[++i]; }
         else if (!strcmp(a, "--pull")) pull_spec = NEXT;
@@ -2553,42 +3007,149 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--tools-dump")) tools_dump = NEXT;   /* test: the prompt words of a chat with tools */
         else if (!strcmp(a, "--vision-test")) { vis_test[0] = NEXT; vis_test[1] = NEXT; vis_test[2] = NEXT; vis_test[3] = NEXT; }
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(); return 0; }
-        else if (!strncmp(a, "--no-", 5) && find_opt(a + 5) && find_opt(a + 5)->type == T_BOOL) SETS(a + 5, "off");
-        else if (!strncmp(a, "--", 2) && find_opt(a + 2)) {
-            const Opt *o = find_opt(a + 2);
+        else if (!strncmp(a, "--no-", 5) && (idx = find_opt(a + 5)) >= 0 && OPTS[idx].type == T_BOOL) SET_AT(idx, "off");
+        else if (!strncmp(a, "--", 2) && (idx = find_opt(a + 2)) >= 0) {
             /* on/off settings may be given without a value: --preload */
-            if (o->type == T_BOOL && (i + 1 >= argc || parse_bool(argv[i + 1], &(int){0}))) SETS(a + 2, "on");
-            else SETS(a + 2, NEXT);
+            if (OPTS[idx].type == T_BOOL && (i + 1 >= argc || argv[i + 1][0] == '-')) SET_AT(idx, "on");
+            else SET_AT(idx, NEXT);
         }
         else { fprintf(stderr, "unknown option: %s (try --help)\n", a); return 1; }
     }
-    if (show_cfg) { show_config(&s, cfg_path); return 0; }
-    if (list_gpus) { gpu_list(); return 0; }
-    Hardware hw; int hw_done = 0, pool_ready = 0;
+#undef SETS
+#undef SET_AT
+#undef NEXT
+    if ((calibrate || reset_history) && (auto_dry || show_cfg || auto_write || pull_spec || pull_dry ||
+        pull_only || list_gpus || gpu_check || bench_ram || serve || (calibrate && reset_history))) {
+        fputs("--calibrate and --auto-reset are separate commands; cannot combine with previews, pulls, writes, serving or diagnostics\n",stderr);
+        return 1;
+    }
+    if(reset_history) {
+        if(auto_cal_reset()){fputs("cannot reset local Auto history (busy, inaccessible or incomplete); retry\n",stderr);return 1;}
+        fputs("local Auto history cleared; models, INI and chats unchanged\n",stderr);return 0;
+    }
+    if (show_cfg && !auto_flag && !auto_write) { show_config(&s, cfg_path); return 0; }
+    if (pull_dry && !pull_spec) { fprintf(stderr, "--pull-dry requires --pull\n"); return 1; }
+    if (show_cfg) { auto_dry=1; auto_flag=1; }
+    if (auto_flag || auto_write || calibrate) {
+        /* Re-evaluate every generated field except a saved model locator. Stale
+           generated VRAM or draft values must never authorize GPU discovery. */
+        Settings d; defaults(&d);
+        for (int i=0;i<N_OPTS;++i) if (g_set[i]==AUTO_SRC_SAVED && OPTS[i].off!=offsetof(Settings,model)) {
+            char v[4096]; if (format_opt(&d,i,v,sizeof v) || parse_opt(&s,i,v)) return 1;
+            g_set[i]=AUTO_SRC_BUILTIN;
+        }
+    }
+    if (auto_dry) auto_write = 0; /* dry always wins, regardless of flag order */
+    const int managed = list_gpus || pull_spec || auto_flag || auto_write || calibrate;
+    if (!list_gpus && managed && gpu_check) { fprintf(stderr, "--gpu-check is a separate manual diagnostic; do not combine with Auto or pull\n"); return 1; }
+    AutoGpuPins pins = {
+        {s.gpu_layers, opt_is_set(find_opt("gpu_layers"))}, {s.gpu_device, opt_is_set(find_opt("gpu_device"))},
+        {s.gpu_prefill_only, opt_is_set(find_opt("gpu_prefill_only"))}, {s.draft_gpu_layers, opt_is_set(find_opt("draft_gpu_layers"))}
+    };
+    AutoGpuCollection collection;
+    ModelGpuAdmission admission = {0};
+    Hardware hw = {0};
+    int pool_ready = 0, require_target = 0, require_draft = 0;
+    if(calibrate){console_init();ctrlc_set_writing(1);fputs("calibration: Ctrl+C cancels; isolated GPU discovery is deadline-bounded\n",stderr);}
+    if (managed) {
+        int rc = auto_gpu_collect(&pins, list_gpus, now_sec() + 10.0, NULL, &collection);
+        if (rc || collection.decision.conflict) { fprintf(stderr, "gpu: %s\n", collection.diagnostic); return 1; }
+        if (list_gpus) {
+            if (collection.evidence.transport != AUTO_GPU_REPLY || collection.payload != AUTO_PAYLOAD_VALID ||
+                (collection.result.kind != GPU_RESULT_LISTED && collection.result.kind != GPU_RESULT_NO_DEVICE)) return 1;
+            print_gpu_catalog(&collection.result); return 0; /* display only; no load or pull */
+        }
+        if (collection.decision.allowed) {
+            int i = collection.result.selected;
+            if (collection.evidence.transport != AUTO_GPU_REPLY || collection.payload != AUTO_PAYLOAD_VALID ||
+                collection.result.kind != GPU_RESULT_Q4_OK || i < 0 || i >= collection.result.devices.count ||
+                !gpu_open_identity_valid(i, &collection.result.devices.dev[i])) {
+                fprintf(stderr, "gpu: inconsistent validated GPU decision\n"); return 1;
+            }
+            admission.expected = &collection.result.devices.dev[i];
+            admission.explicit_device = pins.device.pinned && pins.device.value >= 0;
+        }
+        if(calibrate) {
+            int tr=opt_is_set(find_opt("threads"))?s.threads:0;
+            if(ctrlc_pressed()){fputs("calibration cancelled before measurement\n",stderr);return 130;}
+            rc=auto_calibrate(&collection,profile,tr,stderr);ctrlc_set_writing(0);return rc;
+        }
+        if(auto_flag || auto_write) {
+            AutoCalRecord history={0};AutoCalStatus st=auto_cal_read(&collection,profile,&history);
+            int cap=collection.hw.threads;
+            if(profile==CAL_BATTERY && collection.hw.cores>0)
+                cap=collection.hw.cores/2>0?collection.hw.cores/2:1;
+            /* A synthetic CPU Q4 kernel can select a CPU thread preference;
+               it cannot predict a mixed/GPU workload, batch capacity, quality,
+               model tok/s or energy. Never bypass feasibility or explicit pins. */
+            int learned=st==CAL_MATCH && !collection.hw.fake &&
+                !(collection.decision.allowed&AUTO_GPU_DECODE)?auto_cal_threads(&history,profile,cap):0;
+            int threads=learned?learned:profile==CAL_BATTERY?cap:0;
+            if(threads>0) {char v[32];snprintf(v,sizeof v,"%d",threads);
+                if(set_opt(&s,find_opt("threads"),v,AUTO_SRC_PROFILE))return 1;}
+            if(profile==CAL_QUALITY &&
+               (set_opt(&s,find_opt("fast_scores"),"off",AUTO_SRC_PROFILE) ||
+                set_opt(&s,find_opt("skip_inputs"),"0",AUTO_SRC_PROFILE)))return 1;
+            if(profile_cli || auto_explain || st==CAL_MATCH)
+                fprintf(stderr,"auto profile %s: history %s; %s; manual settings take precedence\n",
+                    auto_profile_name(profile),auto_cal_status(st),learned?"matched low-spread CPU Q4 thread preference":
+                    st==CAL_MATCH?"no applicable confident comparison; profile/hardware fallback":"profile/hardware fallback");
+        }
+        if ((auto_flag || auto_write) && collection.hw.has_gpu && !pins.layers.pinned &&
+            auto_selftest_wanted(&collection.hw) && !kernels_cpu_check()) {
+            kernels_init(); pool_init(s.threads > 0 ? s.threads : cpu_count()); pool_ready = 1;
+            auto_gpu_compare_cpu(&pins, &collection, pool_size());
+            if (collection.decision.conflict) { fprintf(stderr, "gpu: %s\n", collection.decision.reason); return 1; }
+        }
+        hw = collection.hw;
+        if (hw.has_gpu) gpu_text(hw.gpu.name, sizeof hw.gpu.name, collection.hw.gpu.name);
+        hw.forbid_auto_draft = !(collection.decision.allowed & AUTO_GPU_DRAFT) || opt_is_set(find_opt("draft_model"));
+        if (!(collection.decision.allowed & AUTO_GPU_DECODE)) s.gpu_layers = 0;
+        if (!(collection.decision.allowed & AUTO_GPU_PREFILL_ONLY)) s.gpu_prefill_only = 0;
+        if (!(collection.decision.allowed & AUTO_GPU_DRAFT)) s.draft_gpu_layers = 0;
+        /* Only checked live opens consume the selected raw identity. Preserve the
+           user's selector (including -1) in the saved/displayed settings. */
+        if (!auto_flag && !auto_write && hw.has_gpu && hw.gpu.integrated && !hw.gpu.coop) {
+            if (!pins.layers.pinned) s.gpu_layers = 0;
+            if (!pins.draft_layers.pinned) s.draft_gpu_layers = 0;
+        }
+        require_target = !!(collection.decision.required & (AUTO_GPU_DECODE | AUTO_GPU_PREFILL_ONLY));
+        require_draft = !!(collection.decision.required & AUTO_GPU_DRAFT);
+        if (!s.quiet || !collection.decision.allowed) fprintf(stderr, "gpu: %s\n", collection.diagnostic);
+    }
+    int auto_jev = -1;
     if (pull_spec) {   /* download (or find) the model, then go on as if -m had been given */
-        hw_probe(&hw, g_set[(int)(find_opt("gpu_device") - OPTS)] ? s.gpu_device : -1); hw_done = 1;
         char dirbuf[1000];
         if (!pull_dir) { const char *e = getenv("VKLLM_MODELS"); snprintf(dirbuf, sizeof dirbuf, "%s", e && e[0] ? e : "models"); pull_dir = dirbuf; }
-        PullOptions po = {pull_spec, pull_dir, pull_dry, auto_flag && auto_wants_draft(&hw)};
+        PullOptions po = {pull_spec, pull_dir, pull_dry || auto_dry, auto_flag && auto_wants_draft(&hw)};
         char pm[1000], pd[1000];
         if (pull_model(&po, &hw, pm, sizeof pm, pd, sizeof pd)) return 1;
-        if (pull_dry || pull_only) return 0;
-        snprintf(s.model, sizeof s.model, "%s", pm); g_set[(int)(find_opt("model") - OPTS)] = 1;
-        if (pd[0] && !g_set[(int)(find_opt("draft_model") - OPTS)]) { snprintf(s.draft_model, sizeof s.draft_model, "%s", pd); }
+        if (pull_only || (po.dry && !auto_flag)) return 0;
+        if (po.dry && !file_exists(pm)) {
+            if(errno!=ENOENT) { fprintf(stderr,"autopilot: local pull target is unreadable; no plan\n"); return 1; }
+            fprintf(stderr,"Auto plan unavailable: selected pull target has no validated local metadata; no settings applied or saved.\n");
+            return 0;
+        }
+        if (po.dry) { auto_dry=1; auto_write=0; }
+        if (set_opt(&s, find_opt("model"), pm, OPT_EXPLICIT) ||
+            (pd[0] && set_opt(&s, find_opt("draft_model"), pd, OPT_DERIVED))) {
+            fprintf(stderr, "cannot apply model path returned by --pull\n"); return 1;
+        }
     }
+    char model_locator[sizeof s.model]; strcpy(model_locator,s.model);
     if ((auto_flag || auto_write) && !s.model[0]) {   /* no model to tune for: what this PC has and what suits it */
-        if (!hw_done) { hw_probe(&hw, g_set[(int)(find_opt("gpu_device") - OPTS)] ? s.gpu_device : -1); hw_done = 1; }
-        auto_run_selftest(&hw, &s, &pool_ready);
-        AutoPlan pl; auto_plan(&hw, NULL, NULL, NULL, &pl);
+        AutoPlan pl;
+        if (resolve_auto(&s,&hw,NULL,&pins,&collection.decision,serve,!!decide_file,decide_max_state,&pl)) return 1;
+        if (show_cfg) { show_config(&s,cfg_path); if(auto_explain) auto_print_plan(&pl,stderr,"  "); return 0; }
         fprintf(stderr, "vkllm autopilot\n\nThis PC:\n");
-        hw_print(&hw, stderr);
+        print_managed_hw(&hw);
         fprintf(stderr, "\nSettings for %s:\n", pl.tier);
         auto_print_plan(&pl, stderr, "  ");
         fprintf(stderr, "\n");
         auto_print_models(&hw, stderr);
         if (auto_write) {
             const char *ini = auto_write_path ? auto_write_path : cfg_path[0] ? cfg_path : "vkllm.ini";
-            if (write_ini(ini, &pl, &hw, NULL)) { fprintf(stderr, "\ncannot write %s\n", ini); return 1; }
+            if (write_ini(ini, &pl, &s, cfg_path[0] && !strcmp(ini,cfg_path) ? model_locator : NULL)) { fprintf(stderr, "\ncannot write %s\n", ini); return 1; }
             fprintf(stderr, "\nwrote %s\n", ini);
         } else fprintf(stderr, "\nNo model given: add -m FILE (or --pull ...) with --auto to run with these settings, or --auto-write to save them in vkllm.ini.\n");
         return 0;
@@ -2620,24 +3181,33 @@ int main(int argc, char **argv) {
         fprintf(stderr, "effort must be auto, off, on, low, high or xhigh\n"); return 1;
     }
     if (auto_flag || auto_write) {   /* the model is known: tune the settings to this PC and this file */
-        if (!hw_done) { hw_probe(&hw, g_set[(int)(find_opt("gpu_device") - OPTS)] ? s.gpu_device : -1); hw_done = 1; }
-        ModelFileInfo fi; int have = model_file_info(s.model, &fi);
-        auto_run_selftest(&hw, &s, &pool_ready);
-        AutoPlan pl; auto_plan(&hw, have ? &fi : NULL, s.model, s.draft_model, &pl);
+        ModelMeta *meta = NULL; char detail[256] = "";
+        if (model_meta_open(s.model, &meta, detail, sizeof detail) != MODEL_META_OK) {
+            fprintf(stderr, "autopilot: cannot plan %s: %s\n", s.model, detail); return 1;
+        }
+        ModelFileInfo fi = *model_meta_info(meta);
+        if (require_target && pins.layers.pinned && pins.layers.value > fi.layers) {
+            fprintf(stderr, "autopilot: %d target GPU layers requested but this model has only %d\n", pins.layers.value, fi.layers);
+            model_meta_free(meta); return 1;
+        }
+        auto_jev = fi.has_jev;
+        AutoPlan pl; int bad = resolve_auto(&s,&hw,meta,&pins,&collection.decision,serve,decide_file || (serve && fi.has_jev),decide_max_state,&pl);
+        model_meta_free(meta); if(bad) return 1;
+        if (show_cfg) { show_config(&s,cfg_path); if(auto_explain) auto_print_plan(&pl,stderr,"  "); return 0; }
         if (auto_write || auto_dry) {
-            fprintf(stderr, "vkllm autopilot\n\nThis PC:\n"); hw_print(&hw, stderr);
-            if (have) fprintf(stderr, "\nModel: %s (%.1f GB%s; experts %.1f, Engram table %.1f, rest %.1f)\n", s.model, fi.file_bytes / 1e9, fi.experts ? ", mixture of experts" : "",
+            fprintf(stderr, "vkllm autopilot\n\nThis PC:\n"); print_managed_hw(&hw);
+            fprintf(stderr, "\nModel: %s (%.1f GB%s; experts %.1f, Engram table %.1f, rest %.1f)\n", s.model, fi.file_bytes / 1e9, fi.experts ? ", mixture of experts" : "",
                               fi.expert_bytes / 1e9, fi.engram_bytes / 1e9, fi.dense_bytes / 1e9);
             fprintf(stderr, "\nSettings for %s:\n", pl.tier); auto_print_plan(&pl, stderr, "  ");
             if (!auto_write) return 0;
             const char *ini = auto_write_path ? auto_write_path : cfg_path[0] ? cfg_path : "vkllm.ini";
-            if (write_ini(ini, &pl, &hw, strcmp(s.model, ini_model) ? s.model : NULL)) { fprintf(stderr, "\ncannot write %s\n", ini); return 1; }
+            if (write_ini(ini, &pl, &s, cfg_path[0] && !strcmp(ini,cfg_path) ? model_locator : NULL)) { fprintf(stderr, "\ncannot write %s\n", ini); return 1; }
             fprintf(stderr, "\nwrote %s\n", ini);
             return 0;
         }
         fprintf(stderr, "autopilot: %s, %.0f GB RAM -> %s\n", hw.has_gpu ? hw.gpu.name : "no GPU", hw.ram_total / 1073741824.0, pl.tier);
-        auto_apply(&s, &pl, s.quiet);
-        for (int i = 0; i < pl.nnotes && !s.quiet; i++) fprintf(stderr, "  * %s\n", pl.notes[i]);
+        if (auto_explain) auto_print_plan(&pl,stderr,"  ");
+        else for (int i = 0; i < pl.nnotes && !s.quiet; i++) fprintf(stderr, "  * %s\n", pl.notes[i]);
     }
     const char *cpu_err = kernels_cpu_check();
     if (cpu_err) { fprintf(stderr, "error: %s\n", cpu_err); return 1; }
@@ -2653,13 +3223,13 @@ int main(int argc, char **argv) {
     else if (!strcmp(s.kv_type, "q4")) mo.kv_type = 2;
     else { fprintf(stderr, "kv_type must be auto, f16, q8 or q4\n"); return 1; }
     mo.ctx_len = s.context; mo.batch = s.batch; mo.engram_direct = !s.engram_cache; mo.preload = s.preload; mo.ram_budget = s.ram_budget;
-    mo.mtp = s.mtp || mtp_out; mo.gpu_layers = s.gpu_layers; mo.gpu_device = s.gpu_device; mo.gpu_experts = s.gpu_experts; mo.gpu_expert_cache = s.gpu_expert_cache; mo.gpu_head = s.gpu_head; mo.gpu_replay = s.gpu_replay; mo.gpu_prefill_only = s.gpu_prefill_only;
+    mo.mtp = s.mtp || mtp_out; mo.gpu_layers = s.gpu_layers; mo.gpu_device = managed && admission.expected ? collection.result.selected : s.gpu_device; mo.gpu_experts = s.gpu_experts; mo.gpu_expert_cache = s.gpu_expert_cache; mo.gpu_head = s.gpu_head; mo.gpu_replay = s.gpu_replay; mo.gpu_prefill_only = s.gpu_prefill_only;
     mo.moe_prefill_gpu = s.moe_prefill_gpu; mo.moe_prefill_min = s.moe_prefill_min; mo.prompt_refill = s.prompt_refill; mo.kv_initial = s.kv_initial; mo.ink_passes = s.ink_passes;
     mo.kv_sparse_pages = s.kv_sparse_pages; mo.kv_ssd = s.kv_ssd;
     mo.repack = s.repack;   /* Task 4.6.3 */
-    /* Two-step scoring only finds the most likely words exactly, which is all that greedy
-       decoding and top-k sampling (k up to 40) look at; other settings need every word. */
-    mo.fast_scores = s.fast_scores && !logits_test && (s.temperature <= 0 || (s.top_k >= 1 && s.top_k <= 40));
+    /* Server defaults do not describe later requests. Allocate the optional index
+       once; generate() chooses target permission after applying each request. */
+    mo.fast_scores = s.fast_scores && !logits_test && (serve || s.temperature <= 0 || (s.top_k >= 1 && s.top_k <= 40));
     if (fast_always) mo.fast_scores = 2;
     mo.skip_inputs = (float)s.skip_inputs; mo.skip_all = skip_all; mo.draft_words = s.draft_words; mo.draft_strict = draft_strict; mo.copy_ahead = s.copy_ahead;
     mo.draft_model = s.draft_model; mo.dflash_block = s.dflash_block; mo.solospec = s.solospec;
@@ -2688,10 +3258,10 @@ int main(int argc, char **argv) {
     }
     if (hidden_dump || imat_out) { mo.gpu_layers = 0; mo.gpu_prefill_only = 0; mo.mtp = 0; s.draft_model[0] = 0; }
     if (tokenize_file || list_columns || tools_dump || prompt_dump) { mo.gpu_layers = 0; mo.gpu_prefill_only = 0; mo.draft_gpu_layers = 0; }   /* these only read the tokenizer or the file: no model upload to the GPU */
-    int jev_serve = serve && s.model[0] && model_file_has_tensor(s.model, "jev.proj.weight");   /* a decision model served over HTTP */
+    int jev_serve = serve && s.model[0] && (auto_jev >= 0 ? auto_jev : model_file_has_tensor(s.model, "jev.proj.weight"));   /* a decision model served over HTTP */
     if (decide_file || jev_serve) {   /* decisions are one prefill each: no draft layer, a context sized for them, bigger prompt blocks */
         mo.mtp = 0; s.draft_model[0] = 0; mo.draft_model = s.draft_model; mo.fast_scores = 0; mo.skip_inputs = 0;
-        if (decide_max_state > 0 && mo.ctx_len > decide_max_state + 3072) mo.ctx_len = decide_max_state + 3072;
+        if (decide_max_state > 0 && decide_max_state < INT_MAX-3072 && mo.ctx_len > decide_max_state + 3072) mo.ctx_len = decide_max_state + 3072;
         if (mo.batch < 512 && !env_get("DECIDE_KEEP_BATCH")) mo.batch = 512;
     }
     if (imat_out) mo.fast_scores = 0;
@@ -2700,16 +3270,25 @@ int main(int argc, char **argv) {
     double tl = now_sec();
     if (gpu_check) return run_gpu_check(&s, &mo);
     if (bench_ram) return run_bench_ram(s.model[0] && file_exists(s.model) ? s.model : NULL);
-    Model *m = model_load(s.model, &mo);
+    Model *m = managed ? model_load_admitted(s.model, &mo, &admission,
+                    require_target && (mo.gpu_layers != 0 || mo.gpu_prefill_only),
+                    require_draft && mo.draft_gpu_layers != 0 && mo.draft_model && *mo.draft_model && !lm_path[0]) : model_load(s.model, &mo);
     if (!m) return 1;
     if (lm_path[0] && !decide_file && !jev_serve) {
         ModelOptions dopt = mo;
         dopt.gpu_layers = s.draft_gpu_layers; dopt.mtp = 0; dopt.gpu_head = 0; dopt.draft_model = NULL; dopt.dflash_block = 0; dopt.control_vector = NULL;
         dopt.kv_sparse_pages = 0; dopt.kv_ssd = NULL;   /* the draft model must stay truncatable: undoing by cutting cannot reload spilled pages */
-        g_dlm = model_load(lm_path, &dopt);
+        if (managed) {
+            dopt.gpu_prefill_only = 0; dopt.draft_gpu_layers = 0;
+            /* Metadata-only and CPU-only diagnostic modes may also have narrowed mo. */
+            dopt.gpu_layers = mo.draft_gpu_layers;
+            g_dlm = model_load_admitted(lm_path, &dopt, &admission, require_draft && dopt.gpu_layers != 0, 0);
+            if (!g_dlm && (require_draft || (admission.failed && admission.explicit_device))) { model_free(m); return 1; }
+        } else g_dlm = model_load(lm_path, &dopt);
         if (g_dlm && (model_vocab(g_dlm) != model_vocab(m) || !model_truncatable(g_dlm) || !model_truncatable(m))) {
             fprintf(stderr, "note: %s cannot be a draft model for this one (it needs the same vocabulary and plain attention in both); not used\n", lm_path);
             model_free(g_dlm); g_dlm = NULL;
+            if (managed && require_draft) { model_free(m); return 1; }
         }
         if (g_dlm) {
             g_dlogits = (float *)malloc(sizeof(float) * (size_t)model_vocab(g_dlm));
@@ -2994,27 +3573,29 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (prompt_ids) {
-        if (read_ids(prompt_ids, &p)) { fprintf(stderr, "cannot read %s\n", prompt_ids); return 1; }
+        cli_begin();
+        if (read_ids(prompt_ids, &p)) { fprintf(stderr, "cannot read %s\n", prompt_ids); cli_end(); return 1; }
         g_print_ids = 1;
-        generate(m, &s, &p, &im, logits, 0, &st, NULL);
-        model_free(m);
-        return 0;
+        int stop = generate(m, &s, &p, &im, logits, 0, &st, NULL);
+        cli_end(); model_free(m);
+        return stop < 0;
     }
     if (raw) {
         if (!prompt) { fprintf(stderr, "--raw needs -p or -f\n"); return 1; }
+        cli_begin();
         if (family == FAMILY_LLAMA && (g_chat_flags & CHAT_RAW_BOS) && g_chat_bos >= 0) tk_push(&p, g_chat_bos);   /* the tokenizer of this model starts every text with its BOS token */
         tk_text(&p, tok, prompt);
         out_write(prompt, strlen(prompt));
-        generate(m, &s, &p, &im, logits, 0, &st, NULL);
-        model_free(m);
-        return 0;
+        int stop = generate(m, &s, &p, &im, logits, 0, &st, NULL);
+        cli_end(); model_free(m);
+        return stop < 0;
     }
 
     if (family == FAMILY_LLAMA && (g_chat_flags & CHAT_STYLE_MASK) == 2) {
         fprintf(stderr, "error: this model has no chat template that vkllm can write (a base model?): use --raw with -p or -f\n");
         return 1;
     }
-    int first = 1, pending_end = 0;
+    int first = 1, pending_end = 0, generation_error = 0;
     char *line = (char *)malloc(1 << 16);
     const char *queued[16]; int n_queued = 0;
     for (int i = 0; i < n_images; i++) queued[n_queued++] = images[i];
@@ -3061,6 +3642,7 @@ int main(int argc, char **argv) {
             if (!line[0]) continue;
             user = line;
         }
+        cli_begin();   /* arm before tokenization, image preparation and any prompt work */
         if (pending_end) turn_end(&p, tok);
         if (first) { chat_start(&p, tok, family, s.system, effort_msg); first = 0; }
         turn_start(&p, tok, "user");
@@ -3071,36 +3653,44 @@ int main(int argc, char **argv) {
         assistant_start(&p, tok, family, thinking_on);
         if (prompt_dump) {
             FILE *f = fopen_utf8(prompt_dump, "wb");
-            if (!f) return 1;
+            if (!f) { cli_end(); return 1; }
             for (int i = 0; i < p.n; i++) fprintf(f, "%d%c", p.v[i], i + 1 < p.n ? ' ' : '\n');
             fclose(f);
-            return 0;
+            cli_end(); return 0;
         }
         out_write("\n", 1);
         cs.no_calls = 0;
         int stop = generate(m, &s, &p, &im, logits, thinking_on, &st, csp);
         int used = 0, rounds = 0;
-        while (csp && (stop == SP.im_end || (g_eom >= 0 && stop == g_eom)) && cs.ncalls > 0) {   /* run the tools, give the model their answers */
+        while (stop >= 0 && !gen_stopped() && csp && (stop == SP.im_end || (g_eom >= 0 && stop == g_eom)) && cs.ncalls > 0) {   /* run the tools, give the model their answers */
             if (++rounds > s.tool_max_calls + 2) {   /* calls that never run (not understood, or written anyway) */
                 fprintf(stderr, GRAY "[stopped: the model keeps writing tool calls]" RESET "\n");
                 break;
             }
             tool_round(&s, tools, &cs, &p, tok, &used, always);
+            if (gen_stopped()) { stop = GEN_CANCELLED; break; }
             cs.no_calls = used >= s.tool_max_calls;   /* the model has to answer with what it has */
             assistant_start(&p, tok, family, thinking_on);
             out_write("\n", 1);
             stop = generate(m, &s, &p, &im, logits, thinking_on, &st, csp);
         }
+        if (gen_stopped()) stop = GEN_CANCELLED;
+        cli_end();
         pending_end = stop == SP.im_end || (g_eom >= 0 && stop == g_eom) || stop == 0;
         if (stop < 0) {
             p.n = 0;
             for (int i = 0; i < im.n; i++) free(im.s[i].emb);
             im.n = 0;
+            if (stop == GEN_CANCELLED) {
+                discard_turn(m); first = 1;
+                if (tools && !prompt) { if (tools_system(m,&s,tools,state_path,effort_msg)) break; first = 0; }
+            }
+            if (stop == GEN_SS_ERROR || stop == GEN_SCORE_ERROR || stop == GEN_FORWARD_ERROR) { generation_error = 1; break; }   /* restart with a fresh model, never continue corrupted state */
         }
         if (prompt) break;
     }
     if (vis) vision_free(vis);
     tools_free(tools);
     model_free(m);
-    return 0;
+    return generation_error;
 }

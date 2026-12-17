@@ -312,6 +312,79 @@ void axpy_f32(float *y, float a, const float *x, int n) {
     for (; i < n; i++) y[i] += a * x[i];
 }
 
+/* A Q8 cache row has a prefix of nb half scales followed by nb signed 32-byte
+   blocks. Scale loads need no alignment; byte loads consume exactly eight
+   bytes even at the very end of the row. Convert the stored scale, not a
+   recomputed scale, and form the same FP32 dequantized value before the FMA. */
+FORCE_INLINE __m256 kv_q8_scale(const uint8_t *p) {
+    uint16_t bits;
+    memcpy(&bits, p, sizeof(bits));
+    return _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128((int)bits)));
+}
+FORCE_INLINE __m256 kv_q8_values8(const uint8_t *p, __m256 d) {
+    __m128i b = _mm_loadl_epi64((const __m128i *)p);
+    return _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b)));
+}
+
+float kv_q8_dot_x86(const float *q, const uint8_t *row, int nb) {
+    const uint8_t *p = row + (size_t)nb * 2;
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b++, p += QBLOCK, q += QBLOCK) {
+        __m256 d = kv_q8_scale(row + (size_t)b * 2);
+        /* Match dot_f32's two ascending streams and horizontal reduction. */
+        for (int i = 0; i < QBLOCK; i += 16) {
+            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(q+i),   kv_q8_values8(p+i,   d), s0);
+            s1 = _mm256_fmadd_ps(_mm256_loadu_ps(q+i+8), kv_q8_values8(p+i+8, d), s1);
+        }
+    }
+    return hsum256(_mm256_add_ps(s0, s1));
+}
+
+void kv_q8_axpy_x86(float *y, float a, const uint8_t *row, int nb) {
+    const uint8_t *p = row + (size_t)nb * 2;
+    __m256 va = _mm256_set1_ps(a);
+    for (int b = 0; b < nb; b++, p += QBLOCK, y += QBLOCK) {
+        __m256 d = kv_q8_scale(row + (size_t)b * 2);
+        for (int i = 0; i < QBLOCK; i += 8) {
+            __m256 x = kv_q8_values8(p+i, d);
+            _mm256_storeu_ps(y+i, _mm256_fmadd_ps(va, x, _mm256_loadu_ps(y+i)));
+        }
+    }
+}
+
+/* Paired queries keep separate copies of the single-dot reduction; only the
+   dequantized key is shared. Do not combine either query's partial sums early. */
+void kv_q8_dot2_x86(const float *q0, const float *q1, const uint8_t *row, int nb, float out[2]) {
+    const uint8_t *p = row + (size_t)nb * 2;
+    __m256 s00 = _mm256_setzero_ps(), s01 = _mm256_setzero_ps();
+    __m256 s10 = _mm256_setzero_ps(), s11 = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b++, p += QBLOCK, q0 += QBLOCK, q1 += QBLOCK) {
+        __m256 d = kv_q8_scale(row + (size_t)b * 2);
+        for (int i = 0; i < QBLOCK; i += 16) {
+            __m256 lo = kv_q8_values8(p+i, d), hi = kv_q8_values8(p+i+8, d);
+            s00 = _mm256_fmadd_ps(_mm256_loadu_ps(q0+i),   lo, s00);
+            s01 = _mm256_fmadd_ps(_mm256_loadu_ps(q0+i+8), hi, s01);
+            s10 = _mm256_fmadd_ps(_mm256_loadu_ps(q1+i),   lo, s10);
+            s11 = _mm256_fmadd_ps(_mm256_loadu_ps(q1+i+8), hi, s11);
+        }
+    }
+    out[0] = hsum256(_mm256_add_ps(s00, s01));
+    out[1] = hsum256(_mm256_add_ps(s10, s11));
+}
+
+void kv_q8_axpy2_x86(float *y0, float a0, float *y1, float a1, const uint8_t *row, int nb) {
+    const uint8_t *p = row + (size_t)nb * 2;
+    __m256 va0 = _mm256_set1_ps(a0), va1 = _mm256_set1_ps(a1);
+    for (int b = 0; b < nb; b++, p += QBLOCK, y0 += QBLOCK, y1 += QBLOCK) {
+        __m256 d = kv_q8_scale(row + (size_t)b * 2);
+        for (int i = 0; i < QBLOCK; i += 8) {
+            __m256 x = kv_q8_values8(p+i, d);
+            _mm256_storeu_ps(y0+i, _mm256_fmadd_ps(va0, x, _mm256_loadu_ps(y0+i)));
+            _mm256_storeu_ps(y1+i, _mm256_fmadd_ps(va1, x, _mm256_loadu_ps(y1+i)));
+        }
+    }
+}
+
 /* The Gated DeltaNet kernel. The 128x128 state of a head is 64 KB, so it stays in the
    core's L2 cache; we stream over it twice per token (read pass, then update+output pass),
    64 value columns at a time so the accumulators live in registers. */

@@ -1,0 +1,36 @@
+/* Planning-only reader for VKLLM001 / QWEN4PC1. Not an executable-model
+   validator: names/layouts needed by a particular architecture, tokenizer
+   contents and weight values are the responsibilities of its loader. */
+#pragma once
+#include "model.h"
+
+typedef struct ModelMeta ModelMeta;
+typedef enum {
+    MODEL_META_OK = 0, MODEL_META_ABSENT, MODEL_META_UNSUPPORTED,
+    MODEL_META_MALFORMED, MODEL_META_IO, MODEL_META_NOMEM, MODEL_META_ARGUMENT
+} ModelMetaStatus;
+
+/* Opens the UTF-8 path once; reads just the fixed header and complete tensor
+   directory from that handle. No mmap, tokenizer/weight reads or model load.
+   *out receives a new owned object only on OK, NULL on failure. Do not reuse
+   a slot holding a live object. Optional err[errcap] gets a bounded diagnostic.
+   The directory is capped at 100,000 records (15.2 MB plus one pointer/record).
+   Changing the file in place while reading is unsupported; an opened object's
+   contents do not track subsequent changes. */
+ModelMetaStatus model_meta_open(const char *path, ModelMeta **out, char *err, size_t errcap);
+void model_meta_free(ModelMeta *m);
+
+/* All views are borrowed until free; tensor index is the original file order.
+   Header carries raw config (VKLLM_CFG_N entries) and layer types (first
+   cfg[C_LAYERS] entries). Unknown/unused slots are not inferred. Named lookup
+   doesn't rewrite aliases or synthesize a missing tied lm_head descriptor. */
+const VkllmHeader *model_meta_header(const ModelMeta *m);
+const VkllmTensor *model_meta_tensor(const ModelMeta *m, uint32_t index);
+const VkllmTensor *model_meta_find(const ModelMeta *m, const char *name);
+const ModelFileInfo *model_meta_info(const ModelMeta *m);
+
+/* ModelFileInfo keeps legacy per-descriptor category accounting. For total
+   physical payload represented in the directory, count the union of ranges:
+   tied/aliased views, padding, header, directory and tokenizer aren't extra
+   weights. This is neither resident memory nor traffic per pass. */
+uint64_t model_meta_storage_bytes(const ModelMeta *m);

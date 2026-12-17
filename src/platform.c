@@ -15,6 +15,7 @@
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
+#include <mach/mach.h>
 #endif
 #endif
 
@@ -41,6 +42,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include <shellapi.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "shell32.lib")
@@ -70,7 +72,7 @@ static void at_store(atomic_t *p, int v) { __atomic_store_n(p, v, __ATOMIC_SEQ_C
 static wchar_t *widen(const char *s) {
     int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
     wchar_t *w = (wchar_t *)malloc(sizeof(wchar_t) * (n > 0 ? n : 1));
-    MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n);
+    if (!w || !n || !MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n)) { free(w); errno = n ? ENOMEM : EINVAL; return NULL; }
     return w;
 }
 int map_file(const char *path, MappedFile *mf) {
@@ -484,6 +486,108 @@ uint64_t sys_ram_avail(void) {
     return meminfo_kb("MemAvailable:") * 1024;
 #endif
 }
+#if defined(__linux__)
+/* Only accept complete kernel kB fields; signed, malformed and overflowing
+   values remain unknown. MemTotal and MemAvailable need not both exist. */
+static int proc_kib_field(const char *line, const char *label, uint64_t *out) {
+    size_t n = strlen(label);
+    if (strncmp(line, label, n) != 0) return 0;
+    const char *p = line + n;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p < '0' || *p > '9') return 0;
+    uint64_t kb = 0;
+    do {
+        unsigned digit = (unsigned)(*p++ - '0');
+        if (kb > (UINT64_MAX - digit) / 10u) return 0;
+        kb = kb * 10u + digit;
+    } while (*p >= '0' && *p <= '9');
+    while (*p == ' ' || *p == '\t') ++p;
+    if (strncmp(p, "kB", 2) != 0 || kb > UINT64_MAX / 1024u) return 0;
+    p += 2;
+    while (*p && isspace((unsigned char)*p)) ++p;
+    if (*p) return 0;
+    *out = kb * 1024u;
+    return 1;
+}
+
+static void proc_memory_pair(const char *path, const char *a, unsigned abit, uint64_t *av,
+                             const char *b, unsigned bbit, uint64_t *bv, unsigned *valid) {
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[256];
+    while ((*valid & (abit | bbit)) != (abit | bbit) && fgets(line, sizeof line, f)) {
+        if (!strchr(line, '\n') && !feof(f)) {
+            int ch;
+            do { ch = fgetc(f); } while (ch != '\n' && ch != EOF);
+            continue;
+        }
+        if (proc_kib_field(line, a, av)) *valid |= abit;
+        else if (proc_kib_field(line, b, bv)) *valid |= bbit;
+    }
+    fclose(f);
+}
+#endif
+
+void sys_memory_snapshot(SysMemorySnapshot *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms = {0};
+    ms.dwLength = sizeof ms;
+    if (GlobalMemoryStatusEx(&ms)) {
+        out->host_total_bytes = ms.ullTotalPhys;
+        out->host_available_bytes = ms.ullAvailPhys;
+        out->valid |= SYS_MEM_HOST_TOTAL | SYS_MEM_HOST_AVAILABLE;
+    }
+    /* K32 export in the already-loaded system DLL; no psapi link dependency,
+       optional on older Windows. No shared mutable function-pointer cache. */
+    typedef BOOL (WINAPI *GetCounters)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    GetCounters query = k32 ? (GetCounters)(void *)GetProcAddress(k32, "K32GetProcessMemoryInfo") : NULL;
+    PROCESS_MEMORY_COUNTERS_EX pc = {0};
+    pc.cb = sizeof pc;
+    if (query && query(GetCurrentProcess(), (PPROCESS_MEMORY_COUNTERS)&pc, sizeof pc)) {
+        out->rss_current_bytes = (uint64_t)pc.WorkingSetSize;
+        out->rss_peak_bytes = (uint64_t)pc.PeakWorkingSetSize;
+        out->valid |= SYS_MEM_RSS_CURRENT | SYS_MEM_RSS_PEAK;
+        if (pc.cb >= sizeof pc) {
+            out->private_commit_bytes = (uint64_t)pc.PrivateUsage;
+            out->valid |= SYS_MEM_PRIVATE_COMMIT;
+        }
+    }
+#elif defined(__linux__)
+    proc_memory_pair("/proc/meminfo", "MemTotal:", SYS_MEM_HOST_TOTAL, &out->host_total_bytes,
+                     "MemAvailable:", SYS_MEM_HOST_AVAILABLE, &out->host_available_bytes, &out->valid);
+    if (!(out->valid & SYS_MEM_HOST_TOTAL)) {
+        long pages = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGE_SIZE);
+        if (pages > 0 && ps > 0 && (uint64_t)pages <= UINT64_MAX / (uint64_t)ps) {
+            out->host_total_bytes = (uint64_t)pages * (uint64_t)ps;
+            out->valid |= SYS_MEM_HOST_TOTAL;
+        }
+    }
+    proc_memory_pair("/proc/self/status", "VmRSS:", SYS_MEM_RSS_CURRENT, &out->rss_current_bytes,
+                     "VmHWM:", SYS_MEM_RSS_PEAK, &out->rss_peak_bytes, &out->valid);
+#elif defined(__APPLE__)
+    out->host_total_bytes = sys_ram_total();
+    if (out->host_total_bytes) out->valid |= SYS_MEM_HOST_TOTAL;
+    uint32_t pages = 0, ps = 0;
+    size_t n = sizeof pages, m = sizeof ps;
+    if (!sysctlbyname("vm.page_free_count", &pages, &n, NULL, 0) && n == sizeof pages &&
+        !sysctlbyname("hw.pagesize", &ps, &m, NULL, 0) && m == sizeof ps && ps) {
+        out->host_free_bytes = (uint64_t)pages * ps; /* uint32 x uint32 fits */
+        out->valid |= SYS_MEM_HOST_FREE;
+    }
+    mach_task_basic_info_data_t ti;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&ti, &count) == KERN_SUCCESS &&
+        count >= MACH_TASK_BASIC_INFO_COUNT) {
+        out->rss_current_bytes = ti.resident_size;
+        out->rss_peak_bytes = ti.resident_size_max;
+        out->valid |= SYS_MEM_RSS_CURRENT | SYS_MEM_RSS_PEAK;
+    }
+#endif
+}
+
 int cpu_threads(void) {
 #if defined(_WIN32)
     SYSTEM_INFO si; GetSystemInfo(&si);
@@ -619,6 +723,8 @@ static struct {
 #endif
 } P;
 
+static int cal_pool;
+static atomic_t cal_width;
 static int g_spin = 2000;     /* pause loops an idle worker spins before it sleeps */
 static int g_wait = 50000;    /* pause loops the caller spins on unfinished tasks before it yields */
 
@@ -675,12 +781,13 @@ static void *worker(void *arg)
 #endif
         }
         seen = WORK_GEN(PEEK(&P.work));
-        run_tasks(tid, seen);
+        if (!cal_pool || tid < at_load(&cal_width)) run_tasks(tid, seen);
     }
     return 0;
 }
 
-void pool_init(int n) {
+static void pool_start(int n, int calibration) {
+    cal_pool = calibration; at_store(&cal_width, 1);
     if (n < 1) n = 1;
     if (n > MAX_THREADS) n = MAX_THREADS;
     P.n = n;
@@ -691,11 +798,20 @@ void pool_init(int n) {
 #endif
 #ifdef _WIN32
     InitializeCriticalSection(&P.mu); InitializeConditionVariable(&P.cv);
-    for (int i = 1; i < n; i++) CreateThread(NULL, 0, worker, (LPVOID)(intptr_t)i, 0, NULL);
+    for (int i = 1; i < n; i++) {
+        HANDLE t = CreateThread(NULL, 0, worker, (LPVOID)(intptr_t)i, 0, NULL);
+        if (!t) { P.n = i; break; }
+        CloseHandle(t);
+    }
 #else
     pthread_mutex_init(&P.mu, NULL); pthread_cond_init(&P.cv, NULL);
-    for (int i = 1; i < n; i++) { pthread_t th; pthread_create(&th, NULL, worker, (void *)(intptr_t)i); pthread_detach(th); }
+    for (int i = 1; i < n; i++) { pthread_t th; if (pthread_create(&th, NULL, worker, (void *)(intptr_t)i)) { P.n=i; break; } pthread_detach(th); }
 #endif
+}
+void pool_init(int n) { pool_start(n, 0); }
+int calibration_pool_init(int n) { pool_start(n, 1); return P.n; }
+void calibration_pool_width(int n) {
+    if (cal_pool) at_store(&cal_width, n < 1 ? 1 : n > P.n ? P.n : n);
 }
 int pool_size(void) { return P.n; }
 
@@ -854,11 +970,68 @@ FILE *fopen_utf8(const char *path, const char *mode) {
     int i = 0;
     for (; mode[i] && i < 7; i++) wm[i] = (wchar_t)mode[i];
     wm[i] = 0;
-    FILE *f = _wfopen(wp, wm);
+    FILE *f = wp ? _wfopen(wp, wm) : NULL;
     free(wp);
     return f;
 #else
     return fopen(path, mode);
+#endif
+}
+
+int atomic_write_utf8(const char *path, const void *bytes, size_t len) {
+    if (!path || !*path || (!bytes && len)) return -1;
+#ifdef _WIN32
+    wchar_t *dst = widen(path);
+    if (!dst) return -1;
+    size_t n = wcslen(dst);
+    wchar_t *tmp = calloc(n + 64, sizeof *tmp);
+    if (!tmp) { free(dst); return -1; }
+    HANDLE h = INVALID_HANDLE_VALUE;
+    static volatile LONG seq;
+    for (int i = 0; i < 128 && h == INVALID_HANDLE_VALUE; ++i) {
+        if (swprintf(tmp, n + 64, L"%ls.vk-%lu-%lu.tmp", dst, (unsigned long)GetCurrentProcessId(),
+                     (unsigned long)InterlockedIncrement(&seq)) < 0) break;
+        h = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_EXISTS) break;
+    }
+    int ok = h != INVALID_HANDLE_VALUE;
+    if (ok) {
+        size_t pos = 0;
+        while (ok && pos < len) {
+            DWORD count = len-pos > 1048576 ? 1048576 : (DWORD)(len-pos), wrote = 0;
+            ok = WriteFile(h, (const char *)bytes + pos, count, &wrote, NULL) && wrote == count;
+            pos += wrote;
+        }
+        if (ok) ok = FlushFileBuffers(h) != 0;
+        if (!CloseHandle(h)) ok = 0;
+        if (ok) ok = MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+        if (!ok) DeleteFileW(tmp);
+    }
+    free(tmp); free(dst); return ok ? 0 : -1;
+#else
+    size_t n = strlen(path);
+    if (n > SIZE_MAX - 16) return -1;
+    char *tmp = malloc(n + 16);
+    if (!tmp) return -1;
+    snprintf(tmp, n+16, "%s.vk-XXXXXX", path);
+    int fd = mkstemp(tmp), ok = fd >= 0;
+    if (ok) {
+        struct stat st;
+        if (!lstat(path, &st)) ok = S_ISREG(st.st_mode) && fchmod(fd, st.st_mode & 0777) == 0;
+        else if (errno != ENOENT) ok = 0;
+        size_t pos = 0;
+        while (ok && pos < len) {
+            size_t count = len-pos > 1048576 ? 1048576 : len-pos;
+            ssize_t wrote = write(fd, (const char *)bytes + pos, count);
+            if (wrote < 0 && errno == EINTR) continue;
+            if (wrote <= 0) ok = 0; else pos += (size_t)wrote;
+        }
+        if (ok && fsync(fd)) ok = 0;
+        if (close(fd)) ok = 0;
+        if (ok && rename(tmp, path)) ok = 0;
+        if (!ok) unlink(tmp);
+    }
+    free(tmp); return ok ? 0 : -1;
 #endif
 }
 
@@ -1157,3 +1330,451 @@ void proc_free(Proc *p) {
     free(p);
 }
 #endif
+
+/* The MCP launcher supports PATH search, scripts and long-lived pipes. This
+   separate transport accepts no external command/path and needs no proc registry. */
+static GpuHelperStatus gpu_frame_finish(GpuHelperReply *o) {
+    size_t n = o->len, p = sizeof(GPU_HELPER_FRAME) - 1;
+    if (n <= p || memcmp(o->payload, GPU_HELPER_FRAME, p) || o->payload[n-1] != '\n')
+        return GPU_HELPER_PROTOCOL;
+    --n;
+    if (n > p && o->payload[n-1] == '\r') --n;
+    if (n <= p) return GPU_HELPER_PROTOCOL;
+    for (size_t i = p; i < n; ++i) {
+        unsigned char c = (unsigned char)o->payload[i];
+        if (c < 0x20 || c == 0x7f) return GPU_HELPER_PROTOCOL;
+    }
+    o->len = n - p;
+    memmove(o->payload, o->payload + p, o->len);
+    o->payload[o->len] = 0;
+    return GPU_HELPER_OK;
+}
+
+#ifdef _WIN32
+#define GPU_WIDE_(s) L##s
+#define GPU_WIDE(s) GPU_WIDE_(s)
+/* Win10 job-list attribute; older SDK headers hide this spelling when building
+   the rest of vkllm for Win7. Older kernels must fail closed, not launch first
+   and race parent exit before AssignProcessToJobObject. */
+#ifdef PROC_THREAD_ATTRIBUTE_JOB_LIST
+#define GPU_JOB_LIST PROC_THREAD_ATTRIBUTE_JOB_LIST
+#else
+#define GPU_JOB_LIST ProcThreadAttributeValue(13, FALSE, TRUE, FALSE)
+#endif
+static double gpu_clock(void) { return (double)GetTickCount64() * 0.001; }
+
+static GpuHelperStatus gpu_child_transport(GpuHelperMode mode, int device, double end,
+                                           GpuHelperReply *o) {
+    GpuHelperStatus status = GPU_HELPER_LAUNCH;
+    HANDLE rd = NULL, wr = NULL, nul = INVALID_HANDLE_VALUE, job = NULL;
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    STARTUPINFOEXW sx; PROCESS_INFORMATION pi; SIZE_T bytes = 0; int attr_ready = 0;
+    memset(&sx, 0, sizeof sx); memset(&pi, 0, sizeof pi);
+    wchar_t *image = (wchar_t *)malloc(32768u * sizeof(wchar_t)), cmd[128];
+    if (!image) goto done;
+    DWORD n = GetModuleFileNameW(NULL, image, 32768u);
+    if (!n || n >= 32768u) goto done;
+    /* argv[0] is informational; lpApplicationName is the exact current image.
+       Only fixed ASCII words and one formatted int enter the command line. */
+    int written = swprintf(cmd, sizeof cmd / sizeof *cmd,
+                           L"vkllm " GPU_WIDE(GPU_HELPER_ARG) L" %ls %d",
+                           mode == GPU_HELPER_LIST ? L"list" : L"probe", device);
+    if (written <= 0 || (size_t)written >= sizeof cmd / sizeof *cmd) goto done;
+    if (!CreatePipe(&rd, &wr, &sa, 0) || !SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0))
+        goto done;
+    nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                      &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (nul == INVALID_HANDLE_VALUE) goto done;
+    job = CreateJobObjectW(NULL, NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim;
+    memset(&lim, 0, sizeof lim);
+    lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
+                                          JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    lim.BasicLimitInformation.ActiveProcessLimit = 1;
+    if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &lim, sizeof lim))
+        goto done;
+    InitializeProcThreadAttributeList(NULL, 2, 0, &bytes);
+    if (!bytes || !(sx.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(bytes))) goto done;
+    if (!InitializeProcThreadAttributeList(sx.lpAttributeList, 2, 0, &bytes)) goto done;
+    attr_ready = 1;
+    HANDLE allow[] = {wr, nul};
+    if (!UpdateProcThreadAttribute(sx.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                   allow, sizeof allow, NULL, NULL)) goto done;
+    if (!UpdateProcThreadAttribute(sx.lpAttributeList, 0, GPU_JOB_LIST,
+                                   &job, sizeof job, NULL, NULL)) { status = GPU_HELPER_UNAVAILABLE; goto done; }
+    sx.StartupInfo.cb = sizeof sx;
+    sx.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    sx.StartupInfo.wShowWindow = SW_HIDE;
+    sx.StartupInfo.hStdInput = sx.StartupInfo.hStdError = nul;
+    sx.StartupInfo.hStdOutput = wr;
+    if (gpu_clock() >= end) { status = GPU_HELPER_TIMEOUT; goto done; }
+    if (!CreateProcessW(image, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW |
+                        EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &sx.StartupInfo, &pi)) goto done;
+    CloseHandle(wr); wr = NULL;
+    CloseHandle(pi.hThread); pi.hThread = NULL;
+    for (;;) {
+        if (gpu_clock() >= end) { status = GPU_HELPER_TIMEOUT; break; }
+        DWORD w = WaitForSingleObject(pi.hProcess, 0), avail = 0;
+        if (w != WAIT_OBJECT_0 && w != WAIT_TIMEOUT) { status = GPU_HELPER_IO; break; }
+        if (w == WAIT_OBJECT_0) {
+            DWORD code;
+            if (!GetExitCodeProcess(pi.hProcess, &code)) { status = GPU_HELPER_IO; break; }
+            o->child_code = (uint32_t)code;
+            if (code) { status = code >= 0xc0000000u ? GPU_HELPER_CRASH : GPU_HELPER_BAD_EXIT; break; }
+        }
+        if (!PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL)) {
+            if (GetLastError() != ERROR_BROKEN_PIPE) { status = GPU_HELPER_IO; break; }
+            avail = 0;
+        }
+        if (avail) {
+            if (avail > GPU_HELPER_MAX_WIRE - o->len) { status = GPU_HELPER_LIMIT; break; }
+            DWORD got = 0;
+            if (!ReadFile(rd, o->payload + o->len, avail, &got, NULL) || !got) {
+                status = GPU_HELPER_IO; break;
+            }
+            o->len += got;
+        } else if (w == WAIT_OBJECT_0) { status = gpu_frame_finish(o); break; }
+        else Sleep(1);
+    }
+done:
+    if (pi.hProcess && status != GPU_HELPER_OK)
+        TerminateProcess(pi.hProcess, 1); /* handle, never a PID or the shared MCP job */
+    if (job) CloseHandle(job); /* kernel terminates job even if caller cannot wait */
+    if (pi.hThread) CloseHandle(pi.hThread);
+    if (pi.hProcess) CloseHandle(pi.hProcess);
+    if (attr_ready) DeleteProcThreadAttributeList(sx.lpAttributeList);
+    free(sx.lpAttributeList);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (wr) CloseHandle(wr);
+    if (rd) CloseHandle(rd);
+    free(image);
+    return status;
+}
+#undef GPU_WIDE
+#undef GPU_WIDE_
+#undef GPU_JOB_LIST
+#elif defined(__linux__) || defined(__APPLE__)
+#include <limits.h>
+#include <signal.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#else
+#include <mach-o/dyld.h>
+#endif
+
+static double gpu_clock(void) { return now_sec(); }
+
+/* An uninterruptible driver syscall may take arbitrarily long even after SIGKILL.
+   Reserve a reaper before spawning. One active or retiring POSIX helper at a time:
+   do not leak zombies, start unlimited reapers, or stall a caller on waitpid(0).
+   vkllm uses only specific-child waitpid; never install an outside any-child reaper. */
+static pthread_mutex_t gpu_reap_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gpu_reap_cv = PTHREAD_COND_INITIALIZER;
+static int gpu_reaper_started, gpu_slot_busy;
+static pid_t gpu_retired;
+static void *gpu_reaper(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&gpu_reap_mu);
+    for (;;) {
+        while (!gpu_retired) pthread_cond_wait(&gpu_reap_cv, &gpu_reap_mu);
+        pid_t child = gpu_retired;
+        pthread_mutex_unlock(&gpu_reap_mu);
+        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+        pthread_mutex_lock(&gpu_reap_mu);
+        gpu_retired = 0; gpu_slot_busy = 0;
+    }
+    return NULL;
+}
+static GpuHelperStatus gpu_take_slot(void) {
+    GpuHelperStatus s = GPU_HELPER_OK;
+    pthread_mutex_lock(&gpu_reap_mu);
+    if (gpu_slot_busy) s = GPU_HELPER_BUSY;
+    else if (!gpu_reaper_started) {
+        pthread_attr_t a;
+        if (pthread_attr_init(&a)) s = GPU_HELPER_LAUNCH;
+        else {
+            pthread_t t;
+            if (pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED) ||
+                pthread_create(&t, &a, gpu_reaper, NULL)) s = GPU_HELPER_LAUNCH;
+            else gpu_reaper_started = 1;
+            pthread_attr_destroy(&a);
+        }
+    }
+    if (s == GPU_HELPER_OK) gpu_slot_busy = 1;
+    pthread_mutex_unlock(&gpu_reap_mu);
+    return s;
+}
+static void gpu_release_slot(pid_t pid) {
+    if (pid > 0) {
+        /* An unreaped direct child pins its PID. ECHILD means no ownership:
+           never signal it. Under default SIGCHLD and vkllm's targeted waits
+           no other thread reaps this helper between the check and kill. */
+        pid_t r = waitpid(pid, NULL, WNOHANG);
+        if (r == pid || (r < 0 && errno == ECHILD)) pid = 0;
+        else (void)kill(pid, SIGKILL);
+    }
+    pthread_mutex_lock(&gpu_reap_mu);
+    if (pid > 0) { gpu_retired = pid; pthread_cond_signal(&gpu_reap_cv); }
+    else gpu_slot_busy = 0;
+    pthread_mutex_unlock(&gpu_reap_mu);
+}
+static int gpu_private_fd(int fd) {
+    if (fd < 0) return -1;
+    if (fd <= STDERR_FILENO) {
+        int hi = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        close(fd); return hi;
+    }
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) { close(fd); return -1; }
+    return fd;
+}
+static GpuHelperStatus gpu_child_transport(GpuHelperMode mode, int device, double end,
+                                           GpuHelperReply *o) {
+    struct sigaction sa;
+    if (sigaction(SIGCHLD, NULL, &sa) != 0 || sa.sa_handler != SIG_DFL ||
+        (sa.sa_flags & SA_NOCLDWAIT)) return GPU_HELPER_UNAVAILABLE;
+    GpuHelperStatus status = gpu_take_slot();
+    if (status != GPU_HELPER_OK) return status;
+    status = GPU_HELPER_LAUNCH;
+    int pipefd[2] = {-1, -1}, nul = -1, eof = 0;
+    char *owned_image = NULL, index[32];
+    const char *image;
+    pid_t pid = 0;
+#ifdef __linux__
+    /* /proc/self/exe still identifies the same executable in the fork child,
+       including a running executable which has been renamed/unlinked. */
+    image = "/proc/self/exe";
+    pid_t parent = getpid();
+    if (pipe2(pipefd, O_CLOEXEC)) goto done;
+#else
+    uint32_t size = 0;
+    (void)_NSGetExecutablePath(NULL, &size);
+    if (!size || !(owned_image = (char *)malloc(size)) || _NSGetExecutablePath(owned_image, &size))
+        goto done;
+    char *resolved = realpath(owned_image, NULL);
+    free(owned_image); owned_image = resolved;
+    if (!owned_image || owned_image[0] != '/') goto done;
+    image = owned_image;
+    if (pipe(pipefd)) goto done;
+#endif
+    pipefd[0] = gpu_private_fd(pipefd[0]); pipefd[1] = gpu_private_fd(pipefd[1]);
+    nul = gpu_private_fd(open("/dev/null", O_RDWR | O_CLOEXEC));
+    if (nul < 0 || pipefd[0] < 0 || pipefd[1] < 0) goto done;
+    int fl = fcntl(pipefd[0], F_GETFL);
+    if (fl < 0 || fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK) < 0) goto done;
+    long maxfd = sysconf(_SC_OPEN_MAX);
+    if (maxfd < 3 || maxfd > INT_MAX) goto done;
+    snprintf(index, sizeof index, "%d", device);
+    char *const argv[] = {(char *)"vkllm", (char *)GPU_HELPER_ARG,
+                          mode == GPU_HELPER_LIST ? (char *)"list" : (char *)"probe", index, NULL};
+    if (gpu_clock() >= end) { status = GPU_HELPER_TIMEOUT; goto done; }
+    pid = fork();
+    if (pid < 0) goto done;
+    if (!pid) {
+#ifdef __linux__
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent) _exit(127);
+#endif
+        if (dup2(nul, 0) < 0 || dup2(pipefd[1], 1) < 0 || dup2(nul, 2) < 0) _exit(127);
+#if defined(__linux__) && defined(SYS_close_range)
+        if (syscall(SYS_close_range, 3u, ~0u, 0u) != 0)
+#endif
+            for (int fd = 3; fd < maxfd; ++fd) close(fd);
+        execv(image, argv);
+        _exit(127); /* reserved pre-exec failure; fixed helper never uses it */
+    }
+    close(pipefd[1]); pipefd[1] = -1;
+    close(nul); nul = -1;
+    for (;;) {
+        double left = (end - gpu_clock()) * 1000.0;
+        if (left <= 0) { status = GPU_HELPER_TIMEOUT; break; }
+        if (pid > 0) {
+            int st;
+            pid_t r = waitpid(pid, &st, WNOHANG);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                if (errno == ECHILD) pid = 0;
+                status = GPU_HELPER_IO; break;
+            }
+            if (r == pid) {
+                pid = 0;
+                if (WIFSIGNALED(st)) {
+                    o->child_code = (uint32_t)WTERMSIG(st); status = GPU_HELPER_CRASH; break;
+                }
+                if (!WIFEXITED(st)) { status = GPU_HELPER_IO; break; }
+                o->child_code = (uint32_t)WEXITSTATUS(st);
+                if (o->child_code) {
+                    status = o->child_code == 127 ? GPU_HELPER_LAUNCH : GPU_HELPER_BAD_EXIT; break;
+                }
+            }
+        }
+        if (!eof) {
+            size_t room = GPU_HELPER_MAX_WIRE - o->len;
+            char extra;
+            ssize_t nr = read(pipefd[0], room ? o->payload + o->len : &extra, room ? room : 1);
+            if (nr > 0) {
+                if (!room) { status = GPU_HELPER_LIMIT; break; }
+                o->len += (size_t)nr; continue;
+            }
+            if (nr == 0) eof = 1;
+            else if (errno == EINTR) continue;
+            else if (errno != EAGAIN && errno != EWOULDBLOCK) { status = GPU_HELPER_IO; break; }
+        }
+        if (!pid) { status = gpu_frame_finish(o); break; }
+        /* Empty pipe is not completion, and EOF is not a successful exit. */
+        struct pollfd f = {eof ? -1 : pipefd[0], POLLIN, 0};
+        int ms = left >= 5.0 ? 5 : (int)left;
+        if (poll(&f, 1, ms) < 0 && errno != EINTR) { status = GPU_HELPER_IO; break; }
+    }
+done:
+    if (nul >= 0) close(nul);
+    if (pipefd[0] >= 0) close(pipefd[0]);
+    if (pipefd[1] >= 0) close(pipefd[1]);
+    free(owned_image);
+    gpu_release_slot(pid);
+    return status;
+}
+#endif
+
+GpuHelperStatus gpu_helper_run(GpuHelperMode mode, int device, int timeout_ms, GpuHelperReply *out) {
+    if (!out) return GPU_HELPER_ARGUMENT;
+    out->payload[0] = 0; out->len = 0; out->child_code = 0;
+    if (timeout_ms <= 0 || device < -1 || (mode != GPU_HELPER_LIST && mode != GPU_HELPER_PROBE) ||
+        (mode == GPU_HELPER_LIST && device != -1)) return GPU_HELPER_ARGUMENT;
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+    double end = gpu_clock() + timeout_ms * 0.001;
+    GpuHelperStatus result = gpu_child_transport(mode, device, end, out);
+    if (result == GPU_HELPER_OK && gpu_clock() >= end) result = GPU_HELPER_TIMEOUT;
+    if (result != GPU_HELPER_OK) { out->payload[0] = 0; out->len = 0; }
+    return result;
+#else
+    return GPU_HELPER_UNAVAILABLE;
+#endif
+}
+
+/* Narrow ownership boundary: only the dedicated per-user directory and lock.
+   Refuse a symlink/reparse-point or group/world-accessible POSIX cache root. */
+#ifndef _WIN32
+#include <sys/file.h>
+#endif
+int history_dir(char *out, size_t cap, int create) {
+    if (!out || cap < 32) return -1;
+#ifdef _WIN32
+    wchar_t base[4096]; DWORD n=GetEnvironmentVariableW(L"LOCALAPPDATA",base,4096);
+    if (!n || n>=4096 || !((n>=3 && base[1]==L':' && (base[2]==L'\\' || base[2]==L'/')) ||
+                             (n>=3 && base[0]==L'\\' && base[1]==L'\\'))) return -1;
+    if(n+20>=4096) return -1;
+    wcscat(base,L"\\vkllm-auto");
+    if (create && !CreateDirectoryW(base,NULL) && GetLastError()!=ERROR_ALREADY_EXISTS) return -1;
+    DWORD attrs=GetFileAttributesW(base);
+    if (attrs==INVALID_FILE_ATTRIBUTES) {
+        DWORD e=GetLastError(); return e==ERROR_FILE_NOT_FOUND || e==ERROR_PATH_NOT_FOUND ? 1 : -1;
+    }
+    if (!(attrs&FILE_ATTRIBUTE_DIRECTORY) || (attrs&FILE_ATTRIBUTE_REPARSE_POINT)) return -1;
+    return WideCharToMultiByte(CP_UTF8,0,base,-1,out,(int)cap,NULL,NULL)>0 ? 0 : -1;
+#else
+    const char *base=getenv("XDG_CACHE_HOME"); const char *leaf="/vkllm-auto";
+    if(!base || base[0]!='/') {base=getenv("HOME");leaf="/.vkllm-auto";}
+    if(!base || base[0]!='/') return -1;
+    int n=snprintf(out,cap,"%s%s",base,leaf); if(n<0 || (size_t)n>=cap) return -1;
+    if(create && mkdir(out,0700) && errno!=EEXIST) return -1;
+    struct stat st; if(lstat(out,&st)) return errno==ENOENT?1:-1;
+    return S_ISDIR(st.st_mode) && st.st_uid==geteuid() && !(st.st_mode&0077) ? 0:-1;
+#endif
+}
+int history_lock(const char *dir, HistoryLock *l) {
+    char path[4352]; int n=snprintf(path,sizeof path,"%s/history.lock",dir);
+    if(n<0 || (size_t)n>=sizeof path) return -1;
+#ifdef _WIN32
+    wchar_t *w=widen(path); if(!w) return -1;
+    HANDLE h=CreateFileW(w,GENERIC_READ|GENERIC_WRITE,0,NULL,OPEN_ALWAYS,
+                          FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+    free(w); if(h==INVALID_HANDLE_VALUE) return -1;
+    BY_HANDLE_FILE_INFORMATION fi;
+    if(!GetFileInformationByHandle(h,&fi) || (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))) {CloseHandle(h);return -1;}
+    l->handle=h; return 0;
+#else
+    int fd=open(path,O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
+    if(fd<0) return -1;
+    struct stat st;
+    if(fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_uid!=geteuid() || flock(fd,LOCK_EX|LOCK_NB)) {close(fd);return -1;}
+    l->fd=fd; return 0;
+#endif
+}
+void history_unlock(HistoryLock *l) {
+#ifdef _WIN32
+    CloseHandle((HANDLE)l->handle);
+#else
+    close(l->fd);
+#endif
+}
+int history_unlink(const char *path) {
+#ifdef _WIN32
+    wchar_t *w=widen(path); if(!w) return -1;
+    int ok=DeleteFileW(w) || GetLastError()==ERROR_FILE_NOT_FOUND;free(w);return ok?0:-1;
+#else
+    return !unlink(path) || errno==ENOENT ? 0:-1;
+#endif
+}
+int history_power(void) {
+#ifdef _WIN32
+    SYSTEM_POWER_STATUS s;
+    if(GetSystemPowerStatus(&s)) return s.ACLineStatus==1?1:s.ACLineStatus==0?2:0;
+#endif
+    return 0;
+}
+
+uint64_t history_build_stamp(void) {
+#ifdef _WIN32
+    wchar_t path[4096];DWORD n=GetModuleFileNameW(NULL,path,4096); WIN32_FILE_ATTRIBUTE_DATA f;
+    if(!n||n>=4096||!GetFileAttributesExW(path,GetFileExInfoStandard,&f))return 0;
+    return (((uint64_t)f.ftLastWriteTime.dwHighDateTime<<32)|f.ftLastWriteTime.dwLowDateTime)^
+           (((uint64_t)f.nFileSizeHigh<<32)|f.nFileSizeLow);
+#else
+    struct stat s;
+#ifdef __linux__
+    if(stat("/proc/self/exe",&s))return 0;
+    return (uint64_t)s.st_size ^ ((uint64_t)s.st_mtim.tv_sec<<32) ^ (uint64_t)s.st_mtim.tv_nsec;
+#elif defined(__APPLE__)
+    char path[4096]; uint32_t n=sizeof path;if(_NSGetExecutablePath(path,&n)||stat(path,&s))return 0;
+    return (uint64_t)s.st_size ^ ((uint64_t)s.st_mtimespec.tv_sec<<32) ^ (uint64_t)s.st_mtimespec.tv_nsec;
+#else
+    return 0;
+#endif
+#endif
+}
+
+void *calibration_alloc64(size_t n) {
+#ifdef _WIN32
+    return _aligned_malloc(n,64);
+#else
+    void *p=NULL;return posix_memalign(&p,64,n)?NULL:p;
+#endif
+}
+
+int history_read_bytes(const char *path,char *buf,size_t cap,size_t *len) {
+    *len=0;
+#ifdef _WIN32
+    wchar_t *w=widen(path);if(!w)return -1;
+    HANDLE h=CreateFileW(w,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,
+                         FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL,NULL);
+    DWORD e=h==INVALID_HANDLE_VALUE?GetLastError():0;free(w);
+    if(h==INVALID_HANDLE_VALUE)return e==ERROR_FILE_NOT_FOUND||e==ERROR_PATH_NOT_FOUND?1:-1;
+    BY_HANDLE_FILE_INFORMATION fi;int rc=-2;
+    if(GetFileType(h)==FILE_TYPE_DISK && GetFileInformationByHandle(h,&fi) &&
+       !(fi.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY)) &&
+       !fi.nFileSizeHigh && fi.nFileSizeLow && fi.nFileSizeLow<cap) {
+        DWORD n=0;rc=ReadFile(h,buf,(DWORD)cap,&n,NULL) && n==fi.nFileSizeLow?0:-1;*len=n;
+    }
+    CloseHandle(h);return rc;
+#else
+    int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);if(fd<0)return errno==ENOENT?1:-1;
+    struct stat st;int rc=-2;
+    if(!fstat(fd,&st)&&S_ISREG(st.st_mode)&&st.st_uid==geteuid()&&st.st_size>0&&(uint64_t)st.st_size<cap) {
+        size_t n=0;while(n<cap){ssize_t k=read(fd,buf+n,cap-n);
+            if(k<0&&errno==EINTR)continue;
+            if(k<=0){rc=!k&&n==(size_t)st.st_size?0:-1;break;}n+=(size_t)k;}
+        *len=n;
+    }
+    close(fd);return rc;
+#endif
+}

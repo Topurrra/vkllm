@@ -5,6 +5,26 @@
 
 typedef struct Gpu Gpu;
 
+/* Structured discovery for the isolated helper. raw_index is the Vulkan index
+   passed to gpu_open; usable_index is the dense compute-capable ordinal (-1
+   if unusable). Software devices can be selected explicitly, never by default. */
+#define GPU_CATALOG_MAX 16
+typedef struct GpuCatalogDevice {
+    int raw_index, usable_index;
+    /* kind: 0 other, 1 integrated, 2 discrete, 3 virtual, 4 software.
+       Version and identity fields use their native Vulkan integer encodings. */
+    uint32_t kind, vendor, product, api_version, driver_version, driver_id;
+    uint32_t subgroup, subgroup_min, subgroup_max, coop;
+    uint64_t vram, budget;
+    uint8_t uuid[16];
+    char name[256], driver[256];
+} GpuCatalogDevice;
+typedef struct { int count; GpuCatalogDevice dev[GPU_CATALOG_MAX]; } GpuCatalog;
+enum { GPU_CATALOG_OK, GPU_CATALOG_NO_BACKEND, GPU_CATALOG_DRIVER_ERROR, GPU_CATALOG_LIMIT };
+int gpu_catalog(GpuCatalog *out); /* no logical device, pipeline or dispatch */
+int gpu_selftest_identified(const GpuCatalogDevice *device, int nmats, double *gbs,
+                            char *err, int errn); /* refuses a changed device identity */
+
 /* What --auto needs to know about a GPU, without opening it. */
 typedef struct {
     char name[256];
@@ -17,6 +37,22 @@ typedef struct {
 int   gpu_probe(int device, GpuInfo *out);  /* 1 if a usable GPU was found (device < 0: the one gpu_open would take) */
 uint64_t gpu_usable_bytes(const Gpu *g);   /* the GPU memory the planner may use (85% of the card, or what the OS lets this program have); 0 = no GPU */
 Gpu  *gpu_open(int device);                 /* NULL if no usable GPU (or no GPU support built in) */
+/* Reopen only the helper's exact raw index and physical identity. The catalog record is
+   borrowed for this call only; no authorization is cached. It must describe a usable
+   device with a nonzero UUID. Vendor/product/driver numbers (including zero) are exact
+   wire values, never wildcards. Returns 0 and an owned handle (release with gpu_close);
+   on failure clears *out, optionally writes err[errn], and returns a negative code.
+   Ordinary setup errors use GPU_PROBE_{ARGUMENT,UNSUPPORTED,ALLOCATION,SETUP}.
+   Never retry an identity error with gpu_open. Live driver calls are not time-bounded. */
+enum { GPU_OPEN_INVALID_IDENTITY = -8, GPU_OPEN_CHANGED_IDENTITY = -9, GPU_OPEN_UNVERIFIABLE = -10 };
+int gpu_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn);
+/* Shared input check also used by the no-backend stub. A usable ordinal isn't a selector. */
+static inline int gpu_open_identity_valid(int raw_index, const GpuCatalogDevice *d) {
+    if (!d || raw_index < 0 || raw_index >= GPU_CATALOG_MAX || d->raw_index != raw_index ||
+        d->usable_index < 0 || d->usable_index > raw_index || d->api_version < ((1u << 22) | (2u << 12))) return 0;
+    for (size_t i = 0; i < sizeof d->uuid; ++i) if (d->uuid[i]) return 1;
+    return 0;
+}
 const char *gpu_name(const Gpu *g);
 /* How many trailing layers to offload (want < 0: as many as fit in GPU memory). */
 int   gpu_plan(Gpu *g, Model *m, int want, int want_experts, int want_cache_mb);
@@ -73,9 +109,15 @@ void  gpu_head_free(Gpu *g);
 void  gpu_set_replay(Gpu *g, int on);   /* record a decode step once and submit it again for the next tokens (see run_replay) */
 void  gpu_replay_stats(const Gpu *g, long *runs, long *replayed, long *recorded);
 void  gpu_df_pick(Gpu *g, int *ids);   /* the next gpu_df_run also writes the best word of each draft row to ids (the head on the GPU) */
-/* --auto's self-test (see auto.c): reads nmats (1..64) Q4 matrices of GST_ROWS x GST_COLS with the GPU's one-token matrix-vector
-   kernel and gives the weight bytes per second the median of 3 timed passes reached (gbs, GB/s). 0 on success, else -1 with a
-   reason in err (the stub for builds without a GPU backend always fails). Opens and closes its own device. */
+/* --auto's lean, one-token Q4 matvec probe; nmats is clamped to 1..64 (NOT a certificate for other GPU kernels).
+   On success: checked output, positive weight GB/s (median of three passes, one on slow GPUs).
+   On failure: negative code, zero GB/s, reason in err if supplied. A slow correct GPU is NOT
+   a probe failure. Opening, waiting and destroying the private device can block in the driver. */
+enum {
+    GPU_PROBE_OK = 0, GPU_PROBE_UNSUPPORTED = -1, GPU_PROBE_ALLOCATION = -2,
+    GPU_PROBE_SUBMISSION = -3, GPU_PROBE_BAD_OUTPUT = -4, GPU_PROBE_TIMING = -5,
+    GPU_PROBE_SETUP = -6, GPU_PROBE_ARGUMENT = -7
+};
 #define GST_ROWS 4096
 #define GST_COLS 4096
 int   gpu_selftest(int device, int nmats, double *gbs, char *err, int errn);

@@ -1,0 +1,5 @@
+{
+  "name": "vkllm.example",
+  "description": "Optional buffered, text-only client for one operator-selected vkllm endpoint.",
+  "entries": {"vkllm_chat": "vkllm.mjs#vkllm_chat"}
+}

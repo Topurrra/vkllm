@@ -142,6 +142,12 @@ enum { FWD_ALL_LOGITS = 1, FWD_SPEC = 2,
 typedef struct { int n; int id[PICK_MAX]; float v[PICK_MAX]; } Pick;   /* largest first; v: logit after soft cap, penalty and bans */
 
 Model *model_load(const char *path, const ModelOptions *opt);
+/* Shared only across this startup's target and external draft. Never retry a failed
+   checked open on another model. expected is borrowed until both loads return. */
+struct GpuCatalogDevice;
+typedef struct { const struct GpuCatalogDevice *expected; int failed, explicit_device; } ModelGpuAdmission;
+Model *model_load_admitted(const char *path, const ModelOptions *opt, ModelGpuAdmission *gate,
+                           int require_target, int require_draft);
 void   model_free(Model *m);
 void   model_reset(Model *m);
 /* Runs the model over n new tokens. If logits != NULL, writes the next-token logits of the
@@ -153,6 +159,13 @@ int    model_forward(Model *m, const int *tokens, int n, float *logits, int flag
    and pos3 (3 ints per row, may be NULL) gives explicit multimodal RoPE positions. */
 int    model_forward_mm(Model *m, const int *tokens, int n, const float *embeds, const uint8_t *is_embed,
                         const int *pos3, float *logits, int flags);
+/* Prompt-only cancellable forward (flags=0). Callback polled around model batches.
+   MODEL_PREFILL_CANCELLED leaves a reset/empty model; the caller must invalidate
+   any association of its live state with a request, including external draft history. */
+typedef int (*ModelStopFn)(void *);
+enum { MODEL_PREFILL_CANCELLED = -7 };
+int    model_prefill_mm(Model *m, const int *tokens, int n, const float *embeds, const uint8_t *is_embed,
+                        const int *pos3, float *logits, ModelStopFn stop, void *user);
 int    model_pos(const Model *m);
 /* ---- output head on the GPU */
 int    model_gpu_head(const Model *m);          /* 1 if the output head runs on the GPU */
@@ -166,6 +179,9 @@ const Pick *model_picks(const Model *m);        /* the rows of the last forward 
    the forward's token row+1 (a guess) passes, the word drawn without that guess (with u[row + 1]), whether it used u[row + 1]. */
 void   model_sample_config(Model *m, float temp, float top_p, const float *u, int n);
 const int *model_draws(const Model *m);
+/* Temporarily permit the approximate two-step target head; returns the previous
+   permission. Call under exclusive model access. No allocation or state snapshot. */
+int    model_target_shortlist(Model *m, int enable);
 void   model_row_logits(Model *m, int row, float *logits);   /* the full logits of row `row` of the last forward, on the CPU */
 /* ---- JEV System 1 decisions: one prefill pass, no decoding. The head is a linear fp32 layer on the last token's
    final-normed hidden state; each question kind owns a range of its slots (noul 0-1, score 2-7, choice 8-23). ---- */
@@ -221,7 +237,22 @@ void   model_set_mtp_dump(Model *m, float *buf);   /* test hook */
    (target state and draft KV cache) and drafts again. */
 /* ---- SoloSpec: two-pass LoRA speculative decoding (the same weights draft and verify) ---- */
 int    model_ss_ok(const Model *m);
-int    model_ss_draft(Model *m, int next_tok, int k, int *drafts);   /* k adapter-on steps -> guesses; the state is restored after */
+/* Checked form: status 0 + count=0 is safe plain decode (e.g. no snapshot memory);
+   status < 0 is a hard generation error: discard guesses and stop BEFORE emission/verification.
+   A failed restore also blocks forward and snapshot/save until reset or trusted restoration.
+   Supply a SPEC_MAX-sized output and a nonnull count. Drafts use no sampler RNG.
+   Supported: CPU-owned ordinary attention/DeltaNet (also CPU decode with prefill-only GPU),
+   with or without MTP. Extra persistent undo: depth * nv * dk * dv floats per recurrent
+   layer without existing undo. Each draft also temporarily snapshots all occupied state. */
+int    model_ss_draft_checked(Model *m, int next_tok, int k, int *drafts, int *count);
+/* After a nonempty checked draft, verify [current, guesses...] into n full-sized
+   logits rows at the configured target scoring policy. Pair each successful verify
+   immediately with commit(0..n-1): keeps current + emitted guesses only. A zero
+   draft uses ordinary model_forward instead. Mutation is exclusive; on any error
+   abort the request and reset or restore a trusted snapshot before reuse. */
+int    model_ss_verify(Model *m, const int *seq, int n, float *logits);
+int    model_ss_commit(Model *m, int accepted);
+int    model_ss_draft(Model *m, int next_tok, int k, int *drafts);   /* legacy nonnegative count only */
 void   model_ss_on(Model *m, int on);   /* the on-the-fly deltas of the next CPU forward (draft pass) */
 int    model_dflash_available(const Model *m);
 int    model_dflash_block(const Model *m);

@@ -139,7 +139,7 @@ struct Model {
     const VkllmTensor *dir; int ndir;
     Tokenizer tok;
     QMat embed, lm_head;
-    QMat head2; int head_c, draft_c;          /* 2-bit copy of lm_head and candidates kept (two-step scoring) */
+    QMat head2; int head_c, head_capacity, draft_c;          /* 2-bit copy of lm_head and candidates kept (two-step scoring) */
     float skip, skip_min;                     /* input skipping level (0 = off); the smallest share worth it */
     int *sk_idx, sk_cs; float *sk_c, *sk_abs, *sk_y;
     float *sk_part; size_t sk_ps;   /* each share's partial sums */
@@ -190,6 +190,8 @@ struct Model {
     float *mtp_dump;                          /* test hook: logits of every MTP row */
     float *lastx; int nlastx;                 /* final hidden rows behind the last logits (for model_rescore) */
     Gpu *gpu; int gpu_first, gpu_last;        /* layers [gpu_first, gpu_last) run on the GPU */
+    /* Per-model CPU dispatch workspace, never part of a conversation snapshot. */
+    struct MMJob *moe_jobs;
     /* scratch */
     float *H, *normed, *mid, *upb, *X, *Y, *inj, *injraw, *tmp;
     int8_t *qa, *qb; float *qad, *qbd;

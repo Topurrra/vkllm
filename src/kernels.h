@@ -126,3 +126,26 @@ int   kv_row_bytes(int type, int hd);
 void  kv_store(int type, uint8_t *row, const float *src, int hd);
 float kv_dot(int type, const float *q, const uint8_t *row, int hd);
 void  kv_axpy(int type, float *y, float a, const uint8_t *row, int hd);
+
+/* Two independent operations on the SAME packed Q8 row (one position/KV head).
+   hd >= 0; queries/destinations have hd floats, out has two floats. The read-only
+   queries may alias each other. Writable ranges must not overlap each other, the
+   packed row or any input. No caller scratch, heap allocation or SIMD alignment.
+   Use the existing Q8 row format/widths above. With hd > 0 divisible by 64,
+   AVX2/FMA/F16C reuses each block's stored half scale and signed values, with
+   the single-dot reduction order and single-AXPY dequantize-then-FMA order.
+   Other widths, portable and forced-reference builds call the two single ops:
+   only whole encoded blocks of 32 count; an unencoded final partial block
+   contributes zero to dot and leaves that part of y untouched. hd=0 gives
+   two zero dots / no updates. Fallback scratch is bounded as in kv_dot/kv_axpy. */
+void kv_q8_dot2(const float *q0, const float *q1, const uint8_t *row, int hd, float out[2]);
+void kv_q8_axpy2(float *y0, float a0, float *y1, float a1, const uint8_t *row, int hd);
+
+#if defined(__x86_64__) || defined(_M_X64)
+/* Internal, full Q8 blocks only. The normal x86 startup gate checks AVX2/FMA/F16C.
+   Define VKLLM_KV_Q8_REFERENCE when compiling kernels.c to use the unfused reference. */
+float kv_q8_dot_x86(const float *q, const uint8_t *row, int nb);
+void  kv_q8_axpy_x86(float *y, float a, const uint8_t *row, int nb);
+void  kv_q8_dot2_x86(const float *q0, const float *q1, const uint8_t *row, int nb, float out[2]);
+void  kv_q8_axpy2_x86(float *y0, float a0, float *y1, float a1, const uint8_t *row, int nb);
+#endif

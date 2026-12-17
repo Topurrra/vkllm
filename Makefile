@@ -18,8 +18,8 @@ ifeq ($(shell uname -s),Darwin)
   GPU = 0
 endif
 
-SRC = src/main.c src/model.c src/kernels.c src/kernels_x86.c src/kernels_arm.c src/tokenizer.c \
-      src/platform.c src/vision.c src/tools.c src/server.c src/auto.c src/pull.c src/third_party/cJSON.c
+SRC = src/main.c src/model.c src/model_meta.c src/forecast.c src/forecast_model.c src/kernels.c src/kernels_x86.c src/kernels_arm.c src/tokenizer.c \
+      src/platform.c src/vision.c src/tools.c src/server.c src/auto.c src/pull.c src/gpu_helper.c src/third_party/cJSON.c
 ifeq ($(GPU),1)
   SRC += src/gpu_vk.c
 else

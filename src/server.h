@@ -32,6 +32,12 @@ typedef struct {
     char finish[16];         /* stop | length | tool_calls */
     int prompt_tokens, completion_tokens, cached_tokens;
     double prefill_s, decode_s, ttft_s;
+    double queue_s;          /* HTTP chat only: seconds waiting for the engine lock, before engine timing starts */
+    /* All seconds. restore is cache selection/reset/restore. fresh_prefill is prompt work
+       only; the legacy prefill duration may also include prefix checkpoint creation.
+       The engine measures first_internal from engine entry; the HTTP wrapper converts
+       to do_chat origin (including queue once), like first_answer/tool and total_s. */
+    double restore_s, fresh_prefill_s, first_internal_s, total_s;
 } ChatResult;
 
 typedef struct {

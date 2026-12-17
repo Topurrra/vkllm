@@ -231,15 +231,26 @@ static int buf_create(Gpu *g, Buf *b, VkDeviceSize size, int host) {
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &fi};
     ai.allocationSize = req.size; ai.memoryTypeIndex = (uint32_t)ti;
     if (vkAllocateMemory(g->dev, &ai, NULL, &b->mem) != VK_SUCCESS) { vkDestroyBuffer(g->dev, b->buf, NULL); b->buf = VK_NULL_HANDLE; return -1; }
-    vkBindBufferMemory(g->dev, b->buf, b->mem, 0);
+    if (vkBindBufferMemory(g->dev, b->buf, b->mem, 0) != VK_SUCCESS) goto fail;
     if (g->mp.memoryTypes[ti].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) { b->dl = req.size; g->dev_alloc += req.size; }
-    if (g->mp.memoryTypes[ti].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
-        vkMapMemory(g->dev, b->mem, 0, VK_WHOLE_SIZE, 0, (void **)&b->map);
+    if (g->mp.memoryTypes[ti].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+        if (vkMapMemory(g->dev, b->mem, 0, VK_WHOLE_SIZE, 0, (void **)&b->map) != VK_SUCCESS) {
+            b->map = NULL;
+            if (host) goto fail;   /* device-local without a CPU mapping is OK unless requested */
+        }
+    }
     VkBufferDeviceAddressInfo dai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     dai.buffer = b->buf;
     b->addr = vkGetBufferDeviceAddress(g->dev, &dai);
+    if (!b->addr) goto fail;
     b->size = size;
     return 0;
+fail:
+    g->dev_alloc -= b->dl;
+    vkDestroyBuffer(g->dev, b->buf, NULL);
+    vkFreeMemory(g->dev, b->mem, NULL);
+    memset(b, 0, sizeof *b);
+    return -1;
 }
 static void buf_free(Gpu *g, Buf *b) {
     g->dev_alloc -= b->dl;
@@ -332,17 +343,27 @@ static void group(Gpu *g, int begin) {
 }
 
 /* ------------------------------------------------------------------ device setup */
-static VkInstance make_instance(void) {
+static int probe_setup_error(VkResult r) {
+    if (r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY) return GPU_PROBE_ALLOCATION;
+    if (r == VK_ERROR_INCOMPATIBLE_DRIVER || r == VK_ERROR_FEATURE_NOT_PRESENT || r == VK_ERROR_EXTENSION_NOT_PRESENT)
+        return GPU_PROBE_UNSUPPORTED;
+    return GPU_PROBE_SETUP;
+}
+static VkInstance make_instance(int *probe) {
     if (vk_load_library()) return VK_NULL_HANDLE;
     uint32_t ver = VK_API_VERSION_1_0;
-    if (vkEnumerateInstanceVersion) vkEnumerateInstanceVersion(&ver);
+    if (vkEnumerateInstanceVersion) {
+        VkResult r = vkEnumerateInstanceVersion(&ver);
+        if (r != VK_SUCCESS) { if (probe) *probe = probe_setup_error(r); return VK_NULL_HANDLE; }
+    }
     if (ver < VK_API_VERSION_1_2) return VK_NULL_HANDLE;
     VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
     ai.pApplicationName = "vkllm"; ai.apiVersion = VK_API_VERSION_1_2;
     VkInstanceCreateInfo ci = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo = &ai;
     VkInstance inst;
-    if (vkCreateInstance(&ci, NULL, &inst) != VK_SUCCESS) return VK_NULL_HANDLE;
+    VkResult r = vkCreateInstance(&ci, NULL, &inst);
+    if (r != VK_SUCCESS) { if (probe) *probe = probe_setup_error(r); return VK_NULL_HANDLE; }
 #define LOADI(f) f = (PFN_##f)vkGetInstanceProcAddr_(inst, #f);
     VK_INSTANCE(LOADI)
     return inst;
@@ -446,8 +467,114 @@ void gpu_print_caps(FILE *f) {
     fprintf(f, "]\n");
 }
 
+/* Enumeration for an isolated child: require a complete result or report a
+   failure, never silently remap a physical index or return a partial catalog. */
+static int cap_string(char *dst, size_t dn, const char *src, size_t sn) {
+    const char *end = (const char *)memchr(src, 0, sn);
+    if (!end || (size_t)(end - src) >= dn) return 0;
+    memcpy(dst, src, (size_t)(end - src) + 1);
+    return 1;
+}
+static int catalog_device(VkPhysicalDevice p, GpuCatalogDevice *d, int *ordinal) {
+    VkPhysicalDeviceProperties pr;
+    vkGetPhysicalDeviceProperties(p, &pr);
+    if (!cap_string(d->name, sizeof d->name, pr.deviceName, sizeof pr.deviceName) || !d->name[0])
+        return GPU_CATALOG_DRIVER_ERROR;
+    d->vendor = pr.vendorID; d->product = pr.deviceID;
+    d->api_version = pr.apiVersion; d->driver_version = pr.driverVersion;
+    d->kind = (unsigned)pr.deviceType <= VK_PHYSICAL_DEVICE_TYPE_CPU ? (uint32_t)pr.deviceType : 0;
+    uint32_t qfam = 0, nq = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(p, &nq, NULL);
+    if (nq > 32) return GPU_CATALOG_LIMIT; /* usable()/gpu_open inspect at most 32 */
+    d->usable_index = usable(p, &qfam) ? (*ordinal)++ : -1;
+    /* Legacy Vulkan 1.0 physical devices can still be listed, not selected. */
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(p, &mp);
+    if (mp.memoryHeapCount > VK_MAX_MEMORY_HEAPS) return GPU_CATALOG_DRIVER_ERROR;
+    for (uint32_t j = 0; j < mp.memoryHeapCount; ++j)
+        if ((mp.memoryHeaps[j].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mp.memoryHeaps[j].size > d->vram)
+            d->vram = mp.memoryHeaps[j].size;
+    if (pr.apiVersion < VK_API_VERSION_1_1) return GPU_CATALOG_OK;
+    uint32_t n = 0;
+    VkResult vr = vkEnumerateDeviceExtensionProperties(p, NULL, &n, NULL);
+    if (vr != VK_SUCCESS) return GPU_CATALOG_DRIVER_ERROR;
+    if (n > 1024) return GPU_CATALOG_LIMIT;
+    int budget = 0, subgroup_control = 0, coop = 0;
+    if (n) {
+        VkExtensionProperties *ep = calloc(n, sizeof *ep);
+        if (!ep) return GPU_CATALOG_DRIVER_ERROR;
+        uint32_t cap = n;
+        vr = vkEnumerateDeviceExtensionProperties(p, NULL, &n, ep);
+        if (vr != VK_SUCCESS || n > cap) { free(ep); return GPU_CATALOG_DRIVER_ERROR; }
+        for (uint32_t j = 0; j < n; ++j) {
+            if (!memchr(ep[j].extensionName, 0, sizeof ep[j].extensionName)) { free(ep); return GPU_CATALOG_DRIVER_ERROR; }
+            budget |= !strcmp(ep[j].extensionName, "VK_EXT_memory_budget");
+            subgroup_control |= !strcmp(ep[j].extensionName, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+            coop |= !strcmp(ep[j].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        }
+        free(ep);
+    }
+    VkPhysicalDeviceIDProperties id = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceSubgroupProperties sg = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, &id};
+    VkPhysicalDeviceDriverProperties drv = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceSubgroupSizeControlPropertiesEXT sc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT};
+    if (subgroup_control) id.pNext = &sc;
+    if (pr.apiVersion >= VK_API_VERSION_1_2) { drv.pNext = id.pNext; id.pNext = &drv; }
+    VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sg};
+    vkGetPhysicalDeviceProperties2(p, &p2);
+    memcpy(d->uuid, id.deviceUUID, sizeof d->uuid);
+    d->subgroup = sg.subgroupSize;
+    if (sc.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) {
+        d->subgroup_min = sc.minSubgroupSize; d->subgroup_max = sc.maxSubgroupSize;
+    }
+    d->driver_id = (uint32_t)drv.driverID;
+    if (!cap_string(d->driver, sizeof d->driver, drv.driverName, sizeof drv.driverName)) return GPU_CATALOG_DRIVER_ERROR;
+    if (budget) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT mb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 mp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &mb};
+        vkGetPhysicalDeviceMemoryProperties2(p, &mp2);
+        if (mp2.memoryProperties.memoryHeapCount > VK_MAX_MEMORY_HEAPS) return GPU_CATALOG_DRIVER_ERROR;
+        for (uint32_t j = 0; j < mp2.memoryProperties.memoryHeapCount; ++j)
+            if ((mp2.memoryProperties.memoryHeaps[j].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mb.heapBudget[j] > d->budget)
+                d->budget = mb.heapBudget[j];
+    }
+    if (coop) {
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+        VkPhysicalDeviceFeatures2 f = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &cm};
+        vkGetPhysicalDeviceFeatures2(p, &f); d->coop = !!cm.cooperativeMatrix; /* advertised, not validated */
+    }
+    return GPU_CATALOG_OK;
+}
+int gpu_catalog(GpuCatalog *out) {
+    if (!out) return GPU_CATALOG_DRIVER_ERROR;
+    memset(out, 0, sizeof *out);
+    int rc = GPU_PROBE_UNSUPPORTED;
+    VkInstance inst = make_instance(&rc);
+    if (!inst) return rc == GPU_PROBE_UNSUPPORTED ? GPU_CATALOG_NO_BACKEND : GPU_CATALOG_DRIVER_ERROR;
+    int status = GPU_CATALOG_DRIVER_ERROR, ordinal = 0;
+    if (!vkDestroyInstance || !vkEnumeratePhysicalDevices || !vkGetPhysicalDeviceProperties ||
+        !vkGetPhysicalDeviceFeatures2 || !vkGetPhysicalDeviceProperties2 || !vkGetPhysicalDeviceQueueFamilyProperties ||
+        !vkEnumerateDeviceExtensionProperties || !vkGetPhysicalDeviceMemoryProperties || !vkGetPhysicalDeviceMemoryProperties2)
+        goto done;
+    VkPhysicalDevice pd[GPU_CATALOG_MAX];
+    uint32_t count = GPU_CATALOG_MAX;
+    VkResult vr = vkEnumeratePhysicalDevices(inst, &count, pd);
+    if (vr == VK_INCOMPLETE || count > GPU_CATALOG_MAX) { status = GPU_CATALOG_LIMIT; goto done; }
+    if (vr != VK_SUCCESS) goto done;
+    for (uint32_t i = 0; i < count; ++i) {
+        out->dev[i].raw_index = (int)i;
+        status = catalog_device(pd[i], &out->dev[i], &ordinal);
+        if (status != GPU_CATALOG_OK) goto done;
+    }
+    out->count = (int)count; status = GPU_CATALOG_OK;
+done:
+    if (vkDestroyInstance) vkDestroyInstance(inst, NULL);
+    if (status != GPU_CATALOG_OK) memset(out, 0, sizeof *out);
+    return status;
+}
+
 int gpu_list(void) {
-    VkInstance inst = make_instance();
+    VkInstance inst = make_instance(NULL);
     if (!inst) { fprintf(stderr, "No Vulkan 1.2 driver found (install the latest graphics driver).\n"); return 0; }
     uint32_t n = 0;
     vkEnumeratePhysicalDevices(inst, &n, NULL);
@@ -471,7 +598,8 @@ int gpu_list(void) {
             snprintf(s, sizeof s, ", subgroup size unknown");
         else
             snprintf(s, sizeof s, ", subgroup size %u%s", sg, sg == 32 ? "" : " (not 32: the 32-lane tensor-core path stays off; mm.comp reads the weights as usual)");
-        strcat(caps, s);
+        size_t used = strlen(caps);
+        snprintf(caps + used, sizeof caps - used, "%s", s);
         fprintf(stderr, "gpu_device = %u : %s (%s, %.1f GB)%s  [vendor %s%s]\n", i, pr.deviceName, dev_kind(pr.deviceType),
                 vram_of(pd[i]) / 1e9, ok ? "" : "  [not usable: needs Vulkan 1.2]", caps, drv[0] ? "\"" : "");
         found += ok;
@@ -483,7 +611,7 @@ int gpu_list(void) {
 
 int gpu_probe(int device, GpuInfo *out) {
     memset(out, 0, sizeof *out);
-    VkInstance inst = make_instance();
+    VkInstance inst = make_instance(NULL);
     if (!inst) return 0;
     uint32_t n = 0;
     vkEnumeratePhysicalDevices(inst, &n, NULL);
@@ -542,15 +670,49 @@ int gpu_probe(int device, GpuInfo *out) {
     return 1;
 }
 
-static int g_lean_open;   /* set only by gpu_selftest: gpu_open builds just the matrix-vector pipeline */
-Gpu *gpu_open(int device) {
-    VkInstance inst = make_instance();
+/* A probe uses only the compute queue and PL_MM; no optional discovery, extensions or pipelines. */
+/* The selected VkPhysicalDevice is the very handle we later pass to vkCreateDevice.
+   Names, memory budgets and dense usable ordinals are not identity. */
+static int open_match(VkPhysicalDevice pd, const GpuCatalogDevice *d) {
+    if (!vkGetPhysicalDeviceProperties2) return GPU_OPEN_UNVERIFIABLE;
+    VkPhysicalDeviceIDProperties id = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceProperties2 p = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
+    static const uint8_t zero[VK_UUID_SIZE] = {0};
+    vkGetPhysicalDeviceProperties2(pd, &p);
+    if (!memcmp(id.deviceUUID, zero, sizeof zero)) return GPU_OPEN_UNVERIFIABLE;
+    if (memcmp(id.deviceUUID, d->uuid, sizeof id.deviceUUID) || p.properties.vendorID != d->vendor ||
+        p.properties.deviceID != d->product || p.properties.driverVersion != d->driver_version ||
+        p.properties.apiVersion != d->api_version) return GPU_OPEN_CHANGED_IDENTITY;
+    return 0;
+}
+static const char *open_failure(int rc) {
+    switch (rc) {
+    case GPU_OPEN_INVALID_IDENTITY: return "missing or invalid GPU identity for requested raw index";
+    case GPU_OPEN_CHANGED_IDENTITY: return "GPU at authorized raw index disappeared or changed; obtain new isolated evidence";
+    case GPU_OPEN_UNVERIFIABLE: return "cannot verify GPU identity or complete bounded enumeration; refusing to open";
+    case GPU_PROBE_UNSUPPORTED: return "unsupported: no usable GPU at selected index";
+    case GPU_PROBE_ALLOCATION: return "allocation failed opening GPU";
+    default: return "GPU device/pipeline setup failed";
+    }
+}
+static Gpu *gpu_open_impl(int device, int probe, const GpuCatalogDevice *expected, int *rc) {
+    *rc = GPU_PROBE_UNSUPPORTED;
+    if (expected && !gpu_open_identity_valid(device, expected)) { *rc = GPU_OPEN_INVALID_IDENTITY; return NULL; }
+    VkInstance inst = make_instance(rc);
     if (!inst) { fprintf(stderr, "gpu: no Vulkan 1.2 driver found; using the CPU\n"); return NULL; }
     uint32_t n = 0;
-    vkEnumeratePhysicalDevices(inst, &n, NULL);
-    VkPhysicalDevice pd[16];
-    if (n > 16) n = 16;
-    vkEnumeratePhysicalDevices(inst, &n, pd);
+    VkResult vr = vkEnumeratePhysicalDevices(inst, &n, NULL);
+    if (vr != VK_SUCCESS) { *rc = probe_setup_error(vr); vkDestroyInstance(inst, NULL); return NULL; }
+    VkPhysicalDevice pd[GPU_CATALOG_MAX];
+    if (expected && n > GPU_CATALOG_MAX) { *rc = GPU_OPEN_UNVERIFIABLE; vkDestroyInstance(inst, NULL); return NULL; }
+    if (n > GPU_CATALOG_MAX) n = GPU_CATALOG_MAX;
+    vr = vkEnumeratePhysicalDevices(inst, &n, pd);
+    if (vr != VK_SUCCESS && vr != VK_INCOMPLETE) { *rc = probe_setup_error(vr); vkDestroyInstance(inst, NULL); return NULL; }
+    if (expected) {
+        int match = vr == VK_INCOMPLETE || n > GPU_CATALOG_MAX ? GPU_OPEN_UNVERIFIABLE :
+                    (uint32_t)device >= n ? GPU_OPEN_CHANGED_IDENTITY : open_match(pd[device], expected);
+        if (match) { *rc = match; vkDestroyInstance(inst, NULL); return NULL; }
+    }
     uint32_t qfam = 0;
     if (device < 0) {   /* auto: a graphics card first, then a built-in GPU (never a software driver) */
         int best = -1, best_score = 0;
@@ -575,12 +737,13 @@ Gpu *gpu_open(int device) {
         return NULL;
     }
     Gpu *g = (Gpu *)calloc(1, sizeof(Gpu));
+    if (!g) { *rc = GPU_PROBE_ALLOCATION; vkDestroyInstance(inst, NULL); return NULL; }
     g->inst = inst; g->phys = pd[device]; g->qfam = qfam;
     vkGetPhysicalDeviceProperties(g->phys, &g->props);
     vkGetPhysicalDeviceMemoryProperties(g->phys, &g->mp);
     g->uma = g->props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     g->vram = vram_of(g->phys);
-    {   /* Task 4.6.3 subgroup audit: what the shaders get, and what VK_EXT_subgroup_size_control could make them */
+    if (!probe) {   /* Task 4.6.3 subgroup audit: what the shaders get, and what VK_EXT_subgroup_size_control could make them */
         char drv[VK_MAX_DRIVER_NAME_SIZE];
         drv[0] = 0;
         sg_query(g->phys, &g->subgroup_size, &g->subgroup_min, &g->subgroup_max, drv, sizeof drv);
@@ -592,7 +755,7 @@ Gpu *gpu_open(int device) {
     qi[0].queueFamilyIndex = qfam; qi[0].queueCount = 1; qi[0].pQueuePriorities = &prio;
     /* a copy-only queue (a discrete GPU's DMA engine), for the hot-expert cache's copies while the GPU computes */
     g->tqfam = -1;
-    {
+    if (!probe) {
         const char *env = env_get("EC_DMA");
         uint32_t nf = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(g->phys, &nf, NULL);
@@ -611,7 +774,7 @@ Gpu *gpu_open(int device) {
     /* VK_EXT_memory_budget tells how much GPU memory this program may use right now (other programs and the
        desktop already hold some; going over makes Windows move weights to system memory, which is slow) */
     static const char *budget_ext = "VK_EXT_memory_budget";
-    {
+    if (!probe) {
         uint32_t ne = 0;
         vkEnumerateDeviceExtensionProperties(g->phys, NULL, &ne, NULL);
         VkExtensionProperties *ep = (VkExtensionProperties *)calloc(ne ? ne : 1, sizeof *ep);
@@ -623,7 +786,7 @@ Gpu *gpu_open(int device) {
     static const char *coop_ext = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
     const char *exts[3]; uint32_t nexts = 0;
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
-    {
+    if (!probe) {
         const char *env = env_get("COOP");
         int want = !(env && env[0] == '0'), have_ext = 0;
         uint32_t ne = 0;
@@ -683,7 +846,9 @@ Gpu *gpu_open(int device) {
     if (g->has_coop) exts[nexts++] = coop_ext;
     if (g->coop_rss) exts[nexts++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;   /* Task 4.6.3: the coop pipelines require 32-lane full subgroups */
     dci.enabledExtensionCount = nexts; dci.ppEnabledExtensionNames = exts;
-    if (vkCreateDevice(g->phys, &dci, NULL, &g->dev) != VK_SUCCESS) {
+    vr = vkCreateDevice(g->phys, &dci, NULL, &g->dev);
+    if (vr != VK_SUCCESS) {
+        *rc = probe_setup_error(vr);
         fprintf(stderr, "gpu: cannot open %s; using the CPU\n", g->props.deviceName);
         vkDestroyInstance(inst, NULL); free(g); return NULL;
     }
@@ -693,14 +858,14 @@ Gpu *gpu_open(int device) {
     VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 128};
     VkPipelineLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     lci.pushConstantRangeCount = 1; lci.pPushConstantRanges = &pr;
-    vkCreatePipelineLayout(g->dev, &lci, NULL, &g->layout);
+    if ((vr = vkCreatePipelineLayout(g->dev, &lci, NULL, &g->layout)) != VK_SUCCESS) goto setup_failed;
     for (int i = 0; i < PL_COUNT; i++) {
-        if (g_lean_open && i != PL_MM) continue;
+        if (probe && i != PL_MM) continue;
         if ((i == PL_MMC || i == PL_MMCW || i == PL_ATTNC) && !g->has_coop) continue;   /* their SPIR-V needs the tensor-core features */
         VkShaderModuleCreateInfo sci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         sci.codeSize = SPV_SIZE[i]; sci.pCode = SPV[i];
         VkShaderModule sm;
-        if (vkCreateShaderModule(g->dev, &sci, NULL, &sm) != VK_SUCCESS) { gpu_close(g); return NULL; }
+        if ((vr = vkCreateShaderModule(g->dev, &sci, NULL, &sm)) != VK_SUCCESS) goto setup_failed;
         VkComputePipelineCreateInfo pci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; pci.stage.module = sm; pci.stage.pName = "main";
@@ -719,17 +884,17 @@ Gpu *gpu_open(int device) {
                 fprintf(stderr, "gpu: %s rejected the tensor-core pipeline (%d); running the plain matrix/attention kernels\n", g->props.deviceName, r);
                 continue;
             }
-            fprintf(stderr, "gpu: shader %d failed to build\n", i); gpu_close(g); return NULL;
+            fprintf(stderr, "gpu: shader %d failed to build\n", i); vr = r; goto setup_failed;
         }
     }
     VkCommandPoolCreateInfo cpi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; cpi.queueFamilyIndex = qfam;
-    vkCreateCommandPool(g->dev, &cpi, NULL, &g->pool);
+    if ((vr = vkCreateCommandPool(g->dev, &cpi, NULL, &g->pool)) != VK_SUCCESS) goto setup_failed;
     VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cai.commandPool = g->pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
-    vkAllocateCommandBuffers(g->dev, &cai, &g->cmd);
+    if ((vr = vkAllocateCommandBuffers(g->dev, &cai, &g->cmd)) != VK_SUCCESS) goto setup_failed;
     VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    vkCreateFence(g->dev, &fci, NULL, &g->fence);
+    if ((vr = vkCreateFence(g->dev, &fci, NULL, &g->fence)) != VK_SUCCESS) goto setup_failed;
     if (g->tqfam >= 0) {   /* the copy queue: a command pool, TQ_N command buffers, a fence and a semaphore */
         vkGetDeviceQueue(g->dev, (uint32_t)g->tqfam, 0, &g->tq);
         VkCommandPoolCreateInfo tpi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -748,7 +913,24 @@ Gpu *gpu_open(int device) {
             for (int i = 0; i < 2; i++) if (g->tqfam >= 0 && vkCreateFence(g->dev, &fci, NULL, &g->xfence[i]) != VK_SUCCESS) g->tqfam = -1;
         }
     }
+    *rc = GPU_PROBE_OK;
     return g;
+setup_failed:
+    *rc = probe_setup_error(vr);
+    gpu_close(g);
+    return NULL;
+}
+Gpu *gpu_open(int device) { int rc; return gpu_open_impl(device, 0, NULL, &rc); }
+int gpu_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn) {
+    int rc = GPU_PROBE_ARGUMENT;
+    if (out) {
+        *out = NULL;
+        if (!expected) rc = GPU_OPEN_INVALID_IDENTITY; /* NULL never selects the manual path */
+        else *out = gpu_open_impl(raw_index, 0, expected, &rc);
+    }
+    if (err && errn > 0) snprintf(err, (size_t)errn, "%s", rc == 0 ? "" :
+                                  rc == GPU_PROBE_ARGUMENT ? "missing output handle destination" : open_failure(rc));
+    return rc;
 }
 const char *gpu_name(const Gpu *g) { return g ? g->props.deviceName : "none"; }
 
@@ -3845,49 +4027,195 @@ void gpu_run_layers(Gpu *g, Model *m, int first, int last, int T, int verify) {
 }
 
 /* ------------------------------------------------------------------ --auto's self-test */
-/* How fast the GPU's decode kernel (mm.comp, one token, q4) reads weights: nmats Q4 matrices of GST_ROWS x GST_COLS, in the
-   GPU's layout (rows of packed values, then all scales), cycled through so the cache cannot hold them. Own device with only
-   that one pipeline built (the setup is most of the cost on a built-in GPU). Returns 0 and the median of 3 timed passes (the
-   weight bytes read per second, gbs in GB/s), or -1 with a reason in err. Stops early (one pass) when the GPU is slow. */
+/* Probe-only command lifecycle: no global wait-policy change. Check every fallible recording,
+   submission and fence call. A failed wait does not by itself retire a submitted command. */
+static VkResult probe_begin(Gpu *g) {
+    VkResult r = vkResetCommandBuffer(g->cmd, 0);
+    if (r != VK_SUCCESS) return r;
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    g->bound = -1;
+    return vkBeginCommandBuffer(g->cmd, &bi);
+}
+static VkResult probe_finish(Gpu *g, int *safe_to_free) {
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1; si.pCommandBuffers = &g->cmd;
+    VkResult r = vkEndCommandBuffer(g->cmd);
+    if (r == VK_SUCCESS) r = vkResetFences(g->dev, 1, &g->fence);
+    if (r == VK_SUCCESS) r = vkQueueSubmit(g->queue, 1, &si, g->fence);
+    if (r != VK_SUCCESS) return r;
+    r = vkWaitForFences(g->dev, 1, &g->fence, VK_TRUE, UINT64_MAX);
+    if (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST) {
+        VkResult idle = vkDeviceWaitIdle(g->dev);
+        *safe_to_free = idle == VK_SUCCESS || idle == VK_ERROR_DEVICE_LOST;
+    }
+    return r;
+}
+
+/* Sample adjacent rows, a workgroup boundary, the middle and the tail of the *actual* timed
+   shape. Patching just these rows keeps the setup small; the warm-up dispatch itself supplies
+   the results. All 32-weight blocks use distinct low/high patterns and changing half scales. */
+static const int probe_rows[] = {0, 1, 6, 7, 8, GST_ROWS/2 + 1, GST_ROWS - 2, GST_ROWS - 1};
+enum { PROBE_SAMPLES = sizeof probe_rows / sizeof probe_rows[0] };
+static unsigned probe_nibble(uint32_t *state) {
+    *state = *state * 1664525u + 1013904223u;
+    return *state >> 28;
+}
+static void probe_inputs(Gpu *g, const Buf *wb, const Buf *xb, VkDeviceSize sc_off, double *expected) {
+    static const uint16_t half[] = {0x3400, 0x3800, 0x3c00, 0x4000};
+    static const float scale[] = {0.25f, 0.5f, 1.f, 2.f};
+    _Static_assert(QBLOCK == 32 && GST_COLS % 64 == 0 && GST_COLS * sizeof(float) <= 65536,
+                   "probe assumes paired Q4 blocks and vkCmdUpdateBuffer's 64 KiB limit");
+    float x[GST_COLS];
+    uint32_t seed = 0x41c64e6du;
+    for (int c = 0; c < GST_COLS; c++) x[c] = ((int)probe_nibble(&seed) - 8) * 0.25f;
+    vkCmdUpdateBuffer(g->cmd, xb->buf, 0, sizeof x, x);
+    for (int i = 0; i < PROBE_SAMPLES; i++) {
+        uint32_t packed[GST_COLS / 8], scales[GST_COLS / 64];
+        uint8_t *bytes = (uint8_t *)packed;
+        int row = probe_rows[i];
+        seed = 0x9e3779b9u ^ (uint32_t)row;
+        double sum = 0;
+        for (int b = 0; b < GST_COLS / QBLOCK; b++) {
+            unsigned s = ((unsigned)b + (unsigned)i) % 4;
+            if (b % 2 == 0) scales[b / 2] = half[s];
+            else scales[b / 2] |= (uint32_t)half[s] << 16;
+            for (int j = 0; j < 16; j++) {
+                int lo = (int)probe_nibble(&seed), hi = (int)probe_nibble(&seed);
+                bytes[b * 16 + j] = (uint8_t)(lo | (hi << 4));
+                sum += scale[s] * ((lo - 8) * x[b * 32 + j] + (hi - 8) * x[b * 32 + 16 + j]);
+            }
+        }
+        expected[i] = sum;
+        vkCmdUpdateBuffer(g->cmd, wb->buf, (VkDeviceSize)row * sizeof packed, sizeof packed, packed);
+        vkCmdUpdateBuffer(g->cmd, wb->buf, sc_off + (VkDeviceSize)row * sizeof scales, sizeof scales, scales);
+    }
+}
+static void probe_readback(Gpu *g, const Buf *xb, VkDeviceSize yoff, const Buf *rb) {
+    VkBufferCopy copies[PROBE_SAMPLES];
+    for (int i = 0; i < PROBE_SAMPLES; i++) {
+        copies[i].srcOffset = yoff + (VkDeviceSize)probe_rows[i] * sizeof(float);
+        copies[i].dstOffset = (VkDeviceSize)i * sizeof(float);
+        copies[i].size = sizeof(float);
+    }
+    /* The warm-up ends with the shader-write -> transfer-read barrier in group(g, 0). */
+    vkCmdCopyBuffer(g->cmd, xb->buf, rb->buf, PROBE_SAMPLES, copies);
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+}
 static int cmp_dbl(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
-int gpu_selftest(int device, int nmats, double *gbs, char *err, int errn) {
+/* This startup operation, like the backend's instance/device function table, is serialized by
+   the caller. Don't accumulate abandoned devices if the same process retries a broken driver. */
+static int probe_quarantined;
+static int selftest_device(int device, const GpuCatalogDevice *expected_device, int nmats, double *gbs, char *err, int errn) {
+    if (err && errn > 0) err[0] = 0;
+    if (!gbs) {
+        if (err && errn > 0) snprintf(err, (size_t)errn, "invalid probe bandwidth destination");
+        return GPU_PROBE_ARGUMENT;
+    }
+    *gbs = 0;
+    if (probe_quarantined) {
+        if (err && errn > 0) snprintf(err, (size_t)errn, "previous Q4 work may still be in flight; restart required");
+        return GPU_PROBE_SUBMISSION;
+    }
     if (nmats < 1) nmats = 1;
     if (nmats > 64) nmats = 64;
-    g_lean_open = 1;
-    Gpu *g = gpu_open(device);
-    g_lean_open = 0;
-    if (!g) { snprintf(err, (size_t)errn, "no usable GPU"); return -1; }
+    int rc, safe_to_free = 1;
+    Gpu *g = gpu_open_impl(device, 1, expected_device, &rc);
+    if (!g) {
+        if (err && errn > 0) snprintf(err, (size_t)errn, "Q4: %s", open_failure(rc));
+        /* The helper protocol predates checked runtime opens: retain its fixed
+           status domain, with the actionable identity reason in the framed text. */
+        if (rc == GPU_OPEN_INVALID_IDENTITY) return GPU_PROBE_ARGUMENT;
+        if (rc == GPU_OPEN_CHANGED_IDENTITY || rc == GPU_OPEN_UNVERIFIABLE) return GPU_PROBE_SETUP;
+        return rc;
+    }
     const int R = GST_ROWS, C = GST_COLS;
     const VkDeviceSize dsz = (VkDeviceSize)R * C / 2, ssz = (VkDeviceSize)R * (C / QBLOCK) * 2, per = ALIGN(dsz) + ALIGN(ssz);
-    Buf wb, xb;
-    if (buf_create(g, &wb, per * (VkDeviceSize)nmats, 0)) { snprintf(err, (size_t)errn, "not enough GPU memory for the test"); gpu_close(g); return -1; }
-    if (buf_create(g, &xb, 1 << 17, 0)) { snprintf(err, (size_t)errn, "not enough GPU memory for the test"); buf_free(g, &wb); gpu_close(g); return -1; }
-    cmd_begin(g);   /* defined contents: weights = 0x38 bytes (nibbles 8 and 3, scales about 0.5), activations = 1.0f */
+    const VkDeviceSize yoff = ALIGN((VkDeviceSize)C * sizeof(float)), stride = ALIGN((VkDeviceSize)R * sizeof(float));
+    Buf wb = {0}, xb = {0}, rb = {0};
+    if (buf_create(g, &wb, per * (VkDeviceSize)nmats, 0) ||
+        buf_create(g, &xb, yoff + stride * (VkDeviceSize)nmats, 0) ||
+        buf_create(g, &rb, PROBE_SAMPLES * sizeof(float), 2) || !rb.map) {
+        if (err && errn > 0) snprintf(err, (size_t)errn, "allocation failed: Q4 buffers or coherent readback");
+        rc = GPU_PROBE_ALLOCATION; goto done;
+    }
+    double expected[PROBE_SAMPLES];
+    memset(rb.map, 0xff, PROBE_SAMPLES * sizeof(float)); /* NaN if no copy took place */
+    const char *stage = "input upload";
+    VkResult vr = probe_begin(g);
+    if (vr != VK_SUCCESS) goto submit_failed;
     vkCmdFillBuffer(g->cmd, wb.buf, 0, per * (VkDeviceSize)nmats, 0x38383838u);
-    vkCmdFillBuffer(g->cmd, xb.buf, 0, 1 << 17, 0x3F800000u);
+    vkCmdFillBuffer(g->cmd, xb.buf, yoff, stride, 0x7fc00000u); /* NaN if a sampled row is never written */
+    barrier(g);   /* fill -> subset updates */
+    probe_inputs(g, &wb, &xb, ALIGN(dsz), expected);
     barrier(g);
-    int bad = cmd_submit_wait(g);
+    if ((vr = probe_finish(g, &safe_to_free)) != VK_SUCCESS) goto submit_failed;
     GMat W[64];
     for (int i = 0; i < nmats; i++) { W[i].d = wb.addr + per * (VkDeviceSize)i; W[i].s = W[i].d + ALIGN(dsz); W[i].m = 0; W[i].type = WT_Q4; W[i].cols = C; W[i].rows = R; }
     double t[3]; int n = 0, slow = 0;
-    for (int pass = 0; pass < 4 && !bad; pass++) {   /* pass 0 warms up (a quarter of the matrices) */
+    for (int pass = 0; pass < 4; pass++) {   /* pass 0 warms up (a quarter of the matrices) */
         int k = pass == 0 ? (nmats + 3) / 4 : nmats;
+        stage = pass == 0 ? "Q4 warm-up" : "Q4 timing pass";
         double t0 = now_sec();
-        cmd_begin(g);
+        if ((vr = probe_begin(g)) != VK_SUCCESS) goto submit_failed;
         group(g, 1);
-        for (int i = 0; i < k; i++) mm(g, &W[i], xb.addr, C, xb.addr + 65536, R, 1, 0, 0, 1);
+        /* The group overlaps independent dispatches: each MUST have a disjoint destination. */
+        for (int i = 0; i < k; i++) mm(g, &W[i], xb.addr, C, xb.addr + yoff + stride * (VkDeviceSize)i, R, 1, 0, 0, 1);
         group(g, 0);
-        bad = cmd_submit_wait(g);
+        if ((vr = probe_finish(g, &safe_to_free)) != VK_SUCCESS) goto submit_failed;
         double dt = now_sec() - t0;
-        if (pass == 0) { slow = dt * 4 > 0.08; continue; }   /* the warm-up quarter took over 20 ms: a slow GPU, one timed pass is enough */
+        if (!isfinite(dt) || dt <= 0) goto timing_failed;
+        if (pass == 0) {
+            slow = dt * 4 > 0.08;
+            stage = "Q4 readback";
+            if ((vr = probe_begin(g)) != VK_SUCCESS) goto submit_failed;
+            probe_readback(g, &xb, yoff, &rb);
+            if ((vr = probe_finish(g, &safe_to_free)) != VK_SUCCESS) goto submit_failed;
+            for (int i = 0; i < PROBE_SAMPLES; i++) {
+                float got;
+                memcpy(&got, rb.map + (size_t)i * sizeof got, sizeof got);
+                /* Terms are multiples of 1/16; even the sum of their magnitudes in those units
+                   is <= 4096*8*2*2*16 < 2^24. Any fp32 reduction order is exact here. */
+                if (!isfinite(got) || fabs((double)got - expected[i]) > 1.0/32.0) {
+                    if (err && errn > 0) snprintf(err, (size_t)errn, "bad Q4 output at row %d: got %.9g, expected %.9g",
+                                                 probe_rows[i], (double)got, expected[i]);
+                    rc = GPU_PROBE_BAD_OUTPUT; goto done;
+                }
+            }
+            continue;
+        }
         t[n++] = dt;
         if (slow) break;
     }
-    if (bad) snprintf(err, (size_t)errn, "the GPU did not run the test");
-    buf_free(g, &xb); buf_free(g, &wb);
-    gpu_close(g);
-    if (bad || n < 1) return -1;
     qsort(t, (size_t)n, sizeof t[0], cmp_dbl);
-    *gbs = ((double)(dsz + ssz) * nmats) / t[n / 2] / 1e9;
-    return 0;
+    double rate = ((double)(dsz + ssz) * nmats) / t[n / 2] / 1e9;
+    if (!isfinite(rate) || rate <= 0) goto timing_failed;
+    *gbs = rate; rc = GPU_PROBE_OK; goto done;
+timing_failed:
+    if (err && errn > 0) snprintf(err, (size_t)errn, "invalid elapsed time for Q4 probe");
+    rc = GPU_PROBE_TIMING; goto done;
+submit_failed:
+    if (err && errn > 0) snprintf(err, (size_t)errn, "%s failed (VkResult %d)%s", stage, (int)vr,
+                                 safe_to_free ? "" : "; GPU completion unknown");
+    rc = GPU_PROBE_SUBMISSION;
+done:
+    /* No finite fence timeout here. If neither fence nor idle established completion/device
+       loss, don't destroy potentially live buffers. 4.8.7 must contain this and driver hangs
+       (loader/enumeration, device/pipeline creation, submit, fence, idle and teardown). */
+    if (safe_to_free) { buf_free(g, &rb); buf_free(g, &xb); buf_free(g, &wb); gpu_close(g); }
+    else probe_quarantined = 1;
+    return rc;
+}
+int gpu_selftest(int device, int nmats, double *gbs, char *err, int errn) {
+    return selftest_device(device, NULL, nmats, gbs, err, errn);
+}
+int gpu_selftest_identified(const GpuCatalogDevice *d, int n, double *gbs, char *err, int errn) {
+    if (!d || d->raw_index < 0 || d->usable_index < 0) {
+        if (gbs) *gbs = 0;
+        if (err && errn > 0) snprintf(err, (size_t)errn, "invalid Q4 catalog selection");
+        return GPU_PROBE_ARGUMENT;
+    }
+    return selftest_device(d->raw_index, d, n, gbs, err, errn);
 }

@@ -315,28 +315,79 @@ void kv_store(int type, uint8_t *row, const float *src, int hd) {
         }
     }
 }
-static void kv_dequant(int type, const uint8_t *row, int hd, float *out) {
-    int nb = hd / QBLOCK;
+/* Reference path. Decode a bounded slice of the row; first and count are
+   measured in whole blocks, and nb describes the *whole* scale prefix. */
+static void kv_dequant(int type, const uint8_t *row, int nb, int first, int count, float *out) {
     if (type == KV_Q8) {
-        const uint16_t *sc = (const uint16_t *)row; const int8_t *q = (const int8_t *)(row + nb * 2);
-        for (int b = 0; b < nb; b++) { float d = f16_to_f32(sc[b]); for (int i = 0; i < QBLOCK; i++) out[b * QBLOCK + i] = d * (float)q[b * QBLOCK + i]; }
+        const uint8_t *sc = row + (size_t)first * 2;
+        const int8_t *q = (const int8_t *)(row + (size_t)nb * 2 + (size_t)first * QBLOCK);
+        for (int b = 0; b < count; b++) {
+            uint16_t bits; memcpy(&bits, sc + 2*b, sizeof(bits));
+            float d = f16_to_f32(bits);
+            for (int i = 0; i < QBLOCK; i++) out[b * QBLOCK + i] = d * (float)q[b * QBLOCK + i];
+        }
         return;
     }
-    const uint16_t *sm = (const uint16_t *)row; const uint8_t *q = row + nb * 4;
-    for (int b = 0; b < nb; b++) {
-        float d = f16_to_f32(sm[2 * b]), m = f16_to_f32(sm[2 * b + 1]);
+    const uint8_t *sm = row + (size_t)first * 4;
+    const uint8_t *q = row + (size_t)nb * 4 + (size_t)first * (QBLOCK / 2);
+    for (int b = 0; b < count; b++) {
+        uint16_t bits[2]; memcpy(bits, sm + 4*b, sizeof(bits));
+        float d = f16_to_f32(bits[0]), m = f16_to_f32(bits[1]);
         for (int j = 0; j < 16; j++) { out[b * QBLOCK + j] = d * (float)(q[b * 16 + j] & 15) + m; out[b * QBLOCK + 16 + j] = d * (float)(q[b * 16 + j] >> 4) + m; }
+    }
+}
+/* The normal reference width still uses a single dot_f32 reduction. Chunk
+   wider rows rather than writing beyond the fixed scratch. kv_store encodes
+   full blocks only; a non-block-sized tail cannot be read from a packed row.
+   The model selects F16 for non-64-multiple dimensions before storing KV. */
+enum { KV_REF_BLOCKS = 1024 / QBLOCK };
+static float kv_dot_ref(int type, const float *q, const uint8_t *row, int nb) {
+    float tmp[KV_REF_BLOCKS * QBLOCK], sum = 0.0f;
+    for (int b = 0; b < nb; ) {
+        int n = nb - b < KV_REF_BLOCKS ? nb - b : KV_REF_BLOCKS;
+        kv_dequant(type, row, nb, b, n, tmp);
+        float part = dot_f32(q + (size_t)b * QBLOCK, tmp, n * QBLOCK);
+        sum = b ? sum + part : part;
+        b += n;
+    }
+    return sum;
+}
+static void kv_axpy_ref(int type, float *y, float a, const uint8_t *row, int nb) {
+    float tmp[KV_REF_BLOCKS * QBLOCK];
+    for (int b = 0; b < nb; ) {
+        int n = nb - b < KV_REF_BLOCKS ? nb - b : KV_REF_BLOCKS;
+        kv_dequant(type, row, nb, b, n, tmp);
+        axpy_f32(y + (size_t)b * QBLOCK, a, tmp, n * QBLOCK);
+        b += n;
     }
 }
 float kv_dot(int type, const float *q, const uint8_t *row, int hd) {
     if (type == KV_F16) return dot_f32_f16(q, (const uint16_t *)row, hd);
-    float tmp[1024];
-    kv_dequant(type, row, hd, tmp);
-    return dot_f32(q, tmp, hd);
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(VKLLM_KV_Q8_REFERENCE)
+    if (type == KV_Q8 && hd > 0 && hd % 64 == 0) return kv_q8_dot_x86(q, row, hd / QBLOCK);
+#endif
+    return kv_dot_ref(type, q, row, hd / QBLOCK);
 }
 void kv_axpy(int type, float *y, float a, const uint8_t *row, int hd) {
     if (type == KV_F16) { axpy_f16(y, a, (const uint16_t *)row, hd); return; }
-    float tmp[1024];
-    kv_dequant(type, row, hd, tmp);
-    axpy_f32(y, a, tmp, hd);
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(VKLLM_KV_Q8_REFERENCE)
+    if (type == KV_Q8 && hd > 0 && hd % 64 == 0) { kv_q8_axpy_x86(y, a, row, hd / QBLOCK); return; }
+#endif
+    kv_axpy_ref(type, y, a, row, hd / QBLOCK);
+}
+
+void kv_q8_dot2(const float *q0, const float *q1, const uint8_t *row, int hd, float out[2]) {
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(VKLLM_KV_Q8_REFERENCE)
+    if (hd > 0 && hd % 64 == 0) { kv_q8_dot2_x86(q0, q1, row, hd / QBLOCK, out); return; }
+#endif
+    out[0] = kv_dot(KV_Q8, q0, row, hd);
+    out[1] = kv_dot(KV_Q8, q1, row, hd);
+}
+
+void kv_q8_axpy2(float *y0, float a0, float *y1, float a1, const uint8_t *row, int hd) {
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(VKLLM_KV_Q8_REFERENCE)
+    if (hd > 0 && hd % 64 == 0) { kv_q8_axpy2_x86(y0, a0, y1, a1, row, hd / QBLOCK); return; }
+#endif
+    kv_axpy(KV_Q8, y0, a0, row, hd);
+    kv_axpy(KV_Q8, y1, a1, row, hd);
 }

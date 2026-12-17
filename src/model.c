@@ -10,6 +10,8 @@
  * used to verify several tokens per step (speculative decoding).
  */
 #include "model_internal.h"
+#include "model_meta.h"
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -188,28 +190,32 @@ int model_tensor(const Model *m, const char *name, QMat *out) {
 }
 
 /* ------------------------------------------------------------------ batched matmul */
-typedef struct {
+typedef struct MMJob {
     QMat W, W0;   /* Task 4.6.3: W = the repacked view when `repack = on`, W0 = the original file-backed matrix (the tails and dot_rows read W0) */
-    int T;
-    const float *xf; int xf_stride;
-    const int8_t *xq; const float *xd;
-    float *out; int out_stride;
+    uint64_t dispatch_first;  /* inline spill for large lists; dense/small jobs use the stack */
+    const float *xf; const int8_t *xq; const float *xd; float *out;
+    int T, xf_stride, out_stride, dispatch_chunk;
 } MMJob;
-typedef struct { MMJob *jobs; int njobs; int *first; int *chunk; } MMCtx;
+typedef struct { MMJob *jobs; int njobs; const uint64_t *first; const int *chunk; uint64_t base; } MMCtx;
 
 static void mm_task(void *vctx, int task, int thread) {
     (void)thread;
     MMCtx *c = (MMCtx *)vctx;
     int lo = 0, hi = c->njobs - 1;
-    while (lo < hi) { int mid = (lo + hi + 1) >> 1; if (c->first[mid] <= task) lo = mid; else hi = mid - 1; }
+    uint64_t ticket = c->base + (unsigned)task;
+    while (lo < hi) {
+        int mid = lo + (hi - lo + 1) / 2;
+        if ((c->first ? c->first[mid] : c->jobs[mid].dispatch_first) <= ticket) lo = mid; else hi = mid - 1;
+    }
     const MMJob *j = &c->jobs[lo];
-    int64_t r0 = (int64_t)(task - c->first[lo]) * c->chunk[lo], r1 = r0 + c->chunk[lo];
-    if (r1 > j->W.rows) r1 = j->W.rows;
+    int ch = c->chunk ? c->chunk[lo] : j->dispatch_chunk;
+    int64_t r0 = (int64_t)((ticket - (c->first ? c->first[lo] : j->dispatch_first)) * (unsigned)ch);
+    int64_t r1 = j->W.rows - r0 < ch ? j->W.rows : r0 + ch;
     int cols = j->W.cols, nb = cols / QBLOCK;
     float res[4];
     size_t rb = j->W.row_bytes;
     for (int64_t r = r0; r < r1;) {
-        if (r + 4 <= r1) {   /* four contiguous rows at once: one xq load per (block, token) serves all four */
+        if (r1 - r >= 4) {   /* four contiguous rows at once: one xq load per (block, token) serves all four */
             if (r + PREFETCH_ROWS < r1) prefetch_lines((const char *)j->W.data + (size_t)(r + PREFETCH_ROWS) * rb, 4 * rb);
             for (int t0 = 0; t0 < j->T; t0 += 4) {
                 int nt = j->T - t0 < 4 ? j->T - t0 : 4;
@@ -233,14 +239,29 @@ static void mm_task(void *vctx, int task, int thread) {
         }
     }
 }
+/* Every pool callback completes before return. GPU commands never retain these
+   host descriptors. The existing single-owner model/engine lock also protects
+   routed scratch; nested MTP starts only after target layers have joined. */
+static void mm_dispatch(MMJob *jobs, int n, const uint64_t *first, const int *chunk, uint64_t total) {
+    MMCtx c = {jobs, n, first, chunk, 0};
+    while (total) {
+        int part = total > INT_MAX ? INT_MAX : (int)total;
+        pool_run(mm_task, &c, part);
+        total -= (unsigned)part;
+        c.base += (unsigned)part;
+    }
+}
 static void mm_run(MMJob *jobs, int njobs) {
-    int stack_first[64], stack_chunk[64];
-    int *first = njobs <= 64 ? stack_first : (int *)malloc(sizeof(int) * njobs);
-    int *chunk = njobs <= 64 ? stack_chunk : (int *)malloc(sizeof(int) * njobs);
-    int total = 0, n = 0;
+    uint64_t stack_first[64]; int stack_chunk[64];
+    uint64_t *first = njobs <= 64 ? stack_first : NULL;
+    int *chunk = njobs <= 64 ? stack_chunk : NULL;
+    uint64_t total = 0; int n = 0;
     MMJob *packed = jobs;
     int64_t all_rows = 0;
-    for (int i = 0; i < njobs; i++) if (jobs[i].T > 0) all_rows += jobs[i].W.rows;
+    for (int i = 0; i < njobs; i++) if (jobs[i].T > 0 && jobs[i].W.rows > 0) {
+        int64_t rows = jobs[i].W.rows;
+        all_rows = INT64_MAX - all_rows < rows ? INT64_MAX : all_rows + rows;
+    }
     /* Each task streams a contiguous run of rows (long runs keep the hardware prefetcher
        busy), while leaving ~6 tasks per thread for load balancing. */
     int64_t target = all_rows / ((int64_t)pool_size() * 6);
@@ -249,17 +270,20 @@ static void mm_run(MMJob *jobs, int njobs) {
         int64_t ch = target / (jobs[i].T > 4 ? 4 : jobs[i].T);
         ch = ch < ROW_CHUNK ? ROW_CHUNK : ch > 1024 ? 1024 : ch;
         ch &= ~(int64_t)3;   /* Task 4.7.1: repacked views hold contiguous 4-row blocks - keep chunk starts 4-row aligned */
+        uint64_t tasks = 1 + (uint64_t)(jobs[i].W.rows - 1) / (unsigned)ch;
+        if (UINT64_MAX - total < tasks) {
+            mm_dispatch(packed, n, first, chunk, total); n = 0; total = 0;
+        }
         packed[n] = jobs[i];
-        chunk[n] = (int)ch;
-        first[n++] = total;
-        total += (int)((jobs[i].W.rows + ch - 1) / ch);
+        if (first) { chunk[n] = (int)ch; first[n] = total; }
+        else { packed[n].dispatch_chunk = (int)ch; packed[n].dispatch_first = total; }
+        ++n; total += tasks;
     }
-    if (n) { MMCtx c = {packed, n, first, chunk}; pool_run(mm_task, &c, total); }
-    if (first != stack_first) { free(first); free(chunk); }
+    if (n) mm_dispatch(packed, n, first, chunk, total);
 }
 static MMJob job(const QMat *W, int T, const float *xf, int xf_stride, const int8_t *xq, const float *xd,
                  float *out, int out_stride) {
-    MMJob j; j.W = *W; j.W0 = *W; j.T = T; j.xf = xf; j.xf_stride = xf_stride; j.xq = xq; j.xd = xd;
+    MMJob j; j.dispatch_chunk = 0; j.dispatch_first = 0; j.W = *W; j.W0 = *W; j.T = T; j.xf = xf; j.xf_stride = xf_stride; j.xq = xq; j.xd = xd;
     j.out = out; j.out_stride = out_stride;
 #if defined(__x86_64__) || defined(_M_X64)
     const RpMat *e = rp_find(W->data, W->type, W->cols);   /* Task 4.6.3: switch the 4-row path to the pre-transposed copy */
@@ -946,8 +970,8 @@ static void attention(Model *m, Layer *L, int T) {
         }
         if (L->has_idx) j[nj++] = job(&L->idx_qk, T, m->X, D, m->qa, m->qad, m->IDX, IW);
         mm_run(j, nj);
-        if (m->ss_on && m->ss) {   /* SoloSpec: adapter deltas on the fly (draft pass, CPU layers) */
-            int l = (int)(L - m->layers), *sl = m->ss->slot + l * 7;
+        if (m->ss_on && m->ss && L->idx >= 0) {   /* SoloSpec: adapter deltas on the fly (draft pass, CPU layers) */
+            int *sl = m->ss->slot + L->idx * 7;
             ss_apply(m, sl[0], m->X, D, m->QP, nh * hd * qm, nh * hd * qm, T);
             if (own) {
                 ss_apply(m, sl[1], m->X, D, m->KP, nkv * hd, nkv * hd, T);
@@ -1022,7 +1046,7 @@ static void attention(Model *m, Layer *L, int T) {
     quant_rows(m->AO, T, nh * hd, nh * hd, m->qa, m->qad);
     j[0] = job(&L->o, T, m->AO, nh * hd, m->qa, m->qad, m->Y, D);
     mm_run(j, 1);
-    if (m->ss_on && m->ss) ss_apply(m, m->ss->slot[((int)(L - m->layers)) * 7 + 3], m->AO, nh * hd, m->Y, D, D, T);
+    if (m->ss_on && m->ss && L->idx >= 0) ss_apply(m, m->ss->slot[L->idx * 7 + 3], m->AO, nh * hd, m->Y, D, D, T);
     bias_rows(m->Y, D, L->o_b, D, T);
 }
 
@@ -1041,8 +1065,8 @@ static void dense_mlp(Model *m, Layer *L, int T) {
         j[0] = job(&L->mlp_gate, T, m->X, D, m->qa, m->qad, m->GU, 2 * I);
         j[1] = job(&L->mlp_up, T, m->X, D, m->qa, m->qad, m->GU + I, 2 * I);
         mm_run(j, 2);
-        if (m->ss_on && m->ss) {   /* SoloSpec: adapter deltas on the fly (draft pass, CPU layers) */
-            int l = (int)(L - m->layers), *sl = m->ss->slot + l * 7;
+        if (m->ss_on && m->ss && L->idx >= 0) {   /* SoloSpec: adapter deltas on the fly (draft pass, CPU layers) */
+            int *sl = m->ss->slot + L->idx * 7;
             ss_apply(m, sl[4], m->X, D, m->GU, 2 * I, I, T);
             ss_apply(m, sl[5], m->X, D, m->GU + I, 2 * I, I, T);
         }
@@ -1059,7 +1083,7 @@ static void dense_mlp(Model *m, Layer *L, int T) {
     quant_rows(m->Hs, T, I, I, m->qb, m->qbd);
     j[0] = job(&L->mlp_down, T, m->Hs, I, m->qb, m->qbd, m->Y, D);
     mm_run(j, 1);
-    if (m->ss_on && m->ss) ss_apply(m, m->ss->slot[((int)(L - m->layers)) * 7 + 6], m->Hs, I, m->Y, D, D, T);
+    if (m->ss_on && m->ss && L->idx >= 0) ss_apply(m, m->ss->slot[L->idx * 7 + 6], m->Hs, I, m->Y, D, D, T);
     bias_rows(m->Y, D, L->down_b, D, T);
 }
 /* ---- imatrix: squared expert inputs, per layer and expert */
@@ -1151,7 +1175,7 @@ static void moe(Model *m, Layer *L, int T) {
             memcpy(m->Xs + (size_t)s * D, m->X + (size_t)t * D, sizeof(float) * D);
     }
     /* phase 1: gate+up projections of every active expert */
-    MMJob *jobs = (MMJob *)malloc(sizeof(MMJob) * (E + 4));
+    MMJob *jobs = m->moe_jobs;
     int nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
@@ -1188,7 +1212,6 @@ static void moe(Model *m, Layer *L, int T) {
     }
     jobs[nj++] = job(&L->sh_down, T, m->Hs + (size_t)NA * IM, IM, qs, ds, m->DS + (size_t)NA * D, D);
     mm_run(jobs, nj);
-    free(jobs);
     /* combine */
     memset(m->Y, 0, sizeof(float) * T * D);
     for (int s = 0; s < NA; s++) axpy_f32(m->Y + (size_t)m->slot_tok[s] * D, m->slot_w[s], m->DS + (size_t)s * D, D);
@@ -1223,7 +1246,7 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
         memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
         if (L->ex_gate_up.type == WT_F32) memcpy(m->Xs + (size_t)s * D, X + (size_t)t * D, sizeof(float) * D);
     }
-    MMJob *jobs = (MMJob *)malloc(sizeof(MMJob) * (E + 1));
+    MMJob *jobs = m->moe_jobs;
     int nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
@@ -1249,7 +1272,6 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
                          m->DS + (size_t)s0 * D, D);
     }
     mm_run(jobs, nj);
-    free(jobs);
     for (int s = 0; s < NA; s++) axpy_f32(out + (size_t)m->slot_tok[s] * D, m->slot_w[s], m->DS + (size_t)s * D, D);
 }
 
@@ -1376,7 +1398,8 @@ static void build_head2(Model *m, int force) {
     m->dseen = (uint8_t *)calloc((size_t)V / 8 + 1, 1);
     m->dx = (int *)malloc(sizeof(int) * DX_MAX);
     if (!m->dseen || !m->dx) { free(m->dseen); free(m->dx); m->dseen = NULL; m->dx = NULL; m->draft_v = V; }
-    if (!buf || !tmp || !m->cand || !m->candv || !m->ncand || !m->mcand || !m->mcandv || !m->hsel || !m->cthr) { free(tmp); h->data = NULL; return; }
+    if (!buf || !tmp || !m->cand || !m->candv || !m->ncand || !m->mcand || !m->mcandv || !m->hsel || !m->cthr) { free(tmp); free_huge(buf, h->row_bytes * (size_t)V); m->head_c = 0; return; }
+    m->head_capacity = m->head_c;
     h->data = buf;
     H2Ctx c = {&m->lm_head, h, tmp};
     pool_run(head2_task, &c, ntask);
@@ -1770,6 +1793,43 @@ static void ss_expand(const uint8_t *src, float *dst, int n) {
     const uint16_t *h = (const uint16_t *)src;
     for (int i = 0; i < n; i++) dst[i] = f16_to_f32(h[i]);
 }
+/* The first member is the existing shared CPU/GPU layout. Everything here is owned by
+   the optional CPU SoloSpec adapter, not by unrelated models or the public ABI. */
+typedef struct { Solospec base; float *undo; int broken, drafting, verifying; } SSRuntime;
+static SSRuntime *ss_runtime(const Model *m) { return (SSRuntime *)m->ss; }
+static void ss_free(Solospec *s) {
+    if (!s) return;
+    free(((SSRuntime *)s)->undo);
+    free(s->slot); free(s->ao); free(s->bo); free(s->mc); free(s->mr); free(s->Ab); free(s->Bb);
+    free(s->t0); free(s->lg); free(s);
+}
+static uint32_t ss_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, sizeof v); return v; }
+
+/* Only after final GPU placement (including upload fallback) and sidecar validation:
+   reuse MTP-owned undo, otherwise allocate the missing DeltaNet rows transactionally.
+   Attention KV unwinds by position; raw convolution/index/PLE rings already have RING_EXTRA. */
+static int ss_prepare_undo(Model *m, SSRuntime *ss) {
+    int n = 0;
+    for (int l = 0; l < m->c[C_LAYERS]; l++) {
+        Layer *L = &m->layers[l];
+        if (!L->full && !L->S_snap) n++;
+    }
+    if (!n) return 0;
+    size_t bytes = sizeof(float);
+    int dims[] = {m->spec_cap, m->c[C_LIN_NV], m->c[C_LIN_DK], m->c[C_LIN_DV]};
+    for (size_t i = 0; i < sizeof dims / sizeof dims[0]; i++) {
+        if (dims[i] <= 0 || bytes > SIZE_MAX / (size_t)dims[i]) return -1;
+        bytes *= (size_t)dims[i];
+    }
+    if (bytes > SIZE_MAX / (size_t)n || !(ss->undo = (float *)malloc(bytes * (size_t)n))) return -1;
+    /* Written by memcpy before read; no SIMD alignment or zero-fill required. */
+    float *next = ss->undo;
+    for (int l = 0; l < m->c[C_LAYERS]; l++) {
+        Layer *L = &m->layers[l];
+        if (!L->full && !L->S_snap) { L->S_snap = next; next += bytes / sizeof(float); }
+    }
+    return 0;
+}
 static int solospec_load(Model *m, const char *path) {
     uint64_t size = file_size_utf8(path);
     if (!size || size > (64u << 20)) { fprintf(stderr, "solospec: cannot use %s (empty or implausibly large)\n", path); return -1; }
@@ -1778,67 +1838,75 @@ static int solospec_load(Model *m, const char *path) {
     uint8_t *buf = (uint8_t *)malloc((size_t)size);
     if (!buf || fread(buf, 1, (size_t)size, f) != (size_t)size) { free(buf); fclose(f); fprintf(stderr, "solospec: cannot read %s\n", path); return -1; }
     fclose(f);
-    if (size < 96 || memcmp(buf, "SLSPEC1\\0", 8)) { free(buf); fprintf(stderr, "solospec: %s is not a SoloSpec sidecar\n", path); return -1; }
-    uint32_t version = *(uint32_t *)(buf + 8), flags = *(uint32_t *)(buf + 12), rank = *(uint32_t *)(buf + 16), nmods = *(uint32_t *)(buf + 20);
-    float scale = *(float *)(buf + 28);
-    if (version != 1) { free(buf); fprintf(stderr, "solospec: %s is version %d, this build reads version 1\n", path, (int)version); return -1; }
-    if (flags & 1) { free(buf); fprintf(stderr, "solospec: %s stores q8 A matrices, which this build does not read yet; convert again without --solospec-q8\n", path); return -1; }
-    const int32_t *fp = (const int32_t *)(buf + 32);
-    for (int i = 0; i < 16; i++)
-        if (fp[i] != m->c[ss_fp[i]]) {
-            free(buf); fprintf(stderr, "solospec: %s belongs to a different model (fingerprint %d differs: %d vs %d); convert it with --solospec-adapter for this model\n", path, i, fp[i], m->c[ss_fp[i]]);
-            return -1;
-        }
-    Solospec *ss = (Solospec *)calloc(1, sizeof *ss);
-    ss->ln = m->c[C_LAYERS]; ss->rank = (int)rank; ss->nmods = (int)nmods; ss->scale = scale; ss->has_head = (flags >> 1) & 1;
+    /* Converter emits 7 letters + NUL, then a 96-byte header and 108-byte directory entries. */
+    Solospec *ss = NULL;
+    const char *why = "invalid v1 header or module directory";
+    if (size < 96 || memcmp(buf, "SLSPEC1", 8) || ss_u32(buf + 8) != 1) goto fail;
+    uint32_t flags = ss_u32(buf + 12), rank = ss_u32(buf + 16), nmods = ss_u32(buf + 20);
+    if (flags & ~2u) { why = "unsupported flags/quantized A; use the fp16 sidecar"; goto fail; }
+    if (rank == 0 || rank > size / 2 || nmods == 0 || nmods > (size - 96) / 108) goto fail;
+    for (int i = 0; i < 16; i++) {
+        if ((int32_t)ss_u32(buf + 32 + 4*i) != m->c[ss_fp[i]]) { why = "different model fingerprint"; goto fail; }
+    }
+    ss = (Solospec *)calloc(1, sizeof(SSRuntime));
+    if (!ss) goto oom;
+    ss->ln = m->c[C_LAYERS]; ss->rank = (int)rank; ss->nmods = (int)nmods; ss->has_head = (flags >> 1) & 1;
+    memcpy(&ss->scale, buf + 28, sizeof(float));
     ss->slot = (int *)malloc(sizeof(int) * 7 * (size_t)ss->ln);
-    ss->ao = (uint32_t *)malloc(sizeof(uint32_t) * ((size_t)nmods + 1));
-    ss->bo = (uint32_t *)malloc(sizeof(uint32_t) * ((size_t)nmods + 1));
-    ss->mc = (int *)malloc(sizeof(int) * (size_t)nmods);
-    ss->mr = (int *)malloc(sizeof(int) * (size_t)nmods);
-    if (!ss->slot || !ss->ao || !ss->bo || !ss->mc || !ss->mr) { free(ss->slot); free(ss->ao); free(ss->bo); free(ss->mc); free(ss->mr); free(ss); free(buf); fprintf(stderr, "solospec: out of memory\n"); return -1; }
+    ss->ao = (uint32_t *)malloc(sizeof(uint32_t) * nmods); ss->bo = (uint32_t *)malloc(sizeof(uint32_t) * nmods);
+    ss->mc = (int *)malloc(sizeof(int) * nmods); ss->mr = (int *)malloc(sizeof(int) * nmods);
+    if (!ss->slot || !ss->ao || !ss->bo || !ss->mc || !ss->mr) goto oom;
     for (int i = 0; i < 7 * ss->ln; i++) ss->slot[i] = -1;
+    const uint8_t *data = buf + 96 + (size_t)nmods * 108;
+    size_t avail = (size_t)size - (size_t)(data - buf), used = 0;
     uint32_t aoff = 0, boff = 0;
-    const uint8_t *p = buf + 32 + 64, *data = buf + 32 + 64 + (size_t)nmods * 108;
-    int mn = (int)nmods;
-    for (int i = 0; i < mn; i++, p += 108) {
-        uint32_t rows = *(uint32_t *)(p + 96), cols = *(uint32_t *)(p + 100), off = *(uint32_t *)(p + 104);
-        char name[96]; memcpy(name, p, 96); name[95] = 0;
-        (void)off;   /* the modules are stored in table order; the offset is informational */
-        ss->ao[i] = aoff; aoff += rank * cols; ss->bo[i] = boff; boff += rows * rank; ss->mc[i] = (int)cols; ss->mr[i] = (int)rows;
-        int l = -1, kind = -1;
-        if (sscanf(name, "layers.%d.self_attn.q_proj.weight", &l) == 1) kind = 0;
-        else if (sscanf(name, "layers.%d.self_attn.k_proj.weight", &l) == 1) kind = 1;
-        else if (sscanf(name, "layers.%d.self_attn.v_proj.weight", &l) == 1) kind = 2;
-        else if (sscanf(name, "layers.%d.self_attn.o_proj.weight", &l) == 1) kind = 3;
-        else if (sscanf(name, "layers.%d.mlp.gate_proj.weight", &l) == 1) kind = 4;
-        else if (sscanf(name, "layers.%d.mlp.up_proj.weight", &l) == 1) kind = 5;
-        else if (sscanf(name, "layers.%d.mlp.down_proj.weight", &l) == 1) kind = 6;
-        ss->slot[l * 7 + kind] = i;
-        int need = kind == 3 ? m->c[C_HEADS] * m->c[C_HEAD_DIM] : kind == 6 ? (m->layers[l].inter ? m->layers[l].inter : m->c[C_INTER]) : m->c[C_HIDDEN];
-        if ((uint32_t)need != cols) {
-            fprintf(stderr, "solospec: module %s has %d input columns, this build expects %d for it (skipped)\n", name, (int)cols, need);
-            ss->slot[l * 7 + kind] = -1;
+    int mapped = 0;
+    const char *names[] = {"self_attn.q_proj.weight","self_attn.k_proj.weight","self_attn.v_proj.weight",
+        "self_attn.o_proj.weight","mlp.gate_proj.weight","mlp.up_proj.weight","mlp.down_proj.weight"};
+    for (uint32_t i = 0; i < nmods; i++) {
+        const uint8_t *p = buf + 96 + (size_t)i * 108;
+        uint32_t rows = ss_u32(p + 96), cols = ss_u32(p + 100), off = ss_u32(p + 104);
+        /* V1 stores each A then its B, NOT a section of all As followed by all Bs. */
+        uint64_t na = (uint64_t)rank * cols, nb = (uint64_t)rank * rows;
+        if (!rows || !cols || off != used || na > (avail-used)/2 || nb > (avail-used)/2 - na) goto fail;
+        used += (size_t)(na + nb) * 2;
+        ss->ao[i] = aoff; ss->bo[i] = boff; aoff += (uint32_t)na; boff += (uint32_t)nb;
+        ss->mc[i] = (int)cols; ss->mr[i] = (int)rows;
+        char name[97], *end; memcpy(name, p, 96); name[96] = 0;
+        if (strncmp(name, "layers.", 7) || name[7] < '0' || name[7] > '9') continue;
+        long l = strtol(name + 7, &end, 10);
+        if (*end != '.' || l < 0 || l >= ss->ln) continue;
+        Layer *L = &m->layers[l];
+        const QMat *w[] = {&L->q,&L->k,&L->v,&L->o,&L->mlp_gate,&L->mlp_up,&L->mlp_down};
+        for (int j = 0; j < 7; j++) if (!strcmp(end+1, names[j])) {
+            if (!w[j]->data) break; /* optional/absent projection */
+            if (w[j]->cols != (int)cols || w[j]->rows != rows || ss->slot[l*7+j] >= 0) {
+                why = "duplicate or incompatible target projection"; goto fail;
+            }
+            ss->slot[l*7+j] = (int)i; mapped++; break;
         }
     }
-    if ((uint64_t)(32 + 64) + (uint64_t)mn * 108 + (uint64_t)(aoff + boff) * 2 > size) {
-        fprintf(stderr, "solospec: %s ends early (broken sidecar)\n", path);
-        free(ss->slot); free(ss->ao); free(ss->bo); free(ss->mc); free(ss->mr); free(ss); free(buf); return -1;
-    }
-    ss->Ab = (float *)malloc(sizeof(float) * (size_t)aoff);
-    ss->Bb = (float *)malloc(sizeof(float) * (size_t)boff);
-    if (!ss->Ab || !ss->Bb) { fprintf(stderr, "solospec: out of memory\n"); free(ss->Ab); free(ss->Bb); free(ss->slot); free(ss->ao); free(ss->bo); free(ss->mc); free(ss->mr); free(ss); free(buf); return -1; }
-    for (int i = 0; i < mn; i++) {
-        ss_expand(data + (size_t)ss->ao[i] * 2, ss->Ab + ss->ao[i], (int)(rank * (uint32_t)ss->mc[i]));
-        ss_expand(data + ((size_t)aoff + ss->bo[i]) * 2, ss->Bb + ss->bo[i], (int)(rank * (uint32_t)ss->mr[i]));
-    }
-    free(buf);
-    ss->t0 = (float *)malloc(sizeof(float) * (size_t)rank * pool_size());
+    if (!mapped) { why = "no supported CPU projection"; goto fail; }
+    ss->Ab = (float *)malloc(sizeof(float) * aoff); ss->Bb = (float *)malloc(sizeof(float) * boff);
+    if ((size_t)pool_size() > SIZE_MAX / sizeof(float) / rank) goto oom;
+    ss->t0 = (float *)malloc(sizeof(float) * rank * (size_t)pool_size());
     ss->lg = (float *)malloc(sizeof(float) * (size_t)m->c[C_VOCAB]);
-    if (!ss->t0 || !ss->lg) { fprintf(stderr, "solospec: out of memory\n"); free(ss->t0); free(ss->lg); free(ss->Ab); free(ss->Bb); free(ss->slot); free(ss->ao); free(ss->bo); free(ss->mc); free(ss); return -1; }
-    m->ss = ss; m->ss_on = 0;
-    fprintf(stderr, "solospec: %s (%d modules, rank %d, scale %.3f): the adapter drafts on the CPU, the model verifies every guess\n", path, mn, ss->rank, ss->scale);
+    if (!ss->Ab || !ss->Bb || !ss->t0 || !ss->lg) goto oom;
+    for (uint32_t i = 0; i < nmods; i++) {
+        size_t n = rank * (size_t)ss->mc[i];
+        const uint8_t *a = data + ss_u32(buf + 96 + (size_t)i * 108 + 104);
+        ss_expand(a, ss->Ab + ss->ao[i], (int)n);
+        ss_expand(a + n*2, ss->Bb + ss->bo[i], (int)(rank * (size_t)ss->mr[i]));
+    }
+    if (ss_prepare_undo(m, (SSRuntime *)ss)) goto oom;
+    free(buf); m->ss = ss; m->ss_on = 0;
+    fprintf(stderr, "solospec: %s (%d CPU projections, rank %d, undo depth %d)\n", path, mapped, ss->rank, m->spec_cap);
     return 0;
+oom:
+    why = "insufficient memory for adapter or recurrent undo";
+fail:
+    fprintf(stderr, "solospec: %s: %s (adapter disabled)\n", path, why);
+    ss_free(ss); free(buf); return -1;
 }
 
 /* y += scale * B (A x): one task per token row; mod < 0: this layer has no adapter there */
@@ -1858,28 +1926,88 @@ static void ss_apply(Model *m, int mod, const float *x, int xs, float *y, int ys
     SSCtx c = {m, mod, x, xs, y, ys, nout};
     pool_run(ss_task, &c, T);
 }
-int model_ss_ok(const Model *m) { return m && m->ss != NULL; }
-void model_ss_on(Model *m, int on) { if (m && m->ss) m->ss_on = on; }
-/* k greedy adapter-on steps from next_tok; the model's state is restored after (the verify pass
-   recomputes the batch from the pre-draft state), so the guesses decide nothing by themselves. */
-int model_ss_draft(Model *m, int next_tok, int k, int *drafts) {
-    Solospec *ss = m->ss;
-    if (!ss) return 0;
-    if (k > SPEC_MAX) k = SPEC_MAX;
+int model_ss_ok(const Model *m) { return m && m->ss && !ss_runtime(m)->broken; }
+void model_ss_on(Model *m, int on) { if (model_ss_ok(m)) m->ss_on = on != 0; }
+int model_ss_draft_checked(Model *m, int next_tok, int k, int *drafts, int *count) {
+    if (!count) return -1;
+    *count = 0;
+    if (!m || (m->ss && (ss_runtime(m)->broken || ss_runtime(m)->verifying))) return -1;
+    if (!m->ss || k <= 0) return 0;
+    if (!drafts || next_tok < 0 || next_tok >= model_vocab(m)) return -1;
+    /* Leave a position for the known token in the eventual verify batch, and never
+       ask for more undo rows than were allocated (including when using MTP's undo). */
+    if (k > m->spec_cap) k = m->spec_cap;
+    int room = m->ctx - m->pos - 1;
+    if (k > room) k = room;
+    if (m->pos <= 0 || k <= 0) return 0;   /* no restorable nonempty prefix */
     ModelSnap *snap = model_snap_take(m);
-    if (!snap) return 0;   /* the draft pass cannot be undone: no speculation this step */
-    int V = model_vocab(m), t = next_tok, nd = 0;
-    m->ss_on = 1;
-    for (int i = 0; i < k && model_pos(m) + 1 < model_ctx(m); i++) {
-        if (model_forward(m, &t, 1, ss->lg, 0)) break;
-        int best = 0;
-        for (int w = 1; w < V; w++) if (ss->lg[w] > ss->lg[best]) best = w;
-        drafts[nd++] = best; t = best;
+    if (!snap) return 0;   /* snapshot allocation failed before mutation: plain decode is safe */
+    int t = next_tok, nd = 0;
+    SSRuntime *ss = ss_runtime(m);
+    ss->drafting = 1; m->ss_on = 1;
+    while (nd < k) {
+        if (model_forward(m, &t, 1, m->ss->lg, 0)) { nd = 0; break; }
+        t = argmax(m->ss->lg, model_vocab(m));
+        drafts[nd++] = t;
     }
-    m->ss_on = 0;
-    model_snap_restore(m, snap);
+    m->ss_on = 0; ss->drafting = 0;
+    int bad = model_snap_restore(m, snap);
     model_snap_free(snap);
-    return nd;
+    if (bad) {
+        /* Never let a count-only caller continue decoding or save a partial restore.
+           Recovery requires an explicit reset/new prompt or a trusted snapshot. */
+        ss->broken = 1;
+        return -1;
+    }
+    *count = nd;
+    return 0;
+}
+int model_ss_draft(Model *m, int next_tok, int k, int *drafts) {
+    int nd = 0;
+    if (model_ss_draft_checked(m, next_tok, k, drafts, &nd))
+        fprintf(stderr, "solospec: draft failed; do not continue this generation\n");
+    return nd;   /* legacy callers use this as an unchecked memcpy count */
+}
+
+/* One adapter-free verify batch, never split (B >= SPEC_MAX+1). The MTP prompt
+   or cached prefix can have a hidden row whose successor was not yet known.
+   Bind it to the actual current token, not to the first adapter guess. */
+int model_ss_verify(Model *m, const int *seq, int n, float *logits) {
+    if (!model_ss_ok(m) || !seq || !logits || m->ss_on || ss_runtime(m)->verifying ||
+        n < 2 || n-1 > m->spec_cap || n > m->B || n > m->ctx-m->pos || m->pos < 1) return -1;
+    for (int i = 0; i < n; ++i) if (seq[i] < 0 || seq[i] >= model_vocab(m)) return -1;
+    Mtp *p = &m->mtp;
+    if (p->on && p->have_pend) {
+        mtp_rows(m, p->pend, seq, m->pos-1, 1, 0);
+        p->pos = m->pos;
+        p->have_pend = 0;
+    }
+    ss_runtime(m)->verifying = 1;
+    if (model_forward(m, seq, n, logits, FWD_SPEC | FWD_ALL_LOGITS)) {
+        ss_runtime(m)->verifying = 0;
+        ss_runtime(m)->broken = 1;  /* do not reuse a possibly advanced MTP or target */
+        return -1;
+    }
+    return 0;
+}
+
+int model_ss_commit(Model *m, int accepted) {
+    if (!model_ss_ok(m) || !ss_runtime(m)->verifying || accepted < 0 ||
+        accepted > m->snap_n || m->pos-m->spec_base != m->snap_n+1) return -1;
+    int base = m->spec_base, keep = 1+accepted;
+    rollback(m, keep);
+    draft_note(m, m->hist + base, NULL, keep);   /* no rejected word enters the rare-word history */
+    Mtp *p = &m->mtp;
+    if (p->on) {
+        if (accepted) mtp_rows(m, p->spec_hid, m->hist + base+1, base, accepted, 0);
+        /* Don't bake a correction, EOS, stop string or interrupted guess into MTP.
+           The next verify/ordinary forward (also after caching) supplies the real successor. */
+        memcpy(p->pend, p->spec_hid + (size_t)accepted * p->HW, sizeof(float) * p->HW);
+        p->pos = base + accepted;
+        p->have_pend = 1;
+    }
+    ss_runtime(m)->verifying = 0;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ DFlash draft
@@ -2304,7 +2432,7 @@ static int df_draft(Model *m, int next_tok, int k, int *drafts, int cs0, int cT)
     PROF_END(2);
     { PROF_START;
     if (!gpick) {
-        head_scores(m, df->xn + H, k, df->logits, m->head_c);   /* rows 1..k: the MASK slots */
+        head_scores(m, df->xn + H, k, df->logits, m->head_capacity);   /* rows 1..k: the MASK slots */
         if (df->v2) df_selector(m, next_tok, k, drafts);
         else for (int i = 0; i < k; i++) drafts[i] = argmax(df->logits + (size_t)i * V, V);
     }
@@ -2496,7 +2624,7 @@ static void softcap_rows(const Model *m, float *x, int n) {
     }
 }
 static void forward_chunk(Model *m, const int *tokens, const float *embeds, const uint8_t *is_embed, int T,
-                          float *logits, int flags, const int *next_tokens) {
+                          float *logits, int flags, int has_following) {
     int D = m->c[C_HIDDEN], HC = m->HCn, W = m->W;
     m->slot0 = m->pos;
     for (int t = 0; t < T; t++) {
@@ -2564,10 +2692,15 @@ static void forward_chunk(Model *m, const int *tokens, const float *embeds, cons
     if (gpo) gpu_po_sync(m->gpu, m, 1, T);   /* the rows this chunk wrote on the GPU -> the CPU caches */
     /* hidden states the MTP layer reads: final-normed (Qwen3.5) or the 4 streams (Qwen4) */
     Mtp *P = &m->mtp;
-    int need_hid = P->on;
+    int drafting = m->ss && ss_runtime(m)->drafting;
+    int need_hid = P->on && !drafting;   /* the adapter proposes for the main model, not the MTP layer */
+    /* hidrows is (B+1) x W. Reserve row zero only when the previous
+       chunk left an MTP row pending; no overlapping copy or extra buffer. */
+    int prepend = need_hid && !(flags & FWD_SPEC) && P->have_pend;
+    float *hid = prepend ? m->hidrows + P->HW : m->hidrows;
     if (need_hid) {
-        if (P->hc) memcpy(m->hidrows, m->H, sizeof(float) * (size_t)T * W);
-        else for (int t = 0; t < T; t++) rmsnorm(m->hidrows + (size_t)t * D, m->H + (size_t)t * D, m->final_norm, D, m->eps, 1);
+        if (P->hc) memcpy(hid, m->H, sizeof(float) * (size_t)T * W);
+        else for (int t = 0; t < T; t++) rmsnorm(hid + (size_t)t * D, m->H + (size_t)t * D, m->final_norm, D, m->eps, 1);
     }
     if (logits) {
         int n = T - t0, served = ghead ? gpu_head_served(m->gpu) : 0;
@@ -2577,16 +2710,18 @@ static void forward_chunk(Model *m, const int *tokens, const float *embeds, cons
             m->drew = served == 2 && (flags & FWD_PICK) && m->samp_temp != 0;
             m->picked = served == 2 && !m->drew;
         } else {
-            if (need_hid && !P->hc) memcpy(m->X, m->hidrows + (size_t)t0 * D, sizeof(float) * (size_t)n * D);
+            if (need_hid && !P->hc) memcpy(m->X, hid + (size_t)t0 * D, sizeof(float) * (size_t)n * D);
             else final_mix(m, t0, n);
             if (flags & FWD_HIDDEN) memcpy(logits, m->X + (size_t)(n - 1) * D, sizeof(float) * D);
             else {
-                PROF_START; head_scores(m, m->X, n, logits, m->head_c); PROF_END(1);
+                PROF_START; head_scores(m, m->X, n, logits, drafting ? m->head_capacity : m->head_c); PROF_END(1);
                 if (m->softcap > 0) softcap_rows(m, logits, n);
             }
         }
-        m->nlastx = n < SPEC_MAX + 1 ? n : SPEC_MAX + 1;
-        memcpy(m->lastx, m->X, sizeof(float) * (size_t)m->nlastx * D);
+        if (!drafting) {   /* retain the committed rows for model_rescore/model_row_logits */
+            m->nlastx = n < SPEC_MAX + 1 ? n : SPEC_MAX + 1;
+            memcpy(m->lastx, m->X, sizeof(float) * (size_t)m->nlastx * D);
+        }
     }
     if (m->df.on) {
         if (flags & FWD_SPEC) m->df.feat_n = T;   /* kept until model_dflash_accept */
@@ -2597,29 +2732,30 @@ static void forward_chunk(Model *m, const int *tokens, const float *embeds, cons
     if (!need_hid) return;
     if (flags & FWD_SPEC) { memcpy(P->spec_hid, m->hidrows, sizeof(float) * (size_t)T * P->HW); return; }
     /* run the MTP layer on every row whose next token is already known; the last row waits */
-    int HW = P->HW, base = m->pos - T, R = 0, s0 = base;
-    float *hb = (float *)malloc(sizeof(float) * (size_t)(T + 1) * HW);
-    int *nn = (int *)malloc(sizeof(int) * (T + 1));
-    if (P->have_pend) { memcpy(hb, P->pend, sizeof(float) * HW); nn[R++] = tokens[0]; s0 = base - 1; }
-    P->have_pend = 0;
-    for (int t = 0; t < T; t++) {
-        if (next_tokens[t] < 0) { memcpy(P->pend, m->hidrows + (size_t)t * HW, sizeof(float) * HW); P->have_pend = 1; break; }
-        memcpy(hb + (size_t)R * HW, m->hidrows + (size_t)t * HW, sizeof(float) * HW);
-        nn[R++] = next_tokens[t];
-    }
-    if (R > 0) { mtp_rows(m, hb, nn, s0, R, 0); P->pos = s0 + R; }
-    free(hb); free(nn);
+    int HW = P->HW, s0 = m->pos - T - prepend, R = T - !has_following + prepend;
+    if (prepend) memcpy(m->hidrows, P->pend, sizeof(float) * HW);
+    P->have_pend = !has_following;
+    if (P->have_pend) memcpy(P->pend, hid + (size_t)(T - 1) * HW, sizeof(float) * HW);
+    /* Borrow the validated contiguous input: a pending row consumes tokens[0],
+       otherwise row zero consumes tokens[1]. Only non-final chunks read tokens[T].
+       mtp_rows completes before this call returns, including any nested MoE run. */
+    if (R > 0) { mtp_rows(m, m->hidrows, tokens + !prepend, s0, R, 0); P->pos = s0 + R; }
 }
 
 #include "model_inkling2.inc"
 
-int model_forward_mm(Model *m, const int *tokens, int n, const float *embeds, const uint8_t *is_embed,
-                     const int *pos3, float *logits, int flags) {
+static int forward_mm_impl(Model *m, const int *tokens, int n, const float *embeds, const uint8_t *is_embed,
+                           const int *pos3, float *logits, int flags, ModelStopFn stop, void *user) {
+    if (m->ss && ss_runtime(m)->broken) return -5;
     if (n <= 0) return 0;
+    if (m->ss && (flags & FWD_SPEC) && n - 1 > m->spec_cap) return -3;
     if (m->ink && embeds) return -4;   /* no pictures */
-    if (m->pos + n > m->ctx) return -1;
+    if (n > m->ctx - m->pos) return -1;
     for (int i = 0; i < n; i++) if (tokens[i] < 0 || tokens[i] >= m->c[C_VOCAB]) return -2;
-    draft_note(m, tokens, is_embed, n);
+    if (stop && stop(user)) goto cancelled;
+    /* Keep ordinary single-call draft bookkeeping unchanged. Never publish the
+       partial history on interruption (including the pending MTP/DF state). */
+    if (!m->ss || !ss_runtime(m)->verifying) draft_note(m, tokens, is_embed, n);
     /* RoPE positions of the new slots; text continues after the largest position so far */
     int tp = m->pos ? m->nrp[m->pos - 1] : 0;
     for (int i = 0; i < n; i++) {
@@ -2629,20 +2765,31 @@ int model_forward_mm(Model *m, const int *tokens, int n, const float *embeds, co
         for (int d = 0; d < 3; d++) if (p3[d] + 1 > tp) tp = p3[d] + 1;
         m->nrp[m->pos + i] = tp;
     }
-    int *next = (int *)malloc(sizeof(int) * (m->B + 1));
-    for (int i = 0; i < n; i += m->B) {
+    for (int i = 0; i < n;) {
+        if (stop && stop(user)) goto cancelled;
         int T = n - i < m->B ? n - i : m->B;
         int last = i + T == n;
         float *lg = NULL;
         if (logits && (flags & FWD_ALL_LOGITS)) lg = logits + (size_t)i * m->c[C_VOCAB];
         else if (logits && last) lg = logits;
-        for (int t = 0; t < T; t++) next[t] = i + t + 1 < n ? tokens[i + t + 1] : -1;
         if (m->ink) ink_forward(m, tokens + i, T, lg, flags);
         else forward_chunk(m, tokens + i, embeds ? embeds + (size_t)i * m->c[C_HIDDEN] : NULL, is_embed ? is_embed + i : NULL,
-                      T, lg, flags, next);
+                      T, lg, flags, !last);
+        i += T;
     }
-    free(next);
+    if (stop && stop(user)) goto cancelled;
     return 0;
+cancelled:
+    model_reset(m);   /* includes full-input draft_note, pending rows and recurrent state */
+    return MODEL_PREFILL_CANCELLED;
+}
+int model_forward_mm(Model *m, const int *tokens, int n, const float *embeds, const uint8_t *is_embed,
+                     const int *pos3, float *logits, int flags) {
+    return forward_mm_impl(m, tokens, n, embeds, is_embed, pos3, logits, flags, NULL, NULL);
+}
+int model_prefill_mm(Model *m, const int *tokens, int n, const float *embeds, const uint8_t *is_embed,
+                     const int *pos3, float *logits, ModelStopFn stop, void *user) {
+    return forward_mm_impl(m, tokens, n, embeds, is_embed, pos3, logits, 0, stop, user);
 }
 int model_gpu_head(const Model *m) { return m->head_gpu; }
 void model_pick_config(Model *m, int K, float pen, const int *ban, int nban) {
@@ -2659,10 +2806,20 @@ void model_sample_config(Model *m, float temp, float top_p, const float *u, int 
     for (int i = 0; i < n; i++) m->samp_u[i] = u ? u[i] : 0.0f;
 }
 const int *model_draws(const Model *m) { return m->drew ? m->draws : NULL; }
+int model_target_shortlist(Model *m, int enable) {
+    int prev = m->head_c != 0;
+    m->head_c = enable ? m->head_capacity : 0;
+    return prev;
+}
+
 void model_row_logits(Model *m, int row, float *logits) {
     if (row < 0 || row >= m->nlastx) return;
-    head_scores(m, m->lastx + (size_t)row * m->c[C_HIDDEN], 1, logits, m->head_c);
-    if (m->softcap > 0) softcap_rows(m, logits, 1);
+    lm_head(m, m->lastx + (size_t)row * m->c[C_HIDDEN], 1, logits);  /* CPU fallback must never return another shortlist */
+    if (m->ink && m->ink->softcap > 0) {
+        float cap = m->ink->softcap;
+        for (int i = 0; i < m->c[C_VOCAB]; ++i)
+            if (isfinite(logits[i])) logits[i] = cap * tanhf(logits[i] / cap);
+    } else if (m->softcap > 0) softcap_rows(m, logits, 1);
 }
 int model_rope_next(const Model *m) { return m->pos ? m->nrp[m->pos - 1] : 0; }
 int model_forward(Model *m, const int *tokens, int n, float *logits, int flags) {
@@ -2671,6 +2828,7 @@ int model_forward(Model *m, const int *tokens, int n, float *logits, int flags) 
 }
 
 void model_reset(Model *m) {
+    if (m->ss) { ss_runtime(m)->broken = ss_runtime(m)->drafting = ss_runtime(m)->verifying = 0; m->ss_on = 0; }
     m->pos = 0; m->snap_n = 0;
     int CD = 2 * m->c[C_LIN_NK] * m->c[C_LIN_DK] + m->c[C_LIN_NV] * m->c[C_LIN_DV];
     for (int l = 0; l < m->c[C_LAYERS]; l++) {
@@ -2751,8 +2909,11 @@ static int sio_rw(SIO *s, void *p, size_t nb, int wr) {
     if (!nb) return 0;
     if (s->f) return (wr ? fwrite(p, 1, nb, s->f) : fread(p, 1, nb, s->f)) == nb ? 0 : -1;
     if (wr) {
-        if (s->n + nb > s->cap) {
-            size_t c = (s->n + nb) * 3 / 2 + 65536;
+        if (nb > SIZE_MAX - s->n) return -1;
+        size_t need = s->n + nb;
+        if (need > s->cap) {
+            size_t c = need;
+            if (need <= SIZE_MAX - 65536 - need / 2) c += need / 2 + 65536;
             uint8_t *b = (uint8_t *)realloc(s->buf, c);
             if (!b) return -1;
             s->buf = b; s->cap = c;
@@ -2760,7 +2921,7 @@ static int sio_rw(SIO *s, void *p, size_t nb, int wr) {
         memcpy(s->buf + s->n, p, nb); s->n += nb;
         return 0;
     }
-    if (s->rd + nb > s->n) return -1;
+    if (s->rd > s->n || nb > s->n - s->rd) return -1;
     memcpy(p, s->buf + s->rd, nb); s->rd += nb;
     return 0;
 }
@@ -2833,6 +2994,7 @@ static void state_hdr(const Model *m, StateHdr *h, uint64_t key) {
     h->df_pos = m->df.pos;
 }
 int model_state_save(const Model *m, const char *path, uint64_t key) {
+    if (m->ss && ss_runtime(m)->broken) return -1;
     if ((m->gpu_last > m->gpu_first && !model_gpu_prefill_only(m)) || m->snap_n || m->qssd) return -1;   /* kv_ssd: not all pages live in RAM (Task 4.6.1) */
     StateHdr h; state_hdr(m, &h, key);
     FILE *f = fopen_utf8(path, "wb");
@@ -2870,13 +3032,16 @@ int model_state_load(Model *m, const char *path, uint64_t key) {
 /* ---- snapshots in memory (the server's prefix cache) */
 struct ModelSnap { StateHdr h; SIO s; };
 ModelSnap *model_snap_take(Model *m) {
+    if (!m || (m->ss && ss_runtime(m)->broken)) return NULL;
     if (m->ink || m->snap_n || m->qssd) return NULL;   /* gpu_prefill_only: the CPU state is authoritative, so snapshots work; kv_ssd pages cannot be captured whole (Task 4.6.1) */
     ModelSnap *p = (ModelSnap *)calloc(1, sizeof *p);
+    if (!p) return NULL;
     state_hdr(m, &p->h, 0);
     if (state_io(m, &p->s, 1, &p->h)) { free(p->s.buf); free(p); return NULL; }
     return p;
 }
 int model_snap_restore(Model *m, const ModelSnap *p) {
+    if (!m || !p) return -1;
     StateHdr want;
     state_hdr(m, &want, 0);
     if (m->ink || memcmp(&p->h, &want, offsetof(StateHdr, pos)) || p->h.pos <= 0 || p->h.pos >= m->ctx) return -1;
@@ -2911,49 +3076,21 @@ int model_truncate(Model *m, int pos) {
     return 0;
 }
 int model_file_has_tensor(const char *path, const char *name) {
-    FILE *f = fopen_utf8(path, "rb");
-    if (!f) return 0;
-    VkllmHeader h; int found = 0;
-    if (fread(&h, sizeof h, 1, f) == 1 && (!memcmp(h.magic, VKLLM_MAGIC, 8) || !memcmp(h.magic, Q4PC_MAGIC, 8)) && h.n_tensors < 100000 &&
-        fseek64(f, (long long)h.dir_offset, SEEK_SET) == 0) {
-        for (uint32_t i = 0; i < h.n_tensors && !found; i++) {
-            VkllmTensor t;
-            if (fread(&t, sizeof t, 1, f) != 1) break;
-            t.name[sizeof t.name - 1] = 0;
-            found = !strcmp(t.name, name);
-        }
-    }
-    fclose(f);
+    ModelMeta *m = NULL;
+    if (!name || model_meta_open(path, &m, NULL, 0) != MODEL_META_OK) return 0;
+    int found = model_meta_find(m, name) != NULL;
+    model_meta_free(m);
     return found;
 }
 
 int model_file_info(const char *path, ModelFileInfo *fi) {
+    ModelMeta *m = NULL;
+    if (!fi) return 0;
     memset(fi, 0, sizeof *fi);
-    FILE *f = fopen_utf8(path, "rb");
-    if (!f) return 0;
-    VkllmHeader h; int ok = 0;
-    if (fread(&h, sizeof h, 1, f) == 1 && (!memcmp(h.magic, VKLLM_MAGIC, 8) || !memcmp(h.magic, Q4PC_MAGIC, 8)) && h.n_tensors < 100000 &&
-        fseek64(f, (long long)h.dir_offset, SEEK_SET) == 0) {
-        ok = 1;
-        fi->family = h.cfg[C_FAMILY]; fi->layers = h.cfg[C_LAYERS]; fi->experts = h.cfg[C_EXPERTS]; fi->topk = h.cfg[C_TOPK]; fi->hidden = h.cfg[C_HIDDEN];
-        for (uint32_t i = 0; i < h.n_tensors; i++) {
-            VkllmTensor t;
-            if (fread(&t, sizeof t, 1, f) != 1) break;
-            t.name[sizeof t.name - 1] = 0;
-            if (strstr(t.name, ".mlp.experts.")) fi->expert_bytes += t.nbytes;
-            else if (strstr(t.name, ".ple.engram")) fi->engram_bytes += t.nbytes;
-            else if (!strncmp(t.name, "visual.", 7)) fi->has_vision = 1;
-            else {
-                fi->dense_bytes += t.nbytes;
-                if (!strncmp(t.name, "layers.", 7)) fi->gpu_dense_bytes += t.nbytes;
-            }
-            if (!strncmp(t.name, "mtp.", 4)) fi->has_mtp = 1;
-            if (!strcmp(t.name, "jev.proj.weight")) fi->has_jev = 1;
-        }
-    }
-    fclose(f);
-    fi->file_bytes = file_size_utf8(path);
-    return ok;
+    if (model_meta_open(path, &m, NULL, 0) != MODEL_META_OK) return 0;
+    *fi = *model_meta_info(m);
+    model_meta_free(m);
+    return 1;
 }
 
 /* ------------------------------------------------------------------ loading */
@@ -3097,13 +3234,40 @@ static void kv_pick(Model *m, const ModelOptions *opt, const Gpu *gpu) {
 }
 
 Model *model_load(const char *path, const ModelOptions *opt) {
+    return model_load_admitted(path, opt, NULL, 0, 0); /* manual compatibility */
+}
+Model *model_load_admitted(const char *path, const ModelOptions *opt, ModelGpuAdmission *gate,
+                           int require_target, int require_draft) {
     Model *m = (Model *)calloc(1, sizeof(Model));
+    if (!m) { fprintf(stderr, "error: cannot allocate model\n"); return NULL; }
     if (map_file(path, &m->mf)) { fprintf(stderr, "error: cannot open model file '%s'\n", path); free(m); return NULL; }
     const VkllmHeader *hdr = (const VkllmHeader *)m->mf.base;
     if (m->mf.size < sizeof(VkllmHeader) || (memcmp(hdr->magic, VKLLM_MAGIC, 8) != 0 && memcmp(hdr->magic, Q4PC_MAGIC, 8) != 0) || hdr->version < 1 || hdr->version > VKLLM_VERSION) {
         fprintf(stderr, "error: '%s' is not a vkllm model file (run tools/convert.py first)\n", path); exit(1);
     }
     memcpy(m->c, hdr->cfg, sizeof(int) * C_COUNT);
+    /* Preflight before loading the tokenizer, layers or any other owned buffers. */
+    const int is_ink = m->c[C_FAMILY] == FAMILY_INKLING2;
+    m->B = opt->batch > 0 ? opt->batch : 1;
+    if (m->B < SPEC_MAX + 1) m->B = SPEC_MAX + 1;
+    if (is_ink && opt->gpu_layers != 0 && m->B < 512) m->B = 512;   /* Inkling-2 on the GPU: the experts of a chunk run on the CPU in one pass per expert, so bigger chunks are faster (128: 43 tok/s, 512: 54, 1024: 62) */
+    if (!is_ink && m->c[C_EXPERTS] > 0 && opt->gpu_layers != 0 && opt->moe_prefill_gpu && m->B < 512) m->B = 512;   /* grouped expert prefill: more rows per expert per chunk */
+    /* The largest nested MTP pass can prepend a pending row: T <= B+1.
+       One job per touched expert plus at most two shared projections. Inkling
+       has independent job constructors; no unused retained workspace for it. */
+    int experts = m->c[C_EXPERTS], topk = m->c[C_TOPK];
+    if (m->B == INT_MAX || (experts > 0 &&
+        (topk < 1 || topk > experts || topk == INT_MAX || (m->B + 1) > INT_MAX / (topk + 1)))) {
+        fprintf(stderr, "error: batch/expert scratch dimensions out of range\n"); unmap_file(&m->mf); free(m); return NULL;
+    }
+    if (!is_ink && experts > 0) {
+        int routes = (m->B + 1) * topk; /* guarded above, including shared slots */
+        size_t active = (size_t)(routes < experts ? routes : experts);
+        if (active > INT_MAX - 2 || active + 2 > SIZE_MAX / sizeof(MMJob) ||
+            !(m->moe_jobs = malloc((active + 2) * sizeof(MMJob)))) {
+            fprintf(stderr, "error: cannot allocate bounded CPU expert scratch\n"); unmap_file(&m->mf); free(m); return NULL;
+        }
+    }
     m->eps = hdr->rms_eps; m->theta = hdr->rope_theta;
     m->gemma = m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 2) != 0;   /* Gemma 4 (text) */
     m->dir = (const VkllmTensor *)(m->mf.base + hdr->dir_offset); m->ndir = (int)hdr->n_tensors;
@@ -3244,10 +3408,6 @@ Model *model_load(const char *path, const ModelOptions *opt) {
     m->ctx = opt->ctx_len; m->nthreads = pool_size();
     m->spec_cap = opt->spec_max > 0 ? opt->spec_max : 4;
     if (m->spec_cap > SPEC_MAX) m->spec_cap = SPEC_MAX;
-    m->B = opt->batch > 0 ? opt->batch : 1;
-    if (m->B < SPEC_MAX + 1) m->B = SPEC_MAX + 1;
-    if (m->ink && opt->gpu_layers != 0 && m->B < 512) m->B = 512;   /* Inkling-2 on the GPU: the experts of a chunk run on the CPU in one pass per expert, so bigger chunks are faster (128: 43 tok/s, 512: 54, 1024: 62) */
-    if (!m->ink && m->c[C_EXPERTS] > 0 && opt->gpu_layers != 0 && opt->moe_prefill_gpu && m->B < 512) m->B = 512;   /* grouped expert prefill: more rows per expert per chunk */
     /* Task 4.6.1: Quest / kv_ssd page geometry (everything off with the defaults) */
     m->qnbl = (m->ctx + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;   /* pages per layer, 16 tokens each */
     m->qsp = opt->kv_sparse_pages > 0 ? opt->kv_sparse_pages : 0;
@@ -3373,18 +3533,28 @@ Model *model_load(const char *path, const ModelOptions *opt) {
     int gpo = 0;   /* gpu_prefill_only took over: prefill-sized chunks run on the GPU, decode on the CPU (decided below) */
     if ((m->qsp > 0 || m->qssd) && (opt->gpu_layers != 0 || opt->gpu_prefill_only))
         fprintf(stderr, "note: kv_sparse_pages / kv_ssd keep the attention on the CPU (the GPU attention path is not paged)\n");
-    if (opt->gpu_layers != 0 && m->ink) {   /* Inkling-2: all 48 layer visits on the GPU (gpu_ink_setup) */
-        m->gpu = gpu_open(opt->gpu_device);
+    const int ink_open = opt->gpu_layers != 0 && m->ink;
+    const int route_open = !(m->qsp > 0 || m->qssd) && (opt->gpu_layers != 0 || opt->gpu_prefill_only || df_gpu_want);
+    if (ink_open || route_open) {
+        if (!gate) m->gpu = gpu_open(opt->gpu_device);
+        else if (!gate->failed) {
+            char why[192] = "";
+            if (gpu_open_checked(opt->gpu_device, gate->expected, &m->gpu, why, sizeof why) != 0) {
+                gate->failed = 1;
+                fprintf(stderr, "gpu: checked open failed (%s); no retry or device substitution\n", why);
+            }
+        }
         prof_gpu = m->gpu;
+        if (gate && gate->failed && (require_target || require_draft || gate->explicit_device)) { model_free(m); return NULL; }
+    }
+    if (ink_open) {
         if (m->gpu) {
             if (gpu_ink_setup(m->gpu, m, opt->gpu_expert_cache) == 0) {
                 m->ink->gpu_on = 1; m->gpu_first = 0; m->gpu_last = NL;
                 for (int l = 0; l < NL; l++) m->layers[l].gpu = 1;
             } else { gpu_close(m->gpu); m->gpu = NULL; prof_gpu = NULL; }
         }
-    } else if (!(m->qsp > 0 || m->qssd) && (opt->gpu_layers != 0 || opt->gpu_prefill_only || df_gpu_want)) {
-        m->gpu = gpu_open(opt->gpu_device);
-        prof_gpu = m->gpu;
+    } else if (route_open) {
         if (m->gpu && df_gpu_want) gpu_df_want(m->gpu, m, opt->draft_gpu_layers > 0);
         gpo = m->gpu && opt->gpu_prefill_only && !m->ink;
         if (gpo && m->c[C_IDX_DIM] > 0) {   /* the indexer's GPU ring is not the CPU's: its layer state could not cross the boundary */
@@ -3440,12 +3610,13 @@ Model *model_load(const char *path, const ModelOptions *opt) {
             fprintf(stderr, "kv_ssd: cold pages spill to \"%s\" (%.1f GB at full context, %d hot pages a layer)\n",
                     m->qpath, off / 1e9, m->qhot);
     }
-    if (opt->solospec && opt->solospec[0] && !m->qssd) solospec_load(m, opt->solospec);
-    else if (opt->solospec && opt->solospec[0])
-        fprintf(stderr, "note: solospec is off while kv_ssd is active (its draft pass needs undo snapshots)\n");
     if (m->gpu && !m->ink && m->gpu_last > m->gpu_first && gpu_upload(m->gpu, m, m->gpu_first, m->gpu_last)) {
         fprintf(stderr, "warning: GPU setup failed, running on the CPU only\n");
-        for (int l = m->gpu_first; l < m->gpu_last; l++) { m->layers[l].gpu = 0; m->layers[l].gpu_experts = 0; alloc_layer_state(m, &m->layers[l], P->on || m->df.on); }
+        for (int l = m->gpu_first; l < m->gpu_last; l++) {
+            Layer *L = &m->layers[l]; int need_cpu = L->gpu;
+            L->gpu = L->gpu_experts = 0;
+            if (need_cpu) alloc_layer_state(m, L, P->on || m->df.on);  /* prefill-only already owns CPU state */
+        }
         m->gpu_first = m->gpu_last = 0;
         gpo = 0; gpu_po_set(m->gpu, 0);
     }
@@ -3453,12 +3624,27 @@ Model *model_load(const char *path, const ModelOptions *opt) {
     if (m->gpu && opt->gpu_head != 0 && !m->ink && !gpo && m->gpu_last == NL && m->gpu_first < NL && gpu_head_setup(m->gpu, m, 1) == 0) m->head_gpu = 1;
     if (m->gpu) gpu_set_replay(m->gpu, opt->gpu_replay);
     if (m->gpu && !m->df_gpu && opt->gpu_layers == 0 && !m->ink && !gpo) { gpu_close(m->gpu); m->gpu = NULL; prof_gpu = NULL; }   /* opened only for the draft */
+    if (gate && ((require_target && (m->gpu_last <= m->gpu_first ||
+                                       (opt->gpu_layers > 0 && m->gpu_last - m->gpu_first < opt->gpu_layers))) ||
+                  (require_draft && opt->draft_model && *opt->draft_model && !m->df_gpu))) {
+        fprintf(stderr, "gpu: the model cannot satisfy the explicit GPU route or layer count\n");
+        if (prof_gpu == m->gpu) prof_gpu = NULL;
+        model_free(m); return NULL;
+    }
     if (P->on) {
         P->rp = (int *)aligned_alloc64(sizeof(int) * 3 * (ctx + 1));
         P->L.rp = P->rp;
         alloc_layer_state(m, &P->L, 0);
         P->pend = AF(W); P->spec_hid = AF((size_t)(SPEC_MAX + 1) * W); P->chain = AF(D);
         P->logits = AF(m->c[C_VOCAB]);
+    }
+    if (opt->solospec && opt->solospec[0]) {
+        /* Snapshot serializer does not cover Quest envelopes and residency, Inkling state,
+           or all DFlash/GPU-side state. Never advertise undo on an unsupported placement. */
+        if (m->ink || m->qsp || m->qssd || m->df.on || m->head_gpu ||
+            (m->gpu_last > m->gpu_first && !model_gpu_prefill_only(m)))
+            fprintf(stderr, "note: solospec requires CPU-owned target state, without Inkling, paged KV or DFlash; adapter disabled\n");
+        else solospec_load(m, opt->solospec);
     }
     m->draft_v = opt->draft_words > 0 && opt->draft_words < m->c[C_VOCAB] ? opt->draft_words : m->c[C_VOCAB];
     m->d_strict = opt->draft_strict;
@@ -3534,6 +3720,7 @@ void model_free(Model *m) {
     if (!m) return;
     if (m->qssd) kv_file_close(&m->kfile);   /* Task 4.6.1: also removes the temporary spill file */
     free(m->qpath);
+    free(m->moe_jobs);
     if (m->gpu) gpu_close(m->gpu);
     raw_close(&m->raw);
     tok_free(&m->tok);
@@ -3543,7 +3730,7 @@ void model_free(Model *m) {
 #if defined(__x86_64__) || defined(_M_X64)
     rp_free_model(m);   /* Task 4.6.3: the pre-transposed weight copies of this model */
 #endif
-    if (m->ss) { free(m->ss->slot); free(m->ss->ao); free(m->ss->bo); free(m->ss->mc); free(m->ss->mr); free(m->ss->Ab); free(m->ss->Bb); free(m->ss->t0); free(m->ss->lg); free(m->ss); m->ss = NULL; }
+    ss_free(m->ss);
     /* other buffers are released by the OS at exit */
     free(m);
 }

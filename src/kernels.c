@@ -172,8 +172,8 @@ void dot_rows(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
    fall back to dot_rows, so the fallback results stay bit-identical to dot_rows. */
 void dot_rows4(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
                const int8_t *xq, const float *xd, int x_cols, float *res) {
-    const uint8_t *row = W->data + (size_t)r * W->row_bytes;
 #if defined(__x86_64__) || defined(_M_X64)
+    const uint8_t *row = W->data + (size_t)r * W->row_bytes;
     int nb = W->cols / QBLOCK;
     switch (W->type) {
     case WT_Q8: kq_dot_quant4(row, W->row_bytes, nb, nt, xq, xd, x_cols, res, 0); return;

@@ -40,3 +40,4 @@ void gpu_replay_stats(const Gpu *g, long *runs, long *replayed, long *recorded) 
 int gpu_po(const Gpu *g) { (void)g; return 0; }
 void gpu_po_set(Gpu *g, int on) { (void)g; (void)on; }
 void gpu_po_sync(Gpu *g, Model *m, int wr, int T) { (void)g; (void)m; (void)wr; (void)T; }
+void gpu_print_caps(FILE *f) { (void)f; }

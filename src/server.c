@@ -1,6 +1,7 @@
 /* Local HTTP server for vkllm (--serve): OpenAI /v1/chat/completions, Anthropic /v1/messages and JEV /v1/decide over plain sockets.
    Winsock2 on Windows, POSIX sockets elsewhere, no libraries; strict C11 (the feature-test macro below is what gives -std=c11 the
-   socket declarations). One request at a time: the connection is served to the end, then the next one is accepted. */
+   socket declarations). Connections are served by worker threads with a serialized engine lock
+   (see "concurrency" below): requests queue on the model, while everything else stays responsive. */
 #if defined(_WIN32)
 #  ifndef _WIN32_WINNT
 #    define _WIN32_WINNT 0x0601
@@ -25,6 +26,7 @@ typedef SOCKET sock_t;
 #  include <netinet/tcp.h>
 #  include <signal.h>
 #  include <unistd.h>
+#  include <pthread.h>   /* worker threads and the serialized engine lock */
 typedef int sock_t;
 #  define SOCK_BAD (-1)
 #  define sock_close close
@@ -56,6 +58,23 @@ static void buf_add(Buf *b, const char *s, size_t n) {
     memcpy(b->s + b->n, s, n); b->n += n; b->s[b->n] = 0;
 }
 static void buf_str(Buf *b, const char *s) { buf_add(b, s, strlen(s)); }
+
+/* ------------------------------------------------------------------ concurrency
+   One thread per connection does the socket I/O, parsing and streaming (conn_run, below the
+   request handlers); the shared engine (one model, one conversation state at a time) is
+   serialized by this lock, so a long stream does not block /health, /v1/models or queued
+   requests' parsing, and clients' disconnects (alive()) abort generation promptly. */
+#if defined(_WIN32)
+static CRITICAL_SECTION g_eng;
+static void eng_lock_init(void) { InitializeCriticalSection(&g_eng); }
+static void eng_lock(void) { EnterCriticalSection(&g_eng); }
+static void eng_unlock(void) { LeaveCriticalSection(&g_eng); }
+#else
+static pthread_mutex_t g_eng = PTHREAD_MUTEX_INITIALIZER;
+static void eng_lock_init(void) {}
+static void eng_lock(void) { pthread_mutex_lock(&g_eng); }
+static void eng_unlock(void) { pthread_mutex_unlock(&g_eng); }
+#endif
 static char *dup_n(const char *s, size_t n) { char *d = (char *)malloc(n + 1); memcpy(d, s, n); d[n] = 0; return d; }
 static int ci_eq(const char *a, const char *b) {   /* case-insensitive equality (no strcasecmp in strict C11) */
     for (; *a && *b; a++, b++) if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
@@ -412,21 +431,36 @@ static void sse(Out *o, const char *event, cJSON *j) {
     write_raw(o, b.s, b.n);
     free(b.s); free(p); cJSON_Delete(j);
 }
-static void oa_chunk(Out *o, cJSON *delta, const char *finish) {
+static void oa_chunk(Out *o, cJSON *delta, const char *finish, cJSON *timings) {
     cJSON *j = cJSON_CreateObject(), *ch = cJSON_CreateArray(), *c0 = cJSON_CreateObject();
     cJSON_AddStringToObject(j, "id", o->id); cJSON_AddStringToObject(j, "object", "chat.completion.chunk");
     cJSON_AddNumberToObject(j, "created", (double)o->created); cJSON_AddStringToObject(j, "model", o->model);
     cJSON_AddNumberToObject(c0, "index", 0); cJSON_AddItemToObject(c0, "delta", delta);
     if (finish) cJSON_AddStringToObject(c0, "finish_reason", finish); else cJSON_AddNullToObject(c0, "finish_reason");
     cJSON_AddItemToArray(ch, c0); cJSON_AddItemToObject(j, "choices", ch);
+    if (timings) cJSON_AddItemToObject(j, "timings", timings);
     sse(o, NULL, j);
+}
+/* the per-request timings sent with the answer (extra keys: clients that do not know them ignore them) */
+static cJSON *timings_json(const ChatResult *r) {
+    cJSON *t = cJSON_CreateObject();
+    int fresh = r->prompt_tokens > r->cached_tokens ? r->prompt_tokens - r->cached_tokens : 0;
+    cJSON_AddNumberToObject(t, "prefill_s", r->prefill_s);
+    cJSON_AddNumberToObject(t, "decode_s", r->decode_s);
+    cJSON_AddNumberToObject(t, "ttft_s", r->ttft_s);
+    cJSON_AddNumberToObject(t, "prefill_tok_per_s", r->prefill_s > 0 ? fresh / r->prefill_s : 0);
+    cJSON_AddNumberToObject(t, "decode_tok_per_s", r->decode_s > 0 ? r->completion_tokens / r->decode_s : 0);
+    cJSON_AddNumberToObject(t, "prompt_tokens", r->prompt_tokens);
+    cJSON_AddNumberToObject(t, "completion_tokens", r->completion_tokens);
+    cJSON_AddNumberToObject(t, "cached_tokens", r->cached_tokens);
+    return t;
 }
 static void oa_role(Out *o) {
     if (o->role_sent) return;
     o->role_sent = 1;
     cJSON *d = cJSON_CreateObject();
     cJSON_AddStringToObject(d, "role", "assistant"); cJSON_AddStringToObject(d, "content", "");
-    oa_chunk(o, d, NULL);
+    oa_chunk(o, d, NULL, NULL);
 }
 /* Anthropic content blocks: one at a time; a new kind of content closes the open one */
 static void an_close(Out *o) {
@@ -483,7 +517,7 @@ static void cb_text(void *u, const char *s, size_t n) {
     oa_role(o);
     cJSON *d = cJSON_CreateObject(); char *v = dup_n(s, n);
     cJSON_AddStringToObject(d, "content", v); free(v);
-    oa_chunk(o, d, NULL);
+    oa_chunk(o, d, NULL, NULL);
 }
 static void cb_reasoning(void *u, const char *s, size_t n) {
     Out *o = (Out *)u;
@@ -493,7 +527,7 @@ static void cb_reasoning(void *u, const char *s, size_t n) {
     oa_role(o);
     cJSON *d = cJSON_CreateObject(); char *v = dup_n(s, n);
     cJSON_AddStringToObject(d, "reasoning_content", v); free(v);
-    oa_chunk(o, d, NULL);
+    oa_chunk(o, d, NULL, NULL);
 }
 static void cb_tool_call(void *u, int index, const char *id, const char *name, const char *args) {
     Out *o = (Out *)u;
@@ -510,7 +544,7 @@ static void cb_tool_call(void *u, int index, const char *id, const char *name, c
     cJSON_AddNumberToObject(c, "index", index); cJSON_AddStringToObject(c, "id", id); cJSON_AddStringToObject(c, "type", "function");
     cJSON_AddStringToObject(f, "name", name); cJSON_AddStringToObject(f, "arguments", args);
     cJSON_AddItemToObject(c, "function", f); cJSON_AddItemToArray(arr, c); cJSON_AddItemToObject(d, "tool_calls", arr);
-    oa_chunk(o, d, NULL);
+    oa_chunk(o, d, NULL, NULL);
 }
 static int cb_alive(void *u) {
     Out *o = (Out *)u;
@@ -547,6 +581,7 @@ static void finish_out(Out *o, const ChatRequest *rq, const ChatResult *r) {
             cJSON_AddNumberToObject(u, "input_tokens", r->prompt_tokens - r->cached_tokens); cJSON_AddNumberToObject(u, "output_tokens", r->completion_tokens);
             cJSON_AddNumberToObject(u, "cache_read_input_tokens", r->cached_tokens);
             cJSON_AddItemToObject(j, "usage", u);
+            cJSON_AddItemToObject(j, "timings", timings_json(r));
             sse(o, "message_delta", j);
             j = cJSON_CreateObject(); cJSON_AddStringToObject(j, "type", "message_stop");
             sse(o, "message_stop", j);
@@ -576,6 +611,7 @@ static void finish_out(Out *o, const ChatRequest *rq, const ChatResult *r) {
         cJSON_AddNumberToObject(u, "input_tokens", r->prompt_tokens - r->cached_tokens); cJSON_AddNumberToObject(u, "output_tokens", r->completion_tokens);
         cJSON_AddNumberToObject(u, "cache_read_input_tokens", r->cached_tokens);
         cJSON_AddItemToObject(j, "usage", u);
+        cJSON_AddItemToObject(j, "timings", timings_json(r));
         respond_json(o->s, 200, j);
         return;
     }
@@ -585,12 +621,13 @@ static void finish_out(Out *o, const ChatRequest *rq, const ChatResult *r) {
     cJSON_AddNumberToObject(det, "cached_tokens", r->cached_tokens); cJSON_AddItemToObject(usage, "prompt_tokens_details", det);
     if (o->stream) {
         oa_role(o);
-        oa_chunk(o, cJSON_CreateObject(), r->finish);
+        oa_chunk(o, cJSON_CreateObject(), r->finish, timings_json(r));
         if (o->include_usage) {
             cJSON *j = cJSON_CreateObject();
             cJSON_AddStringToObject(j, "id", o->id); cJSON_AddStringToObject(j, "object", "chat.completion.chunk");
             cJSON_AddNumberToObject(j, "created", (double)o->created); cJSON_AddStringToObject(j, "model", o->model);
             cJSON_AddItemToObject(j, "choices", cJSON_CreateArray()); cJSON_AddItemToObject(j, "usage", usage);
+            cJSON_AddItemToObject(j, "timings", timings_json(r));
             sse(o, NULL, j);
         } else cJSON_Delete(usage);
         write_raw(o, "data: [DONE]\n\n", 14);
@@ -614,6 +651,7 @@ static void finish_out(Out *o, const ChatRequest *rq, const ChatResult *r) {
     }
     cJSON_AddNumberToObject(c0, "index", 0); cJSON_AddItemToObject(c0, "message", msg); cJSON_AddStringToObject(c0, "finish_reason", r->finish);
     cJSON_AddItemToArray(ch, c0); cJSON_AddItemToObject(j, "choices", ch); cJSON_AddItemToObject(j, "usage", usage);
+    cJSON_AddItemToObject(j, "timings", timings_json(r));
     (void)rq;
     respond_json(o->s, 200, j);
 }
@@ -646,7 +684,9 @@ static void do_chat(sock_t s, const ServerEngine *eng, const Req *rq, int anthro
     snprintf(o.id, sizeof o.id, "%s%08lx%04x", anthropic ? "msg_" : "chatcmpl-", (unsigned long)n * 2654435761ul + (unsigned long)time(NULL), (unsigned)(rand() & 0xffff));
     ChatSink sk = {&o, cb_text, cb_reasoning, cb_tool_call, cb_alive};
     ChatResult res; memset(&res, 0, sizeof res);
+    eng_lock();   /* the engine is one model: requests queue here, in accept order */
     int rc = eng->chat(eng->user, &req, &sk, &res);
+    eng_unlock();
     int status = 200;
     if (rc || res.status) {
         status = res.status ? res.status : 500;
@@ -692,7 +732,10 @@ static void handle(sock_t s, const ServerEngine *eng, const Req *rq, long n) {
         if (eng->jev) respond_error(s, 400, 1, "this server runs a JEV decision model: use POST /v1/decide");
         else if (!j || parse_anthropic(j, &req, err, sizeof err)) respond_error(s, 400, 1, j ? err : "the request body is not valid JSON");
         else {
-            if (eng->count_tokens(eng->user, &req, &cnt) || cnt < 0) respond_error(s, 400, 1, "the conversation cannot be rendered for this model");
+            eng_lock();
+            int bad = eng->count_tokens(eng->user, &req, &cnt) || cnt < 0;
+            eng_unlock();
+            if (bad) respond_error(s, 400, 1, "the conversation cannot be rendered for this model");
             else { cJSON *r = cJSON_CreateObject(); cJSON_AddNumberToObject(r, "input_tokens", cnt); respond_json(s, 200, r); }
             free_rq(&req);
         }
@@ -703,7 +746,9 @@ static void handle(sock_t s, const ServerEngine *eng, const Req *rq, long n) {
         cJSON *j = cJSON_Parse(rq->body);
         if (!j) { respond_error(s, 400, 0, "the request body is not valid JSON"); log_request(n, rq, 400, NULL, now_sec() - t0); return; }
         int status = 200;
+        eng_lock();
         char *out = eng->decide(eng->user, j, &status);
+        eng_unlock();
         respond(s, status, "application/json", out, strlen(out));
         free(out); cJSON_Delete(j);
         log_request(n, rq, status, NULL, now_sec() - t0);
@@ -712,6 +757,37 @@ static void handle(sock_t s, const ServerEngine *eng, const Req *rq, long n) {
         log_request(n, rq, 404, NULL, now_sec() - t0);
     }
 }
+
+
+/* ------------------------------------------------------------------ connection workers
+   Placed after the handlers they call: a thread per accepted connection reads, serves and
+   streams one request, then closes the socket. */
+typedef struct { const ServerEngine *eng; sock_t s; long n; } ConnJob;
+#if defined(_WIN32)
+static DWORD WINAPI conn_run(void *u) {
+    ConnJob *c = (ConnJob *)u;
+    Req r;
+    int st = read_request(c->s, &r);
+    if (st > 0) respond_error(c->s, st, 0, "bad request");
+    else if (st == 0) handle(c->s, c->eng, &r, c->n);
+    free(r.body);
+    sock_close(c->s);
+    free(c);
+    return 0;
+}
+#else
+static void *conn_run(void *u) {
+    ConnJob *c = (ConnJob *)u;
+    Req r;
+    int st = read_request(c->s, &r);
+    if (st > 0) respond_error(c->s, st, 0, "bad request");
+    else if (st == 0) handle(c->s, c->eng, &r, c->n);
+    free(r.body);
+    sock_close(c->s);
+    free(c);
+    return NULL;
+}
+#endif
 
 int server_run(const char *host, int port, const ServerEngine *eng) {
 #if defined(_WIN32)
@@ -740,15 +816,24 @@ int server_run(const char *host, int port, const ServerEngine *eng) {
     if (strcmp(host, "127.0.0.1") && strcmp(host, "localhost") && strcmp(host, "::1"))
         fprintf(stderr, "warning: reachable from other machines%s\n", getenv("VKLLM_API_KEY") ? " (API key required)" : " and without authentication (set VKLLM_API_KEY)");
     fprintf(stderr, eng->jev ? "  POST /v1/decide | GET /health\n" : "  POST /v1/chat/completions (OpenAI) | POST /v1/messages (Anthropic) | GET /v1/models | GET /health\n");
+    if (eng->max_slots > 1) fprintf(stderr, "  %d conversation slots (the least recently used one is reused)\n", eng->max_slots);
+    eng_lock_init();
     for (;;) {
         sock_t c = accept(ls, NULL, NULL);
         if (c == SOCK_BAD) continue;
         int one = 1;
         setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
-        Req r;
-        int st = read_request(c, &r);
-        if (st > 0) respond_error(c, st, 0, "bad request");
-        else if (st == 0) { handle(c, eng, &r, ++g_counter); free(r.body); }
-        sock_close(c);
+        ConnJob *job = (ConnJob *)malloc(sizeof *job);
+        if (!job) { sock_close(c); continue; }
+        job->s = c; job->eng = eng; job->n = ++g_counter;
+#if defined(_WIN32)
+        HANDLE h = CreateThread(NULL, 0, conn_run, job, 0, NULL);
+        if (!h) { free(job); sock_close(c); }
+        else CloseHandle(h);   /* detached: the connection thread ends the socket itself */
+#else
+        pthread_t h;
+        if (pthread_create(&h, NULL, conn_run, job) != 0) { free(job); sock_close(c); }
+        else pthread_detach(h);
+#endif
     }
 }

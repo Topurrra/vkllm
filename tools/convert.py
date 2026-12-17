@@ -15,7 +15,7 @@ Two ways to use it:
 Precision options (default = good quality, ~32 GB):
   --experts q4|q8|f32   the 256 experts per layer (most of the model)       default q4
   --engram  q4|q8|f32   the 20B-parameter n-gram table (stays on the SSD)   default q4
-  --dense   q8|q4|f32   everything else (attention, DeltaNet, embeddings)   default q8
+  --dense   q8|q4|q3|kf4|f32  everything else (attention, DeltaNet, embeddings)   default q8; q3 = asymmetric 3-bit, used only where the width is a multiple of 256 (else q4); kf4 = the 16-level KF4 grid
   --vision  f16|q8|f32  the image encoder                                   default f16
   --no-vision           leave out the image encoder
   --no-mtp              leave out the multi-token-prediction layer
@@ -50,9 +50,8 @@ Inkling-2-Mini (looped MoE, "inkling2_loop") comes as a llama.cpp GGUF (e.g. the
 OBLITERATUS/Inkling-2-Mini-OBLITERATED IQ4_NL file). Convert it with --gguf: the weights are dequantized and
 quantized again (--experts for the 128 experts per layer, --dense for the rest; norms, convolutions, routers and
 the loop controllers stay f32). "iq4nl" keeps the IQ4_NL tensors exactly as they are in the file (no second quantization,
-the same size as q4; other tensor types become q8):
-       python convert.py --gguf Inkling-2-Mini-OBLITERATED-v2e-IQ4_NL.gguf --experts iq4nl --dense iq4nl inkling-2-mini.vklm
-
+the same size as q4; other tensor types become q8):       python convert.py --gguf Inkling-2-Mini-OBLITERATED-v2e-IQ4_NL.gguf --experts iq4nl --dense iq4nl inkling-2-mini.vklm
+       Multi-shard: pass any <name>-00001-of-000NN.gguf; the sibling shards are discovered and merged automatically.
 LoRA adapters (any PEFT-style adapter_model.safetensors / adapter_bf16.safetensors with lora_A / lora_B tensors of linear layers)
 are merged into the weights while converting, from the original BF16 weights, so nothing is rounded twice:
   --lora FILE.safetensors    merge W + (alpha / r) * B A into every tensor the adapter names (repeat for several adapters)
@@ -60,6 +59,14 @@ are merged into the weights while converting, from the original BF16 weights, so
   --lora-allow-unmatched     only warn about adapter modules that match no weight (default: stop with an error)
        python convert.py --hf-dir C:\\models\\Qwen4-35B-A3B --lora adapter.safetensors --lora-alpha 32 qwen4-tuned.vklm
 tools/requant.py does the same on a .vklm file you already have (only the matched tensors are re-encoded).
+
+SoloSpec draft adapters (two-pass speculative decoding with the same weights, a sidecar the engine
+applies on the fly; the base model still verifies every guessed token, so outputs do not change):
+  --solospec-adapter DIR     read DIR/adapter_config.json + DIR/adapter_model.safetensors (and DIR/litetree/
+                             if present) and write the LoRA A / B matrices + target module map + model
+                             fingerprint into <out>.solospec (set solospec = that file in vkllm.ini)
+  --solospec-q8              store the A / B matrices as q8 rows instead of fp16 (half the sidecar size)
+
 
 Only needs: numpy (and huggingface_hub for --download and --mtp-from with a repo).
 """
@@ -69,6 +76,7 @@ import numpy as np
 T_F32, T_Q8, T_Q4, T_I64, T_F16 = 0, 1, 2, 3, 4
 T_Q3, T_Q2A = 6, 7   # routed experts only: asymmetric 3 / 2-bit blocks (see src/kernels.h)
 T_IQ4NL = 8          # llama.cpp's IQ4_NL kept as it is (Inkling-2 GGUF files only): Q4 layout, nibble = index into a value table
+T_KF4 = 9            # the 16-level KF4 grid (QEngine): Q4 layout, nibble = index into the KF4 value table
 QB = 32
 CFG_N = 64
 HEADER_FMT = "<8sII3Q64i2f256s"
@@ -139,6 +147,25 @@ def quant_q4(x):
     packed = (q[..., :16] | (q[..., 16:] << 4)).reshape(rows, cols // 2)
     d16 = best_d[..., 0].astype(np.float16)
     return np.concatenate([d16.view(np.uint8).reshape(rows, -1), packed], axis=1)
+
+
+# the KF4 levels (QEngine's grid: magnitudes 0.046, 0.1396, 0.2374, 0.3423, 0.458, 0.5914, 0.7577, 1.0
+# mirrored, x 127 like IQ4_NL's table; decode: value = scale * KF4_VALUES[idx])
+KF4_VALUES = (-127, -96, -75, -58, -43, -30, -18, -6, 6, 18, 30, 43, 58, 75, 96, 127)
+
+
+def quant_kf4(x):
+    """16-level KF4 blocks of 32 with one fp16 scale: the block's largest magnitude / 127, each
+    value snapped to the nearest KF4 level (same 0.5 bytes per weight as q4, and same
+    value = scale * table[idx] convention as src/kernels.c)."""
+    rows, cols = x.shape
+    b = x.reshape(rows, cols // QB, QB)
+    d = (np.abs(b).max(-1, keepdims=True) / 127.0).astype(np.float16).astype(np.float32)
+    nz = np.divide(b, d, out=np.zeros_like(b), where=d != 0)
+    L = np.array(KF4_VALUES, np.float32)
+    idx = np.abs(nz[:, :, :, None] - L[None, None, None, :]).argmin(-1).astype(np.uint8)
+    packed = (idx[..., :16] | (idx[..., 16:] << 4)).reshape(rows, cols // 2)
+    return np.concatenate([d[..., 0].astype(np.float16).view(np.uint8).reshape(rows, -1), packed], axis=1)
 
 
 def quant_asym(x, bits, imp=None):
@@ -215,7 +242,7 @@ def encode(x, qtype, imp=None):
         return np.ascontiguousarray(x, dtype=np.float32).tobytes()
     if qtype == T_F16:
         return np.ascontiguousarray(x, dtype=np.float16).tobytes()
-    fn = quant_q8 if qtype == T_Q8 else quant_q4
+    fn = quant_q8 if qtype == T_Q8 else quant_q4 if qtype == T_Q4 else quant_kf4
     step = max(1, (1 << 22) // x.shape[1])  # ~4M values per work item
     parts = list(POOL.map(lambda r: fn(np.ascontiguousarray(x[r:r + step])), range(0, x.shape[0], step)))
     return b"".join(p.tobytes() for p in parts)
@@ -223,7 +250,7 @@ def encode(x, qtype, imp=None):
 
 def row_bytes(qtype, cols):
     nb = cols // QB
-    return {T_F32: cols * 4, T_Q8: nb * 2 + cols, T_Q4: nb * 2 + cols // 2, T_IQ4NL: nb * 2 + cols // 2, T_I64: cols * 8, T_F16: cols * 2,
+    return {T_F32: cols * 4, T_Q8: nb * 2 + cols, T_Q4: nb * 2 + cols // 2, T_IQ4NL: nb * 2 + cols // 2, T_KF4: nb * 2 + cols // 2, T_I64: cols * 8, T_F16: cols * 2,
             T_Q3: 4 + nb * 2 + nb // 8 * 96, T_Q2A: 4 + nb * 2 + nb // 8 * 64}[qtype]
 
 
@@ -686,6 +713,99 @@ def lora_unmatched(lora, used, allow):
         print("warning: " + msg + "; skipped", flush=True)
 
 
+# ----------------------------------------------------------------------------- SoloSpec sidecar
+# A small file next to the model that turns the model into its own draft-and-verify pair:
+# the LoRA adapters are applied on the fly during the draft pass, the base model checks the
+# guesses in one batched forward, and whatever is wrong is undone - the output stays the
+# model's own. Written by --solospec-adapter, read by src/model.c (setting: solospec).
+#
+# File layout (little-endian):
+#   "<8sIIIIff"   magic "SLSPEC1\0", version = 1, flags, rank, n_mods, alpha, scale
+#                 flags bit0: the A matrices are stored as the engine's q8 rows (QB = 32 block
+#                             scales then int8, row by row; the B matrices stay fp16 - rank need
+#                             not be a multiple of 32); bit1: a litetree/ learned head follows
+#   "16i"         fingerprint: 16 cfg values of the .vklm this sidecar belongs to (src/model.h's
+#                 C_* order: hidden, layers, vocab, heads, kv_heads, head_dim, inter, experts,
+#                 topk, moe_inter, shared_inter, norm_topk, router, out_gate_sigmoid, family,
+#                 ink_passes). The engine refuses a sidecar whose fingerprint differs.
+#   n_mods x "<96sIII"   target module map: weight name (as in the .vklm directory: layer.N...),
+#                        rows out, cols in, byte offset of the matrices in the data section
+#   data         per module: A (rank x cols in), then B (rows out x rank); fp16, or A as q8 rows
+#   with bit1:    "<I" len(cfg) + litetree/config.json bytes, "<I" len(weights) + head.safetensors bytes
+SOLOSPEC_MAGIC = b"SLSPEC1\0"
+SOLOSPEC_VERSION = 1
+SOLOSPEC_FP_KEYS = (0, 1, 2, 3, 4, 5, 30, 12, 13, 14, 15, 29, 50, 28, 35, 57)   # cfg indices (C_* enum order)
+SOLOSPEC_Q8 = 1
+SOLOSPEC_HAS_HEAD = 2
+
+
+def solospec_encode(x, q8):
+    """A / B of one module as sidecar bytes: fp16, or A as the engine's q8 rows (QB-block scales + int8)."""
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    if not q8:
+        return x.astype(np.float16).tobytes()
+    rows, cols = x.shape
+    if cols % QB:
+        sys.exit("error: --solospec-q8 needs matrices whose column count is a multiple of %d (%s has %d)" % (QB, "A", cols))
+    b = x.reshape(rows, cols // QB, QB)
+    d = (np.abs(b).max(-1) / 127.0).astype(np.float16)
+    df = d.astype(np.float32)[..., None]
+    q = np.clip(np.rint(np.divide(b, df, out=np.zeros_like(b, dtype=np.float32), where=df > 0)), -127, 127).astype(np.int8)
+    return np.concatenate([d.view(np.uint8).reshape(rows, -1), q.reshape(rows, cols).view(np.uint8)], axis=1).tobytes()
+
+
+def write_solospec(path, adapter_dir, cfg_vals, q8):
+    """Writes a SoloSpec draft sidecar from a PEFT adapter directory (adapter_config.json +
+    adapter_model.safetensors + optional litetree/), for the model converted as cfg_vals."""
+    apath = os.path.join(adapter_dir, "adapter_model.safetensors")
+    if not os.path.isfile(apath):
+        sys.exit("error: %s has no adapter_model.safetensors" % adapter_dir)
+    cfgp = os.path.join(adapter_dir, "adapter_config.json")
+    cfg = json.load(open(cfgp, encoding="utf-8")) if os.path.isfile(cfgp) else {}
+    if cfg.get("peft_type", "").upper() != "LORA":
+        sys.exit("error: %s is not a PEFT LoRA adapter (peft_type %r)" % (adapter_dir, cfg.get("peft_type")))
+    lora = {}
+    load_lora(apath, None, lora)
+    if not lora:
+        sys.exit("error: %s holds no LoRA modules" % apath)
+    rank = sorted({ab[0].shape[0] for mods in lora.values() for ab in mods})
+    if len(rank) != 1:
+        sys.exit("error: the adapter mixes ranks %r; one rank per sidecar" % rank)
+    rank = rank[0]
+    alpha = cfg.get("lora_alpha", float(rank))
+    scale = alpha / math.sqrt(rank) if cfg.get("use_rslora") else alpha / rank
+    fp = [int(cfg_vals[i]) if i < len(cfg_vals) and cfg_vals[i] is not None else 0 for i in SOLOSPEC_FP_KEYS]
+    head_cfg = head_w = b""
+    ltd = os.path.join(adapter_dir, "litetree")
+    if os.path.isdir(ltd):
+        hc, hw = os.path.join(ltd, "config.json"), os.path.join(ltd, "head.safetensors")
+        if os.path.isfile(hc) and os.path.isfile(hw):
+            head_cfg, head_w = open(hc, "rb").read(), open(hw, "rb").read()
+        else:
+            sys.exit("error: %s has a litetree/ folder without config.json + head.safetensors" % adapter_dir)
+    names = sorted(lora)
+    table, data = [], []
+    for nm in names:
+        A = lora[nm][0][0]; B = lora[nm][0][1]
+        if A.shape[0] != rank or A.shape[0] != B.shape[1]:
+            sys.exit("error: inconsistent LoRA shapes for %s: A %s, B %s" % (nm, A.shape, B.shape))
+        blobs = solospec_encode(A, q8) + solospec_encode(B, False)
+        table.append((nm, int(B.shape[0]), int(A.shape[1]), len(b"".join(data))))
+        data.append(blobs)
+    flags = SOLOSPEC_Q8 * q8 + SOLOSPEC_HAS_HEAD * bool(head_w)
+    with open(path, "wb") as f:
+        f.write(struct.pack("<8sIIIIff", SOLOSPEC_MAGIC, SOLOSPEC_VERSION, flags, rank, len(names), float(alpha), float(scale)))
+        f.write(struct.pack("<16i", *fp))
+        for nm, ro, cin, off in table:
+            f.write(struct.pack("<96sIII", nm.encode()[:95], ro, cin, off))
+        for blob in data:
+            f.write(blob)
+        if head_w:
+            f.write(struct.pack("<I", len(head_cfg))); f.write(head_cfg)
+            f.write(struct.pack("<I", len(head_w))); f.write(head_w)
+    print("solospec: %d modules, rank %d, scale %.3f%s" % (len(names), rank, scale, " (litetree head)" if head_w else ""), flush=True)
+
+
 class Converter:
     def __init__(self, args, cfg, tok_path):
         self.args = args
@@ -773,7 +893,10 @@ class Converter:
             q = self.args.experts
         else:
             q = self.args.dense
-        qt = {"q4": T_Q4, "q8": T_Q8, "f32": T_F32, "f16": T_F16}[q]
+            if q == "q3" and shape[-1] % 256:   # q3 needs whole groups of 8 blocks (256 weights)
+                print("note: %s is %d wide (not a multiple of 256), stored as q4 instead of q3" % (name, shape[-1]), flush=True)
+                q = "q4"
+        qt = {"q4": T_Q4, "q8": T_Q8, "f32": T_F32, "f16": T_F16, "kf4": T_KF4, "q3": T_Q3}[q]
         if shape[-1] % QB and qt != T_F16:
             qt = T_F32
         return qt
@@ -1337,9 +1460,9 @@ def gguf_tokenizer_blob(g, vocab_n):
 
 def convert_inkling2(args):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from gguf_read import GGUF, F32, F16, BF16, IQ4_NL
+    from gguf_read import MultiGGUF, NAMES, F32, F16, BF16, IQ4_NL
     t0 = time.time()
-    g = GGUF(args.gguf)
+    g = MultiGGUF(args.gguf)   # auto-discovers a -00001-of-000NN.gguf shard set
     kv = g.kv
     if kv.get("general.architecture") != "inkling2_loop":
         sys.exit("error: %s is a %r model; only inkling2_loop GGUF files are supported" % (args.gguf, kv.get("general.architecture")))
@@ -1372,7 +1495,7 @@ def convert_inkling2(args):
     params = np.array([kv[P + "activation.situ_beta"], kv[P + "activation.situ_linear_beta"], kv[P + "attention.qk_clip"],
                        kv[P + "attention.relative_clip"], kv[P + "attention.log_scale_alpha"], kv.get(P + "final_logit_softcapping", 0.0), 1e-6, 0.0],
                       np.float32)
-    qd = {"q4": T_Q4, "q8": T_Q8, "f32": T_F32, "iq4nl": T_IQ4NL}
+    qd = {"q4": T_Q4, "q8": T_Q8, "q3": T_Q3, "f32": T_F32, "iq4nl": T_IQ4NL, "kf4": T_KF4}
     q_dense, q_exp = qd[args.dense], qd[args.experts]
     fallback_noted = set()
     w = Writer(args.out, 0)
@@ -1383,7 +1506,7 @@ def convert_inkling2(args):
                "ffn_gate_inp.weight": "mlp.gate.weight", "exp_probs_b.bias": "mlp.gate.e_score_correction_bias"}
     todo = []
     for n, t in g.tensors.items():
-        m = re.match(r"blk\.(\d+)\.(.+)$", n)
+        m = re.match(r"blk\.(\d+)\.(.+)$", n) or re.match(r"(?:model\.)?layers\.(\d+)\.(.+)$", n)
         out = ("layers.%s.%s" % (m.group(1), lay_map.get(m.group(2), m.group(2)))) if m else names.get(n)
         if out is None:
             sys.exit("error: unexpected tensor " + n)
@@ -1403,11 +1526,14 @@ def convert_inkling2(args):
         qt = q_exp if ".mlp.experts." in out else q_dense
         if qt == T_IQ4NL and t.qtype != IQ4_NL:   # only IQ4_NL tensors can be kept as they are
             if t.qtype not in fallback_noted:
-                print("note: tensors stored as type %d in the GGUF (e.g. %s) are converted to q8, not iq4nl" % (t.qtype, n), flush=True)
+                print("note: tensors stored as %s (%d) in the GGUF (e.g. %s) are converted to q8, not iq4nl" % (NAMES.get(t.qtype, "?"), t.qtype, n), flush=True)
                 fallback_noted.add(t.qtype)
             qt = T_Q8
         if t.cols % QB:
             qt = T_F32
+        if qt == T_Q3 and t.cols % 256:   # q3 needs whole groups of 8 blocks (256 weights)
+            print("note: %s is %d wide (not a multiple of 256), stored as q4 instead of q3" % (out, t.cols), flush=True)
+            qt = T_Q4
         if qt == T_IQ4NL:   # same 18-byte blocks as the GGUF [f16 scale][16 bytes]: scales first, then the nibbles (the Q4 layout)
             parts = []
             for r in range(0, rows, 1 << 16):
@@ -1430,14 +1556,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out", help="output .vklm file")
     ap.add_argument("--hf-dir", help="folder with config.json and *.safetensors")
-    ap.add_argument("--gguf", metavar="FILE", help="a llama.cpp GGUF file (Inkling-2-Mini); see the top of this file")
+    ap.add_argument("--gguf", metavar="FILE", help="a llama.cpp GGUF file (Inkling-2-Mini); a -00001-of-000NN.gguf shard set is discovered automatically; see the top of this file")
     ap.add_argument("--download", metavar="REPO", help="download from Hugging Face, e.g. Qwen/Qwen4-35B-A3B")
     ap.add_argument("--tmp-dir", default="hf_download_tmp", help="where shards are downloaded (with --download)")
     ap.add_argument("--keep", action="store_true", help="keep downloaded shards")
     ap.add_argument("--tokenizer", help="tokenizer.json to use (default: from the model folder)")
-    ap.add_argument("--experts", default="q4", choices=["q4", "q8", "f32", "iq4nl"])
+    ap.add_argument("--experts", default="q4", choices=["q4", "q8", "f32", "iq4nl", "kf4"])
     ap.add_argument("--engram", default="q4", choices=["q4", "q8", "f32"])
-    ap.add_argument("--dense", default="q8", choices=["q4", "q8", "f32", "iq4nl"])
+    ap.add_argument("--dense", default="q8", choices=["q4", "q8", "q3", "f32", "iq4nl", "kf4"])
     ap.add_argument("--vision", default="f16", choices=["f16", "q8", "f32"], help="image encoder precision")
     ap.add_argument("--no-vision", action="store_true", help="leave out the image encoder")
     ap.add_argument("--no-mtp", action="store_true", help="leave out the multi-token-prediction layer")
@@ -1450,11 +1576,15 @@ def main():
     ap.add_argument("--lora-allow-unmatched", action="store_true", help="only warn about adapter modules that match no weight")
     ap.add_argument("--draft-model", metavar="SRC", help="also convert a DFlash draft model (repo or folder) into <output>.draft")
     ap.add_argument("--draft-prec", default="q8", choices=["q4", "q8", "f32"], help="draft weight precision")
+    ap.add_argument("--solospec-adapter", metavar="DIR", help="write a SoloSpec draft sidecar (<out>.solospec) from this PEFT adapter directory")
+    ap.add_argument("--solospec-q8", action="store_true", help="store the sidecar A / B matrices as q8 rows instead of fp16")
     args = ap.parse_args()
     t0 = time.time()
 
     if "iq4nl" in (args.experts, args.dense) and not args.gguf:
         ap.error("iq4nl keeps llama.cpp's IQ4_NL weights as they are: it needs --gguf")
+    if args.solospec_adapter and args.gguf:
+        ap.error("--solospec-adapter writes a LoRA sidecar for the converted model; Inkling-2 GGUF conversions do not take it (yet)")
     if args.lora and (args.gguf or (args.draft_model and not args.download and not args.hf_dir)):
         ap.error("--lora merges into the original safetensors weights: use it with --hf-dir or --download (for a finished .vklm file use tools/requant.py --lora)")
     if args.lora_alpha is not None and not args.lora:
@@ -1531,6 +1661,9 @@ def main():
         if args.draft_model:
             convert_draft(args.draft_model, args.out + ".draft", args.draft_prec, target_cfg=cfg,
                           tmp_dir=args.tmp_dir, keep=args.keep)
+    if args.solospec_adapter:
+        sidecar = args.out[:-5] + ".solospec" if args.out.endswith(".vklm") else args.out + ".solospec"
+        print("solospec sidecar: %s" % sidecar)
     print("done: %s (%.1f GB) in %.0f min" % (args.out, os.path.getsize(args.out) / 1e9, (time.time() - t0) / 60))
 
 

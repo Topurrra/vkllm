@@ -9,9 +9,25 @@
 #error "vkllm supports x86-64 (AVX2) and ARM64 CPUs"
 #endif
 
+/* Task 4.6.3 / 4.7.1 (repack = on): the row types of the load-transposed weights built by model.c
+   and read by dot_rows4 (kernels.h's WT_* enum cannot change: duplicated in model.c and
+   kernels_x86.c - keep in sync). The repacked view holds each whole 8-block group already in the
+   kernel's group order, four rows per contiguous block (Task 4.7.1: 64 B scales + 4 x 128/256 B
+   weights per (4-row, 8-block) cell), so kq_dot_rp4 streams one pointer instead of transposing
+   per token. */
+enum { WT_RP_Q8 = 40, WT_RP_Q4 = 41, WT_RP_KF4 = 42 };
+
 /* implemented per CPU type */
 /* mode: 0 = Q8, 1 = Q4, 2 = Q2 */
 void kq_dot_quant(const uint8_t *row, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res, int mode);
+/* x86 only: four weight rows row, row + row_bytes... at once. mode: 0 = Q8, 1 = Q4, 5 = IQ4_NL, 6 = KF4;
+   res[i * nt + t] = dot(weight row i, activation row t). */
+void kq_dot_quant4(const uint8_t *row, size_t row_bytes, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res, int mode);
+/* x86 only: the 4-row version of the Q3 / Q2A row kernel, same shapes as kq_dot_quant4 (mode 3 = Q3, 4 = Q2A). */
+void kq_dot_asym4(const uint8_t *row, size_t row_bytes, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res, int mode);
+/* x86 only: the repacked 4-row blocks (Task 4.7.1): one contiguous pointer, no row stride.
+   mode: 7 = RP_Q8, 8 = RP_Q4, 9 = RP_KF4; res[i * nt + t] = dot(row i, x_t). */
+void kq_dot_rp4(const uint8_t *row, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res, int mode);
 void kq_cols_accum(const QMat *W, const int *idx, int n, const float *c, int cs, int nt, float *y, int ys, int b0, int b1, int mode);
 
 float g_f16_table[65536];
@@ -39,13 +55,16 @@ void kernels_init(void) {
 }
 
 const int8_t IQ4NL_VALUES[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+/* KF4: QEngine's 16 levels (fp16(8 x m) / 8 of magnitudes 0.046, 0.1396, 0.2374, 0.3423, 0.458, 0.5914, 0.7577, 1.0,
+   mirrored), x 127 like IQ4_NL's table: value = scale * KF4_VALUES[idx]. */
+const int8_t KF4_VALUES[16] = {-127, -96, -75, -58, -43, -30, -18, -6, 6, 18, 30, 43, 58, 75, 96, 127};
 
 size_t qmat_row_bytes(int type, int cols) {
     int nb = cols / QBLOCK;
     switch (type) {
     case WT_F32: return (size_t)cols * 4;
     case WT_Q8: return (size_t)nb * 2 + cols;
-    case WT_Q4: case WT_IQ4NL: return (size_t)nb * 2 + cols / 2;
+    case WT_Q4: case WT_IQ4NL: case WT_KF4: return (size_t)nb * 2 + cols / 2;
     case WT_F16: return (size_t)cols * 2;
     case WT_Q2: return (size_t)nb * 2 + (size_t)(nb + 3) / 4 * 32;
     case WT_Q3: return 4 + (size_t)nb * 2 + (size_t)(nb / 8) * 96;
@@ -104,6 +123,28 @@ void dot_iq4nl_reference(const uint8_t *row, int cols, int nt, const int8_t *xq,
     dot_iq4nl_ref(row, cols / QBLOCK, nt, xq, xd, cols, res);
 }
 
+/* plain C version of the KF4 row kernel: dot_iq4nl_ref with the KF4 levels (the reference for the tests, and the ARM version) */
+static void dot_kf4_ref(const uint8_t *row, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res) {
+    const uint16_t *sc = (const uint16_t *)row;
+    const uint8_t *q = row + (size_t)nb * 2;
+    for (int t = 0; t < nt; t++) {
+        float acc = 0;
+        for (int b = 0; b < nb; b++) {
+            int s = 0;
+            for (int j = 0; j < 16; j++) {
+                uint8_t v = q[b * 16 + j];
+                s += KF4_VALUES[v & 15] * (int)xq[(size_t)t * cols + xq_pos(cols, b * QBLOCK + j)];
+                s += KF4_VALUES[v >> 4] * (int)xq[(size_t)t * cols + xq_pos(cols, b * QBLOCK + j + 16)];
+            }
+            acc += f16_to_f32(sc[b]) * xd[(size_t)t * XD_ROW(nb) + b] * (float)s;
+        }
+        res[t] = acc;
+    }
+}
+void dot_kf4_reference(const uint8_t *row, int cols, int nt, const int8_t *xq, const float *xd, float *res) {
+    dot_kf4_ref(row, cols / QBLOCK, nt, xq, xd, cols, res);
+}
+
 void dot_rows(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
               const int8_t *xq, const float *xd, int x_cols, float *res) {
     const uint8_t *row = W->data + (size_t)r * W->row_bytes;
@@ -112,8 +153,10 @@ void dot_rows(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
     case WT_Q3: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 3); break;
     case WT_Q2A: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 4); break;
     case WT_IQ4NL: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 5); break;
+    case WT_KF4: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 6); break;
 #else
     case WT_IQ4NL: dot_iq4nl_ref(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res); break;
+    case WT_KF4: dot_kf4_ref(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res); break;
     case WT_Q3: case WT_Q2A: dot_asym_ref(row, W->type, W->cols / QBLOCK, nt, xq, xd, x_cols, res); break;
 #endif
     case WT_Q8: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 0); break;
@@ -122,6 +165,31 @@ void dot_rows(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
     default:
         for (int t = 0; t < nt; t++) res[t] = dot_f32((const float *)row, xf + (size_t)t * xf_stride, W->cols);
     }
+}
+
+/* Four weight rows r..r+3 at once: out[i * nt + t] = dot(W row r+i, x_t). The x86 fast path
+   covers Q8 / Q4 / IQ4_NL / KF4 and Q3 / Q2A (with kq_dot_asym4); all other types (and ARM64)
+   fall back to dot_rows, so the fallback results stay bit-identical to dot_rows. */
+void dot_rows4(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
+               const int8_t *xq, const float *xd, int x_cols, float *res) {
+    const uint8_t *row = W->data + (size_t)r * W->row_bytes;
+#if defined(__x86_64__) || defined(_M_X64)
+    int nb = W->cols / QBLOCK;
+    switch (W->type) {
+    case WT_Q8: kq_dot_quant4(row, W->row_bytes, nb, nt, xq, xd, x_cols, res, 0); return;
+    case WT_Q4: kq_dot_quant4(row, W->row_bytes, nb, nt, xq, xd, x_cols, res, 1); return;
+    case WT_IQ4NL: kq_dot_quant4(row, W->row_bytes, nb, nt, xq, xd, x_cols, res, 5); return;
+    case WT_KF4: kq_dot_quant4(row, W->row_bytes, nb, nt, xq, xd, x_cols, res, 6); return;
+    case WT_RP_Q8: kq_dot_rp4(row, nb, nt, xq, xd, x_cols, res, 7); return;    /* Task 4.7.1: contiguous 4-row blocks, one pointer */
+    case WT_RP_Q4: kq_dot_rp4(row, nb, nt, xq, xd, x_cols, res, 8); return;
+    case WT_RP_KF4: kq_dot_rp4(row, nb, nt, xq, xd, x_cols, res, 9); return;
+    case WT_Q3: kq_dot_asym4(row, W->row_bytes, nb, nt, xq, xd, x_cols, res, 3); return;
+    case WT_Q2A: kq_dot_asym4(row, W->row_bytes, nb, nt, xq, xd, x_cols, res, 4); return;
+    default: break;
+    }
+#endif
+    for (int i = 0; i < 4; i++)
+        dot_rows(W, r + i, nt, xf, xf_stride, xq, xd, x_cols, res + (size_t)i * nt);
 }
 
 void cols_accum(const QMat *W, const int *idx, int n, const float *c, int cs, int nt, float *y, int ys, int b0, int b1) {
@@ -179,11 +247,12 @@ void dequant_row_raw(int type, const uint8_t *row, int cols, float *out) {
             for (int j = 0; j < QBLOCK; j++) out[b * QBLOCK + j] = d * (float)((const int8_t *)q)[b * QBLOCK + j];
         } else if (type == WT_Q2) {
             for (int j = 0; j < QBLOCK; j++) out[b * QBLOCK + j] = d * (float)(q2_code(q, nb, b, j) - 2);
-        } else if (type == WT_IQ4NL) {
+        } else if (type == WT_IQ4NL || type == WT_KF4) {
             for (int j = 0; j < 16; j++) {
                 uint8_t v = q[b * 16 + j];
-                out[b * QBLOCK + j] = d * (float)IQ4NL_VALUES[v & 0xF];
-                out[b * QBLOCK + j + 16] = d * (float)IQ4NL_VALUES[v >> 4];
+                const int8_t *tbl = type == WT_IQ4NL ? IQ4NL_VALUES : KF4_VALUES;
+                out[b * QBLOCK + j] = d * (float)tbl[v & 0xF];
+                out[b * QBLOCK + j + 16] = d * (float)tbl[v >> 4];
             }
         } else {
             for (int j = 0; j < 16; j++) {

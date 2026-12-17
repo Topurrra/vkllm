@@ -177,6 +177,14 @@ void gated_delta_step(float *S, const float *q, const float *k, const float *v,
     }
 }
 
+/* Task 4.7.2: fused DeltaNet state step. The NEON gated_delta_step already streams S in
+   32-column passes with one lane per value column (the scalar order), so the fused entry point
+   routes straight to it; same results as before on ARM builds. */
+void deltanet_step_f32(float *S, int dk, int dv, float g, float beta,
+                       const float *k, const float *v, const float *q, float *out) {
+    gated_delta_step(S, q, k, v, g, beta, out, dk, dv);
+}
+
 void dot4_f32(const float *a, int stride, const float *x, int n, float *out) {
     float32x4_t s0 = vdupq_n_f32(0), s1 = s0, s2 = s0, s3 = s0;
     int i = 0;
@@ -268,6 +276,12 @@ void q2_dot(const uint8_t *row, int nb, int nt, const int8_t *xq, const float *x
         }
         res[t] = r;
     }
+}
+/* 4 contiguous Q2 rows at once (Task 4.7.3): the NEON fallback runs the q2_dot above once per
+   row, so the four outputs are bit-identical to 4 x q2_dot. res[i * nt + t] = dot(Q2 row i, x_t). */
+void q2_dot4(const uint8_t *row, size_t row_bytes, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res) {
+    for (int i = 0; i < 4; i++)
+        q2_dot(row + i * row_bytes, nb, nt, xq, xd, cols, res + i * nt);
 }
 
 /* Weight row -> Q2 (the 2-bit table for two-step word scoring). Per block, three scales are

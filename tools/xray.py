@@ -1,0 +1,383 @@
+"""Zero-GPU x-ray for .vklm and .gguf model files: inspect tensor shapes / quant types / memory
+footprint, and diff quantization drift between two files without loading a GPU.
+
+Modes:
+  python tools/xray.py MODEL.vklm            inspect: header, tensor directory, memory footprint
+  python tools/xray.py MODEL.gguf            inspect: GGUF metadata (shards auto-discovered), tensor table
+  python tools/xray.py A.vklm B.gguf         diff: decode shared tensors (name-mapped) and report
+                                             max abs / relative drift and RMSE per tensor
+  python tools/xray.py A.vklm B.vklm --names layers.0.attn.q  same, limited to matching names/prefixes
+
+The diff mode compares the same named tensors across the two files even when their quant types
+differ (e.g. KF4 / Q3 / Q4 vs an F16 / BF16 / Q8 reference): every side is decoded to float32 with
+the pure-NumPy decoders in gguf_read.py (GGUF) and the block layouts of convert.py (vklm).
+No torch, no CUDA, no inference - header + weights only.
+"""
+import argparse, json, math, os, struct, sys
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gguf_read as GR
+
+# ----------------------------------------------------------------------------- .vklm layout
+# (src/model.h: VkllmHeader / VkllmTensor; same structs tools/ceiling.py reads)
+VK_MAGICS = (b"VKLLM001", b"QWEN4PC1")
+HEADER_FMT = "<8sII3Q64i2f256s"
+DIR_FMT = "<96sII4QQQ"
+
+# tensor types written by tools/convert.py -> (name, bytes per parameter)
+VK_TYPES = {0: ("f32", 4.0), 1: ("q8", 1.0), 2: ("q4", 0.5), 3: ("i64", 8.0), 4: ("f16", 2.0),
+            6: ("q3", 0.375), 7: ("q2", 0.25), 8: ("iq4nl", 0.5), 9: ("kf4", 0.5)}
+QB = 32
+KF4_VALUES = np.array((-127, -96, -75, -58, -43, -30, -18, -6, 6, 18, 30, 43, 58, 75, 96, 127), np.float32)
+
+
+def vk_row_bytes(qtype, cols):
+    nb = cols // QB
+    sizes = {0: cols * 4, 1: nb * 2 + cols, 2: nb * 2 + cols // 2, 3: cols * 8, 4: cols * 2,
+             6: 4 + nb * 2 + nb // 8 * 96, 7: 4 + nb * 2 + nb // 8 * 64, 8: nb * 2 + cols // 2,
+             9: nb * 2 + cols // 2}
+    return sizes[qtype]
+
+
+def vk_meta(path):
+    """Header + tensor directory of a .vklm file.
+
+    Returns (cfg list, layer_type bytes, [dict(name, type, shape, nbytes)])."""
+    with open(path, "rb") as f:
+        hdr = f.read(struct.calcsize(HEADER_FMT))
+        if len(hdr) < struct.calcsize(HEADER_FMT):
+            sys.exit("xray: %s is not a .vklm file (short header)" % path)
+        magic, version, n_tensors, dir_off, tok_off, tok_size, *cfg, eps, theta, lt = struct.unpack(HEADER_FMT, hdr)
+        if magic not in VK_MAGICS:
+            sys.exit("xray: %s is not a .vklm file (magic %r)" % (path, magic))
+        if n_tensors > 100000:
+            sys.exit("xray: %s has an implausible tensor count (%d)" % (path, n_tensors))
+        f.seek(dir_off)
+        tensors = []
+        for _ in range(n_tensors):
+            raw = f.read(struct.calcsize(DIR_FMT))
+            if len(raw) < struct.calcsize(DIR_FMT):
+                sys.exit("xray: %s tensor directory ends early" % path)
+            name, qt, ndim, shp0, shp1, shp2, shp3, off, nbytes = struct.unpack(DIR_FMT, raw)
+            name = name.split(b"\0", 1)[0].decode("utf-8", "replace")
+            shape = [shp0, shp1, shp2, shp3][:max(ndim, 0)]
+            tensors.append({"name": name, "type": qt, "shape": shape, "nbytes": nbytes, "off": off})
+    return cfg, lt, tensors
+
+
+def vk_decode_rows(path, t, r0, r1):
+    """Rows [r0, r1) of one .vklm tensor -> float32 [n, cols] (raw block formats of convert.py)."""
+    shape = t["shape"]
+    cols = shape[-1] if shape else 0
+    qt = t["type"]
+    rb = cols * (8 if qt == 3 else 4 if qt == 0 else 2 if qt == 4 else 1) if qt in (0, 3, 4) else vk_row_bytes(qt, cols)
+    with open(path, "rb") as f:
+        f.seek(t["off"] + r0 * rb)
+        raw = f.read((r1 - r0) * rb)
+    a = np.frombuffer(raw, np.uint8).reshape(r1 - r0, rb)
+    if qt == 0:
+        return np.frombuffer(raw, np.float32).reshape(r1 - r0, cols)
+    if qt == 4:
+        return np.frombuffer(raw, np.float16).reshape(r1 - r0, cols).astype(np.float32)
+    if qt == 3:
+        return np.frombuffer(raw, np.int64).reshape(r1 - r0, cols).astype(np.float64)
+    nb = cols // QB
+    d = a[:, :nb * 2].copy().view(np.float16).astype(np.float32)   # [n, nb]
+    q = a[:, nb * 2:]
+    if qt == 1:
+        v = q.view(np.int8).reshape(r1 - r0, nb, QB).astype(np.float32)
+    elif qt == 9:
+        p = q.reshape(r1 - r0, nb, QB // 2).astype(np.uint8)
+        v = KF4_VALUES[np.concatenate([p & 15, p >> 4], axis=-1)]
+    elif qt == 8:
+        p = q.reshape(r1 - r0, nb, QB // 2).astype(np.uint8)
+        v = GR.KVALUES_IQ4NL[np.concatenate([p & 15, p >> 4], axis=-1)]
+    elif qt == 2:
+        p = q.reshape(r1 - r0, nb, QB // 2).astype(np.uint8)
+        v = np.concatenate([p & 15, p >> 4], axis=-1).astype(np.float32) - 8.0
+    elif qt in (6, 7):
+        return vk_decode_asym(a, qt, cols)
+    else:
+        sys.exit("xray: cannot decode .vklm tensor type %d" % qt)
+    return (v * d[..., None]).reshape(r1 - r0, cols)
+
+
+def vk_decode_asym(a, qt, cols):
+    """Rows of the Q3 / Q2A 3- / 2-bit format -> float32 (inverse of convert.quant_asym)."""
+    rows, nb = a.shape[0], cols // QB
+    head = a[:, :4].copy().view(np.float16).astype(np.float32)
+    d = head[:, :1] * a[:, 4:4 + nb]
+    m = head[:, 1:2] * a[:, 4 + nb:4 + 2 * nb]
+    G = 96 if qt == 6 else 64
+    g = a[:, 4 + 2 * nb:].reshape(rows, nb // 8, G)
+    q = np.zeros((rows, nb // 8, 8, QB), np.uint8)
+    for v in range(8):
+        h, i = v & 1, v >> 1
+        code = (g[..., 32 * h:32 * h + 32] >> (2 * i)) & 3
+        if qt == 6:
+            code = code | (((g[..., 64:96] >> v) & 1) << 2)
+        j0 = 16 * h + 4 * i
+        q[..., j0:j0 + 4] = code.reshape(rows, nb // 8, 8, 4)
+    v = q.reshape(rows, nb, QB).astype(np.float32)
+    return (v * d[..., None] - m[..., None]).reshape(rows, cols)
+
+
+class VkSide:
+    """One .vklm file as a diff/inspect source."""
+
+    def __init__(self, path):
+        self.path = path
+        self.cfg, self.lt, self.dir = vk_meta(path)
+        self.names = {t["name"]: t for t in self.dir}
+        self.kind = "vklm"
+
+    def rows_cols(self, t):
+        shape = t["shape"]
+        cols = shape[-1] if shape else 0
+        qt = t["type"]
+        if qt in (0, 3, 4):
+            rb = cols * (8 if qt == 3 else 4 if qt == 0 else 2)
+        else:
+            rb = vk_row_bytes(qt, cols)
+        return max(1, t["nbytes"] // rb), cols
+
+    def tensor(self, name):
+        t = dict(self.names[name])
+        t["rows"], t["cols"] = self.rows_cols(t)
+        return t
+
+    def decode(self, name, r0, r1):
+        t = self.names[name]
+        return vk_decode_rows(self.path, t, r0, r1)
+
+
+class GgSide:
+    """One GGUF file (or shard set) as a diff/inspect source."""
+
+    def __init__(self, path):
+        self.path = path
+        self.g = GR.MultiGGUF(path)   # auto-discovers *-00001-of-000NN.gguf siblings
+        self.kind = "gguf"
+
+    def tensor(self, name):
+        t = self.g.tensors[name]
+        return {"name": name, "type": t.qtype, "shape": list(t.shape), "nbytes": t.nbytes,
+                "rows": t.rows, "cols": t.cols}
+
+    def decode(self, name, r0, r1):
+        return self.g.read(name, r0, r1)
+
+
+def open_side(path):
+    if path.lower().endswith(".gguf"):
+        return GgSide(path)
+    if path.lower().endswith(".vklm"):
+        return VkSide(path)
+    with open(path, "rb") as f:
+        magic = f.read(8)
+    return GgSide(path) if magic[:4] == b"GGUF" else VkSide(path)
+
+
+def type_name(side, code):
+    return VK_TYPES.get(code, (str(code),))[0] if side.kind == "vklm" else GR.NAMES.get(code, "t%d" % code)
+
+
+def canonical(name, side):
+    """Shared diff key: the GGUF tensor name both namings are folded onto ("" = unmappable)."""
+    return name if side.kind == "gguf" else GR.vklm_to_gguf(name)
+
+
+# ----------------------------------------------------------------------------- inspect / diff
+
+
+def human(n):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return "%.1f %s" % (n, unit)
+        n /= 1024.0
+    return "%.1f TiB" % n
+
+
+def inspect(side, args):
+    """Per-tensor name / shape / quant type / bytes + per-type memory footprint summary."""
+    print("file   : %s (%s)" % (side.path, side.kind))
+    total_bytes = 0
+    total_params = 0
+    per_type = {}
+    if side.kind == "vklm":
+        cfg = side.cfg
+        print("cfg    : hidden %d, layers %d, vocab %d" % (cfg[0], cfg[1], cfg[2]))
+    else:
+        kv = side.g.kv
+        arch = kv.get("general.architecture", "?")
+        n_shards = len(side.g.shards)
+        print("gguf   : %s, version %d, shards %d" % (arch, side.g.version, n_shards))
+        for k in ("general.name", "general.quantization_version", arch + ".block_count",
+                  arch + ".embedding_length", arch + ".expert_count"):
+            if k in kv:
+                print("         %s = %s" % (k, kv[k]))
+    entries = []
+    for name in (side.names if side.kind == "vklm" else side.g.tensors):
+        t = side.tensor(name)
+        rows, cols = t.get("rows"), t.get("cols")
+        nbytes = t["nbytes"]
+        params = math.prod(t["shape"]) if t["shape"] else 0
+        total_bytes += nbytes
+        total_params += params
+        info = per_type.get(t["type"], [0, 0, 0])
+        per_type[t["type"]] = [info[0] + 1, info[1] + params, info[2] + nbytes]
+        entries.append((name, type_name(side, t["type"]), t["shape"], rows, cols, nbytes, params))
+    print()
+    print("tensors: %d | params %.3f M | bytes %s" % (len(entries), total_params / 1e6, human(total_bytes)))
+    print("%-48s %-8s %-18s %10s %10s" % ("tensor", "type", "shape", "bytes", "rows x cols"))
+    for name, tn, shape, rows, cols, nbytes, params in entries:
+        print("%-48s %-8s %-18s %10s %8d x %-7d" % (name[:48], tn, str(list(shape))[:18], human(nbytes), rows, cols))
+    print()
+    print("memory, per quant type:")
+    print("%-10s %8s %14s %10s %8s %12s" % ("type", "tensors", "params", "bytes", "share", "bytes/param"))
+    for code in sorted(per_type, key=lambda c: -per_type[c][2]):
+        cnt, params, nbytes = per_type[code]
+        tn = type_name(side, code)
+        bpp = nbytes / params if params else 0.0
+        print("%-10s %8d %14.3f M %10s %7.1f%% %12.3f" %
+              (tn, cnt, params / 1e6, human(nbytes), 100.0 * nbytes / total_bytes, bpp))
+    return {"kind": "inspect", "file": side.path, "format": side.kind, "tensors": len(entries),
+            "params": total_params, "bytes": total_bytes,
+            "per_type": {type_name(side, c): dict(count=v[0], params=v[1], bytes=v[2]) for c, v in per_type.items()}}
+
+
+def diff(side_a, side_b, args):
+    """Decode shared tensors of both files and report max abs / relative drift + RMSE."""
+    canon_a, canon_b = {}, {}
+    unmapped = []
+    for name in (side_a.names if side_a.kind == "vklm" else side_a.g.tensors):
+        c = canonical(name, side_a)
+        if c:
+            canon_a[c] = name
+        else:
+            unmapped.append((side_a.kind, name))
+    for name in (side_b.names if side_b.kind == "vklm" else side_b.g.tensors):
+        c = canonical(name, side_b)
+        if c:
+            canon_b[c] = name
+        else:
+            unmapped.append((side_b.kind, name))
+    for kind, name in unmapped:
+        print("note: unmapped %s tensor excluded from diff (never silently dropped): %s" % (kind, name))
+    shared = sorted(set(canon_a) & set(canon_b))
+    if args.names:
+        wanted = [n for n in shared if any(n == w or n.startswith(w) for w in args.names)]
+        if not wanted:
+            sys.exit("xray: no shared tensor matches %s" % ", ".join(args.names))
+        shared = wanted
+    if not shared:
+        sys.exit("xray: the two files share no diffable tensors")
+    print("diff   : %s (reference) vs %s" % (side_b.path, side_a.path))
+    print("shared : %d tensors%s; unmatched on A: %d, on B: %d (different names on the two sides)"
+          % (len(shared), ", max %d elements decoded per tensor" % args.max_elems,
+             sum(1 for c in canon_a if c not in canon_b), sum(1 for c in canon_b if c not in canon_a)))
+    print()
+    print("%-44s %-7s %-7s %10s %10s %10s %10s   %s" %
+          ("tensor", "A:type", "B:type", "max|diff|", "mean|diff|", "RMSE", "rel(RMSE)", "verdict"))
+    rows_out = []
+    overall = {"tensors": 0, "identical": 0, "worst_rel": 0.0, "worst": ""}
+    for c in shared:
+        ta = side_a.tensor(canon_a[c])
+        tb = side_b.tensor(canon_b[c])
+        if tuple(ta["shape"]) != tuple(tb["shape"]):
+            print("%-44s shape mismatch: %s vs %s - skipped" % (c[:44], ta["shape"], tb["shape"]))
+            rows_out.append({"tensor": c, "skipped": "shape_mismatch"})
+            continue
+        rows, cols = ta["rows"], ta["cols"]
+        if not rows or not cols:
+            print("%-44s zero-size tensor - skipped" % c[:44])
+            rows_out.append({"tensor": c, "skipped": "zero_size"})
+            continue
+        rows_to = min(rows, max(1, args.max_elems // cols))
+        sabs = ssq = sref = maxabs = 0.0
+        nn = 0
+        chunk = max(1, (args.max_elems // cols) if cols else 1)
+        for r0 in range(0, rows_to, chunk):
+            r1 = min(rows_to, r0 + chunk)
+            a = side_a.decode(canon_a[c], r0, r1).astype(np.float64).ravel()
+            b = side_b.decode(canon_b[c], r0, r1).astype(np.float64).ravel()
+            d = a - b
+            maxabs = max(maxabs, float(np.abs(d).max()))
+            sabs += float(np.abs(d).sum()); ssq += float((d * d).sum()); sref += float((b * b).sum())
+            nn += d.size
+        rel = math.sqrt(ssq / sref) if sref > 1e-30 else 0.0
+        rmse = math.sqrt(ssq / nn) if nn else 0.0
+        mae = sabs / nn if nn else 0.0
+        if maxabs == 0.0:
+            verdict = "IDENTICAL"
+        elif rel < 1e-3:
+            verdict = "negligible"
+        elif rel < 1e-2:
+            verdict = "quant drift"
+        elif rel < 5e-2:
+            verdict = "high drift"
+        else:
+            verdict = "DIVERGENT"
+        tn_a = type_name(side_a, ta["type"]); tn_b = type_name(side_b, tb["type"])
+        cut = " (capped)" if rows_to < rows else ""
+        print("%-44s %-7s %-7s %10.3g %10.3g %10.4g %10.4g   %s%s" %
+              (c[:44], tn_a, tn_b, maxabs, mae, rmse, rel, verdict, cut))
+        overall["tensors"] += 1
+        overall["identical"] += 1 if maxabs == 0.0 else 0
+        if rel > overall["worst_rel"]:
+            overall["worst_rel"], overall["worst"] = rel, c
+        rows_out.append({"tensor": c, "a_type": tn_a, "b_type": tn_b, "shape": ta["shape"],
+                         "elements": nn, "max_abs": maxabs, "mean_abs": mae, "rmse": rmse,
+                         "rel_rmse": rel, "capped": rows_to < rows, "verdict": verdict})
+    print()
+    print("summary: %d tensors (%d identical), worst rel(RMSE) %.4g (%s); rel = RMSE / reference RMS"
+          % (overall["tensors"], overall["identical"], overall["worst_rel"], overall["worst"]))
+    print("reference = second file (B), decoded to float32; A:type/B:type are the stored quant types")
+    return {"kind": "diff", "a": side_a.path, "b": side_b.path, "tensors": rows_out,
+            "identical": overall["identical"], "worst_rel": overall["worst_rel"],
+            "unmapped_reported": [x[1] for x in unmapped]}
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=("Zero-GPU x-ray for .vklm / .gguf files: inspect tensor shapes, quant types and "
+                     "memory footprint, or diff quantization drift between two files."),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  python tools/xray.py model.vklm                       inspect one file (header, per-tensor table, memory summary)
+  python tools/xray.py model.gguf                       inspect a GGUF; -00001-of-000NN.gguf shard sets are discovered automatically
+  python tools/xray.py kf4.vklm q8.vklm                 diff: every shared tensor is decoded on both sides and compared
+  python tools/xray.py q3.vklm base.gguf --names layers.0.mlp.down                   only tensors with that prefix
+  python tools/xray.py a.vklm b.vklm --max-elems 8000000                            raise the per-tensor decode budget
+  python tools/xray.py --types                          list the GGUF tensor types this tool decodes
+""")
+    ap.add_argument("files", nargs="*", metavar="FILE",
+                    help="one file = inspect, two files = diff (.vklm and/or .gguf, any mix)")
+    ap.add_argument("--names", "--name", "-n", nargs="+", metavar="N",
+                    help="diff mode: only tensors whose canonical (GGUF) name equals N or starts with N; without it every shared tensor is compared")
+    ap.add_argument("--max-elems", type=int, default=4000000, metavar="N",
+                    help="diff mode: decode at most N elements per tensor (default 4000000, ~16 MB float32 per side)")
+    ap.add_argument("--types", action="store_true",
+                    help="print the GGUF quantization types this tool decodes and their block layouts, then exit")
+    ap.add_argument("--json", action="store_true", help="also print the inspect/diff result as one JSON document (last line of stdout, after the human summary)")
+    args = ap.parse_args()
+    if args.types:
+        print("GGUF quant types decoded by tools/gguf_read.py:")
+        for code, (bv, bb) in sorted(GR.BLOCK.items()):
+            print("  %-8s id %2d: %d values / %d bytes per block" % (GR.NAMES[code], code, bv, bb))
+        return
+    if not 1 <= len(args.files) <= 2:
+        ap.error("give one file to inspect or two files to diff")
+    side_a = open_side(args.files[0])
+    if len(args.files) == 1:
+        result = inspect(side_a, args)
+    else:
+        side_b = open_side(args.files[1])
+        result = diff(side_a, side_b, args)
+    if args.json:
+        print(json.dumps(result, default=str))
+
+
+if __name__ == "__main__":
+    main()

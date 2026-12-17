@@ -450,6 +450,26 @@ stopped:;
     m->pos += T;
 }
 
+/* ink_passes: overrides the loop core depth (0 = the model file's own value). Every visit has its
+   own KV cache and convolution state and every pass starts a new block stream per core block, so
+   both must fit the fixed buffers: a depth the build cannot hold fails here with the numbers,
+   before any per-visit memory is allocated. Called after ink_load and before ink_alloc. */
+static void ink_passes_set(Model *m, int p) {
+    Ink *k = m->ink;
+    if (p <= 0 || p == k->passes) return;
+    int nvis = k->NP + (p - 1) * (k->end - k->start);
+    int nstreams = k->NP / k->block + (p - 1) * ((k->end - k->start) / k->block);
+    if (nvis > INK_MAXV || nstreams > INK_POOL) {
+        fprintf(stderr, "error: ink_passes = %d needs %d layer visits and %d block streams; this build holds %d visits (INK_MAXV) and %d streams (INK_POOL)\n"
+                        "       lower ink_passes, or raise INK_MAXV / INK_POOL in src/ink.h and rebuild\n", p, nvis, nstreams, INK_MAXV, INK_POOL);
+        exit(1);
+    }
+    fprintf(stderr, "inkling: ink_passes overrides the loop depth: %d -> %d passes through layers [%d, %d) (%d visits, %d block streams)\n",
+            k->passes, p, k->start, k->end, nvis, nstreams);
+    k->passes = p;
+    k->nvis = nvis;
+}
+
 static void ink_reset(Model *m) {
     Ink *k = m->ink;
     if (k->gpu_on) { gpu_ink_reset(m->gpu); return; }
@@ -515,7 +535,8 @@ static void ink_alloc(Model *m) {
 #define AFB(n) (float *)aligned_alloc64(sizeof(float) * (size_t)(n))
     for (int i = 0; i < 2; i++) k->cur[i] = AFB((size_t)B * D);
     k->pre = AFB((size_t)B * D); k->bank_out = AFB((size_t)B * D); k->bank_outn = AFB((size_t)B * D); k->curn = AFB((size_t)B * D);
-    for (int i = 0; i < INK_POOL; i++) k->pool[i] = AFB((size_t)B * D);
+    int npool_max = k->NP / k->block + (k->passes - 1) * ((k->end - k->start) / k->block);   /* only what this depth needs */
+    for (int i = 0; i < npool_max; i++) k->pool[i] = AFB((size_t)B * D);
     for (int i = 0; i < 3; i++) { k->in[i] = AFB((size_t)B * D); k->xn[i] = AFB((size_t)B * D); }
     k->Q = AFB((size_t)B * nh * hd); k->Kb = AFB((size_t)B * nkv * hd); k->Vb = AFB((size_t)B * nkv * hd);
     k->Kc = AFB((size_t)B * nkv * hd); k->Vc = AFB((size_t)B * nkv * hd); k->Rb = AFB((size_t)B * nh * k->nrel);

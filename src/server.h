@@ -38,6 +38,7 @@ typedef struct {
     void *user;
     const char *model_id;
     int jev;                 /* a JEV decision model: /v1/decide works, chat does not */
+    int max_slots;           /* conversation slots the engine keeps (1 = the old single-conversation behavior) */
     int (*chat)(void *user, const ChatRequest *rq, const ChatSink *sk, ChatResult *res);
     int (*count_tokens)(void *user, const ChatRequest *rq, int *n);          /* prompt length (-1 on error) */
     char *(*decide)(void *user, cJSON *body, int *status);                   /* the JSON text of the answer; the caller frees it */

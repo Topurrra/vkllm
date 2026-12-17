@@ -4,7 +4,15 @@ A small inference engine for language models on ordinary PCs: C11 plus a Vulkan 
 It memory-maps a `.vklm` model file and runs on the CPU (AVX2 / AVX-VNNI, ARM64 NEON) and, with a Vulkan 1.2 driver, on the GPU too.
 MoE models fit a small GPU: the GPU runs the dense part of every layer and a hot-expert cache; the CPU runs the rest at the same time.
 
-Also: faster writing with the same answers (MTP, DFlash2 draft, copy-ahead), smaller 3-bit / 2-bit experts, control vectors, pictures, MCP tools, a local OpenAI / Anthropic server.
+Also: faster writing with the same answers (MTP, DFlash2 draft, SoloSpec LoRA draft, copy-ahead), smaller 3-bit / 2-bit / KF4 weights, control vectors, pictures, MCP tools, a local OpenAI / Anthropic server.
+
+## What's new in v1.8.0
+
+- **CPU & kernel speedups:** 4-row AVX2 register-blocked matmuls (`dot_rows4` / `dot_asym4`), contiguous 4-row `repack` (`Q4`/`KF4`/`Q8`), single-pass AVX2-fused DeltaNet state update, 4-row `q2_dot4` for two-step word scoring (`head2` now active for `Q3`/`KF4`/`IQ4_NL`), and huge-page allocations (`alloc_huge`) with silent fallback.
+- **Speculation, guardrails & observability:** `dflash_adapt`, `mtp_adapt`, `loop_guard` (thinking-cycle breaker), `solospec` (CPU two-pass LoRA drafting + `convert.py --solospec-adapter`), and per-request `timings` in `--serve`.
+- **Quantization, memory & long context:** `WT_KF4` (converter + CPU), `--dense q3`, host `ram_budget` tiered preload, PocketKV (`kv_sparse_pages` Quest selection + `kv_ssd` paged KV cache), and `gpu_prefill_only` for shared-RAM iGPUs.
+- **Concurrent `--serve` & Vulkan:** `max_slots` dynamic conversation slots, `prefix_cache` with `cached_tokens` reporting, Inkling-2-Mini GPU grouped-expert prefill + `ink_passes` (4 = Inkblot-2-mini), async transfer-queue MoE prefill (`VKLLM_XP_ASYNC`), and subgroup/vendor reporting.
+- **Pure-Python tools:** `tools/ceiling.py` (bandwidth/compute ceilings), `tools/xray.py` (zero-GPU `.vklm`/`.gguf` inspection & quant-drift diff), and 16-format GGUF decoders in `tools/gguf_read.py`.
 
 ## Supported models
 
@@ -93,6 +101,8 @@ The ones most people change:
 | `kv_type` | `auto` | key/value cache: `auto`, `f16`, `q8`, `q4` |
 | `mtp`, `draft_tokens` | `on`, `2` | the model's own draft layer, and how many words it guesses |
 | `draft_model` | empty | a DFlash / DFlash2 draft file, or a small `.vklm` model of the same family |
+| `dflash_adapt` | `off` | with a DFlash draft: grow/shrink the tried block (2..`dflash_block`) with the recent acceptance rate |
+| `loop_guard` | `on` | when the thinking repeats the same short n-gram many times in a row, end the thinking and force the answer |
 | `preload` | `off` | read all weights into RAM at start |
 | `tools` | empty | an MCP tools file (`tools.example.json`) |
 
@@ -129,6 +139,8 @@ set ANTHROPIC_BASE_URL=http://127.0.0.1:8080
 set ANTHROPIC_AUTH_TOKEN=none
 claude
 ```
+
+Every completion response and the final streaming event also carry a `timings` object (prefill / decode seconds and tokens per second, `ttft_s`, token counts), in addition to the usual `usage` fields.
 
 One request at a time. A follow-up turn reads only the new tokens (prefix cache). On another address than 127.0.0.1 set `VKLLM_API_KEY`. Request fields, examples and limits: [docs/FULL_GUIDE.md](docs/FULL_GUIDE.md#local-server-request-fields-prefix-cache-limits).
 

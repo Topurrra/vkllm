@@ -10,7 +10,7 @@ void gpu_moe_stats(Gpu *g, long *xp_layers, long *streamed, long *gpu_uses, long
 void gpu_moe_options(Gpu *g, int prefill, int refill, int kv_initial) { (void)g; (void)prefill; (void)refill; (void)kv_initial; }
 void gpu_moe_min(Gpu *g, int min_rows) { (void)g; (void)min_rows; }
 int gpu_upload(Gpu *g, Model *m, int first, int last) { (void)g; (void)m; (void)first; (void)last; return -1; }
-void gpu_run_layers(Gpu *g, Model *m, int first, int last, int T) { (void)g; (void)m; (void)first; (void)last; (void)T; }
+void gpu_run_layers(Gpu *g, Model *m, int first, int last, int T, int verify) { (void)g; (void)m; (void)first; (void)last; (void)T; (void)verify; }
 void gpu_restore_state(Gpu *g, int layer, int snap) { (void)g; (void)layer; (void)snap; }
 void gpu_reset(Gpu *g) { (void)g; }
 void gpu_close(Gpu *g) { (void)g; }
@@ -37,3 +37,6 @@ void gpu_head_free(Gpu *g) { (void)g; }
 void gpu_df_pick(Gpu *g, int *ids) { (void)g; (void)ids; }
 void gpu_set_replay(Gpu *g, int on) { (void)g; (void)on; }
 void gpu_replay_stats(const Gpu *g, long *runs, long *replayed, long *recorded) { (void)g; *runs = *replayed = *recorded = 0; }
+int gpu_po(const Gpu *g) { (void)g; return 0; }
+void gpu_po_set(Gpu *g, int on) { (void)g; (void)on; }
+void gpu_po_sync(Gpu *g, Model *m, int wr, int T) { (void)g; (void)m; (void)wr; (void)T; }

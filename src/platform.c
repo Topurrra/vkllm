@@ -127,6 +127,40 @@ int raw_read(RawFile *f, void *buf, uint64_t off, uint32_t len) {
     return (int)got;
 }
 void raw_close(RawFile *f) { if (f->h) CloseHandle((HANDLE)f->h); f->h = NULL; }
+int kv_file_open(KVFile *f, const char *path) {   /* the spill file: CREATE_ALWAYS + DELETE_ON_CLOSE (Task 4.6.1) */
+    memset(f, 0, sizeof *f);
+    wchar_t *w = widen(path);
+    HANDLE h = CreateFileW(w, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OVERLAPPED, NULL);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    f->h = h;
+    return 0;
+}
+static int kv_file_io(KVFile *f, void *buf, uint64_t off, size_t len, int write) {
+    if (len > 0x7FFFFFFFu) return -1;   /* one OVERLAPPED call; spill pages are far smaller */
+    OVERLAPPED ov; memset(&ov, 0, sizeof ov);
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent) return -1;
+    ov.Offset = (DWORD)(off & 0xFFFFFFFFu); ov.OffsetHigh = (DWORD)(off >> 32);
+    DWORD want = (DWORD)len, got = 0;
+    BOOL ok = write ? WriteFile((HANDLE)f->h, buf, want, &got, &ov) : ReadFile((HANDLE)f->h, buf, want, &got, &ov);
+    if (!ok && GetLastError() != ERROR_IO_PENDING) { CloseHandle(ov.hEvent); return -1; }
+    if (!ok && !GetOverlappedResult((HANDLE)f->h, &ov, &got, TRUE)) { CloseHandle(ov.hEvent); return -1; }
+    CloseHandle(ov.hEvent);
+    return got == want ? 0 : -1;
+}
+int kv_file_write(KVFile *f, const void *buf, uint64_t off, size_t len) { return kv_file_io(f, (void *)buf, off, len, 1); }
+int kv_file_read(KVFile *f, void *buf, uint64_t off, size_t len) { return kv_file_io(f, buf, off, len, 0); }
+void kv_file_reset(KVFile *f) {
+    LARGE_INTEGER z; z.QuadPart = 0;
+    if (!SetFilePointerEx((HANDLE)f->h, z, NULL, FILE_BEGIN) || !SetEndOfFile((HANDLE)f->h))
+        fprintf(stderr, "warning: cannot reset the kv spill file\n");
+}
+void kv_file_close(KVFile *f) {   /* DELETE_ON_CLOSE removes the temporary file */
+    if (f->h) CloseHandle((HANDLE)f->h);
+    memset(f, 0, sizeof *f);
+}
 #else
 int map_file(const char *path, MappedFile *mf) {
     memset(mf, 0, sizeof *mf);
@@ -165,6 +199,32 @@ int raw_read(RawFile *f, void *buf, uint64_t off, uint32_t len) {
     return (int)r;
 }
 void raw_close(RawFile *f) { if (f->fd > 0) close(f->fd); f->fd = 0; }
+int kv_file_open(KVFile *f, const char *path) {   /* unlinked right away: the file dies with its descriptor (Task 4.6.1) */
+    memset(f, 0, sizeof *f);
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    unlink(path);
+    f->fd = fd;
+    return 0;
+}
+static int kv_file_io(KVFile *f, void *buf, uint64_t off, size_t len, int write) {
+    uint8_t *p = (uint8_t *)buf;
+    while (len) {
+        ssize_t n = write ? pwrite(f->fd, p, len, (off_t)off) : pread(f->fd, p, len, (off_t)off);
+        if (n <= 0) return -1;
+        p += n; off += (uint64_t)n; len -= (size_t)n;
+    }
+    return 0;
+}
+int kv_file_write(KVFile *f, const void *buf, uint64_t off, size_t len) { return kv_file_io(f, (void *)buf, off, len, 1); }
+int kv_file_read(KVFile *f, void *buf, uint64_t off, size_t len) { return kv_file_io(f, buf, off, len, 0); }
+void kv_file_reset(KVFile *f) {
+    if (ftruncate(f->fd, 0)) fprintf(stderr, "warning: cannot reset the kv spill file\n");
+}
+void kv_file_close(KVFile *f) {   /* unlink already happened at open */
+    if (f->fd > 0) close(f->fd);
+    memset(f, 0, sizeof *f);
+}
 #endif
 
 /* ------------------------------------------------------------------ memory */
@@ -187,6 +247,99 @@ void aligned_free(void *p) {
 #else
     free(p);
 #endif
+}
+
+/* ------------------------------------------------------------------ huge pages (Task 4.7.4)
+   The repack and head2 buffers are the biggest blocks the engine allocates: a 3 GB weight set in
+   4 KB pages costs ~1M TLB entries, most of them STLB misses. alloc_huge asks the OS for 2 MB
+   pages instead (Windows MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, which needs
+   SeLockMemoryPrivilege; Linux mmap + MADV_HUGEPAGE with the block trimmed to a 2 MB-aligned
+   range) and silently falls back to the 64-byte zeroed allocator when the OS refuses or the
+   block is below 4 MiB / the large-page minimum (whichever is larger). The block is zeroed and
+   at least 64-byte aligned on every path.
+   free_huge pairs p with the allocator that produced it through a small fixed registry that only
+   ever holds the huge blocks (base + length); anything else - NULL, the fallback blocks, an
+   unknown pointer - goes to aligned_free. Registry access takes a spinlock, so a pool thread may
+   allocate while the main thread frees; freeing the same pointer twice is not supported. */
+#define HUGE_SLOTS 4096
+#define HUGE_FLOOR (4u * 1024u * 1024u)
+#ifndef _WIN32
+#define THP_LEN    (2u * 1024u * 1024u)
+#endif
+typedef struct { void *base; size_t bytes; } HugeRec;   /* bytes: the length to munmap (unused on Windows) */
+static HugeRec g_huge[HUGE_SLOTS];
+static int g_huge_n;
+static atomic_t g_huge_lock;
+static void huge_lock(void) {
+#ifdef _WIN32
+    while (InterlockedCompareExchange((LONG volatile *)&g_huge_lock, 1, 0) != 0) Sleep(0);
+#else
+    while (__sync_lock_test_and_set(&g_huge_lock, 1)) { }   /* held for microseconds */
+#endif
+}
+static void huge_unlock(void) { at_store(&g_huge_lock, 0); }
+static void *huge_add(void *base, size_t bytes) {   /* registers the block; returns NULL when the registry is full */
+    void *p = NULL;
+    huge_lock();
+    if (g_huge_n < HUGE_SLOTS) { g_huge[g_huge_n].base = base; g_huge[g_huge_n].bytes = bytes; g_huge_n++; p = base; }
+    huge_unlock();
+    return p;
+}
+void *alloc_huge(size_t n) {
+#ifdef _WIN32
+    {
+        size_t lp = GetLargePageMinimum();   /* 0 when large pages are not available */
+        size_t floor = lp > HUGE_FLOOR ? lp : HUGE_FLOOR;
+        if (lp && n >= floor) {
+            size_t bytes = (n + lp - 1) - (n + lp - 1) % lp;   /* a multiple of the large-page minimum */
+            void *p = VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE);
+            if (p) {
+                if (huge_add(p, bytes)) return p;
+                VirtualFree(p, 0, MEM_RELEASE);   /* registry full: free again and stay on the fallback */
+            }
+        }
+    }
+#elif defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (n >= HUGE_FLOOR) {
+        size_t used = (n + THP_LEN - 1) - (n + THP_LEN - 1) % THP_LEN;
+        size_t bytes = used + THP_LEN;   /* up to one THP of headroom to hit a 2 MB boundary from any 4 KB base */
+        void *b = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (b != MAP_FAILED) {
+            uintptr_t u = ((uintptr_t)b + THP_LEN - 1) & ~(uintptr_t)(THP_LEN - 1);
+            size_t head = (size_t)(u - (uintptr_t)b);   /* < THP_LEN, a 4 KB multiple */
+            size_t tail = bytes - head - used;          /* 4 KB..THP_LEN: the rest is slop */
+            if (head) munmap(b, head);
+            if (tail) munmap((void *)(u + (uintptr_t)used), tail);
+            madvise((void *)u, used, MADV_HUGEPAGE);    /* advisory; the block is already 2 MB-aligned */
+            void *p = (void *)u;
+            if (huge_add(p, used)) return p;
+            munmap(p, used);   /* registry full (never in practice): stay on the fallback */
+        }
+    }
+#endif
+    return aligned_alloc64(n);   /* silent fallback: small block, no huge pages or refused */
+}
+void free_huge(void *p, size_t n) {
+    (void)n;   /* the registry records everything free_huge needs */
+    if (!p) return;
+    huge_lock();
+    for (int i = 0; i < g_huge_n; i++)
+        if (g_huge[i].base == p) {
+            void *base = g_huge[i].base;
+#ifndef _WIN32
+            size_t bytes = g_huge[i].bytes;
+#endif
+            g_huge[i] = g_huge[--g_huge_n];
+            huge_unlock();
+#ifdef _WIN32
+            VirtualFree(base, 0, MEM_RELEASE);
+#else
+            munmap(base, bytes);
+#endif
+            return;
+        }
+    huge_unlock();
+    aligned_free(p);   /* the fallback path, or (harmless) a non-huge pointer */
 }
 
 /* ------------------------------------------------------------------ time, cpu */

@@ -5,7 +5,7 @@ was converted with the default 8-bit settings.
     python tools\\requant.py qwen3.5-4b.vklm qwen3.5-4b-q4.vklm --dense q4
 
 Options (only the parts you name are changed; everything else is copied as it is):
-  --dense   q4|q8   dense weights (in a dense model like Qwen3.5-4B: nearly all of them)
+  --dense   q4|q8|q3   dense weights (in a dense model like Qwen3.5-4B: nearly all of them); q3 = the asymmetric 3-bit blocks of --experts q3, used only where the width is a multiple of 256 (else q4)
   --experts q4|q8|q3|q2|iq2_mix   the experts of a MoE model (Qwen3.5-35B-A3B, Qwen4). q3 / q2 are asymmetric 3- / 2-bit
                     blocks (3.5 / 2.5 bits per weight with 8-bit block scales, see src/kernels.h); iq2_mix = q2 for
                     gate_up, q3 for down, and the first and last 2 layers stay as they are (Q4)
@@ -37,9 +37,9 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import convert as C  # noqa: E402
 
-QNAMES = {"q4": C.T_Q4, "q8": C.T_Q8, "q3": C.T_Q3, "q2": C.T_Q2A}
+QNAMES = {"q4": C.T_Q4, "q8": C.T_Q8, "q3": C.T_Q3, "q2": C.T_Q2A, "kf4": C.T_KF4}
 EXPERT_CHOICES = list(QNAMES) + ["iq2_mix"]
-TNAMES = {C.T_F32: "f32", C.T_Q8: "q8", C.T_Q4: "q4", C.T_I64: "i64", C.T_F16: "f16", C.T_Q3: "q3", C.T_Q2A: "q2"}
+TNAMES = {C.T_F32: "f32", C.T_Q8: "q8", C.T_Q4: "q4", C.T_I64: "i64", C.T_F16: "f16", C.T_Q3: "q3", C.T_Q2A: "q2", C.T_KF4: "kf4"}
 
 
 def dequant(raw, qtype, cols):
@@ -53,6 +53,9 @@ def dequant(raw, qtype, cols):
     q = a[:, nb * 2:]
     if qtype == C.T_Q8:
         v = q.view(np.int8).reshape(-1, nb, C.QB).astype(np.float32)
+    elif qtype == C.T_KF4:
+        p = q.reshape(-1, nb, C.QB // 2)
+        v = np.array(C.KF4_VALUES, np.float32)[np.concatenate([(p & 0xF), (p >> 4)], axis=-1)]
     else:
         p = q.reshape(-1, nb, C.QB // 2)
         v = np.concatenate([(p & 0xF), (p >> 4)], axis=-1).astype(np.float32) - 8.0
@@ -199,7 +202,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("src", help="existing .vklm file")
     ap.add_argument("dst", help="new .vklm file")
-    ap.add_argument("--dense", choices=("q4", "q8"))
+    ap.add_argument("--dense", choices=("q4", "q8", "q3"))
     ap.add_argument("--experts", choices=EXPERT_CHOICES)
     ap.add_argument("--imatrix", help="expert input importance file (vkllm --imatrix-out)")
     ap.add_argument("--engram", choices=("q4", "q8"))
@@ -253,22 +256,26 @@ def main():
         lora = {n: v for n, v in lora.items() if n in by}
         print("LoRA: %d adapter modules match tensors of %s; they are merged, all other tensors are copied" % (len(lora), os.path.basename(args.src)), flush=True)
 
-    def new_type(name, qt):
+    def new_type(name, qt, cols=None):
         cat = category(name)
-        if iq2 and cat == "experts" and qt in (C.T_Q8, C.T_Q4):
+        if iq2 and cat == "experts" and qt in (C.T_Q8, C.T_Q4, C.T_KF4):
             if not name.startswith("layers."):
                 return qt                                   # the MTP layer keeps its precision
             l = int(name.split(".")[1])
             if l < 2 or l >= NL - 2:
                 return qt                                   # first and last 2 layers keep their precision
             return C.T_Q2A if "gate_up" in name else C.T_Q3
-        return target[cat] if cat in target and qt in (C.T_Q8, C.T_Q4) else qt
+        nt = target[cat] if cat in target and qt in (C.T_Q8, C.T_Q4, C.T_KF4, C.T_Q3) else qt
+        if nt == C.T_Q3 and cat == "dense" and cols is not None and cols % 256:   # q3 needs whole groups of 8 blocks (256 weights)
+            print("note: %s is %d wide (not a multiple of 256), stored as q4 instead of q3" % (name, cols), flush=True)
+            nt = C.T_Q4
+        return nt
 
     def new_size(name, qt, shape, nb):
-        nt = new_type(name, qt)
+        cols = shape[-1]
+        nt = new_type(name, qt, cols)
         if nt == qt:
             return nb
-        cols = shape[-1]
         return nb // C.row_bytes(qt, cols) * C.row_bytes(nt, cols)
 
     eng = [e for e in entries if category(e[0]) == "engram"]
@@ -276,8 +283,8 @@ def main():
     total = sum(e[4] for e in entries)
     done = 0
     for name, qt, shape, off, nb in entries:
-        nt = new_type(name, qt)
         cols = shape[-1]
+        nt = new_type(name, qt, cols)
         is_eng = category(name) == "engram"
         if not is_eng:   # tensors are written one after another, 64-byte aligned
             w.end = (w.end + 63) // 64 * 64
@@ -291,20 +298,21 @@ def main():
         pos = start
         merged = name in lora
         if merged:   # W + alpha/r * B A on the dequantized weight, encoded at the file's (or the requested) precision
-            if nt not in (C.T_Q8, C.T_Q4, C.T_F32, C.T_F16):
+            if nt not in (C.T_Q8, C.T_Q4, C.T_Q3, C.T_F32, C.T_F16):
                 sys.exit("error: %s: cannot merge a LoRA into a tensor of this type" % name)
             out = C.encode(read_tensor(f, (name, qt, shape, off, nb), lora), nt)
             w.f.seek(pos); w.f.write(out); pos += len(out)
             step = rows + 1
-        if nt in (C.T_Q3, C.T_Q2A):
-            if cols % 256 or len(shape) < 3:
+        expert_asym = nt in (C.T_Q3, C.T_Q2A) and category(name) == "experts"
+        if expert_asym:
+            if cols % 256:
                 sys.exit("%s: Q3/Q2 need experts with a width that is a multiple of 256" % name)
             raw = f.read(nb)
             out = quant_experts(raw, qt, cols, shape[0], nt, name, imat)
             w.f.seek(pos); w.f.write(out); pos += len(out)
             step = rows + 1   # nothing left for the loop below
-        for r in range(0, rows, step if nt not in (C.T_Q3, C.T_Q2A) else rows + 1):
-            if nt in (C.T_Q3, C.T_Q2A) or merged:
+        for r in range(0, rows, step if not expert_asym else rows + 1):
+            if expert_asym or merged:
                 break
             raw = f.read(min(step, rows - r) * rb_in)
             out = raw if nt == qt else C.encode(dequant(raw, qt, cols), nt)

@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Task 4.6.3 (gpu_vk.c): the chosen GPU's vendor / driver / subgroup-size line. Prints nothing
+   when the hardware was pretended (VKLLM_AUTO_HW / VKLLM_AUTO_FAKE) or no GPU was found. */
+extern void gpu_print_caps(FILE *f);
+
 #define GIB 1073741824.0
 static double gib(uint64_t b) { return (double)b / GIB; }
 
@@ -76,6 +80,7 @@ void hw_print(const Hardware *h, FILE *f) {
     fprintf(f, "%s", h->gpu.coop ? ", tensor cores" : "");
     if (h->gpu.count > 1) fprintf(f, "  [%d GPUs: --list-gpus, gpu_device]", h->gpu.count);
     fprintf(f, "\n");
+    if (!h->fake && !getenv("VKLLM_AUTO_HW")) gpu_print_caps(f);   /* Task 4.6.3: vendor, driver and subgroup size */
 }
 
 /* ---- GPU self-test. Decode speed is how fast the weights are read, so: does the GPU's one-token q4 matrix-vector kernel (the one
@@ -314,6 +319,12 @@ void auto_plan(const Hardware *h, const ModelFileInfo *fi0, const char *model_pa
         snprintf(why, sizeof why, "RAM is short: the built-in GPU's %.1f GB weight copy (shared RAM) would not fit", m.copy);
         addi(p, "gpu_layers", 0, why);
     }
+    /* With the layers staying on the CPU (gpu_layers = 0 above), the built-in GPU's compute units can still prefill: prompt
+       chunks (16+ tokens) are compute-bound on the CPU, while decode is RAM-bound and stays there (gpu_prefill_only). */
+    if (igpu && !m.gpu_on && !shed_gpu && !h->gpu.coop)
+        addb(p, "gpu_prefill_only", 1, "prompt chunks are compute-bound on the CPU; the built-in GPU prefills them, decode stays on the CPU");
+    else if (igpu && m.gpu_on)
+        addb(p, "gpu_prefill_only", 0, "every layer already runs on the built-in GPU (gpu_layers = -1)");
     if (h->st.ran) note(p, "self-test: GPU %.1f GB/s, CPU %.1f GB/s -> %s (%.0f ms%s)", h->st.gpu_gbs, h->st.cpu_gbs, st_ratio > ST_WIN ? "GPU" : "CPU", h->st.ms,
                         st_decides ? "" : "; shown only, this GPU's plan does not use it");
     else if (h->st.err[0]) note(p, "self-test could not run (%s): the guess stays", h->st.err);
@@ -336,9 +347,17 @@ void auto_plan(const Hardware *h, const ModelFileInfo *fi0, const char *model_pa
     if (m.preload) {
         snprintf(why, sizeof why, "the %.1f GB of weights fit in RAM with the rest (see the memory line): read them at start", m.W);
         addb(p, "preload", 1, why);
-    } else if (shed_pre) {
-        snprintf(why, sizeof why, "the %.1f GB of weights do not fit in the %.1f GB of RAM left after the OS: read on demand (memory-mapped)", m.W, room);
-        addb(p, "preload", 0, why);
+    } else if (shed_pre) {   /* the RAM tier: preload what fits instead of leaving everything to the page cache */
+        double wspace = room - ((m.eng ? m.E : 0) + (m.gpu_on ? m.copy : 0) + kv_gb(&m));
+        if (fi && wspace >= gib(fi->dense_bytes)) {
+            snprintf(why, sizeof why, "RAM is short: preload what fits (ram_budget %.1f GB): the dense weights and a tier of experts in RAM, the rest of the experts read from the SSD on demand", wspace);
+            addb(p, "preload", 1, why);
+            char b[64]; snprintf(b, sizeof b, "%.1f", wspace);
+            add(p, "ram_budget", b, 0, why);
+        } else {
+            snprintf(why, sizeof why, "the %.1f GB of weights do not fit in the %.1f GB of RAM left after the OS: read on demand (memory-mapped)", m.W, room);
+            addb(p, "preload", 0, why);
+        }
     }
     if (m.eng) {
         snprintf(why, sizeof why, "enough RAM to keep the %.0f GB Engram table in the OS file cache", m.E);

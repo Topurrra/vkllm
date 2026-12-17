@@ -301,14 +301,14 @@ Converter options (precision vs. size):
 |---|---|---|---|
 | `--experts` | the experts in MoE models (most of the model) | `q4`, `q8`, `f32` | `q4` |
 | `--engram` | Qwen4's 20B n-gram table (stays on the SSD) | `q4` (11.5 GB), `q8` (21.8 GB), `f32` | `q4` |
-| `--dense` | everything else (in dense models: nearly all weights) | `q8`, `q4`, `f32` | `q8` |
+| `--dense` | everything else (in dense models: nearly all weights); `q3` needs a 256-multiple width | `q8`, `q4`, `q3`, `kf4`, `f32` | `q8` |
 | `--vision` | the picture encoder | `f16`, `q8`, `f32` | `f16` |
 | `--no-vision`, `--no-mtp` | leave out the picture encoder / draft layer (smaller file) | | |
 
 To change the precision of a model file you already have, use `tools\requant.py` (see "Making it faster").
 
 With plenty of RAM, `--experts q8` gives more accurate output for MoE models: per-weight error falls from about 9% to
-0.6%. For a dense model that's too big, `--dense q4` almost halves the file at some loss of quality.
+0.6%. For a dense model that's too big, `--dense q4` almost halves the file at some loss of quality, and `--dense q3` shaves off another ~25% of the parts it can (see [Quantization formats](#quantization-formats)).
 
 ---
 
@@ -329,7 +329,7 @@ can either read less per word or read faster:
    ```bat
    python tools\requant.py qwen3.5-4b.vklm qwen3.5-4b-q4.vklm --dense q4
    ```
-   For MoE models use `--experts q4`; the default conversion already does that.
+   `--dense q3` (convert or requant) is ~25% smaller still: asymmetric 3-bit weights; tensors whose width is not a multiple of 256 keep q4 by themselves. For MoE models use `--experts q4`; the default conversion already does that.
 3. **Dual-channel RAM.** Task Manager → Performance → Memory → "Slots used". "1 of 2" means one stick, and a second
    matching stick roughly doubles the reading speed.
 4. **Plugged in, with the Windows power mode set to "Best performance".** Laptops slow down RAM and CPU on battery.
@@ -653,6 +653,20 @@ Measured on Qwen3.5-4B, 4-bit, on a 4-core CPU (words/s; `--temp 0`, 300 words):
 
 On the 0.8B model: 39 → 45 words/s. Try `draft_tokens = 1, 2, 3` on your computer and keep the fastest
 (`--profile` shows the speed and how many guesses were right).
+
+### Quantization formats
+
+`--dense q4|q3|kf4|q8|f32` and `--experts q4|q8` (`tools/requant.py` takes the same names): `q3` is asymmetric 3-bit (3.5 bits per weight: one 4-bit code q per 32-weight block, 8-bit block scales and minimums with two fp16 per-row scales, value = dsc*sc8*q - dmn*mn8), so a dense model is ~25% smaller than `q4` and decodes at a similar speed. The kernels decode whole groups of 8 blocks (256 weights), so `--dense q3` stores a tensor as q3 only where its width is a multiple of 256 and quietly keeps q4 elsewhere. `kf4` is the 16-level non-uniform **KF4** grid (QEngine's levels, mirrored, fp16(8 x m)/8 of magnitudes 0.046, 0.1396, 0.2374, 0.3423, 0.458, 0.5914, 0.7577, 1.0) at the same 0.5 bytes per weight as q4, with denser levels near zero. The CPU (scalar reference and AVX2) decodes it; the Vulkan shaders do not carry the grid yet, so `kf4` weights run on the CPU (`gup` fallback) until `gpu_shaders.h` is rebuilt with a glslangValidator build.
+
+### Faster writing with a SoloSpec adapter (two-pass LoRA speculation)
+
+A **SoloSpec adapter** drafts with the model's own weights plus a small LoRA applied on the fly, and the frozen model verifies the guessed block in one batched forward: whatever the adapter proposed wrong is undone, so the greedy output is exactly the model's own (and sampled probabilities stay the model's too). Make the sidecar once:
+
+\`\`\`
+python tools\convert.py --hf-dir C:\\models\\Qwen3.5-4B --solospec-adapter C:\\models\\qwen38-solospec qwen3.5-4b.vklm
+\`\`\`
+
+then set `solospec = qwen3.5-4b.solospec` (the sidecar name is the output name with `.vklm` replaced by `.solospec`). `draft_tokens` is how many words it guesses ahead (the CPU runs the adapter pass; the record state is snapshotted per step, so it is not yet worth it on models whose answers already draft). The sidecar layout (magic `SLSPEC1`, flags, rank / alpha, a 16-value model fingerprint, the target module map as in the .vklm directory, then A / B per module as f16 - `--solospec-q8` stores the A matrices as q8 - and optionally the raw `litetree/` head) is documented in the comment at the top of the writer in `tools/convert.py`; the engine refuses a sidecar whose fingerprint does not match the loaded model.
 
 ### Faster writing with a DFlash draft
 
@@ -1792,3 +1806,13 @@ bin/                    prebuilt Windows programs (x64 and ARM64)
 SUPPORTED_MODELS.md     up-to-date model support matrix
 docs/SETTINGS.md        every setting, command-line option and environment variable
 ```
+
+---
+
+## v1.8.0 Tools & Memory Options
+
+- **Theoretical ceilings (`tools/ceiling.py`):** Reads a `.vklm` header without loading weights and prints single-stream decode, MoE-offload, and prefill ceilings with their formulas:
+  `python tools\ceiling.py model.vklm --bw 32 --tflops 15 --ctx 4096 16384`
+- **Zero-GPU X-Ray (`tools/xray.py`) & 16-format GGUF (`tools/gguf_read.py`):** Inspect `.vklm` or `.gguf` tensor shapes/types/footprint, or diff quantization drift against a BF16/Q8 reference without a GPU.
+- **CPU `repack` & huge pages:** `repack = on` pre-interleaves dense `Q4`/`KF4`/`Q8` weights into contiguous 4-row cells at load time (using huge pages when available) so `dot_rows4` streams one sequential pointer per core.
+- **PocketKV (`kv_sparse_pages`, `kv_ssd`):** `kv_sparse_pages = N` attends to sink + recent window + top-N Quest pages at decode; `kv_ssd = DIR` spills cold KV pages to a temp SSD file via async `OVERLAPPED` / `pread`.

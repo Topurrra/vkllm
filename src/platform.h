@@ -25,9 +25,28 @@ int  raw_open(RawFile *f, const char *path_utf8, int want_direct);
 int  raw_read(RawFile *f, void *buf, uint64_t off, uint32_t len);
 void raw_close(RawFile *f);
 
+/* A temporary spill file for paged key/value caches (kv_ssd, Task 4.6.1): writes and reads carry an
+   explicit offset (Windows OVERLAPPED WriteFile/ReadFile; POSIX pwrite/pread). The file is created
+   empty and is removed when it is closed. */
+typedef struct { void *h; int fd; } KVFile;
+int  kv_file_open(KVFile *f, const char *path_utf8);
+int  kv_file_write(KVFile *f, const void *buf, uint64_t off, size_t len);
+int  kv_file_read(KVFile *f, void *buf, uint64_t off, size_t len);
+void kv_file_reset(KVFile *f);   /* empty the file again (conversation reset) */
+void kv_file_close(KVFile *f);   /* close and remove the temporary file */
+
 void *aligned_alloc64(size_t n);   /* 64-byte aligned, zeroed */
 void *aligned_alloc4k(size_t n);   /* 4096-byte aligned */
 void  aligned_free(void *p);
+
+/* Task 4.7.4: allocation that prefers 2 MB large/huge pages for the biggest buffers (the repack
+   and head2 tables), so they cost a few hundred TLB entries instead of hundreds of thousands.
+   Zeroed and at least 64-byte aligned on every path. Falls back silently to aligned_alloc64
+   for small blocks or when the OS refuses (Windows MEM_LARGE_PAGES needs SeLockMemoryPrivilege;
+   Linux THP is best effort), so it either succeeds or exits like aligned_alloc64. free_huge must
+   pair with alloc_huge (accepts NULL; n is the size passed to alloc_huge). */
+void *alloc_huge(size_t n);
+void  free_huge(void *p, size_t n);
 
 double now_sec(void);
 int    cpu_count(void);            /* physical cores if known, else logical */

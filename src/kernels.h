@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-enum { WT_F32 = 0, WT_Q8 = 1, WT_Q4 = 2, WT_I64 = 3, WT_F16 = 4, WT_Q2 = 5, WT_Q3 = 6, WT_Q2A = 7, WT_IQ4NL = 8 };   /* F16: vision encoder; Q2: quick word scores; Q3, Q2A: routed experts */
+enum { WT_F32 = 0, WT_Q8 = 1, WT_Q4 = 2, WT_I64 = 3, WT_F16 = 4, WT_Q2 = 5, WT_Q3 = 6, WT_Q2A = 7, WT_IQ4NL = 8, WT_KF4 = 9 };   /* F16: vision encoder; Q2: quick word scores; Q3, Q2A: routed experts; KF4: the 16-level non-uniform grid (Q4 layout) */
 #define QBLOCK 32   /* weights share one scale per 32 values */
 
 /* A weight matrix. Quantized rows are stored as [scales (f16, one per 32)] [packed values].
@@ -64,6 +64,9 @@ void quantize_row_q2(const float *x, int n, uint8_t *out);
 /* Rough scores for the two-step word scoring: res[t] = dot(Q2 row, x_t) for nt (1..8)
    activation rows quantized as for dot_rows (row t at xq + t*cols, xd + t*XD_ROW(nb)). */
 void q2_dot(const uint8_t *row, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res);
+/* like q2_dot for 4 contiguous rows (row + i*row_bytes for i = 0..3): res[i * nt + t] = dot(Q2 row i, x_t);
+   the row bytes are the WT_Q2 layout q2_dot reads (scales, then the 2-bit stream) */
+void q2_dot4(const uint8_t *row, size_t row_bytes, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res);
 /* Input skipping (column pass): W holds one row per input of a layer (the layer's weights
    stored column by column). For t < nt: y[t*ys + o] += sum over i < n of
    c[t*cs + i] * (row idx[i] of W)[o], for the outputs o of blocks b0..b1-1 (32 each).
@@ -72,6 +75,11 @@ void cols_accum(const QMat *W, const int *idx, int n, const float *c, int cs, in
 /* out[t] = dot(W row r, x_t) for nt (1..4) activation rows */
 void dot_rows(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
               const int8_t *xq, const float *xd, int x_cols, float *res);
+/* out[i * nt + t] = dot(W row r+i, x_t) for i = 0..3, nt (1..4) activation rows;
+   requires r + 4 <= W->rows. x86: Q8 / Q4 / IQ4_NL / KF4 rows via the 4-row kernel;
+   other types and other CPUs fall back to dot_rows one row at a time. */
+void dot_rows4(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
+               const int8_t *xq, const float *xd, int x_cols, float *res);
 /* unpack one row of W into floats */
 void dequant_row(const QMat *W, int64_t r, float *out);
 /* test hook: the plain C row kernel for Q3 / Q2A (type WT_Q3 / WT_Q2A) */
@@ -93,6 +101,16 @@ float sum_sq(const float *x, int n);
    S = decay*S;  delta = beta*(v - S^T k);  S += k delta^T;  out = S^T q */
 void gated_delta_step(float *S, const float *q, const float *k, const float *v,
                       float decay, float beta, float *out, int dk, int dv);
+/* Task 4.7.2: one fused DeltaNet state step for the 128x128 heads (dk = dv = 128):
+   sk_j = sum_i S[i*dv+j] k[i];  S[i*dv+j] = g S[i*dv+j] + k[i] beta (v[j] - g sk_j);
+   out[j] = sum_i q[i] S[i*dv+j]  - the g scaling is folded into the delta and the update
+   (algebraically: S = g S, S += k (x) beta (v - sk), out = S^T q). x86: one AVX2 FMA reduction
+   pass over S plus two 64-column update sweeps; the per-column accumulation is i-ascending like
+   the scalar loop, FMA replaces the two-round mul+add, so the result is bit-identical to
+   gated_delta_step's vector path and within ~1 ulp of its scalar loop. Other shapes and other
+   CPUs route to gated_delta_step. */
+void deltanet_step_f32(float *S, int dk, int dv, float g, float beta,
+                       const float *k, const float *v, const float *q, float *out);
 
 /* attention helpers on fp16 caches */
 float dot_f32_f16(const float *a, const uint16_t *b, int n);

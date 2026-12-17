@@ -31,12 +31,12 @@
 
 /* ================================================================ settings */
 typedef struct {
-    char model[1024], system[4096], effort[16], prompt_file[1024], tools[1024], tool_approval[16], tool_log[1024], draft_model[1024];
-    char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16];
-    int threads, context, batch, max_tokens, top_k, preload, engram_cache, quiet, profile, fast_scores;
+    char model[1024], system[4096], effort[16], prompt_file[1024], tools[1024], tool_approval[16], tool_log[1024], draft_model[1024], solospec[1024];
+    char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16], kv_ssd[1024];
+    int threads, context, batch, max_tokens, top_k, preload, repack, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache;
-    int mtp, draft_tokens, draft_words, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, moe_prefill_gpu, moe_prefill_min, prompt_refill, kv_initial, vision, image_max_pixels, dflash_block;
-    double temperature, top_p, presence_penalty, skip_inputs, control_vector_scale;
+    int mtp, mtp_adapt, draft_tokens, draft_words, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, gpu_prefill_only, moe_prefill_gpu, moe_prefill_min, prompt_refill, kv_initial, kv_sparse_pages, vision, image_max_pixels, dflash_block, dflash_adapt, loop_guard, ink_passes, max_slots, prefix_cache;
+    double temperature, top_p, presence_penalty, skip_inputs, control_vector_scale, ram_budget;
     long long seed;
 } Settings;
 
@@ -60,17 +60,28 @@ static const Opt OPTS[] = {
     {"threads", S_INT(threads), "CPU threads (0 = all physical cores)"},
     {"batch", S_INT(batch), "prompt tokens processed together"},
     {"preload", S_BOOL(preload), "load all weights into RAM at start"},
+    {"ram_budget", S_DBL(ram_budget), "host RAM the weights may preload into, GB (0 = auto: the physical RAM minus OS/desktop headroom); with preload on, dense weights and as many routed experts as this holds are preloaded, the rest stay disk-backed and are read on demand"},
+    {"repack", S_BOOL(repack), "at load time copy the dense weights into RAM pre-transposed into the 4-row CPU kernel's order (faster writing, +RAM; x86 only)"},
     {"engram_cache", S_BOOL(engram_cache), "read the Engram table through the OS file cache"},
     {"kv_type", S_STR(kv_type), "key/value cache of the attention layers: auto (the most precise that fits: f16, then q8, then q4), f16, q8 (half the size), q4 (a third)"},
+    {"kv_sparse_pages", S_INT(kv_sparse_pages), "Quest sparse attention while writing: decode attends to the first 64 tokens, the last 64 and the top kv_sparse_pages 16-token pages between them (0 = full attention, unchanged)"},
+    {"kv_ssd", S_STR(kv_ssd), "temporary file the coldest 16-token key/value pages spill to (empty = the whole cache in RAM); pages the attention touches are read back on demand"},
     {"mtp", S_BOOL(mtp), "faster writing with the built-in draft layer (MTP)"},
     {"draft_tokens", S_INT(draft_tokens), "tokens the draft layer guesses ahead (1-4)"},
+    {"mtp_adapt", S_BOOL(mtp_adapt), "with the draft layer (MTP): grow/shrink the guess-ahead depth with the recent acceptance rate (1..draft_tokens; off = keep the depth fixed)"},
     {"copy_ahead", S_BOOL(copy_ahead), "when the answer repeats earlier text, guess several words ahead by copying it (with mtp or a DFlash draft)"},
     {"copy_max", S_INT(copy_max), "with a DFlash draft: the most words copy_ahead guesses in one step (up to 16; the length used doubles after a copy is accepted whole and halves after one that is not)"},
     {"copy_strong", S_INT(copy_strong), "with a DFlash draft: after a copy was accepted whole, a copy that matches at least this many earlier words is guessed even when the draft disagrees, and when it is longer the draft forward is skipped (-1 = never)"},
     {"draft_words", S_INT(draft_words), "the draft layer guesses among this many common words (+ rarer ones already in the chat); 0 = all"},
     {"draft_model", S_STR(draft_model), "a draft model: a DFlash file (convert.py --draft-model), or a small .vklm model of the same family and tokenizer (a plain-attention one: Llama-style, MiniCPM5-1B) that guesses ahead for the main model; replaces MTP drafting"},
+    {"solospec", S_STR(solospec), "SoloSpec draft sidecar (tools/convert.py --solospec-adapter): the base model's own dense layers plus this LoRA drafts draft_tokens words ahead, then the frozen model verifies the guesses in one batch; greedy output identical, faster writing on dense models"},
     {"draft_gpu_layers", S_INT(draft_gpu_layers), "a DFlash draft: 0 = on the CPU, -1 = in GPU memory if it fits after the model's layers, 1 = in GPU memory before them. A .vklm draft model: layers on the GPU (0 = none, -1 = as many as fit); draft_tokens is how many words it guesses ahead"},
     {"dflash_block", S_INT(dflash_block), "tokens a DFlash block checks at once (2-16; 0 = 4, a good CPU default)"},
+    {"dflash_adapt", S_BOOL(dflash_adapt), "with a DFlash draft: grow/shrink the tried block with the recent acceptance rate (2..dflash_block; off = keep the block fixed)"},
+    {"loop_guard", S_BOOL(loop_guard), "while the model thinks: when it repeats the same short n-gram many times, end the thinking and force the answer (models with a thinking block in their chat format)"},
+    {"ink_passes", S_INT(ink_passes), "Inkling-2: run the loop core this many times (0 = the model file's own value; Inkblot-2-mini style models run 4)"},
+    {"max_slots", S_INT(max_slots), "server: independent conversations kept as snapshots, restored per request (1 = one conversation, the old behavior; larger: least recently used reused)"},
+    {"prefix_cache", S_BOOL(prefix_cache), "server: reuse the token prefix a request shares with an earlier conversation (system prompt, tool descriptions, turns) instead of prefilling it again; off = prefills the whole prompt every time"},
     {"skip_inputs", S_DBL(skip_inputs), "while writing, skip the weights of near-zero inputs (0 = off, up to 0.5; needs a model made with requant.py --columns)"},
     {"fast_scores", S_BOOL(fast_scores), "two-step word scoring: a quick rough pass picks the likely words (faster, same answers)"},
     {"gpu_layers", S_INT(gpu_layers), "layers to run on the GPU (0 = none, -1 = as many as fit; default -1)"},
@@ -79,6 +90,7 @@ static const Opt OPTS[] = {
     {"gpu_expert_cache", S_INT(gpu_expert_cache), "MoE models: MB of GPU memory for the most used experts of all layers (-1 = automatic, 0 = off)"},
     {"gpu_head", S_INT(gpu_head), "the output layer (word scores) and choosing the next word on the GPU: -1 = when all layers are on the GPU and it fits in the memory left over (it never takes memory from layers or the expert cache), 0 = on the CPU"},
     {"gpu_replay", S_INT(gpu_replay), "record a decode step on the GPU once and submit it again for the next tokens, so the CPU does not rebuild thousands of GPU commands per word (0 = rebuild every step)"},
+    {"gpu_prefill_only", S_BOOL(gpu_prefill_only), "run prompt chunks (16+ tokens; not DFlash verify batches) on the GPU while decode stays on the CPU: for built-in GPUs that share the RAM (e.g. Intel UHD), where prefill is compute-bound and decode is RAM-bound. Needs every layer to fit on the GPU and a model without the sparse indexer; the key/value cache runs f16 on both sides. off = route by gpu_layers as before"},
     {"gpu_sample", S_INT(gpu_sample), "with the output head on the GPU: temperature, top_p and the draw there too, so only the word comes back (0 = on the CPU)"},
     {"moe_prefill_gpu", S_INT(moe_prefill_gpu), "MoE models on the GPU: run a prompt's experts on the GPU, grouped by expert (those not in the hot-expert cache are copied in for it); 0 = on the CPU as while answering"},
     {"moe_prefill_min", S_INT(moe_prefill_min), "MoE grouped prefill: an expert the hot-expert cache lacks is copied to the GPU when at least this many tokens of a prompt chunk chose it, otherwise the CPU runs it (-1 = tune it from timings: can be faster, but the same prompt can then give a different answer each run)"},
@@ -108,9 +120,9 @@ static void defaults(Settings *s) {
     strcpy(s->effort, "auto"); strcpy(s->kv_type, "auto");
     s->context = 16384; s->batch = 128; s->max_tokens = 8192; s->top_k = 20;
     s->temperature = 1.0; s->top_p = 0.95; s->presence_penalty = 1.5;
-    s->mtp = 1; s->draft_tokens = 2; s->draft_words = 98304; s->copy_ahead = 1; s->copy_max = 16; s->copy_strong = 8; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
-    s->gpu_device = -1; s->gpu_layers = -1;   /* the GPU by default (5-9x faster prompts on an RTX 4060); no usable GPU: the CPU, with one line saying so */ s->gpu_experts = -1; s->gpu_expert_cache = -1; s->gpu_head = -1; s->gpu_sample = 1; s->gpu_replay = 1;
-    s->moe_prefill_gpu = 1; s->moe_prefill_min = 32; s->prompt_refill = 1; s->kv_initial = 8192;
+    s->mtp = 1; s->mtp_adapt = 0; s->draft_tokens = 2; s->draft_words = 98304; s->copy_ahead = 1; s->copy_max = 16; s->copy_strong = 8; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
+    s->gpu_device = -1; s->gpu_layers = -1;   /* the GPU by default (5-9x faster prompts on an RTX 4060); no usable GPU: the CPU, with one line saying so */ s->gpu_experts = -1; s->gpu_expert_cache = -1; s->gpu_head = -1; s->gpu_sample = 1; s->gpu_replay = 1; s->gpu_prefill_only = 0;
+    s->moe_prefill_gpu = 1; s->moe_prefill_min = 32; s->prompt_refill = 1; s->kv_initial = 8192; s->loop_guard = 1; s->max_slots = 1; s->prefix_cache = 1;
     s->control_vector_scale = 1.0; strcpy(s->control_vector_mode, "project");
     strcpy(s->tool_approval, "ask");
     s->tool_max_calls = 10; s->tool_result_max = 6000; s->tool_timeout = 120; s->tool_filter = 1; s->tool_cache = 1;
@@ -211,11 +223,12 @@ static void usage(void) {
         "  --no-mtp        turn off the fast-writing draft layer (same as --mtp off)\n"
         "  --gpu N         run N layers on the GPU (-1 = as many as fit, the default; 0 = CPU only; setting: gpu_layers)\n"
         "  --list-gpus     show the GPUs the program can use\n"
+        "  --gpu-info      show the GPUs with vendor, driver and subgroup size (the --list-gpus list)\n"
         "  --gpu-check     compare GPU results with the CPU\n"
         "  --serve [HOST:PORT]  local HTTP server (OpenAI /v1/chat/completions, Anthropic /v1/messages, JEV /v1/decide); default 127.0.0.1:8080\n"
         "  --port N / --host ADDR   same as --serve with the port / address\n"
-        "  --auto          look at this PC (CPU, RAM, GPU) and set preload, engram_cache, gpu_layers, gpu_experts, gpu_expert_cache, mtp,\n"
-        "                  draft_model, draft_tokens, kv_type, context to suit it and the model (settings you give yourself win).\n"
+        "  --auto          look at this PC (CPU, RAM, GPU) and set preload, engram_cache, gpu_layers, gpu_experts, gpu_expert_cache, gpu_prefill_only,\n"
+        "                  mtp, draft_model, draft_tokens, kv_type, context to suit it and the model (settings you give yourself win).\n"
         "                  Without a model: print advice and exit\n"
         "  --auto-write [FILE]  write those settings into vkllm.ini (or FILE), keeping the rest of the file, and exit\n"
         "  --dry-run       with --auto: print the settings and why, then exit (nothing is run or written)\n"
@@ -728,6 +741,87 @@ static void emit_token(const Tokenizer *tok, int id, int *thinking) {
     if (g_hook) g_hook->tok(g_hook->u, id); else show_token(tok, id, thinking);
 }
 
+/* ---- thinking loop guard (loop_guard) ---- */
+/* When the reasoning part falls into a degenerate loop - the same short n-gram (token cycle)
+   repeated many times in a row - end the thinking and force the answer, instead of repeating
+   to the length limit. Same idea as QEngine's CycleGuard: narrow cycles only (each cycle token
+   holds at least one letter, the cycle's text holds at least two), 8 copies in a row for a
+   one-token cycle, 4 for cycles of 2..8 tokens, and a run the prompt itself holds as many
+   copies of is treated as the model quoting the request. Fed only the tokens of the thinking
+   part. */
+#define THINK_CYCLE_MAX   8                        /* longest cycle checked, in tokens */
+#define THINK_RUN_WIN     (THINK_CYCLE_MAX * 4)    /* newest reasoning tokens kept */
+#define THINK_RUN_REPS1   8                        /* copies in a row that make a loop of one token */
+#define THINK_RUN_REPS    4                        /* copies in a row that make a loop of 2..8 tokens */
+#define THINK_RUN_LETTERS 2                        /* letters the cycle's text must hold */
+typedef struct { int win[THINK_RUN_WIN]; int n; } ThinkGuard;
+static void think_feed(ThinkGuard *g, int id) {
+    if (g->n == THINK_RUN_WIN) { memmove(g->win, g->win + 1, (THINK_RUN_WIN - 1) * sizeof(int)); g->n--; }
+    g->win[g->n++] = id;
+}
+/* letters a token's text holds: ASCII letters plus every non-ASCII (multi-byte) character */
+static int token_letters(const Tokenizer *tok, int id) {
+    int len, l = 0; const uint8_t *b = tok_bytes(tok, id, &len);
+    for (int i = 0; i < len; i++) { uint8_t c = b[i]; if (c >= 0xC0) l++; else if (isalpha(c)) l++; }
+    return l;
+}
+/* the run's copies also stand in the prompt in a row: the model is quoting the request */
+static int prompt_echoes(const Toks *prompt, const int *cycle, int p, int rep) {
+    int best = 0, run = 0, i = 0;
+    while (i + p <= prompt->n) {
+        if (!memcmp(prompt->v + i, cycle, (size_t)p * sizeof(int))) { run++; i += p; if (run > best) best = run; }
+        else { run = 0; i++; }
+    }
+    return best >= rep;
+}
+/* the cycle length that just formed at the end of the window and its copies in a row; 0 = none */
+static int think_loop(const Tokenizer *tok, const Toks *prompt, const ThinkGuard *g, int *copies) {
+    int n = g->n;
+    for (int p = 1; p <= THINK_CYCLE_MAX; p++) {
+        int rep = p == 1 ? THINK_RUN_REPS1 : THINK_RUN_REPS, need = rep * p;
+        if (n < need || g->win[n - 1] != g->win[n - 1 - p]) continue;
+        int cyc[THINK_CYCLE_MAX], ok = 1, letters = 0;
+        for (int i = 0; i < p; i++) cyc[i] = g->win[n - p + i];
+        for (int i = n - need + p; i < n && ok; i++) if (g->win[i] != g->win[i - p]) ok = 0;
+        if (!ok) continue;
+        for (int i = 0; i < p; i++) {
+            int l = token_letters(tok, cyc[i]);
+            if (l < 1) { ok = 0; break; }
+            letters += l;
+        }
+        if (!ok || letters < THINK_RUN_LETTERS) continue;
+        if (prompt_echoes(prompt, cyc, p, rep)) continue;
+        *copies = rep;
+        return p;
+    }
+    return 0;
+}
+/* mirrors what the emitted tags do to the thinking state (the console's show_token and the
+   server's stream switching track the same SP.think / SP.think_end tokens) */
+static void think_tag(ThinkGuard *g, int *td, int id) {
+    if (id == SP.think) { if (g_think_unset && !*td) { *td = 1; g->n = 0; } return; }
+    if (id == SP.think_end && *td) { *td = 0; g->n = 0; }
+}
+
+/* ---- adaptive DFlash draft length (dflash_adapt) ---- */
+/* The draft/accept steps report how many guesses were right; grow the number of tried tokens
+   when whole recent blocks verify, shrink it when they do not, always within
+   DFLASH_ADAPT_MIN..adapt_kmax (never above the block the draft model supports). The target
+   model checks every guess either way, so the answer text does not depend on the length. */
+#define DFLASH_ADAPT_MIN      2        /* fewest drafted tokens when adapting */
+#define DFLASH_ADAPT_GOOD     0.70     /* this share of the block right counts towards a longer one */
+#define DFLASH_ADAPT_BAD      0.45     /* this share of the block right counts towards a shorter one */
+#define DFLASH_ADAPT_STEPS    3        /* consecutive good / bad verification steps to move the length */
+
+/* ---- adaptive MTP draft depth (mtp_adapt) ---- */
+/* Acceptance at or above 70% (code, quotes, predictable turns) is worth guessing further
+   ahead; at or below 40% the draft layer does not pay for its cost on a bandwidth-limited
+   CPU, so the depth moves back towards 1. It stays within 1..draft_tokens; the target model
+   verifies every guess either way, so the answer text does not depend on the depth. */
+#define MTP_ADAPT_GOOD        0.70     /* this share of the drafts right counts towards guessing further ahead */
+#define MTP_ADAPT_BAD         0.40     /* this share of the drafts right counts towards a shallower depth */
+#define MTP_ADAPT_STEPS       3        /* consecutive good / bad verification steps to move the depth */
+
 /* Feeds the prompt (text and pictures) to the model. */
 static int feed_prompt(Model *m, Toks *p, const Images *im, int D, float *logits) {
     if (!im->n) return model_forward(m, p->v, p->n, logits, 0);
@@ -869,23 +963,55 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
     ctrlc_set_writing(1);
     int use_df = model_dflash_available(m);   /* a DFlash draft replaces MTP drafting */
     int use_lm = !use_df && g_dlm != NULL;   /* a draft .vklm model */
-    int use_mtp = !use_df && !use_lm && s->mtp && model_mtp_available(m);
+    int use_ss = !use_df && !use_lm && model_ss_ok(m);   /* SoloSpec: the model drafts with its own weights + LoRA */
+    int use_mtp = !use_df && !use_lm && !use_ss && s->mtp && model_mtp_available(m);
     int K;
+    int adapt = 0, adapt_good = 0, adapt_bad = 0, adapt_kmin = 0, adapt_kmax = 0;
+    double adapt_rate = 0;   /* EMA of the acceptance rate, for the report */
+    int mtp_adapt = 0, mtp_adapt_good = 0, mtp_adapt_bad = 0;
+    double mtp_adapt_rate = 0;   /* EMA of the MTP acceptance rate, for the report */
     if (use_df) {
         /* default 4: measured fastest on a 4-core CPU; the full block (8/16) needs fast
            verification and high acceptance to pay off */
         int vb = s->dflash_block > 1 ? s->dflash_block : 4;
         if (vb > SPEC_MAX + 1) vb = SPEC_MAX + 1;
         K = vb - 1;
+        adapt = s->dflash_adapt;
+        if (adapt) {   /* never above the block the draft model supports (model_dflash_block) */
+            int mk = model_dflash_block(m) - 1;
+            if (mk > K) mk = K;
+            if (mk < DFLASH_ADAPT_MIN) adapt = 0;
+            else { adapt_kmin = DFLASH_ADAPT_MIN; adapt_kmax = mk; }
+        }
     } else K = s->draft_tokens < 1 ? 1 : s->draft_tokens > SPEC_MAX ? SPEC_MAX : s->draft_tokens;
+    if (s->mtp_adapt && use_mtp) {   /* adapt the MTP depth within 1..draft_tokens (K is already clamped to SPEC_MAX) */
+        if (K > 1) { mtp_adapt = 1; adapt_kmin = 1; adapt_kmax = K; }
+    }
     int drafts[SPEC_MAX], nd = 0, seq[SPEC_MAX + 1];
-    float *vl = (use_mtp || use_df || use_lm) ? (float *)malloc(sizeof(float) * (size_t)(SPEC_MAX + 1) * V) : NULL;
+    float *vl = (use_mtp || use_df || use_lm || use_ss) ? (float *)malloc(sizeof(float) * (size_t)(SPEC_MAX + 1) * V) : NULL;
     if (use_df && !is_stop(tok_id)) nd = model_dflash_draft(m, tok_id, K, drafts);
     else if (use_mtp && !is_stop(tok_id)) nd = model_mtp_draft(m, tok_id, K, drafts);
     else if (use_lm && !is_stop(tok_id)) nd = dlm_draft(m, tok_id, K, drafts);
+    else if (use_ss && !is_stop(tok_id)) nd = model_ss_draft(m, tok_id, K, drafts);
+    ThinkGuard tgd; tgd.n = 0;
+    int td = thinking, td_copies = 0;   /* the thinking state mirrored across both output paths */
     for (;;) {
         if (is_stop(tok_id)) { stop = tok_id; break; }
         if (g_hook ? g_hook->stop(g_hook->u) : ctrlc_pressed()) { if (!g_hook) fprintf(stderr, "\n[stopped]"); break; }
+        if (s->loop_guard && SP.think_end >= 0) {   /* a short cycle in the thinking: end it and force the answer */
+            int tag = tok_id == SP.think || tok_id == SP.think_end;
+            think_tag(&tgd, &td, tok_id);
+            if (!tag && td) {
+                think_feed(&tgd, tok_id);
+                if (think_loop(tok, prompt, &tgd, &td_copies)) {
+                    fprintf(stderr, GRAY "[loop guard: the model repeated the same phrase %d times in a row while thinking; ending it]" RESET "\n", td_copies);
+                    td = 0; tgd.n = 0;
+                    tok_id = SP.think_end;   /* the model reads the think-end marker instead of the looping word */
+                    nd = 0;                  /* the drafts pending for the looping word no longer apply */
+                    continue;
+                }
+            }
+        }
         emit_token(tok, tok_id, &thinking);
         cs_feed(cs, tok, tok_id);
         mark_seen(m, seen, tok_id);
@@ -934,10 +1060,42 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
         if (next < 0 && dw && !in_filtered_call(cs)) { next = dw[4 * a]; gpu_take(1); }
         if (next < 0) { row_dist(m, s, cs, pk, vl + (size_t)a * V, a, seen, d); next = dist_sample(d, -1); }
         st->drafted += nd; st->accepted += a; st->steps++;
+        if (mtp_adapt && nd > 0) {   /* grow/shrink the MTP depth with the recent acceptance rate */
+            double r = (double)a / nd;
+            mtp_adapt_rate += 0.5 * (r - mtp_adapt_rate);
+            if (r >= MTP_ADAPT_GOOD) { mtp_adapt_good++; mtp_adapt_bad = 0; }
+            else if (r <= MTP_ADAPT_BAD) { mtp_adapt_good = 0; mtp_adapt_bad++; }
+            else { mtp_adapt_good = mtp_adapt_bad = 0; }
+            if (mtp_adapt_good >= MTP_ADAPT_STEPS && K < adapt_kmax) { K++; mtp_adapt_good = 0; }
+            if (mtp_adapt_bad >= MTP_ADAPT_STEPS && K > adapt_kmin) { K--; mtp_adapt_bad = 0; }
+        }
+        if (adapt && nd > 0) {   /* grow/shrink the tried length with the recent acceptance rate */
+            double r = (double)a / nd;
+            adapt_rate += 0.5 * (r - adapt_rate);
+            if (r >= DFLASH_ADAPT_GOOD) { adapt_good++; adapt_bad = 0; }
+            else if (r <= DFLASH_ADAPT_BAD) { adapt_good = 0; adapt_bad++; }
+            else { adapt_good = adapt_bad = 0; }
+            if (adapt_good >= DFLASH_ADAPT_STEPS && K < adapt_kmax) { K++; adapt_good = 0; }
+            if (adapt_bad >= DFLASH_ADAPT_STEPS && K > adapt_kmin) { K--; adapt_bad = 0; }
+        }
         /* show the accepted guesses (respecting the length limit) */
+        int t_end = 0;
         for (int j = 0; j < a; j++) {
+            if (!t_end && s->loop_guard && SP.think_end >= 0) {
+                int tag = drafts[j] == SP.think || drafts[j] == SP.think_end;
+                think_tag(&tgd, &td, drafts[j]);
+                if (!tag && td) {
+                    think_feed(&tgd, drafts[j]);
+                    if (think_loop(tok, prompt, &tgd, &td_copies)) t_end = 1;
+                }
+            }
             emit_token(tok, drafts[j], &thinking);
             n_gen++;
+        }
+        if (t_end) {   /* keep the accepted prefix; close the thinking instead of continuing it */
+            fprintf(stderr, GRAY "[loop guard: the model repeated the same phrase %d times in a row while thinking; ending it]" RESET "\n", td_copies);
+            td = 0; tgd.n = 0;
+            next = SP.think_end;
         }
         if (use_lm) {   /* undo what the main model should not have read, then the draft model guesses again from the new word */
             model_spec_accept(m, a, next, 0, drafts);
@@ -955,9 +1113,11 @@ static int generate(Model *m, const Settings *s, Toks *prompt, Images *im, float
     double t2 = now_sec();
     g_gt.prefill_s = t1 - t0; g_gt.decode_s = t2 - t1; g_gt.n_gen = n_gen;
     if (!s->quiet && !g_hook) {
-        char extra[96] = "";
+        char extra[128] = "";
         if ((use_mtp || use_df || use_lm) && st->drafted)
-            snprintf(extra, sizeof extra, " | %s: %.0f%% of guesses right", use_lm ? "draft model" : "draft layer", 100.0 * st->accepted / st->drafted);
+            snprintf(extra, sizeof extra, " | %s: %.0f%% of guesses right", use_lm ? "draft model" : use_ss ? "solospec" : "draft layer", 100.0 * st->accepted / st->drafted);
+        if (mtp_adapt) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | adaptive mtp: %d", K);
+        if (adapt) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | adaptive block: %d (last steps: %.0f%% right)", K + 1, 100.0 * adapt_rate);
         fprintf(stderr, GRAY "[prompt: %d tokens, %.1f tok/s | answer: %d tokens, %.1f tok/s%s | context %d/%d]" RESET "\n",
                 prompt->n, prompt->n / (t1 - t0 + 1e-9), n_gen, n_gen / (t2 - t1 + 1e-9), extra, model_pos(m), model_ctx(m));
     }
@@ -1063,7 +1223,7 @@ static int run_gpu_check(const Settings *s, const ModelOptions *mo0) {
         const char *rex = env_get("CHECK_REF_EXPERTS");
         if (pass == 0 && rex) { mo.gpu_layers = -1; mo.gpu_experts = atoi(rex); }
         mo.ctx_len = 512; mo.mtp = 0; mo.fast_scores = 0; mo.skip_inputs = 0; mo.gpu_head = 0;   /* the check compares full logits read back to the CPU */
-        if (pass == 0) mo.draft_gpu_layers = 0;
+        if (pass == 0) { mo.draft_gpu_layers = 0; mo.gpu_prefill_only = 0; }   /* pass 0 is the CPU reference */
         Model *m = model_load(s->model, &mo);
         if (!m) { fprintf(stderr, "cannot load %s\n", s->model); return 1; }
         if (pass == 1) { ngpu = model_gpu_layers(m); kvt = model_kv_type(m); gem = model_cfg(m, C_FAMILY) == FAMILY_LLAMA && (model_cfg(m, C_G_FLAGS) & 2); }
@@ -1598,7 +1758,7 @@ static int tools_system(Model *m, const Settings *s, Tools *tools, const char *s
         const uint8_t *base = model_file_base(m);
         for (int i = 1; i <= 64 && size > 4096; i++) key = fnv(key, base + (size - 64) / 65 * i, 64);
     }
-    int nt = tools_count(tools), use_cache = s->tool_cache && state_path[0] && !model_gpu_layers(m);
+    int nt = tools_count(tools), use_cache = s->tool_cache && state_path[0] && (!model_gpu_layers(m) || model_gpu_prefill_only(m));   /* prefill-only keeps the CPU state authoritative: snapshots still work */
     double t0 = now_sec();
     if (use_cache && !model_state_load(m, state_path, key)) {
         if (!s->quiet) fprintf(stderr, GRAY "[tools: %d, described in %d tokens; loaded from the saved state in %.1f s]" RESET "\n",
@@ -1681,6 +1841,8 @@ typedef struct {
     float *logits; SpecStats st;
     int *live; int nlive, caplive;                       /* the tokens the model has read (its state is exactly these) */
     ModelSnap *ckpt; int *ckpt_tok; int ckpt_n;          /* a snapshot after the system prompt / tool descriptions */
+    int max_slots, cur_slot, prefix_cache; long srv_clock; /* max_slots > 1: a pool of conversation snapshots, least recently used reused; prefix_cache: shared token prefixes */
+    struct { int *tok; int n; long last; ModelSnap *snap; uint64_t pfx; int pfx_n; } *slots;
     Span spans[SRV_SPANS]; int span_next;                /* what the model wrote for earlier answers (see srv_key) */
     long served;
 } Srv;
@@ -1846,9 +2008,53 @@ static void srv_set_live(Srv *S, const int *a, int n) {
     if (n > S->caplive) { S->caplive = n + 4096; S->live = (int *)realloc(S->live, sizeof(int) * (size_t)S->caplive); }
     memmove(S->live, a, sizeof(int) * (size_t)n); S->nlive = n;
 }
-/* How much of the prompt P the model has already read, after undoing whatever of its state does not belong to P. */
+/* How much of the prompt P the model has already read, after undoing whatever of its state does not belong to P.
+   With max_slots > 1 every finished conversation lives as a ModelSnap in the slot pool; the request's longest
+   matching slot is restored (LRU reuse otherwise), so independent conversations round-trip without re-prefill.
+   The slot token lists double as a token-prefix index: a 64-token hash rejects non-candidates before the compare.
+   For hybrid (DeltaNet / conv) models the only legal rewinds are exact saved checkpoints - truncation is only
+   attempted where model_truncatable says the state is a plain KV cache. */
+static uint64_t srv_pfx_hash(const int *tok, int n, int k) {   /* the first k (<= 64) tokens; k <= n */
+    uint64_t h = 1469598103934665603ULL;
+    for (int i = 0; i < k; i++) h = (h ^ (uint64_t)(uint32_t)tok[i]) * 1099511628211ULL;
+    return h;
+}
 static int srv_prepare(Srv *S, const Toks *P) {
     Model *m = S->m;
+    if (!S->prefix_cache) {   /* prefix_cache = off: the whole prompt is prefilled every request */
+        model_reset(m); S->nlive = 0; S->cur_slot = -1;
+        return 0;
+    }
+    if (S->max_slots > 1) {
+        int best = -1, bl = -1;
+        for (int i = 0; i < S->max_slots; i++)
+            if (S->slots[i].n && S->slots[i].snap &&
+                (!S->slots[i].pfx_n || (P->n >= S->slots[i].pfx_n && S->slots[i].pfx == srv_pfx_hash(P->v, P->n, S->slots[i].pfx_n)))) {
+                int L = srv_lcp(S->slots[i].tok, S->slots[i].n, P->v, P->n);
+                if (L > bl) { bl = L; best = i; }
+            }
+        if (best >= 0 && bl > 0) {
+            if (S->cur_slot != best || model_pos(m) != S->slots[best].n) {   /* bring this conversation's state back */
+                if (model_snap_restore(m, S->slots[best].snap)) { model_reset(m); S->cur_slot = -1; }
+                else { srv_set_live(S, S->slots[best].tok, S->slots[best].n); S->cur_slot = best; }
+            }
+            if (S->cur_slot == best) {
+                int L = srv_lcp(S->live, S->nlive, P->v, P->n);
+                if (L > P->n - 1) L = P->n - 1;
+                if (L < 0) L = 0;
+                S->slots[best].last = ++S->srv_clock;
+                if (L == S->nlive) return L;
+                if (L > 0 && model_truncatable(m) && !model_truncate(m, L)) { srv_set_live(S, S->slots[best].tok, L); return L; }
+                /* the conversation was edited mid-way: rebuild from the shared checkpoint below */
+            }
+        }
+        model_reset(m); S->nlive = 0; S->cur_slot = -1;
+        if (S->ckpt && srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n && !model_snap_restore(m, S->ckpt)) {
+            srv_set_live(S, S->ckpt_tok, S->ckpt_n);
+            return S->ckpt_n;
+        }
+        return 0;
+    }
     if (model_pos(m) != S->nlive) { model_reset(m); S->nlive = 0; }
     int L = srv_lcp(S->live, S->nlive, P->v, P->n);
     if (L > P->n - 1) L = P->n - 1;                      /* the last token is always read again (it gives the first word's scores) */
@@ -2046,7 +2252,7 @@ static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatR
     double tp0 = now_sec();
     int from = srv_prepare(S, &P);
     int cached = from;
-    if (from < sys_end && sys_end >= 16 && !S->ink) {
+    if (S->prefix_cache && from < sys_end && sys_end >= 16 && !S->ink) {
         /* read the system prompt / tool descriptions first and snapshot there: a later request that changes the conversation can start from it */
         if (model_forward(m, P.v + from, sys_end - from, NULL, 0)) { res->status = 500; snprintf(res->error, sizeof res->error, "the model failed"); model_reset(m); S->nlive = 0; free(P.v); tools_free(tl); return -1; }
         srv_set_live(S, P.v, sys_end); from = sys_end;
@@ -2108,6 +2314,27 @@ static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatR
     if (!x.stopped && S->nlive == pos && pos > base_end) {   /* remember what was written for this answer */
         char *key = srv_key(x.text.s ? x.text.s : "", calls);
         srv_remember(S, key, S->live + base_end, pos - base_end);
+    }
+    if (S->max_slots > 1 && S->prefix_cache) {   /* the conversation joins the slot pool: snapshot + its tokens, least recently used reused */
+        int i = S->cur_slot;
+        if (i < 0)
+            for (int k = 0; k < S->max_slots; k++) if (!S->slots[k].n) { i = k; break; }
+        if (i < 0) {
+            i = 0;
+            for (int k = 1; k < S->max_slots; k++) if (S->slots[k].last < S->slots[i].last) i = k;
+        }
+        model_snap_free(S->slots[i].snap); S->slots[i].snap = NULL;
+        free(S->slots[i].tok); S->slots[i].tok = NULL; S->slots[i].n = 0;
+        if (model_pos(m) == S->nlive && S->nlive > 0 && (S->slots[i].snap = model_snap_take(m)) != NULL) {
+            S->slots[i].tok = (int *)malloc(sizeof(int) * (size_t)S->nlive);
+            if (S->slots[i].tok) {
+                memcpy(S->slots[i].tok, S->live, sizeof(int) * (size_t)S->nlive); S->slots[i].n = S->nlive;
+                S->slots[i].pfx_n = S->slots[i].n < 64 ? S->slots[i].n : 64;
+                S->slots[i].pfx = srv_pfx_hash(S->slots[i].tok, S->slots[i].n, S->slots[i].pfx_n);
+                S->slots[i].last = ++S->srv_clock; S->cur_slot = i;
+            }
+            else model_snap_free(S->slots[i].snap), S->slots[i].snap = NULL;
+        }
     }
     cJSON_Delete(calls);
 done:
@@ -2294,6 +2521,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--decide-max-state")) decide_max_state = atoi(NEXT);
         else if (!strcmp(a, "--decide-debug")) decide_debug = 1;
         else if (!strcmp(a, "--list-gpus")) list_gpus = 1;
+        else if (!strcmp(a, "--gpu-info")) list_gpus = 1;
         else if (!strcmp(a, "--gpu-check")) gpu_check = 1;
         else if (!strcmp(a, "--serve")) { serve = 1; if (i + 1 < argc && argv[i + 1][0] != '-') parse_hostport(argv[++i], serve_host, sizeof serve_host, &serve_port); }
         else if (!strcmp(a, "--port")) { serve = 1; serve_port = atoi(NEXT); }
@@ -2424,15 +2652,17 @@ int main(int argc, char **argv) {
     else if (!strcmp(s.kv_type, "q8")) mo.kv_type = 1;
     else if (!strcmp(s.kv_type, "q4")) mo.kv_type = 2;
     else { fprintf(stderr, "kv_type must be auto, f16, q8 or q4\n"); return 1; }
-    mo.ctx_len = s.context; mo.batch = s.batch; mo.engram_direct = !s.engram_cache; mo.preload = s.preload;
-    mo.mtp = s.mtp || mtp_out; mo.gpu_layers = s.gpu_layers; mo.gpu_device = s.gpu_device; mo.gpu_experts = s.gpu_experts; mo.gpu_expert_cache = s.gpu_expert_cache; mo.gpu_head = s.gpu_head; mo.gpu_replay = s.gpu_replay;
-    mo.moe_prefill_gpu = s.moe_prefill_gpu; mo.moe_prefill_min = s.moe_prefill_min; mo.prompt_refill = s.prompt_refill; mo.kv_initial = s.kv_initial;
+    mo.ctx_len = s.context; mo.batch = s.batch; mo.engram_direct = !s.engram_cache; mo.preload = s.preload; mo.ram_budget = s.ram_budget;
+    mo.mtp = s.mtp || mtp_out; mo.gpu_layers = s.gpu_layers; mo.gpu_device = s.gpu_device; mo.gpu_experts = s.gpu_experts; mo.gpu_expert_cache = s.gpu_expert_cache; mo.gpu_head = s.gpu_head; mo.gpu_replay = s.gpu_replay; mo.gpu_prefill_only = s.gpu_prefill_only;
+    mo.moe_prefill_gpu = s.moe_prefill_gpu; mo.moe_prefill_min = s.moe_prefill_min; mo.prompt_refill = s.prompt_refill; mo.kv_initial = s.kv_initial; mo.ink_passes = s.ink_passes;
+    mo.kv_sparse_pages = s.kv_sparse_pages; mo.kv_ssd = s.kv_ssd;
+    mo.repack = s.repack;   /* Task 4.6.3 */
     /* Two-step scoring only finds the most likely words exactly, which is all that greedy
        decoding and top-k sampling (k up to 40) look at; other settings need every word. */
     mo.fast_scores = s.fast_scores && !logits_test && (s.temperature <= 0 || (s.top_k >= 1 && s.top_k <= 40));
     if (fast_always) mo.fast_scores = 2;
     mo.skip_inputs = (float)s.skip_inputs; mo.skip_all = skip_all; mo.draft_words = s.draft_words; mo.draft_strict = draft_strict; mo.copy_ahead = s.copy_ahead;
-    mo.draft_model = s.draft_model; mo.dflash_block = s.dflash_block;
+    mo.draft_model = s.draft_model; mo.dflash_block = s.dflash_block; mo.solospec = s.solospec;
     mo.copy_max = s.copy_max; mo.copy_strong = s.copy_strong; mo.draft_gpu_layers = s.draft_gpu_layers;
     int sm = s.draft_tokens;
     if (s.dflash_block - 1 > sm) sm = s.dflash_block - 1;
@@ -2456,8 +2686,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "control_vector_layers must look like 1-39\n"); return 1;
         }
     }
-    if (hidden_dump || imat_out) { mo.gpu_layers = 0; mo.mtp = 0; s.draft_model[0] = 0; }
-    if (tokenize_file || list_columns || tools_dump || prompt_dump) { mo.gpu_layers = 0; mo.draft_gpu_layers = 0; }   /* these only read the tokenizer or the file: no model upload to the GPU */
+    if (hidden_dump || imat_out) { mo.gpu_layers = 0; mo.gpu_prefill_only = 0; mo.mtp = 0; s.draft_model[0] = 0; }
+    if (tokenize_file || list_columns || tools_dump || prompt_dump) { mo.gpu_layers = 0; mo.gpu_prefill_only = 0; mo.draft_gpu_layers = 0; }   /* these only read the tokenizer or the file: no model upload to the GPU */
     int jev_serve = serve && s.model[0] && model_file_has_tensor(s.model, "jev.proj.weight");   /* a decision model served over HTTP */
     if (decide_file || jev_serve) {   /* decisions are one prefill each: no draft layer, a context sized for them, bigger prompt blocks */
         mo.mtp = 0; s.draft_model[0] = 0; mo.draft_model = s.draft_model; mo.fast_scores = 0; mo.skip_inputs = 0;
@@ -2475,6 +2705,7 @@ int main(int argc, char **argv) {
     if (lm_path[0] && !decide_file && !jev_serve) {
         ModelOptions dopt = mo;
         dopt.gpu_layers = s.draft_gpu_layers; dopt.mtp = 0; dopt.gpu_head = 0; dopt.draft_model = NULL; dopt.dflash_block = 0; dopt.control_vector = NULL;
+        dopt.kv_sparse_pages = 0; dopt.kv_ssd = NULL;   /* the draft model must stay truncatable: undoing by cutting cannot reload spilled pages */
         g_dlm = model_load(lm_path, &dopt);
         if (g_dlm && (model_vocab(g_dlm) != model_vocab(m) || !model_truncatable(g_dlm) || !model_truncatable(m))) {
             fprintf(stderr, "note: %s cannot be a draft model for this one (it needs the same vocabulary and plain attention in both); not used\n", lm_path);
@@ -2693,12 +2924,15 @@ int main(int argc, char **argv) {
         Srv *S = (Srv *)calloc(1, sizeof *S);
         S->m = m; S->base = s; S->family = family; S->ink = g_ink; S->logits = logits; S->decide_max_state = decide_max_state;
         S->tools_ok = (family == FAMILY_QWEN35 && SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0) || (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0) || g_tools_xml || g_tools_json;
+        S->max_slots = s.max_slots >= 1 ? (s.max_slots > 16 ? 16 : s.max_slots) : 1;
+        S->prefix_cache = s.prefix_cache;
+        if (S->max_slots > 1) S->slots = (void *)calloc((size_t)S->max_slots, sizeof *S->slots);
         snprintf(S->effort_default, sizeof S->effort_default, "%s", llama_auto ? "auto" : e);
         static char model_id[1100];
         { const char *b = s.model, *q; for (q = s.model; *q; q++) if (*q == '/' || *q == '\\') b = q + 1;
           snprintf(model_id, sizeof model_id, "%s", b); char *dot = strrchr(model_id, '.'); if (dot) *dot = 0; }
         ServerEngine eng; memset(&eng, 0, sizeof eng);
-        eng.user = S; eng.model_id = model_id; eng.jev = model_jev_available(m);
+        eng.user = S; eng.model_id = model_id; eng.jev = model_jev_available(m); eng.max_slots = S->max_slots;
         eng.chat = srv_chat; eng.count_tokens = srv_count; eng.decide = srv_decide;
         return server_run(serve_host, serve_port, &eng);
     }

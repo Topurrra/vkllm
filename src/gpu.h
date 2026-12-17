@@ -34,8 +34,9 @@ void  gpu_moe_stats(Gpu *g, long *xp_layers, long *streamed, long *gpu_uses, lon
 /* ms spent waiting for the GPU / computing routed experts on the CPU, and CPU round trips, since the last call */
 void  gpu_stats(Gpu *g, double *wait_ms, double *cpu_ms, long *syncs, double *cache_hit_pct, long *promotions);
 int   gpu_upload(Gpu *g, Model *m, int first, int last);   /* 0 on success */
-/* Runs layers [first, last) on the T rows of the residual stream m->H (in place). */
-void  gpu_run_layers(Gpu *g, Model *m, int first, int last, int T);
+/* Runs layers [first, last) on the T rows of the residual stream m->H (in place).
+   verify: a speculative-check batch (word + drafts, FWD_SPEC): rows 1..T-1 may be rejected. */
+void  gpu_run_layers(Gpu *g, Model *m, int first, int last, int T, int verify);
 void  gpu_restore_state(Gpu *g, int layer, int snap);      /* undo for speculative decoding */
 void  gpu_reset(Gpu *g);
 void  gpu_close(Gpu *g);

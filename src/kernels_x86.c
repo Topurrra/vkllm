@@ -121,6 +121,17 @@ static inline __m256i unpack_iq4nl(const uint8_t *p) {
     return _mm256_shuffle_epi8(iq4nl_table(), _mm256_and_si256(v, _mm256_set1_epi8(0x0F)));
 }
 
+/* KF4: the 16-level grid, same unpacking as IQ4_NL with its own table */
+static inline __m256i kf4_table(void) {
+    return _mm256_setr_epi8(-127, -96, -75, -58, -43, -30, -18, -6, 6, 18, 30, 43, 58, 75, 96, 127,
+                            -127, -96, -75, -58, -43, -30, -18, -6, 6, 18, 30, 43, 58, 75, 96, 127);
+}
+static inline __m256i unpack_kf4(const uint8_t *p) {
+    __m128i b = _mm_loadu_si128((const __m128i *)p);
+    __m256i v = _mm256_set_m128i(_mm_srli_epi16(b, 4), b);
+    return _mm256_shuffle_epi8(kf4_table(), _mm256_and_si256(v, _mm256_set1_epi8(0x0F)));
+}
+
 /* block b of a Q2 row -> 32 weights (-2..1), for blocks after the last whole group of 8:
    bits 2k..2k+1 of its 4-block group's 32 bytes, k = b%4 */
 static inline __m256i unpack_q2(const uint8_t *q, int b) {
@@ -135,6 +146,7 @@ FORCE_INLINE __m256i dot_i8_block(__m256i w, __m256i y) {
 }
 FORCE_INLINE __m256i load_w(const uint8_t *q, int b, int mode) {
     return mode == 1 ? unpack_q4(q + b * 16) : mode == 2 ? unpack_q2(q, b) : mode == 5 ? unpack_iq4nl(q + b * 16)
+         : mode == 6 ? unpack_kf4(q + b * 16)
                      : _mm256_loadu_si256((const __m256i *)(q + b * QBLOCK));
 }
 
@@ -154,6 +166,11 @@ FORCE_INLINE void group_q4(const uint8_t *q, __m256i w[8]) {
 FORCE_INLINE void group_iq4nl(const uint8_t *q, __m256i w[8]) {   /* signed, like group_q8 */
     group_q4(q, w);
     const __m256i lut = iq4nl_table();
+    for (int i = 0; i < 8; i++) w[i] = _mm256_shuffle_epi8(lut, w[i]);
+}
+FORCE_INLINE void group_kf4(const uint8_t *q, __m256i w[8]) {   /* signed, the KF4 levels */
+    group_q4(q, w);
+    const __m256i lut = kf4_table();
     for (int i = 0; i < 8; i++) w[i] = _mm256_shuffle_epi8(lut, w[i]);
 }
 FORCE_INLINE void group_q8(const uint8_t *q, __m256i w[8]) {
@@ -184,11 +201,37 @@ FORCE_INLINE void group_q3(const uint8_t *q, __m256i w[8]) {
     HI(0); HI(1); HI(2); HI(3); HI(4); HI(5); HI(6); HI(7);
 #undef HI
 }
+/* The 4-row kernel's loaders: the four vectors 2i+h (i = 0..3) of one group, from the half-group's
+   own 32-byte vector (vector 2i+h of a Q3 / Q2A group puts weights 16h+4i..16h+4i+3 of each
+   block in bits 2i..2i+1 of its bytes), and, for Q3, the high bits from the group's third vector. */
+FORCE_INLINE void group_q2_h(const uint8_t *q, int h, __m256i w[4]) {
+    const __m256i m3 = _mm256_set1_epi8(3);
+    __m256i g = _mm256_loadu_si256((const __m256i *)(q + 32 * h));
+    w[0] = _mm256_and_si256(g, m3);
+    w[1] = _mm256_and_si256(_mm256_srli_epi16(g, 2), m3);
+    w[2] = _mm256_and_si256(_mm256_srli_epi16(g, 4), m3);
+    w[3] = _mm256_srli_epi16(_mm256_andnot_si256(_mm256_set1_epi8(0x3F), g), 6);
+}
+FORCE_INLINE void group_q3_h(const uint8_t *q, int h, __m256i w[4]) {
+    group_q2_h(q, h, w);
+    const __m256i H = _mm256_loadu_si256((const __m256i *)(q + 64)), one = _mm256_set1_epi8(1);
+    for (int i = 0; i < 4; i++)
+        w[i] = _mm256_or_si256(w[i], _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(H, 2 * i + h), one), 2));
+}
 /* The row kernel in three versions: plain AVX2, and with the VNNI int8 multiply-add of newer
    CPUs: AVX-VNNI (Intel 12th gen and newer, AMD Zen 5) or AVX512-VNNI on 256-bit vectors
    (AMD Zen 4, Intel 11th gen). Chosen at start-up (kernels_init); VKLLM_ISA=avx2 forces
    the plain one. The VNNI versions need GCC 11+ or Clang 12+ (a Visual Studio build uses
    plain AVX2). */
+/* Task 4.6.3 / 4.7.1 (repack = on): the types / kq_dot modes of the load-transposed rows model.c
+   builds and dot_rows4 reads (kernels.h's WT_* enum cannot change: duplicated in model.c and
+   kernels.c - keep in sync). A repacked view holds each whole 8-block group already in the kernel's
+   group order, four rows per contiguous (4-row, 8-block) cell (64 B scales + 4 x 128/256 B weights;
+   Q4/KF4 nibbles stay compact, KF4 table-mapped), so kq_rp4_* streams one pointer instead of
+   running tr8x4 + shifts per token. */
+enum { WT_RP_Q8 = 40, WT_RP_Q4 = 41, WT_RP_KF4 = 42 };
+enum { KQ_RPQ8 = 7, KQ_RPQ4 = 8, KQ_RPKF4 = 9 };
+
 #define VARIANT avx2
 #define ATTR
 #include "kernels_x86_dot.h"
@@ -206,6 +249,14 @@ FORCE_INLINE void group_q3(const uint8_t *q, __m256i w[8]) {
 
 typedef void (*kq_fn)(const uint8_t *, int, int, const int8_t *, const float *, int, float *, int);
 static kq_fn g_kq = kq_dot_avx2;
+/* the 4-row versions of the same kernel (see kq_dot_quant4) */
+typedef void (*kq_fn4)(const uint8_t *, size_t, int, int, const int8_t *, const float *, int, float *, int);
+static kq_fn4 g_kq4 = kq_dot4_avx2;
+/* the 4-row versions of the Q3 / Q2A row kernel (see kq_dot_asym4) */
+static kq_fn4 g_kqa4 = kq_dot_asym4_avx2;
+/* the repacked 4-row blocks (Task 4.7.1): one sequential pointer, no row stride (see kq_dot_rp4) */
+typedef void (*kq_rp4_fn)(const uint8_t *, int, int, const int8_t *, const float *, int, float *, int);
+static kq_rp4_fn g_kqr4 = kq_rp4_avx2;
 static const char *g_isa = "AVX2";
 void kernels_init_isa(void) {
 #ifdef HAVE_VNNI_BUILD
@@ -213,14 +264,32 @@ void kernels_init_isa(void) {
     int v = cpu_x86_vnni();
     if (e && !strcmp(e, "avx2")) v = 0;
     else if (e && !strcmp(e, "avx512vnni") && v) v = cpu_x86_vnni_512() ? 2 : v;
-    if (v == 1) { g_kq = kq_dot_avxvnni; g_isa = "AVX2 + AVX-VNNI"; }
-    else if (v == 2) { g_kq = kq_dot_vnni512; g_isa = "AVX2 + AVX512-VNNI"; }
+    if (v == 1) { g_kq = kq_dot_avxvnni; g_kq4 = kq_dot4_avxvnni; g_kqa4 = kq_dot_asym4_avxvnni; g_kqr4 = kq_rp4_avxvnni; g_isa = "AVX2 + AVX-VNNI"; }
+    else if (v == 2) { g_kq = kq_dot_vnni512; g_kq4 = kq_dot4_vnni512; g_kqa4 = kq_dot_asym4_vnni512; g_kqr4 = kq_rp4_vnni512; g_isa = "AVX2 + AVX512-VNNI"; }
 #endif
 }
 const char *kernels_isa(void) { return g_isa; }
 
 void kq_dot_quant(const uint8_t *row, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res, int mode) {
     g_kq(row, nb, nt, xq, xd, cols, res, mode);
+}
+
+/* four weight rows at once (rows are row_bytes apart): res[i * nt + t] = dot(row i, x_t).
+   mode: 0 = Q8, 1 = Q4, 5 = IQ4_NL, 6 = KF4. */
+void kq_dot_quant4(const uint8_t *row, size_t row_bytes, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res, int mode) {
+    g_kq4(row, row_bytes, nb, nt, xq, xd, cols, res, mode);
+}
+
+/* the repacked 4-row block of rows 4r..4r+3, one contiguous pointer (Task 4.7.1):
+   res[i * nt + t] = dot(row i, x_t). mode: 7 = RP_Q8, 8 = RP_Q4, 9 = RP_KF4. */
+void kq_dot_rp4(const uint8_t *row, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res, int mode) {
+    g_kqr4(row, nb, nt, xq, xd, cols, res, mode);
+}
+
+/* four Q3 / Q2A weight rows at once (rows are row_bytes apart): res[i * nt + t] = dot(row i, x_t).
+   mode: 3 = Q3, 4 = Q2A. */
+void kq_dot_asym4(const uint8_t *row, size_t row_bytes, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res, int mode) {
+    g_kqa4(row, row_bytes, nb, nt, xq, xd, cols, res, mode);
 }
 
 float dot_f32(const float *a, const float *b, int n) {
@@ -291,6 +360,41 @@ void gated_delta_step(float *S, const float *q, const float *k, const float *v,
     }
 }
 
+/* Task 4.7.2: the DeltaNet state step fused into two streaming passes over S (dk = dv = 128).
+   Pass 1 reduces sk in one sweep with one SIMD lane per value column (the scalar loop's
+   i-ascending order); delta and the g scaling then repeat the scalar operation sequence exactly;
+   pass 2 stores the new state and accumulates out in two 64-column sweeps so the 8 delta + 8 out
+   accumulator lanes stay in registers. The FMA chains are the same ones gated_delta_step used,
+   so this is bit-identical to it and within ~1 ulp of the plain scalar loop (mul, then add). */
+void deltanet_step_f32(float *S, int dk, int dv, float g, float beta,
+                       const float *k, const float *v, const float *q, float *out) {
+    if (dk != 128 || dv != 128) { gated_delta_step(S, q, k, v, g, beta, out, dk, dv); return; }
+    __m256 acc[16];
+    for (int c = 0; c < 16; c++) acc[c] = _mm256_setzero_ps();
+    for (int i = 0; i < dk; i++) {
+        const float *Si = S + (size_t)i * dv;
+        __m256 ki = _mm256_set1_ps(k[i]);
+        for (int c = 0; c < 16; c++) acc[c] = _mm256_fmadd_ps(_mm256_loadu_ps(Si + 8 * c), ki, acc[c]);
+    }
+    __m256 vg = _mm256_set1_ps(g), vb = _mm256_set1_ps(beta), delta[16];
+    for (int c = 0; c < 16; c++)
+        delta[c] = _mm256_mul_ps(vb, _mm256_sub_ps(_mm256_loadu_ps(v + 8 * c), _mm256_mul_ps(acc[c], vg)));
+    for (int h = 0; h < 2; h++) {
+        __m256 o[8];
+        for (int c = 0; c < 8; c++) o[c] = _mm256_setzero_ps();
+        for (int i = 0; i < dk; i++) {
+            float *Si = S + (size_t)i * dv + 64 * h;
+            __m256 ki = _mm256_set1_ps(k[i]), qi = _mm256_set1_ps(q[i]);
+            for (int c = 0; c < 8; c++) {
+                __m256 s = _mm256_fmadd_ps(ki, delta[8 * h + c], _mm256_mul_ps(vg, _mm256_loadu_ps(Si + 8 * c)));
+                _mm256_storeu_ps(Si + 8 * c, s);
+                o[c] = _mm256_fmadd_ps(qi, s, o[c]);
+            }
+        }
+        for (int c = 0; c < 8; c++) _mm256_storeu_ps(out + 64 * h + 8 * c, o[c]);
+    }
+}
+
 void dot4_f32(const float *a, int stride, const float *x, int n, float *out) {
     __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps(), s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
     int i = 0;
@@ -353,6 +457,70 @@ void store_f16(uint16_t *dst, const float *src, int n) {
 void q2_dot(const uint8_t *row, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res) {
     for (int t0 = 0; t0 < nt; t0 += 4)
         kq_dot_quant(row, nb, nt - t0 < 4 ? nt - t0 : 4, xq + (size_t)t0 * cols, xd + t0 * XD_ROW(nb), cols, res + t0, 2);
+}
+/* 4 contiguous Q2 rows at once (Task 4.7.3): res[i * nt + t] = dot(Q2 row i, x_t). Per half-group
+   of 8 blocks the 4 activation vectors 2i+h sit in registers while the 4 weight rows' vectors go
+   through gsum4_u, so each xq block is loaded once and reused for all 4 rows; the two half-group
+   block sums are added as int32 before one conversion, so every float is the one q2_dot's row
+   kernel computes (same FMA order, same tail): bit-identical to 4 x q2_dot. */
+FORCE_INLINE void q2_dot4_n(const uint8_t *row, size_t row_bytes, int nb, const int8_t *xq, const float *xd, int cols, float *res, const int nt, const int t0, const int NT) {
+    const size_t xr = XD_ROW(nb);
+    const int nb8 = nb & ~7;
+    const __m256 off = _mm256_set1_ps(2.0f);   /* unsigned weights 0..3: value + 2 */
+    __m256 acc[16];
+    for (int i = 0; i < 4 * NT; i++) acc[i] = _mm256_setzero_ps();
+    for (int b = 0; b < nb8; b += 8) {
+        __m256 dw[4];
+        for (int i = 0; i < 4; i++)
+            dw[i] = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)((const uint16_t *)(row + i * row_bytes) + b)));
+        for (int t = 0; t < NT; t++) {
+            const int8_t *y = xq + (size_t)t * cols + (size_t)b * QBLOCK;
+            const float *dx = xd + t * xr + b;
+            const __m256 xs = _mm256_loadu_ps(dx + nb);
+            __m256i s[4];
+            for (int i = 0; i < 4; i++) s[i] = _mm256_setzero_si256();
+            for (int h = 0; h < 2; h++) {
+                __m256i Y[4];
+                for (int k = 0; k < 4; k++) Y[k] = _mm256_loadu_si256((const __m256i *)(y + (2 * k + h) * 32));
+                for (int i = 0; i < 4; i++) {
+                    __m256i w[4];
+                    group_q2_h(row + i * row_bytes + (size_t)nb * 2 + (size_t)b * 8, h, w);
+                    s[i] = _mm256_add_epi32(s[i], gsum4_u_avx2(w, Y));
+                }
+            }
+            for (int i = 0; i < 4; i++) {
+                __m256 v = _mm256_cvtepi32_ps(s[i]);
+                v = _mm256_fnmadd_ps(off, xs, v);
+                acc[i * NT + t] = _mm256_fmadd_ps(_mm256_mul_ps(dw[i], _mm256_loadu_ps(dx)), v, acc[i * NT + t]);
+            }
+        }
+    }
+    float ac[16];
+    for (int t = 0; t < NT; t++)
+        for (int i = 0; i < 4; i++) ac[i * NT + t] = hsum256(acc[i * NT + t]);
+    for (int b = nb8; b < nb; b++) {   /* blocks after the last whole group: plain order, signed weights */
+        for (int i = 0; i < 4; i++) {
+            const uint8_t *ri = row + i * row_bytes;
+            __m256i w = unpack_q2(ri + (size_t)nb * 2, b);
+            float dwv = f16_to_f32(((const uint16_t *)ri)[b]);
+            for (int t = 0; t < NT; t++) {
+                __m256i p = dot_i8_block(w, _mm256_loadu_si256((const __m256i *)(xq + (size_t)t * cols + (size_t)b * QBLOCK)));
+                ac[i * NT + t] += dwv * xd[t * xr + b] * (float)hsum_epi32(p);
+            }
+        }
+    }
+    for (int t = 0; t < NT; t++)
+        for (int i = 0; i < 4; i++) res[i * nt + t0 + t] = ac[i * NT + t];
+}
+
+void q2_dot4(const uint8_t *row, size_t row_bytes, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res) {
+    for (int t0 = 0; t0 < nt; t0 += 4) {   /* NT (1..4) is a constant in each call, like the row kernel */
+        int NT = nt - t0 < 4 ? nt - t0 : 4;
+        if (NT == 1) q2_dot4_n(row, row_bytes, nb, xq + (size_t)t0 * cols, xd + t0 * XD_ROW(nb), cols, res, nt, t0, 1);
+        else if (NT == 2) q2_dot4_n(row, row_bytes, nb, xq + (size_t)t0 * cols, xd + t0 * XD_ROW(nb), cols, res, nt, t0, 2);
+        else if (NT == 3) q2_dot4_n(row, row_bytes, nb, xq + (size_t)t0 * cols, xd + t0 * XD_ROW(nb), cols, res, nt, t0, 3);
+        else q2_dot4_n(row, row_bytes, nb, xq + (size_t)t0 * cols, xd + t0 * XD_ROW(nb), cols, res, nt, t0, 4);
+    }
 }
 
 /* Weight row -> Q2 (the 2-bit table for two-step word scoring). Per block, three scales are

@@ -3,7 +3,7 @@
 #include "model_internal.h"
 
 #define INK_MAXV 128
-#define INK_POOL 16
+#define INK_POOL 32   /* most block streams a loop of any supported depth starts (passes x blocks per pass) */
 enum { INK_CTL_Q, INK_CTL_K, INK_CTL_V, INK_CTL_FFN };
 
 typedef struct {

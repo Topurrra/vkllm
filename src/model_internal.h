@@ -49,6 +49,10 @@ typedef struct {
     const float *inv;                         /* RoPE table (NULL = the model's) */
     float scale;                              /* score multiplier (0 = attn_mul / sqrt(hd); Gemma 4: 1) */
     int kv_src;                               /* >= 0: reads the key/value cache of that layer (Gemma 4 KV sharing; no k / v projections here) */
+    /* Task 4.6.1: Quest sparse pages / SSD-backed paged KV (NULL / 0 with the default settings) */
+    float *kmin, *kmax;                       /* per-KV-head min/max key envelope of each full 16-token page (nkv x qnbl x hd) */
+    uint8_t *pfill, *res;                     /* tokens written in the page so far / resident-page bitmap (qnbl bytes each) */
+    int qpb;                                  /* bytes of one page record in the spill file (K rows then V rows); 0 = unpaged, RAM-only */
     int vnorm, k_eq_v;                        /* Gemma 4: values are RMS-normalised (no weight); the value is the key projection (no v_proj) */
     int inter;                                /* dense MLP width of this layer */
     const float *pa_norm, *pf_norm;           /* Gemma 4: norms on the attention / MLP output before it joins the residual */
@@ -115,8 +119,21 @@ typedef struct {
    weights) whose `cpu` flag is set (NULL = all), computed on the CPU. out = T x D weighted sum. */
 void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *topi, const float *topw, const uint8_t *cpu, float *out);
 
+struct Solospec {
+    int rank, nmods, ln, has_head;   /* has_head: a litetree/ learned head is stored in the file (unused by this build) */
+    float scale;                     /* alpha / r */
+    int *slot;                       /* ln x 7: module of q, k, v, o, mlp_gate, mlp_up, mlp_down; -1 = this layer has none */
+    uint32_t *ao, *bo;               /* f32 offsets of each module's A (rank x cols) and B (rows x rank) in Ab / Bb */
+    int *mc, *mr;                     /* module input cols (the A dot runs over these) / output rows (the B blobs) */
+    float *Ab, *Bb;
+    float *t0;                       /* rank * pool_size(): per-thread A x scratch of the draft pass */
+    float *lg;                       /* one row of logits for the draft argmax */
+};
+typedef struct Solospec Solospec;
+
 struct Model {
     int c[C_COUNT];
+    struct Solospec *ss; int ss_on;   /* the adapter delta is applied while ss_on (the draft pass only) */
     float eps, theta;
     MappedFile mf;
     const VkllmTensor *dir; int ndir;
@@ -159,6 +176,14 @@ struct Model {
     float attn_mul;                           /* multiplies the attention scores' 1/sqrt(hd) (YaRN's attention factor squared; 1 = none) */
     int ctx, B, Bcap, nthreads, HCn, W;
     int kvt, kv_row; double kv_gb, kv_f16_gb; int kv_auto;   /* key/value cache format (KV_F16 / KV_Q8 / KV_Q4), bytes per row, its size at full context, and what f16 would take */
+    /* Task 4.6.1: Quest page selection + SSD-backed paged KV (all off with the defaults) */
+    int qsp, qnbl, qhot, qsel_w;             /* pages selected per decode, pages per layer (16 tokens), hot page budget, quest list width */
+    int qssd;                                /* 1: cold pages spill to kfile */
+    KVFile kfile;                            /* the spill file (platform.h) */
+    char *qpath;                             /* its path (kv_ssd; NULL = off) */
+    uint64_t qoff[MAX_LAYERS];               /* per-layer offset of its pages in the spill file */
+    int *qsel, *qnsel;                       /* quest: selected token positions of the decode row / row counts */
+    float *qscore;                           /* quest: per-page score scratch */
     int pos, slot0;
     int *hist, *rp, *nrp;                     /* token ids, RoPE positions and next text position, per slot */
     int snap_n, spec_base;

@@ -30,8 +30,16 @@ typedef struct {
 /* Load from the tokenizer section of a .vklm file (memory block). Returns 0 on success. */
 int tok_load(Tokenizer *t, const uint8_t *data, size_t size);
 void tok_free(Tokenizer *t);
+/* Checked GGUF llama-bpe tables; caller owns *text until after tok_free.
+   Byte extents exclude GGUF array headers. Returns requested heap bytes. */
+int tok_load_gguf_llama3(Tokenizer *t, uint8_t **text, uint64_t *owned,
+                         const uint8_t *pieces, size_t piece_bytes,
+                         const uint8_t *types, size_t type_bytes,
+                         const uint8_t *pairs, size_t pair_bytes, uint32_t nm);
 /* Token id of a special token such as "<|im_end|>", or -1. */
 int tok_special(const Tokenizer *t, const char *s);
+/* Strict canonical GGUF control lookup; never match an ordinary piece. */
+int tok_gguf_llama3_special(const Tokenizer *t, const char *s);
 /* Encode UTF-8 text as plain data (special-token strings are NOT recognised).
    Appends to out (capacity cap). Returns number of tokens written, or -1 if cap is too small. */
 int tok_encode(const Tokenizer *t, const char *text, size_t len, int *out, int cap);

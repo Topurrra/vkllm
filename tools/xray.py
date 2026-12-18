@@ -339,6 +339,88 @@ def diff(side_a, side_b, args):
             "unmapped_reported": [x[1] for x in unmapped]}
 
 
+def inspect_dense_layout(path):
+    """Read the bounded v3 report and cross-check it against actual file rows."""
+    import convert as C
+
+    def json_unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate key in embedded dense layout report")
+            result[key] = value
+        return result
+
+    with open(path, "rb") as f:
+        h, entries, extent = C.dense_pilot_directory(f, output=True)
+        by_name = {e[0]: e for e in entries}
+        marker = by_name.pop(C.DENSE_PILOT_META, None)
+        nh = C.DENSE_PILOT_HEAD.size
+        if (marker is None or marker[1] != C.T_I64 or len(marker[2]) != 1
+                or not nh < marker[4] <= nh + C.DENSE_PILOT_MAX_REPORT + 7):
+            raise ValueError("missing or invalid dense layout marker")
+        f.seek(marker[3])
+        magic, schema, mode, amount = C.DENSE_PILOT_HEAD.unpack(C.dense_pilot_read_exact(f, nh))
+        modes = {v: k for k, v in C.DENSE_PILOT_MODES.items()}
+        if (magic != b"VDENSE01" or schema != 1 or mode not in modes or not 0 < amount <= C.DENSE_PILOT_MAX_REPORT
+                or marker[4] != nh + amount + (-amount % 8)):
+            raise ValueError("invalid dense layout report header")
+        raw = C.dense_pilot_read_exact(f, amount)
+        if any(C.dense_pilot_read_exact(f, -amount % 8)):
+            raise ValueError("nonzero dense layout report padding")
+        report = json.loads(raw.decode("ascii"), object_pairs_hook=json_unique_pairs)
+    if (not isinstance(report, dict) or report.get("schema") != "vkllm-dense-layout-1"
+            or report.get("native_version") != C.DENSE_PILOT_VERSION or report.get("layout") != modes[mode]
+            or not isinstance(report.get("decisions"), list) or len(report["decisions"]) != len(by_name)):
+        raise ValueError("dense layout report schema or tensor count does not agree with native file")
+    seen = set()
+    file_payload = source_payload = 0
+    for d in report["decisions"]:
+        if not isinstance(d, dict) or not isinstance(d.get("name"), str):
+            raise ValueError("invalid dense layout decision record")
+        name = d["name"]
+        if name in seen or name not in by_name:
+            raise ValueError("unknown or duplicate dense layout decision: " + name)
+        seen.add(name)
+        _, qt, shape, off, size = by_name[name]
+        src_type = d.get("source_type")
+        cols = shape[-1] if shape else 1
+        rows = math.prod(shape[:-1])
+        known = (C.T_F32, C.T_Q8, C.T_Q4, C.T_I64, C.T_F16, C.T_Q3, C.T_IQ4NL, C.T_KF4)
+        if (type(src_type) is not int or src_type not in known or d.get("shape") != list(shape)
+                or d.get("final_type") != qt or d.get("packed_bytes") != size
+                or d.get("source_packed_bytes") != rows * C.row_bytes(src_type, cols)
+                or d.get("scale_bytes") != rows * C.dense_pilot_row_overhead(qt, cols)
+                or d.get("source_scale_bytes") != rows * C.dense_pilot_row_overhead(src_type, cols)
+                or d.get("additional_rounding") is not (src_type != qt and src_type != C.T_F32)):
+            raise ValueError("dense layout report disagrees with directory: " + name)
+        role = C.dense_pilot_role(name, h[7])
+        chosen = d.get("reason") == "calibrated"
+        if (chosen and (role is None or cols % 256 or src_type not in C.DENSE_PILOT_SOURCE
+                        or qt != C.dense_pilot_type(modes[mode], role) or d.get("coverage") != "covered"
+                        or type(d.get("samples")) is not int or d["samples"] <= 0)
+                or (not chosen and src_type != qt)):
+            raise ValueError("dense layout decision crosses its declared scope: " + name)
+        d["source_encoding"] = VK_TYPES[src_type][0]
+        d["actual_encoding"] = "q2a" if qt == C.T_Q2A else VK_TYPES[qt][0]
+        d["actual_offset"] = off
+        d["actual_packed_bytes"] = size
+        file_payload += size
+        source_payload += d["source_packed_bytes"]
+    if (report.get("output_payload_bytes") != file_payload or report.get("source_payload_bytes") != source_payload
+            or report.get("tokenizer_bytes") != h[5]):
+        raise ValueError("dense layout report totals do not agree with directory")
+    directory_bytes = len(entries) * struct.calcsize(C.DIR_FMT)
+    report["actual_file_bytes"] = extent
+    report["actual_directory_bytes"] = directory_bytes
+    report["actual_embedded_report_bytes"] = marker[4]
+    report["actual_non_payload_bytes"] = extent - file_payload
+    report["actual_header_and_padding_bytes"] = extent - file_payload - marker[4] - directory_bytes - h[5]
+    report["actual_quant_scale_bytes"] = sum(d["scale_bytes"] for d in report["decisions"])
+    report["notes"] = "Source provenance is recorded, not reverified here; runtime speed and quality are unmeasured."
+    return report
+
+
 def main():
     ap = argparse.ArgumentParser(
         description=("Zero-GPU x-ray for .vklm / .gguf files: inspect tensor shapes, quant types and "
@@ -361,7 +443,17 @@ def main():
     ap.add_argument("--types", action="store_true",
                     help="print the GGUF quantization types this tool decodes and their block layouts, then exit")
     ap.add_argument("--json", action="store_true", help="also print the inspect/diff result as one JSON document (last line of stdout, after the human summary)")
+    ap.add_argument("--dense-layout", action="store_true",
+                    help="verify and print native v3 pilot per-tensor decisions and actual byte totals")
     args = ap.parse_args()
+    if args.dense_layout:
+        if len(args.files) != 1 or args.types or args.names:
+            ap.error("--dense-layout requires one native v3 file and no diff/type options")
+        try:
+            print(json.dumps(inspect_dense_layout(args.files[0]), ensure_ascii=True, indent=2))
+        except (OSError, ValueError, MemoryError, struct.error, RecursionError) as e:
+            ap.exit(1, "xray dense layout: %s\n" % e)
+        return
     if args.types:
         print("GGUF quant types decoded by tools/gguf_read.py:")
         for code, (bv, bb) in sorted(GR.BLOCK.items()):

@@ -10,6 +10,9 @@
 #define VKLLM_MAGIC "VKLLM001"
 #define Q4PC_MAGIC "QWEN4PC1"   /* the old magic: files made before the rename (.q4pc) load as they are */
 #define VKLLM_VERSION 2
+/* Isolated manual CPU artifact. Keep the generic metadata/Auto/draft reader cap
+   above at 2; only the checked target loader and xray know this v3 subtype. */
+#define VKLLM_DENSE_PILOT_VERSION 3
 #define VKLLM_CFG_N 64
 typedef struct {
     char magic[8];
@@ -76,6 +79,7 @@ enum { CHAT_STYLE_MASK = 3, CHAT_BOS = 4, CHAT_THINK = 8, CHAT_PREAMBLE = 16, CH
 
 typedef struct Model Model;
 struct ModelMeta;
+struct ModelSnap;
 /* Static allocation ledger, not RSS or bandwidth. Unknown bits identify missing
    evidence; an incomplete total is a lower bound, never proof of a fit. */
 enum {
@@ -87,10 +91,31 @@ typedef struct {
     uint64_t snapshot_payload, snapshots, temporary, host_peak;
     uint64_t device, device_growth, staging, device_kv_initial, host_fallback_peak;
     uint64_t draft, draft_mapped;
+    uint64_t converted_weights, format_metadata, format_parse_workspace;
     unsigned unknown;
     int batch_rows, kv_format, kv_auto_bound, kv_attention, kernel_repack;
     int gpu_layers, draft_gpu_layers, prefill_only, snapshot_copies;
 } ModelMemory;
+
+/* Actual requested bytes of selected engine allocations, not RSS. Totals
+   are a tracked lower bound (not allocator rounding, stacks or GPU budgets).
+   Storage and occupancy/traffic fields overlap and must not be summed. */
+typedef struct {
+    uint64_t mapped, prefetched_requests, repack, score_index;
+    uint64_t kv, kv_logical, kv_published, kv_dirty, kv_disk;
+    uint64_t convolution, recurrent, undo, scratch, moe_jobs, dflash, dflash_mapped;
+    uint64_t owned, retained_snapshots, request_live, request_peak, overlap_peak;
+    uint64_t kv_transfer_peak, snapshot_transfer_peak, kv_generation;
+    unsigned overflow;
+    int device_unknown, occupied_rows;
+} ModelRuntimeMemory;
+enum { MODEL_RT_SCORING, MODEL_RT_COPY_LOGITS, MODEL_RT_PARKED, MODEL_RT_CANDIDATE };
+void model_runtime_begin(Model *m);
+void model_runtime_end(Model *m);
+void model_runtime_set(Model *m, int component, uint64_t bytes);
+void model_runtime_memory(const Model *m, ModelRuntimeMemory *out);
+/* Exclusive retained capacity incl. object; scoped page allocations are accounted separately. */
+uint64_t model_snap_capacity(const struct ModelSnap *p);
 
 typedef struct {
     int ctx_len;        /* maximum tokens in a conversation */
@@ -171,6 +196,11 @@ enum { FWD_ALL_LOGITS = 1, FWD_SPEC = 2,
 typedef struct { int n; int id[PICK_MAX]; float v[PICK_MAX]; } Pick;   /* largest first; v: logit after soft cap, penalty and bans */
 
 Model *model_load(const char *path, const ModelOptions *opt);
+/* Consumes a successfully validated local GGUF metadata handle even on failure.
+   The model retains that exact read-only mapping, not a second path lookup. */
+Model *model_load_gguf(struct ModelMeta *meta, const ModelOptions *opt);
+int model_is_gguf(const Model *m);
+int    model_is_dense_pilot(const Model *m);   /* accepted mapped native v3 target */
 /* Shared only across this startup's target and external draft. Never retry a failed
    checked open on another model. expected is borrowed until both loads return. */
 struct GpuCatalogDevice;
@@ -198,6 +228,33 @@ enum { MODEL_PREFILL_CANCELLED = -7, MODEL_KV_IO_ERROR = -8 };
 int    model_prefill_mm(Model *m, const int *tokens, int n, const float *embeds, const uint8_t *is_embed,
                         const int *pos3, float *logits, ModelStopFn stop, void *user);
 int    model_pos(const Model *m);
+/* Experimental request-local Quest-Verify. Caller has exclusive access to a
+   fresh text-only CPU turn: no other mutators or publication during this lease.
+   0/1 from propose/verify = no candidate/ready; a negative result must be handled.
+   Only commit publishes verified rows. Closing a lease drops all tentative data. */
+typedef struct QuestVerify QuestVerify;
+typedef struct {
+    uint64_t attempts, proposed, verified, accepted, rejected, dropped, skipped, selected_rows, dense_rows;
+    uint64_t envelope_pages, copy_bytes, failed_verify, abandoned;
+    size_t private_bytes;
+    double prepare_s, propose_s, selection_s, verify_s, commit_s, fallback_s, release_s;
+} QuestVerifyStats;
+#define MODEL_QUEST_MAX_PAGES 128
+#define MODEL_QUEST_MAX_RECENT 16
+QuestVerify *model_quest_begin(Model *m, int pages, int recent, int max_append, const char **reason);
+int model_quest_propose(Model *m, QuestVerify *q, int known, int *guess, ModelStopFn stop, void *user);
+int model_quest_verify(Model *m, QuestVerify *q, int known, int guess, float **scores,
+                       ModelStopFn stop, void *user);
+int model_quest_commit(Model *m, QuestVerify *q, int keep);
+int model_quest_abandon(Model *m, QuestVerify *q);  /* drop exact but unscorable tail, use ordinary path */
+int model_quest_full_one(Model *m, QuestVerify *q, int tok, float *logits);
+void model_quest_end(QuestVerify *q, QuestVerifyStats *stats);
+/* Native CPU NT=1 subset, using the same grouped/tail scores as the full head.
+   IDs must be the complete legal set in increasing order; sparse output writes
+   only those entries. used is false if ordinary scoring was needed instead. */
+#define MODEL_GRAMMAR_HEAD_MAX 32
+int    model_grammar_head_available(const Model *m);
+int    model_forward_grammar(Model *m, int token, float *logits, const int *ids, int n, int *used);
 /* ---- output head on the GPU */
 int    model_gpu_head(const Model *m);          /* 1 if the output head runs on the GPU */
 /* For FWD_PICK: keep the K best words (1..PICK_MAX) of each row after subtracting pen from the words marked with model_pick_seen
@@ -230,6 +287,14 @@ int    model_jev_probs(const Model *m, int kind, int nopt, const float *slots, f
    (gate/up and down) per layer and expert; model_imatrix_write saves them (tools/requant.py --imatrix). */
 void   model_imatrix_begin(Model *m);
 int    model_imatrix_write(const Model *m, const char *path);
+/* Independent QDIMAT01 dense collector. One model, one CPU text-only run,
+   exact mapped base identity. Each feed is one whole reset window. Write
+   atomically to a fresh path only after every window succeeded. Return
+   MODEL_PREFILL_CANCELLED when a stop is observed, otherwise 0/-1. */
+int    model_dense_imatrix_begin(Model *m, int window, int windows, ModelStopFn stop, void *user);
+int    model_dense_imatrix_feed(Model *m, const int *tokens, ModelStopFn stop, void *user);
+int    model_dense_imatrix_write(Model *m, const char *path, ModelStopFn stop, void *user);
+void   model_dense_imatrix_end(Model *m);
 int    model_gpu_layers(const Model *m);   /* how many layers run on the GPU */
 int    model_gpu_prefill_only(const Model *m);   /* 1 if gpu_prefill_only is active: prefill-sized chunks run on the GPU,
                                                      decode and small verify batches on the CPU */
@@ -379,6 +444,20 @@ int    model_state_load(Model *m, const char *path, uint64_t key);   /* key: wha
    draft layer), so model_truncate(m, pos) can drop the newest tokens without a snapshot. */
 typedef struct ModelSnap ModelSnap;
 ModelSnap *model_snap_take(Model *m);
+/* Scoped server snapshots: the caller authorizes both scopes before inspecting
+   either token list, and passes their exact common text prefix length. Only
+   complete equivalent CPU KV pages share storage, never mutable live state.
+   Capture/restore/release are serialized by the engine. budget bounds new
+   requested bytes; limited distinguishes budget refusal from generic failure.
+   The scoped restore also requires the requested exact text/absolute position. */
+int model_snap_scoped_supported(const Model *m);
+ModelSnap *model_snap_take_scoped(Model *m, const int *tokens, int n,
+                                 const ModelSnap *parent, int prefix, size_t budget, int *limited);
+uint64_t model_snap_page_bytes(const Model *m);   /* unique page allocations incl. headers, once per model */
+uint64_t model_snap_page_savings(const Model *m); /* gross duplicate KV payload avoided, not net RSS */
+uint64_t model_snap_pool_bytes(const Model *m);
+uint64_t model_snap_reclaimable(const ModelSnap *s); /* exclusive allocation + last-ref pages */
+int model_snap_restore_scoped(Model *m, const ModelSnap *s, const int *tokens, int n);
 int    model_snap_restore(Model *m, const ModelSnap *s);
 int    model_snap_pos(const ModelSnap *s);
 size_t model_snap_bytes(const ModelSnap *s);

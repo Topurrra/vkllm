@@ -233,6 +233,24 @@ int auto_cal_reset(void);
 int auto_calibrate(const AutoGpuCollection *gpu,AutoProfile profile,int pinned_threads,FILE *out);
 uint64_t auto_stream_sum(const uint64_t *p,size_t n); /* n divisible by four */
 
+/* Opt-in process-local idle-spin pilot. One exact workload at a time; distinct
+   from AutoPlan, forecasts, calibration and disk observations. A paired window
+   contains ordinary token-ready gaps around the 60-second decode boundary. */
+#define AUTO_SUSTAIN_PAIRS 8
+typedef struct {
+    uint64_t key, work;
+    int committed, band, early_pos, late_pos;
+    double early, late, late_max;
+} AutoSustainEvidence;
+typedef struct {
+    AutoSustainEvidence baseline;
+    double last, cooldown;
+    int matched, accepted;
+} AutoSustainPilot;
+int auto_sustain_choose(AutoSustainPilot *p, uint64_t key, double now);
+const char *auto_sustain_observe(AutoSustainPilot *p, const AutoSustainEvidence *e,
+                                 AutoProfile profile, int reduced, double now);
+
 /* Session observations, separate from the kernel calibration and AutoPlan.
    Keys are opaque fingerprints of verified local identity and workload shape.
    A frozen, request-owned read snapshot never sees the sample it predicts. */

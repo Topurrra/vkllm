@@ -18,6 +18,32 @@ This file tracks every model family supported by **`vkllm`** and what features w
 
 ---
 
+## Model file routes
+
+| Route | Status | What is admitted |
+|---|---|---|
+| Native `.vklm` / `.q4pc` | Existing | See the family table. Wave 13 native v3 dense layouts are separate, opt-in and manual CPU text only. |
+| Local Llama-3 `.gguf` | Direct, new raw CPU path; owner parity pending | A single little-endian GGUF v3 with checked dense `llama` mapping, canonical 128,256-piece `gpt2` / `llama-bpe`, Q4_0 / Q8_0 and supported F32/F16 auxiliaries. `-m FILE --raw`; embedded chat templates are not used. CPU-only Auto memory checks; no GPU, server, draft, K/IQ or split-file support. |
+| Inkling-2-Mini IQ4_NL `.gguf` | Conversion only | Existing `tools/convert.py --gguf`, not the direct reader. |
+| GGUF control vectors | Separate existing feature | The existing control-vector reader is not an executable-model loader. |
+
+See the [Wave 14 owner guide](docs/FULL_GUIDE.md#wave-14-direct-gguf-and-architecture-assessments) before choosing an artifact. A quantization name or `.gguf` suffix alone does not establish compatibility.
+
+---
+
+## Wave 14 assessments (not runnable backends)
+
+| Artifact / path | Verdict | Blocking contract |
+|---|---|---|
+| Alpie Seed text GGUF | Assessed; unsupported | Qwen3.5-9B DeltaNet/full-attention hybrid, different tokenizer and published K-quants outside the Llama direct loader. |
+| Alpie Seed text + F16 mmproj | Assessed; unsupported | The publisher pairs the files, but exact projector tensors, preprocessing, feature insertion and multimodal positions are not verified for vkllm. |
+| NVIDIA Nemotron 3.5 Decision 8B NVFP4 | Assessed; unsupported, no verified CPU fallback | A noncausal Ministral3 Safetensors encoder, mixed NVFP4/FP8, and decision labels/readout distinct from JEV. JEV `/v1/decide` is unchanged. |
+| V-JEPA and VL-JEPA | [Assessed; text loader parked](docs/JEPA_COMPATIBILITY.md) | Visual latents are not generated text. The reviewed VL-JEPA uses a separate constrained text readout; no validated general-chat decoder and artifact contract. |
+| Fast-dLLM v2 1.5B | [Assessed; prototype on hold](docs/BLOCK_DIFFUSION.md) | Target-only block diffusion needs its reference masks, refinement, commit and cache rules. It is not a DFlash drafter. |
+| Spark-X2.6-4B or Spark with DSpark | [Assessed; both unsupported](docs/SPARK_DSPARK.md) | Spark-specific architecture and tokenizer; DSpark needs a separate coupled verifier. External GPU numbers do not qualify either path. |
+
+---
+
 ## In Progress / Next Up
 
 | Model | Architecture | Target Support |

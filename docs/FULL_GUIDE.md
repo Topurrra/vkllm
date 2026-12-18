@@ -1556,6 +1556,239 @@ For both comparisons, verify matching outputs, continuation after rejection, rep
 
 **SoloSpec recovery (4.12.3).** [Feasibility only](SOLOSPEC_RECOVERY.md): the checked full-snapshot sidecar remains the reference. Adapter drafting must restore the state before the known token; base verification undo alone starts after it. No new SoloSpec mode or adapter compatibility is implied.
 
+### Wave 11 memory and sustained-operation comparisons
+
+**Memory pressure (4.13.1).** `--memory-pressure on` (INI `memory_pressure`, off by default) reports the tracked allocation subtotal and overlap separately from mapped bytes, advisory prefetch, working set, private commit and host headroom. These allocation counts are a lower bound, not total process footprint or evidence of physical residency. K/V capacity, valid logical rows, dirty/SSD rows, convolution, recurrence, undo and transient scoring are distinct. Shared device memory is not added to host headroom. An active GPU's physical occupancy stays unknown here. Wave 10 copy tables and lazy verifier scratch belong to the active request, not each parked slot.
+
+The low-state policy samples at safe boundaries, waits for repeated low or recovered samples, and can discard or decline only a redundant unpinned HTTP system checkpoint. Active KV, parked conversations, pinned prefix caching and SSD error behavior are unchanged. SSD KV keeps its existing fixed positional slots; this is not a remapping or tiering implementation. Sampling an in-flight payload high-water mark does not imply extra staging was allocated. The requested subtotal already includes its listed repack/scratch breakdown; do not sum those columns. Without valid host-available bytes (including on platforms reporting only free pages), pressure remains unknown. These turns do not update matched latency history.
+
+**CPU expert and Engram pilots (4.13.2).** `VKLLM_CPU_EXPERT_MIB` reserves a bounded CPU arena (default absent/zero), including metadata and a spare for an unpublished gate/up + down pair. `VKLLM_CPU_EXPERT_POLICY=popular` freezes the selected hot pairs after warm-up; `adaptive` protects a subset and can rotate the flexible slots inside the same budget. No route, numeric format or aggregation order changes. A refusal, miss or shed uses canonical mapping. The original directory-order preload is the control. Use the same explicit `ram_budget`, CPU route and budget when comparing. Report actual owned bytes and observed RAM separately; forecasts do not include this optional arena.
+
+`VKLLM_ENGRAM_COALESCE=1` is independent. Eligible direct reads coalesce only the exact current row window, at most 32 rows and 64 KiB of existing aligned staging. Output remains in logical row order. This is synchronous demand, not asynchronous NVMe overlap or retained lookahead. A short/unavailable/slow read can fall back to mapping without changing the separate mandatory KV failure path. `CPU_EXPERT` and `ENGRAM_COALESCE` diagnostics distinguish ready hits from admissions, optional requests from physical reads, and extra work from useful bytes.
+
+**Owner-only controls.** Build to a new path. Keep model, prompt, context, power, sampler and route fixed within a pair; the current logs are Wave 7 only. Compare outputs and continuation before timing. A fresh process does not imply a cold OS page cache.
+
+```powershell
+$src = (Select-String -Path .\build.bat -Pattern '^set SRC=').Line.Substring(8) -split '\s+'
+$exe = Join-Path $env:TEMP ('vkllm-w11-' + [guid]::NewGuid().ToString('N') + '.exe')
+gcc -O3 -Wall -mavx2 -mfma -mf16c -std=c11 -static -Isrc -Isrc/third_party @src -o $exe -lws2_32
+if ($LASTEXITCODE) { throw 'Wave 11 build failed' }
+$cfg = @('--config','.\vkllm.ini','--gpu','0','--draft-gpu-layers','0','--gpu-prefill-only','off','--threads','4','--kv-type','q8','--temp','0','--spec-cost','off','--copy-index','off','-n','256')
+$p = 'Write a complete Python snake game using pygame.'
+& $exe @cfg -m .\qwen3.5-4b-q4.q4pc --memory-pressure off -p $p
+& $exe @cfg -m .\qwen3.5-4b-q4.q4pc --memory-pressure on -p $p
+
+# Hold observation mode and context fixed while changing dense repack.
+# Only try the on arm with sufficient headroom for the additional copy.
+& $exe @cfg -m .\qwen3.8-27b-heretic-q4.vklm --context 4096 --memory-pressure on --repack off -p $p
+& $exe @cfg -m .\qwen3.8-27b-heretic-q4.vklm --context 4096 --memory-pressure on --repack on -p $p
+```
+
+For 35B MoE (`.\qwen4-35b-a38-heretic.q4pc`), in a disposable PowerShell set `$env:VKLLM_ENGRAM_COALESCE='0'` and use `& $exe @cfg -m .\qwen4-35b-a38-heretic.q4pc --preload on --ram-budget 8 --memory-pressure on -p $p`. Compare `VKLLM_CPU_EXPERT_MIB=0` (directory control) with an allowed budget such as `256` and `VKLLM_CPU_EXPERT_POLICY=popular`. Then hold MiB fixed and compare `popular` with `adaptive`. Keep the same load settings and prompt sequence within each arm. Use a separate long-lived process per setting for repeated warm requests and a topic switch, not a fresh process for every prompt. For Engram alone hold the expert pilot off and compare `VKLLM_ENGRAM_COALESCE=0` vs `1` with `--engram-cache off`; inspect direct/mapped fallback and raw request counts. Close the disposable shell afterward.
+
+**Sustained tuning (4.19.2).** `--sustained-policy on` (`sustained_policy`, default off) reports first visible answer and first-minute versus later ready-to-ready and engine gaps separately from server queue time. Only repeated matched fresh-KV, fixed greedy dense CPU turns with known stable power and reliable memory can trial lower idle-worker spin. It does not resize the pool, change the OS, adjust affinity or infer watts. Manual spin/wait settings prevent actuation. A short, startup, cached, instrumented/incompatible or unmatched turn is not evidence for changing policy. The other runtime pilots and the sustained pilot are kept out of Wave 9 matched history.
+
+Sustained actuation is CLI-only; HTTP reports timing, with queue time separate in the existing timings. For a CLI trial, use the same `$exe` and local config, explicit CPU pins (`--gpu 0 --draft-gpu-layers 0 --gpu-prefill-only off`), and `--preload on --mtp off --temp 0 --presence-penalty 0 --effort off --memory-pressure off --draft-words-adapt off --spec-cost off --copy-index off --sustained-policy on -n 900` on the 4B Q4 model. Start without `-p` and repeat the exact prompt with `/reset` between turns in one process. Use no external drafter or adapter and leave the expert/Engram variables off. A response that ends before 60 seconds cannot qualify, and longer responses can still be unmatched. Read `SUSTAINED decision` and compare static and trial phases; repeat with `--sustained-policy off` for instrumentation overhead. Hold power and the Auto profile fixed.
+
+Track actual committed tokens, first visible answer, gaps, working set, private commit, available host memory, ready hits vs copied/unused bytes and stall time. Repeat alternating A/B order at matched power. Use separate comparisons for memory diagnostics, repack, expert budget/policy, Engram and sustained tuning. See `testgaps.md`. No owner outcomes have been measured for Wave 11.
+
+### Wave 12 tool scoring, prefix forks and server scheduling
+
+**GrammarHead (4.14.1).** `--grammar-head on` (`grammar_head = on`, default off) can skip the full CPU vocabulary projection in eligible Qwen tool rows with a complete legal set of at most 32 token IDs. It scores the same target rows, uses the same sampler, and consumes every token through ordinary causal state updates. A forced byte string is not proof of a unique token sequence; this pilot does not batch forced runs or synthesize any token. Wide sets, ambiguity, unproven schemas, unsafe pieces, draft policies and unsupported routes use the existing path. Validation, approval, budgets and stop behavior remain independent.
+
+`--profile` exposes `GRAMMAR_HEAD` diagnostics on CLI and server stderr. Compare full-head calls avoided, emitted singleton rows and fallback reasons. First complete valid call time is the grammar-closure instant only if the existing parser later accepts it and the turn is successful; it is not first tool bytes, approval, or client receipt. CLI elapsed time is user-turn scoped; HTTP is engine scoped. Keep tool execution disabled or at ask during owner checks.
+
+**Scoped prefix pages (4.19.1).** `--shared-prefix-pages on` (`shared_prefix_pages`, default off) enables bounded parked snapshots on authenticated `127.0.0.1` HTTP text chat. The client must supply `X-Vkllm-Cache-Scope` as 64 hex characters generated from 32 random bytes. Treat it as a secret capability, not a user ID. Use a fresh value for an unrelated session; reuse the same value only for authorized forks in one conversation namespace. Do not expose a scoped plain-HTTP server through an untrusted proxy. The OpenAI and Anthropic namespaces are distinct. Missing, invalid or ineligible requests start fresh in this mode instead of using legacy unscoped live state or hidden-response replay.
+
+A scope match is necessary, not sufficient: prefix tokens, positions, model/layout and checkpoint compatibility must also match. Shared native K/V is restricted to eligible plain CPU attention. Full identical parked pages can share one immutable allocation; changed or partial tails are private, and restore fills private mutable live state. Supported hybrid cases use exact private checkpoints, not hybrid page sharing. Unsupported state or exhausted budget falls back fresh. The bounded snapshot pool counts physical bytes once and reports actual sharing and reclaim; not a claim of zero-copy decode or SSD sharing.
+
+**Owner-only A/B commands.** Build a private binary (the earlier guide sections give the `build.bat` source-list command). In each pair keep the binary, request, model, seed, route, limits and profile fixed. Start one server at a time. Keep loopback and use an existing local API key or generate a new independent key for this owner check; don't expose it in a shared transcript.
+
+```powershell
+$src = (Select-String -Path .\build.bat -Pattern '^set SRC=').Line.Substring(8) -split '\s+'
+$exe = Join-Path $env:TEMP ('vkllm-w12-owner-' + [guid]::NewGuid().ToString('N') + '.exe')
+gcc -O3 -Wall -mavx2 -mfma -mf16c -std=c11 -static -Isrc -Isrc/third_party @src -o $exe -lws2_32
+if ($LASTEXITCODE) { throw 'Wave 12 build failed' }
+$cpu = @('--config','.\vkllm.ini','--gpu','0','--gpu-prefill-only','off','--draft-gpu-layers','0','--mtp','off','--spec-cost','off','--copy-index','off','--temp','0','--effort','off','--profile')
+& $exe @cpu --serve 127.0.0.1:8099 -m .\qwen3.5-4b-q4.q4pc --grammar-head on
+# Restart with --grammar-head off for the matched control.
+```
+
+From a second terminal, use the same auth header and buffered request each time. HTTP returns the proposed tool call; it does not run it. On CLI keep your tool approval prompt enabled, and decline any proposed execution in the comparison.
+
+```powershell
+$baseUri = 'http://127.0.0.1:8099/v1/chat/completions'
+$auth = @{Authorization=('Bearer ' + $env:VKLLM_API_KEY)}
+$schema = @{ type='object'; properties=@{query=@{type='string'}}; required=@('query') }
+$tool = @{type='function';'function'=@{name='example_lookup';description='A demonstration lookup; only propose a call.';parameters=$schema}}
+$body = @{model='local';messages=@(@{role='user';content='Call example_lookup with query alpha.'});tools=@($tool);temperature=0;seed=12;max_tokens=160}
+Invoke-RestMethod $baseUri -Method Post -Headers $auth -ContentType 'application/json' -Body ($body | ConvertTo-Json -Compress -Depth 8)
+```
+
+For prefix forks, restart the model server with `--shared-prefix-pages on --prefix-cache on --max-slots 4` in place of the GrammarHead experiment, and use an eligible CPU attention model for physical-sharing checks. Keep `VKLLM_API_KEY` set in the server terminal. Generate a new namespace in the client terminal without logging it:
+
+```powershell
+function New-CacheScope {
+    $b = New-Object byte[] 32
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($b) } finally { $rng.Dispose() }
+    [BitConverter]::ToString($b).Replace('-','')
+}
+$scoped = $auth.Clone()
+$scoped['X-Vkllm-Cache-Scope'] = New-CacheScope
+$systemText = 'Answer clearly and briefly. Explain the reason, then give one concrete example. Keep the answer grounded in the given text and do not use tools.'
+function Request-Fork($question, $headers) {
+    $b = @{model='local';messages=@(@{role='system';content=$systemText},@{role='user';content=$question});temperature=0;max_tokens=90}
+    Invoke-RestMethod $baseUri -Method Post -Headers $headers -ContentType 'application/json' -Body ($b | ConvertTo-Json -Compress -Depth 8)
+}
+Request-Fork 'Explain a stack.' $scoped
+Request-Fork 'Explain a queue instead.' $scoped
+Request-Fork 'Explain a queue instead.' $auth   # missing scope: fresh
+$other = $auth.Clone(); $other['X-Vkllm-Cache-Scope'] = New-CacheScope
+Request-Fork 'Explain a queue instead.' $other  # unrelated scope: fresh
+```
+
+Compare exact outputs and `SHARED_PAGES` cached tokens, restore time, unique bytes and gross duplicate KV avoided. Also vary one token in the system prefix, try a retained endpoint continuation, cancel before publish, and force slot replacement; never reuse a scope across unrelated clients. Run the analogous native text requests through Anthropic separately, not as an interchangeable namespace. All runtime checks remain owner-only.
+
+**Bounded FIFO (4.19.3).** `--server-queue N` (`server_queue`, default `0` for legacy, `1..64` for FIFO) permits N waiting engine jobs and one running. OpenAI chat, Anthropic messages/count and JEV use the same serialized engine lease in the opt-in mode. Fairness is order of validated enqueue, not TCP arrival; no interruption of an active turn for a short arrival. Model width, state, RNG and legacy seeded draw order are unchanged. `max_slots` is cache state, not simultaneous decode. Shared forwards, prompt interleaving and continuous batching are a no-go for this wave: RNG, KV/rollback, recurrent and convolution state, tool masks, stop/UTF-8 state and backpressure still share engine ownership. A future optional, versioned draw stream should address seed, logical generation, absolute position, committed branch, draw role and index independently of thread or arrival order. It must preserve the legacy seeded mode; stochastic proposals would also need correct proposal, acceptance and residual probabilities. No new RNG or GPU path ships here.
+
+The pilot caps live connections at N+5, complete headers at 64 KiB and raw bodies at 8 MiB, with a 30-second intake deadline, 120-second queue deadline, and 5 seconds per logical send. Polling can add up to one 50 ms handoff interval under normal scheduling. That is not a process RSS cap or an inference deadline. Full/expired admission returns 503; known-dead peers are dropped. A write-half-close is not proof of abandonment. Health/metadata don't lease the engine but remain subject to the connection cap. Queue time remains separate from generation and first answer; a slow client can still cost engine time up to a send deadline.
+
+For an owner queue comparison use the same 4B server/config, `--prefix-cache off --grammar-head off --shared-prefix-pages off`, first with `--server-queue 0`, then `--server-queue 2`. While one long request is generating, issue several short ones. This PowerShell client example launches independent buffered requests; verify actual enqueue order from observations, not process start order:
+
+```powershell
+$jobs = @(900, 32, 32, 32, 32 | ForEach-Object {
+    Start-Job -ArgumentList $_ -ScriptBlock { param($n)
+        $h = @{Authorization=('Bearer ' + $env:VKLLM_API_KEY)}
+        $b = @{model='local';messages=@(@{role='user';content='Explain how a compiler works in detail.'});temperature=0;seed=12;max_tokens=$n}
+        try {
+            $r = Invoke-RestMethod 'http://127.0.0.1:8099/v1/chat/completions' -Method Post -Headers $h -ContentType 'application/json' -Body ($b | ConvertTo-Json -Compress -Depth 8)
+            [pscustomobject]@{limit=$n; timing=$r.timings; tokens=$r.usage.completion_tokens}
+        } catch { [pscustomobject]@{limit=$n; status=$_.Exception.Response.StatusCode; reason=$_.Exception.Message} }
+    }
+})
+$jobs | Receive-Job -Wait
+```
+
+Repeat with Anthropic streaming/buffered, counting, queue-full, queued/running disconnect and slow readers. Compare equal accepted workloads and report aggregate completed throughput, first-user latency, p95 queue wait, memory and exact seeded/cached behavior separately; do not count a 503 as successful work. See `testgaps.md` for the full owner checklist.
+
+### Wave 13 dense importance, low-bit weights and Quest-Verify
+
+These are owner-run comparisons, not measured recommendations. Use a fresh private output directory on a volume with sufficient free space. Keep the exact native calibration base and the original checkpoint. Do not reuse calibration text for held-out quality checks.
+
+**Dense importance (4.16.1).** `--dense-imatrix-out NEW --imatrix-file TEXT` is an offline CPU collection command, separate from legacy routed-expert `--imatrix-out`. It uses ordinary dense MLP CPU prefill with F16 KV, context equal to the window, batch 64, and no drafts, input skipping or GPU. The corpus is capped at 4 MiB; 1–512 evenly spaced distinct window starts may overlap. Each tensor records input-column sums of squares, shape and observed token-row count. Gate and up read the same pre-quantization input; down sees the activated MLP vector. Gate/up share the aggregate under their own exact names; routed and shared expert statistics are separate. The versioned `QDIMAT01` file retains no input text, IDs or raw activations. File size and SHA-256 bind it to the complete native input file. Missing and covered-all-zero are distinct; neither authorizes a lower precision. A cancelled or failed collection does not publish a partial artifact. Keep the native base immutable while it is being mapped or hashed.
+
+```powershell
+$src = (Select-String -Path .\build.bat -Pattern '^set SRC=').Line.Substring(8) -split '\s+'
+$exe = Join-Path $env:TEMP ('vkllm-w13-owner-' + [guid]::NewGuid().ToString('N') + '.exe')
+gcc -O3 -Wall -mavx2 -mfma -mf16c -std=c11 -static -Isrc -Isrc/third_party @src -o $exe -lws2_32
+if ($LASTEXITCODE) { throw 'Wave 13 build failed' }
+$out = Join-Path (Get-Location) ('wave13-owner-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
+$cleanCfg = Join-Path $out 'cpu-owner.ini'
+New-Item -ItemType File -Path $cleanCfg -ErrorAction Stop | Out-Null
+$base = Join-Path $out '4b-original-f32.vklm'
+$stats = Join-Path $out '4b.dimat'
+# Set $hf to the original local 4B checkpoint folder. No downloads.
+python tools\convert.py --hf-dir $hf --dense f32 --no-vision --no-mtp $base
+if ($LASTEXITCODE) { throw 'Base conversion failed' }
+& $exe --config $cleanCfg -m $base --dense-imatrix-out $stats --imatrix-file .\calibration.txt --imatrix-window 256 --imatrix-chunks 64
+if ($LASTEXITCODE) { throw 'Dense importance collection failed' }
+python tools\requant.py $base --inspect-dense-imatrix $stats
+# Negative control: set $otherBase to a different native file; expect rejection.
+python tools\requant.py $otherBase --inspect-dense-imatrix $stats
+```
+
+For a lower-cost smoke check, use fewer windows and a shorter valid corpus before the full collection. Accept only a fresh artifact with the expected records and counts. A different precision of the same checkpoint is a different input file and should fail inspection. Native F32 takes substantial disk, bandwidth and collection time (roughly four bytes per stored weight before overhead). Start with 4B; defer dense 27B F32 unless actual RAM and storage headroom support it.
+
+**Matched low-bit layouts (4.16.2).** All three explicit pilot arms use the same exact calibrated source and the same eligible middle-layer dense MLP matrices. The Q4 and Q3 arms are matched controls for those matrices, not whole-model Q4 or Q3 presets. Q4 uses the ordinary Q4 encoder; Q3 and Q2A use the calibration-weighted asymmetric encoder. Mixed uses Q2A on gate/up and Q3 on down. The first and last two layers, embedding and output head (including ties), attention, recurrence and other untouched weights retain source precision. Widths not divisible by 256, missing/zero energy and unsupported source codecs are reported and left as-is. Routed/MoE, aliased extents and stale column copies are outside this pilot. Prefer original native F32; an exact separately calibrated quantized source is accepted only with explicit `--allow-requantized-source` when any tensor would be re-rounded.
+
+Native v3 is an experimental **manual CPU** model file, not an Auto/pull variant. Make it from a text-only native base (`--no-vision` for the local source conversion). It rejects GPU routes and external drafting or input skipping. Disk-backed tool/model state is disabled; start fresh. Existing in-memory state remains private to the loaded model. Existing standard native v1/v2 formats are unchanged. A bounded embedded report lists every source/final type, coverage, reason, additional rounding and actual packed bytes; x-ray checks that report against the physical directory. Size is not speed: less mapped data may not offset changed kernels, output quality or the other protected weights. These arms do not estimate physical RAM or memory traffic from byte totals.
+
+```powershell
+$layouts = @{}
+foreach ($arm in 'q4','q3','mixed') {
+    $layouts[$arm] = Join-Path $out ('4b-pilot-' + $arm + '.vklm')
+    python tools\requant.py $base $layouts[$arm] --dense-pilot $arm --dense-imatrix $stats
+    if ($LASTEXITCODE) { throw "Dense layout $arm failed" }
+    python tools\xray.py $layouts[$arm] --dense-layout
+    if ($LASTEXITCODE) { throw "Dense layout $arm inspection failed" }
+}
+$cpu = @('--config',$cleanCfg,'--gpu','0','--gpu-prefill-only','off','--draft-gpu-layers','0','--threads','4','--context','16384','--kv-type','f16','--mtp','off','--copy-ahead','off','--spec-cost','off','--copy-index','off','--temp','0','--presence-penalty','0','--effort','off','--fast-scores','off','--repack','off','--skip-inputs','0','--profile')
+foreach ($arm in 'q4','q3','mixed') {
+    & $exe @cpu -m $layouts[$arm] --raw -n 256 -f .\heldout-prompt.txt
+    if ($LASTEXITCODE) { throw "Dense layout $arm inference failed" }
+}
+```
+
+Keep binary, CPU threads, context and KV format fixed. Repeat with separate held-out coding, prose and instruction-following tasks, then long held-out prompts at matched **occupied** context. Predeclare acceptable quality drift and check completion, long-context retrieval and correctness before comparing matched runs. Capture loaded model/pilot identity, prefill latency, committed decode throughput, and process peak working set/private bytes separately; report spread and failures. Do not compare an output that quit early with a completed run over the same advertised token cap. The roadmap's 0.493 GB was an illustrative packing estimate for a different all-Q2A MLP layout, not a result for this mixed pilot.
+
+**Quest-Verify (4.18.1).** `--quest-verify-pages N` is off at zero. It can propose one token with selected 16-row pages, then verify a two-row causal pair with full F16 attention and the singleton projection arithmetic on each row. Both tentative rows are private; commit copies only the exact accepted prefix. The fallback uses ordinary full singleton decoding. The first 64 rows, the recent full pages (default four, `--quest-verify-recent 1..16`) and the unfinished page stay visible to the proposal. Neither standalone Quest (`kv_sparse_pages`) nor SSD is a verification mode. Draft-only envelopes and tail, rankings and scores are limited to 128 MiB of private allocations beyond the full target's normal RAM; if they cannot be admitted, use plain decode.
+
+Use a fresh raw greedy run on a native v2 plain attention-only Llama-style CPU text checkpoint with F16 KV and no other draft, cache or mask. The repo's Qwen DeltaNet/Qwen4 files and MiniCPM5-15B MoE are not controls. If already available locally, a compatible Llama 3.2-1B-Instruct native text file is a starting point. Do not assume architecture names alone establish actual eligibility. This comparison does not use a native v3 low-bit pilot file.
+
+```powershell
+# Set $attentionModel to a qualifying existing local native checkpoint.
+# Tokenize a held-out long prefix once; reuse the same IDs in both arms.
+$ids = Join-Path $out 'occupied-token-ids.txt'
+& $exe --config $cleanCfg -m $attentionModel --tokenize-file .\occupied-prefix.txt | Set-Content -LiteralPath $ids -Encoding ASCII
+if ($LASTEXITCODE) { throw 'Control tokenization failed' }
+$qvCPU = $cpu + @('--loop-guard','off','--raw','--prompt-ids',$ids)
+& $exe @qvCPU -m $attentionModel --quest-verify-pages 0 -n 256 1> (Join-Path $out 'quest-off.ids') 2> (Join-Path $out 'quest-off.log')
+if ($LASTEXITCODE) { throw 'Plain target comparison failed' }
+& $exe @qvCPU -m $attentionModel --quest-verify-pages 32 --quest-verify-recent 4 -n 256 1> (Join-Path $out 'quest-on.ids') 2> (Join-Path $out 'quest-on.log')
+if ($LASTEXITCODE) { throw 'Quest comparison failed' }
+Get-FileHash (Join-Path $out 'quest-off.ids'),(Join-Path $out 'quest-on.ids') -Algorithm SHA256
+```
+
+Confirm `QUEST_VERIFY` actually reports verified rounds; short prefixes may simply never prune. Require identical ordered greedy token IDs, stops and continuation at matched occupied contexts before looking at speed. Include short-prefix fallback, context exhaustion, rejection, stop, cancellation and fresh restart. Repeat long contexts with 16/32/64 selected pages and recent budgets 4/8 at the same sink and prompt, recording proposal, selection, verification, commit/discard and memory costs separately. The four-page sink and four-page initial recent setting match the existing Quest bands. A run with legacy sparse committed attention is a separate approximate control, not the full-target baseline. Selection is part of proposal time; do not sum nested timers. Separate selection from I/O: no SSD or prefetch mode is part of this pilot, so this comparison does not measure storage effects. Recommendation stays on hold pending repeated full-target agreement and lower end-to-end latency; the extra same-model draft may erase any verifier gain.
+
+### Wave 14 direct GGUF and architecture assessments
+
+**Direct GGUF (5.1)** is an opt-in local `-m FILE` route, not a general importer. Use raw CPU text generation, token inspection, or offline planning. The input must be a single little-endian GGUF v3 file with validated dense `llama` geometry and the 128,256-piece Llama-3 `gpt2` / `llama-bpe` tokenizer. Q4_0 and Q8_0 matrices keep their exact encoded values: per-block scale/weight fields are rearranged into native rows in RAM without re-quantization. F32 matrices/vectors and F16 auxiliary vectors are admitted where their roles and shapes check out. A missing output matrix uses valid tied embeddings. Q/K use adjacent-pair RoPE for this route; supported frequency factors are checked. Setting a capacity does not prove reliable behavior at that depth.
+
+The embedded chat template is not executed or used. This path does not support chat, serving, tools, images, pulling, non-CPU pins, sidecar drafts, sparse/spilled KV, K-quants, IQ, sharded files, or native Wave 13 calibration/dense-layout/Quest pilots. Native `.vklm`/`.q4pc` and `.gguf` control vectors keep their separate paths. Do not edit the file while it is mapped. Auto checks the same retained file and can recommend CPU settings subject to pins; dry-run and forecast validate structure and tokenizer without converting weights or running inference. The forecast has no GGUF target traffic or speed estimate. Actual load also checks weight values and available host memory.
+
+**Owner-only compatibility comparison.** Start with already local Q4_0 and Q8_0 copies of one qualifying Llama-3 checkpoint (for example a compatible Llama 3.2 1B variant). The filename/model card alone does not prove eligibility. Use an empty private config rather than changing `vkllm.ini`. Record exact file hashes, pinned executable/reference builds, free RAM, load time, peak process private bytes and working set separately. Source mapping, converted rows, tokenizer, CPU repack and their startup overlap are not all the same as RSS.
+
+```powershell
+$src = (Select-String -Path .\build.bat -Pattern '^set SRC=').Line.Substring(8) -split '\s+'
+$out = Join-Path $env:TEMP ('vkllm-w14-owner-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
+$exe = Join-Path $out 'vkllm-w14.exe'
+$cfg = Join-Path $out 'cpu.ini'
+New-Item -ItemType File -Path $cfg -ErrorAction Stop | Out-Null
+gcc -O3 -Wall -mavx2 -mfma -mf16c -std=c11 -static -Isrc -Isrc/third_party @src -o $exe -lws2_32
+if ($LASTEXITCODE) { throw 'Wave 14 build failed' }
+$cpu = @('--config',$cfg,'--gpu','0','--gpu-prefill-only','off','--draft-gpu-layers','0','--threads','4','--batch','64','--context','4096','--kv-type','f16','--fast-scores','off','--mtp','off','--repack','off','--preload','off','--temp','0','--presence-penalty','0','--loop-guard','off')
+# Set $q4 and $q8 to the two existing GGUF paths for the same checkpoint.
+$cases = @([pscustomobject]@{ Arm='q4'; Path=$q4 }, [pscustomobject]@{ Arm='q8'; Path=$q8 })
+foreach ($case in $cases) {
+    $gguf = $case.Path
+    $name = $case.Arm
+    & $exe @cpu --auto --dry-run -m $gguf
+    & $exe @cpu --auto --forecast-json -m $gguf
+    & $exe @cpu -m $gguf --tokenize-file .\heldout-prefix.txt | Set-Content -Encoding ASCII (Join-Path $out "$name.prompt.ids")
+    & $exe @cpu --raw -m $gguf --profile -n 128 -f .\heldout-prefix.txt 1> (Join-Path $out "$name.output.txt") 2> (Join-Path $out "$name.profile.txt")
+}
+# Compare live Auto, still raw and CPU-only, with the same pins and immutable file:
+& $exe @cpu --auto --raw -m $q4 -n 128 -f .\heldout-prefix.txt
+# Optional logits comparison: an ASCII file with a short, exact reference input ID sequence.
+& $exe @cpu --raw -m $q4 --logits-test .\short-reference.ids (Join-Path $out 'q4-logits.bin')
+# Set $reject to an existing unsupported or privately prepared malformed GGUF copy:
+& $exe @cpu --auto --dry-run -m $reject
+```
+
+Compare **each artifact with itself** using an equivalent [llama.cpp CPU reference](https://github.com/ggml-org/llama.cpp/blob/master/tools/cli/README.md), not Q4_0 against Q8_0 for numerical parity. For tokenizer ID files compare ordinary UTF-8 text, without special-token parsing or automatic BOS; raw generation separately follows actual file BOS/EOG settings. Include whitespace, punctuation, multilingual text, held-out continuation and multiple depths. Match raw input, sampling, cache format, context, generated-token budget, stop rules and batch; report any mismatch rather than assuming backend parity. For exact generated IDs use `--prompt-ids` with a separately prepared ASCII ID file including BOS only when required. If testing invalid input, use a distinct disposable copy, never damage the original. Compare explicit GPU/draft/chat refusals and ensure native models still load.
+
+See the [GGUF specification](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) and [llama.cpp Llama conversion](https://github.com/ggml-org/llama.cpp/blob/master/conversion/llama.py) for the format and Q/K row orientation. Model compatibility, parity, speed and actual memory fit remain owner checks.
+
+**Assessed, not loadable in this route.**
+
+- **Alpie Seed:** the [pinned 169Pi release](https://huggingface.co/169Pi/Alpie_Seed_GGUF/tree/e6a11c808ddcd6efcc7a9c1206c739b1a377b808) lists `alpie_seed-text-q4_k_m.gguf` (5.63 GB) and a separate `alpie_seed-vl-mmproj-f16.gguf` (922 MB). Qwen3.5-9B, its published K-quants and tokenizer do not match this loader. Image input separately needs a validated projector/processor/position mapping. The advertised 262K is not usable-context evidence for the laptop.
+- **Nemotron Decision NVFP4:** NVIDIA's [pinned checkpoint](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4/tree/c6b695cf42f0130b159163e580d1af765c9fd804) is a mixed-precision Safetensors decision encoder, not GGUF or JEV. There is no verified vkllm CPU fallback or `/v1/decide` alias.
+- **JEPA, Fast-dLLM v2 and Spark/DSpark:** see the [assessment matrix](../SUPPORTED_MODELS.md#wave-14-assessments-not-runnable-backends). No backend was added for these models.
+
 ## Reference: details moved here from the README
 
 The README is short. These parts used to be in it.

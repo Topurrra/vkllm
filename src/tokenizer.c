@@ -460,9 +460,156 @@ int tok_load(Tokenizer *t, const uint8_t *data, size_t size) {
     return 0;
 }
 
+
+/* The canonical Llama-3 BPE uses the GPT-2 byte alphabet for its first
+   128000 entries and literal control strings for the last 256. No fallback. */
+enum { GG_LLAMA_NORM=128000, GG_LLAMA_VOCAB=128256, GG_MAX_PIECE=1024, GG_HASH_PROBES=512 };
+static int gg_tok_string(const uint8_t **p, const uint8_t *end, const uint8_t **s, size_t *n) {
+    if ((size_t)(end-*p)<8) return -1;
+    uint64_t l=0;
+    for (unsigned i=0;i<8;++i) l|=(uint64_t)(*p)[i]<<(i*8);
+    *p+=8;
+    if (!l || l>(size_t)(end-*p) || l>4u*GG_MAX_PIECE+1) return -1;
+    *s=*p;*n=(size_t)l;*p+=*n;
+    return 0;
+}
+static int gg_tok_decode(const uint8_t *s, size_t n, const int16_t inv[324], uint8_t out[GG_MAX_PIECE]) {
+    size_t at=0, k=0;
+    while (at<n) {
+        unsigned x=s[at++];
+        if (x>=128) {
+            /* Only U+0000..0143 can belong to the GPT-2 byte alphabet. */
+            if (x<0xc2 || x>0xc5 || at==n || (s[at]&0xc0)!=0x80) return -1;
+            x=((x&0x1f)<<6)|(s[at++]&0x3f);
+        }
+        if (x>=324 || inv[x]<0 || k==GG_MAX_PIECE) return -1;
+        out[k++]=(uint8_t)inv[x];
+    }
+    return k ? (int)k : -1;
+}
+static int gg_tok_exact(const Tokenizer *t, const uint8_t *s, size_t n) {
+    uint32_t h=fnv(s,(int)n)&t->vhash_mask;
+    for (unsigned j=0;j<GG_HASH_PROBES;++j,h=(h+1)&t->vhash_mask) {
+        int k=t->vhash[h];
+        if (k<0) return -1;
+        if (t->tok_len[k]==n && !memcmp(t->tok[k],s,n)) return k;
+    }
+    return -1;
+}
+int tok_load_gguf_llama3(Tokenizer *t, uint8_t **text, uint64_t *owned,
+                         const uint8_t *pieces, size_t piece_bytes,
+                         const uint8_t *types, size_t type_bytes,
+                         const uint8_t *pairs, size_t pair_bytes, uint32_t nm) {
+    memset(t,0,sizeof *t);*text=NULL;*owned=0;
+    if (!nm || nm>524287 || !pieces || !types || !pairs || piece_bytes>(16u<<20) ||
+        type_bytes!=GG_LLAMA_VOCAB*4u || pair_bytes>(32u<<20)) return -1;
+    uint32_t vh=1,mh=1;
+    while (vh<2u*GG_LLAMA_VOCAB) vh<<=1;
+    while (mh<2u*nm+2) mh<<=1;
+    t->n_vocab=GG_LLAMA_VOCAB;t->llama3=1;t->ignore_merges=1;
+    t->vhash_mask=vh-1;t->mhash_mask=mh-1;
+    t->tok=malloc(GG_LLAMA_VOCAB*sizeof *t->tok);
+    t->tok_len=malloc(GG_LLAMA_VOCAB*sizeof *t->tok_len);
+    t->is_special=calloc(GG_LLAMA_VOCAB,1);
+    t->vhash=malloc(vh*sizeof *t->vhash);
+    t->mkeys=calloc(mh,sizeof *t->mkeys);
+    t->mrank=malloc((size_t)mh*2*sizeof *t->mrank);
+    *text=malloc(piece_bytes);
+    if (!t->tok || !t->tok_len || !t->is_special || !t->vhash || !t->mkeys || !t->mrank || !*text) goto fail;
+    memset(t->vhash,0xff,vh*sizeof *t->vhash);
+    memset(t->mrank,0xff,(size_t)mh*2*sizeof *t->mrank);
+    int16_t inv[324];
+    for (int i=0;i<324;++i) inv[i]=-1;
+    int next=256;
+    for (int i=0;i<256;++i) {
+        int plain=(i>=33 && i<=126)||(i>=161 && i<=172)||(i>=174 && i<=255);
+        inv[plain?i:next++]=(int16_t)i;
+    }
+    const uint8_t *end=pieces+piece_bytes,*p=pieces;
+    size_t used=0;
+    uint8_t bytes[GG_MAX_PIECE], right[GG_MAX_PIECE], joined[2*GG_MAX_PIECE];
+    for (int i=0;i<GG_LLAMA_VOCAB;++i) {
+        const uint8_t *s,*ty=types+4u*(unsigned)i;
+        size_t n;
+        if (gg_tok_string(&p,end,&s,&n)) goto fail;
+        uint32_t type=rd32(&ty);
+        size_t len;
+        const uint8_t *b;
+        if (i<GG_LLAMA_NORM) {
+            if (type!=1) goto fail;
+            int k=gg_tok_decode(s,n,inv,bytes);
+            if (k<0) goto fail;
+            len=(size_t)k;b=bytes;
+            uint32_t h=fnv(b,k)&t->vhash_mask;
+            unsigned j=0;
+            for (; t->vhash[h]>=0 && j<GG_HASH_PROBES; ++j,h=(h+1)&t->vhash_mask) {
+                int q=t->vhash[h];
+                if (t->tok_len[q]==len && !memcmp(t->tok[q],b,len)) goto fail;
+            }
+            if (j==GG_HASH_PROBES) goto fail;
+            t->vhash[h]=i;
+        } else {
+            if ((type!=3 && type!=4) || n<5 || n>128 || s[0]!='<' || s[1]!='|' ||
+                s[n-2]!='|' || s[n-1]!='>') goto fail;
+            for (size_t k=2;k+2<n;++k)
+                if (s[k]<0x21 || s[k]>0x7e || s[k]=='|' || s[k]=='<' || s[k]=='>') goto fail;
+            for (int k=GG_LLAMA_NORM;k<i;++k)
+                if (t->tok_len[k]==n && !memcmp(t->tok[k],s,n)) goto fail;
+            len=n;b=s;t->is_special[i]=1;
+        }
+        if (len>piece_bytes-used) goto fail;
+        t->tok[i]=*text+used;t->tok_len[i]=(uint16_t)len;
+        memcpy(*text+used,b,len);used+=len;
+    }
+    if (p!=end) goto fail;
+    for (int b=0;b<256;++b) {
+        uint8_t c=(uint8_t)b;
+        if ((t->byte_tok[b]=gg_tok_exact(t,&c,1))<0) goto fail;
+    }
+    end=pairs+pair_bytes;p=pairs;
+    for (uint32_t i=0;i<nm;++i) {
+        const uint8_t *s;
+        size_t n;
+        if (gg_tok_string(&p,end,&s,&n)) goto fail;
+        const uint8_t *sep=memchr(s,' ',n);
+        if (!sep || sep==s || sep+1==s+n) goto fail;
+        int la=gg_tok_decode(s,(size_t)(sep-s),inv,bytes),
+            lb=gg_tok_decode(sep+1,(size_t)(s+n-sep-1),inv,right);
+        if (la<0 || lb<0 || la+lb>GG_MAX_PIECE) goto fail;
+        int a=gg_tok_exact(t,bytes,(size_t)la),b=gg_tok_exact(t,right,(size_t)lb);
+        memcpy(joined,bytes,(size_t)la);memcpy(joined+la,right,(size_t)lb);
+        int c=gg_tok_exact(t,joined,(size_t)(la+lb));
+        if (a<0 || b<0 || c<0) goto fail;
+        uint64_t key=((uint64_t)(unsigned)a<<32)|(unsigned)b;
+        uint32_t h=mix64(key)&t->mhash_mask;
+        unsigned j=0;
+        for (;t->mrank[2*h]>=0 && j<GG_HASH_PROBES;++j,h=(h+1)&t->mhash_mask)
+            if (t->mkeys[h]==key) goto fail;
+        if (j==GG_HASH_PROBES) goto fail;
+        t->mkeys[h]=key;
+        t->mrank[2*h]=(int32_t)i;t->mrank[2*h+1]=c;
+    }
+    if (p!=end) goto fail;
+    *owned=(uint64_t)piece_bytes+GG_LLAMA_VOCAB*(sizeof *t->tok+sizeof *t->tok_len+1u)
+        +(uint64_t)vh*sizeof *t->vhash+(uint64_t)mh*(sizeof *t->mkeys+2u*sizeof *t->mrank);
+    return 0;
+fail:
+    tok_free(t);
+    free(*text);*text=NULL;
+    return -1;
+}
+
 void tok_free(Tokenizer *t) {
     free(t->tok); free(t->tok_len); free(t->is_special); free(t->vhash); free(t->mkeys); free(t->mrank); free(t->fbv);
     memset(t, 0, sizeof *t);
+}
+
+int tok_gguf_llama3_special(const Tokenizer *t, const char *s) {
+    if (!t || !s || t->n_vocab!=GG_LLAMA_VOCAB || !t->is_special) return -1;
+    size_t n=strlen(s);
+    for (int i=GG_LLAMA_NORM;i<GG_LLAMA_VOCAB;++i)
+        if (t->is_special[i] && t->tok_len[i]==n && !memcmp(t->tok[i],s,n)) return i;
+    return -1;
 }
 
 int tok_special(const Tokenizer *t, const char *s) {

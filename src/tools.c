@@ -707,6 +707,70 @@ bad:
     return -1;
 }
 
+/* Pilot eligibility, not new schema validation. Keep composition, enum, non-ASCII
+   names and untracked required/property layouts on the ordinary filter. */
+static int head_name(const char *s) {
+    if (!s || !*s) return 0;
+    for (; *s; ++s)
+        if (!((*s >= 'A' && *s <= 'Z') || (*s >= 'a' && *s <= 'z') ||
+              (*s >= '0' && *s <= '9') || *s == '_' || *s == '-')) return 0;
+    return 1;
+}
+int tools_grammar_head_supported(const Tools *T) {
+    if (!T || T->n < 1 || T->n > 16) return 0;
+    for (int i = 0; i < T->n; ++i) {
+        const Tool *t = &T->t[i];
+        const cJSON *ty = cJSON_GetObjectItemCaseSensitive(t->schema, "type");
+        const cJSON *pr = cJSON_GetObjectItemCaseSensitive(t->schema, "properties");
+        const cJSON *rq = cJSON_GetObjectItemCaseSensitive(t->schema, "required");
+        if (!head_name(t->name) || !cJSON_IsString(ty) || strcmp(ty->valuestring, "object") ||
+            t->np > 64 || (pr && (!cJSON_IsObject(pr) || cJSON_GetArraySize(pr) != t->np)) ||
+            (rq && !cJSON_IsArray(rq))) return 0;
+        for (const cJSON *x = t->schema->child; x; x = x->next)
+            if (!x->string || (strcmp(x->string, "type") && strcmp(x->string, "properties") &&
+                strcmp(x->string, "required") && strcmp(x->string, "description") &&
+                (strcmp(x->string, "additionalProperties") || !cJSON_IsBool(x)))) return 0;
+        for (const cJSON *x = rq ? rq->child : NULL; x; x = x->next)
+            if (!cJSON_IsString(x) || find_param(t, x->valuestring) < 0) return 0;
+        for (int p = 0; p < t->np; ++p) {
+            const cJSON *prop = cJSON_GetObjectItemCaseSensitive(pr, t->pn[p]);
+            const char *kind = schema_type(t, p);
+            if (!head_name(t->pn[p]) || find_param(t, t->pn[p]) != p || !cJSON_IsObject(prop) ||
+                (strcmp(kind, "string") && strcmp(kind, "integer") &&
+                 strcmp(kind, "number") && strcmp(kind, "boolean"))) return 0;
+            for (const cJSON *x = prop->child; x; x = x->next)
+                if (!x->string || (strcmp(x->string, "type") && strcmp(x->string, "description"))) return 0;
+        }
+    }
+    return 1;
+}
+static int cf_head_payload(const CallFilter *f) {
+    return f->st == F_VAL && (f->vt == VT_TEXT || !f->term);
+}
+int cf_grammar_head_starts(const CallFilter *f, const Tools *T, unsigned char starts[256]) {
+    if (f->st != F_FOPEN && f->st != F_FNAME && f->st != F_TAG && f->st != F_PNAME &&
+        !(f->st == F_VAL && !cf_head_payload(f))) return 0;
+    int n = 0;
+    /* A rejection from cf_feed cannot become legal by appending bytes. Use
+       the actual automaton even for NUL and non-ASCII, never a BPE encode. */
+    for (unsigned i = 0; i < 256; ++i) {
+        CallFilter g = *f;
+        unsigned char byte = (unsigned char)i;
+        n += (starts[i] = (unsigned char)(cf_feed(&g, T, (const char *)&byte, 1) == 0));
+    }
+    return n > 8 ? -1 : n > 0;
+}
+int cf_grammar_head_piece(const CallFilter *f, const Tools *T, const char *s, int n) {
+    if (n < 1 || n > 96) return 0;
+    CallFilter g = *f;
+    for (int i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (cf_head_payload(&g) || c == '\\' || (!is_ws(c) && (c < 32 || c > 126)) ||
+            cf_feed(&g, T, s + i, 1)) return 0;
+    }
+    return 1;
+}
+
 /* ------------------------------------------------------------------ reading a call */
 static const char *skip_ws(const char *p) { while (is_ws((unsigned char)*p)) p++; return p; }
 

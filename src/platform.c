@@ -128,6 +128,17 @@ int raw_read(RawFile *f, void *buf, uint64_t off, uint32_t len) {
     if (!ReadFile((HANDLE)f->h, buf, len, &got, &ov)) return -1;
     return (int)got;
 }
+int raw_matches_map(const RawFile *f, const MappedFile *mf) {
+    BY_HANDLE_FILE_INFORMATION a, b;
+    return f && mf && f->h && mf->file_handle &&
+           GetFileInformationByHandle((HANDLE)f->h, &a) &&
+           GetFileInformationByHandle((HANDLE)mf->file_handle, &b) &&
+           (a.nFileIndexHigh || a.nFileIndexLow) &&
+           a.dwVolumeSerialNumber == b.dwVolumeSerialNumber &&
+           a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow &&
+           (((uint64_t)a.nFileSizeHigh << 32) | a.nFileSizeLow) == mf->size &&
+           (((uint64_t)b.nFileSizeHigh << 32) | b.nFileSizeLow) == mf->size;
+}
 void raw_close(RawFile *f) { if (f->h) CloseHandle((HANDLE)f->h); f->h = NULL; }
 int kv_file_open(KVFile *f, const char *path) {   /* the spill file: CREATE_ALWAYS + DELETE_ON_CLOSE (Task 4.6.1) */
     memset(f, 0, sizeof *f);
@@ -199,6 +210,13 @@ int raw_open(RawFile *f, const char *path, int want_direct) {
 int raw_read(RawFile *f, void *buf, uint64_t off, uint32_t len) {
     ssize_t r = pread(f->fd, buf, len, (off_t)off);
     return (int)r;
+}
+int raw_matches_map(const RawFile *f, const MappedFile *mf) {
+    struct stat a, b;
+    return f && mf && f->fd >= 0 && mf->fd >= 0 && mf->base &&
+           !fstat(f->fd, &a) && !fstat(mf->fd, &b) && S_ISREG(a.st_mode) && S_ISREG(b.st_mode) &&
+           a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size >= 0 && b.st_size >= 0 &&
+           (uint64_t)a.st_size == mf->size && (uint64_t)b.st_size == mf->size;
 }
 void raw_close(RawFile *f) { if (f->fd > 0) close(f->fd); f->fd = 0; }
 int kv_file_open(KVFile *f, const char *path) {   /* unlinked right away: the file dies with its descriptor (Task 4.6.1) */
@@ -528,6 +546,43 @@ static void proc_memory_pair(const char *path, const char *a, unsigned abit, uin
 }
 #endif
 
+int sys_memory_pressure_sample(SysMemoryPressure *p, double now) {
+    if (!p) return SYS_PRESSURE_UNKNOWN;
+    /* An invalid clock is not permission to act on a stale sample. */
+    if (!(now >= 0 && now < 1e15) || (p->sampled && now < p->sampled_s)) {
+        memset(p, 0, sizeof *p);
+        return SYS_PRESSURE_UNKNOWN;
+    }
+    if (p->sampled && now - p->sampled_s < 2.0) return p->state;
+    p->sampled = 1;
+    p->sampled_s = now;
+    sys_memory_snapshot(&p->observation);
+    const SysMemorySnapshot *m = &p->observation;
+    const uint64_t mib = UINT64_C(1024) * 1024;
+    if (!(m->valid & SYS_MEM_HOST_AVAILABLE)) {
+        p->low_count = p->high_count = 0;
+        p->low_bytes = p->recover_bytes = 0;
+        return p->state = SYS_PRESSURE_UNKNOWN;
+    }
+    uint64_t low = m->valid & SYS_MEM_HOST_TOTAL ? m->host_total_bytes / 20 : 256 * mib;
+    if (low < 256 * mib) low = 256 * mib;
+    if (low > 1024 * mib) low = 1024 * mib;
+    p->low_bytes = low; p->recover_bytes = 2 * low;
+    if (m->host_available_bytes <= low) {
+        p->high_count = 0;
+        if (p->low_count < 2) ++p->low_count;
+        if (p->low_count == 2) p->state = SYS_PRESSURE_LOW;
+    } else if (m->host_available_bytes >= p->recover_bytes) {
+        p->low_count = 0;
+        if (p->high_count < 3) ++p->high_count;
+        if (p->state == SYS_PRESSURE_UNKNOWN || p->high_count == 3) p->state = SYS_PRESSURE_NORMAL;
+    } else {
+        p->low_count = p->high_count = 0;
+        if (p->state == SYS_PRESSURE_UNKNOWN) p->state = SYS_PRESSURE_NORMAL;
+    }
+    return p->state;
+}
+
 void sys_memory_snapshot(SysMemorySnapshot *out) {
     if (!out) return;
     memset(out, 0, sizeof *out);
@@ -727,6 +782,18 @@ static int cal_pool;
 static atomic_t cal_width;
 static int g_spin = 2000;     /* pause loops an idle worker spins before it sleeps */
 static int g_wait = 50000;    /* pause loops the caller spins on unfinished tasks before it yields */
+static int g_spin_pilot;      /* immutable after workers start */
+static atomic_t g_spin_reduced;
+
+/* This hint does not publish job data; the unchanged generation protocol
+   still orders all worker work. Do not acquire a shared cache line on GNU/Clang. */
+static int pool_spin_snapshot(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(&g_spin_reduced,__ATOMIC_RELAXED)!=0;
+#else
+    return at_load(&g_spin_reduced)!=0;
+#endif
+}
 
 #define WORK_GEN(w) ((unsigned)((unsigned long long)(w) >> 32))
 #define WORK_LEFT(w) ((int)((w) & 0xffffffffLL))
@@ -764,8 +831,9 @@ static void *worker(void *arg)
     unsigned seen = 0;
     for (;;) {
         int spins = 0;
+        const int spin = g_spin_pilot && pool_spin_snapshot() ? g_spin / 2 : g_spin;
         while (WORK_GEN(PEEK(&P.work)) == seen) {
-            if (++spins < g_spin) { cpu_relax(); continue; }
+            if (++spins < spin) { cpu_relax(); continue; }
             /* Sleep. Lost-wakeup proof: sleepers is raised (a full barrier) before the
                generation is read again, and pool_run stores the generation (a full
                barrier) before it reads sleepers, so either this thread sees the new
@@ -791,8 +859,10 @@ static void pool_start(int n, int calibration) {
     if (n < 1) n = 1;
     if (n > MAX_THREADS) n = MAX_THREADS;
     P.n = n;
-    { const char *e = getenv("VKLLM_POOL_SPIN"); if (e) g_spin = atoi(e); }
-    { const char *e = getenv("VKLLM_POOL_WAIT"); if (e) g_wait = atoi(e); }
+    const char *spin = getenv("VKLLM_POOL_SPIN"), *wait = getenv("VKLLM_POOL_WAIT");
+    if (spin) g_spin = atoi(spin);
+    if (wait) g_wait = atoi(wait);
+    if (cal_pool || spin || wait || g_spin < 2) g_spin_pilot = 0;
 #ifdef _WIN32
     { const char *e = getenv("VKLLM_POOL_PRIO"); SetThreadPriority(GetCurrentThread(), e ? atoi(e) : 1); }
 #endif
@@ -814,6 +884,13 @@ void calibration_pool_width(int n) {
     if (cal_pool) at_store(&cal_width, n < 1 ? 1 : n > P.n ? P.n : n);
 }
 int pool_size(void) { return P.n; }
+void pool_idle_spin_prepare(int enabled) { if (!P.n) g_spin_pilot = enabled != 0; }
+int pool_idle_spin_available(void) { return g_spin_pilot && P.n > 1; }
+int pool_idle_spin_set(int reduced) {
+    if (!pool_idle_spin_available()) return 0;
+    at_store(&g_spin_reduced, reduced != 0);
+    return reduced != 0;
+}
 
 void pool_run(task_fn fn, void *ctx, int ntasks) {
     if (ntasks <= 0) return;

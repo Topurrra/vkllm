@@ -31,7 +31,8 @@ Going from 8-bit to 4-bit gives almost the same result as converting the origina
 to 4-bit directly (8-bit is within ~0.6% of the original). Going from 4-bit back to 8-bit
 makes the file bigger but cannot bring back the lost precision.
 """
-import argparse, os, struct, sys, time
+import argparse, hashlib, json, os, re, struct, sys, tempfile, time
+from dataclasses import dataclass
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -94,6 +95,198 @@ def load_imatrix(path):
                 cnt[l, e] = struct.unpack("<q", f.read(8))[0]
                 gu[l, e] = np.frombuffer(f.read(4 * D), np.float32); dn[l, e] = np.frombuffer(f.read(4 * MI), np.float32)
     return cnt, gu, dn
+
+
+# Dense QDIMAT01 is independent of legacy routed QIMAT01. This reader is also
+# the only ingress for the experimental dense requantizer's importance data.
+DENSE_IMATRIX_HEAD = struct.Struct("<8sIIQ32sII")
+DENSE_IMATRIX_RECORD = struct.Struct("<96sIIIIQ")
+DENSE_IMATRIX_LIMIT = 32 * 1024 * 1024
+DENSE_IMATRIX_NAME = re.compile(rb"layers\.(0|[1-9][0-9]{0,2})\.mlp\.(gate|up|down)_proj\.weight")
+
+
+@dataclass(frozen=True)
+class DenseImportance:
+    shape: tuple
+    samples: int
+    sums: np.ndarray
+
+
+@dataclass(frozen=True)
+class DenseCalibration:
+    method: int
+    file_size: int
+    sha256: str
+    window: int
+    windows: int
+    records: dict
+    shapes: dict
+
+
+def _exact(f, n, part):
+    b = f.read(n)
+    if len(b) != n:
+        raise ValueError("truncated " + part)
+    return b
+
+
+def _file_stamp(f):
+    st = os.fstat(f.fileno())
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _dense_base_shapes(base, length):
+    """Return name -> exact 2D shape only for ordinary native CPU dense MLPs."""
+    base.seek(0)
+    head = struct.Struct(C.HEADER_FMT)
+    ent = struct.Struct(C.DIR_FMT)
+    h = head.unpack(_exact(base, head.size, "native model header"))
+    magic, ver, ndir, doff, toff, tlen = h[:6]
+    dim, layers, experts, family = h[6], h[7], h[6 + 12], h[6 + 35]
+    if (magic not in (b"VKLLM001", b"QWEN4PC1") or ver != C.VERSION
+            or not 1 <= dim <= 65536 or not 1 <= layers <= 256 or family not in (0, 1, 2, 4)
+            or not 1 <= ndir <= 65536 or not head.size <= toff <= doff <= length
+            or not 0 < tlen <= doff - toff or ndir > (length - doff) // ent.size):
+        raise ValueError("unsupported or malformed native dense imatrix base")
+    prefixes = {("layers.%d.mlp." % layer).encode("ascii"): layer for layer in range(layers)}
+    routes = {p + b"gate.weight": layer for p, layer in prefixes.items()}
+    dispatch = {p + proj + b"_proj.weight" for p in prefixes for proj in (b"gate", b"up", b"down")}
+    by_name = {}
+    seen_routers = set()
+    base.seek(doff)
+    for _ in range(ndir):
+        e = ent.unpack(_exact(base, ent.size, "native tensor directory"))
+        name = e[0].split(b"\0", 1)[0]
+        if name in routes:
+            if name in seen_routers:
+                raise ValueError("duplicate dense base router name")
+            seen_routers.add(name)
+        if name in dispatch:
+            if name in by_name:
+                raise ValueError("duplicate dense base tensor name")
+            by_name[name] = e
+
+    shapes = {}
+    for prefix, layer in prefixes.items():
+        if experts > 0 and prefix + b"gate.weight" in seen_routers:
+            continue
+        keys = [prefix + p + b"_proj.weight" for p in (b"gate", b"up", b"down")]
+        if not all(k in by_name for k in keys):
+            raise ValueError("base is missing an ordinary dense MLP tensor in layer %d" % layer)
+        inter = by_name[keys[0]][3]
+        if not 1 <= inter <= 65536:
+            raise ValueError("dense base intermediate width is out of bounds")
+        for key, shape in zip(keys, ((inter, dim), (inter, dim), (dim, inter))):
+            _, qt, nd, rows, cols, _, _, off, nb = by_name[key]
+            if (nd != 2 or (rows, cols) != shape or not head.size <= off <= toff
+                    or not 0 < nb <= toff - off
+                    or qt not in (C.T_F32, C.T_Q8, C.T_Q4, C.T_Q3, C.T_Q2A, C.T_IQ4NL, C.T_KF4)):
+                raise ValueError("invalid base tensor shape or extent: " + key.decode("ascii"))
+            multiple = 256 if qt in (C.T_Q2A, C.T_Q3) else 1 if qt == C.T_F32 else C.QB
+            try:
+                good = cols % multiple == 0 and nb == rows * C.row_bytes(qt, cols)
+            except KeyError:
+                good = False
+            if not good:
+                raise ValueError("invalid base tensor packing: " + key.decode("ascii"))
+            shapes[key.decode("ascii")] = shape
+    return shapes
+
+
+def load_dense_imatrix(path, base):
+    """Read a validated artifact against an already open, seekable native base.
+
+    Preserves the model file position. Never accept another precision or file
+    by path/name/shape alone. A missing tensor record stays missing.
+    """
+    original_pos = base.tell()
+    stamp = _file_stamp(base)
+    try:
+        with open(path, "rb") as f:
+            file_size = os.fstat(f.fileno()).st_size
+            if not DENSE_IMATRIX_HEAD.size <= file_size <= DENSE_IMATRIX_LIMIT:
+                raise ValueError("dense imatrix extent is out of bounds")
+            magic, method, nr, length, digest, window, windows = DENSE_IMATRIX_HEAD.unpack(
+                _exact(f, DENSE_IMATRIX_HEAD.size, "dense imatrix header"))
+            if (magic != b"QDIMAT01" or method != 1 or not 1 <= nr <= 3 * 256 or not 16 <= window <= 2048
+                    or not 1 <= windows <= 512 or not 0 < length < (1 << 61)):
+                raise ValueError("unsupported dense imatrix header")
+            if stamp[2] != length:
+                raise ValueError("dense imatrix base size does not match")
+            shapes = _dense_base_shapes(base, length)
+            if not nr <= len(shapes):
+                raise ValueError("too many dense imatrix records for the base")
+            records = {}
+            expected_count = window * windows
+            # Each term is a finite IEEE binary32 activation squared in FP64.
+            max_sum = (float(np.finfo(np.float32).max) ** 2) * expected_count * (1 + 1e-9)
+            for _ in range(nr):
+                raw, rows, cols, axis, reserved, count = DENSE_IMATRIX_RECORD.unpack(
+                    _exact(f, DENSE_IMATRIX_RECORD.size, "dense imatrix record"))
+                raw_name, sep, padding = raw.partition(b"\0")
+                if not sep or any(padding) or not DENSE_IMATRIX_NAME.fullmatch(raw_name):
+                    raise ValueError("invalid dense imatrix tensor name")
+                name = raw_name.decode("ascii")
+                if (name in records or axis != 1 or reserved != 0 or count != expected_count
+                        or not 1 <= cols <= 65536 or shapes.get(name) != (rows, cols)
+                        or cols > (file_size - f.tell()) // 8):
+                    raise ValueError("duplicate or incompatible dense imatrix record: " + name)
+                sums = np.frombuffer(_exact(f, cols * 8, "dense imatrix input sums"), dtype="<f8")
+                if not np.isfinite(sums).all() or (sums < 0).any() or (sums > max_sum).any():
+                    raise ValueError("invalid dense imatrix sums: " + name)
+                records[name] = DenseImportance((rows, cols), count, sums)
+            if f.tell() != file_size or f.read(1):
+                raise ValueError("unexpected bytes after dense imatrix records")
+            for name, r in records.items():
+                if name.endswith(".gate_proj.weight"):
+                    up = records.get(name[:-len("gate_proj.weight")] + "up_proj.weight")
+                    if up is not None and not np.array_equal(r.sums, up.sums):
+                        raise ValueError("dense imatrix gate/up must share an input aggregate")
+        base.seek(0)
+        sha = hashlib.sha256()
+        left = length
+        while left:
+            b = _exact(base, min(left, 4 * 1024 * 1024), "native dense imatrix base")
+            sha.update(b)
+            left -= len(b)
+        if sha.digest() != digest or _file_stamp(base) != stamp or base.read(1):
+            raise ValueError("dense imatrix base SHA-256 does not match the exact native file")
+        return DenseCalibration(method, length, digest.hex(), window, windows, records, shapes)
+    finally:
+        base.seek(original_pos)
+
+
+def dense_importance(calibration, name):
+    """Return mean-one bounded channel weights, or None when no signal exists.
+
+    Coverage, including valid zero records, is separate in calibration.records.
+    Uncovered and all-zero tensors must keep a safe precision; never substitute
+    a different tensor or decrease precision based on a zero energy vector.
+    """
+    rec = calibration.records.get(name)
+    if rec is None:
+        return None
+    mean_square = rec.sums / rec.samples
+    scale = float(mean_square.mean())
+    if scale == 0.0:
+        return None
+    return np.clip(mean_square / scale, 0.01, 50.0).astype(np.float32)
+
+
+def inspect_dense_imatrix(imat_path, base_path):
+    with open(base_path, "rb") as base:
+        cal = load_dense_imatrix(imat_path, base)
+    print("QDIMAT01 method=%d SHA-256=%s native_bytes=%d window=%d windows=%d coverage=%d/%d"
+          % (cal.method, cal.sha256, cal.file_size, cal.window, cal.windows, len(cal.records), len(cal.shapes)))
+    for name, (rows, cols) in cal.shapes.items():
+        rec = cal.records.get(name)
+        if rec is None:
+            info = "uncovered; no precision reduction justified"
+        else:
+            rms = float(np.sqrt(rec.sums.mean() / rec.samples))
+            info = "samples=%d rms=%.8g%s" % (rec.samples, rms, " (covered, all zero)" if rms == 0 else "")
+        print("%s %dx%d input_axis=1 %s" % (name, rows, cols, info))
+
 
 
 def importance(imat, name, e, cols):
@@ -198,19 +391,224 @@ def category(name):
     return "dense"
 
 
+def dense_pilot_destination(path):
+    """Fresh sibling publication; reject NT device/alternate data-stream names."""
+    dst = os.path.abspath(path)
+    parent, name = os.path.split(dst)
+    if not name or not os.path.isdir(parent):
+        raise ValueError("dense layout output needs an existing directory and a fresh filename")
+    if os.name == "nt":
+        stem = name.split(".")[0].rstrip(" ").upper()
+        if (any(c in name for c in '\\/:*?"<>|') or name != name.rstrip(" .")
+                or stem in {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+                or re.fullmatch(r"(?:COM|LPT)[0-9¹²³]", stem)):
+            raise ValueError("unsafe Windows dense layout output pathname")
+        # Accept ordinary drive paths/UNC; not Win32 device namespaces or ADS.
+        drive, rel = os.path.splitdrive(dst)
+        if ":" in rel or drive.startswith(("\\\\?\\", "\\\\.\\")):
+            raise ValueError("unsafe Windows dense layout output pathname")
+    dst = os.path.join(os.path.realpath(parent), name)
+    if os.path.lexists(dst):
+        raise FileExistsError("choose a fresh dense layout output file")
+    return dst
+
+
+def dense_pilot_plan(entries, cal, mode, layers, allow_rounding):
+    decisions = []
+    for name, qt, shape, off, nb in entries:
+        role = C.dense_pilot_role(name, layers)
+        rec = cal.records.get(name)
+        coverage = "missing" if rec is None else "covered" if rec.sums.any() else "covered-zero"
+        new_type = qt
+        if role is None:
+            reason = "protected"
+        elif shape[-1] % 256:
+            reason = "width-not-divisible-by-256"
+        elif qt not in C.DENSE_PILOT_SOURCE:
+            reason = "unsupported-source-codec"
+        elif coverage != "covered":
+            reason = coverage
+        else:
+            new_type, reason = C.dense_pilot_type(mode, role), "calibrated"
+        rounded = new_type != qt and qt != C.T_F32
+        if rounded and not allow_rounding:
+            raise ValueError("would re-round a quantized source: " + name
+                             + "; prefer original native F32 or pass --allow-requantized-source")
+        cols = shape[-1] if shape else 1
+        rows = nb // C.row_bytes(qt, cols)
+        decisions.append({
+            "name": name, "shape": shape, "source_type": qt, "final_type": new_type,
+            "coverage": coverage, "samples": rec.samples if rec is not None else 0,
+            "reason": reason, "additional_rounding": rounded,
+            "source_packed_bytes": nb, "packed_bytes": rows * C.row_bytes(new_type, cols),
+            "source_scale_bytes": rows * C.dense_pilot_row_overhead(qt, cols),
+            "scale_bytes": rows * C.dense_pilot_row_overhead(new_type, cols),
+        })
+    if not any(d["reason"] == "calibrated" for d in decisions):
+        raise ValueError("no covered, nonzero, width-aligned middle dense MLP projections")
+    return decisions
+
+
+def dense_pilot_copy(dst, src, size):
+    while size:
+        b = C.dense_pilot_read_exact(src, min(size, 4 << 20))
+        dst.write(b)
+        size -= len(b)
+
+
+def dense_pilot_write(src, dst, h, entries, cal, mode, decisions):
+    """Write the prevalidated plan and its observational report to a private file."""
+    def align_file():
+        off = (dst.tell() + 63) // 64 * 64
+        dst.seek(off)
+        return off
+
+    dst.seek(C.ENGRAM_ALIGN)
+    directory = []
+    for (name, qt, shape, src_off, nb), d in zip(entries, decisions):
+        off = align_file()
+        src.seek(src_off)
+        target = d["final_type"]
+        if target == qt:
+            dense_pilot_copy(dst, src, nb)
+        else:
+            cols = shape[-1]
+            src_row = C.row_bytes(qt, cols)
+            step = max(1, (1 << 20) // cols)  # at most ~4 MiB uncompressed per slab
+            weight = dense_importance(cal, name)
+            if weight is None:
+                raise ValueError("calibration coverage changed for " + name)
+            for r in range(0, shape[0], step):
+                n = min(step, shape[0] - r)
+                raw = C.dense_pilot_read_exact(src, n * src_row)
+                if qt == C.T_F32:
+                    x = np.frombuffer(raw, dtype="<f4").reshape(n, cols)
+                else:
+                    x = dequant(raw, qt, cols)
+                if not np.isfinite(x).all() or np.max(np.abs(x)) > 65504:
+                    raise ValueError("non-finite/out-of-range matrix input: " + name)
+                encoded = C.encode(x, target, imp=weight)
+                if len(encoded) != n * C.row_bytes(target, cols):
+                    raise ValueError("dense pilot encoder returned unexpected row extent: " + name)
+                dst.write(encoded)
+        wrote = dst.tell() - off
+        if wrote != d["packed_bytes"]:
+            raise ValueError("dense pilot tensor extent disagrees with its plan")
+        directory.append((name, target, shape, off, wrote))
+
+    payload_total = sum(d["packed_bytes"] for d in decisions)
+    report = json.dumps({
+        "schema": "vkllm-dense-layout-1", "native_version": C.DENSE_PILOT_VERSION, "layout": mode,
+        "calibration_method": cal.method, "calibration_window": cal.window, "calibration_windows": cal.windows,
+        "source_sha256": cal.sha256, "source_file_bytes": cal.file_size,
+        "source_payload_bytes": sum(d["source_packed_bytes"] for d in decisions),
+        "output_payload_bytes": payload_total, "tokenizer_bytes": h[5], "decisions": decisions,
+    }, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("ascii")
+    if not 0 < len(report) <= C.DENSE_PILOT_MAX_REPORT:
+        raise ValueError("dense pilot report exceeds bounds")
+    off = align_file()
+    dst.write(C.DENSE_PILOT_HEAD.pack(b"VDENSE01", 1, C.DENSE_PILOT_MODES[mode], len(report)))
+    dst.write(report)
+    dst.write(b"\0" * (-len(report) % 8))
+    report_bytes = dst.tell() - off
+    directory.append((C.DENSE_PILOT_META, C.T_I64, (report_bytes // 8,), off, report_bytes))
+
+    tokoff = align_file()
+    src.seek(h[4])
+    dense_pilot_copy(dst, src, h[5])
+    diroff = align_file()
+    for name, qt, shape, doff, size in directory:
+        dst.write(struct.pack(C.DIR_FMT, name.encode("ascii"), qt, len(shape),
+                              *(shape + (0,) * (4 - len(shape))), doff, size))
+    file_bytes = dst.tell()
+    dst.seek(0)
+    dst.write(struct.pack(C.HEADER_FMT, b"VKLLM001", C.DENSE_PILOT_VERSION,
+                          len(directory), diroff, tokoff, h[5], *h[6:]))
+    return file_bytes, payload_total, report_bytes
+
+
+def run_dense_pilot(args):
+    dst = dense_pilot_destination(args.dst)
+    with open(args.src, "rb") as src:
+        stamp = _file_stamp(src)
+        h, entries, _ = C.dense_pilot_directory(src)
+        if len(entries) == C.DENSE_PILOT_DIRECTORY_MAX:
+            raise ValueError("native directory leaves no room for the pilot report")
+        cal = load_dense_imatrix(args.dense_imatrix, src)
+        if _file_stamp(src) != stamp:
+            raise ValueError("native base changed while verifying the calibration")
+        plan = dense_pilot_plan(entries, cal, args.dense_pilot, h[7], args.allow_requantized_source)
+        rounded = sum(d["additional_rounding"] for d in plan)
+        if rounded:
+            print("warning: dequantize/re-round %d tensors from a quantized base; lost precision is not recovered" % rounded,
+                  file=sys.stderr, flush=True)
+        fd, tmp = tempfile.mkstemp(prefix=".vkllm-dense-", suffix=".tmp", dir=os.path.dirname(dst))
+        try:
+            with os.fdopen(fd, "w+b") as out:
+                actual, payload, metadata = dense_pilot_write(src, out, h, entries, cal, args.dense_pilot, plan)
+                out.flush()
+                os.fsync(out.fileno())
+                if os.fstat(out.fileno()).st_size != actual or _file_stamp(src) != stamp:
+                    raise ValueError("dense pilot output/source extent or source identity changed")
+            # Both primitives refuse a destination that appeared after the
+            # initial check, including hard links, symlinks and Windows aliases.
+            if os.name == "nt":
+                os.rename(tmp, dst)
+                tmp = None
+            else:
+                os.link(tmp, dst)
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError as err:
+                    print("warning: cannot remove private dense pilot temporary file: %s" % err, file=sys.stderr)
+    print("wrote CPU-only native v3 %s: %d file bytes, %d tensor bytes, %d embedded report bytes"
+          % (args.dense_pilot, actual, payload, metadata))
+    print("Inspect decisions and actual layout with tools/xray.py FILE --dense-layout.")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("src", help="existing .vklm file")
-    ap.add_argument("dst", help="new .vklm file")
+    ap.add_argument("dst", nargs="?", help="new .vklm file (omit for inspection)")
     ap.add_argument("--dense", choices=("q4", "q8", "q3"))
     ap.add_argument("--experts", choices=EXPERT_CHOICES)
     ap.add_argument("--imatrix", help="expert input importance file (vkllm --imatrix-out)")
+    ap.add_argument("--inspect-dense-imatrix", metavar="FILE", help="validate dense importance against src without writing a model")
+    ap.add_argument("--dense-pilot", choices=tuple(C.DENSE_PILOT_MODES),
+                    help="CPU-only v3 middle-MLP layout; q4/q3 controls or mixed Q2A gate/up + Q3 down")
+    ap.add_argument("--dense-imatrix", metavar="FILE", help="native-file-bound dense calibration for --dense-pilot")
+    ap.add_argument("--allow-requantized-source", action="store_true",
+                    help="acknowledge additional rounding when changing a quantized --dense-pilot source")
     ap.add_argument("--engram", choices=("q4", "q8"))
     ap.add_argument("--columns", action="store_true", help="add column copies for input skipping")
     ap.add_argument("--lora", metavar="FILE", action="append", default=[], help="merge this LoRA adapter (.safetensors with lora_A / lora_B); repeatable")
     ap.add_argument("--lora-alpha", type=float, help="lora_alpha (default: adapter_config.json next to the adapter, else its metadata, else r)")
     ap.add_argument("--lora-allow-unmatched", action="store_true", help="only warn about adapter modules that match no tensor")
     args = ap.parse_args()
+    other_writes = (args.dense or args.experts or args.imatrix or args.engram or args.columns or args.lora
+                    or args.lora_alpha is not None or args.lora_allow_unmatched)
+    if args.dense_pilot:
+        if not args.dst or not args.dense_imatrix or other_writes or args.inspect_dense_imatrix:
+            ap.error("--dense-pilot requires src, fresh dst and --dense-imatrix, without other modes")
+        try:
+            run_dense_pilot(args)
+        except (OSError, ValueError, MemoryError, struct.error) as e:
+            ap.exit(1, "dense layout: %s\n" % e)
+        return
+    if args.dense_imatrix or args.allow_requantized_source:
+        ap.error("--dense-imatrix and --allow-requantized-source require --dense-pilot")
+    if args.inspect_dense_imatrix:
+        if args.dst or other_writes:
+            ap.error("--inspect-dense-imatrix is read-only and not a conversion option")
+        try:
+            inspect_dense_imatrix(args.inspect_dense_imatrix, args.src)
+        except (OSError, ValueError) as e:
+            ap.exit(1, "dense imatrix: %s\n" % e)
+        return
+    if not args.dst:
+        ap.error("dst is required for conversion")
     if os.path.abspath(args.src) == os.path.abspath(args.dst):
         sys.exit("the new file must have a different name")
     target = {k: QNAMES[v] for k, v in (("dense", args.dense), ("experts", args.experts), ("engram", args.engram)) if v and v in QNAMES}

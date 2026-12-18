@@ -74,7 +74,7 @@ import argparse, concurrent.futures as cf, json, math, os, re, struct, sys, time
 import numpy as np
 
 T_F32, T_Q8, T_Q4, T_I64, T_F16 = 0, 1, 2, 3, 4
-T_Q3, T_Q2A = 6, 7   # routed experts only: asymmetric 3 / 2-bit blocks (see src/kernels.h)
+T_Q3, T_Q2A = 6, 7   # asymmetric 3 / 2-bit blocks (see src/kernels.h)
 T_IQ4NL = 8          # llama.cpp's IQ4_NL kept as it is (Inkling-2 GGUF files only): Q4 layout, nibble = index into a value table
 T_KF4 = 9            # the 16-level KF4 grid (QEngine): Q4 layout, nibble = index into the KF4 value table
 QB = 32
@@ -252,6 +252,245 @@ def row_bytes(qtype, cols):
     nb = cols // QB
     return {T_F32: cols * 4, T_Q8: nb * 2 + cols, T_Q4: nb * 2 + cols // 2, T_IQ4NL: nb * 2 + cols // 2, T_KF4: nb * 2 + cols // 2, T_I64: cols * 8, T_F16: cols * 2,
             T_Q3: 4 + nb * 2 + nb // 8 * 96, T_Q2A: 4 + nb * 2 + nb // 8 * 64}[qtype]
+
+
+
+# Opt-in requant pilot contract, not an option for raw HF conversion.
+# Normal conversion keeps v2. Older metadata/planning/runtime readers reject v3.
+DENSE_PILOT_VERSION = 3
+DENSE_PILOT_META = "vkllm.dense_layout"
+DENSE_PILOT_HEAD = struct.Struct("<8sIIQ")
+DENSE_PILOT_MODES = {"q4": 1, "q3": 2, "mixed": 3}
+DENSE_PILOT_MAX_REPORT = 4 << 20
+DENSE_PILOT_DIRECTORY_MAX = 8192
+DENSE_PILOT_NAME = re.compile(r"layers\.(0|[1-9][0-9]{0,2})\.mlp\.(gate|up|down)_proj\.weight")
+DENSE_PILOT_SOURCE = (T_F32, T_Q8, T_Q4, T_Q3, T_KF4)
+
+
+def dense_pilot_read_exact(file, size):
+    b = file.read(size)
+    if len(b) != size:
+        raise ValueError("short native model read")
+    return b
+
+
+def dense_pilot_tokenizer(blob, vocab):
+    """Validate the same little-endian tokenizer envelope as the v3 runtime."""
+    pos, extent = 0, len(blob)
+
+    def take(width):
+        nonlocal pos
+        if width > extent - pos:
+            raise ValueError("short native tokenizer stream")
+        data = int.from_bytes(blob[pos:pos + width], "little")
+        pos += width
+        return data
+
+    nv = take(4)
+    if not 0 < nv <= vocab:
+        raise ValueError("unsupported native tokenizer vocabulary")
+    for _ in range(nv):
+        size = take(2)
+        if size > extent - pos:
+            raise ValueError("invalid native tokenizer piece extent")
+        pos += size
+    merges = take(4)
+    if merges > min(1 << 20, (extent - pos) // 8):
+        raise ValueError("native tokenizer merge count out of bounds")
+    for _ in range(merges * 2):
+        if take(4) >= nv:
+            raise ValueError("invalid native tokenizer merge ID")
+    specials = take(4)
+    if specials > min(nv, (extent - pos) // 4):
+        raise ValueError("native tokenizer special count out of bounds")
+    for _ in range(specials):
+        if take(4) >= nv:
+            raise ValueError("invalid native tokenizer special ID")
+    if pos == extent:
+        return  # historical implicit flags
+    flags = take(4)
+    if pos != extent or flags & ~0x3FF or (flags & 0x7F if flags & 0x80 else flags & 0x300):
+        raise ValueError("unsupported native tokenizer trailer")
+
+
+def dense_pilot_text_shapes(f, cfg, layer_types, seen):
+    """Check v3 text shapes and optional RoPE before conversion opens an output."""
+    d, nl, v, nh, nkv, hd, rot = cfg[:7]
+    nk, nv, dk, dv, k = cfg[7:12]
+    inter = cfg[30]
+
+    def matrix(n, rows, cols, optional=False):
+        e = seen.get(n)
+        return optional if e is None else e[1] not in (T_F16, T_I64) and e[2] == (rows, cols)
+
+    def floats(n, elems, optional=False):
+        e = seen.get(n)
+        return optional if e is None else e[1] == T_F32 and e[4] == elems * 4
+
+    def require_shape(ok, name):
+        if not ok:
+            raise ValueError("unsupported dense pilot tensor shape/encoding: " + name)
+
+    require_shape(matrix("embed_tokens.weight", v, d), "embed_tokens.weight")
+    require_shape(matrix("lm_head.weight", v, d, True), "lm_head.weight")
+    require_shape(floats("norm.weight", d), "norm.weight")
+    if not 0 <= cfg[23] < v or (cfg[35] == 4 and not -1 <= cfg[56] < v):
+        raise ValueError("invalid dense pilot EOS/BOS ID")
+    for n, elems, ok in (("rope.inv_freq", rot // 2 + 1, rot > 0),
+                         ("rope.dyn", 2, rot > 2), ("rope.long", 2 + rot, rot > 0)):
+        if n in seen:
+            require_shape(ok and floats(n, elems), n)
+            f.seek(seen[n][3])
+            values = struct.unpack("<" + "f" * elems, dense_pilot_read_exact(f, elems * 4))
+            if not all(math.isfinite(x) and x > 0 for x in values):
+                raise ValueError("invalid positive native RoPE table: " + n)
+    chat = seen.get("chat.default_system")
+    if chat is not None and (chat[1] != T_I64 or len(chat[2]) != 1 or chat[4] >= 1 << 20):
+        raise ValueError("unsupported chat.default_system encoding")
+    fulls = [l for l in range(nl) if layer_types[l]]
+    if not fulls or (2 in layer_types[:nl] and cfg[60] < 1):
+        raise ValueError("unsupported dense pilot attention layer geometry")
+    first_q = "layers.%d.self_attn.q_proj.weight" % fulls[0]
+    qrows = nh * hd
+    if matrix(first_q, qrows * 2, d):
+        qrows *= 2
+    else:
+        require_shape(matrix(first_q, qrows, d), first_q)
+
+    def layer(pre, full):
+        matrices = [("mlp.gate_proj.weight", inter, d), ("mlp.up_proj.weight", inter, d),
+                    ("mlp.down_proj.weight", d, inter)]
+        vectors = [("input_layernorm.weight", d, False), ("post_attention_layernorm.weight", d, False),
+                   ("mlp.gate_proj.bias", inter, True), ("mlp.up_proj.bias", inter, True),
+                   ("mlp.down_proj.bias", d, True)]
+        if full:
+            kv = nkv * hd
+            matrices += [("self_attn.q_proj.weight", qrows, d), ("self_attn.k_proj.weight", kv, d),
+                         ("self_attn.v_proj.weight", kv, d), ("self_attn.o_proj.weight", d, nh * hd)]
+            vectors += [("self_attn.q_proj.bias", qrows, True), ("self_attn.k_proj.bias", kv, True),
+                        ("self_attn.v_proj.bias", kv, True), ("self_attn.o_proj.bias", d, True),
+                        ("self_attn.q_norm.weight", hd, True), ("self_attn.k_norm.weight", hd, True)]
+        else:
+            if not (1 <= nk <= nv <= 256 and nv % nk == 0 and 1 <= dk <= 512 and 1 <= dv <= 512 and 1 <= k <= 64):
+                raise ValueError("invalid dense pilot recurrence geometry")
+            vd, cd = nv * dv, 2 * nk * dk + nv * dv
+            matrices += [("linear_attn.in_proj_qkv.weight", cd, d), ("linear_attn.in_proj_z.weight", vd, d),
+                         ("linear_attn.in_proj_b.weight", nv, d), ("linear_attn.in_proj_a.weight", nv, d),
+                         ("linear_attn.out_proj.weight", d, vd)]
+            vectors += [("linear_attn.conv1d.weight", cd * k, False), ("linear_attn.A_log", nv, False),
+                        ("linear_attn.dt_bias", nv, False), ("linear_attn.norm.weight", dv, False)]
+        for n, rows, cols in matrices:
+            require_shape(matrix(pre + n, rows, cols), pre + n)
+        for n, elems, optional in vectors:
+            require_shape(floats(pre + n, elems, optional), pre + n)
+
+    for l in range(nl):
+        layer("layers.%d." % l, layer_types[l])
+    if cfg[34]:
+        for n in ("mtp.pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_hidden.weight", "mtp.norm.weight"):
+            require_shape(floats(n, d), n)
+        require_shape(matrix("mtp.fc.weight", d, 2 * d), "mtp.fc.weight")
+        layer("mtp.layers.0.", True)
+
+
+def dense_pilot_directory(f, output=False):
+    """Bounded, strict directory for the explicit pilot only, not a legacy validator."""
+    if sys.byteorder != "little":
+        raise ValueError("dense layout pilot needs a little-endian host")
+    import stat
+    st = os.fstat(f.fileno())
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("the dense layout pilot needs a local regular native file")
+    extent = st.st_size
+    hs, ds = struct.Struct(HEADER_FMT), struct.Struct(DIR_FMT)
+    f.seek(0)
+    h = hs.unpack(dense_pilot_read_exact(f, hs.size))
+    magic, ver, count, diroff, tokoff, toksize = h[:6]
+    if output:
+        admissible = (magic, ver) == (b"VKLLM001", DENSE_PILOT_VERSION)
+    else:
+        admissible = magic in (b"VKLLM001", b"QWEN4PC1") and ver == VERSION
+    if (not admissible or not 0 < count <= DENSE_PILOT_DIRECTORY_MAX
+            or not hs.size <= tokoff <= diroff <= extent
+            or not 12 <= toksize <= min(diroff - tokoff, 64 << 20)
+            or diroff % 8 or count * ds.size != extent - diroff):
+        raise ValueError("unsupported native header, version, or section extent for dense layout")
+    cfg, lt = h[6:6 + CFG_N], h[-1]
+    d, nl, v, nh, nkv, hd, rot = cfg[:7]
+    family, inter = cfg[35], cfg[30]
+    if (family not in (1, 4) or (family == 4 and cfg[57] & 2)
+            or cfg[12] != 0 or cfg[13] != 0 or cfg[18] != -1 or cfg[16] not in (0, 1)
+            or cfg[24] != 0 or cfg[52] != 0 or cfg[39] != 0 or not 0 <= cfg[34] <= 1
+            or any(s < 0 or s > rot // 2 for s in cfg[31:34])
+            or any(cfg[i] for i in (14, 15, 19))
+            or not 0 <= cfg[7] <= 256 or not 0 <= cfg[8] <= 256
+            or not 0 <= cfg[9] <= 512 or not 0 <= cfg[10] <= 512
+            or not 0 <= cfg[25] <= 1024 or not 0 <= cfg[26] <= 16384 or not 0 <= cfg[27] <= 256
+            or not 0 <= cfg[17] <= 65536
+            or not 5 <= nl <= 256 or not 1 <= d <= 65536 or not 1 <= inter <= 65536
+            or not 1 <= v <= 1048576 or not 1 <= nkv <= nh <= 256 or nh % nkv
+            or not 1 <= hd <= 1024 or rot < 0 or rot > hd or rot % 2
+            or any(t not in ((0, 1) if family == 1 else (1, 2)) for t in lt[:nl])
+            or not math.isfinite(h[-3]) or h[-3] <= 0 or not math.isfinite(h[-2]) or h[-2] <= 0):
+        raise ValueError("dense layout pilot needs a supported text-only dense Qwen3.5/3.6 or plain Llama-style model")
+    f.seek(tokoff)
+    dense_pilot_tokenizer(dense_pilot_read_exact(f, toksize), v)
+    f.seek(diroff)
+    entries, seen = [], {}
+    for _ in range(count):
+        name_pad, qt, nd, *extent_shape = ds.unpack(dense_pilot_read_exact(f, ds.size))
+        raw_name, sep, padding = name_pad.partition(b"\0")
+        if (not raw_name or not sep or any(padding) or any(b < 32 or b > 126 for b in raw_name)):
+            raise ValueError("invalid native tensor name")
+        name = raw_name.decode("ascii")
+        dims, off, nb = extent_shape[:4], extent_shape[4], extent_shape[5]
+        if (name in seen or not 0 <= nd <= 4 or any(dims[nd:])
+                or any(not 0 < a <= (1 << 31) - 1 for a in dims[:nd])
+                or not hs.size <= off <= tokoff or not 0 < nb <= tokoff - off or off % 8):
+            raise ValueError("duplicate or invalid native tensor extent: " + name)
+        shape = tuple(dims[:nd])
+        cols = shape[-1] if shape else 1
+        known = (T_F32, T_Q8, T_Q4, T_I64, T_F16, T_Q3, T_Q2A, T_IQ4NL, T_KF4)
+        if (qt not in known or (not output and qt == T_Q2A)
+                or (qt not in (T_F32, T_I64, T_F16) and not nd)
+                or cols % (256 if qt in (T_Q3, T_Q2A) else 1 if qt in (T_F32, T_I64, T_F16) else QB)
+                or nb != math.prod(shape[:-1]) * row_bytes(qt, cols)):
+            raise ValueError("invalid or unsupported native tensor packing: " + name)
+        if (".cols." in name or ".mlp.experts." in name or ".mlp.shared_expert" in name
+                or ".ple.engram" in name or (not output and name == DENSE_PILOT_META)):
+            raise ValueError("stale column / routed / reserved tensor not supported: " + name)
+        e = (name, qt, shape, off, nb)
+        seen[name] = e
+        entries.append(e)
+    end = hs.size
+    for name, _, _, off, nb in sorted(entries, key=lambda e: e[3]):
+        if off < end:
+            raise ValueError("overlapping or aliased native tensors are unsupported: " + name)
+        end = off + nb
+    dense_pilot_text_shapes(f, cfg, lt, seen)
+    return h, entries, extent
+
+
+def dense_pilot_role(name, layers):
+    """Return the only role the v3 policy may quantize; keep edge layers intact."""
+    m = DENSE_PILOT_NAME.fullmatch(name)
+    return m[2] if m and 2 <= int(m[1]) < layers - 2 else None
+
+
+def dense_pilot_type(mode, role):
+    if mode == "q4":
+        return T_Q4
+    if mode == "q3" or role == "down":
+        return T_Q3
+    return T_Q2A
+
+
+def dense_pilot_row_overhead(qt, cols):
+    """Bytes per row for scales/minima, not file/padding overhead."""
+    nb = cols // QB
+    if qt in (T_Q3, T_Q2A):
+        return 4 + nb * 2
+    return nb * 2 if qt in (T_Q8, T_Q4, T_IQ4NL, T_KF4) else 0
 
 
 # ----------------------------------------------------------------------------- config

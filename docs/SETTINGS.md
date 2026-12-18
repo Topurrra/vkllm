@@ -31,6 +31,10 @@ Contents: [Model and answers](#model-and-answers) | [Key/value cache](#keyvalue-
 | `skip_inputs` | `0` | While writing, leave out the weights of each layer's inputs that are close to zero for the current word: 0.5 skips the smallest half of the inputs of the down/output projections and a quarter of the others (a third less to read per word, perplexity about +4%; 0.4: about +3%). 0 = off. Needs a model file with column copies, made once with `python tools\requant.py qwen3.5-4b.vklm qwen3.5-4b-skip.vklm --dense q4 --columns`. Only worth it with `mtp = off`: with the draft layer on, not skipping is faster. |
 | `max_slots` | `1` | `--serve`: independent conversations kept ready. `1` = one conversation at a time (the old behavior, requests on the model queue in order). Larger: each finished conversation is kept as a model snapshot and its tokens, the request's longest matching slot is restored (LRU reuse when all are busy), so concurrent agent turns round-trip without re-prefill. The server itself is always concurrent: worker threads do the socket I/O / parsing / streaming and `/health` and `/v1/models` stay responsive during a stream, while generation waits its turn on a serialized engine lock. |
 | `prefix_cache` | `on` | `--serve`: reuse the KV prefix a request shares with an earlier conversation slot (system prompt, tool descriptions, previous turns) instead of prefilling it again; the reused length is reported as `cached_tokens` (OpenAI `usage.prompt_tokens_details.cached_tokens`, Anthropic `usage.cache_read_input_tokens`, `timings`). `off` = prefill the whole prompt on every request. Hybrid DeltaNet/conv models rewind only to exact saved checkpoints, never truncating recurrent state mid-sequence. |
+| `sustained_policy` | `off` | Process-local balanced/battery timing and idle-spin pilot for matched eligible CPU turns. Does not change OS settings, thread count, or persistent history. |
+| `server_queue` | `0` | Optional FIFO waiting capacity (1–64), plus one running engine job. Zero keeps legacy admission. Does not add concurrent model execution. |
+| `shared_prefix_pages` | `off` | Authenticated loopback CPU snapshot sharing with a secret cache scope and exact prefix checks. Unscoped or incompatible turns start fresh in this mode. |
+| `memory_pressure` | `off` | Safe-boundary memory observations and optional shedding of the redundant unpinned HTTP system checkpoint; active and parked turns are preserved. [Wave 11 guide](FULL_GUIDE.md#wave-11-memory-and-sustained-operation-comparisons). |
 | `latency_history` | `off` | Opt in to bounded, local aggregate timings for eligible CLI and HTTP generation. Set `--latency-history off` to disable reads and writes; `--auto-reset` removes this history and Auto calibration, not the INI or models. [Matching and units](FULL_GUIDE.md#wave-9-matched-owner-comparisons). |
 | `quiet` | `off` | Print less. |
 
@@ -129,6 +133,7 @@ Programs the model may use: memory, search, documents, code, ... (Qwen3.5 / Qwen
 | `tool_max_calls` | `10` | At most this many tool calls for one message of yours. |
 | `tool_result_max` | `6000` | Longer tool answers are cut to this many bytes (a small model reads long answers poorly). |
 | `tool_timeout` | `120` | Seconds a tool may take before it is stopped. |
+| `grammar_head` | `off` | Exact small-set CPU scoring for bounded native Qwen tool syntax. Uncertain or unsupported states use the original full head. Does not change tool validation or approval. |
 | `tool_filter` | `on` | Keep the model's tool calls in the right form: only real tool and parameter names, numbers where a number is expected, all required parameters given. |
 | `tool_cache` | `on` | Save the model's state after it has read the tool descriptions (next to the tools file, as `tools.json.state`), so the next start skips reading them again. CPU only. |
 | `tool_log` | empty | File for the tool programs' error messages and the messages exchanged with them (empty = none). |
@@ -173,12 +178,17 @@ For Qwen4-35B-A3B there is a ready one (`qwen4-35b-a3b-cvec-nht.gguf` from `ales
 | `--decide FILE` (`-` = stdin), `--decide-max-state N`, `--decide-debug` | JEV decision mode, see [FULL_GUIDE, Decision mode](FULL_GUIDE.md#decision-mode---decide-jev) |
 | `--auto`, `--auto-explain`, `--auto-write [FILE]`, `--dry-run` | Select a plan, show the memory breakdown, save settings, or preview without inference, downloads or configuration writes. Explicit settings stay constraints; an unknown fit is not guaranteed headroom. |
 | `--auto --forecast`, `--forecast-json` | Offline effective CPU/metadata scenario and conditional target-pass forecast. Optional `--forecast-bandwidth GB/S` is assumed decimal GB/s; `--forecast-catalog FILE` supplies an offline listing with `--pull`. |
+| `-m FILE.gguf --raw` | Direct local CPU text for the checked single-file Llama-3 GGUF v3 subset (Q4_0/Q8_0); no template execution, server, GPU, drafts, images or pull. Auto can plan CPU memory; GGUF traffic/speed is not estimated. See the [Wave 14 guide](FULL_GUIDE.md#wave-14-direct-gguf-and-architecture-assessments). |
 | `--observe-json` | Diagnose declared structured CLI output as one whole value without enforcing a schema, changing generation, or changing the exit status. |
 | `--pull REPO[:FILE]`, `--pull-dir DIR`, `--pull-only`, `--pull-dry` | download a `.vklm` model from Hugging Face and use it |
 | `--serve [HOST:PORT]`, `--port N`, `--host ADDR` | local HTTP server (OpenAI, Anthropic, JEV); default `127.0.0.1:8080`, see [FULL_GUIDE, Local server](FULL_GUIDE.md#local-server---serve) |
 | `--profile` | Opt-in request report to stderr: prompt/decode wall time, verification widths, proposal outcomes, vocabulary stages, and logical recurrent copy bytes. Failed or canceled turns show partial routed output, not a committed-token rate. Nested timings are not additive. |
 | `--imatrix-out F --imatrix-file TEXT` | record expert input statistics for `requant.py --imatrix` (CPU) |
+| `--dense-imatrix-out NEW --imatrix-file TEXT` | collect dense MLP input-column importance on CPU; writes a separate exact-model `QDIMAT01` artifact to a new path. Inspect with `tools/requant.py BASE --inspect-dense-imatrix FILE`. |
+| `--quest-verify-pages N [--quest-verify-recent N]` | default `0` (off). Fresh raw greedy CPU/F16 pilot for plain attention-only native text models. Sparse proposals only; exact full target. Middle pages 1–128, recent pages 1–16 (default 4). No competing drafter, legacy sparse attention or SSD. |
 | `--config FILE`, `--show-config`, `--image FILE`, `--raw` | other settings file, print settings, attach a picture, no chat template |
+
+`tools/requant.py BASE NEW --dense-pilot q4|q3|mixed --dense-imatrix FILE` writes a text-only experimental native v3 layout. It uses the matching dense artifact and copies protected weights. Load with manual CPU flags (`--gpu 0 --gpu-prefill-only off --draft-gpu-layers 0`), not Auto or pull. Disk state, external drafts and input skipping are unavailable in this pilot. See the [Wave 13 owner commands](FULL_GUIDE.md#wave-13-dense-importance-low-bit-weights-and-quest-verify).
 
 ## Environment variables
 

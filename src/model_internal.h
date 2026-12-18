@@ -172,6 +172,8 @@ struct Model {
     float *cvec_buf; float cvec_scale; int cvec_mode, cvec_n;   /* control vector (see model_open) */
     float *hid_dump;                          /* test/tool hook: last row of every layer's output (NL x D) */
     RawFile raw; int engram_direct;
+    struct WeightIO *weight_io;              /* immutable CPU weight cache + current-window Engram telemetry, never snapshotted */
+    ModelStopFn weight_stop; void *weight_stop_user; /* borrowed only across forward_chunk */
     float *inv_freq;
     char *chat_system;                        /* default system prompt of the chat template ("chat.default_system" tensor; Llama-style models), or NULL */
     int gemma, gelu, hdm, nkvm, imax;         /* Gemma 4: on, GELU (tanh) MLP, the largest head size / KV heads / MLP width of any layer (buffer sizes) */

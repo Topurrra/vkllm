@@ -24,6 +24,8 @@ int  raw_open(RawFile *f, const char *path_utf8, int want_direct);
 /* Reads len bytes at off into buf. For direct files off, len and buf must be 4096-aligned. */
 int  raw_read(RawFile *f, void *buf, uint64_t off, uint32_t len);
 void raw_close(RawFile *f);
+/* Same file object and size as the immutable mapping; unknown is not a match. */
+int raw_matches_map(const RawFile *f, const MappedFile *mf);
 
 /* A temporary spill file for paged key/value caches (kv_ssd, Task 4.6.1): writes and reads carry an
    explicit offset (Windows OVERLAPPED WriteFile/ReadFile; POSIX pwrite/pread). The file is created
@@ -81,6 +83,17 @@ typedef struct {
    macOS: sysctls + Mach task info; available and private commit are unknown.
    No polling, GPU calls or allocation changes; call off the per-token path. */
 void sys_memory_snapshot(SysMemorySnapshot *out); /* overwrites out; NULL is a no-op */
+/* Owner-local classifier; zero-initialize, then sample only at safe boundaries
+   on the initiating thread. The last raw observation remains separate. */
+enum { SYS_PRESSURE_UNKNOWN, SYS_PRESSURE_NORMAL, SYS_PRESSURE_LOW };
+typedef struct {
+    SysMemorySnapshot observation;
+    double sampled_s;
+    uint64_t low_bytes, recover_bytes;
+    unsigned sampled, low_count, high_count;
+    int state;
+} SysMemoryPressure;
+int sys_memory_pressure_sample(SysMemoryPressure *state, double now);
 int    cpu_threads(void);              /* logical processors */
 void   cpu_brand(char *buf, int cap);  /* "13th Gen Intel(R) Core(TM) i9-14900KF"; empty if unknown */
 const char *cpu_isa_name(void);        /* "AVX2 + AVX-VNNI", "NEON + dot product", ... */
@@ -91,6 +104,11 @@ int    make_dirs(const char *path_utf8);     /* mkdir -p; 0 on success */
 typedef void (*task_fn)(void *ctx, int task, int thread);
 void pool_init(int nthreads);
 int  pool_size(void);
+/* Prepare before pool_init. Only the serialized owner publishes a pilot spin
+   value between drained jobs; calibration and manual spin/wait pins win. */
+void pool_idle_spin_prepare(int enabled);
+int  pool_idle_spin_available(void);
+int  pool_idle_spin_set(int reduced);
 /* Runs fn(ctx, i, thread) for i in [0, ntasks) on all threads and waits. */
 void pool_run(task_fn fn, void *ctx, int ntasks);
 

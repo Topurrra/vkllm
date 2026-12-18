@@ -61,6 +61,13 @@ int  cf_feed(CallFilter *f, const Tools *t, const char *s, int n);
 int  cf_done(const CallFilter *f);          /* complete: </tool_call> may come now */
 int  cf_in_value(const CallFilter *f);      /* inside a free-text parameter value */
 
+/* Bounded structural pilot. Starts is a necessary leading-byte set, not a
+   token mask: 1 bounded, 0 ineligible/empty state, -1 wide. Piece is a second
+   eligibility check on an already legal ID. */
+int tools_grammar_head_supported(const Tools *t);
+int cf_grammar_head_starts(const CallFilter *f, const Tools *t, unsigned char starts[256]);
+int cf_grammar_head_piece(const CallFilter *f, const Tools *t, const char *s, int n);
+
 /* ---- running calls ---- */
 typedef struct { int tool; char *args; char *error; } ToolCall;   /* args: JSON object text */
 /* Reads a call (the text between <tool_call> and </tool_call>). 0 on success; otherwise

@@ -3,6 +3,7 @@
    contents and weight values are the responsibilities of its loader. */
 #pragma once
 #include "model.h"
+#include "platform.h"
 
 typedef struct ModelMeta ModelMeta;
 typedef enum {
@@ -34,3 +35,23 @@ const ModelFileInfo *model_meta_info(const ModelMeta *m);
    tied/aliased views, padding, header, directory and tokenizer aren't extra
    weights. This is neither resident memory nor traffic per pass. */
 uint64_t model_meta_storage_bytes(const ModelMeta *m);
+
+/* Separate local GGUF contract; native reader/pull/catalog admission unchanged.
+   Successful GGUF metadata owns the actual read-only mapping used by load.
+   Parsing/tokenizer construction reads header metadata and directory, not weight
+   payload. No converted model is written. Open files must stay immutable. */
+typedef struct {
+    uint64_t converted_bytes, tokenizer_bytes, metadata_bytes, parse_workspace;
+    uint32_t context, version, q4_tensors, q8_tensors;
+    float rope_multiplier;
+} ModelGgufInfo;
+typedef struct {
+    uint64_t source_bytes, converted_offset; /* UINT64_MAX = borrow original F32 */
+    uint32_t ggml_type;
+} ModelGgufTensor;
+int model_path_has_gguf_magic(const char *path);
+ModelMetaStatus model_meta_open_local(const char *path, ModelMeta **out, char *err, size_t errcap);
+const ModelGgufInfo *model_meta_gguf_info(const ModelMeta *m);
+const ModelGgufTensor *model_meta_gguf_tensor(const ModelMeta *m, uint32_t i);
+const MappedFile *model_meta_gguf_mapping(const ModelMeta *m);
+const Tokenizer *model_meta_gguf_tokenizer(const ModelMeta *m);

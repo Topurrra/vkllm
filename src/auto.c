@@ -823,6 +823,11 @@ static void plan_checked(const Hardware *h,const ModelMeta *meta,const char *dra
     initial.o=in->model;
     initial.o.ctx_len=in->context.value;
     initial.o.batch=in->batch.value;
+    const ModelGgufInfo *gg=model_meta_gguf_info(meta);
+    if (gg && initial.o.ctx_len>(int)gg->context) {
+        if (auto_fixed(in->context.origin)) { plan_fail(p,"no Auto plan: context exceeds the GGUF model limit");return; }
+        initial.o.ctx_len=(int)gg->context;
+    }
     initial.o.ram_budget=in->ram_budget;
     initial.o.kv_type=in->kv.value;
     int host_observed=have_ram_total(h)&&have_ram_avail(h)&&h->ram_avail;
@@ -837,6 +842,17 @@ static void plan_checked(const Hardware *h,const ModelMeta *meta,const char *dra
     unsigned allowed=gate?gate->allowed:0, required=gate?gate->required:0;
     if ((gate && gate->conflict) || (required & ~allowed) || !isfinite(in->ram_budget) || in->ram_budget<0) {
         plan_fail(p,"no Auto plan: conflicting GPU intent or invalid host cap"); return;
+    }
+    if (gg) {
+        if (required || (auto_fixed(in->layers.origin) && in->layers.value!=0) ||
+            (auto_fixed(in->prefill.origin) && in->prefill.value!=0) ||
+            (auto_fixed(in->draft_gpu_origin) && initial.o.draft_gpu_layers) ||
+            (draft_path && *draft_path)) {
+            plan_fail(p,"no Auto plan: direct GGUF has no device or external draft route");return;
+        }
+        allowed=0;
+        initial.o.gpu_device=-1;initial.o.gpu_layers=0;initial.o.gpu_prefill_only=0;
+        initial.o.fast_scores=0;initial.o.mtp=0;initial.prefix=0;
     }
     if (!(allowed&AUTO_GPU_DRAFT)) initial.o.draft_gpu_layers=0;
     if (initial.o.draft_gpu_layers && (!draft_path || !*draft_path)) {
@@ -959,6 +975,9 @@ static void plan_checked(const Hardware *h,const ModelMeta *meta,const char *dra
               fit_name(c_best.fit),gib(m->host_peak));
     note(p,"Mapped target %.2f GiB, planned file-cache residence %.2f GiB (not extra private memory); repack %.2f, vocabulary index %.2f, KV %.2f, recurrent %.2f, undo %.2f GiB.",
          gib(m->mapped),gib(m->cache),gib(m->repack),gib(m->head_index),gib(m->kv),gib(m->recurrent),gib(m->undo));
+    if (gg)
+        note(p,"Direct GGUF raw CPU: converted %.3f GiB, metadata/tokenizer %.3f, parser workspace %.3f (separate peak), row staging 0. Mapped source charged once at overlap with CPU repack.",
+             gib(m->converted_weights),gib(m->format_metadata),gib(m->format_parse_workspace));
     note(p,"Retained scratch %.2f GiB, snapshots %.2f, peak workspace %.2f, draft %.2f (mapped %.2f); CPU batch workspace %d rows; repack kernel %s.",
          gib(m->scratch),gib(m->snapshots),gib(m->temporary),gib(m->draft),gib(m->draft_mapped),
          m->batch_rows,m->kernel_repack?"eligible":"not selected");
@@ -1676,6 +1695,65 @@ const char *auto_latency_status_name(AutoLatencyStatus s) {
     };
     return (unsigned)s < sizeof names / sizeof *names ? names[s] : "unknown";
 }
+/* A cooldown is time, not request count. The next trial requires two repeated
+   matched baseline observations; even a win is limited to one confirmation. */
+static int sustain_matches(const AutoSustainEvidence *a, const AutoSustainEvidence *b) {
+    return a->key == b->key && a->work == b->work && a->committed == b->committed &&
+           a->band == b->band && abs(a->early_pos - b->early_pos) <= 4 &&
+           abs(a->late_pos - b->late_pos) <= 4;
+}
+
+int auto_sustain_choose(AutoSustainPilot *p, uint64_t key, double now) {
+    if (!key || now < p->cooldown) return 0;
+    if (p->baseline.key != key || now - p->last > 900.0) {
+        p->baseline.key=0; p->matched=p->accepted=0;
+        return 0;
+    }
+    return p->matched >= 2;
+}
+
+const char *auto_sustain_observe(AutoSustainPilot *p, const AutoSustainEvidence *e,
+                                 AutoProfile profile, int reduced, double now) {
+    if (reduced) {
+        const AutoSustainEvidence *b = &p->baseline;
+        /* Match the same sustained phase and work, not reduced late vs baseline
+           early. Never interpret a timing improvement as an energy estimate. */
+        if (e && sustain_matches(b,e) && e->late <= b->late * .97 &&
+            e->late_max <= b->late_max * 1.05 && e->early <= b->early * 1.05 &&
+            !p->accepted) {
+            p->accepted=1; p->last=now;
+            return "reduced-confirmation-armed";
+        }
+        const char *out = !e || !sustain_matches(b,e) ? "incomparable-restored" :
+            p->accepted && e->late <= b->late * .97 &&
+            e->late_max <= b->late_max * 1.05 && e->early <= b->early * 1.05 ?
+            "confirmation-complete-restored" : "no-clear-win-restored";
+        p->baseline.key=0; p->matched=p->accepted=0;
+        p->cooldown=now+120.0;
+        return out;
+    }
+    if (now < p->cooldown) return "cooldown";
+    if (!e) {
+        p->baseline.key=0; p->matched=p->accepted=0;
+        return "insufficient-matched-evidence";
+    }
+    if (e->late < e->early * (profile == CAL_BATTERY ? 1.15 : 1.20)) {
+        p->baseline.key=0; p->matched=p->accepted=0;
+        return "no-matched-slowdown";
+    }
+    if (p->matched && now - p->last <= 900.0 && sustain_matches(&p->baseline,e) &&
+        e->late <= p->baseline.late * 1.15 && p->baseline.late <= e->late * 1.15 &&
+        e->early <= p->baseline.early * 1.15 && p->baseline.early <= e->early * 1.15) {
+        if (p->matched < 2) p->matched++;
+        /* Use the faster baseline, not whichever baseline makes a trial win. */
+        if (e->late < p->baseline.late) p->baseline=*e;
+    } else {
+        p->baseline=*e; p->matched=1;
+    }
+    p->accepted=0; p->last=now;
+    return p->matched >= 2 ? "reduced-trial-armed" : "collecting-baseline";
+}
+
 uint64_t auto_latency_hash(uint64_t key, const void *bytes, size_t n) {
     uint64_t h = cal_hash(key ? key : UINT64_C(14695981039346656037), bytes, n);
     return h ? h : UINT64_C(1);

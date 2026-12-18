@@ -6,6 +6,8 @@
 #include "cJSON.h"
 #include "auto.h"
 
+#define CHAT_CACHE_SCOPE_BYTES 32
+#define SERVER_QUEUE_MAX 64
 /* What a chat request asks for, whatever the API dialect (server.c normalizes both). */
 typedef struct {
     cJSON *messages;         /* [{"role": system|user|assistant|tool, "content": "text", "tool_calls": [{"id", "name", "arguments": "<JSON text>"}], "tool_call_id"}] */
@@ -21,6 +23,7 @@ typedef struct {
     const AutoLatencyBook *latency_book; /* borrowed only through engine chat callback */
     AutoLatencyStatus latency_lookup;
     uint64_t latency_generation;
+    const unsigned char *cache_scope; /* authenticated loopback text chat only; borrowed for this engine callback */
 } ChatRequest;
 
 /* Where the answer goes while it is written. All text is UTF-8. */
@@ -61,7 +64,7 @@ typedef struct {
     char finish[16];         /* stop | length | tool_calls */
     int prompt_tokens, completion_tokens, cached_tokens;
     double prefill_s, decode_s, ttft_s;
-    double queue_s;          /* HTTP chat only: seconds waiting for the engine lock, before engine timing starts */
+    double queue_s;          /* HTTP chat only: exclusive engine admission wait, separate from engine timing */
     /* All seconds. restore is cache selection/reset/restore. fresh_prefill is prompt work
        only; the legacy prefill duration may also include prefix checkpoint creation.
        The engine measures first_internal from engine entry; the HTTP wrapper converts
@@ -82,6 +85,11 @@ typedef struct {
     int (*count_tokens)(void *user, const ChatRequest *rq, int *n);          /* prompt length (-1 on error) */
     char *(*decide)(void *user, cJSON *body, int *status);                   /* the JSON text of the answer; the caller frees it */
     int latency_history;         /* only with known runtime identity; snapshot before model lock */
+    int scoped_cache;            /* the server permits authenticated loopback cache capabilities */
+    int server_queue;            /* 0 legacy; 1..SERVER_QUEUE_MAX waiting, plus one serialized callback */
+    /* Optional FIFO decision callback. Check alive at independent question boundaries.
+       499 + NULL means known peer failure, no partial results or outgoing message. */
+    char *(*decide_live)(void *user, cJSON *body, int *status, int (*alive)(void *), void *client);
 } ServerEngine;
 
 /* Reject invalid, partial, cancelled or anomalous completions before scoring history.
@@ -89,6 +97,13 @@ typedef struct {
 void chat_latency_finish(AutoLatencyTurn *t, const ChatDelivery *d, int failed,
                          double prefill_s, double restore_s, double decode_s,
                          double answer_s, double tool_s);
+
+/* Bundled cJSON's parse diagnostic has shared writes. Pilot server callers
+   use this around parse (including tools_parse), not around engine work or I/O.
+   No-op locking before FIFO startup / in CLI or legacy mode. */
+void server_json_enter(void);
+void server_json_leave(void);
+cJSON *server_json_parse(const char *text);
 
 /* Listens on host:port (host "" = 127.0.0.1) and serves until the process is killed. Returns nonzero if it cannot start. */
 int server_run(const char *host, int port, const ServerEngine *eng);

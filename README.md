@@ -111,7 +111,7 @@ All settings, the command line and the environment variables: [docs/SETTINGS.md]
 ## Autopilot (`--auto`) and one-command download (`--pull`)
 
 `--auto` looks at the PC (CPU, RAM, GPU, VRAM, tensor cores) and the model file, and sets `gpu_layers`, `gpu_experts`, `gpu_expert_cache`, `preload`, `engram_cache`, `mtp` and `draft_model` to suit them.
-Settings you give yourself always win. Without a model it prints what this PC has and the models that suit it, and exits. `--auto-write [FILE]` saves the settings into `vkllm.ini`; `--dry-run` shows the plan and the reasons.
+Explicit settings stay constraints. With a local model, `--auto --dry-run` shows a CPU planning scenario without probing the GPU, running inference, downloading, or writing configuration. Unknown costs are listed separately. `--auto-write [FILE]` saves the settings atomically.
 
 `--pull REPO[:FILE]` downloads a Hugging Face repo of `.vklm` models into `models/<repo-name>/` (with its `config.json`, skipping what is there) and then loads it like `-m`:
 
@@ -122,6 +122,8 @@ bin\vkllm.exe --pull Topurrra/Qwen4-35B-A3B-VKLM:Qwen4-35B-A3B-Heretic-Q3.vklm -
 ```
 
 It uses the Hugging Face CLI (`hf`) or `curl`; vkllm has no networking code of its own. Rules per GPU size, the RAM plan and more: [docs/FULL_GUIDE.md](docs/FULL_GUIDE.md#autopilot---auto-and-one-command-download---pull).
+
+Use `--auto --forecast -m MODEL` for a strictly offline CPU fit and target-pass forecast; `--forecast-json` emits `vkllm.forecast/v1`. It does not inspect the GPU, fetch models, or predict committed speed without matched observations. See [forecast and owner validation](docs/FULL_GUIDE.md#wave-8-forecast-and-owner-validation). For opt-in, matched timings from eligible real runs, set `--latency-history on`. See [Wave 9 owner comparisons](docs/FULL_GUIDE.md#wave-9-matched-owner-comparisons).
 
 ## Local Server (`--serve`)
 

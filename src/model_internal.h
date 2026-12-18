@@ -145,7 +145,14 @@ struct Model {
     float *sk_part; size_t sk_ps;   /* each share's partial sums */
     int *cand, *ncand, *mcand, *hsel; float *candv, *mcandv, *cthr;
     int draft_v, *dx, ndx; uint8_t *dseen;    /* draft words: ids < draft_v, plus the rarer ones seen (dx) */
+    struct DraftWordsPilot *words_pilot;       /* request-local only, never serialized */
+    /* Pre-note bookmarks for short plain-KV rewinds (e.g. an external draft).
+       Transient, never serialized. pos1 == 0 is invalid. */
+    struct { int pos1, ndx, total, novel; } draft_mark[SPEC_MAX + 1];
+    int verify_cap;  /* final placement's undo capacity in guesses; -1 if unsupported */
+    int spec_rows; uint8_t spec_embed[SPEC_MAX + 1]; /* open verification; 0 rows means closed */
     int dn_tot, dn_new, d_strict;             /* words seen in the chat, how many were new rarer ones; test flag */
+    struct CopyIndex *ci; int ci_active, ci_floor, ci_last, ci_full; /* request-local: not copied into slot/disk snapshots */
     int copy_on;                              /* copy-ahead guesses (see copy_ahead) */
     int copy_max, copy_strong;                /* DFlash + copy-ahead: longest copy block; match length that prefers the copy */
     int copy_last, copy_full;                 /* the last DFlash step's copy block (0 = none); it was accepted whole */

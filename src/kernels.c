@@ -192,6 +192,14 @@ void dot_rows4(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
         dot_rows(W, r + i, nt, xf, xf_stride, xq, xd, x_cols, res + (size_t)i * nt);
 }
 
+#if KERNEL_RP4_Q4_PREFILL8
+void kq_rp4_q4_prefill8_avx2(const uint8_t *row, int nb, const int8_t *xq, const float *xd, int cols, float *out);
+void dot_rows4_q4_prefill8(const QMat *W, int64_t r, const int8_t *xq, const float *xd, float *out) {
+    /* Only called for a complete, four-aligned RP-Q4 block (cols % 256 == 0). */
+    kq_rp4_q4_prefill8_avx2(W->data + (size_t)r * W->row_bytes, W->cols / QBLOCK, xq, xd, W->cols, out);
+}
+#endif
+
 void cols_accum(const QMat *W, const int *idx, int n, const float *c, int cs, int nt, float *y, int ys, int b0, int b1) {
     if (W->type == WT_Q8 || W->type == WT_Q4) { kq_cols_accum(W, idx, n, c, cs, nt, y, ys, b0, b1, W->type == WT_Q4); return; }
     int o0 = b0 * QBLOCK, o1 = b1 * QBLOCK < W->cols ? b1 * QBLOCK : W->cols;

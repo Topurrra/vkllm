@@ -75,6 +75,22 @@ enum { CHAT_KIND_SHIFT = 8, CHAT_KIND_MASK = 15, CHAT_KIND_MISTRAL3 = 1, CHAT_KI
 enum { CHAT_STYLE_MASK = 3, CHAT_BOS = 4, CHAT_THINK = 8, CHAT_PREAMBLE = 16, CHAT_DATE_NOW = 32, CHAT_RAW_BOS = 64, CHAT_TOOLS_XML = 128, CHAT_TOOLS_JSON = 256 };   /* THINK: <think> control (enable_thinking); PREAMBLE: Llama 3.1+ "Cutting Knowledge Date" system header; DATE_NOW: its date is today's, RAW_BOS: the tokenizer starts every plain text with BOS, TOOLS_XML: MiniCPM5's tool format (<function name="..."><param name="...">), TOOLS_JSON: Llama 3.1+ ({"name": ..., "parameters": ...}) */
 
 typedef struct Model Model;
+struct ModelMeta;
+/* Static allocation ledger, not RSS or bandwidth. Unknown bits identify missing
+   evidence; an incomplete total is a lower bound, never proof of a fit. */
+enum {
+    MODEL_MEM_INK = 1u, MODEL_MEM_SIDECAR = 2u, MODEL_MEM_MEDIA = 4u,
+    MODEL_MEM_DEVICE = 8u, MODEL_MEM_DISK = 16u, MODEL_MEM_OVERHEAD = 32u
+};
+typedef struct {
+    uint64_t mapped, cache, repack, head_index, kv, recurrent, undo, scratch;
+    uint64_t snapshot_payload, snapshots, temporary, host_peak;
+    uint64_t device, device_growth, staging, device_kv_initial, host_fallback_peak;
+    uint64_t draft, draft_mapped;
+    unsigned unknown;
+    int batch_rows, kv_format, kv_auto_bound, kv_attention, kernel_repack;
+    int gpu_layers, draft_gpu_layers, prefill_only, snapshot_copies;
+} ModelMemory;
 
 typedef struct {
     int ctx_len;        /* maximum tokens in a conversation */
@@ -128,7 +144,20 @@ typedef struct {
     int gpu_head;       /* output head (final norm + lm_head) and word picking on the GPU: -1 = when all layers are there and
                            it fits in the GPU memory left over (never at the cost of layers or the hot-expert cache), 0 = never */
     int gpu_replay;     /* record a decode step on the GPU once and submit it again for the next tokens (0 = record every step) */
+    int auto_gpu_limit; /* managed advisory cap on -1 (not an explicit count) */
 } ModelOptions;
+/* Directory-only. Both views are borrowed. Does not map weights or create
+   a device. gpu_layers is the selected positive layer count (0 means CPU). */
+int model_memory_estimate(const struct ModelMeta *meta, const ModelOptions *opt,
+                          int threads, int gpu_layers, int slots, int prefix,
+                          int vision, ModelMemory *out);
+/* Bounded fixed-header sizing for DFlash. Return 0 for a compatible shape,
+   1 for absent/unsupported evidence, -1 for a known incompatible header.
+   No payload, allocator, or device validation. */
+int model_memory_dflash(const struct ModelMeta *target, const char *path,
+                        ModelOptions *opt, int threads, ModelMemory *out);
+int model_memory_plain_draft(const struct ModelMeta *meta);
+
 enum { CVEC_PROJECT = 0, CVEC_ADD = 1 };
 #define CVEC_MAXK 4     /* most directions per layer in a control vector */
 
@@ -152,7 +181,9 @@ void   model_free(Model *m);
 void   model_reset(Model *m);
 /* Runs the model over n new tokens. If logits != NULL, writes the next-token logits of the
    last token (or of every token with FWD_ALL_LOGITS; n * vocab floats). Returns 0 on success.
-   FWD_SPEC: verification of drafted tokens (keeps what is needed to undo some of them). */
+   FWD_SPEC: verification of drafted tokens (keeps what is needed to undo some of them).
+   MODEL_KV_IO_ERROR leaves a reset model. Discard all logits and request-local
+   state for the failed call, including any earlier completed rows. */
 int    model_forward(Model *m, const int *tokens, int n, float *logits, int flags);
 /* Like model_forward, but rows with is_embed[i] != 0 take their input vector from
    embeds (row i, hidden-size floats) instead of the token table (used for image patches),
@@ -163,7 +194,7 @@ int    model_forward_mm(Model *m, const int *tokens, int n, const float *embeds,
    MODEL_PREFILL_CANCELLED leaves a reset/empty model; the caller must invalidate
    any association of its live state with a request, including external draft history. */
 typedef int (*ModelStopFn)(void *);
-enum { MODEL_PREFILL_CANCELLED = -7 };
+enum { MODEL_PREFILL_CANCELLED = -7, MODEL_KV_IO_ERROR = -8 };
 int    model_prefill_mm(Model *m, const int *tokens, int n, const float *embeds, const uint8_t *is_embed,
                         const int *pos3, float *logits, ModelStopFn stop, void *user);
 int    model_pos(const Model *m);
@@ -204,7 +235,71 @@ int    model_gpu_prefill_only(const Model *m);   /* 1 if gpu_prefill_only is act
                                                      decode and small verify batches on the CPU */
 int    model_kv_type(const Model *m);      /* key/value cache format in use: 0 = f16, 1 = q8, 2 = q4 */
 const char *model_chat_system(const Model *m);   /* the chat template's default system prompt (used when there is none), or NULL */
-void   model_profile_print(void);   /* time per part since the last call (--profile) */
+/* Request-owned, aggregate-only telemetry. Bind on the serial dispatch thread;
+   workers never mutate this record. Save/restore the previous binding on every exit. */
+enum ModelProfPhase { MP_PROMPT, MP_DECODE, MP_VERIFY, MP_DRAFT, MP_CACHE, MP_PHASES };
+enum ModelProfStage {
+    MP_LAYERS, MP_PACK, MP_PROJECT, MP_ATTN, MP_MLP, MP_DELTA, MP_CONV, MP_UPDATE,
+    MP_TARGET_HEAD, MP_DRAFT_LAYER, MP_DRAFT_HEAD, MP_SCREEN, MP_SELECT, MP_RESCORE, MP_FULL_HEAD,
+    MP_VERIFY_CALL, MP_COMMIT, MP_RESTORE, MP_SNAP_TAKE, MP_SNAP_RESTORE, MP_SAMPLE, MP_DRAW, MP_GPU_HOST, MP_STAGES
+};
+enum ModelProfSource { MP_NONE, MP_MTP, MP_EXTERNAL, MP_DFLASH, MP_SOLOSPEC, MP_COPY, MP_SOURCES };
+/* Request-local instrumentation for opt-in speculation. Bind on the serialized
+   initiating thread only; restore the returned binding on every exit. */
+typedef struct { uint64_t copy_selected, cpu_expert_sets; } ModelSpecMeter;
+ModelSpecMeter *model_spec_meter_bind(ModelSpecMeter *meter);
+/* Optional request-local indexed proposal source. floor excludes restored/cached
+   history lacking proven text provenance. Caller must close at every request exit. */
+void model_copy_index_begin(Model *m, int floor);
+void model_copy_index_end(Model *m);
+size_t model_copy_index_bytes(const Model *m);
+int model_copy_index_limit(const Model *m, int independent);
+int model_copy_index_probe(Model *m, int current, int cap, int periodic, int *out);
+void model_copy_index_selected(int n);
+int model_spec_limit(const Model *m); /* safe speculative guesses; 0 means ordinary only */
+/* Before FWD_SPEC with a non-MTP proposal: align an outstanding MTP row
+   to the known current token, without scoring it. Return 0 or -1. */
+int model_spec_prepare(Model *m, int current);
+/* After a successful non-Solo FWD_SPEC, keep 1+accepted inputs and update
+   loaded draft state, leaving the final MTP row pending. No new proposals.
+   Return 0 on success, -1 on invalid/repeated commit; on failure discard. */
+int model_spec_commit_deferred(Model *m, int accepted);
+enum ModelProfWiden { MP_WIDE_INDEX, MP_WIDE_DISABLED, MP_WIDE_LIMIT, MP_WIDE_RARE, MP_WIDENS };
+typedef struct { double seconds; uint64_t n; } ModelProfTime;
+typedef struct {
+    double producer_s, bound_producer_s;
+    uint64_t attempts, proposed, offered, accepted, rounds, completed, outputs, policy_reject;
+    uint64_t accepted_len[SPEC_MAX + 1];
+} ModelProfDraft;
+typedef struct {
+    const Model *target;
+    enum ModelProfPhase phase;
+    const char *scope;                  /* static label supplied by the entrypoint */
+    int prompt_tokens, cached_tokens, status, cancelled, decode_started;
+    double prompt_s, decode_s, first_sample_s, first_visible_s, total_s;
+    double pending_producer_s;          /* assigned once if that proposal is sent to verify */
+    uint64_t routed_tokens;
+    uint64_t forward_calls[MP_PHASES], forward_chunks[MP_PHASES];
+    uint64_t attempted_rows[MP_PHASES], completed_rows[MP_PHASES];
+    uint64_t widths[5];                 /* 1, 2, 3, 4, wider, actual target chunks */
+    uint64_t width_commits[5], width_accepted[5];
+    ModelProfTime time[MP_PHASES][MP_STAGES];
+    ModelProfDraft draft[MP_SOURCES];
+    const char *words_reason; /* static label, never includes request data */
+    int words_base, words_alt, words_current, words_effective, words_transitions;
+    uint64_t words_samples[2], words_tokens[2], words_skipped;
+    double words_elapsed[2], words_switch_s;
+    uint64_t draft_restricted, draft_full, draft_widen[MP_WIDENS];
+    uint64_t screen_rows[MP_PHASES], screen_candidates[MP_PHASES], rescored[MP_PHASES], full_rows[MP_PHASES];
+    uint64_t copy_attempts, copy_selected, copy_words, copy_without_forward;
+    uint64_t recur_saves, recur_restore, gpu_restore_requests, snap_written, snap_read;
+    uint64_t request_scratch, cpu_undo_capacity, moe_job_capacity;
+} ModelProfile;
+ModelProfile *model_profile_bind(ModelProfile *profile);
+ModelProfile *model_profile_current(void);
+void model_profile_capacity(ModelProfile *profile, const Model *draft);
+void model_profile_timing(ModelProfile *profile, enum ModelProfStage stage, double seconds);
+void model_profile_print(void);
 /* RoPE position the next text token gets (after an image this is ahead of model_pos). */
 int    model_rope_next(const Model *m);
 int    model_ctx(const Model *m);
@@ -230,6 +325,14 @@ int    model_has_columns(const Model *m);   /* does the file have the column cop
 void   model_print_columns(const Model *m); /* test: names of the column copies, one per line */
 int    model_mtp_draft(Model *m, int next_tok, int k, int *drafts);
 int    model_spec_accept(Model *m, int accepted, int next_tok, int k, int *drafts);
+/* Checked accept for ordinary verification (dflash != 0 selects DFlash; not SoloSpec).
+   Returns 0 on success and writes the nonnegative next proposal count. On failure
+   discard the turn; do not treat an invalid commit as a successful zero-guess round. */
+/* Optional native greedy MTP pilot. All scores, masks, and target settings remain untouched. */
+void model_draft_words_begin(Model *m, const char *inactive, int depth, int phase);
+void model_draft_words_round(Model *m, int complete, int phase, int remaining);
+void model_draft_words_end(Model *m);
+int    model_accept_checked(Model *m, int dflash, int accepted, int next_tok, int k, int *drafts, int *count);
 void   model_set_mtp_dump(Model *m, float *buf);   /* test hook */
 /* ---- DFlash: a separate block-diffusion draft model (its own file) ----
    Same verify/accept flow as MTP: model_dflash_draft proposes up to block-1 guesses after

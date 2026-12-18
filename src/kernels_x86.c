@@ -70,37 +70,72 @@ static void to_group_order(const uint8_t *src, uint8_t *dst) {
     }
 }
 
-void quantize_row_q8(const float *x, int8_t *q, float *d, int n) {
+FORCE_INLINE __m256i quantize_q8_block(const float *xb, float *d, float *sum) {
     const __m256 signbit = _mm256_set1_ps(-0.0f);
+    __m256 v0 = _mm256_loadu_ps(xb), v1 = _mm256_loadu_ps(xb + 8);
+    __m256 v2 = _mm256_loadu_ps(xb + 16), v3 = _mm256_loadu_ps(xb + 24);
+    __m256 m = _mm256_max_ps(_mm256_max_ps(_mm256_andnot_ps(signbit, v0), _mm256_andnot_ps(signbit, v1)),
+                             _mm256_max_ps(_mm256_andnot_ps(signbit, v2), _mm256_andnot_ps(signbit, v3)));
+    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
+    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+    float amax = _mm_cvtss_f32(m4);
+    float scale = amax / 127.0f;
+    *d = scale;
+    __m256 inv = _mm256_set1_ps(scale > 0 ? 1.0f / scale : 0.0f);
+    __m256i i0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, inv), _MM_FROUND_TO_NEAREST_INT));
+    __m256i i1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v1, inv), _MM_FROUND_TO_NEAREST_INT));
+    __m256i i2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v2, inv), _MM_FROUND_TO_NEAREST_INT));
+    __m256i i3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v3, inv), _MM_FROUND_TO_NEAREST_INT));
+    /* pack 32-bit -> 16-bit -> 8-bit; packs interleave lanes, fix order with a permute */
+    __m256i p01 = _mm256_packs_epi32(i0, i1), p23 = _mm256_packs_epi32(i2, i3);
+    __m256i p = _mm256_packs_epi16(p01, p23);
+    p = _mm256_permutevar8x32_epi32(p, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+    *sum = (float)hsum_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), p), _mm256_set1_epi16(1)));
+    return p;
+}
+
+void quantize_row_q8(const float *x, int8_t *q, float *d, int n) {
     int nb = n / QBLOCK, nb8 = nb & ~7;
     uint8_t grp[8 * QBLOCK];
     for (int b = 0; b < nb; b++) {
-        const float *xb = x + b * QBLOCK;
-        __m256 v0 = _mm256_loadu_ps(xb), v1 = _mm256_loadu_ps(xb + 8);
-        __m256 v2 = _mm256_loadu_ps(xb + 16), v3 = _mm256_loadu_ps(xb + 24);
-        __m256 m = _mm256_max_ps(_mm256_max_ps(_mm256_andnot_ps(signbit, v0), _mm256_andnot_ps(signbit, v1)),
-                                 _mm256_max_ps(_mm256_andnot_ps(signbit, v2), _mm256_andnot_ps(signbit, v3)));
-        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
-        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
-        m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
-        float amax = _mm_cvtss_f32(m4);
-        float scale = amax / 127.0f;
-        d[b] = scale;
-        __m256 inv = _mm256_set1_ps(scale > 0 ? 1.0f / scale : 0.0f);
-        __m256i i0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, inv), _MM_FROUND_TO_NEAREST_INT));
-        __m256i i1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v1, inv), _MM_FROUND_TO_NEAREST_INT));
-        __m256i i2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v2, inv), _MM_FROUND_TO_NEAREST_INT));
-        __m256i i3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v3, inv), _MM_FROUND_TO_NEAREST_INT));
-        /* pack 32-bit -> 16-bit -> 8-bit; packs interleave lanes, fix order with a permute */
-        __m256i p01 = _mm256_packs_epi32(i0, i1), p23 = _mm256_packs_epi32(i2, i3);
-        __m256i p = _mm256_packs_epi16(p01, p23);
-        p = _mm256_permutevar8x32_epi32(p, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
-        d[nb + b] = (float)hsum_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), p), _mm256_set1_epi16(1)));
+        __m256i p = quantize_q8_block(x + (size_t)b * QBLOCK, d + b, d + nb + b);
         if (b >= nb8) { _mm256_storeu_si256((__m256i *)(q + b * QBLOCK), p); continue; }
         _mm256_storeu_si256((__m256i *)(grp + (b & 7) * QBLOCK), p);
         if ((b & 7) == 7) to_group_order(grp, (uint8_t *)q + (b - 7) * QBLOCK);
     }
 }
+
+#if KERNEL_Q8_PACK_GROUP
+/* The two halves of each block travel together through the 8x8 dword
+   transpose. The old order (dword 0, 4, 1, 5, ... across blocks);
+   no alternate activation format or mathematical approximation. */
+void quantize_row_q8_grouped(const float *x, int8_t *q, float *d, int n) {
+    int nb = n / QBLOCK, b = 0;
+    for (; b + 8 <= nb; b += 8) {
+        __m256i v[8];
+        for (int k = 0; k < 8; k++)
+            v[k] = quantize_q8_block(x + (size_t)(b + k) * QBLOCK, d + b + k, d + nb + b + k);
+        __m256i u0 = _mm256_unpacklo_epi32(v[0], v[1]), u1 = _mm256_unpackhi_epi32(v[0], v[1]);
+        __m256i u2 = _mm256_unpacklo_epi32(v[2], v[3]), u3 = _mm256_unpackhi_epi32(v[2], v[3]);
+        __m256i u4 = _mm256_unpacklo_epi32(v[4], v[5]), u5 = _mm256_unpackhi_epi32(v[4], v[5]);
+        __m256i u6 = _mm256_unpacklo_epi32(v[6], v[7]), u7 = _mm256_unpackhi_epi32(v[6], v[7]);
+        __m256i top[4] = {_mm256_unpacklo_epi64(u0, u2), _mm256_unpackhi_epi64(u0, u2),
+                          _mm256_unpacklo_epi64(u1, u3), _mm256_unpackhi_epi64(u1, u3)};
+        __m256i bot[4] = {_mm256_unpacklo_epi64(u4, u6), _mm256_unpackhi_epi64(u4, u6),
+                          _mm256_unpacklo_epi64(u5, u7), _mm256_unpackhi_epi64(u5, u7)};
+        int8_t *out = q + (size_t)b * QBLOCK;
+        for (int j = 0; j < 4; j++) {
+            _mm256_storeu_si256((__m256i *)(out + 64 * j), _mm256_permute2x128_si256(top[j], bot[j], 0x20));
+            _mm256_storeu_si256((__m256i *)(out + 64 * j + 32), _mm256_permute2x128_si256(top[j], bot[j], 0x31));
+        }
+    }
+    for (; b < nb; b++) {
+        __m256i p = quantize_q8_block(x + (size_t)b * QBLOCK, d + b, d + nb + b);
+        _mm256_storeu_si256((__m256i *)(q + (size_t)b * QBLOCK), p); /* old plain tail */
+    }
+}
+#endif
 
 /* ---- dot products */
 static inline __m256i unpack_q4(const uint8_t *p) {
@@ -269,6 +304,9 @@ void kernels_init_isa(void) {
 #endif
 }
 const char *kernels_isa(void) { return g_isa; }
+#if KERNEL_RP4_Q4_PREFILL8
+int kernels_rp4_q4_prefill8_available(void) { return g_kqr4 == kq_rp4_avx2; }
+#endif
 
 void kq_dot_quant(const uint8_t *row, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res, int mode) {
     g_kq(row, nb, nt, xq, xd, cols, res, mode);

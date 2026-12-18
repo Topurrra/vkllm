@@ -322,8 +322,128 @@ FORCE_INLINE ATTR void V(dot_rp4)(const uint8_t *p, int nb, const int8_t *xq, co
         for (int i = 0; i < 4; i++) res[i * NT + t] = hsum256(acc[i * NT + t]);
 }
 
+/* Task 4.11.3d: baseline AVX2 only. Compute a two-output-row subtile of
+   the original four-row cells, then make a second pass for the other two
+   rows. Reduces live accumulators from 4*NT to 2*NT; reloads activations
+   and may revisit the same scale cacheline, but reads each row's weight
+   bytes only once. No change to Q4 layout, nibble unpack, sums or FMA order. */
+#if !defined(DPBUSD) && (VKLLM_EXPERIMENT_RP4_Q4_NT2 || VKLLM_EXPERIMENT_RP4_Q4_NT3)
+FORCE_INLINE void V(dot_rp4_q4_pair)(const uint8_t *p, int nb, const int8_t *xq,
+                                    const float *xd, int cols, float *res,
+                                    int r0, const int NT) {
+    const size_t xr = XD_ROW(nb);
+    const __m256 off = _mm256_set1_ps(8.0f);
+    const __m256i m4 = _mm256_set1_epi8(0x0F);
+    __m256 acc[6];
+    for (int j = 0; j < 2 * NT; j++) acc[j] = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b += 8, p += 576) {
+        for (int i = 0; i < 2; i++) {
+            int r = r0 + i;
+            const uint8_t *q = p + 64 + (size_t)r * 128;
+            __m256i w[8];
+            for (int j = 0; j < 4; j++) {
+                __m256i u = _mm256_loadu_si256((const __m256i *)(q + (size_t)j * 32));
+                w[2*j] = _mm256_and_si256(u, m4);
+                w[2*j + 1] = _mm256_and_si256(_mm256_srli_epi16(u, 4), m4);
+            }
+            __m256 dw = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(p + (size_t)r * 16)));
+            for (int t = 0; t < NT; t++) {
+                const int8_t *y = xq + (size_t)t * cols + (size_t)b * QBLOCK;
+                const float *dx = xd + (size_t)t * xr + b;
+                __m256 v = _mm256_cvtepi32_ps(V(gsum_u)(w, y));
+                v = _mm256_fnmadd_ps(off, _mm256_loadu_ps(dx + nb), v);
+                acc[i*NT + t] = _mm256_fmadd_ps(_mm256_mul_ps(dw, _mm256_loadu_ps(dx)), v, acc[i*NT + t]);
+            }
+        }
+    }
+    for (int i = 0; i < 2; i++)
+        for (int t = 0; t < NT; t++) res[i*NT + t] = hsum256(acc[i*NT + t]);
+}
+
+#if defined(_MSC_VER)
+#define KQ_NOINLINE __declspec(noinline)
+#else
+#define KQ_NOINLINE __attribute__((noinline))
+#endif
+/* Keep a named, independently disassemblable subtile and prevent the two
+   passes from being fused back into a four-row register-pressure problem. */
+#define KQ_PAIR(NT) \
+static KQ_NOINLINE void V(dot_rp4_q4_pair_nt##NT)(const uint8_t *p, int nb, \
+    const int8_t *xq, const float *xd, int cols, float *res, int r0) { \
+    V(dot_rp4_q4_pair)(p, nb, xq, xd, cols, res, r0, NT); \
+}
+#if VKLLM_EXPERIMENT_RP4_Q4_NT2
+KQ_PAIR(2)
+#endif
+#if VKLLM_EXPERIMENT_RP4_Q4_NT3
+KQ_PAIR(3)
+#endif
+#undef KQ_PAIR
+#undef KQ_NOINLINE
+#endif
+
+#if !defined(DPBUSD) && KERNEL_RP4_Q4_PREFILL8
+/* Width-eight W4A8 projection pilot: consume an eight-token tile while one
+   output row's packed nibbles/scales are live. A four-row cell is visited
+   once per output row, but each row loads/unpacks its weights once instead
+   of twice for the two legacy NT=4 calls. Keep group order, affine offset,
+   FMA and horizontal reduction exactly as in dot_rp4. */
+#if defined(_MSC_VER)
+#define RP8_NOINLINE __declspec(noinline)
+#else
+#define RP8_NOINLINE __attribute__((noinline))
+#endif
+static RP8_NOINLINE void V(dot_rp4_q4_one8)(const uint8_t *p, int nb, const int8_t *xq,
+                                           const float *xd, int cols, float *out, int r) {
+    const size_t xr = XD_ROW(nb);
+    const __m256 off = _mm256_set1_ps(8.0f);
+    const __m256i m4 = _mm256_set1_epi8(0x0F);
+    __m256 acc[8];
+    for (int t = 0; t < 8; t++) acc[t] = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b += 8, p += 576) {
+        const uint8_t *q = p + 64 + (size_t)r * 128;
+        __m256i w[8];
+        for (int j = 0; j < 4; j++) {
+            __m256i u = _mm256_loadu_si256((const __m256i *)(q + 32 * j));
+            w[2 * j] = _mm256_and_si256(u, m4);
+            w[2 * j + 1] = _mm256_and_si256(_mm256_srli_epi16(u, 4), m4);
+        }
+        __m256 dw = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(p + (size_t)r * 16)));
+        for (int t = 0; t < 8; t++) {
+            const int8_t *y = xq + (size_t)t * cols + (size_t)b * QBLOCK;
+            const float *dx = xd + t * xr + b;
+            __m256 v = _mm256_cvtepi32_ps(V(gsum_u)(w, y));
+            v = _mm256_fnmadd_ps(off, _mm256_loadu_ps(dx + nb), v);
+            acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(dw, _mm256_loadu_ps(dx)), v, acc[t]);
+        }
+    }
+    for (int t = 0; t < 8; t++) out[t] = hsum256(acc[t]);
+}
+#undef RP8_NOINLINE
+
+void V(kq_rp4_q4_prefill8)(const uint8_t *row, int nb, const int8_t *xq,
+                          const float *xd, int cols, float *out) {
+    for (int r = 0; r < 4; r++) V(dot_rp4_q4_one8)(row, nb, xq, xd, cols, out + 8 * r, r);
+}
+#endif
+
 /* the mode and the row count are constants inside each call: every case gets its own loop */
 static ATTR void V(kq_rp4)(const uint8_t *row, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res, int mode) {
+    /* Numeric compile-time selectors, independent and off when undefined/0. */
+#if !defined(DPBUSD) && VKLLM_EXPERIMENT_RP4_Q4_NT2
+    if (mode == KQ_RPQ4 && nt == 2) {
+        V(dot_rp4_q4_pair_nt2)(row, nb, xq, xd, cols, res, 0);
+        V(dot_rp4_q4_pair_nt2)(row, nb, xq, xd, cols, res + 4, 2);
+        return;
+    }
+#endif
+#if !defined(DPBUSD) && VKLLM_EXPERIMENT_RP4_Q4_NT3
+    if (mode == KQ_RPQ4 && nt == 3) {
+        V(dot_rp4_q4_pair_nt3)(row, nb, xq, xd, cols, res, 0);
+        V(dot_rp4_q4_pair_nt3)(row, nb, xq, xd, cols, res + 6, 2);
+        return;
+    }
+#endif
 #define KQ_RPMODE4(M) \
     switch (nt) { \
     case 1: V(dot_rp4)(row, nb, xq, xd, cols, res, M, 1); break; \

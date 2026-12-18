@@ -45,6 +45,8 @@ typedef struct {
 PullStatus pull_catalog_parse(const char *spec, const char *json, size_t len,
                              PullCatalog **out, char *err, size_t cap);
 PullStatus pull_catalog_fetch(const char *spec, PullCatalog **out, char *err, size_t cap);
+/* Parse a local copy of the listing within the same byte/entry limits. */
+PullStatus pull_catalog_read(const char *spec, const char *path, PullCatalog **out, char *err, size_t cap);
 void pull_catalog_free(PullCatalog *catalog);
 
 /* Read-only local checks: stat candidates; inspect only the selected, apparently
@@ -56,6 +58,10 @@ void pull_catalog_free(PullCatalog *catalog);
    Returned file pointers remain valid until pull_preview_free(). */
 PullStatus pull_preview_select(const PullOptions *o, const Hardware *hw, const PullCatalog *catalog,
                               PullPreview **out, char *err, size_t cap);
+/* Same selection, plus one optional owned selected metadata view if valid.
+   No second directory open is needed to compare the selected model. */
+PullStatus pull_preview_select_view(const PullOptions *o, const Hardware *hw, const PullCatalog *catalog,
+                                   PullPreview **out, ModelMeta **view, char *err, size_t cap);
 size_t pull_preview_count(const PullPreview *p);
 int pull_preview_info(const PullPreview *p, PullPreviewInfo *info); /* 0 on success */
 const PullFile *pull_preview_variant(const PullPreview *p, size_t index);

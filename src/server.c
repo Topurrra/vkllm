@@ -35,6 +35,7 @@ typedef int sock_t;
 #include "server.h"
 #include "platform.h"
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -200,18 +201,20 @@ static const char *status_text(int c) {
     }
 }
 #define CORS "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-static void respond(sock_t s, int status, const char *ctype, const char *body, size_t n) {
+static int respond(sock_t s, int status, const char *ctype, const char *body, size_t n) {
     char h[512];
     int k = snprintf(h, sizeof h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n" CORS "Connection: close\r\n\r\n", status, status_text(status), ctype, n);
     Buf all = {0};   /* one send: two small ones would wait for each other (Nagle + delayed ACK: ~200 ms) */
     buf_add(&all, h, (size_t)k); buf_add(&all, body, n);
-    send_all(s, all.s, all.n);
+    int rc = send_all(s, all.s, all.n);
     free(all.s);
+    return rc;
 }
-static void respond_json(sock_t s, int status, cJSON *j) {
+static int respond_json(sock_t s, int status, cJSON *j) {
     char *p = cJSON_PrintUnformatted(j);
-    respond(s, status, "application/json", p, strlen(p));
+    int rc = p ? respond(s, status, "application/json", p, strlen(p)) : -1;
     free(p); cJSON_Delete(j);
+    return rc;
 }
 static void respond_error(sock_t s, int status, int anthropic, const char *msg) {
     cJSON *j = cJSON_CreateObject(), *e = cJSON_CreateObject();
@@ -271,6 +274,8 @@ static void finish_effort(ChatRequest *rq) {
 
 static int parse_openai(const cJSON *j, ChatRequest *rq, char *err, size_t en) {
     init_rq(rq);
+    const char *rf = jstr(cJSON_GetObjectItemCaseSensitive(j, "response_format"), "type");
+    rq->observe_json = rf && (!strcmp(rf, "json_object") || !strcmp(rf, "json_schema"));
     const cJSON *ms = cJSON_GetObjectItemCaseSensitive(j, "messages");
     if (!cJSON_IsArray(ms) || !cJSON_GetArraySize(ms)) { snprintf(err, en, "'messages' must be a non-empty array"); return -1; }
     for (const cJSON *m = ms->child; m; m = m->next) {
@@ -338,6 +343,11 @@ static int parse_openai(const cJSON *j, ChatRequest *rq, char *err, size_t en) {
 
 static int parse_anthropic(const cJSON *j, ChatRequest *rq, char *err, size_t en) {
     init_rq(rq);
+    const cJSON *fmt = cJSON_GetObjectItemCaseSensitive(
+        cJSON_GetObjectItemCaseSensitive(j, "output_config"), "format");
+    if (!fmt) fmt = cJSON_GetObjectItemCaseSensitive(j, "output_format");
+    const char *rf = jstr(fmt, "type");
+    rq->observe_json = rf && !strcmp(rf, "json_schema");
     const cJSON *ms = cJSON_GetObjectItemCaseSensitive(j, "messages"), *sys = cJSON_GetObjectItemCaseSensitive(j, "system");
     if (!cJSON_IsArray(ms) || !cJSON_GetArraySize(ms)) { snprintf(err, en, "'messages' must be a non-empty array"); return -1; }
     if (sys) {
@@ -428,6 +438,7 @@ static void stream_headers(Out *o) {
 static void sse(Out *o, const char *event, cJSON *j) {
     stream_headers(o);
     char *p = cJSON_PrintUnformatted(j);
+    if (!p) { o->dead = 1; cJSON_Delete(j); return; }
     Buf b = {0};
     if (event) { buf_str(&b, "event: "); buf_str(&b, event); buf_str(&b, "\n"); }
     buf_str(&b, "data: "); buf_str(&b, p); buf_str(&b, "\n\n");
@@ -445,6 +456,110 @@ static void oa_chunk(Out *o, cJSON *delta, const char *finish, cJSON *timings) {
     sse(o, NULL, j);
 }
 /* the per-request timings sent with the answer (extra keys: clients that do not know them ignore them) */
+const char *chat_end_name(ChatEnd x) {
+    switch (x) {
+    case CHAT_END_EOS: return "eos";
+    case CHAT_END_STOP_SEQUENCE: return "stop_sequence";
+    case CHAT_END_BUDGET: return "token_budget";
+    case CHAT_END_CONTEXT: return "context_limit";
+    case CHAT_END_CANCELLED: return "cancelled";
+    case CHAT_END_ERROR: return "error";
+    default: return "not_started";
+    }
+}
+const char *chat_output_name(ChatOutput x) {
+    switch (x) {
+    case CHAT_OUTPUT_ANSWER: return "answer";
+    case CHAT_OUTPUT_TOOL_ONLY: return "tool_only";
+    case CHAT_OUTPUT_REASONING_ONLY: return "reasoning_only";
+    case CHAT_OUTPUT_REASONING_EXHAUSTED: return "reasoning_exhausted";
+    case CHAT_OUTPUT_PARTIAL_STRUCTURED: return "partial_structured";
+    case CHAT_OUTPUT_STRUCTURED_UNKNOWN: return "structured_unknown";
+    case CHAT_OUTPUT_INTERRUPTED_UTF8: return "interrupted_utf8";
+    case CHAT_OUTPUT_INCOMPLETE_TOOL: return "incomplete_tool";
+    case CHAT_OUTPUT_CANCELLED: return "cancelled";
+    case CHAT_OUTPUT_ERROR: return "error";
+    default: return "no_output";
+    }
+}
+const char *chat_json_name(ChatJson x) {
+    switch (x) {
+    case CHAT_JSON_MISSING: return "missing";
+    case CHAT_JSON_VALID: return "valid";
+    case CHAT_JSON_INCOMPLETE_OR_INVALID: return "incomplete_or_invalid";
+    case CHAT_JSON_UNKNOWN: return "unknown";
+    default: return "not_requested";
+    }
+}
+void chat_latency_finish(AutoLatencyTurn *t, const ChatDelivery *d, int failed,
+                         double prefill, double restore, double decode, double answer, double tool) {
+    if (!t->lookup) return;
+    if (t->lookup == OBS_UNKNOWN_SCOPE || t->power != history_power()) {
+        t->lookup = OBS_UNKNOWN_SCOPE;
+        memset(t->stage, 0, sizeof t->stage);
+    }
+    if (d->end == CHAT_END_CANCELLED) t->outcome = OBS_CANCELLED;
+    else if (failed || d->end == CHAT_END_ERROR) t->outcome = OBS_FAILED;
+    else if (d->end == CHAT_END_UNSET || d->end == CHAT_END_CONTEXT || d->incomplete_tool ||
+             d->interrupted_utf8 || d->json == CHAT_JSON_INCOMPLETE_OR_INVALID ||
+             d->json == CHAT_JSON_MISSING || d->json == CHAT_JSON_UNKNOWN) t->outcome = OBS_PARTIAL;
+    else if (!d->useful || t->committed <= 0) t->outcome = OBS_NOT_USEFUL;
+    else if (t->lookup == OBS_UNKNOWN_SCOPE) t->outcome = OBS_UNKNOWN_SCOPE;
+    else if (!isfinite(decode) || decode <= 0 || decode > 3600) t->outcome = OBS_BAD_SAMPLE;
+    else {
+        const AutoLatencyMetric dec = t->committed < 32 ? OBS_SHORT_DECODE : OBS_SUSTAINED_DECODE;
+        int ok = auto_latency_sample(t, dec, decode / t->committed, t->committed) > 0;
+        if (t->stage[OBS_FRESH].key)
+            ok &= auto_latency_sample(t, OBS_FRESH, prefill, t->processed) > 0;
+        if (t->stage[OBS_RESTORE].key)
+            ok &= auto_latency_sample(t, OBS_RESTORE, restore, t->restored) > 0;
+        if (d->visible && answer >= 0)
+            ok &= auto_latency_sample(t, OBS_ANSWER, answer, 0) >= 0;
+        if (d->tools && tool >= 0)
+            ok &= auto_latency_sample(t, OBS_TOOL, tool, 0) >= 0;
+        t->outcome = ok ? OBS_ELIGIBLE : OBS_BAD_SAMPLE;
+    }
+}
+static void latency_number(cJSON *o, const char *key, double value, int known) {
+    if (known) cJSON_AddNumberToObject(o, key, value);
+    else cJSON_AddNullToObject(o, key);
+}
+static void latency_json(cJSON *timings, const AutoLatencyTurn *lat) {
+    if (!lat->lookup) return;
+    cJSON *h = cJSON_AddObjectToObject(timings, "latency_history");
+    if (!h) return;
+    cJSON_AddStringToObject(h, "schema", "vkllm.latency/v1");
+    cJSON_AddStringToObject(h, "lookup", auto_latency_status_name(lat->lookup));
+    cJSON_AddStringToObject(h, "observation", auto_latency_status_name(lat->outcome));
+    cJSON_AddNumberToObject(h, "fresh_tokens", lat->processed);
+    cJSON_AddNumberToObject(h, "cached_tokens", lat->cached);
+    cJSON_AddNumberToObject(h, "restored_rows", lat->restored);
+    cJSON_AddNumberToObject(h, "committed_tokens", lat->committed);
+    cJSON_AddStringToObject(h, "readiness_origin", "engine_entry_excluding_history_overhead_and_queue");
+    cJSON *items = cJSON_AddObjectToObject(h, "stages");
+    if (!items) return;
+    for (int i = OBS_FRESH; i < OBS_METRICS; ++i) {
+        const AutoLatencyStage *a = &lat->stage[i];
+        cJSON *j = cJSON_AddObjectToObject(items, auto_latency_metric_name((AutoLatencyMetric)i));
+        if (!j) continue;
+        cJSON_AddStringToObject(j, "unit", i == OBS_SHORT_DECODE || i == OBS_SUSTAINED_DECODE ?
+                                              "seconds_per_committed_token" : "seconds");
+        cJSON_AddNumberToObject(j, "prior_samples", (double)a->n);
+        cJSON_AddNumberToObject(j, "bias_samples", (double)a->compared);
+        if (i == OBS_FRESH || i == OBS_RESTORE || i == OBS_SHORT_DECODE || i == OBS_SUSTAINED_DECODE)
+            cJSON_AddNumberToObject(j, "prior_total_tokens", (double)a->units);
+        cJSON_AddStringToObject(j, "confidence", !a->n ? "unknown" : a->n < 3 ? "low" : "repeated");
+        double prior = a->n ? a->sum_us / (1e6 * a->n) : 0;
+        double bias = a->compared ? (a->error_hi_us - (double)a->error_lo_us) / (1e6 * a->compared) : 0;
+        int observed = lat->outcome == OBS_ELIGIBLE && a->observed_us != 0;
+        latency_number(j, "prior_mean", prior, a->n != 0);
+        latency_number(j, "prior_min", a->min_us / 1e6, a->n != 0);
+        latency_number(j, "prior_max", a->max_us / 1e6, a->n != 0);
+        latency_number(j, "prior_signed_bias", bias, a->compared != 0);
+        latency_number(j, "observed", a->observed_us / 1e6, observed);
+        latency_number(j, "signed_error", a->observed_us / 1e6 - prior, observed && a->n >= 3);
+    }
+}
 static cJSON *timings_json(const ChatResult *r, const Out *o) {
     cJSON *t = cJSON_CreateObject();
     int fresh = r->prompt_tokens > r->cached_tokens ? r->prompt_tokens - r->cached_tokens : 0;
@@ -459,6 +574,8 @@ static cJSON *timings_json(const ChatResult *r, const Out *o) {
     cJSON_AddNumberToObject(t, "total_s", r->total_s);
     if (o->first_answer_s < 0) cJSON_AddNullToObject(t, "first_answer_s");
     else cJSON_AddNumberToObject(t, "first_answer_s", o->first_answer_s);
+    if (r->first_model_answer_s < 0) cJSON_AddNullToObject(t, "first_model_answer_s");
+    else cJSON_AddNumberToObject(t, "first_model_answer_s", r->first_model_answer_s);
     if (o->first_tool_s < 0) cJSON_AddNullToObject(t, "first_tool_s");
     else cJSON_AddNumberToObject(t, "first_tool_s", o->first_tool_s);
     cJSON_AddNumberToObject(t, "prefill_tok_per_s", r->prefill_s > 0 ? fresh / r->prefill_s : 0);
@@ -466,6 +583,17 @@ static cJSON *timings_json(const ChatResult *r, const Out *o) {
     cJSON_AddNumberToObject(t, "prompt_tokens", r->prompt_tokens);
     cJSON_AddNumberToObject(t, "completion_tokens", r->completion_tokens);
     cJSON_AddNumberToObject(t, "cached_tokens", r->cached_tokens);
+    const ChatDelivery *d = &r->delivery;
+    cJSON_AddStringToObject(t, "terminal_reason", chat_end_name(d->end));
+    cJSON_AddStringToObject(t, "output_outcome", chat_output_name(d->outcome));
+    cJSON_AddBoolToObject(t, "useful_completion", d->useful);
+    cJSON_AddBoolToObject(t, "has_visible_answer", d->visible);
+    cJSON_AddBoolToObject(t, "has_reasoning", d->reasoning);
+    cJSON_AddNumberToObject(t, "valid_tool_calls", d->tools);
+    cJSON_AddBoolToObject(t, "incomplete_tool", d->incomplete_tool);
+    cJSON_AddBoolToObject(t, "interrupted_utf8", d->interrupted_utf8);
+    cJSON_AddStringToObject(t, "structured_json", chat_json_name(d->json));
+    latency_json(t, &r->latency);
     return t;
 }
 static void oa_role(Out *o) {
@@ -639,7 +767,7 @@ static void finish_out(Out *o, const ChatRequest *rq, const ChatResult *r) {
         cJSON_AddNumberToObject(u, "cache_read_input_tokens", r->cached_tokens);
         cJSON_AddItemToObject(j, "usage", u);
         cJSON_AddItemToObject(j, "timings", timings_json(r, o));
-        respond_json(o->s, 200, j);
+        if (respond_json(o->s, 200, j)) o->dead = 1;
         return;
     }
     cJSON *usage = cJSON_CreateObject(), *det = cJSON_CreateObject();
@@ -680,7 +808,7 @@ static void finish_out(Out *o, const ChatRequest *rq, const ChatResult *r) {
     cJSON_AddItemToArray(ch, c0); cJSON_AddItemToObject(j, "choices", ch); cJSON_AddItemToObject(j, "usage", usage);
     cJSON_AddItemToObject(j, "timings", timings_json(r, o));
     (void)rq;
-    respond_json(o->s, 200, j);
+    if (respond_json(o->s, 200, j)) o->dead = 1;
 }
 
 /* ------------------------------------------------------------------ routes */
@@ -692,6 +820,9 @@ static void log_request(long n, const Req *rq, int status, const ChatResult *r, 
                 n, rq->method, rq->path, status, r->prompt_tokens, r->cached_tokens, r->prefill_s > 0 ? fresh / r->prefill_s : 0.0,
                 r->decode_s > 0 ? r->completion_tokens / r->decode_s : 0.0, r->completion_tokens, r->ttft_s, total);
     } else fprintf(stderr, "[#%ld] %s %s -> %d (%.0f ms)\n", n, rq->method, rq->path, status, total * 1e3);
+    if (r && r->delivery.end != CHAT_END_UNSET)
+        fprintf(stderr, "[#%ld] completion %s (%s), useful=%d\n", n,
+                chat_output_name(r->delivery.outcome), chat_end_name(r->delivery.end), r->delivery.useful);
 }
 
 static void do_chat(sock_t s, const ServerEngine *eng, const Req *rq, int anthropic, long n) {
@@ -703,6 +834,15 @@ static void do_chat(sock_t s, const ServerEngine *eng, const Req *rq, int anthro
     if (!j) { respond_error(s, 400, anthropic, "the request body is not valid JSON"); log_request(n, rq, 400, NULL, now_sec() - t0); return; }
     if ((anthropic ? parse_anthropic(j, &req, err, sizeof err) : parse_openai(j, &req, err, sizeof err))) {
         respond_error(s, 400, anthropic, err); cJSON_Delete(j); log_request(n, rq, 400, NULL, now_sec() - t0); return;
+    }
+    AutoLatencyBook *book = NULL;
+    req.latency_anthropic = anthropic;
+    if (eng->latency_history && !req.nstop && !peer_failed(s)) {
+        AutoLatencyTurn initial;
+        book = auto_latency_begin(&initial);
+        req.latency_lookup = initial.lookup;
+        req.latency_generation = initial.generation;
+        req.latency_book = book;
     }
     Out o; memset(&o, 0, sizeof o);
     o.request_start = t0;
@@ -722,9 +862,22 @@ static void do_chat(sock_t s, const ServerEngine *eng, const Req *rq, int anthro
     double engine_start = now_sec();
     int rc = eng->chat(eng->user, &req, &sk, &res);
     res.total_s = now_sec() - t0;  /* do_chat entry to engine completion, not the final network flush */
+    double model_answer = res.first_model_answer_s;
     if (res.first_internal_s >= 0) res.first_internal_s += engine_start - t0;
+    if (res.first_model_answer_s >= 0) res.first_model_answer_s += engine_start - t0;
     eng_unlock();
+    auto_latency_release(book);
+    book = NULL;
     res.queue_s = queue_s;   /* chat initializes res; the wait is not part of engine TTFT */
+    if (res.latency.lookup) {
+        /* Both history readiness endpoints use engine start; legacy callback
+           measurements retain do_chat origin, with queue counted exactly once. */
+        double answer = model_answer < 0 ? -1 : model_answer - res.latency_history_overhead;
+        double tool = o.first_tool_s < 0 ? -1 :
+            o.first_tool_s - (engine_start - t0) - res.latency_history_overhead;
+        chat_latency_finish(&res.latency, &res.delivery, rc || res.status || o.dead,
+                            res.fresh_prefill_s, res.latency_restore_s, res.decode_s, answer, tool);
+    }
     int status = 200;
     if (res.status == 499) {
         fprintf(stderr, "[#%ld] %s %s cancelled during engine work (%.0f ms)\n", n, rq->method, rq->path, res.total_s * 1e3);
@@ -738,13 +891,24 @@ static void do_chat(sock_t s, const ServerEngine *eng, const Req *rq, int anthro
             if (anthropic) { cJSON_AddStringToObject(e, "type", "error"); cJSON_AddStringToObject(d, "type", "api_error"); cJSON_AddStringToObject(d, "message", res.error); cJSON_AddItemToObject(e, "error", d); sse(&o, "error", e); }
             else { cJSON_AddStringToObject(d, "message", res.error); cJSON_AddItemToObject(e, "error", d); sse(&o, NULL, e); write_raw(&o, "data: [DONE]\n\n", 14); }
         }
-    } else finish_out(&o, &req, &res);
+    } else {
+        finish_out(&o, &req, &res);
+        /* Both streaming and buffered sends flag known errors. Only publish
+           after a usable response and outside the serialized engine. A send
+           success is not a guarantee of peer receipt. */
+        if (!o.dead && res.latency.outcome == OBS_ELIGIBLE) {
+            int wr = auto_latency_commit(&res.latency);
+            if (wr) fprintf(stderr, "[#%ld] latency history %s\n", n,
+                            wr < 0 ? "write failed" : "not updated (busy, reset or unavailable)");
+        }
+    }
     log_request(n, rq, status, &res, now_sec() - t0);
     goto cleanup;
 abandoned:
     fprintf(stderr, "[#%ld] %s %s cancelled %s (%.0f ms); engine not invoked\n",
             n, rq->method, rq->path, stage, (now_sec() - t0) * 1e3);
 cleanup:
+    auto_latency_release(book);
     free(o.text.s); free(o.reasoning.s); cJSON_Delete(o.calls);
     free_rq(&req); cJSON_Delete(j);
 }

@@ -211,6 +211,23 @@ PullStatus pull_catalog_parse(const char *spec, const char *json, size_t len, Pu
         return fail(PULL_INVALID,err,cap,"invalid repository or HF_ENDPOINT");
     return parse_catalog(repo,ep,json,len,out,err,cap);
 }
+PullStatus pull_catalog_read(const char *spec, const char *path, PullCatalog **out, char *err, size_t cap) {
+    if (out) *out=NULL;
+    if (!out || !path || !*path) return fail(PULL_INVALID,err,cap,"local catalog path required");
+    FILE *f=fopen_utf8(path,"rb");
+    if (!f) return fail(PULL_IO,err,cap,"cannot read local catalog: %s",strerror(errno));
+    char *buf=(char*)malloc(MAX_LIST_BYTES+1u);
+    if (!buf) { fclose(f); return fail(PULL_NOMEM,err,cap,"cannot allocate local catalog"); }
+    size_t n=fread(buf,1,MAX_LIST_BYTES+1u,f);
+    int bad=ferror(f);
+    fclose(f);
+    PullStatus rc=bad ? fail(PULL_IO,err,cap,"cannot read local catalog contents") :
+        n>MAX_LIST_BYTES ? fail(PULL_LIMIT,err,cap,"local catalog exceeds 4 MiB") :
+        pull_catalog_parse(spec,buf,n,out,err,cap);
+    free(buf);
+    return rc;
+}
+
 PullStatus pull_catalog_fetch(const char *spec, PullCatalog **out, char *err, size_t cap) {
     char repo[200], file[256], ep[200], url[600];
     if (out) *out=NULL;
@@ -315,8 +332,9 @@ static PullStatus describe(PullFile *f,const char *dir,const char *name,const RF
     f->size_known=entry && entry->known; f->size=entry?entry->size:0;
     refresh(f); return PULL_OK;
 }
-PullStatus pull_preview_select(const PullOptions *o,const Hardware *hw,const PullCatalog *c,
-                              PullPreview **out,char *err,size_t cap) {
+PullStatus pull_preview_select_view(const PullOptions *o,const Hardware *hw,const PullCatalog *c,
+                                   PullPreview **out,ModelMeta **view,char *err,size_t cap) {
+    if (view) *view=NULL;
     char repo[200],file[256]; int n=0, extra=0;
     const RFile *variants[MAX_VARIANTS], *draft=NULL, *config=find_file(c,"config.json");
     const char *names[MAX_VARIANTS];
@@ -378,10 +396,14 @@ PullStatus pull_preview_select(const PullOptions *o,const Hardware *hw,const Pul
         }
     }
 #endif
-    p->selected_meta=inspect_model(&p->files[PULL_MODEL_FILE],p->files[PULL_MODEL_FILE].path,NULL);
+    p->selected_meta=inspect_model(&p->files[PULL_MODEL_FILE],p->files[PULL_MODEL_FILE].path,view);
     *out=p; return PULL_OK;
 bad:
     free(p); return rc;
+}
+PullStatus pull_preview_select(const PullOptions *o,const Hardware *hw,const PullCatalog *c,
+                              PullPreview **out,char *err,size_t cap) {
+    return pull_preview_select_view(o,hw,c,out,NULL,err,cap);
 }
 size_t pull_preview_count(const PullPreview *p) { return p ? (size_t)p->variants : 0; }
 int pull_preview_info(const PullPreview *p,PullPreviewInfo *info) {

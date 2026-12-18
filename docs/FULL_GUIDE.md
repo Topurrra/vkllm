@@ -344,7 +344,7 @@ can either read less per word or read faster:
    default) skipping is now slower than not skipping.
 
 `vkllm --bench-ram -m model.vklm` tells you your RAM speed and the resulting speed limit for that model.
-`--profile` shows where the time goes.
+`--profile` writes a request report to stderr, including for `--serve`. Compare decode milliseconds per committed output token, actual verification widths, and draft screening and acceptance before choosing an optimization. First-visible time is at the answer router, not the client. Stage timers are nested, so do not add them. Recurrent copy bytes are logical payload, not DRAM bandwidth. A failed or canceled turn reports any partial routed output without a committed-token rate. See [the static AVX2 audit](AVX2_VERIFY_AUDIT.md) for compiler findings.
 
 ## If the model goes in circles
 
@@ -1276,6 +1276,8 @@ just like on other PCs. The NPU isn't used: Windows only allows it through vendo
 
 ### Autopilot (`--auto`) and one-command download (`--pull`)
 
+For a local model, `--auto --dry-run` shows memory feasibility before inference. Compare mapped bytes, planned residency, retained allocations and temporary peak separately. On an integrated GPU, host and device allocations can use the same RAM; reported Vulkan heap budgets do not guarantee spare memory. Explicit settings stay constraints, and incompatible requests are explained rather than silently reduced. Explicitly name a draft model when you want one; Auto does not fetch an unpriced draft sidecar. The older hardware tiers below are illustrative, not fit guarantees.
+
 **`--auto`** looks at the PC (the CPU and its instruction sets, RAM, the graphics card, its memory and how much of it
 the OS lets the program use) and sets `gpu_layers`, `gpu_experts`, `gpu_expert_cache`, `preload`, `engram_cache`, `mtp` and
 `draft_model` to suit it and the model file. Settings you give yourself (in `vkllm.ini` or on the command line) always
@@ -1296,7 +1298,7 @@ Settings for 8-12 GB VRAM:
 | graphics memory | RAM | recommended |
 |---|---|---|
 | no GPU | any | `gpu_layers = 0`; Qwen3.5-4B; `preload` by the model's size |
-| built-in GPU (shares the RAM) | 16 / 32 / 40+ GB | without matrix units a ~100 ms self-test (since v1.7.3) times the GPU's and the CPU's q4 matrix-vector product on the same 120 MB: `gpu_layers = -1` only if the GPU reads more than 1.2x faster and its weight copy fits in RAM, else `0`; the numbers show in `--dry-run` (`VKLLM_AUTO_SELFTEST=0` skips it and keeps the old guess, `0`; the 1.2x rule is not yet checked on a real built-in GPU); with them `gpu_layers = -1` for prompts but `gpu_experts = 0` and `gpu_expert_cache = 0` (a cache in shared memory is the same RAM twice); `preload` and `engram_cache` by the RAM plan |
+| built-in GPU (shares the RAM) | 16 / 32 / 40+ GB | without matrix units a ~100 ms self-test (since v1.7.3) times the GPU's and the CPU's q4 matrix-vector product on the same 120 MB: `gpu_layers = -1` only if the GPU reads more than 1.2x faster and its weight copy fits in RAM, else `0`; the numbers show on the live Auto path (`VKLLM_AUTO_SELFTEST=0` skips it and keeps the old guess, `0`; the 1.2x rule is not yet checked on a real built-in GPU); with them `gpu_layers = -1` for prompts but `gpu_experts = 0` and `gpu_expert_cache = 0` (a cache in shared memory is the same RAM twice); `preload` and `engram_cache` by the RAM plan |
 | under 6 GB (e.g. 4 GB) | 16 GB / 32 GB+ | `gpu_layers = -1`, `gpu_experts = 0`, `engram_cache = off`, `mtp = on`, `preload` off / on; Qwen3.5-4B, or Qwen4-35B with `gpu_experts = 0` (32 GB+) |
 | 8-12 GB | 32-64 GB | `gpu_layers = -1`, `gpu_expert_cache = -1`, `mtp = on`, `preload = on`, `engram_cache = on` with 60 GB+ RAM else off; Qwen4-35B Q4 |
 | 16 GB | any | Qwen4-35B-A3B **IQ2mix** (all experts in VRAM) + DFlash2, or Q4 with the hot-expert cache |
@@ -1311,7 +1313,7 @@ system RAM) as an expert cache, on top of the preloaded weights. For Qwen4-35B o
 draft (under 16 GB) `--auto` also sets `draft_tokens = 4` (tuned by hand on the RTX 4060).
 
 `--dry-run` prints the plan with a reason for every line and exits without running or writing anything (alone it means
-`--auto --dry-run`). `VKLLM_AUTO_HW="ram=40,free=30,gpu=none|integrated|discrete,vram=8,cores=8,threads=16,coop=0|1"`
+`--auto --dry-run`). It uses a CPU scenario without inspecting the GPU, and cannot validate a mandatory GPU route. `--pull-dry` may read the remote catalog but never transfers model weights; use `--forecast --pull` with an existing `--forecast-catalog FILE` for a strictly offline comparison. `VKLLM_AUTO_HW="ram=40,free=30,gpu=none|integrated|discrete,vram=8,cores=8,threads=16,coop=0|1"`
 pretends to be another PC (the older `VKLLM_AUTO_FAKE=VRAM_GB,RAM_GB` still works); `tests/test_auto.py` checks the plans
 for a table of such PCs. `kv_type` needs no autopilot rule: `auto` already adapts to the card.
 
@@ -1377,6 +1379,182 @@ repeated; modules that match no tensor stop the run unless `--lora-allow-unmatch
 are re-encoded (2.5 minutes for Qwen4-35B).
 
 ---
+
+
+### Wave 8 forecast and owner validation
+
+Use `vkllm --auto --forecast -m MODEL --forecast-bandwidth 20` to inspect an offline CPU scenario. `20` is an illustrative caller assumption in decimal GB/s, not a default or a measurement. Add `--forecast-json` for `vkllm.forecast/v1` and exact byte fields. With `--pull OWNER/NAME[:FILE]`, optionally supply `--forecast-catalog FILE` containing an existing local HF listing; this never fetches it or transfers a model. `--forecast-prompt-tokens N`, `--forecast-cached-tokens N` and `-n N` describe requested work without tokenizing a prompt. The planner keeps manual pins and explains unsupported GPU requests, missing metadata and unpriced components. CPU allocation estimates, logical bytes per scored target pass and conditional target passes/s are not committed tok/s, peak residency or observed latency.
+
+Keep `draft_words_strict` and `draft_words_adapt` off until you choose to try them. Strict disables rare-history widening only with a usable limited shortlist. Adapt is a request-local two-cutoff pilot for compatible native CPU greedy MTP after fresh text prefill, with strict independent. Sampled, mixed, cached or incompatible paths stay fixed. The pilot uses elapsed time per committed token and discards inconclusive trials. To try it, use a disposable config copy with no manual `draft_words` assignment; any explicit size, including zero, wins. `--profile` reports the cutoff, reason, samples, transition cost and actual draft-screen path. The maintained Wave 7 history and snapshot format are unchanged.
+
+OpenAI and Anthropic chat replies add completion observations under `timings`, including `terminal_reason`, `output_outcome`, `useful_completion`, and flags for visible answer, reasoning, parsed tool calls, incomplete tool output and interrupted UTF-8. `timings.first_model_answer_s` is the new model-answer router timestamp, not socket delivery. CLI writes one completion diagnostic to stderr per reported assistant round. `--observe-json` (CLI) and the API's declared JSON output fields request a syntax observation, not schema enforcement; `null` is a valid complete value, and outputs over the 1 MiB or parser-depth guard are reported as unknown. Existing protocol finish reasons, stream terminators and timing fields retain their meaning. First-answer/tool timestamps mark existing routing or response callbacks, not peer receipt or useful completion. Treat `useful_completion` as a delivery proxy, not a task-quality score.
+
+**Owner-only comparison.** In a MinGW x64 PowerShell from the repository root, build the normal source and each separately selected candidate under unique names. Do not replace a known-good binary:
+
+```powershell
+$srcLine = (Select-String -Path .\build.bat -Pattern '^set SRC=').Line
+$sources = $srcLine.Substring(8) -split '\s+'
+$cc = @('-O3','-mavx2','-mfma','-mf16c','-std=c11','-static','-Isrc','-Isrc/third_party')
+gcc @cc @sources -o .\vkllm-wave8-base.exe -lws2_32
+gcc @cc '-DVKLLM_EXPERIMENT_RP4_Q4_NT3=1' @sources -o .\vkllm-wave8-nt3.exe -lws2_32
+gcc @cc '-DVKLLM_EXPERIMENT_RP4_Q4_NT2=1' @sources -o .\vkllm-wave8-nt2.exe -lws2_32
+gcc @cc '-DVKLLM_EXPERIMENT_GROUPED_Q8_ATTENTION=1' @sources -o .\vkllm-wave8-attn.exe -lws2_32
+```
+
+Use the owner's short coding prompt and fixed draft cutoffs for the kernel comparison. This example assumes the same local model copies and remaining INI settings used in Wave 7; substitute paths if needed.
+
+```powershell
+$oldIsa = $env:VKLLM_ISA
+$env:VKLLM_ISA = 'avx2'  # both builds must take the same baseline AVX2 path
+$prompt = 'Write a complete Python snake game using pygame.'
+$run = @('--config','.\vkllm.ini','--gpu','0','--draft-gpu-layers','0','--gpu-prefill-only','off','--threads','4','--context','16384','--kv-type','q8','--mtp','on','--mtp-adapt','on','--draft-tokens','2','--draft-words-strict','--temp','0','--no-profile','-n','256','-p',$prompt)
+$q4 = '.\qwen3.5-4b-q4.q4pc'
+$q3 = '.\qwen3.5-4b-q3.vklm'
+$moe = '.\qwen4-35b-a38-heretic.q4pc'
+.\vkllm-wave8-base.exe @run -m $q4 --draft-words 49152
+.\vkllm-wave8-nt3.exe  @run -m $q4 --draft-words 49152
+.\vkllm-wave8-base.exe @run -m $q3 --draft-words 49152
+.\vkllm-wave8-nt3.exe  @run -m $q3 --draft-words 49152  # negative control: no Q3 repack
+.\vkllm-wave8-base.exe @run -m $moe --draft-words 16384
+.\vkllm-wave8-nt2.exe  @run -m $moe --draft-words 16384
+$env:VKLLM_ISA = $oldIsa
+```
+
+1. Match `vkllm-dev-wave7.exe` against the Wave 8 base first, then test NT3 at 49,152 and 32,768 on 4B Q4. Confirm Q4 repack on; compare repack off separately. NT3 changes baseline AVX2 repacked Q4 only, including eligible short or remainder prefill; VNNI uses the old path.
+2. Use 4B Q3 as a negative control with the same cutoff, and optionally extend the Q3-only 16,384/32,768 sweep. Q3 layout changes are study-only. Do not infer a repack effect by comparing Q3 and Q4 quantizations.
+3. On 35B repeat 16,384 versus 32,768 on the same build, then change only NT2. Routed experts and the F32 router are not the repacked Q4 pilot; measure actual eligible coverage.
+4. Compare grouped attention separately at 1K, 4K, 8K and 16K **occupied** context, with the same Q8 model, prompt, masks, build and cache state. Check greedy and seeded output, accepted prefixes, rollback, spill and cached continuation before throughput. Separately compare adaptive off/on with no size pin and identical strict mode. Check tight-cap reasoning-only turns, legitimate tool-only, structured null/partial, UTF-8 interruption and cancellation on CLI and both HTTP protocols.
+
+Use the same executable for a setting-only comparison or separately named builds from the same source/toolchain for a compiler-flag comparison. Alternate A/B and B/A at least three times, keep wall power and thread/precision/cache settings fixed, and plot median and spread, not the best run. Check exact outputs/accepted prefixes first and use unprofiled committed decode time for speed (profile once per condition for attribution). Occupied context, not configured capacity, matters for the long-context attention comparison.
+
+### Wave 9 matched owner comparisons
+
+**Matched latency (4.10.3).** `--latency-history` / `--latency-history on` enables a local cache; `--latency-history off` or `--no-latency-history` stops both reads and writes. Existing calibration is separate. The first live opt-in can initialize an empty `latency-v1.txt`; normal records are bounded to 96 metric entries and 32 KiB, expire 14 days after last update, and contain only aggregate numbers and opaque match keys. No prompts, responses, token IDs or paths are retained. `--auto-reset` removes the exact latency and calibration records, leaving INI and models intact. Store unavailable, busy, malformed or reset-in-flight sessions don't feed a prior. Forecasts and dry runs do not initialize or write session history.
+
+Prior samples are frozen before the run. Matching uses effective settings, build, loaded model and quant, device evidence, route and fallback, cache behavior and token-count buckets. An arbitrary or unverifiable route stays unknown (for example, GPU prefill-only, dynamic GPU head, elastic GPU KV, GPU MoE or an unchecked GPU, mixed image input, spilled KV and draft sidecars). An aggregate characterizes a workload and policy, not a fixed adaptive proposal sequence or sampled output. Fewer than three matching samples are low confidence; repeated samples show the mean, range and signed bias, not a confidence interval. Missing stages stay null; target passes/s do not imply committed tokens/s.
+
+Look for the CLI stderr summary and both HTTP APIs' `timings.latency_history` (`vkllm.latency/v1`). Process model load, fresh prefill, actual snapshot restore, short decode (under 32 committed outputs), sustained decode, first nonblank model answer, and first valid tool readiness are separate. Decode is time per committed token, not time per target pass. A prefix hit may be live or truncated rather than restored. HTTP readiness begins at engine entry, excludes queue and added history overhead, and is measured at the callback, not peer receipt. Synchronous streaming can include backpressure from earlier callbacks. Existing HTTP timers and finish reasons are unchanged.
+
+**CPU pilots (4.11.3).** These build switches are independent and default off: `VKLLM_EXPERIMENT_RP4_Q4_PREFILL8=1` (baseline AVX2 repacked Q4, 17–64 activation rows in eight-row tiles); `VKLLM_EXPERIMENT_Q8_PACK_GROUP=1` (x64 same-byte packing for eligible 17–64-row jobs); `VKLLM_EXPERIMENT_MOE_INPUT_REUSE=1` (borrow packed input for eligible CPU shared-expert gate/up until the workers join); and `VKLLM_EXPERIMENT_INDEX_PARTIAL=1` (finite QSA selection, preserving original-order ties and retaining the full sort as fallback). Width gates describe actual jobs, not the phase name; eligible 17-row verifies can qualify. Wave 8 NT2, NT3 and grouped-Q8 attention switches are unchanged.
+
+`--profile` adds `cpu_projection` counters: weight rows per scheduled activation tile, split by phase, job batch width, route and ordinary/routed/shared origin. Four weight rows make one full four-row-cell invocation. `tail` uses original rows; `row4_fallback` is a logical group delegated to four single-row calls. Grouped lists have at least two jobs, not two activation rows. Column paths are counted separately and bypassed GPU, head and vision kernels are not counted. These are not elapsed share or DRAM bytes. The request-local coverage uses 46,488 bytes on x64 when available; it is not allocated with profiling off. The compiler inspection compares static assembly, not speed.
+
+Run correctness first. These are owner commands, not checks run by the agents. Run from the checkout with the same compiler as Wave 8, and leave the installed executable alone.
+
+```powershell
+$line = (Select-String -Path .\build.bat -Pattern '^set SRC=').Line
+$src = $line.Substring(8) -split '\s+'
+$cc = @('-O3','-Wall','-mavx2','-mfma','-mf16c','-std=c11','-static','-Isrc','-Isrc/third_party')
+$out = Join-Path $env:TEMP ('vkllm-w9-owner-' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $out
+function Build-W9($Name, $Selector = '') {
+    $defs = if ($Selector) { @('-D' + $Selector + '=1') } else { @() }
+    gcc @cc @defs @src -o (Join-Path $out "$Name.exe") -lws2_32
+    if ($LASTEXITCODE) { throw "Compile failed: $Name" }
+}
+Build-W9 base
+Build-W9 nt3 VKLLM_EXPERIMENT_RP4_Q4_NT3
+Build-W9 nt2 VKLLM_EXPERIMENT_RP4_Q4_NT2
+Build-W9 attn VKLLM_EXPERIMENT_GROUPED_Q8_ATTENTION
+```
+
+Hold all flags and INI fixed within a pair, including CPU route and effective speculation. Pin AVX2 so VNNI cannot bypass the NT2/NT3 candidates. The large 27B case assumes the owner's known-fitting configuration; if you must change the repack or context policy, apply it to both runs and don't call a repack-off pair an NT3 comparison.
+
+```powershell
+$savedISA = $env:VKLLM_ISA
+$env:VKLLM_ISA = 'avx2'
+$p = 'Write a complete Python snake game using pygame.'
+$fixed = @('--config','.\vkllm.ini','--gpu','0','--draft-gpu-layers','0','--gpu-prefill-only','off','--threads','4','--context','16384','--kv-type','q8','--repack','on','--mtp','on','--mtp-adapt','on','--draft-tokens','2','--draft-words-strict','--draft-words-adapt','off','--latency-history','off','--temp','0','-n','256','-p',$p)
+function Compare-W9($Candidate, $Model, $Words) {
+    & (Join-Path $out 'base.exe') @fixed -m $Model --draft-words $Words --profile
+    & (Join-Path $out "$Candidate.exe") @fixed -m $Model --draft-words $Words --profile
+}
+Compare-W9 nt3 '.\qwen3.5-4b-q4.q4pc' 49152
+Compare-W9 nt3 '.\qwen3.8-27b-heretic-q4.vklm' 32768
+Compare-W9 nt2 '.\qwen4-35b-a38-heretic.q4pc' 16384
+Compare-W9 nt3 '.\qwen3.5-4b-q3.vklm' 49152
+$env:VKLLM_ISA = $savedISA
+```
+
+- Confirm bitwise outputs where applicable, emitted tokens and accepted prefixes before timing. The Q3 pair should not enter the Q4 NT3 candidate. Run `--no-profile` for speed; alternate base/candidate order, with at least three pairs and stable power, model settings and cache policies. Record actual committed tokens and median/spread of time per token. Profile dispatch counters identify coverage, not timing share.
+- Use the same `Build-W9` helper and one selector at a time for the Wave 9 CPU candidates. Compare separately at 1, 2, 3, 4 and 17–64 real prompt/verification rows and tails; `-f FILE` can supply identical longer local prompts. For attention use the `attn` build and the same Q8 KV, prompt file, masks and cache state as `base`, with 1K/4K/8K/16K occupied positions (set capacity above the occupied prompt plus output). Do not enable other selectors in that comparison.
+- For latency history, repeat the *same build and request* with `--latency-history on`; start with a fresh CLI process and then, separately, one long-lived loopback server. Restarting a process does not evict the OS file cache. Use identical prompts and settings across fresh repeats, and confirm the returned cached count and restore mode before comparing warm requests. In both API styles check buffered and streamed responses, genuine tools, cancellation, malformed and mismatched records, and first-visible-answer versus tool-ready callback timing. See `testgaps.md` for the full checklist.
+
+To spot-check the same history scope on each HTTP dialect, start a loopback server from the repository terminal:
+
+```powershell
+& (Join-Path $out 'base.exe') --serve 127.0.0.1:8099 --config .\vkllm.ini -m .\qwen3.5-4b-q4.q4pc --gpu 0 --draft-gpu-layers 0 --gpu-prefill-only off --threads 4 --kv-type q8 --effort off --prefix-cache on --latency-history on
+```
+
+In a second PowerShell, repeat an identical request. The first request rendered under each distinct scope can be fresh; check the reported restore/cached counts rather than assuming that a repeated request restored a snapshot. If your local server requires a key, use your usual local authentication header.
+
+```powershell
+$sys = ('Answer with a numbered list and include one practical example for each item. ' * 10).Trim()
+$msg = @{ role='user'; content='Explain five differences between a file cache and a model KV cache.' }
+$openai = @{ model='local'; messages=@(@{role='system';content=$sys}, $msg); temperature=0; max_tokens=128; stream=$false }
+$anthropic = @{ model='local'; system=$sys; messages=@($msg); temperature=0; max_tokens=128; stream=$false }
+function Get-W9Latency($Route, $Body) {
+    $json = $Body | ConvertTo-Json -Depth 8 -Compress
+    (Invoke-RestMethod -Method Post -Uri ("http://127.0.0.1:8099/v1/" + $Route) -ContentType 'application/json' -Body $json).timings.latency_history
+}
+1..4 | ForEach-Object { Get-W9Latency 'chat/completions' $openai }
+1..4 | ForEach-Object { Get-W9Latency 'messages' $anthropic }
+```
+
+### Wave 10 speculation and indexed-copy comparisons
+
+Wave 10 adds opt-in pilots, not new defaults. `results.md` contains only Wave 7 runs. The 27B MTP-on coding run and MTP-off story are different workloads and output lengths, not a basis for a speed comparison or for choosing depth.
+
+**Cost-aware speculation (4.12.1).** Set `spec_cost = on` or `--spec-cost on` to compare real ordinary decode against the active loaded drafting strategy on a compatible greedy turn. It does not load another draft model, run shadow requests, change target sampling or train from other sessions. `--spec-cost off` is the legacy control. Time is summed over completed rounds and divided by their committed tokens. The trial charges lookup, draft production, target verification, rollback, transfers and restart to the round that pays for them; it does not add nested timers or infer speed from acceptance alone. Ordinary rounds still maintain the caches required by the same loaded setup.
+
+The controller needs eight comparable rounds per arm, alternates ABBA/BAAB windows in the same context band and output phase, requires an 8% cost reduction to switch, and waits 32 eligible rounds before reassessment. Inconclusive evidence keeps the current policy. Manual limits are caps; an explicit fixed depth is compared against plain rather than retuned. An unpinned adaptive-word request takes precedence. Sampled, unsupported, tool-filtered and incompatible multimodal requests retain the existing path. Guarded transitions and output/context tails are not training samples. Complete, clipped and incomplete work are distinguished in `SPEC_COST` diagnostics; use `--profile` to capture them for CLI or HTTP on stderr. CPU expert-layer counts do not include unobserved device experts. Wave 9 latency history does not learn from these opt-in turns.
+
+**Q3 activation lookup (4.15.1).** [Static feasibility](Q3_REPACK_FEASIBILITY.md#related-wave-10-study-q3-activation-lookup-4151) kept the native kernel. The owner runs do not isolate Q3 NT=1. A width-one routed expert or tail from a wider verification job is not an ordinary decode sample. There is no new build flag to try for this study.
+
+Use one private production build and a fixed local configuration. Compare the setting off and on with identical model and prompt tokens, seed, thread/ISA and all other flags. Run with `--profile` once per condition to inspect trial eligibility and output parity; repeat unprofiled in alternating order for total committed-decode time. A row count, instruction count or reported acceptance rate is not a measured speedup.
+
+```powershell
+$line = (Select-String -Path .\build.bat -Pattern '^set SRC=').Line
+$src = $line.Substring(8) -split '\s+'
+$cc = @('-O3','-Wall','-mavx2','-mfma','-mf16c','-std=c11','-static','-Isrc','-Isrc/third_party')
+$out = Join-Path $env:TEMP ('vkllm-w10-owner-' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $out
+$exe = Join-Path $out 'vkllm-wave10.exe'
+gcc @cc @src -o $exe -lws2_32
+if ($LASTEXITCODE) { throw 'Wave 10 build failed' }
+
+$fixed = @('--config','.\vkllm.ini','--gpu','0','--draft-gpu-layers','0','--gpu-prefill-only','off','--threads','4','--context','16384','--kv-type','q8','--latency-history','off','--temp','0','--effort','off','--draft-words-adapt','off','-n','256')
+$p = 'Write a complete Python snake game using pygame.'
+$mtp = @('-m','.\qwen3.5-4b-q4.q4pc','--mtp','on','--draft-tokens','2','--draft-words','49152','--draft-words-strict','-p',$p)
+& $exe @fixed @mtp --profile --spec-cost off
+& $exe @fixed @mtp --profile --spec-cost on
+```
+
+For ordinary control on the same model, also run with the loaded drafter disabled. That extra arm answers a different question from the controller's plain arm, which keeps the loaded setup. Confirm that the INI does not select another drafter when trying MTP; choose a disposable copy if needed. Preserve existing binaries.
+
+**Indexed copy-ahead (4.12.2).** Set `--copy-index on --copy-ahead on --spec-cost off --temp 0`. `copy_index` is off by default. The explicit speculation-cost controller takes precedence if both pilots are requested. The index considers at most 4,096 recent positions of proven text from the active turn, verifies candidate tokens for equality, and never consults an older unproven snapshot prefix. The request-local position table is up to 12,364 bytes on Windows x64 and is not saved in parked slots or on disk.
+
+An eligible index arm pays lookup, any corroborating native MTP/DFlash work, the target verification and repair. A miss takes the ordinary target route. A separate paired ordinary arm has no lookup; candidate copy caps are bounded by `copy_max`, actual batch/undo limits, context and output budget. Plain wins ties. The neural corroboration depth stays within its manual ceiling. If no neural drafter is loaded, standalone copies are allowed only on eligible CPU models with existing checked verification capacity. Hybrid/recurrent targets without undo are not enabled. Standalone verify scratch is allocated only on a hit (up to 32 MiB); allocation failure or invalid lineage falls back to ordinary. The pilot never changes sampled, tool, incompatible mixed, sparse/spilled, or unsupported paths, and does not write Wave 9 latency aggregates. Check `COPY_INDEX` and `COPY_INDEX_COST` for hit and fallback counts, actual scratch and whole-round cost. A hit is not a committed guess.
+
+Run the indexed comparison on a fixed prompt file containing a repeated code edit, JSON, a diff, and then low-overlap prose as a negative control. Each pair uses one case file, one supported model, and the same configured drafter; change only `--copy-index`. Skip the standalone pair if the file does not load on a supported plain-attention CPU path or the report says no safe copy capacity.
+
+```powershell
+$case = '.\repeatable-edit-prompt.txt'  # substitute your own fixed local case
+$copy = @('--spec-cost','off','--copy-ahead','on','--profile')
+$native = @('-m','.\qwen3.5-4b-q4.q4pc','--mtp','on','--draft-tokens','2','-f',$case)
+& $exe @fixed @copy @native --copy-index off  # current copy scanning
+& $exe @fixed @copy @native --copy-index on
+
+# Use a compatible plain-attention file; verify the reported route.
+# Use a config without any external draft or SoloSpec adapter for this pair.
+$plain = @('-m','.\minicpm5-15b.q4pc','--mtp','off','-f',$case)
+& $exe @fixed @copy @plain --copy-index off  # ordinary, no drafter
+& $exe @fixed @copy @plain --copy-index on   # verified standalone copies if eligible
+```
+
+For both comparisons, verify matching outputs, continuation after rejection, repeated prefix/slot reuse and early stop before timing. Verify sampled settings follow the unchanged legacy path with the same seed. Repeat with `--no-profile` for speed and hold all other flags fixed. Compare median and spread of committed time and peak memory. See `testgaps.md` for all owner-only checks.
+
+**SoloSpec recovery (4.12.3).** [Feasibility only](SOLOSPEC_RECOVERY.md): the checked full-snapshot sidecar remains the reference. Adapter drafting must restore the state before the known token; base verification undo alone starts after it. No new SoloSpec mode or adapter compatibility is implied.
 
 ## Reference: details moved here from the README
 

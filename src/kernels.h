@@ -57,6 +57,17 @@ uint16_t f32_to_f16(float f);
    an order of the CPU's own (see kernels_x86.c); only the kernels read them. */
 void quantize_row_q8(const float *x, int8_t *q, float *d, int n);
 #define XD_ROW(nb) (2 * (size_t)(nb))
+
+/* Independent, default-off Wave 9 candidates; no packed format changes. */
+#if (defined(__x86_64__) || defined(_M_X64)) && VKLLM_EXPERIMENT_Q8_PACK_GROUP
+#define KERNEL_Q8_PACK_GROUP 1
+void quantize_row_q8_grouped(const float *x, int8_t *q, float *d, int n);
+#endif
+#if (defined(__x86_64__) || defined(_M_X64)) && VKLLM_EXPERIMENT_RP4_Q4_PREFILL8
+#define KERNEL_RP4_Q4_PREFILL8 1
+int kernels_rp4_q4_prefill8_available(void); /* active ISA is baseline AVX2 */
+void dot_rows4_q4_prefill8(const QMat *W, int64_t r, const int8_t *xq, const float *xd, float *out); /* four RP-Q4 rows x eight tokens */
+#endif
 /* where quantize_row_q8 stored value i of an n-value row (for tests and checks) */
 size_t xq_pos(int n, int i);
 /* quantize one weight row to the Q2 format (out: qmat_row_bytes(WT_Q2, n) bytes) */

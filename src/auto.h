@@ -126,6 +126,9 @@ void auto_gpu_compare_cpu(const AutoGpuPins *pins, AutoGpuCollection *out, int i
    integrated and 1 for discrete GPUs, threads to 2 x cores). ram/free accept explicit zero or "unknown";
    an omitted free follows the synthetic ram (not the host's observed availability). An integrated GPU with vram=0 gets half the RAM as its memory. */
 void hw_probe(Hardware *h, int gpu_device);
+/* Offline forecast evidence. Reads host facts only; never enters Vulkan,
+   discovers a driver, runs a kernel or authorizes a GPU route. */
+int auto_forecast_host(const AutoGpuPins *pins, AutoGpuCollection *out);
 void hw_print(const Hardware *h, FILE *f);
 /* GPU self-test, only for --auto and --dry-run. Wanted when the GPU is built-in without matrix units (what auto_plan would
    otherwise only guess about). VKLLM_AUTO_SELFTEST=0 disables measurement, not the GPU; =2 requests it on any real GPU.
@@ -135,8 +138,8 @@ int  auto_selftest_wanted(const Hardware *h);
    (so kernels_init and pool_init come first). About 100 ms. Fills h->st; auto_plan reads it. */
 void auto_selftest(Hardware *h);
 
-/* Inline, caller-owned storage: today's policy emits at most 13 distinct keys.
-   Leave room to grow without putting a large fraction of a Windows stack in AutoPlan.
+/* Inline, caller-owned storage bounded by the stack budget in auto.c.
+   The planner and GPU binding emit only keys in main.c's 24-key tracked union.
    AUTO_MAX_ITEMS also bounds the INI writer's parallel arrays. Never use n as an error sentinel. */
 #define AUTO_MAX_ITEMS 24
 #define AUTO_MAX_NOTES 12
@@ -153,13 +156,33 @@ typedef struct {
     int server_snapshots;
     double ram_budget; AutoOrigin budget_origin;
     const AutoGpuDecision *admission;
+    /* Managed path: the concrete loader options, plus provenance for knobs
+       the planner may change. Paths/views are borrowed during construction. */
+    ModelOptions model;
+    AutoOrigin repack_origin, fast_origin, prefix_origin, mtp_origin;
+    AutoOrigin experts_origin, expert_cache_origin, draft_gpu_origin, draft_origin;
+    AutoOrigin threads_origin, gpu_head_origin;
+    int typed, threads, pool_fixed, prefix, vision, decision_min_batch, calibration_threads;
+    const GpuCatalogDevice *device;
 } AutoInputs;
 typedef struct { AutoOrigin origin; char key[24]; char val[1100]; char why[240]; int is_str; } AutoItem;
+typedef enum {
+    AUTO_FIT_UNKNOWN, AUTO_FIT_FEASIBLE, AUTO_FIT_INFEASIBLE, AUTO_FIT_UNSUPPORTED
+} AutoFit;
+typedef struct {
+    ModelMemory bytes;
+    uint64_t host_available, host_capacity, device_ceiling, shared_peak;
+    int available_known, capacity_known, shared_pool, threads;
+    int prompt_gpu_layers, decode_gpu_layers, requested_gpu, measured_threads;
+    int context;  /* priced capacity; can be present when a CPU candidate is infeasible */
+    AutoFit fit;
+} AutoCosts;
 typedef struct {
     const char *tier;
     AutoItem item[AUTO_MAX_ITEMS]; int n;
     char notes[AUTO_MAX_NOTES][420]; int nnotes;
     const char *error;   /* NULL on success; otherwise a static diagnostic, n == nnotes == 0 */
+    AutoCosts costs;     /* value-only, no borrowed model or settings pointers */
 } AutoPlan;
 /* Settings for this PC. fi (may be NULL) tunes them to that model file; model_path tells where a draft model might lie beside it.
    draft_path (may be NULL or "") is the draft_model the user set: it is only read, for notes (it is never changed).
@@ -209,3 +232,37 @@ int auto_cal_threads(const AutoCalRecord *r,AutoProfile profile,int max_threads)
 int auto_cal_reset(void);
 int auto_calibrate(const AutoGpuCollection *gpu,AutoProfile profile,int pinned_threads,FILE *out);
 uint64_t auto_stream_sum(const uint64_t *p,size_t n); /* n divisible by four */
+
+/* Session observations, separate from the kernel calibration and AutoPlan.
+   Keys are opaque fingerprints of verified local identity and workload shape.
+   A frozen, request-owned read snapshot never sees the sample it predicts. */
+typedef enum {
+    OBS_LOAD, OBS_FRESH, OBS_RESTORE, OBS_SHORT_DECODE, OBS_SUSTAINED_DECODE,
+    OBS_ANSWER, OBS_TOOL, OBS_METRICS
+} AutoLatencyMetric;
+typedef enum {
+    OBS_OFF, OBS_READY, OBS_NO_HISTORY, OBS_BAD_HISTORY, OBS_NO_ACCESS,
+    OBS_UNKNOWN_SCOPE, OBS_FAILED, OBS_CANCELLED, OBS_NOT_USEFUL,
+    OBS_PARTIAL, OBS_BAD_SAMPLE, OBS_ELIGIBLE
+} AutoLatencyStatus;
+typedef struct {
+    uint64_t key, n, sum_us, min_us, max_us, compared, error_hi_us, error_lo_us;
+    uint64_t units;           /* aggregate length only: processed/cached/committed counts */
+    uint64_t observed_us;     /* zero = absent or excluded; actual seconds are reported separately */
+} AutoLatencyStage;
+typedef struct {
+    AutoLatencyStatus lookup, outcome;
+    uint64_t generation;
+    AutoLatencyStage stage[OBS_METRICS];
+    int cached, processed, committed, restored, power;
+} AutoLatencyTurn;
+typedef struct AutoLatencyBook AutoLatencyBook;
+AutoLatencyBook *auto_latency_begin(AutoLatencyTurn *turn);
+void auto_latency_release(AutoLatencyBook *book);
+void auto_latency_prior(AutoLatencyTurn *turn, const AutoLatencyBook *book,
+                        AutoLatencyMetric metric, uint64_t scope);
+int auto_latency_sample(AutoLatencyTurn *turn, AutoLatencyMetric metric, double seconds, int units);
+int auto_latency_commit(const AutoLatencyTurn *turn); /* 0 wrote, 1 skipped/busy, -1 storage failure */
+const char *auto_latency_metric_name(AutoLatencyMetric metric);
+const char *auto_latency_status_name(AutoLatencyStatus status);
+uint64_t auto_latency_hash(uint64_t key, const void *data, size_t n);

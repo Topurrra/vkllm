@@ -212,6 +212,26 @@ static void hw_host(Hardware *h) {
     }
 }
 
+int auto_forecast_host(const AutoGpuPins *pins, AutoGpuCollection *out) {
+    if (!out || !pins) return -1;
+    memset(out, 0, sizeof *out);
+    hw_host(&out->hw);
+    out->hw.has_gpu = 0;
+    memset(&out->hw.gpu, 0, sizeof out->hw.gpu);
+    out->hw.gpu.index = out->evidence.device = out->result.selected = -1;
+    AutoGpuDecision initial=auto_gpu_resolve(pins,0,NULL);
+    out->evidence.q4 = out->hw.fake ? AUTO_Q4_SYNTHETIC :
+        initial.action==AUTO_GPU_SKIP ? AUTO_Q4_UNPROBED : AUTO_Q4_DISABLED;
+    out->hw.st.q4_state = out->evidence.q4;
+    out->hw.forbid_auto_draft = 1;
+    out->decision = auto_gpu_resolve(pins, 0, &out->evidence);
+    if (out->decision.candidates)
+        out->decision.reason = out->decision.conflict ?
+            "offline forecast cannot validate the explicitly requested GPU route or device" :
+            "offline forecast uses a CPU scenario; GPU routes not inspected";
+    return 0;
+}
+
 void hw_probe(Hardware *h, int gpu_device) {
     hw_host(h);
     if (!h->fake) h->has_gpu = gpu_probe(gpu_device, &h->gpu);
@@ -465,10 +485,15 @@ int auto_gpu_collect(const AutoGpuPins *pins, int list_gpus, double deadline_s,
     o->decision = auto_gpu_resolve(pins, list_gpus, &o->evidence);
     if (!o->decision.conflict && (o->decision.allowed & AUTO_GPU_DECODE))
         publish_target_gpu(o);
-    snprintf(o->diagnostic, sizeof o->diagnostic,
-             "%s; %s; requested_raw=%d, selected_raw=%d, catalog=%d, Q4 rc=%d",
-             o->decision.reason, result_label(o->result.kind), list_gpus ? -1 : pins->device.value, o->result.selected,
-             o->result.devices.count, o->result.q4_rc);
+    if (!o->helper_attempted && o->decision.action==AUTO_GPU_SKIP &&
+        pins->layers.pinned && pins->layers.value==0 && !o->decision.conflict)
+        snprintf(o->diagnostic,sizeof o->diagnostic,"CPU-only configuration selected. GPU probe skipped.");
+    else if (!o->helper_attempted)
+        snprintf(o->diagnostic,sizeof o->diagnostic,"%s; GPU probe not attempted",o->decision.reason);
+    else snprintf(o->diagnostic, sizeof o->diagnostic,
+                  "%s; %s; requested_raw=%d, selected_raw=%d, catalog=%d, Q4 rc=%d",
+                  o->decision.reason, result_label(o->result.kind), list_gpus ? -1 : pins->device.value,
+                  o->result.selected, o->result.devices.count, o->result.q4_rc);
     if (o->evidence.q4 == AUTO_Q4_FAILED || o->evidence.comparison == AUTO_GPU_CPU_TIMING_FAILED)
         snprintf(o->hw.st.err, sizeof o->hw.st.err, "%s: %s", o->decision.reason, result_label(o->result.kind));
     return 0;
@@ -598,6 +623,369 @@ static int dense_is_q8(const ModelMeta *meta) {
     return t && t->type == WT_Q8;
 }
 
+typedef struct {
+    ModelOptions o;
+    int threads, slots, prefix, gpu_layers;
+} AutoCandidate;
+
+static int auto_sum(uint64_t *dst, uint64_t n) {
+    if (n > UINT64_MAX - *dst) return -1;
+    *dst += n;
+    return 0;
+}
+static int auto_fixed(AutoOrigin a) { return a >= AUTO_SRC_PROFILE; }
+
+static const char *fit_name(AutoFit f) {
+    switch (f) {
+    case AUTO_FIT_FEASIBLE: return "feasible from planned bytes and current host availability";
+    case AUTO_FIT_INFEASIBLE: return "infeasible under the reported capacity";
+    case AUTO_FIT_UNSUPPORTED: return "unsupported options or model geometry";
+    default: return "unverified (one or more costs or budgets are unknown)";
+    }
+}
+
+static AutoFit price_plan(const Hardware *h, const ModelMeta *meta, const ModelMeta *external,
+                          const AutoInputs *in, const AutoCandidate *v, AutoCosts *c) {
+    memset(c,0,sizeof *c);
+    c->available_known = have_ram_avail(h);
+    c->capacity_known = have_ram_total(h);
+    c->host_available = h->ram_avail;
+    c->host_capacity = h->ram_total;
+    c->threads = v->threads;
+    c->context = v->o.ctx_len;
+    c->measured_threads = in->calibration_threads>0 && v->threads==in->calibration_threads &&
+        !v->gpu_layers && !v->o.draft_gpu_layers;
+    c->prompt_gpu_layers = v->gpu_layers;
+    c->decode_gpu_layers = v->o.gpu_prefill_only ? 0 : v->gpu_layers;
+    c->requested_gpu = v->gpu_layers > 0 || v->o.draft_gpu_layers != 0;
+    const VkllmHeader *hdr = model_meta_header(meta);
+    const int32_t *cfg = hdr->cfg;
+    const GpuCatalogDevice *dev = in->device;
+    c->shared_pool = c->requested_gpu && ((dev ? dev->kind != 2 : !h->gpu.discrete));
+    uint64_t vram = dev ? dev->vram : h->gpu.vram;
+    uint64_t budget = dev ? dev->budget : h->gpu.budget;
+    if (c->requested_gpu) c->device_ceiling = vram && budget ? (vram<budget?vram:budget) : (vram?vram:budget);
+    if (c->requested_gpu && (cfg[C_HEAD_DIM]>512 || cfg[C_LIN_DK]>512 || cfg[C_LIN_DV]>256 ||
+        cfg[C_IDX_DIM]>512 || cfg[C_EXPERTS]>1024 || cfg[C_HC]>8)) return c->fit=AUTO_FIT_UNSUPPORTED;
+    if (c->requested_gpu && (v->o.kv_sparse_pages>0 || (v->o.kv_ssd && v->o.kv_ssd[0])))
+        return c->fit=AUTO_FIT_UNSUPPORTED;
+    if (v->o.gpu_prefill_only && (v->gpu_layers!=cfg[C_LAYERS] || cfg[C_IDX_DIM]>0 ||
+            cfg[C_FAMILY]==FAMILY_INKLING2 || (auto_fixed(in->kv.origin) && in->kv.value>0)))
+        return c->fit=AUTO_FIT_UNSUPPORTED;
+    ModelOptions o=v->o;
+    const int solo=o.solospec && o.solospec[0];
+    if ((solo && (cfg[C_FAMILY]==FAMILY_INKLING2 || o.kv_sparse_pages>0 ||
+          (o.kv_ssd&&o.kv_ssd[0]) || (o.draft_model&&o.draft_model[0]) ||
+          (v->gpu_layers>0 && !o.gpu_prefill_only))) ||
+        (cfg[C_FAMILY]==FAMILY_INKLING2 && (o.kv_sparse_pages>0 || (o.kv_ssd&&o.kv_ssd[0]))))
+        return c->fit=AUTO_FIT_UNSUPPORTED;
+    if (external) { o.mtp=0; o.draft_model=NULL; }
+    else if (o.draft_model && o.draft_model[0]) o.mtp=0; /* DFlash replaces it */
+    ModelMemory *m=&c->bytes;
+    if (model_memory_estimate(meta,&o,v->threads,v->gpu_layers,v->slots,in->server_snapshots&&v->prefix,in->vision,m))
+        return c->fit=AUTO_FIT_UNSUPPORTED;
+    c->prompt_gpu_layers=m->gpu_layers;
+    c->decode_gpu_layers=v->o.gpu_prefill_only?0:m->gpu_layers;
+    if (auto_fixed(in->kv.origin) && in->kv.value>0 && m->kv_format != in->kv.value && m->kv_attention)
+        return c->fit=AUTO_FIT_UNSUPPORTED;
+    if (external) {
+        ModelOptions draft=o;
+        draft.gpu_layers=o.draft_gpu_layers;
+        draft.gpu_prefill_only=0; draft.mtp=0; draft.gpu_head=0; draft.draft_model=NULL;
+        draft.dflash_block=0; draft.control_vector=NULL; draft.kv_sparse_pages=0; draft.kv_ssd=NULL;
+        int layers = model_meta_header(external)->cfg[C_LAYERS];
+        int dgpu = draft.gpu_layers < 0 ? layers : draft.gpu_layers;
+        ModelMemory dm={0};
+        if (dgpu>layers || model_memory_estimate(external,&draft,v->threads,dgpu,1,0,0,&dm))
+            return c->fit=AUTO_FIT_UNSUPPORTED;
+        m->draft=dm.host_peak;
+        m->draft_mapped=dm.mapped;
+        m->draft_gpu_layers=dgpu;
+        m->unknown |= dm.unknown;
+        /* CPU draft load overlaps the entire live target. Charge target
+           verification scratch and the draft logit buffer as runtime storage. */
+        uint64_t logits=(uint64_t)model_meta_header(external)->cfg[C_VOCAB]*(SPEC_MAX+2)*4;
+        if (auto_sum(&m->host_peak,dm.host_peak) || auto_sum(&m->host_peak,logits) ||
+            auto_sum(&m->device,dm.device) || auto_sum(&m->device_growth,dm.device_growth) ||
+            auto_sum(&m->staging,dm.staging) || auto_sum(&m->device_kv_initial,dm.device_kv_initial)) return c->fit=AUTO_FIT_UNSUPPORTED;
+    } else if (o.draft_model && o.draft_model[0]) {
+        int ds = model_memory_dflash(meta,o.draft_model,&o,v->threads,m);
+        if (ds!=0) return c->fit=AUTO_FIT_UNSUPPORTED;
+        if (o.draft_gpu_layers) m->unknown |= MODEL_MEM_DEVICE;
+    }
+    if (c->requested_gpu) {
+        m->unknown |= MODEL_MEM_DEVICE;
+        /* Each separately opened discrete target or external draft can have
+           upload staging. A DFlash sidecar shares the target's device. Reserve
+           default grouped-expert staging where the pool may be constructed. */
+        if (!c->shared_pool) {
+            unsigned copies=(unsigned)(v->gpu_layers>0)+(unsigned)(m->draft_gpu_layers>0);
+            if (!copies) copies=1;
+            uint64_t stage=(uint64_t)copies*(64u<<20);
+            if (v->gpu_layers && o.gpu_expert_cache!=0 && cfg[C_EXPERTS]>0)
+                stage+=(256u<<20)+6u*255u;
+            if (m->draft_gpu_layers && o.gpu_expert_cache!=0 && external &&
+                model_meta_header(external)->cfg[C_EXPERTS]>0) stage+=(256u<<20)+6u*255u;
+            if (auto_sum(&m->host_peak,stage) || auto_sum(&m->staging,stage))
+                return c->fit=AUTO_FIT_UNSUPPORTED;
+        }
+    }
+    unsigned required=in->admission?in->admission->required:0;
+    if (c->requested_gpu && !(required&(AUTO_GPU_DECODE|AUTO_GPU_PREFILL_ONLY|AUTO_GPU_DRAFT))) {
+        ModelOptions cpu=o; cpu.gpu_layers=0; cpu.gpu_prefill_only=0; cpu.draft_gpu_layers=0;
+        /* The same Model may recover after CPU arenas and DFlash scratch
+           were allocated at the larger GPU-grouped batch. */
+        if (m->batch_rows-1>cpu.batch) cpu.batch=m->batch_rows-1;
+        ModelMemory fb;
+        if (model_memory_estimate(meta,&cpu,v->threads,0,v->slots,in->server_snapshots&&v->prefix,in->vision,&fb))
+            return c->fit=AUTO_FIT_UNSUPPORTED;
+        if (external) {
+            ModelMemory fd; ModelOptions cd=cpu;
+            cd.batch=o.batch; cd.gpu_head=0; cd.kv_sparse_pages=0; cd.kv_ssd=NULL;
+            cd.control_vector=NULL;
+            if (model_memory_estimate(external,&cd,v->threads,0,1,0,0,&fd) ||
+                auto_sum(&fb.host_peak,fd.host_peak) ||
+                auto_sum(&fb.host_peak,(uint64_t)model_meta_header(external)->cfg[C_VOCAB]*(SPEC_MAX+2)*4))
+                return c->fit=AUTO_FIT_UNSUPPORTED;
+        } else if (o.draft_model && o.draft_model[0] && model_memory_dflash(meta,o.draft_model,&cpu,v->threads,&fb))
+            return c->fit=AUTO_FIT_UNSUPPORTED;
+        m->host_fallback_peak=fb.host_peak;
+    }
+    uint64_t device_peak=m->device;
+    if (auto_sum(&device_peak,m->device_growth)) return c->fit=AUTO_FIT_UNSUPPORTED;
+    c->shared_peak=m->host_peak;
+    if (c->shared_pool && auto_sum(&c->shared_peak,device_peak)) return c->fit=AUTO_FIT_UNSUPPORTED;
+    uint64_t check=c->shared_peak;
+    /* On optional upload failure CPU allocations may overlap the partial
+       device allocations. Do not assume they disappeared. */
+    if (m->host_fallback_peak > check) check = m->host_fallback_peak;
+    if (c->requested_gpu && m->host_fallback_peak) {
+        uint64_t failed=m->host_fallback_peak;
+        if (auto_sum(&failed,m->staging) || (c->shared_pool && auto_sum(&failed,device_peak)))
+            return c->fit=AUTO_FIT_UNSUPPORTED;
+        if (failed > check) check=failed;
+    }
+    c->shared_peak=check;
+    uint64_t room = c->available_known ? c->host_available : c->host_capacity;
+    if (c->capacity_known && c->host_capacity<room) room=c->host_capacity;
+    if ((c->available_known || c->capacity_known) && check>room) return c->fit=AUTO_FIT_INFEASIBLE;
+    if (c->device_ceiling && device_peak>c->device_ceiling) return c->fit=AUTO_FIT_INFEASIBLE;
+    if (!c->available_known || !c->capacity_known ||
+        (m->unknown & ~(unsigned)MODEL_MEM_DISK)) return c->fit=AUTO_FIT_UNKNOWN;
+    return c->fit=AUTO_FIT_FEASIBLE;
+}
+static AutoFit shrink_plan(const Hardware *h,const ModelMeta *meta,const ModelMeta *draft,
+                           const AutoInputs *in, AutoCandidate *v, AutoCosts *cost) {
+    /* Required capacity and explicit quality choices survive until a concrete
+       conflict. Cheap optional residency and copies go before context. */
+    for (int step=0; step<40; ++step) {
+        AutoFit f=price_plan(h,meta,draft,in,v,cost);
+        if (f==AUTO_FIT_FEASIBLE || f==AUTO_FIT_UNSUPPORTED) return f;
+        int pressure=f==AUTO_FIT_INFEASIBLE;
+        int missing=!cost->available_known;
+        if (!pressure && !missing) return f;  /* e.g. independently admitted device, unknown incremental heap */
+        if (v->o.preload && !auto_fixed(in->preload.origin)) v->o.preload=0;
+        else if (!v->o.engram_direct && !auto_fixed(in->engram.origin)) v->o.engram_direct=1;
+        else if (v->o.gpu_expert_cache && !auto_fixed(in->expert_cache_origin)) v->o.gpu_expert_cache=0;
+        else if (v->o.gpu_experts && !auto_fixed(in->experts_origin)) v->o.gpu_experts=0;
+        else if (v->o.repack && !auto_fixed(in->repack_origin)) v->o.repack=0;
+        else if (v->o.fast_scores && !auto_fixed(in->fast_origin)) v->o.fast_scores=0;
+        else if (v->slots>1 && !auto_fixed(in->slots.origin)) v->slots=1;
+        else if (in->server_snapshots && v->prefix && !auto_fixed(in->prefix_origin) &&
+                 !(v->slots>1 && auto_fixed(in->slots.origin))) v->prefix=0;
+        else if (v->o.mtp && !auto_fixed(in->mtp_origin)) v->o.mtp=0;
+        else if (pressure && v->o.batch>SPEC_MAX+1 && v->o.batch>in->decision_min_batch &&
+                 !auto_fixed(in->batch.origin)) {
+            int k=v->o.batch/2, min=in->decision_min_batch>SPEC_MAX+1?in->decision_min_batch:SPEC_MAX+1;
+            v->o.batch=k>min?k:min;
+        } else if (pressure && v->threads>1 && !in->pool_fixed && !auto_fixed(in->threads_origin)) v->threads=(v->threads+1)/2;
+        else if (pressure && !v->o.gpu_prefill_only && v->o.kv_type == -1 && !auto_fixed(in->kv.origin)) {
+            AutoCandidate q8=*v; AutoCosts oct;
+            q8.o.kv_type=KV_Q8;
+            if (price_plan(h,meta,draft,in,&q8,&oct)!=AUTO_FIT_UNSUPPORTED && oct.bytes.kv_format==KV_Q8)
+                v->o.kv_type=KV_Q8;
+            else if (v->o.ctx_len>4096 && !auto_fixed(in->context.origin))
+                v->o.ctx_len=v->o.ctx_len>8192?8192:4096;
+            else return f;
+        } else if (pressure && v->o.ctx_len>4096 && !auto_fixed(in->context.origin))
+            v->o.ctx_len=v->o.ctx_len>8192?8192:4096;
+        else return f;
+    }
+    return cost->fit=AUTO_FIT_UNSUPPORTED;
+}
+
+static void plan_checked(const Hardware *h,const ModelMeta *meta,const char *draft_path,
+                         const AutoInputs *in,AutoPlan *p) {
+    memset(p,0,sizeof *p);
+    const ModelFileInfo *info=model_meta_info(meta);
+    p->tier=tier_name(tier_of(h));
+    AutoCandidate initial={0};
+    initial.o=in->model;
+    initial.o.ctx_len=in->context.value;
+    initial.o.batch=in->batch.value;
+    initial.o.ram_budget=in->ram_budget;
+    initial.o.kv_type=in->kv.value;
+    int host_observed=have_ram_total(h)&&have_ram_avail(h)&&h->ram_avail;
+    initial.o.preload=auto_fixed(in->preload.origin) ? in->preload.value : host_observed && !h->fake;
+    initial.o.engram_direct=auto_fixed(in->engram.origin) ? !in->engram.value :
+                             !(info->engram_bytes && host_observed && !h->fake);
+    initial.o.draft_model=draft_path;
+    initial.threads=in->threads;
+    initial.slots=in->slots.value<1?1:in->slots.value>16?16:in->slots.value;
+    initial.prefix=in->prefix;
+    const AutoGpuDecision *gate=in->admission;
+    unsigned allowed=gate?gate->allowed:0, required=gate?gate->required:0;
+    if ((gate && gate->conflict) || (required & ~allowed) || !isfinite(in->ram_budget) || in->ram_budget<0) {
+        plan_fail(p,"no Auto plan: conflicting GPU intent or invalid host cap"); return;
+    }
+    if (!(allowed&AUTO_GPU_DRAFT)) initial.o.draft_gpu_layers=0;
+    if (initial.o.draft_gpu_layers && (!draft_path || !*draft_path)) {
+        if (required&AUTO_GPU_DRAFT) { plan_fail(p,"no Auto plan: GPU draft requested without a draft file"); return; }
+        initial.o.draft_gpu_layers=0;
+    }
+    ModelMeta *draft=NULL;
+    int dropped_draft=0;
+    if (draft_path && *draft_path) {
+        ModelMetaStatus s=model_meta_open(draft_path,&draft,NULL,0);
+        int bad=0;
+        if (s==MODEL_META_OK) {
+            const VkllmHeader *d=model_meta_header(draft), *t=model_meta_header(meta);
+            bad=d->cfg[C_VOCAB]!=t->cfg[C_VOCAB] || !model_memory_plain_draft(draft) ||
+                !model_memory_plain_draft(meta) || (initial.o.kv_ssd&&initial.o.kv_ssd[0]) ||
+                (initial.o.solospec&&initial.o.solospec[0]);
+        } else {
+            ModelMemory probe={0};
+            probe.batch_rows=initial.o.batch>SPEC_MAX+1 && initial.o.batch<INT_MAX-1 ? initial.o.batch+1 : SPEC_MAX+2;
+            bad=initial.o.ctx_len<1 ||
+                model_memory_dflash(meta,draft_path,&initial.o,initial.threads,&probe)!=0;
+        }
+        if (bad) {
+            model_meta_free(draft); draft=NULL;
+            if (auto_fixed(in->draft_origin) || (required&AUTO_GPU_DRAFT)) {
+                plan_fail(p,"no Auto plan: requested draft is missing, unsupported or incompatible with the target"); return;
+            }
+            initial.o.draft_model="";
+            initial.o.draft_gpu_layers=0;
+            dropped_draft=1;
+        }
+    }
+    AutoCandidate cpu=initial, best={0};
+    AutoCosts c_cpu={0}, c_best={0};
+    cpu.gpu_layers=0; cpu.o.gpu_layers=0; cpu.o.gpu_prefill_only=0;
+    cpu.o.draft_gpu_layers=(required&AUTO_GPU_DRAFT)?initial.o.draft_gpu_layers:0;
+    AutoFit f_cpu=(!((required&(AUTO_GPU_DECODE|AUTO_GPU_PREFILL_ONLY)))) ?
+        shrink_plan(h,meta,draft,in,&cpu,&c_cpu):AUTO_FIT_UNSUPPORTED;
+    if (f_cpu==AUTO_FIT_FEASIBLE || f_cpu==AUTO_FIT_UNKNOWN) { best=cpu; c_best=c_cpu; }
+    int have=f_cpu==AUTO_FIT_FEASIBLE || f_cpu==AUTO_FIT_UNKNOWN;
+
+    int ask_target=in->layers.value, prompt_only=(required&AUTO_GPU_PREFILL_ONLY)!=0;
+    int explicit_gpu=(required&(AUTO_GPU_DECODE|AUTO_GPU_PREFILL_ONLY))!=0;
+    int optional_gpu=(allowed&AUTO_GPU_DECODE) && !(required&AUTO_GPU_DRAFT) &&
+        !auto_fixed(in->layers.origin) && h->has_gpu &&
+        host_observed && h->gpu.budget &&
+        (!h->gpu.integrated || (h->st.ran && h->st.cpu_gbs>0 &&
+                                  h->st.gpu_gbs/h->st.cpu_gbs>ST_WIN));
+    /* A Q4 decode sample never turns into prompt-only permission. Ordinary
+       offload runs prompt and decode on the same selected layer suffix. */
+    if (explicit_gpu || optional_gpu) {
+        int n=prompt_only || ask_target<0 || !auto_fixed(in->layers.origin) ? info->layers : ask_target;
+        if (n<=0 || n>info->layers) {
+            model_meta_free(draft); plan_fail(p,"no Auto plan: requested GPU layer count does not match the model"); return;
+        }
+        for (int trial=0; trial<9 && n>0; ++trial) {
+            AutoCandidate gpu=initial; AutoCosts cost;
+            gpu.gpu_layers=n; gpu.o.gpu_layers=n; gpu.o.gpu_prefill_only=prompt_only;
+            /* Optional automatic expert residency must not imply access to
+               unmeasured spare VRAM. Explicit cache/direct choices are retained. */
+            if (!auto_fixed(in->experts_origin)) gpu.o.gpu_experts=0;
+            if (!auto_fixed(in->expert_cache_origin)) gpu.o.gpu_expert_cache=0;
+            AutoFit f=shrink_plan(h,meta,draft,in,&gpu,&cost);
+            int acceptable=f==AUTO_FIT_FEASIBLE || f==AUTO_FIT_UNKNOWN;
+            if (acceptable && (explicit_gpu || !(cost.bytes.unknown&(MODEL_MEM_INK|MODEL_MEM_SIDECAR))) &&
+                (explicit_gpu || (!h->gpu.integrated && cost.device_ceiling) ||
+                               (cost.shared_pool && cost.available_known && cost.shared_peak<=cost.host_available)) &&
+                (!have || explicit_gpu || gpu.o.ctx_len>=best.o.ctx_len)) {
+                best=gpu; c_best=cost; have=1; break;
+            }
+            if (prompt_only || (explicit_gpu && ask_target>0)) break;
+            n=n>1?(n+1)/2:0;
+        }
+    }
+    if (!have) {
+        model_meta_free(draft);
+        /* An explicitly infeasible CPU cost is still useful for read-only
+           forecasts. It is never an actionable plan (error and n=0). */
+        if (!explicit_gpu && !(required & AUTO_GPU_DRAFT) && f_cpu==AUTO_FIT_INFEASIBLE) {
+            p->costs=c_cpu;
+            p->costs.context=cpu.o.ctx_len;
+        }
+        plan_fail(p,explicit_gpu?"no Auto plan: required GPU route is unsupported or exceeds its device/host budget":
+                  f_cpu==AUTO_FIT_UNSUPPORTED?"no Auto plan: requested configuration is unsupported or exceeds addressable sizes":
+                  "no Auto plan: runtime and retained allocations exceed available host memory with these pins");
+        return;
+    }
+    model_meta_free(draft);
+    p->costs=c_best;
+    p->tier=best.gpu_layers?(c_best.shared_pool?"shared-memory Vulkan":"discrete Vulkan"):"CPU";
+    const char *chosen="selected by checked memory feasibility";
+    const char *removed="optional allocation removed to fit or because host availability is unknown";
+    /* These options are emitted from the chosen C values, never from a
+       second heuristic 'fit' loop. The caller binds manual values unchanged. */
+    addi(p,"context",best.o.ctx_len,chosen);
+    addi(p,"batch",best.o.batch,chosen);
+    addi(p,"threads",auto_fixed(in->threads_origin)?in->threads:best.threads,chosen);
+    addi(p,"max_slots",best.slots,chosen);
+    addb(p,"prefix_cache",best.prefix,best.prefix?chosen:removed);
+    addb(p,"preload",best.o.preload,best.o.preload?chosen:removed);
+    addb(p,"engram_cache",!best.o.engram_direct,best.o.engram_direct?removed:chosen);
+    addb(p,"repack",best.o.repack,best.o.repack?chosen:removed);
+    addb(p,"fast_scores",best.o.fast_scores,best.o.fast_scores?chosen:removed);
+    addb(p,"mtp",best.o.mtp,best.o.mtp?chosen:removed);
+    static const char *const fmt[]={"f16","q8","q4"};
+    add(p,"kv_type",best.o.kv_type<0?"auto":fmt[best.o.kv_type],1,chosen);
+    addi(p,"gpu_layers",best.o.gpu_prefill_only?0:best.gpu_layers,chosen);
+    addb(p,"gpu_prefill_only",best.o.gpu_prefill_only,chosen);
+    addi(p,"draft_gpu_layers",best.o.draft_gpu_layers,chosen);
+    if (best.gpu_layers || info->experts) {
+        addi(p,"gpu_experts",best.o.gpu_experts,"explicit choice or no automatic expert residency without verified spare capacity");
+        addi(p,"gpu_expert_cache",best.o.gpu_expert_cache,"explicit choice or no automatic expert cache without verified spare capacity");
+    }
+    if (dropped_draft) add(p,"draft_model","",1,"unpriced or incompatible optional draft not selected");
+    ModelMemory *m=&p->costs.bytes;
+    if (c_best.available_known)
+        note(p,"Fit: %s. Host peak estimate %.2f GiB; %s available %.2f GiB.",
+             fit_name(c_best.fit),gib(m->host_peak),h->fake?"simulated":"observed",gib(c_best.host_available));
+    else note(p,"Fit: %s. Host peak estimate %.2f GiB; actual availability unknown.",
+              fit_name(c_best.fit),gib(m->host_peak));
+    note(p,"Mapped target %.2f GiB, planned file-cache residence %.2f GiB (not extra private memory); repack %.2f, vocabulary index %.2f, KV %.2f, recurrent %.2f, undo %.2f GiB.",
+         gib(m->mapped),gib(m->cache),gib(m->repack),gib(m->head_index),gib(m->kv),gib(m->recurrent),gib(m->undo));
+    note(p,"Retained scratch %.2f GiB, snapshots %.2f, peak workspace %.2f, draft %.2f (mapped %.2f); CPU batch workspace %d rows; repack kernel %s.",
+         gib(m->scratch),gib(m->snapshots),gib(m->temporary),gib(m->draft),gib(m->draft_mapped),
+         m->batch_rows,m->kernel_repack?"eligible":"not selected");
+    if (m->unknown || !c_best.available_known || !c_best.capacity_known)
+        note(p,"Unknown inputs:%s%s%s%s%s%s%s. Byte estimates are not measured residency or throughput.",
+             !c_best.available_known?" host availability":"",
+             !c_best.capacity_known?" host capacity":"",
+             m->unknown&MODEL_MEM_DEVICE?" Vulkan allocation/headroom":"",
+             m->unknown&MODEL_MEM_INK?" Inkling workspace":"",
+             m->unknown&MODEL_MEM_SIDECAR?" sidecar payload/workspace":"",
+             m->unknown&MODEL_MEM_MEDIA?" image workspace":"",
+             m->unknown&MODEL_MEM_DISK?" spill eligibility/performance (full CPU KV retained at start)":"");
+    if (m->kv_auto_bound)
+        note(p,"KV auto is priced at the F16 upper bound; the live allocator may select a smaller supported format.");
+    else if (!m->kv_attention)
+        note(p,"No ordinary attention KV allocation for the target; its requested KV format is inactive.");
+    if (c_best.measured_threads)
+        note(p,"CPU thread selection uses a matched synthetic Q4 kernel sample, not a model throughput estimate.");
+    if (c_best.requested_gpu)
+        note(p,"Conditional GPU candidate %s: prompt %d and decode %d GPU layers; modeled device %.2f GiB + growth %.2f; staging %.2f; %s %.2f; CPU fallback %.2f GiB. Catalog cap is not remaining heap headroom.",
+             c_best.shared_pool?"shares system memory":"uses a separate device allowance",
+             c_best.prompt_gpu_layers,c_best.decode_gpu_layers,gib(m->device),gib(m->device_growth),gib(m->staging),
+             c_best.shared_pool?"shared physical peak":"host peak including fallback",gib(c_best.shared_peak),gib(m->host_fallback_peak));
+    else if (gate && gate->action==AUTO_GPU_SKIP && auto_fixed(in->layers.origin) && !in->layers.value)
+        note(p,"GPU: CPU-only configuration selected. GPU probe skipped.");
+    else note(p,"GPU not selected: %s",gate&&gate->reason?gate->reason:"no admitted GPU route");
+}
 typedef struct { double W, E, copy, kv_pos, batch_min, kv_copies; int preload, eng, gpu_on, q8, ctx, kv_in_ram; } MemPlan;
 static double kv_gb(const MemPlan *m) { return m->kv_in_ram ? m->kv_pos * m->ctx * m->kv_copies * (m->q8 == 2 ? 0.32 : m->q8 == 1 ? Q8_KV_RATIO : 1.0) / GIB : 0; }
 static double need_gb(const MemPlan *m) { return (m->preload ? m->W : 0) + (m->eng ? m->E : 0) + (m->gpu_on ? m->copy : 0) + kv_gb(m) + m->batch_min; }
@@ -841,7 +1229,7 @@ static void plan_from_view(const Hardware *h, const ModelFileInfo *fi0, const Mo
             if (!file_size_utf8(dm)) dm[0] = 0;
         }
         if (dm[0]) add(p, "draft_model", dm, 1, "DFlash2 drafts several words per step (this GPU has the speed to check them)");
-        else note(p, "DFlash2 draft model (faster writing on this class of GPU): vkllm --pull %s --auto  fetches Qwen4-35B-A3B.dflash2 and sets draft_model", "Topurrra/Qwen4-35B-A3B-VKLM");
+        else note(p, "A DFlash2 sidecar can be selected explicitly after target compatibility and memory are checked; Auto does not fetch it.");
     } else if (!h->forbid_auto_draft && t == TIER_MID && is_q4) add(p, "draft_model", "", 1, "no draft model: on a smaller GPU the MTP draft layer is the better choice");
     if (gpu_failed) addi(p, "draft_gpu_layers", 0, "failed GPU candidate cannot offload a draft model");
     else if (gpu && !igpu) addi(p, "draft_gpu_layers", -1, "a draft model goes in GPU memory when it fits after the model's layers (else it runs on the CPU)");
@@ -871,7 +1259,15 @@ void auto_plan_effective(const Hardware *h, const ModelMeta *meta, const char *m
         plan_fail(p, "no Auto plan: missing validated model metadata or required embedding descriptor");
         return;
     }
-    plan_from_view(h, model_meta_info(meta), meta, model_path, draft_path, in, p);
+    if (in && in->typed) { plan_checked(h,meta,draft_path,in,p); return; }
+    /* Legacy library callers without effective runtime knobs get a conservative
+       advisory CPU plan, not a second feasibility verdict for the managed path. */
+    AutoInputs defaults={0};
+    defaults.context.value=16384; defaults.batch.value=128; defaults.threads=h->cores>0?h->cores:1;
+    if (defaults.threads>256) defaults.threads=256;
+    defaults.slots.value=1; defaults.kv.value=-1;
+    defaults.model.mtp=1; defaults.model.engram_direct=1;
+    plan_checked(h,meta,draft_path,&defaults,p);
 }
 
 void auto_plan_meta(const Hardware *h, const ModelMeta *meta, const char *model_path,
@@ -1085,13 +1481,14 @@ static int cal_write(const char *path,const AutoCalRecord *r) {
     }
     return atomic_write_utf8(path,buf,(size_t)n);
 }
+static int obs_path(char *path, size_t cap, const char *dir);
 int auto_cal_reset(void) {
     char dir[4096],path[4352];int d=history_dir(dir,sizeof dir,0);
     if(d==1)return 0;
     HistoryLock l;if(d || history_lock(dir,&l)) return -1;
     int rc=0;for(int p=0;p<4;++p) if(cal_path(path,sizeof path,dir,(AutoProfile)p)||history_unlink(path))rc=-1;
-    /* No forecast history file exists in v1. Future writers must register their
-       exact filenames here, never recursively remove this or a user directory. */
+    /* Register exact filenames only; never remove the directory or user content. */
+    if (obs_path(path, sizeof path, dir) || history_unlink(path)) rc = -1;
     history_unlock(&l);return rc;
 }
 int auto_cal_threads(const AutoCalRecord *r,AutoProfile p,int cap) {
@@ -1242,4 +1639,251 @@ done:
     if(rc){if(ctrlc_pressed()){rc=130;fputs("calibration cancelled; previous history retained\n",f);}
         else fputs("calibration incomplete, expired or not persisted; previous history retained\n",f);}
     history_unlock(&l);return rc;
+}
+
+/* Aggregate real-session latency. Store only numbers in a strict ASCII grammar.
+   This cache does not feed GPU admission, hardware calibration or runtime tuning. */
+#define OBS_RECORDS 96
+#define OBS_TEXT_MAX 32768
+#define OBS_TTL (UINT64_C(14) * 86400)
+#define OBS_MAX_N UINT64_C(1000000)
+#define OBS_MAX_US UINT64_C(3600000000)
+#define OBS_MAX_UNITS ((uint64_t)INT_MAX)
+static const char obs_leaf[] = "latency-v1.txt";
+
+typedef struct {
+    AutoLatencyStage agg;
+    uint64_t utc;
+    int metric;
+} AutoLatencyRow;
+struct AutoLatencyBook {
+    uint64_t generation;
+    int n;
+    AutoLatencyRow row[OBS_RECORDS];
+};
+const char *auto_latency_metric_name(AutoLatencyMetric m) {
+    static const char *const names[] = {
+        "process_model_load", "fresh_prefill", "warm_prefix_restore", "short_decode",
+        "sustained_decode", "first_model_answer_ready", "first_valid_tool_ready"
+    };
+    return (unsigned)m < OBS_METRICS ? names[m] : "unknown";
+}
+const char *auto_latency_status_name(AutoLatencyStatus s) {
+    static const char *const names[] = {
+        "disabled", "snapshot_available", "no_prior_history", "invalid_or_unsupported_history",
+        "history_inaccessible", "unknown_match_scope", "failed", "cancelled",
+        "not_useful", "unsuitable_partial", "invalid_or_anomalous_timing", "eligible"
+    };
+    return (unsigned)s < sizeof names / sizeof *names ? names[s] : "unknown";
+}
+uint64_t auto_latency_hash(uint64_t key, const void *bytes, size_t n) {
+    uint64_t h = cal_hash(key ? key : UINT64_C(14695981039346656037), bytes, n);
+    return h ? h : UINT64_C(1);
+}
+static int obs_path(char *path, size_t cap, const char *dir) {
+    int n = snprintf(path, cap, "%s/%s", dir, obs_leaf);
+    return n >= 0 && (size_t)n < cap ? 0 : -1;
+}
+static int obs_valid(uint64_t now, uint64_t utc) {
+    return utc && utc <= now && now - utc <= OBS_TTL;
+}
+static int obs_read(const char *path, AutoLatencyBook *b, char *text) {
+    memset(b, 0, sizeof *b);
+    size_t n = 0;
+    int rc = history_read_bytes(path, text, OBS_TEXT_MAX + 1, &n);
+    if (rc) return rc;
+    if (!n || n > OBS_TEXT_MAX || memchr(text, 0, n)) return -2;
+    text[n] = 0;
+    const char *p = text;
+    uint64_t count;
+    if (strncmp(p, "VKOBS1 ", 7)) return -2;
+    p += 7;
+    if (cal_uint(&p, &b->generation, ' ') || !b->generation ||
+        cal_uint(&p, &count, '\n') || count > OBS_RECORDS) return -2;
+    b->n = (int)count;
+    for (int i = 0; i < b->n; ++i) {
+        uint64_t v[11];
+        for (int j = 0; j < 11; ++j)
+            if (cal_uint(&p, v + j, j == 10 ? '\n' : ' ')) return -2;
+        /* key metric utc count sum min max compared positive negative units */
+        if (!v[0] || v[1] >= OBS_METRICS || !v[2] || !v[3] || v[3] > OBS_MAX_N ||
+            !v[5] || v[5] > v[6] || v[6] > OBS_MAX_US ||
+            v[4] < v[3] * v[5] || v[4] > v[3] * v[6] || v[7] > v[3] ||
+            v[8] > v[7] * OBS_MAX_US || v[9] > v[7] * OBS_MAX_US ||
+            v[10] > v[3] * OBS_MAX_UNITS) return -2;
+        for (int j = 0; j < i; ++j)
+            if (b->row[j].metric == (int)v[1] && b->row[j].agg.key == v[0]) return -2;
+        b->row[i] = (AutoLatencyRow){
+            {v[0], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], 0}, v[2], (int)v[1]
+        };
+    }
+    return *p ? -2 : 0;
+}
+static int obs_write(const char *path, const AutoLatencyBook *b, char *text);
+static uint64_t obs_generation(const AutoLatencyBook *b, time_t now) {
+    /* Epoch only, not a persisted process address, model identity or user string. */
+    const uint64_t data[] = {(uint64_t)now, history_build_stamp(), (uintptr_t)b};
+    double tick = now_sec();
+    return auto_latency_hash(auto_latency_hash(0, data, sizeof data), &tick, sizeof tick);
+}
+AutoLatencyBook *auto_latency_begin(AutoLatencyTurn *t) {
+    memset(t, 0, sizeof *t);
+    t->lookup = OBS_NO_ACCESS;
+    char dir[4096], path[4352];
+    int d = history_dir(dir, sizeof dir, 0);
+    if (d < 0) return NULL;
+    AutoLatencyBook *b = malloc(sizeof *b);
+    char *text = malloc(OBS_TEXT_MAX + 1);
+    int r = !b || !text ? -1 : d == 1 ? 1 : obs_path(path, sizeof path, dir) ? -1 : obs_read(path, b, text);
+    if (r == 1) {
+        /* Initialize an EMPTY epoch before a live timed sample, so a reset
+           during its lifetime defeats even a never-before-recorded run. */
+        HistoryLock lock;
+        r = -1;
+        if (!history_dir(dir, sizeof dir, 1) && !obs_path(path, sizeof path, dir) && !history_lock(dir, &lock)) {
+            r = obs_read(path, b, text);
+            if (r == 1) {
+                time_t now = time(NULL);
+                if (now > 0) {
+                    b->generation = obs_generation(b, now);
+                    r = obs_write(path, b, text);
+                } else r = -1;
+            }
+            history_unlock(&lock);
+        }
+    }
+    free(text);
+    if (r) {
+        free(b);
+        t->lookup = r == 1 ? OBS_NO_HISTORY : r == -2 ? OBS_BAD_HISTORY : OBS_NO_ACCESS;
+        return NULL;
+    }
+    time_t now = time(NULL);
+    if (now <= 0) { free(b); return NULL; }
+    int n = 0;
+    for (int i = 0; i < b->n; ++i)
+        if (obs_valid((uint64_t)now, b->row[i].utc)) b->row[n++] = b->row[i];
+    b->n = n;
+    t->generation = b->generation;
+    t->lookup = n ? OBS_READY : OBS_NO_HISTORY;
+    return b;
+}
+void auto_latency_release(AutoLatencyBook *b) { free(b); }
+void auto_latency_prior(AutoLatencyTurn *t, const AutoLatencyBook *b, AutoLatencyMetric m, uint64_t scope) {
+    if ((unsigned)m >= OBS_METRICS) return;
+    AutoLatencyStage *s = &t->stage[m];
+    memset(s, 0, sizeof *s);
+    if (!scope) return;
+    s->key = scope;
+    if (!b) return;
+    for (int i = 0; i < b->n; ++i) {
+        const AutoLatencyRow *r = &b->row[i];
+        if (r->metric == (int)m && r->agg.key == scope) { *s = r->agg; return; }
+    }
+}
+int auto_latency_sample(AutoLatencyTurn *t, AutoLatencyMetric m, double seconds, int units) {
+    if ((unsigned)m >= OBS_METRICS || units < 0 || !isfinite(seconds) ||
+        seconds <= 0 || seconds > OBS_MAX_US / 1e6) return 0;
+    AutoLatencyStage *s = &t->stage[m];
+    if (!s->key) return 0;
+    uint64_t us = (uint64_t)(seconds * 1e6 + 0.5);
+    if (!us) return 0;
+    /* Conservative anomaly filter against repeated matched samples. Retain the
+       whole-turn boundary: never make an outlier look fast by removing only its
+       rejected decode work. Short and sustained rates have separate windows. */
+    if (s->n >= 4) {
+        uint64_t mean = s->sum_us / s->n;
+        if (us * 16 < mean || us > mean * 16) return -1;
+    }
+    s->observed_us = us;
+    return 1;
+}
+static int obs_write(const char *path, const AutoLatencyBook *b, char *text) {
+    int n = snprintf(text, OBS_TEXT_MAX + 1, "VKOBS1 %" PRIu64 " %d\n", b->generation, b->n);
+    if (n <= 0 || n > OBS_TEXT_MAX) return -1;
+    for (int i = 0; i < b->n; ++i) {
+        const AutoLatencyRow *r = b->row + i;
+        const AutoLatencyStage *a = &r->agg;
+        int k = snprintf(text + n, (size_t)OBS_TEXT_MAX + 1 - (size_t)n,
+                         "%" PRIu64 " %d %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
+                         " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
+                         a->key, r->metric, r->utc, a->n, a->sum_us, a->min_us, a->max_us,
+                         a->compared, a->error_hi_us, a->error_lo_us, a->units);
+        if (k <= 0 || k > OBS_TEXT_MAX - n) return -1;
+        n += k;
+    }
+    return atomic_write_utf8(path, text, (size_t)n);
+}
+int auto_latency_commit(const AutoLatencyTurn *t) {
+    if (t->outcome != OBS_ELIGIBLE || !t->generation || t->power != history_power() ||
+        (t->lookup != OBS_READY && t->lookup != OBS_NO_HISTORY)) return 1;
+    int have = 0;
+    for (int i = 0; i < OBS_METRICS; ++i) have |= t->stage[i].observed_us != 0;
+    if (!have) return 1;
+    char dir[4096], path[4352];
+    int d = history_dir(dir, sizeof dir, 0);
+    if (d || obs_path(path, sizeof path, dir)) return d == 1 ? 1 : -1;
+    AutoLatencyBook *b = malloc(sizeof *b);
+    char *text = malloc(OBS_TEXT_MAX + 1);
+    int rc = -1;
+    if (!b || !text) goto done;
+    HistoryLock lock;
+    if (history_lock(dir, &lock)) { rc = 1; goto done; }
+    rc = obs_read(path, b, text);
+    if (rc < 0) { rc = -1; goto unlock; }  /* preserve malformed, unknown schemas and IO failures */
+    if (!b->generation || t->generation != b->generation) { rc = 1; goto unlock; }
+    time_t now = time(NULL);      /* after lock/read: never prune a concurrent newer write */
+    if (now <= 0) { rc = -1; goto unlock; }
+    int n = 0;
+    for (int i = 0; i < b->n; ++i) {
+        if (b->row[i].utc > (uint64_t)now) { rc = 1; goto unlock; } /* clock moved backwards */
+        if (obs_valid((uint64_t)now, b->row[i].utc)) b->row[n++] = b->row[i];
+    }
+    b->n = n;
+    for (int i = 0; i < OBS_METRICS; ++i) {
+        const AutoLatencyStage *x = &t->stage[i];
+        if (!x->key || !x->observed_us) continue;
+        int j, old = -1;
+        for (j = 0; j < b->n; ++j) {
+            const AutoLatencyRow *r = b->row + j;
+            if (r->metric == i && r->agg.key == x->key) break;
+            const AutoLatencyStage *incoming = &t->stage[r->metric];
+            if (incoming->key == r->agg.key && incoming->observed_us) continue;
+            if (old < 0 || r->utc < b->row[old].utc) old = j;
+        }
+        if (j == b->n) {
+            j = b->n < OBS_RECORDS ? b->n++ : old;
+            if (j < 0) { rc = 1; goto unlock; }
+            b->row[j] = (AutoLatencyRow){0};
+        }
+        AutoLatencyRow *row = &b->row[j];
+        AutoLatencyStage *a = &row->agg;
+        if (a->n >= OBS_MAX_N) memset(a, 0, sizeof *a);
+        uint64_t us = x->observed_us;
+        row->metric = i;
+        row->utc = (uint64_t)now;
+        a->key = x->key;
+        a->sum_us += us;
+        if (!a->n || us < a->min_us) a->min_us = us;
+        if (us > a->max_us) a->max_us = us;
+        ++a->n;
+        int units = i == OBS_FRESH ? t->processed : i == OBS_RESTORE ? t->restored :
+                    i == OBS_SHORT_DECODE || i == OBS_SUSTAINED_DECODE ? t->committed : 0;
+        if (units > 0) a->units += (uint64_t)units;
+        /* Score the exact pre-observation prior, not the value after this write
+           or a later concurrent sample. One or two runs do not establish bias. */
+        if (x->n >= 3) {
+            uint64_t predicted = x->sum_us / x->n;
+            ++a->compared;
+            if (us >= predicted) a->error_hi_us += us - predicted;
+            else a->error_lo_us += predicted - us;
+        }
+    }
+    rc = obs_write(path, b, text);
+unlock:
+    history_unlock(&lock);
+done:
+    free(text);
+    free(b);
+    return rc;
 }

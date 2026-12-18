@@ -14,8 +14,10 @@ else
 endif
 CFLAGS ?= -O3 $(CPUFLAGS) -std=c11 -Wall -Wno-unused-function
 CFLAGS += -Isrc -Isrc/third_party
+ifneq ($(OS),Windows_NT)
 ifeq ($(shell uname -s),Darwin)
   GPU = 0
+endif
 endif
 
 SRC = src/main.c src/model.c src/model_meta.c src/forecast.c src/forecast_model.c src/kernels.c src/kernels_x86.c src/kernels_arm.c src/tokenizer.c \

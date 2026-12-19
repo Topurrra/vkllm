@@ -3,6 +3,9 @@
 #                   without one the program simply runs on the CPU)
 #   make GPU=0      CPU only
 #   make shaders    rebuild src/gpu_shaders.h after editing src/shaders (needs glslangValidator)
+ifeq ($(OS)-$(origin CC),Windows_NT-default)
+  CC = gcc
+endif
 CC ?= gcc
 GPU ?= 1
 ARCH := $(shell $(CC) -dumpmachine)
@@ -11,6 +14,13 @@ ifneq (,$(filter aarch64% arm64%,$(ARCH)))
   CPUFLAGS ?= -march=armv8.2-a+dotprod
 else
   CPUFLAGS ?= -mavx2 -mfma -mf16c
+  # Win64 guarantees only 16-byte stack alignment. MinGW GCC can emit
+  # aligned YMM stores to those slots. Keep explicit AVX2 kernels enabled.
+  ifneq (,$(findstring mingw,$(ARCH)))
+    ifneq (,$(findstring -mmove-max=,$(shell $(CC) -Q --help=target)))
+      override CPUFLAGS += -mprefer-vector-width=128 -mmove-max=128
+    endif
+  endif
 endif
 CFLAGS ?= -O3 $(CPUFLAGS) -std=c11 -Wall -Wno-unused-function
 CFLAGS += -Isrc -Isrc/third_party

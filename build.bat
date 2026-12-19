@@ -42,15 +42,21 @@ if %errorlevel%==0 (
     goto done
 )
 where gcc >nul 2>nul
-if %errorlevel%==0 (
-    echo Building with GCC...
-    if %ARM%==1 (
-        gcc -O3 -march=armv8.2-a+dotprod -std=c11 -static -Isrc -Isrc\third_party -o %OUT% %SRC% -lws2_32 -ladvapi32 %MI_GCC%
-    ) else (
-        gcc -O3 -mavx2 -mfma -mf16c -std=c11 -static -Isrc -Isrc\third_party -o %OUT% %SRC% -lws2_32 -ladvapi32 %MI_GCC%
-    )
-    goto done
+if errorlevel 1 goto no_gcc
+rem Avoid aligned YMM stack stores on Win64 while retaining AVX2 intrinsics.
+set "WIN_MOVES="
+if %ARM%==0 (
+    echo int x; | gcc -mprefer-vector-width=128 -mmove-max=128 -Werror -x c -fsyntax-only - >nul 2>&1
+    if not errorlevel 1 set "WIN_MOVES=-mprefer-vector-width=128 -mmove-max=128"
 )
+echo Building with GCC...
+if %ARM%==1 (
+    gcc -O3 -march=armv8.2-a+dotprod -std=c11 -static -Isrc -Isrc\third_party -o %OUT% %SRC% -lws2_32 -ladvapi32 %MI_GCC%
+) else (
+    gcc -O3 -mavx2 -mfma -mf16c %WIN_MOVES% -std=c11 -static -Isrc -Isrc\third_party -o %OUT% %SRC% -lws2_32 -ladvapi32 %MI_GCC%
+)
+goto done
+:no_gcc
 echo.
 echo No C compiler found. Either:
 echo   - use the ready-made bin\vkllm.exe (or bin\vkllm-arm64.exe on a Snapdragon laptop), or

@@ -98,6 +98,10 @@ Use the same checkpoint and tokenizer, prompt, context, seed, output limit and s
 | 7 | Speech, translation and multimodal maturity | Compare original models, long audio, streaming, quality and commercial licensing. |
 | 8 | Production deployment | Close sustained load, privacy, packaging and recovery gates for each deployment. |
 
+## Deferred harness integration
+
+The [optional host and Raikiri integration plan](HARNESS_ARCHITECTURE.md#deferred-integration-plan) reuses the separate harness already in development. Revisit it when host integration is scheduled. It does not change the eight priorities above or block Phase 1. The initial scope is one read-only documentation lookup with verifiable citations.
+
 ## Reusing upstream work
 
 Prefer a proven, compatible implementation when it fits the shared operation contract and the evidence supports it. A C port can still be an adaptation. Before importing or translating code record the upstream URL, exact revision, source files, copyright holders, file-specific terms, bundled dependencies and local changes. Check model and data terms independently.

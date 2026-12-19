@@ -66,6 +66,10 @@ The 4B loopback server uses CPU on the laptop and Auto on the PC. It records aut
 
 Use `-Quick` for one 32-token timed run per route, `-Include35B` to request the larger model explicitly, `-CpuOnly` to avoid Vulkan or `-SkipServer` to isolate CLI work. Keep partial reports on failure. The launcher compares current CPU and Auto. Prior-build comparisons, other families, cancellation, disconnects and induced faults still need separate evidence.
 
+Use `-ServerOnly` to repeat just the 4B HTTP comparison. The first three requests change the system prompt A/B/A to check isolation. The ordinary server keeps one system checkpoint. Switching to B replaces A, and a hybrid recurrent model cannot rewind an end-of-conversation slot to recover the earlier system state. Zero cached tokens on these three requests is expected on Qwen3.5. The fourth request keeps A's system prompt and changes the question. Look for a positive cached count below the total with caching enabled, zero with it disabled and the same nonempty answer. Queue settings also differ across runs, so compare these single requests before the overlap exercise.
+
+Laptop Qwen3.5 4B CPU observation (e06160a, December 20, 2026): the fourth request reused 30 of 51 prompt tokens versus zero with caching disabled. Prefill took 0.708 s versus 1.519 s in one pair. All four answers matched across modes. This covers consecutive shared system prefixes only.
+
 ### Owner control on Windows
 
 Check a safe upload refusal with an Auto-selected positive layer count against the same explicitly pinned count. Only the optional plan can fall back to CPU. Failed device work or uncertain completion must abort. File-only diagnostics should still work with an unrelated GPU head setting in the INI.

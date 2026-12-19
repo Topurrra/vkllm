@@ -6,10 +6,12 @@ param(
     [Parameter(Mandatory)][string]$Model4,
     [string]$Model35, [string]$BuildDir, [string]$BuildRevision = 'unspecified',
     [string]$OutputDir = [Environment]::GetFolderPath('DesktopDirectory'),
-    [switch]$Quick, [switch]$Include35B, [switch]$SkipServer, [switch]$CpuOnly,
+    [switch]$Quick, [switch]$Include35B, [switch]$SkipServer, [switch]$CpuOnly, [switch]$ServerOnly,
     [ValidateRange(60,7200)][int]$TimeoutSeconds = 600
 )
 $ErrorActionPreference = 'Stop'
+if ($ServerOnly -and ($SkipServer -or $Include35B)) { throw 'ServerOnly requires the 4B server and excludes Include35B.' }
+$turns = @('A','B','A-again','A-new-question')
 $repo = Split-Path -Parent $PSScriptRoot
 if (!$BuildDir) {
     $BuildDir = if ($Machine -eq 'PC') { Join-Path $repo 'bench\phase1' } else { Join-Path $repo 'build\u56' }
@@ -249,11 +251,13 @@ function Invoke-LocalService([int]$Queue,[string]$Cache,[string]$File,[string[]]
         $bad = Send-LocalRequest $client 'v1/chat/completions' '{}'
         Add-Observation "$label health=200 anonymous=$($anon.Status) missing_messages=$($bad.Status) (expected 401 and 400)"
         $answers = @{}
-        foreach ($turn in @('A','B','A-again')) {
+        # A/B/A checks isolation. Only the last pair deliberately shares the current system checkpoint.
+        foreach ($turn in $turns) {
             $topic = if ($turn -eq 'B') { 'orange' } else { 'violet' }
+            $question = if ($turn -eq 'A-new-question') { 'Name the assigned private color in one word.' } else { 'Which private color did I assign? Answer with only the color.' }
             $msg = @(
                 @{ role='system'; content="Your private color for this conversation is $topic. Answer all questions directly and briefly in English. Remember the color throughout this conversation." },
-                @{ role='user'; content='Which private color did I assign? Answer with only the color.' }
+                @{ role='user'; content=$question }
             )
             $body = @{ model=$info.model; messages=$msg; temperature=0; max_tokens=16; seed=42; stream=$false } | ConvertTo-Json -Depth 6 -Compress
             Write-ProgressLine "$label conversation $turn"
@@ -263,7 +267,16 @@ function Invoke-LocalService([int]$Queue,[string]$Cache,[string]$File,[string[]]
             $answer = [string]$json.choices[0].message.content
             $answers[$turn] = $answer
             $match = if ($answer.Trim().TrimEnd('.') -eq $topic) { 'yes' } else { 'review' }
-            Add-Observation "$label $turn requested=$topic answer_matches=$match cached_tokens=$($json.usage.prompt_tokens_details.cached_tokens) queue_s=$($json.timings.queue_s)"
+            $hits = $json.usage.prompt_tokens_details.cached_tokens
+            $total = $json.usage.prompt_tokens
+            Add-Observation "$label $turn requested=$topic answer_matches=$match cached_tokens=$hits prompt_tokens=$total queue_s=$($json.timings.queue_s)"
+            if ($turn -eq 'A-new-question') {
+                $reuse = if ($null -eq $hits -or $null -eq $total) { 'unknown' }
+                    elseif ($Cache -eq 'off' -and $hits -eq 0) { 'disabled' }
+                    elseif ($Cache -eq 'on' -and $hits -gt 0 -and $hits -lt $total) { 'observed' }
+                    else { 'REVIEW' }
+                Add-Observation "$label shared system prefix reuse=$reuse cached=$hits total=$total prefill_s=$($json.timings.prefill_s)"
+            }
         }
         $same = $answers.A -ceq $answers['A-again'] -and ![string]::IsNullOrWhiteSpace($answers.A)
         Add-Observation "$label repeated A identical and nonempty=$same"
@@ -321,7 +334,8 @@ try {
         Write-Record "Executable SHA256 $((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash) $file"
     }
     $Model4=(Get-Item -LiteralPath $Model4).FullName
-    Invoke-Comparison '4B' $Model4
+    if (!$ServerOnly) { Invoke-Comparison '4B' $Model4 }
+    else { Write-Record "Server only. Model SHA256 $((Get-FileHash -LiteralPath $Model4 -Algorithm SHA256).Hash) $Model4" }
     if (!$SkipServer) {
         Add-Type -AssemblyName System.Net.Http
         $serverExe = $cpu
@@ -329,12 +343,12 @@ try {
         if (!$CpuOnly -and $Machine -eq 'PC') { $serverExe=$vk; $route=@('--auto','--auto-explain') }
         $cold=Invoke-LocalService 0 'off' $serverExe $route
         $cached=Invoke-LocalService 2 'on' $serverExe $route
-        foreach ($turn in @('A','B','A-again')) {
+        foreach ($turn in $turns) {
             $same = $cold[$turn] -ceq $cached[$turn] -and ![string]::IsNullOrWhiteSpace($cold[$turn])
             Add-Observation "HTTP $turn fresh vs cache-enabled identical and nonempty=$same"
         }
     } else { Add-Observation 'HTTP checks skipped by request.' }
-    if ($Include35B -or ($Machine -eq 'PC' -and !$Quick)) {
+    if (!$ServerOnly -and ($Include35B -or ($Machine -eq 'PC' -and !$Quick))) {
         if (!$Model35 -or !(Test-Path -LiteralPath $Model35 -PathType Leaf)) {
             Add-Observation '35B skipped: no configured local file.'
         } else {

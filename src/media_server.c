@@ -163,6 +163,11 @@ static int render(VideoResponse *v,const FHMediaRequest *r) {
     const char *argv[112]={media_worker_exe_path(w),"--animate","--worker","--portrait",portrait,
                            "--audio",audio,"--video",avi};
     int n=9;
+    if (sys_memory_reporting()) {
+        memmove(argv+2,argv+1,(size_t)(n-1)*sizeof *argv);
+        argv[1]="--memory-report";
+        ++n;
+    }
     if (v->streaming) argv[n++]="--segments";
     for (int i=0;i<cfg->count;i++) argv[n++]=cfg->forward[i];
     argv[n]=NULL;
@@ -191,6 +196,7 @@ static void video_request(void *state,HttpExchange *x,const char *path,const cha
     }
     VideoResponse v={.server=r,.x=x,.streaming=!strcmp(path,"/v1/animate/stream"),.expected=request.frames};
     int status=render(&v,&request);
+    sys_memory_report("video-controller","turn-end");
     if (media_worker_clear_files(r->worker)) fputs("media: cleanup pending worker retirement\n",stderr);
     if (status && !http_started(x)) {
         if (http_cancelled(x)) status=499;

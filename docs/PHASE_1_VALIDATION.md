@@ -1,0 +1,50 @@
+# Phase 1.7 — support and validation matrix
+
+Use this alongside [supported packages and variants](../SUPPORTED_MODELS.md), [the engineering plan](ENGINEERING_PLAN.md) and [the nine acceptance gates](../AGENTS.md#definition-of-done). Each row describes the currently implemented route. **Implemented / unverified** applies to the Phase 1 changes in every row until the owner records a matched run. A partial GPU path leaves other operations on CPU. A dash means the route has no native implementation for that backend. An unsupported mode should be rejected before inference.
+
+## Runtime inventory
+
+| Model or package | CPU and integration | Vulkan coverage in source | Correctness and recovery comparison still required |
+|---|---|---|---|
+| Qwen3.5 / 3.6 dense and MoE | Native chat, CLI and HTTP. Vision and drafts depend on package | Eligible layers, head, expert cache and prompt-only placement | Same tokenizer, greedy tokens, recurrent state, fresh vs restored history and image positions. Check MTP and DFlash separately |
+| Qwen4 35B A3B | Native chat with routed experts and Engram | Dense layers, eligible experts and head | Compare visible output, routing, topic shifts and cache churn while holding head placement fixed |
+| MiniCPM5 15B MoE | Native text, ungated shared expert | Dense layers and eligible expert cache | Verify router bias, shared expert and fallback after eviction |
+| Inkling-2-Mini | Converted IQ4_NL, repeated layers | Dense layers and hot experts, grouped prompt routes | Verify each visit and position. No generic snapshot restore |
+| Llama and Mistral style including MiniCPM5 1B/2B | Native text and supported templates | Eligible layers and prompt kernels | Compare joint tokenization, sliding windows, replay after malformed history, ordinary and scoped slots |
+| Gemma 4 text | Native text, shared KV on eligible variants | Eligible layers with shared-cache grouping | Compare local and global attention, shared KV, reset and partial offload. No multimodal claim |
+| JEV | Decision JSON, CLI and HTTP | Eligible single-pass model work | Compare label, scores, invalid state handling, cancellation and next decision |
+| Dense pilot v3 | Restricted manual CPU text | — | Verify accepted quant layouts and rejection of unsupported combinations |
+| Llama-3 and dense Qwen3 direct GGUF | Raw CPU subset only | — | Compare exact IDs with original tokenizer, quant blocks and unsupported directory rejection |
+| Sabi-Noema LoopRes v6 | Pinned LR01 raw CPU route | — | Both passes, nine mixtures, finite router projections, interruption. Reset only |
+| Lightning v4 | CPU graph, chat and HTTP | Optional packed or expanded output projection only | Verify later rows and output against CPU. Further family work deferred to Phase 3. SoloSpec inspection does not enable generation |
+| DiffusionGemma v4 | Single user turn, fixed sampler, CLI and HTTP | — | Match seed, canvas, end conditions and independent reset after cancellation |
+| FlashHead Lite / Pro v5 | Portrait and WAV, CLI and video HTTP | Eligible projections and optional fused video operations | Validate Lite/LTX and Pro/Wan separately at same seed, decoded frames, audio sync and worker restart |
+| FastConformer AS01 / AS02 | Georgian RNN-T, CLI and HTTP | Eligible projections | Compare transcript and framing per checkpoint, preprocessor boundaries, cancellation and next utterance |
+| GigaAM GA01 | Formatted head, explicit ka/en/ru, one span | Eligible projections | Match each language and 30-second boundary, cancellation and clean retry |
+| OmniVoice OV01 | Pinned Georgian synthesis to mono WAV | Eligible projections | Compare conditioning, seed, codec, sample rate, duration, playback and cancellation |
+| Sherpa English/Russian ASR | External CPU library and pinned assets | — | Compare independent partial and final calls. Missing library must fail cleanly |
+
+Historical runs are narrower than these rows. The [RTX 4060 accounting record](VULKAN_ACCOUNTING.md) covers specific Qwen allocations and the earlier expanded Lightning head. It does not validate packed scoring. The [UHD 620 Lite baseline](FLASHHEAD.md#owner-baseline-on-intel-uhd-620) predates current video changes. Older successful runs do not establish current parity or speed.
+
+## Evidence by platform
+
+| Build or device | Evidence available | Open work |
+|---|---|---|
+| Windows x64 CPU-only | Production build, reference and fallback paths in source | Run matched 4B control, then compare other families with original implementations |
+| Windows x64 Vulkan | Production build, optional dispatch | Record actual device, driver, operation coverage, transfers, admission failures and output |
+| Intel integrated GPU | Historical Lite run | Check the shared physical pool, CPU fallback and memory pressure. Include failed probes |
+| NVIDIA discrete GPU | Historical RTX 4060 owner records above | PC agent owns per-operation, heap and recovery evidence. Owner runs the comparisons |
+| AMD integrated and discrete Vulkan | No current owner evidence | Repeat independently, including queue and staging limits |
+| Linux x64, ARM64 and macOS | No new build or runtime evidence for this change | Check build, supported instruction dispatch, OS memory fields, mapping lifetime and atomic file replacement separately |
+| CUDA, ROCm, Metal and NPU native paths | Unsupported here | Deferred to backend work. Vendor Vulkan support does not imply a native backend |
+
+## Owner evidence sequence
+
+1. **1.1–1.2** Identify the exact file and revision. Compare package identification with the full loader, conversion metadata and invalid-option rejection. Include explicit zero and off values. No implicit downloads or configuration writes.
+2. **1.3** Compare CPU reference outputs first, then each accelerated operation. Record shape, data type, tolerances, maximum error, finite outputs, sampled rows versus full comparisons and dispatch counts. Exercise cancellation mid-operation, missing weights and unsupported shapes. [Operation contract](PROJECTION_CONTRACT.md).
+3. **1.4** Use the [memory reporting commands](MEMORY_REPORT.md). Record OS process peak, retained requests, placement, mapping extent, workspace and device reservations separately. Compare matched inputs with reporting off and on. Record cold and warm runs independently. A dry run cannot measure a peak.
+4. **1.5** Alternate two unrelated histories with identical answer text, change template or API and compare with cold generation. Repeat with scoped, unscoped and disabled caches. Inject corrupt, short and failed disk writes, allocation failure, cancellation during capture, truncated history and reset. A prior valid cache must survive failed replacement. [Session contract](SESSION_LIFECYCLE.md).
+5. **1.6** Exercise fixed and chunked bodies, stalled reads and sends, client reset, half-close, full queue, cancellation during prefill, generation and speech, then a fresh request. Verify no stale answer, engine lease or pending worker remains. [Service limits](SERVICE_RECOVERY.md).
+6. **1.7** Record each result against its specific row, revision and device. Update the support page only to the tested scope. Keep unsupported or unmeasured cells explicit. A successful compile alone never promotes a row.
+
+For each owner result record date, Git SHA, executable/build flags, OS, CPU and RAM, GPU/driver, model digest, tokenizer, precision, exact command with private values removed, reference, tolerances, settings, output comparison, cold/warm repetitions, peak bytes, failure and recovery outcome, and unresolved gaps. Keep raw prompts, API keys, private models and logs outside Git. Compare speed only after matching quality and placement.

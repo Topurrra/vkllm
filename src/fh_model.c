@@ -226,7 +226,9 @@ static int multiply(FH *f, Projection m, const float *b, int immutable) {
         }
     }
     if (!done) {
-        projection_cpu(&m,&interrupted);
+        ProjectionStatus status=projection_cpu(&m,&interrupted);
+        if (status!=PROJECTION_OK)
+            return fh_fail(f,status==PROJECTION_CANCELLED?"render interrupted":"invalid CPU projection");
         f->cpu_calls++;
     }
     if (interrupted) return fh_fail(f,"render interrupted");
@@ -513,6 +515,12 @@ static int render_request(FH *f, const char *portrait, const char *audio, const 
     f->gpu_calls=f->cpu_calls=0;
     fh_progress_reset(f);
     int rc=fh_render(f,portrait,audio,video,seed);
+    if (sys_memory_reporting())
+        fprintf(stderr,"MEMORY_VIDEO units=bytes mapped=%llu workspace_estimate=%llu"
+                " tracked_tensor_peak=%llu tracked_tensor_live=%llu\n",
+                (unsigned long long)f->map.size,(unsigned long long)f->workspace_estimate,
+                (unsigned long long)f->work.peak,(unsigned long long)f->work.live);
+    sys_memory_report("video","turn-end");
     fprintf(stderr,"FlashHead: %u Vulkan projections, %u CPU projections\n",f->gpu_calls,f->cpu_calls);
     fh_report_ops(f);
     fprintf(stderr,"FlashHead: peak tracked tensor bytes %llu, retained %llu (mapping separate)\n",
@@ -729,6 +737,7 @@ int fh_cli(int argc, char **argv) {
     if (!f.gpu) f.flags &= ~GPU_OP_ALL;
     kernels_init();
     pool_init(f.threads);
+    sys_memory_report("video","load");
     if (diagnostics) { rc=report_device(&f,replies); goto done; }
     fprintf(stderr,"FlashHead %s: %s, %d CPU threads, %s weights\n",f.graph->name,
             f.gpu ? gpu_name(f.gpu) : "CPU",pool_size(),f.map.base[20] ? "mixed F16" : "F32");

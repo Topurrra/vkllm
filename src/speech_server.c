@@ -115,6 +115,7 @@ static void synthesis_request(void *state,HttpExchange *x,const char *path,const
     sg_begin(s->graph,&s->gpu,s->allow_fallback,cancel_speech,x,err,sizeof err);
     speech_synthesis_http(s->graph,x,s->seed,body,n);
     if (sg_end(s->graph) && *err) fprintf(stderr,"speech: %s\n",err);
+    sys_memory_report("speech","turn-end");
 }
 
 /* AI-Guide orders script labels by frequency for formatted transcripts.
@@ -148,7 +149,7 @@ static int add_span(cJSON *o,const char *text,int count,const char *hint) {
            cJSON_AddStringToObject(span,"text",text) && cJSON_AddStringToObject(span,"language",primary) ? 0 : -1;
 }
 
-static int recognize(Speech *s,const void *audio,size_t n,int partial,int wav,char **json,char *err,int cap,HttpExchange *x) {
+static int recognize_impl(Speech *s,const void *audio,size_t n,int partial,int wav,char **json,char *err,int cap,HttpExchange *x) {
     char *text=NULL;
     *json=NULL;
     /* Avoid doing even bounded PCM conversion for an exchange which has
@@ -214,6 +215,11 @@ static int recognize(Speech *s,const void *audio,size_t n,int partial,int wav,ch
     free(text);
     if (!*json) { snprintf(err,cap,"could not serialize transcript"); return 500; }
     return 0;
+}
+static int recognize(Speech *s,const void *audio,size_t n,int partial,int wav,char **json,char *err,int cap,HttpExchange *x) {
+    int status=recognize_impl(s,audio,n,partial,wav,json,err,cap,x);
+    sys_memory_report("speech","turn-end");
+    return status;
 }
 static void speech_request(void *state,HttpExchange *x,const char *path,const char *type,const char *body,size_t n) {
     Speech *s=state;
@@ -332,6 +338,7 @@ int speech_cli(int argc,char **argv) {
     }
     fprintf(stderr,"speech: %s (%s), %s, load %.3f s\n",s.model,language,
             s.gpu ? gpu_name(s.gpu) : "CPU",now_sec()-start);
+    sys_memory_report("speech","load");
     size_t limit=tts ? 65536u : s.full_context ? 12000000u : serve ? 3900000u : 7800000u;
     if (serve) {
         HttpService api={"speech",host,getenv("VKLLM_SPEECH_TOKEN"),port,limit,&s,NULL,
@@ -348,6 +355,7 @@ int speech_cli(int argc,char **argv) {
             else rc=0;
         }
         free(wav);
+        sys_memory_report("speech","turn-end");
     } else {
         MappedFile f;
         if (map_file(audio,&f)) { snprintf(err,sizeof err,"cannot open audio"); goto done; }

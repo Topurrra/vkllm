@@ -7,8 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <inttypes.h>
 #ifdef _WIN32
 #include <wctype.h>
+#include <io.h>
+#include <fcntl.h>
 #else
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -71,6 +74,68 @@ static void at_store(atomic_t *p, int v) { __atomic_store_n(p, v, __ATOMIC_SEQ_C
 #endif
 
 /* ------------------------------------------------------------------ files */
+/* Counts successful map_file views, including distinct views of the same
+   file. OS resident bytes and allocation requests are different quantities. */
+static int report_enabled, view_invalid;
+static uint64_t view_live, view_peak;
+#ifdef _WIN32
+static SRWLOCK view_lock=SRWLOCK_INIT;
+#define VIEW_ENTER() AcquireSRWLockExclusive(&view_lock)
+#define VIEW_LEAVE() ReleaseSRWLockExclusive(&view_lock)
+#else
+static pthread_mutex_t view_lock=PTHREAD_MUTEX_INITIALIZER;
+#define VIEW_ENTER() pthread_mutex_lock(&view_lock)
+#define VIEW_LEAVE() pthread_mutex_unlock(&view_lock)
+#endif
+static void report_view(uint64_t bytes,int add,int ok) {
+    if (!report_enabled) return;
+    VIEW_ENTER();
+    if (!ok || (add ? bytes>UINT64_MAX-view_live : bytes>view_live)) view_invalid=1;
+    else if (!view_invalid) {
+        view_live=add ? view_live+bytes : view_live-bytes;
+        if (view_live>view_peak) view_peak=view_live;
+    }
+    VIEW_LEAVE();
+}
+static const char *report_value(char *buf,int valid,uint64_t value) {
+    if (!valid) return "unknown";
+    snprintf(buf,24,"%" PRIu64,value);
+    return buf;
+}
+int sys_memory_reporting(void) { return report_enabled; }
+void sys_memory_report(const char *route,const char *boundary) {
+    if (!report_enabled) return;
+    SysMemorySnapshot m;
+    sys_memory_snapshot(&m);
+    VIEW_ENTER();
+    uint64_t live=view_live, peak=view_peak;
+    int valid=!view_invalid;
+    VIEW_LEAVE();
+#ifdef _WIN32
+    unsigned long pid=(unsigned long)GetCurrentProcessId();
+#else
+    unsigned long pid=(unsigned long)getpid();
+#endif
+    char b[9][24];
+    fprintf(stderr,"MEMORY_PROCESS pid=%lu route=%s boundary=%s units=bytes"
+            " mapped_views=%s mapped_views_peak=%s rss=%s rss_os_peak=%s private_commit=%s"
+            " commit_room=%s host_available=%s host_free=%s host_total=%s\n",
+            pid,route,boundary,report_value(b[0],valid,live),report_value(b[1],valid,peak),
+            report_value(b[2],m.valid&SYS_MEM_RSS_CURRENT,m.rss_current_bytes),
+            report_value(b[3],m.valid&SYS_MEM_RSS_PEAK,m.rss_peak_bytes),
+            report_value(b[4],m.valid&SYS_MEM_PRIVATE_COMMIT,m.private_commit_bytes),
+            report_value(b[5],m.valid&SYS_MEM_COMMIT_ROOM,m.commit_room_bytes),
+            report_value(b[6],m.valid&SYS_MEM_HOST_AVAILABLE,m.host_available_bytes),
+            report_value(b[7],m.valid&SYS_MEM_HOST_FREE,m.host_free_bytes),
+            report_value(b[8],m.valid&SYS_MEM_HOST_TOTAL,m.host_total_bytes));
+}
+static void report_exit(void) { sys_memory_report("process","exit"); }
+void sys_memory_report_enable(void) {
+    if (report_enabled) return;
+    report_enabled=1;
+    sys_memory_report("process","start");
+    atexit(report_exit);
+}
 #ifdef _WIN32
 static wchar_t *widen(const char *s) {
     int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
@@ -86,17 +151,18 @@ int map_file(const char *path, MappedFile *mf) {
     free(w);
     if (h == INVALID_HANDLE_VALUE) return -1;
     LARGE_INTEGER sz;
-    GetFileSizeEx(h, &sz);
+    if (!GetFileSizeEx(h,&sz) || sz.QuadPart<=0) { CloseHandle(h); return -1; }
     HANDLE m = CreateFileMappingW(h, NULL, PAGE_READONLY, 0, 0, NULL);
     if (!m) { CloseHandle(h); return -1; }
     void *p = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
     if (!p) { CloseHandle(m); CloseHandle(h); return -1; }
     mf->base = (const uint8_t *)p; mf->size = (uint64_t)sz.QuadPart;
     mf->file_handle = h; mf->map_handle = m;
+    report_view(mf->size,1,1);
     return 0;
 }
 void unmap_file(MappedFile *mf) {
-    if (mf->base) UnmapViewOfFile((void *)mf->base);
+    if (mf->base) report_view(mf->size,0,UnmapViewOfFile((void *)mf->base)!=0);
     if (mf->map_handle) CloseHandle((HANDLE)mf->map_handle);
     if (mf->file_handle) CloseHandle((HANDLE)mf->file_handle);
     memset(mf, 0, sizeof *mf);
@@ -183,16 +249,19 @@ int map_file(const char *path, MappedFile *mf) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
     struct stat st;
-    fstat(fd, &st);
+    if (fstat(fd,&st) || st.st_size<=0 || (uint64_t)st.st_size>SIZE_MAX) { close(fd); return -1; }
     void *p = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) { close(fd); return -1; }
     madvise(p, st.st_size, MADV_RANDOM);
     mf->base = (const uint8_t *)p; mf->size = st.st_size; mf->fd = fd;
+    report_view(mf->size,1,1);
     return 0;
 }
 void unmap_file(MappedFile *mf) {
-    if (mf->base) munmap((void *)mf->base, mf->size);
-    if (mf->fd > 0) close(mf->fd);
+    if (mf->base) {
+        report_view(mf->size,0,munmap((void *)mf->base,mf->size)==0);
+        if (mf->fd>=0) close(mf->fd);
+    }
     memset(mf, 0, sizeof *mf);
 }
 void prefetch_range(const void *p, size_t n) {
@@ -1301,7 +1370,8 @@ FILE *fopen_utf8(const char *path, const char *mode) {
 #endif
 }
 
-static int atomic_publish_utf8(const char *path, const void *bytes, size_t len, int replace) {
+static int atomic_publish_utf8(const char *path, const void *bytes, size_t len, int replace,
+                               int (*writer)(FILE *,void *),void *ctx) {
     if (!path || !*path || (!bytes && len)) return -1;
 #ifdef _WIN32
     wchar_t *dst = widen(path);
@@ -1325,8 +1395,21 @@ static int atomic_publish_utf8(const char *path, const void *bytes, size_t len, 
             ok = WriteFile(h, (const char *)bytes + pos, count, &wrote, NULL) && wrote == count;
             pos += wrote;
         }
-        if (ok) ok = FlushFileBuffers(h) != 0;
-        if (!CloseHandle(h)) ok = 0;
+        if (writer) {
+            int fd = _open_osfhandle((intptr_t)h, _O_BINARY | _O_WRONLY);
+            if (fd < 0) { CloseHandle(h); ok = 0; }
+            else {
+                FILE *out = _fdopen(fd,"wb");
+                if (!out) { _close(fd); ok = 0; }
+                else {
+                    ok = !writer(out,ctx) && !ferror(out) && !fflush(out) && FlushFileBuffers(h);
+                    if (fclose(out)) ok = 0;
+                }
+            }
+        } else {
+            if (ok) ok = FlushFileBuffers(h) != 0;
+            if (!CloseHandle(h)) ok = 0;
+        }
         if (ok) ok = MoveFileExW(tmp, dst, (replace ? MOVEFILE_REPLACE_EXISTING : 0) | MOVEFILE_WRITE_THROUGH) != 0;
         if (!ok) DeleteFileW(tmp);
     }
@@ -1349,8 +1432,17 @@ static int atomic_publish_utf8(const char *path, const void *bytes, size_t len, 
             if (wrote < 0 && errno == EINTR) continue;
             if (wrote <= 0) ok = 0; else pos += (size_t)wrote;
         }
-        if (ok && fsync(fd)) ok = 0;
-        if (close(fd)) ok = 0;
+        if (ok && writer) {
+            FILE *out = fdopen(fd,"wb");
+            if (!out) { close(fd); ok = 0; }
+            else {
+                ok = !writer(out,ctx) && !ferror(out) && !fflush(out) && !fsync(fd);
+                if (fclose(out)) ok = 0;
+            }
+        } else {
+            if (ok && fsync(fd)) ok = 0;
+            if (close(fd)) ok = 0;
+        }
         if (ok && (replace ? rename(tmp, path) : link(tmp, path))) ok = 0;
         if (!ok || !replace) unlink(tmp);
     }
@@ -1359,10 +1451,13 @@ static int atomic_publish_utf8(const char *path, const void *bytes, size_t len, 
 }
 
 int atomic_write_utf8(const char *path, const void *bytes, size_t len) {
-    return atomic_publish_utf8(path, bytes, len, 1);
+    return atomic_publish_utf8(path, bytes, len, 1, NULL, NULL);
+}
+int atomic_stream_utf8(const char *path,int (*writer)(FILE *,void *),void *ctx) {
+    return writer ? atomic_publish_utf8(path,NULL,0,1,writer,ctx) : -1;
 }
 int atomic_create_utf8(const char *path, const void *bytes, size_t len) {
-    return atomic_publish_utf8(path, bytes, len, 0);
+    return atomic_publish_utf8(path, bytes, len, 0, NULL, NULL);
 }
 
 void exe_dir(char *buf, int cap) {

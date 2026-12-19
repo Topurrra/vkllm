@@ -472,7 +472,14 @@ static int runtime_bind(TextRuntime *rt,const TextRuntimeOptions *opts,char *err
         snprintf(err,cap,"incomplete or unexpected text model tensors");
         return 0;
     }
-    return !opts->head_device || !nl_enable_gpu_head(rt->nl,opts->head_device,err,cap);
+    if (opts->head_device && nl_enable_gpu_head(rt->nl,opts->head_device,err,cap)) return 0;
+    if (sys_memory_reporting()) {
+        fprintf(stderr,"MEMORY_NATIVE family=%s mapped=%" PRIu64 " workspace=%" PRIu64
+                " basis=%s units=bytes\n",rt->nl?"lightning":"diffusiongemma",
+                tp_mapped(rt->pack),rt->workspace,rt->nl?"retained-subtotal":"workspace-estimate");
+        sys_memory_report("native-text","load");
+    }
+    return 1;
 }
 
 TextRuntime *text_runtime_open(const char *path,const TextRuntimeOptions *opts,
@@ -672,6 +679,7 @@ int text_runtime_run(TextRuntime *rt,const TextRequest *request,TextOutputFn out
     /* A failed or cancelled run may have committed earlier prompt/output
        tokens. Discard that partial prefix before this runtime is reused. */
     if (rt && status!=TEXT_RUN_OK) reset_runtime(rt);
+    sys_memory_report("native-http","turn-end");
     if (result) *result=run.result;
     return status;
 }
@@ -703,6 +711,7 @@ static int cli_turn(TextRuntime *rt,const TextRequest *q,int n,const int *close_
     Run run={.rt=rt,.request=q,.output=console_output,.result={.first_token_s=-1},
              .err=err,.cap=cap,.label=rt->quiet?NULL:label};
     int status=prepared_turn(&run,n,close_ids);
+    sys_memory_report("native-text","turn-end");
     if (status) { reset_runtime(rt); return status; }
     if (!q->ids) out_write("\n",1);
     if (fflush(stdout) || ferror(stdout)) return run_error(&run,"output failed");

@@ -93,6 +93,10 @@ typedef struct {
    macOS: sysctls + Mach task info; available and private commit are unknown.
    No polling, GPU calls or allocation changes; call off the per-token path. */
 void sys_memory_snapshot(SysMemorySnapshot *out); /* overwrites out; NULL is a no-op */
+/* Enable once at startup, before any mappings or worker threads. */
+void sys_memory_report_enable(void);
+int sys_memory_reporting(void);
+void sys_memory_report(const char *route, const char *boundary);
 /* Owner-local classifier; zero-initialize, then sample only at safe boundaries
    on the initiating thread. The last raw observation remains separate. */
 enum { SYS_PRESSURE_UNKNOWN, SYS_PRESSURE_NORMAL, SYS_PRESSURE_LOW };
@@ -221,6 +225,8 @@ int tune_child_reply(const void *reply, size_t size);
 /* Atomic same-directory production replacement; on error existing bytes stay intact.
    Multi-writer merging/locking is the caller's responsibility. */
 int atomic_write_utf8(const char *path, const void *bytes, size_t len);
+/* Callback borrows a binary stream and returns zero on success. */
+int atomic_stream_utf8(const char *path, int (*writer)(FILE *,void *), void *ctx);
 /* Same checked publish, but fail if any destination already exists. */
 int atomic_create_utf8(const char *path, const void *bytes, size_t len);
 

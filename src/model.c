@@ -5835,19 +5835,27 @@ static void publish_state(Model *m,const StateHdr *h) {
     if (m->dseen) { m->ndx=h->ndx; m->dn_tot=h->dn_tot; m->dn_new=h->dn_new; }
     if (m->gpu) gpu_state_done(m->gpu);
 }
+typedef struct {
+    const Model *model;
+    StateHdr header;
+} ModelStateWrite;
+
+static int model_state_write_stream(FILE *f, void *opaque) {
+    ModelStateWrite *ctx = (ModelStateWrite *)opaque;
+    if (!f || !ctx || !ctx->model) return -1;
+    SIO io = {.f=f};
+    return fwrite(&ctx->header, sizeof ctx->header, 1, f) != 1 ||
+           state_io((Model *)ctx->model, &io, 1, &ctx->header) ? -1 : 0;
+}
+
 int model_state_save(const Model *m, const char *path, uint64_t key) {
     if (!(model_session_caps(m)&SESSION_DISK)) return -1;
     if (m->spec_rows || (m->ss && ss_runtime(m)->broken)) return -1;
     if (m->snap_n) return -1;
     StateHdr h; state_hdr(m, &h, key);
     if (!state_compatible(m,&h,key)) return -1;
-    FILE *f = fopen_utf8(path, "wb");
-    if (!f) return -1;
-    SIO io = {.f=f};
-    int bad = fwrite(&h, sizeof h, 1, f) != 1 || state_io((Model *)m, &io, 1, &h);
-    bad |= fclose(f) != 0;
-    if (bad) remove(path);
-    return bad ? -1 : 0;
+    ModelStateWrite ctx = {.model=m, .header=h};
+    return atomic_stream_utf8(path, model_state_write_stream, &ctx);
 }
 int model_state_load(Model *m, const char *path, uint64_t key) {
     if (!(model_session_caps(m)&SESSION_DISK)) return -1;
@@ -6779,6 +6787,9 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
         if (prefix) MADD(m->snapshots,ctx,4u*(2u+(slots>1?slots:0)),1);
         m->temporary = mem_max(m->temporary,cap);
     }
+    /* Upper bound for exact-prefix replay, including one staged replacement.
+       A scoped server may use none of this optional capacity. */
+    if (prefix) MADD(m->snapshots,SRV_SPANS+1,SRV_SPAN_BYTES,1);
     uint64_t req=0;
     MADD(req,V,4+1+8,1); /* target logits, per-request seen, worst ordinary Cand storage */
     if (mtp || df || solo) MADD(req,V,SPEC_MAX+1,4);
@@ -6843,7 +6854,7 @@ int model_memory_dflash(const ModelMeta *target, const char *path,
     m->draft_mapped=extent; m->draft=bytes;
     MADD(m->host_peak,bytes,1,1);
     /* DFlash state can be serialized into each live retained prefix copy. */
-    if (m->snapshots) {
+    if (m->snapshot_copies) {
         uint64_t copies=(uint64_t)m->snapshot_copies, dp=P;
         MADD(dp,P/2+1,1,1);
         MADD(m->snapshot_payload,P,1,1);

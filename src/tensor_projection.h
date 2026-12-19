@@ -20,6 +20,8 @@ ProjectionStatus projection_f32_bytes(int rows,int in,int out,size_t *weight_byt
 ProjectionStatus projection_f32_result(const float *y,int rows,int out,const volatile sig_atomic_t *stop);
 ProjectionStatus projection_f32_compare(const float *reference,const float *actual,size_t count,
                                         float absolute_tolerance,float relative_tolerance);
-void projection_cpu(const Projection *p,const volatile sig_atomic_t *stop);
+/* Callback form for runtimes whose cancellation state is not a signal flag. */
+ProjectionStatus projection_cpu_cancel(const Projection *p,int (*cancel)(void *),void *ctx);
+ProjectionStatus projection_cpu(const Projection *p,const volatile sig_atomic_t *stop);
 int projection_check(const Projection *p);
 int projection_finish(const Projection *p,const float *bias);

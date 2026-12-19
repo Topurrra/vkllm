@@ -123,10 +123,16 @@ int loopres_visits(const LoopRes *g) { return g->visits; }
 int loopres_layer(const LoopRes *g,int v) { return g->plan[v].layer; }
 void loopres_close(LoopRes *g) { if (g) { free(g->values); free(g); } }
 
-static void linear(const float *w,const float *x,float *y,int rows,int in,int out) {
+static int projection_cancel(void *ctx) {
+    (void)ctx;
+    return ctrlc_pressed();
+}
+
+static int linear(const float *w,const float *x,float *y,int rows,int in,int out) {
     V5Tensor weight={.ndim=2,.shape={out,in},.n=(size_t)out*in,.data=w};
     Projection p={&weight,x,y,rows,in,out};
-    projection_cpu(&p,NULL);
+    if (projection_cpu_cancel(&p,projection_cancel,NULL)!=PROJECTION_OK) return -1;
+    return projection_f32_result(y,rows,out,NULL)==PROJECTION_OK ? 0 : -1;
 }
 
 int loopres_before(LoopRes *g,int v,float *x,int rows) {
@@ -145,9 +151,9 @@ int loopres_before(LoopRes *g,int v,float *x,int rows) {
         if (site>=0) rmsnorm(g->norm+r*WIDTH,raw+r*WIDTH,g->qn,WIDTH,1e-6f,1);
     }
     if (site<0) return 0;
-    linear(g->a[site],g->norm,g->low,rows,WIDTH,RANK);
+    if (linear(g->a[site],g->norm,g->low,rows,WIDTH,RANK)) return -1;
     for (int i=0;i<rows*RANK;i++) g->low[i]/=1.f+expf(-g->low[i]);
-    linear(g->b[site],g->low,g->query,rows,RANK,WIDTH);
+    if (linear(g->b[site],g->low,g->query,rows,RANK,WIDTH)) return -1;
     for (int r=0;r<rows;r++) {
         axpy_f32(g->query+r*WIDTH,1.f,g->pseudo+site*WIDTH,WIDTH);
         for (int head=0;head<HEADS;head++) {

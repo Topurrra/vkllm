@@ -1,8 +1,10 @@
 # Session isolation and service recovery
 
-U5 and U6 are implemented for the boundaries below and await owner validation. The server still serializes generation. Slots keep conversations for later reuse. Concurrent requests do not receive independent running copies of the model.
+Items 1.5 and 1.6 are implemented for the boundaries below and await owner validation. The server still serializes generation. Slots keep conversations for later reuse. Concurrent requests do not receive independent running copies of the model.
 
-## U5 — ownership and recovery
+Disk checkpoints are published through a same-directory atomic stream write. A failed serialization, flush, sync, or close leaves the previous checkpoint intact. A checkpoint that cannot be read or whose key/format does not match is rejected. The model is reset before normal prefill continues, so partially read state is never reused. In-memory snapshot restore similarly validates ownership and the exact scoped token history before restore, and resets the model if state I/O fails. This provides a clean replay path, not restoration of the pre-failure live state.
+
+## 1.5 — ownership and recovery
 
 The shared flags in `src/session_caps.h` describe which operations a live runtime permits. Check the current flags before use. A model's family alone cannot establish that its current placement, cache and draft state are resumable.
 
@@ -18,7 +20,11 @@ An in-memory snapshot holds an ownership reference to its original loaded model'
 
 A cache miss starts fresh prefill. If the server selects a checkpoint and restoration fails, it rejects the turn, discards affected live target and draft state and invalidates the bad entry. Replacement prepares tokens and state before evicting a legacy slot. A seeded or failed HTTP generation preserves the shared sampling stream. Previously delivered bytes cannot be recalled.
 
-## U6 — request boundaries
+A legacy replay entry contains length-delimited answer and call fields, the API route, exact preceding prompt IDs and generated IDs. Equal answer text alone cannot select a replay. The optional ring has 32 entries of at most 512 KiB each plus one replacement. Larger entries fall back to rendering history. Disabling prefix caching disables these entries. This shared mode cannot authenticate a user. For separate trust domains use authorized scopes or separate processes.
+
+Both count and generation clear pending template strings on error. A final disconnect check follows slot staging. Scoped requests release live state after publication.
+
+## 1.6 — [request boundaries and deadlines](SERVICE_RECOVERY.md)
 
 Send one decimal Content-Length or a single chunked transfer coding for a request body. Duplicate lengths, conflicting framing, overflow and incomplete chunk endings are invalid. Finish the last chunk and trailer section with CRLF. Existing limits, queue policy and authentication still apply.
 

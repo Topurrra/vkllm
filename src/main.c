@@ -122,7 +122,7 @@ static const Opt OPTS[] = {
     {"loop_guard", S_BOOL(loop_guard), "while the model thinks: when it repeats the same short n-gram many times, end the thinking and force the answer (models with a thinking block in their chat format)"},
     {"ink_passes", S_INT(ink_passes), "Inkling-2: run the loop core this many times (0 = the model file's own value; Inkblot-2-mini style models run 4)"},
     {"max_slots", S_INT(max_slots), "server: independent conversations kept as snapshots, restored per request (1 = one conversation, the old behavior; larger: least recently used reused)"},
-    {"server_queue", S_INT(server_queue), "server: max waiting engine requests (0 = legacy, default; 1..64 = bounded FIFO plus one running)"},
+    {"server_queue", S_INT(server_queue), "server: 0 caps handlers at 16, 1..64 limits waiting engine requests plus one running"},
     {"prefix_cache", S_BOOL(prefix_cache), "server: reuse the token prefix a request shares with an earlier conversation (system prompt, tool descriptions, turns) instead of prefilling it again; off = prefills the whole prompt every time"},
     {"shared_prefix_pages", S_BOOL(shared_prefix_pages), "server only, default off: bounded CPU snapshot pages for authenticated 127.0.0.1 text chat with a random 256-bit X-Vkllm-Cache-Scope; unscoped turns start fresh"},
     {"skip_inputs", S_DBL(skip_inputs), "while writing, skip the weights of near-zero inputs (0 = off, up to 0.5; needs a model made with requant.py --columns)"},
@@ -417,6 +417,7 @@ static void usage(void) {
         "                  mtp, draft_model, draft_tokens, kv_type, context to suit it and the model (settings you give yourself win).\n"
         "                  Without a model: print advice and exit\n"
         "  --auto-explain  explain Auto and compare text memory estimates with load-time counters\n"
+        "  --memory-report  put first to log host memory across CLI and service boundaries without enabling Auto\n"
         "  --auto-unpin KEY restore automatic selection for this invocation\n"
         "  --auto-write [FILE]  write those settings into vkllm.ini (or FILE), keeping the rest of the file, and exit\n"
         "  --calibrate     separately measure bounded hardware kernels and save local history; Ctrl+C cancels\n"
@@ -3042,7 +3043,10 @@ static int generate_core(Model *m, const Settings *s, Toks *prompt, Images *im, 
                                cli_delivery.sustained_first_visible-g_gt.start,g_gt.prefill_s,0);
         }
     } else fprintf(stderr, "unable to allocate request scoring scratch\n");
-    if (!g_hook) model_gpu_evidence(m,g_dlm,rc<0?"request-failed":"request-complete");
+    if (!g_hook) {
+        model_gpu_evidence(m,g_dlm,rc<0?"request-failed":"request-complete");
+        sys_memory_report("text","turn-end");
+    }
     const double free_start = pf ? now_sec() : 0;
     vk_score_free(vl); vk_score_free(seen); vk_score_free(d.c);
     if (pf) {
@@ -3883,9 +3887,8 @@ static void cli_delivery_report(const Model *m, const Settings *s, const CallSta
 /* ================================================================ server engine (--serve)
    server.c turns HTTP requests into a ChatRequest; this part renders the conversation into tokens with the model's chat template,
    reuses what the model has already read (prefix cache), generates, and splits the words into thinking, answer and tool calls. */
-#define SRV_SPANS 32
 #define SRV_SHARED_CAP (UINT64_C(256) * 1024 * 1024)
-typedef struct { char *key; int *tok; int n; } Span;
+typedef struct { char *key; int *tok; int n, prefix, route; size_t bytes; } Span;
 typedef struct { const unsigned char *key; int route; } SrvScope;
 typedef struct { unsigned char key[CHAT_CACHE_SCOPE_BYTES]; int route; } SrvScopeKey;
 typedef struct { int *tok; int n; uint64_t last; ModelSnap *snap; uint64_t pfx; int pfx_n; SrvScopeKey scope; } SrvSlot;
@@ -3915,6 +3918,7 @@ static int pressure_ckpt_optional(const Srv *s) {
 }
 static uint64_t srv_parked(const Srv *s) {
     uint64_t n=pressure_snapshot(s->ckpt,s->ckpt_tok,s->ckpt_n);
+    for (int i=0;i<SRV_SPANS;i++) n=pressure_add(n,s->spans[i].bytes);
     if (s->slots) for (int k=0;k<s->max_slots;++k)
         n=pressure_add(n,pressure_snapshot(s->slots[k].snap,s->slots[k].tok,s->slots[k].n));
     return n;
@@ -3972,43 +3976,69 @@ static int srv_ws(int c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r
 /* An answer is remembered by its text and calls, as a client sends it back in the next request. When that comes, the tokens the model
    really wrote (with its thinking) are used instead of rendering the text again: then the conversation so far is exactly what the
    model has read, and only the new turn has to be read. */
+static int srv_key_part(Sb *k,const char *text,size_t bytes) {
+    char length[32];
+    int n=snprintf(length,sizeof length,"%zu:",bytes);
+    if (n<1 || n>=(int)sizeof length || bytes>SRV_SPAN_BYTES ||
+        k->n+(size_t)n+bytes+1>SRV_SPAN_BYTES) return -1;
+    size_t cap=k->n+(size_t)n+bytes+1;
+    char *p=realloc(k->s,cap);
+    if (!p) return -1;
+    k->s=p; k->cap=cap;
+    memcpy(p+k->n,length,(size_t)n); k->n+=(size_t)n;
+    memcpy(p+k->n,text,bytes); k->n+=bytes; p[k->n]=0;
+    return 0;
+}
 static char *srv_key(const char *content, const cJSON *calls) {
     Sb k = {0};
     const char *a = content ? content : "";
     while (srv_ws((unsigned char)*a)) a++;
     size_t n = strlen(a);
     while (n && srv_ws((unsigned char)a[n - 1])) n--;
-    sb_addn(&k, a, n);
+    if ((!n && !cJSON_GetArraySize(calls)) || srv_key_part(&k,a,n)) return NULL;
     for (const cJSON *c = cJSON_IsArray(calls) ? calls->child : NULL; c; c = c->next) {
         const cJSON *nm = cJSON_GetObjectItemCaseSensitive(c, "name"), *ar = cJSON_GetObjectItemCaseSensitive(c, "arguments");
-        sb_addn(&k, "\x01", 1);
-        if (cJSON_IsString(nm)) sb_add(&k, nm->valuestring);
-        sb_addn(&k, "\x02", 1);
+        if (!cJSON_IsString(nm) || srv_key_part(&k,nm->valuestring,strlen(nm->valuestring))) {
+            free(k.s); return NULL;
+        }
         cJSON *j = cJSON_IsString(ar) ? server_json_parse(ar->valuestring) : NULL;
         char *p = j ? cJSON_PrintUnformatted(j) : NULL;
-        sb_add(&k, p ? p : cJSON_IsString(ar) ? ar->valuestring : "");
+        const char *args=p ? p : cJSON_IsString(ar) ? ar->valuestring : "";
+        int bad=srv_key_part(&k,args,strlen(args));
         free(p); cJSON_Delete(j);
+        if (bad) { free(k.s); return NULL; }
     }
     if (!k.n) { free(k.s); return NULL; }   /* never give hidden reasoning an empty replay key */
     return k.s;
 }
-static const Span *srv_find_span(const Srv *S, const char *key) {
-    if (!key) return NULL;
-    for (int i = 0; i < SRV_SPANS; i++) if (S->spans[i].key && !strcmp(S->spans[i].key, key)) return &S->spans[i];
+static Span *srv_find_span(Srv *S,const char *key,const int *ids,int prefix,int route) {
+    if (!key || !ids || prefix<=0) return NULL;
+    for (int i=0;i<SRV_SPANS;i++) {
+        Span *sp=&S->spans[i];
+        if (sp->key && sp->prefix==prefix && sp->route==route && !strcmp(sp->key,key) &&
+            !memcmp(sp->tok,ids,(size_t)prefix*sizeof *ids)) return sp;
+    }
     return NULL;
 }
-static void srv_remember(Srv *S, char *key, const int *tok, int n) {   /* takes the key */
+static void srv_remember(Srv *S,char *key,int prefix,int route) {
     if (!key) return;
-    Span *sp = &S->spans[S->span_next];
-    for (int i = 0; i < SRV_SPANS; i++) if (S->spans[i].key && !strcmp(S->spans[i].key, key)) sp = &S->spans[i];   /* same answer again: replace */
-    if (sp == &S->spans[S->span_next]) S->span_next = (S->span_next + 1) % SRV_SPANS;
+    size_t bytes=strlen(key)+1;
+    if (prefix<=0 || prefix>=S->nlive || bytes>SRV_SPAN_BYTES ||
+        (size_t)S->nlive>(SRV_SPAN_BYTES-bytes)/sizeof(int)) { free(key); return; }
+    size_t tok_bytes=(size_t)S->nlive*sizeof(int);
+    int *copy=malloc(tok_bytes);
+    if (!copy) { free(key); return; }
+    memcpy(copy,S->live,tok_bytes);
+    Span *sp=srv_find_span(S,key,copy,prefix,route);
+    if (!sp) { sp=&S->spans[S->span_next]; S->span_next=(S->span_next+1)%SRV_SPANS; }
     free(sp->key); free(sp->tok);
-    sp->key = key; sp->tok = (int *)malloc(sizeof(int) * (size_t)(n ? n : 1)); memcpy(sp->tok, tok, sizeof(int) * (size_t)n); sp->n = n;
+    *sp=(Span){key,copy,S->nlive,prefix,route,bytes+tok_bytes};
+    pressure_parked(S);
 }
 
 /* The conversation as the model's chat template writes it. sys_end: the end of the system prompt (and tool descriptions), base_end: the end
    of the last message (the answer starts after it). 0 on success. */
-static int srv_render(Srv *S, const ChatRequest *rq, Tools *tl, int thinking_on, const char *effort_msg, Toks *P, int *sys_end, int *base_end,
+static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinking_on, const char *effort_msg, Toks *P, int *sys_end, int *base_end,
                       char *err, size_t errn) {
     const Tokenizer *tok = model_tokenizer(S->m);
     int nmsg = cJSON_GetArraySize(rq->messages), nuser = 0;
@@ -4044,10 +4074,16 @@ static int srv_render(Srv *S, const ChatRequest *rq, Tools *tl, int thinking_on,
             if (nc && SP.tc < 0 && !g_tools_json) { snprintf(err, errn, "this model cannot write tool calls"); free(sys.s); return -1; }
             /* A history text match is not authorization to replay hidden
                reasoning. The scoped pilot never probes or publishes spans. */
-            char *key = S->base.shared_prefix_pages ? NULL : srv_key(content, calls);
-            const Span *sp = key ? srv_find_span(S, key) : NULL;
-            if (sp) { for (int k = 0; k < sp->n; k++) tk_push(P, sp->tok[k]); turn_end(P, tok); }
+            char *key = S->base.shared_prefix_pages || !S->prefix_cache ? NULL : srv_key(content, calls);
+            /* Tokenize deferred text only for lookup. A miss must preserve
+               the original template's joint encoding of the next turn. */
+            int before=P->n, started=P->spm_started;
+            size_t pending=g_pend_n;
+            if (key) tk_flush(P);
+            const Span *sp=srv_find_span(S,key,P->v,P->n,rq->latency_anthropic);
+            if (sp) { for (int k = sp->prefix; k < sp->n; k++) tk_push(P, sp->tok[k]); turn_end(P, tok); }
             else {
+                P->n=before; P->spm_started=started; g_pend_n=pending;
                 int accum_before = g_accum;
                 if (g_tools_xml) g_accum = 1;   /* MiniCPM5: the answer and its tool calls are one run of text between special tokens */
                 if (S->family == FAMILY_LLAMA) turn_start(P, tok, "assistant"); else assistant_start(P, tok, S->family, 0);   /* history: no think tags */
@@ -4097,16 +4133,17 @@ static int srv_render(Srv *S, const ChatRequest *rq, Tools *tl, int thinking_on,
             }
             free(key);
         } else if (!strcmp(role, "tool")) {
+            if (SP.tr < 0 && S->family != FAMILY_QWEN4 && !g_tools_json) { snprintf(err, errn, "this model has no tool results"); free(sys.s); return -1; }
             int j = i; char **res = NULL; int nr = 0;
             for (; j < nmsg; j++) {
                 const cJSON *mj = cJSON_GetArrayItem(rq->messages, j), *rj = cJSON_GetObjectItemCaseSensitive(mj, "role"), *cj = cJSON_GetObjectItemCaseSensitive(mj, "content");
                 if (!cJSON_IsString(rj) || strcmp(rj->valuestring, "tool")) break;
-                res = (char **)realloc(res, sizeof(char *) * (size_t)(nr + 1));
-                res[nr++] = str_dup(cJSON_IsString(cj) ? cj->valuestring : "");
+                char **next=realloc(res,sizeof *res*((size_t)nr+1));
+                if (!next) { free(res); free(sys.s); snprintf(err,errn,"cannot allocate tool history"); return -1; }
+                res=next;
+                res[nr++] = cJSON_IsString(cj) ? cj->valuestring : "";
             }
-            if (SP.tr < 0 && S->family != FAMILY_QWEN4 && !g_tools_json) { snprintf(err, errn, "this model has no tool results"); free(sys.s); return -1; }
             tool_results_tokens(P, tok, res, nr, S->family, 0);
-            for (int k = 0; k < nr; k++) free(res[k]);
             free(res);
             i = j - 1; nuser++;
         } else { snprintf(err, errn, "unknown message role '%s'", role); free(sys.s); return -1; }
@@ -4119,6 +4156,18 @@ static int srv_render(Srv *S, const ChatRequest *rq, Tools *tl, int thinking_on,
     return 0;
 }
 
+/* Both count and generation use the serialized template engine. No pending
+   header or borrowed system prompt may survive a malformed request. */
+static int srv_render(Srv *s,const ChatRequest *rq,Tools *tl,int thinking,const char *effort,
+                      Toks *p,int *sys_end,int *base_end,char *err,size_t cap) {
+    int accum=g_accum;
+    g_pend_n=0; g_sys_hold=NULL; g_role=""; g_keep_lead=0;
+    int rc=srv_render_core(s,rq,tl,thinking,effort,p,sys_end,base_end,err,cap);
+    g_pend_n=0; g_pend_tok=NULL; g_sys_hold=NULL; g_role=""; g_keep_lead=0;
+    g_accum=accum;
+    free(g_tools_hold); g_tools_hold=NULL;
+    return rc;
+}
 static int srv_lcp(const int *a, int na, const int *b, int nb) {
     int n = na < nb ? na : nb, i = 0;
     while (i < n && a[i] == b[i]) i++;
@@ -4707,7 +4756,7 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
                                                                 pressure_snapshot(end,end_ids,pos)));
         if (sink_gone((void *)sk)) {
             free(root_ids); free(end_ids); model_snap_free(end);
-            cJSON_Delete(calls); discard_turn(m); S->nlive=0; res->status=499;
+            cJSON_Delete(calls); srv_discard_live(S); res->status=499;
             outcome->end = CHAT_END_CANCELLED; goto done;
         }
         if (hit_slot >= 0) S->slots[hit_slot].last = ++S->srv_clock;
@@ -4729,47 +4778,53 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
         model_snap_free(candidate); candidate = NULL;
         if (end_budget)
             budget_reclaimed = srv_shared_make_room(S);
-        S->nlive = 0; /* never an authorized source for another request */
+        srv_discard_live(S); /* the scoped snapshot is the only resumable state */
         if (S->base.memory_pressure) model_runtime_set(m,MODEL_RT_CANDIDATE,0);
         pressure_parked(S);
-    } else if (candidate) {
-        int *ids = (int *)malloc(sizeof *ids * (size_t)sys_end);
-        if (ids) {
-            memcpy(ids,P.v,sizeof *ids * (size_t)sys_end);
-            free(S->ckpt_tok); model_snap_free(S->ckpt);
-            S->ckpt_tok=ids; S->ckpt_n=sys_end; S->ckpt=candidate; candidate=NULL;
-            if (S->base.memory_pressure) {
-                model_runtime_set(m,MODEL_RT_CANDIDATE,0);
-                pressure_parked(S);
-            }
-        }
-    }
-    int replay_bare = cs.bare == 3 && !outcome->tools ? 0 : cs.bare;
-    size_t replay_n = delivery_text_end(x.text.s, answer_n, replay_bare, outcome->tools || outcome->incomplete_tool);
-    if (!scoped && !x.stopped && S->nlive == pos && pos > base_end &&
-        (outcome->tools || delivery_visible(x.text.s, replay_n))) {   /* not a reasoning-only/empty key */
-        char *key = srv_key(x.text.s ? x.text.s : "", calls);
-        srv_remember(S, key, S->live + base_end, pos - base_end);
-    }
-    if (!scoped && S->max_slots > 1 && S->prefix_cache) {   /* legacy slot policy */
-        int i=S->cur_slot>=0?S->cur_slot:srv_slot_lru(S);
-        S->cur_slot=-1; /* the live sequence has advanced beyond its old slot */
+    } else if (S->prefix_cache) {
+        /* Stage both caches before publishing either. Snapshot serialization
+           can be slow enough for a client to disappear while it runs. */
+        int i=S->max_slots>1 ? (S->cur_slot>=0 ? S->cur_slot : srv_slot_lru(S)) : -1;
+        SrvSlot next={0};
         if (i>=0 && S->nlive>0 && S->nlive<model_ctx(m) && model_pos(m)==S->nlive &&
             (size_t)S->nlive<=SIZE_MAX/sizeof(int)) {
-            SrvSlot next={0};
             next.tok=malloc(sizeof(int)*(size_t)S->nlive);
             if (next.tok && (next.snap=model_snap_take(m))!=NULL) {
                 next.n=S->nlive;
                 memcpy(next.tok,S->live,sizeof(int)*(size_t)next.n);
                 next.pfx_n=next.n<64?next.n:64;
                 next.pfx=srv_pfx_hash(next.tok,next.n,next.pfx_n);
-                next.last=++S->srv_clock;
-                srv_drop_slot(&S->slots[i]);
-                S->slots[i]=next;
-                S->cur_slot=i;
-                pressure_parked(S);
-            } else free(next.tok);
+            }
         }
+        int *ids = candidate ? (int *)malloc(sizeof *ids * (size_t)sys_end) : NULL;
+        if (sink_gone((void *)sk)) {
+            free(ids); srv_drop_slot(&next); cJSON_Delete(calls);
+            srv_discard_live(S); res->status=499; outcome->end=CHAT_END_CANCELLED;
+            goto done;
+        }
+        S->cur_slot=-1;
+        if (next.snap) {
+            next.last=++S->srv_clock;
+            srv_drop_slot(&S->slots[i]);
+            S->slots[i]=next;
+            S->cur_slot=i;
+        } else free(next.tok);
+        if (ids) {
+            memcpy(ids,P.v,sizeof *ids * (size_t)sys_end);
+            free(S->ckpt_tok); model_snap_free(S->ckpt);
+            S->ckpt_tok=ids; S->ckpt_n=sys_end; S->ckpt=candidate; candidate=NULL;
+            if (S->base.memory_pressure) {
+                model_runtime_set(m,MODEL_RT_CANDIDATE,0);
+            }
+        }
+        pressure_parked(S);
+    }
+    int replay_bare = cs.bare == 3 && !outcome->tools ? 0 : cs.bare;
+    size_t replay_n = delivery_text_end(x.text.s, answer_n, replay_bare, outcome->tools || outcome->incomplete_tool);
+    if (!scoped && S->prefix_cache && !x.stopped && S->nlive == pos && pos > base_end &&
+        (outcome->tools || delivery_visible(x.text.s, replay_n))) {   /* not a reasoning-only/empty key */
+        char *key = srv_key(x.text.s ? x.text.s : "", calls);
+        srv_remember(S,key,base_end,rq->latency_anthropic);
     }
     cJSON_Delete(calls);
 done:
@@ -4820,6 +4875,11 @@ static int srv_chat_observe(void *user, const ChatRequest *rq, const ChatSink *s
     int rc = srv_chat_core(user, rq, sk, res, pf);
     if (rq->seed>=0 || rc || res->status) rng_state=saved_rng;
     model_gpu_evidence(S->m,g_dlm,(rc || res->status)?"http-failed":"http-complete");
+    sys_memory_report("text-http","turn-end");
+    if (sys_memory_reporting())
+        fprintf(stderr,"MEMORY_SESSION units=bytes parked=%" PRIu64 " shared_pages=%" PRIu64
+                " live_id_capacity=%" PRIu64 " slots=%d\n",srv_parked(S),
+                model_snap_page_bytes(S->m),(uint64_t)S->caplive*sizeof(int),S->max_slots);
     if (S->base.memory_pressure) {
         pressure_parked(S);
         uint64_t eligible=pressure_ckpt_optional(S) ? pressure_snapshot_reclaim(S->ckpt,S->ckpt_tok,S->ckpt_n) : 0;
@@ -4853,7 +4913,10 @@ static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatR
 static char *srv_decide_live(void *user, cJSON *body, int *status, int (*alive)(void *), void *client) {
     Srv *S = (Srv *)user;
     *status = 200;
-    return decide_json(S->m, &S->base, body, S->decide_max_state, 0, alive, client, status);
+    char *result=decide_json(S->m, &S->base, body, S->decide_max_state, 0, alive, client, status);
+    sys_memory_report("decision-http","turn-end");
+    model_gpu_evidence(S->m,NULL,"decision-end");
+    return result;
 }
 static char *srv_decide(void *user, cJSON *body, int *status) {
     return srv_decide_live(user, body, status, NULL, NULL);
@@ -6767,7 +6830,7 @@ static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *pla
             if (known) fprintf(stderr,"Host available %.2f GiB. ",avail/1073741824.);
             else fputs("Host availability unknown. ",stderr);
             fputs("Residency and peak fit unverified.\n",stderr);
-            if (head) fputs("Vulkan head requires 1.313 GiB plus staging and driver memory. Preview does not probe devices.\n",stderr);
+            if (head) fputs("Vulkan head matrix estimate 189 MiB packed or 1344 MiB expanded, plus buffers, staging and driver memory. Preview does not probe devices.\n",stderr);
             if (known && info.mapped>avail-info.workspace)
                 fputs("The full mapping exceeds available headroom. Paging may slow generation.\n",stderr);
         }
@@ -6835,6 +6898,13 @@ static int native_run(Settings *s,int family,const NativeRun *run) {
 int main(int argc, char **argv) {
     argv = utf8_argv(argc, argv);
     if (argc > 1 && !strcmp(argv[1], GPU_HELPER_ARG)) return gpu_helper_child(argc, argv);
+    /* A prefix keeps option values, prompts and family-specific parsers intact. */
+    if (argc>1 && !strcmp(argv[1],"--memory-report")) {
+        if (argc<3) { fputs("usage: vkllm --memory-report MODE_OR_OPTIONS...\n",stderr); return 2; }
+        sys_memory_report_enable();
+        memmove(argv+1,argv+2,(size_t)(argc-2)*sizeof *argv);
+        argv[--argc]=NULL;
+    }
     if (argc > 1 && !strcmp(argv[1], "--solospec-check")) {
         if (argc!=4) { fputs("usage: vkllm --solospec-check BASE.vklm DIR\n",stderr); return 2; }
         char err[512]={0};
@@ -7450,7 +7520,7 @@ int main(int argc, char **argv) {
         auto_layer_limit=pl.costs.decode_gpu_layers;
         auto_cache_base=pl.costs.auto_cache_base;
         auto_draft_limit=pl.costs.bytes.draft_gpu_layers;
-        if (auto_explain) {
+        if (auto_explain || sys_memory_reporting()) {
             explain_costs=pl.costs;
             explain_memory_plan(&explain_costs);
         }
@@ -7546,7 +7616,7 @@ int main(int argc, char **argv) {
     int latency_live=s.latency_history && !gguf_plan && !s.quest_pages && !s.memory_pressure && !s.sustained_policy &&
                      !auto_df_requested && !runtime_weight_pilot_configured() && regular_load;
     int memory_live=s.memory_pressure && regular_load;
-    mo.evidence_role=regular_load && (auto_explain || memory_live) ? 1 : 0;
+    mo.evidence_role=(sys_memory_reporting() || (regular_load && (auto_explain || memory_live))) ? 1 : 0;
     int load_power = 0;
     if (latency_live) {
         load_book = auto_latency_begin(&load_history);
@@ -7666,8 +7736,9 @@ int main(int argc, char **argv) {
             } else if (!s.quiet) fprintf(stderr, "draft model: %s (%d layers), it guesses %d words ahead\n", lm_path, model_cfg(g_dlm, C_LAYERS), s.draft_tokens);
         }
     }
-    if (auto_explain && explain_costs.context>0 && regular_load)
-        explain_memory_loaded(&explain_costs,m);
+    if (sys_memory_reporting() || (auto_explain && explain_costs.context>0 && regular_load))
+        explain_memory_loaded(explain_costs.context>0 ? &explain_costs : NULL,m);
+    sys_memory_report(decide_file || jev_serve ? "decision" : "text","load");
     model_gpu_evidence(m,g_dlm,"load-complete");
     if (memory_live) pressure_report(m,"load-complete",0,0);
     if (list_columns) { model_print_columns(m); return 0; }
@@ -7762,7 +7833,10 @@ int main(int argc, char **argv) {
 
     if (decide_file) {
         if (!s.quiet) model_print_info(m);
-        return run_decide(m, &s, decide_file, decide_max_state, decide_debug);
+        int rc=run_decide(m, &s, decide_file, decide_max_state, decide_debug);
+        sys_memory_report("decision","turn-end");
+        model_gpu_evidence(m,NULL,"decision-end");
+        return rc;
     }
     model_print_info(m);
     if (s.skip_inputs > 0 && !model_has_columns(m))
@@ -7894,6 +7968,8 @@ int main(int argc, char **argv) {
     if (serve) {   /* the HTTP server (see "server engine" above) */
         if (family == FAMILY_LLAMA && (g_chat_flags & CHAT_STYLE_MASK) == 2) { fprintf(stderr, "error: this model has no chat template that vkllm can write (a base model?), so it cannot be served\n"); return 1; }
         Srv *S = (Srv *)calloc(1, sizeof *S);
+        if (!S) { fputs("server: cannot allocate session state\n",stderr); return 1; }
+        S->cur_slot=-1;
         S->m = m; S->base = s; S->family = family; S->ink = g_ink; S->logits = logits; S->decide_max_state = decide_max_state;
         S->tools_ok = (family == FAMILY_QWEN35 && SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0) || (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0) || g_tools_xml || g_tools_json;
         S->max_slots = s.max_slots >= 1 ? (s.max_slots > 16 ? 16 : s.max_slots) : 1;

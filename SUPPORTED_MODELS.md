@@ -1,5 +1,7 @@
 # Supported Models in `vkllm`
 
+Use the [Phase 1.7 validation matrix](docs/PHASE_1_VALIDATION.md) for backend scope, actual device evidence and outstanding comparisons. A “Yes” in this inventory describes an available implementation. It does not certify every variant, driver or production workload.
+
 **Experimental CPU models.** [Nemotron 3.5 Lightning 30B A3B NVFP4](docs/NEMOTRON_LIGHTNING.md) and [DiffusionGemma 26B A4B it](docs/DIFFUSIONGEMMA.md) use unified version 4 `.vklm` files and the standard `-m MODEL.vklm` workflow. Lightning supports chat and interactive history. DiffusionGemma accepts one user turn with a fixed block schedule. Legacy `.vktxt` packages remain readable with `--text-cpu`. Runtime validation is pending. Decision and Fast-dLLM are separate models.
 
 **Current source builds.** [Sabi-Noema LoopRes](docs/LOOPRES.md) has an opt-in raw CPU path. Older single-pass conversions lack its trained router. The [NVIDIA SoloSpec checker](docs/SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) validates one Lightning base, adapter and scorer bundle offline. Lightning generation still runs without SoloSpec. Use [package identification](docs/UNIVERSAL_ARCHITECTURE.md#package-identification) before planning.

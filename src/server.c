@@ -50,13 +50,14 @@ typedef int sock_t;
 #define MAX_BODY ((size_t)128 << 20)
 
 /* ------------------------------------------------------------------ small helpers */
-typedef struct { char *s; size_t n, cap; } Buf;
+typedef struct { char *s; size_t n, cap; int failed; } Buf;
 static void buf_add(Buf *b, const char *s, size_t n) {
-    if (n > ((size_t)1 << 40)) return;
+    if (b->failed || n >= PTRDIFF_MAX-b->n) { b->failed=1; return; }
     if (b->n + n + 1 > b->cap) {
-        size_t c = (b->n + n + 1) * 2 + 256;
+        size_t need=b->n+n+1;
+        size_t c=need>(PTRDIFF_MAX-256)/2 ? need : need*2+256;
         char *p = (char *)realloc(b->s, c);
-        if (!p) { fputs("error: out of memory\n", stderr); exit(1); }
+        if (!p) { b->failed=1; return; }
         b->s = p; b->cap = c;
     }
     memcpy(b->s + b->n, s, n); b->n += n; b->s[b->n] = 0;
@@ -66,32 +67,34 @@ static void buf_str(Buf *b, const char *s) { buf_add(b, s, strlen(s)); }
 /* ------------------------------------------------------------------ concurrency
    One thread per connection does the socket I/O, parsing and streaming (conn_run, below the
    request handlers); the shared engine (one model, one conversation state at a time) is
-   serialized by this lock in legacy mode. In FIFO mode the lock instead guards short
-   admission transitions; one busy lease excludes all other callbacks. Neither mode
-   holds the admission lock while handling health or metadata (FIFO still caps handlers). */
+   serialized by an exclusive busy lease. The lock covers only short admission
+   transitions. Both modes cap connection handlers independently of the model. */
 static int g_queue_limit;  /* set once before publishing any connection thread */
+#define LEGACY_HANDLERS 16
+#define LEGACY_INTAKE_S 120.0
+#define LEGACY_SEND_S 30.0
 #define FIFO_EXTRA_HANDLERS 4
 #define FIFO_BODY_LIMIT ((size_t)8 << 20)
 #define FIFO_INTAKE_S 30.0
 #define FIFO_SEND_S 5.0
 #define FIFO_WAIT_S 120.0
 #if defined(_WIN32)
-static CRITICAL_SECTION g_eng, g_json;
+static CRITICAL_SECTION g_eng;
+static SRWLOCK g_json=SRWLOCK_INIT;
 static void eng_lock_init(void) {
     InitializeCriticalSection(&g_eng);
-    if (g_queue_limit) InitializeCriticalSection(&g_json);
 }
 static void eng_lock(void) { EnterCriticalSection(&g_eng); }
 static void eng_unlock(void) { LeaveCriticalSection(&g_eng); }
-void server_json_enter(void) { if (g_queue_limit) EnterCriticalSection(&g_json); }
-void server_json_leave(void) { if (g_queue_limit) LeaveCriticalSection(&g_json); }
+void server_json_enter(void) { AcquireSRWLockExclusive(&g_json); }
+void server_json_leave(void) { ReleaseSRWLockExclusive(&g_json); }
 #else
 static pthread_mutex_t g_eng = PTHREAD_MUTEX_INITIALIZER, g_json = PTHREAD_MUTEX_INITIALIZER;
 static void eng_lock_init(void) {}
 static void eng_lock(void) { pthread_mutex_lock(&g_eng); }
 static void eng_unlock(void) { pthread_mutex_unlock(&g_eng); }
-void server_json_enter(void) { if (g_queue_limit) pthread_mutex_lock(&g_json); }
-void server_json_leave(void) { if (g_queue_limit) pthread_mutex_unlock(&g_json); }
+void server_json_enter(void) { pthread_mutex_lock(&g_json); }
+void server_json_leave(void) { pthread_mutex_unlock(&g_json); }
 #endif
 cJSON *server_json_parse(const char *text) {
     server_json_enter();
@@ -99,7 +102,11 @@ cJSON *server_json_parse(const char *text) {
     server_json_leave();
     return j;
 }
-static char *dup_n(const char *s, size_t n) { char *d = (char *)malloc(n + 1); memcpy(d, s, n); d[n] = 0; return d; }
+static char *dup_n(const char *s, size_t n) {
+    char *d=n<SIZE_MAX ? (char *)malloc(n+1) : NULL;
+    if (d) { memcpy(d,s,n); d[n]=0; }
+    return d;
+}
 static int ci_eq(const char *a, const char *b) {   /* case-insensitive equality (no strcasecmp in strict C11) */
     for (; *a && *b; a++, b++) if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
     return *a == *b;
@@ -173,7 +180,7 @@ static int sock_retry(void) {
     return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
 #endif
 }
-/* Pilot sockets are nonblocking. Retry only until a monotonic absolute
+/* Accepted sockets are nonblocking. Retry only until a monotonic absolute
    deadline, even after a partial transfer or an interrupted wait. */
 static int sock_wait_until(sock_t s, int writing, double deadline) {
     for (;;) {
@@ -192,9 +199,9 @@ static int sock_wait_until(sock_t s, int writing, double deadline) {
 }
 static int send_until(sock_t s, const char *p, size_t n, double deadline) {
     while (n) {
-        if (g_queue_limit && now_sec() >= deadline) return -1;
+        if (now_sec() >= deadline) return -1;
         int k = (int)send(s, p, n > (1u << 20) ? (int)(1u << 20) : (int)n, MSG_NOSIGNAL);
-        if (k < 0 && g_queue_limit && sock_retry()) {
+        if (k < 0 && sock_retry()) {
             if (sock_wait_until(s, 1, deadline) <= 0) return -1;
             continue;
         }
@@ -204,20 +211,19 @@ static int send_until(sock_t s, const char *p, size_t n, double deadline) {
     return 0;
 }
 static int send_all(sock_t s, const char *p, size_t n) {
-    return send_until(s, p, n, g_queue_limit ? now_sec() + FIFO_SEND_S : 0);
-}
-static int wait_readable(sock_t s, double seconds) {
-    fd_set fds; FD_ZERO(&fds); FD_SET(s, &fds);
-    struct timeval tv; tv.tv_sec = (long)seconds; tv.tv_usec = (long)((seconds - (long)seconds) * 1e6);
-    return select((int)s + 1, &fds, NULL, NULL, &tv);
+    return send_until(s,p,n,now_sec()+(g_queue_limit?FIFO_SEND_S:LEGACY_SEND_S));
 }
 
 static int recv_request(sock_t s, char *buf, int cap, double legacy_wait, double deadline) {
+    if (!g_queue_limit) {
+        double idle=now_sec()+legacy_wait;
+        if (idle<deadline) deadline=idle;
+    }
     for (;;) {
-        int ready = g_queue_limit ? sock_wait_until(s, 0, deadline) : wait_readable(s, legacy_wait);
+        int ready = sock_wait_until(s,0,deadline);
         if (ready <= 0) return -1;
         int k = (int)recv(s, buf, cap, 0);
-        if (k < 0 && g_queue_limit && sock_retry()) continue;
+        if (k < 0 && sock_retry()) continue;
         return k;
     }
 }
@@ -231,10 +237,10 @@ typedef struct {
 } Req;
 
 /* cJSON owns its strings. Keep the binary capability and request metadata
-   with this handler, but not the duplicate wire body during FIFO waiting. */
+   with this handler, releasing the duplicate wire body before queueing. */
 static cJSON *parse_request_json(Req *r) {
     cJSON *j = server_json_parse(r->body);
-    if (g_queue_limit) { free(r->body); r->body = NULL; }
+    free(r->body); r->body = NULL;
     return j;
 }
 
@@ -259,12 +265,11 @@ static void cache_scope_wipe(unsigned char *p) {
     for (size_t i = 0; i < CHAT_CACHE_SCOPE_BYTES; i++) v[i] = 0;
 }
 
-/* Only intake is changed here: body/framing storage under FIFO never grows
+/* Body/framing storage in either mode never grows
    past its ceiling and a failed allocation closes the connection instead of
    taking down the server. Existing parser/response/engine allocations are
    not an aggregate memory quota. */
 static int intake_add(Buf *b, const char *s, size_t n, size_t ceiling) {
-    if (!g_queue_limit) { buf_add(b, s, n); return 0; }
     if (n >= ceiling || b->n > ceiling - n - 1) return -1;
     size_t need = b->n + n + 1;
     if (need > b->cap) {
@@ -286,7 +291,7 @@ static int read_request(sock_t s, Req *r, int scoped_cache) {
     memset(r, 0, sizeof *r);
     Buf in = {0};
     char tmp[8192]; size_t hend = 0;
-    double deadline = g_queue_limit ? now_sec() + FIFO_INTAKE_S : 0;
+    double deadline = now_sec() + (g_queue_limit ? FIFO_INTAKE_S : LEGACY_INTAKE_S);
     for (;;) {
         int k = recv_request(s, tmp, sizeof tmp, 15.0, deadline);
         if (k <= 0) { free(in.s); return -1; }
@@ -296,7 +301,7 @@ static int read_request(sock_t s, Req *r, int scoped_cache) {
         char *e = strstr(in.s, "\r\n\r\n");
         if (e) {
             hend = (size_t)(e - in.s) + 4;
-            if (g_queue_limit && hend > MAX_HEADER) { free(in.s); return 431; }
+            if (hend > MAX_HEADER) { free(in.s); return 431; }
             break;
         }
         if (in.n > MAX_HEADER) { free(in.s); return 431; }
@@ -357,7 +362,9 @@ static int read_request(sock_t s, Req *r, int scoped_cache) {
             if (send_until(s, c100, strlen(c100), send_end < deadline ? send_end : deadline)) {
                 free(in.s); return -1;
             }
-        } else send_all(s, c100, strlen(c100));
+        } else if (send_until(s,c100,strlen(c100),fmin(deadline,now_sec()+LEGACY_SEND_S))) {
+            free(in.s); return -1;
+        }
     }
     Buf body = {0}, out = {0};
     int st = -1;
@@ -366,7 +373,7 @@ static int read_request(sock_t s, Req *r, int scoped_cache) {
     if (init) goto fail_body;
     if (!chunked) {
         while (body.n < clen) {
-            size_t n = g_queue_limit && clen - body.n < sizeof tmp ? clen - body.n : sizeof tmp;
+            size_t n = clen - body.n < sizeof tmp ? clen - body.n : sizeof tmp;
             int k = recv_request(s, tmp, (int)n, 60.0, deadline);
             if (k <= 0 || intake_add(&body, tmp, (size_t)k, buf_ceiling)) goto fail_body;
         }
@@ -439,9 +446,10 @@ static const char *status_text(int c) {
 static int respond(sock_t s, int status, const char *ctype, const char *body, size_t n) {
     char h[512];
     int k = snprintf(h, sizeof h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n" CORS "Connection: close\r\n\r\n", status, status_text(status), ctype, n);
+    if (k<0 || (size_t)k>=sizeof h) return -1;
     Buf all = {0};   /* one send: two small ones would wait for each other (Nagle + delayed ACK: ~200 ms) */
     buf_add(&all, h, (size_t)k); buf_add(&all, body, n);
-    int rc = send_all(s, all.s, all.n);
+    int rc = all.failed ? -1 : send_all(s, all.s, all.n);
     free(all.s);
     return rc;
 }
@@ -470,7 +478,7 @@ static void respond_error(sock_t s, int status, int anthropic, const char *msg) 
 /* ------------------------------------------------------------------ request bodies -> ChatRequest */
 /* text of a "content" field: a string, or an array of {"type": "text", "text"} parts; -1 if it has something else (pictures) */
 static int content_text(const cJSON *c, Buf *out) {
-    if (cJSON_IsString(c)) { buf_str(out, c->valuestring); return 0; }
+    if (cJSON_IsString(c)) { buf_str(out, c->valuestring); return out->failed ? -2 : 0; }
     if (cJSON_IsArray(c)) {
         for (const cJSON *p = c->child; p; p = p->next) {
             const char *t = jstr(p, "type");
@@ -479,7 +487,7 @@ static int content_text(const cJSON *c, Buf *out) {
             else if (t && (!strcmp(t, "image_url") || !strcmp(t, "image") || !strcmp(t, "input_image"))) return -1;
         }
     }
-    return 0;
+    return out->failed ? -2 : 0;
 }
 static void add_msg(ChatRequest *rq, const char *role, const char *content, cJSON *calls, const char *call_id) {
     cJSON *m = cJSON_CreateObject();
@@ -517,7 +525,9 @@ static int parse_openai(const cJSON *j, ChatRequest *rq, char *err, size_t en) {
         const char *role = jstr(m, "role");
         if (!role) { snprintf(err, en, "a message has no 'role'"); return -1; }
         Buf t = {0};
-        if (content_text(cJSON_GetObjectItemCaseSensitive(m, "content"), &t)) { free(t.s); snprintf(err, en, "pictures in messages are not supported by this server"); return -1; }
+        if (content_text(cJSON_GetObjectItemCaseSensitive(m, "content"), &t)) {
+            free(t.s); snprintf(err,en,"%s",t.failed?"message allocation failed":"pictures in messages are not supported by this server"); return -1;
+        }
         cJSON *calls = NULL;
         const cJSON *tc = cJSON_GetObjectItemCaseSensitive(m, "tool_calls");
         if (cJSON_IsArray(tc)) {
@@ -589,6 +599,7 @@ static int parse_anthropic(const cJSON *j, ChatRequest *rq, char *err, size_t en
         Buf t = {0};
         if (cJSON_IsArray(sys)) { for (const cJSON *b = sys->child; b; b = b->next) { const char *x = jstr(b, "text"); if (x) { if (t.n) buf_str(&t, "\n\n"); buf_str(&t, x); } } }
         else content_text(sys, &t);
+        if (t.failed) { free(t.s); snprintf(err,en,"system text allocation failed"); return -1; }
         if (t.n) add_msg(rq, "system", t.s, NULL, NULL);
         free(t.s);
     }
@@ -613,13 +624,17 @@ static int parse_anthropic(const cJSON *j, ChatRequest *rq, char *err, size_t en
                 cJSON_AddItemToArray(calls, o);
             } else if (!strcmp(ty, "tool_result")) {
                 Buf r = {0};
-                if (content_text(cJSON_GetObjectItemCaseSensitive(b, "content"), &r)) { free(r.s); free(t.s); cJSON_Delete(calls); cJSON_Delete(results); snprintf(err, en, "pictures in tool results are not supported by this server"); return -1; }
+                if (content_text(cJSON_GetObjectItemCaseSensitive(b, "content"), &r)) {
+                    free(r.s); free(t.s); cJSON_Delete(calls); cJSON_Delete(results);
+                    snprintf(err,en,"%s",r.failed?"tool result allocation failed":"pictures in tool results are not supported by this server"); return -1;
+                }
                 cJSON *o = cJSON_CreateObject();
                 cJSON_AddStringToObject(o, "id", jstr(b, "tool_use_id") ? jstr(b, "tool_use_id") : "");
                 cJSON_AddStringToObject(o, "content", r.s ? r.s : "");
                 cJSON_AddItemToArray(results, o); free(r.s);
             } else if (!strcmp(ty, "image")) { free(t.s); cJSON_Delete(calls); cJSON_Delete(results); snprintf(err, en, "pictures in messages are not supported by this server"); return -1; }
         }
+        if (t.failed || !results) { free(t.s); cJSON_Delete(calls); cJSON_Delete(results); snprintf(err,en,"message allocation failed"); return -1; }
         for (const cJSON *r = results->child; r; r = r->next) add_msg(rq, "tool", jstr(r, "content"), NULL, jstr(r, "id"));
         if (t.n || !cJSON_GetArraySize(results) || cJSON_GetArraySize(calls)) add_msg(rq, role, t.s, calls, NULL); else cJSON_Delete(calls);
         cJSON_Delete(results); free(t.s);
@@ -677,7 +692,8 @@ static void sse(Out *o, const char *event, cJSON *j) {
     Buf b = {0};
     if (event) { buf_str(&b, "event: "); buf_str(&b, event); buf_str(&b, "\n"); }
     buf_str(&b, "data: "); buf_str(&b, p); buf_str(&b, "\n\n");
-    write_raw(o, b.s, b.n);
+    if (b.failed) o->dead=1;
+    else write_raw(o, b.s, b.n);
     free(b.s); free(p); cJSON_Delete(j);
 }
 static void oa_chunk(Out *o, cJSON *delta, const char *finish, cJSON *timings) {
@@ -868,6 +884,7 @@ static void an_start(Out *o, int kind, const char *id, const char *name) {
 static void an_delta(Out *o, const char *type, const char *key, const char *val, size_t n) {
     cJSON *j = cJSON_CreateObject(), *d = cJSON_CreateObject();
     char *v = dup_n(val, n);
+    if (!v) { o->dead=1; cJSON_Delete(j); cJSON_Delete(d); return; }
     cJSON_AddStringToObject(j, "type", "content_block_delta"); cJSON_AddNumberToObject(j, "index", o->blocks - 1);
     cJSON_AddStringToObject(d, "type", type); cJSON_AddStringToObject(d, key, v); free(v);
     cJSON_AddItemToObject(j, "delta", d);
@@ -889,20 +906,22 @@ static void an_begin(Out *o) {
 static void cb_text(void *u, const char *s, size_t n) {
     Out *o = (Out *)u;
     if (n && o->first_answer_s < 0) o->first_answer_s = now_sec() - o->request_start;
-    if (!o->stream) { buf_add(&o->text, s, n); return; }
+    if (!o->stream) { buf_add(&o->text, s, n); if (o->text.failed) o->dead=1; return; }
     if (o->anthropic) { an_begin(o); an_start(o, 2, NULL, NULL); an_delta(o, "text_delta", "text", s, n); return; }
     oa_role(o);
     cJSON *d = cJSON_CreateObject(); char *v = dup_n(s, n);
+    if (!v) { o->dead=1; cJSON_Delete(d); return; }
     cJSON_AddStringToObject(d, "content", v); free(v);
     oa_chunk(o, d, NULL, NULL);
 }
 static void cb_reasoning(void *u, const char *s, size_t n) {
     Out *o = (Out *)u;
     if (!o->want_reasoning) return;
-    if (!o->stream) { buf_add(&o->reasoning, s, n); return; }
+    if (!o->stream) { buf_add(&o->reasoning, s, n); if (o->reasoning.failed) o->dead=1; return; }
     if (o->anthropic) { an_begin(o); an_start(o, 1, NULL, NULL); an_delta(o, "thinking_delta", "thinking", s, n); return; }
     oa_role(o);
     cJSON *d = cJSON_CreateObject(); char *v = dup_n(s, n);
+    if (!v) { o->dead=1; cJSON_Delete(d); return; }
     cJSON_AddStringToObject(d, "reasoning_content", v); free(v);
     oa_chunk(o, d, NULL, NULL);
 }
@@ -962,23 +981,17 @@ static void unlink_waiter(Waiter *w) {  /* admission lock held; w is linked */
     --g_waiting;
 }
 static void engine_leave(void) {
-    if (g_queue_limit) { eng_lock(); g_busy = 0; }
+    eng_lock(); g_busy = 0;
     eng_unlock();
 }
-static Admission engine_enter(sock_t s, int legacy_check, double *seconds) {
-    double start = seconds || g_queue_limit ? now_sec() : 0;
-    if (!g_queue_limit) {
-        eng_lock();
-        if (seconds) *seconds = now_sec() - start;
-        if (legacy_check && peer_failed(s)) { eng_unlock(); return ADMIT_GONE; }
-        return ADMIT_OK;
-    }
+static Admission engine_enter(sock_t s, double *seconds) {
+    double start = now_sec();
     if (peer_failed(s)) return ADMIT_GONE;
     Waiter w = {NULL};
     eng_lock();
     if (!g_busy && !g_head) g_busy = 1;
     else {
-        if (g_waiting >= g_queue_limit) { eng_unlock(); return ADMIT_FULL; }
+        if (g_queue_limit && g_waiting >= g_queue_limit) { eng_unlock(); return ADMIT_FULL; }
         if (g_tail) g_tail->next = &w;
         else g_head = &w;
         g_tail = &w;
@@ -987,7 +1000,8 @@ static Admission engine_enter(sock_t s, int legacy_check, double *seconds) {
         for (;;) {
             int dead = peer_failed(s);
             eng_lock();
-            int expired = now_sec() - start >= FIFO_WAIT_S;
+            /* Default mode bounds live handlers but permits long local jobs. */
+            int expired = g_queue_limit && now_sec() - start >= FIFO_WAIT_S;
             if (dead || expired) {
                 unlink_waiter(&w);
                 eng_unlock();
@@ -1000,7 +1014,7 @@ static Admission engine_enter(sock_t s, int legacy_check, double *seconds) {
             }
             /* No model lock or borrowed request is kept during this poll. */
             eng_unlock();
-            sleep_ms(50);
+            sleep_ms(g_queue_limit ? 50 : 10);
         }
     }
     eng_unlock();
@@ -1015,15 +1029,14 @@ static int admission_error(sock_t s, Admission a, int anthropic) {
     return 503;
 }
 static int worker_enter(void) {
-    if (!g_queue_limit) return 1;
     eng_lock();
-    int ok = g_handlers < g_queue_limit + 1 + FIFO_EXTRA_HANDLERS;
+    int ok = g_handlers < (g_queue_limit ? g_queue_limit + 1 + FIFO_EXTRA_HANDLERS : LEGACY_HANDLERS);
     if (ok) ++g_handlers;
     eng_unlock();
     return ok;
 }
 static void worker_leave(void) {
-    if (g_queue_limit) { eng_lock(); --g_handlers; eng_unlock(); }
+    eng_lock(); --g_handlers; eng_unlock();
 }
 
 static int cb_alive(void *u) {
@@ -1200,16 +1213,16 @@ static void do_chat(sock_t s, const ServerEngine *eng, Req *rq, int anthropic, i
     o.include_usage = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(j, "stream_options"), "include_usage"));
     o.want_reasoning = req.want_reasoning;
     /* Wire ID suffix only, never the model's separate seeded RNG. */
-    if (g_queue_limit) eng_lock();
+    eng_lock();
     unsigned suffix = (unsigned)(rand() & 0xffff);
-    if (g_queue_limit) eng_unlock();
+    eng_unlock();
     snprintf(o.id, sizeof o.id, "%s%08lx%04x", anthropic ? "msg_" : "chatcmpl-", (unsigned long)n * 2654435761ul + (unsigned long)time(NULL), suffix);
     ChatSink sk = {&o, cb_text, cb_reasoning, cb_tool_call, cb_alive};
     ChatResult res; memset(&res, 0, sizeof res);
     const char *stage = "before engine wait";
     if (dead || peer_failed(s)) goto abandoned;
     double queue_s = 0;
-    Admission a = engine_enter(s, 1, &queue_s);
+    Admission a = engine_enter(s, &queue_s);
     if (a == ADMIT_GONE) { stage = "during or after engine wait"; goto abandoned; }
     if (a != ADMIT_OK) {
         int status = admission_error(s, a, anthropic);
@@ -1227,6 +1240,11 @@ static void do_chat(sock_t s, const ServerEngine *eng, Req *rq, int anthropic, i
     auto_latency_release(book);
     book = NULL;
     res.queue_s = queue_s;   /* chat initializes res; the wait is not part of engine TTFT */
+    if (o.text.failed || o.reasoning.failed) {
+        respond_error(s,500,anthropic,"response buffer allocation failed");
+        log_request(n,rq,500,NULL,now_sec()-t0);
+        goto cleanup;
+    }
     if (res.latency.lookup) {
         /* Both history readiness endpoints use engine start; legacy callback
            measurements retain do_chat origin, with queue counted exactly once. */
@@ -1304,30 +1322,31 @@ static void handle(sock_t s, const ServerEngine *eng, Req *rq, long n) {
         else if (parse_anthropic(j, &req, err, sizeof err)) {
             status = 400; respond_error(s, status, 1, err); free_rq(&req);
         } else {
-            Admission a = engine_enter(s, 0, NULL);
+            req.latency_anthropic=1; /* same history/replay namespace as /v1/messages */
+            Admission a = engine_enter(s, NULL);
             if (a != ADMIT_OK) status = admission_error(s, a, 1);
             else {
                 int bad = eng->count_tokens(eng->user, &req, &cnt) || cnt < 0;
                 engine_leave();
-                if (g_queue_limit && peer_failed(s)) status = 499;
+                if (peer_failed(s)) status = 499;
                 else if (bad) { status = 400; respond_error(s, status, 1, "the conversation cannot be rendered for this model"); }
                 else { cJSON *r = cJSON_CreateObject(); cJSON_AddNumberToObject(r, "input_tokens", cnt); respond_json(s, 200, r); }
             }
             free_rq(&req);
         }
         cJSON_Delete(j);
-        log_request(n, rq, g_queue_limit ? status : 200, NULL, now_sec() - t0);
+        log_request(n, rq, status, NULL, now_sec() - t0);
     } else if (!strcmp(p, "/v1/decide") && is_post) {
         if (!eng->jev) { respond_error(s, 400, 0, "this model has no JEV decision head: load a JEV model (e.g. jev-9b-q4.vklm) to use /v1/decide"); log_request(n, rq, 400, NULL, now_sec() - t0); return; }
         cJSON *j = parse_request_json(rq);
         if (!j) { respond_error(s, 400, 0, "the request body is not valid JSON"); log_request(n, rq, 400, NULL, now_sec() - t0); return; }
         int status = 200;
-        Admission a = engine_enter(s, 0, NULL);
+        Admission a = engine_enter(s, NULL);
         if (a != ADMIT_OK) status = admission_error(s, a, 0);
         else {
             Out probe = {0};
             probe.s = s;
-            char *out = g_queue_limit && eng->decide_live ?
+            char *out = eng->decide_live ?
                 eng->decide_live(eng->user, j, &status, cb_alive, &probe) :
                 eng->decide(eng->user, j, &status);
             engine_leave();
@@ -1421,7 +1440,7 @@ int server_run(const char *host, int port, const ServerEngine *eng) {
     if (eng->max_slots > 1) fprintf(stderr, "  %d conversation slots (the least recently used one is reused)\n", eng->max_slots);
     }
     g_queue_limit = eng->server_queue;
-    if (g_queue_limit) (void)now_sec(); /* initialize the platform clock before worker publication */
+    (void)now_sec(); /* initialize the platform clock before worker publication */
     eng_lock_init();
     if (g_queue_limit && !service)
         fprintf(stderr, "server FIFO: %d waiting, one engine job, %d live handlers (no concurrent decode)\n",
@@ -1437,19 +1456,19 @@ int server_run(const char *host, int port, const ServerEngine *eng) {
         if (c == SOCK_BAD) continue;
         int one = 1;
         setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
-        if (g_queue_limit && sock_nonblock(c) != 0) { sock_close(c); continue; }
+        if (sock_nonblock(c) != 0) { sock_close(c); continue; }
         if (!worker_enter()) { refuse_socket(c); sock_close(c); continue; }
         ConnJob *job = (ConnJob *)malloc(sizeof *job);
-        if (!job) { if (g_queue_limit) refuse_socket(c); sock_close(c); worker_leave(); continue; }
+        if (!job) { refuse_socket(c); sock_close(c); worker_leave(); continue; }
         job->s = c; job->eng = eng; job->n = ++g_counter;
 #if defined(_WIN32)
         HANDLE h = CreateThread(NULL, 0, conn_run, job, 0, NULL);
-        if (!h) { if (g_queue_limit) refuse_socket(c); free(job); sock_close(c); worker_leave(); }
+        if (!h) { refuse_socket(c); free(job); sock_close(c); worker_leave(); }
         else CloseHandle(h);   /* detached: the connection thread ends the socket itself */
 #else
         pthread_t h;
         if (pthread_create(&h, NULL, conn_run, job) != 0) {
-            if (g_queue_limit) refuse_socket(c);
+            refuse_socket(c);
             free(job); sock_close(c); worker_leave();
         }
         else pthread_detach(h);

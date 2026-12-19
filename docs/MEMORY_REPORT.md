@@ -2,19 +2,26 @@
 
 For a local text model using the metadata-based Auto planner, add `--auto-explain`. The report goes to standard error. Dry runs stop after planning. Normal text loads report again after the target and any external draft are loaded. This view does not turn on the memory-pressure controller, change placement, wait for the GPU or add per-token sampling.
 
-Native family-specific text, LoopRes and media entry points have separate loaders. This report does not certify their placement. A completed load is not a measurement of a long conversation's peak.
+## Phase 1.4 — compare across runtimes
+
+Place `--memory-report` first to collect measurements without enabling Auto, calibration or cache eviction. For example, `vkllm --memory-report --animate ...` or `vkllm --memory-report --transcribe ...`. Keep the flag before mode selectors. Logs go to standard error. Additional model reports depend on the loader.
+
+- `MEMORY_PROCESS` reports process ID, route and boundary. RSS and its OS high-water mark include resident mapped pages. Mapped views count successful vkllm file mappings by extent, including simultaneous views of the same file. Their peak is process lifetime. They exclude external library mappings. Neither peak is a request delta. Never add these fields to one another.
+- `MEMORY_SESSION` separates parked state and replay storage from shared pages and live token capacity. The Auto upper bound allows 32 optional replay entries and one replacement of up to 512 KiB each. Scoped mode skips replay. Snapshots and span buffers need independent lifetimes.
+- `MEMORY_NATIVE` labels Lightning's retained host subtotal and DiffusionGemma's workspace estimate. `MEMORY_VIDEO` separates budgeted workspace from tracked tensor bytes. Video HTTP forwards the flag to the rendering child. Read each PID separately. Speech reports process-level measurements. Internal library allocations, tokenizer overhead and transient buffers may lack detailed counters.
+- The operator sees start, successful load, completed inference attempts and normal exit as applicable. A forced exit or invalid request may omit later records. The OS peak can include other requests. A dry run reports no model load. No telemetry changes a placement decision. Use `--auto-explain` separately when comparing with a compatible Auto plan.
 
 ## Owner example on Windows
 
 From the repository root, choose the executable you built and a compatible local Qwen3.5 4B model. A temporary empty configuration keeps existing profiles out of the comparison. The following example uses the laptop build and local checkpoint.
 
 ```powershell
-$exe = '.\build\u4-final\vkllm-cpu.exe'
+$exe = '.\build\u56\vkllm-cpu.exe'
 $model = '.\qwen3.5-4b-heretic.q4pc'
 $config = New-TemporaryFile
-$opts = @('--config', $config.FullName, '-m', $model, '--auto-explain', '--gpu', '0', '--draft-gpu-layers', '0', '--gpu-prefill-only', 'off', '--kv-type', 'q8', '--mtp', 'off', '--fast-scores', 'off', '--repack', 'on')
+$opts = @('--memory-report', '--config', $config.FullName, '-m', $model, '--auto-explain', '--gpu', '0', '--draft-gpu-layers', '0', '--gpu-prefill-only', 'off', '--kv-type', 'q8', '--mtp', 'off', '--fast-scores', 'off', '--repack', 'on')
 & $exe @opts --dry-run
-& $exe @opts --temp 0 -n 32 -p 'Explain a cache in one sentence.' 2>&1 | Tee-Object -FilePath '.\build\u4-final\memory-report.txt'
+& $exe @opts --temp 0 -n 32 -p 'Explain a cache in one sentence.' 2>&1 | Tee-Object -FilePath '.\build\u56\memory-report.txt'
 Remove-Item -LiteralPath $config.FullName
 ```
 
@@ -36,7 +43,7 @@ The CPU forecast JSON adds `host_pool_required_bytes`, `repack_payload_bytes`, `
 
 ### Limits and next step
 
-Classic text with `--auto-explain` or `--memory-pressure on` emits `GPU_ROUTE` at load and serialized generation boundaries. Read the role and reason alongside actual placement. An abandoned setup may also appear before fallback. With a live context, `GPU_EVIDENCE` reports the [Vulkan snapshot](VULKAN_ACCOUNTING.md) once per distinct handle at that boundary. CPU-only runs need no device record.
+Classic text with `--memory-report`, `--auto-explain` or `--memory-pressure on` emits `GPU_ROUTE` at load and serialized generation boundaries. Read the role and reason alongside actual placement. An abandoned setup may also appear before fallback. With a live context, `GPU_EVIDENCE` reports the [Vulkan snapshot](VULKAN_ACCOUNTING.md) once per distinct handle at that boundary. CPU-only runs need no device record.
 
 Compare vkllm reservations, their peaks, driver heap use and traffic separately. Two handles on one UUID can observe the same heap. Never sum their driver readings or assume their peaks coincide. Counters may span earlier turns. Missing values in the separate pressure summary remain unknown. Pressure mode can evict optional cached state, so leave it unchanged for matched comparisons.
 

@@ -85,6 +85,8 @@ Contents: [Model and answers](#model-and-answers) | [Key/value cache](#keyvalue-
 
 For eligible text models, `--auto-explain` includes [estimated memory and load-time counters](MEMORY_REPORT.md). Add `--dry-run` for estimates only. This does not enable pressure-based cache eviction.
 
+Put `--memory-report` before all other options to report host and mapping counters without enabling Auto. The prefix works with text, decision, speech and video commands. A dry run has no loaded-model observations.
+
 | setting | default | what it does |
 |---|---|---|
 | `model` | empty | Path to a model file. An absolute path on another drive works, e.g. `model = H:\Models\qwen4-35b-heretic-fable5-q4.vklm`. Use single backslashes and no quotes in the INI. Override with `-m FILE`. |
@@ -105,7 +107,7 @@ For eligible text models, `--auto-explain` includes [estimated memory and load-t
 | `max_slots` | `1` | `--serve`: independent conversations kept ready. `1` = one conversation at a time (the old behavior, requests on the model queue in order). Larger: each finished conversation is kept as a model snapshot and its tokens, the request's longest matching slot is restored (LRU reuse when all are busy), so concurrent agent turns round-trip without re-prefill. The server itself is always concurrent: worker threads do the socket I/O / parsing / streaming and `/health` and `/v1/models` stay responsive during a stream, while generation waits its turn on a serialized engine lock. |
 | `prefix_cache` | `on` | `--serve`: reuse the KV prefix a request shares with an earlier conversation slot (system prompt, tool descriptions, previous turns) instead of prefilling it again; the reused length is reported as `cached_tokens` (OpenAI `usage.prompt_tokens_details.cached_tokens`, Anthropic `usage.cache_read_input_tokens`, `timings`). `off` = prefill the whole prompt on every request. Hybrid DeltaNet/conv models rewind only to exact saved checkpoints, never truncating recurrent state mid-sequence. |
 | `sustained_policy` | `off` | Process-local balanced/battery timing and idle-spin pilot for matched eligible CPU turns. Does not change OS settings, thread count, or persistent history. |
-| `server_queue` | `0` | Optional FIFO waiting capacity (1–64), plus one running engine job. Zero keeps legacy admission. Does not add concurrent model execution. |
+| `server_queue` | `0` | One active text job. Zero caps live handlers at 16 with no engine wait deadline. Values 1–64 cap waiting jobs, enable a 120 s queue deadline and set a handler cap of N + 5. See [service limits](SERVICE_RECOVERY.md). |
 | `shared_prefix_pages` | `off` | Authenticated loopback CPU snapshot sharing with a secret cache scope and exact prefix checks. Unscoped or incompatible turns start fresh in this mode. |
 | `memory_pressure` | `off` | Safe-boundary memory observations and optional shedding of the redundant unpinned HTTP system checkpoint; active and parked turns are preserved. [Wave 11 guide](FULL_GUIDE.md#wave-11-memory-and-sustained-operation-comparisons). |
 | `latency_history` | `off` | Opt in to bounded, local aggregate timings for eligible CLI and HTTP generation. Set `--latency-history off` to disable reads and writes; `--auto-reset` removes this history and Auto calibration, not the INI or models. [Matching and units](FULL_GUIDE.md#wave-9-matched-owner-comparisons). |

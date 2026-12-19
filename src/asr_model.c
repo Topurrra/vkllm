@@ -10,6 +10,7 @@
 #include "platform.h"
 
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -159,6 +160,11 @@ static int project(void *ctx, const float *x, float *y, int rows, int in, int ou
     Run *r=ctx;
     if (!w) return fail(r->err,r->errn,"missing FastConformer projection weights");
     if (r->cancel && r->cancel(r->ctx)) return fail(r->err,r->errn,"transcription cancelled");
+    size_t weight_bytes,output_bytes;
+    if (!x || !y || projection_f32_bytes(rows,in,out,&weight_bytes,&output_bytes)!=PROJECTION_OK ||
+        (uint64_t)rows*out>INT_MAX || (uint64_t)rows*in>INT_MAX || (uint64_t)in*out>INT_MAX)
+        return fail(r->err,r->errn,"invalid or overflowing FastConformer projection");
+    (void)weight_bytes; (void)output_bytes;
     V5Tensor weight={.data=w};
     Projection p={&weight,x,y,rows,in,out};
     int status=1;
@@ -171,7 +177,14 @@ static int project(void *ctx, const float *x, float *y, int rows, int in, int ou
             return fail(r->err,r->errn,"FastConformer Vulkan projection disagrees with CPU");
         }
     }
-    if (status>0) { projection_cpu(&p,NULL); ++r->reference; }
+    if (status>0) {
+        ProjectionStatus cpu_status=projection_cpu_cancel(&p,r->cancel,r->ctx);
+        if (cpu_status==PROJECTION_CANCELLED)
+            return fail(r->err,r->errn,"transcription cancelled");
+        if (cpu_status!=PROJECTION_OK)
+            return fail(r->err,r->errn,"invalid FastConformer CPU projection shape");
+        ++r->reference;
+    }
     else ++r->accelerated;
     return projection_finish(&p,bias) ? fail(r->err,r->errn,"non-finite FastConformer projection") : 0;
 }

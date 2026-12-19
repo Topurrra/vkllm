@@ -217,7 +217,13 @@ int sg_project(SpeechGraph *g,const float *x,float *y,int rows,int in,int out,co
             status=1;
         }
     }
-    if (status>0) { projection_cpu(&p,NULL); ++g->reference; }
+    if (status>0) {
+        ProjectionStatus cpu_status=projection_cpu_cancel(&p,g->cancel,g->ctx);
+        if (cpu_status==PROJECTION_CANCELLED)
+            return sg_fail(g,"speech request cancelled");
+        if (cpu_status!=PROJECTION_OK) return sg_fail(g,"invalid speech CPU projection shape");
+        ++g->reference;
+    }
     else ++g->accelerated;
     if (projection_finish(&p,bias)) return sg_fail(g,"non-finite projection");
     return 0;

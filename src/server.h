@@ -86,7 +86,7 @@ typedef struct {
     char *(*decide)(void *user, cJSON *body, int *status);                   /* the JSON text of the answer; the caller frees it */
     int latency_history;         /* only with known runtime identity; snapshot before model lock */
     int scoped_cache;            /* the server permits authenticated loopback cache capabilities */
-    int server_queue;            /* 0 legacy; 1..SERVER_QUEUE_MAX waiting, plus one serialized callback */
+    int server_queue;            /* 0 handler cap only; 1..SERVER_QUEUE_MAX waiting plus one callback */
     /* Optional FIFO decision callback. Check alive at independent question boundaries.
        499 + NULL means known peer failure, no partial results or outgoing message. */
     char *(*decide_live)(void *user, cJSON *body, int *status, int (*alive)(void *), void *client);
@@ -98,9 +98,8 @@ void chat_latency_finish(AutoLatencyTurn *t, const ChatDelivery *d, int failed,
                          double prefill_s, double restore_s, double decode_s,
                          double answer_s, double tool_s);
 
-/* Bundled cJSON's parse diagnostic has shared writes. Pilot server callers
-   use this around parse (including tools_parse), not around engine work or I/O.
-   No-op locking before FIFO startup / in CLI or legacy mode. */
+/* Bundled cJSON's parse diagnostic has shared writes. Hold this nonrecursive
+   lock only during parsing (including tools_parse), never engine work or I/O. */
 void server_json_enter(void);
 void server_json_leave(void);
 cJSON *server_json_parse(const char *text);

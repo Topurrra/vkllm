@@ -1,5 +1,9 @@
 #pragma once
 
+/* Server replay retains exact prompt IDs with the generated span. */
+#define SRV_SPANS 32
+#define SRV_SPAN_BYTES (512u * 1024u)
+
 /* Operations the loaded runtime can represent. Callers must still validate
    the particular position, input, active lease and checkpoint identity.
    Exclusive access is required. Flags never imply concurrent execution. */

@@ -1,6 +1,6 @@
 # vkllm
 
-See the [engineering priorities](docs/ENGINEERING_PLAN.md) for active work, validation criteria and the path from laptops to multi-user servers.
+See the [engineering priorities](docs/ENGINEERING_PLAN.md) for active work, validation criteria and the path from laptops to multi-user servers. See the [validation matrix](docs/PHASE_1_VALIDATION.md) for actual device evidence. Put [`--memory-report`](docs/MEMORY_REPORT.md) first to log process memory without enabling Auto. The [text service](docs/SERVICE_RECOVERY.md) now caps default connection handlers at 16.
 
 vkllm is a native C11 inference engine for local text generation, image understanding on selected models, and JEV decisions. It also includes experimental [speech recognition and synthesis](docs/NATIVE_SERVICES.md) and [talking portrait video](#portrait-animation-experimental) from a still image and speech.
 

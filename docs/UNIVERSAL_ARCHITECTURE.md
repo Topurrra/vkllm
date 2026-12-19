@@ -1,8 +1,8 @@
 # Shared architecture and special cases
 
-The [engineering plan](ENGINEERING_PLAN.md) defines the first U4 deliverable, laptop and PC ownership, and evidence needed before promoting each capability.
+The [engineering plan](ENGINEERING_PLAN.md) defines the Phase 1 work, laptop and PC ownership, and evidence needed before promoting each capability.
 
-**U1 identifies each package and U2 checks the requested mode.** The CLI, setup, profiles, advisor and pull validation use [the same package decision](../src/package_identity.c). It returns eligible roles and a reason. Only the full family reader can authorize execution. Active draft, SoloSpec and control-vector settings are checked after profile resolution and cleanup of stale Auto values. Rejections identify their setting origin. The matching loader still validates actual dimensions, identity and state support. Lightning's optional resident vocabulary head has its own capability, separate from transformer offload. The [shared projection contract](PROJECTION_CONTRACT.md) also applies to media and the CPU LoopRes router.
+**Item 1.1 identifies each package and 1.2 checks the requested mode.** The CLI, setup, profiles, advisor and pull validation use [the same package decision](../src/package_identity.c). It returns eligible roles and a reason. Only the full family reader can authorize execution. Active draft, SoloSpec and control-vector settings are checked after profile resolution and cleanup of stale Auto values. Rejections identify their setting origin. The matching loader still validates actual dimensions, identity and state support. Lightning's optional resident vocabulary head has its own capability, separate from transformer offload. The [shared projection contract](PROJECTION_CONTRACT.md) also applies to media and the CPU LoopRes router.
 
 This is a source audit and migration proposal. For released or experimental features, use the [support matrix](../SUPPORTED_MODELS.md) and [settings reference](SETTINGS.md). The inventory covers model intake, tooling, planning, execution, serving and distribution. It records code paths and assumptions, without claiming device coverage, output parity or measured speed.
 
@@ -14,17 +14,16 @@ This table describes the source checkout after v1.9.0-rc.1. A successful build e
 
 | Area | Available in source | Next evidence or implementation |
 | --- | --- | --- |
-| U1–U2, package selection | The native and Python readers recognize package identities. CLI, setup, Auto, advisor and pull use a shared eligibility policy. | Exercise legacy and malformed files, conflicting pins and incompatible adapters. Preserve the final checks in the owning loader. |
-| U3, projection operations | [Shared byte counts, results and reference comparisons](PROJECTION_CONTRACT.md) cover the first media, Lightning and LoopRes consumers. | Compare CPU and device results, cancellation and memory peaks. Keep packed and resident weights on their existing paths. |
-| U4, accounting | [Auto memory reporting](MEMORY_REPORT.md) connects primary and fallback host pools, target and draft counters and distinct Vulkan contexts on classic text. | Validate planned versus observed bytes and placement on CPU, integrated and discrete devices. |
-| U5, state | [Session capabilities](SESSION_LIFECYCLE.md) gate reset, reuse, snapshot ownership and recovery. | Compare failed restores, sparse prefixes and alternating conversations against cold runs. |
-| U6, service | Shared HTTP framing, recognition cancellation and explicit portable FlashHead inputs. | Check disconnects, queue limits and recovery across modalities. |
+| 1.1–1.2, package selection | The native and Python readers recognize package identities. CLI, setup, Auto, advisor and pull use a shared eligibility policy. | Exercise legacy and malformed files, conflicting pins and incompatible adapters. Preserve the final checks in the owning loader. |
+| 1.3, projection operations | [Shared byte counts, results and reference comparisons](PROJECTION_CONTRACT.md) cover video, speech, Lightning and LoopRes. Cancellable CPU batches keep callbacks on the request thread. | Compare CPU and device results, cancellation and memory peaks. Keep packed and resident weights on their existing paths. |
+| 1.4, accounting | [Auto memory reporting](MEMORY_REPORT.md) connects primary and fallback host pools, target and draft counters and distinct Vulkan contexts on classic text. Process counters cover other families. | Validate planned versus observed bytes and placement on CPU, integrated and discrete devices. |
+| 1.5, state | [Session capabilities](SESSION_LIFECYCLE.md) gate reset, reuse, snapshot ownership and recovery. | Compare failed restores, sparse prefixes and alternating conversations against cold runs. |
+| 1.6, service | Shared HTTP framing, recognition cancellation and explicit portable FlashHead inputs. | Check disconnects, queue limits and recovery across modalities. |
+| 1.7, evidence | [Capability matrix](PHASE_1_VALIDATION.md) distinguishes source coverage and owner results. | Record device-specific validation and unresolved gates. |
 | LR1–LR2, repeated layers | [Manual LR01 raw CPU route](LOOPRES.md) uses one mapped set of weights with state per visit. | Compare both passes and all nine mixtures with the reference. LR3 needs placement accounting. LR4 needs rollback for every visit. |
 | SS1–SS3, speculation | Legacy CPU chain recovery and [Lightning offline validation](SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) are separate. The Lightning draft and replay reference is internal. | Compare committed and restored state with plain decoding. SS4 still needs carry extraction, the trained LiteTree scorer and branch traversal. Keep Lightning generation on the base path. |
 
-**Next engineering priority is U4.** In planning and forecasting, count shared mapped weights once, repeated reads per visit, per-sequence state, temporary scratch and overlapping host and device allocations. Report unknown costs explicitly. Match those estimates to observations from the same package, settings and device.
-
-The [engineering plan](ENGINEERING_PLAN.md) separates laptop integration from PC packed projections. Hold new automatic placement and speculative modes until correctness, memory fit and a measured benefit are established.
+**Current priority is Phase 1.** Complete the PC's shared Vulkan work after the laptop handoff. Validate model identity, CPU and GPU arithmetic, accounting, cache recovery and service limits before promotion. Additional Lightning graph work waits for Phase 3.
 
 ## Package identification
 

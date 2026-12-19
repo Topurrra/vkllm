@@ -1,5 +1,7 @@
 # Forecast accounting: what can be compared
 
+The [Auto memory report](MEMORY_REPORT.md) describes the separate capacity fields in native forecast JSON. `host_pool_required_bytes` is the priced host-pool requirement. `repack_payload_bytes` excludes page rounding. `cpu_kv_capacity_bytes` includes retained index and sparse metadata, and `cpu_recurrent_capacity_bytes` includes convolution history. These describe capacity at the priced context. Do not feed them into bytes-per-pass arithmetic.
+
 For **one ordinary scored target row**, compare the same packed model, context (including the current position), effective KV format, effective head, routing and transfer assumptions. A byte here is a logical read or write per target pass, not a resident byte, a DRAM counter or a measured time. This is a source reconciliation; numerical comparisons remain with the owner.
 
 **Source map.** [Reference](../tools/ceiling.py): `read_model` reads header/directory only; `layer_layout`, `weights`, `state_pass` and `forecast` select and sum components. [Native adapter](../src/forecast_model.c): `fc_forecast_model`, `head`, `mixer`, `layer`, `ple_weights` and `state` map borrowed [ModelMeta](../src/model_meta.h) and an explicit [FcModelPass](../src/forecast_model.h). [Native arithmetic](../src/forecast.c): `weights`, `experts`, `kv_state`, `terms`, `bound`; [forecast.h](../src/forecast.h) defines the units, validity flags and ownership.

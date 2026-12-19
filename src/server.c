@@ -108,6 +108,44 @@ static int ci_prefix(const char *a, const char *pre) {
     for (; *pre; a++, pre++) if (tolower((unsigned char)*a) != tolower((unsigned char)*pre)) return 0;
     return 1;
 }
+/* Parse framing numbers without accepting signs, junk suffixes, or overflow. */
+static int parse_size_decimal(const char *s, size_t *out) {
+    size_t n = 0;
+    if (!s || !*s) return 0;
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c < '0' || c > '9') return 0;
+        unsigned d = c - '0';
+        if (n > ((size_t)-1 - d) / 10) return 0;
+        n = n * 10 + d;
+    }
+    *out = n;
+    return 1;
+}
+static int parse_chunk_size(const char *s, const char *end, size_t *out) {
+    size_t n = 0;
+    int digits = 0;
+    while (s < end && *s != ';') {
+        unsigned char c = (unsigned char)*s++;
+        unsigned d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return 0;
+        if (n > ((size_t)-1 - d) / 16) return 0;
+        n = n * 16 + d;
+        digits++;
+    }
+    if (!digits) return 0;
+    /* A chunk extension, when present, must contain visible bytes. */
+    if (s < end) {
+        s++;
+        if (s == end) return 0;
+        for (; s < end; s++) if ((unsigned char)*s < 0x20 || (unsigned char)*s == 0x7f) return 0;
+    }
+    *out = n;
+    return 1;
+}
 static const char *jstr(const cJSON *o, const char *k) {
     const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, k);
     return cJSON_IsString(v) ? v->valuestring : NULL;
@@ -270,20 +308,29 @@ static int read_request(sock_t s, Req *r, int scoped_cache) {
     char *q = strchr(r->path, '?'); if (q) *q = 0;
     const size_t body_limit = g_queue_limit ? FIFO_BODY_LIMIT : MAX_BODY;
     const size_t buf_ceiling = body_limit + sizeof tmp + 1;
-    size_t clen = 0; int chunked = 0, expect = 0;
+    size_t clen = 0; int have_clen = 0, chunked = 0, have_te = 0, bad_framing = 0, expect = 0;
     for (char *h = eol + 2; h < in.s + hend - 2;) {
         char *e = strstr(h, "\r\n"); if (!e) break;
         *e = 0;
         char *colon = strchr(h, ':');
         if (colon) {
             *colon = 0; char *v = colon + 1; while (*v == ' ' || *v == '\t') v++;
+            if (ci_eq(h, "content-length") || ci_eq(h, "transfer-encoding")) {
+                char *vend = v + strlen(v);
+                while (vend > v && (vend[-1] == ' ' || vend[-1] == '\t')) *--vend = 0;
+            }
             if (scoped_cache && (colon == h || *h == ' ' || *h == '\t' ||
                 colon[-1] == ' ' || colon[-1] == '\t')) r->scope_bad = 1;
             if (ci_eq(h, "content-length")) {
-                unsigned long long z = strtoull(v, NULL, 10);
-                clen = z > body_limit ? body_limit + 1 : (size_t)z;
+                size_t z = 0;
+                if (have_clen++ || !parse_size_decimal(v, &z)) bad_framing = 1;
+                else clen = z;
             }
-            else if (ci_eq(h, "transfer-encoding") && ci_prefix(v, "chunked")) chunked = 1;
+            else if (ci_eq(h, "transfer-encoding")) {
+                /* This server supports only a single, exact chunked coding. */
+                if (have_te++ || !ci_eq(v, "chunked")) bad_framing = 1;
+                else chunked = 1;
+            }
             else if (ci_eq(h, "expect") && ci_prefix(v, "100")) expect = 1;
             else if (ci_eq(h, "authorization")) {
                 if (scoped_cache && (++r->auth_seen != 1 || strlen(v) >= sizeof r->auth)) r->scope_bad = 1;
@@ -301,6 +348,7 @@ static int read_request(sock_t s, Req *r, int scoped_cache) {
         } else if (scoped_cache) r->scope_bad = 1;
         h = e + 2;
     }
+    if (bad_framing || (chunked && have_clen)) { free(in.s); return 400; }
     if (clen > body_limit) { free(in.s); return 413; }
     if (expect) {
         const char *c100 = "HTTP/1.1 100 Continue\r\n\r\n";
@@ -334,14 +382,33 @@ static int read_request(sock_t s, Req *r, int scoped_cache) {
             }
             size_t dstart = (size_t)(nl - body.s) + 2;
             if (dstart > body_limit) { st = 413; goto fail_body; }
-            unsigned long long z = strtoull(body.s + pos, NULL, 16);
-            if (!z) break;
+            size_t z = 0;
+            if (!parse_chunk_size(body.s + pos, nl, &z)) { st = 400; goto fail_body; }
+            if (!z) {
+                /* Require the terminating trailer section (at least its final CRLF). */
+                size_t trailer_start = dstart;
+                while (body.n < trailer_start + 2) {
+                    int k = recv_request(s, tmp, sizeof tmp, 60.0, deadline);
+                    if (k <= 0 || intake_add(&body, tmp, (size_t)k, buf_ceiling)) goto fail_body;
+                }
+                if (!memcmp(body.s + trailer_start, "\r\n", 2)) break;
+                char *trail_end;
+                while (!(trail_end = strstr(body.s + trailer_start, "\r\n\r\n"))) {
+                    if (body.n >= body_limit) { st = 413; goto fail_body; }
+                    int k = recv_request(s, tmp, sizeof tmp, 60.0, deadline);
+                    if (k <= 0 || intake_add(&body, tmp, (size_t)k, buf_ceiling)) goto fail_body;
+                }
+                /* Nonempty trailers end in CRLFCRLF; keep their parsing bounded. */
+                if ((size_t)(trail_end - body.s) + 4 - trailer_start > body_limit) { st = 413; goto fail_body; }
+                break;
+            }
             if (dstart > body_limit - 2 || z > body_limit - 2 - dstart) { st = 413; goto fail_body; }
             size_t sz = (size_t)z, end = dstart + sz + 2;
             while (body.n < end) {
                 int k = recv_request(s, tmp, sizeof tmp, 60.0, deadline);
                 if (k <= 0 || intake_add(&body, tmp, (size_t)k, buf_ceiling)) goto fail_body;
             }
+            if (body.s[end - 2] != '\r' || body.s[end - 1] != '\n') { st = 400; goto fail_body; }
             if (intake_add(&out, body.s + dstart, sz, buf_ceiling)) goto fail_body;
             pos = end;
         }

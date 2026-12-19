@@ -151,12 +151,24 @@ static int add_span(cJSON *o,const char *text,int count,const char *hint) {
 static int recognize(Speech *s,const void *audio,size_t n,int partial,int wav,char **json,char *err,int cap,HttpExchange *x) {
     char *text=NULL;
     *json=NULL;
+    /* Avoid doing even bounded PCM conversion for an exchange which has
+       already been cancelled. The inference backends also poll cancellation,
+       but that is too late to protect request-side preprocessing. */
+    if (x && http_cancelled(x)) {
+        snprintf(err,cap,"request cancelled");
+        return 499;
+    }
     int count=0,seconds=s->full_context ? 30 : 20;
     float *samples=NULL;
     MediaPcmStatus st=(wav ? media_pcm_wav_16k : media_pcm_raw_16k)(audio,n,seconds,&samples,&count);
     if (st!=MEDIA_PCM_OK) {
         snprintf(err,cap,"could not prepare PCM16 audio (%d seconds maximum)",seconds);
         return st==MEDIA_PCM_INVALID ? 400 : 500;
+    }
+    if (x && http_cancelled(x)) {
+        free(samples);
+        snprintf(err,cap,"request cancelled");
+        return 499;
     }
     if (s->family==SG_GIGAAM && count<320) {
         free(samples);
@@ -187,6 +199,11 @@ static int recognize(Speech *s,const void *audio,size_t n,int partial,int wav,ch
     } else
         rc=speech_sherpa_transcribe(s->sherpa,samples,count,partial,&text,err,(size_t)cap,x ? cancel_speech : NULL,x);
     free(samples);
+    if (x && http_cancelled(x)) {
+        free(text);
+        snprintf(err,cap,"request cancelled");
+        return 499;
+    }
     if (rc) { free(text); return 500; }
     cJSON *o=cJSON_CreateObject();
     if (o && text && cJSON_AddStringToObject(o,"text",text) &&

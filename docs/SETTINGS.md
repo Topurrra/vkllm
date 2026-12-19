@@ -83,6 +83,8 @@ Contents: [Model and answers](#model-and-answers) | [Key/value cache](#keyvalue-
 
 ## Model and answers
 
+For eligible text models, `--auto-explain` includes [estimated memory and load-time counters](MEMORY_REPORT.md). Add `--dry-run` for estimates only. This does not enable pressure-based cache eviction.
+
 | setting | default | what it does |
 |---|---|---|
 | `model` | empty | Path to a model file. An absolute path on another drive works, e.g. `model = H:\Models\qwen4-35b-heretic-fable5-q4.vklm`. Use single backslashes and no quotes in the INI. Override with `-m FILE`. |
@@ -217,7 +219,7 @@ Programs the model may use: memory, search, documents, code, ... (Qwen3.5 / Qwen
 | `batch` | `128` | Prompt tokens processed together (bigger = faster reading, a bit more memory). |
 | `preload` | `off` | Read all weights into RAM at the start instead of on demand (see `ram_budget` for big MoE models). |
 | `ram_budget` | `0` | Host RAM the preload may use, in GB. `0` = auto: the physical RAM minus OS/desktop headroom (12% of the RAM, 2.5-8 GB) and ~1 GB for the program. With `preload = on`, the dense weights and as many routed experts as this holds are preloaded; the remaining experts stay disk-backed and are read from the NVMe per miss, so a 35B+ MoE model never over-commits a small laptop - the startup prints one line with the RAM / disk expert split. A model that fits entirely keeps the old behavior. |
-| `repack` | `off` | x86 only: at load time copy the dense 8-bit / 4-bit (q8, q4, kf4) weights into RAM pre-transposed into the order the 4-row CPU kernel reads (each 8-block group transposed, 4-bit nibbles expanded to one byte), so decode and verify stream contiguous groups instead of re-transposing every token. Faster writing at the cost of RAM: q4/kf4 copies are ~1.9x the dense weight bytes, q8 the same size, the load line and `model:` line report it. Excluded: the routed experts, the output table, layers offloaded to the GPU, the column copies `skip_inputs` uses. Answers are bit-for-bit the same as `off`, and it combines with `preload`, `skip_inputs`, `kv_ssd` and `kv_sparse_pages`. |
+| `repack` | `off` | x86 only: at load time copy the dense 8-bit / 4-bit (q8, q4, kf4) weights into RAM pre-transposed into the order the 4-row CPU kernel reads (each 8-block group transposed, 4-bit values stay packed), so decode and verify stream contiguous groups instead of re-transposing every token. For Q4, KF4 and Q8, the added payload equals the original bytes for eligible complete four-row groups. Remaining rows use the original mapping. Allocator rounding can add overhead. The load and `model:` lines report packed payload. Excluded: the routed experts, the output table, layers offloaded to the GPU, the column copies `skip_inputs` uses. Answers are bit-for-bit the same as `off`, and it combines with `preload`, `skip_inputs`, `kv_ssd` and `kv_sparse_pages`. |
 | `engram_cache` | `off` | Qwen4 only: read the 11 GB Engram table through Windows' file cache (needs spare RAM). |
 
 ## Control vector

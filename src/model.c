@@ -13,6 +13,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "model_internal.h"
+#include "gpu_evidence.h"
 #include "solospec_round.h"
 #include "model_hash.h"
 #include "loopres.h"
@@ -56,6 +57,8 @@ typedef struct {
     void *gguf_allocation;
     uint8_t *gguf_weights;
     unsigned overflow, watch;
+    int evidence_role;
+    const char *route_reason;
 } ModelStorage;
 
 static ModelStorage *rm_store(Model *m) { return (ModelStorage *)m; }
@@ -65,8 +68,11 @@ static uint64_t rm_add(uint64_t a, uint64_t b, unsigned *overflow) {
     if (b > UINT64_MAX-a) { if (overflow) *overflow=1; return UINT64_MAX; }
     return a+b;
 }
+static uint64_t rm_bookkeeping(const ModelStorage *r) {
+    return sizeof *r + (r->snap_pool ? sizeof *r->snap_pool : 0);
+}
 static uint64_t rm_owned(const ModelStorage *r, unsigned *overflow) {
-    uint64_t b=sizeof *r + (r->snap_pool ? sizeof *r->snap_pool : 0);
+    uint64_t b=rm_bookkeeping(r);
     for (int i=0;i<RM_COUNT;i++) b=rm_add(b,r->load[i],overflow);
     return b;
 }
@@ -5752,6 +5758,22 @@ static int state_io(Model *m, SIO *f, int wr, const StateHdr *h) {
             if (L->kv_src < 0) {
                 size_t row = (size_t)L->nkv * L->kv_row;
                 if (sio_cpu_kv(f,L->kc,pos,row,wr) || sio_cpu_kv(f,L->vc,pos,row,wr)) return -1;
+                /* Sparse selection uses extrema from the original projection.
+                   Dequantizing the stored keys would change the ranking. */
+                if (m->qsp && L->qpb) {
+                    int pages=(pos-1)/KV_PAGE_TOKENS+1;
+                    if (pos<1 || pages>m->qnbl || !L->kmin || !L->kmax || !L->pfill || !L->res) return -1;
+                    for (int g=0;g<L->nkv;g++) {
+                        size_t off=(size_t)g*m->qnbl*L->hd;
+                        IO(L->kmin+off,(size_t)pages*L->hd*sizeof(float));
+                        IO(L->kmax+off,(size_t)pages*L->hd*sizeof(float));
+                    }
+                    if (!wr) {
+                        memset(L->res,1,(size_t)pages);
+                        memset(L->pfill,KV_PAGE_TOKENS,(size_t)pages);
+                        L->pfill[pages-1]=(uint8_t)(pos-(pages-1)*KV_PAGE_TOKENS);
+                    }
+                }
             }
             if (L->has_idx) {
                 IO(L->idx_raw, sizeof(float) * idx_slots(m) * m->c[C_IDX_DIM]);
@@ -5788,7 +5810,8 @@ static int state_io(Model *m, SIO *f, int wr, const StateHdr *h) {
 static void state_hdr(const Model *m, StateHdr *h, uint64_t key) {
     memset(h, 0, sizeof *h);
     memcpy(h->magic, "Q4STATE1", 8);
-    h->version = 2; h->layers = m->c[C_LAYERS]; h->vocab = m->c[C_VOCAB]; h->hidden = m->c[C_HIDDEN]; h->width = m->W;
+    h->version = m->qsp ? 3 : 2; /* v3 also carries sparse page extrema */
+    h->layers = m->c[C_LAYERS]; h->vocab = m->c[C_VOCAB]; h->hidden = m->c[C_HIDDEN]; h->width = m->W;
     h->nv = m->c[C_LIN_NV]; h->dk = m->c[C_LIN_DK]; h->dv = m->c[C_LIN_DV]; h->nkv = m->c[C_KV_HEADS]; h->hd = m->c[C_HEAD_DIM];
     h->conv_k = m->c[C_CONV_K]; h->idx_dim = m->c[C_IDX_DIM]; h->idx_ratio = m->c[C_IDX_RATIO];
     h->ple_slots = m->ple.ring ? m->ple.nslot : 0; h->mtp = m->mtp.on; h->df_on = m->df.on; h->kvt = m->kvt; h->key = key;
@@ -5796,41 +5819,50 @@ static void state_hdr(const Model *m, StateHdr *h, uint64_t key) {
     h->ndx = m->dseen ? m->ndx : 0; h->dn_tot = m->dn_tot; h->dn_new = m->dn_new;
     h->df_pos = m->df.pos;
 }
+/* File and memory restoration share counter bounds. Validate before invoking
+   the serializer, since its spans are sized by the stored position and ndx. */
+static int state_compatible(const Model *m,const StateHdr *h,uint64_t key) {
+    StateHdr want;
+    state_hdr(m,&want,key);
+    return !memcmp(h,&want,offsetof(StateHdr,pos)) && h->pos>0 && h->pos<m->ctx &&
+           h->ndx>=0 && h->ndx<=DX_MAX && h->dn_tot>=0 && h->dn_new>=0 &&
+           h->dn_new<=h->dn_tot && h->mtp_pos>=0 && h->mtp_pos<=h->pos &&
+           (h->have_pend==0 || h->have_pend==1) && h->df_pos>=0 && h->df_pos<=h->pos;
+}
+static void publish_state(Model *m,const StateHdr *h) {
+    m->pos=h->pos; m->snap_n=0;
+    m->mtp.pos=h->mtp_pos; m->mtp.have_pend=h->have_pend; m->df.pos=h->df_pos;
+    if (m->dseen) { m->ndx=h->ndx; m->dn_tot=h->dn_tot; m->dn_new=h->dn_new; }
+    if (m->gpu) gpu_state_done(m->gpu);
+}
 int model_state_save(const Model *m, const char *path, uint64_t key) {
-    if (m->df.ring_layers) return -1;   /* no disk format change */
-    if (m->loopres || model_is_gguf(m) || model_is_dense_pilot(m)) return -1;   /* no weakly keyed cross-file disk state */
+    if (!(model_session_caps(m)&SESSION_DISK)) return -1;
     if (m->spec_rows || (m->ss && ss_runtime(m)->broken)) return -1;
-    if ((m->gpu_last > m->gpu_first && !model_gpu_prefill_only(m)) || m->snap_n || m->qssd) return -1;   /* kv_ssd: not all pages live in RAM (Task 4.6.1) */
+    if (m->snap_n) return -1;
     StateHdr h; state_hdr(m, &h, key);
+    if (!state_compatible(m,&h,key)) return -1;
     FILE *f = fopen_utf8(path, "wb");
     if (!f) return -1;
-    SIO io = {f};
+    SIO io = {.f=f};
     int bad = fwrite(&h, sizeof h, 1, f) != 1 || state_io((Model *)m, &io, 1, &h);
     bad |= fclose(f) != 0;
     if (bad) remove(path);
     return bad ? -1 : 0;
 }
 int model_state_load(Model *m, const char *path, uint64_t key) {
-    if (m->df.ring_layers) return -1;
-    if (m->loopres || model_is_gguf(m) || model_is_dense_pilot(m)) return -1;
-    if ((m->gpu_last > m->gpu_first && !model_gpu_prefill_only(m)) || m->qssd) return -1;   /* kv_ssd: not all pages live in RAM (Task 4.6.1) */
+    if (!(model_session_caps(m)&SESSION_DISK)) return -1;
     FILE *f = fopen_utf8(path, "rb");
     if (!f) return -1;
-    StateHdr h, want;
-    state_hdr(m, &want, key);
+    StateHdr h;
     int ok = fread(&h, sizeof h, 1, f) == 1;
     /* the same model and settings: everything but the counters must match */
-    ok = ok && !memcmp(&h, &want, offsetof(StateHdr, pos)) && h.pos > 0 && h.pos < m->ctx && h.ndx >= 0 && h.ndx <= DX_MAX;
+    ok = ok && state_compatible(m,&h,key);
     if (ok) {
         model_reset(m);
-        SIO io = {f};
-        ok = !state_io(m, &io, 0, &h);
-        if (ok) {
-            m->pos = h.pos; m->snap_n = 0;
-            m->mtp.pos = h.mtp_pos; m->mtp.have_pend = h.have_pend;
-            m->df.pos = h.df_pos;
-            if (m->dseen) { m->ndx = h.ndx; m->dn_tot = h.dn_tot; m->dn_new = h.dn_new; }
-        } else model_reset(m);
+        SIO io = {.f=f};
+        ok = !state_io(m, &io, 0, &h) && fgetc(f)==EOF && !ferror(f);
+        if (ok) publish_state(m,&h);
+        else model_reset(m);
     }
     fclose(f);
     return ok ? 0 : -1;
@@ -5839,6 +5871,7 @@ int model_state_load(Model *m, const char *path, uint64_t key) {
 /* ---- snapshots in memory (the server's prefix cache) */
 struct ModelSnap {
     StateHdr h; SIO s;
+    SnapPool *owner; /* one lease per snapshot, even for an unpaged checkpoint */
     const Model *ring_owner;  /* physical slot order is private to the loaded draft */
     SnapPool *pool;       /* null for legacy snapshots; disk I/O never uses this object */
     SnapPage **pages;
@@ -5874,22 +5907,32 @@ static int snap_text_positions(const Model *m, const int *tokens, int n) {
 }
 static ModelSnap *snap_capture(Model *m, SnapPool *pool, const ModelSnap *parent,
                                int prefix, size_t budget, int paged, int *limited) {
-    if (!m || m->loopres || m->spec_rows || (m->ss && ss_runtime(m)->broken)) return NULL;
-    if (m->ink || m->snap_n || m->qssd) return NULL;   /* gpu_prefill_only: the CPU state is authoritative, so snapshots work; kv_ssd pages cannot be captured whole (Task 4.6.1) */
-    if (pool && pool->refs == SIZE_MAX) return NULL;
+    if (!(model_session_caps(m)&SESSION_SNAPSHOT)) return NULL;
+    ModelStorage *storage=rm_store(m);
+    if (!storage->snap_pool) {
+        storage->snap_pool=calloc(1,sizeof *storage->snap_pool);
+        if (!storage->snap_pool) return NULL;
+        storage->snap_pool->refs=1;
+    }
+    if (storage->snap_pool->refs==SIZE_MAX) return NULL;
     if (pool && budget < sizeof(ModelSnap)) { if (limited) *limited = 1; return NULL; }
     ModelSnap *p = (ModelSnap *)calloc(1, sizeof *p);
     if (!p) return NULL;
     SnapPagesIO page_io = {0};
     state_hdr(m, &p->h, 0);
+    if (!state_compatible(m,&p->h,0)) { free(p); return NULL; }
     if (m->df.ring_layers) {
         if (m->df.pos != m->pos) { free(p); return NULL; }
         p->ring_owner = m;
     }
     if (pool) {
-        p->pool = pool; ++pool->refs;
+        p->pool = pool;
         page_io.pool = pool; page_io.left = budget - sizeof *p; page_io.limited = limited;
         p->s.pages = &page_io;
+    }
+    p->owner=storage->snap_pool;
+    ++p->owner->refs;
+    if (pool) {
         if (paged) {
             size_t streams = 2u * (size_t)m->c[C_LAYERS];
             size_t blocks = ((size_t)m->pos + KV_PAGE_TOKENS - 1) / KV_PAGE_TOKENS;
@@ -5979,12 +6022,10 @@ ModelSnap *model_snap_take_scoped(Model *m, const int *tokens, int n,
     return p;
 }
 static int snap_restore(Model *m, const ModelSnap *p) {
-    if (!m || m->loopres || !p) return -1;
+    if (!m || !p || p->owner!=rm_view(m)->snap_pool || !(model_session_caps(m)&SESSION_RESTORE)) return -1;
     if (p->ring_owner != (m->df.ring_layers ? m : NULL)) return -1;
     if (p->ring_owner && p->h.df_pos != p->h.pos) return -1;
-    StateHdr want;
-    state_hdr(m, &want, 0);
-    if (m->ink || memcmp(&p->h, &want, offsetof(StateHdr, pos)) || p->h.pos <= 0 || p->h.pos >= m->ctx) return -1;
+    if (!state_compatible(m,&p->h,0)) return -1;
     if (p->pool && (p->pool != rm_view(m)->snap_pool || !model_snap_scoped_supported(m) ||
         (m->mtp.on && (p->h.have_pend != 1 || p->h.mtp_pos != p->h.pos - 1)))) return -1;
     if (p->pages && !model_snap_plain(m)) return -1;
@@ -5994,19 +6035,14 @@ static int snap_restore(Model *m, const ModelSnap *p) {
     if (p->pages) io.pages = &page_io;
     MP_BEGIN;
     int rc = state_io(m, &io, 0, &p->h);
-    if (p->pool && (io.rd != io.n || page_io.stream != p->streams || page_io.logical != p->kv_bytes)) rc = -1;
+    if (io.rd != io.n || page_io.stream != p->streams || page_io.logical != p->kv_bytes) rc = -1;
     size_t read = io.rd + page_io.logical;
     ModelStorage *obs=rm_store(m);
     if (obs->watch && read>obs->snap_peak) obs->snap_peak=read;
     if (profile) profile->snap_read += read;
     MP_END(MP_SNAP_RESTORE);
     if (rc) { model_reset(m); return -1; }
-    const StateHdr *h = &p->h;
-    m->pos = h->pos; m->snap_n = 0;
-    m->mtp.pos = h->mtp_pos; m->mtp.have_pend = h->have_pend;
-    m->df.pos = h->df_pos;
-    if (m->dseen) { m->ndx = h->ndx; m->dn_tot = h->dn_tot; m->dn_new = h->dn_new; }
-    if (m->gpu) gpu_state_done(m->gpu);
+    publish_state(m,&p->h);
     return 0;
 }
 int model_snap_restore(Model *m, const ModelSnap *p) {
@@ -6057,6 +6093,8 @@ void model_runtime_memory(const Model *m, ModelRuntimeMemory *o) {
     o->score_index=r->load[RM_HEAD];
     o->kv=r->load[RM_KV]; o->convolution=r->load[RM_CONV]; o->recurrent=r->load[RM_STATE]; o->undo=r->load[RM_UNDO];
     o->scratch=r->load[RM_SCRATCH]; o->moe_jobs=r->load[RM_MOE]; o->dflash=r->load[RM_DFLASH];
+    o->weight_io=r->load[RM_WEIGHT_IO]; o->gguf=r->load[RM_GGUF];
+    o->bookkeeping=rm_bookkeeping(r);
     o->owned=rm_add(rm_owned(r,bad),o->repack,bad);
     /* Pages are counted once, including an in-flight candidate when observed
        during capture. The tiny pool lease itself is model-owned, not parked. */
@@ -6102,10 +6140,27 @@ void model_snap_free(ModelSnap *p) {
         }
     }
     free(p->pages); free(p->s.buf);
-    snap_pool_release(p->pool);
+    snap_pool_release(p->owner);
     free(p);
 }
+unsigned model_session_caps(const Model *m) {
+    if (!m) return 0;
+    unsigned caps=SESSION_RESET;
+    if (m->loopres) return caps;
+    caps|=SESSION_CONTINUE;
+    if (model_spec_limit(m)>0 && !m->ink) caps|=SESSION_COMMIT;
+    if (m->ink || m->qssd) return caps;
+    caps|=SESSION_RESTORE;
+    if (!m->df.ring_layers && !model_is_gguf(m) && !model_is_dense_pilot(m) &&
+        (!model_gpu_layers(m) || model_gpu_prefill_only(m))) caps|=SESSION_DISK;
+    if (m->spec_rows || m->snap_n || (m->ss && ss_runtime(m)->broken)) return caps;
+    caps|=SESSION_SNAPSHOT|SESSION_PREFIX;
+    if (model_truncatable(m)) caps|=SESSION_TRUNCATE;
+    if (model_snap_scoped_supported(m)) caps|=SESSION_SCOPED;
+    return caps;
+}
 int model_truncatable(const Model *m) {
+    if (!m || m->loopres || m->qsp) return 0; /* partial pages cannot rewind extrema */
     if (m->ink || m->ple.ring || m->mtp.on || m->df.on || m->qssd) return 0;   /* kv_ssd: truncation cannot reload spilled pages (Task 4.6.1) */
     for (int l = 0; l < m->c[C_LAYERS]; l++) if (!m->layers[l].full || m->layers[l].has_idx) return 0;
     return 1;
@@ -6557,7 +6612,10 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
                 if (heads > (uint64_t)INT_MAX/row/(2u*KV_PAGE_TOKENS)) return -1;
                 uint64_t pages=(ctx+15)/16;
                 MADD(m->kv,pages,2,1);
-                if (qsp) MADD(m->kv,heads,pages,8*dim);
+                if (qsp) {
+                    MADD(m->kv,heads,pages,8*dim);
+                    MADD(snap,heads,pages,8*dim);
+                }
             }
         } else {
             if (cpu) { MADD(m->recurrent,S,1,1); MADD(m->recurrent,conv,1,1); }
@@ -6678,6 +6736,7 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
         packed[j] = t;
         uint64_t bytes=0;
         MADD(bytes,t->shape[0]&~UINT64_C(3),qmat_row_bytes(t->type,(int)t->shape[1]),1);
+        MADD(m->repack_payload,bytes,1,1);
         MADD(m->repack,bytes >= (2u<<20) ? mem_align(bytes,2u<<20) : bytes,1,1);
 #endif
     }
@@ -6809,8 +6868,10 @@ static void alloc_layer_state(Model *m, Layer *L, int spec) {
         L->kc = (uint8_t *)rm_aligned(m,RM_KV,(size_t)ctx * nkv * L->kv_row);
         L->vc = (uint8_t *)rm_aligned(m,RM_KV,(size_t)ctx * nkv * L->kv_row);
         if (L->has_idx) {
-            L->idx_raw = AF((size_t)idx_slots(m) * id);
-            L->idx_comp = AF((size_t)(ctx / ratio + 1) * id);
+            /* Retained index and page envelopes follow the same KV ownership
+               as model_memory_estimate. They are not reusable scratch. */
+            L->idx_raw = rm_aligned(m,RM_KV,sizeof(float) * (size_t)idx_slots(m) * id);
+            L->idx_comp = rm_aligned(m,RM_KV,sizeof(float) * (size_t)(ctx / ratio + 1) * id);
         }
         {   /* Task 4.6.1: page envelopes and paging bookkeeping (main layers only: the MTP
                layer keeps its dense cache in RAM) */
@@ -6822,8 +6883,9 @@ static void alloc_layer_state(Model *m, Layer *L, int spec) {
                 if (L->pfill) rm_count(m,RM_KV,(size_t)m->qnbl);
                 if (L->res) rm_count(m,RM_KV,(size_t)m->qnbl);
                 if (m->qsp > 0) {
-                    L->kmin = AF((size_t)nkv * m->qnbl * L->hd);
-                    L->kmax = AF((size_t)nkv * m->qnbl * L->hd);
+                    size_t envelope=sizeof(float) * (size_t)nkv * m->qnbl * L->hd;
+                    L->kmin = rm_aligned(m,RM_KV,envelope);
+                    L->kmax = rm_aligned(m,RM_KV,envelope);
                 }
             }
         }
@@ -7130,6 +7192,23 @@ int model_is_dense_pilot(const Model *m) {
            ((const VkllmHeader *)m->mf.base)->version==VKLLM_DENSE_PILOT_VERSION;
 }
 
+static void report_device(const Model *m,const char *boundary) {
+    if (!m || !rm_view(m)->evidence_role) return;
+    const char *role=rm_view(m)->evidence_role==2?"draft":"target";
+    fprintf(stderr,"GPU_ROUTE role=%s boundary=%s reason=%s\n",role,boundary,
+            rm_view(m)->route_reason?rm_view(m)->route_reason:"no-device-request");
+    if (m->gpu) gpu_evidence_print(stderr,role,boundary,m->gpu);
+}
+void model_gpu_evidence(const Model *target,const Model *draft,const char *boundary) {
+    report_device(target,boundary);
+    if (draft && (!target || !target->gpu || draft->gpu!=target->gpu)) report_device(draft,boundary);
+}
+static void abandon_gpu(Model *m,const char *reason) {
+    rm_store(m)->route_reason=reason;
+    report_device(m,"abandon");
+    gpu_close(m->gpu);
+    m->gpu=NULL;
+}
 Model *model_load(const char *path, const ModelOptions *opt) {
     return model_load_admitted(path, opt, NULL, 0, 0); /* manual compatibility */
 }
@@ -7137,6 +7216,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
                               int require_target, int require_draft, ModelMeta *gg_meta) {
     Model *m = (Model *)calloc(1, sizeof(ModelStorage));
     if (!m) { model_meta_free(gg_meta); fprintf(stderr, "error: cannot allocate model\n"); return NULL; }
+    rm_store(m)->evidence_role=opt->evidence_role;
     const ModelGgufInfo *gg=model_meta_gguf_info(gg_meta);
     if (gg) {
         /* This is the exact mapping checked and retained by planning. Never
@@ -7550,6 +7630,8 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         fprintf(stderr, "note: kv_sparse_pages / kv_ssd keep the attention on the CPU (the GPU attention path is not paged)\n");
     const int ink_open = opt->gpu_layers != 0 && m->ink;
     const int route_open = !(m->qsp > 0 || m->qssd) && (opt->gpu_layers != 0 || opt->gpu_prefill_only || df_gpu_want);
+    if (!route_open && (opt->gpu_layers || opt->gpu_prefill_only || df_gpu_want))
+        rm_store(m)->route_reason="paged-cpu";
     if (ink_open || route_open) {
         if (!gate) m->gpu = gpu_open(opt->gpu_device);
         else if (!gate->failed) {
@@ -7559,6 +7641,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
                 fprintf(stderr, "gpu: checked open failed (%s); no retry or device substitution\n", why);
             }
         }
+        rm_store(m)->route_reason=m->gpu?"opened":gate && gate->failed?"admission-failed":"open-failed";
         if (gate && gate->failed && (require_target || require_draft || gate->explicit_device)) { model_free(m); return NULL; }
     }
     if (ink_open) {
@@ -7566,13 +7649,14 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             if (gpu_ink_setup(m->gpu, m, opt->gpu_expert_cache) == 0) {
                 m->ink->gpu_on = 1; m->gpu_first = 0; m->gpu_last = NL;
                 for (int l = 0; l < NL; l++) m->layers[l].gpu = 1;
-            } else { gpu_close(m->gpu); m->gpu = NULL; }
+            } else { abandon_gpu(m,"ink-setup-failed"); }
         }
     } else if (route_open) {
         if (m->gpu && df_gpu_want) gpu_df_want(m->gpu, m, opt->draft_gpu_layers > 0);
         gpo = m->gpu && opt->gpu_prefill_only && !m->ink;
         if (gpo && m->c[C_IDX_DIM] > 0) {   /* the indexer's GPU ring is not the CPU's: its layer state could not cross the boundary */
             gpo = 0;
+            rm_store(m)->route_reason="indexed-prefill-unsupported";
             fprintf(stderr, "gpu: gpu_prefill_only does not work with this model's sparse indexer; routing by gpu_layers\n");
         }
         if (m->gpu && (opt->gpu_layers != 0 || gpo)) {
@@ -7587,9 +7671,11 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             }
             int layers_wanted = opt->gpu_layers < 0 && opt->auto_gpu_limit > 0 ? opt->auto_gpu_limit : opt->gpu_layers;
             int n_gpu = gpu_plan(m->gpu, m, gpo ? -1 : layers_wanted, opt->gpu_experts, opt->gpu_expert_cache, opt->auto_cache_base);
+            if (n_gpu<=0) rm_store(m)->route_reason="no-layers-fit";
             if (gpo && n_gpu != NL) {   /* a chunk rests whole on the GPU or whole on the CPU: a partial fit cannot hand the state over */
                 fprintf(stderr, "gpu: gpu_prefill_only needs every layer in GPU memory (%d of %d fit); prefill stays on the CPU\n", n_gpu, NL);
                 gpo = 0; n_gpu = 0;
+                rm_store(m)->route_reason="prefill-incomplete-fit";
             }
             if (n_gpu > 0) { m->gpu_first = NL - n_gpu; m->gpu_last = NL; }
             for (int l = m->gpu_first; m->gemma && l < m->gpu_last; l++)   /* a layer on the GPU shares the cache of a layer on the GPU */
@@ -7631,7 +7717,9 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
                     m->qpath, off / 1e9, m->qhot);
     }
     if (m->gpu && !m->ink && m->gpu_last > m->gpu_first && gpu_upload(m->gpu, m, m->gpu_first, m->gpu_last)) {
+        rm_store(m)->route_reason="upload-failed";
         if (gate && require_target) {
+            report_device(m,"abandon");
             fprintf(stderr, "gpu: GPU setup failed for the required target route\n");
             model_free(m); return NULL;
         }
@@ -7639,7 +7727,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         if (gate && !require_draft) {
             /* Partial upload allocations must not remain resident while we
                instantiate CPU state. Do not reopen or substitute a device. */
-            gpu_close(m->gpu); m->gpu=NULL;
+            abandon_gpu(m,"upload-failed");
         }
         for (int l = m->gpu_first; l < m->gpu_last; l++) {
             Layer *L = &m->layers[l]; int need_cpu = L->gpu;
@@ -7652,11 +7740,13 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     if (m->gpu && df_gpu_want && gpu_df_setup(m->gpu, m) == 0) m->df_gpu = 1;
     if (m->gpu && opt->gpu_head != 0 && !m->ink && !gpo && m->gpu_last == NL && m->gpu_first < NL && gpu_head_setup(m->gpu, m, 1) == 0) m->head_gpu = 1;
     if (m->gpu) gpu_set_replay(m->gpu, opt->gpu_replay);
-    if (m->gpu && !m->df_gpu && opt->gpu_layers == 0 && !m->ink && !gpo) { gpu_close(m->gpu); m->gpu = NULL; }   /* opened only for the draft */
+    if (m->gpu && !m->df_gpu && opt->gpu_layers == 0 && !m->ink && !gpo)
+        abandon_gpu(m,df_gpu_want?"draft-setup-failed":rm_view(m)->route_reason);
     if (gate && ((require_target && (m->gpu_last <= m->gpu_first ||
                                        (opt->gpu_layers > 0 && m->gpu_last - m->gpu_first < opt->gpu_layers))) ||
                   (require_draft && opt->draft_model && *opt->draft_model && !m->df_gpu))) {
         fprintf(stderr, "gpu: the model cannot satisfy the explicit GPU route or layer count\n");
+        if (m->gpu) report_device(m,"abandon");
         model_free(m); return NULL;
     }
     if (P->on) {
@@ -7667,8 +7757,8 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         P->logits = AF(m->c[C_VOCAB]);
     }
     if (opt->solospec && opt->solospec[0]) {
-        /* Snapshot serializer does not cover Quest envelopes and residency, Inkling state,
-           or all DFlash/GPU-side state. Never advertise undo on an unsupported placement. */
+        /* Restoring a completed sparse prefix does not validate speculative rollback.
+           Inkling, DFlash and device-owned state also need separate undo coverage. */
         if (m->ink || m->qsp || m->qssd || m->df.on || m->head_gpu ||
             (m->gpu_last > m->gpu_first && !model_gpu_prefill_only(m)))
             fprintf(stderr, "note: solospec requires CPU-owned target state, without Inkling, paged KV or DFlash; adapter disabled\n");

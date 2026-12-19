@@ -693,7 +693,8 @@ void sys_memory_snapshot(SysMemorySnapshot *out) {
     if (GlobalMemoryStatusEx(&ms)) {
         out->host_total_bytes = ms.ullTotalPhys;
         out->host_available_bytes = ms.ullAvailPhys;
-        out->valid |= SYS_MEM_HOST_TOTAL | SYS_MEM_HOST_AVAILABLE;
+        out->commit_room_bytes = ms.ullAvailPageFile;
+        out->valid |= SYS_MEM_HOST_TOTAL | SYS_MEM_HOST_AVAILABLE | SYS_MEM_COMMIT_ROOM;
     }
     /* K32 export in the already-loaded system DLL; no psapi link dependency,
        optional on older Windows. No shared mutable function-pointer cache. */

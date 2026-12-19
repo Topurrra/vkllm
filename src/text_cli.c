@@ -368,6 +368,16 @@ void text_runtime_close(TextRuntime *rt) {
 
 int text_runtime_family(const TextRuntime *rt) { return rt?rt->family:0; }
 
+unsigned text_runtime_caps(const TextRuntime *rt) {
+    if (!rt) return 0;
+    /* Lightning owns a committed recurrent/KV prefix and supports clearing it
+       and continuing a formatted user/assistant conversation. DiffusionGemma
+       is a canvas denoiser: requests are independent and resettable, but its
+       finalized canvases do not form a continuation history. Neither family
+       currently exposes portable checkpoints or truncation. */
+    return SESSION_RESET | (rt->family==TP_LIGHTNING?SESSION_CONTINUE:0);
+}
+
 static TextRuntime *runtime_prepare(const char *path,const TextRuntimeOptions *opts,
                                     char *err,size_t cap) {
     if (cap) *err=0;
@@ -622,6 +632,11 @@ static int diffusion_turn(Run *r,int n) {
     return run_cancelled(r)?TEXT_RUN_CANCELLED:TEXT_RUN_OK;
 }
 
+static void reset_runtime(TextRuntime *rt) {
+    if (rt->nl) nl_reset(rt->nl);
+    if (rt->dg) dg_reset(rt->dg);
+}
+
 static int prepared_turn(Run *r,int n,const int *close_ids) {
     r->result.prompt_tokens=n;
     if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
@@ -654,6 +669,9 @@ int text_runtime_run(TextRuntime *rt,const TextRequest *request,TextOutputFn out
     } else {
         snprintf(err,cap,"invalid text runtime request");
     }
+    /* A failed or cancelled run may have committed earlier prompt/output
+       tokens. Discard that partial prefix before this runtime is reused. */
+    if (rt && status!=TEXT_RUN_OK) reset_runtime(rt);
     if (result) *result=run.result;
     return status;
 }
@@ -685,7 +703,7 @@ static int cli_turn(TextRuntime *rt,const TextRequest *q,int n,const int *close_
     Run run={.rt=rt,.request=q,.output=console_output,.result={.first_token_s=-1},
              .err=err,.cap=cap,.label=rt->quiet?NULL:label};
     int status=prepared_turn(&run,n,close_ids);
-    if (status) return status;
+    if (status) { reset_runtime(rt); return status; }
     if (!q->ids) out_write("\n",1);
     if (fflush(stdout) || ferror(stdout)) return run_error(&run,"output failed");
     if (!rt->quiet) {
@@ -708,7 +726,7 @@ static int cli_chat(TextRuntime *rt,const TextRequest *q,const char *label,
     char line[CHAT_LINE_CAP];
     const char *initial=q->prompt;
     if (!rt->quiet) {
-        if (rt->nl)
+        if (text_runtime_caps(rt)&SESSION_CONTINUE)
             fprintf(stderr,"%s: one message per line. Use /reset to clear history or /exit to quit.\n",label);
         else
             fprintf(stderr,"%s: each line starts a separate request. Use /exit to quit.\n",label);
@@ -732,8 +750,8 @@ static int cli_chat(TextRuntime *rt,const TextRequest *q,const char *label,
             }
             if (!got) continue;
             if (!strcmp(line,"/exit")) return TEXT_RUN_OK;
-            if (!strcmp(line,"/reset") && rt->nl) {
-                nl_reset(rt->nl);
+            if (!strcmp(line,"/reset") && (text_runtime_caps(rt)&SESSION_RESET)) {
+                reset_runtime(rt);
                 fprintf(stderr,"%s: conversation reset\n",label);
                 continue;
             }

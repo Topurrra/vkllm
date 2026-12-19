@@ -1,5 +1,7 @@
 # vkllm
 
+See the [engineering priorities](docs/ENGINEERING_PLAN.md) for active work, validation criteria and the path from laptops to multi-user servers.
+
 vkllm is a native C11 inference engine for local text generation, image understanding on selected models, and JEV decisions. It also includes experimental [speech recognition and synthesis](docs/NATIVE_SERVICES.md) and [talking portrait video](#portrait-animation-experimental) from a still image and speech.
 
 The engine runs on CPU with optional Vulkan acceleration. Supported operations depend on the model and device. On compatible mixture-of-experts models, the GPU can hold dense layers and frequently used experts while the CPU handles other experts. The native runtime needs no CUDA, Python, PyTorch or ONNX Runtime. Conversion and the optional video HTTP wrapper use Python.

@@ -81,6 +81,7 @@ static int decimal_seed(const char *s,size_t n,unsigned *seed) {
     return 0;
 }
 int fh_media_request_parse(const char *json,size_t len,FHMediaRequest *out,FHMediaError *err) {
+    if (!out) return fail(err,400,"missing request output");
     memset(out,0,sizeof *out);
     if (err) memset(err,0,sizeof *err);
     if (!json || !len || len>REQ_LIMIT) return fail(err,len>REQ_LIMIT ? 413 : 400,"invalid request size");

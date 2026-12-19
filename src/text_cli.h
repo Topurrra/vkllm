@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu.h"
+#include "session_caps.h"
 #include <stddef.h>
 
 typedef struct TextRuntime TextRuntime;
@@ -37,6 +38,7 @@ TextRuntime *text_runtime_open(const char *path, const TextRuntimeOptions *opts,
                                char *err, size_t cap);
 void text_runtime_close(TextRuntime *rt);
 int text_runtime_family(const TextRuntime *rt);
+unsigned text_runtime_caps(const TextRuntime *rt);
 
 /* Count the formatted prompt up to the runtime context, ignoring limit. */
 int text_runtime_count(TextRuntime *rt, const TextRequest *request, int *count);

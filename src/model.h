@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "tokenizer.h"
 #include "kernels.h"
+#include "session_caps.h"
 
 /* ---- .vklm file layout (written by tools/convert.py) ---- */
 #define VKLLM_MAGIC "VKLLM001"
@@ -88,6 +89,7 @@ enum {
 };
 typedef struct {
     uint64_t mapped, cache, repack, head_index, kv, recurrent, undo, scratch;
+    uint64_t repack_payload; /* subset before the per-allocation large-page allowance */
     uint64_t snapshot_payload, snapshots, temporary, host_peak;
     uint64_t device, device_growth, staging, device_kv_initial, host_fallback_peak;
     uint64_t draft, draft_mapped;
@@ -105,6 +107,7 @@ typedef struct {
     uint64_t kv, kv_logical, kv_published, kv_dirty, kv_disk;
     uint64_t convolution, recurrent, undo, scratch, moe_jobs, dflash, dflash_mapped;
     uint64_t owned, retained_snapshots, request_live, request_peak, overlap_peak;
+    uint64_t weight_io, gguf, bookkeeping; /* included in owned */
     uint64_t kv_transfer_peak, snapshot_transfer_peak, kv_generation;
     unsigned overflow;
     int device_unknown, occupied_rows;
@@ -172,7 +175,9 @@ typedef struct {
     int auto_gpu_limit; /* managed advisory cap on -1 (not an explicit count) */
     uint64_t auto_cache_base; /* protected bytes for live Auto cache sizing */
     int loopres;        /* explicit raw CPU target only, requires a validated repeated-layer graph */
+    int evidence_role;  /* opt-in GPU diagnostics, 0 off, 1 target, 2 external draft */
 } ModelOptions;
+void model_gpu_evidence(const Model *target,const Model *draft,const char *boundary);
 /* Directory-only. Both views are borrowed. Does not map weights or create
    a device. gpu_layers is the selected positive layer count (0 means CPU). */
 int model_memory_estimate(const struct ModelMeta *meta, const ModelOptions *opt,
@@ -211,6 +216,7 @@ Model *model_load_admitted(const char *path, const ModelOptions *opt, ModelGpuAd
                            int require_target, int require_draft);
 void   model_free(Model *m);
 void   model_reset(Model *m);
+unsigned model_session_caps(const Model *m);
 /* Runs the model over n new tokens. If logits != NULL, writes the next-token logits of the
    last token (or of every token with FWD_ALL_LOGITS; n * vocab floats). Returns 0 on success.
    FWD_SPEC: verification of drafted tokens (keeps what is needed to undo some of them).

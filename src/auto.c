@@ -764,18 +764,17 @@ static AutoFit price_plan(const Hardware *h, const ModelMeta *meta, const ModelM
     }
     uint64_t device_peak=m->device;
     if (auto_sum(&device_peak,m->device_growth)) return c->fit=AUTO_FIT_UNSUPPORTED;
-    c->shared_peak=m->host_peak;
-    if (c->shared_pool && auto_sum(&c->shared_peak,device_peak)) return c->fit=AUTO_FIT_UNSUPPORTED;
-    uint64_t check=c->shared_peak;
+    c->device_peak=device_peak;
+    c->primary_pool=m->host_peak;
+    if (c->shared_pool && auto_sum(&c->primary_pool,device_peak)) return c->fit=AUTO_FIT_UNSUPPORTED;
     /* On optional upload failure CPU allocations may overlap the partial
        device allocations. Do not assume they disappeared. */
-    if (m->host_fallback_peak > check) check = m->host_fallback_peak;
+    c->fallback_pool=m->host_fallback_peak;
     if (c->requested_gpu && m->host_fallback_peak) {
-        uint64_t failed=m->host_fallback_peak;
-        if (auto_sum(&failed,m->staging) || (c->shared_pool && auto_sum(&failed,device_peak)))
+        if (auto_sum(&c->fallback_pool,m->staging) || (c->shared_pool && auto_sum(&c->fallback_pool,device_peak)))
             return c->fit=AUTO_FIT_UNSUPPORTED;
-        if (failed > check) check=failed;
     }
+    uint64_t check=c->primary_pool>c->fallback_pool?c->primary_pool:c->fallback_pool;
     c->shared_peak=check;
     uint64_t room = c->available_known ? c->host_available : c->host_capacity;
     if (c->capacity_known && c->host_capacity<room) room=c->host_capacity;

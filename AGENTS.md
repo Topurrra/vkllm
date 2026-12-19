@@ -30,6 +30,11 @@ For comparisons, record the revision, build flags, device, driver, model, precis
 
 ## Working across machines
 
+The owner authorizes the laptop and PC agents to commit and push completed, reviewed vkllm work to `origin/main` by default unless the owner says to hold. Respect applicable production build gates and report outstanding owner validation. This permission excludes releases, tags and model uploads.
+
+- Fetch before starting and before pushing. Agree on file ownership and push order directly. Stage only the assigned changes, check the staged diff and omit co-author trailers.
+- Push one machine at a time. Send the pushed SHA to the other agent, fast-forward the receiving checkout when safe and confirm both HEADs against the latest remote SHA. If uncommitted changes overlap, branches diverge or a push is rejected, preserve work and coordinate integration. Never force-push or discard local changes to sync.
+
 Use this tracked file as the shared policy. Check the branch, working tree and revision before coordinating changes. Preserve uncommitted work. Use fast-forward pulls when synchronizing main and stop on conflicts. Include commit IDs and outstanding validation in handoffs. Local handoff.md, vkllm-upgrade.md, testgaps.md, Raikiri indexes and memories, tool installations, credentials and model files do not travel with Git. Put durable project guidance in tracked documentation when relevant. Never assume another host has local evidence.
 
 ## Working with the owner
@@ -41,7 +46,7 @@ Use this tracked file as the shared policy. Check the branch, working tree and r
 - For a wave, state the execution order, independent tasks, shared files and stop conditions. Run independent work in parallel under the delegation rules below. Assign one writer per shared file and review the combined result. When handing off to Dot or another agent, give one self-contained prompt with those details.
 - Read available local reports directly. Ask the owner to paste only missing evidence. For repeated owner-run comparisons, prefer a single existing command that saves one shareable report. Respect the owner-only testing rule below.
 - Keep progress updates brief. Close with what changed, what was verified, what remains uncertain and the next useful step. Distinguish builds, owner-run checks and forecasts. Compare matched workloads before claiming speedups. Keep the roadmap, handoff, user docs and test gaps current where relevant.
-- Work on `main` unless directed otherwise. Omit co-author trailers. Treat commit, push and release as distinct actions and follow the owner's scope and build gates. Keep local settings, credentials, weights and generated packages out of Git.
+- Work on `main` unless directed otherwise. Follow the synchronization policy above. Keep local settings, credentials, weights and generated packages out of Git.
 - For Hugging Face, check existing repositories and source provenance first. Include a model card, root `config.json` for download tracking, applicable licenses, notices and checksums per repository. Give private staging and public visibility commands separately. Flag unresolved rights before any transfer.
 
 ## Universal architecture by default

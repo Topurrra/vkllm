@@ -15,6 +15,12 @@ from flashhead_server import add_compute_options, planning_flags
 
 ROOT = Path(__file__).resolve().parents[1]
 KIOSK = Path.home() / "Desktop/AI-Guide/Ai/kiosk"
+PRESETS = {
+    "kiosk": {
+        "portrait": KIOSK / "kiosk-flashhead/static/guide.png",
+        "audio": KIOSK / "public/samples/guide-0-amber.wav",
+    },
+}
 
 
 def prepare(model, half, clear, variant="lite"):
@@ -79,10 +85,12 @@ def default_executable():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--portrait", type=Path, default=KIOSK / "kiosk-flashhead/static/guide.png")
-    parser.add_argument("--audio", type=Path, default=KIOSK / "public/samples/guide-0-amber.wav")
+    parser.add_argument("--preset", choices=("kiosk", "portable"), default="kiosk",
+                        help="kiosk uses the named local sample paths; portable requires explicit assets and executable")
+    parser.add_argument("--portrait", type=Path, help="portrait image (required by portable preset)")
+    parser.add_argument("--audio", type=Path, help="PCM16 WAV input (required by portable preset)")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--exe", type=Path, default=default_executable())
+    parser.add_argument("--exe", type=Path, help="vkllm executable (required by portable preset)")
     parser.add_argument("--variant", choices=("lite", "pro"), default="lite",
                         help="FlashHead checkpoint family; default: lite")
     parser.add_argument("--f16", action="store_true", help="use the smaller mixed-precision package")
@@ -94,6 +102,17 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     add_compute_options(parser)
     args = parser.parse_args()
+    if args.preset == "portable":
+        missing = [flag for flag, value in (("--portrait", args.portrait), ("--audio", args.audio),
+                                            ("--exe", args.exe)) if value is None]
+        if missing:
+            parser.error(f"--preset portable requires explicit {' '.join(missing)}")
+    else:
+        preset = PRESETS[args.preset]
+        args.portrait = args.portrait or preset["portrait"]
+        args.audio = args.audio or preset["audio"]
+        args.exe = args.exe or default_executable()
+    short = args.short
     if args.gpu_device is not None and (args.gpu_device < 0 or args.gpu == "0"):
         parser.error("--gpu-device requires a nonnegative index and Vulkan")
     if not 0 <= args.seed <= 2147483647 or (args.threads is not None and args.threads < 1):
@@ -118,9 +137,9 @@ def main():
             rate = source.getframerate()
             if (source.getnchannels() not in (1, 2) or source.getsampwidth() != 2
                     or not 8000 <= rate <= 48000 or source.getnframes() <= 0
-                    or (not args.short and source.getnframes() > 35 * rate)):
+                    or (not short and source.getnframes() > 35 * rate)):
                 parser.error("Select a PCM16 mono/stereo WAV, 8-48 kHz, up to 35 seconds")
-            if args.short:
+            if short:
                 audio = Path(temp) / "clip.wav"
                 with wave.open(str(audio), "wb") as clip:
                     clip.setparams(source.getparams())

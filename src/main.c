@@ -416,7 +416,7 @@ static void usage(void) {
         "  --auto          look at this PC (CPU, RAM, GPU) and set preload, engram_cache, gpu_layers, gpu_experts, gpu_expert_cache, gpu_prefill_only,\n"
         "                  mtp, draft_model, draft_tokens, kv_type, context to suit it and the model (settings you give yourself win).\n"
         "                  Without a model: print advice and exit\n"
-        "  --auto-explain  explain the effective Auto plan before normal operation\n"
+        "  --auto-explain  explain Auto and compare text memory estimates with load-time counters\n"
         "  --auto-unpin KEY restore automatic selection for this invocation\n"
         "  --auto-write [FILE]  write those settings into vkllm.ini (or FILE), keeping the rest of the file, and exit\n"
         "  --calibrate     separately measure bounded hardware kernels and save local history; Ctrl+C cancels\n"
@@ -1660,7 +1660,73 @@ static void pressure_model(const char *role,const ModelRuntimeMemory *m) {
             m->convolution,m->recurrent,m->undo,m->scratch,m->moe_jobs,m->dflash_mapped,m->dflash);
     pressure_field("device_dedicated_owned",!m->device_unknown,0);
     pressure_field("device_shared_owned",!m->device_unknown,0);
+    pressure_field("weight_io",!m->overflow,m->weight_io);
+    pressure_field("gguf_owned",!m->overflow,m->gguf);
+    pressure_field("bookkeeping",!m->overflow,m->bookkeeping);
     fprintf(stderr," subtotal_overflow=%u\n",m->overflow);
+}
+/* Opt-in load boundary only. Do not start the pressure controller or infer
+   residency from a mapping, prefetch request, or the driver's heap use. */
+static const char *memory_kv_name(int k) {
+    return k==KV_Q4?"q4":k==KV_Q8?"q8":k==KV_F16?"f16":"unknown";
+}
+static void explain_memory_plan(const AutoCosts *c) {
+    if (c->context<=0 || c->fit==AUTO_FIT_UNSUPPORTED) return;
+    const ModelMemory *b=&c->bytes;
+    fprintf(stderr,"MEMORY plan units=bytes pool=%s context=%d incomplete_mask=%u"
+            " prompt_layers=%d decode_layers=%d kv_format=%s kv_upper_bound=%d",
+            !c->requested_gpu?"cpu":c->shared_pool?"shared":"discrete",
+            c->context,b->unknown,c->prompt_gpu_layers,c->decode_gpu_layers,
+            memory_kv_name(b->kv_format),b->kv_auto_bound);
+    pressure_field("primary_host_pool",1,c->primary_pool);
+    pressure_field("fallback_host_pool",b->host_fallback_peak!=0,c->fallback_pool);
+    pressure_field("required_host_pool",1,c->shared_peak);
+    pressure_field("host_available_at_plan",c->available_known,c->host_available);
+    pressure_field("device_estimate",1,c->device_peak);
+    pressure_field("device_incomplete",1,!!(b->unknown&MODEL_MEM_DEVICE));
+    pressure_field("staging_estimate",1,b->staging);
+    fputs("\nMEMORY components basis=plan units=bytes",stderr);
+#define PLAN_BYTES(field) pressure_field(#field,1,b->field)
+    PLAN_BYTES(mapped); PLAN_BYTES(cache); PLAN_BYTES(repack_payload); PLAN_BYTES(repack);
+    PLAN_BYTES(head_index); PLAN_BYTES(kv); PLAN_BYTES(recurrent); PLAN_BYTES(undo);
+    PLAN_BYTES(scratch); PLAN_BYTES(snapshots); PLAN_BYTES(temporary);
+    PLAN_BYTES(draft_mapped); PLAN_BYTES(draft); PLAN_BYTES(host_peak);
+#undef PLAN_BYTES
+    fputc('\n',stderr);
+}
+static void explain_loaded_model(const char *role,const Model *m,const AutoCosts *target) {
+    ModelRuntimeMemory r;
+    model_runtime_memory(m,&r);
+    pressure_model(role,&r);
+    int prompt=model_gpu_layers(m), decode=model_gpu_prefill_only(m)?0:prompt;
+    fprintf(stderr,"MEMORY placement role=%s prompt_layers=%d decode_layers=%d gpu_head=%d kv_format=%s",
+            role,prompt,decode,model_gpu_head(m),memory_kv_name(model_kv_type(m)));
+    if (target) {
+        const ModelMemory *b=&target->bytes;
+        int match=prompt==target->prompt_gpu_layers && decode==target->decode_gpu_layers;
+        fprintf(stderr," layer_plan=%s",match?"matched":"changed");
+        /* Compare like-for-like payloads only. Scratch, head and peak estimates
+           include additional capacities outside the retained model counters. */
+        pressure_field("mapped_match",!r.overflow,r.mapped==b->mapped);
+        pressure_field("repack_payload_match",match && !r.overflow,r.repack==b->repack_payload);
+        pressure_field("kv_capacity_match",match && !r.overflow &&
+                       !(b->unknown&(MODEL_MEM_INK|MODEL_MEM_DISK)) &&
+                       model_kv_type(m)==b->kv_format,r.kv==b->kv);
+    }
+    fputc('\n',stderr);
+}
+static void explain_memory_loaded(const AutoCosts *c,const Model *m) {
+    SysMemorySnapshot s;
+    sys_memory_snapshot(&s);
+    fputs("MEMORY observed boundary=load-complete units=bytes tracked_lower_bound=yes",stderr);
+    pressure_field("working_set",s.valid&SYS_MEM_RSS_CURRENT,s.rss_current_bytes);
+    pressure_field("working_set_os_peak",s.valid&SYS_MEM_RSS_PEAK,s.rss_peak_bytes);
+    pressure_field("private_commit",s.valid&SYS_MEM_PRIVATE_COMMIT,s.private_commit_bytes);
+    pressure_field("process_commit_room",s.valid&SYS_MEM_COMMIT_ROOM,s.commit_room_bytes);
+    pressure_field("host_available",s.valid&SYS_MEM_HOST_AVAILABLE,s.host_available_bytes);
+    fputc('\n',stderr);
+    explain_loaded_model("target",m,c);
+    if (g_dlm) explain_loaded_model("draft",g_dlm,NULL);
 }
 static void pressure_report(Model *model,const char *boundary,uint64_t reclaimable,uint64_t reclaimed) {
     int state=pressure_sample();
@@ -1679,6 +1745,7 @@ static void pressure_report(Model *model,const char *boundary,uint64_t reclaimab
     pressure_field("working_set",s->valid&SYS_MEM_RSS_CURRENT,s->rss_current_bytes);
     pressure_field("working_set_os_peak",s->valid&SYS_MEM_RSS_PEAK,s->rss_peak_bytes);
     pressure_field("private_commit",s->valid&SYS_MEM_PRIVATE_COMMIT,s->private_commit_bytes);
+    pressure_field("process_commit_room",s->valid&SYS_MEM_COMMIT_ROOM,s->commit_room_bytes);
     pressure_field("low_water",s->valid&SYS_MEM_HOST_AVAILABLE,observed_pressure.low_bytes);
     pressure_field("recovery_water",s->valid&SYS_MEM_HOST_AVAILABLE,observed_pressure.recover_bytes);
     fprintf(stderr," tracked_retained=%" PRIu64 " snapshot_capacity=%" PRIu64
@@ -2975,6 +3042,7 @@ static int generate_core(Model *m, const Settings *s, Toks *prompt, Images *im, 
                                cli_delivery.sustained_first_visible-g_gt.start,g_gt.prefill_s,0);
         }
     } else fprintf(stderr, "unable to allocate request scoring scratch\n");
+    if (!g_hook) model_gpu_evidence(m,g_dlm,rc<0?"request-failed":"request-complete");
     const double free_start = pf ? now_sec() : 0;
     vk_score_free(vl); vk_score_free(seen); vk_score_free(d.c);
     if (pf) {
@@ -3677,7 +3745,7 @@ static int tools_system_scoped(Model *m, const Settings *s, Tools *tools, const 
         const uint8_t *base = model_file_base(m);
         for (int i = 1; i <= 64 && size > 4096; i++) key = fnv(key, base + (size - 64) / 65 * i, 64);
     }
-    int nt = tools_count(tools), use_cache = s->tool_cache && state_path[0] && (!model_gpu_layers(m) || model_gpu_prefill_only(m));   /* prefill-only keeps the CPU state authoritative: snapshots still work */
+    int nt = tools_count(tools), use_cache = s->tool_cache && state_path[0] && (model_session_caps(m)&SESSION_DISK);
     double t0 = now_sec();
     if (use_cache && !model_state_load(m, state_path, key)) {
         if (gen_stopped()) { free(t.v); model_reset(m); return -1; }
@@ -4056,9 +4124,22 @@ static int srv_lcp(const int *a, int na, const int *b, int nb) {
     while (i < n && a[i] == b[i]) i++;
     return i;
 }
-static void srv_set_live(Srv *S, const int *a, int n) {
-    if (n > S->caplive) { S->caplive = n + 4096; S->live = (int *)realloc(S->live, sizeof(int) * (size_t)S->caplive); }
+static int srv_set_live(Srv *S, const int *a, int n) {
+    if (!a || n<=0) return -1;
+    if (n > S->caplive) {
+        int cap=n<=INT_MAX-4096?n+4096:n;
+        if ((size_t)cap>SIZE_MAX/sizeof *S->live) return -1;
+        int *live=realloc(S->live,sizeof *live*(size_t)cap);
+        if (!live) return -1;
+        S->caplive=cap; S->live=live;
+    }
     memmove(S->live, a, sizeof(int) * (size_t)n); S->nlive = n;
+    return 0;
+}
+static void srv_discard_live(Srv *s) {
+    discard_turn(s->m);
+    s->nlive=0;
+    s->cur_slot=-1;
 }
 /* How much of the prompt P the model has already read, after undoing whatever of its state does not belong to P.
    With max_slots > 1 every finished conversation lives as a ModelSnap in the slot pool; the request's longest
@@ -4074,7 +4155,8 @@ static uint64_t srv_pfx_hash(const int *tok, int n, int k) {   /* the first k (<
 typedef struct { int kind, attempts, unknown, restored_rows; double restore_s; } LatencyCache;
 static int srv_restore_mode(Model *m, const ModelSnap *snap, int rows, LatencyCache *h, const int *text) {
     double start = h ? now_sec() : 0;
-    int rc = text ? model_snap_restore_scoped(m,snap,text,rows) : model_snap_restore(m,snap);
+    int rc = !snap || model_snap_pos(snap)!=rows ? -1 :
+             text ? model_snap_restore_scoped(m,snap,text,rows) : model_snap_restore(m,snap);
     if (h) {
         if (++h->attempts != 1 || rc) h->unknown = 1;
         else {
@@ -4085,8 +4167,16 @@ static int srv_restore_mode(Model *m, const ModelSnap *snap, int rows, LatencyCa
     }
     return rc;
 }
-static int srv_restore(Model *m,const ModelSnap *snap,int rows,LatencyCache *h) {
-    return srv_restore_mode(m,snap,rows,h,NULL);
+static int srv_restore(Srv *s,int slot,LatencyCache *h) {
+    SrvSlot *q=slot>=0?&s->slots[slot]:NULL;
+    int n=q?q->n:s->ckpt_n;
+    if (srv_restore_mode(s->m,q?q->snap:s->ckpt,n,h,NULL)) {
+        if (q) srv_drop_slot(q); else srv_drop_root(s);
+        return -1;
+    }
+    if (srv_set_live(s,q?q->tok:s->ckpt_tok,n)) return -1;
+    s->cur_slot=slot;
+    return n;
 }
 
 /* Only complete authorized checkpoints strictly before the prompt's last
@@ -4110,7 +4200,11 @@ static int srv_prepare_scoped(Srv *s, const Toks *p, SrvScope scope, LatencyCach
             }
         }
     }
-    if (best && model_snap_pos(best) == rows && !srv_restore_mode(s->m,best,rows,h,p->v)) {
+    if (best) {
+        if (srv_restore_mode(s->m,best,rows,h,p->v)) {
+            if (slot>=0) srv_drop_slot(&s->slots[slot]); else srv_drop_root(s);
+            return -1;
+        }
         *hit_slot = slot;
         return rows;
     }
@@ -4172,8 +4266,7 @@ static int srv_prepare(Srv *S, const Toks *P, LatencyCache *h) {
             }
         if (best >= 0 && bl > 0) {
             if (S->cur_slot != best || model_pos(m) != S->slots[best].n) {   /* bring this conversation's state back */
-                if (srv_restore(m, S->slots[best].snap, S->slots[best].n, h)) { model_reset(m); S->cur_slot = -1; }
-                else { srv_set_live(S, S->slots[best].tok, S->slots[best].n); S->cur_slot = best; }
+                if (srv_restore(S,best,h)<0) return -1;
             }
             if (S->cur_slot == best) {
                 int L = srv_lcp(S->live, S->nlive, P->v, P->n);
@@ -4183,17 +4276,15 @@ static int srv_prepare(Srv *S, const Toks *P, LatencyCache *h) {
                 if (L == S->nlive) return L;
                 if (L > 0 && model_truncatable(m) && !model_truncate(m, L)) {
                     if (h) h->kind = h->attempts ? LH_RESTORED_TRUNCATED : LH_TRUNCATED;
-                    srv_set_live(S, S->slots[best].tok, L);
+                    S->nlive=L;
                     return L;
                 }
                 /* the conversation was edited mid-way: rebuild from the shared checkpoint below */
             }
         }
         model_reset(m); S->nlive = 0; S->cur_slot = -1;
-        if (S->ckpt && S->ckpt_n < P->n && srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n && !srv_restore(m, S->ckpt, S->ckpt_n, h)) {
-            srv_set_live(S, S->ckpt_tok, S->ckpt_n);
-            return S->ckpt_n;
-        }
+        if (S->ckpt && S->ckpt_n < P->n && srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n)
+            return srv_restore(S,-1,h);
         return 0;
     }
     if (model_pos(m) != S->nlive) { model_reset(m); S->nlive = 0; }
@@ -4206,10 +4297,8 @@ static int srv_prepare(Srv *S, const Toks *P, LatencyCache *h) {
         S->nlive = L;
         return L;
     }   /* a plain KV cache: cut it */
-    if (S->ckpt && S->ckpt_n <= L && srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n && !srv_restore(m, S->ckpt, S->ckpt_n, h)) {   /* back to the system prompt */
-        srv_set_live(S, S->ckpt_tok, S->ckpt_n);
-        return S->ckpt_n;
-    }
+    if (S->ckpt && S->ckpt_n <= L && srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n)
+        return srv_restore(S,-1,h);
     model_reset(m); S->nlive = 0;
     return 0;
 }
@@ -4428,6 +4517,13 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     int hit_slot = -1;
     int from = scoped ? srv_prepare_scoped(S,&P,scope,&hcache,&hit_slot) :
         srv_prepare(S,&P,hkey || ss.sustained_policy ? &hcache : NULL);
+    if (from<0) {
+        srv_discard_live(S);
+        res->status=500;
+        snprintf(res->error,sizeof res->error,"conversation restore failed, retry with a fresh prompt");
+        free(P.v); tools_free(tl);
+        return -1;
+    }
     double restored = now_sec();
     int cached = from;
     if (hkey) {
@@ -4450,7 +4546,7 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     double fresh_prefix_s = 0;
     ModelSnap *candidate = NULL;  /* unpublished until this request succeeds */
     if (sink_gone((void *)sk)) {
-        discard_turn(m); S->nlive = 0; S->cur_slot = -1;
+        srv_discard_live(S);
         res->status = 499; free(P.v); tools_free(tl); return -1;
     }
     if (S->prefix_cache && (!scoped || scope.key) && from < sys_end && sys_end >= 16 && sys_end < P.n && !S->ink) {
@@ -4466,7 +4562,7 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
             res->status = pref == MODEL_PREFILL_CANCELLED || sink_gone((void *)sk) ? 499 : 500;
             snprintf(res->error, sizeof res->error, "%s",
                      pref == MODEL_KV_IO_ERROR ? kv_io_error : "prefix prefill interrupted or failed");
-            discard_turn(m); S->nlive=0; S->cur_slot=-1; free(P.v); tools_free(tl); return -1;
+            srv_discard_live(S); free(P.v); tools_free(tl); return -1;
         }
         from = sys_end;
         if (!(S->ckpt && (!scoped || srv_scope_equal(&S->ckpt_scope,scope)) &&
@@ -4539,7 +4635,7 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     if (stop == GEN_CANCELLED || (stop >= 0 && srv_stop(&x))) {
         /* A textual stop is a successful completion, unlike a dead peer. Neither
            may publish a partial turn, pending MTP row, tool call or cache slot. */
-        discard_turn(m); S->nlive=0; S->cur_slot=-1;
+        srv_discard_live(S);
         if (x.stopped && !sink_gone((void *)sk)) {
             outcome->end = CHAT_END_STOP_SEQUENCE;
             snprintf(res->finish,sizeof res->finish,"stop");
@@ -4555,7 +4651,7 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
         snprintf(res->error, sizeof res->error, "%s",
                  stop == GEN_KV_IO_ERROR ? kv_io_error :
                  stop == GEN_SS_ERROR ? "SoloSpec generation failed; model state discarded" : "generation failed");
-        discard_turn(m); S->nlive = 0; S->cur_slot = -1;
+        srv_discard_live(S);
         goto done;
     }
     /* the model's state is the prompt and what it wrote (the word it did not get to read is not in it) */
@@ -4596,7 +4692,7 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     }
     snprintf(res->finish, sizeof res->finish, "%s", cJSON_GetArraySize(calls) ? "tool_calls" : x.stopped ? "stop" : (stop == SP.im_end || stop == SP.eot || stop == g_eom) ? "stop" : "length");
     if (sink_gone((void *)sk)) {
-        cJSON_Delete(calls); discard_turn(m); S->nlive=0; S->cur_slot=-1; res->status=499;
+        cJSON_Delete(calls); srv_discard_live(S); res->status=499;
         outcome->end = CHAT_END_CANCELLED; goto done;
     }
     if (scoped) {
@@ -4656,25 +4752,23 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
         srv_remember(S, key, S->live + base_end, pos - base_end);
     }
     if (!scoped && S->max_slots > 1 && S->prefix_cache) {   /* legacy slot policy */
-        int i = S->cur_slot;
-        if (i < 0)
-            for (int k = 0; k < S->max_slots; k++) if (!S->slots[k].n) { i = k; break; }
-        if (i < 0) {
-            i = 0;
-            for (int k = 1; k < S->max_slots; k++) if (S->slots[k].last < S->slots[i].last) i = k;
-        }
-        model_snap_free(S->slots[i].snap); S->slots[i].snap = NULL;
-        free(S->slots[i].tok); S->slots[i].tok = NULL; S->slots[i].n = 0;
-        pressure_parked(S);
-        if (model_pos(m) == S->nlive && S->nlive > 0 && (S->slots[i].snap = model_snap_take(m)) != NULL) {
-            S->slots[i].tok = (int *)malloc(sizeof(int) * (size_t)S->nlive);
-            if (S->slots[i].tok) {
-                memcpy(S->slots[i].tok, S->live, sizeof(int) * (size_t)S->nlive); S->slots[i].n = S->nlive;
-                S->slots[i].pfx_n = S->slots[i].n < 64 ? S->slots[i].n : 64;
-                S->slots[i].pfx = srv_pfx_hash(S->slots[i].tok, S->slots[i].n, S->slots[i].pfx_n);
-                S->slots[i].last = ++S->srv_clock; S->cur_slot = i;
-            }
-            else model_snap_free(S->slots[i].snap), S->slots[i].snap = NULL;
+        int i=S->cur_slot>=0?S->cur_slot:srv_slot_lru(S);
+        S->cur_slot=-1; /* the live sequence has advanced beyond its old slot */
+        if (i>=0 && S->nlive>0 && S->nlive<model_ctx(m) && model_pos(m)==S->nlive &&
+            (size_t)S->nlive<=SIZE_MAX/sizeof(int)) {
+            SrvSlot next={0};
+            next.tok=malloc(sizeof(int)*(size_t)S->nlive);
+            if (next.tok && (next.snap=model_snap_take(m))!=NULL) {
+                next.n=S->nlive;
+                memcpy(next.tok,S->live,sizeof(int)*(size_t)next.n);
+                next.pfx_n=next.n<64?next.n:64;
+                next.pfx=srv_pfx_hash(next.tok,next.n,next.pfx_n);
+                next.last=++S->srv_clock;
+                srv_drop_slot(&S->slots[i]);
+                S->slots[i]=next;
+                S->cur_slot=i;
+                pressure_parked(S);
+            } else free(next.tok);
         }
     }
     cJSON_Delete(calls);
@@ -4722,7 +4816,10 @@ static int srv_chat_observe(void *user, const ChatRequest *rq, const ChatSink *s
             pressure_parked(S);
         }
     }
+    uint64_t saved_rng=rng_state;
     int rc = srv_chat_core(user, rq, sk, res, pf);
+    if (rq->seed>=0 || rc || res->status) rng_state=saved_rng;
+    model_gpu_evidence(S->m,g_dlm,(rc || res->status)?"http-failed":"http-complete");
     if (S->base.memory_pressure) {
         pressure_parked(S);
         uint64_t eligible=pressure_ckpt_optional(S) ? pressure_snapshot_reclaim(S->ckpt,S->ckpt_tok,S->ckpt_n) : 0;
@@ -5704,6 +5801,11 @@ static void forecast_row(ForecastReport *r,cJSON *out,const Settings *base,const
          "not all host budgets or allocation components are known":"static allocation ledger, not measured peak residency");
     fr_u(r,out,"priced_context",c->context>0?(uint64_t)c->context:0,c->context>0);
     fr_u(r,out,"host_peak_bytes",b->host_peak,c->context>0);
+    int priced=c->context>0 && c->fit!=AUTO_FIT_UNSUPPORTED;
+    fr_u(r,out,"host_pool_required_bytes",c->shared_peak,priced);
+    fr_u(r,out,"repack_payload_bytes",b->repack_payload,priced);
+    fr_u(r,out,"cpu_kv_capacity_bytes",b->kv,priced);
+    fr_u(r,out,"cpu_recurrent_capacity_bytes",b->recurrent,priced);
     if (model_meta_gguf_info(m)) {
         fr_u(r,out,"mapped_bytes",b->mapped,c->context>0);
         fr_u(r,out,"mapped_source_overlap_bytes",b->cache,c->context>0);
@@ -6484,12 +6586,13 @@ static int native_chat(void *user,const ChatRequest *rq,const ChatSink *sk,ChatR
     if (rq->seed>=0) rng_state=(uint64_t)rq->seed*UINT64_C(0x9E3779B97F4A7C15)^UINT64_C(0x5DEECE66D);
     double invoked=now_sec();
     int rc=text_runtime_run(server->rt,&q,native_output,srv_stop,&x,&out,res->error,sizeof res->error);
-    if (rq->seed>=0) rng_state=saved_rng;
     native_sampling_free(&sampler);
     if (rc==TEXT_RUN_CANCELLED && x.stopped && !sink_gone((void *)sk)) {
         rc=TEXT_RUN_OK; res->error[0]=0;
     }
     if (!rc && !x.stopped && x.nhold) st_answer(&x,x.hold,x.nhold);
+    if (!rc && sink_gone((void *)sk)) rc=TEXT_RUN_CANCELLED;
+    if (rq->seed>=0 || rc) rng_state=saved_rng;
     if (rc) {
         res->status=rc==TEXT_RUN_CANCELLED?499:rc==TEXT_RUN_INVALID?400:500;
         if (!*res->error) snprintf(res->error,sizeof res->error,"generation interrupted");
@@ -7273,6 +7376,7 @@ int main(int argc, char **argv) {
         }
     }
     int auto_layer_limit=0, auto_draft_limit=0;
+    AutoCosts explain_costs={0};
     uint64_t auto_cache_base=0;
     AutoRuntimeInput auto_run={serve,pool_ready?pool_size():0,logits_test!=NULL,
                                fast_always,mtp_out!=NULL,0,admission.expected,0};
@@ -7346,6 +7450,10 @@ int main(int argc, char **argv) {
         auto_layer_limit=pl.costs.decode_gpu_layers;
         auto_cache_base=pl.costs.auto_cache_base;
         auto_draft_limit=pl.costs.bytes.draft_gpu_layers;
+        if (auto_explain) {
+            explain_costs=pl.costs;
+            explain_memory_plan(&explain_costs);
+        }
         if (show_cfg) { show_config(&s,cfg_path); if(auto_explain) auto_print_plan(&pl,stderr,"  "); model_meta_free(gguf_plan); return 0; }
         if (auto_write || auto_dry) {
             fprintf(stderr, "vkllm autopilot\n\nThis PC:\n"); print_managed_hw(&hw);
@@ -7438,6 +7546,7 @@ int main(int argc, char **argv) {
     int latency_live=s.latency_history && !gguf_plan && !s.quest_pages && !s.memory_pressure && !s.sustained_policy &&
                      !auto_df_requested && !runtime_weight_pilot_configured() && regular_load;
     int memory_live=s.memory_pressure && regular_load;
+    mo.evidence_role=regular_load && (auto_explain || memory_live) ? 1 : 0;
     int load_power = 0;
     if (latency_live) {
         load_book = auto_latency_begin(&load_history);
@@ -7526,6 +7635,7 @@ int main(int argc, char **argv) {
     }
     if (lm_path[0] && !decide_file && !jev_serve) {
         ModelOptions dopt = mo;
+        if (dopt.evidence_role) dopt.evidence_role=2;
         dopt.auto_gpu_limit=auto_draft_limit;
         dopt.gpu_layers = s.draft_gpu_layers; dopt.mtp = 0; dopt.gpu_head = 0; dopt.draft_model = NULL; dopt.dflash_block = 0; dopt.control_vector = NULL;
         dopt.kv_sparse_pages = 0; dopt.kv_ssd = NULL;   /* the draft model must stay truncatable: undoing by cutting cannot reload spilled pages */
@@ -7556,6 +7666,9 @@ int main(int argc, char **argv) {
             } else if (!s.quiet) fprintf(stderr, "draft model: %s (%d layers), it guesses %d words ahead\n", lm_path, model_cfg(g_dlm, C_LAYERS), s.draft_tokens);
         }
     }
+    if (auto_explain && explain_costs.context>0 && regular_load)
+        explain_memory_loaded(&explain_costs,m);
+    model_gpu_evidence(m,g_dlm,"load-complete");
     if (memory_live) pressure_report(m,"load-complete",0,0);
     if (list_columns) { model_print_columns(m); return 0; }
     if (dense_imat_out) {

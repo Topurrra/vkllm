@@ -1,5 +1,7 @@
 # SoulX-FlashHead in vkllm
 
+For a checkout outside the kiosk project, use `tools/flashhead_local.py --preset portable --exe PATH --portrait IMAGE --audio WAV`. Supply all three paths before model preparation. The default `kiosk` preset retains local example paths. Add `--short` explicitly to trim the example audio.
+
 **Experimental.** A centered portrait and PCM16 WAV drive FlashHead Lite or Pro. Only the earlier Lite path has owner render evidence. One [owner render on Intel UHD 620](#owner-baseline-on-intel-uhd-620) produced a 512 × 512 AVI with audio at 25 frames/s playback. The [new acceleration options](#progress-and-optional-acceleration) await runtime comparison. The native C renderer needs no Python, CUDA, PyTorch, ONNX Runtime or FFmpeg. Conversion uses Python and NumPy. The native HTTP listener also runs without Python. The [owner comparison guide](NATIVE_SERVICES.md) covers the retained Python wrapper. The chat server and INI are independent.
 
 Use a portrait and voice you have permission to animate. Identify generated media when presenting it to others. Use a trusted local client on the same machine.

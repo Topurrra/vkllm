@@ -78,12 +78,14 @@ enum {
     SYS_MEM_RSS_CURRENT    = 1u << 2,
     SYS_MEM_RSS_PEAK       = 1u << 3,
     SYS_MEM_PRIVATE_COMMIT = 1u << 4,
-    SYS_MEM_HOST_FREE      = 1u << 5  /* macOS free-page bytes, not reclaimable RAM */
+    SYS_MEM_HOST_FREE      = 1u << 5, /* macOS free-page bytes, not reclaimable RAM */
+    SYS_MEM_COMMIT_ROOM    = 1u << 6  /* additional process commit, not free physical memory */
 };
 typedef struct {
     unsigned valid;
     uint64_t host_total_bytes, host_available_bytes, host_free_bytes;
     uint64_t rss_current_bytes, rss_peak_bytes, private_commit_bytes;
+    uint64_t commit_room_bytes;
 } SysMemorySnapshot;
 /* Windows: GlobalMemoryStatusEx + kernel32 process counters (working sets,
    PrivateUsage). Linux: one scan each of /proc/meminfo (MemAvailable estimate)

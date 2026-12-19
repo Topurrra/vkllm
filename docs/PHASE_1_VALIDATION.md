@@ -53,6 +53,8 @@ Use `GPU_EVIDENCE` to identify an opened handle. Match the UUID and driver to th
 
 ### Owner control on Windows
 
+Check a safe upload refusal with an Auto-selected positive layer count against the same explicitly pinned count. Only the optional plan can fall back to CPU. Failed device work or uncertain completion must abort. File-only diagnostics should still work with an unrelated GPU head setting in the INI.
+
 Use a local model-only INI and the same model library for each executable. Run from the checkout. Keep the CPU and Vulkan logs separate. The example uses the PC's private builds. Replace the two paths for another installation.
 
 ```powershell

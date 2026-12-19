@@ -7591,8 +7591,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "control_vector_layers must look like 1-39\n"); return 1;
         }
     }
-    if (hidden_dump || imat_out) { mo.gpu_layers = 0; mo.gpu_prefill_only = 0; mo.mtp = 0; s.draft_model[0] = 0; }
-    if (tokenize_file || list_columns || tools_dump || prompt_dump) { mo.gpu_layers = 0; mo.gpu_prefill_only = 0; mo.draft_gpu_layers = 0; }   /* these only read the tokenizer or the file: no model upload to the GPU */
+    if (hidden_dump || imat_out) { mo.gpu_layers = 0; mo.gpu_prefill_only = 0; mo.gpu_head = 0; mo.mtp = 0; s.draft_model[0] = 0; }
+    if (tokenize_file || list_columns || tools_dump || prompt_dump) { mo.gpu_layers = 0; mo.gpu_prefill_only = 0; mo.draft_gpu_layers = 0; mo.gpu_head = 0; }   /* these only read the tokenizer or the file: no model upload to the GPU */
     int jev_serve = serve && s.model[0] && (auto_jev >= 0 ? auto_jev : model_file_has_tensor(s.model, "jev.proj.weight"));   /* a decision model served over HTTP */
     if (decide_file || jev_serve) {   /* decisions are one prefill each: no draft layer, a context sized for them, bigger prompt blocks */
         mo.mtp = 0; s.draft_model[0] = 0; mo.draft_model = s.draft_model; mo.fast_scores = 0; mo.skip_inputs = 0;

@@ -7749,7 +7749,10 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     }
     if (m->gpu && !m->ink && m->gpu_last > m->gpu_first && gpu_upload(m->gpu, m, m->gpu_first, m->gpu_last)) {
         rm_store(m)->route_reason="upload-failed";
-        if (gpu_failed(m->gpu) || require_target || require_draft || opt->gpu_layers > 0 || opt->gpu_prefill_only) {
+        /* Managed plans also materialize optional GPU placement as a positive
+           count. Only the admission decision knows whether it was pinned. */
+        int manual_required = !gate && (opt->gpu_layers > 0 || opt->gpu_prefill_only);
+        if (gpu_failed(m->gpu) || require_target || require_draft || manual_required) {
             report_device(m,"abandon");
             fprintf(stderr, "gpu: GPU setup failed for the required target route\n");
             model_free(m); return NULL;

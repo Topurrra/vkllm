@@ -4,6 +4,14 @@
 
 ## Deferred integration plan
 
+The three stages are deferred. Current inference priorities stay in order.
+
+1. **Integrate without training.** Connect the existing harness, Raikiri and vkllm. Evaluate local retrieval, verified citations and model selection on the same tasks with and without retrieval. Establish quality, latency and memory baselines.
+2. **Evaluate fine-tuning, then distillation.** Target demonstrated gaps such as choosing when to retrieve, citing evidence or declining unsupported claims. Use authorized data and held-out questions. Compare a tuned model with the unmodified system and a smaller student with its teacher. Proceed only if quality and cost justify training.
+3. **Research a reasoning model with explicit external memory.** If stage 2 leaves a measurable architectural bottleneck, design the model, Raikiri memory interface and vkllm execution path together. Evaluate reasoning, factual accuracy after knowledge updates, offline behavior, training cost and throughput on multiple devices. No speed or quality gain is assumed.
+
+### Stage 1 integration sequence
+
 Reuse the owner's separate harness when it is ready. It combines ideas from Codex, Claude Code, MiniMax Code and other hosts. Keep one orchestration layer. vkllm remains usable independently. The historical task number 6.1 does not assign this project to current Phase 6. The [engineering priorities](ENGINEERING_PLAN.md#what-follows) stay in order.
 
 1. **Inventory the existing host first.** Map its model adapters, session history, tool permissions, cancellation, streaming, usage and event handling to vkllm's local API. Add only missing adapter behavior. Preserve tool proposal IDs and distinguish cancelled, failed and unknown outcomes. Keep permissions, secrets and execution in the host.

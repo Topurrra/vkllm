@@ -138,6 +138,9 @@ struct Gpu {
     int coop_rss;                /* has_coop enabled through required 32-lane full subgroups (VK_EXT_subgroup_size_control) */
     VkDeviceSize vram;
     GLayer L[MAX_LAYERS];
+    struct { const char *name; int width; size_t off; } trace_taps[12];
+    int stage_count;
+    size_t stage_end;
     Buf scratch, io, stage;
     Addr s[S_N];
     size_t io_pli_off, io_rp_off, io_x_off, io_topi_off, io_topw_off, io_cp_off, io_cap_off, io_idx_off, io_w2_off, io_layer_stride;
@@ -2594,6 +2597,21 @@ static void mix_out(Gpu *g, Model *m, int T) {
     e.count = T * D; e.n = D; e.as = m->W; e.bs = D; e.hc = HC;
     ew(g, e);
 }
+/* Reuse only the unused tail of the host residual exchange region. Keep
+   the complete raw router rows after H and the sampled stages after that. */
+static void copy_out(Gpu *g, Addr src, size_t io_off, size_t bytes);
+static void stage_copy(Gpu *g,const char *name,Addr src,int rows,int width) {
+    int i=g->stage_count;
+    if (i<0) return;
+    size_t n=(size_t)(rows<MOE_STAGE_ROWS ? rows : MOE_STAGE_ROWS)*width*sizeof(float);
+    if (i>=12 || width<1 || width>MOE_STAGE_WIDTH || g->stage_end>g->io_pli_off ||
+        n>g->io_pli_off-g->stage_end) { g->stage_count=-1; return; }
+    g->trace_taps[i].name=name; g->trace_taps[i].width=width; g->trace_taps[i].off=g->stage_end;
+    barrier(g);
+    copy_out(g,src,g->stage_end,n);
+    barrier(g);  /* source can immediately be overwritten, e.g. convolution */
+    g->stage_end+=n; g->stage_count++;
+}
 static void deltanet(Gpu *g, Model *m, GLayer *G, int T) {
     int D = m->c[C_HIDDEN], nk = m->c[C_LIN_NK], nv = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV];
     int CD = 2 * nk * dk + nv * dv, VD = nv * dv;
@@ -2604,8 +2622,15 @@ static void deltanet(Gpu *g, Model *m, GLayer *G, int T) {
     mm(g, &G->b, s[S_X], D, s[S_BA], 2 * nv, T, 0, 0, 1);
     mm(g, &G->a, s[S_X], D, s[S_BA] + 4 * (Addr)nv, 2 * nv, T, 0, 0, 1);
     group(g, 0);
+    int tap=m->moe_stages && !m->slot0 && G==g->L;
+    if (tap) {
+        stage_copy(g,"qkv",s[S_QKV],T,CD);
+        stage_copy(g,"z",s[S_Z],T,VD);
+        stage_copy(g,"ba",s[S_BA],T,2*nv);
+    }
     PcConv c = {s[S_QKV], G->ring, G->conv_w, CD, m->c[C_CONV_K], conv_slots_g(m), T, m->slot0, g->dyn};
     dispatch(g, PL_CONV, &c, sizeof c, (uint32_t)((CD + 255) / 256), 1);
+    if (tap) stage_copy(g,"conv",s[S_QKV],T,CD);
     PcDelta d = {s[S_QKV], s[S_BA], s[S_Z], s[S_CORE], G->S, G->snap, G->A_log, G->dt_bias, G->gnorm,
                  nk, nv, dk, dv, T, m->snap_n, m->c[C_OUT_GATE_SIGMOID], m->eps};
     /* VKLLM_DELTA_REG: from this many tokens on, the register-state kernel (delta_reg.comp: the same arithmetic, but NVIDIA's compiler rounds its unrolled loops slightly differently from delta.comp's rolled ones, so long outputs can differ in near-ties; needs dk = dv = 128); 0 or less = never */
@@ -2613,6 +2638,7 @@ static void deltanet(Gpu *g, Model *m, GLayer *G, int T) {
     if (reg_min == -1000) { const char *e = env_get("DELTA_REG"); reg_min = e ? atoi(e) : 1; }
     int reg = reg_min > 0 && T >= reg_min && dk == 128 && dv == 128;
     dispatch(g, reg ? PL_DELTAR : PL_DELTA, &d, sizeof d, (uint32_t)nv, 1);
+    if (tap) stage_copy(g,"core",s[S_CORE],T,VD);
     mm(g, &G->out, s[S_CORE], VD, s[S_Y], D, T, 0, 0, 1);
 }
 /* Few rows over a long context: one workgroup per head is far too little work to fill the GPU, so attention is split over
@@ -2640,6 +2666,12 @@ static void attention(Gpu *g, Model *m, Layer *L, GLayer *G, int T, int verify) 
     if (own && G->v.rows) mm(g, &G->v, s[S_X], D, s[S_VP], nkv * hd, T, 0, 0, 1);
     if (L->has_idx) mm(g, &G->idx_qk, s[S_X], D, s[S_IDX], IW, T, 0, 0, 1);
     group(g, 0);
+    int tap=m->moe_stages && !m->slot0 && G==g->L;
+    if (tap) {
+        stage_copy(g,"q",s[S_QP],T,nh*hd*qm);
+        if (own) stage_copy(g,"k",s[S_KP],T,nkv*hd);
+        if (own && G->v.rows) stage_copy(g,"v",s[S_VP],T,nkv*hd);
+    }
     if (G->q_b || G->k_b || G->v_b) {
         group(g, 1);
         add_bias(g, s[S_QP], nh * hd * qm, G->q_b, nh * hd * qm, T);
@@ -2723,6 +2755,7 @@ static void attention(Gpu *g, Model *m, Layer *L, GLayer *G, int T, int verify) 
         dispatch(g, PL_ATTN, &a, sizeof a, (uint32_t)nh, (uint32_t)T);
     } else
     dispatch(g, PL_ATTN, &a, sizeof a, (uint32_t)nh, (uint32_t)T);
+    if (tap) stage_copy(g,"attention",s[S_AO],T,nh*hd);
     mm(g, &G->o, s[S_AO], nh * hd, s[S_Y], D, T, 0, 0, 1);
     add_bias(g, s[S_Y], D, G->o_b, D, T);
 }
@@ -3010,9 +3043,13 @@ static void mlp_hybrid(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
     copy_out(g, s[S_TOPW], g->io_topw_off, sizeof(float) * (size_t)T * K);
     /* run_pre has consumed the input region. Borrow it until the existing
        hybrid wait, before run_body writes the final residual back there. */
+    size_t router_off=(size_t)T*m->W*sizeof(float);
+    size_t router_bytes=(size_t)T*E*sizeof(float);
+    int raw=m->moe_stages && router_off<=g->io_pli_off && router_bytes<=g->io_pli_off-router_off;
     if (m->moe_trace) {
         barrier(g);
         copy_out(g, s[S_H], 0, sizeof(float)*(size_t)T*m->W);
+        if (raw) copy_out(g,s[S_RL],router_off,router_bytes);
     }
     int pre = !m->snap_n && T > 8;   /* a prompt chunk (not a decoding step or a check of drafted tokens) */
     int xp = pre && g->xp_on && g->pool_n && G->cacheable && T >= g->xp_T;
@@ -3045,8 +3082,15 @@ static void mlp_hybrid(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
     memcpy(m->X, g->io.map + g->io_x_off, sizeof(float) * (size_t)T * D);
     memcpy(m->topi, g->io.map + g->io_topi_off, sizeof(int) * (size_t)T * K);
     memcpy(m->topw, g->io.map + g->io_topw_off, sizeof(float) * (size_t)T * K);
-    if (m->moe_trace)
-        moe_trace_rows(m,layer,T,(const float *)g->io.map,!g->pool_n && !xp);
+    if (m->moe_trace) {
+        const float *router=raw ? (const float *)(g->io.map+router_off) : NULL;
+        if (m->moe_stages && !m->slot0 && !layer) {
+            for (int i=0;i<g->stage_count;i++)
+                moe_stage(m,g->trace_taps[i].name,T,g->trace_taps[i].width,(const float *)(g->io.map+g->trace_taps[i].off));
+            moe_stage(m,"router",T,E,g->stage_count<0 ? NULL : router);
+        }
+        moe_trace_rows(m,layer,T,(const float *)g->io.map,!g->pool_n && !xp,router);
+    }
     if (pre && g->pc && G->cacheable && g->pool_n) for (int i = 0; i < NA; i++) g->pc[layer * E + m->topi[i]]++;
     if (g->ec_prof >= 3 && G->cacheable) {   /* VKLLM_EC_PROF=3: the router's choices, one line per layer step, to ec_trace.txt */
         static FILE *tf; if (!tf) tf = fopen("ec_trace.txt", "w");
@@ -3176,7 +3220,17 @@ static void run_body(Gpu *g, Model *m, int first, int last, int T, int verify) {
     for (int l = first; l < last; l++) {
         Layer *L = &m->layers[l];
         GLayer *G = &g->L[l];
+        int tap=m->moe_stages && !m->slot0 && !l;
+        if (tap) {
+            g->stage_count=0;
+            g->stage_end=(size_t)T*((size_t)m->W+m->c[C_EXPERTS])*sizeof(float);
+            stage_copy(g,"input",g->s[S_H],T,W);
+        }
         mix_in(g, m, &G->ahc, G->in_norm, T);
+        if (tap) {
+            stage_copy(g,"mixed",g->s[S_X],T,D);
+            if (m->HCn>1) stage_copy(g,"injection",g->s[S_INJ],T,m->HCn);
+        }
         if (df->on && df->cap_attn[l] >= 0) {   /* DFlash taps the mixed attention input of this layer */
             if (g->dfg) df_tap(g, m, g->s[S_X], df->cap_attn[l], T);
             else copy_out(g, g->s[S_X], g->io_cap_off + (size_t)df->cap_attn[l] * ALIGN((size_t)m->Bcap * D * 4), sizeof(float) * (size_t)T * D);
@@ -3184,6 +3238,7 @@ static void run_body(Gpu *g, Model *m, int first, int last, int T, int verify) {
         phase_mark(g, 3);
         if (gpu_failed(g)) return;
         if (L->full) attention(g, m, L, G, T, verify); else deltanet(g, m, G, T);
+        if (tap && !gpu_failed(g)) stage_copy(g,"output",g->s[S_Y],T,D);
         phase_mark(g, L->full ? 1 : 0);
         if (gpu_failed(g)) return;
         if (G->pa_norm && m->HCn == 1) norm_add(g, g->s[S_Y], D, g->s[S_H], m->W, G->pa_norm, D, T, m->eps, 1.0f);   /* Gemma 4: post norm + residual in one step */

@@ -7,9 +7,13 @@ param(
     [string]$Model35, [string]$BuildDir, [string]$BuildRevision = 'unspecified',
     [string]$OutputDir = [Environment]::GetFolderPath('DesktopDirectory'),
     [switch]$Quick, [switch]$Include35B, [switch]$SkipServer, [switch]$CpuOnly, [switch]$ServerOnly, [switch]$Trace35B,
-    [switch]$TraceLayers35B, [ValidateRange(60,7200)][int]$TimeoutSeconds = 600
+    [switch]$TraceLayers35B, [switch]$TraceStages35B, [ValidateRange(60,7200)][int]$TimeoutSeconds = 600
 )
 $ErrorActionPreference = 'Stop'
+if ($TraceStages35B) {
+    if ($TraceLayers35B) { throw 'Run TraceStages35B separately.' }
+    $TraceLayers35B = $true
+}
 if (($Trace35B -or $TraceLayers35B) -and ($Machine -ne 'PC' -or !$Model35 -or $ServerOnly -or $CpuOnly -or $Quick -or $Include35B -or ($Trace35B -and $TraceLayers35B))) { throw 'Choose one 35B trace with the PC preset, Model35 and both binaries. Run separately.' }
 if ($ServerOnly -and ($SkipServer -or $Include35B)) { throw 'ServerOnly requires the 4B server and excludes Include35B.' }
 $turns = @('A','B','A-again','A-new-question')
@@ -69,6 +73,14 @@ function Start-Engine([string]$File,[string[]]$Options,[string]$Key='', [string]
     if ($Key) { $psi.EnvironmentVariables['VKLLM_API_KEY'] = $Key }
     if ($TraceMode) { $psi.EnvironmentVariables['VKLLM_GREEDY_TRACE'] = $TraceMode }
     if ($LayerMode) {
+        if ($TraceStages35B) {
+            $psi.EnvironmentVariables['VKLLM_MOE_STAGES'] = '1'
+            if ($LayerMode -eq 'delta-off') {
+                $psi.EnvironmentVariables['VKLLM_DELTA_REG'] = '0'
+                Write-Record 'VKLLM_DELTA_REG=0'
+                $LayerMode='compare'
+            }
+        }
         $psi.EnvironmentVariables['VKLLM_MOE_TRACE'] = $LayerMode
         $psi.EnvironmentVariables['VKLLM_MOE_REFERENCE'] = $reference
         if ($NoCoop) { $psi.EnvironmentVariables['VKLLM_COOP'] = '0' }
@@ -242,6 +254,17 @@ function Invoke-GreedyComparison {
             'grouped' = $grouped
             'grouped-no-coop' = $grouped
         }
+        if ($TraceStages35B) {
+            $routes = [ordered]@{
+                'cpu' = $routes['cpu']
+                'layers' = $layers
+                'layers-no-coop' = $layers
+                'layers-delta-off' = $layers
+                'layers-fixed-ids' = $layers
+                'layers-fixed' = $layers
+                'grouped' = $grouped
+            }
+        }
     }
     $rows = @{}
     $previous = $null
@@ -250,12 +273,20 @@ function Invoke-GreedyComparison {
         $mode = if ($name -in @('original-auto','gpu-pick','native')) { 'ids' } else { 'scores' }
         $layerMode = ''
         if ($TraceLayers35B) {
-            $layerMode = if ($name -eq 'cpu') { 'record' } elseif ($name -like '*fixed*') { 'fixed' } else { 'compare' }
+            $layerMode = if ($name -eq 'cpu') { 'record' } elseif ($name -eq 'layers-fixed-ids') { 'ids' } elseif ($name -eq 'layers-delta-off') { 'delta-off' } elseif ($name -like '*fixed*') { 'fixed' } else { 'compare' }
         }
         $noCoop = $name.EndsWith('-no-coop')
         $run = Invoke-Engine "35B $name trace=$mode" $file ($base + $routes[$name]) $mode $layerMode $noCoop
         if ($TraceLayers35B) {
             if ($run.Log -notmatch 'MOE_TRACE end=ok calls=[1-9]') { throw "Missing layer evidence for $name" }
+            if ($TraceStages35B) {
+                $cut = Get-Field $run.Log '(MOE_CUTOFF slot=3 [^\r\n]+)'
+                if ($cut -eq 'unknown') { throw "Missing layer zero cutoff for $name. Verify the stage build." }
+                Add-Observation "$name $cut"
+                foreach ($entry in [regex]::Matches($run.Log,'MOE_DOT [^\r\n]+|MOE_STAGE name=\w+ slot=3 [^\r\n]+')) {
+                    Write-Record "$name $($entry.Value)"
+                }
+            }
             $coop = $run.Log -match 'coop-matrix on'
             if ($noCoop -and $coop) { throw "Unexpected cooperative matrix path for $name" }
             if ($name -ne 'cpu') {

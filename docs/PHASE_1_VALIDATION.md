@@ -75,7 +75,7 @@ PC report 20261220-032220-c0160be8, build 7f10a90, Q4 SHA prefix E2ED1A73. All t
 
 The grouped body changed the sign before the final projection moved to the GPU. Grouped CPU-head, manual GPU-head, device pick, device draw and both Auto variants agreed on all 64 IDs. Original and controlled CPU scores matched. Scores already differ at step zero. With 40 Vulkan layers, CPU head and CPU routed experts, the first different ID versus CPU was at step 11 (“vast” versus “giant”). Adding the 2174-slot cache without grouped prefill changed scores at step 1 and IDs at 29 versus that layer-only run. Grouped prefill restored “vast” and reproduced Auto. These observations locate sensitivity in the body. They do not identify a faulty kernel or prove harmless rounding.
 
-**Next owner capture on the PC**
+**Layer comparison on the PC**
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\Desktop\vkllm-phase1-pc.ps1" -TraceLayers35B
@@ -92,6 +92,38 @@ Use the private PC launcher with `-Trace35B` and freshly built executables. This
 For plain greedy CLI text with fast scoring, tools, thinking and drafts off, `VKLLM_GREEDY_TRACE=ids` logs selected IDs under native selection. `scores` requests full logits instead of device top-1, then logs the two highest adjusted scores and seen flags. It preserves projection placement where supported. Check that the readback route reproduces native IDs first. The extra readback and logging invalidate speed comparisons. Logs contain recoverable token data. Use synthetic prompts only.
 
 **4B service.** Laptop 025713-a31aa7d3 and 025823-faf24d71, PC 030025-a8ed3e5f. Both platforms returned the expected auth and malformed-request statuses, correct A/B/A answers, two overlapping API successes and healthy follow-up. Both reused 30/51 tokens on a changed question with an unchanged system prompt and gave identical answers across modes. Laptop prefill went from 1.519 to 0.708 s and 1.549 to 0.760 s. PC first token went from 39.17 to 81.34 ms and total from 71.44 to 371.55 ms. PC restore took 18.07 ms, fresh prefill 62.96 ms and parked state occupied 237,410,307 bytes. Queue depth changed with cache mode. These short runs establish reuse only. See the [controlled follow-up](ENGINEERING_PLAN.md#phase-2--adaptive-prefix-caching).
+
+#### Layer comparison results
+
+Owner report 20261220-033904-e1525f61, PC build c690f58, same 35B checkpoint. All seven runs exited successfully. The first different expert set in all six Vulkan runs was layer 0, zero-based prompt slot 3. The first seven selected IDs agreed. CPU selected 150 in eighth place and Vulkan selected 116. Of 38 prompt rows in that layer, eight differed in membership and ten more differed only in order with either cooperative setting. Before the first expert ran, residual relative L2 was 1.544% at default and 1.545% with cooperative matrices disabled. Normalized router input error was 1.723% in both.
+
+| Vulkan route with CPU head | First output difference vs CPU, zero-based | Prompt set changes / 1,520 | Layer 39 residual / router input relative L2 |
+|---|---:|---:|---:|
+| CPU routed experts | 11 | 552 | 12.65% / 16.01% |
+| Same, cooperative matrices off | 37 | 560 | 12.01% / 15.47% |
+| CPU IDs and weights fixed | All 38 agreed | 200 | 2.48% / 3.01% |
+| Fixed, cooperative matrices off | All 38 agreed | 206 | 2.43% / 2.95% |
+| Grouped cache | 37 | 592 | 12.30% / 16.04% |
+| Grouped, cooperative matrices off | All 38 agreed | 566 | 11.40% / 14.78% |
+
+Counts in fixed runs describe choices observed before substitution. Both grouped runs processed 172 GPU and 11,988 CPU expert assignments during prefill. Compare only identical histories. The layer-only default route stopped matching inputs at slot 49, the layer-only cooperative-off and grouped default routes at 75. The controls show that routing feedback amplifies earlier differences on this workload. The first disagreement predates routing. Disabling cooperative matrices can change the trajectory but does not eliminate the initial drift. No default or tolerance change follows from this prompt.
+
+#### First-layer capture
+
+Run the following on the PC with the dedicated stage build and the original synthetic prompt.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\Desktop\vkllm-phase1-pc.ps1" -TraceStages35B
+```
+
+The seven variants are CPU, Vulkan layers with CPU experts, cooperative matrices disabled, register DeltaNet kernel disabled, CPU IDs only, CPU IDs plus weights, and grouped cache. Each switch changes one aspect of the plain layer control unless explicitly grouped. The register switch affects eligible recurrent layers only. Capture the loaded layer type and dimensions before interpreting the records.
+
+- `MOE_STAGE` covers the first eight prompt rows at layer 0. Start with equal input, then inspect mixed activations and injection, the applicable projection and mixer stages, output and raw router scores. Check the first growing error at slot 3 alongside the other rows. Extra transfers and barriers make this diagnostic unsuitable for timing.
+- `MOE_DOT` samples slot 3 for supported projections. It accumulates dequantized stored weights in double precision with each backend's own input, then with that input rounded to CPU Q8. Both errors use the full-input reference norm. This can distinguish local rounding from upstream drift. It is neither an original-weight reference nor a forced same-input cross-device comparison.
+- `MOE_CUTOFF` ranks raw softmax-router logits and reports the gap between the last included and first excluded expert. Inspect actual selected IDs too, since softmax rounding can affect near ties.
+- `fixed=2` uses CPU IDs and recomputes weights from the Vulkan run's logits on the host, retaining the configured normalization and scale. Compare against natural selection and `fixed=1` (CPU IDs and weights). This changes both the expert set and its ordering and can introduce host softmax rounding. Never compare after the prefix diverges.
+
+The launcher sets the diagnostic environment only on its children. It needs the same fresh reference for all routes and sufficient unused staging space. It does not alter persistent settings. Stop on missing evidence or mismatched reference records.
 
 ### Automated Windows evidence collection
 

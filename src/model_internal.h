@@ -134,12 +134,15 @@ typedef struct Solospec Solospec;
 
 /* Single plain CLI generation only. The diagnostic never owns model state. */
 int moe_trace_begin(Model *m, const char *mode, const char *path);
-void moe_trace_rows(Model *m, int layer, int rows, const float *residual, int allow_fixed);
+enum { MOE_STAGE_ROWS=8, MOE_STAGE_WIDTH=65536 };
+void moe_stage(Model *m,const char *name,int rows,int width,const float *values);
+void moe_trace_rows(Model *m, int layer, int rows, const float *residual, int allow_fixed,const float *router);
 int moe_trace_end(Model *m);
 
 struct Model {
     int c[C_COUNT];
     struct MoeTrace *moe_trace;
+    int moe_stages;
     struct LoopRes *loopres;          /* graph scratch only; state lives in layers[visit] */
     struct Solospec *ss; int ss_on;   /* the adapter delta is applied while ss_on (the draft pass only) */
     float eps, theta;

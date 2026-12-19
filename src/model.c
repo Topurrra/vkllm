@@ -1967,9 +1967,17 @@ static void deltanet(Model *m, Layer *L, int T) {
         j[3] = job(&L->a, T, m->X, D, m->qa, m->qad, m->BA + nv, 2 * nv);
         mm_run(j, 4);
     }
+    int tap=m->moe_stages && !m->slot0 && L==m->layers;
+    if (tap) {
+        moe_stage(m,"qkv",T,CD,m->QKV);
+        moe_stage(m,"z",T,VD,m->Z);
+        moe_stage(m,"ba",T,2*nv,m->BA);
+    }
     LinCtx c = {m, L, T};
     { MP_BEGIN; pool_run(lin_conv_task, &c, (CD + 255) / 256); MP_END(MP_CONV); }
+    if (tap) moe_stage(m,"conv",T,CD,m->QKV);
     { MP_BEGIN; pool_run(lin_head_task, &c, nv); MP_END(MP_UPDATE); }
+    if (tap) moe_stage(m,"core",T,VD,m->CORE);
     if (profile && m->snap_n > 0)
         profile->recur_saves += undo_elements(m, m->snap_n) * sizeof(float);
     if (skip_on(m, &L->c_out, T, m->skip)) { skip_mm(m, &L->c_out, m->skip, m->CORE, VD, T, m->Y, D); return; }
@@ -2574,6 +2582,11 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
             }
         }
     }
+    if (m->moe_stages && !m->slot0 && L==m->layers) {
+        moe_stage(m,"q",T,nh*hd*qm,m->QP);
+        if (own) moe_stage(m,"k",T,nkv*hd,m->KP);
+        if (own && L->v.data) moe_stage(m,"v",T,nkv*hd,m->VP);
+    }
     if (L->q_b) bias_rows(m->QP, nh * hd * qm, L->q_b, nh * hd * qm, T);
     if (own && L->k_b) bias_rows(m->KP, nkv * hd, L->k_b, nkv * hd, T);
     if (own && L->v_b) bias_rows(m->VP, nkv * hd, L->v_b, nkv * hd, T);
@@ -2673,6 +2686,7 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
         }
     }
     if (skip_on(m, &L->c_out, T, m->skip)) { skip_mm(m, &L->c_out, m->skip, m->AO, nh * hd, T, m->Y, D); bias_rows(m->Y, D, L->o_b, D, T); return 0; }
+    if (m->moe_stages && !m->slot0 && L==m->layers) moe_stage(m,"attention",T,nh*hd,m->AO);
     if (needs_packed_input(&L->o)) quant_rows(m->AO, T, nh * hd, nh * hd, m->qa, m->qad);
     j[0] = job(&L->o, T, m->AO, nh * hd, m->qa, m->qad, m->Y, D);
     mm_run_mode(j,1,-1,phase==QVA_VERIFY);
@@ -3083,10 +3097,17 @@ typedef struct MoeTrace {
     int record, fixed, failed, stopped, calls;
     size_t bytes;
     float *ref;
+    float *input;
+    int input_width;
 } MoeTrace;
 
 int moe_trace_begin(Model *m, const char *mode, const char *path) {
-    int record=!strcmp(mode,"record"), fixed=!strcmp(mode,"fixed");
+    int record=!strcmp(mode,"record"), fixed=!strcmp(mode,"fixed") ? 1 : !strcmp(mode,"ids") ? 2 : 0;
+    const char *v=getenv("VKLLM_MOE_STAGES");
+    int stages=v && !strcmp(v,"1");
+    if ((fixed==2 && !stages) || (stages && (!m->layers[0].moe || m->skip ||
+        m->c[C_ROUTER] || m->c[C_EXPERTS]<=m->c[C_TOPK] ||
+        m->c[C_EXPERTS]>MOE_STAGE_WIDTH || (!record && (m->gpu_first!=0 || m->gpu_last!=m->c[C_LAYERS]))))) return -1;
     if (!path || !*path || (!record && !fixed && strcmp(mode,"compare")) ||
         m->moe_trace || m->c[C_EXPERTS]<=0 || m->c[C_TOPK]<1 || m->c[C_TOPK]>64 ||
         m->W<=0 || m->W>65536 || m->c[C_HIDDEN]<1 || m->c[C_HIDDEN]>m->W ||
@@ -3096,11 +3117,18 @@ int moe_trace_begin(Model *m, const char *mode, const char *path) {
     MoeTrace *p=calloc(1,sizeof *p);
     if (!p) return -1;
     p->record=record; p->fixed=fixed;
-    p->ref=malloc((size_t)m->W*sizeof(float));
+    p->ref=malloc((stages ? 2u*MOE_STAGE_WIDTH : (size_t)m->W)*sizeof(float));
     if (!p->ref || !(p->f=fopen_utf8(path,record?"wbx":"rb"))) {
         free(p->ref); free(p); return -1;
     }
     m->moe_trace=p;
+    m->moe_stages=stages;
+    if (stages) {
+        p->input=p->ref+MOE_STAGE_WIDTH;
+        fprintf(stderr,"MOE_STAGE layer=0 kind=%s hidden=%d streams=%d nk=%d nv=%d dk=%d dv=%d conv=%d ple=%d\n",
+            m->layers[0].full?"attention":"deltanet",m->c[C_HIDDEN],m->HCn,m->c[C_LIN_NK],m->c[C_LIN_NV],
+            m->c[C_LIN_DK],m->c[C_LIN_DV],m->c[C_CONV_K],m->c[C_PLE_LAYER]);
+    }
     fprintf(stderr,"MOE_TRACE mode=%s boundary=post-attention-before-experts\n",mode);
     return 0;
 }
@@ -3109,7 +3137,7 @@ int moe_trace_end(Model *m) {
     int bad=fclose(p->f)!=0 || p->failed || !p->calls;
     fprintf(stderr,"MOE_TRACE end=%s calls=%d bytes=%zu prefix_ended=%d\n",
             bad?"failed":"ok",p->calls,p->bytes,p->stopped);
-    m->moe_trace=NULL;
+    m->moe_trace=NULL; m->moe_stages=0;
     free(p->ref); free(p);
     return bad ? -1 : 0;
 }
@@ -3136,12 +3164,87 @@ static void trace_pairs(const char *name,const int *ids,const float *w,int k) {
     fprintf(stderr," %s=",name);
     for (int j=0;j<k;j++) fprintf(stderr,"%s%d:%.8g",j?",":"",ids[j],w[j]);
 }
-void moe_trace_rows(Model *m,int layer,int rows,const float *residual,int allow_fixed) {
+/* Independent dot reductions on one early row, using each backend's own
+   input. Compare both full activations and reconstructed Q8 activations. */
+static void projection_probe(Model *m,const char *name,const float *out,int width,int row) {
+    MoeTrace *p=m->moe_trace;
+    Layer *l=m->layers;
+    const QMat *a=!strcmp(name,"qkv") ? &l->qkv : !strcmp(name,"q") ? &l->q :
+        !strcmp(name,"z") ? &l->z : !strcmp(name,"output") && !l->o_b ? (l->full ? &l->o : &l->out) : NULL;
+    int n=p->input_width;
+    if (!a || !a->data || !n || n%QBLOCK || a->cols!=n || a->rows!=width ||
+        (a->type!=WT_Q4 && a->type!=WT_Q8 && a->type!=WT_F32)) return;
+    float *w=malloc((size_t)n*sizeof(float)), *d=malloc(XD_ROW(n/QBLOCK)*sizeof(float));
+    int8_t *q=malloc((size_t)n);
+    if (!w || !d || !q) { p->failed=1; goto done; }
+    quantize_row_q8(p->input,q,d,n);
+    double norm=0, full=0, rounded=0;
+    for (int j=0;j<width;j++) {
+        dequant_row(a,j,w);
+        double f=0,b=0;
+        for (int i=0;i<n;i++) {
+            f+=(double)w[i]*p->input[i];
+            b+=(double)w[i]*q[xq_pos(n,i)]*d[i/QBLOCK];
+        }
+        norm+=f*f; full+=(out[j]-f)*(out[j]-f); rounded+=(out[j]-b)*(out[j]-b);
+    }
+    if (!isfinite(norm+full+rounded)) p->failed=1;
+    fprintf(stderr,"MOE_DOT stage=%s slot=%d type=%d rows=%d full_rel=%.9g q8_rel=%.9g\n",
+        name,row,a->type,width,sqrt(full/fmax(norm,1e-30)),sqrt(rounded/fmax(norm,1e-30)));
+done:
+    free(w); free(d); free(q);
+}
+static void router_cut(const float *r,int e,int k,int slot) {
+    int ids[65], n=0;
+    for (int i=0;i<e;i++) {
+        int j=n;
+        while (j && r[i]>r[ids[j-1]]) {
+            if (j<=k) ids[j]=ids[j-1];
+            j--;
+        }
+        if (j<=k) ids[j]=i;
+        if (n<=k) n++;
+    }
+    fprintf(stderr,"MOE_CUTOFF slot=%d k=%d kept=%d score=%.9g excluded=%d next=%.9g gap=%.9g\n",
+        slot,k,ids[k-1],r[ids[k-1]],ids[k],r[ids[k]],(double)r[ids[k-1]]-r[ids[k]]);
+}
+void moe_stage(Model *m,const char *name,int rows,int width,const float *values) {
+    MoeTrace *p=m->moe_trace;
+    if (p->failed) return;
+    if (!values || width<=0 || width>MOE_STAGE_WIDTH || rows<1 || rows>128) goto bad;
+    if (!strcmp(name,"input")) {
+        int tokens[128], header[]={0x53544701,rows}, other[2];
+        if (trace_block(p,header,other,sizeof header) || (!p->record && memcmp(header,other,sizeof header)) ||
+            trace_block(p,m->hist,tokens,rows*sizeof(int)) || (!p->record && memcmp(m->hist,tokens,rows*sizeof(int)))) goto bad;
+    }
+    char key[24]={0}, refkey[24];
+    snprintf(key,sizeof key,"%s/%d",name,width);
+    if (trace_block(p,key,refkey,sizeof key) || (!p->record && memcmp(key,refkey,sizeof key))) goto bad;
+    int count=rows<MOE_STAGE_ROWS ? rows : MOE_STAGE_ROWS;
+    for (int t=0;t<count;t++) {
+        TraceError err={0};
+        const float *v=values+(size_t)t*width;
+        if (trace_vector(p,v,width,&err)) goto bad;
+        if (!p->record) fprintf(stderr,"MOE_STAGE name=%s slot=%d rel=%.9g max=%.9g\n",
+            name,t,sqrt(err.err/fmax(err.ref,1e-30)),err.peak);
+        if (!strcmp(name,"router")) router_cut(v,width,m->c[C_TOPK],t);
+        if (t==(count>3 ? 3 : count-1)) {
+            if (!strcmp(name,"mixed") || !strcmp(name,"core") || !strcmp(name,"attention")) {
+                memcpy(p->input,v,(size_t)width*sizeof(float)); p->input_width=width;
+            } else projection_probe(m,name,v,width,t);
+        }
+    }
+    return;
+bad:
+    p->failed=1;
+    fprintf(stderr,"MOE_STAGE unavailable or mismatched stage=%s\n",name);
+}
+void moe_trace_rows(Model *m,int layer,int rows,const float *residual,int allow_fixed,const float *router) {
     MoeTrace *p=m->moe_trace;
     if (p->failed || p->stopped) return;
     const int k=m->c[C_TOPK], d=m->c[C_HIDDEN], e=m->c[C_EXPERTS];
     int hdr[]={0x4d4f4501,m->slot0,layer,rows,m->W,d,e,k}, refhdr[8], tokens[128];
-    if (rows<1 || rows>128 || layer<0 || (p->fixed && !allow_fixed) ||
+    if (rows<1 || rows>128 || layer<0 || (p->fixed && !allow_fixed) || (p->fixed==2 && !router) ||
         trace_block(p,hdr,refhdr,sizeof hdr) || (!p->record && memcmp(hdr,refhdr,sizeof hdr)) ||
         trace_block(p,m->hist+m->slot0,tokens,(size_t)rows*sizeof(int))) goto bad;
     if (!p->record && memcmp(tokens,m->hist+m->slot0,(size_t)rows*sizeof(int))) {
@@ -3178,6 +3281,21 @@ void moe_trace_rows(Model *m,int layer,int rows,const float *residual,int allow_
         }
         if (missing) changed++;
         else if (memcmp(actual,ids,k*sizeof(int))) reordered++;
+        if (p->fixed==2) {
+            /* Same ordered expert IDs as CPU, but use this run's logits on
+               those IDs. Normalized softmax cancels the full-vocabulary sum. */
+            const float *r=router+(size_t)t*e;
+            float mx=-INFINITY,sum=0;
+            int norm=m->c[C_NORM_TOPK]!=0;
+            for (int j=0;j<(norm?k:e);j++) {
+                float v=r[norm?ids[j]:j];
+                if (!isfinite(v)) goto bad;
+                mx=fmaxf(mx,v);
+            }
+            for (int j=0;j<(norm?k:e);j++) sum+=expf(r[norm?ids[j]:j]-mx);
+            float scale=m->c[C_ROUTE_SCALE]>0 ? (float)m->c[C_ROUTE_SCALE]/10000.0f : 1.0f;
+            for (int j=0;j<k;j++) weights[j]=expf(r[ids[j]]-mx)/sum*scale;
+        }
         if (p->fixed) {
             memcpy(actual,ids,k*sizeof(int)); memcpy(aw,weights,k*sizeof(float));
         }
@@ -3201,6 +3319,7 @@ static void moe(Model *m, Layer *L, int T) {
     j[nj0++] = job(&L->router, T, m->X, D, NULL, NULL, m->RL, E);
     if (L->shared_gate.data) j[nj0++] = job(&L->shared_gate, T, m->X, D, NULL, NULL, m->SG, 1);
     mm_run(j, nj0);
+    if (m->moe_stages && !m->slot0 && L==m->layers) moe_stage(m,"router",T,E,m->RL);
     /* routing. Qwen: softmax over experts, keep top-K. MiniCPM5: sigmoid scores; the top-K are
        chosen by score + bias, but weighted by the score alone. Then renormalise and scale. */
     float scale = m->c[C_ROUTE_SCALE] > 0 ? (float)m->c[C_ROUTE_SCALE] / 10000.0f : 1.0f;
@@ -3227,7 +3346,7 @@ static void moe(Model *m, Layer *L, int T) {
         if (m->c[C_NORM_TOPK]) { float s = sig ? 1e-20f : 0; for (int k = 0; k < K; k++) s += tw[k]; for (int k = 0; k < K; k++) tw[k] /= s; }
         for (int k = 0; k < K; k++) tw[k] *= scale;
     }
-    if (m->moe_trace) moe_trace_rows(m,expert_layer_id(m,L),T,m->H,0);
+    if (m->moe_trace) moe_trace_rows(m,expert_layer_id(m,L),T,m->H,0,NULL);
     if (profile) {
         ProjectionCoverage *c = local_target(m,L);
         if (c && c->experts) {
@@ -3424,7 +3543,13 @@ static void ple_block(Model *m, Layer *L, int T) {
     mix_out(m, T);
 }
 static int layer_forward_mode(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int phase) {
+    int tap=m->moe_stages && !m->slot0 && L==m->layers;
+    if (tap) moe_stage(m,"input",T,m->W,m->H);
     mix_in(m, &L->attn_hc, L->in_norm, T);
+    if (tap) {
+        moe_stage(m,"mixed",T,m->c[C_HIDDEN],m->X);
+        if (m->HCn>1) moe_stage(m,"injection",T,m->HCn,m->inj);
+    }
     if (m->df.on && m->cap_slot >= 0) { df_capture(m, m->cap_slot, T, m->X); m->cap_slot = -1; }
     if (L->full) {
         MP_BEGIN;
@@ -3432,6 +3557,7 @@ static int layer_forward_mode(Model *m, Layer *L, int T, int spill, QuestVerify 
         MP_END(MP_ATTN);
         if (rc) return rc;
     } else { MP_BEGIN; deltanet(m, L, T); MP_END(MP_DELTA); }
+    if (tap) moe_stage(m,"output",T,m->c[C_HIDDEN],m->Y);
     if (L->pa_norm) post_norm_rows(m, L->pa_norm, T);
     ProjectionCoverage *trace = profile ? local_target(m,L) : NULL;
     if (trace) {

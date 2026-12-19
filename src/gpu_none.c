@@ -2,6 +2,13 @@
 #include "gpu.h"
 #include <stddef.h>
 #include <stdio.h>
+#include <string.h>
+int gpu_snapshot(const Gpu *g, GpuSnapshot *out) {
+    (void)g;
+    if (!out) return GPU_SNAPSHOT_ARGUMENT;
+    memset(out, 0, sizeof *out);
+    return GPU_SNAPSHOT_NO_BACKEND;
+}
 Gpu *gpu_open(int device) { (void)device; return NULL; }
 int gpu_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn) {
     if (out) *out = NULL;

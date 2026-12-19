@@ -3,10 +3,10 @@
    Only the named host ranges are transferred. No aliases to the model graph. */
 static Buf *op_work(Gpu *g) { return g->uma ? &g->op_io : &g->op_work_buf; }
 
-static int op_reserve(Gpu *g, Buf *b, VkDeviceSize size, int host) {
+static int op_reserve(Gpu *g, GpuMemoryRole role, Buf *b, VkDeviceSize size, int host) {
     if (size <= b->size) return 0;
     buf_free(g,b);
-    return buf_create(g,b,size,host);
+    return buf_create(g,role,b,size,host);
 }
 
 static VkDeviceSize op_peak(const Buf *b,VkDeviceSize bytes) {
@@ -31,10 +31,10 @@ static int op_prepare(Gpu *g,int pl,VkDeviceSize io_bytes,const void *weights,si
     if (!g->uma) peak+=op_peak(&g->op_work_buf,io_bytes)+op_peak(&g->op_upload,stage);
     if (peak>gpu_usable_bytes(g)) return op_error(err,errn,1,"operation exceeds GPU budget");
     if (wb>g->op_weights.size) g->op_weight_key=NULL;
-    if (op_reserve(g,&g->op_weights,wb,g->uma ? 1 : 0) ||
-        op_reserve(g,&g->op_io,io_bytes,2) ||
-        (!g->uma && (op_reserve(g,&g->op_work_buf,io_bytes,0) ||
-                     op_reserve(g,&g->op_upload,stage,1))))
+    if (op_reserve(g,GPU_MEM_OP_WEIGHTS,&g->op_weights,wb,g->uma ? 1 : 0) ||
+        op_reserve(g,GPU_MEM_IO,&g->op_io,io_bytes,2) ||
+        (!g->uma && (op_reserve(g,GPU_MEM_WORKSPACE,&g->op_work_buf,io_bytes,0) ||
+                     op_reserve(g,GPU_MEM_STAGING,&g->op_upload,stage,1))))
         return op_error(err,errn,1,"operation buffer allocation failed");
     if (!wb || (immutable && weights==g->op_weight_key && elements==g->op_weight_count &&
                 format==g->op_weight_format)) return 0;

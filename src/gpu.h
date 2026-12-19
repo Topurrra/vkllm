@@ -6,6 +6,64 @@
 
 typedef struct Gpu Gpu;
 
+/* Per-handle evidence. Plain values only, no Vulkan SDK types or borrowed pointers.
+   Caller owns the context exclusively at an existing quiescent boundary.
+   See docs/VULKAN_ACCOUNTING.md for units, coverage and validity rules. */
+enum { GPU_SNAPSHOT_OK, GPU_SNAPSHOT_NO_CONTEXT, GPU_SNAPSHOT_NO_BACKEND, GPU_SNAPSHOT_ARGUMENT };
+enum { GPU_HEAP_UNKNOWN, GPU_HEAP_DEDICATED, GPU_HEAP_SHARED };
+enum { GPU_MAX_HEAPS = 16, GPU_MAX_TYPES = 32 };
+typedef enum {
+    GPU_MEM_WEIGHTS, GPU_MEM_STATE, GPU_MEM_KV, GPU_MEM_EXPERT_CACHE,
+    GPU_MEM_STAGING, GPU_MEM_IO, GPU_MEM_WORKSPACE, GPU_MEM_TEMPORARY,
+    GPU_MEM_HEAD, GPU_MEM_HEAD_WORK, GPU_MEM_DRAFT_WEIGHTS, GPU_MEM_DRAFT_WORK,
+    GPU_MEM_OP_WEIGHTS, GPU_MEM_ROLE_COUNT
+} GpuMemoryRole;
+typedef struct {
+    uint64_t requested, buffer, reserved, peak_reserved, count;
+    uint64_t device_local, host_visible; /* overlapping memory type attributes */
+} GpuAllocation;
+typedef struct {
+    uint64_t size, budget, usage;
+    uint32_t flags, classification;
+    GpuAllocation owned;
+} GpuHeapSnapshot;
+typedef struct {
+    uint32_t heap, flags;
+    uint64_t reserved;
+} GpuTypeSnapshot;
+typedef struct {
+    char name[256];
+    uint8_t uuid[16];
+    int raw_index;
+    uint32_t kind, vendor, product, api_version, driver_version;
+    uint32_t heap_count, type_count;
+    int budget_known, accounting_valid;
+    GpuHeapSnapshot heaps[GPU_MAX_HEAPS];
+    GpuTypeSnapshot types[GPU_MAX_TYPES];
+    GpuAllocation total, role[GPU_MEM_ROLE_COUNT];
+    uint64_t at_peak[GPU_MEM_ROLE_COUNT], buffer_failures;
+    int plan_known, requested_layers, requested_expert_layers, requested_cache_mib;
+    int planned_layers, planned_slots;
+    uint64_t planned_bytes, plan_limit;
+    int layers_ready, model_layers, first_layer, end_layer, whole_expert_layers, prefill_only;
+    uint64_t whole_expert_mask[4]; /* physical layer indices, low bit first */
+    int head_attempted, draft_attempted, head_ready, draft_ready, head_served;
+    int operation_context, operation_failed, completion_unknown, device_lost;
+    int kv_format, kv_positions, head_format, head_compute_format;
+    uint64_t layer_formats, draft_formats;
+    uint64_t layer_matrix_bytes, draft_matrix_bytes, head_matrix_bytes;
+    int cache_slots, cache_used, cache_mapped, cache_pending, cache_submitted, cache_lent;
+    int gate_format, down_format;
+    int op_storage_format;
+    uint64_t op_weight_payload;
+    int64_t layer_calls, replay_calls, cache_hits, cache_uses, promotions;
+    int64_t grouped_gpu_uses, grouped_cpu_uses, streamed, queue_completed;
+    int traffic_known;
+    uint64_t upload_requested, recorded_in, recorded_out, submits, side_submits, submit_fail, waits, wait_fail;
+    double submit_seconds, wait_seconds;
+} GpuSnapshot;
+int gpu_snapshot(const Gpu *g, GpuSnapshot *out);
+
 #define GPU_HEAD_MARGIN (256ull << 20)
 /* Catalog preview and live Vulkan placement share the same reserves.
    The head is uploaded after the pool and requires a separate safety margin. */

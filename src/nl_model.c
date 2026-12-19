@@ -571,8 +571,7 @@ static int project_input(NLModel *m, const Matrix *w, const NLLora *lora, float 
     return !lora || finite_vector(out, w->rows);
 }
 
-/* Vulkan consumes the same FP32 values as row_dot. Only the head is
- * expanded, in bounded uploads. Neither model weights nor KV are converted. */
+/* Compatibility path for devices without the packed projection pipeline. */
 static int head_rows(void *ctx, size_t first, size_t count, float *dst)
 {
     const Matrix *w = ctx;
@@ -596,10 +595,18 @@ static int head_rows(void *ctx, size_t first, size_t count, float *dst)
 int nl_enable_gpu_head(NLModel *m, const GpuCatalogDevice *dev, char *err, size_t cap)
 {
     if (!m || !dev || m->gpu_head || m->pos || m->ss) return -1;
-    if (gpu_nl_head_open_checked(dev->raw_index, dev, &m->gpu_head, err, (int)cap) ||
-        gpu_nl_head_setup(m->gpu_head, VOCAB, NL_HIDDEN, head_rows, &m->head, err, (int)cap))
-        return -1;
-    return 0;
+    const Matrix *w = &m->head;
+    if (w->type != TP_U8 || w->rows != VOCAB || w->cols != NL_HIDDEN) return -1;
+    if (gpu_projection_open_checked(dev->raw_index, dev, &m->gpu_head, err, (int)cap)) return -1;
+    size_t elements = (size_t)w->rows * w->cols;
+    GpuNvfp4Matrix matrix = {w->rows, w->cols, w->data, w->blocks,
+                             elements / 2, elements / 16, w->value};
+    int rc = gpu_projection_setup_nvfp4(m->gpu_head, &matrix, err, (int)cap);
+    if (rc == GPU_PROBE_UNSUPPORTED) {
+        fprintf(stderr, "Lightning: packed Vulkan projection unavailable, using expanded FP32 Vulkan head\n");
+        rc = gpu_nl_head_setup(m->gpu_head, VOCAB, NL_HIDDEN, head_rows, &m->head, err, (int)cap);
+    }
+    return rc ? -1 : 0;
 }
 
 static int output_head(NLModel *m)
@@ -607,7 +614,7 @@ static int output_head(NLModel *m)
     if (!m->gpu_head) return project(&m->head, m->x, m->logits);
     if (m->gpu_failed) return 0;
     char err[192] = "";
-    if (gpu_nl_head_run(m->gpu_head, m->x, m->logits, err, sizeof err) ||
+    if (gpu_projection_run(m->gpu_head, m->x, m->logits, err, sizeof err) ||
         projection_f32_result(m->logits,1,VOCAB,NULL)!=PROJECTION_OK) {
         fprintf(stderr, "Lightning Vulkan output failed: %s\n", *err ? err : "nonfinite logits");
         m->gpu_failed = 1;

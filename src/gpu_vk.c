@@ -68,14 +68,14 @@ static int vk_load_library(void) {
 /* ------------------------------------------------------------------ types */
 #define ATT_SPLIT_T 8      /* attention over a long context is split over the positions for up to this many rows ... */
 #define ATT_SPLIT_MAX 32   /* ... in at most this many parts (256+ positions each) */
-enum { PL_ATTN, PL_CONV, PL_DELTA, PL_EW, PL_IDX, PL_MM, PL_MM4, PL_MMC, PL_NORM, PL_QKPREP, PL_ROUTE, PL_INKATTN, PL_INKCONV, PL_INKMIX, PL_INKVEC, PL_DFCONV, PL_PICK, PL_MMCW, PL_DELTAR, PL_ATTNT, PL_ATTNC, PL_DENSE_ATTN, PL_CONV3D, PL_BIAS_GELU, PL_HALF_MM, PL_COUNT };
+enum { PL_ATTN, PL_CONV, PL_DELTA, PL_EW, PL_IDX, PL_MM, PL_MM4, PL_MMC, PL_NORM, PL_QKPREP, PL_ROUTE, PL_INKATTN, PL_INKCONV, PL_INKMIX, PL_INKVEC, PL_DFCONV, PL_PICK, PL_MMCW, PL_DELTAR, PL_ATTNT, PL_ATTNC, PL_DENSE_ATTN, PL_CONV3D, PL_BIAS_GELU, PL_HALF_MM, PL_NVFP4, PL_COUNT };
 static const uint32_t *SPV[PL_COUNT] = {SPV_ATTN, SPV_CONV, SPV_DELTA, SPV_EW, SPV_IDX, SPV_MM, SPV_MM4, SPV_MM_COOP, SPV_NORM, SPV_QKPREP, SPV_ROUTE,
                                         SPV_INKATTN, SPV_INKCONV, SPV_INKMIX, SPV_INKVEC, SPV_DFCONV, SPV_PICK, SPV_MM_COOPW, SPV_DELTA_REG, SPV_ATTN_TILE, SPV_ATTN_COOP,
-                                        SPV_DENSE_ATTN, SPV_CONV3D, SPV_BIAS_GELU, SPV_HALF_MM};
+                                        SPV_DENSE_ATTN, SPV_CONV3D, SPV_BIAS_GELU, SPV_HALF_MM, SPV_NVFP4};
 static const size_t SPV_SIZE[PL_COUNT] = {sizeof SPV_ATTN, sizeof SPV_CONV, sizeof SPV_DELTA, sizeof SPV_EW, sizeof SPV_IDX,
                                           sizeof SPV_MM, sizeof SPV_MM4, sizeof SPV_MM_COOP, sizeof SPV_NORM, sizeof SPV_QKPREP, sizeof SPV_ROUTE,
                                           sizeof SPV_INKATTN, sizeof SPV_INKCONV, sizeof SPV_INKMIX, sizeof SPV_INKVEC, sizeof SPV_DFCONV, sizeof SPV_PICK, sizeof SPV_MM_COOPW, sizeof SPV_DELTA_REG, sizeof SPV_ATTN_TILE, sizeof SPV_ATTN_COOP,
-                                          sizeof SPV_DENSE_ATTN, sizeof SPV_CONV3D, sizeof SPV_BIAS_GELU, sizeof SPV_HALF_MM};
+                                          sizeof SPV_DENSE_ATTN, sizeof SPV_CONV3D, sizeof SPV_BIAS_GELU, sizeof SPV_HALF_MM, sizeof SPV_NVFP4};
 /* Optional compute kernels use the same checked identity and private queue
    as the output head. An operation request never enables text-model pipelines. */
 static unsigned op_pipeline_bit(int pl) {
@@ -221,6 +221,7 @@ struct Gpu {
     VkDeviceSize dev_alloc;      /* device-local memory held by all buffers */
     struct GHead *hd;            /* the output head in GPU memory (see the end of this file) */
     int op_private, nl_rows, nl_cols, op_failed, op_in_flight;
+    VkDeviceSize nv_scales, nv_lut; /* offsets in op_weights, zero for expanded F32 */
     Buf op_weights, op_upload, op_io, op_work_buf;
     int op_context;
     const void *op_weight_key;
@@ -828,7 +829,7 @@ static const char *open_failure(int rc) {
     default: return "GPU device/pipeline setup failed";
     }
 }
-enum { VK_OPEN_FULL, VK_OPEN_Q4, VK_OPEN_NL_HEAD, VK_OPEN_OPS=4 };
+enum { VK_OPEN_FULL, VK_OPEN_Q4, VK_OPEN_NL_HEAD, VK_OPEN_PROJECTION, VK_OPEN_OPS=4 };
 /* Opening and the backend function tables are serialized by the caller. */
 static int op_quarantined;
 static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected, int *rc) {
@@ -879,7 +880,7 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
     g->evidence.accounting_valid = 1;
     g->op_context = !!(mode & VK_OPEN_OPS);
     unsigned requested_ops = g->op_context ? (unsigned)mode>>3 : 0;
-    g->op_private = mode == VK_OPEN_NL_HEAD || g->op_context;
+    g->op_private = mode == VK_OPEN_NL_HEAD || mode == VK_OPEN_PROJECTION || g->op_context;
     const char *traffic = env_get("GPU_TRAFFIC");
     g->traffic = traffic && !strcmp(traffic, "1");
     if (vkGetPhysicalDeviceProperties2) {
@@ -1017,7 +1018,10 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
     if ((vr = vkCreatePipelineLayout(g->dev, &lci, NULL, &g->layout)) != VK_SUCCESS) goto setup_failed;
     for (int i = 0; i < PL_COUNT; i++) {
         unsigned optional = op_pipeline_bit(i);
-        if (optional ? !(requested_ops & optional) : (mode != VK_OPEN_FULL && i != PL_MM)) continue;
+        if (i == PL_NVFP4) {
+            if (mode != VK_OPEN_PROJECTION) continue;
+            optional = 1; /* expanded F32 remains available if pipeline creation is unsupported */
+        } else if (optional ? !(requested_ops & optional) : (mode != VK_OPEN_FULL && i != PL_MM)) continue;
         if ((i == PL_MMC || i == PL_MMCW || i == PL_ATTNC) && !g->has_coop) continue;   /* their SPIR-V needs the tensor-core features */
         VkShaderModuleCreateInfo sci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         sci.codeSize = SPV_SIZE[i]; sci.pCode = SPV[i];
@@ -1099,13 +1103,19 @@ static int open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **o
 int gpu_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn) {
     return open_checked(raw_index, expected, out, err, errn, VK_OPEN_FULL);
 }
-int gpu_nl_head_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn) {
+static int projection_open(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn, int mode) {
     if (out && gpu_open_identity_valid(raw_index, expected) && op_quarantined) {
         *out = NULL;
         if (err && errn > 0) snprintf(err, (size_t)errn, "previous output projection work may still be in flight");
         return GPU_PROBE_SUBMISSION;
     }
-    return open_checked(raw_index, expected, out, err, errn, VK_OPEN_NL_HEAD);
+    return open_checked(raw_index, expected, out, err, errn, mode);
+}
+int gpu_nl_head_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn) {
+    return projection_open(raw_index, expected, out, err, errn, VK_OPEN_NL_HEAD);
+}
+int gpu_projection_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn) {
+    return projection_open(raw_index, expected, out, err, errn, VK_OPEN_PROJECTION);
 }
 int gpu_ops_open_checked(int raw_index,const GpuCatalogDevice *expected,Gpu **out,unsigned flags,char *err,int errn) {
     if (out) *out=NULL;
@@ -4518,8 +4528,8 @@ int gpu_selftest_identified(const GpuCatalogDevice *d, int n, double *gbs, char 
     return selftest_device(d->raw_index, d, n, gbs, err, errn);
 }
 
-/* Native Lightning LM: the model expands the packed weights and their scales
-   to F32 in upload batches. Only the output projection runs on this device. */
+/* Checked, single-matrix projection. Packed and expanded storage share the
+   same ownership, bounded uploads, synchronization and output checks. */
 static int op_error(char *err, int errn, int rc, const char *reason) {
     if (err && errn > 0) snprintf(err, (size_t)errn, "%s", reason);
     return rc;
@@ -4549,17 +4559,60 @@ static VkResult op_finish(Gpu *g) {
     return vr;
 }
 
-int gpu_nl_head_setup(Gpu *g, int rows, int cols, gpu_nl_head_rows_fn fill, void *ud, char *err, int errn) {
+static int projection_copy(Gpu *g, VkDeviceSize offset, VkDeviceSize bytes, char *err, int errn) {
+    if (!bytes || ((offset | bytes) & 3) || bytes > g->op_upload.size ||
+        offset > g->op_weights.size || bytes > g->op_weights.size - offset) {
+        g->op_failed = 1;
+        return op_error(err, errn, GPU_PROBE_SETUP, "native output projection upload exceeds buffer bounds");
+    }
+    VkResult vr = probe_begin(g);
+    if (vr == VK_SUCCESS) {
+        VkBufferCopy copy = {0, offset, bytes};
+        vkCmdCopyBuffer(g->cmd, g->op_upload.buf, g->op_weights.buf, 1, &copy);
+        vr = op_finish(g);
+    }
+    return vr == VK_SUCCESS ? GPU_PROBE_OK : op_submit_error(g, "native output projection upload", vr, err, errn);
+}
+
+static int projection_upload(Gpu *g, VkDeviceSize offset, const void *src, size_t bytes, char *err, int errn) {
+    const uint8_t *p = src;
+    while (bytes) {
+        if (ctrlc_pressed()) {
+            g->op_failed = 1;
+            return op_error(err, errn, GPU_PROBE_SETUP, "packed projection upload cancelled");
+        }
+        size_t n = bytes < g->op_upload.size ? bytes : (size_t)g->op_upload.size;
+        size_t padded = (n + 3u) & ~(size_t)3;
+        memcpy(g->op_upload.map, p, n);
+        if (padded > n) memset(g->op_upload.map + n, 0, padded - n);
+        int rc = projection_copy(g, offset, padded, err, errn);
+        if (rc) return rc;
+        offset += n;
+        p += n;
+        bytes -= n;
+    }
+    return GPU_PROBE_OK;
+}
+
+static int projection_setup(Gpu *g, int rows, int cols, gpu_nl_head_rows_fn fill, void *ud,
+                            const GpuNvfp4Matrix *packed, char *err, int errn) {
     if (g) g->evidence.head_attempted = 1;
     if (err && errn > 0) err[0] = 0;
-    if (!g || !g->op_private || g->op_context || g->nl_rows || g->op_failed || !fill || rows <= 0 || cols <= 0 || cols % 4 ||
+    if (!g || !g->op_private || g->op_context || g->nl_rows || g->op_failed || (!fill && !packed) || rows <= 0 || cols <= 0 || cols % 4 ||
         rows > INT32_MAX - 7 || cols > INT32_MAX - 128 || (uint64_t)rows * cols > UINT32_MAX) {
         return op_error(err, errn, GPU_PROBE_ARGUMENT, "invalid native output projection setup");
     }
+    const uint64_t elements = (uint64_t)rows * cols;
+    if (packed && (cols % 16 || !packed->values || !packed->scales || !packed->lut ||
+                   packed->value_bytes != elements / 2 || packed->scale_bytes != elements / 16))
+        return op_error(err, errn, GPU_PROBE_ARGUMENT, "invalid NVFP4 projection layout");
     const VkPhysicalDeviceLimits *limits = &g->props.limits;
-    const uint32_t groups = rows < 512 ? ((uint32_t)rows + 1) / 2 : ((uint32_t)rows + 7) / 8;
+    const uint32_t groups = packed ? ((uint32_t)rows + 3) / 4 :
+                            rows < 512 ? ((uint32_t)rows + 1) / 2 : ((uint32_t)rows + 7) / 8;
+    if (packed && !g->pipe[PL_NVFP4])
+        return op_error(err, errn, GPU_PROBE_UNSUPPORTED, "packed NVFP4 projection pipeline unavailable");
     if (groups > limits->maxComputeWorkGroupCount[0] || limits->maxComputeWorkGroupSize[0] < 128 ||
-        limits->maxComputeWorkGroupInvocations < 128 || limits->maxComputeSharedMemorySize < 8192) {
+        limits->maxComputeWorkGroupInvocations < 128 || limits->maxComputeSharedMemorySize < (packed ? 512u : 8192u)) {
         return op_error(err, errn, GPU_PROBE_UNSUPPORTED, "GPU limits do not support native output projection");
     }
     size_t weights_size, output_size;
@@ -4567,19 +4620,27 @@ int gpu_nl_head_setup(Gpu *g, int rows, int cols, gpu_nl_head_rows_fn fill, void
     if (projection_f32_bytes(1, cols, rows, &weights_size, &output_size)!=PROJECTION_OK)
         return op_error(err, errn, GPU_PROBE_ARGUMENT, "invalid native output projection byte size");
     const VkDeviceSize row_bytes = (VkDeviceSize)cols * sizeof(float);
-    const VkDeviceSize weights_bytes = (VkDeviceSize)weights_size;
+    VkDeviceSize weights_bytes = (VkDeviceSize)weights_size;
+    VkDeviceSize scales = 0, lut = 0;
+    if (packed) {
+        scales = packed->value_bytes;
+        lut = scales + ((packed->scale_bytes + 3ull) & ~3ull);
+        weights_bytes = lut + 256 * sizeof(float);
+    }
     const VkDeviceSize out_bytes = (VkDeviceSize)output_size;
     const VkDeviceSize io_bytes = ALIGN(row_bytes) + out_bytes;
     VkPhysicalDeviceMaintenance3Properties m3 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
     VkPhysicalDeviceProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &m3};
     vkGetPhysicalDeviceProperties2(g->phys, &props);
-    if (weights_bytes > m3.maxMemoryAllocationSize || weights_bytes > SIZE_MAX || io_bytes > SIZE_MAX) {
+    if (weights_bytes > m3.maxMemoryAllocationSize || io_bytes > m3.maxMemoryAllocationSize ||
+        weights_bytes > SIZE_MAX || io_bytes > SIZE_MAX) {
         return op_error(err, errn, GPU_PROBE_ALLOCATION, "native output projection exceeds GPU allocation limits");
     }
     size_t batch = (size_t)((16u << 20) / row_bytes);
     if (!batch) batch = 1;
     if (batch > (size_t)rows) batch = (size_t)rows;
-    const VkDeviceSize upload_bytes = row_bytes * batch;
+    const VkDeviceSize upload_bytes = packed ? (weights_bytes < (16u << 20) ? weights_bytes : (16u << 20)) :
+                                             row_bytes * batch;
     if (weights_bytes + upload_bytes + 2 * io_bytes > gpu_usable_bytes(g)) {
         return op_error(err, errn, GPU_PROBE_ALLOCATION, "insufficient GPU memory for native output projection");
     }
@@ -4588,25 +4649,22 @@ int gpu_nl_head_setup(Gpu *g, int rows, int cols, gpu_nl_head_rows_fn fill, void
         g->op_failed = 1;
         return op_error(err, errn, GPU_PROBE_ALLOCATION, "could not allocate native output projection buffers");
     }
-    for (size_t first = 0; first < (size_t)rows; first += batch) {
+    if (packed) {
+        int rc = projection_upload(g, 0, packed->values, packed->value_bytes, err, errn);
+        if (!rc) rc = projection_upload(g, scales, packed->scales, packed->scale_bytes, err, errn);
+        if (!rc) rc = projection_upload(g, lut, packed->lut, 256 * sizeof(float), err, errn);
+        if (rc) return rc;
+        g->nv_scales = scales;
+        g->nv_lut = lut;
+    } else for (size_t first = 0; first < (size_t)rows; first += batch) {
         size_t count = (size_t)rows - first;
         if (count > batch) count = batch;
-        VkBufferCopy copy = {0, row_bytes * first, row_bytes * count};
-        if (copy.size > g->op_upload.size || copy.dstOffset > g->op_weights.size ||
-            copy.size > g->op_weights.size - copy.dstOffset) {
-            g->op_failed = 1;
-            return op_error(err, errn, GPU_PROBE_SETUP, "native output projection upload exceeds buffer bounds");
-        }
-        if (fill(ud, first, count, (float *)g->op_upload.map)) {
+        if (row_bytes * count > g->op_upload.size || fill(ud, first, count, (float *)g->op_upload.map)) {
             g->op_failed = 1;
             return op_error(err, errn, GPU_PROBE_SETUP, "could not expand native output projection weights");
         }
-        VkResult vr = probe_begin(g);
-        if (vr == VK_SUCCESS) {
-            vkCmdCopyBuffer(g->cmd, g->op_upload.buf, g->op_weights.buf, 1, &copy);
-            vr = op_finish(g);
-        }
-        if (vr != VK_SUCCESS) return op_submit_error(g, "native output projection upload", vr, err, errn);
+        int rc = projection_copy(g, row_bytes * first, row_bytes * count, err, errn);
+        if (rc) return rc;
     }
     buf_free(g, &g->op_upload);
     g->nl_rows = rows;
@@ -4614,7 +4672,24 @@ int gpu_nl_head_setup(Gpu *g, int rows, int cols, gpu_nl_head_rows_fn fill, void
     return GPU_PROBE_OK;
 }
 
-int gpu_nl_head_run(Gpu *g, const float *x, float *logits, char *err, int errn) {
+int gpu_nl_head_setup(Gpu *g, int rows, int cols, gpu_nl_head_rows_fn fill, void *ud, char *err, int errn) {
+    return projection_setup(g, rows, cols, fill, ud, NULL, err, errn);
+}
+int gpu_projection_setup_nvfp4(Gpu *g, const GpuNvfp4Matrix *w, char *err, int errn) {
+    if (!w) return op_error(err, errn, GPU_PROBE_ARGUMENT, "missing NVFP4 projection");
+    return projection_setup(g, w->rows, w->cols, NULL, NULL, w, err, errn);
+}
+
+/* Record into the caller's command buffer so subsequent graph operations
+   can reuse this operation without a mandatory host round trip. */
+static void nvfp4_gemv(Gpu *g, Addr data, Addr scales, Addr lut, Addr x, Addr y, int rows, int cols) {
+    struct { Addr data, scales, lut, x, y; uint32_t rows, blocks; } pc =
+        {data, scales, lut, x, y, (uint32_t)rows, (uint32_t)cols / 16};
+    _Static_assert(sizeof pc == 48, "NVFP4 push constant layout");
+    dispatch(g, PL_NVFP4, &pc, sizeof pc, ((uint32_t)rows + 3) / 4, 1);
+}
+
+int gpu_projection_run(Gpu *g, const float *x, float *logits, char *err, int errn) {
     if (err && errn > 0) err[0] = 0;
     if (!g || !g->op_private || !g->nl_rows || g->op_failed || !x || !logits) {
         return op_error(err, errn, GPU_PROBE_ARGUMENT, "native output projection is unavailable or has invalid arguments");
@@ -4629,8 +4704,14 @@ int gpu_nl_head_run(Gpu *g, const float *x, float *logits, char *err, int errn) 
     vkCmdCopyBuffer(g->cmd, g->op_io.buf, g->op_work_buf.buf, 1, &input);
     vkCmdFillBuffer(g->cmd, g->op_work_buf.buf, out_offset, out_bytes, UINT32_C(0x7fc00000));
     barrier(g);
-    GMat weights = {g->op_weights.addr, 0, 0, WT_F32, g->nl_cols, g->nl_rows};
-    mm(g, &weights, g->op_work_buf.addr, g->nl_cols, g->op_work_buf.addr + out_offset, g->nl_rows, 1, 0, 0, 1);
+    if (g->nv_scales) {
+        Addr data = g->op_weights.addr;
+        nvfp4_gemv(g, data, data + g->nv_scales, data + g->nv_lut, g->op_work_buf.addr,
+                   g->op_work_buf.addr + out_offset, g->nl_rows, g->nl_cols);
+    } else {
+        GMat weights = {g->op_weights.addr, 0, 0, WT_F32, g->nl_cols, g->nl_rows};
+        mm(g, &weights, g->op_work_buf.addr, g->nl_cols, g->op_work_buf.addr + out_offset, g->nl_rows, 1, 0, 0, 1);
+    }
     VkBufferCopy output = {out_offset, out_offset, out_bytes};
     vkCmdCopyBuffer(g->cmd, g->op_work_buf.buf, g->op_io.buf, 1, &output);
     VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -4646,6 +4727,10 @@ int gpu_nl_head_run(Gpu *g, const float *x, float *logits, char *err, int errn) 
     }
     memcpy(logits, got, (size_t)out_bytes);
     return GPU_PROBE_OK;
+}
+
+int gpu_nl_head_run(Gpu *g, const float *x, float *logits, char *err, int errn) {
+    return gpu_projection_run(g, x, logits, err, errn);
 }
 
 #include "gpu_ops.inc"
@@ -4735,10 +4820,11 @@ int gpu_snapshot(const Gpu *g, GpuSnapshot *out) {
     }
     out->head_ready = g->hd != NULL || (g->nl_rows > 0 && !g->op_failed);
     out->head_served = gpu_head_served(g);
-    out->head_format = g->hd ? g->hd->mat.type : g->nl_rows > 0 ? WT_F32 : -1;
+    out->head_format = g->hd ? g->hd->mat.type : g->nv_scales ? GPU_FORMAT_NVFP4 : g->nl_rows > 0 ? WT_F32 : -1;
     out->head_compute_format = g->nl_rows > 0 ? WT_F32 : -1;
     if (g->hd) out->head_matrix_bytes = g->hd->wb.matrix_bytes;
-    else if (g->nl_rows > 0) out->head_matrix_bytes = g->op_weights.requested;
+    else if (g->nl_rows > 0) out->head_matrix_bytes = g->nv_scales ?
+        g->nv_scales + g->nv_scales / 8 : g->op_weights.requested;
     out->op_storage_format = -1;
     if (g->op_weight_key && g->op_weights.mem && !g->op_failed) {
         out->op_storage_format = g->op_weight_format == 2 ? WT_F16 : WT_F32;

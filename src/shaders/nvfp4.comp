@@ -1,0 +1,51 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Row-major NVFP4 GEMV. Each 16-value block has eight E2M1 bytes (low
+// nibble first) and one E4M3FN scale code. The caller supplies the same
+// decoded, tensor-scaled FP32 table as the reference path.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 values, scales, lut, x, y;
+    uint rows, blocks;
+} p;
+shared float partial[128];
+
+// Twice the unsigned E2M1 magnitudes, packed in eight nibbles.
+vec4 decode4(uint word) {
+    uvec4 n = (uvec4(word) >> uvec4(0, 4, 8, 12)) & 15u;
+    uvec4 mag = (uvec4(0xc8643210u) >> ((n & 7u) * 4u)) & 15u;
+    return vec4(mag) * mix(vec4(0.5), vec4(-0.5), greaterThanEqual(n, uvec4(8u)));
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x, lane = t & 31u;
+    uint row = gl_WorkGroupID.x * 4u + (t >> 5);
+    float sum = 0.0;
+    if (row < p.rows) {
+        for (uint b = lane; b < p.blocks; b += 32u) {
+            uint block = row * p.blocks + b;
+            uint sc = U32(p.scales).v[block >> 2];
+            float scale = F32(p.lut).v[(sc >> ((block & 3u) * 8u)) & 255u];
+            uint lo = U32(p.values).v[2u * block];
+            uint hi = U32(p.values).v[2u * block + 1u];
+            uint i = b * 4u;
+            sum += dot(decode4(lo) * scale, V4(p.x).v[i]);
+            sum += dot(decode4(lo >> 16) * scale, V4(p.x).v[i + 1u]);
+            sum += dot(decode4(hi) * scale, V4(p.x).v[i + 2u]);
+            sum += dot(decode4(hi >> 16) * scale, V4(p.x).v[i + 3u]);
+        }
+    }
+    // Four independent reductions. No assumption about hardware subgroup size.
+    partial[t] = sum;
+    barrier();
+    if (lane < 8u)
+        partial[t] = (partial[t] + partial[t + 8u]) + (partial[t + 16u] + partial[t + 24u]);
+    barrier();
+    if (lane == 0u && row < p.rows) {
+        float a = (partial[t] + partial[t + 1u]) + (partial[t + 2u] + partial[t + 3u]);
+        float b = (partial[t + 4u] + partial[t + 5u]) + (partial[t + 6u] + partial[t + 7u]);
+        F32(p.y).v[row] = a + b;
+    }
+}

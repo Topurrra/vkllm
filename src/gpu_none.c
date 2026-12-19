@@ -22,6 +22,17 @@ int gpu_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out,
 int gpu_nl_head_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn) {
     return gpu_open_checked(raw_index, expected, out, err, errn);
 }
+int gpu_projection_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn) {
+    return gpu_nl_head_open_checked(raw_index, expected, out, err, errn);
+}
+int gpu_projection_setup_nvfp4(Gpu *g, const GpuNvfp4Matrix *w, char *err, int errn) {
+    (void)g; (void)w;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
+    return GPU_PROBE_UNSUPPORTED;
+}
+int gpu_projection_run(Gpu *g, const float *x, float *y, char *err, int errn) {
+    return gpu_nl_head_run(g, x, y, err, errn);
+}
 int gpu_nl_head_setup(Gpu *g, int rows, int cols, gpu_nl_head_rows_fn fill, void *ud, char *err, int errn) {
     (void)g; (void)rows; (void)cols; (void)fill; (void)ud;
     if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");

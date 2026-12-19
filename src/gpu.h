@@ -118,12 +118,21 @@ Gpu  *gpu_open(int device);                 /* NULL if no usable GPU (or no GPU 
    Never retry an identity error with gpu_open. Live driver calls are not time-bounded. */
 enum { GPU_OPEN_INVALID_IDENTITY = -8, GPU_OPEN_CHANGED_IDENTITY = -9, GPU_OPEN_UNVERIFIABLE = -10 };
 int gpu_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn);
-/* Private checked device for the native Lightning LM output projection. This
-   device is only for these calls and gpu_close. Setup uploads row-major F32
-   weights in batches. fill writes count * cols floats and returns 0 on success.
-   Run projects one normalized row and writes rows logits on success. The caller
-   must check the first output against the CPU before using it for inference.
-   All three calls return 0 or a negative status and supply an optional reason. */
+/* Private, immutable row-major output projection. Choose one setup per checked
+   handle. Setup borrows validated source data until it returns. Run reads cols
+   floats and writes rows floats. Verify the first result against the CPU.
+   Only UNSUPPORTED before upload permits retry with the F32 setup. */
+enum { GPU_FORMAT_NVFP4 = 256 }; /* snapshot head_format only, outside WT_* */
+typedef struct {
+    int rows, cols;                  /* cols divisible by 16 */
+    const uint8_t *values, *scales;  /* E2M1 pairs low first, one E4M3FN code per 16 */
+    size_t value_bytes, scale_bytes;
+    const float *lut;                /* 256 decoded codes including the matrix scale */
+} GpuNvfp4Matrix;
+int gpu_projection_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn);
+int gpu_projection_setup_nvfp4(Gpu *g, const GpuNvfp4Matrix *w, char *err, int errn);
+int gpu_projection_run(Gpu *g, const float *x, float *y, char *err, int errn);
+/* Compatibility entry points. The F32 callback fills count * cols floats. */
 typedef int (*gpu_nl_head_rows_fn)(void *ud, size_t first, size_t count, float *dst);
 int gpu_nl_head_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn);
 int gpu_nl_head_setup(Gpu *g, int rows, int cols, gpu_nl_head_rows_fn fill, void *ud, char *err, int errn);

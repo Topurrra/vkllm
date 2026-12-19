@@ -6,10 +6,11 @@ param(
     [Parameter(Mandatory)][string]$Model4,
     [string]$Model35, [string]$BuildDir, [string]$BuildRevision = 'unspecified',
     [string]$OutputDir = [Environment]::GetFolderPath('DesktopDirectory'),
-    [switch]$Quick, [switch]$Include35B, [switch]$SkipServer, [switch]$CpuOnly, [switch]$ServerOnly,
+    [switch]$Quick, [switch]$Include35B, [switch]$SkipServer, [switch]$CpuOnly, [switch]$ServerOnly, [switch]$Trace35B,
     [ValidateRange(60,7200)][int]$TimeoutSeconds = 600
 )
 $ErrorActionPreference = 'Stop'
+if ($Trace35B -and ($Machine -ne 'PC' -or !$Model35 -or $ServerOnly -or $CpuOnly -or $Quick -or $Include35B)) { throw 'Trace35B requires the PC preset, Model35 and both binaries. Run separately.' }
 if ($ServerOnly -and ($SkipServer -or $Include35B)) { throw 'ServerOnly requires the 4B server and excludes Include35B.' }
 $turns = @('A','B','A-again','A-new-question')
 $repo = Split-Path -Parent $PSScriptRoot
@@ -45,7 +46,7 @@ function Get-TextHash([string]$Value) {
     try { return [BitConverter]::ToString($h.ComputeHash($utf8.GetBytes($Value))).Replace('-','') }
     finally { $h.Dispose() }
 }
-function Start-Engine([string]$File,[string[]]$Options,[string]$Key='') {
+function Start-Engine([string]$File,[string[]]$Options,[string]$Key='', [string]$TraceMode='') {
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $File
     $psi.WorkingDirectory = $scratch
@@ -65,6 +66,7 @@ function Start-Engine([string]$File,[string[]]$Options,[string]$Key='') {
     }
     $psi.EnvironmentVariables['LOCALAPPDATA'] = $scratch
     if ($Key) { $psi.EnvironmentVariables['VKLLM_API_KEY'] = $Key }
+    if ($TraceMode) { $psi.EnvironmentVariables['VKLLM_GREEDY_TRACE'] = $TraceMode }
     if ($Options -contains '--memory-report') { $psi.EnvironmentVariables['VKLLM_GPU_TRAFFIC'] = '1' }
     Write-Record ('Command: "' + $File + '" ' + $psi.Arguments)
     $p = [Diagnostics.Process]::Start($psi)
@@ -95,9 +97,9 @@ function Close-Engine($Run) {
         return [pscustomobject]@{ Code=$p.ExitCode; Output=$outText; Log=$errText }
     } finally { $p.Dispose() }
 }
-function Invoke-Engine([string]$Label,[string]$File,[string[]]$Options) {
+function Invoke-Engine([string]$Label,[string]$File,[string[]]$Options,[string]$TraceMode='') {
     Write-ProgressLine $Label
-    $run = Start-Engine $File $Options
+    $run = Start-Engine $File $Options '' $TraceMode
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $next = 20
     $expired = $false
@@ -195,6 +197,57 @@ function Invoke-Comparison([string]$Name,[string]$Path) {
             $median = $sorted[[int][math]::Floor($rounds/2)]
             Add-Observation "$Name $arm median decode $median tok/s ($rounds timed runs)"
         } else { Add-Observation "$Name $arm timing incomplete. Review output and placement." }
+    }
+}
+
+function Invoke-GreedyComparison {
+    $path = (Get-Item -LiteralPath $Model35).FullName
+    Write-ProgressLine '35B diagnostic only. Hashing the model before collecting token IDs and scores.'
+    Write-Record "Model SHA256 $((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash) $path"
+    $base = @('--memory-report') + @(Get-ModelOptions $path) + @('-n','64','-p',$promptText)
+    $fixed = @('-t','24','-b','512','--kv-type','f16','--preload','on','--engram-cache','on',
+        '--repack','off','--presence-penalty','1.5','--gpu-prefill-only','off','--gpu-experts','0')
+    $hostHead = @('--gpu-head','0','--gpu-sample','0')
+    $cache = @('--gpu','40','--gpu-expert-cache','3671')
+    $head = $cache + @('--gpu-head','1','--gpu-sample','1')
+    $routes = [ordered]@{
+        'original-cpu' = @('--gpu','0','--gpu-prefill-only','off')
+        'original-auto' = @('--auto','--auto-explain')
+        'auto-scores' = @('--auto','--auto-explain')
+        'cpu' = $fixed + $hostHead + @('--gpu','0','--gpu-expert-cache','0')
+        'layers' = $fixed + $hostHead + @('--gpu','40','--gpu-expert-cache','0','--moe-prefill-gpu','0')
+        'experts' = $fixed + $hostHead + $cache + @('--moe-prefill-gpu','0')
+        'grouped' = $fixed + $hostHead + $cache + @('--moe-prefill-gpu','1')
+        'head' = $fixed + $head
+        'gpu-pick' = $fixed + $cache + @('--gpu-head','1','--gpu-sample','0')
+        'native' = $fixed + $head
+    }
+    $rows = @{}
+    $previous = $null
+    foreach ($name in $routes.Keys) {
+        $file = if ($name -eq 'original-cpu') { $cpu } else { $vk }
+        $mode = if ($name -in @('original-auto','gpu-pick','native')) { 'ids' } else { 'scores' }
+        $run = Invoke-Engine "35B $name trace=$mode" $file ($base + $routes[$name]) $mode
+        $seq = [regex]::Matches($run.Log,'GREEDY_TRACE step=(\d+) id=(\d+)[^\r\n]*')
+        if (!$seq.Count) { throw "No greedy trace for $name. Check the build and effective settings." }
+        for ($j=0; $j -lt $seq.Count; $j++) {
+            if ([int]$seq[$j].Groups[1].Value -ne $j) { throw "Non-contiguous trace for $name" }
+        }
+        $rows[$name] = $seq
+        Add-Observation "$name rows=$($seq.Count) stdout_SHA256=$(Get-TextHash $run.Output)"
+        foreach ($ref in @('original-cpu',$previous,'original-auto') | Select-Object -Unique) {
+            if (!$ref -or $ref -eq $name -or !$rows.ContainsKey($ref)) { continue }
+            $other = $rows[$ref]
+            $n = [math]::Min($seq.Count,$other.Count)
+            $j = 0
+            while ($j -lt $n -and $seq[$j].Groups[2].Value -eq $other[$j].Groups[2].Value) { $j++ }
+            if ($j -lt $n) {
+                Add-Observation "$ref vs $name first different step=$j (zero-based)"
+                Write-Record "$ref $($other[$j].Value)"
+                Write-Record "$name $($seq[$j].Value)"
+            } else { Add-Observation "$ref vs $name shared rows=$n lengths=$($other.Count)/$($seq.Count)" }
+        }
+        $previous = $name
     }
 }
 
@@ -332,6 +385,11 @@ try {
     foreach ($file in $files) {
         if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing production executable $file" }
         Write-Record "Executable SHA256 $((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash) $file"
+    }
+    if ($Trace35B) {
+        Invoke-GreedyComparison
+        $finished=$true
+        return
     }
     $Model4=(Get-Item -LiteralPath $Model4).FullName
     if (!$ServerOnly) { Invoke-Comparison '4B' $Model4 }

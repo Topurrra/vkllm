@@ -30,26 +30,46 @@ Historical runs are narrower than these rows. The [RTX 4060 accounting record](V
 
 | Build or device | Evidence available | Open work |
 |---|---|---|
-| Windows x64 CPU-only | Production build, reference and fallback paths in source | Run matched 4B control, then compare other families with original implementations |
-| Windows x64 Vulkan | Production build, optional dispatch | Record actual device, driver, operation coverage, transfers, admission failures and output |
-| Intel integrated GPU | Historical Lite run | Check the shared physical pool, CPU fallback and memory pressure. Include failed probes |
-| NVIDIA discrete GPU | Historical RTX 4060 owner records above | PC agent owns per-operation, heap and recovery evidence. Owner runs the comparisons |
+| Windows x64 CPU-only | 4B control on both machines, 35B on PC | Compare other families with original implementations |
+| Windows x64 Vulkan | RTX 4060 Qwen execution, Intel probe | Isolate 35B split, check cancellation and recovery |
+| Intel integrated GPU | UHD 620 Q4 probe passed, Auto chose CPU | Confirm full GPU paths and shared-pool pressure separately |
+| NVIDIA discrete GPU | 4B output agreement and 35B divergence | Check per-operation accuracy and fault recovery |
 | AMD integrated and discrete Vulkan | No current owner evidence | Repeat independently, including queue and staging limits |
 | Linux x64, ARM64 and macOS | No new build or runtime evidence for this change | Check build, supported instruction dispatch, OS memory fields, mapping lifetime and atomic file replacement separately |
 | CUDA, ROCm, Metal and NPU native paths | Unsupported here | Deferred to backend work. Vendor Vulkan support does not imply a native backend |
 
 ## Phase 1.7 — GPU evidence by device
 
-Treat each device UUID and driver revision as a separate result. All current GPU rows remain **implemented / unverified**. The Windows x64 CPU-only and Vulkan production builds compiled on the PC. No runtime device inventory was collected during implementation.
+Treat each device UUID and driver revision as a separate result. The observations below cover the named builds and workloads only.
 
 | Device or build | Compiled route | Detected on current build | Executed on current build | Owner validation |
 |---|---|---|---|---|
-| Windows CPU-only | Reference operations and unavailable-device stubs | No Vulkan backend | Pending CPU control | Pending |
-| NVIDIA RTX 4060 | Vulkan decoder, optional head, experts, draft, dense and fused operations | Pending | Pending | Earlier 4B and 35B placement and allocation evidence only |
-| Intel UHD 620 | Same Vulkan binary, device limits apply | Pending | Pending | Earlier video evidence only |
+| Windows CPU-only | Reference operations and unavailable-device stubs | No Vulkan backend | 4B and PC 35B controls | 4B output matched |
+| NVIDIA RTX 4060 | Vulkan decoder, optional head, experts, draft, dense and fused operations | 32.0.16.1742 | 4B and 35B layers and head | Partial. 35B split open |
+| Intel UHD 620 | Same Vulkan binary, device limits apply | 31.0.101.2145 | Q4 probe only in this run | Auto chose CPU |
 | Other Intel, AMD, NVIDIA and mobile devices | Portable Vulkan source, individual pipeline eligibility unknown | Pending per UUID | Pending per operation | None recorded here |
 
 Use `GPU_EVIDENCE` to identify an opened handle. Match the UUID and driver to the owner's device inventory. Check `GPU_EVIDENCE_PLACEMENT` against the layer plan and `GPU_EVIDENCE_ROUTE` for completed layer calls. Read grouped CPU/GPU use and replay counts from `GPU_EVIDENCE_EXECUTION`. Compare `GPU_EVIDENCE_OPS` before and after a request. Counts are cumulative per handle. An enabled pipeline, a reserved buffer or a submitted command alone cannot establish a correct result. Require the output comparison, successful completion, no device fault and the actual requested route before recording owner validation.
+
+### December 2026 Windows results
+
+December 20 local reports, laptop 024930-9aad1c67 (e06160a) and PC 024217-ee4e2aaf (bea8dd2, same engine). Each route had one diagnostic and three alternating fresh-process runs. Medians below use 4096 context, greedy seed 42, 64 answer tokens, MTP and fast scores off. First answer is measured inside generation. CPU and Auto can have different effective settings.
+
+| Model and device | CPU to Auto prefill tok/s | CPU to Auto decode tok/s | First answer ms | Auto placement |
+|---|---:|---:|---:|---|
+| Qwen3.5 4B i5-8350U | 20.8 to 20.8 | 5.9 to 6.0 | 1301 to 1300 | CPU after slow but correct UHD 620 Q4 probe |
+| Qwen3.5 4B i9-14900KF | 53.6 to 352.8 | 30.7 to 65.4 | 504 to 77 | RTX 4060, 32 layers and head |
+| Qwen4 35B A3B i9-14900KF | 36.5 to 67.9 | 24.0 to 23.6 | 1043 to 560 | RTX 4060, 40 layers and head, 2174 expert slots, zero whole expert layers |
+
+4B stdout agreed across machines and routes. PC full-process time fell from 2.864 to 2.736 s on 4B. On 35B it rose from 5.274 to 7.086 s despite generation falling from 3.703 to 3.280 s. Each 35B route produced a different continuation, so timings include different token workloads. GPU owned peak bytes reconciled at 3,543,363,072 and 7,064,445,440 respectively. No observed device loss or uncertain completion. These runs did not induce failures.
+
+**Open 35B investigation.** The PC Q4 model hash begins E2ED1A73. Across all four runs per route, CPU stdout began with hash FF2F83B0 and Auto with 19DE6A59. After “sends a request to a specific”, CPU continued “address” and Auto “shelf”. Both words appeared earlier. Only per-token evidence can establish whether their precise IDs received the 1.5 presence penalty. Both used 24 threads and F16 KV. Auto changed preload, Engram reads, grouped prompt work, internal batch and arithmetic placement. Stable differences warrant investigation, but cannot establish which answer is more accurate.
+
+Use the private PC launcher with `-Trace35B` and freshly built executables. This diagnostic targets that 40-layer PC fixture only. It reproduces the two original routes and controls for the batch (512), input policy and device placement in a separate sweep. Check effective layer and expert counts in every log. A 3671 MiB manual expert allowance approximates the observed Auto allocation, without guaranteeing identical slots. Compare only through the first different ID. Zero-based steps include a stop decision if reached. A small score gap can explain sensitivity but cannot prove numerical accuracy.
+
+For plain greedy CLI text with fast scoring, tools, thinking and drafts off, `VKLLM_GREEDY_TRACE=ids` logs selected IDs under native selection. `scores` requests full logits instead of device top-1, then logs the two highest adjusted scores and seen flags. It preserves projection placement where supported. Check that the readback route reproduces native IDs first. The extra readback and logging invalidate speed comparisons. Logs contain recoverable token data. Use synthetic prompts only.
+
+**4B service.** Laptop 025713-a31aa7d3 and 025823-faf24d71, PC 030025-a8ed3e5f. Both platforms returned the expected auth and malformed-request statuses, correct A/B/A answers, two overlapping API successes and healthy follow-up. Both reused 30/51 tokens on a changed question with an unchanged system prompt and gave identical answers across modes. Laptop prefill went from 1.519 to 0.708 s and 1.549 to 0.760 s. PC first token went from 39.17 to 81.34 ms and total from 71.44 to 371.55 ms. PC restore took 18.07 ms, fresh prefill 62.96 ms and parked state occupied 237,410,307 bytes. Queue depth changed with cache mode. These short runs establish reuse only. See the [controlled follow-up](ENGINEERING_PLAN.md#phase-2--adaptive-prefix-caching).
 
 ### Automated Windows evidence collection
 

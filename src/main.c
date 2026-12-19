@@ -2221,6 +2221,26 @@ static void sustain_finish(SustainTurn *t, const Model *m, int useful, int commi
     fputc('\n',stderr);
 }
 
+/* Diagnostic only. The native path may return only one device ID. Scores
+   mode requests the full row instead, keeping the selected projection backend. */
+static void trace_greedy_row(int step, int id, const float *scores, int vocab,
+                             const uint8_t *seen, float penalty) {
+    fprintf(stderr,"GREEDY_TRACE step=%d id=%d",step,id);
+    if (scores) {
+        Cand best={-INFINITY,-1}, second=best;
+        for (int i=0;i<vocab;i++) {
+            Cand x={seen[i] ? scores[i]-penalty : scores[i],i};
+            if (!isfinite(x.p)) continue;
+            if (cand_better(x,best)) { second=best; best=x; }
+            else if (cand_better(x,second)) second=x;
+        }
+        if (second.id>=0)
+            fprintf(stderr," best=%d score=%.9g seen=%d second=%d score2=%.9g seen2=%d gap=%.9g",
+                    best.id,best.p,seen[best.id],second.id,second.p,seen[second.id],(double)best.p-second.p);
+    }
+    fputc('\n',stderr);
+}
+
 static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im, float *logits, int thinking,
                            SpecStats *st, CallState *cs, Dist *d, uint8_t *seen, float *vl, ModelProfile *pf,
                            SustainTurn *sustain) {
@@ -2404,8 +2424,14 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     if (s->spec_cost && safe_width < 1) use_mtp = use_df = use_lm = use_ss = 0;
     ThinkGuard tgd; tgd.n = 0;
     int td = thinking, td_copies = 0;   /* the thinking state mirrored across both output paths */
+    const char *trace = !g_hook && !cs && !thinking && !im->n && !prompt->has_mm &&
+        !use_df && !use_ss && !use_mtp && !use_lm && !indexed && !qv &&
+        !s->fast_scores && s->temperature==0 ? getenv("VKLLM_GREEDY_TRACE") : NULL;
+    int trace_scores = trace && !strcmp(trace,"scores");
+    int trace_ids = trace_scores || (trace && !strcmp(trace,"ids"));
     while (n_gen < s->max_tokens) {
         if (gen_stopped()) goto cancelled;
+        if (trace_ids) trace_greedy_row(n_gen,tok_id,trace_scores ? logits : NULL,V,seen,(float)s->presence_penalty);
         if (is_stop(tok_id)) { stop = tok_id; g_gt.end = CHAT_END_EOS; break; }
         cost_begin(&cost, m, thinking, s->max_tokens - n_gen, n_gen);
         if (indexed && idx_failed) { cost.depth=0; cost.viable=0; }
@@ -2662,7 +2688,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
             continue;
         }
         if ((!use_mtp && !use_df && !use_lm && !indexed) || (cost.on && (!cost.depth || !nd))) {
-            int pick = pick_setup(m, s, cs);
+            int pick = !trace_scores && pick_setup(m, s, cs);
             if (pick) gpu_rand(m, s, 1);
             int ids[MODEL_GRAMMAR_HEAD_MAX], nids = 0, sparse = 0, reason = GH_MODEL;
             int attempt = !grammar_inactive && cs && cs->in_call && !thinking;

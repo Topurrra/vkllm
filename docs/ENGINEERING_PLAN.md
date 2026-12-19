@@ -18,6 +18,18 @@ Work sequentially by machine. The laptop integrates and pushes first. The PC pul
 
 Coordinate through [the shared policy](../AGENTS.md#working-across-machines). The owner runs tests, inference, probes and benchmarks. [Local inference engine review](INFERENCE_REUSE.md) records candidate source leads and reuse terms.
 
+### Phase 1.7 priority — isolate the 35B greedy split
+
+The [December measurements](PHASE_1_VALIDATION.md#december-2026-windows-results) establish stable but different outputs on two routes. First reproduce the original hashes and find the first unequal token on a common prefix. Compare native device selection with full score readback, then hold input policy fixed across layer placement, expert caching, grouped prompt processing and output projection. Inspect token margins, seen flags, actual placement and finite scores. If the split starts inside the body, compare router choices and layer activations on the last identical prefix before changing kernels. If the split starts at selection, check penalty, masking and ties on the same scores. Keep the numerical and quality gates open pending reference evidence.
+
+### Phase 2 — adaptive prefix caching
+
+Keep exact identity, scope, cancellation and atomic replacement in Phase 1.5. Optimize only legal cache decisions. Both devices reused the same prefix, but the short PC request took longer with caching enabled. Do not encode a model name, GPU brand or fixed token threshold into the policy.
+
+1. Hold queue depth, slots, settings, model, prompt suffix and output length constant. Alternate warm cache-on/off runs across short and long prefixes, exact continuations and alternating conversations. Measure capture, lookup, restore, fresh prefill, first visible answer, post-decode work, total time and retained host/device bytes separately. Report median and tail latency, cache hits, evictions and output agreement.
+2. Compare saved prefill work against lookup and restore cost. Amortize checkpoint creation over observed reuse. Learn conservative estimates per model fingerprint, actual backend/driver, state format, prefix length range and load. Invalidate stale data, separate cold starts, honor explicit pins and retain current behavior when evidence is weak.
+3. Only consider multiple bounded system checkpoints after measuring churn. Price replacement peaks and shared pages once. Evict within the memory ledger, enforce scope isolation, discard failed captures and rebuild safely on invalid state. Require repeatable end-to-end benefit without correctness, tail latency or memory regressions before enabling adaptive defaults.
+
 ### Phase 3 backlog — Lightning acceleration, deferred
 
 The PC assessment at d7a98d5 found only optional Vulkan output scoring. The 23 Mamba, six attention and 23 MoE layers run on CPU. Keep the CPU reference available at every step.

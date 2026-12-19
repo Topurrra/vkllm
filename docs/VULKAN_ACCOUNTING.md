@@ -1,6 +1,21 @@
 # Vulkan memory and placement evidence
 
-**Phase A, U4.2 · Implemented / unverified** against `225adf6` on `main`, including the hot-expert policy from `0dad07a`. Scope is the existing Vulkan backend and its CPU-only stub. The snapshot describes one live handle. Runtime correctness, memory pressure and overhead require owner evidence.
+**Phase A, U4.2 · Partial validation** against `225adf6` on `main`, including the hot-expert policy from `0dad07a`. Scope is the existing Vulkan backend and its CPU-only stub. The snapshot describes one live handle.
+
+## RTX 4060 owner observations
+
+**Validated for close-time accounting only.** The owner ran the Windows Vulkan build corresponding to `be596ed` with traffic reporting enabled, greedy sampling and a 128-token limit. In all four reports, current role and heap totals independently matched reserved bytes. The sum of role contributions at the simultaneous peak matched the reported peak. The Nemotron upload failed after successful allocation.
+
+| Route | Reserved bytes | Peak bytes | Placement and outcome |
+|---|---:|---:|---|
+| Qwen3.5 4B Auto | 3,610,619,392 | 3,677,728,256 | 32 layers and output head on GPU. Visible answer. |
+| Qwen4 35B Auto | 6,540,637,440 | 6,540,637,440 | 40 layers, zero whole expert layers, 1,981 mapped slots and 16 pending. The output head stayed on CPU to preserve the memory margin. |
+| Qwen4 35B cache off | 2,960,293,888 | 3,027,402,752 | 40 layers and output head on GPU, zero cache slots. |
+| Nemotron Lightning native head before fix | 2,835,377,664 | 2,835,377,664 | Upload failed with device loss. The report suppressed driver budget data. |
+
+Both 35B runs exhausted the token limit during reasoning without a visible answer. These single runs have different head placement and establish no speed or quality comparison. Repeat with reasoning disabled and matched head placement for performance work.
+
+**Implemented / unverified fix.** The native head passed matrix dimensions to the shared sizing helper in the wrong order. Its 10,752-byte weight buffer could not hold the first 16,773,120-byte copy. The corrected one-vector projection requires 1,409,286,144 weight bytes for this checkpoint. The uploader now checks both buffer ranges before each batch. Owner validation of upload, first-step score agreement and generation remains outstanding.
 
 ## Integration contract
 

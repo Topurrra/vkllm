@@ -4563,7 +4563,8 @@ int gpu_nl_head_setup(Gpu *g, int rows, int cols, gpu_nl_head_rows_fn fill, void
         return op_error(err, errn, GPU_PROBE_UNSUPPORTED, "GPU limits do not support native output projection");
     }
     size_t weights_size, output_size;
-    if (projection_f32_bytes(rows, 1, cols, &weights_size, &output_size)!=PROJECTION_OK)
+    /* One input vector, cols input features and rows vocabulary logits. */
+    if (projection_f32_bytes(1, cols, rows, &weights_size, &output_size)!=PROJECTION_OK)
         return op_error(err, errn, GPU_PROBE_ARGUMENT, "invalid native output projection byte size");
     const VkDeviceSize row_bytes = (VkDeviceSize)cols * sizeof(float);
     const VkDeviceSize weights_bytes = (VkDeviceSize)weights_size;
@@ -4590,13 +4591,18 @@ int gpu_nl_head_setup(Gpu *g, int rows, int cols, gpu_nl_head_rows_fn fill, void
     for (size_t first = 0; first < (size_t)rows; first += batch) {
         size_t count = (size_t)rows - first;
         if (count > batch) count = batch;
+        VkBufferCopy copy = {0, row_bytes * first, row_bytes * count};
+        if (copy.size > g->op_upload.size || copy.dstOffset > g->op_weights.size ||
+            copy.size > g->op_weights.size - copy.dstOffset) {
+            g->op_failed = 1;
+            return op_error(err, errn, GPU_PROBE_SETUP, "native output projection upload exceeds buffer bounds");
+        }
         if (fill(ud, first, count, (float *)g->op_upload.map)) {
             g->op_failed = 1;
             return op_error(err, errn, GPU_PROBE_SETUP, "could not expand native output projection weights");
         }
         VkResult vr = probe_begin(g);
         if (vr == VK_SUCCESS) {
-            VkBufferCopy copy = {0, row_bytes * first, row_bytes * count};
             vkCmdCopyBuffer(g->cmd, g->op_upload.buf, g->op_weights.buf, 1, &copy);
             vr = op_finish(g);
         }

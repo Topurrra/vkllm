@@ -8,6 +8,12 @@ Text features include quantized weights, MTP, DFlash, SoloSpec, copy-ahead, cont
 
 ## Set up a local model
 
+Moving to another machine? [Start from a clean checkout and regenerate the profile](docs/FULL_GUIDE.md#moving-to-another-windows-pc). The [development status](docs/UNIVERSAL_ARCHITECTURE.md#current-integration-and-open-work) separates the work on `main` from release builds.
+
+On a build from this checkout, run `vkllm --identify FILE` to see the package version and intended mode. This reads at most 16 bytes, skips profiles and device discovery, and leaves the file untouched. A recognized header still needs its normal loader checks. See [package routes](docs/UNIVERSAL_ARCHITECTURE.md#package-identification) for the offline tools and limits.
+
+This checkout also includes experimental [LoopRes raw CPU inference](docs/LOOPRES.md) for a freshly converted v6 LR01 package. Use the [native Lightning SoloSpec checker](docs/SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) to validate a matched adapter directory offline. Lightning generation still uses the base model alone. These changes are newer than v1.9.0-rc.1.
+
 For supported text and decision models, run `vkllm --setup` in your models folder or `vkllm --setup -m model.vklm` to generate a profile for this computer. Run `vkllm -m model.vklm` to use its matching profile. See [profile settings](docs/SETTINGS.md#per-model-setup). Portrait animation uses the separate command below.
 
 ## What's new in v1.9.0-rc.1

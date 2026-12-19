@@ -170,6 +170,7 @@ typedef struct {
                            it fits in the GPU memory left over (never at the cost of layers or the hot-expert cache), 0 = never */
     int gpu_replay;     /* record a decode step on the GPU once and submit it again for the next tokens (0 = record every step) */
     int auto_gpu_limit; /* managed advisory cap on -1 (not an explicit count) */
+    int loopres;        /* explicit raw CPU target only, requires a validated repeated-layer graph */
 } ModelOptions;
 /* Directory-only. Both views are borrowed. Does not map weights or create
    a device. gpu_layers is the selected positive layer count (0 means CPU). */
@@ -405,6 +406,8 @@ void   model_set_mtp_dump(Model *m, float *buf);   /* test hook */
    (target state and draft KV cache) and drafts again. */
 /* ---- SoloSpec: two-pass LoRA speculative decoding (the same weights draft and verify) ---- */
 int    model_ss_ok(const Model *m);
+struct SoloSpecOps;
+const struct SoloSpecOps *model_ss_ops(void);  /* checked CPU chain, ctx is Model * */
 /* Checked form: status 0 + count=0 is safe plain decode (e.g. no snapshot memory);
    status < 0 is a hard generation error: discard guesses and stop BEFORE emission/verification.
    A failed restore also blocks forward and snapshot/save until reset or trusted restoration.

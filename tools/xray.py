@@ -18,6 +18,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gguf_read as GR
+from package_identity import header_identity, identify, require_operation
 
 # ----------------------------------------------------------------------------- .vklm layout
 # (src/model.h: VkllmHeader / VkllmTensor; same structs tools/ceiling.py reads)
@@ -40,30 +41,74 @@ def vk_row_bytes(qtype, cols):
     return sizes[qtype]
 
 
-def vk_meta(path):
-    """Header + tensor directory of a .vklm file.
+def _directory(f, count, offset, minimum):
+    size = os.fstat(f.fileno()).st_size
+    entry = struct.Struct(DIR_FMT)
+    if not 0 < count <= 100000 or not minimum <= offset <= size - count * entry.size:
+        raise ValueError("invalid tensor directory extent")
+    f.seek(offset)
+    tensors = []
+    for _ in range(count):
+        raw = f.read(entry.size)
+        if len(raw) != entry.size:
+            raise ValueError("short tensor directory")
+        name, qt, ndim, *dims, off, nbytes = entry.unpack(raw)
+        if ndim > 4 or off > size or nbytes > size - off:
+            raise ValueError("invalid tensor dimension or extent")
+        name = name.split(b"\0", 1)[0].decode("utf-8", "replace")
+        tensors.append(dict(name=name, type=qt, shape=dims[:ndim], nbytes=nbytes, off=off))
+    return tensors
 
-    Returns (cfg list, layer_type bytes, [dict(name, type, shape, nbytes)])."""
-    with open(path, "rb") as f:
-        hdr = f.read(struct.calcsize(HEADER_FMT))
-        if len(hdr) < struct.calcsize(HEADER_FMT):
-            sys.exit("xray: %s is not a .vklm file (short header)" % path)
-        magic, version, n_tensors, dir_off, tok_off, tok_size, *cfg, eps, theta, lt = struct.unpack(HEADER_FMT, hdr)
-        if magic not in VK_MAGICS:
-            sys.exit("xray: %s is not a .vklm file (magic %r)" % (path, magic))
-        if n_tensors > 100000:
-            sys.exit("xray: %s has an implausible tensor count (%d)" % (path, n_tensors))
-        f.seek(dir_off)
-        tensors = []
-        for _ in range(n_tensors):
-            raw = f.read(struct.calcsize(DIR_FMT))
-            if len(raw) < struct.calcsize(DIR_FMT):
-                sys.exit("xray: %s tensor directory ends early" % path)
-            name, qt, ndim, shp0, shp1, shp2, shp3, off, nbytes = struct.unpack(DIR_FMT, raw)
-            name = name.split(b"\0", 1)[0].decode("utf-8", "replace")
-            shape = [shp0, shp1, shp2, shp3][:max(ndim, 0)]
-            tensors.append({"name": name, "type": qt, "shape": shape, "nbytes": nbytes, "off": off})
-    return cfg, lt, tensors
+
+def vk_meta(path):
+    """Classic header + directory. Recheck the opened handle before any seek."""
+    with open(path, "rb", buffering=0) as f:
+        prefix = f.read(16)
+        ident = header_identity(prefix)
+        if ident.route != "classic-reader":
+            raise ValueError(f"{path}: expected classic text, got {ident.reason or ident.route}")
+        hdr = prefix + f.read(struct.calcsize(HEADER_FMT) - len(prefix))
+        if len(hdr) != struct.calcsize(HEADER_FMT):
+            raise ValueError(f"{path}: short classic header")
+        _, _, count, directory, _, _, *cfg, eps, theta, lt = struct.unpack(HEADER_FMT, hdr)
+        return cfg, lt, _directory(f, count, directory, len(hdr))
+
+
+def inspect_loopres(path):
+    """Read the required graph and check router directory bindings without loading weights."""
+    import loopres
+    with open(path, "rb", buffering=0) as f:
+        fmt = struct.Struct("<8sI4sI3Q64i2f256s")
+        prefix = f.read(16)
+        if header_identity(prefix).tag != "LR01":
+            raise ValueError("expected native v6 LR01")
+        h = fmt.unpack(prefix + f.read(fmt.size - len(prefix)))
+        count, directory, tok, length, width, layers = h[3:9]
+        if width != 5120 or not 4096 <= tok < directory or not 12 <= length <= directory - tok:
+            raise ValueError("invalid LR01 width or tokenizer extent")
+        graph = loopres.read_graph(f, layers)
+        tensors = _directory(f, count, directory, 4096)
+    expected = loopres.router_shapes()
+    names, end, router_bytes = set(), 4096, 0
+    for t in sorted(tensors, key=lambda x: x["off"]):
+        name = t["name"]
+        if (not name or name in names or t["off"] % 64 or t["off"] < end or not t["nbytes"]
+                or t["off"] + t["nbytes"] > tok):
+            raise ValueError("duplicate or overlapping LR01 tensor")
+        names.add(name)
+        end = t["off"] + t["nbytes"]
+        if name.startswith("loopres."):
+            if (expected.get(name) != t["shape"] or t["type"] != 0 or
+                    t["nbytes"] != 4 * math.prod(t["shape"])):
+                raise ValueError(f"invalid router tensor {name}")
+            router_bytes += t["nbytes"]
+    if not expected.keys() <= names or not {"lm_head.weight", "embed_tokens.weight"} <= names:
+        raise ValueError("missing LR01 router or base tensors")
+    return dict(tag="LR01", validation="schedule-and-router-directory", executable=False,
+                execution_status="not-validated",
+                note="Offline inspection does not validate payloads or grant executable status.",
+                schedule=graph["schedule"], router_tensors=len(expected), router_bytes=router_bytes,
+                stored_tensors=count, source=graph["source"], revision=graph["revision"])
 
 
 def vk_decode_rows(path, t, r0, r1):
@@ -170,13 +215,9 @@ class GgSide:
 
 
 def open_side(path):
-    if path.lower().endswith(".gguf"):
-        return GgSide(path)
-    if path.lower().endswith(".vklm"):
-        return VkSide(path)
-    with open(path, "rb") as f:
-        magic = f.read(8)
-    return GgSide(path) if magic[:4] == b"GGUF" else VkSide(path)
+    ident = identify(path)
+    require_operation(ident, "xray")
+    return GgSide(path) if ident.kind == "gguf" else VkSide(path)
 
 
 def type_name(side, code):
@@ -487,11 +528,30 @@ def main():
     ap.add_argument("--json", action="store_true", help="also print the inspect/diff result as one JSON document (last line of stdout, after the human summary)")
     ap.add_argument("--dense-layout", action="store_true",
                     help="verify and print native v3 pilot per-tensor decisions and actual byte totals")
+    ap.add_argument("--identify", action="store_true",
+                    help="identify package format using at most 16 header bytes; do not read directories or payloads")
+    ap.add_argument("--loopres-layout", action="store_true",
+                    help="offline v6 schedule/router metadata check; does not validate or authorize execution")
     args = ap.parse_args()
+    if args.loopres_layout:
+        if len(args.files) != 1 or args.types or args.names or args.dense_layout or args.identify:
+            ap.error("--loopres-layout requires one native v6 file and no other operations")
+        try:
+            print(json.dumps(inspect_loopres(args.files[0]), indent=2))
+        except (OSError, ValueError, RecursionError, struct.error) as e:
+            ap.error(str(e))
+        return
+    if args.identify:
+        if len(args.files) != 1 or args.types or args.names or args.dense_layout:
+            ap.error("--identify requires exactly one file and no inspect/diff options")
+        ident = identify(args.files[0])
+        print(json.dumps(dict(vars(ident), validation="header-only"), ensure_ascii=True))
+        sys.exit(0 if ident.state == "recognized" else 1)
     if args.dense_layout:
         if len(args.files) != 1 or args.types or args.names:
             ap.error("--dense-layout requires one native v3 file and no diff/type options")
         try:
+            require_operation(identify(args.files[0]), "dense-layout")
             print(json.dumps(inspect_dense_layout(args.files[0]), ensure_ascii=True, indent=2))
         except (OSError, ValueError, MemoryError, struct.error, RecursionError) as e:
             ap.exit(1, "xray dense layout: %s\n" % e)
@@ -503,11 +563,17 @@ def main():
         return
     if not 1 <= len(args.files) <= 2:
         ap.error("give one file to inspect or two files to diff")
-    side_a = open_side(args.files[0])
+    try:
+        for path in args.files:
+            require_operation(identify(path), "xray")
+        sides = [open_side(path) for path in args.files]
+    except (OSError, ValueError, OverflowError, struct.error) as e:
+        ap.error(str(e))
+    side_a = sides[0]
     if len(args.files) == 1:
         result = inspect(side_a, args)
     else:
-        side_b = open_side(args.files[1])
+        side_b = sides[1]
         result = diff(side_a, side_b, args)
     if args.json:
         print(json.dumps(result, default=str))

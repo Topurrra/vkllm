@@ -16,6 +16,8 @@
 #include "kernels.h"
 #include "vk_alloc.h"
 #include "model.h"
+#include "solospec_round.h"
+#include "nl_model.h"
 #include "platform.h"
 #include "env.h"
 #include "vision.h"
@@ -39,6 +41,7 @@
 #include "flashhead.h"
 #include "speech_server.h"
 #include "text_pack.h"
+#include "package_identity.h"
 #include "text_plan.h"
 #include "nl_token.h"
 #include "diffusiongemma.h"
@@ -337,6 +340,9 @@ static void usage(void) {
         "  --auto-dflash-pilot   preview or try adaptive CPU DFlash for one greedy Qwen prompt (explicit draft, block 4)\n"
         "  --auto-draft auto|coding|prose   CPU Qwen, --gpu 0 --temp 0 --effort off, one prompt or dry run\n"
         "  --doctor        show CPU and RAM information offline (first argument)\n"
+        "  --identify FILE report the package header and intended mode only, without loading weights\n"
+        "  --solospec-check BASE.vklm DIR validate a native SoloSpec adapter offline (no inference)\n"
+        "  --loopres          opt in to manual LoopRes LR01 raw CPU generation\n"
         "  --animate       render a portrait and WAV or add --serve for the native HTTP API (--animate --help)\n"
         "  --transcribe    speech to text from WAV or HTTP, see --transcribe --help\n"
         "  --synthesize    Georgian speech to a WAV file or HTTP, see --synthesize --help\n"
@@ -1542,13 +1548,9 @@ static int feed_prompt(Model *m, Toks *p, const Images *im, int D, float *logits
 /* ---- a small model of the same family as the draft: it reads the same words as the main model, guesses the next few (its most likely words), and the main model checks
    them all at once, exactly like the draft layer: whatever is wrong is undone, so the answer is the same as without it. Both models must be plain attention (the draft
    model's context is cut back with model_truncate when guesses were wrong). */
-static int draft_file_is_model(const char *path) {   /* a .vklm model (not a DFlash draft file) */
-    FILE *f = fopen_utf8(path, "rb");
-    if (!f) return 0;
-    char mg[8] = {0};
-    size_t n = fread(mg, 1, 8, f);
-    fclose(f);
-    return n == 8 && (!memcmp(mg, "VKLLM001", 8) || !memcmp(mg, "QWEN4PC1", 8));
+static int draft_file_is_model(const char *path) {
+    PackageIdentity id=package_identify(path);
+    return id.status==PKG_RECOGNIZED && id.kind==PKG_CLASSIC;
 }
 static Model *g_dlm;
 static int *g_dh, g_dhn, g_dhcap;   /* the words the draft model has read */
@@ -1699,12 +1701,6 @@ static const char kv_io_error[] = "KV spill read failed; model state discarded";
 static void discard_turn(Model *m) {
     model_reset(m);
     if (g_dlm) { model_reset(g_dlm); g_dhn = 0; }
-}
-/* remaining includes the already sampled, not-yet-emitted current token. */
-static int ss_propose(Model *m, int tok, int k, int remaining, int *drafts, int *nd) {
-    *nd = 0;
-    if (remaining <= 1 || is_stop(tok) || gen_stopped()) return 0;
-    return model_ss_draft_checked(m, tok, k < remaining ? k : remaining-1, drafts, nd);
 }
 /* Counts at the output-router boundary, which includes reasoning/tool units
    and excludes unused samples. Transport delivery and cached state are separate. */
@@ -2178,6 +2174,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     SpecCost cost = {0};
     cost.producer = producer;
     int safe_width = model_spec_limit(m);
+    SoloSpecRound ss_round={.ops=model_ss_ops(),.ctx=m,.rows=seq,.capacity=safe_width};
     /* Request-local experiment. Never change a fixed depth or combine
        controllers. Copy blocks can exceed neural depth, so exclude them. */
     const char *df_env = use_df ? getenv("VKLLM_DFLASH_PILOT") : NULL;
@@ -2421,7 +2418,10 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                 }
                 else if (use_mtp) nd = model_mtp_draft(m, tok_id, k, drafts);
                 else if (use_lm) nd = dlm_draft(m, tok_id, k, drafts);
-                else if (use_ss && vl) ss_rc = ss_propose(m, tok_id, k, s->max_tokens - n_gen + 1, drafts, &nd);
+                else if (use_ss && vl && !is_stop(tok_id) && !gen_stopped()) {
+                    ss_rc=ss_round_propose(&ss_round,tok_id,k,s->max_tokens-n_gen,&nd);
+                    if (nd) memcpy(drafts,seq+1,(size_t)nd*sizeof *drafts);
+                }
                 enum ModelProfSource charged=indexed && (!idx_try || independent ||
                     (pf && pf->copy_without_forward!=no_forward_before)) ? MP_COPY : producer;
                 proposal = profile_proposed(pf, pp, charged, nd, attempt);
@@ -2449,11 +2449,9 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                 tok_id = profile_dist_sample(pf, d, -1);
                 cost_finish(&cost, m, n_gen, 0, 1, !is_stop(tok_id));
             } else {
-                seq[0] = tok_id;
-                memcpy(seq+1, drafts, (size_t)nd * sizeof *drafts);
                 ModelProfDraft *pr = profile_round(pf, proposal, nd);
                 double tv = profile_start(pf);
-                int verify_rc = model_ss_verify(m, seq, nd+1, vl);
+                int verify_rc = ss_round_verify(&ss_round,tok_id,nd,vl);
                 profile_end(pf, MP_VERIFY_CALL, tv);
                 if (verify_rc) goto ss_failed;
                 int a = 0, next = -1;
@@ -2494,7 +2492,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                    Keep only the emitted prefix even when a callback just canceled. */
                 if (gen_stopped()) goto cancelled;
                 double tc = profile_start(pf);
-                int commit_rc = model_ss_commit(m, a);
+                int commit_rc = ss_round_commit(&ss_round,a);
                 profile_end(pf, MP_COMMIT, tc);
                 if (commit_rc) goto ss_failed;
                 profile_round_keep(pf, pr, nd + 1, a);
@@ -2709,6 +2707,10 @@ ss_failed:
     fprintf(stderr, "\n[solospec: generation aborted; target state cannot be reused]\n");
     stop = GEN_SS_ERROR;
 gen_cleanup:
+    if (ss_round.phase==SS_OFFERED || ss_round.phase==SS_VERIFYING) {
+        ss_round_abort(&ss_round);
+        if (stop>=0) stop=GEN_SS_ERROR;
+    }
     if (cost.on) {
         /* Cancellation/failed validation: retain elapsed attempts with NO
            committed-token sample. A final unscored budget/context row is
@@ -4751,7 +4753,8 @@ static void reset_model_defaults(Settings *s,int setup) {
         g_set[k]=AUTO_SRC_BUILTIN;
     }
 }
-static int local_family(Settings *s,const char *cfg_path,int *family) {
+static int local_family(Settings *s,const char *cfg_path,PackageIntent intent,int loopres,
+                        int *family,int *profile_ok,PackageDecision *route) {
     if (!*s->model) return 0;
     if (*cfg_path && !file_exists(s->model) && s->model[0]!='/' && s->model[0]!='\\' && s->model[1]!=':') {
         const char *slash=strrchr(cfg_path,'/'), *bs=strrchr(cfg_path,'\\');
@@ -4762,7 +4765,47 @@ static int local_family(Settings *s,const char *cfg_path,int *family) {
             if (n>0 && (size_t)n<sizeof path && file_exists(path)) strcpy(s->model,path);
         }
     }
-    return tp_probe(s->model,family,NULL);
+    PackageIdentity id=package_identify(s->model);
+    /* A missing local file may still be resolved by existing locator logic.
+       Never send a known non-text graph down the text planner or probe a
+       device to find out whether a required operation exists. */
+    if (id.status==PKG_ABSENT && intent!=PKG_INTENT_SETUP && !loopres) return 0;
+    PackageDecision decision=package_decide(id,intent);
+    if (decision.disposition==PKG_DECISION_REJECT || (id.kind==PKG_LOOPRES)!=loopres) {
+        fprintf(stderr,"%s: %s\n",s->model,loopres && id.kind!=PKG_LOOPRES ?
+                "--loopres needs a v6 LR01 package with a complete router" : decision.route);
+        return -1;
+    }
+    *profile_ok=package_decide(id,PKG_INTENT_PROFILE).disposition==PKG_DECISION_ALLOW;
+    *route=decision;
+    *family=id.text_family;
+    return 0;
+}
+
+/* Check the effective settings, after profile selection and stale Auto cleanup.
+   An allowed role only reaches the existing loader's compatibility checks. */
+static int sidecar_conflict(const Settings *s,PackageDecision route) {
+    if (!route.route) return 0; /* unresolved locator */
+    const struct { const char *name; int active; uint32_t capability; } roles[]={
+        {"draft_model",s->draft_model[0]!=0,PKG_MODE_DRAFT},
+        {"solospec",s->solospec[0]!=0,PKG_MODE_SOLOSPEC},
+        {"control_vector",s->control_vector[0] && s->control_vector_scale!=0,PKG_MODE_CONTROL}
+    };
+    for (size_t i=0;i<sizeof roles/sizeof *roles;i++) {
+        if (!roles[i].active || (route.allowed_modes&roles[i].capability)) continue;
+        fprintf(stderr,"%s from %s is unavailable for this target. %s\n",roles[i].name,
+                auto_origin_name(g_set[find_opt(roles[i].name)]),route.route);
+        return 1;
+    }
+    if (s->draft_model[0]) {
+        PackageIdentity draft=package_identify(s->draft_model);
+        if (draft.status==PKG_RECOGNIZED && draft.kind!=PKG_CLASSIC) {
+            fprintf(stderr,"draft_model from %s must be a compatible classic text model or DFlash draft\n",
+                    auto_origin_name(g_set[find_opt("draft_model")]));
+            return 1;
+        }
+    }
+    return 0;
 }
 
 typedef struct {
@@ -6413,18 +6456,55 @@ static int native_serve(const Settings *s,const TextRuntimeOptions *opts,const c
 typedef struct {
     const char *prompt,*file,*ids,*host,*config,*write_path,*model_locator;
     int raw,serve,port,auto_flag,explain,show,dry,write;
+    uint32_t allowed_modes;
     AutoProfile profile;
     ModelConfig *cfg;
 } NativeRun;
 static int native_pinned(const char *key) {
     return g_set[find_opt(key)]==AUTO_SRC_CLI;
 }
+/* Start manual raw execution from a clean set of explicitly supported pins.
+   Resolve defaults before loader_options, so generation sees the same policy. */
+static int manual_raw_settings(Settings *s) {
+    static const char *const accepted[]={
+        "model","threads","context","batch","max_tokens","temperature","seed",
+        "gpu_layers","quiet","top_k","top_p","presence_penalty"
+    };
+    reset_model_defaults(s,1);
+    for (int k=0;k<N_OPTS;k++) if (g_set[k]==AUTO_SRC_CLI) {
+        int allowed=0;
+        for (size_t i=0;i<sizeof accepted/sizeof *accepted;i++)
+            if (!strcmp(OPTS[k].name,accepted[i])) allowed=1;
+        if (!allowed) {
+            fprintf(stderr,"manual raw CPU mode does not support %s\n",OPTS[k].name);
+            return -1;
+        }
+    }
+    if (!native_pinned("context")) s->context=4096;
+    if (!native_pinned("batch")) s->batch=16;
+    if (!native_pinned("max_tokens")) s->max_tokens=128;
+    if (!native_pinned("temperature")) s->temperature=0;
+    if (!native_pinned("presence_penalty")) s->presence_penalty=0;
+    if (!native_pinned("gpu_layers")) s->gpu_layers=0;
+    if (!native_pinned("model") || !s->model[0] || s->gpu_layers ||
+        s->context<1 || s->context>8192 || s->batch<1 || s->batch>128 ||
+        s->max_tokens<1 || s->threads<0 || s->threads>256) {
+        fputs("--loopres requires -m FILE, CPU only, context 1..8192, batch 1..128, positive -n and threads 0..256\n",stderr);
+        return -1;
+    }
+    strcpy(s->kv_type,"f16");
+    strcpy(s->effort,"off");
+    s->gpu_experts=s->gpu_expert_cache=s->gpu_head=s->gpu_sample=s->gpu_replay=0;
+    s->moe_prefill_gpu=s->prompt_refill=s->prefix_cache=s->tool_cache=0;
+    s->vision=s->mtp=s->copy_ahead=s->fast_scores=s->loop_guard=0;
+    return 0;
+}
 static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *plan) {
     int nl=family==TP_LIGHTNING;
     const char *name=nl?"Nemotron Lightning":"DiffusionGemma";
     int head=s->gpu_head==1 && opt_is_set(find_opt("gpu_head"));
     if (s->gpu_head>1 || s->gpu_head<-1 || s->gpu_device<-1 ||
-        (head && !nl) || (s->gpu_layers!=0 && opt_is_set(find_opt("gpu_layers"))) ||
+        (head && !(run->allowed_modes&PKG_MODE_VOCAB_HEAD)) || (s->gpu_layers!=0 && opt_is_set(find_opt("gpu_layers"))) ||
         s->gpu_prefill_only || s->draft_gpu_layers || (!head && s->gpu_device>=0 && native_pinned("gpu_device"))) {
         fputs("No transformer layer offload for this model. Use --gpu 0. Lightning supports --gpu-head 1 for its output only.\n",stderr);
         return 1;
@@ -6575,6 +6655,28 @@ static int native_run(Settings *s,int family,const NativeRun *run) {
 int main(int argc, char **argv) {
     argv = utf8_argv(argc, argv);
     if (argc > 1 && !strcmp(argv[1], GPU_HELPER_ARG)) return gpu_helper_child(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "--solospec-check")) {
+        if (argc!=4) { fputs("usage: vkllm --solospec-check BASE.vklm DIR\n",stderr); return 2; }
+        char err[512]={0};
+        console_init();
+        fputs("Checking Lightning tensors and hashing the adapter files and full base. This can take a few minutes.\n",stderr);
+        ctrlc_set_writing(1);
+        int rc=nl_solospec_check_file(argv[2],argv[3],err,sizeof err);
+        ctrlc_set_writing(0);
+        if (rc) {
+            fprintf(stderr,"SoloSpec check refused: %s\n",*err?err:"validation failed");
+            return 1;
+        }
+        puts("SoloSpec adapter check passed (offline validation only; no inference or speedup implied).");
+        return 0;
+    }
+    if (argc>1 && !strcmp(argv[1],"--identify")) {
+        if (argc!=3) { fputs("usage: vkllm --identify FILE\n",stderr); return 2; }
+        PackageIdentity id=package_identify(argv[2]);
+        printf("status=%s format=%s version=%u family=%s validation=header-only\n%s\n",
+               package_status_name(id.status),id.format,(unsigned)id.version,id.family,id.hint);
+        return id.status==PKG_RECOGNIZED ? 0 : 1;
+    }
     if (argc>2 && !strcmp(argv[1],"--serve") &&
         (!strcmp(argv[2],"--animate") || !strcmp(argv[2],"--transcribe") || !strcmp(argv[2],"--synthesize"))) {
         char *mode=argv[2]; argv[2]=argv[1]; argv[1]=mode;
@@ -6589,7 +6691,7 @@ int main(int argc, char **argv) {
     const char *prompt = NULL, *prompt_file = NULL, *cfg_arg = NULL;
     ModelConfig model_cfg_file={0};
     const char *images[16]; int n_images = 0;
-    int raw = 0, list_gpus = 0, show_cfg = 0, gpu_check = 0, bench_ram = 0, fast_always = 0, list_columns = 0, skip_all = 0;
+    int raw = 0, loopres = 0, list_gpus = 0, show_cfg = 0, gpu_check = 0, bench_ram = 0, fast_always = 0, list_columns = 0, skip_all = 0;
     const char *logits_test = NULL, *logits_out = NULL, *tokenize_file = NULL, *mtp_out = NULL, *prompt_ids = NULL, *tools_dump = NULL, *prompt_dump = NULL, *dflash_out = NULL, *hidden_dump = NULL;
     const char *vis_test[4] = {0};
     const char *decide_file = NULL; int decide_max_state = 1024, decide_debug = 0;
@@ -6612,7 +6714,7 @@ int main(int argc, char **argv) {
         int r = load_config(&s, cfg_path);
         if (r == -1) { fprintf(stderr, "cannot read config file %s\n", cfg_path); return 1; }
         if (r == -2) return 1;
-    } else {
+    } else if (argc<2 || strcmp(argv[1],"--loopres")) {
         char dir[1024]; exe_dir(dir, sizeof dir);
         char exe_new[1100], exe_old[1100];
         snprintf(exe_new, sizeof exe_new, "%svkllm.ini", dir); snprintf(exe_old, sizeof exe_old, "%sqwen4pc.ini", dir);
@@ -6645,6 +6747,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--gpu")) SETS("gpu_layers", NEXT);
         else if (!strcmp(a, "--image")) { if (n_images < 16) images[n_images++] = NEXT; else NEXT; }
         else if (!strcmp(a, "--raw")) raw = 1;
+        else if (!strcmp(a, "--loopres")) loopres = 1;
         else if (!strcmp(a, "--quest-verify-pages")) quest_pages_arg=NEXT;
         else if (!strcmp(a, "--quest-verify-recent")) quest_recent_arg=NEXT;
         else if (!strcmp(a, "--observe-json")) g_observe_json = 1;
@@ -6735,6 +6838,21 @@ int main(int argc, char **argv) {
 #undef SETS
 #undef SET_AT
 #undef NEXT
+    if (loopres) {
+        if (!raw || !prompt || !*prompt || prompt_file || cfg_arg || model_cfg_file.setup ||
+            auto_flag || auto_write || pull_only || pull_dry || pull_spec || pull_dir || serve || show_cfg ||
+            list_gpus || gpu_check || bench_ram || calibrate || reset_history || skip_all ||
+            logits_test || tokenize_file || mtp_out || prompt_ids || tools_dump || prompt_dump ||
+            dflash_out || hidden_dump || vis_test[0] || n_images || fast_always || list_columns ||
+            imat_out || dense_imat_out || imat_file || forecast.enabled || forecast.catalog_path ||
+            tune || use_tuning || imat_chunks_arg || imat_window_arg || quest_pages_arg ||
+            quest_recent_arg || decide_file || decide_debug || g_observe_json || runtime_weight_pilot_configured()) {
+            fputs("--loopres accepts a local LR01 model, --raw -p TEXT, CPU execution and basic generation options only\n",stderr);
+            return 1;
+        }
+        if (manual_raw_settings(&s)) return 1;
+        cfg_path[0]=0;
+    }
     if (model_cfg_file.setup) {
         if (cfg_arg || auto_write || show_cfg || pull_spec || pull_only || pull_dry || pull_dir ||
             prompt || prompt_file || prompt_ids || serve || n_images || list_gpus || gpu_check || bench_ram ||
@@ -6759,12 +6877,14 @@ int main(int argc, char **argv) {
     }
     char original_locator[sizeof s.model]; strcpy(original_locator,s.model);
     int text_family=0;
+    PackageDecision local_route={0};
     int local_model=!pull_spec && !list_gpus && !gpu_check && !bench_ram && !reset_history && !calibrate && *s.model;
     if (local_model) {
-        if (local_family(&s,cfg_path,&text_family)<0) {
-            fputs("invalid or truncated model directory header\n",stderr); return 1;
-        }
-        if (select_profile(&model_cfg_file,&s,cfg_arg!=NULL)) {
+        PackageIntent intent=model_cfg_file.setup ? PKG_INTENT_SETUP :
+                             auto_flag || auto_write ? PKG_INTENT_AUTO : PKG_INTENT_EXECUTE;
+        int profile_ok=0;
+        if (local_family(&s,cfg_path,intent,loopres,&text_family,&profile_ok,&local_route)<0) return 1;
+        if (profile_ok && select_profile(&model_cfg_file,&s,cfg_arg!=NULL)) {
             fputs("cannot resolve the local model profile\n",stderr); return 1;
         }
         /* Revalidate any previously generated GPU route with this process's
@@ -6888,6 +7008,7 @@ int main(int argc, char **argv) {
             g_set[i]=AUTO_SRC_BUILTIN;
         }
     }
+    if (!dense_imat_out && sidecar_conflict(&s,local_route)) return 1;
     if (s.auto_draft) {
         if (s.draft_model[0] && s.dflash_block!=0 && (s.dflash_block<2 || s.dflash_block>SPEC_MAX+1)) {
             fputs("--auto-draft needs a supported DFlash block size or 0 for the default\n",stderr);
@@ -6918,7 +7039,7 @@ int main(int argc, char **argv) {
             fputs("This model supports text generation, chat, serving and host planning. Selected operation is unsupported.\n",stderr);
             return 1;
         }
-        NativeRun run={.prompt=prompt,.file=prompt_file,.ids=prompt_ids,.host=serve_host,
+        NativeRun run={.prompt=prompt,.file=prompt_file,.ids=prompt_ids,.host=serve_host,.allowed_modes=local_route.allowed_modes,
             .config=cfg_path,.write_path=auto_write_path,.model_locator=original_locator,
             .raw=raw,.serve=serve,.port=serve_port,.auto_flag=auto_flag,.explain=auto_explain,
             .show=show_cfg,.dry=auto_dry,.write=auto_write,.profile=profile,.cfg=&model_cfg_file};
@@ -7160,6 +7281,7 @@ int main(int argc, char **argv) {
     }
 
     ModelOptions mo=loader_options(&s,serve,logits_test!=NULL,fast_always,mtp_out!=NULL);
+    mo.loopres=loopres;
     if (!dense_imat_out && mo.kv_type < -1) { fprintf(stderr,"kv_type must be auto, f16, q8 or q4\n"); return 1; }
     mo.gpu_device=managed&&admission.expected?collection.result.selected:s.gpu_device;
     mo.auto_gpu_limit=auto_layer_limit;

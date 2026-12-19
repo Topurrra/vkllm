@@ -33,6 +33,10 @@ the three final mixer tensors are read once for a scored target row, not
 once per layer. The ordinary prefill proxy scores only the last prompt row.
 """
 import argparse
+if __package__:
+    from .package_identity import header_identity, require_operation
+else:
+    from package_identity import header_identity, require_operation
 import json
 import math
 import os
@@ -129,7 +133,9 @@ def read_model(path):
     with open(path, "rb") as f:
         size = os.fstat(f.fileno()).st_size
         hs, ds = struct.calcsize(HEADER_FMT), struct.calcsize(DIR_FMT)
-        raw = f.read(hs)
+        prefix = f.read(16)
+        require_operation(header_identity(prefix), "ceiling")
+        raw = prefix + f.read(hs - len(prefix))
         if len(raw) != hs:
             raise ValueError("short VKLM header")
         magic, version, count, offset, _, _, *cfg, eps, theta, lt = struct.unpack(HEADER_FMT, raw)

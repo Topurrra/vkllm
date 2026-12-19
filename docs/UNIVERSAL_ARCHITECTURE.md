@@ -1,10 +1,49 @@
 # Shared architecture and special cases
 
-**Video update.** FH6 and FH7 share the directory reader, feature extraction, denoiser math, memory accounting, device selection, temporal output and service lifecycle across two graphs. [The deployment guide](VIDEO_DEPLOYMENT.md) describes the limits. Wan and LTX have different temporal convolution, normalization and posterior semantics. Their graph code remains separate. U1 still needs a common read-only identity layer for text and video. The inventory below describes the original audit.
+**U1 identifies each package and U2 checks the requested mode.** The CLI, setup, profiles, advisor and pull validation use [the same package decision](../src/package_identity.c). It returns eligible roles and a reason. Only the full family reader can authorize execution. Active draft, SoloSpec and control-vector settings are checked after profile resolution and cleanup of stale Auto values. Rejections identify their setting origin. The matching loader still validates actual dimensions, identity and state support. Lightning's optional resident vocabulary head has its own capability, separate from transformer offload. The [shared projection contract](PROJECTION_CONTRACT.md) also applies to media and the CPU LoopRes router.
 
 This is a source audit and migration proposal. For released or experimental features, use the [support matrix](../SUPPORTED_MODELS.md) and [settings reference](SETTINGS.md). The inventory covers model intake, tooling, planning, execution, serving and distribution. It records code paths and assumptions, without claiming device coverage, output parity or measured speed.
 
 **One implementation wherever the meaning is the same.** A second checkpoint of a supported architecture should usually need only validated weights and metadata. A different architecture may need new graph wiring, a state implementation or an operation. A different PC should generally need only fresh device evidence and a local profile.
+
+## Current integration and open work
+
+This table describes the source checkout after v1.9.0-rc.1. A successful build establishes compile and link coverage. Runtime acceptance still requires comparisons on the intended machines.
+
+| Area | Available in source | Next evidence or implementation |
+| --- | --- | --- |
+| U1–U2, package selection | The native and Python readers recognize package identities. CLI, setup, Auto, advisor and pull use a shared eligibility policy. | Exercise legacy and malformed files, conflicting pins and incompatible adapters. Preserve the final checks in the owning loader. |
+| U3, projection operations | [Shared byte counts, results and reference comparisons](PROJECTION_CONTRACT.md) cover the first media, Lightning and LoopRes consumers. | Compare CPU and device results, cancellation and memory peaks. Keep packed and resident weights on their existing paths. |
+| LR1–LR2, repeated layers | [Manual LR01 raw CPU route](LOOPRES.md) uses one mapped set of weights with state per visit. | Compare both passes and all nine mixtures with the reference. LR3 needs placement accounting. LR4 needs rollback for every visit. |
+| SS1–SS3, speculation | Legacy CPU chain recovery and [Lightning offline validation](SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) are separate. The Lightning draft and replay reference is internal. | Compare committed and restored state with plain decoding. SS4 still needs carry extraction, the trained LiteTree scorer and branch traversal. Keep Lightning generation on the base path. |
+
+**Next engineering priority is U4.** In planning and forecasting, count shared mapped weights once, repeated reads per visit, per-sequence state, temporary scratch and overlapping host and device allocations. Report unknown costs explicitly. Match those estimates to observations from the same package, settings and device.
+
+U5 can work on session ownership and recovery while U6 covers media and service cancellation. Coordinate changes to the common loader, CLI and backend interfaces before integration. Hold new automatic placement and speculative modes until correctness, memory fit and a measured benefit are established.
+
+## Package identification
+
+Use a build from this checkout. The earlier v1.9.0-rc.1 binary predates these commands. Native identification is a first-argument mode before INI loading, profiles, discovery, downloads and writes. Python X-ray requires NumPy. Both inspect at most 16 bytes in this mode.
+
+```powershell
+.\vkllm.exe --identify .\model.vklm
+python .\tools\xray.py --identify .\model.vklm
+```
+
+The native report is plain text. X-ray prints JSON. Compare the version, family, route and status. Both return zero for a recognized prefix and nonzero for invalid, unsupported, missing or unreadable input. A 16-byte prefix alone can be recognized even if the directory is absent. A full reader must still reject a truncated file.
+
+| Format | Intended mode | Offline limits |
+| --- | --- | --- |
+| VKLLM001 or QWEN4PC1 v1/v2 | Classic text or decision model, subject to the loader | X-ray and ceiling v1/v2. Requant requires v2. |
+| VKLLM001 v3 | Dense pilot, manual CPU | X-ray `--dense-layout` only |
+| VKLLM001 v4 or VKTXT001 v1 | Lightning (1) or DiffusionGemma (2) via `-m` | The text loader validates the full directory. Advisor requires native v4. Lightning `--solospec-check` requires the exact approved v4 base. |
+| VKLLM001 v5 FH01/FH02 | `--animate` | Header only |
+| VKLLM001 v5 AS01/AS02/GA01 | `--transcribe` | Header only |
+| VKLLM001 v5 OV01 | `--synthesize` | Header only |
+| VKLLM001 v6 LR01 | Recognized manual raw CPU route: `--loopres -m FILE --raw -p TEXT --gpu 0` | Manual execution only; no setup, profile, pull, advice or automatic selection. X-ray `--loopres-layout` can inspect the schedule and router directory. |
+| GGUF | Local raw CPU, eligible v3 subset | X-ray has its own v2/v3 decoder. Engine admission still requires v3. |
+
+The [native reader](../src/package_identity.c) and [offline reader](../tools/package_identity.py) use the same version and tag rules. Classic metadata rechecks the prefix on its own open handle. The shared capability decision keeps media out of text workflows, limits direct GGUF to local CPU raw mode, restricts the dense pilot to manual text execution, and prevents Lightning/DiffusionGemma text packages from pull. Legacy text remains available to its manual loader; planning still requires the supported native text plan. Text setup directs recognized media to the right mode without selecting a profile. The existing native, GGUF, text and v5 readers retain their own directory and payload checks. Legacy or incomplete exports with no identifying fields can still need a source audit.
 
 ## How to decide what to share
 
@@ -30,7 +69,7 @@ The first column describes existing code. The second describes proposed work. Th
 | --- | --- | --- |
 | **A1** [Classic metadata](../src/model_meta.c#L156), [v3 pilot](../src/model.c#L6987), [v4 text](../src/text_pack.c#L54) and [v5 video](../src/fh_model.c#L121) have different readers. [Startup](../src/main.c#L6575) routes some modes before configuration. | One read-only identifier and validated description for all callers. Return required command and rejection reason even for a recognized, ineligible route. | Strict version-specific bounds, legacy readers and early isolated helper dispatch. FH01 has its own six-dimensional directory and pinned tensor schema. |
 | **A2** [Converter](../tools/convert.py#L1816), [v4 writer](../tools/text_pack.py#L92) and [video writer](../tools/flashhead.py#L13) have distinct argument and packaging paths. | Share source selection, checked sizes, staging, publication and a versioned description of the bytes each reader expects. | Family tensor maps, source revisions, precision rules and checkpoint validation. Keep one `.vklm` extension. |
-| **A3** [X-ray](../tools/xray.py#L45) reads a version but proceeds with a classic directory based on magic and count. [Requantization](../tools/requant.py#L665) and [ceiling](../tools/ceiling.py#L135) have narrower guards. | Gate each tool by version and operation before interpreting offsets. Give the correct route or a clear unsupported result. Compare C and Python descriptions on identical files. | Inspection, rewriting and forecasting each require their own support. Never reinterpret a v4 or v5 package as classic tensors. |
+| **A3** [X-ray](../tools/xray.py), [requant](../tools/requant.py) and [ceiling](../tools/ceiling.py) now consult the shared Python reader. | Compare C and Python status on the same prefixes. Extend the operation table deliberately. | Inspection, rewriting and forecasting each need independent layout support. Keep unknown versions away from classic offsets. |
 | **A4** [Direct GGUF](../src/model_meta.c#L343), [offline decoding](../tools/gguf_read.py) and [Inkling import](../tools/convert.py#L1727) accept different subsets. | Share a table of named formats, tensor roles, supported quantizations and per-operation restrictions. | Raw CPU Llama-3 and dense Qwen3 admission, tokenizer identity, split-file restrictions and conversion-only families. |
 
 ### B. Selection, settings and recommendations

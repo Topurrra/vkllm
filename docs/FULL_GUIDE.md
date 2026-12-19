@@ -2,6 +2,21 @@
 
 # vkllm
 
+### Identify a model before choosing a command
+
+On builds that include [package identification](UNIVERSAL_ARCHITECTURE.md#package-identification), use `vkllm --identify FILE` or `python tools/xray.py --identify FILE`. Both inspect just the header. The native command runs before configuration or GPU discovery. For video and speech, follow the reported mode. Text setup can create profiles only for supported models.
+
+[LoopRes LR01](LOOPRES.md) accepts a single raw CPU prompt on a newly converted graph. The previous single-pass Sabi export lacks the trained router. [Lightning SoloSpec](SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) supports offline validation on this branch. Ordinary Lightning generation continues without the adapter.
+
+With a current source build, run the first command for a matching NVIDIA bundle or the second for a freshly converted LR01 file. Replace the example paths with your local files.
+
+```powershell
+.\vkllm.exe --solospec-check .\nemotron-3.5-lightning-30b-a3b-nvfp4.vklm .\NVIDIA-Nemotron-3.5-Lightning-30B-A3B-SoloSpec
+.\vkllm.exe --loopres -m .\sabi-loopres-q8.vklm --raw -p "Write a short greeting." --gpu 0 --temp 0 -n 16
+```
+
+The first command hashes the full base and four adapter files, then exits. A failure names the rejected input or validation stage. A successful second command reports 64 stored layers and 96 visits before printing text. Both paths need owner validation. Neither command is part of v1.9.0-rc.1.
+
 The Windows examples below assume you saved the [release assets](https://github.com/Topurrra/vkllm/releases) in `bin\` as `vkllm.exe` (x64) or `vkllm-arm64.exe` (ARM64). The repository no longer tracks prebuilt executables. Use `.\vkllm.exe` for a default local Windows build. Read [v1.9.0-rc.1 notes](releases/v1.9.0-rc.1.md) before upgrading.
 
 Start with the [support matrix and file routes](../SUPPORTED_MODELS.md#model-file-routes). The native C engine supports several workloads. The commands and memory figures in each section apply to the indicated route.
@@ -167,11 +182,38 @@ weights.
 
 ---
 
+## Moving to another Windows PC
+
+Clone the repository for the source, then copy your model files separately. Git excludes local model files, executable builds and generated profiles. Keep each trained adapter with its matching base and preserve the original directory layout. Install a current Vulkan driver for the new GPU. Use a Windows x64 compiler with AVX2, FMA and F16C support for the standard x64 build.
+
+For the latest source, start in a fresh folder with Git and MinGW-w64 GCC on PATH, or use a Visual Studio Native Tools prompt with PowerShell. A successful build puts `vkllm.exe` in the checkout root. The release candidate predates several commands on `main`.
+
+```powershell
+git clone --branch main https://github.com/Topurrra/vkllm.git "$HOME\projects\vkllm"
+Set-Location "$HOME\projects\vkllm"
+.\build.bat
+```
+
+For a supported text model, replace the example path with your local file. Leave the old machine's `vkllm.ini`, generated profiles, calibration history and saved state behind. A manually pinned setting can override Auto on the new machine.
+
+```powershell
+$model = ".\qwen3.5-4b-q3.vklm"
+.\vkllm.exe --identify $model
+.\vkllm.exe --setup -m $model --dry-run
+.\vkllm.exe --list-gpus
+.\vkllm.exe --setup -m $model
+.\vkllm.exe -m $model --show-config
+```
+
+Identification reads the header. The dry run previews settings without probing the GPU or writing files. Device listing and live setup can access the driver. Live setup writes a profile beside the model, for example `qwen3.5-4b-q3.vklm.ini`. Inspect the device and effective settings before comparing workloads. For an existing profile or file conflict, see [per-model setup](SETTINGS.md#per-model-setup).
+
+Use the [support matrix](../SUPPORTED_MODELS.md) to choose other routes. [LoopRes](LOOPRES.md) requires its own graph and an explicit raw CPU request. [Lightning's SoloSpec check](SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) verifies a specific bundle offline. Portrait animation and speech have [separate service commands](NATIVE_SERVICES.md).
+
 ## Quick start (Windows)
 
 ### 1. Get the program
 
-**Easiest:** use a ready-made program from the `bin` folder:
+For a prebuilt executable, download the matching [Windows release asset](https://github.com/Topurrra/vkllm/releases) and save it under the name used by the examples.
 - `bin\vkllm.exe` for normal Intel/AMD PCs
 - `bin\vkllm-arm64.exe` for ARM laptops (Snapdragon X Elite / X Plus, Surface Pro 11, etc.)
 

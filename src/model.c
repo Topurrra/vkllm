@@ -13,7 +13,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "model_internal.h"
+#include "solospec_round.h"
 #include "model_hash.h"
+#include "loopres.h"
 #include "expert_profile.h"
 #include "model_meta.h"
 #include <limits.h>
@@ -4214,6 +4216,24 @@ static void ss_apply(Model *m, int mod, const float *x, int xs, float *y, int ys
     pool_run(ss_task, &c, T);
 }
 int model_ss_ok(const Model *m) { return m && m->ss && !ss_runtime(m)->broken; }
+static int ss_cpu_draft(void *ctx,int token,int limit,int *drafts,int *count) {
+    return model_ss_draft_checked(ctx,token,limit,drafts,count);
+}
+static int ss_cpu_verify(void *ctx,const int *seq,int n,float *logits) {
+    return model_ss_verify(ctx,seq,n,logits);
+}
+static int ss_cpu_commit(void *ctx,int accepted) { return model_ss_commit(ctx,accepted); }
+static void ss_cpu_abort(void *ctx) {
+    Model *m=ctx;
+    /* Abandoned target rows may include partially advanced MTP and recurrent
+       state. Block forwards and snapshots until the normal turn reset. */
+    m->ss_on=0;
+    if (m->ss) ss_runtime(m)->broken=1;
+}
+const SoloSpecOps *model_ss_ops(void) {
+    static const SoloSpecOps ops={ss_cpu_draft,ss_cpu_verify,ss_cpu_commit,ss_cpu_abort};
+    return &ops;
+}
 void model_ss_on(Model *m, int on) { if (model_ss_ok(m)) m->ss_on = on != 0; }
 int model_ss_draft_checked(Model *m, int next_tok, int k, int *drafts, int *count) {
     if (!count) return -1;
@@ -5095,6 +5115,10 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
     MP_BEGIN;
     for (int l = 0; l < m->c[C_LAYERS]; l++) {
         Layer *L = &m->layers[l];
+        if (m->loopres && loopres_before(m->loopres,l,m->H,T)) {
+            MP_END(MP_LAYERS);
+            return -1;
+        }
         if (l == m->gpu_first && m->gpu_last > m->gpu_first && gpo_gate) {
             /* the Engram injection (CPU) sits before layer PLE: split the GPU run there */
             int a = l, b = m->gpu_last, ple = m->c[C_PLE_LAYER];
@@ -5200,6 +5224,7 @@ static int forward_mm_impl(Model *m, const int *tokens, int n, const float *embe
     if (m->ss && ss_runtime(m)->broken) return -5;
     if (n <= 0) return 0;
     if (m->spec_rows) return -3;   /* accept the outstanding verification (or abandon via reset/restore) */
+    if (m->loopres && ((flags & FWD_SPEC) || embeds || is_embed || pos3)) return -4;
     if (m->ci_active && (embeds || is_embed || pos3)) model_copy_index_end(m);
     /* Persisted history knows token IDs, not embedding provenance. A mixed
        append inside an active scope is untrusted even at equal token IDs. */
@@ -5773,7 +5798,7 @@ static void state_hdr(const Model *m, StateHdr *h, uint64_t key) {
 }
 int model_state_save(const Model *m, const char *path, uint64_t key) {
     if (m->df.ring_layers) return -1;   /* no disk format change */
-    if (model_is_gguf(m) || model_is_dense_pilot(m)) return -1;   /* no weakly keyed cross-file disk state */
+    if (m->loopres || model_is_gguf(m) || model_is_dense_pilot(m)) return -1;   /* no weakly keyed cross-file disk state */
     if (m->spec_rows || (m->ss && ss_runtime(m)->broken)) return -1;
     if ((m->gpu_last > m->gpu_first && !model_gpu_prefill_only(m)) || m->snap_n || m->qssd) return -1;   /* kv_ssd: not all pages live in RAM (Task 4.6.1) */
     StateHdr h; state_hdr(m, &h, key);
@@ -5787,7 +5812,7 @@ int model_state_save(const Model *m, const char *path, uint64_t key) {
 }
 int model_state_load(Model *m, const char *path, uint64_t key) {
     if (m->df.ring_layers) return -1;
-    if (model_is_gguf(m) || model_is_dense_pilot(m)) return -1;
+    if (m->loopres || model_is_gguf(m) || model_is_dense_pilot(m)) return -1;
     if ((m->gpu_last > m->gpu_first && !model_gpu_prefill_only(m)) || m->qssd) return -1;   /* kv_ssd: not all pages live in RAM (Task 4.6.1) */
     FILE *f = fopen_utf8(path, "rb");
     if (!f) return -1;
@@ -5823,7 +5848,7 @@ struct ModelSnap {
 /* Private full checkpoints may cover hybrid CPU state only through the
    ordinary serializer; never splice its state or infer a legal rewind. */
 int model_snap_scoped_supported(const Model *m) {
-    if (!m || m->ink || m->gpu || m->qssd || m->qsp || m->ss || m->cvec_buf ||
+    if (!m || m->loopres || m->ink || m->gpu || m->qssd || m->qsp || m->ss || m->cvec_buf ||
         m->df.on || m->spec_rows || m->snap_n) return 0;
     for (int l = 0; l < m->c[C_LAYERS]; ++l)
         if (m->layers[l].gpu || m->layers[l].qpb) return 0;
@@ -5849,7 +5874,7 @@ static int snap_text_positions(const Model *m, const int *tokens, int n) {
 }
 static ModelSnap *snap_capture(Model *m, SnapPool *pool, const ModelSnap *parent,
                                int prefix, size_t budget, int paged, int *limited) {
-    if (!m || m->spec_rows || (m->ss && ss_runtime(m)->broken)) return NULL;
+    if (!m || m->loopres || m->spec_rows || (m->ss && ss_runtime(m)->broken)) return NULL;
     if (m->ink || m->snap_n || m->qssd) return NULL;   /* gpu_prefill_only: the CPU state is authoritative, so snapshots work; kv_ssd pages cannot be captured whole (Task 4.6.1) */
     if (pool && pool->refs == SIZE_MAX) return NULL;
     if (pool && budget < sizeof(ModelSnap)) { if (limited) *limited = 1; return NULL; }
@@ -5954,7 +5979,7 @@ ModelSnap *model_snap_take_scoped(Model *m, const int *tokens, int n,
     return p;
 }
 static int snap_restore(Model *m, const ModelSnap *p) {
-    if (!m || !p) return -1;
+    if (!m || m->loopres || !p) return -1;
     if (p->ring_owner != (m->df.ring_layers ? m : NULL)) return -1;
     if (p->ring_owner && p->h.df_pos != p->h.pos) return -1;
     StateHdr want;
@@ -6977,7 +7002,8 @@ static int dp_positive_float_table(const Model *m, const char *name, int count, 
     return 1;
 }
 
-static const char *dense_pilot_preflight(Model *m, const VkllmHeader *h) {
+static const char *dense_text_preflight(Model *m, const VkllmHeader *h) {
+    const int required_graph=h->version==6;
     const int32_t *c=h->cfg;
     uint64_t size=m->mf.size, tok=h->tok_offset, nt=h->tok_size, dir=h->dir_offset;
     uint64_t ds=(uint64_t)h->n_tensors*sizeof(VkllmTensor);
@@ -7000,7 +7026,7 @@ static const char *dense_pilot_preflight(Model *m, const VkllmHeader *h) {
         c[C_MOE_INTER] || c[C_SHARED_INTER] || c[C_PLE_DIM] ||
         c[C_IDX_DIM]<0 || c[C_IDX_DIM]>1024 || c[C_IDX_BUDGET]<0 || c[C_IDX_BUDGET]>16384 ||
         c[C_IDX_RATIO]<0 || c[C_IDX_RATIO]>256 || c[C_HC_RANK]<0 || c[C_HC_RANK]>65536)
-        return "unsupported native v3 dimensions or non-dense/text-only model";
+        return "unsupported native dimensions or non-dense/text-only model";
     if (!dp_tokenizer(m->mf.base+tok,(size_t)nt,(unsigned)c[C_VOCAB]))
         return "incompatible native tokenizer stream";
 
@@ -7017,6 +7043,7 @@ static const char *dense_pilot_preflight(Model *m, const VkllmHeader *h) {
             t->offset>tok || t->nbytes>tok-t->offset || t->offset%8 ||
             strstr(t->name,".cols.") || strstr(t->name,".mlp.experts.") ||
             strstr(t->name,".mlp.shared_expert") || strstr(t->name,".ple.engram")) goto done;
+        if (required_graph && (t->offset<4096 || t->offset%64 || t->type==WT_IQ4NL)) goto done;
         if (!strcmp(t->name,"vkllm.dense_layout")) mark=t;
         if (t->type==WT_Q2A) {
             if (!dp_q2a_role(t->name,nl) || t->ndim!=2) goto done;
@@ -7029,14 +7056,19 @@ static const char *dense_pilot_preflight(Model *m, const VkllmHeader *h) {
     err="duplicate tensor names";
     qsort(order,h->n_tensors,sizeof *order,dp_by_name);
     for (uint32_t j=1;j<h->n_tensors;j++) if (!strcmp(order[j]->name,order[j-1]->name)) goto done;
-    err="missing or invalid dense layout marker";
-    if (!mark || mark->type!=WT_I64 || mark->ndim!=1 || mark->nbytes<=DP_MARK_BYTES ||
-        mark->nbytes>DP_MARK_BYTES+DP_MAX_JSON+7) goto done;
-    const uint8_t *b=m->mf.base+mark->offset;
-    uint64_t mode=dp_le(b+12,4), report=dp_le(b+16,8);
-    if (memcmp(b,"VDENSE01",8) || dp_le(b+8,4)!=1 || mode<1 || mode>4 ||
-        (n_q2a && mode!=3 && mode!=4) || !report || report>DP_MAX_JSON ||
-        mark->nbytes!=DP_MARK_BYTES+((report+7)&~UINT64_C(7))) goto done;
+    if (required_graph) {
+        err="unsupported dense layout in required graph";
+        if (mark || n_q2a) goto done;
+    } else {
+        err="missing or invalid dense layout marker";
+        if (!mark || mark->type!=WT_I64 || mark->ndim!=1 || mark->nbytes<=DP_MARK_BYTES ||
+            mark->nbytes>DP_MARK_BYTES+DP_MAX_JSON+7) goto done;
+        const uint8_t *b=m->mf.base+mark->offset;
+        uint64_t mode=dp_le(b+12,4), report=dp_le(b+16,8);
+        if (memcmp(b,"VDENSE01",8) || dp_le(b+8,4)!=1 || mode<1 || mode>4 ||
+            (n_q2a && mode!=3 && mode!=4) || !report || report>DP_MAX_JSON ||
+            mark->nbytes!=DP_MARK_BYTES+((report+7)&~UINT64_C(7))) goto done;
+    }
 
     m->dir=table; m->ndir=(int)h->n_tensors;
     memcpy(m->c,c,sizeof(int)*C_COUNT);
@@ -7063,11 +7095,25 @@ static const char *dense_pilot_preflight(Model *m, const VkllmHeader *h) {
         else if (dp_matrix(m,n,2*full_rows,d,0)) qrows=2*full_rows;
         else goto done;
     }
-    if (!qrows) goto done;
+    if (!qrows || (required_graph && qrows!=2*full_rows)) goto done;
+    if (required_graph) {
+        /* Three global weights, five common per layer, nine linear or six
+           attention roles, 23 router weights. Only chat metadata is optional. */
+        err="unexpected LR01 text or router tensor inventory";
+        if (!find_tensor(m,"lm_head.weight") ||
+            h->n_tensors!=3+64*5+48*9+16*6+23+(unsigned)!!chat) goto done;
+    }
     for (int l=0;l<nl;l++) {
         char pre[48];
         snprintf(pre,sizeof pre,"layers.%d.",l);
         if (!dp_layer(m,pre,h->layer_types[l],qrows)) goto done;
+        if (required_graph && h->layer_types[l]) {
+            char name[96];
+            snprintf(name,sizeof name,"%sself_attn.q_norm.weight",pre);
+            if (!find_tensor(m,name)) goto done;
+            snprintf(name,sizeof name,"%sself_attn.k_norm.weight",pre);
+            if (!find_tensor(m,name)) goto done;
+        }
     }
     if (c[C_MTP_LAYERS] &&
         (!dp_float(m,"mtp.pre_fc_norm_embedding.weight",d,0) ||
@@ -7101,16 +7147,26 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         fprintf(stderr, "error: cannot open model file '%s'\n", path); free(m); return NULL;
     }
     const VkllmHeader *hdr = gg ? model_meta_header(gg_meta) : (const VkllmHeader *)m->mf.base;
+    VkllmHeader graph_header;
+    if (opt->loopres) {
+        if (gg || loopres_header(&m->mf,&graph_header)) {
+            fputs("error: --loopres requires a canonical v6 LR01 graph and its complete router\n",stderr);
+            if (gg) model_meta_free(gg_meta); else unmap_file(&m->mf);
+            free(m);
+            return NULL;
+        }
+        hdr=&graph_header;
+    }
     int dense_pilot=model_is_dense_pilot(m);
     if (!gg && (m->mf.size < sizeof(VkllmHeader) || (memcmp(hdr->magic, VKLLM_MAGIC, 8) != 0 && memcmp(hdr->magic, Q4PC_MAGIC, 8) != 0) ||
-        hdr->version < 1 || (hdr->version > VKLLM_VERSION && !dense_pilot))) {
+        hdr->version < 1 || (hdr->version > VKLLM_VERSION && !dense_pilot && !opt->loopres))) {
         if (m->mf.size>=8 && !memcmp(hdr->magic,"VKTXT001",8)) {
             fputs("error: use vkllm -m FILE for this text model, which cannot serve as a sidecar\n",stderr);
             exit(1);
         }
         fprintf(stderr, "error: '%s' is not a vkllm model file (run tools/convert.py first)\n", path); exit(1);
     }
-    if (dense_pilot) {
+    if (dense_pilot || opt->loopres) {
         const char *err=NULL;
         if (memcmp(hdr->magic,VKLLM_MAGIC,8)) err="legacy magic is not legal for native v3";
         else if (gate || require_target || require_draft || opt->gpu_layers || opt->gpu_prefill_only || opt->draft_gpu_layers)
@@ -7118,11 +7174,17 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         else if (opt->skip_inputs!=0 || opt->skip_all || (opt->draft_model && opt->draft_model[0]) ||
                  (opt->solospec && opt->solospec[0])) err="input skipping and external draft/adapter paths are not supported";
         else if (opt->ctx_len<1 || opt->ctx_len>262144 || opt->batch>1024) err="pilot needs context 1..262144 and batch <=1024";
-        else err=dense_pilot_preflight(m,hdr);
+        else if (opt->loopres && (opt->ctx_len>8192 || opt->batch<1 || opt->batch>128 ||
+                 opt->repack || opt->mtp || opt->copy_ahead || opt->fast_scores || opt->kv_type ||
+                 opt->kv_sparse_pages || (opt->kv_ssd && *opt->kv_ssd) ||
+                 (opt->control_vector && *opt->control_vector)))
+            err="LR01 requires raw CPU text, full scores, f16 KV, context <=8192, batch 1..128, no extras";
+        else err=dense_text_preflight(m,hdr);
         if (err) {
-            fprintf(stderr,"error: dense layout pilot: %s\n",err); unmap_file(&m->mf); free(m); return NULL;
+            fprintf(stderr,"error: %s: %s\n",opt->loopres?"LoopRes":"dense layout pilot",err);
+            unmap_file(&m->mf); free(m); return NULL;
         }
-        fputs("dense layout pilot: native v3, manual CPU only (quality/throughput unverified)\n",stderr);
+        if (dense_pilot) fputs("dense layout pilot: native v3, manual CPU only (quality/throughput unverified)\n",stderr);
     }
     memcpy(m->c, hdr->cfg, sizeof(int) * C_COUNT);
     /* Preflight before loading the tokenizer, layers or any other owned buffers. */
@@ -7148,6 +7210,16 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         }
     }
     if (m->moe_jobs) rm_count(m,RM_MOE,((size_t)(((m->B+1)*topk < experts) ? (m->B+1)*topk : experts)+2)*sizeof(MMJob));
+    if (opt->loopres) {
+        m->loopres=loopres_open(hdr,&m->mf,m->B);
+        if (!m->loopres) {
+            fputs("error: invalid LoopRes router tensors or insufficient scratch memory\n",stderr);
+            unmap_file(&m->mf); free(m); return NULL;
+        }
+        m->c[C_LAYERS]=loopres_visits(m->loopres);
+        fprintf(stderr,"LoopRes LR01: %d stored layers, %d independent visits, raw CPU (parity unverified)\n",
+                hdr->cfg[C_LAYERS],m->c[C_LAYERS]);
+    }
     m->eps = hdr->rms_eps; m->theta = hdr->rope_theta;
     m->gemma = m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 2) != 0;   /* Gemma 4 (text) */
     m->ndir = (int)hdr->n_tensors;
@@ -7192,8 +7264,9 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     if (m->c[C_FAMILY] == FAMILY_INKLING2) { ink_load(m); ink_passes_set(m, opt->ink_passes); }
     else
     for (int l = 0; l < NL; l++) {
-        snprintf(n, sizeof n, "layers.%d.", l);
-        load_layer(m, &m->layers[l], n, hdr->layer_types[l]);
+        int physical=m->loopres ? loopres_layer(m->loopres,l) : l;
+        snprintf(n, sizeof n, "layers.%d.", physical);
+        load_layer(m, &m->layers[l], n, hdr->layer_types[physical]);
         m->layers[l].idx = l;
     }
     m->qgate = 1; m->attn_mul = 1.0f;
@@ -7681,7 +7754,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
        setup. A direct FWD_SPEC caller must not access absent CPU or GPU snapshots.
        Plain attention undoes by position alone. GPU recurrent state_bytes() reserves
        SPEC_MAX copies only when MTP or DFlash tensors were present at upload. */
-    m->verify_cap = m->ink ? -1 : (m->mtp.on || m->df.on || m->ss ? m->spec_cap : SPEC_MAX);
+    m->verify_cap = (m->ink || m->loopres) ? -1 : (m->mtp.on || m->df.on || m->ss ? m->spec_cap : SPEC_MAX);
     for (int l = 0; l < NL; ++l) if (!m->layers[l].full) {
         const Layer *L = &m->layers[l];
         int cap = L->gpu ? (m->mtp.present || m->df.present ? SPEC_MAX : 0) : (L->S_snap ? m->spec_cap : 0);
@@ -7719,6 +7792,7 @@ Model *model_load_gguf(ModelMeta *meta, const ModelOptions *opt) {
 
 void model_free(Model *m) {
     if (!m) return;
+    loopres_close(m->loopres);
     model_dense_imatrix_end(m);
     model_copy_index_end(m);
     model_draft_words_end(m);

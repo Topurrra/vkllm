@@ -25,6 +25,8 @@ const uint8_t *tp_tokenizer(const TextPack *p, size_t *size);
 uint64_t tp_mapped(const TextPack *p);
 uint64_t tp_heap(const TextPack *p);
 int tp_complete(const TextPack *p);
+/* Check the exact loaded bytes, including the tokenizer and conversion header. */
+int tp_matches_sha256(const TextPack *p, uint64_t bytes, const uint8_t digest[32]);
 /* Claim one exact tensor once. Use zeroes for unused dimensions. */
 const TextTensor *tp_take(TextPack *p, const char *name, uint32_t dtype, unsigned ndim,
                           uint32_t a, uint32_t b, uint32_t c, uint32_t d);

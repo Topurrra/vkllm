@@ -2,6 +2,39 @@
 #include "kernels.h"
 #include "platform.h"
 #include <math.h>
+#include <stdint.h>
+
+ProjectionStatus projection_f32_bytes(int rows,int in,int out,size_t *weight_bytes,size_t *output_bytes) {
+    if (weight_bytes) *weight_bytes=0;
+    if (output_bytes) *output_bytes=0;
+    if (rows<=0 || in<=0 || out<=0 || !weight_bytes || !output_bytes) return PROJECTION_INVALID;
+    if ((size_t)in>SIZE_MAX/(size_t)out || (size_t)rows>SIZE_MAX/(size_t)out ||
+        (size_t)in*(size_t)out>SIZE_MAX/sizeof(float) ||
+        (size_t)rows*(size_t)out>SIZE_MAX/sizeof(float)) return PROJECTION_INVALID;
+    *weight_bytes=(size_t)in*(size_t)out*sizeof(float);
+    *output_bytes=(size_t)rows*(size_t)out*sizeof(float);
+    return PROJECTION_OK;
+}
+
+ProjectionStatus projection_f32_result(const float *y,int rows,int out,const volatile sig_atomic_t *stop) {
+    size_t wb,ob;
+    if (!y || projection_f32_bytes(rows,1,out,&wb,&ob)!=PROJECTION_OK) return PROJECTION_INVALID;
+    for (size_t i=0;i<ob/sizeof(float);i++) {
+        if (stop && *stop) return PROJECTION_CANCELLED;
+        if (!isfinite(y[i])) return PROJECTION_NONFINITE;
+    }
+    return PROJECTION_OK;
+}
+
+ProjectionStatus projection_f32_compare(const float *reference,const float *actual,size_t count,float atol,float rtol) {
+    if (!reference || !actual || !count || !isfinite(atol) || !isfinite(rtol) || atol<0 || rtol<0)
+        return PROJECTION_INVALID;
+    for (size_t i=0;i<count;i++) {
+        if (!isfinite(reference[i]) || !isfinite(actual[i])) return PROJECTION_NONFINITE;
+        if (fabsf(reference[i]-actual[i])>atol+rtol*fabsf(reference[i])) return PROJECTION_MISMATCH;
+    }
+    return PROJECTION_OK;
+}
 
 typedef struct {
     const Projection *p;

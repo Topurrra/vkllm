@@ -1,9 +1,12 @@
 /* Manual, single-sequence Lightning decoder. Only the pinned physical layout
  * is accepted. Keep the large matrices compressed and decode as rows are used. */
 #include "nl_model.h"
+#include "tensor_projection.h"
 #include "nemotron_lightning.h"
 #include "kernels.h"
+#include "model_hash.h"
 #include "platform.h"
+#include "third_party/cJSON.h"
 
 #include <float.h>
 #include <math.h>
@@ -56,8 +59,27 @@ typedef struct {
 
 typedef struct { float history[NL_HISTORY], ssm[NL_STATE]; } Recurrence;
 
+enum { SS_RANK = 512 };
+typedef struct { const float *a, *b; int cols, rows; } NLLora;
+typedef struct {
+    MappedFile map;
+    NLLora mamba[MAMBAS][2], attention[ATTNS][4];
+} NLAdapter;
+typedef struct NLSoloSpec {
+    NLAdapter adapter;
+    int verify_start, verify_count, failed;
+    int verify_rows[NL_SOLOSPEC_WIDTH];
+    Recurrence verify_anchor[MAMBAS], draft_state;
+    float residual[NL_SOLOSPEC_WIDTH][NL_HIDDEN];
+    float normalized[NL_SOLOSPEC_WIDTH][NL_HIDDEN];
+    float draft_q[NL_SOLOSPEC_WIDTH][Q_WIDTH];
+    uint8_t draft_kv[NL_SOLOSPEC_WIDTH * 2 * KV_WIDTH];
+} NLSoloSpec;
+
 struct NLModel {
     Gpu *gpu_head;
+    const TextPack *pack;
+    NLSoloSpec *ss;
     int gpu_checked, gpu_failed;
     int context, pos;
     uint8_t *kv;
@@ -345,12 +367,16 @@ uint64_t nl_memory_for_context(int context)
 
 uint64_t nl_memory(const NLModel *m)
 {
-    return m ? nl_memory_for_context(m->context) : 0;
+    return m ? nl_memory_for_context(m->context) + (m->ss ? sizeof(*m->ss) : 0) : 0;
 }
 
 void nl_close(NLModel *m)
 {
     if (m) {
+        if (m->ss) {
+            unmap_file(&m->ss->adapter.map);
+            free(m->ss);
+        }
         free(m->kv);
         if (m->gpu_head) gpu_close(m->gpu_head);
         free(m->scores);
@@ -367,6 +393,7 @@ NLModel *nl_open(TextPack *pack, int context, char *err, size_t cap)
     }
     NLModel *m = calloc(1, sizeof(*m));
     if (m) {
+        m->pack = pack;
         m->context = context;
         m->kv = calloc((size_t)context, KV_BYTES);
         m->scores = malloc((size_t)context * Q_HEADS * sizeof(float));
@@ -396,11 +423,15 @@ void nl_reset(NLModel *m)
     for (int i = 0; i < ATTNS; ++i)
         memset(m->kv + (size_t)i * (size_t)m->context * 2 * KV_WIDTH, 0, used * 2 * KV_WIDTH);
     m->pos = 0;
+    if (m->ss) {
+        m->ss->verify_count = 0;
+        m->ss->failed = 0;
+    }
 }
 
 int nl_position(const NLModel *m)
 {
-    return m->pos;
+    return m->ss && m->ss->verify_count ? m->ss->verify_start : m->pos;
 }
 
 /* All widths are multiples of 16. Decode the two adjacent halves of a block
@@ -500,7 +531,13 @@ static void project_rows(void *ctx, int task, int thread)
     int first = task * job->chunk, end = first + job->chunk;
     if (end > job->w->rows) end = job->w->rows;
     if (ctrlc_pressed()) return;
-    for (int i = first; i < end; ++i) job->out[i] = row_dot(job->w, i, job->x);
+    if (job->w->type == TP_F32) {
+        const float *weights = (const float *)job->w->data;
+        for (int i = first; i < end; ++i)
+            job->out[i] = dot_f32(weights + i * job->w->cols, job->x, job->w->cols);
+    } else {
+        for (int i = first; i < end; ++i) job->out[i] = row_dot(job->w, i, job->x);
+    }
 }
 
 static int project(const Matrix *w, const float *x, float *out)
@@ -510,6 +547,28 @@ static int project(const Matrix *w, const float *x, float *out)
     if (ctrlc_pressed()) return 0;
     pool_run(project_rows, &job, (w->rows + chunk - 1) / chunk);
     return !ctrlc_pressed() && finite_vector(out, w->rows);
+}
+
+/* The additive branch sees the original input, even when the base
+ * projection has FP8 activation quantization. Base storage stays frozen. */
+static int project_input(NLModel *m, const Matrix *w, const NLLora *lora, float *x, float *out)
+{
+    float low[SS_RANK];
+    if (lora) {
+        Matrix a = {.data = (const uint8_t *)lora->a, .type = TP_F32,
+                    .rows = SS_RANK, .cols = lora->cols};
+        if (!project(&a, x, low)) return 0;
+    }
+    if ((w->type == TP_F8 && !quantize(m, x, w->cols, w->input_scale, NULL, NULL)) ||
+        !project(w, x, out)) return 0;
+    if (lora) {
+        float delta[NL_PROJECTED];
+        Matrix b = {.data = (const uint8_t *)lora->b, .type = TP_F32,
+                    .rows = lora->rows, .cols = SS_RANK};
+        if (!project(&b, low, delta)) return 0;
+        axpy_f32(out, 2.0f, delta, b.rows); /* pinned alpha/rank = 1024/512 */
+    }
+    return !lora || finite_vector(out, w->rows);
 }
 
 /* Vulkan consumes the same FP32 values as row_dot. Only the head is
@@ -536,7 +595,7 @@ static int head_rows(void *ctx, size_t first, size_t count, float *dst)
 
 int nl_enable_gpu_head(NLModel *m, const GpuCatalogDevice *dev, char *err, size_t cap)
 {
-    if (!m || !dev || m->gpu_head || m->pos) return -1;
+    if (!m || !dev || m->gpu_head || m->pos || m->ss) return -1;
     if (gpu_nl_head_open_checked(dev->raw_index, dev, &m->gpu_head, err, (int)cap) ||
         gpu_nl_head_setup(m->gpu_head, VOCAB, NL_HIDDEN, head_rows, &m->head, err, (int)cap))
         return -1;
@@ -549,7 +608,7 @@ static int output_head(NLModel *m)
     if (m->gpu_failed) return 0;
     char err[192] = "";
     if (gpu_nl_head_run(m->gpu_head, m->x, m->logits, err, sizeof err) ||
-        !finite_vector(m->logits, VOCAB)) {
+        projection_f32_result(m->logits,1,VOCAB,NULL)!=PROJECTION_OK) {
         fprintf(stderr, "Lightning Vulkan output failed: %s\n", *err ? err : "nonfinite logits");
         m->gpu_failed = 1;
         return 0;
@@ -557,8 +616,7 @@ static int output_head(NLModel *m)
     if (!m->gpu_checked) {
         float *reference = malloc(sizeof(m->logits));
         int ok = reference && project(&m->head, m->x, reference);
-        for (int j = 0; ok && j < VOCAB; ++j)
-            if (fabsf(m->logits[j] - reference[j]) > 0.001f + 0.0001f * fabsf(reference[j])) ok = 0;
+        if (ok) ok=projection_f32_compare(reference,m->logits,VOCAB,0.001f,0.0001f)==PROJECTION_OK;
         /* Keep the verified Vulkan row for sampling, including a one-token turn. */
         free(reference);
         if (!ok) {
@@ -571,14 +629,9 @@ static int output_head(NLModel *m)
     return 1;
 }
 
-static int mamba_step(NLModel *m, int layer)
+static int mamba_mix(NLModel *m, const Mamba *w, Recurrence *next, const NLLora *lora)
 {
-    const Mamba *w = &m->mamba[layer];
-    if (!quantize(m, m->x, NL_HIDDEN, w->in.input_scale, NULL, NULL) ||
-        !project(&w->in, m->x, m->projected)) return 0;
-
-    Recurrence *next = &m->bank[(m->pos + 1) & 1][layer];
-    memcpy(next, &m->bank[m->pos & 1][layer], sizeof(*next));
+    if (!project_input(m, &w->in, lora, m->x, m->projected)) return 0;
     nl_mamba_state state = {{next->history, NL_HISTORY}, {next->ssm, NL_STATE}};
     nl_mamba_weights weights = {
         {w->taps, NL_CHANNELS * 4}, {w->bias, NL_CHANNELS}, {w->a_log, NL_HEADS},
@@ -587,23 +640,28 @@ static int mamba_step(NLModel *m, int layer)
     if (nl_mamba_step(state, weights, (nl_view){m->projected, NL_PROJECTED},
                       (nl_buffer){m->scratch, NL_MAMBA_SCRATCH},
                       (nl_buffer){m->inner, NL_INNER}) != NL_OK) return 0;
-    return quantize(m, m->inner, NL_INNER, w->out.input_scale, NULL, NULL) &&
-           project(&w->out, m->inner, m->y);
+    return project_input(m, &w->out, lora ? lora + 1 : NULL, m->inner, m->y);
 }
 
-static int moe_step(NLModel *m, const Moe *w)
+static int mamba_step(NLModel *m, int layer)
+{
+    Recurrence *next = &m->bank[(m->pos + 1) & 1][layer];
+    memcpy(next, &m->bank[m->pos & 1][layer], sizeof(*next));
+    return mamba_mix(m, &m->mamba[layer], next, NULL);
+}
+
+static void moe_logits(const Moe *w, const float *x, float *logits)
 {
     for (int i = 0; i < NL_EXPERTS; i += 4)
-        dot4_f32(w->gate + i * NL_HIDDEN, NL_HIDDEN, m->x, NL_HIDDEN, m->gate + i);
-    nl_route route;
-    if (nl_select_experts((nl_view){m->gate, NL_EXPERTS},
-                          (nl_view){w->correction, NL_EXPERTS},
-                          (nl_buffer){m->choice, NL_EXPERTS}, &route) != NL_OK) return 0;
+        dot4_f32(w->gate + i * NL_HIDDEN, NL_HIDDEN, x, NL_HIDDEN, logits + i);
+}
 
+static int moe_mix(NLModel *m, const Moe *w, const float *x, const nl_route *route)
+{
     for (int k = 0; k <= NL_TOP_K; ++k) {
-        const Expert *expert = &w->expert[k == NL_TOP_K ? NL_EXPERTS : route.id[k]];
+        const Expert *expert = &w->expert[k == NL_TOP_K ? NL_EXPERTS : route->id[k]];
         float *out = k == NL_TOP_K ? m->shared : m->routed + k * NL_HIDDEN;
-        if (!project(&expert->up, m->x, m->up)) return 0;
+        if (!project(&expert->up, x, m->up)) return 0;
         for (int i = 0; i < expert->up.rows; ++i) {
             float v = m->up[i] > 0 ? m->up[i] : 0;
             m->up[i] = v * v;
@@ -611,9 +669,18 @@ static int moe_step(NLModel *m, const Moe *w)
         }
         if (!project(&expert->down, m->up, out)) return 0;
     }
-    return nl_merge_experts(&route, (nl_view){m->routed, NL_TOP_K * NL_HIDDEN},
+    return nl_merge_experts(route, (nl_view){m->routed, NL_TOP_K * NL_HIDDEN},
                             (nl_view){m->shared, NL_HIDDEN}, (nl_buffer){m->merge, NL_HIDDEN},
                             (nl_buffer){m->y, NL_HIDDEN}) == NL_OK;
+}
+
+static int moe_step(NLModel *m, const Moe *w)
+{
+    nl_route route;
+    moe_logits(w, m->x, m->gate);
+    return nl_select_experts((nl_view){m->gate, NL_EXPERTS}, (nl_view){w->correction, NL_EXPERTS},
+                             (nl_buffer){m->choice, NL_EXPERTS}, &route) == NL_OK &&
+           moe_mix(m, w, m->x, &route);
 }
 
 /* Each job handles two adjacent queries that share a KV head. The cache
@@ -622,7 +689,9 @@ enum { PAIRS = Q_HEADS / 2 };
 typedef struct {
     NLModel *m;
     const Attention *w;
-    const uint8_t *kv;
+    const uint8_t *prefix, *suffix;
+    const float *query;
+    int prefix_n, end;
     int done[PAIRS];
 } AttentionJob;
 
@@ -641,15 +710,17 @@ static void attention_pair(void *ctx, int task, int thread)
     NLModel *m = job->m;
     (void)thread;
     int head = 2 * task;
-    const uint8_t *kv = job->kv + (head / (Q_HEADS / KV_HEADS)) * HD;
+    int offset = (head / (Q_HEADS / KV_HEADS)) * HD;
     float *score = m->scores + (size_t)head * (size_t)m->context;
     float *out = m->attended + head * HD;
-    const float *q = m->q + head * HD;
+    const float *q = job->query + head * HD;
     float lanes[HD], peak[2] = {-INFINITY, -INFINITY};
     float scale = 1.0f / sqrtf((float)HD);
-    for (int t = 0; t <= m->pos; ++t) {
+    for (int t = 0; t < job->end; ++t) {
         if (!(t & 1023) && ctrlc_pressed()) return;
-        decode_head(lanes, kv + t * 2 * KV_WIDTH, job->w->key);
+        const uint8_t *kv = t < job->prefix_n ? job->prefix + t * 2 * KV_WIDTH :
+                            job->suffix + (t - job->prefix_n) * 2 * KV_WIDTH;
+        decode_head(lanes, kv + offset, job->w->key);
         for (int i = 0; i < 2; ++i) {
             float s = dot_f32(q + i * HD, lanes, HD) * scale;
             if (!isfinite(s)) return;
@@ -658,7 +729,7 @@ static void attention_pair(void *ctx, int task, int thread)
         }
     }
     float sum[2] = {0, 0};
-    for (int t = 0; t <= m->pos; ++t) {
+    for (int t = 0; t < job->end; ++t) {
         if (!(t & 1023) && ctrlc_pressed()) return;
         for (int i = 0; i < 2; ++i) {
             float delta = score[2 * t + i] - peak[i];
@@ -668,63 +739,101 @@ static void attention_pair(void *ctx, int task, int thread)
         }
     }
     memset(out, 0, 2 * HD * sizeof(float));
-    for (int t = 0; t <= m->pos; ++t) {
+    for (int t = 0; t < job->end; ++t) {
         if (!(t & 1023) && ctrlc_pressed()) return;
-        decode_head(lanes, kv + t * 2 * KV_WIDTH + KV_WIDTH, job->w->value);
+        const uint8_t *kv = t < job->prefix_n ? job->prefix + t * 2 * KV_WIDTH :
+                            job->suffix + (t - job->prefix_n) * 2 * KV_WIDTH;
+        decode_head(lanes, kv + offset + KV_WIDTH, job->w->value);
         for (int i = 0; i < 2; ++i)
             axpy_f32(out + i * HD, score[2 * t + i] / sum[i], lanes, HD);
     }
     job->done[task] = finite_vector(out, 2 * HD);
 }
 
-static int attention_step(NLModel *m, int layer)
+static int attention_qkv(NLModel *m, const Attention *w, const NLLora *lora,
+                         float *q, uint8_t *slot)
 {
-    const Attention *w = &m->attention[layer];
-    uint8_t *kv = m->kv + (size_t)layer * (size_t)m->context * 2 * KV_WIDTH;
-    uint8_t *slot = kv + m->pos * 2 * KV_WIDTH;
-    if (!project(&w->q, m->x, m->q) || !project(&w->k, m->x, m->k) ||
-        !project(&w->v, m->x, m->v) ||
-        !quantize(m, m->k, KV_WIDTH, w->k_scale, w->key, slot) ||
-        !quantize(m, m->v, KV_WIDTH, w->v_scale, w->value, slot + KV_WIDTH)) return 0;
-    AttentionJob job = {m, w, kv, {0}};
+    return project_input(m, &w->q, lora, m->x, q) &&
+           project_input(m, &w->k, lora ? lora + 1 : NULL, m->x, m->k) &&
+           project_input(m, &w->v, lora ? lora + 2 : NULL, m->x, m->v) &&
+           quantize(m, m->k, KV_WIDTH, w->k_scale, w->key, slot) &&
+           quantize(m, m->v, KV_WIDTH, w->v_scale, w->value, slot + KV_WIDTH);
+}
+
+static int attention_mix(NLModel *m, const Attention *w, const NLLora *lora,
+                         const uint8_t *prefix, const uint8_t *suffix, int end,
+                         const float *query)
+{
+    AttentionJob job = {m, w, prefix, suffix, query, suffix ? m->pos : end, end, {0}};
     pool_run(attention_pair, &job, PAIRS);
     for (int i = 0; i < PAIRS; ++i)
         if (!job.done[i]) return 0;
-    return project(&w->o, m->attended, m->y);
+    return project_input(m, &w->o, lora, m->attended, m->y);
 }
 
-static int normalize(NLModel *m, const float *gamma)
+static uint8_t *layer_kv(NLModel *m, int layer)
+{
+    return m->kv + (size_t)layer * (size_t)m->context * 2 * KV_WIDTH;
+}
+
+static int attention_step(NLModel *m, int layer)
+{
+    const Attention *w = &m->attention[layer];
+    uint8_t *kv = layer_kv(m, layer);
+    return attention_qkv(m, w, NULL, m->q, kv + m->pos * 2 * KV_WIDTH) &&
+           attention_mix(m, w, NULL, kv, NULL, m->pos + 1, m->q);
+}
+
+static int normalize_row(const float *residual, const float *gamma, float *normalized)
 {
     /* Detect a squared-norm overflow before an inverse of zero can hide it. */
-    float sum = sum_sq(m->residual, NL_HIDDEN);
+    float sum = sum_sq(residual, NL_HIDDEN);
     if (!isfinite(sum)) return 0;
     float inv = 1.0f / sqrtf(sum / (float)NL_HIDDEN + 1e-5f);
-    for (int i = 0; i < NL_HIDDEN; ++i) m->x[i] = (m->residual[i] * inv) * gamma[i];
-    return finite_vector(m->x, NL_HIDDEN);
+    for (int i = 0; i < NL_HIDDEN; ++i) normalized[i] = (residual[i] * inv) * gamma[i];
+    return finite_vector(normalized, NL_HIDDEN);
 }
 
-int nl_step(NLModel *m, int id, float *logits)
+static void load_embedding(const NLModel *m, int id, float *out)
+{
+    const uint8_t *row = m->embedding + 2 * id * NL_HIDDEN;
+    for (int i = 0; i < NL_HIDDEN; ++i) out[i] = bf16(row + 2 * i);
+}
+
+static int add_residual(float *residual, const float *mixed)
+{
+    for (int i = 0; i < NL_HIDDEN; ++i) residual[i] += mixed[i];
+    return finite_vector(residual, NL_HIDDEN);
+}
+
+static int step(NLModel *m, int id, float *logits)
 {
     if (!m || id < 0 || id >= VOCAB || m->pos >= m->context || ctrlc_pressed()) return -1;
-    const uint8_t *row = m->embedding + 2 * id * NL_HIDDEN;
-    for (int i = 0; i < NL_HIDDEN; ++i) m->residual[i] = bf16(row + 2 * i);
+    load_embedding(m, id, m->residual);
 
     int nm = 0, ne = 0, na = 0;
     for (int i = 0; i < LAYERS; ++i) {
-        if (ctrlc_pressed() || !normalize(m, m->gamma[i])) return -1;
+        if (ctrlc_pressed() || !normalize_row(m->residual, m->gamma[i], m->x)) return -1;
         switch (schedule[i]) {
         case 'M': if (!mamba_step(m, nm++)) return -1; break;
         case 'E': if (!moe_step(m, &m->moe[ne++])) return -1; break;
         case 'A': if (!attention_step(m, na++)) return -1; break;
         default: return -1;
         }
-        for (int j = 0; j < NL_HIDDEN; ++j) m->residual[j] += m->y[j];
-        if (!finite_vector(m->residual, NL_HIDDEN)) return -1;
+        if (!add_residual(m->residual, m->y)) return -1;
     }
-    if (logits && (!normalize(m, m->final_gamma) ||
+    if (logits && (!normalize_row(m->residual, m->final_gamma, m->x) ||
                    !output_head(m))) return -1;
     if (ctrlc_pressed()) return -1;
     if (logits) memcpy(logits, m->logits, sizeof(m->logits));
     ++m->pos;
     return 0;
 }
+
+int nl_step(NLModel *m, int id, float *logits)
+{
+    if (m && m->ss && (m->ss->verify_count || m->ss->failed)) return -1;
+    return step(m, id, logits);
+}
+
+#include "nl_solospec.inc"

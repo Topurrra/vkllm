@@ -1,5 +1,6 @@
 /* Shared checked v5 packages and execution for native speech graphs. */
 #include "speech_graph.h"
+#include "package_identity.h"
 #include "model_hash.h"
 #include "tensor_projection.h"
 #include "tokenizer.h"
@@ -45,15 +46,12 @@ struct SpeechGraph {
 };
 
 SpeechFamily sg_identify(const char *path) {
-    unsigned char h[16];
-    FILE *f=fopen_utf8(path,"rb");
-    if (!f) return SG_UNKNOWN;
-    size_t n=fread(h,1,sizeof h,f);
-    fclose(f);
-    if (n!=sizeof h || memcmp(h,"VKLLM001\005\000\000\000",12)) return SG_UNKNOWN;
-    if (!memcmp(h+12,"AS01",4) || !memcmp(h+12,"AS02",4)) return SG_FASTCONFORMER;
+    PackageIdentity id=package_identify(path);
+    if (id.status!=PKG_RECOGNIZED || (id.kind!=PKG_TRANSCRIPTION && id.kind!=PKG_SYNTHESIS))
+        return SG_UNKNOWN;
+    if (!strcmp(id.family,"AS01") || !strcmp(id.family,"AS02")) return SG_FASTCONFORMER;
     for (size_t i=0;i<sizeof specs/sizeof specs[0];i++)
-        if (!memcmp(h+12,specs[i].tag,4)) return specs[i].family;
+        if (!strcmp(id.family,specs[i].tag)) return specs[i].family;
     return SG_UNKNOWN;
 }
 
@@ -197,9 +195,11 @@ int sg_stop(SpeechGraph *g) {
 
 int sg_project(SpeechGraph *g,const float *x,float *y,int rows,int in,int out,const float *w,const float *bias) {
     if (sg_stop(g)) return -1;
-    if (!x || !y || !w || rows<=0 || in<=0 || out<=0 || (uint64_t)rows*out>INT_MAX ||
-        (uint64_t)rows*in>INT_MAX || (uint64_t)in*out>INT_MAX)
+    size_t weight_bytes,output_bytes;
+    if (!x || !y || !w || projection_f32_bytes(rows,in,out,&weight_bytes,&output_bytes)!=PROJECTION_OK ||
+        (uint64_t)rows*out>INT_MAX || (uint64_t)rows*in>INT_MAX || (uint64_t)in*out>INT_MAX)
         return sg_fail(g,"invalid speech projection");
+    (void)weight_bytes; (void)output_bytes;
     V5Tensor weight={.data=w};
     Projection p={&weight,x,y,rows,in,out};
     int status=1;

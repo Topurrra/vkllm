@@ -11,6 +11,7 @@
 #include "env.h"
 #include "gpu_shaders.h"
 #include "ink.h"
+#include "tensor_projection.h"
 #define VK_NO_PROTOTYPES
 #include "vulkan/vulkan_core.h"
 #include <math.h>
@@ -4392,9 +4393,12 @@ int gpu_nl_head_setup(Gpu *g, int rows, int cols, gpu_nl_head_rows_fn fill, void
         limits->maxComputeWorkGroupInvocations < 128 || limits->maxComputeSharedMemorySize < 8192) {
         return op_error(err, errn, GPU_PROBE_UNSUPPORTED, "GPU limits do not support native output projection");
     }
+    size_t weights_size, output_size;
+    if (projection_f32_bytes(rows, 1, cols, &weights_size, &output_size)!=PROJECTION_OK)
+        return op_error(err, errn, GPU_PROBE_ARGUMENT, "invalid native output projection byte size");
     const VkDeviceSize row_bytes = (VkDeviceSize)cols * sizeof(float);
-    const VkDeviceSize weights_bytes = (VkDeviceSize)rows * row_bytes;
-    const VkDeviceSize out_bytes = (VkDeviceSize)rows * sizeof(float);
+    const VkDeviceSize weights_bytes = (VkDeviceSize)weights_size;
+    const VkDeviceSize out_bytes = (VkDeviceSize)output_size;
     const VkDeviceSize io_bytes = ALIGN(row_bytes) + out_bytes;
     VkPhysicalDeviceMaintenance3Properties m3 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
     VkPhysicalDeviceProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &m3};

@@ -2,7 +2,7 @@
 
 **Experimental CPU models.** [Nemotron 3.5 Lightning 30B A3B NVFP4](docs/NEMOTRON_LIGHTNING.md) and [DiffusionGemma 26B A4B it](docs/DIFFUSIONGEMMA.md) use unified version 4 `.vklm` files and the standard `-m MODEL.vklm` workflow. Lightning supports chat and interactive history. DiffusionGemma accepts one user turn with a fixed block schedule. Legacy `.vktxt` packages remain readable with `--text-cpu`. Runtime validation is pending. Decision and Fast-dLLM are separate models.
 
-This file tracks every model family supported by **`vkllm`** and what features work on each. Update this table whenever a new model or backend capability is added.
+**Current source builds.** [Sabi-Noema LoopRes](docs/LOOPRES.md) has an opt-in raw CPU path. Older single-pass conversions lack its trained router. The [NVIDIA SoloSpec checker](docs/SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) validates one Lightning base, adapter and scorer bundle offline. Lightning generation still runs without SoloSpec. Use [package identification](docs/UNIVERSAL_ARCHITECTURE.md#package-identification) before planning.
 
 ---
 
@@ -35,6 +35,7 @@ This file tracks every model family supported by **`vkllm`** and what features w
 | Native v4 `.vklm` | Experimental CPU text | [Lightning](docs/NEMOTRON_LIGHTNING.md) chat with optional Vulkan output projection or [DiffusionGemma](docs/DIFFUSIONGEMMA.md) single turn. No SoloSpec. |
 | Native v5 `.vklm` (`FH01`, `FH02`) | Experimental portrait animation | [Lite and Pro](docs/FLASHHEAD.md). Put `--animate` first. Video has its own `--auto`, diagnostics and separate HTTP service. Outside text setup, chat and `--pull`. No general text-to-video support. |
 | Native v5 `.vklm` (`AS01`, `AS02`, `GA01`, `OV01`) | Experimental recognition or synthesis | `--transcribe` for [FastConformer](docs/ASR.md) and [GigaAM](docs/GIGAAM.md). `--synthesize` for [OmniVoice](docs/OMNIVOICE.md). [Service limits](docs/NATIVE_SERVICES.md). |
+| Native v6 `.vklm` (`LR01`) | Experimental raw CPU, owner parity pending | [Pinned Sabi-Noema-1.5](docs/LOOPRES.md) only. One literal prompt with `--loopres -m FILE --raw -p TEXT --gpu 0`. No Auto, profile, GPU, serving, cache reuse or speculation. |
 | Local Llama-3 and dense Qwen3 `.gguf` | Experimental raw CPU, owner parity pending | [Single-file v3 subset](docs/PHASE_B.md#w23--gguf), canonical Llama-3 or Qwen3 tokenizer, at least one Q4_0, Q8_0, Q4_K or Q6_K matrix. K blocks stay mapped. F16 expands to F32. No hybrid Qwen3.5, Qwen4, MoE, split files, chat, GPU, serving or drafts on this route. |
 | Inkling-2-Mini IQ4_NL `.gguf` | Conversion only | Existing `tools/convert.py --gguf`, not the direct reader. |
 | GGUF control vectors | Separate existing feature | The existing control-vector reader is not an executable-model loader. |

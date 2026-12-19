@@ -1,6 +1,7 @@
 /* Offline CPU-only planning. Inspect one candidate at a time, retain no
    pointers into its directory, tokenizer or mapping after the estimate. */
 #include "advisor.h"
+#include "package_identity.h"
 #include "model_meta.h"
 #include "text_pack.h"
 #include "text_plan.h"
@@ -66,18 +67,16 @@ static const char *text_family_name(int family) {
     return family==TP_LIGHTNING ? "Nemotron Lightning" :
            family==TP_DIFFUSION_GEMMA ? "DiffusionGemma" : "unknown native text family";
 }
-static void price_text(TextCandidate *c,int requested) {
-    int family=0,native=0;
-    int probe=tp_probe(c->path,&family,&native);
-    c->recognized=probe!=0;
-    c->native=native;
-    c->family=family;
-    if (probe<0) strcpy(c->reason,"malformed recognized text package");
-    else if (!probe) return;
-    else if (!native) strcpy(c->reason,"legacy text package, re-export to native .vklm for planning");
-    else if (family!=TP_LIGHTNING && family!=TP_DIFFUSION_GEMMA)
-        strcpy(c->reason,"unsupported native text family");
-    else if (text_plan_info(c->path,requested,&c->plan,c->reason,sizeof c->reason)==0)
+static void price_text(TextCandidate *c,int requested,PackageIdentity id,PackageDecision gate) {
+    c->recognized=id.status==PKG_RECOGNIZED && id.kind==PKG_TEXT;
+    c->native=!id.legacy;
+    c->family=id.text_family;
+    if (id.kind!=PKG_TEXT) return;
+    if (gate.disposition==PKG_DECISION_REJECT) {
+        snprintf(c->reason,sizeof c->reason,"%s",gate.route?gate.route:"unsupported package");
+        return;
+    }
+    if (text_plan_info(c->path,requested,&c->plan,c->reason,sizeof c->reason)==0)
         c->planned=1;
     else if (!c->reason[0]) strcpy(c->reason,"text memory plan unavailable");
 }
@@ -133,10 +132,14 @@ int advisor_cli(int argc,char **argv) {
     puts("Memory estimates only. Context ceilings do not establish trained context, quality or speed.");
     int ranked_n=0,has_text=0;
     for (int i=0;i<n;++i) {
-        price_text(&text_models[i],ctx);
+        PackageIdentity identity=package_identify(text_models[i].path);
+        PackageDecision gate=package_decide(identity,PKG_INTENT_ADVISE);
+        price_text(&text_models[i],ctx,identity,gate);
         if (text_models[i].recognized) { has_text=1; continue; }
         Candidate item={.path=text_models[i].path};
-        price(&item,threads,ctx,known,budget);
+        if (gate.disposition==PKG_DECISION_REJECT)
+            snprintf(item.reason,sizeof item.reason,"%s",gate.route);
+        else price(&item,threads,ctx,known,budget);
         int j=ranked_n++;
         while (j>0 && better(&item,&models[j-1],longest)) { models[j]=models[j-1]; --j; }
         models[j]=item;

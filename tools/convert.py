@@ -76,6 +76,10 @@ Use --hf-dir PATH for a pinned local snapshot. Lightning requires Hugging Face t
 """
 import argparse, concurrent.futures as cf, json, math, os, re, struct, sys, time
 import numpy as np
+if __package__:
+    from . import loopres
+else:
+    import loopres
 
 T_F32, T_Q8, T_Q4, T_I64, T_F16 = 0, 1, 2, 3, 4
 T_Q3, T_Q2A = 6, 7   # asymmetric 3 / 2-bit blocks (see src/kernels.h)
@@ -869,7 +873,7 @@ class Writer:
         self.f.seek(self.engram_off + row0 * rb)
         self.f.write(data)
 
-    def finish(self, vals, lt, eps, theta, tok, magic=b"VKLLM001"):
+    def finish(self, vals, lt, eps, theta, tok, magic=b"VKLLM001", required_graph=None):
         self.end = (self.end + 63) // 64 * 64
         tok_off = self.end
         self.f.seek(tok_off); self.f.write(tok)
@@ -881,6 +885,10 @@ class Writer:
         cfg = vals + [0] * (CFG_N - len(vals))
         hdr = struct.pack(HEADER_FMT, magic, VERSION, len(self.dir), dir_off, tok_off, len(tok), *cfg, eps, theta,
                           bytes(lt + [0] * (256 - len(lt))))
+        if required_graph is not None:
+            hdr = required_graph(hdr)
+            if len(hdr) > ENGRAM_ALIGN:
+                raise ValueError("required graph header exceeds reserved space")
         self.f.seek(0); self.f.write(hdr)
         self.f.close()
 
@@ -1281,7 +1289,7 @@ class Converter:
             if raw != "__metadata__":
                 self.handle(path, base, raw, info)
 
-    def finish(self):
+    def finish(self, required_graph=None):
         if self.pending:
             sys.exit("error: incomplete expert tensors: %s" % list(self.pending))
         if self.lora:
@@ -1319,7 +1327,7 @@ class Converter:
         if self.rope is not None:   # scaled RoPE: the table itself (+ the attention-score multiplier as its last value)
             tab = np.concatenate([self.rope[0], np.array([self.rope[1]], np.float32)]).astype(np.float32)
             self.w.add("rope.inv_freq", T_F32, tab.shape, tab.tobytes())
-        self.w.finish(self.vals, self.lt, self.eps, self.theta, self.tok)
+        self.w.finish(self.vals, self.lt, self.eps, self.theta, self.tok, required_graph=required_graph)
 
 
 # ----------------------------------------------------------------------------- --mtp-from
@@ -1812,6 +1820,37 @@ def convert_inkling2(args):
     print("done: %s (%.1f GB) in %.0f min" % (args.out, os.path.getsize(args.out) / 1e9, (time.time() - t0) / 60))
 
 
+def convert_loopres(args):
+    """Use the ordinary quantizer and directory, keeping the required graph attached."""
+    import copy
+    import tempfile
+    from pathlib import Path
+
+    cfg, tok, template, metadata, router, source = loopres.prepare(args, get_retry)
+    out = Path(args.out).absolute()
+    # Publish only a complete new file, never a temporary single-pass model.
+    with tempfile.TemporaryDirectory(dir=str(out.parent), prefix=".vkllm-lr-") as tmp:
+        stage = Path(tmp) / "graph.vklm"
+        opts = copy.copy(args)
+        opts.out, opts.no_mtp, opts.no_vision = str(stage), True, True
+        conv = Converter(opts, cfg, tok)
+        try:
+            conv.vals[49] = set_chat(conv, cfg, template)
+            path, offset, header = router
+            for name in sorted(header):
+                tensor = load_tensor(path, offset, header[name])
+                conv.w.add(name, T_F32, tensor.shape, tensor.astype("<f4", copy=False).tobytes())
+            for src in source:
+                conv.process_file(src)
+                if args.download and not args.keep:
+                    remove_file(src)
+            conv.finish(required_graph=lambda h: loopres.encode_header(h, metadata))
+        finally:
+            conv.w.f.close()
+        os.link(stage, out)
+    print(f"Wrote {out} (LR01, {metadata['schedule']['visits']} visits, experimental --loopres raw CPU only)")
+
+
 def main():
     if any(a == "--flashhead-dir" or a.startswith("--flashhead-dir=") for a in sys.argv[1:]):
         if __package__:
@@ -1823,6 +1862,8 @@ def main():
     ap.add_argument("out", help="output .vklm model, or .vktxt legacy text package")
     ap.add_argument("--flashhead-dir", metavar="DIR", help="pack FlashHead Lite or Pro + Wav2Vec2 and the matching VAE (optional --fh-variant pro, --fh-f16)")
     ap.add_argument("--hf-dir", help="folder with config.json and *.safetensors")
+    ap.add_argument("--loopres", action="store_true",
+                    help="package a pinned LoopRes graph as text-only .vklm v6 (manual --loopres raw CPU)")
     ap.add_argument("--gguf", metavar="FILE", help="a llama.cpp GGUF file (Inkling-2-Mini); a -00001-of-000NN.gguf shard set is discovered automatically; see the top of this file")
     ap.add_argument("--download", metavar="REPO", help="download from Hugging Face, e.g. Qwen/Qwen4-35B-A3B")
     ap.add_argument("--tmp-dir", default="hf_download_tmp", help="where shards are downloaded (with --download)")
@@ -1846,6 +1887,11 @@ def main():
     ap.add_argument("--solospec-adapter", metavar="DIR", help="write a SoloSpec draft sidecar (<out>.solospec) from this PEFT adapter directory")
     ap.add_argument("--solospec-q8", action="store_true", help="store the sidecar A / B matrices as q8 rows instead of fp16")
     args = ap.parse_args()
+    if loopres.requested(args):
+        try:
+            return convert_loopres(args)
+        except (ValueError, OSError, ImportError) as exc:
+            ap.error(str(exc))
     if args.download or args.hf_dir:
         if __package__:
             from .text_pack import maybe_convert

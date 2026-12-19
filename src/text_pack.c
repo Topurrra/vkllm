@@ -1,6 +1,8 @@
 /* VKTXT001. File offsets are little endian, payloads retain source dtypes.
    Both the directory CRC and the tokenizer CRC are always checked. */
 #include "text_pack.h"
+#include "model_hash.h"
+#include "package_identity.h"
 #include "platform.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +21,20 @@ static uint32_t u32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24;
 }
 static uint64_t u64(const uint8_t *p) { return u32(p) | ((uint64_t)u32(p+4)<<32); }
+
+static int stop_pack_hash(void *unused)
+{
+    (void)unused;
+    return ctrlc_pressed();
+}
+
+int tp_matches_sha256(const TextPack *p, uint64_t bytes, const uint8_t digest[32])
+{
+    uint8_t actual[32];
+    return p && digest && p->map.size == bytes &&
+           !model_sha256(&p->map, actual, stop_pack_hash, NULL) &&
+           memcmp(actual, digest, sizeof(actual)) == 0;
+}
 
 static int match_crc(const uint8_t *p,uint64_t n,uint32_t want) {
     uint32_t crc=UINT32_MAX, table[256];
@@ -52,27 +68,11 @@ void tp_close(TextPack *p) {
 }
 
 int tp_probe(const char *path,int *family_out,int *native_out) {
-    FILE *f;
-    uint8_t h[16];
-    if (family_out) *family_out=0;
-    if (native_out) *native_out=0;
-    if (!path || !(f=fopen_utf8(path,"rb"))) return 0;
-    size_t n=fread(h,1,sizeof h,f);
-    fclose(f);
-    int legacy=n>=8 && !memcmp(h,"VKTXT001",8);
-    int native=n>=8 && !memcmp(h,"VKLLM001",8);
-    if (!legacy && !native) return 0;
-    if (n<12) return -1;
-    uint32_t version=u32(h+8);
-    /* Existing native VKLLM versions are for the model loader. */
-    if (native && version!=TP_NATIVE_VERSION) return 0;
-    if (legacy && version!=1) return 0;
-    if (n<16) return -1;
-    int family=(int)u32(h+12);
-    if (family!=TP_LIGHTNING && family!=TP_DIFFUSION_GEMMA) return -1;
-    if (family_out) *family_out=family;
-    if (native_out) *native_out=native;
-    return 1;
+    PackageIdentity id=package_identify(path);
+    if (family_out) *family_out=id.text_family;
+    if (native_out) *native_out=id.status==PKG_RECOGNIZED && id.kind==PKG_TEXT && !id.legacy;
+    if (id.kind!=PKG_TEXT) return 0;
+    return id.status==PKG_RECOGNIZED ? 1 : -1;
 }
 
 TextPack *tp_open(const char *path,int verify,char *err,size_t cap) {

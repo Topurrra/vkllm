@@ -1,5 +1,6 @@
 /* One-command model download (--pull). See pull.h. */
 #include "pull.h"
+#include "package_identity.h"
 #include "platform.h"
 #include "cJSON.h"
 #include <ctype.h>
@@ -294,8 +295,16 @@ static PullModelInspection inspect_model(const PullFile *f,const char *path,Mode
             if (model_meta_info(m)->file_bytes!=f->local_size) {
                 r.state=PULL_META_SIZE_MISMATCH; strcpy(r.detail,"file size changed during inspection");
             } else {
-                r.state=PULL_META_VALID; strcpy(r.detail,"valid model directory");
-                if (view) { *view=m; m=NULL; }
+                const VkllmHeader *header=model_meta_header(m);
+                PackageIdentity id=header?package_header(header,sizeof *header):(PackageIdentity){0};
+                PackageDecision gate=package_decide(id,PKG_INTENT_PULL);
+                if (gate.disposition!=PKG_DECISION_ALLOW || !(gate.allowed_modes&PKG_MODE_PULL)) {
+                    r.state=PULL_META_UNSUPPORTED;
+                    snprintf(r.detail,sizeof r.detail,"%s",gate.route?gate.route:"only validated classic packages can be pulled");
+                } else {
+                    r.state=PULL_META_VALID; strcpy(r.detail,"valid model directory");
+                    if (view) { *view=m; m=NULL; }
+                }
             }
             break;
         case MODEL_META_ABSENT: r.state=PULL_META_MISSING; break;

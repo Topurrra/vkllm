@@ -4,7 +4,10 @@ Both variants use the existing v5 package directory. Lite is FH01; Pro is
 FH02 because its Wan DiT/VAE tensor contract differs from the LTX one.
 """
 import argparse
-import hashlib
+if __package__:
+    from .checkpoint_io import verify_stream as _verify_source
+else:
+    from checkpoint_io import verify_stream as _verify_source
 import io
 import json
 import math
@@ -54,17 +57,6 @@ BLOCK = 8 << 20
 MAX_TENSOR_NAME = 96
 MAX_PTH_METADATA = 1 << 20
 STORAGE_RE = re.compile(r"[0-9]+\Z")
-
-
-def _verify_source(src, namespace, size, digest):
-    if os.fstat(src.fileno()).st_size != size:
-        raise ValueError(f"{namespace}: wrong file size")
-    sha = hashlib.sha256()
-    while data := src.read(BLOCK):
-        sha.update(data)
-    if sha.hexdigest() != digest:
-        raise ValueError(f"{namespace}: checkpoint SHA-256 mismatch")
-    src.seek(0)
 
 
 def _entry(namespace, key, dims, half):

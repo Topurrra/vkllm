@@ -134,6 +134,7 @@ typedef struct Solospec Solospec;
 
 struct Model {
     int c[C_COUNT];
+    struct LoopRes *loopres;          /* graph scratch only; state lives in layers[visit] */
     struct Solospec *ss; int ss_on;   /* the adapter delta is applied while ss_on (the draft pass only) */
     float eps, theta;
     MappedFile mf;

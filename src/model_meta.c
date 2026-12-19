@@ -7,6 +7,7 @@
 #endif
 #endif
 #include "model_meta.h"
+#include "package_identity.h"
 #include "platform.h"
 #include <errno.h>
 #include <limits.h>
@@ -150,13 +151,13 @@ ModelMetaStatus model_meta_open(const char *path, ModelMeta **out, char *err, si
     /* Disable read-ahead: don't pull in weights next to either metadata range. */
     if (setvbuf(f, NULL, _IONBF, 0) || !same_file_size(f, &extent) || fseek64(f, 0, SEEK_SET))
         FAIL(MODEL_META_IO, "cannot determine model file extent");
-    if (fread(h.magic, 1, sizeof h.magic, f) != sizeof h.magic)
-        FAIL(ferror(f) ? MODEL_META_IO : MODEL_META_MALFORMED, "short model signature");
-    if (!memcmp(h.magic, "VKTXT001", 8))
-        FAIL(MODEL_META_UNSUPPORTED, "legacy text model: use vkllm -m FILE for text generation");
-    if (memcmp(h.magic, VKLLM_MAGIC, 8) && memcmp(h.magic, Q4PC_MAGIC, 8))
-        FAIL(MODEL_META_UNSUPPORTED, "unrecognized model signature");
-    if (fread((char *)&h + 8, 1, sizeof h - 8, f) != sizeof h - 8)
+    size_t prefix=fread(&h,1,PACKAGE_PREFIX,f);
+    if (ferror(f)) FAIL(MODEL_META_IO, "cannot read model identity");
+    PackageIdentity id=package_header(&h,prefix);
+    if (id.status==PKG_INVALID) FAIL(MODEL_META_MALFORMED,id.hint);
+    if (id.status!=PKG_RECOGNIZED || id.kind!=PKG_CLASSIC)
+        FAIL(MODEL_META_UNSUPPORTED,id.hint);
+    if (fread((char *)&h + prefix, 1, sizeof h - prefix, f) != sizeof h - prefix)
         FAIL(ferror(f) ? MODEL_META_IO : MODEL_META_MALFORMED, "short model header");
     if (h.version < 1 || h.version > VKLLM_VERSION) FAIL(MODEL_META_UNSUPPORTED, "unsupported model version");
     if (!h.n_tensors) FAIL(MODEL_META_MALFORMED, "empty tensor directory");
@@ -673,11 +674,7 @@ done:
 #undef GG_FAIL
 }
 int model_path_has_gguf_magic(const char *path) {
-    uint8_t b[4];
-    FILE *f=path && *path ? fopen_utf8(path,"rb"):NULL;
-    if (!f) return 0;
-    int match=fread(b,1,4,f)==4 && !memcmp(b,"GGUF",4);
-    fclose(f);return match;
+    return package_identify(path).kind==PKG_GGUF;
 }
 ModelMetaStatus model_meta_open_local(const char *path, ModelMeta **out, char *err, size_t errcap) {
     if (out && model_path_has_gguf_magic(path)) return gg_meta_open(path,out,err,errcap);

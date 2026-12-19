@@ -37,6 +37,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import convert as C  # noqa: E402
+from package_identity import identify, require_operation
 
 QNAMES = {"q4": C.T_Q4, "q8": C.T_Q8, "q3": C.T_Q3, "q2": C.T_Q2A, "kf4": C.T_KF4}
 EXPERT_CHOICES = list(QNAMES) + ["iq2_mix"]
@@ -624,6 +625,10 @@ def main():
     ap.add_argument("--lora-alpha", type=float, help="lora_alpha (default: adapter_config.json next to the adapter, else its metadata, else r)")
     ap.add_argument("--lora-allow-unmatched", action="store_true", help="only warn about adapter modules that match no tensor")
     args = ap.parse_args()
+    try:
+        require_operation(identify(args.src), "requant")
+    except ValueError as e:
+        ap.error(str(e))
     other_writes = (args.dense or args.experts or args.imatrix or args.engram or args.columns or args.lora
                     or args.lora_alpha is not None or args.lora_allow_unmatched)
     if args.dense_pilot:

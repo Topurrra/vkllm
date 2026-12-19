@@ -183,6 +183,10 @@ static int fh_op_cancel(void *ctx) { return fh_cancelled((FH *)ctx); }
 
 static int multiply(FH *f, Projection m, const float *b, int immutable) {
     if (fh_cancelled(f)) return fh_fail(f,"render interrupted");
+    size_t weight_bytes,output_bytes;
+    if (!m.w || !m.x || !m.y || projection_f32_bytes(m.rows,m.in,m.out,&weight_bytes,&output_bytes)!=PROJECTION_OK)
+        return fh_fail(f,"invalid or overflowing projection shape");
+    (void)weight_bytes; (void)output_bytes;
     int done=0;
     if (f->gpu && !(m.in%4) && (uint64_t)m.rows*m.out*m.in >= 262144) {
         char err[200]={0};

@@ -1,5 +1,7 @@
 # Nemotron 3.5 Lightning
 
+Current source builds support [offline SoloSpec validation](SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) with `--solospec-check BASE.vklm DIR`. It reads the original adapter directory and hashes the full converted base. The CPU draft and recovery implementation is internal. Leave `solospec` empty for normal Lightning generation until the trained tree scorer, traversal and parity checks are complete.
+
 Use ordinary `.vklm` commands. Omit `-p` for interactive chat. Set a system prompt with `-s TEXT`. The standard Lightning sampler supports temperature, top-k, top-p, presence penalty and seed. Use `--temp 0 --presence-penalty 0` for greedy comparisons.
 
 ```powershell

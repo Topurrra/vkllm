@@ -63,6 +63,7 @@
 /* ================================================================ settings */
 typedef struct {
     char model[1024], system[4096], effort[16], prompt_file[1024], tools[1024], tool_approval[16], tool_log[1024], draft_model[1024], solospec[1024];
+    char models_dir[1024];
     char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16], kv_ssd[1024];
     int threads, context, batch, max_tokens, top_k, preload, repack, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache, latency_history, sustained_policy, grammar_head, shared_prefix_pages, server_queue;
@@ -82,6 +83,7 @@ typedef struct { const char *name; int type; size_t off, size; const char *help;
 #define S_DBL(f) T_DBL, offsetof(Settings, f), 0
 static const Opt OPTS[] = {
     {"model", S_STR(model), "model file made by tools/convert.py"},
+    {"models_dir", S_STR(models_dir), "local model library (search subfolders by unique filename)"},
     {"system", S_STR(system), "system prompt (instructions for the assistant)"},
     {"effort", S_STR(effort), "thinking: auto (the model's default), off, on; Qwen4 also low, high, xhigh"},
     {"max_tokens", S_INT(max_tokens), "maximum tokens per answer"},
@@ -299,6 +301,86 @@ static int load_config(Settings *s, const char *path) {
 }
 static int file_exists(const char *p) { FILE *f = fopen_utf8(p, "rb"); if (f) fclose(f); return f != NULL; }
 
+static int absolute_file(const char *s) {
+    return *s=='/' || *s=='\\' || (*s && s[1]==':');
+}
+
+/* Relative INI values are based at the file that owns the assignment. */
+static int relative_to(char *value,size_t cap,const char *ini) {
+    if (!*value || absolute_file(value) || !ini) return 0;
+    const char *slash=strrchr(ini,'/'), *back=strrchr(ini,'\\');
+    if (back && (!slash || back>slash)) slash=back;
+    if (!slash) return 0;
+    size_t prefix=(size_t)(slash-ini)+1, n=strlen(value);
+    if (prefix+n>=cap) return -1;
+    memmove(value+prefix,value,n+1);
+    memcpy(value,ini,prefix);
+    return 0;
+}
+
+/* A one-key locator lets portable installations share a library even with
+   --config empty.ini. Never import unrelated options from this file. */
+static int library_default(char *root,size_t cap) {
+    const char *env=getenv("VKLLM_MODELS_DIR");
+    *root=0;
+    if (env) {
+        if (strlen(env)>=cap) return -1;
+        strcpy(root,env);
+        return 0;
+    }
+    char dir[1024],path[1100],line[4096];
+    exe_dir(dir,sizeof dir);
+    if (!dir[0]) return 0;
+    snprintf(path,sizeof path,"%svkllm-models.ini",dir);
+    FILE *f=fopen_utf8(path,"rb");
+    if (!f) return errno==ENOENT ? 0 : -1;
+    int bad=0,first=1;
+    while (fgets(line,sizeof line,f)) {
+        if (!strchr(line,'\n') && !feof(f)) { bad=1; break; }
+        int k; char *v;
+        int r=ini_parse(first ? ini_bom(line) : line,&k,&v);
+        first=0;
+        if (!r) continue;
+        if (r<0 || k!=find_opt("models_dir") || strlen(v)>=cap) { bad=1; break; }
+        strcpy(root,v);
+    }
+    if (ferror(f)) bad=1;
+    if (fclose(f)) bad=1;
+    return bad ? -1 : relative_to(root,cap,path);
+}
+
+int library_file(const char *root,const char **file,char *buf,size_t cap) {
+    if (!*file || !**file || absolute_file(*file) || file_exists(*file)) return 0;
+    char fallback[1024];
+    if (!root) {
+        if (library_default(fallback,sizeof fallback)) {
+            fputs("Cannot read models_dir from VKLLM_MODELS_DIR or vkllm-models.ini\n",stderr);
+            return -1;
+        }
+        root=fallback;
+    }
+    if (!*root) return 0;
+    if (strlen(*file)>=cap) return -1;
+    strcpy(buf,*file);
+    int rc=setup_resolve(root,buf,cap);
+    if (rc<0) return -1;
+    if (!rc) *file=buf;
+    return 0;
+}
+
+static int resolve_setting(const char *root,const char *cfg,char *value,size_t cap) {
+    if (!*value || absolute_file(value) || file_exists(value)) return 0;
+    char alt[1024];
+    if (cfg && *cfg && strlen(value)<sizeof alt) {
+        strcpy(alt,value);
+        if (!relative_to(alt,sizeof alt,cfg) && strlen(alt)<cap && file_exists(alt)) {
+            strcpy(value,alt);
+            return 0;
+        }
+    }
+    return setup_resolve(root,value,cap)<0 ? -1 : 0;
+}
+
 static void usage(void) {
     fprintf(stderr,
         "vkllm - Qwen4 / Qwen3.5 / Qwen3.6 / MiniCPM5 inference engine for Windows PCs (x86-64 and ARM64)\n\n"
@@ -307,7 +389,9 @@ static void usage(void) {
         "overridden here. Every setting in the file also works as --name value (e.g. --top-k 40).\n\n"
         "  --setup         select a local model and generate its device-specific .ini profile\n"
         "                  use --setup -m FILE to skip selection, --dry-run to preview\n"
-        "  --text-cpu      legacy manual command (first option, no INI). Use -m for native models\n"
+        "  --list-models   list local model files without loading them or probing devices\n"
+        "  --models-dir DIR  search this directory and subfolders for models and drafts\n"
+        "  --text-cpu      legacy manual command (first option, no generation INI). Use -m for native models\n"
         "  --config FILE   use this config file\n"
         "  -m FILE         model file (setting: model)\n"
         "  -p TEXT         ask one question and exit (otherwise: interactive chat)\n"
@@ -4742,7 +4826,8 @@ static void reset_model_defaults(Settings *s,int setup) {
     Settings d; defaults(&d);
     for (int k=0;k<N_OPTS;++k) {
         const Opt *o=OPTS+k;
-        if (g_set[k]==AUTO_SRC_CLI || o->off==offsetof(Settings,model)) continue;
+        if (g_set[k]==AUTO_SRC_CLI || o->off==offsetof(Settings,model) ||
+            o->off==offsetof(Settings,models_dir)) continue;
         if (!setup && (!strcmp(o->name,"system") || !strcmp(o->name,"quiet") ||
             !strcmp(o->name,"profile") || !strcmp(o->name,"server_queue") ||
             !strcmp(o->name,"tools") || !strncmp(o->name,"tool_",5) ||
@@ -4756,15 +4841,7 @@ static void reset_model_defaults(Settings *s,int setup) {
 static int local_family(Settings *s,const char *cfg_path,PackageIntent intent,int loopres,
                         int *family,int *profile_ok,PackageDecision *route) {
     if (!*s->model) return 0;
-    if (*cfg_path && !file_exists(s->model) && s->model[0]!='/' && s->model[0]!='\\' && s->model[1]!=':') {
-        const char *slash=strrchr(cfg_path,'/'), *bs=strrchr(cfg_path,'\\');
-        if (bs && (!slash || bs>slash)) slash=bs;
-        if (slash) {
-            char path[sizeof s->model];
-            int n=snprintf(path,sizeof path,"%.*s%s",(int)(slash-cfg_path+1),cfg_path,s->model);
-            if (n>0 && (size_t)n<sizeof path && file_exists(path)) strcpy(s->model,path);
-        }
-    }
+    if (resolve_setting(s->models_dir,cfg_path,s->model,sizeof s->model)) return -1;
     PackageIdentity id=package_identify(s->model);
     /* A missing local file may still be resolved by existing locator logic.
        Never send a known non-text graph down the text planner or probe a
@@ -4895,7 +4972,7 @@ static int write_ini_impl(const char *path,const AutoPlan *plan,const Settings *
     }
     for(int k=0;k<N_OPTS;++k) {
         const AutoItem *it=items[k];
-        int setup_pin=stamp && g_set[k]==AUTO_SRC_CLI && k!=mk;
+        int setup_pin=stamp && g_set[k]==AUTO_SRC_CLI && k!=mk && k!=find_opt("models_dir");
         if(!it && !setup_pin && (k!=mk || !effective->model[0])) continue;
         char want[1160],prior[1160],line[1300];
         if(format_opt(effective,k,want,sizeof want)) goto done;
@@ -6467,7 +6544,7 @@ static int native_pinned(const char *key) {
    Resolve defaults before loader_options, so generation sees the same policy. */
 static int manual_raw_settings(Settings *s) {
     static const char *const accepted[]={
-        "model","threads","context","batch","max_tokens","temperature","seed",
+        "model","models_dir","threads","context","batch","max_tokens","temperature","seed",
         "gpu_layers","quiet","top_k","top_p","presence_penalty"
     };
     reset_model_defaults(s,1);
@@ -6704,6 +6781,7 @@ int main(int argc, char **argv) {
     int tune=0,use_tuning=0,explicit_auto=0;
     TuneUse tuning={0};
     ForecastCLI forecast={.prompt_tokens=-1,.cached_tokens=-1};
+    int list_models=0;
     int auto_explain = 0, auto_flag = 0, auto_write = 0, auto_dry = 0, pull_only = 0, pull_dry = 0; const char *auto_write_path = NULL, *pull_spec = NULL, *pull_dir = NULL;
 
     /* the config file is read first, so find --config before anything else */
@@ -6762,6 +6840,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--host")) { serve = 1; snprintf(serve_host, sizeof serve_host, "%s", NEXT); }
         else if (!strcmp(a, "--auto")) explicit_auto = auto_flag = 1;
         else if (!strcmp(a, "--setup")) model_cfg_file.setup=1;
+        else if (!strcmp(a, "--list-models")) list_models=1;
         else if (!strcmp(a, "--auto-dflash-pilot")) s.auto_df_pilot=auto_flag=1;
         else if (!strcmp(a, "--auto-draft")) {
             const char *kind=NEXT;
@@ -6838,6 +6917,26 @@ int main(int argc, char **argv) {
 #undef SETS
 #undef SET_AT
 #undef NEXT
+    int library_key=find_opt("models_dir");
+    if (g_set[library_key]!=AUTO_SRC_CLI && (*s.model || model_cfg_file.setup || list_models || show_cfg ||
+                                             *s.draft_model || *s.solospec)) {
+        int err=opt_is_set(library_key) ?
+            relative_to(s.models_dir,sizeof s.models_dir,cfg_path) :
+            library_default(s.models_dir,sizeof s.models_dir);
+        if (err) {
+            fputs("Invalid models_dir, VKLLM_MODELS_DIR or vkllm-models.ini\n",stderr);
+            return 1;
+        }
+    }
+    if (list_models) {
+        if (pull_spec || model_cfg_file.setup || auto_write || serve || prompt || list_gpus ||
+            gpu_check || calibrate || reset_history || loopres || tune) {
+            fputs("Use --list-models with optional --config FILE or --models-dir DIR\n",stderr);
+            return 1;
+        }
+        console_init();
+        return setup_select(NULL,0,s.models_dir)!=0;
+    }
     if (loopres) {
         if (!raw || !prompt || !*prompt || prompt_file || cfg_arg || model_cfg_file.setup ||
             auto_flag || auto_write || pull_only || pull_dry || pull_spec || pull_dir || serve || show_cfg ||
@@ -6867,7 +6966,7 @@ int main(int argc, char **argv) {
         if (g_set[find_opt("model")]!=AUTO_SRC_CLI) {
             console_init();
             if (!setup_terminal()) { fputs("setup needs a terminal or -m FILE\n",stderr); return 1; }
-            int pick=setup_select(s.model,sizeof s.model);
+            int pick=setup_select(s.model,sizeof s.model,s.models_dir);
             if (pick) return pick<0 ? 1 : 0;
             g_set[find_opt("model")]=AUTO_SRC_CLI;
         }
@@ -6876,6 +6975,8 @@ int main(int argc, char **argv) {
         auto_flag=1; auto_write=!auto_dry;
     }
     char original_locator[sizeof s.model]; strcpy(original_locator,s.model);
+    if (*s.models_dir && gpu_check && !pull_spec &&
+        resolve_setting(s.models_dir,cfg_path,s.model,sizeof s.model)) return 1;
     int text_family=0;
     PackageDecision local_route={0};
     int local_model=!pull_spec && !list_gpus && !gpu_check && !bench_ram && !reset_history && !calibrate && *s.model;
@@ -6898,6 +6999,9 @@ int main(int argc, char **argv) {
             auto_flag=1;
         }
     }
+    if (*s.models_dir && !list_gpus && !bench_ram && !reset_history && !calibrate &&
+        (resolve_setting(s.models_dir,cfg_path,s.draft_model,sizeof s.draft_model) ||
+         resolve_setting(s.models_dir,cfg_path,s.solospec,sizeof s.solospec))) return 1;
     const int auto_df_requested = s.auto_df_pilot || s.auto_draft;
     if (auto_df_requested && (!s.model[0] ||
         (s.auto_df_pilot && (s.auto_draft || !s.draft_model[0] || !opt_is_set(find_opt("draft_model")))) ||

@@ -34,6 +34,7 @@ hf_download_tmp/
 __pycache__/
 # your own settings (copy vkllm-example.ini to vkllm.ini; an old qwen4pc.ini still works)
 /vkllm.ini
+/vkllm-models.ini
 /qwen4pc.ini
 # benchmark / test scratch space
 /bench/*

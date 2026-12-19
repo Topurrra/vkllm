@@ -14,7 +14,7 @@ On a build from this checkout, run `vkllm --identify FILE` to see the package ve
 
 This checkout also includes experimental [LoopRes raw CPU inference](docs/LOOPRES.md) for a freshly converted v6 LR01 package. Use the [native Lightning SoloSpec checker](docs/SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) to validate a matched adapter directory offline. Lightning generation still uses the base model alone. These changes are newer than v1.9.0-rc.1.
 
-For supported text and decision models, run `vkllm --setup` in your models folder or `vkllm --setup -m model.vklm` to generate a profile for this computer. Run `vkllm -m model.vklm` to use its matching profile. See [profile settings](docs/SETTINGS.md#per-model-setup). Portrait animation uses the separate command below.
+Keep models anywhere. Set `models_dir = D:\Models` in `vkllm.ini` or use `vkllm --list-models --models-dir D:\Models` for a one-time listing. A configured [model library](docs/SETTINGS.md#local-model-library) includes subfolders. Use `vkllm --setup` to choose a supported model and create a device profile, then `vkllm -m model.vklm` to chat. Portrait animation uses the separate command below.
 
 ## What's new in v1.9.0-rc.1
 

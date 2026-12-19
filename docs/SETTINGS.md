@@ -1,5 +1,26 @@
 # vkllm settings reference
 
+## Local model library
+
+To share a library across configurations, put a UTF-8 file named `vkllm-models.ini` beside the executable. It accepts one setting.
+
+```ini
+models_dir = D:\Models
+```
+
+Use any directory, including a path with spaces. On Linux, for example, use `models_dir = /mnt/models`. You can also set this key in the regular INI. From highest to lowest priority, the search root comes from `--models-dir DIR`, the active text INI, `VKLLM_MODELS_DIR`, then the executable's library file. An explicit empty value disables library lookup. Relative INI roots use the directory containing that INI. CLI and environment roots use the working directory. The optional library file still applies with `--config`. Without a root, setup and listing use the current directory only.
+
+```powershell
+.\vkllm.exe --list-models
+.\vkllm.exe --setup -m family\model.vklm --dry-run
+.\vkllm.exe -m model.vklm --auto
+.\vkllm.exe --models-dir "E:\Shared Models" -m family\model.vklm
+```
+
+An absolute filename is used as supplied. An existing relative file in the working directory takes precedence, followed by a file beside the active config. Otherwise a bare filename must be unique across the library. Specify a path relative to the library root to disambiguate, or an absolute path to bypass search. Parent traversal is rejected during library search. Discovery skips links and junctions inside the tree and fails on incomplete scans, including paths deeper than 64 subdirectories. Keep unrelated folders outside the library. Model names are matched as filenames, without aliases or automatic downloads.
+
+The same search works for text model, draft and SoloSpec file settings. `--recommend`, `--text-cpu` and native animation, transcription and synthesis accept `--models-dir` after the mode, or use the environment or library file. These dedicated modes ignore the text INI. Use explicit paths with `--identify`, `--solospec-check`, external speech libraries and converter tools. The download destination for `--pull` is independent.
+
 ## Per-model setup
 
 ```powershell
@@ -10,7 +31,7 @@
 .\vkllm.exe -m lightning.vklm --show-config
 ```
 
-The menu lists up to 256 local `.vklm`, `.q4pc` and `.gguf` files in the current folder. The menu filters by suffix. Each route still checks the file and supported modes. A v5 FlashHead package needs [portrait animation](#portrait-animation) instead of a text profile. Enter a number, provide a path or cancel with 0. Scripts and harnesses can supply `-m FILE` directly. Setup exits after saving. Use `--dry-run` for an offline preview. It neither writes nor probes the GPU. Live setup can check a GPU for supported models. GGUF still needs `--raw -p "Hello"` for inference.
+The menu and `--list-models` list local `.vklm`, `.q4pc` and `.gguf` files by suffix. Each route still checks the file and supported modes. A v5 FlashHead package needs [portrait animation](#portrait-animation) instead of a text profile. Enter a number, provide a path or cancel with 0. Scripts and harnesses can supply `-m FILE` directly. Setup exits after saving. Use `--dry-run` for an offline preview. It neither writes nor probes the GPU. Live setup can check a GPU for supported models. GGUF still needs `--raw -p "Hello"` for inference.
 
 The generated file sits beside the resolved model, for example `lightning.vklm.ini`. It records an identity check for the file, CPU, RAM and available display inventory. The check uses file metadata and the first 4 KiB. It detects likely changes and provides no authentication. A stale profile is skipped. Repeat setup to refresh it. Unrelated existing files are protected. Keep a separate copy before changing devices if you want both profiles.
 
@@ -64,7 +85,8 @@ Contents: [Model and answers](#model-and-answers) | [Key/value cache](#keyvalue-
 
 | setting | default | what it does |
 |---|---|---|
-| `model` | empty | The `.vklm` file made by `tools/convert.py`. Smaller models load faster and need less memory (see FULL_GUIDE, "Which model?"). Or pass `-m FILE`. |
+| `model` | empty | Path to a model file. An absolute path on another drive works, e.g. `model = H:\Models\qwen4-35b-heretic-fable5-q4.vklm`. Use single backslashes and no quotes in the INI. Override with `-m FILE`. |
+| `models_dir` | empty | Optional recursive [local model library](#local-model-library). Override with `--models-dir DIR`. List candidates with `--list-models`. |
 | `loop_guard` | `on` | While the model thinks: when its reasoning falls into a short repetitive loop (the same n-gram repeated many times in a row - a token cycle of 1 word repeated 8 times, or 2-8 words repeated 4 times), end the thinking and force the answer instead of repeating to the length limit. `off` disables it. Works wherever the chat format has a separate thinking block (Qwen3.5/Qwen4, the MiniCPM5 / Llama ` thinking` switch, Gemma 4); models without one are unaffected. |
 | `ink_passes` | `0` | Inkling-2: run the loop core this many times instead of the model file's own depth (e.g. 4, the depth Inkblot-2-mini uses; the native file has 2). Every pass uses its own per-visit KV cache and convolution state, so the per-visit GPU caches and CPU memory grow with the depth; a depth the build cannot hold fails at load with the numbers (visits vs `INK_MAXV`, block streams vs `INK_POOL` in `src/ink.h`), and a depth over the GPU budget logs the cache sizes and falls back to the CPU. A line is logged when it differs from the native depth. 0 = the model's own value. |
 | `effort` | `auto` | Thinking before answering. `auto` = what the model does by default (Qwen3.5-0.8B and -2B: off, the other models: on). Or `off`, `on`. Qwen4 also has `low`, `high`, `xhigh`. Llama-style models (MiniCPM5-1B / 2B, Llama 3.x, SmolLM2): only MiniCPM5 has a `<think>` switch; with `auto` no `<think>` tag is written, as in its own template (the model thinks by itself); the others ignore `effort`. |
@@ -252,6 +274,7 @@ Defaults are right for almost everyone. Most of these switch one kernel off so y
 | variable | default | effect |
 |---|---|---|
 | `VKLLM_MODELS` | `models/` | Folder `--pull` downloads into (same as `--pull-dir`). |
+| `VKLLM_MODELS_DIR` | unset | Search root for existing local models and drafts. Also used by the Python benchmark helper. |
 | `VKLLM_PULL_TOOL` | automatic | `hf` or `curl`: which tool `--pull` uses. `HF_ENDPOINT` is honoured. |
 | `VKLLM_API_KEY` | unset | `--serve` on an address other than 127.0.0.1 has no authentication unless this is set; then `Authorization: Bearer KEY` or `x-api-key` is required. |
 | `VKLLM_AUTO_HW` | unset | Pretend to be another PC for `--auto`: `"ram=40,free=30,gpu=none\|integrated\|discrete,vram=8,cores=8,threads=16,coop=0\|1"`. The older `VKLLM_AUTO_FAKE=VRAM_GB,RAM_GB` still works. |

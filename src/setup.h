@@ -3,8 +3,16 @@
 
 #include <stddef.h>
 
-/* 0 selected, 1 cancelled, -1 error. */
-int setup_select(char *model, size_t cap);
+/* Standalone CLI modes use the library without importing generation settings.
+   On success *file either retains the caller's path or points into buf. */
+int library_file(const char *root, const char **file, char *buf, size_t cap);
+
+/* NULL model prints the sorted inventory without reading stdin.
+   0 selected/listed, 1 cancelled, -1 error. */
+int setup_select(char *model, size_t cap, const char *root);
+/* Library lookup only. 0 found, 1 absent/absolute, -1 ambiguous or error.
+   A path is relative to root, a bare name must be unique in its tree. */
+int setup_resolve(const char *root, char *model, size_t cap);
 int setup_terminal(void);
 
 #endif

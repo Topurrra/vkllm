@@ -184,6 +184,8 @@ weights.
 
 ## Moving to another Windows PC
 
+If your models already live on a separate disk, point the [model library](SETTINGS.md#local-model-library) at that folder. Keep the root setting in `vkllm-models.ini` beside the executable to share it across empty benchmark configs and normal sessions. Run `vkllm --list-models` to inspect the relative paths. Use an absolute filename for header inspection with `--identify`. The model library is available in builds from this checkout after v1.9.0-rc.1.
+
 Clone the repository for the source, then copy your model files separately. Git excludes local model files, executable builds and generated profiles. Keep each trained adapter with its matching base and preserve the original directory layout. Install a current Vulkan driver for the new GPU. Use a Windows x64 compiler with AVX2, FMA and F16C support for the standard x64 build.
 
 For the latest source, start in a fresh folder with Git and MinGW-w64 GCC on PATH, or use a Visual Studio Native Tools prompt with PowerShell. A successful build puts `vkllm.exe` in the checkout root. The release candidate predates several commands on `main`.

@@ -1,6 +1,7 @@
 /* Offline CPU-only planning. Inspect one candidate at a time, retain no
    pointers into its directory, tokenizer or mapping after the estimate. */
 #include "advisor.h"
+#include "setup.h"
 #include "package_identity.h"
 #include "model_meta.h"
 #include "text_pack.h"
@@ -90,12 +91,14 @@ int advisor_cli(int argc,char **argv) {
     if (argc<2) return usage();
     int doctor=!strcmp(argv[1],"--doctor");
     if (doctor && argc!=2) return usage();
-    const char *use="chat";
+    const char *use="chat", *root=NULL;
+    char resolved[MAX_MODELS][1024];
     int ctx=0,n=0;
     Candidate models[MAX_MODELS]={0};
     TextCandidate text_models[MAX_MODELS]={0};
     for (int i=2;i<argc;++i) {
         if (!strcmp(argv[i],"--use-case") && i+1<argc) use=argv[++i];
+        else if (!strcmp(argv[i],"--models-dir") && i+1<argc) root=argv[++i];
         else if (!strcmp(argv[i],"--context") && i+1<argc) {
             const char *v=argv[++i];
             if (!*v || strspn(v,"0123456789")!=strlen(v)) return usage();
@@ -107,6 +110,10 @@ int advisor_cli(int argc,char **argv) {
     }
     int longest=!strcmp(use,"long"),code=!strcmp(use,"coding");
     if (!doctor && (!n || (!code && !longest && strcmp(use,"chat")))) return usage();
+    for (int i=0;i<n;i++) {
+        if (library_file(root,&models[i].path,resolved[i],sizeof resolved[i])) return 1;
+        text_models[i].path=models[i].path;
+    }
     if (!ctx) ctx=longest?65536:code?16384:4096;
     SysMemorySnapshot ram={0};
     sys_memory_snapshot(&ram);

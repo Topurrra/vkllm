@@ -1,6 +1,7 @@
 /* Private FlashHead execution context. One immutable map, one worker pool,
    one optional private Vulkan device. No dependency on text-model state. */
 #include "flashhead.h"
+#include "setup.h"
 #include "tensor_projection.h"
 #include "media_server.h"
 #include "auto.h"
@@ -620,6 +621,9 @@ static int report_device(FH *f, int fd) {
 }
 
 int fh_cli(int argc, char **argv) {
+    const char *root=NULL;
+    char resolved[4096];
+    int model_arg=-1;
     MediaServerConfig cfg={.host="127.0.0.1",.port=8091,.timeout=600};
     int serve=0,service_opts=0,seed_pin=0;
     const char *model=NULL, *portrait=NULL, *audio=NULL, *video=NULL;
@@ -659,7 +663,13 @@ int fh_cli(int argc, char **argv) {
         const char *v=argv[++i];
         if (!v || !*v) return help(stderr);
         cfg.forward[cfg.count++]=v;
-        if (!strcmp(arg,"-m") || !strcmp(arg,"--model")) model=v;
+        if (!strcmp(arg,"-m") || !strcmp(arg,"--model")) {
+            model=v;
+            model_arg=cfg.count-1;
+        } else if (!strcmp(arg,"--models-dir")) {
+            root=v;
+            cfg.count-=2; /* Workers receive the resolved file. */
+        }
         else if (!strcmp(arg,"--portrait")) portrait=v;
         else if (!strcmp(arg,"--audio")) audio=v;
         else if (!strcmp(arg,"--video")) video=v;
@@ -679,6 +689,8 @@ int fh_cli(int argc, char **argv) {
             if (number(v,0,&seed)) return help(stderr);
         } else return help(stderr);
     }
+    if (library_file(root,&model,resolved,sizeof resolved)) return 1;
+    if (model_arg>=0) cfg.forward[model_arg]=model;
     if (serve) {
         if (!model || (!gpu && device>=0) || worker || diagnostics || audio || portrait ||
             video || segments || seed_pin) return help(stderr);

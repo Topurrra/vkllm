@@ -231,8 +231,8 @@ echo "== 5e. Llama-style models (LlamaForCausalLM: MiniCPM5-1B / 2B, Llama 3.x, 
 #   python tests/make_tiny_model.py llama OUT --like HF_DIR ; tests/test_llama_chat.py, test_tools_llama.py, test_draft_lm.py, test_server_draft.py (see docs/FULL_GUIDE.md)
 
 echo "== 5f. --auto: the settings it picks for pretend PCs (no GPU, built-in GPU 16-40 GB, cards 4-24 GB; reads only the model headers)"
-if [ -f qwen3.5-4b-heretic.q4pc ] && [ -f qwen4-35b-heretic-fable5-q4.vklm ]; then "$PY" tests/test_auto.py "$EXE"
-else echo "   skipped: needs qwen3.5-4b-heretic.q4pc and qwen4-35b-heretic-fable5-q4.vklm in the repo folder"; fi
+"$PY" tests/test_model_library.py "$EXE"
+"$PY" tests/test_auto.py "$EXE" --skip-missing
 
 echo "== 5b. tools (MCP servers, commands, the call filter, the chat template)"
 gcc -O2 -std=c11 -Isrc/third_party tests/fake_mcp.c src/third_party/cJSON.c -lm -o "$W/fake_mcp"

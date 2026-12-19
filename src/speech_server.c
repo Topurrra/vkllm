@@ -1,6 +1,7 @@
 /* One explicitly selected speech graph per process. Both the CLI and HTTP
    adapter call the same input, inference and JSON result path. */
 #include "speech_server.h"
+#include "setup.h"
 #include "asr_model.h"
 #include "speech_graph.h"
 #include "speech_synthesis.h"
@@ -225,6 +226,8 @@ static void speech_request(void *state,HttpExchange *x,const char *path,const ch
 }
 
 int speech_cli(int argc,char **argv) {
+    const char *root=NULL;
+    char resolved[4096];
     const char *model=NULL,*library=NULL,*audio=NULL,*host="127.0.0.1",*language=NULL;
     const char *input=NULL,*output=NULL;
     int tts=!strcmp(argv[1],"--synthesize"),seed=87021;
@@ -237,6 +240,7 @@ int speech_cli(int argc,char **argv) {
         const char *v=argv[++i];
         if (!v || !*v) return speech_help(stderr);
         if (!strcmp(a,"-m") || !strcmp(a,"--model")) model=v;
+        else if (!strcmp(a,"--models-dir")) root=v;
         else if (!strcmp(a,"--audio")) audio=v;
         else if (tts && !strcmp(a,"--text")) input=v;
         else if (tts && !strcmp(a,"--output")) output=v;
@@ -260,6 +264,7 @@ int speech_cli(int argc,char **argv) {
             if (uint_option(v,256,&threads) || !threads) return speech_help(stderr);
         } else return speech_help(stderr);
     }
+    if (!library && library_file(root,&model,resolved,sizeof resolved)) return 1;
     if (tts && !language) language="ka";
     if (!model || !language || (!gpu && device>=0) || (!serve && server_opt) ||
         (serve && (audio || input || output || partial)) ||

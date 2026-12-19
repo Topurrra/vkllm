@@ -1,5 +1,6 @@
 /* Shared runtime for the pinned text families and their CLI adapter. */
 #include "text_cli.h"
+#include "setup.h"
 #include "text_pack.h"
 #include "nl_model.h"
 #include "nl_token.h"
@@ -25,7 +26,7 @@ enum {
 };
 
 typedef struct {
-    const char *model, *prompt, *prompt_ids;
+    const char *model, *prompt, *prompt_ids, *root;
     int raw, ids, interactive, verify, threads, context, limit, seed, seed_set;
 } Options;
 
@@ -54,6 +55,7 @@ static int parse(int argc,char **argv,Options *o) {
         else if (!strcmp(a,"--verify-weights")) o->verify=1;
         else if (i+1==argc) return -1;
         else if (!strcmp(a,"-m") && !o->model) o->model=argv[++i];
+        else if (!strcmp(a,"--models-dir") && !o->root) o->root=argv[++i];
         else if (!strcmp(a,"-p") && !o->prompt) o->prompt=argv[++i];
         else if (!strcmp(a,"--prompt-ids") && !o->prompt_ids) o->prompt_ids=argv[++i];
         else if (!strcmp(a,"-c") && !c++) o->context=parse_count(argv[++i],TEXT_MAX_CONTEXT);
@@ -848,9 +850,11 @@ int text_cli(int argc,char **argv) {
               "Lightning accepts --interactive. Use --raw only with -p.\n"
               "DiffusionGemma also accepts --seed N (0 to 2147483647, default 1).\n"
               "Default: one user turn with thinking disabled. Raw text skips the chat template.\n"
-              "This manual CPU command reads no INI. No Auto, serving, GPU, tools or sidecars.\n",stderr);
+              "Optional --models-dir DIR. No generation INI, Auto, serving, GPU or tools.\n",stderr);
         return 1;
     }
+    char resolved[4096];
+    if (library_file(o.root,&o.model,resolved,sizeof resolved)) return 1;
     TextRuntimeOptions opts={.threads=o.threads,.context=o.context,.verify_weights=o.verify};
     TextRequest request={.prompt=o.prompt,.prompt_ids=o.prompt_ids,.limit=o.limit,
                          .raw=o.raw,.ids=o.ids,.seed=o.seed,.seed_set=o.seed_set};

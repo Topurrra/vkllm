@@ -7586,7 +7586,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
                 for (int l = 0; l < NL; l++) m->layers[l].kv_row = kv_row_bytes(KV_F16, m->layers[l].hd);
             }
             int layers_wanted = opt->gpu_layers < 0 && opt->auto_gpu_limit > 0 ? opt->auto_gpu_limit : opt->gpu_layers;
-            int n_gpu = gpu_plan(m->gpu, m, gpo ? -1 : layers_wanted, opt->gpu_experts, opt->gpu_expert_cache);
+            int n_gpu = gpu_plan(m->gpu, m, gpo ? -1 : layers_wanted, opt->gpu_experts, opt->gpu_expert_cache, opt->auto_cache_base);
             if (gpo && n_gpu != NL) {   /* a chunk rests whole on the GPU or whole on the CPU: a partial fit cannot hand the state over */
                 fprintf(stderr, "gpu: gpu_prefill_only needs every layer in GPU memory (%d of %d fit); prefill stays on the CPU\n", n_gpu, NL);
                 gpo = 0; n_gpu = 0;

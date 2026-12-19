@@ -825,6 +825,40 @@ static AutoFit shrink_plan(const Hardware *h,const ModelMeta *meta,const ModelMe
     return cost->fit=AUTO_FIT_UNSUPPORTED;
 }
 
+/* Price optional MoE residency only after choosing the route. Never shrink
+   context, reduce dense offload or discard a host allocation to buy a cache. */
+static void plan_hot_cache(const Hardware *h,const ModelMeta *meta,const AutoInputs *in,
+                           AutoCandidate *best,AutoCosts *cost) {
+    const ModelFileInfo *info=model_meta_info(meta);
+    uint64_t vram=in->device?in->device->vram:h->gpu.vram;
+    uint64_t budget=in->device?in->device->budget:h->gpu.budget;
+    if (!info->experts || !info->expert_bytes || !cost->decode_gpu_layers ||
+        h->fake || cost->shared_pool || !cost->available_known || !cost->capacity_known ||
+        !vram || !budget || best->o.gpu_experts || auto_fixed(in->expert_cache_origin) ||
+        (best->o.draft_model && best->o.draft_model[0]) ||
+        (cost->bytes.unknown & (MODEL_MEM_INK|MODEL_MEM_SIDECAR))) return;
+
+    /* Match Vulkan's card and driver reserves. A one-MiB probe includes
+       cache-dependent grouped rows and pinned host staging in the estimate. */
+    const uint64_t mib=1ull<<20;
+    AutoCandidate trial=*best;
+    AutoCosts priced;
+    trial.o.gpu_expert_cache=1;
+    AutoFit fit=price_plan(h,meta,NULL,in,&trial,&priced);
+    if (fit!=AUTO_FIT_FEASIBLE && fit!=AUTO_FIT_UNKNOWN) return;
+    uint64_t peak=priced.bytes.device+priced.bytes.device_growth;
+    if (peak<mib) return;
+    uint64_t base=peak-mib, cap=gpu_auto_cache_room(vram,budget,0,base);
+    if (cap>info->expert_bytes) cap=info->expert_bytes;
+    if (cap<mib || cap/mib>INT_MAX) return;
+    trial.o.gpu_expert_cache=(int)(cap/mib);
+    fit=price_plan(h,meta,NULL,in,&trial,&priced);
+    if (fit!=AUTO_FIT_FEASIBLE && fit!=AUTO_FIT_UNKNOWN) return;
+    priced.auto_cache_base=base;
+    *best=trial;
+    *cost=priced;
+}
+
 static void plan_checked(const Hardware *h,const ModelMeta *meta,const char *draft_path,
                          const AutoInputs *in,AutoPlan *p) {
     memset(p,0,sizeof *p);
@@ -922,8 +956,7 @@ static void plan_checked(const Hardware *h,const ModelMeta *meta,const char *dra
         for (int trial=0; trial<9 && n>0; ++trial) {
             AutoCandidate gpu=initial; AutoCosts cost;
             gpu.gpu_layers=n; gpu.o.gpu_layers=n; gpu.o.gpu_prefill_only=prompt_only;
-            /* Optional automatic expert residency must not imply access to
-               unmeasured spare VRAM. Explicit cache/direct choices are retained. */
+            /* Price explicit residency here. Optional cache is priced last. */
             if (!auto_fixed(in->experts_origin)) gpu.o.gpu_experts=0;
             if (!auto_fixed(in->expert_cache_origin)) gpu.o.gpu_expert_cache=0;
             AutoFit f=shrink_plan(h,meta,draft,in,&gpu,&cost);
@@ -951,6 +984,7 @@ static void plan_checked(const Hardware *h,const ModelMeta *meta,const char *dra
                   "no Auto plan: runtime and retained allocations exceed available host memory with these pins");
         return;
     }
+    if (!draft && (allowed&AUTO_GPU_DECODE)) plan_hot_cache(h,meta,in,&best,&c_best);
     model_meta_free(draft);
     p->costs=c_best;
     p->tier=best.gpu_layers?(c_best.shared_pool?"shared-memory Vulkan":"discrete Vulkan"):"CPU";
@@ -974,8 +1008,10 @@ static void plan_checked(const Hardware *h,const ModelMeta *meta,const char *dra
     addb(p,"gpu_prefill_only",best.o.gpu_prefill_only,chosen);
     addi(p,"draft_gpu_layers",best.o.draft_gpu_layers,chosen);
     if (best.gpu_layers || info->experts) {
-        addi(p,"gpu_experts",best.o.gpu_experts,"explicit choice or no automatic expert residency without verified spare capacity");
-        addi(p,"gpu_expert_cache",best.o.gpu_expert_cache,"explicit choice or no automatic expert cache without verified spare capacity");
+        addi(p,"gpu_experts",best.o.gpu_experts,"whole expert layers are opt-in; hot experts can be cached independently");
+        addi(p,"gpu_expert_cache",best.o.gpu_expert_cache,c_best.auto_cache_base ?
+             "spare discrete VRAM after full context and driver reserve; live budget and expert format determine slots" :
+             "explicit choice or no eligible spare capacity");
     }
     if (dropped_draft) add(p,"draft_model","",1,"unpriced or incompatible optional draft not selected");
     ModelMemory *m=&p->costs.bytes;

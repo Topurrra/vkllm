@@ -170,6 +170,7 @@ typedef struct {
                            it fits in the GPU memory left over (never at the cost of layers or the hot-expert cache), 0 = never */
     int gpu_replay;     /* record a decode step on the GPU once and submit it again for the next tokens (0 = record every step) */
     int auto_gpu_limit; /* managed advisory cap on -1 (not an explicit count) */
+    uint64_t auto_cache_base; /* protected bytes for live Auto cache sizing */
     int loopres;        /* explicit raw CPU target only, requires a validated repeated-layer graph */
 } ModelOptions;
 /* Directory-only. Both views are borrowed. Does not map weights or create

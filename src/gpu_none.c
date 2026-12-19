@@ -59,7 +59,7 @@ int gpu_fh_gemm(Gpu *g, const void *w, int half, int immutable, const float *x, 
     return GPU_PROBE_UNSUPPORTED;
 }
 int gpu_expert_slots(const Gpu *g) { (void)g; return 0; }
-int gpu_plan(Gpu *g, Model *m, int want, int want_experts, int want_cache_mb) { (void)g; (void)m; (void)want; (void)want_experts; (void)want_cache_mb; return 0; }
+int gpu_plan(Gpu *g, Model *m, int want, int want_experts, int want_cache_mb, uint64_t auto_cache_base) { (void)g; (void)m; (void)want; (void)want_experts; (void)want_cache_mb; (void)auto_cache_base; return 0; }
 void gpu_stats(Gpu *g, double *wait_ms, double *cpu_ms, long *syncs, double *cache_hit_pct, long *promotions) { (void)g; *wait_ms = *cpu_ms = *cache_hit_pct = 0; *syncs = *promotions = 0; }
 void gpu_moe_stats(Gpu *g, long *xp_layers, long *streamed, long *gpu_uses, long *cpu_uses, long *refilled, int *kv_cap) { (void)g; *xp_layers = *streamed = *gpu_uses = *cpu_uses = *refilled = 0; *kv_cap = 0; }
 void gpu_moe_options(Gpu *g, int prefill, int refill, int kv_initial) { (void)g; (void)prefill; (void)refill; (void)kv_initial; }

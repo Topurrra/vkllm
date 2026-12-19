@@ -191,6 +191,7 @@ struct Gpu {
        vram_used / vram_limit: what the plan has in GPU memory now / may have; the cache gives memory back when needed. */
     int po, po_sync;              /* gpu_prefill_only: on, and the last position whose state the GPU holds (see gpu_po_sync) */
     int kv_start, kv_cap; VkDeviceSize vram_used, vram_limit;
+    VkDeviceSize optional_pool_bytes;
     int bound, defer;            /* defer: no barrier after a dispatch (a group of independent dispatches; see group()) */
     double t_wait, t_cpu; long nsync;
     int traffic;
@@ -1288,7 +1289,7 @@ void gpu_moe_stats(Gpu *g, long *xp_layers, long *streamed, long *gpu_uses, long
    layers, the last ones first. The experts of the other layers stay in RAM and run on the CPU. */
 int gpu_expert_slots(const Gpu *g) { return g ? g->pool_n : 0; }
 
-int gpu_plan(Gpu *g, Model *m, int want, int want_ex, int want_cache_mb) {
+int gpu_plan(Gpu *g, Model *m, int want, int want_ex, int want_cache_mb, uint64_t auto_cache_base) {
     int NL = m->c[C_LAYERS];
     int maxn = NL;
     if (m->hdm > 512 || m->c[C_LIN_DK] > 512 || m->c[C_LIN_DV] > 256 || m->c[C_IDX_DIM] > 512 ||
@@ -1297,15 +1298,21 @@ int gpu_plan(Gpu *g, Model *m, int want, int want_ex, int want_cache_mb) {
         return 0;
     }
     VkDeviceSize budget = (VkDeviceSize)(g->vram * 0.85);
+    VkDeviceSize live_cache = 0;
     if (g->has_budget) {   /* what the OS lets this program have now, minus some room for the driver */
         VkPhysicalDeviceMemoryBudgetPropertiesEXT mb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
         VkPhysicalDeviceMemoryProperties2 mp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &mb};
         vkGetPhysicalDeviceMemoryProperties2(g->phys, &mp2);
         VkDeviceSize best = 0;
+        VkDeviceSize usage = 0;
         for (uint32_t i = 0; i < mp2.memoryProperties.memoryHeapCount; i++)
-            if ((mp2.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mb.heapBudget[i] > best) best = mb.heapBudget[i];
+            if ((mp2.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mb.heapBudget[i] > best) {
+                best = mb.heapBudget[i];
+                usage = mb.heapUsage[i];
+            }
         VkDeviceSize reserve = 384ull << 20;
         if (best > reserve && best - reserve < budget) budget = best - reserve;
+        if (auto_cache_base) live_cache = gpu_auto_cache_room(g->vram, best, usage, auto_cache_base);
         fprintf(stderr, "gpu: %.1f GB of GPU memory, the system lets this program use %.1f GB\n", g->vram / 1e9, best / 1e9);
     }
     VkDeviceSize used0 = scratch_layout(m, 0, NULL) + 64 * 1024 * 1024, used = used0;  /* + staging */
@@ -1373,21 +1380,36 @@ int gpu_plan(Gpu *g, Model *m, int want, int want_ex, int want_cache_mb) {
     }
     used -= spare;
     g->pool_n = 0;
+    g->optional_pool_bytes = 0;
     if (cache_ok) {
         VkDeviceSize slot = (mat_bytes(&LM->ex_gate_up) + mat_bytes(&LM->ex_down)) / E;
         VkDeviceSize cap = (VkDeviceSize)(g->vram * 0.60);   /* automatic: the same 60% of the card as above */
         cap = cap > used ? cap - used : 0;
         if (want_cache_mb > 0) cap = (VkDeviceSize)want_cache_mb << 20;
         if (used + cap > budget) cap = budget > used ? budget - used : 0;
-        long np = (long)(cap / slot) - 1;
-        if (np > (long)E * n) np = (long)E * n;
+        if (auto_cache_base && cap > live_cache) cap = live_cache;
+        VkDeviceSize slots = slot ? cap / slot : 0;
+        if (slots) slots--;  /* zero slot for misses */
+        VkDeviceSize eligible = 0;
+        for (int l = NL - 1; l >= NL - n; l--)
+            if (!g->L[l].ex_res && m->layers[l].moe && m->layers[l].ex_gate_up.type == LM->ex_gate_up.type &&
+                m->layers[l].ex_down.type == LM->ex_down.type) eligible += E;
+        if (!auto_cache_base) eligible = (VkDeviceSize)E * n;
+        if (slots > eligible) slots = eligible;
+        int np = slots > INT16_MAX ? INT16_MAX : (int)slots; /* pool_where */
         if (np >= 16) {
             g->pool_n = (int)np; used += (VkDeviceSize)(np + 1) * slot;
+            if (auto_cache_base) g->optional_pool_bytes = (VkDeviceSize)(np + 1) * slot;
             g->pool_tg = LM->ex_gate_up.type; g->pool_td = LM->ex_down.type;
             for (int l = NL - 1; l >= NL - n; l--)
                 g->L[l].cacheable = m->layers[l].moe && m->layers[l].ex_gate_up.type == g->pool_tg && m->layers[l].ex_down.type == g->pool_td;
         }
     }
+    if (auto_cache_base)
+        fprintf(stderr, "gpu: hot-expert cache: %d slots, Auto cap %d MiB, live allowance %llu MiB%s\n",
+                g->pool_n, want_cache_mb, (unsigned long long)(live_cache >> 20),
+                !cache_ok ? " (unsupported expert format or no eligible layers)" :
+                !g->pool_n ? " (insufficient space for 16 slots)" : "");
     g->vram_used = used; g->vram_limit = budget > used ? budget : used;
     return n;
 }
@@ -1511,18 +1533,34 @@ static int pool_bufs(Gpu *g, Model *m) {
         g->buf_conc = 1;   /* the copy queue writes the cache */
         int r = buf_create(g, mat[i].b, total, g->uma);
         g->buf_conc = 0;
-        if (r) { fprintf(stderr, "gpu: out of GPU memory for the expert cache\n"); return -1; }
+        if (r) {
+            fprintf(stderr, "gpu: out of GPU memory for the expert cache\n");
+            if (!g->optional_pool_bytes) return -1;
+            /* No commands submitted yet. Keep the already uploaded layers. */
+            if (i) buf_free(g, &g->pool_gu);
+            memset(mat[i].b, 0, sizeof *mat[i].b);
+            return 1;
+        }
         mat[i].gm->d = mat[i].b->addr; mat[i].gm->s = mat[i].b->addr + dbytes; mat[i].gm->m = mat[i].b->addr + dbytes + sbytes;
         mat[i].gm->type = type; mat[i].gm->cols = mat[i].cols; mat[i].gm->rows = mat[i].rows;
     }
     cmd_begin(g);
     vkCmdFillBuffer(g->cmd, g->pool_gu.buf, 0, VK_WHOLE_SIZE, 0);
     vkCmdFillBuffer(g->cmd, g->pool_dn.buf, 0, VK_WHOLE_SIZE, 0);
-    return cmd_submit_wait(g);
+    return cmd_submit_wait(g) ? -1 : 0;
 }
 static int pool_create(Gpu *g, Model *m) {
     int NL = m->c[C_LAYERS], E = m->c[C_EXPERTS], D = m->c[C_HIDDEN], MI = m->c[C_MOE_INTER];
-    if (pool_bufs(g, m)) return -1;
+    int result = pool_bufs(g, m);
+    if (result == 1 && g->optional_pool_bytes) {
+        g->vram_used -= g->optional_pool_bytes;
+        g->pool_n = 0;
+        for (int l = 0; l < NL; l++) g->L[l].cacheable = 0;
+        fprintf(stderr, "gpu: continuing without the optional Auto cache\n");
+    }
+    g->optional_pool_bytes = 0;
+    if (!g->pool_n) return 0;
+    if (result) return -1;
     size_t nk = (size_t)NL * E;
     g->pool_where = (int16_t *)malloc(nk * sizeof(int16_t));
     for (size_t i = 0; i < nk; i++) g->pool_where[i] = -1;
@@ -2062,7 +2100,8 @@ int gpu_upload(Gpu *g, Model *m, int first, int last) {
     for (int l = first; l < last; l++) { nex += m->layers[l].gpu_experts; nmoe += m->layers[l].moe; }
     fprintf(stderr, "gpu: %s, %d layers (%.2f GB) uploaded in %.1f s", g->props.deviceName, last - first,
             (total + ssz) / 1e9, now_sec() - t0);
-    if (nmoe) fprintf(stderr, "; experts in GPU memory for %d of %d layers, the rest run on the CPU", nex, nmoe);
+    if (nmoe) fprintf(stderr, "; experts in GPU memory for %d of %d layers%s", nex, nmoe,
+                      g->pool_n ? " (whole layers), cache misses run on the CPU" : ", the rest run on the CPU");
     if (g->has_coop) fprintf(stderr, "; coop-matrix on (tensor cores for %d or more tokens)", g->coop_min);
     if (g->pool_n) fprintf(stderr, "; hot-expert cache: %d slots (%.2f GB)", g->pool_n, (g->pool_gu.size + g->pool_dn.size) / 1e9);
     fprintf(stderr, "\n");
@@ -3830,7 +3869,7 @@ int gpu_df_state(Gpu *g, Model *m, int wr, int rows, gpu_io_fn io, void *ud) {
    Placed only when everything else (layers, caches, the hot-expert cache, a draft) already has its memory and the head still
    leaves HEAD_MARGIN free; it is one buffer of its own (wb) so it can be given back later. */
 #define HEAD_ROWS (SPEC_MAX + 1)
-#define HEAD_MARGIN (256ull << 20)
+#define HEAD_MARGIN GPU_HEAD_MARGIN
 #define DRAW_N (32 + 4 * HEAD_ROWS)   /* pick.comp's draw area: the random numbers of the rows, then 4 results per row */
 typedef struct { Addr logits, part, seen, tok, outp, draw; int32_t V, K, chunk, nchunk, mode, spec, nban, per; float pen, cap, temp, topp; int32_t ban[4]; } PcPick;
 struct GHead {

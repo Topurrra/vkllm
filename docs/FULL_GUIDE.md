@@ -931,7 +931,17 @@ trip there): -1 = automatic, 0 = none. `gpu_expert_cache` (MB, -1 = automatic, 0
 same memory: a cache of the most used experts of *all* layers (Qwen4: the hottest 1,000 of the 10,240 experts cover ~70%
 of the expert uses while writing; the cache holds 1,000-1,300 and reaches 45-50% hits). A step's experts that are in the
 cache run on the GPU while the CPU runs the others; the cache fills during the first tokens of an answer (a few experts
-per step are copied in after each step, the least used ones are replaced). Automatic stops at 60% of the card's memory, because on an 8 GB card that is
+per step are copied in after each step, the least used ones are replaced).
+
+With a model loaded, `--auto` first selects the dense layers and context. On discrete Vulkan devices with a reported
+budget, it then checks whether host staging and a cache fit. It reserves the full context, growth workspace and
+output head, caps total use at the smaller of 85% of VRAM and the driver budget minus 384 MiB, and keeps another
+256 MiB for head placement. Vulkan subtracts current heap usage and checks the expert format and minimum of 16 slots.
+The upload line reports the actual cache. Zero whole layers can coexist with thousands of cached experts.
+Shared memory, prompt-only routes, external drafts and explicit whole-layer placement skip this extra allocation.
+Compare the same prompt with `--auto` and `--auto --gpu-experts 0 --gpu-expert-cache 0` before choosing a permanent size.
+
+The backend's explicit -1 heuristic stops at 60% of the card's memory, because on an 8 GB card that is
 shared with a browser or the desktop, using more made everything slower (measured, see below). Measured on a
 RTX 4060 8 GB + i9-14900KF + DDR5, Qwen4-35B-A3B, greedy, MTP on (`--profile`; same machine, same prompt, 192 words):
 

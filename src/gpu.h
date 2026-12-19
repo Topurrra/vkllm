@@ -6,6 +6,19 @@
 
 typedef struct Gpu Gpu;
 
+#define GPU_HEAD_MARGIN (256ull << 20)
+/* Catalog preview and live Vulkan placement share the same reserves.
+   The head is uploaded after the pool and requires a separate safety margin. */
+static inline uint64_t gpu_auto_cache_room(uint64_t vram, uint64_t budget, uint64_t usage, uint64_t base) {
+    const uint64_t reserve = 384ull << 20;
+    if (budget <= reserve) return 0;
+    uint64_t limit = vram / 100 * 85;
+    if (limit > budget - reserve) limit = budget - reserve;
+    if (limit <= usage || limit - usage <= base) return 0;
+    uint64_t room = limit - usage - base;
+    return room > GPU_HEAD_MARGIN ? room - GPU_HEAD_MARGIN : 0;
+}
+
 /* Structured discovery for the isolated helper. raw_index is the Vulkan index
    passed to gpu_open; usable_index is the dense compute-capable ordinal (-1
    if unusable). Software devices can be selected explicitly, never by default. */
@@ -86,7 +99,7 @@ static inline int gpu_open_identity_valid(int raw_index, const GpuCatalogDevice 
 }
 const char *gpu_name(const Gpu *g);
 /* How many trailing layers to offload (want < 0: as many as fit in GPU memory). */
-int   gpu_plan(Gpu *g, Model *m, int want, int want_experts, int want_cache_mb);
+int   gpu_plan(Gpu *g, Model *m, int want, int want_experts, int want_cache_mb, uint64_t auto_cache_base);
 int gpu_expert_slots(const Gpu *g); /* actual allocated hot slots, excluding sentinel */
 /* MoE prompt and memory features, before gpu_plan: prefill = run a prompt chunk's experts grouped on the GPU,
    refill = fill the hot-expert cache with the prompt's experts before decoding, kv_initial = positions the key/value

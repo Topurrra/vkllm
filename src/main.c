@@ -7273,6 +7273,7 @@ int main(int argc, char **argv) {
         }
     }
     int auto_layer_limit=0, auto_draft_limit=0;
+    uint64_t auto_cache_base=0;
     AutoRuntimeInput auto_run={serve,pool_ready?pool_size():0,logits_test!=NULL,
                                fast_always,mtp_out!=NULL,0,admission.expected,0};
     char model_locator[sizeof s.model]; strcpy(model_locator,local_model?original_locator:s.model);
@@ -7343,6 +7344,7 @@ int main(int argc, char **argv) {
         if (!gguf_plan || bad) model_meta_free(meta);
         if (bad) return 1;
         auto_layer_limit=pl.costs.decode_gpu_layers;
+        auto_cache_base=pl.costs.auto_cache_base;
         auto_draft_limit=pl.costs.bytes.draft_gpu_layers;
         if (show_cfg) { show_config(&s,cfg_path); if(auto_explain) auto_print_plan(&pl,stderr,"  "); model_meta_free(gguf_plan); return 0; }
         if (auto_write || auto_dry) {
@@ -7389,6 +7391,7 @@ int main(int argc, char **argv) {
     if (!dense_imat_out && mo.kv_type < -1) { fprintf(stderr,"kv_type must be auto, f16, q8 or q4\n"); return 1; }
     mo.gpu_device=managed&&admission.expected?collection.result.selected:s.gpu_device;
     mo.auto_gpu_limit=auto_layer_limit;
+    mo.auto_cache_base=auto_cache_base;
     mo.skip_all=skip_all;
     if (!dense_imat_out && strcmp(s.control_vector_mode, "project") && strcmp(s.control_vector_mode, "add")) {
         fprintf(stderr, "control_vector_mode must be project or add\n"); return 1;

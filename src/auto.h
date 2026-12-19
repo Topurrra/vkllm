@@ -175,6 +175,7 @@ typedef enum {
 typedef struct {
     ModelMemory bytes;
     uint64_t host_available, host_capacity, device_ceiling, shared_peak;
+    uint64_t auto_cache_base; /* device peak excluding optional cache, zero if inactive */
     int available_known, capacity_known, shared_pool, threads;
     int prompt_gpu_layers, decode_gpu_layers, requested_gpu, measured_threads;
     int context;  /* priced capacity; can be present when a CPU candidate is infeasible */

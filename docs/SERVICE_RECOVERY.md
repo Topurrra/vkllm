@@ -17,4 +17,10 @@ A confirmed disconnect removes a waiting job or cancels active work at the next 
 
 [Speech and video](NATIVE_SERVICES.md) use a separate transport with bounded handlers and a single occupied request. Speech checks cancellation around input conversion and CPU projection groups. Video isolates rendering in a worker and checks deadlines during rendering and delivery. An in-process device call may still block until the driver returns. Device failure and state recovery require separate PC verification. Do not reuse uncertain device state or retry a partial stream.
 
+### Vulkan request failures
+
+Check `gpu_failed` before publishing draft state, reusing a checkpoint or consuming results. A failed submit, device loss or failed wait invalidates that handle for later requests. The service must discard the affected generation. Never reissue a partially streamed response. CPU recomputation is limited to eligible operations with intact inputs and safe completion. Explicit placement requirements still apply.
+
+Close and reload for a new request after a retired failure. An uncertain completion quarantines the Vulkan resources and blocks new device opens in the process. Restart the process in that case. The [Vulkan recovery notes](VULKAN_ACCOUNTING.md) explain the per-fence timeout and owner checks.
+
 See [owner checks](PHASE_1_VALIDATION.md#owner-evidence-sequence) and the [queue examples](FULL_GUIDE.md).

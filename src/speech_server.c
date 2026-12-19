@@ -10,7 +10,7 @@
 #include "http_service.h"
 #include "media_pcm.h"
 #include "auto.h"
-#include "gpu.h"
+#include "gpu_evidence.h"
 #include "kernels.h"
 #include "platform.h"
 #include "cJSON.h"
@@ -115,6 +115,7 @@ static void synthesis_request(void *state,HttpExchange *x,const char *path,const
     sg_begin(s->graph,&s->gpu,s->allow_fallback,cancel_speech,x,err,sizeof err);
     speech_synthesis_http(s->graph,x,s->seed,body,n);
     if (sg_end(s->graph) && *err) fprintf(stderr,"speech: %s\n",err);
+    if (sys_memory_reporting()) gpu_evidence_print(stderr,"speech","turn-end",s->gpu);
     sys_memory_report("speech","turn-end");
 }
 
@@ -191,7 +192,8 @@ static int recognize_impl(Speech *s,const void *audio,size_t n,int partial,int w
         }
     } else if (s->ka) {
         rc=asr_fastconformer_transcribe(s->ka,samples,count,s->gpu,&text,err,cap,x ? cancel_speech : NULL,x);
-        if (rc==ASR_DEVICE_FAILED && s->allow_fallback && (!x || !http_cancelled(x))) {
+        if (rc==ASR_DEVICE_FAILED && s->allow_fallback && !gpu_failed(s->gpu) && (!x || !http_cancelled(x))) {
+            if (sys_memory_reporting()) gpu_evidence_print(stderr,"speech","abandon",s->gpu);
             fprintf(stderr,"speech: Vulkan projection failed, retrying this utterance on CPU\n");
             gpu_close(s->gpu);
             s->gpu=NULL;
@@ -218,6 +220,7 @@ static int recognize_impl(Speech *s,const void *audio,size_t n,int partial,int w
 }
 static int recognize(Speech *s,const void *audio,size_t n,int partial,int wav,char **json,char *err,int cap,HttpExchange *x) {
     int status=recognize_impl(s,audio,n,partial,wav,json,err,cap,x);
+    if (sys_memory_reporting()) gpu_evidence_print(stderr,"speech","turn-end",s->gpu);
     sys_memory_report("speech","turn-end");
     return status;
 }
@@ -338,6 +341,7 @@ int speech_cli(int argc,char **argv) {
     }
     fprintf(stderr,"speech: %s (%s), %s, load %.3f s\n",s.model,language,
             s.gpu ? gpu_name(s.gpu) : "CPU",now_sec()-start);
+    if (sys_memory_reporting()) gpu_evidence_print(stderr,"speech","load",s.gpu);
     sys_memory_report("speech","load");
     size_t limit=tts ? 65536u : s.full_context ? 12000000u : serve ? 3900000u : 7800000u;
     if (serve) {
@@ -355,6 +359,7 @@ int speech_cli(int argc,char **argv) {
             else rc=0;
         }
         free(wav);
+        if (sys_memory_reporting()) gpu_evidence_print(stderr,"speech","turn-end",s.gpu);
         sys_memory_report("speech","turn-end");
     } else {
         MappedFile f;

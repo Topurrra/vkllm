@@ -1,5 +1,7 @@
 /* Shared checked v5 packages and execution for native speech graphs. */
 #include "speech_graph.h"
+#include "gpu_evidence.h"
+#include "platform.h"
 #include "package_identity.h"
 #include "model_hash.h"
 #include "tensor_projection.h"
@@ -210,7 +212,8 @@ int sg_project(SpeechGraph *g,const float *x,float *y,int rows,int in,int out,co
         status=gpu_project(*g->gpu,w,0,immutable,x,y,rows,in,out,0,g->cancel,g->ctx,reason,sizeof reason);
         if (sg_stop(g)) return -1;
         if (status<0 || (!status && projection_check(&p))) {
-            if (!g->allow_fallback) return sg_fail(g,"Vulkan projection failed. %s",reason);
+            if (!g->allow_fallback || gpu_failed(*g->gpu)) return sg_fail(g,"Vulkan projection failed. %s",reason);
+            if (sys_memory_reporting()) gpu_evidence_print(stderr,"speech","abandon",*g->gpu);
             fprintf(stderr,"speech: Vulkan projection failed, reverting to CPU. %s\n",reason);
             gpu_close(*g->gpu);
             *g->gpu=NULL;

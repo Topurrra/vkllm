@@ -8,6 +8,7 @@
 #include "fh_wan.h"
 #include "fh_pro_schema.h"
 #include "vk_alloc.h"
+#include "gpu_evidence.h"
 #include "cJSON.h"
 #include "kernels.h"
 #include "platform.h"
@@ -195,6 +196,7 @@ static int multiply(FH *f, Projection m, const float *b, int immutable) {
             int half_rc=gpu_project(f->gpu,m.w->data,1,1,m.x,m.y,m.rows,m.in,m.out,
                                     1,fh_op_cancel,f,err,sizeof err);
             if (fh_cancelled(f)) return fh_fail(f,"render interrupted");
+            if (gpu_failed(f->gpu)) return fh_fail(f,"Vulkan failed: %s",err);
             if (!half_rc && !projection_check(&m)) {
                 ++f->half_ops; ++f->gpu_calls; done=1;
             } else {
@@ -217,6 +219,8 @@ static int multiply(FH *f, Projection m, const float *b, int immutable) {
                 ++f->skipped_ops;
             } else {
                 ++f->skipped_ops;
+                if (gpu_failed(f->gpu)) return fh_fail(f,"Vulkan failed: %s",err);
+                if (sys_memory_reporting()) gpu_evidence_print(stderr,"flashhead","abandon",f->gpu);
                 gpu_close(f->gpu);
                 f->gpu=NULL;
                 const char *reason=err[0] ? err : "projection disagrees with CPU or is non-finite";
@@ -255,6 +259,8 @@ static int op_result(FH *f,int rc,const char *name,const char *err,unsigned long
     if (!rc) { ++*counter; return 0; }
     ++f->skipped_ops;
     if (rc>0) return 1;  /* Unsupported shape or workspace. Keep the previous implementation. */
+    if (gpu_failed(f->gpu)) return fh_fail(f,"Vulkan %s failed: %s",name,err);
+    if (sys_memory_reporting()) gpu_evidence_print(stderr,"flashhead","abandon",f->gpu);
     gpu_close(f->gpu);
     f->gpu=NULL;
     if (f->required) return fh_fail(f,"Vulkan %s: %s",name,*err ? err : "validation failed");
@@ -520,6 +526,8 @@ static int render_request(FH *f, const char *portrait, const char *audio, const 
                 " tracked_tensor_peak=%llu tracked_tensor_live=%llu\n",
                 (unsigned long long)f->map.size,(unsigned long long)f->workspace_estimate,
                 (unsigned long long)f->work.peak,(unsigned long long)f->work.live);
+    if (sys_memory_reporting())
+        gpu_evidence_print(stderr,"flashhead","turn-end",f->gpu);
     sys_memory_report("video","turn-end");
     fprintf(stderr,"FlashHead: %u Vulkan projections, %u CPU projections\n",f->gpu_calls,f->cpu_calls);
     fh_report_ops(f);

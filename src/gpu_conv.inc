@@ -60,7 +60,8 @@ int gpu_conv3d(Gpu *g, float *dst, const float *src, const void *weight, int wei
         if (err && errn > 0) snprintf(err, errn, "invalid convolution shape or storage");
         return -1;
     }
-    if (!g || !g->op_private || g->nl_rows || g->op_failed || !g->pipe[PL_CONV3D] ||
+    if (gpu_failed(g)) return op_error(err,errn,-1,"failed convolution context");
+    if (!g || !g->op_private || g->nl_rows || !g->pipe[PL_CONV3D] ||
         (d->kernel != 1 && d->kernel != 3) || d->frames > 32768 || d->width > 32768 ||
         d->height > 32768 || d->stride > 32768 || d->in_channels > 4096 || d->out_channels > 4096)
         return 1;
@@ -73,6 +74,7 @@ int gpu_conv3d(Gpu *g, float *dst, const float *src, const void *weight, int wei
     if (in_plane*d->frames > (128u<<20) || out_plane*d->out_frames > (128u<<20) ||
         weights > (64u<<20))
         return 1;
+    if (cancel && cancel(cancel_ctx)) return op_error(err,errn,-1,"convolution cancelled");
 
     int max_planes = !d->zero_time && d->frames < d->kernel ? d->frames : d->kernel;
     /* Put only initialized operands before the upload cutoff. The residual
@@ -94,7 +96,7 @@ int gpu_conv3d(Gpu *g, float *dst, const float *src, const void *weight, int wei
         (uint32_t)groups_x > lim->maxComputeWorkGroupCount[0])
         return 1;
     const int tile = (int)(groups_y*16);
-    int rc = op_prepare(g, PL_CONV3D, io_size, weight, (size_t)weights, weight_half, 1, err, errn);
+    int rc = op_prepare(g, PL_CONV3D, io_size, weight, (size_t)weights, weight_half, 1, cancel,cancel_ctx,err,errn);
     if (rc) return rc;
     /* Stage the result separately only when retrying on CPU needs the entire
        original residual. All allocation and capability failures precede dispatch. */
@@ -166,8 +168,10 @@ int gpu_conv3d(Gpu *g, float *dst, const float *src, const void *weight, int wei
             memcpy(result+(size_t)t*out_plane+(size_t)first*d->out_channels, got, n*sizeof(float));
         }
     }
-    if (d->add) memcpy(dst, result, dst_bytes);
+    if (cancel && cancel(cancel_ctx)) rc=op_error(err,errn,-1,"convolution cancelled");
+    else if (d->add) memcpy(dst, result, dst_bytes);
 done:
     if (d->add) vk_work_free(result);
+    if (!rc) ++g->evidence.convolutions;
     return rc;
 }

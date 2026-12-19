@@ -16,11 +16,12 @@ int gpu_gelu_ffn(Gpu *g,const float *x,float *y,int rows,int width,int hidden,
                  const void *up,int up_half,const float *ub,const void *down,int down_half,const float *db,
                  GpuOpCancel cancel,void *cancel_ctx,char *err,int errn) {
     if (!g || !x || !y || x==y || !up || !down || !ub || !db ||
-        rows<=0 || width<=0 || hidden<=0)
+        rows<=0 || width<=0 || hidden<=0 || (unsigned)up_half>1 || (unsigned)down_half>1)
         return op_error(err,errn,-1,"invalid feed-forward operands");
     if (width%4 || hidden%4 || width>49152 || hidden>49152 || rows>131072 ||
         (uint64_t)width*hidden>(64u<<20) ||
         (uint64_t)rows*(2*width+hidden)>(64u<<20)) return 1;
+    if (cancel && cancel(cancel_ctx)) return op_error(err,errn,-1,"feed-forward cancelled");
     const size_t count=(size_t)width*hidden;
     const VkDeviceSize xb=(VkDeviceSize)rows*width*sizeof(float);
     const VkDeviceSize bias=xb, mid=ALIGN(bias+hidden*sizeof(float));
@@ -35,7 +36,7 @@ int gpu_gelu_ffn(Gpu *g,const float *x,float *y,int rows,int width,int hidden,
         (uint32_t)(width+7)/8>lim->maxComputeWorkGroupCount[0] ||
         (uint32_t)(tile+7)/8>lim->maxComputeWorkGroupCount[1]) return 1;
 
-    int rc=op_prepare(g,PL_BIAS_GELU,bytes,up,count,up_half,1,err,errn);
+    int rc=op_prepare(g,PL_BIAS_GELU,bytes,up,count,up_half,1,cancel,cancel_ctx,err,errn);
     if (rc) return rc;
     uint8_t *host=g->op_io.map;
     Addr dev=op_work(g)->addr;
@@ -44,7 +45,7 @@ int gpu_gelu_ffn(Gpu *g,const float *x,float *y,int rows,int width,int hidden,
     for (int pass=0;pass<2;pass++) {
         if (pass) {
             /* Identical sizes preserve both work and IO allocations. */
-            rc=op_prepare(g,PL_BIAS_GELU,bytes,down,count,down_half,1,err,errn);
+            rc=op_prepare(g,PL_BIAS_GELU,bytes,down,count,down_half,1,cancel,cancel_ctx,err,errn);
             if (rc) return rc;
         }
         for (int r=0;r<rows;r+=tile) {
@@ -79,11 +80,13 @@ int gpu_gelu_ffn(Gpu *g,const float *x,float *y,int rows,int width,int hidden,
             !isfinite(ref) || !isfinite(got) || fabs(ref-got)>0.002*(1+fabs(ref)))
             return op_error(err,errn,-1,"feed-forward validation failed");
     }
+    if (cancel && cancel(cancel_ctx)) return op_error(err,errn,-1,"feed-forward cancelled");
     for (int r=0;r<rows;r++) for (int c=0;c<width;c++) {
         size_t i=(size_t)r*width+c;
         float v=result[i]+db[c];
         if (!isfinite(v)) return op_error(err,errn,-1,"nonfinite feed-forward result");
         y[i]=v;
     }
+    ++g->evidence.feed_forwards;
     return 0;
 }

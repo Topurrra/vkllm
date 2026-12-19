@@ -58,7 +58,10 @@ typedef struct {
     uint64_t op_weight_payload;
     int64_t layer_calls, replay_calls, cache_hits, cache_uses, promotions;
     int64_t grouped_gpu_uses, grouped_cpu_uses, streamed, queue_completed;
+    uint64_t projections, convolutions, attention_projections, feed_forwards;
     int traffic_known;
+    int32_t failure_result; /* Vulkan result, zero if absent or non-driver failure */
+    uint64_t staged_recorded, local_recorded; /* bytes recorded, never physical traffic */
     uint64_t upload_requested, recorded_in, recorded_out, submits, side_submits, submit_fail, waits, wait_fail;
     double submit_seconds, wait_seconds;
 } GpuSnapshot;
@@ -187,6 +190,9 @@ int   gpu_upload(Gpu *g, Model *m, int first, int last);   /* 0 on success */
 void  gpu_run_layers(Gpu *g, Model *m, int first, int last, int T, int verify);
 void  gpu_restore_state(Gpu *g, int layer, int snap);      /* undo for speculative decoding */
 void  gpu_reset(Gpu *g);
+/* Sticky failure. Discard the current request and close the context.
+   Reset and snapshot restore cannot repair a failed queue. NULL is CPU-only. */
+int   gpu_failed(const Gpu *g);
 void  gpu_close(Gpu *g);
 /* Conversation state of one layer on the GPU, for snapshots: wr = 1 copies the first `pos` positions' KV cache / the convolution
    ring and the recurrent state out through io(ud, buf, n, 1), wr = 0 reads them back through io(ud, buf, n, 0). Returns 0 on

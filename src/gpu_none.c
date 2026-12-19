@@ -1,5 +1,6 @@
 /* Stub GPU backend for builds without Vulkan support. */
 #include "gpu.h"
+#include "gpu_projection_args.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -48,6 +49,7 @@ int gpu_ops_open_checked(int raw_index,const GpuCatalogDevice *expected,Gpu **ou
     (void)flags; return gpu_nl_head_open_checked(raw_index,expected,out,err,errn);
 }
 unsigned gpu_ops_enabled(const Gpu *g) { (void)g; return 0; }
+int gpu_failed(const Gpu *g) { (void)g; return 0; }
 int gpu_conv3d(Gpu *g,float *dst,const float *src,const void *weight,int weight_half,const float *bias,
                const Conv3D *shape,GpuOpCancel cancel,void *cancel_ctx,char *err,int errn) {
     (void)g;(void)dst;(void)src;(void)weight;(void)weight_half;(void)bias;(void)shape;
@@ -67,8 +69,8 @@ int gpu_gelu_ffn(Gpu *g,const float *x,float *y,int rows,int width,int hidden,
 }
 int gpu_project(Gpu *g,const void *w,int half,int immutable,const float *x,float *y,
                 int rows,int in,int out,int packed,GpuOpCancel cancel,void *ctx,char *err,int errn) {
-    (void)half;(void)immutable;(void)packed;(void)cancel;(void)ctx;
-    (void)g;(void)w;(void)x;(void)y;(void)rows;(void)in;(void)out;(void)err;(void)errn;return 1;
+    (void)g;
+    return projection_arguments(w,half,immutable,x,y,rows,in,out,packed,cancel,ctx,err,errn) ? -1 : 1;
 }
 int gpu_fh_gemm(Gpu *g, const void *w, int half, int immutable, const float *x, float *y,
                 int rows, int in, int out, char *err, int errn) {

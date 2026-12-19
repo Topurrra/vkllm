@@ -11,6 +11,12 @@ Y[r, j] = dot(X[r, 0:in], W[j, 0:in]) + bias[j]
 
 `ProjectionStatus` reports invalid dimensions, non-finite output, cancellation and numerical mismatch for the shared helpers. Device unsupported/failure remains the dispatcher's status. `projection_f32_result` checks result finiteness and cancellation; `projection_f32_compare` checks the caller's absolute-plus-relative threshold. `projection_cpu_cancel` runs the shared tiled F16/F32 CPU reference and checks the runtime callback on the calling thread between joined groups of at most 256 tiles. Its output can be partial after cancellation and must be discarded. The legacy signal-flag form remains available for FlashHead. The caller owns stride/layout, aliasing and dispatch policy. A cancelled or failed device operation must not be retried until it has safely ended; discard partial outputs before retry.
 
+## Phase 1.3 — Vulkan dispatch
+
+`gpu_project` consumes contiguous input and weight rows and writes dense F32 output. Its `packed` flag selects the optional raw half-weight pipeline and requires half storage. The shared argument check covers byte arithmetic, alignment, output overlap and cancellation in both builds. A valid CPU-only request returns 1 for reference dispatch. Invalid operands or cancellation return -1. Vulkan also returns 1 for layouts outside the kernel or device limits. It checks finite weights on upload, inputs by tile and every output before copy. Only immutable weights may reuse a cached upload.
+
+Discard partial output on error. Check cancellation before upload, between staging batches and tiles, and after the final fence. Speech and video consumers apply the sampled CPU check. An optional route may recompute a completed, untrusted projection with live original inputs. A sticky device failure aborts the request. The fused attention, convolution and feed-forward paths retain their separate shape rules and sample comparisons.
+
 ## Lifetime and cost
 
 - Keep inputs, outputs and optional bias valid through completion. Require disjoint inputs and outputs. A device may retain its own validated weight copy while the session owns it. Never retain a borrowed host pointer beyond its agreed lifetime.

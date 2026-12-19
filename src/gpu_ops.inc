@@ -1,6 +1,7 @@
 /* Shared, synchronous operation context. One owner, one command buffer.
    Inputs and results in a submission can stay resident across operations.
    Only the named host ranges are transferred. No aliases to the model graph. */
+#include "gpu_projection_args.h"
 static Buf *op_work(Gpu *g) { return g->uma ? &g->op_io : &g->op_work_buf; }
 
 static int op_reserve(Gpu *g, GpuMemoryRole role, Buf *b, VkDeviceSize size, int host) {
@@ -13,10 +14,16 @@ static VkDeviceSize op_peak(const Buf *b,VkDeviceSize bytes) {
     return b->size>bytes ? b->size : bytes;
 }
 
+static int op_finite(const float *p,size_t n) {
+    if (!p) return 0;
+    for (size_t i=0;i<n;++i) if (!isfinite(p[i])) return 0;
+    return 1;
+}
+
 /* Optional raw packed half is legal only for the half-arithmetic pipeline.
    The model map outlives this context. Mutable callers invalidate the key. */
 static int op_prepare(Gpu *g,int pl,VkDeviceSize io_bytes,const void *weights,size_t elements,
-                      int half,int immutable,char *err,int errn) {
+                      int half,int immutable,GpuOpCancel cancel,void *ctx,char *err,int errn) {
     if (!g || !g->op_private || g->nl_rows || g->op_failed || g->op_in_flight ||
         pl<0 || pl>=PL_COUNT || !io_bytes || (io_bytes&3) || !!weights!=!!elements)
         return op_error(err,errn,-1,"invalid or unavailable operation context");
@@ -35,11 +42,19 @@ static int op_prepare(Gpu *g,int pl,VkDeviceSize io_bytes,const void *weights,si
         op_reserve(g,GPU_MEM_IO,&g->op_io,io_bytes,2) ||
         (!g->uma && (op_reserve(g,GPU_MEM_WORKSPACE,&g->op_work_buf,io_bytes,0) ||
                      op_reserve(g,GPU_MEM_STAGING,&g->op_upload,stage,1))))
-        return op_error(err,errn,1,"operation buffer allocation failed");
+        return op_error(err,errn,gpu_failed(g)?-1:1,"operation buffer allocation failed");
     if (!wb || (immutable && weights==g->op_weight_key && elements==g->op_weight_count &&
                 format==g->op_weight_format)) return 0;
     g->op_weight_key=NULL;
+    if (half) {
+        const uint16_t *src=(const uint16_t *)weights;
+        for (size_t i=0;i<elements;++i)
+            if ((src[i]&0x7c00u)==0x7c00u) return op_error(err,errn,-1,"non-finite half weight");
+    } else if (!op_finite((const float *)weights,elements))
+        return op_error(err,errn,-1,"non-finite operation weight");
+    if (g->traffic) g->upload_requested+=wb;
     for (VkDeviceSize offset=0;offset<wb;offset+=stage) {
+        if (cancel && cancel(ctx)) return op_error(err,errn,-1,"weight upload cancelled");
         VkDeviceSize bytes=wb-offset<stage ? wb-offset : stage;
         uint8_t *dst=g->uma ? g->op_weights.map+offset : g->op_upload.map;
         if (half && !packed) {
@@ -50,7 +65,7 @@ static int op_prepare(Gpu *g,int pl,VkDeviceSize io_bytes,const void *weights,si
             VkResult vr=probe_begin(g);
             if (vr==VK_SUCCESS) {
                 VkBufferCopy copy={0,offset,bytes};
-                vkCmdCopyBuffer(g->cmd,g->op_upload.buf,g->op_weights.buf,1,&copy);
+                record_buffer_copy(g,&g->evidence.staged_recorded,g->op_upload.buf,g->op_weights.buf,1,&copy);
                 vr=op_finish(g);
             }
             if (vr!=VK_SUCCESS) {
@@ -75,7 +90,7 @@ static int op_begin(Gpu *g,VkDeviceSize upload,char *err,int errn) {
     }
     if (!g->uma && upload) {
         VkBufferCopy copy={0,0,upload};
-        vkCmdCopyBuffer(g->cmd,g->op_io.buf,g->op_work_buf.buf,1,&copy);
+        record_io_copy(g,1,g->op_io.buf,g->op_work_buf.buf,1,&copy);
     }
     barrier(g);
     return 0;
@@ -90,7 +105,7 @@ static int op_end(Gpu *g,VkDeviceSize offset,VkDeviceSize bytes,char *err,int er
     if (bytes) {
         if (!g->uma) {
             VkBufferCopy copy={offset,offset,bytes};
-            vkCmdCopyBuffer(g->cmd,g->op_work_buf.buf,g->op_io.buf,1,&copy);
+            record_io_copy(g,0,g->op_work_buf.buf,g->op_io.buf,1,&copy);
         }
         VkMemoryBarrier mb={VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_SHADER_WRITE_BIT;
@@ -111,9 +126,10 @@ static void op_mm(Gpu *g,Addr x,Addr y,int rows,int in,int out) {
 
 int gpu_project(Gpu *g,const void *w,int half,int immutable,const float *x,float *y,
                 int rows,int in,int out,int packed,GpuOpCancel cancel,void *ctx,char *err,int errn) {
-    if (!g || !x || !w || !y || in<=0 || rows<=0 || out<=0 || in%4 ||
-        in>131072 || out>49152 || rows>131072 || (uint64_t)out*in>(64u<<20))
-        return op_error(err,errn,-1,"invalid projection dimensions");
+    if (projection_arguments(w,half,immutable,x,y,rows,in,out,packed,cancel,ctx,err,errn)) return -1;
+    if (!g || gpu_failed(g)) return op_error(err,errn,-1,"unavailable projection context");
+    if (in%4 || in>131072 || out>49152 || rows>131072 || (uint64_t)out*in>(64u<<20))
+        return op_error(err,errn,1,"unsupported projection layout");
     const VkPhysicalDeviceLimits *lim=&g->props.limits;
     int tile=(int)((UINT64_C(1)<<29)/((uint64_t)in*out));
     if (tile>2048) tile=2048;
@@ -124,14 +140,16 @@ int gpu_project(Gpu *g,const void *w,int half,int immutable,const float *x,float
         lim->maxComputeSharedMemorySize<8192 || (uint32_t)(out+7)/8>lim->maxComputeWorkGroupCount[0] ||
         (uint32_t)(tile+7)/8>lim->maxComputeWorkGroupCount[1])
         return op_error(err,errn,1,"projection exceeds device limits");
-    int rc=op_prepare(g,packed?PL_HALF_MM:PL_MM,io,w,(size_t)out*in,half,immutable,err,errn);
+    int rc=op_prepare(g,packed?PL_HALF_MM:PL_MM,io,w,(size_t)out*in,half,immutable,cancel,ctx,err,errn);
     if (rc) return rc;
     Buf *work=op_work(g);
     for (int r=0;r<rows;r+=tile) {
         if (cancel && cancel(ctx)) return op_error(err,errn,-1,"projection cancelled");
         int n=rows-r<tile ? rows-r : tile;
         VkDeviceSize xb=(VkDeviceSize)n*in*4,yb=(VkDeviceSize)n*out*4;
-        memcpy(g->op_io.map,x+(size_t)r*in,(size_t)xb);
+        const float *xin=x+(size_t)r*in;
+        if (!op_finite(xin,(size_t)n*in)) return op_error(err,errn,-1,"non-finite projection input");
+        memcpy(g->op_io.map,xin,(size_t)xb);
         if (op_begin(g,xb,err,errn)) return -1;
         vkCmdFillBuffer(g->cmd,work->buf,yo,yb,UINT32_C(0x7fc00000));
         barrier(g);
@@ -140,8 +158,12 @@ int gpu_project(Gpu *g,const void *w,int half,int immutable,const float *x,float
             dispatch(g,PL_HALF_MM,&p,sizeof p,(out+15)/16,(n+15)/16);
         } else op_mm(g,work->addr,work->addr+yo,n,in,out);
         if (op_end(g,yo,yb,err,errn)) return -1;
+        if (cancel && cancel(ctx)) return op_error(err,errn,-1,"projection cancelled");
+        if (projection_f32_result((const float *)(g->op_io.map+yo),n,out,NULL)!=PROJECTION_OK)
+            return op_error(err,errn,-1,"non-finite projection output");
         memcpy(y+(size_t)r*out,g->op_io.map+yo,(size_t)yb);
     }
+    ++g->evidence.projections;
     return 0;
 }
 

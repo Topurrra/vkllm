@@ -2574,6 +2574,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                     ss_rc=ss_round_propose(&ss_round,tok_id,k,s->max_tokens-n_gen,&nd);
                     if (nd) memcpy(drafts,seq+1,(size_t)nd*sizeof *drafts);
                 }
+                if (gpu_failed(m->gpu) || (use_lm && gpu_failed(g_dlm->gpu))) goto forward_failed;
                 enum ModelProfSource charged=indexed && (!idx_try || independent ||
                     (pf && pf->copy_without_forward!=no_forward_before)) ? MP_COPY : producer;
                 proposal = profile_proposed(pf, pp, charged, nd, attempt);
@@ -2821,6 +2822,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
             if (g_dhn > model_pos(m)) dlm_cut(model_pos(m));
             int attempt = redraft && !gen_stopped();
             nd = attempt ? dlm_draft(m, next, redraft, drafts) : 0;
+            if (gpu_failed(g_dlm->gpu)) goto forward_failed;
             proposal = profile_proposed(pf, pp, producer, nd, attempt);
         } else {
             ProfileProposal pp = profile_propose(pf);
@@ -7642,6 +7644,15 @@ int main(int argc, char **argv) {
                 model_gpu_layers(m),pool_size(),m->B,tuning.choice.repack_active,m->kvt,m->head_gpu,tuning.choice.cache_slots);
     }
     if (!m) { auto_latency_release(load_book); return 1; }
+    if ((mo.gpu_head > 0 && opt_is_set(find_opt("gpu_head")) && !model_gpu_head(m)) ||
+        (mo.gpu_prefill_only && opt_is_set(find_opt("gpu_prefill_only")) && !model_gpu_prefill_only(m)) ||
+        (mo.gpu_layers > 0 && opt_is_set(find_opt("gpu_layers")) && model_gpu_layers(m) < mo.gpu_layers)) {
+        fputs("gpu: explicit placement unavailable. Reduce the requested layers or remove the head/prefill pin.\n",stderr);
+        model_gpu_evidence(m,NULL,"placement-rejected");
+        model_free(m);
+        auto_latency_release(load_book);
+        return 1;
+    }
     if (s.auto_draft && (model_gpu_layers(m) || !!s.draft_model[0]!=!!model_dflash_available(m) ||
         !!s.mtp!=!!model_mtp_available(m) || (s.draft_model[0] &&
         (s.dflash_block ? s.dflash_block : 4)>model_dflash_block(m)))) {

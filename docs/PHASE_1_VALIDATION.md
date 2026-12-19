@@ -38,6 +38,35 @@ Historical runs are narrower than these rows. The [RTX 4060 accounting record](V
 | Linux x64, ARM64 and macOS | No new build or runtime evidence for this change | Check build, supported instruction dispatch, OS memory fields, mapping lifetime and atomic file replacement separately |
 | CUDA, ROCm, Metal and NPU native paths | Unsupported here | Deferred to backend work. Vendor Vulkan support does not imply a native backend |
 
+## Phase 1.7 — GPU evidence by device
+
+Treat each device UUID and driver revision as a separate result. All current GPU rows remain **implemented / unverified**. The Windows x64 CPU-only and Vulkan production builds compiled on the PC. No runtime device inventory was collected during implementation.
+
+| Device or build | Compiled route | Detected on current build | Executed on current build | Owner validation |
+|---|---|---|---|---|
+| Windows CPU-only | Reference operations and unavailable-device stubs | No Vulkan backend | Pending CPU control | Pending |
+| NVIDIA RTX 4060 | Vulkan decoder, optional head, experts, draft, dense and fused operations | Pending | Pending | Earlier 4B and 35B placement and allocation evidence only |
+| Intel UHD 620 | Same Vulkan binary, device limits apply | Pending | Pending | Earlier video evidence only |
+| Other Intel, AMD, NVIDIA and mobile devices | Portable Vulkan source, individual pipeline eligibility unknown | Pending per UUID | Pending per operation | None recorded here |
+
+Use `GPU_EVIDENCE` to identify an opened handle. Match the UUID and driver to the owner's device inventory. Check `GPU_EVIDENCE_PLACEMENT` against the layer plan and `GPU_EVIDENCE_ROUTE` for completed layer calls. Read grouped CPU/GPU use and replay counts from `GPU_EVIDENCE_EXECUTION`. Compare `GPU_EVIDENCE_OPS` before and after a request. Counts are cumulative per handle. An enabled pipeline, a reserved buffer or a submitted command alone cannot establish a correct result. Require the output comparison, successful completion, no device fault and the actual requested route before recording owner validation.
+
+### Owner control on Windows
+
+Use a local model-only INI and the same model library for each executable. Run from the checkout. Keep the CPU and Vulkan logs separate. The example uses the PC's private builds. Replace the two paths for another installation.
+
+```powershell
+$opts = @('--memory-report','--config','bench/rtx4060-check/4b.ini','--models-dir','H:\Models',
+          '--temp','0','--effort','off','-n','128','-p','Explain how computer memory works.')
+$env:VKLLM_GPU_TRAFFIC = '1'
+.\bench\phase1\vkllm-cpu.exe @opts --gpu 0 --draft-gpu-layers 0 2>&1 | Tee-Object bench/phase1/cpu.log
+.\bench\phase1\vkllm-baseline-vulkan.exe @opts --auto --auto-explain 2>&1 | Tee-Object bench/phase1/before.log
+.\bench\phase1\vkllm-vulkan.exe @opts --auto --auto-explain 2>&1 | Tee-Object bench/phase1/after.log
+Remove-Item Env:VKLLM_GPU_TRAFFIC
+```
+
+Compare the generated text separately from stderr and confirm identical effective settings for the two Vulkan builds. Reconcile current role and owned heap sums independently against reserved bytes, and the simultaneous role contributions against peak bytes. Repeat with the 35B INI and fresh log names. Compare a run without reporting and timing. For performance, warm each build and alternate at least three matched repetitions. Record medians separately for each model and route. Exercise [state and failure recovery](VULKAN_ACCOUNTING.md) independently. A normal completion cannot establish failure handling.
+
 ## Owner evidence sequence
 
 1. **1.1–1.2** Identify the exact file and revision. Compare package identification with the full loader, conversion metadata and invalid-option rejection. Include explicit zero and off values. No implicit downloads or configuration writes.

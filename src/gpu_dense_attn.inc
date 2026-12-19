@@ -50,10 +50,11 @@ int gpu_attention_project(Gpu *g, float *dst, const float *q, const float *k, co
                           const void *weight, int weight_half, const float *bias,
                           int (*cancel)(void *), void *cancel_ctx, char *err, int errn) {
     if (!g || !q || !k || !v || !dst || !weight || groups < 1 || queries < 1 ||
-        keys < 1 || heads < 1 || dim < 1)
+        keys < 1 || heads < 1 || dim < 1 || (weight_half != 0 && weight_half != 1))
         return op_error(err, errn, -1, "invalid dense attention arguments");
     if (dim > 128 || dim % 4 || heads > INT32_MAX / dim)
         return op_error(err, errn, 1, "unsupported dense attention head layout");
+    if (cancel && cancel(cancel_ctx)) return op_error(err,errn,-1,"attention cancelled");
     int width = heads * dim;
     const VkPhysicalDeviceLimits *lim = &g->props.limits;
     if (width > INT32_MAX / width || queries > INT32_MAX / groups / width ||
@@ -73,7 +74,7 @@ int gpu_attention_project(Gpu *g, float *dst, const float *q, const float *k, co
     if (output + qb > SIZE_MAX)
         return op_error(err, errn, 1, "dense attention exceeds host address space");
     int rc = op_prepare(g, PL_DENSE_ATTN, output+qb, weight, (size_t)width*width,
-                        weight_half, 1, err, errn);
+                        weight_half, 1, cancel,cancel_ctx,err,errn);
     if (rc) return rc;
     uint8_t *host = g->op_io.map;
     Addr work = op_work(g)->addr;
@@ -114,6 +115,8 @@ int gpu_attention_project(Gpu *g, float *dst, const float *q, const float *k, co
         }
     }
     /* dst may alias q. Only commit after every check, so fallback can replay. */
+    if (cancel && cancel(cancel_ctx)) return op_error(err,errn,-1,"attention cancelled");
     memcpy(dst, result, (size_t)qb);
+    ++g->evidence.attention_projections;
     return 0;
 }

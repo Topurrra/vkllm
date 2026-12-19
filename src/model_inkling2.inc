@@ -385,6 +385,7 @@ static void ink_forward(Model *m, const int *tokens, int T, float *logits, int f
     if (k->gpu_on) {   /* the visits run on the GPU */
         int tg = (flags & FWD_ALL_LOGITS) ? 0 : T - 1, ng = T - tg;
         gpu_ink_forward(m->gpu, m, T, k->cur[0], k->tau, logits ? ng : 0, k->stop_after, m->X);
+        if (gpu_failed(m->gpu)) { PROF_END(0); return; }
         PROF_END(0);
         if (logits) ink_head(m, ng, logits, flags);
         m->pos += T;

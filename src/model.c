@@ -4027,7 +4027,7 @@ int model_mtp_draft(Model *m, int next_tok, int k, int *drafts) {
 /* Finalize the last successful FWD_SPEC, including width one and full acceptance.
    All target verification modes publish history here, once, before redrafting. */
 static int commit_verified(Model *m, int accepted) {
-    if (accepted < 0 || accepted >= m->spec_rows || m->pos - m->spec_base != m->spec_rows) return -1;
+    if (gpu_failed(m->gpu) || accepted < 0 || accepted >= m->spec_rows || m->pos - m->spec_base != m->spec_rows) return -1;
     int keep = accepted + 1;
     int nv = m->c[C_LIN_NV];
     size_t sz = (size_t)nv * m->c[C_LIN_DK] * m->c[C_LIN_DV];
@@ -4051,6 +4051,7 @@ static int commit_verified(Model *m, int accepted) {
             }
         }
         MP_END(MP_RESTORE);
+        if (gpu_failed(m->gpu)) { model_reset(m); return -1; }
         m->pos = m->spec_base + keep;
     }
     draft_note(m, m->spec_base, m->hist + m->spec_base, m->spec_embed, keep);
@@ -4712,7 +4713,7 @@ static int df_draft(Model *m, int next_tok, int k, int *drafts, int cs0, int cT)
     if (k < 1 || (nc > k && strong && full)) {   /* no draft forward: only the cache rows */
         if (cT > 0) {
             MP_BEGIN;
-            if (m->df_gpu) { gpu_df_run(m->gpu, m, df->pos, cs0, cT, 0, 0, 0, NULL, NULL); df->pos += cT; }
+            if (m->df_gpu) { gpu_df_run(m->gpu, m, df->pos, cs0, cT, 0, 0, 0, NULL, NULL); if (gpu_failed(m->gpu)) return 0; df->pos += cT; }
             else df_commit(m, cs0, cT);
             MP_END(MP_DRAFT_LAYER);
         }
@@ -4734,6 +4735,7 @@ static int df_draft(Model *m, int next_tok, int k, int *drafts, int cs0, int cT)
     if (m->df_gpu) {
         if (gpick) gpu_df_pick(m->gpu, drafts);
         gpu_df_run(m->gpu, m, df->pos, cs0, cT, df->pos + cT, R, p0, df->x, df->xn + H);
+        if (gpu_failed(m->gpu)) { MP_END(MP_GPU_HOST); return 0; }
         df->pos += cT;
     } else {
         if (cT > 0) df_commit(m, cs0, cT);
@@ -4854,6 +4856,7 @@ int model_accept_checked(Model *m, int dflash, int accepted, int next_tok, int k
     if (m->words_pilot) words_boundary(m, accepted + 1, k);
     *count = dflash ? dflash_redraft(m, accepted, next_tok, k, drafts)
                     : spec_redraft(m, accepted, next_tok, k, drafts);
+    if (gpu_failed(m->gpu)) { *count = 0; model_reset(m); return -1; }
     return 0;
 }
 int model_spec_limit(const Model *m) {
@@ -4863,7 +4866,7 @@ int model_spec_limit(const Model *m) {
     return n < SPEC_MAX ? n : SPEC_MAX;
 }
 int model_spec_prepare(Model *m, int current) {
-    if (!m || m->spec_rows || m->pos < 1 ||
+    if (!m || gpu_failed(m->gpu) || m->spec_rows || m->pos < 1 ||
         (m->ss && ss_runtime(m)->verifying) || (unsigned)current >= (unsigned)model_vocab(m)) return -1;
     Mtp *p = &m->mtp;
     if (p->on && p->have_pend) {
@@ -4889,6 +4892,7 @@ int model_spec_commit_deferred(Model *m, int accepted) {
         /* Commit the retained target features once; defer proposal to the next
            viable iteration. k==0 requires neither next-token ID nor output. */
         if (m->df.on) dflash_redraft(m, accepted, 0, 0, NULL);
+        if (gpu_failed(m->gpu)) { model_reset(m); rc = -1; }
     }
     MP_END(MP_COMMIT);
     if (profile) profile->phase = prev;
@@ -5117,6 +5121,7 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
        decode and small verify batches run on the CPU. The per-layer state crosses the boundary both ways below. */
     int gpo = gpu_po(m->gpu) && T >= 16 && !(flags & FWD_SPEC);
     if (gpo) { MP_BEGIN; gpu_po_sync(m->gpu, m, 0, T); MP_END(MP_GPU_HOST); }  /* CPU rows -> GPU */
+    if (gpu_failed(m->gpu)) return -1;
     int gpo_gate = !gpu_po(m->gpu) || gpo;   /* in prefill-only mode the GPU serves prefill-sized chunks only */
     MP_BEGIN;
     for (int l = 0; l < m->c[C_LAYERS]; l++) {
@@ -5130,11 +5135,13 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
             int a = l, b = m->gpu_last, ple = m->c[C_PLE_LAYER];
             if (ple >= a && ple < b) {
                 if (ple > a) { MP_BEGIN; gpu_run_layers(m->gpu, m, a, ple, T, (flags & FWD_SPEC) != 0); MP_END(MP_GPU_HOST); }
+                if (gpu_failed(m->gpu)) { MP_END(MP_LAYERS); return -1; }
                 int rc=ple_forward(m,T);
                 if (rc) { MP_END(MP_LAYERS); return rc; }
                 a = ple;
             }
             { MP_BEGIN; gpu_run_layers(m->gpu, m, a, b, T, (flags & FWD_SPEC) != 0); MP_END(MP_GPU_HOST); }
+            if (gpu_failed(m->gpu)) { MP_END(MP_LAYERS); return -1; }
             l = b - 1;
             continue;
         }
@@ -5162,6 +5169,7 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
     }
     MP_END(MP_LAYERS);
     if (gpo) { MP_BEGIN; gpu_po_sync(m->gpu, m, 1, T); MP_END(MP_GPU_HOST); }  /* GPU chunk -> CPU caches */
+    if (gpu_failed(m->gpu)) return -1;
     /* hidden states the MTP layer reads: final-normed (Qwen3.5) or the 4 streams (Qwen4) */
     Mtp *P = &m->mtp;
     int drafting = m->ss && ss_runtime(m)->drafting;
@@ -5199,7 +5207,7 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
     }
     if (m->df.on) {
         if (flags & FWD_SPEC) m->df.feat_n = T;   /* kept until model_dflash_accept */
-        else if (m->df_gpu) { gpu_df_run(m->gpu, m, m->df.pos, m->pos, T, 0, 0, 0, NULL, NULL); m->df.pos += T; }
+        else if (m->df_gpu) { gpu_df_run(m->gpu, m, m->df.pos, m->pos, T, 0, 0, 0, NULL, NULL); if (gpu_failed(m->gpu)) return -1; m->df.pos += T; }
         else df_commit(m, m->pos, T);
     }
     m->pos += T;
@@ -5228,6 +5236,7 @@ static int forward_mm_impl(Model *m, const int *tokens, int n, const float *embe
                            const int *pos3, float *logits, int flags, ModelStopFn stop, void *user,
                            const int *score_ids, int score_n) {
     if (m->ss && ss_runtime(m)->broken) return -5;
+    if (gpu_failed(m->gpu)) return -1;
     if (n <= 0) return 0;
     if (m->spec_rows) return -3;   /* accept the outstanding verification (or abandon via reset/restore) */
     if (m->loopres && ((flags & FWD_SPEC) || embeds || is_embed || pos3)) return -4;
@@ -5274,7 +5283,10 @@ static int forward_mm_impl(Model *m, const int *tokens, int n, const float *embe
            slot here. The pressure sampler itself rate-limits OS observations. */
         if (m->weight_io) weight_io_boundary(m);
         model_profile_forward(m, flags, T, 0);
-        if (m->ink) ink_forward(m, tokens + i, T, lg, flags);
+        if (m->ink) {
+            ink_forward(m, tokens + i, T, lg, flags);
+            if (gpu_failed(m->gpu)) { model_reset(m); return -1; }
+        }
         else {
             if (m->weight_io) { m->weight_stop=stop;m->weight_stop_user=user; }
             int rc = forward_chunk(m, tokens + i, embeds ? embeds + (size_t)i * m->c[C_HIDDEN] : NULL,
@@ -5889,6 +5901,10 @@ struct ModelSnap {
 /* Private full checkpoints may cover hybrid CPU state only through the
    ordinary serializer; never splice its state or infer a legal rewind. */
 int model_snap_scoped_supported(const Model *m) {
+    /* GPU layers have an explicit state serializer, but snapshotting a live
+       Vulkan placement is only safe when every participating path can prove
+       completion and restore its complete state. Keep scoped prefix caching
+       CPU-only until that contract is validated end to end. */
     if (!m || m->loopres || m->ink || m->gpu || m->qssd || m->qsp || m->ss || m->cvec_buf ||
         m->df.on || m->spec_rows || m->snap_n) return 0;
     for (int l = 0; l < m->c[C_LAYERS]; ++l)
@@ -6031,6 +6047,7 @@ ModelSnap *model_snap_take_scoped(Model *m, const int *tokens, int n,
 }
 static int snap_restore(Model *m, const ModelSnap *p) {
     if (!m || !p || p->owner!=rm_view(m)->snap_pool || !(model_session_caps(m)&SESSION_RESTORE)) return -1;
+    /* SESSION_RESTORE excludes failed devices even after a logical reset. */
     if (p->ring_owner != (m->df.ring_layers ? m : NULL)) return -1;
     if (p->ring_owner && p->h.df_pos != p->h.pos) return -1;
     if (!state_compatible(m,&p->h,0)) return -1;
@@ -6044,6 +6061,7 @@ static int snap_restore(Model *m, const ModelSnap *p) {
     MP_BEGIN;
     int rc = state_io(m, &io, 0, &p->h);
     if (io.rd != io.n || page_io.stream != p->streams || page_io.logical != p->kv_bytes) rc = -1;
+    if (m->gpu && gpu_failed(m->gpu)) rc = -1;
     size_t read = io.rd + page_io.logical;
     ModelStorage *obs=rm_store(m);
     if (obs->watch && read>obs->snap_peak) obs->snap_peak=read;
@@ -6154,6 +6172,7 @@ void model_snap_free(ModelSnap *p) {
 unsigned model_session_caps(const Model *m) {
     if (!m) return 0;
     unsigned caps=SESSION_RESET;
+    if (gpu_failed(m->gpu)) return caps;
     if (m->loopres) return caps;
     caps|=SESSION_CONTINUE;
     if (model_spec_limit(m)>0 && !m->ink) caps|=SESSION_COMMIT;
@@ -6168,7 +6187,7 @@ unsigned model_session_caps(const Model *m) {
     return caps;
 }
 int model_truncatable(const Model *m) {
-    if (!m || m->loopres || m->qsp) return 0; /* partial pages cannot rewind extrema */
+    if (!m || gpu_failed(m->gpu) || m->loopres || m->qsp) return 0; /* partial pages cannot rewind extrema */
     if (m->ink || m->ple.ring || m->mtp.on || m->df.on || m->qssd) return 0;   /* kv_ssd: truncation cannot reload spilled pages (Task 4.6.1) */
     for (int l = 0; l < m->c[C_LAYERS]; l++) if (!m->layers[l].full || m->layers[l].has_idx) return 0;
     return 1;
@@ -7660,7 +7679,8 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             if (gpu_ink_setup(m->gpu, m, opt->gpu_expert_cache) == 0) {
                 m->ink->gpu_on = 1; m->gpu_first = 0; m->gpu_last = NL;
                 for (int l = 0; l < NL; l++) m->layers[l].gpu = 1;
-            } else { abandon_gpu(m,"ink-setup-failed"); }
+            } else if (gpu_failed(m->gpu)) { model_free(m); return NULL; }
+            else { abandon_gpu(m,"ink-setup-failed"); }
         }
     } else if (route_open) {
         if (m->gpu && df_gpu_want) gpu_df_want(m->gpu, m, opt->draft_gpu_layers > 0);
@@ -7729,17 +7749,14 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     }
     if (m->gpu && !m->ink && m->gpu_last > m->gpu_first && gpu_upload(m->gpu, m, m->gpu_first, m->gpu_last)) {
         rm_store(m)->route_reason="upload-failed";
-        if (gate && require_target) {
+        if (gpu_failed(m->gpu) || require_target || require_draft || opt->gpu_layers > 0 || opt->gpu_prefill_only) {
             report_device(m,"abandon");
             fprintf(stderr, "gpu: GPU setup failed for the required target route\n");
             model_free(m); return NULL;
         }
         fprintf(stderr, "warning: GPU setup failed, running on the CPU only\n");
-        if (gate && !require_draft) {
-            /* Partial upload allocations must not remain resident while we
-               instantiate CPU state. Do not reopen or substitute a device. */
-            abandon_gpu(m,"upload-failed");
-        }
+        /* Release partial device allocations before creating CPU state. */
+        abandon_gpu(m,"upload-failed");
         for (int l = m->gpu_first; l < m->gpu_last; l++) {
             Layer *L = &m->layers[l]; int need_cpu = L->gpu;
             L->gpu = L->gpu_experts = 0;
@@ -7749,7 +7766,9 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         gpo = 0; if (m->gpu) gpu_po_set(m->gpu, 0);
     }
     if (m->gpu && df_gpu_want && gpu_df_setup(m->gpu, m) == 0) m->df_gpu = 1;
+    if (gpu_failed(m->gpu)) { model_free(m); return NULL; }
     if (m->gpu && opt->gpu_head != 0 && !m->ink && !gpo && m->gpu_last == NL && m->gpu_first < NL && gpu_head_setup(m->gpu, m, 1) == 0) m->head_gpu = 1;
+    if (gpu_failed(m->gpu)) { model_free(m); return NULL; }
     if (m->gpu) gpu_set_replay(m->gpu, opt->gpu_replay);
     if (m->gpu && !m->df_gpu && opt->gpu_layers == 0 && !m->ink && !gpo)
         abandon_gpu(m,df_gpu_want?"draft-setup-failed":rm_view(m)->route_reason);

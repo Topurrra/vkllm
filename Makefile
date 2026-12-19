@@ -16,6 +16,8 @@ CFLAGS ?= -O3 $(CPUFLAGS) -std=c11 -Wall -Wno-unused-function
 CFLAGS += -Isrc -Isrc/third_party
 ifneq ($(OS),Windows_NT)
 ifeq ($(shell uname -s),Darwin)
+  # Retain Darwin's nanosecond stat members in POSIX-enabled translation units.
+  CFLAGS += -D_DARWIN_C_SOURCE
   GPU = 0
 endif
 endif

@@ -1,0 +1,72 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Each workgroup computes 16 output voxels x 16 channels. For each kernel
+// position, share a tile of inputs and a tile of weights across the group.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Params {
+    uvec2 input_addr, weight_addr, bias_addr, output_addr;
+    int height, width, channels, outputs;
+    int kernel, stride, pad_top, pad_left;
+    int time_origin, input_planes, output_width, first_pixel, pixel_count, add;
+} p;
+shared float inputs[16][16];
+shared float weights[16][16];
+
+void main() {
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int first = int(gl_WorkGroupID.y) * 16;
+    int out0 = int(gl_WorkGroupID.x) * 16;
+    int k3 = p.kernel * p.kernel * p.kernel;
+    F32 src = F32(p.input_addr), w = F32(p.weight_addr);
+    F32 dst = F32(p.output_addr), bias = F32(p.bias_addr);
+    vec2 sums[2];
+    sums[0] = sums[1] = vec2(0.0);
+    for (int k = 0; k < k3; ++k) {
+        int t = clamp(p.time_origin + k / (p.kernel*p.kernel), 0, p.input_planes-1);
+        int ky = (k / p.kernel) % p.kernel;
+        int kx = k % p.kernel;
+        int pos[2];
+        for (int i = 0; i < 2; ++i) {
+            int row = first + ly + i * 8;
+            int pixel = p.first_pixel + row;
+            int y = pixel / p.output_width * p.stride + ky - p.pad_top;
+            int x = pixel % p.output_width * p.stride + kx - p.pad_left;
+            pos[i] = row < p.pixel_count && y >= 0 && y < p.height && x >= 0 && x < p.width
+                   ? ((t * p.height + y) * p.width + x) * p.channels : -1;
+        }
+        for (int c0 = 0; c0 < p.channels; c0 += 16) {
+            for (int i = 0; i < 2; ++i) {
+                int row = ly + 8*i;
+                int oc = out0 + row;
+                for (int j = 0; j < 2; ++j) {
+                    int lane = lx + 8*j;
+                    int c = c0 + lane;
+                    inputs[row][lane] = pos[i] >= 0 && c < p.channels ? src.v[pos[i]+c] : 0.0;
+                    weights[row][lane] = oc < p.outputs && c < p.channels
+                                       ? w.v[(oc*p.channels+c)*k3+k] : 0.0;
+                }
+            }
+            barrier();
+            for (int c = 0; c < 16; ++c) {
+                vec2 coeff = vec2(weights[lx][c], weights[lx+8][c]);
+                sums[0] = fma(vec2(inputs[ly][c]), coeff, sums[0]);
+                sums[1] = fma(vec2(inputs[ly+8][c]), coeff, sums[1]);
+            }
+            barrier();
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        int row = first + ly + 8*i;
+        for (int j = 0; j < 2; ++j) {
+            int oc = out0 + lx + 8*j;
+            if (row < p.pixel_count && oc < p.outputs) {
+                int idx = (p.first_pixel+row)*p.outputs+oc;
+                float value = sums[i][j] + bias.v[oc];
+                dst.v[idx] = p.add != 0 ? value + dst.v[idx] : value;
+            }
+        }
+    }
+}

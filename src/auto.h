@@ -119,6 +119,9 @@ typedef struct {
    only. Caller owns all storage; no cleanup. cpu may be NULL (no comparison). */
 int auto_gpu_collect(const AutoGpuPins *pins, int list_gpus, double deadline_s,
                      const AutoGpuCpuSample *cpu, AutoGpuCollection *out);
+/* Shared admission for stand-alone tensor operations. A nonnegative raw
+   index must still be opened with the corresponding checked identity. */
+int auto_ops_candidate(int device, AutoGpuCollection *gpu);
 /* Compare the already accepted sample; caller must initialize kernels and pool first. */
 void auto_gpu_compare_cpu(const AutoGpuPins *pins, AutoGpuCollection *out, int initialized_threads);
 /* Probes this PC. Test hook, read only here (so only by --auto and --pull): VKLLM_AUTO_HW="ram=40,free=30,gpu=integrated,vram=4,cores=8,coop=0"
@@ -284,3 +287,39 @@ int auto_latency_commit(const AutoLatencyTurn *turn); /* 0 wrote, 1 skipped/busy
 const char *auto_latency_metric_name(AutoLatencyMetric metric);
 const char *auto_latency_status_name(AutoLatencyStatus status);
 uint64_t auto_latency_hash(uint64_t key, const void *data, size_t n);
+
+/* Model trials are independent of the hardware calibration format. All values
+   below are owned, pointer-free. Durations are elapsed seconds. */
+#define TUNE_HISTORY_FILE "placements-v1.bin"
+enum { TUNE_MAX = 8, TUNE_REPEATS = 3, TUNE_TOKEN_LIMIT = 64 };
+typedef struct {
+    int threads, batch, repack, layers, experts, cache_mb;
+} TunePlan;
+typedef struct {
+    TunePlan plan;
+    AutoCosts cost;
+} TuneCandidate;
+typedef struct {
+    TuneCandidate items[TUNE_MAX];
+    int count, rejected;
+} TuneSet;
+typedef struct {
+    int valid, prompt_tokens, output_tokens, end, kv, gpu_head, mtp;
+    int repack_active, batch_rows, cache_slots; /* realized allocation, distinct from configuration */
+    TunePlan actual;
+    uint64_t output_hash; /* ephemeral, never written to history */
+    double elapsed, first, prefill, decode; /* first < 0 if no useful output */
+} TuneSample;
+typedef struct {
+    TuneSample sample[TUNE_REPEATS];
+} TuneSeries;
+typedef struct {
+    double median, spread;
+    const char *reason; /* static */
+} TuneScore;
+int auto_tune_equal(TunePlan a, TunePlan b);
+/* Price an exact local text configuration, with no optional shrinking. Caller
+   supplies an already resolved stock plan, provenance and admission evidence. */
+AutoFit auto_tune_price(const Hardware *hw,const ModelMeta *meta,
+                        const AutoInputs *in,TunePlan plan,AutoCosts *out);
+uint64_t auto_tune_machine(const AutoGpuCollection *g,AutoProfile profile);

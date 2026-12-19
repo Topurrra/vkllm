@@ -67,12 +67,25 @@ static int vk_load_library(void) {
 /* ------------------------------------------------------------------ types */
 #define ATT_SPLIT_T 8      /* attention over a long context is split over the positions for up to this many rows ... */
 #define ATT_SPLIT_MAX 32   /* ... in at most this many parts (256+ positions each) */
-enum { PL_ATTN, PL_CONV, PL_DELTA, PL_EW, PL_IDX, PL_MM, PL_MM4, PL_MMC, PL_NORM, PL_QKPREP, PL_ROUTE, PL_INKATTN, PL_INKCONV, PL_INKMIX, PL_INKVEC, PL_DFCONV, PL_PICK, PL_MMCW, PL_DELTAR, PL_ATTNT, PL_ATTNC, PL_COUNT };
+enum { PL_ATTN, PL_CONV, PL_DELTA, PL_EW, PL_IDX, PL_MM, PL_MM4, PL_MMC, PL_NORM, PL_QKPREP, PL_ROUTE, PL_INKATTN, PL_INKCONV, PL_INKMIX, PL_INKVEC, PL_DFCONV, PL_PICK, PL_MMCW, PL_DELTAR, PL_ATTNT, PL_ATTNC, PL_DENSE_ATTN, PL_CONV3D, PL_BIAS_GELU, PL_HALF_MM, PL_COUNT };
 static const uint32_t *SPV[PL_COUNT] = {SPV_ATTN, SPV_CONV, SPV_DELTA, SPV_EW, SPV_IDX, SPV_MM, SPV_MM4, SPV_MM_COOP, SPV_NORM, SPV_QKPREP, SPV_ROUTE,
-                                        SPV_INKATTN, SPV_INKCONV, SPV_INKMIX, SPV_INKVEC, SPV_DFCONV, SPV_PICK, SPV_MM_COOPW, SPV_DELTA_REG, SPV_ATTN_TILE, SPV_ATTN_COOP};
+                                        SPV_INKATTN, SPV_INKCONV, SPV_INKMIX, SPV_INKVEC, SPV_DFCONV, SPV_PICK, SPV_MM_COOPW, SPV_DELTA_REG, SPV_ATTN_TILE, SPV_ATTN_COOP,
+                                        SPV_DENSE_ATTN, SPV_CONV3D, SPV_BIAS_GELU, SPV_HALF_MM};
 static const size_t SPV_SIZE[PL_COUNT] = {sizeof SPV_ATTN, sizeof SPV_CONV, sizeof SPV_DELTA, sizeof SPV_EW, sizeof SPV_IDX,
                                           sizeof SPV_MM, sizeof SPV_MM4, sizeof SPV_MM_COOP, sizeof SPV_NORM, sizeof SPV_QKPREP, sizeof SPV_ROUTE,
-                                          sizeof SPV_INKATTN, sizeof SPV_INKCONV, sizeof SPV_INKMIX, sizeof SPV_INKVEC, sizeof SPV_DFCONV, sizeof SPV_PICK, sizeof SPV_MM_COOPW, sizeof SPV_DELTA_REG, sizeof SPV_ATTN_TILE, sizeof SPV_ATTN_COOP};
+                                          sizeof SPV_INKATTN, sizeof SPV_INKCONV, sizeof SPV_INKMIX, sizeof SPV_INKVEC, sizeof SPV_DFCONV, sizeof SPV_PICK, sizeof SPV_MM_COOPW, sizeof SPV_DELTA_REG, sizeof SPV_ATTN_TILE, sizeof SPV_ATTN_COOP,
+                                          sizeof SPV_DENSE_ATTN, sizeof SPV_CONV3D, sizeof SPV_BIAS_GELU, sizeof SPV_HALF_MM};
+/* Optional compute kernels use the same checked identity and private queue
+   as the output head. An operation request never enables text-model pipelines. */
+static unsigned op_pipeline_bit(int pl) {
+    switch (pl) {
+        case PL_DENSE_ATTN: return GPU_OP_ATTENTION;
+        case PL_CONV3D: return GPU_OP_CONV;
+        case PL_BIAS_GELU: return GPU_OP_FFN;
+        case PL_HALF_MM: return GPU_OP_FP16;
+        default: return 0;
+    }
+}
 
 typedef uint64_t Addr;
 typedef struct { VkBuffer buf; VkDeviceMemory mem; Addr addr; uint8_t *map; VkDeviceSize size, dl; } Buf;   /* dl: bytes of device-local memory it holds */
@@ -179,6 +192,9 @@ struct Gpu {
     int kv_start, kv_cap; VkDeviceSize vram_used, vram_limit;
     int bound, defer;            /* defer: no barrier after a dispatch (a group of independent dispatches; see group()) */
     double t_wait, t_cpu; long nsync;
+    int traffic;
+    uint64_t upload_requested, io_in, io_out, submits, side_submits, submit_fail, waits, wait_fail;
+    double submit_s, fence_s;
     uint32_t *heat; long heat_total;   /* VKLLM_GPU_PHASES: how often each (layer, expert) was chosen while decoding */
     int dbg; double pt[4], pk[PL_COUNT]; long pn, pkn[PL_COUNT];
     /* VKLLM_GPU_PHASES=3: GPU timestamps after every dispatch (time per kernel incl. the barrier behind it) */
@@ -194,6 +210,12 @@ struct Gpu {
     VkDeviceSize df_need; int df_force, df_fit;   /* what the draft needs, placed before the layers, it fits (gpu_df_want / gpu_plan) */
     VkDeviceSize dev_alloc;      /* device-local memory held by all buffers */
     struct GHead *hd;            /* the output head in GPU memory (see the end of this file) */
+    int op_private, nl_rows, nl_cols, op_failed, op_in_flight;
+    Buf op_weights, op_upload, op_io, op_work_buf;
+    int op_context;
+    const void *op_weight_key;
+    size_t op_weight_count;
+    int op_weight_format;
     int replay; Addr dyn;        /* replay recorded decode steps (see run_replay); dyn: while one is recorded, where slot0 is read */
     struct GRep *rep; long rep_steps, rep_records;
 };
@@ -265,6 +287,35 @@ static int io_host(void) {
     const char *e = env_get("IO_CACHED");
     return e && atoi(e) == 0 ? 1 : 2;
 }
+/* Optional host timings. No new synchronization. A replay submits previously
+   recorded copies, so count I/O command bytes at recording time separately. */
+static inline VkResult submit_one(Gpu *g, VkQueue q, const VkSubmitInfo *si, VkFence fence) {
+    if (!g->traffic) return vkQueueSubmit(q, 1, si, fence);
+    double t = now_sec();
+    VkResult r = vkQueueSubmit(q, 1, si, fence);
+    g->submit_s += now_sec() - t;
+    ++g->submits;
+    if (q != g->queue) ++g->side_submits;
+    if (r != VK_SUCCESS) ++g->submit_fail;
+    return r;
+}
+static inline VkResult wait_one(Gpu *g, VkFence fence) {
+    if (!g->traffic) return vkWaitForFences(g->dev, 1, &fence, VK_TRUE, UINT64_MAX);
+    double t = now_sec();
+    VkResult r = vkWaitForFences(g->dev, 1, &fence, VK_TRUE, UINT64_MAX);
+    g->fence_s += now_sec() - t;
+    ++g->waits;
+    if (r != VK_SUCCESS) ++g->wait_fail;
+    return r;
+}
+static inline void record_io_copy(Gpu *g, int to_device, VkBuffer src, VkBuffer dst,
+                                  uint32_t count, const VkBufferCopy *region) {
+    if (g->traffic) {
+        uint64_t *bytes = to_device ? &g->io_in : &g->io_out;
+        for (uint32_t i = 0; i < count; ++i) *bytes += region[i].size;
+    }
+    vkCmdCopyBuffer(g->cmd, src, dst, count, region);
+}
 static void cmd_begin(Gpu *g) {
     vkResetCommandBuffer(g->cmd, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -278,6 +329,7 @@ static void cmd_begin(Gpu *g) {
     }
 }
 static int cmd_submit(Gpu *g) {   /* start the GPU on what was recorded; cmd_wait() finishes it */
+
     vkEndCommandBuffer(g->cmd);
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1; si.pCommandBuffers = &g->cmd;
@@ -288,10 +340,14 @@ static int cmd_submit(Gpu *g) {   /* start the GPU on what was recorded; cmd_wai
     if (g->xsem_wait) { wsems[nws] = g->xsem_wait; wst[nws++] = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT; g->xsem_wait = VK_NULL_HANDLE; }
     if (nws) { si.waitSemaphoreCount = (uint32_t)nws; si.pWaitSemaphores = wsems; si.pWaitDstStageMask = wst; }
     vkResetFences(g->dev, 1, &g->fence);
-    return vkQueueSubmit(g->queue, 1, &si, g->fence) != VK_SUCCESS ? -1 : 0;
+    int failed = submit_one(g, g->queue, &si, g->fence) != VK_SUCCESS;
+
+    return failed ? -1 : 0;
 }
 static int cmd_wait(Gpu *g) {
-    int r = vkWaitForFences(g->dev, 1, &g->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS ? 0 : -1;
+
+    int r = wait_one(g, g->fence) == VK_SUCCESS ? 0 : -1;
+
     if (!r) g->xs_busy = 0;   /* everything recorded before the last submit is done, copies out of xstage included */
     if (g->dbg == 3 && g->qp && g->nq > 1) {
         static uint64_t ts[4096];
@@ -695,7 +751,10 @@ static const char *open_failure(int rc) {
     default: return "GPU device/pipeline setup failed";
     }
 }
-static Gpu *gpu_open_impl(int device, int probe, const GpuCatalogDevice *expected, int *rc) {
+enum { VK_OPEN_FULL, VK_OPEN_Q4, VK_OPEN_NL_HEAD, VK_OPEN_OPS=4 };
+/* Opening and the backend function tables are serialized by the caller. */
+static int op_quarantined;
+static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected, int *rc) {
     *rc = GPU_PROBE_UNSUPPORTED;
     if (expected && !gpu_open_identity_valid(device, expected)) { *rc = GPU_OPEN_INVALID_IDENTITY; return NULL; }
     VkInstance inst = make_instance(rc);
@@ -739,11 +798,16 @@ static Gpu *gpu_open_impl(int device, int probe, const GpuCatalogDevice *expecte
     Gpu *g = (Gpu *)calloc(1, sizeof(Gpu));
     if (!g) { *rc = GPU_PROBE_ALLOCATION; vkDestroyInstance(inst, NULL); return NULL; }
     g->inst = inst; g->phys = pd[device]; g->qfam = qfam;
+    g->op_context = !!(mode & VK_OPEN_OPS);
+    unsigned requested_ops = g->op_context ? (unsigned)mode>>3 : 0;
+    g->op_private = mode == VK_OPEN_NL_HEAD || g->op_context;
+    const char *traffic = env_get("GPU_TRAFFIC");
+    g->traffic = traffic && !strcmp(traffic, "1");
     vkGetPhysicalDeviceProperties(g->phys, &g->props);
     vkGetPhysicalDeviceMemoryProperties(g->phys, &g->mp);
     g->uma = g->props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     g->vram = vram_of(g->phys);
-    if (!probe) {   /* Task 4.6.3 subgroup audit: what the shaders get, and what VK_EXT_subgroup_size_control could make them */
+    if (mode == VK_OPEN_FULL) {   /* Task 4.6.3 subgroup audit: what the shaders get, and what VK_EXT_subgroup_size_control could make them */
         char drv[VK_MAX_DRIVER_NAME_SIZE];
         drv[0] = 0;
         sg_query(g->phys, &g->subgroup_size, &g->subgroup_min, &g->subgroup_max, drv, sizeof drv);
@@ -755,7 +819,7 @@ static Gpu *gpu_open_impl(int device, int probe, const GpuCatalogDevice *expecte
     qi[0].queueFamilyIndex = qfam; qi[0].queueCount = 1; qi[0].pQueuePriorities = &prio;
     /* a copy-only queue (a discrete GPU's DMA engine), for the hot-expert cache's copies while the GPU computes */
     g->tqfam = -1;
-    if (!probe) {
+    if (mode == VK_OPEN_FULL) {
         const char *env = env_get("EC_DMA");
         uint32_t nf = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(g->phys, &nf, NULL);
@@ -769,12 +833,19 @@ static Gpu *gpu_open_impl(int device, int probe, const GpuCatalogDevice *expecte
     if (g->tqfam >= 0) { qi[1].queueFamilyIndex = (uint32_t)g->tqfam; qi[1].queueCount = 1; qi[1].pQueuePriorities = &prio; }
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     f12.bufferDeviceAddress = VK_TRUE;
+    if (requested_ops & GPU_OP_FP16) {
+        VkPhysicalDeviceVulkan12Features caps = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        VkPhysicalDeviceFeatures2 q = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &caps};
+        vkGetPhysicalDeviceFeatures2(g->phys, &q);
+        if (caps.shaderFloat16) f12.shaderFloat16 = VK_TRUE;
+        else requested_ops &= ~GPU_OP_FP16;
+    }
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f12};
     dci.queueCreateInfoCount = g->tqfam >= 0 ? 2 : 1; dci.pQueueCreateInfos = qi;
     /* VK_EXT_memory_budget tells how much GPU memory this program may use right now (other programs and the
        desktop already hold some; going over makes Windows move weights to system memory, which is slow) */
     static const char *budget_ext = "VK_EXT_memory_budget";
-    if (!probe) {
+    if (mode != VK_OPEN_Q4) {
         uint32_t ne = 0;
         vkEnumerateDeviceExtensionProperties(g->phys, NULL, &ne, NULL);
         VkExtensionProperties *ep = (VkExtensionProperties *)calloc(ne ? ne : 1, sizeof *ep);
@@ -786,7 +857,7 @@ static Gpu *gpu_open_impl(int device, int probe, const GpuCatalogDevice *expecte
     static const char *coop_ext = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
     const char *exts[3]; uint32_t nexts = 0;
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
-    if (!probe) {
+    if (mode == VK_OPEN_FULL) {
         const char *env = env_get("COOP");
         int want = !(env && env[0] == '0'), have_ext = 0;
         uint32_t ne = 0;
@@ -860,12 +931,16 @@ static Gpu *gpu_open_impl(int device, int probe, const GpuCatalogDevice *expecte
     lci.pushConstantRangeCount = 1; lci.pPushConstantRanges = &pr;
     if ((vr = vkCreatePipelineLayout(g->dev, &lci, NULL, &g->layout)) != VK_SUCCESS) goto setup_failed;
     for (int i = 0; i < PL_COUNT; i++) {
-        if (probe && i != PL_MM) continue;
+        unsigned optional = op_pipeline_bit(i);
+        if (optional ? !(requested_ops & optional) : (mode != VK_OPEN_FULL && i != PL_MM)) continue;
         if ((i == PL_MMC || i == PL_MMCW || i == PL_ATTNC) && !g->has_coop) continue;   /* their SPIR-V needs the tensor-core features */
         VkShaderModuleCreateInfo sci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         sci.codeSize = SPV_SIZE[i]; sci.pCode = SPV[i];
         VkShaderModule sm;
-        if ((vr = vkCreateShaderModule(g->dev, &sci, NULL, &sm)) != VK_SUCCESS) goto setup_failed;
+        if ((vr = vkCreateShaderModule(g->dev, &sci, NULL, &sm)) != VK_SUCCESS) {
+            if (optional && vr!=VK_ERROR_DEVICE_LOST) continue;
+            goto setup_failed;
+        }
         VkComputePipelineCreateInfo pci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; pci.stage.module = sm; pci.stage.pName = "main";
@@ -878,6 +953,10 @@ static Gpu *gpu_open_impl(int device, int probe, const GpuCatalogDevice *expecte
         pci.layout = g->layout;
         VkResult r = vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &pci, NULL, &g->pipe[i]);
         vkDestroyShaderModule(g->dev, sm, NULL);
+        if (r != VK_SUCCESS && optional && r!=VK_ERROR_DEVICE_LOST) {
+            fprintf(stderr,"gpu: optional shader %d unavailable (%d), keeping reference path\n",i,r);
+            continue;
+        }
         if (r != VK_SUCCESS) {
             if ((i == PL_MMC || i == PL_MMCW || i == PL_ATTNC) && g->has_coop) {   /* keep running: the plain kernels take over */
                 g->has_coop = 0; g->coop_rss = 0;
@@ -920,17 +999,43 @@ setup_failed:
     gpu_close(g);
     return NULL;
 }
-Gpu *gpu_open(int device) { int rc; return gpu_open_impl(device, 0, NULL, &rc); }
-int gpu_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn) {
+Gpu *gpu_open(int device) { int rc; return gpu_open_impl(device, VK_OPEN_FULL, NULL, &rc); }
+static int open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn, int mode) {
     int rc = GPU_PROBE_ARGUMENT;
     if (out) {
         *out = NULL;
         if (!expected) rc = GPU_OPEN_INVALID_IDENTITY; /* NULL never selects the manual path */
-        else *out = gpu_open_impl(raw_index, 0, expected, &rc);
+        else *out = gpu_open_impl(raw_index, mode, expected, &rc);
     }
     if (err && errn > 0) snprintf(err, (size_t)errn, "%s", rc == 0 ? "" :
                                   rc == GPU_PROBE_ARGUMENT ? "missing output handle destination" : open_failure(rc));
     return rc;
+}
+int gpu_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn) {
+    return open_checked(raw_index, expected, out, err, errn, VK_OPEN_FULL);
+}
+int gpu_nl_head_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn) {
+    if (out && gpu_open_identity_valid(raw_index, expected) && op_quarantined) {
+        *out = NULL;
+        if (err && errn > 0) snprintf(err, (size_t)errn, "previous output projection work may still be in flight");
+        return GPU_PROBE_SUBMISSION;
+    }
+    return open_checked(raw_index, expected, out, err, errn, VK_OPEN_NL_HEAD);
+}
+int gpu_ops_open_checked(int raw_index,const GpuCatalogDevice *expected,Gpu **out,unsigned flags,char *err,int errn) {
+    if (out) *out=NULL;
+    if (flags & ~GPU_OP_ALL) return GPU_PROBE_ARGUMENT;
+    if (op_quarantined) {
+        if (err && errn>0) snprintf(err,(size_t)errn,"previous GPU work may still be in flight");
+        return GPU_PROBE_SUBMISSION;
+    }
+    return open_checked(raw_index,expected,out,err,errn,VK_OPEN_OPS | ((int)flags<<3));
+}
+unsigned gpu_ops_enabled(const Gpu *g) {
+    unsigned bits=0;
+    if (g && g->op_context && !g->op_failed)
+        for (int i=PL_DENSE_ATTN; i<PL_COUNT; ++i) if (g->pipe[i]) bits |= op_pipeline_bit(i);
+    return bits;
 }
 const char *gpu_name(const Gpu *g) { return g ? g->props.deviceName : "none"; }
 
@@ -939,7 +1044,22 @@ static void ink_free(Gpu *g);
 static void df_free(Gpu *g);
 static void rep_clear(Gpu *g);
 void gpu_close(Gpu *g) {
+    if (g && g->traffic && g->m) {
+        fprintf(stderr, "GPU_TRAFFIC lifetime submits=%llu side_submits=%llu submit_fail=%llu submit_ms=%.3f"
+                " waits=%llu wait_fail=%llu fence_ms=%.3f upload_requested_bytes=%llu"
+                " recorded_io_h2d_bytes=%llu recorded_io_d2h_bytes=%llu physical_bytes=unknown\n",
+                (unsigned long long)g->submits, (unsigned long long)g->side_submits,
+                (unsigned long long)g->submit_fail, 1e3*g->submit_s, (unsigned long long)g->waits,
+                (unsigned long long)g->wait_fail, 1e3*g->fence_s, (unsigned long long)g->upload_requested,
+                (unsigned long long)g->io_in, (unsigned long long)g->io_out);
+    }
     if (!g) return;
+    if (g->op_in_flight) {
+        /* Keep the Vulkan resources alive until process exit. A failed fence wait
+           does not authorize destroying potentially active resources. */
+        free(g);
+        return;
+    }
     if (g->dbg && g->heat) {   /* what share of the expert uses the N hottest (layer, expert) pairs would have covered */
         size_t n = (size_t)g->m->c[C_LAYERS] * g->m->c[C_EXPERTS];
         uint32_t *h = (uint32_t *)malloc(n * 4); memcpy(h, g->heat, n * 4);
@@ -981,7 +1101,12 @@ void gpu_close(Gpu *g) {
         fprintf(stderr, "gpu phases (ms per step, %ld steps): DeltaNet %.2f, attention %.2f, router+experts %.2f, mixing %.2f\n", g->pn,
                 1e3 * g->pt[0] / g->pn, 1e3 * g->pt[1] / g->pn, 1e3 * g->pt[2] / g->pn, 1e3 * g->pt[3] / g->pn);
     if (g->dev) {
-        vkDeviceWaitIdle(g->dev);
+        if (g->op_private) {
+            buf_free(g, &g->op_work_buf);
+            buf_free(g, &g->op_io);
+            buf_free(g, &g->op_upload);
+            buf_free(g, &g->op_weights);
+        } else vkDeviceWaitIdle(g->dev);
         ink_free(g);
         df_free(g);
         gpu_head_free(g);
@@ -1160,6 +1285,8 @@ void gpu_moe_stats(Gpu *g, long *xp_layers, long *streamed, long *gpu_uses, long
    shared expert) of as many layers as fit come first - they are small (~24 MB a layer for Qwen4-35B-A3B)
    and every token reads all of them. What is left holds the routed experts (432 MB a layer): whole
    layers, the last ones first. The experts of the other layers stay in RAM and run on the CPU. */
+int gpu_expert_slots(const Gpu *g) { return g ? g->pool_n : 0; }
+
 int gpu_plan(Gpu *g, Model *m, int want, int want_ex, int want_cache_mb) {
     int NL = m->c[C_LAYERS];
     int maxn = NL;
@@ -1297,6 +1424,7 @@ static int stage_flush(Gpu *g) {
     return r;
 }
 static int upload(Gpu *g, Buf *dst, VkDeviceSize off, const void *src, VkDeviceSize n) {
+    if (g->traffic) g->upload_requested += n;
     if (dst->map) { memcpy(dst->map + off, src, n); return 0; }
     const uint8_t *s = (const uint8_t *)src;
     while (n > 0) {
@@ -1580,8 +1708,8 @@ static void pq_settle(Gpu *g) {
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};   /* no work: signals tsem and the fence after all that went before */
     si.signalSemaphoreCount = 1; si.pSignalSemaphores = &g->tsem;
     vkResetFences(g->dev, 1, &g->tfence);
-    VkResult r = vkQueueSubmit(g->tq, 1, &si, g->tfence);
-    if (r == VK_SUCCESS) r = vkWaitForFences(g->dev, 1, &g->tfence, VK_TRUE, UINT64_MAX);
+    VkResult r = submit_one(g, g->tq, &si, g->tfence);
+    if (r == VK_SUCCESS) r = wait_one(g, g->tfence);
     if (r != VK_SUCCESS) { fprintf(stderr, "gpu: the copy queue stopped responding (%d)\n", (int)r); exit(1); }
     g->tsem_wait = 1;
     for (int j = g->pq_head; j < g->pq_head + g->pq_sub; j++) g->pool_where[g->pq_key[j]] = (int16_t)g->pq_slot[j];
@@ -1610,7 +1738,7 @@ static void pq_stage(Gpu *g, Model *m) {
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1; si.pCommandBuffers = &tc;
     g->cmd = save; g->xs_busy = busy;   /* (xs_busy is about the compute queue's copies) */
-    VkResult r = vkQueueSubmit(g->tq, 1, &si, VK_NULL_HANDLE);
+    VkResult r = submit_one(g, g->tq, &si, VK_NULL_HANDLE);
     if (r != VK_SUCCESS) { fprintf(stderr, "gpu: the copy queue stopped responding (%d)\n", (int)r); exit(1); }
     g->pq_xs += n; g->pq_sub += n;
 }
@@ -1913,6 +2041,7 @@ int gpu_upload(Gpu *g, Model *m, int first, int last) {
     if (env_get("KV_SQUEEZE")) g->vram_limit = g->vram_used;   /* test hook: growing the key/value cache has to shrink the expert cache */
     g->reset_pending = 1;
     g->dbg = env_get("GPU_PHASES") ? atoi(env_get("GPU_PHASES")) : 0;
+
     g->ec_prof = env_get("EC_PROF") ? atoi(env_get("EC_PROF")) : 0;
     if (g->dbg == 3) {
         VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -2380,7 +2509,7 @@ static void phase_mark(Gpu *g, int bucket) {   /* debugging: finish what is reco
 }
 static void copy_out(Gpu *g, Addr src, size_t io_off, size_t bytes) {
     VkBufferCopy c = {src - g->scratch.addr, io_off, bytes};
-    vkCmdCopyBuffer(g->cmd, g->scratch.buf, g->io.buf, 1, &c);
+    record_io_copy(g, 0, g->scratch.buf, g->io.buf, 1, &c);
 }
 /* the rows of the expert in cache slot `slot` of a cache matrix, as a matrix of its own */
 static GMat pool_sub(const GMat *p, int slot, int rows_e) {
@@ -2494,7 +2623,7 @@ static void xp_layer(Gpu *g, Model *m, Layer *L, GLayer *G, int T, double t0) {
         int ci = g->xt_cur; g->xt_cur ^= 1;
         VkCommandBuffer save = g->cmd, tc = g->xtcmd[ci];
         if (g->xt_used & (1 << ci)) {   /* its previous copies were consumed long before their semaphore was waited on */
-            if (vkWaitForFences(g->dev, 1, &g->xfence[ci], VK_TRUE, UINT64_MAX) != VK_SUCCESS) { fprintf(stderr, "gpu: the copy queue stopped responding\n"); exit(1); }
+            if (wait_one(g, g->xfence[ci]) != VK_SUCCESS) { fprintf(stderr, "gpu: the copy queue stopped responding\n"); exit(1); }
         } else g->xt_used |= 1 << ci;
         g->cmd = tc;
         vkResetCommandBuffer(tc, 0);
@@ -2508,12 +2637,12 @@ static void xp_layer(Gpu *g, Model *m, Layer *L, GLayer *G, int T, double t0) {
         si.commandBufferCount = 1; si.pCommandBuffers = &tc;
         si.signalSemaphoreCount = 1; si.pSignalSemaphores = &g->xs[layer];
         vkResetFences(g->dev, 1, &g->xfence[ci]);
-        if (vkQueueSubmit(g->tq, 1, &si, g->xfence[ci]) != VK_SUCCESS) { fprintf(stderr, "gpu: the copy queue stopped responding\n"); exit(1); }
+        if (submit_one(g, g->tq, &si, g->xfence[ci]) != VK_SUCCESS) { fprintf(stderr, "gpu: the copy queue stopped responding\n"); exit(1); }
     } else fill_copies(g, m, g->xslots, nl, 0, src);
     VkDeviceSize sb = g->scratch.addr;
     if (ngpu) {
         VkBufferCopy cw = {g->io_w2_off + (size_t)layer * g->io_layer_stride, s[S_W2] - sb, sizeof(float) * (VkDeviceSize)NA};
-        vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &cw);
+        record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &cw);
         if (ncpu) vkCmdFillBuffer(g->cmd, g->scratch.buf, s[S_DS] - sb, sizeof(float) * (VkDeviceSize)NA * D, 0);
         for (int o = 0; o < ngpu; o++) {   /* the rows, in expert order */
             VkBufferCopy c = {s[S_X] - sb + (VkDeviceSize)(g->xperm[o] / K) * D * 4, (VkDeviceSize)o * D * 4, (VkDeviceSize)D * 4};
@@ -2587,7 +2716,7 @@ static void xp_layer(Gpu *g, Model *m, Layer *L, GLayer *G, int T, double t0) {
     }
     cmd_begin(g);
     VkBufferCopy cp = {g->io_cp_off, s[S_CPUP] - sb, sizeof(float) * (VkDeviceSize)T * D};
-    vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &cp);
+    record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &cp);
     barrier(g);
     PcEw ad = {0}; ad.op = 1; ad.a = s[S_Y]; ad.b = s[S_CPUP]; ad.count = T * D; ad.n = D; ad.as = D; ad.bs = D; ad.hc = 1;
     ew(g, ad);
@@ -2678,8 +2807,8 @@ static void mlp_hybrid(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
     if (nhit) {
         VkBufferCopy c1 = {g->io_idx_off + (size_t)layer * g->io_layer_stride, s[S_IDX2] - g->scratch.addr, sizeof(int) * (VkDeviceSize)NA};
         VkBufferCopy c2 = {g->io_w2_off + (size_t)layer * g->io_layer_stride, s[S_W2] - g->scratch.addr, sizeof(float) * (VkDeviceSize)NA};
-        vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &c1);
-        vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &c2);
+        record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &c1);
+        record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &c2);
         barrier(g);
     }
     group(g, 1);
@@ -2714,7 +2843,7 @@ static void mlp_hybrid(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
     /* part 3: add the CPU's experts */
     cmd_begin(g);
     VkBufferCopy cp = {g->io_cp_off, s[S_CPUP] - g->scratch.addr, sizeof(float) * (VkDeviceSize)T * D};
-    vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &cp);
+    record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &cp);
     barrier(g);
     PcEw ad = {0}; ad.op = 1; ad.a = s[S_Y]; ad.b = s[S_CPUP]; ad.count = T * D; ad.n = D; ad.as = D; ad.bs = D; ad.hc = 1;
     ew(g, ad);
@@ -2748,13 +2877,13 @@ static void run_pre(Gpu *g, Model *m, int T) {
     memcpy(g->io.map + g->io_rp_off, m->rp + 3 * m->slot0, sizeof(int) * 3 * (size_t)T);
     VkBufferCopy c1 = {0, g->s[S_H] - g->scratch.addr, sizeof(float) * (VkDeviceSize)T * W};
     VkBufferCopy c2 = {g->io_rp_off, g->s[S_RP] - g->scratch.addr + 12 * (VkDeviceSize)m->slot0, 12 * (VkDeviceSize)T};
-    vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &c1);
-    vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &c2);
+    record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &c1);
+    record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &c2);
     if (m->gple_dim) {   /* Gemma 4 E-models: the per-layer inputs of these rows (computed on the CPU) */
         size_t nb = sizeof(float) * (size_t)T * m->c[C_LAYERS] * m->gple_dim;
         memcpy(g->io.map + g->io_pli_off, m->PLI, nb);
         VkBufferCopy c4 = {g->io_pli_off, g->s[S_PLI] - g->scratch.addr, nb};
-        vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &c4);
+        record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &c4);
     }
 }
 /* the layers and the output head; ends with the hidden state copied to the io buffer */
@@ -2803,7 +2932,7 @@ static void run_body(Gpu *g, Model *m, int first, int last, int T, int verify) {
     }
     if (g->hd && last == m->c[C_LAYERS]) head_cmds(g, m, T);
     VkBufferCopy c3 = {g->s[S_H] - g->scratch.addr, 0, sizeof(float) * (VkDeviceSize)T * W};
-    vkCmdCopyBuffer(g->cmd, g->scratch.buf, g->io.buf, 1, &c3);
+    record_io_copy(g, 0, g->scratch.buf, g->io.buf, 1, &c3);
 }
 static void run_post(Gpu *g, Model *m, int first, int last, int T) {
     int W = m->W, D = m->c[C_HIDDEN];
@@ -3027,6 +3156,7 @@ int gpu_ink_setup(Gpu *g, Model *m, int want_cache_mb) {
     if (g->stage.buf && !g->pool_n) buf_free(g, &g->stage);
     gi->reset_pending = 1;
     g->dbg = env_get("GPU_PHASES") ? atoi(env_get("GPU_PHASES")) : 0;
+
     fprintf(stderr, "gpu: %s, Inkling-2 %d layers (%.2f GB dense weights, %.2f GB caches) uploaded in %.1f s", g->props.deviceName, NL, dense / 1e9, states / 1e9, now_sec() - t0);
     if (g->has_coop) fprintf(stderr, "; coop-matrix on (tensor cores for %d or more tokens)", g->coop_min);
     if (g->pool_n) fprintf(stderr, "; hot-expert cache: %d of %d experts (%.2f GB), the rest run on the CPU", g->pool_n, NL * E, (g->pool_gu.size + g->pool_dn.size) / 1e9);
@@ -3116,8 +3246,8 @@ static void ink_moe_gpu(Gpu *g, Model *m, int ip, int T) {
     if (nhit) {
         VkBufferCopy c1 = {g->io_idx_off + (size_t)ip * g->io_layer_stride, s[S_IDX2] - g->scratch.addr, sizeof(int) * (VkDeviceSize)NA};
         VkBufferCopy c2 = {g->io_w2_off + (size_t)ip * g->io_layer_stride, s[S_W2] - g->scratch.addr, sizeof(float) * (VkDeviceSize)NA};
-        vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &c1);
-        vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &c2);
+        record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &c1);
+        record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &c2);
         barrier(g);
         mm(g, &g->pgu, s[S_X], D, s[S_GU], 2 * MI, NA, s[S_IDX2], 2 * MI, K);
         PcEw e = {0}; e.op = 8; e.a = s[S_HS]; e.b = s[S_GU]; e.count = NA * MI; e.n = MI; e.as = MI; e.bs = 2 * MI; e.f = k->situ_b; e.f2 = k->situ_lb; ew(g, e);
@@ -3137,7 +3267,7 @@ static void ink_moe_gpu(Gpu *g, Model *m, int ip, int T) {
     g->t_wait += now_sec() - t1;
     cmd_begin(g);
     VkBufferCopy cp = {g->io_cp_off, s[S_CPUP] - g->scratch.addr, sizeof(float) * (VkDeviceSize)T * D};
-    vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &cp);
+    record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &cp);
     barrier(g);
     PcEw ad = {0}; ad.op = 1; ad.a = s[S_Y]; ad.b = s[S_CPUP]; ad.count = T * D; ad.n = D; ad.as = D; ad.bs = D; ad.hc = 1;
     ew(g, ad);
@@ -3196,7 +3326,7 @@ static void ink_xp_layer(Gpu *g, Model *m, int ip, int T, double t0) {
     VkDeviceSize sb = g->scratch.addr;
     if (ngpu) {
         VkBufferCopy cw = {g->io_w2_off + (size_t)ip * g->io_layer_stride, s[S_W2] - sb, sizeof(float) * (VkDeviceSize)NA};
-        vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &cw);
+        record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &cw);
         if (ncpu) vkCmdFillBuffer(g->cmd, g->scratch.buf, s[S_DS] - sb, sizeof(float) * (VkDeviceSize)NA * D, 0);
         for (int o = 0; o < ngpu; o++) {   /* the rows of each expert together: one product per expert */
             VkBufferCopy c = {s[S_X] - sb + (VkDeviceSize)(g->xperm[o] / K) * D * 4, (VkDeviceSize)o * D * 4, (VkDeviceSize)D * 4};
@@ -3246,7 +3376,7 @@ static void ink_xp_layer(Gpu *g, Model *m, int ip, int T, double t0) {
     g->t_wait += now_sec() - t1;
     cmd_begin(g);
     VkBufferCopy cp = {g->io_cp_off, s[S_CPUP] - sb, sizeof(float) * (VkDeviceSize)T * D};
-    vkCmdCopyBuffer(g->cmd, g->io.buf, g->scratch.buf, 1, &cp);
+    record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &cp);
     barrier(g);
     PcEw ad = {0}; ad.op = 1; ad.a = s[S_Y]; ad.b = s[S_CPUP]; ad.count = T * D; ad.n = D; ad.as = D; ad.bs = D; ad.hc = 1;
     ew(g, ad);
@@ -3327,8 +3457,8 @@ void gpu_ink_forward(Gpu *g, Model *m, int T, const float *cur0, const float *ta
     }
     VkBufferCopy c1 = {0, a[I_CUR0] - gi->sc.addr, (VkDeviceSize)T * db};
     VkBufferCopy c2 = {g->io_rp_off, a[I_TAU] - gi->sc.addr, sizeof(float) * (VkDeviceSize)T};
-    vkCmdCopyBuffer(g->cmd, g->io.buf, gi->sc.buf, 1, &c1);
-    vkCmdCopyBuffer(g->cmd, g->io.buf, gi->sc.buf, 1, &c2);
+    record_io_copy(g, 1, g->io.buf, gi->sc.buf, 1, &c1);
+    record_io_copy(g, 1, g->io.buf, gi->sc.buf, 1, &c2);
     barrier(g);
     IBl bl; memset(&bl, 0, sizeof bl);
     IBl bank; memset(&bank, 0, sizeof bank);
@@ -3360,7 +3490,7 @@ done:
         int t0 = T - rows;
         if (stopped) {
             VkBufferCopy cs = {cur + (Addr)t0 * db - gi->sc.addr, 0, (VkDeviceSize)rows * db};
-            vkCmdCopyBuffer(g->cmd, gi->sc.buf, g->io.buf, 1, &cs);
+            record_io_copy(g, 0, gi->sc.buf, g->io.buf, 1, &cs);
         } else {
             inorm(g, cur + (Addr)t0 * db, D, a[I_CURN], D, 0, D, rows);
             imix(g, &bl, t0, a[I_CURN], gi->out_res, a[I_FF], 1, rows);
@@ -3563,13 +3693,13 @@ void gpu_df_run(Gpu *g, Model *m, int crow, int cslot0, int cT, int drow, int R,
     for (int t = 0; t < cT; t++) memcpy(rp + 3 * t, m->rp + 3 * (size_t)(cslot0 + t), 12);
     for (int t = 0; t < R; t++) rp[3 * (cT + t)] = rp[3 * (cT + t) + 1] = rp[3 * (cT + t) + 2] = p0 + t;
     VkDeviceSize rp0 = a[D_RP] - d->st.addr;
-    if (cT > 0) { VkBufferCopy c = {d->io_rp, rp0 + 12 * (VkDeviceSize)crow, 12 * (VkDeviceSize)cT}; vkCmdCopyBuffer(g->cmd, d->io.buf, d->st.buf, 1, &c); }
+    if (cT > 0) { VkBufferCopy c = {d->io_rp, rp0 + 12 * (VkDeviceSize)crow, 12 * (VkDeviceSize)cT}; record_io_copy(g, 1, d->io.buf, d->st.buf, 1, &c); }
     if (R > 0) {
         VkBufferCopy c = {d->io_rp + 12 * (VkDeviceSize)cT, rp0 + 12 * (VkDeviceSize)drow, 12 * (VkDeviceSize)R};
-        vkCmdCopyBuffer(g->cmd, d->io.buf, d->st.buf, 1, &c);
+        record_io_copy(g, 1, d->io.buf, d->st.buf, 1, &c);
         memcpy(d->io.map + d->io_x, x, sizeof(float) * (size_t)R * H);
         VkBufferCopy cx = {d->io_x, a[D_X] - d->st.addr, sizeof(float) * (VkDeviceSize)R * H};
-        vkCmdCopyBuffer(g->cmd, d->io.buf, d->st.buf, 1, &cx);
+        record_io_copy(g, 1, d->io.buf, d->st.buf, 1, &cx);
     }
     if (cT > 0 && d->ncpu) {   /* the CPU's capture slots */
         int nr = 0;
@@ -3580,7 +3710,7 @@ void gpu_df_run(Gpu *g, Model *m, int crow, int cslot0, int cT, int drow, int R,
                 d->reg[nr].srcOffset = d->io_feat + 4 * o; d->reg[nr].dstOffset = a[D_FEAT] - d->st.addr + 4 * o; d->reg[nr].size = 4 * (VkDeviceSize)D;
                 nr++;
             }
-        vkCmdCopyBuffer(g->cmd, d->io.buf, d->st.buf, (uint32_t)nr, d->reg);
+        record_io_copy(g, 1, d->io.buf, d->st.buf, (uint32_t)nr, d->reg);
     }
     barrier(g);
     if (cT > 0) {
@@ -3656,7 +3786,7 @@ void gpu_df_run(Gpu *g, Model *m, int crow, int cslot0, int cT, int drow, int R,
         if (R > 1) {
             df_norm(g, a[D_X] + 4 * (Addr)H, a[D_XN], d->norm, H, R - 1, df->eps);
             VkBufferCopy c = {a[D_XN] - d->st.addr, d->io_out, sizeof(float) * (VkDeviceSize)(R - 1) * H};
-            vkCmdCopyBuffer(g->cmd, d->st.buf, d->io.buf, 1, &c);
+            record_io_copy(g, 0, d->st.buf, d->io.buf, 1, &c);
             head_draft(g, a[D_XN], R - 1);
         }
     }
@@ -3845,23 +3975,23 @@ static void head_cmds(Gpu *g, Model *m, int T) {
     }
     mm(g, &h->mat, s[S_X], D, h->logits, V, n, 0, 0, 1);
     VkBufferCopy cx = {s[S_X] - g->scratch.addr, h->io_x, sizeof(float) * (VkDeviceSize)n * D};
-    vkCmdCopyBuffer(g->cmd, g->scratch.buf, h->io.buf, 1, &cx);
+    record_io_copy(g, 0, g->scratch.buf, h->io.buf, 1, &cx);
     if (r->mode == 1) {
         VkBufferCopy cl = {0, h->io_log, sizeof(float) * (VkDeviceSize)n * V};
-        vkCmdCopyBuffer(g->cmd, h->st.buf, h->io.buf, 1, &cl);
+        record_io_copy(g, 0, h->st.buf, h->io.buf, 1, &cl);
         return;
     }
     /* a recorded step copies the seen words every time (the CPU may have marked new ones since it was recorded) */
     int rec = g->dyn != 0;
     if (rec || h->seen_dirty || r->spec || r->temp != 0) {   /* (these copies are ordered by the barrier below) */
-        if (rec || h->seen_dirty) { VkBufferCopy c = {h->io_seen, h->seen - h->st.addr, sizeof(uint32_t) * (VkDeviceSize)(V / 32 + 1)}; vkCmdCopyBuffer(g->cmd, h->io.buf, h->st.buf, 1, &c); }
+        if (rec || h->seen_dirty) { VkBufferCopy c = {h->io_seen, h->seen - h->st.addr, sizeof(uint32_t) * (VkDeviceSize)(V / 32 + 1)}; record_io_copy(g, 1, h->io.buf, h->st.buf, 1, &c); }
         if (r->spec) {
             VkBufferCopy c = {h->io_tok, h->tok - h->st.addr, sizeof(int) * (VkDeviceSize)n};
-            vkCmdCopyBuffer(g->cmd, h->io.buf, h->st.buf, 1, &c);
+            record_io_copy(g, 1, h->io.buf, h->st.buf, 1, &c);
         }
         if (r->temp != 0) {
             VkBufferCopy c = {h->io_draw, h->draw - h->st.addr, sizeof(float) * 32};
-            vkCmdCopyBuffer(g->cmd, h->io.buf, h->st.buf, 1, &c);
+            record_io_copy(g, 1, h->io.buf, h->st.buf, 1, &c);
         }
         if (!rec) h->seen_dirty = 0;
         barrier(g);
@@ -3869,7 +3999,7 @@ static void head_cmds(Gpu *g, Model *m, int T) {
     pick(g, h, n, r, m->softcap);
     VkBufferCopy co = {h->outp - h->st.addr, h->io_out, sizeof(uint32_t) * (VkDeviceSize)n * (2 * PICK_MAX + 1)};
     if (r->temp != 0) { co.srcOffset = h->draw - h->st.addr + 4 * 32; co.dstOffset = h->io_draw + 4 * 32; co.size = sizeof(int) * 4 * (VkDeviceSize)n; }
-    vkCmdCopyBuffer(g->cmd, h->st.buf, h->io.buf, 1, &co);
+    record_io_copy(g, 0, h->st.buf, h->io.buf, 1, &co);
 }
 /* the DFlash draft's guesses: the best word of each of its n final-normed rows x (no penalty, no banned words) */
 static void head_draft(Gpu *g, Addr x, int n) {
@@ -3879,7 +4009,7 @@ static void head_draft(Gpu *g, Addr x, int n) {
     mm(g, &h->mat, x, g->m->c[C_HIDDEN], h->logits, h->V, n, 0, 0, 1);
     pick(g, h, n, &r, g->m->softcap);
     VkBufferCopy co = {h->outp - h->st.addr, h->io_out, sizeof(uint32_t) * 3 * (VkDeviceSize)n};
-    vkCmdCopyBuffer(g->cmd, h->st.buf, h->io.buf, 1, &co);
+    record_io_copy(g, 0, h->st.buf, h->io.buf, 1, &co);
 }
 static void head_draft_ids(Gpu *g, int n) {
     struct GHead *h = g->hd;
@@ -4001,7 +4131,7 @@ static void run_replay(Gpu *g, Model *m, int first, int last, int T, int verify)
     if (g->tsem_wait) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &g->tsem; si.pWaitDstStageMask = &ws; g->tsem_wait = 0; }   /* (see cmd_submit) */
     double t = now_sec();
     vkResetFences(g->dev, 1, &g->fence);
-    if (vkQueueSubmit(g->queue, 1, &si, g->fence) != VK_SUCCESS || vkWaitForFences(g->dev, 1, &g->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+    if (submit_one(g, g->queue, &si, g->fence) != VK_SUCCESS || wait_one(g, g->fence) != VK_SUCCESS) {
         fprintf(stderr, "gpu: the GPU stopped responding\n"); exit(1);
     }
     g->t_wait += now_sec() - t;
@@ -4027,8 +4157,7 @@ void gpu_run_layers(Gpu *g, Model *m, int first, int last, int T, int verify) {
 }
 
 /* ------------------------------------------------------------------ --auto's self-test */
-/* Probe-only command lifecycle: no global wait-policy change. Check every fallible recording,
-   submission and fence call. A failed wait does not by itself retire a submitted command. */
+/* Checked recording for the private Q4 probe and native output projection devices. */
 static VkResult probe_begin(Gpu *g) {
     VkResult r = vkResetCommandBuffer(g->cmd, 0);
     if (r != VK_SUCCESS) return r;
@@ -4037,6 +4166,7 @@ static VkResult probe_begin(Gpu *g) {
     g->bound = -1;
     return vkBeginCommandBuffer(g->cmd, &bi);
 }
+/* A failed wait does not by itself retire a submitted command. */
 static VkResult probe_finish(Gpu *g, int *safe_to_free) {
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1; si.pCommandBuffers = &g->cmd;
@@ -4122,7 +4252,7 @@ static int selftest_device(int device, const GpuCatalogDevice *expected_device, 
     if (nmats < 1) nmats = 1;
     if (nmats > 64) nmats = 64;
     int rc, safe_to_free = 1;
-    Gpu *g = gpu_open_impl(device, 1, expected_device, &rc);
+    Gpu *g = gpu_open_impl(device, VK_OPEN_Q4, expected_device, &rc);
     if (!g) {
         if (err && errn > 0) snprintf(err, (size_t)errn, "Q4: %s", open_failure(rc));
         /* The helper protocol predates checked runtime opens: retain its fixed
@@ -4219,3 +4349,127 @@ int gpu_selftest_identified(const GpuCatalogDevice *d, int n, double *gbs, char 
     }
     return selftest_device(d->raw_index, d, n, gbs, err, errn);
 }
+
+/* Native Lightning LM: the model expands the packed weights and their scales
+   to F32 in upload batches. Only the output projection runs on this device. */
+static int op_error(char *err, int errn, int rc, const char *reason) {
+    if (err && errn > 0) snprintf(err, (size_t)errn, "%s", reason);
+    return rc;
+}
+
+static int op_submit_error(Gpu *g, const char *stage, VkResult vr, char *err, int errn) {
+    g->op_failed = 1;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "%s failed (VkResult %d)%s", stage, (int)vr,
+                                g->op_in_flight ? "; GPU completion unknown" : "");
+    return GPU_PROBE_SUBMISSION;
+}
+
+static VkResult op_finish(Gpu *g) {
+    VkResult vr = vkEndCommandBuffer(g->cmd);
+    if (vr == VK_SUCCESS) vr = vkResetFences(g->dev, 1, &g->fence);
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &g->cmd;
+    if (vr == VK_SUCCESS) vr = vkQueueSubmit(g->queue, 1, &si, g->fence);
+    if (vr != VK_SUCCESS) return vr;
+    vr = vkWaitForFences(g->dev, 1, &g->fence, VK_TRUE, UINT64_C(15000000000));
+    if (vr != VK_SUCCESS && vr != VK_ERROR_DEVICE_LOST) {
+        g->op_in_flight = 1;
+        op_quarantined = 1;
+    }
+    return vr;
+}
+
+int gpu_nl_head_setup(Gpu *g, int rows, int cols, gpu_nl_head_rows_fn fill, void *ud, char *err, int errn) {
+    if (err && errn > 0) err[0] = 0;
+    if (!g || !g->op_private || g->op_context || g->nl_rows || g->op_failed || !fill || rows <= 0 || cols <= 0 || cols % 4 ||
+        rows > INT32_MAX - 7 || cols > INT32_MAX - 128 || (uint64_t)rows * cols > UINT32_MAX) {
+        return op_error(err, errn, GPU_PROBE_ARGUMENT, "invalid native output projection setup");
+    }
+    const VkPhysicalDeviceLimits *limits = &g->props.limits;
+    const uint32_t groups = rows < 512 ? ((uint32_t)rows + 1) / 2 : ((uint32_t)rows + 7) / 8;
+    if (groups > limits->maxComputeWorkGroupCount[0] || limits->maxComputeWorkGroupSize[0] < 128 ||
+        limits->maxComputeWorkGroupInvocations < 128 || limits->maxComputeSharedMemorySize < 8192) {
+        return op_error(err, errn, GPU_PROBE_UNSUPPORTED, "GPU limits do not support native output projection");
+    }
+    const VkDeviceSize row_bytes = (VkDeviceSize)cols * sizeof(float);
+    const VkDeviceSize weights_bytes = (VkDeviceSize)rows * row_bytes;
+    const VkDeviceSize out_bytes = (VkDeviceSize)rows * sizeof(float);
+    const VkDeviceSize io_bytes = ALIGN(row_bytes) + out_bytes;
+    VkPhysicalDeviceMaintenance3Properties m3 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+    VkPhysicalDeviceProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &m3};
+    vkGetPhysicalDeviceProperties2(g->phys, &props);
+    if (weights_bytes > m3.maxMemoryAllocationSize || weights_bytes > SIZE_MAX || io_bytes > SIZE_MAX) {
+        return op_error(err, errn, GPU_PROBE_ALLOCATION, "native output projection exceeds GPU allocation limits");
+    }
+    size_t batch = (size_t)((16u << 20) / row_bytes);
+    if (!batch) batch = 1;
+    if (batch > (size_t)rows) batch = (size_t)rows;
+    const VkDeviceSize upload_bytes = row_bytes * batch;
+    if (weights_bytes + upload_bytes + 2 * io_bytes > gpu_usable_bytes(g)) {
+        return op_error(err, errn, GPU_PROBE_ALLOCATION, "insufficient GPU memory for native output projection");
+    }
+    if (buf_create(g, &g->op_weights, weights_bytes, 0) || buf_create(g, &g->op_upload, upload_bytes, 1) ||
+        buf_create(g, &g->op_work_buf, io_bytes, 0) || buf_create(g, &g->op_io, io_bytes, 2)) {
+        g->op_failed = 1;
+        return op_error(err, errn, GPU_PROBE_ALLOCATION, "could not allocate native output projection buffers");
+    }
+    for (size_t first = 0; first < (size_t)rows; first += batch) {
+        size_t count = (size_t)rows - first;
+        if (count > batch) count = batch;
+        if (fill(ud, first, count, (float *)g->op_upload.map)) {
+            g->op_failed = 1;
+            return op_error(err, errn, GPU_PROBE_SETUP, "could not expand native output projection weights");
+        }
+        VkResult vr = probe_begin(g);
+        if (vr == VK_SUCCESS) {
+            VkBufferCopy copy = {0, row_bytes * first, row_bytes * count};
+            vkCmdCopyBuffer(g->cmd, g->op_upload.buf, g->op_weights.buf, 1, &copy);
+            vr = op_finish(g);
+        }
+        if (vr != VK_SUCCESS) return op_submit_error(g, "native output projection upload", vr, err, errn);
+    }
+    buf_free(g, &g->op_upload);
+    g->nl_rows = rows;
+    g->nl_cols = cols;
+    return GPU_PROBE_OK;
+}
+
+int gpu_nl_head_run(Gpu *g, const float *x, float *logits, char *err, int errn) {
+    if (err && errn > 0) err[0] = 0;
+    if (!g || !g->op_private || !g->nl_rows || g->op_failed || !x || !logits) {
+        return op_error(err, errn, GPU_PROBE_ARGUMENT, "native output projection is unavailable or has invalid arguments");
+    }
+    const VkDeviceSize x_bytes = (VkDeviceSize)g->nl_cols * sizeof(float);
+    const VkDeviceSize out_bytes = (VkDeviceSize)g->nl_rows * sizeof(float);
+    const VkDeviceSize out_offset = ALIGN(x_bytes);
+    memcpy(g->op_io.map, x, (size_t)x_bytes);
+    VkResult vr = probe_begin(g);
+    if (vr != VK_SUCCESS) return op_submit_error(g, "native output projection command buffer", vr, err, errn);
+    VkBufferCopy input = {0, 0, x_bytes};
+    vkCmdCopyBuffer(g->cmd, g->op_io.buf, g->op_work_buf.buf, 1, &input);
+    vkCmdFillBuffer(g->cmd, g->op_work_buf.buf, out_offset, out_bytes, UINT32_C(0x7fc00000));
+    barrier(g);
+    GMat weights = {g->op_weights.addr, 0, 0, WT_F32, g->nl_cols, g->nl_rows};
+    mm(g, &weights, g->op_work_buf.addr, g->nl_cols, g->op_work_buf.addr + out_offset, g->nl_rows, 1, 0, 0, 1);
+    VkBufferCopy output = {out_offset, out_offset, out_bytes};
+    vkCmdCopyBuffer(g->cmd, g->op_work_buf.buf, g->op_io.buf, 1, &output);
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    vr = op_finish(g);
+    if (vr != VK_SUCCESS) return op_submit_error(g, "native output projection dispatch", vr, err, errn);
+    const float *got = (const float *)(g->op_io.map + out_offset);
+    for (int i = 0; i < g->nl_rows; i++) if (!isfinite(got[i])) {
+        g->op_failed = 1;
+        return op_error(err, errn, GPU_PROBE_BAD_OUTPUT, "native output projection returned non-finite logits");
+    }
+    memcpy(logits, got, (size_t)out_bytes);
+    return GPU_PROBE_OK;
+}
+
+#include "gpu_ops.inc"
+#include "gpu_dense_attn.inc"
+#include "gpu_conv.inc"
+#include "gpu_ffn.inc"

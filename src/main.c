@@ -14,6 +14,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "kernels.h"
+#include "vk_alloc.h"
 #include "model.h"
 #include "platform.h"
 #include "env.h"
@@ -32,6 +33,18 @@
 #include <string.h>
 #include "server.h"
 #include "auto.h"
+#include "auto_candidates.h"
+#include "auto_tune.h"
+#include "text_cli.h"
+#include "flashhead.h"
+#include "speech_server.h"
+#include "text_pack.h"
+#include "text_plan.h"
+#include "nl_token.h"
+#include "diffusiongemma.h"
+#include "setup.h"
+#include "model_profile.h"
+#include "advisor.h"
 #include "pull.h"
 #include "forecast_model.h"
 #include <inttypes.h>
@@ -51,6 +64,8 @@ typedef struct {
     int threads, context, batch, max_tokens, top_k, preload, repack, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache, latency_history, sustained_policy, grammar_head, shared_prefix_pages, server_queue;
     int quest_pages, quest_recent;  /* raw CLI only, zero off */
+    int auto_df_pilot;  /* one CLI request, never an INI key or learned preference */
+    int auto_draft;     /* CLI workload hint, resolved once before loading */
     int mtp, mtp_adapt, spec_cost, copy_index, memory_pressure, draft_tokens, draft_words, draft_words_strict, draft_words_adapt, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, gpu_prefill_only, moe_prefill_gpu, moe_prefill_min, prompt_refill, kv_initial, kv_sparse_pages, vision, image_max_pixels, dflash_block, dflash_adapt, loop_guard, ink_passes, max_slots, prefix_cache;
     double temperature, top_p, presence_penalty, skip_inputs, control_vector_scale, ram_budget;
     long long seed;
@@ -287,6 +302,9 @@ static void usage(void) {
         "usage: vkllm [options]\n\n"
         "Settings come from vkllm.ini (in the current folder or next to the program) and can be\n"
         "overridden here. Every setting in the file also works as --name value (e.g. --top-k 40).\n\n"
+        "  --setup         select a local model and generate its device-specific .ini profile\n"
+        "                  use --setup -m FILE to skip selection, --dry-run to preview\n"
+        "  --text-cpu      legacy manual command (first option, no INI). Use -m for native models\n"
         "  --config FILE   use this config file\n"
         "  -m FILE         model file (setting: model)\n"
         "  -p TEXT         ask one question and exit (otherwise: interactive chat)\n"
@@ -315,6 +333,15 @@ static void usage(void) {
         "  --auto-unpin KEY restore automatic selection for this invocation\n"
         "  --auto-write [FILE]  write those settings into vkllm.ini (or FILE), keeping the rest of the file, and exit\n"
         "  --calibrate     separately measure bounded hardware kernels and save local history; Ctrl+C cancels\n"
+        "  --auto-tune -m FILE -p TEXT    compare bounded local Qwen text trials and exit\n"
+        "  --auto-dflash-pilot   preview or try adaptive CPU DFlash for one greedy Qwen prompt (explicit draft, block 4)\n"
+        "  --auto-draft auto|coding|prose   CPU Qwen, --gpu 0 --temp 0 --effort off, one prompt or dry run\n"
+        "  --doctor        show CPU and RAM information offline (first argument)\n"
+        "  --animate       render a portrait and WAV or add --serve for the native HTTP API (--animate --help)\n"
+        "  --transcribe    speech to text from WAV or HTTP, see --transcribe --help\n"
+        "  --synthesize    Georgian speech to a WAV file or HTTP, see --synthesize --help\n"
+        "  --recommend [--use-case chat|coding|long] [--context N] FILE...   estimate local CPU fit (first argument)\n"
+        "  --auto --auto-use-tuning       reuse a compatible local preference for -m FILE -p TEXT\n"
         "  --dense-imatrix-out NEW --imatrix-file TEXT [--imatrix-chunks N --imatrix-window N]\n"
         "                  collect CPU dense MLP input importance for this exact native base; Ctrl+C cancels\n"
         "  --auto-profile balanced|speed|battery|quality   select Auto preferences (manual settings win)\n"
@@ -1068,8 +1095,7 @@ static struct {
     uint64_t scope, file_stamp;
     int raw;
 } latency_runtime;
-static uint64_t latency_file_stamp(const Model *m) {
-    const MappedFile *f = &m->mf;
+static uint64_t mapped_stamp(const MappedFile *f) {
 #ifdef _WIN32
     BY_HANDLE_FILE_INFORMATION st;
     if (!f->file_handle || !GetFileInformationByHandle((HANDLE)f->file_handle, &st) ||
@@ -1096,6 +1122,8 @@ static uint64_t latency_file_stamp(const Model *m) {
     return size == f->size ? auto_latency_hash(0, id, sizeof id) : 0;
 }
 
+static uint64_t latency_file_stamp(const Model *m) { return mapped_stamp(&m->mf); }
+
 #ifndef VKLLM_EXPERIMENT_RP4_Q4_NT2
 #define VKLLM_EXPERIMENT_RP4_Q4_NT2 0
 #endif
@@ -1121,7 +1149,10 @@ static uint64_t latency_file_stamp(const Model *m) {
    Wave 9 history snapshot if its pilot configuration was supplied. The
    effective Model flag below also catches a future non-environment caller. */
 static int runtime_weight_pilot_configured(void) {
-    return getenv("VKLLM_CPU_EXPERT_MIB") || getenv("VKLLM_ENGRAM_COALESCE");
+    return getenv("VKLLM_CPU_EXPERT_MIB") || getenv("VKLLM_EXPERT_DEMAND_MIB") ||
+           getenv("VKLLM_ENGRAM_COALESCE") ||
+           getenv("VKLLM_Q8_MIN_CONTEXT") || getenv("VKLLM_DFLASH_REPLAY") ||
+           getenv("VKLLM_DFLASH_PILOT");
 }
 
 static void latency_model_ready(const Model *m, const ModelOptions *o, const Settings *s,
@@ -1307,9 +1338,12 @@ static struct {
     char *text;
     size_t n, cap;
 } cli_delivery;
+static TuneReply *trial_output;
+static double trial_first;
 static int cli_generated(void *unused, const char *s, size_t n) {
     (void)unused;
     int visible = cli_delivery.mode == 1 && delivery_visible(s, n);
+    if (trial_output && visible && !trial_first) trial_first=now_sec();
     if (cli_latency.lookup && cli_latency_answer < 0 && visible)
         cli_latency_answer = now_sec() - cli_latency_start;
     out_write(s, n);
@@ -1347,6 +1381,7 @@ static int g_skip_thought;  /* Gemma 4: the thought opens with <|channel>thought
 static int g_lead_strip;  /* SentencePiece-style tokenizers: the first word of an answer starts with the dummy space, which their decoder drops */
 static void show_token(const Tokenizer *tok, int id, int *thinking, int tool) {
     if (g_print_ids) { char b[16]; int n = snprintf(b, sizeof b, "%d ", id); out_write(b, (size_t)n); return; }
+    if (tok->gg_qwen3 && id>=151669) return; /* alignment rows have no decoded text */
     if (g_low_special && id >= 0 && tok->is_special[id] && id != SP.think && id != SP.think_end) return;   /* the template's words (SmolLM2 / Gemma 4) */
     if (id == SP.think || id == SP.think_end) {
         utf_boundary(&cli_delivery.utf, cli_delivery.mode);
@@ -1377,6 +1412,8 @@ static GenHook *g_hook;
 static int gen_stopped(void) { return g_hook ? g_hook->stop(g_hook->u) : ctrlc_pressed(); }
 static int request_stop(void *unused) { (void)unused; return gen_stopped(); }
 static void emit_token(const Tokenizer *tok, int id, int *thinking, CallState *cs) {
+    if (trial_output && trial_output->sample.output_tokens<TUNE_TOKEN_LIMIT)
+        trial_output->tokens[trial_output->sample.output_tokens++]=id;
     if (g_hook) g_hook->tok(g_hook->u, id); else show_token(tok, id, thinking, cs && cs->in_call);
 }
 
@@ -1451,6 +1488,17 @@ static void think_tag(ThinkGuard *g, int *td, int id) {
 #define DFLASH_ADAPT_GOOD     0.70     /* this share of the block right counts towards a longer one */
 #define DFLASH_ADAPT_BAD      0.45     /* this share of the block right counts towards a shorter one */
 #define DFLASH_ADAPT_STEPS    3        /* consecutive good / bad verification steps to move the length */
+
+/* A draft starting at the committed prefix must leave space for the known
+   token and its target correction. The regular verifier applies the same
+   limits after routing the known token. Avoid launching unusable rows. */
+static int df_usable_guesses(int k, int budget, int space, int *saved) {
+    int avail = budget < space ? budget : space;
+    int usable = avail > 2 ? avail - 2 : 0;
+    if (usable >= k) return k;
+    *saved += k - usable;
+    return usable;
+}
 
 /* ---- adaptive MTP draft depth (mtp_adapt) ---- */
 /* Acceptance at or above 70% (code, quotes, predictable turns) is worth guessing further
@@ -2101,7 +2149,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         int vb = s->dflash_block > 1 ? s->dflash_block : 4;
         if (vb > SPEC_MAX + 1) vb = SPEC_MAX + 1;
         K = vb - 1;
-        adapt = s->dflash_adapt;
+        adapt = s->dflash_adapt || s->auto_df_pilot;
         if (adapt) {   /* never above the block the draft model supports (model_dflash_block) */
             int mk = model_dflash_block(m) - 1;
             if (mk > K) mk = K;
@@ -2130,6 +2178,24 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     SpecCost cost = {0};
     cost.producer = producer;
     int safe_width = model_spec_limit(m);
+    /* Request-local experiment. Never change a fixed depth or combine
+       controllers. Copy blocks can exceed neural depth, so exclude them. */
+    const char *df_env = use_df ? getenv("VKLLM_DFLASH_PILOT") : NULL;
+    int df_requested = (use_df && s->auto_df_pilot) || (df_env && !strcmp(df_env, "1"));
+    const char *df_inactive = !df_requested ? "off" : !adapt ? "adaptive-depth-required" :
+        g_hook || cs || im->n || prompt->has_mm || thinking ? "requires-cli-text" :
+        m->gpu || m->df_gpu || s->temperature != 0 ? "requires-greedy-cpu" :
+        m->copy_on || s->copy_index || s->spec_cost ? "competing-policy" :
+        safe_width < 1 ? "no-safe-width" : NULL;
+    int df_pilot = !df_inactive, df_saved = 0, df_up = 0, df_down = 0;
+    int df_full = 0, df_partial = 0;
+    /* If live eligibility changed, revert to the user's original controller. */
+    if (s->auto_df_pilot && !df_pilot && !s->dflash_adapt) adapt = 0;
+    if (df_pilot) {
+        if (adapt_kmax > safe_width) adapt_kmax = safe_width;
+        adapt_kmin = 1;
+        K = adapt_kmax;
+    }
     /* Indexed and loaded-producer trials never train concurrently. Native
        and DFlash may corroborate an indexed hit; a miss gets an actual
        one-row target forward, without launching a neural proposal. */
@@ -2309,6 +2375,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         if (cost.on ? cost.depth > 0 : (first_proposal || use_ss)) {
             first_proposal = 0;
             int k = cost.on ? cost.depth : K; /* keep the draft distribution and seeded verification sequence unchanged */
+            if (df_pilot) k = df_usable_guesses(k, s->max_tokens - (n_gen - 1), room + 1, &df_saved);
             if (producer != MP_NONE) {
                 uint64_t copy_before = cost.meter.copy_selected;
                 ProfileProposal pp = profile_propose(pf);
@@ -2348,7 +2415,10 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                 }
                 if (indexed && !idx_try) nd=0;
                 else if (indexed && independent) { nd=hit; model_copy_index_selected(nd); }
-                else if (use_df) nd = model_dflash_draft(m, tok_id, k, drafts);
+                else if (use_df) {
+                    if (df_pilot && !k) attempt = 0;
+                    nd = k ? model_dflash_draft(m, tok_id, k, drafts) : 0;
+                }
                 else if (use_mtp) nd = model_mtp_draft(m, tok_id, k, drafts);
                 else if (use_lm) nd = dlm_draft(m, tok_id, k, drafts);
                 else if (use_ss && vl) ss_rc = ss_propose(m, tok_id, k, s->max_tokens - n_gen + 1, drafts, &nd);
@@ -2547,11 +2617,32 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         if (adapt && nd > 0) {   /* grow/shrink the tried length with the recent acceptance rate */
             double r = (double)a / nd;
             adapt_rate += 0.5 * (r - adapt_rate);
-            if (r >= DFLASH_ADAPT_GOOD) { adapt_good++; adapt_bad = 0; }
-            else if (r <= DFLASH_ADAPT_BAD) { adapt_good = 0; adapt_bad++; }
-            else { adapt_good = adapt_bad = 0; }
-            if (adapt_good >= DFLASH_ADAPT_STEPS && K < adapt_kmax) { K++; adapt_good = 0; }
-            if (adapt_bad >= DFLASH_ADAPT_STEPS && K > adapt_kmin) { K--; adapt_bad = 0; }
+            if (df_pilot) {
+                /* Probe the value of the last guessed row. Three full hits
+                   earn another row. Three consecutive misses of that row
+                   shrink the block, even at 1/2 acceptance. Ignore tails. */
+                if (nd == K && words_offered == K && !t_end && !is_stop(next)) {
+                    if (a == K) {
+                        ++df_full; adapt_bad = 0;
+                        if (++adapt_good == DFLASH_ADAPT_STEPS) {
+                            if (K < adapt_kmax) { ++K; ++df_up; }
+                            adapt_good = 0;
+                        }
+                    } else {
+                        ++df_partial; adapt_good = 0;
+                        if (++adapt_bad == DFLASH_ADAPT_STEPS) {
+                            if (K > adapt_kmin) { --K; ++df_down; }
+                            adapt_bad = 0;
+                        }
+                    }
+                } else adapt_good = adapt_bad = 0;
+            } else {
+                if (r >= DFLASH_ADAPT_GOOD) { adapt_good++; adapt_bad = 0; }
+                else if (r <= DFLASH_ADAPT_BAD) { adapt_good = 0; adapt_bad++; }
+                else { adapt_good = adapt_bad = 0; }
+                if (adapt_good >= DFLASH_ADAPT_STEPS && K < adapt_kmax) { K++; adapt_good = 0; }
+                if (adapt_bad >= DFLASH_ADAPT_STEPS && K > adapt_kmin) { K--; adapt_bad = 0; }
+            }
         }
         if (t_end) {   /* keep the accepted prefix; close the thinking instead of continuing it */
             fprintf(stderr, GRAY "[loop guard: the model repeated the same phrase %d times in a row while thinking; ending it]" RESET "\n", td_copies);
@@ -2560,6 +2651,10 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         }
         if (gen_stopped()) goto cancelled;
         int redraft = (is_stop(next) || s->max_tokens - n_gen <= 1) ? 0 : K;
+        if (df_pilot && redraft) {
+            int committed = model_pos(m) - (nd - a);
+            redraft = df_usable_guesses(redraft, s->max_tokens - n_gen, model_ctx(m) - committed, &df_saved);
+        }
         if (cost.on) {
             if (model_spec_commit_deferred(m, a)) goto forward_failed;
             if (use_lm && g_dhn > model_pos(m)) dlm_cut(model_pos(m));
@@ -2649,6 +2744,9 @@ gen_cleanup:
                      qvs.selected_rows,qvs.dense_rows,qvs.envelope_pages,qvs.copy_bytes,
                      qvs.prepare_s,qvs.propose_s,qvs.selection_s,qvs.verify_s,qvs.commit_s,qvs.fallback_s,qvs.release_s,t2-t1);
     }
+    if (df_requested && (pf || (!s->quiet && !g_hook)))
+        fprintf(stderr, "DFLASH_PILOT state=%s full=%d partial=%d grow=%d shrink=%d tail_rows_avoided=%d final_guesses=%d aborted=%d\n",
+                df_inactive ? df_inactive : "active", df_full, df_partial, df_up, df_down, df_saved, K, stop < 0);
     if (s->spec_cost && (pf || (!s->quiet && !g_hook))) cost_report(&cost,cost_inactive,"SPEC_COST");
     if (s->copy_index && (pf || (!s->quiet && !g_hook))) {
         if (indexed) {
@@ -2747,9 +2845,12 @@ static int generate_core(Model *m, const Settings *s, Toks *prompt, Images *im, 
         return GEN_SCORE_ERROR;
     }
     Dist d = { NULL, k, 0, 0 };
-    d.c = (Cand *)malloc((size_t)k * sizeof *d.c);
-    uint8_t *seen = (uint8_t *)calloc((size_t)V, 1);
-    float *vl = spec ? (float *)malloc((size_t)V * (SPEC_MAX + 1) * sizeof *vl) : NULL;
+    const double alloc_start = pf ? now_sec() : 0;
+    d.c = (Cand *)vk_score_alloc((size_t)k * sizeof *d.c);
+    uint8_t *seen = (uint8_t *)vk_score_zero((size_t)V);
+    float *vl = spec ? (float *)vk_score_alloc((size_t)V * (SPEC_MAX + 1) * sizeof *vl) : NULL;
+    const double alloc_s = pf ? now_sec() - alloc_start : 0;
+    int allocated = !!d.c + !!seen + !!vl;
     int rc = GEN_SCORE_ERROR;
     if (s->memory_pressure) {
         if (!g_hook) model_runtime_begin(m);
@@ -2788,7 +2889,13 @@ static int generate_core(Model *m, const Settings *s, Toks *prompt, Images *im, 
                                cli_delivery.sustained_first_visible-g_gt.start,g_gt.prefill_s,0);
         }
     } else fprintf(stderr, "unable to allocate request scoring scratch\n");
-    free(vl); free(seen); free(d.c);
+    const double free_start = pf ? now_sec() : 0;
+    vk_score_free(vl); vk_score_free(seen); vk_score_free(d.c);
+    if (pf) {
+        double free_s = now_sec() - free_start;
+        fprintf(stderr, "PROFILE scoring_allocator backend=%s attempts=%d allocated=%d alloc_us=%.3f free_us=%.3f\n",
+                vk_score_allocator(), 2 + !!spec, allocated, alloc_s * 1e6, free_s * 1e6);
+    }
     if (s->memory_pressure) {
         model_runtime_set(m,MODEL_RT_SCORING,0);
         if (!g_hook) {
@@ -4588,7 +4695,107 @@ static int ini_string(IniBuf *b,const char *s) { return ini_put(b,s,strlen(s)); 
 
 /* Caller supplies a fully validated effective plan. A different manual value in
    the destination is a conflict, never permission to rewrite an owner's line. */
-static int write_ini(const char *path,const AutoPlan *plan,const Settings *effective,const char *model_locator) {
+/* Generated profiles are data beside a model. Never import file paths,
+   server actions, tools or security policy from a model directory. */
+static int profile_key(int k,const char *v) {
+    static const char *const keys[]={
+        "threads","batch","max_tokens","context","temperature","top_p","top_k",
+        "presence_penalty","seed","effort","max_slots","prefix_cache","preload",
+        "ram_budget","engram_cache","repack","fast_scores","mtp","kv_type",
+        "gpu_layers","gpu_device","gpu_head","gpu_prefill_only","draft_gpu_layers",
+        "gpu_experts","gpu_expert_cache","draft_tokens","draft_words",
+        "draft_words_strict","draft_words_adapt","mtp_adapt","copy_ahead","skip_inputs","vision"
+    };
+    if (k==find_opt("draft_model")) return !*v;
+    for (size_t j=0;j<sizeof keys/sizeof *keys;++j)
+        if (!strcmp(OPTS[k].name,keys[j])) return 1;
+    return 0;
+}
+static int read_profile(Settings *s,const char *file,const char *stamp) {
+    FILE *f=model_profile_open(file); if (!f) return -1;
+    char line[8192]="",mark[8192]="";
+    int ok=!!fgets(line,sizeof line,f);
+    strip_eol(line);
+    if (!ok || strcmp(line,stamp)) { fclose(f); return -1; }
+    while (fgets(line,sizeof line,f)) {
+        if (!strchr(line,'\n') && !feof(f)) { ok=0; break; }
+        strip_eol(line);
+        int generated=mark[0] && !strcmp(mark,line);
+        *mark=0;
+        if (!strncmp(line,AUTO_MARK,sizeof AUTO_MARK-1)) { strcpy(mark,line+sizeof AUTO_MARK-1); continue; }
+        int k; char *v; int kind=ini_parse(line,&k,&v);
+        if (kind<0) { ok=0; break; }
+        if (!kind || k==find_opt("model")) continue;
+        if (!profile_key(k,v)) { ok=0; break; }
+        if (set_opt(s,k,v,generated?AUTO_SRC_SAVED:AUTO_SRC_INI)) { ok=0; break; }
+    }
+    if (ferror(f)) ok=0;
+    fclose(f);
+    return ok?0:-1;
+}
+
+/* Setup starts from hardware defaults and explicit CLI pins. Discard Qwen
+   settings from a different model, including draft and GPU assumptions. */
+static void reset_model_defaults(Settings *s,int setup) {
+    Settings d; defaults(&d);
+    for (int k=0;k<N_OPTS;++k) {
+        const Opt *o=OPTS+k;
+        if (g_set[k]==AUTO_SRC_CLI || o->off==offsetof(Settings,model)) continue;
+        if (!setup && (!strcmp(o->name,"system") || !strcmp(o->name,"quiet") ||
+            !strcmp(o->name,"profile") || !strcmp(o->name,"server_queue") ||
+            !strcmp(o->name,"tools") || !strncmp(o->name,"tool_",5) ||
+            !strcmp(o->name,"shared_prefix_pages"))) continue;
+        size_t z=o->type==T_STR ? o->size : o->type==T_DBL ? sizeof(double) :
+                 o->off==offsetof(Settings,seed) ? sizeof(long long) : sizeof(int);
+        memcpy((char *)s+o->off,(char *)&d+o->off,z);
+        g_set[k]=AUTO_SRC_BUILTIN;
+    }
+}
+static int local_family(Settings *s,const char *cfg_path,int *family) {
+    if (!*s->model) return 0;
+    if (*cfg_path && !file_exists(s->model) && s->model[0]!='/' && s->model[0]!='\\' && s->model[1]!=':') {
+        const char *slash=strrchr(cfg_path,'/'), *bs=strrchr(cfg_path,'\\');
+        if (bs && (!slash || bs>slash)) slash=bs;
+        if (slash) {
+            char path[sizeof s->model];
+            int n=snprintf(path,sizeof path,"%.*s%s",(int)(slash-cfg_path+1),cfg_path,s->model);
+            if (n>0 && (size_t)n<sizeof path && file_exists(path)) strcpy(s->model,path);
+        }
+    }
+    return tp_probe(s->model,family,NULL);
+}
+
+typedef struct {
+    char path[1500], stamp[512];
+    int setup, loaded;
+} ModelConfig;
+static int select_profile(ModelConfig *c,Settings *s,int explicit_config) {
+    if (explicit_config || !*s->model) return 0;
+    if (model_profile_path(s->model,c->path,sizeof c->path)) return c->setup?-1:0;
+    if (!c->setup && !model_profile_owned(c->path)) return 0;
+    if (model_profile_stamp(s->model,c->stamp,sizeof c->stamp)) return c->setup?-1:0;
+    int match=model_profile_match(c->path,c->stamp);
+    if (match==1) {
+        /* A generated profile replaces model-specific defaults as a unit.
+           Runtime switches and explicit CLI values are still authoritative. */
+        if (!c->setup) reset_model_defaults(s,0);
+        if (read_profile(s,c->path,c->stamp)) {
+            fprintf(stderr,"invalid model profile %s. Use --config FILE to bypass it.\n",c->path);
+            return -1;
+        }
+        c->loaded=1;
+        if (!s->quiet) fprintf(stderr,"model profile: %s\n",c->path);
+    } else if (match<0) {
+        if (c->setup && model_profile_owned(c->path)!=1) {
+            fprintf(stderr,"setup: refusing to replace unrelated file %s\n",c->path);
+            return -1;
+        }
+        fprintf(stderr,"profile does not match this model and device: %s\n",c->path);
+    }
+    return 0;
+}
+
+static int write_ini_impl(const char *path,const AutoPlan *plan,const Settings *effective,const char *model_locator,const char *stamp) {
     if (!path || !*path || !plan || plan->error) return -1;
     enum { INI_CAP=16*1024*1024 };
     IniBuf old={0},out={0}; int rc=-1, seen[N_OPTS]={0};
@@ -4596,8 +4803,14 @@ static int write_ini(const char *path,const AutoPlan *plan,const Settings *effec
     Settings manual; defaults(&manual);
     for(int i=0;i<plan->n;++i) { int k=find_opt(plan->item[i].key); if(k<0) goto done; items[k]=&plan->item[i]; }
     int mk=find_opt("model");
-    FILE *f=fopen_utf8(path,"rb");
-    if (!f && errno!=ENOENT) goto done;
+    FILE *f=NULL;
+    if (stamp) {
+        int exists=model_profile_owned(path);
+        if (exists<0 || (exists && !(f=model_profile_open(path)))) goto done;
+    } else {
+        f=fopen_utf8(path,"rb");
+        if (!f && errno!=ENOENT) goto done;
+    }
     if (f) {
         char buf[8192]; size_t n; int ok=1;
         while ((n=fread(buf,1,sizeof buf,f))!=0)
@@ -4608,6 +4821,16 @@ static int write_ini(const char *path,const AutoPlan *plan,const Settings *effec
     }
     const char *eol=old.p && strstr(old.p,"\r\n") ? "\r\n" : "\n";
     const char *p=old.p ? old.p : "";
+    if (stamp) {
+        /* Never repurpose an existing manual INI. Preserve edited pins below
+           the ownership line and replace the identity after successful planning. */
+        if (old.n) {
+            const char *nl=strchr(p,'\n');
+            if (!nl || model_profile_owned(path)!=1) goto done;
+            p=nl+1;
+        }
+        if (ini_string(&out,stamp) || ini_string(&out,eol)) goto done;
+    }
     if(!strncmp(p,"\xEF\xBB\xBF",3)) { if(ini_put(&out,p,3)) goto done; p+=3; }
     while(*p) {
         const char *nl=strchr(p,'\n'); size_t raw=nl ? (size_t)(nl+1-p) : strlen(p), len=raw;
@@ -4629,9 +4852,14 @@ static int write_ini(const char *path,const AutoPlan *plan,const Settings *effec
     }
     for(int k=0;k<N_OPTS;++k) {
         const AutoItem *it=items[k];
-        if(!it && (k!=mk || !effective->model[0])) continue;
+        int setup_pin=stamp && g_set[k]==AUTO_SRC_CLI && k!=mk;
+        if(!it && !setup_pin && (k!=mk || !effective->model[0])) continue;
         char want[1160],prior[1160],line[1300];
         if(format_opt(effective,k,want,sizeof want)) goto done;
+        if (setup_pin && !profile_key(k,want)) {
+            fprintf(stderr,"setup: cannot store %s in an automatic profile\n",OPTS[k].name);
+            goto done;
+        }
         if(k==mk && model_locator) { if(strlen(model_locator)>=sizeof want) goto done; strcpy(want,model_locator); }
         if(strpbrk(want,"\r\n")) goto done;
         if(seen[k]) {
@@ -4651,6 +4879,39 @@ static int write_ini(const char *path,const AutoPlan *plan,const Settings *effec
     rc=atomic_write_utf8(path,out.p,out.n);
 done:
     free(old.p);free(out.p);return rc;
+}
+
+static int write_ini(const char *path,const AutoPlan *plan,const Settings *s,const char *model) {
+    return write_ini_impl(path,plan,s,model,NULL);
+}
+static int save_profile(const ModelConfig *cfg,const AutoPlan *plan,const Settings *s) {
+    char now[sizeof cfg->stamp];
+    if (!*cfg->path || !*cfg->stamp || plan->error ||
+        model_profile_owned(cfg->path)<0 || model_profile_stamp(s->model,now,sizeof now) ||
+        strcmp(now,cfg->stamp) || plan->costs.fit==AUTO_FIT_INFEASIBLE || plan->costs.fit==AUTO_FIT_UNSUPPORTED) {
+        fputs("setup: no safe plan or model identity changed, nothing written\n",stderr);
+        return 1;
+    }
+    /* The profile is a sibling of the model. The base name also lets an
+       explicit --config invocation use normal config-relative resolution. */
+    const char *leaf=cfg->path;
+    for (const char *p=leaf;*p;++p) if (*p=='/' || *p=='\\') leaf=p+1;
+    char model[sizeof s->model]; size_t n=strlen(leaf);
+    if (n<=4 || n-4>=sizeof model || strcmp(leaf+n-4,".ini")) return 1;
+    memcpy(model,leaf,n-4); model[n-4]=0;
+    for (int i=0;i<plan->n;++i) {
+        int k=find_opt(plan->item[i].key);
+        if (k<0 || !profile_key(k,plan->item[i].val)) {
+            fprintf(stderr,"setup: unsupported sidecar setting %s, use --auto-write with an explicit config instead\n",plan->item[i].key);
+            return 1;
+        }
+    }
+    if (write_ini_impl(cfg->path,plan,s,model,cfg->stamp)) {
+        fprintf(stderr,"setup: cannot safely write %s\n",cfg->path); return 1;
+    }
+    fprintf(stderr,"Saved %s\nRun vkllm -m \"%s\"%s to use it.\n",cfg->path,s->model,
+            model_path_has_gguf_magic(s->model)?" --raw -p \"Hello\"":"");
+    return 0;
 }
 
 /* Escape opaque driver bytes even when the destination is an INI comment. */
@@ -4788,11 +5049,7 @@ static int gguf_setting_conflict(const Settings *s) {
         (s->fast_scores && opt_is_set(find_opt("fast_scores")));
 }
 
-/* One plan transaction for preview, printing, persistence and use. Apply to a
-   private settings copy, validate every key/value, and only then publish it. */
-static int resolve_auto(Settings *s, const Hardware *hw, const ModelMeta *meta,
-                        const AutoGpuPins *pins,const AutoGpuDecision *gate,const AutoRuntimeInput *run,
-                        int decision_mode,int max_state,AutoPlan *p) {
+static AutoInputs current_inputs(const Settings *s,const AutoGpuDecision *gate,const AutoRuntimeInput *run) {
     AutoInputs in={0};
 #define INPUT(out,field) in.out=(AutoInputInt){s->field,g_set[find_opt(#field)]}
     INPUT(context,context); INPUT(slots,max_slots); INPUT(batch,batch);
@@ -4818,6 +5075,101 @@ static int resolve_auto(Settings *s, const Hardware *hw, const ModelMeta *meta,
 #undef ORIGIN
     if (run->fast_always) in.fast_origin=AUTO_SRC_CLI;
     if (run->mtp_out) in.mtp_origin=AUTO_SRC_CLI;
+    return in;
+}
+
+/* One plan transaction for preview, printing, persistence and use. Apply to a
+   private settings copy, validate every key/value, and only then publish it. */
+/* Permission for one request only. Do not change the draft, placement,
+   adaptive-depth pin, or any setting persisted by ordinary Auto. */
+static const char *auto_df_exclusion(const Settings *s, const ModelMeta *meta, const AutoPlan *p) {
+    const VkllmHeader *h = model_meta_header(meta);
+    if (!h || (h->cfg[C_FAMILY] != FAMILY_QWEN35 && h->cfg[C_FAMILY] != FAMILY_QWEN4))
+        return "requires a Qwen3.5 or Qwen4 target";
+    if (!s->draft_model[0] || !p->costs.bytes.draft_mapped || draft_file_is_model(s->draft_model))
+        return "requires a priced DFlash sidecar";
+    if (s->gpu_layers || s->draft_gpu_layers || s->gpu_prefill_only)
+        return "requires CPU target and draft with GPU prefill off";
+    /* Every DFlash plan keeps SIDECAR unknown until the actual tensors
+       load, even after its header and retained buffers have been priced.
+       This controller adds no reservation. Never erase the unknown bit,
+       relax placement, or infer fit from missing host data. */
+    const AutoCosts *c = &p->costs;
+    if (c->bytes.unknown & MODEL_MEM_MEDIA) return "unpriced image workspace, use --vision off for text";
+    if (!c->available_known || !c->capacity_known || !c->bytes.draft ||
+        (c->fit != AUTO_FIT_FEASIBLE && !(c->fit == AUTO_FIT_UNKNOWN &&
+          c->bytes.unknown == MODEL_MEM_SIDECAR && c->shared_peak <= c->host_available &&
+          c->shared_peak <= c->host_capacity)))
+        return "missing host data, unpriced memory or infeasible plan";
+    if (!s->dflash_adapt && opt_is_set(find_opt("dflash_adapt"))) return "dflash_adapt is pinned off";
+    if (s->dflash_block != 0 && s->dflash_block != 4) return "requires block 4 (or default)";
+    if (s->temperature != 0 || strcmp(s->effort,"off") || s->fast_scores || s->skip_inputs)
+        return "requires --temp 0 --effort off --fast-scores off --skip-inputs 0";
+    if (s->copy_ahead || s->copy_index || s->spec_cost)
+        return "disable copy_ahead, copy_index and spec_cost for this comparison";
+    if (s->tools[0] || s->solospec[0] || s->control_vector[0] || s->kv_sparse_pages || s->kv_ssd[0])
+        return "requires plain CLI text without tools, adapters or paged KV";
+    return NULL;
+}
+
+enum { AD_AUTO=1, AD_CODING, AD_PROSE };
+
+/* Only select a controller for an already priced CPU route. Never load a
+   second producer, infer a file name, or turn a request into a saved rule. */
+static const char *auto_draft_select(Settings *s,const ModelMeta *meta,const Hardware *hw,AutoPlan *p) {
+    const VkllmHeader *h=model_meta_header(meta);
+    const AutoCosts *c=&p->costs;
+    int df=!!s->draft_model[0];
+    if (!h || model_meta_gguf_info(meta) || (h->cfg[C_FAMILY]!=FAMILY_QWEN35 && h->cfg[C_FAMILY]!=FAMILY_QWEN4))
+        return "requires a native Qwen3.5 or Qwen4 text model";
+    if (hw->fake || s->gpu_layers || s->draft_gpu_layers || s->gpu_prefill_only)
+        return "requires real CPU hardware and CPU-only placement";
+    if (df && (!c->bytes.draft_mapped || !c->bytes.draft || draft_file_is_model(s->draft_model)))
+        return "expected a priced DFlash sidecar";
+    if (!c->available_known || !c->capacity_known ||
+        (c->fit!=AUTO_FIT_FEASIBLE && !(df && c->fit==AUTO_FIT_UNKNOWN &&
+         c->bytes.unknown==MODEL_MEM_SIDECAR && c->shared_peak<=c->host_available &&
+         c->shared_peak<=c->host_capacity)))
+        return "insufficient memory evidence for draft selection";
+    if (p->nnotes>=AUTO_MAX_NOTES) return "no room for draft decision";
+    char *note=p->notes[p->nnotes++];
+    size_t cap=sizeof p->notes[0];
+    if (!df && !s->mtp) {
+        snprintf(note,cap,"Draft policy: plain CPU decode. No external draft and native MTP is absent, disabled, over budget or the request is short.");
+        return NULL;
+    }
+    int pinned=opt_is_set(find_opt(df?"dflash_adapt":"mtp_adapt")) ||
+               opt_is_set(find_opt(df?"dflash_block":"draft_tokens"));
+    int *adaptive=df?&s->dflash_adapt:&s->mtp_adapt;
+    if (!pinned) {
+        *adaptive=s->auto_draft==AD_PROSE;
+        if (s->auto_draft==AD_AUTO && s->max_tokens>=64 && !opt_is_set(find_opt("spec_cost")))
+            s->spec_cost=1;
+    }
+    snprintf(note,cap,"Draft policy: %s, %s%s. %s%s",
+             df?"explicit DFlash":"native MTP",
+             s->spec_cost?"compare committed cost with plain during this request":
+             *adaptive?"acceptance-adaptive depth":"fixed configured depth",
+             pinned?" (manual settings retained)":"",
+             df?"Sidecar requires live validation. ":"","No saved winner or speed guarantee.");
+    return NULL;
+}
+
+static int resolve_auto(Settings *s, const Hardware *hw, const ModelMeta *meta,
+                        const AutoGpuPins *pins,const AutoGpuDecision *gate,const AutoRuntimeInput *run,
+                        int decision_mode,int max_state,AutoPlan *p) {
+    AutoInputs in=current_inputs(s,gate,run);
+    if (s->auto_draft) {
+        const VkllmHeader *h=model_meta_header(meta);
+        int native=h && h->cfg[C_MTP_LAYERS]>0 && model_meta_find(meta,"mtp.pre_fc_norm_embedding.weight");
+        if (!native && in.model.mtp && opt_is_set(find_opt("mtp"))) {
+            memset(p,0,sizeof *p); p->error="requested native MTP is absent";
+            if (!run->silent_plan) fprintf(stderr,"auto-draft: %s\n",p->error);
+            return -1;
+        }
+        if (!native || s->draft_model[0] ||
+            (s->max_tokens<4*COST_RUN+2 && !opt_is_set(find_opt("mtp")))) in.model.mtp=0;
+    }
     if (model_meta_gguf_info(meta)) {
         if (gguf_gpu_pin(pins) || gguf_setting_conflict(s) || decision_mode || run->serve || run->fast_always) {
             memset(p,0,sizeof *p);p->error="direct GGUF needs CPU-only raw settings without other draft/attention/scoring pilots";
@@ -4895,6 +5247,22 @@ static int resolve_auto(Settings *s, const Hardware *hw, const ModelMeta *meta,
     snprintf(p->notes[p->nnotes++],sizeof p->notes[0],"GPU admission: %s. Allowed decode=%d, prompt-only=%d, draft=%d; loader verifies device identity before live use.",
              gate->reason ? gate->reason : "no evidence",!!(gate->allowed&AUTO_GPU_DECODE),
              !!(gate->allowed&AUTO_GPU_PREFILL_ONLY),!!(gate->allowed&AUTO_GPU_DRAFT));
+    if (staged.auto_df_pilot) {
+        const char *why = hw->fake ? "simulated hardware" : auto_df_exclusion(&staged,meta,p);
+        if (p->nnotes >= AUTO_MAX_NOTES) goto fail;
+        staged.auto_df_pilot = !why;
+        snprintf(p->notes[p->nnotes++],sizeof p->notes[0],"DFlash pilot %s. %s",
+                 why ? "inactive" : "eligible", why ? why :
+                 "One request, 1..3 guesses within loaded limits. Sidecar needs live validation. No tuning history.");
+    }
+    if (staged.auto_draft) {
+        const char *why=auto_draft_select(&staged,meta,hw,p);
+        if (why) {
+            p->error=why; p->n=p->nnotes=0;
+            if (!run->silent_plan) fprintf(stderr,"auto-draft: %s\n",why);
+            return -1;
+        }
+    }
     *s=staged; memcpy(g_set,origins,sizeof origins); return 0;
 fail:
     p->tier=p->error="incomplete or unauthorized effective Auto plan"; p->n=p->nnotes=0;
@@ -5267,13 +5635,13 @@ static void forecast_entry(ForecastReport *r,cJSON *list,const Settings *s,const
     fr_u(r,obj,"hidden",(uint64_t)fi->hidden,1);
     const ModelGgufInfo *gg=model_meta_gguf_info(m);
     if (gg) {
-        fr_s(r,obj,"format","GGUF v3 direct CPU Llama raw");
+        fr_s(r,obj,"format",gg->qwen3?"GGUF v3 direct CPU Qwen3 raw":"GGUF v3 direct CPU Llama raw");
         fr_u(r,obj,"context_limit",gg->context,1);
         if (!r->json)
             printf("  GGUF v3 raw CPU: mapped %" PRIu64 " B, converted %" PRIu64
                    " B, metadata+tokenizer %" PRIu64 " B, parse workspace %" PRIu64
                    " B; zero separate row staging. Repack charged separately.\n",
-                   fi->file_bytes,gg->converted_bytes+63,gg->metadata_bytes+gg->tokenizer_bytes,gg->parse_workspace);
+                   fi->file_bytes,gguf_arena_bytes(gg),gg->metadata_bytes+gg->tokenizer_bytes,gg->parse_workspace);
     }
     cJSON *rows=fr_container(r,obj,"context_rows",1);
     const char *table="  Context  Host GiB  Fit           KV            GiB/pass      Pass/s";
@@ -5513,11 +5881,713 @@ done:
     return rc;
 }
 
+/* A trial is a single native chat with no external services. All settings
+   and IDs cross a private pipe between instances of this exact executable. */
+enum { TRIAL_INPUT_MAX=16384 };
+typedef struct {
+    uint64_t magic, file, build;
+    double start;
+    Settings s;
+    TunePlan plan;
+    GpuCatalogDevice device;
+    int n, thinking, power, requested_tokens, ids[TRIAL_INPUT_MAX];
+} TrialRequest;
+_Static_assert(sizeof(TrialRequest)<=TUNE_REQUEST_MAX && sizeof(TuneReply)<=TUNE_REPLY_MAX,
+               "trial transport capacity");
+
+static int trial_supported(const Settings *s) {
+    return s->model[0] && !s->tools[0] && !s->control_vector[0] && !s->draft_model[0] &&
+           !s->solospec[0] && !s->kv_ssd[0] && !s->kv_sparse_pages && !s->quest_pages &&
+           !s->gpu_prefill_only && !s->draft_gpu_layers && !s->memory_pressure &&
+           !s->sustained_policy && !runtime_weight_pilot_configured() &&
+           !s->skip_inputs && !s->profile && !s->spec_cost && s->max_tokens>0;
+}
+
+static int trial_tokens(const Tokenizer *t) {
+    SP.im_start=tok_special(t,"<|im_start|>"); SP.im_end=tok_special(t,"<|im_end|>");
+    SP.eot=tok_special(t,"<|endoftext|>"); SP.think=tok_special(t,"<think>");
+    SP.think_end=tok_special(t,"</think>"); SP.tc=tok_special(t,"<tool_call>");
+    SP.tc_end=tok_special(t,"</tool_call>"); SP.tr=tok_special(t,"<tool_response>");
+    SP.tr_end=tok_special(t,"</tool_response>"); SP.img=tok_special(t,"<|image_pad|>");
+    SP.vstart=tok_special(t,"<|vision_start|>"); SP.vend=tok_special(t,"<|vision_end|>");
+    SP.added0=SP.im_start;
+    if (SP.eot>=0 && SP.eot<SP.added0) SP.added0=SP.eot;
+    if (SP.im_end<SP.added0) SP.added0=SP.im_end;
+    return SP.added0<0 || SP.think<0 || SP.think_end<0;
+}
+
+/* Count the actual rendered workload before selecting a plan. No model
+   weights are faulted in for this step. Restore global template state. */
+static int trial_prepare(TrialRequest *r,const ModelMeta *meta,const Settings *s,const char *text) {
+    const VkllmHeader *h=model_meta_header(meta);
+    int family=h->cfg[C_FAMILY];
+    if ((family!=FAMILY_QWEN35 && family!=FAMILY_QWEN4) || h->version>=3 ||
+        model_meta_gguf_info(meta) || !trial_supported(s) || !text || !*text ||
+        strlen(text)>65536 || (s->vision && model_meta_info(meta)->has_vision)) return -1;
+    MappedFile f;
+    if (map_file(s->model,&f)) return -1;
+    Tokenizer t={0};
+    int rc=-1;
+    r->file=mapped_stamp(&f);
+    if (!r->file || f.size<sizeof *h || memcmp(f.base,h,sizeof *h) ||
+        h->tok_offset>f.size || h->tok_size>f.size-h->tok_offset ||
+        tok_load(&t,f.base+h->tok_offset,h->tok_size)) goto done;
+    Special saved=SP;
+    int old_added=g_nadded;
+    if (!trial_tokens(&t)) {
+        added_init(&t,SP.added0,t.n_vocab);
+        const char *e=s->effort;
+        if (!strcmp(e,"auto")) {
+            int def=h->cfg[C_THINK_DEFAULT];
+            if (!def) def=family==FAMILY_QWEN35 && !h->cfg[C_EXPERTS] && h->cfg[C_HIDDEN]<=2048?2:1;
+            e=family==FAMILY_QWEN4?"high":def==2?"off":"on";
+        }
+        r->thinking=strcmp(e,"off")!=0;
+        char msg[64];
+        snprintf(msg,sizeof msg,"Reasoning effort is set to %s.",!strcmp(e,"on")?"high":e);
+        Toks p={0};
+        chat_start(&p,&t,family,s->system,msg);
+        turn_start(&p,&t,"user"); tk_content(&p,&t,text); turn_end(&p,&t);
+        assistant_start(&p,&t,family,r->thinking);
+        if (p.n>0 && p.n<=TRIAL_INPUT_MAX && p.n<s->context-r->s.max_tokens-1) {
+            r->n=p.n;
+            memcpy(r->ids,p.v,(size_t)p.n*sizeof(int));
+            rc=0;
+        }
+        free(p.v);
+    }
+    SP=saved; g_nadded=old_added;
+    tok_free(&t);
+done:
+    unmap_file(&f);
+    return rc;
+}
+
+static void trial_apply(Settings *s,TunePlan p) {
+    s->batch=p.batch; s->threads=p.threads; s->gpu_layers=p.layers; s->repack=p.repack;
+    s->gpu_experts=p.experts; s->gpu_expert_cache=p.cache_mb;
+}
+
+static int trial_launch(void *context,const TuneCandidate *c,double start,int timeout_ms,TuneReply *out) {
+    TrialRequest *r=context;
+    r->plan=c->plan;
+    trial_apply(&r->s,c->plan);
+    r->start=start;
+    TuneTopology t;
+    tune_topology(&t);
+    if (t.power!=r->power) return TUNE_CHILD_CHANGED;
+    int rc=tune_child_run(r,sizeof *r,out,sizeof *out,timeout_ms);
+    if (rc) return rc;
+    tune_topology(&t);
+    if (t.power!=r->power) return TUNE_CHILD_CHANGED;
+    if (r->requested_tokens>r->s.max_tokens && out->sample.end==CHAT_END_BUDGET) {
+        fputs("tune: output reached the 64-token trial ceiling before EOS. Use -n 32 or -n 64 for matched fixed work.\n",stderr);
+        return TUNE_CHILD_ERROR;
+    }
+    return 0;
+}
+
+static int trial_route(Model *m,const TunePlan *p,TuneSample *v) {
+    ModelRuntimeMemory used;
+    model_runtime_memory(m,&used);
+    int resident=0;
+    for (int i=0;i<m->c[C_LAYERS];++i) resident+=!!m->layers[i].gpu_experts;
+    v->actual=*p;
+    v->actual.threads=pool_size();
+    v->actual.layers=model_gpu_layers(m);
+    v->actual.experts=resident;
+    v->cache_slots=gpu_expert_slots(m->gpu);
+    v->batch_rows=m->B; v->repack_active=!!used.repack;
+    v->kv=m->kvt; v->gpu_head=!!model_gpu_head(m); v->mtp=!!m->mtp.on;
+    return auto_tune_equal(v->actual,*p) && !model_gpu_prefill_only(m) &&
+           (p->cache_mb>0)==(v->cache_slots>0);
+}
+
+static int trial_child(void) {
+    TrialRequest r;
+    if (tune_child_read(&r,sizeof r) || r.magic!=UINT64_C(0x564b54554e450001) ||
+        !r.build || r.build!=history_build_stamp() || !r.file || !isfinite(r.start) ||
+        r.start>now_sec() || r.n<=0 || r.n>TRIAL_INPUT_MAX || (unsigned)r.thinking>1) return 1;
+    Settings *s=&r.s;
+    for (int i=0;i<N_OPTS;++i) {
+        const Opt *o=&OPTS[i];
+        const char *field=(const char *)s+o->off;
+        if (o->type==T_STR && !memchr(field,0,o->size)) return 1;
+        if (o->type==T_DBL && !isfinite(*(const double *)field)) return 1;
+        if (o->type==T_BOOL && (unsigned)*(const int *)field>1) return 1;
+    }
+    if (!trial_supported(s) || s->max_tokens>TUNE_TOKEN_LIMIT || s->threads<1 ||
+        s->threads>256 || s->batch<1 || s->batch>65536 || s->context>1048576 ||
+        s->context<=r.n+s->max_tokens+1 || s->gpu_layers<0 || s->gpu_layers>MAX_LAYERS ||
+        s->gpu_experts<0 || s->gpu_experts>s->gpu_layers || s->gpu_expert_cache<0 ||
+        s->draft_tokens<0 || s->draft_tokens>SPEC_MAX || s->vision || s->latency_history ||
+        loader_kv(s->kv_type)<-1 || kernels_cpu_check()) return 1;
+    if (!auto_tune_equal(r.plan,(TunePlan){s->threads,s->batch,s->repack,s->gpu_layers,
+                                         s->gpu_experts,s->gpu_expert_cache})) return 1;
+    ModelGpuAdmission admission={0};
+    ModelOptions mo=loader_options(s,0,0,0,0);
+    if (s->gpu_layers) {
+        if (!gpu_open_identity_valid(r.device.raw_index,&r.device) ||
+            (s->gpu_device>=0 && s->gpu_device!=r.device.raw_index)) return 1;
+        admission.expected=&r.device;
+        mo.gpu_device=r.device.raw_index;
+        mo.auto_gpu_limit=s->gpu_layers;
+    }
+    kernels_init();
+    pool_idle_spin_prepare(0);
+    pool_init(s->threads);
+    rng_state^=s->seed?(uint64_t)s->seed:UINT64_C(0x573138);
+    Model *m=model_load_admitted(s->model,&mo,&admission,s->gpu_layers>0,0);
+    if (!m || admission.failed || latency_file_stamp(m)!=r.file ||
+        (m->c[C_FAMILY]!=FAMILY_QWEN35 && m->c[C_FAMILY]!=FAMILY_QWEN4) ||
+        model_is_dense_pilot(m) || trial_tokens(model_tokenizer(m))) return 1;
+    for (int i=0;i<r.n;i++) if ((unsigned)r.ids[i]>=(unsigned)model_vocab(m)) return 1;
+    TuneReply reply={0};
+    TuneSample *v=&reply.sample;
+    Toks p={.n=r.n,.cap=r.n,.v=malloc((size_t)r.n*sizeof(int))};
+    float *logits=malloc((size_t)model_vocab(m)*sizeof(float));
+    if (!p.v || !logits || !trial_route(m,&r.plan,v)) return 1;
+    memcpy(p.v,r.ids,(size_t)r.n*sizeof(int));
+    Images im={0}; SpecStats st={0};
+    trial_output=&reply;
+    reply.stop_id=generate(m,s,&p,&im,logits,r.thinking,&st,NULL);
+    trial_output=NULL;
+    TuneSample final={0};
+    if (reply.stop_id<0 || latency_file_stamp(m)!=r.file || v->output_tokens!=g_gt.n_gen ||
+        !cli_delivery.d.visible || cli_delivery.utf.interrupted ||
+        !trial_route(m,&r.plan,&final) || v->cache_slots!=final.cache_slots ||
+        v->repack_active!=final.repack_active || v->batch_rows!=final.batch_rows ||
+        v->gpu_head!=final.gpu_head || v->mtp!=final.mtp || v->kv!=final.kv) return 1;
+    v->end=g_gt.end; v->prompt_tokens=r.n;
+    v->prefill=g_gt.prefill_s; v->decode=g_gt.decode_s;
+    v->first=trial_first-r.start;
+    v->valid=1;
+    SysMemorySnapshot rss;
+    sys_memory_snapshot(&rss);
+    if (rss.valid&SYS_MEM_RSS_PEAK) reply.peak_rss=rss.rss_peak_bytes;
+    free(p.v); free(logits); model_free(m);
+    return tune_child_reply(&reply,sizeof reply)!=0;
+}
+
+
+typedef struct {
+    uint64_t key, file;
+    TuneChoice choice;
+} TuneUse;
+
+/* Hash aggregate workload properties only. No path, user text, rendered
+   token ID, or generated answer enters the preference store. */
+static uint64_t trial_key(const TrialRequest *r,const Settings *s,const AutoGpuCollection *g,
+                          AutoProfile profile,const ModelMeta *meta,const AutoInputs *in) {
+    uint64_t k=auto_tune_machine(g,profile);
+    if (!k || !r->file || !r->build) return 0;
+    unsigned bucket=1;
+    while (bucket<(unsigned)r->n) bucket*=2;
+    const uint64_t scope[]={r->file,r->build,bucket,r->thinking,(unsigned)profile,
+        in->pool_fixed,in->threads,in->layers.value,(unsigned)in->model.gpu_experts,
+        (unsigned)in->model.gpu_expert_cache};
+    k=auto_latency_hash(k,scope,sizeof scope);
+    const VkllmHeader *h=model_meta_header(meta);
+    k=auto_latency_hash(k,h,sizeof *h);
+    for (int i=0;i<N_OPTS;i++) {
+        const Opt *o=&OPTS[i];
+        const char *field=(const char *)s+o->off;
+        k=auto_latency_hash(k,&g_set[i],sizeof g_set[i]);
+        if (o->type==T_STR) {
+            if (o->off==offsetof(Settings,kv_type) || o->off==offsetof(Settings,effort))
+                k=auto_latency_hash(k,field,strlen(field)+1);
+        } else {
+            size_t bytes=o->type==T_DBL?sizeof(double):o->off==offsetof(Settings,seed)?sizeof(long long):sizeof(int);
+            k=auto_latency_hash(k,field,bytes);
+        }
+    }
+    const char *vars[]={"IO_CACHED","COOP","COOP_MIN","COOP_WIDE","KV_STEP","DELTA_REG",
+        "ATTN_TILE","ATTN_COOP","ATTN_VERIFY_DECODE","GPU_PHASES","GPU_DEBUG","KV_INITIAL",
+        "EC_DMA","EC_PL","EC_ASYNC","EC_POLICY","EC_HMUL","EC_HADD","EC_BUD","EC_HALVE",
+        "EC_RW","EC_PROF","XP","XP_T","XP_BAL","XP_MIN","XP_SLOTS","XP_STAGE_MB","XP_AHEAD",
+        "XP_ASYNC","XP_KEEP","XP_PROF","PROMPT_REFILL","CACHE_PRELOAD","KV_SQUEEZE","MOE_STATS"};
+    for(size_t i=0;i<sizeof vars/sizeof *vars;i++) {
+        const char *x=env_get(vars[i]);
+        unsigned present=x!=NULL;
+        k=auto_latency_hash(k,&present,sizeof present);
+        if(x) k=auto_latency_hash(k,x,strlen(x)+1);
+    }
+    return k;
+}
+
+static void trial_explain(const AutoGpuCollection *g,const AutoRuntimeInput *run) {
+    TuneTopology t;
+    SysMemorySnapshot m;
+    tune_topology(&t);
+    sys_memory_snapshot(&m);
+    fprintf(stderr,"tune: %s / %s cores=%d logical=%d classes=%d largest_L2=%" PRIu64
+            " largest_L3=%" PRIu64 " (zero unknown) power=%s build=%" PRIx64 "\n",
+            g->hw.cpu,g->hw.isa?g->hw.isa:"unknown",t.physical,t.logical,t.classes,t.l2_bytes,t.l3_bytes,
+            t.power==1?"AC":t.power==2?"battery":"unknown",history_build_stamp());
+    fprintf(stderr,"tune: CPU Q4 calibration preference %s, process RSS ",
+            run->calibration_threads>0?"applied to baseline":"not applied");
+    if(m.valid&SYS_MEM_RSS_CURRENT) fprintf(stderr,"%" PRIu64 " bytes\n",m.rss_current_bytes);
+    else fputs("unknown\n",stderr);
+    if (run->device) {
+        const GpuCatalogDevice *d=run->device;
+        fprintf(stderr,"tune: raw GPU=%d driver=%u type=%s heap=%" PRIu64
+                " budget=%" PRIu64 " (zero unknown), actual driver allocations unknown\n",
+                d->raw_index,d->driver_version,d->kind==2?"discrete":"shared/conservative",d->vram,d->budget);
+    }
+    fputs("tune: estimates constrain candidates, only completed model trials rank them\n",stderr);
+}
+
+static void trial_publish(Settings *s,AutoPlan *plan,const TuneCandidate *c) {
+    Settings next=*s;
+    trial_apply(&next,c->plan);
+    /* Retain explicit forms such as --gpu -1, --threads 0 and --gpu 0.
+       The selected positive cap is carried to the loader separately. */
+    for(int i=0;i<plan->n;i++) {
+        AutoItem *it=&plan->item[i];
+        int k=find_opt(it->key);
+        if(k<0) continue;
+        const Opt *o=&OPTS[k];
+        if(o->type!=T_INT && o->type!=T_BOOL) continue;
+        if(o->off==offsetof(Settings,seed)) continue;
+        int *target=(int *)((char *)s+o->off);
+        int value=*(int *)((char *)&next+o->off);
+        int calibrated_thread=o->off==offsetof(Settings,threads) && g_set[k]==AUTO_SRC_PROFILE;
+        if((g_set[k]>=AUTO_SRC_PROFILE && !calibrated_thread) || *target==value) continue;
+        *target=value;
+        format_opt(s,k,it->val,sizeof it->val);
+        g_set[k]=it->origin=AUTO_SRC_RULE;
+        snprintf(it->why,sizeof it->why,"revalidated local trial preference");
+    }
+    plan->costs=c->cost;
+    plan->tier=!c->plan.layers?"CPU":c->cost.shared_pool?"shared-memory Vulkan":"discrete Vulkan";
+    plan->nnotes=0;
+    snprintf(plan->notes[plan->nnotes++],sizeof plan->notes[0],
+             "Matched local trials, live route pending. %d layers, %d threads, batch %d. Estimated host peak %.2f GiB.",
+             c->plan.layers,c->plan.threads,c->plan.batch,c->cost.shared_peak/1073741824.0);
+}
+
+/* 0 continues with ordinary generation, positive result terminates a live
+   tuning invocation (status + 1). Model-specific pilots never enter a trial. */
+static int trial_manage(int learn,Settings *s,const char *prompt,const ModelMeta *meta,
+                        const AutoGpuCollection *g,const AutoRuntimeInput *run,AutoProfile profile,
+                        AutoPlan *pl,TuneUse *use) {
+    TrialRequest *r=calloc(1,sizeof *r);
+    int status=learn?2:0;
+    if (!r) return status;
+    r->s=*s;
+    TuneTopology topology;
+    tune_topology(&topology);
+    r->power=topology.power;
+    r->requested_tokens=s->max_tokens;
+    r->s.quiet=1;
+    r->s.vision=0;
+    r->s.latency_history=0;
+    if(r->s.max_tokens>TUNE_TOKEN_LIMIT) r->s.max_tokens=TUNE_TOKEN_LIMIT;
+    r->magic=UINT64_C(0x564b54554e450001);
+    r->build=history_build_stamp();
+    if(run->device) r->device=*run->device;
+    if (trial_prepare(r,meta,s,prompt)) {
+        fprintf(stderr,"tune: need supported native Qwen text with a fitting prompt, no vision tower, external draft or other pilots. %s\n",
+                learn?"No trial.":"Using stock Auto.");
+        goto out;
+    }
+    AutoInputs in=current_inputs(s,&g->decision,run);
+    if (run->calibration_threads>0 && in.threads_origin==AUTO_SRC_PROFILE && profile!=CAL_BATTERY)
+        in.threads_origin=AUTO_SRC_RULE;  /* kernel preference is the control, not a pin */
+    in.layers.value=pl->costs.decode_gpu_layers;
+    in.model.gpu_layers=in.layers.value;
+    in.vision=0;
+    /* No experts exist in a dense model. The stock CPU path also has no
+       implicit device cache. Normalize automatic sentinels before pricing. */
+    if (!in.layers.value || !model_meta_info(meta)->experts) {
+        if (in.experts_origin<AUTO_SRC_PROFILE) in.model.gpu_experts=0;
+        if (in.expert_cache_origin<AUTO_SRC_PROFILE) in.model.gpu_expert_cache=0;
+    }
+    TuneSet set;
+    auto_candidates(&g->hw,meta,&in,&set,stderr);
+    uint64_t key=trial_key(r,s,g,profile,meta,&in);
+    if (!key || !set.count || (learn && set.count<2)) {
+        fputs("tune: insufficient identity, headroom or legal alternatives. Stock plan unchanged.\n",stderr);
+        goto out;
+    }
+    if (learn) {
+        console_init();
+        ctrlc_set_writing(1);
+        fprintf(stderr,"tune: rendered prompt=%d, output cap=%d, fixed trial seed, Ctrl+C cancels\n",r->n,r->s.max_tokens);
+        status=1+auto_tune_learn(key,&set,profile,r->n,r->s.max_tokens,trial_launch,r,stderr);
+        ctrlc_set_writing(0);
+    } else {
+        int picked=auto_tune_lookup(key,&set,&use->choice,stderr);
+        if (picked>=0) {
+            use->key=key;
+            use->file=r->file;
+            trial_publish(s,pl,&set.items[picked]);
+        }
+    }
+out:
+    free(r);
+    return status;
+}
+
+static int trial_confirm(Model *m,const TuneUse *use) {
+    TuneSample now={0};
+    const TuneChoice *c=&use->choice;
+    return m && latency_file_stamp(m)==use->file && trial_route(m,&c->plan,&now) &&
+           now.kv==c->kv && now.mtp==c->mtp && now.gpu_head==c->gpu_head &&
+           now.batch_rows==c->batch_rows && now.repack_active==c->repack_active &&
+           now.cache_slots==c->cache_slots;
+}
+
+/* Native v4 families share CLI settings, sampling and HTTP routing. Their
+   physical layouts and sequence algorithms are owned by the family runtime. */
+typedef struct {
+    const Settings *settings;
+    Dist dist;
+    uint8_t *seen;
+    int plain;
+} NativeSampler;
+
+static int native_draw(void *ud,float *scores,int n,int generated) {
+    NativeSampler *a=ud;
+    if (n!=NL_TOKEN_VOCAB) return -1;
+    if (!generated) memset(a->seen,0,(size_t)n);
+    if (!a->plain)
+        for (int j=0;j<NL_TOKEN_ADDED;++j)
+            if (j!=NL_TOKEN_EOS && j!=NL_TOKEN_IM_END) scores[j]=-INFINITY;
+    make_dist(scores,n,a->settings,a->seen,&a->dist);
+    if (!a->dist.n) return -1;
+    int id=a->dist.greedy ? a->dist.c[0].id : dist_sample(&a->dist,-1);
+    a->seen[id]=1;
+    return id;
+}
+static int native_sampling(NativeSampler *a,TextRequest *q,const Settings *s) {
+    if (!isfinite(s->temperature) || s->temperature<0 || !isfinite(s->top_p) ||
+        s->top_p<=0 || s->top_p>1 || s->top_k<0 || !isfinite(s->presence_penalty) ||
+        fabs(s->presence_penalty)>FLT_MAX) return -1;
+    int cap=s->temperature<=0 ? 1 :
+            s->top_k>0 && s->top_k<NL_TOKEN_VOCAB ? s->top_k : NL_TOKEN_VOCAB;
+    a->settings=s; a->plain=q->raw || q->prompt_ids;
+    a->dist.cap=cap; a->dist.c=malloc(sizeof(Cand)*(size_t)cap);
+    a->seen=malloc(NL_TOKEN_VOCAB);
+    if (!a->dist.c || !a->seen) { free(a->dist.c); free(a->seen); return -1; }
+    q->sample=native_draw; q->sample_ctx=a;
+    return 0;
+}
+static void native_sampling_free(NativeSampler *a) {
+    free(a->dist.c); free(a->seen);
+}
+
+typedef struct { TextRuntime *rt; const Settings *base; } NativeServer;
+static int native_messages(NativeServer *server,const ChatRequest *rq,TextRequest *q,
+                           const char **messages,int max) {
+    if (!cJSON_IsArray(rq->messages) || cJSON_GetArraySize(rq->tools) ||
+        (rq->effort[0] && strcmp(rq->effort,"off") && strcmp(rq->effort,"none") &&
+         strcmp(rq->effort,"minimal") && strcmp(rq->effort,"auto"))) return -1;
+    q->system=*server->base->system ? server->base->system : NULL;
+    int first=1;
+    for (const cJSON *m=rq->messages->child;m;m=m->next) {
+        const char *role=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m,"role"));
+        const char *text=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m,"content"));
+        if (!role || !text || cJSON_GetObjectItemCaseSensitive(m,"tool_calls") ||
+            cJSON_GetObjectItemCaseSensitive(m,"tool_call_id")) return -1;
+        if (first && !strcmp(role,"system")) q->system=*text ? text : NULL;
+        else {
+            if (q->turn_count>=max || strcmp(role,(q->turn_count&1)?"assistant":"user")) return -1;
+            messages[q->turn_count++]=text;
+        }
+        first=0;
+    }
+    if (!(q->turn_count&1)) return -1;
+    q->turns=messages;
+    if (text_runtime_family(server->rt)==TP_DIFFUSION_GEMMA &&
+        (q->turn_count!=1 || q->system)) return -1;
+    return 0;
+}
+static int native_count(void *user,const ChatRequest *rq,int *n) {
+    NativeServer *server=user;
+    const char *messages[2048]; TextRequest q={0};
+    if (native_messages(server,rq,&q,messages,2048)) return -1;
+    return text_runtime_count(server->rt,&q,n);
+}
+static int native_output(void *ud,const char *bytes,size_t n) {
+    Stream *x=ud;
+    if (x->stopped) return 0;
+    if (x->t_first<0 && n) x->t_first=now_sec();
+    st_text(x,bytes,n);
+    return sink_gone((void *)x->sk);
+}
+static int native_chat(void *user,const ChatRequest *rq,const ChatSink *sk,ChatResult *res) {
+    double start=now_sec();
+    NativeServer *server=user;
+    const char *messages[2048];
+    Settings s=*server->base;
+    TextRequest q={0};
+    NativeSampler sampler={0};
+    int nl=text_runtime_family(server->rt)==TP_LIGHTNING;
+    memset(res,0,sizeof *res);
+    res->first_model_answer_s=res->first_internal_s=-1;
+    if (native_messages(server,rq,&q,messages,2048)) {
+        snprintf(res->error,sizeof res->error,"%s",nl ?
+                 "Lightning needs optional system then alternating text turns ending in user, no tools or thinking" :
+                 "DiffusionGemma needs one user text message without tools or thinking");
+        res->status=400; return -1;
+    }
+    int n=0;
+    if (text_runtime_count(server->rt,&q,&n)) {
+        snprintf(res->error,sizeof res->error,"invalid, reserved or oversized prompt");
+        res->status=400; return -1;
+    }
+    int room=s.context-n;
+    if (!nl) room=room/DG_CANVAS*DG_CANVAS;
+    if (room<=0) {
+        res->status=400; snprintf(res->error,sizeof res->error,"context has no space for an answer"); return -1;
+    }
+    int wanted=rq->max_tokens>0 ? rq->max_tokens : s.max_tokens;
+    q.limit=wanted>room ? room : wanted;
+    if (nl) {
+        if (rq->temperature>=0) s.temperature=rq->temperature;
+        if (rq->top_p>=0) s.top_p=rq->top_p;
+        if (rq->top_k>=0) s.top_k=rq->top_k;
+        if (rq->has_presence) s.presence_penalty=rq->presence_penalty;
+        if (native_sampling(&sampler,&q,&s)) {
+            res->status=400; snprintf(res->error,sizeof res->error,"invalid or unavailable sampler"); return -1;
+        }
+    } else {
+        if (rq->temperature>=0 || rq->top_k>=0 || rq->top_p>=0 || rq->has_presence || rq->seed>INT_MAX) {
+            res->status=400; snprintf(res->error,sizeof res->error,"DiffusionGemma uses a fixed canvas sampler and a 31-bit seed"); return -1;
+        }
+        q.seed_set=1; q.seed=rq->seed>=0 ? (int)rq->seed : (int)s.seed;
+    }
+    Stream x={.sk=sk,.stop=rq->stop,.nstop=rq->nstop,.t_first=-1,.t_answer=-1,.mode=1};
+    TextResult out={0};
+    uint64_t saved_rng=rng_state;
+    if (rq->seed>=0) rng_state=(uint64_t)rq->seed*UINT64_C(0x9E3779B97F4A7C15)^UINT64_C(0x5DEECE66D);
+    double invoked=now_sec();
+    int rc=text_runtime_run(server->rt,&q,native_output,srv_stop,&x,&out,res->error,sizeof res->error);
+    if (rq->seed>=0) rng_state=saved_rng;
+    native_sampling_free(&sampler);
+    if (rc==TEXT_RUN_CANCELLED && x.stopped && !sink_gone((void *)sk)) {
+        rc=TEXT_RUN_OK; res->error[0]=0;
+    }
+    if (!rc && !x.stopped && x.nhold) st_answer(&x,x.hold,x.nhold);
+    if (rc) {
+        res->status=rc==TEXT_RUN_CANCELLED?499:rc==TEXT_RUN_INVALID?400:500;
+        if (!*res->error) snprintf(res->error,sizeof res->error,"generation interrupted");
+    }
+    res->prompt_tokens=out.prompt_tokens;
+    res->completion_tokens=out.output_tokens;
+    res->fresh_prefill_s=res->prefill_s=out.prefill_s;
+    res->decode_s=out.generation_s;
+    if (x.stopped && !res->decode_s) res->decode_s=fmax(0,now_sec()-invoked-out.prefill_s);
+    res->ttft_s=(x.t_first>=0 ? x.t_first : now_sec())-start;
+    if (x.t_answer>=0) res->first_model_answer_s=x.t_answer-start;
+    if (out.first_token_s>=0) res->first_internal_s=invoked-start+out.first_token_s;
+    res->total_s=now_sec()-start;
+    res->delivery.end=rc==TEXT_RUN_CANCELLED ? CHAT_END_CANCELLED : rc ? CHAT_END_ERROR :
+        x.stopped ? CHAT_END_STOP_SEQUENCE : out.stop_token ? CHAT_END_EOS :
+        wanted>room ? CHAT_END_CONTEXT : CHAT_END_BUDGET;
+    res->delivery.visible=delivery_visible(x.text.s,x.text.n);
+    res->delivery.json=delivery_json(x.text.s,x.text.n,rq->observe_json);
+    delivery_finish(&res->delivery);
+    strcpy(res->finish,x.stopped || out.stop_token ? "stop" : "length");
+    free(x.hold); free(x.text.s);
+    return rc ? -1 : 0;
+}
+
+static int native_serve(const Settings *s,const TextRuntimeOptions *opts,const char *host,int port) {
+    char err[256]="",id[sizeof s->model];
+    console_init();
+    NativeServer server={text_runtime_open(s->model,opts,err,sizeof err),s};
+    if (!server.rt) { fprintf(stderr,"model: %s\n",err); return 1; }
+    const char *b=s->model;
+    for (const char *p=b;*p;++p) if (*p=='/' || *p=='\\') b=p+1;
+    snprintf(id,sizeof id,"%s",b);
+    char *dot=strrchr(id,'.'); if (dot && dot!=id) *dot=0;
+    ServerEngine eng={.user=&server,.model_id=id,.max_slots=1,.server_queue=s->server_queue,
+                      .chat=native_chat,.count_tokens=native_count};
+    int rc=server_run(host,port,&eng);
+    text_runtime_close(server.rt);
+    return rc;
+}
+
+typedef struct {
+    const char *prompt,*file,*ids,*host,*config,*write_path,*model_locator;
+    int raw,serve,port,auto_flag,explain,show,dry,write;
+    AutoProfile profile;
+    ModelConfig *cfg;
+} NativeRun;
+static int native_pinned(const char *key) {
+    return g_set[find_opt(key)]==AUTO_SRC_CLI;
+}
+static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *plan) {
+    int nl=family==TP_LIGHTNING;
+    const char *name=nl?"Nemotron Lightning":"DiffusionGemma";
+    int head=s->gpu_head==1 && opt_is_set(find_opt("gpu_head"));
+    if (s->gpu_head>1 || s->gpu_head<-1 || s->gpu_device<-1 ||
+        (head && !nl) || (s->gpu_layers!=0 && opt_is_set(find_opt("gpu_layers"))) ||
+        s->gpu_prefill_only || s->draft_gpu_layers || (!head && s->gpu_device>=0 && native_pinned("gpu_device"))) {
+        fputs("No transformer layer offload for this model. Use --gpu 0. Lightning supports --gpu-head 1 for its output only.\n",stderr);
+        return 1;
+    }
+    if (s->tools[0] || s->solospec[0] || s->draft_model[0] || s->control_vector[0] ||
+        s->kv_ssd[0] || s->kv_sparse_pages || s->shared_prefix_pages || s->skip_inputs ||
+        s->spec_cost || s->copy_index || s->memory_pressure || s->sustained_policy || s->grammar_head ||
+        (native_pinned("mtp") && s->mtp) || (native_pinned("repack") && s->repack) ||
+        (native_pinned("preload") && s->preload) || (native_pinned("fast_scores") && s->fast_scores) ||
+        (native_pinned("vision") && s->vision) || (native_pinned("kv_type") && strcmp(s->kv_type,"auto")) ||
+        (native_pinned("max_slots") && s->max_slots!=1) || (native_pinned("prefix_cache") && s->prefix_cache) ||
+        (strcmp(s->effort,"off") && strcmp(s->effort,"auto") && strcmp(s->effort,"none")) ||
+        (!nl && (s->system[0] || native_pinned("temperature") || native_pinned("top_p") ||
+                 native_pinned("top_k") || native_pinned("presence_penalty")))) {
+        fprintf(stderr,"%s: text only, fixed cache, no thinking, drafts, tools, adapters or optional weight/cache policies.%s\n",
+                name,nl?"":" DiffusionGemma accepts a single user message and a fixed sampler.");
+        return 1;
+    }
+    if (s->threads<0 || s->threads>256 || s->context<1 || s->max_tokens<1 ||
+        (!nl && (s->seed<0 || s->seed>INT_MAX)) || (nl && (s->temperature<0 || s->top_k<0 ||
+        s->top_p<=0 || s->top_p>1 || fabs(s->presence_penalty)>FLT_MAX))) {
+        fputs("Invalid thread, context, token or sampling settings\n",stderr); return 1;
+    }
+    int cores=cpu_count(); if (cores<1) cores=1; if (cores>256) cores=256;
+    if (!s->threads) s->threads=run->profile==CAL_BATTERY && cores>1 ? cores/2 : cores;
+    SysMemorySnapshot mem; sys_memory_snapshot(&mem);
+    int known=!!(mem.valid&SYS_MEM_HOST_AVAILABLE);
+    uint64_t avail=known?mem.host_available_bytes:0;
+    if (g_set[find_opt("context")]==AUTO_SRC_BUILTIN)
+        s->context=(!known || avail<(8ull<<30) || run->profile==CAL_BATTERY) ? 4096 : nl ? 16384 : 8192;
+    if (g_set[find_opt("max_tokens")]==AUTO_SRC_BUILTIN)
+        s->max_tokens=s->context<1024 ? s->context/4 : nl ? 512 : 256;
+    int reserve=nl && !run->prompt && !run->file && !run->ids && !run->serve ? 2 : 0;
+    if (s->max_tokens<=0 || s->max_tokens>=s->context-reserve ||
+        (!nl && s->max_tokens>((s->context-1)/DG_CANVAS)*DG_CANVAS)) {
+        fputs("Output budget leaves no prompt space. Reduce -n or increase -c.\n",stderr); return 1;
+    }
+    if (nl) {
+        if (g_set[find_opt("temperature")]==AUTO_SRC_BUILTIN) s->temperature=0;
+        if (g_set[find_opt("presence_penalty")]==AUTO_SRC_BUILTIN) s->presence_penalty=0;
+    } else if (g_set[find_opt("seed")]==AUTO_SRC_BUILTIN) s->seed=1;
+    if (!s->quiet && (s->mtp || s->repack || s->preload || s->fast_scores || strcmp(s->kv_type,"auto")) &&
+        (*run->config || run->explain))
+        fprintf(stderr,"%s uses mapped weights and its own KV layout. Generic preload, repack, fast scores and MTP are inactive.\n",name);
+    strcpy(s->effort,"off"); strcpy(s->kv_type,"auto");
+    s->gpu_layers=0; s->gpu_head=head; s->gpu_sample=s->gpu_replay=s->moe_prefill_gpu=s->prompt_refill=0;
+    s->gpu_experts=s->gpu_expert_cache=0;
+    s->mtp=s->mtp_adapt=s->copy_ahead=s->fast_scores=s->preload=s->repack=s->engram_cache=0;
+    s->prefix_cache=s->vision=s->loop_guard=0; s->max_slots=1; s->batch=1;
+    TextPlanInfo info; char err[256]="";
+    if (text_plan_info(s->model,s->context,&info,err,sizeof err) || info.family!=family) {
+        fprintf(stderr,"model: %s\n",*err?err:"model changed during planning"); return 1;
+    }
+    if (known && info.workspace>avail) {
+        fprintf(stderr,"Not enough available host memory for at least %.3f GiB workspace\n",info.workspace/1073741824.); return 1;
+    }
+    plan->tier=name;
+    const char *keys[]={"threads","context","max_tokens","batch","gpu_layers","gpu_device","gpu_head",
+                        "effort","kv_type","max_slots","prefix_cache","mtp","preload","repack","fast_scores",
+                        "vision","seed","temperature","top_p","top_k","presence_penalty"};
+    _Static_assert(sizeof keys/sizeof *keys<=AUTO_MAX_ITEMS,"native plan too large");
+    for (size_t i=0;i<sizeof keys/sizeof *keys;++i) {
+        int k=find_opt(keys[i]);
+        if (!nl && i>=17) continue;
+        AutoItem *item=&plan->item[plan->n++];
+        if (k<0 || format_opt(s,k,item->val,sizeof item->val)) return 1;
+        item->origin=g_set[k]==AUTO_SRC_BUILTIN ? AUTO_SRC_RULE : g_set[k];
+        item->is_str=OPTS[k].type==T_STR;
+        snprintf(item->key,sizeof item->key,"%s",keys[i]);
+        snprintf(item->why,sizeof item->why,"%s",i==0?"CPU workers":i==1?"sequence capacity":
+                 i==2?"per-answer budget":i>=16?"sampler setting":"family capability");
+    }
+    if (!s->quiet || run->dry || run->explain || run->write || run->show) {
+        fprintf(stderr,"%s | %s | %d threads | %d context | %d output | %s\n",
+                name,head?"CPU + requested Vulkan output head":"CPU",s->threads,s->context,s->max_tokens,
+                nl?(s->temperature>0?"sampled":"greedy"):"diffusion");
+        if (run->auto_flag || run->show || run->write) {
+            fprintf(stderr,"Mapped %.2f GiB, workspace lower bound %.3f GiB. ",
+                    info.mapped/1073741824.,info.workspace/1073741824.);
+            if (known) fprintf(stderr,"Host available %.2f GiB. ",avail/1073741824.);
+            else fputs("Host availability unknown. ",stderr);
+            fputs("Residency and peak fit unverified.\n",stderr);
+            if (head) fputs("Vulkan head requires 1.313 GiB plus staging and driver memory. Preview does not probe devices.\n",stderr);
+            if (known && info.mapped>avail-info.workspace)
+                fputs("The full mapping exceeds available headroom. Paging may slow generation.\n",stderr);
+        }
+        if (run->explain || run->dry) auto_print_plan(plan,stderr,"  ");
+    }
+    return 0;
+}
+
+static int native_run(Settings *s,int family,const NativeRun *run) {
+    if (!!run->prompt+!!run->file+!!run->ids+run->serve>1 ||
+        (run->raw && !run->prompt && !run->file) || ((run->raw || run->ids) && *s->system)) {
+        fputs("Select one prompt source or --serve. Raw text and token IDs bypass system prompts.\n",stderr);
+        return 1;
+    }
+    AutoPlan plan={0};
+    if (native_plan(s,family,run,&plan)) return 1;
+    if (run->show) { show_config(s,run->config); return 0; }
+    if (run->dry) return 0;
+    if (run->write) {
+        if (run->cfg->setup) return save_profile(run->cfg,&plan,s);
+        const char *ini=run->write_path ? run->write_path : *run->config ? run->config : "vkllm.ini";
+        if (write_ini(ini,&plan,s,!strcmp(ini,run->config) ? run->model_locator : NULL)) {
+            fprintf(stderr,"cannot write %s\n",ini); return 1;
+        }
+        fprintf(stderr,"wrote %s\n",ini); return 0;
+    }
+    AutoGpuCollection gpu={0};
+    TextRuntimeOptions opts={.threads=s->threads,.context=s->context,.quiet=s->quiet,.expected_family=family};
+    if (s->gpu_head) {
+        /* Only the explicit projection uses Vulkan. No ordinary decoder layers
+           are advertised. Q4 evidence gates device access, not head accuracy. */
+        AutoGpuPins gate={{1,1},{s->gpu_device,s->gpu_device>=0},{0,1},{0,1}};
+        int rc=auto_gpu_collect(&gate,0,now_sec()+10,NULL,&gpu);
+        int i=gpu.result.selected;
+        if (rc || gpu.decision.conflict || !(gpu.decision.allowed&AUTO_GPU_DECODE) ||
+            gpu.evidence.transport!=AUTO_GPU_REPLY || gpu.payload!=AUTO_PAYLOAD_VALID ||
+            gpu.result.kind!=GPU_RESULT_Q4_OK || i<0 || i>=gpu.result.devices.count ||
+            !gpu_open_identity_valid(i,&gpu.result.devices.dev[i])) {
+            fprintf(stderr,"Vulkan head unavailable: %s\n",gpu.diagnostic); return 1;
+        }
+        opts.head_device=&gpu.result.devices.dev[i];
+    }
+    rng_state ^= s->seed ? (uint64_t)s->seed : (uint64_t)(now_sec()*1e6);
+    if (run->serve) return native_serve(s,&opts,run->host,run->port);
+    TextRequest q={.prompt=run->prompt,.prompt_ids=run->ids,.limit=s->max_tokens,.raw=run->raw,.ids=!!run->ids};
+    if (family==TP_LIGHTNING && !run->raw && !run->ids) q.system=s->system;
+    char *text=NULL;
+    if (run->file) {
+        FILE *f=fopen_utf8(run->file,"rb"); text=malloc(65537);
+        size_t n=f && text ? fread(text,1,65537,f) : 0;
+        int bad=!n || n>65536 || ferror(f) || memchr(text,0,n);
+        if (f) fclose(f);
+        if (bad) { free(text); fputs("Need a nonempty UTF-8 prompt file up to 65536 bytes\n",stderr); return 1; }
+        text[n]=0; q.prompt=text;
+    }
+    NativeSampler a={0};
+    if (family==TP_LIGHTNING) {
+        if (native_sampling(&a,&q,s)) { free(text); fputs("Cannot initialize Lightning sampler\n",stderr); return 1; }
+    } else { q.seed=(int)s->seed; q.seed_set=1; }
+    int rc=text_cli_run(s->model,&opts,&q,!q.prompt && !q.prompt_ids,0);
+    native_sampling_free(&a); free(text);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     argv = utf8_argv(argc, argv);
     if (argc > 1 && !strcmp(argv[1], GPU_HELPER_ARG)) return gpu_helper_child(argc, argv);
+    if (argc>2 && !strcmp(argv[1],"--serve") &&
+        (!strcmp(argv[2],"--animate") || !strcmp(argv[2],"--transcribe") || !strcmp(argv[2],"--synthesize"))) {
+        char *mode=argv[2]; argv[2]=argv[1]; argv[1]=mode;
+    }
+    if (argc > 1 && !strcmp(argv[1], "--animate")) return fh_cli(argc, argv);
+    if (argc > 1 && (!strcmp(argv[1],"--transcribe") || !strcmp(argv[1],"--synthesize")))
+        return speech_cli(argc, argv);
+    if (argc==2 && !strcmp(argv[1],TUNE_HELPER_ARG)) return trial_child();
+    if (argc>1 && (!strcmp(argv[1],"--doctor") || !strcmp(argv[1],"--recommend"))) return advisor_cli(argc,argv);
+    if (argc>1 && !strcmp(argv[1],"--text-cpu")) return text_cli(argc,argv);
     Settings s; defaults(&s);
     const char *prompt = NULL, *prompt_file = NULL, *cfg_arg = NULL;
+    ModelConfig model_cfg_file={0};
     const char *images[16]; int n_images = 0;
     int raw = 0, list_gpus = 0, show_cfg = 0, gpu_check = 0, bench_ram = 0, fast_always = 0, list_columns = 0, skip_all = 0;
     const char *logits_test = NULL, *logits_out = NULL, *tokenize_file = NULL, *mtp_out = NULL, *prompt_ids = NULL, *tools_dump = NULL, *prompt_dump = NULL, *dflash_out = NULL, *hidden_dump = NULL;
@@ -5529,6 +6599,8 @@ int main(int argc, char **argv) {
     int imat_chunks = 64, imat_window = 256;
     int serve = 0, serve_port = 8080; char serve_host[128] = "127.0.0.1";
     AutoProfile profile=CAL_BALANCED;int profile_cli=0,calibrate=0,reset_history=0;
+    int tune=0,use_tuning=0,explicit_auto=0;
+    TuneUse tuning={0};
     ForecastCLI forecast={.prompt_tokens=-1,.cached_tokens=-1};
     int auto_explain = 0, auto_flag = 0, auto_write = 0, auto_dry = 0, pull_only = 0, pull_dry = 0; const char *auto_write_path = NULL, *pull_spec = NULL, *pull_dir = NULL;
 
@@ -5585,7 +6657,17 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--serve")) { serve = 1; if (i + 1 < argc && argv[i + 1][0] != '-') parse_hostport(argv[++i], serve_host, sizeof serve_host, &serve_port); }
         else if (!strcmp(a, "--port")) { serve = 1; serve_port = atoi(NEXT); }
         else if (!strcmp(a, "--host")) { serve = 1; snprintf(serve_host, sizeof serve_host, "%s", NEXT); }
-        else if (!strcmp(a, "--auto")) auto_flag = 1;
+        else if (!strcmp(a, "--auto")) explicit_auto = auto_flag = 1;
+        else if (!strcmp(a, "--setup")) model_cfg_file.setup=1;
+        else if (!strcmp(a, "--auto-dflash-pilot")) s.auto_df_pilot=auto_flag=1;
+        else if (!strcmp(a, "--auto-draft")) {
+            const char *kind=NEXT;
+            s.auto_draft=!strcmp(kind,"auto")?AD_AUTO:!strcmp(kind,"coding")?AD_CODING:!strcmp(kind,"prose")?AD_PROSE:0;
+            if (!s.auto_draft) { fputs("--auto-draft expects auto, coding or prose\n",stderr); return 1; }
+            auto_flag=1;
+        }
+        else if (!strcmp(a, "--auto-tune")) tune=1;
+        else if (!strcmp(a, "--auto-use-tuning")) use_tuning=1;
         else if (!strcmp(a, "--forecast") || !strcmp(a, "--forecast-json")) {
             forecast.enabled=auto_flag=1;
             if (!strcmp(a,"--forecast-json")) forecast.json=1;
@@ -5653,6 +6735,78 @@ int main(int argc, char **argv) {
 #undef SETS
 #undef SET_AT
 #undef NEXT
+    if (model_cfg_file.setup) {
+        if (cfg_arg || auto_write || show_cfg || pull_spec || pull_only || pull_dry || pull_dir ||
+            prompt || prompt_file || prompt_ids || serve || n_images || list_gpus || gpu_check || bench_ram ||
+            calibrate || reset_history || tune || use_tuning || forecast.enabled || forecast.catalog_path ||
+            decide_file || logits_test || tokenize_file || imat_out || dense_imat_out || imat_file || tools_dump ||
+            prompt_dump || hidden_dump || vis_test[0] || mtp_out || dflash_out || list_columns || fast_always ||
+            skip_all || s.auto_df_pilot || s.auto_draft || quest_pages_arg || quest_recent_arg || g_observe_json) {
+            fputs("--setup generates a local model profile. Use it alone with optional -m, --auto-profile, settings and --dry-run.\n",stderr);
+            return 1;
+        }
+        reset_model_defaults(&s,1);
+        if (g_set[find_opt("model")]!=AUTO_SRC_CLI) {
+            console_init();
+            if (!setup_terminal()) { fputs("setup needs a terminal or -m FILE\n",stderr); return 1; }
+            int pick=setup_select(s.model,sizeof s.model);
+            if (pick) return pick<0 ? 1 : 0;
+            g_set[find_opt("model")]=AUTO_SRC_CLI;
+        }
+        if (!s.model[0]) { fputs("setup: no model selected\n",stderr); return 1; }
+        cfg_path[0]=0;
+        auto_flag=1; auto_write=!auto_dry;
+    }
+    char original_locator[sizeof s.model]; strcpy(original_locator,s.model);
+    int text_family=0;
+    int local_model=!pull_spec && !list_gpus && !gpu_check && !bench_ram && !reset_history && !calibrate && *s.model;
+    if (local_model) {
+        if (local_family(&s,cfg_path,&text_family)<0) {
+            fputs("invalid or truncated model directory header\n",stderr); return 1;
+        }
+        if (select_profile(&model_cfg_file,&s,cfg_arg!=NULL)) {
+            fputs("cannot resolve the local model profile\n",stderr); return 1;
+        }
+        /* Revalidate any previously generated GPU route with this process's
+           bounded helper before a live open. Never treat a file as GPU evidence. */
+        if (model_cfg_file.loaded && !text_family && !auto_flag && !auto_write &&
+            (s.gpu_layers || s.gpu_prefill_only || s.draft_gpu_layers) && !show_cfg) {
+            for (int k=0;k<N_OPTS;++k)
+                if (g_set[k]==AUTO_SRC_SAVED && strncmp(OPTS[k].name,"gpu_",4) &&
+                    strcmp(OPTS[k].name,"draft_gpu_layers"))
+                    g_set[k]=AUTO_SRC_PROFILE;
+            auto_flag=1;
+        }
+    }
+    const int auto_df_requested = s.auto_df_pilot || s.auto_draft;
+    if (auto_df_requested && (!s.model[0] ||
+        (s.auto_df_pilot && (s.auto_draft || !s.draft_model[0] || !opt_is_set(find_opt("draft_model")))) ||
+        (!auto_dry && (!prompt || !*prompt)) || prompt_file || serve || n_images || raw || decide_file ||
+        tune || use_tuning || auto_write || show_cfg || calibrate || reset_history || forecast.enabled ||
+        pull_spec || pull_only || pull_dry || pull_dir || list_gpus || gpu_check || bench_ram || vis_test[0] ||
+        logits_test || mtp_out || dflash_out || prompt_ids || tokenize_file || tools_dump || prompt_dump ||
+        imat_out || dense_imat_out || hidden_dump || fast_always || skip_all || list_columns || quest_pages_arg ||
+        getenv("VKLLM_DFLASH_PILOT"))) {
+        fputs("Use one draft selector with a local model and -p TEXT or --dry-run. The DFlash pilot requires an explicit draft. "
+              "Keep separate from VKLLM_DFLASH_PILOT, tuning, writes, diagnostics and serving.\n",stderr);
+        return 1;
+    }
+    if (tune || use_tuning) {
+        if ((tune && use_tuning) || (use_tuning && !explicit_auto) ||
+            !prompt || !*prompt || prompt_file || !s.model[0] || g_set[find_opt("model")]!=AUTO_SRC_CLI ||
+            forecast.enabled || forecast.catalog_path || auto_dry || show_cfg || auto_write ||
+            calibrate || reset_history || list_gpus || gpu_check || bench_ram || serve || raw ||
+            pull_spec || pull_only || pull_dir || pull_dry || n_images || vis_test[0] || decide_file ||
+            logits_test || mtp_out || dflash_out || prompt_ids || tokenize_file || tools_dump ||
+            prompt_dump || imat_out || imat_file || dense_imat_out || imat_chunks_arg || imat_window_arg ||
+            hidden_dump || fast_always || skip_all || list_columns || quest_pages_arg || quest_recent_arg ||
+            g_observe_json) {
+            fputs("use --auto-tune or --auto --auto-use-tuning with local -m FILE -p TEXT only. "
+                  "No tools, sidecars, serving, previews, other pilots, diagnostics or writes.\n",stderr);
+            return 1;
+        }
+        auto_flag=1;
+    }
     if (dense_imatrix_number(quest_pages_arg,0,MODEL_QUEST_MAX_PAGES,&s.quest_pages) ||
         dense_imatrix_number(quest_recent_arg,1,MODEL_QUEST_MAX_RECENT,&s.quest_recent) ||
         (quest_recent_arg && !s.quest_pages)) {
@@ -5722,9 +6876,9 @@ int main(int argc, char **argv) {
         if(auto_cal_reset()){fputs("cannot reset local Auto history (busy, inaccessible or incomplete); retry\n",stderr);return 1;}
         fputs("local Auto history cleared; models, INI and chats unchanged\n",stderr);return 0;
     }
-    if (show_cfg && !auto_flag && !auto_write) { show_config(&s, cfg_path); return 0; }
+    if (show_cfg && !auto_flag && !auto_write && !text_family) { show_config(&s, cfg_path); return 0; }
     if (pull_dry && !pull_spec) { fprintf(stderr, "--pull-dry requires --pull\n"); return 1; }
-    if (show_cfg) { auto_dry=1; auto_flag=1; }
+    if (show_cfg && !text_family) { auto_dry=1; auto_flag=1; }
     if (auto_flag || auto_write || calibrate) {
         /* Re-evaluate every generated field except a saved model locator. Stale
            generated VRAM or draft values must never authorize GPU discovery. */
@@ -5734,7 +6888,42 @@ int main(int argc, char **argv) {
             g_set[i]=AUTO_SRC_BUILTIN;
         }
     }
+    if (s.auto_draft) {
+        if (s.draft_model[0] && s.dflash_block!=0 && (s.dflash_block<2 || s.dflash_block>SPEC_MAX+1)) {
+            fputs("--auto-draft needs a supported DFlash block size or 0 for the default\n",stderr);
+            return 1;
+        }
+        if (!opt_is_set(find_opt("copy_ahead"))) s.copy_ahead=0;
+        if (!opt_is_set(find_opt("fast_scores"))) s.fast_scores=0;
+        if (!opt_is_set(find_opt("vision"))) s.vision=0;
+        if (s.gpu_layers || s.gpu_prefill_only || s.draft_gpu_layers || s.temperature!=0 || strcmp(s.effort,"off") ||
+            s.fast_scores || s.skip_inputs || s.copy_ahead || s.copy_index || s.spec_cost || s.draft_words_adapt ||
+            s.tools[0] || s.solospec[0] || s.control_vector[0] || s.kv_sparse_pages || s.kv_ssd[0] ||
+            s.memory_pressure || s.sustained_policy || runtime_weight_pilot_configured() ||
+            (s.draft_model[0] && s.mtp && opt_is_set(find_opt("mtp")))) {
+            fputs("--auto-draft needs --gpu 0 --temp 0 --effort off, full scores, no tools, paged KV, other pilots or competing explicit producers. Use --mtp off with a DFlash file.\n",stderr);
+            return 1;
+        }
+    }
+    if ((tune || use_tuning) && !trial_supported(&s)) {
+        fputs("tune: use a local text model without tools, external drafts, profiling, memory pilots, sparse KV or adapters\n",stderr);
+        return 1;
+    }
     if (auto_dry) auto_write = 0; /* dry always wins, regardless of flag order */
+    if (text_family) {
+        if (pull_only || pull_dry || pull_dir || n_images || decide_file || imat_out || imat_file ||
+            dense_imat_out || hidden_dump || logits_test || prompt_dump || tools_dump || tokenize_file ||
+            mtp_out || dflash_out || vis_test[0] || fast_always || list_columns || skip_all || tune || use_tuning ||
+            forecast.enabled || g_observe_json || auto_df_requested || quest_pages_arg || quest_recent_arg) {
+            fputs("This model supports text generation, chat, serving and host planning. Selected operation is unsupported.\n",stderr);
+            return 1;
+        }
+        NativeRun run={.prompt=prompt,.file=prompt_file,.ids=prompt_ids,.host=serve_host,
+            .config=cfg_path,.write_path=auto_write_path,.model_locator=original_locator,
+            .raw=raw,.serve=serve,.port=serve_port,.auto_flag=auto_flag,.explain=auto_explain,
+            .show=show_cfg,.dry=auto_dry,.write=auto_write,.profile=profile,.cfg=&model_cfg_file};
+        return native_run(&s,text_family,&run);
+    }
     if ((auto_dry || pull_dry) && list_gpus) {
         fputs("--list-gpus is a separate live discovery command; cannot combine with a dry run\n", stderr);
         return 1;
@@ -5751,10 +6940,10 @@ int main(int argc, char **argv) {
     /* Explicit --pull still selects its own target and uses the legacy
        native-only catalog; never import a GGUF from that path. */
     if (!pull_spec && gguf_local_target(&s,cfg_path)) {
-        if (calibrate || auto_write || serve || decide_file || list_gpus || gpu_check || bench_ram ||
+        if (calibrate || (auto_write && !model_cfg_file.setup) || serve || decide_file || list_gpus || gpu_check || bench_ram ||
             imat_out || dense_imat_out || hidden_dump || dflash_out || mtp_out || vis_test[0] || n_images ||
             fast_always || skip_all || tools_dump || prompt_dump || list_columns ||
-            (!auto_dry && !raw && !tokenize_file && !prompt_ids && !logits_test)) {
+            (!model_cfg_file.setup && !auto_dry && !raw && !tokenize_file && !prompt_ids && !logits_test)) {
             fputs("direct GGUF: use local -m FILE --raw with a prompt (or token inspection / offline Auto); no chat template, server, images, draft, pull or diagnostics that change the engine\n",stderr);
             return 1;
         }
@@ -5861,7 +7050,7 @@ int main(int argc, char **argv) {
     int auto_layer_limit=0, auto_draft_limit=0;
     AutoRuntimeInput auto_run={serve,pool_ready?pool_size():0,logits_test!=NULL,
                                fast_always,mtp_out!=NULL,0,admission.expected,0};
-    char model_locator[sizeof s.model]; strcpy(model_locator,s.model);
+    char model_locator[sizeof s.model]; strcpy(model_locator,local_model?original_locator:s.model);
     if ((auto_flag || auto_write) && !s.model[0]) {   /* no model to tune for: what this PC has and what suits it */
         AutoPlan pl;
         if (resolve_auto(&s,&hw,NULL,&pins,&collection.decision,&auto_run,!!decide_file,decide_max_state,&pl)) return 1;
@@ -5920,6 +7109,12 @@ int main(int argc, char **argv) {
         }
         auto_jev = fi.has_jev;
         AutoPlan pl; int bad = resolve_auto(&s,&hw,meta,&pins,&collection.decision,&auto_run,decide_file || (serve && fi.has_jev),decide_max_state,&pl);
+        if (!bad && !gguf_plan && !preview_only && (auto_explain || tune || use_tuning))
+            trial_explain(&collection,&auto_run);
+        if (!bad && !gguf_plan && (tune || use_tuning)) {
+            int status=trial_manage(tune,&s,prompt,meta,&collection,&auto_run,profile,&pl,&tuning);
+            if (status) { model_meta_free(meta); return status-1; }
+        }
         if (!gguf_plan || bad) model_meta_free(meta);
         if (bad) return 1;
         auto_layer_limit=pl.costs.decode_gpu_layers;
@@ -5931,6 +7126,11 @@ int main(int argc, char **argv) {
                               fi.expert_bytes / 1e9, fi.engram_bytes / 1e9, fi.dense_bytes / 1e9);
             fprintf(stderr, "\nSettings for %s:\n", pl.tier); auto_print_plan(&pl, stderr, "  ");
             if (!auto_write) { model_meta_free(gguf_plan); return 0; }
+            if (model_cfg_file.setup) {
+                int rc=save_profile(&model_cfg_file,&pl,&s);
+                model_meta_free(gguf_plan);
+                return rc;
+            }
             const char *ini = auto_write_path ? auto_write_path : cfg_path[0] ? cfg_path : "vkllm.ini";
             if (write_ini(ini, &pl, &s, cfg_path[0] && !strcmp(ini,cfg_path) ? model_locator : NULL)) { fprintf(stderr, "\ncannot write %s\n", ini); return 1; }
             fprintf(stderr, "\nwrote %s\n", ini);
@@ -6007,7 +7207,7 @@ int main(int argc, char **argv) {
         !tokenize_file && !list_columns && !tools_dump && !prompt_dump && !hidden_dump && !imat_out &&
         !logits_test && !mtp_out && !dflash_out && !prompt_ids && !vis_test[0];
     int latency_live=s.latency_history && !gguf_plan && !s.quest_pages && !s.memory_pressure && !s.sustained_policy &&
-                     !runtime_weight_pilot_configured() && regular_load;
+                     !auto_df_requested && !runtime_weight_pilot_configured() && regular_load;
     int memory_live=s.memory_pressure && regular_load;
     int load_power = 0;
     if (latency_live) {
@@ -6022,7 +7222,26 @@ int main(int argc, char **argv) {
     Model *m = gguf_plan ? model_load_gguf(gguf_plan,&mo) : managed ? model_load_admitted(s.model, &mo, &admission,
                     require_target && (mo.gpu_layers != 0 || mo.gpu_prefill_only),
                     require_draft && mo.draft_gpu_layers != 0 && mo.draft_model && *mo.draft_model && !lm_path[0]) : model_load(s.model, &mo);
+    if (tuning.key) {
+        if (admission.failed || !trial_confirm(m,&tuning)) {
+            auto_tune_cooldown(tuning.key,&tuning.choice);
+            fputs("tune: actual route changed, preference suspended. No answer generated. Retry with ordinary --auto.\n",stderr);
+            if (m) model_free(m);
+            auto_latency_release(load_book);
+            return 1;
+        }
+        fprintf(stderr,"tune: applied verified placement, layers=%d threads=%d batch_rows=%d repack=%d kv=%d head=%d slots=%d\n",
+                model_gpu_layers(m),pool_size(),m->B,tuning.choice.repack_active,m->kvt,m->head_gpu,tuning.choice.cache_slots);
+    }
     if (!m) { auto_latency_release(load_book); return 1; }
+    if (s.auto_draft && (model_gpu_layers(m) || !!s.draft_model[0]!=!!model_dflash_available(m) ||
+        !!s.mtp!=!!model_mtp_available(m) || (s.draft_model[0] &&
+        (s.dflash_block ? s.dflash_block : 4)>model_dflash_block(m)))) {
+        fputs("auto-draft: live producer, block capacity or CPU placement disagrees with plan. No generation.\n",stderr);
+        model_free(m);
+        auto_latency_release(load_book);
+        return 1;
+    }
     if (model_is_dense_pilot(m)) {
         /* Changed precision is not a Wave 9 observation or a baseline sidecar. */
         auto_latency_release(load_book);
@@ -6246,7 +7465,11 @@ int main(int argc, char **argv) {
         } else if (style == 0 && (SP.im_start < 0 || SP.im_end < 0)) { fprintf(stderr, "error: tokenizer lacks chat tokens\n"); return 1; }
         g_llama_think = style == 0 && (g_chat_flags & CHAT_THINK) && SP.think >= 0 && SP.think_end >= 0;
         if (style == 2) { SP.im_start = SP.im_end = -1; }
-        if (model_is_gguf(m)) {
+        if (model_is_gguf(m) && tok->gg_qwen3) {
+            SP.eot=tok_special(tok,"<|endoftext|>");
+            SP.im_end=tok_special(tok,"<|im_end|>");
+            SP.think=SP.think_end=g_eom=-1;
+        } else if (model_is_gguf(m)) {
             /* Validated canonical Llama-3 EOG ids, not ChatML fallbacks.
                The retained descriptor checked metadata EOS against this set. */
             SP.eot=tok_gguf_llama3_special(tok,"<|end_of_text|>");
@@ -6503,6 +7726,10 @@ int main(int argc, char **argv) {
         out_write("\n", 1);
         cs.no_calls = 0;
         int stop = generate(m, &s, &p, &im, logits, thinking_on, &st, csp);
+        if (tuning.key && (stop<0 || !trial_confirm(m,&tuning))) {
+            if (stop!=GEN_CANCELLED) auto_tune_cooldown(tuning.key,&tuning.choice);
+            tuning.key=0;
+        }
         int used = 0, rounds = 0;
         while (stop >= 0 && !gen_stopped() && csp && (stop == SP.im_end || (g_eom >= 0 && stop == g_eom)) && cs.ncalls > 0) {   /* run the tools, give the model their answers */
             if (++rounds > s.tool_max_calls + 2) {   /* calls that never run (not understood, or written anyway) */

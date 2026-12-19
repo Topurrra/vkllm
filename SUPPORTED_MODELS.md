@@ -1,5 +1,7 @@
 # Supported Models in `vkllm`
 
+**Experimental CPU models.** [Nemotron 3.5 Lightning 30B A3B NVFP4](docs/NEMOTRON_LIGHTNING.md) and [DiffusionGemma 26B A4B it](docs/DIFFUSIONGEMMA.md) use unified version 4 `.vklm` files and the standard `-m MODEL.vklm` workflow. Lightning supports chat and interactive history. DiffusionGemma accepts one user turn with a fixed block schedule. Legacy `.vktxt` packages remain readable with `--text-cpu`. Runtime validation is pending. Decision and Fast-dLLM are separate models.
+
 This file tracks every model family supported by **`vkllm`** and what features work on each. Update this table whenever a new model or backend capability is added.
 
 ---
@@ -15,6 +17,12 @@ This file tracks every model family supported by **`vkllm`** and what features w
 | **Llama-style dense** *(`LlamaForCausalLM`, `MistralForCausalLM`)* | `MiniCPM5-1B` / `-2B`, Llama 3.x (`3.2-1B-Instruct` tested), SmolLM2 (`135M`, `1.7B` tested), TinyLlama-1.1B-Chat (tested), Llama 2 / Mistral 7B (tokenizer and chat format tested, weights not run) | Yes | Yes *(all layers; long-context decode split over the positions)* | Yes *(16+ tok)* | SoloSpec *(two-pass; `--solospec-adapter` sidecar, CPU draft)* | Tied embeddings, q/k/v/o + MLP biases, `rope_scaling` default / linear / llama3 / yarn / dynamic / longrope, sliding-window attention (Mistral), SentencePiece tokenizers, ChatML / Llama-3 / Mistral / Llama-2 / Zephyr chat formats (+ default system prompt), tools (MCP) in the MiniCPM5 and Llama 3.1+ formats, `draft_model` = a small `.vklm` of the same family, `kv_type`, `--serve`; no Mistral `[TOOL_CALLS]`, no Gemma / Unigram tokenizers | — |
 | **Gemma 4** *(text path; `Gemma4ForConditionalGeneration` / `Gemma4ForCausalLM` / `gemma4_unified`)* | `E2B` and `12B` (both tested on real weights), `E4B` and `31B` (same code paths: tiny-model tests only) | Yes | Yes *(all layers; split long-context attention; partial offload keeps shared caches together)* | Yes *(16+ tok)* | None | Sliding (512 / 1024) + global layers with 512-wide heads and proportional RoPE, unscaled attention, q/k/v norms, post norms + layer scalar, GELU MLP, logit soft-cap, keys = values (12B / 31B), per-layer embeddings + shared KV (E-models), SentencePiece-style BPE, `<|turn>` chat with `effort = on` thinking (`reasoning_content`), `kv_type` (prefer f16 / q8), `--serve`; no vision / audio, no tools, no 26B-A4B (MoE), no GGUF | — |
 | **MiniCPM5-15B** *(MoE, full attention)* | `MiniCPM5-15B-A2.5B` | Yes | Yes *(28 layers' dense part + hot-expert cache)* | Yes *(16+ tok)* | None *(the model has no MTP / draft layer)* | Sigmoid router + score bias + routed scale, dense layer 0, no q/k norm, ungated shared expert | — |
+| **[SoulX-FlashHead Lite](docs/FLASHHEAD.md)** *(experimental)* | 1.3B Lite with pinned Wav2Vec2 and LTX VAE | Implemented | Eligible projections. Optional attention, FFN, convolution and FP16 products | N/A | N/A | `--animate`, portrait + WAV to AVI, optional persistent API. [UHD 620 reference result](docs/FLASHHEAD.md#owner-baseline-on-intel-uhd-620). New options unmeasured. | Local conversion to v5 |
+| **[SoulX-FlashHead Pro](docs/FLASHHEAD.md#pro-with-the-wan-decoder)** *(experimental)* | Pinned Pro DiT, Wav2Vec2 and Wan 2.1 VAE | Implemented, awaiting owner parity | Shared eligible projections and optional fused operations | N/A | N/A | Same `--animate` and [loopback routes](docs/VIDEO_DEPLOYMENT.md). No measured performance. | Local v5 conversion with `--fh-variant pro` |
+| **[Georgian FastConformer](docs/ASR.md)** *(experimental)* | Pinned lukab conversational and NVIDIA final Georgian RNN-T | Native, awaiting parity | Eligible projection operations | N/A | N/A | `--transcribe` and [synchronous API](docs/NATIVE_SERVICES.md). No live Georgian partials. | `tools/convert_asr.py` to v5 AS01 or AS02 |
+| **[GigaAM Multilingual v2](docs/GIGAAM.md)** *(experimental)* | Pinned formatted head, `ka`, `en`, `ru` | Native F32 | Eligible projections | N/A | N/A | `--transcribe` or HTTP, one explicit language and one span up to 30 seconds | `tools/convert_speech.py gigaam` to v5 GA01 |
+| **[OmniVoice Georgian](docs/OMNIVOICE.md)** *(experimental)* | Pinned voice and Higgs Audio V2 decoder | Native F32 | Eligible projections | N/A | N/A | `--synthesize` or HTTP, Georgian default voice to mono WAV | `tools/convert_speech.py omnivoice` to v5 OV01 |
+| **[Nemotron ASR](docs/SHERPA.md)** *(optional library)* | Sherpa English or Russian 320 ms INT8 bundle | External CPU runtime | Unsupported | N/A | N/A | `--transcribe --sherpa-library PATH`, independent partial and final calls | Original pinned directory |
 
 ---
 
@@ -22,8 +30,12 @@ This file tracks every model family supported by **`vkllm`** and what features w
 
 | Route | Status | What is admitted |
 |---|---|---|
-| Native `.vklm` / `.q4pc` | Existing | See the family table. Wave 13 native v3 dense layouts are separate, opt-in and manual CPU text only. |
-| Local Llama-3 `.gguf` | Direct, new raw CPU path; owner parity pending | A single little-endian GGUF v3 with checked dense `llama` mapping, canonical 128,256-piece `gpt2` / `llama-bpe`, Q4_0 / Q8_0 and supported F32/F16 auxiliaries. `-m FILE --raw`; embedded chat templates are not used. CPU-only Auto memory checks; no GPU, server, draft, K/IQ or split-file support. |
+| Native v1/v2 `.vklm` and legacy `.q4pc` | Established text and decision routes | Feature support varies by family above, weight layout and execution device. |
+| Native v3 `.vklm` | Opt-in dense pilot | Restricted manual CPU text route. See [quantization limits](docs/QUANT_MIX.md). |
+| Native v4 `.vklm` | Experimental CPU text | [Lightning](docs/NEMOTRON_LIGHTNING.md) chat with optional Vulkan output projection or [DiffusionGemma](docs/DIFFUSIONGEMMA.md) single turn. No SoloSpec. |
+| Native v5 `.vklm` (`FH01`, `FH02`) | Experimental portrait animation | [Lite and Pro](docs/FLASHHEAD.md). Put `--animate` first. Video has its own `--auto`, diagnostics and separate HTTP service. Outside text setup, chat and `--pull`. No general text-to-video support. |
+| Native v5 `.vklm` (`AS01`, `AS02`, `GA01`, `OV01`) | Experimental recognition or synthesis | `--transcribe` for [FastConformer](docs/ASR.md) and [GigaAM](docs/GIGAAM.md). `--synthesize` for [OmniVoice](docs/OMNIVOICE.md). [Service limits](docs/NATIVE_SERVICES.md). |
+| Local Llama-3 and dense Qwen3 `.gguf` | Experimental raw CPU, owner parity pending | [Single-file v3 subset](docs/PHASE_B.md#w23--gguf), canonical Llama-3 or Qwen3 tokenizer, at least one Q4_0, Q8_0, Q4_K or Q6_K matrix. K blocks stay mapped. F16 expands to F32. No hybrid Qwen3.5, Qwen4, MoE, split files, chat, GPU, serving or drafts on this route. |
 | Inkling-2-Mini IQ4_NL `.gguf` | Conversion only | Existing `tools/convert.py --gguf`, not the direct reader. |
 | GGUF control vectors | Separate existing feature | The existing control-vector reader is not an executable-model loader. |
 
@@ -35,7 +47,7 @@ See the [Wave 14 owner guide](docs/FULL_GUIDE.md#wave-14-direct-gguf-and-archite
 
 | Artifact / path | Verdict | Blocking contract |
 |---|---|---|
-| Alpie Seed text GGUF | Assessed; unsupported | Qwen3.5-9B DeltaNet/full-attention hybrid, different tokenizer and published K-quants outside the Llama direct loader. |
+| Alpie Seed text GGUF | Assessed; unsupported | Qwen3.5-9B DeltaNet/full-attention hybrid, different tokenizer. The [directory inspector](docs/PHASE_B.md) can inventory files independently of runtime support. |
 | Alpie Seed text + F16 mmproj | Assessed; unsupported | The publisher pairs the files, but exact projector tensors, preprocessing, feature insertion and multimodal positions are not verified for vkllm. |
 | NVIDIA Nemotron 3.5 Decision 8B NVFP4 | Assessed; unsupported, no verified CPU fallback | A noncausal Ministral3 Safetensors encoder, mixed NVFP4/FP8, and decision labels/readout distinct from JEV. JEV `/v1/decide` is unchanged. |
 | V-JEPA and VL-JEPA | [Assessed; text loader parked](docs/JEPA_COMPATIBILITY.md) | Visual latents are not generated text. The reviewed VL-JEPA uses a separate constrained text readout; no validated general-chat decoder and artifact contract. |
@@ -53,6 +65,8 @@ See the [Wave 14 owner guide](docs/FULL_GUIDE.md#wave-14-direct-gguf-and-archite
 ---
 
 ## Converting Any Supported Model
+
+The examples below cover selected text families. Use the [v4 text instructions](docs/FULL_GUIDE.md#nemotron-lightning-and-diffusiongemma) for Lightning or DiffusionGemma. [FlashHead conversion](docs/FLASHHEAD.md#convert-existing-weights) takes three local checkpoints. Each route validates its own inputs.
 
 ```powershell
 python tools\convert.py --download Qwen/Qwen3.5-4B qwen3.5-4b.vklm --dense q4

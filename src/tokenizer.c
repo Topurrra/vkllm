@@ -14,6 +14,7 @@
  * SmolLM (gpt2, digits1): the GPT-2 regex after every digit has been cut out on its own, see next_piece_gpt2.
  */
 #include "tokenizer.h"
+#include <stdio.h>
 #include "unicode_tables.h"
 #include <stdlib.h>
 #include <string.h>
@@ -334,7 +335,9 @@ static char *nfc(const uint8_t *s, size_t n, size_t *out_len) {
     size_t i;
     for (i = 0; i < n; i++) if (s[i] >= 0xCC) break;   /* everything below U+0300 is NFC-stable on its own */
     if (i == n) return NULL;
+    if (n > (SIZE_MAX / sizeof(uint32_t) - 4) / 4) { *out_len = SIZE_MAX; return NULL; }
     uint32_t *cp = (uint32_t *)malloc(sizeof(uint32_t) * (n * 4 + 4));
+    if (!cp) { *out_len = SIZE_MAX; return NULL; }
     size_t m = 0;
     for (i = 0; i < n;) {   /* decode + fully decompose; invalid bytes become 0x110000 + byte */
         int len; uint32_t c = utf8_at(s, n, i, &len);
@@ -369,6 +372,7 @@ static char *nfc(const uint8_t *s, size_t n, size_t *out_len) {
         cp[w++] = c;
     }
     char *out = (char *)malloc(w * 4 + 1);
+    if (!out) { free(cp); *out_len = SIZE_MAX; return NULL; }
     size_t o = 0;
     for (size_t a = 0; a < w; a++) {
         uint32_t c = cp[a];
@@ -394,6 +398,7 @@ int tok_load(Tokenizer *t, const uint8_t *data, size_t size) {
     t->tok = (uint8_t **)calloc(t->n_vocab, sizeof(uint8_t *));
     t->tok_len = (uint16_t *)calloc(t->n_vocab, sizeof(uint16_t));
     t->is_special = (uint8_t *)calloc(t->n_vocab, 1);
+    if (!t->tok || !t->tok_len || !t->is_special) return -1;
     for (int i = 0; i < t->n_vocab; i++) {
         if (p + 2 > end) return -1;
         int n = rd16(&p);
@@ -402,6 +407,7 @@ int tok_load(Tokenizer *t, const uint8_t *data, size_t size) {
     uint32_t vsize = 1; while (vsize < (uint32_t)t->n_vocab * 2) vsize <<= 1;
     t->vhash_mask = vsize - 1;
     t->vhash = (int32_t *)malloc(sizeof(int32_t) * vsize);
+    if (!t->vhash) return -1;
     memset(t->vhash, 0xFF, sizeof(int32_t) * vsize);
 
     uint32_t n_merges = rd32(&p);
@@ -439,8 +445,10 @@ int tok_load(Tokenizer *t, const uint8_t *data, size_t size) {
     t->mhash_mask = msize - 1;
     t->mkeys = (uint64_t *)calloc(msize, sizeof(uint64_t));
     t->mrank = (int32_t *)malloc(sizeof(int32_t) * 2 * msize);
+    if (!t->mkeys || !t->mrank) return -1;
     for (uint32_t i = 0; i < 2 * msize; i++) t->mrank[i] = -1;
     uint8_t *buf = (uint8_t *)malloc(1 << 16);
+    if (!buf) return -1;
     for (uint32_t r = 0; r < n_merges; r++) {
         const uint8_t *q = merges + 8ull * r;
         int a = (int)rd32(&q), b = (int)rd32(&q);
@@ -496,21 +504,23 @@ static int gg_tok_exact(const Tokenizer *t, const uint8_t *s, size_t n) {
     }
     return -1;
 }
-int tok_load_gguf_llama3(Tokenizer *t, uint8_t **text, uint64_t *owned,
+int tok_load_gguf_bpe(Tokenizer *t, int qwen3, uint8_t **text, uint64_t *owned,
                          const uint8_t *pieces, size_t piece_bytes,
                          const uint8_t *types, size_t type_bytes,
                          const uint8_t *pairs, size_t pair_bytes, uint32_t nm) {
+    int vocab=qwen3?151936:GG_LLAMA_VOCAB,base=qwen3?151643:GG_LLAMA_NORM;
     memset(t,0,sizeof *t);*text=NULL;*owned=0;
     if (!nm || nm>524287 || !pieces || !types || !pairs || piece_bytes>(16u<<20) ||
-        type_bytes!=GG_LLAMA_VOCAB*4u || pair_bytes>(32u<<20)) return -1;
+        type_bytes!=vocab*4u || pair_bytes>(32u<<20)) return -1;
     uint32_t vh=1,mh=1;
-    while (vh<2u*GG_LLAMA_VOCAB) vh<<=1;
+    while (vh<2u*(unsigned)vocab) vh<<=1;
     while (mh<2u*nm+2) mh<<=1;
-    t->n_vocab=GG_LLAMA_VOCAB;t->llama3=1;t->ignore_merges=1;
+    t->n_vocab=vocab;t->llama3=!qwen3;t->ignore_merges=!qwen3;
+    t->gg_qwen3=qwen3;t->nfc=qwen3;
     t->vhash_mask=vh-1;t->mhash_mask=mh-1;
-    t->tok=malloc(GG_LLAMA_VOCAB*sizeof *t->tok);
-    t->tok_len=malloc(GG_LLAMA_VOCAB*sizeof *t->tok_len);
-    t->is_special=calloc(GG_LLAMA_VOCAB,1);
+    t->tok=malloc(vocab*sizeof *t->tok);
+    t->tok_len=malloc(vocab*sizeof *t->tok_len);
+    t->is_special=calloc(vocab,1);
     t->vhash=malloc(vh*sizeof *t->vhash);
     t->mkeys=calloc(mh,sizeof *t->mkeys);
     t->mrank=malloc((size_t)mh*2*sizeof *t->mrank);
@@ -528,14 +538,14 @@ int tok_load_gguf_llama3(Tokenizer *t, uint8_t **text, uint64_t *owned,
     const uint8_t *end=pieces+piece_bytes,*p=pieces;
     size_t used=0;
     uint8_t bytes[GG_MAX_PIECE], right[GG_MAX_PIECE], joined[2*GG_MAX_PIECE];
-    for (int i=0;i<GG_LLAMA_VOCAB;++i) {
+    for (int i=0;i<vocab;++i) {
         const uint8_t *s,*ty=types+4u*(unsigned)i;
         size_t n;
         if (gg_tok_string(&p,end,&s,&n)) goto fail;
         uint32_t type=rd32(&ty);
         size_t len;
         const uint8_t *b;
-        if (i<GG_LLAMA_NORM) {
+        if (i<base) {
             if (type!=1) goto fail;
             int k=gg_tok_decode(s,n,inv,bytes);
             if (k<0) goto fail;
@@ -548,12 +558,32 @@ int tok_load_gguf_llama3(Tokenizer *t, uint8_t **text, uint64_t *owned,
             }
             if (j==GG_HASH_PROBES) goto fail;
             t->vhash[h]=i;
+        } else if (qwen3) {
+            /* Qwen3 uses Qwen2 byte BPE, 26 added entries, then rows
+               that pad the embedding table. Exclude both sets from BPE. */
+            static const char *const extras[]={
+                "<|endoftext|>","<|im_start|>","<|im_end|>","<|object_ref_start|>","<|object_ref_end|>",
+                "<|box_start|>","<|box_end|>","<|quad_start|>","<|quad_end|>","<|vision_start|>",
+                "<|vision_end|>","<|vision_pad|>","<|image_pad|>","<|video_pad|>","<tool_call>","</tool_call>",
+                "<|fim_prefix|>","<|fim_middle|>","<|fim_suffix|>","<|fim_pad|>","<|repo_name|>",
+                "<|file_sep|>","<tool_response>","</tool_response>","<think>","</think>"
+            };
+            int j=i-base;
+            if ((unsigned)j<sizeof extras/sizeof *extras) {
+                if (type!=((j==14||j==15||j>=22)?4u:3u) ||
+                    strlen(extras[j])!=n || memcmp(s,extras[j],n)) goto fail;
+            } else {
+                char pad[16];
+                int k=snprintf(pad,sizeof pad,"[PAD%d]",i);
+                if (type!=5 || k<0 || (size_t)k!=n || memcmp(s,pad,n)) goto fail;
+            }
+            len=n;b=s;t->is_special[i]=1;
         } else {
             if ((type!=3 && type!=4) || n<5 || n>128 || s[0]!='<' || s[1]!='|' ||
                 s[n-2]!='|' || s[n-1]!='>') goto fail;
             for (size_t k=2;k+2<n;++k)
                 if (s[k]<0x21 || s[k]>0x7e || s[k]=='|' || s[k]=='<' || s[k]=='>') goto fail;
-            for (int k=GG_LLAMA_NORM;k<i;++k)
+            for (int k=base;k<i;++k)
                 if (t->tok_len[k]==n && !memcmp(t->tok[k],s,n)) goto fail;
             len=n;b=s;t->is_special[i]=1;
         }
@@ -590,7 +620,7 @@ int tok_load_gguf_llama3(Tokenizer *t, uint8_t **text, uint64_t *owned,
         t->mrank[2*h]=(int32_t)i;t->mrank[2*h+1]=c;
     }
     if (p!=end) goto fail;
-    *owned=(uint64_t)piece_bytes+GG_LLAMA_VOCAB*(sizeof *t->tok+sizeof *t->tok_len+1u)
+    *owned=(uint64_t)piece_bytes+vocab*(sizeof *t->tok+sizeof *t->tok_len+1u)
         +(uint64_t)vh*sizeof *t->vhash+(uint64_t)mh*(sizeof *t->mkeys+2u*sizeof *t->mrank);
     return 0;
 fail:
@@ -715,7 +745,9 @@ int tok_encode_spm(const Tokenizer *t, const char *text, size_t len, int *out, i
 static int bpe_piece(const Tokenizer *t, const uint8_t *s, int n, int *out, int cap) {
     int whole = t->ignore_merges ? vocab_find(t, s, n) : -1;
     if (whole >= 0) { if (cap < 1) return -1; out[0] = whole; return 1; }
+    if (n <= 0 || (size_t)n > SIZE_MAX / sizeof(int)) return -1;
     int *ids = (int *)malloc(sizeof(int) * n);
+    if (!ids) return -1;
     int m = 0;
     for (int i = 0; i < n; i++) ids[m++] = t->byte_tok[s[i]];
     for (;;) {
@@ -739,11 +771,12 @@ int tok_encode(const Tokenizer *t, const char *text, size_t len, int *out, int c
     if (t->spm) return tok_encode_spm(t, text, len, out, cap, t->spm_prefix);
     size_t nlen = 0;
     char *norm = t->nfc ? nfc((const uint8_t *)text, len, &nlen) : NULL;
+    if (nlen == SIZE_MAX) return -1;
     const uint8_t *s = norm ? (const uint8_t *)norm : (const uint8_t *)text;
     if (norm) len = nlen;
     size_t i = 0;
     int count = 0;
-    g_marks = !(t->digits3 || t->llama3);
+    g_marks = !(t->digits3 || t->llama3 || t->gg_qwen3);
     g_ngroup = t->llama3 ? 3 : 1;
     while (i < len) {
         size_t seg = len;   /* MiniCPM5: numbers are cut out first (groups of up to 3 digits) and the */

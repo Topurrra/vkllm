@@ -16,6 +16,14 @@ int  map_file(const char *path_utf8, MappedFile *mf);
 void unmap_file(MappedFile *mf);
 /* Ask the OS to start loading a range into RAM in the background. */
 void prefetch_range(const void *p, size_t n);
+/* Single submitter. Mapped pages stay valid until mapped_hints_close returns.
+   Busy submissions are dropped. Accepted spans are requests, never cache hits. */
+enum { MAPPED_HINT_MAX = 16 };
+typedef struct MappedHints MappedHints;
+typedef struct { const void *data; size_t bytes; } MappedSpan;
+MappedHints *mapped_hints_open(size_t *owned);
+int mapped_hints_try(MappedHints *h, const MappedSpan *spans, int count);
+void mapped_hints_close(MappedHints *h);
 
 /* A file handle that reads straight from the SSD, bypassing the OS file cache
    when possible (FILE_FLAG_NO_BUFFERING / O_DIRECT). */
@@ -95,6 +103,15 @@ typedef struct {
 } SysMemoryPressure;
 int sys_memory_pressure_sample(SysMemoryPressure *state, double now);
 int    cpu_threads(void);              /* logical processors */
+/* Opt-in host observations, independent of pool sizing or affinity. Zero means
+   unknown. Count distinct OS core classes and report the largest single data
+   or unified cache at each level, never a sum of shared caches. */
+typedef struct {
+    int physical, logical, classes;
+    uint64_t l2_bytes, l3_bytes;
+    int power; /* 1 AC, 2 battery */
+} TuneTopology;
+void tune_topology(TuneTopology *out);
 void   cpu_brand(char *buf, int cap);  /* "13th Gen Intel(R) Core(TM) i9-14900KF"; empty if unknown */
 const char *cpu_isa_name(void);        /* "AVX2 + AVX-VNNI", "NEON + dot product", ... */
 int    fseek64(FILE *f, long long off, int whence);   /* fseek with a 64-bit offset (long is 32 bits on Windows) */
@@ -185,9 +202,25 @@ typedef struct {
 GpuHelperStatus gpu_helper_run(GpuHelperMode mode, int device, int timeout_ms,
                                GpuHelperReply *out);
 
+/* Same-image trial only. Dispatch the exact two-argument invocation before
+   config/console setup. Binary, fixed-size, same-build structs only. The child
+   reads once (also silencing all ordinary output), writes once and exits.
+   The parent owns ctrlc_set_writing around the whole search. Same deadline,
+   OS launch and cleanup constraints as gpu_helper_run, plus cancellation. */
+#define TUNE_HELPER_ARG "--internal-vkllm-tune-v1"
+#define TUNE_REQUEST_MAX (256u * 1024u)
+#define TUNE_REPLY_MAX 4096u
+enum { TUNE_CHILD_ERROR = -1, TUNE_CHILD_TIMEOUT = -2, TUNE_CHILD_CANCELLED = -3 };
+int tune_child_run(const void *request, size_t request_size,
+                   void *reply, size_t reply_size, int timeout_ms);
+int tune_child_read(void *request, size_t size);
+int tune_child_reply(const void *reply, size_t size);
+
 /* Atomic same-directory production replacement; on error existing bytes stay intact.
    Multi-writer merging/locking is the caller's responsibility. */
 int atomic_write_utf8(const char *path, const void *bytes, size_t len);
+/* Same checked publish, but fail if any destination already exists. */
+int atomic_create_utf8(const char *path, const void *bytes, size_t len);
 
 /* Calibration-only, process-start APIs. Start the ordinary pool OR this pool,
    exactly once. Width changes are only between completed jobs in calibration. */

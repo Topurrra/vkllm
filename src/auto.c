@@ -405,6 +405,17 @@ static void publish_target_gpu(AutoGpuCollection *o) {
     o->hw.has_gpu = 1;
 }
 
+int auto_ops_candidate(int device, AutoGpuCollection *gpu) {
+    AutoGpuPins pins={{1,1},{device,device>=0},{0,1},{0,1}};
+    if (auto_gpu_collect(&pins,0,now_sec()+10,NULL,gpu)) return -1;
+    int i=gpu->result.selected;
+    if (gpu->decision.conflict || !(gpu->decision.allowed&AUTO_GPU_DECODE) ||
+        gpu->evidence.transport!=AUTO_GPU_REPLY || gpu->payload!=AUTO_PAYLOAD_VALID ||
+        gpu->result.kind!=GPU_RESULT_Q4_OK || i<0 || i>=gpu->result.devices.count ||
+        !gpu_open_identity_valid(i,&gpu->result.devices.dev[i])) return -1;
+    return i;
+}
+
 int auto_gpu_collect(const AutoGpuPins *pins, int list_gpus, double deadline_s,
                      const AutoGpuCpuSample *cpu, AutoGpuCollection *o) {
     if (!o) return -1;
@@ -1256,7 +1267,7 @@ static void plan_from_view(const Hardware *h, const ModelFileInfo *fi0, const Mo
     /* everything on the CPU: two things that cost speed there (notes only: the user's settings are not changed) */
     if (!gpu_used) {
         if (is_dflash_draft(draft_path))
-            note(p, "A DFlash draft is set (draft_model). On this PC it runs on the CPU, and in our test on a 4-core laptop it was slower than the built-in draft layer (4-bit Qwen3.5-4B: 8-9 against 10-11 words a second). To turn it off, comment out draft_model.");
+            note(p, "DFlash draft selected. Compare full request time against plain decoding and native MTP where available. Gains depend on the prompt, draft and verification cost.");
         if (meta && !moe && dense_is_q8(meta)) {
             int is4b = fi->hidden == 2560 && fi->layers == 32 && fi->has_mtp;   /* Qwen3.5-4B */
             note(p, "This file has 8-bit weights. A 4-bit file reads about half as much per word, and the CPU is limited by what it reads. On our laptop, 8-bit + DFlash gave 4.7-5.8 words a second and 4-bit + built-in draft 10-11, but both were changed together.%s",
@@ -1440,6 +1451,47 @@ static uint64_t cal_key(const AutoGpuCollection *g,AutoProfile profile) {
     }
     return x?x:1;
 }
+int auto_tune_equal(TunePlan a,TunePlan b) {
+    return a.threads==b.threads && a.batch==b.batch && a.repack==b.repack &&
+           a.layers==b.layers && a.experts==b.experts && a.cache_mb==b.cache_mb;
+}
+
+AutoFit auto_tune_price(const Hardware *hw,const ModelMeta *meta,const AutoInputs *in,
+                        TunePlan p,AutoCosts *cost) {
+    memset(cost,0,sizeof *cost);
+    cost->fit=AUTO_FIT_UNSUPPORTED;
+    if (!hw || hw->fake || !meta || !in || !in->typed || in->server_snapshots ||
+        model_meta_gguf_info(meta) || !in->admission || in->admission->conflict ||
+        p.threads<1 || p.threads>256 || p.layers<0 || p.layers>model_meta_info(meta)->layers ||
+        p.batch<1 || (unsigned)p.repack>1 || p.cache_mb<0 || p.experts<0 ||
+        p.experts>p.layers || (p.layers && !(in->admission->allowed&AUTO_GPU_DECODE)) ||
+        (!p.layers && ((in->admission->required&AUTO_GPU_DECODE) || p.experts || p.cache_mb)) ||
+        (in->admission->required&(AUTO_GPU_PREFILL_ONLY|AUTO_GPU_DRAFT))) return cost->fit;
+    ModelOptions o=in->model;
+    if (o.gpu_prefill_only || o.draft_gpu_layers || (o.draft_model && *o.draft_model) ||
+        (o.solospec && *o.solospec) || (o.kv_ssd && *o.kv_ssd) || o.control_vector ||
+        (p.threads!=in->threads && (in->pool_fixed || auto_fixed(in->threads_origin))) ||
+        (p.batch!=o.batch && auto_fixed(in->batch.origin)) ||
+        (p.layers!=in->layers.value && auto_fixed(in->layers.origin)) ||
+        (p.experts!=o.gpu_experts && auto_fixed(in->experts_origin)) ||
+        (p.cache_mb!=o.gpu_expert_cache && auto_fixed(in->expert_cache_origin)) ||
+        (p.repack!=o.repack && auto_fixed(in->repack_origin))) return cost->fit;
+    o.gpu_layers=p.layers; o.gpu_experts=p.experts; o.gpu_expert_cache=p.cache_mb;
+    o.batch=p.batch; o.repack=p.repack;
+    AutoCandidate v={.o=o,.threads=p.threads,.slots=1,.gpu_layers=p.layers};
+    return price_plan(hw,meta,NULL,in,&v,cost);
+}
+
+uint64_t auto_tune_machine(const AutoGpuCollection *g,AutoProfile profile) {
+    uint64_t k=cal_key(g,profile);
+    if (!k) return 0;
+    TuneTopology t;
+    tune_topology(&t);
+    uint64_t data[]={t.physical,t.logical,t.classes,t.l2_bytes,t.l3_bytes,t.power,
+                     g->decision.required,g->hw.has_gpu?g->hw.gpu.vram:0};
+    return cal_hash(k,data,sizeof data);
+}
+
 static int cal_path(char *dst,size_t cap,const char *dir,AutoProfile p) {
     if((unsigned)p>3) return -1;
     int n=snprintf(dst,cap,"%s/cal-v1-%s.txt",dir,profile_names[p]); return n>=0 && (size_t)n<cap?0:-1;
@@ -1508,6 +1560,8 @@ int auto_cal_reset(void) {
     int rc=0;for(int p=0;p<4;++p) if(cal_path(path,sizeof path,dir,(AutoProfile)p)||history_unlink(path))rc=-1;
     /* Register exact filenames only; never remove the directory or user content. */
     if (obs_path(path, sizeof path, dir) || history_unlink(path)) rc = -1;
+    int n=snprintf(path,sizeof path,"%s/" TUNE_HISTORY_FILE,dir);
+    if (n<0 || (size_t)n>=sizeof path || history_unlink(path)) rc=-1;
     history_unlock(&l);return rc;
 }
 int auto_cal_threads(const AutoCalRecord *r,AutoProfile p,int cap) {

@@ -20,8 +20,8 @@ ifeq ($(shell uname -s),Darwin)
 endif
 endif
 
-SRC = src/main.c src/model.c src/model_meta.c src/forecast.c src/forecast_model.c src/kernels.c src/kernels_x86.c src/kernels_arm.c src/tokenizer.c \
-      src/platform.c src/vision.c src/tools.c src/server.c src/auto.c src/pull.c src/gpu_helper.c src/third_party/cJSON.c
+SRC = src/main.c src/advisor.c src/vk_alloc.c src/model.c src/model_meta.c src/forecast.c src/forecast_model.c src/kernels.c src/kernels_x86.c src/kernels_arm.c src/tokenizer.c \
+      src/platform.c src/vision.c src/flashhead.c src/fh_model.c src/fh_color.c src/fh_wav.c src/fh_vae.c src/fh_wan.c src/fh_wan_attention.c src/fh_dit.c src/fh_media.c src/media_server.c src/media_worker.c src/media_request.c src/media_pcm.c src/speech_sherpa.c src/speech_server.c src/asr_model.c src/v5_tensors.c src/tensor_projection.c src/speech_graph.c src/gigaam.c src/omnivoice.c src/omni_codec.c src/speech_synthesis.c src/tools.c src/server.c src/auto.c src/auto_candidates.c src/auto_rank.c src/auto_tune.c src/text_pack.c src/text_cli.c src/text_plan.c src/setup.c src/model_profile.c src/nl_model.c src/expert_profile.c src/nl_token.c src/nemotron_lightning.c src/diffusiongemma.c src/dg_model.c src/dg_math.c src/dg_token.c src/pull.c src/gpu_helper.c src/third_party/cJSON.c
 ifeq ($(GPU),1)
   SRC += src/gpu_vk.c
 else
@@ -30,19 +30,30 @@ endif
 
 ifeq ($(OS),Windows_NT)
   EXE = vkllm.exe
-  LIBS = -lws2_32
+  LIBS = -lws2_32 -ladvapi32
 else
   EXE = vkllm
   LIBS = -lm -lpthread -ldl
 endif
 
-$(EXE): $(SRC) src/*.h
-	$(CC) $(CFLAGS) -o $@ $(SRC) $(LIBS)
+# Optional source-only allocator experiment. Keep the normal binary separate.
+ifneq ($(strip $(VKLLM_MIMALLOC_DIR)),)
+  EXE := $(basename $(EXE))-mi$(suffix $(EXE))
+  MI_SRC = "$(VKLLM_MIMALLOC_DIR)/src/static.c"
+  MI_FLAGS = -DVKLLM_MIMALLOC=1 -UMI_MALLOC_OVERRIDE -I"$(VKLLM_MIMALLOC_DIR)/include"
+  ifeq ($(OS),Windows_NT)
+    LIBS += -lpsapi -lshell32 -luser32 -ladvapi32 -lbcrypt
+  endif
+  .PHONY: $(EXE)
+endif
+
+$(EXE): $(SRC) src/*.h src/*.inc
+	$(CC) $(CFLAGS) $(MI_FLAGS) $(LDFLAGS) -o $@ $(SRC) $(MI_SRC) $(LIBS)
 
 shaders:
 	python3 tools/build_shaders.py
 
 clean:
-	rm -f vkllm vkllm.exe
+	rm -f vkllm vkllm.exe vkllm-mi vkllm-mi.exe
 
 .PHONY: shaders clean

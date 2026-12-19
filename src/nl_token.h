@@ -1,0 +1,43 @@
+/* Pinned Nemotron Lightning byte-level BPE, independent of the VKLM tokenizer. */
+#ifndef VKLLM_NL_TOKEN_H
+#define VKLLM_NL_TOKEN_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct NLToken NLToken;
+
+enum {
+    NL_TOKEN_VOCAB = 131072,
+    NL_TOKEN_ADDED = 1000,
+    NL_TOKEN_EOS = 2,
+    NL_TOKEN_IM_END = 11
+};
+
+/* Borrow the verified container section until nl_token_close. */
+NLToken *nl_token_open(const uint8_t *blob, size_t size, char *err, size_t cap);
+void nl_token_close(NLToken *tok);
+uint64_t nl_token_memory(const NLToken *tok);
+
+/* UTF-8 with no automatic BOS/EOS. raw=1 encodes the supplied text,
+ * raw=0 renders one user message, no tools, thinking disabled.
+ * Returns the number of ids, or -1 on invalid input or insufficient space. */
+int nl_encode(NLToken *tok, const char *prompt, int raw, int *ids, int capacity);
+
+/* Append one plain user turn and the assistant generation prompt. Include
+ * the empty system turn on a fresh sequence. A continued sequence must
+ * already end in the prior assistant's im_end and newline. User content
+ * may not contain any pinned added-token marker. */
+int nl_encode_turn(NLToken *tok, const char *prompt, int fresh, int *ids, int capacity);
+
+/* No-tools, thinking-disabled chat. Turns alternate user/assistant and end in user. */
+int nl_encode_messages(NLToken *tok, const char *system, const char *const *turns,
+                       int count, int *ids, int capacity);
+int nl_encode_turn_system(NLToken *tok, const char *system, const char *prompt,
+                          int fresh, int *ids, int capacity);
+
+/* Borrow the exact bytes, which can include NUL or partial UTF-8 sequences.
+ * The caller handles stop IDs and safe rendering. NULL on invalid id. */
+const uint8_t *nl_piece(const NLToken *tok, int id, int *len);
+
+#endif

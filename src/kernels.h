@@ -5,6 +5,8 @@
 
 enum { WT_F32 = 0, WT_Q8 = 1, WT_Q4 = 2, WT_I64 = 3, WT_F16 = 4, WT_Q2 = 5, WT_Q3 = 6, WT_Q2A = 7, WT_IQ4NL = 8, WT_KF4 = 9 };   /* F16: vision encoder; Q2: quick word scores; Q3, Q2A: routed experts; KF4: the 16-level non-uniform grid (Q4 layout) */
 #define QBLOCK 32   /* weights share one scale per 32 values */
+/* Runtime-only direct GGUF types. Never accepted in the native directory. */
+enum { WT_GG_Q4_K=50, WT_GG_Q6_K=51 };
 
 /* A weight matrix. Quantized rows are stored as [scales (f16, one per 32)] [packed values].
    Q8: one signed byte per weight. Q4: two weights per byte (low nibble = weight j,
@@ -59,7 +61,7 @@ void quantize_row_q8(const float *x, int8_t *q, float *d, int n);
 #define XD_ROW(nb) (2 * (size_t)(nb))
 
 /* Independent, default-off Wave 9 candidates; no packed format changes. */
-#if (defined(__x86_64__) || defined(_M_X64)) && VKLLM_EXPERIMENT_Q8_PACK_GROUP
+#if (defined(__x86_64__) || defined(_M_X64)) && (VKLLM_EXPERIMENT_Q8_PACK_GROUP || VKLLM_EXPERIMENT_Q8_PACK_DECODE)
 #define KERNEL_Q8_PACK_GROUP 1
 void quantize_row_q8_grouped(const float *x, int8_t *q, float *d, int n);
 #endif

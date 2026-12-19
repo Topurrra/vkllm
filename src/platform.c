@@ -13,6 +13,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <dirent.h>
+#endif
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #include <mach/mach.h>
@@ -193,8 +196,10 @@ void unmap_file(MappedFile *mf) {
     memset(mf, 0, sizeof *mf);
 }
 void prefetch_range(const void *p, size_t n) {
-    uintptr_t a = (uintptr_t)p & ~(uintptr_t)4095;
-    madvise((void *)a, n + ((uintptr_t)p - a), MADV_WILLNEED);
+    long page=sysconf(_SC_PAGE_SIZE);
+    if (!p || !n || page<=0) return;
+    size_t head=(uintptr_t)p % (size_t)page;
+    if (n<=SIZE_MAX-head) madvise((void *)((uintptr_t)p-head), n+head, MADV_WILLNEED);
 }
 int raw_open(RawFile *f, const char *path, int want_direct) {
     memset(f, 0, sizeof *f);
@@ -246,6 +251,102 @@ void kv_file_close(KVFile *f) {   /* unlink already happened at open */
     memset(f, 0, sizeof *f);
 }
 #endif
+
+/* A single expendable batch per model. Only immutable file views cross the
+   worker boundary. The inference path never waits for a hint or reads from
+   a speculative buffer. Model teardown joins before unmapping the file. */
+struct MappedHints {
+#ifdef _WIN32
+    PTP_WORK work;
+    PrefetchFn advise;
+    MY_RANGE spans[MAPPED_HINT_MAX];
+    atomic_t busy;
+#else
+    pthread_t worker;
+    pthread_mutex_t lock;
+    pthread_cond_t ready;
+    MappedSpan spans[MAPPED_HINT_MAX];
+    int stop;
+#endif
+    int count;
+};
+
+#ifdef _WIN32
+static VOID CALLBACK hint_worker(PTP_CALLBACK_INSTANCE instance, void *ctx, PTP_WORK work) {
+    (void)instance; (void)work;
+    MappedHints *h=ctx;
+    h->advise(GetCurrentProcess(),(ULONG_PTR)h->count,h->spans,0);
+    at_store(&h->busy,0);
+}
+#else
+static void *hint_worker(void *ctx) {
+    MappedHints *h=ctx;
+    pthread_mutex_lock(&h->lock);
+    for (;;) {
+        while (!h->count && !h->stop) pthread_cond_wait(&h->ready,&h->lock);
+        if (h->stop) break;
+        /* Submit uses trylock, so a slow OS call cannot stall the next layer. */
+        for (int i=0;i<h->count;++i) prefetch_range(h->spans[i].data,h->spans[i].bytes);
+        h->count=0;
+    }
+    pthread_mutex_unlock(&h->lock);
+    return NULL;
+}
+#endif
+
+MappedHints *mapped_hints_open(size_t *owned) {
+    MappedHints *h=calloc(1,sizeof *h);
+    *owned=0;
+    if (!h) return NULL;
+#ifdef _WIN32
+    h->advise=(PrefetchFn)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"PrefetchVirtualMemory");
+    if (!h->advise || !(h->work=CreateThreadpoolWork(hint_worker,h,NULL))) { free(h); return NULL; }
+#else
+    if (pthread_mutex_init(&h->lock,NULL)) { free(h); return NULL; }
+    if (pthread_cond_init(&h->ready,NULL)) { pthread_mutex_destroy(&h->lock); free(h); return NULL; }
+    if (pthread_create(&h->worker,NULL,hint_worker,h)) {
+        pthread_cond_destroy(&h->ready); pthread_mutex_destroy(&h->lock); free(h); return NULL;
+    }
+#endif
+    *owned=sizeof *h;
+    return h;
+}
+int mapped_hints_try(MappedHints *h,const MappedSpan *spans,int count) {
+    if (!h || !spans || count<=0 || count>MAPPED_HINT_MAX) return 0;
+#ifdef _WIN32
+    if (InterlockedCompareExchange(&h->busy,1,0)) return 0;
+    for (int i=0;i<count;++i) {
+        h->spans[i].VirtualAddress=(ULONG_PTR)spans[i].data;
+        h->spans[i].NumberOfBytes=spans[i].bytes;
+    }
+    h->count=count;
+    SubmitThreadpoolWork(h->work);
+#else
+    if (pthread_mutex_trylock(&h->lock)) return 0;
+    if (h->count) { pthread_mutex_unlock(&h->lock); return 0; }
+    memcpy(h->spans,spans,(size_t)count*sizeof *spans);
+    h->count=count;
+    pthread_cond_signal(&h->ready);
+    pthread_mutex_unlock(&h->lock);
+#endif
+    return 1;
+}
+void mapped_hints_close(MappedHints *h) {
+    if (!h) return;
+#ifdef _WIN32
+    WaitForThreadpoolWorkCallbacks(h->work,TRUE);
+    CloseThreadpoolWork(h->work);
+#else
+    pthread_mutex_lock(&h->lock);
+    h->stop=1;
+    pthread_cond_signal(&h->ready);
+    pthread_mutex_unlock(&h->lock);
+    pthread_join(h->worker,NULL);
+    pthread_cond_destroy(&h->ready);
+    pthread_mutex_destroy(&h->lock);
+#endif
+    free(h);
+}
 
 /* ------------------------------------------------------------------ memory */
 static void *aligned_alloc_n(size_t n, size_t align) {
@@ -652,6 +753,150 @@ int cpu_threads(void) {
     return n > 0 ? (int)n : 1;
 #endif
 }
+static void tune_cache(TuneTopology *t, unsigned level, uint64_t bytes) {
+    if (level == 2 && bytes > t->l2_bytes) t->l2_bytes = bytes;
+    if (level == 3 && bytes > t->l3_bytes) t->l3_bytes = bytes;
+}
+
+#if defined(__linux__)
+static int tune_sysfs(const char *dir, const char *key, char *s, int cap) {
+    char path[512];
+    int n = snprintf(path, sizeof path, "%s/%s", dir, key);
+    if (n < 0 || n >= (int)sizeof path) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int ok = fgets(s, cap, f) != NULL;
+    fclose(f);
+    if (ok) s[strcspn(s, "\r\n")] = 0;
+    return ok;
+}
+static int tune_linux_power(void) {
+    DIR *d = opendir("/sys/class/power_supply");
+    if (!d) return 0;
+    struct dirent *e;
+    int power = 0;
+    while ((e = readdir(d))) {
+        char dir[320], s[64];
+        if (e->d_name[0] == '.') continue;
+        snprintf(dir, sizeof dir, "/sys/class/power_supply/%s", e->d_name);
+        if (tune_sysfs(dir, "scope", s, sizeof s) && !strcmp(s, "Device")) continue;
+        if (!tune_sysfs(dir, "type", s, sizeof s)) continue;
+        if (!strcmp(s, "Mains") && tune_sysfs(dir, "online", s, sizeof s) && !strcmp(s, "1")) {
+            power = 1; break;
+        }
+        if (!strcmp(s, "Battery") && tune_sysfs(dir, "status", s, sizeof s)) {
+            if (!strcmp(s, "Charging")) { power = 1; break; }
+            if (!strcmp(s, "Discharging")) power = 2;
+        }
+    }
+    closedir(d);
+    return power;
+}
+static void tune_linux_topology(TuneTopology *t) {
+    const char *root = "/sys/devices/system/cpu";
+    DIR *d = opendir(root);
+    if (!d) return;
+    struct dirent *e;
+    int n = 0, cores = 0, classes = 0, have_cores = 1, have_capacity = 1;
+    int (*seen)[2] = calloc((size_t)t->logical, sizeof *seen);
+    while (seen && (e = readdir(d))) {
+        char dir[96], key[64], s[64], *end;
+        if (strncmp(e->d_name, "cpu", 3) || !isdigit((unsigned char)e->d_name[3])) continue;
+        unsigned long id = strtoul(e->d_name + 3, &end, 10);
+        if (*end) continue;
+        snprintf(dir, sizeof dir, "%s/cpu%lu", root, id);
+        if (tune_sysfs(dir, "online", s, sizeof s) && !strcmp(s, "0")) continue;
+        if (++n > t->logical) break;
+        /* The first CPU in the sibling list identifies a core even if that
+           particular thread is offline, and unlike core_id spans packages. */
+        int first, capacity;
+        if (tune_sysfs(dir, "topology/thread_siblings_list", s, sizeof s) && sscanf(s, "%d", &first) == 1) {
+            int i = 0;
+            while (i < cores && seen[i][0] != first) ++i;
+            if (i == cores) seen[cores++][0] = first;
+        } else have_cores = 0;
+        if (tune_sysfs(dir, "cpu_capacity", s, sizeof s) && sscanf(s, "%d", &capacity) == 1 && capacity > 0) {
+            int i = 0;
+            while (i < classes && seen[i][1] != capacity) ++i;
+            if (i == classes) seen[classes++][1] = capacity;
+        } else have_capacity = 0;
+        for (int i = 0; i < 32; ++i) {
+            snprintf(key, sizeof key, "cache/index%d/level", i);
+            if (!tune_sysfs(dir, key, s, sizeof s)) break;
+            unsigned level = (unsigned)strtoul(s, NULL, 10);
+            if (level != 2 && level != 3) continue;
+            snprintf(key, sizeof key, "cache/index%d/type", i);
+            if (!tune_sysfs(dir, key, s, sizeof s) || (strcmp(s, "Unified") && strcmp(s, "Data"))) continue;
+            snprintf(key, sizeof key, "cache/index%d/size", i);
+            if (!tune_sysfs(dir, key, s, sizeof s)) continue;
+            uint64_t size = strtoull(s, &end, 10);
+            if (!strcmp(end, "K")) tune_cache(t, level, size * 1024);
+            if (!strcmp(end, "M")) tune_cache(t, level, size * 1024 * 1024);
+        }
+    }
+    free(seen);
+    closedir(d);
+    if (n != t->logical) return; /* incomplete sysfs view or concurrent hotplug */
+    if (have_cores) t->physical = cores;
+    if (have_capacity) t->classes = classes;
+}
+#elif defined(__APPLE__)
+static uint64_t tune_sysctl(const char *name) {
+    uint64_t v = 0;
+    size_t n = sizeof v;
+    return sysctlbyname(name, &v, &n, NULL, 0) ? 0 : v;
+}
+#endif
+
+void tune_topology(TuneTopology *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    out->power = history_power();
+#ifdef _WIN32
+    out->logical = (int)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationAll, NULL, &len);
+    char *buf = len ? malloc(len) : NULL;
+    if (!buf) return;
+    if (GetLogicalProcessorInformationEx(RelationAll, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) {
+        unsigned char seen[256] = {0};
+        for (DWORD off = 0; off < len;) {
+            PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX r = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off);
+            if (!r->Size || r->Size > len - off) break;
+            if (r->Relationship == RelationProcessorCore) {
+                ++out->physical;
+                unsigned c = r->Processor.EfficiencyClass;
+                if (!seen[c]) { seen[c] = 1; ++out->classes; }
+            } else if (r->Relationship == RelationCache &&
+                       (r->Cache.Type == CacheData || r->Cache.Type == CacheUnified)) {
+                tune_cache(out, r->Cache.Level, r->Cache.CacheSize);
+            }
+            off += r->Size;
+        }
+    }
+    free(buf);
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n > 0 && n <= INT32_MAX) out->logical = (int)n;
+#if defined(__linux__)
+    out->power = tune_linux_power();
+    if (out->logical) tune_linux_topology(out);
+#elif defined(__APPLE__)
+    out->physical = (int)tune_sysctl("hw.physicalcpu");
+    out->classes = (int)tune_sysctl("hw.nperflevels");
+    out->l2_bytes = tune_sysctl("hw.l2cachesize");
+    out->l3_bytes = tune_sysctl("hw.l3cachesize");
+    for (int i = 0; i < out->classes; ++i) {
+        for (unsigned level = 2; level <= 3; ++level) {
+            char key[64];
+            snprintf(key, sizeof key, "hw.perflevel%d.l%ucachesize", i, level);
+            tune_cache(out, level, tune_sysctl(key));
+        }
+    }
+#endif
+#endif
+}
+
 void cpu_brand(char *buf, int cap) {
     if (cap > 0) buf[0] = 0;
 #ifdef ARCH_X86
@@ -1055,7 +1300,7 @@ FILE *fopen_utf8(const char *path, const char *mode) {
 #endif
 }
 
-int atomic_write_utf8(const char *path, const void *bytes, size_t len) {
+static int atomic_publish_utf8(const char *path, const void *bytes, size_t len, int replace) {
     if (!path || !*path || (!bytes && len)) return -1;
 #ifdef _WIN32
     wchar_t *dst = widen(path);
@@ -1081,7 +1326,7 @@ int atomic_write_utf8(const char *path, const void *bytes, size_t len) {
         }
         if (ok) ok = FlushFileBuffers(h) != 0;
         if (!CloseHandle(h)) ok = 0;
-        if (ok) ok = MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+        if (ok) ok = MoveFileExW(tmp, dst, (replace ? MOVEFILE_REPLACE_EXISTING : 0) | MOVEFILE_WRITE_THROUGH) != 0;
         if (!ok) DeleteFileW(tmp);
     }
     free(tmp); free(dst); return ok ? 0 : -1;
@@ -1094,7 +1339,7 @@ int atomic_write_utf8(const char *path, const void *bytes, size_t len) {
     int fd = mkstemp(tmp), ok = fd >= 0;
     if (ok) {
         struct stat st;
-        if (!lstat(path, &st)) ok = S_ISREG(st.st_mode) && fchmod(fd, st.st_mode & 0777) == 0;
+        if (!lstat(path, &st)) ok = replace && S_ISREG(st.st_mode) && fchmod(fd, st.st_mode & 0777) == 0;
         else if (errno != ENOENT) ok = 0;
         size_t pos = 0;
         while (ok && pos < len) {
@@ -1105,11 +1350,18 @@ int atomic_write_utf8(const char *path, const void *bytes, size_t len) {
         }
         if (ok && fsync(fd)) ok = 0;
         if (close(fd)) ok = 0;
-        if (ok && rename(tmp, path)) ok = 0;
-        if (!ok) unlink(tmp);
+        if (ok && (replace ? rename(tmp, path) : link(tmp, path))) ok = 0;
+        if (!ok || !replace) unlink(tmp);
     }
     free(tmp); return ok ? 0 : -1;
 #endif
+}
+
+int atomic_write_utf8(const char *path, const void *bytes, size_t len) {
+    return atomic_publish_utf8(path, bytes, len, 1);
+}
+int atomic_create_utf8(const char *path, const void *bytes, size_t len) {
+    return atomic_publish_utf8(path, bytes, len, 0);
 }
 
 void exe_dir(char *buf, int cap) {
@@ -1410,6 +1662,11 @@ void proc_free(Proc *p) {
 
 /* The MCP launcher supports PATH search, scripts and long-lived pipes. This
    separate transport accepts no external command/path and needs no proc registry. */
+typedef struct {
+    const void *request;
+    size_t request_size, reply_size;
+} TuneInput;
+
 static GpuHelperStatus gpu_frame_finish(GpuHelperReply *o) {
     size_t n = o->len, p = sizeof(GPU_HELPER_FRAME) - 1;
     if (n <= p || memcmp(o->payload, GPU_HELPER_FRAME, p) || o->payload[n-1] != '\n')
@@ -1427,6 +1684,11 @@ static GpuHelperStatus gpu_frame_finish(GpuHelperReply *o) {
     return GPU_HELPER_OK;
 }
 
+static GpuHelperStatus child_finish(GpuHelperReply *o, const TuneInput *t) {
+    if (!t) return gpu_frame_finish(o);
+    return o->len == t->reply_size ? GPU_HELPER_OK : GPU_HELPER_PROTOCOL;
+}
+
 #ifdef _WIN32
 #define GPU_WIDE_(s) L##s
 #define GPU_WIDE(s) GPU_WIDE_(s)
@@ -1440,10 +1702,23 @@ static GpuHelperStatus gpu_frame_finish(GpuHelperReply *o) {
 #endif
 static double gpu_clock(void) { return (double)GetTickCount64() * 0.001; }
 
-static GpuHelperStatus gpu_child_transport(GpuHelperMode mode, int device, double end,
-                                           GpuHelperReply *o) {
+/* A child that hangs before reading stdin must not block the timer thread.
+   The writer owns the pipe and a copy, so termination never needs to join it
+   indefinitely or leave a pointer into the caller's request. */
+typedef struct { HANDLE pipe; DWORD size; unsigned char data[]; } TrialWriter;
+static DWORD WINAPI trial_write(LPVOID arg) {
+    TrialWriter *w = arg;
+    DWORD sent = 0;
+    int ok = WriteFile(w->pipe, w->data, w->size, &sent, NULL) && sent == w->size;
+    CloseHandle(w->pipe);
+    free(w);
+    return ok ? 0 : 1;
+}
+static GpuHelperStatus child_transport(GpuHelperMode mode, int device, double end,
+                                       GpuHelperReply *o, const TuneInput *t) {
     GpuHelperStatus status = GPU_HELPER_LAUNCH;
     HANDLE rd = NULL, wr = NULL, nul = INVALID_HANDLE_VALUE, job = NULL;
+    HANDLE input = NULL, send = NULL, writer = NULL;
     SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
     STARTUPINFOEXW sx; PROCESS_INFORMATION pi; SIZE_T bytes = 0; int attr_ready = 0;
     memset(&sx, 0, sizeof sx); memset(&pi, 0, sizeof pi);
@@ -1453,11 +1728,14 @@ static GpuHelperStatus gpu_child_transport(GpuHelperMode mode, int device, doubl
     if (!n || n >= 32768u) goto done;
     /* argv[0] is informational; lpApplicationName is the exact current image.
        Only fixed ASCII words and one formatted int enter the command line. */
-    int written = swprintf(cmd, sizeof cmd / sizeof *cmd,
+    int written = t ? swprintf(cmd, sizeof cmd / sizeof *cmd, L"vkllm " GPU_WIDE(TUNE_HELPER_ARG))
+                    : swprintf(cmd, sizeof cmd / sizeof *cmd,
                            L"vkllm " GPU_WIDE(GPU_HELPER_ARG) L" %ls %d",
                            mode == GPU_HELPER_LIST ? L"list" : L"probe", device);
     if (written <= 0 || (size_t)written >= sizeof cmd / sizeof *cmd) goto done;
     if (!CreatePipe(&rd, &wr, &sa, 0) || !SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0))
+        goto done;
+    if (t && (!CreatePipe(&input, &send, &sa, 0) || !SetHandleInformation(send, HANDLE_FLAG_INHERIT, 0)))
         goto done;
     nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                       &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -1474,23 +1752,43 @@ static GpuHelperStatus gpu_child_transport(GpuHelperMode mode, int device, doubl
     if (!bytes || !(sx.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(bytes))) goto done;
     if (!InitializeProcThreadAttributeList(sx.lpAttributeList, 2, 0, &bytes)) goto done;
     attr_ready = 1;
-    HANDLE allow[] = {wr, nul};
+    HANDLE allow[] = {wr, nul, input};
     if (!UpdateProcThreadAttribute(sx.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                   allow, sizeof allow, NULL, NULL)) goto done;
+                                   allow, (t ? 3 : 2) * sizeof(HANDLE), NULL, NULL)) goto done;
     if (!UpdateProcThreadAttribute(sx.lpAttributeList, 0, GPU_JOB_LIST,
                                    &job, sizeof job, NULL, NULL)) { status = GPU_HELPER_UNAVAILABLE; goto done; }
     sx.StartupInfo.cb = sizeof sx;
     sx.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     sx.StartupInfo.wShowWindow = SW_HIDE;
-    sx.StartupInfo.hStdInput = sx.StartupInfo.hStdError = nul;
+    sx.StartupInfo.hStdInput = t ? input : nul;
+    sx.StartupInfo.hStdError = nul;
     sx.StartupInfo.hStdOutput = wr;
+    if (t && ctrlc_pressed()) goto done;
     if (gpu_clock() >= end) { status = GPU_HELPER_TIMEOUT; goto done; }
     if (!CreateProcessW(image, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW |
                         EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &sx.StartupInfo, &pi)) goto done;
     CloseHandle(wr); wr = NULL;
     CloseHandle(pi.hThread); pi.hThread = NULL;
+    if (t) {
+        CloseHandle(input); input = NULL;
+        TrialWriter *w = malloc(sizeof *w + t->request_size);
+        if (!w) goto done;
+        w->pipe = send;
+        w->size = (DWORD)t->request_size;
+        memcpy(w->data, t->request, t->request_size);
+        writer = CreateThread(NULL, 0, trial_write, w, 0, NULL);
+        if (!writer) { free(w); goto done; }
+        send = NULL;
+    }
     for (;;) {
+        if (t && ctrlc_pressed()) { status = GPU_HELPER_IO; break; }
         if (gpu_clock() >= end) { status = GPU_HELPER_TIMEOUT; break; }
+        if (writer) {
+            DWORD result = WaitForSingleObject(writer, 0), code;
+            if (result == WAIT_OBJECT_0 && GetExitCodeThread(writer, &code) && !code) {
+                CloseHandle(writer); writer = NULL;
+            } else if (result != WAIT_TIMEOUT) { status = GPU_HELPER_IO; break; }
+        }
         DWORD w = WaitForSingleObject(pi.hProcess, 0), avail = 0;
         if (w != WAIT_OBJECT_0 && w != WAIT_TIMEOUT) { status = GPU_HELPER_IO; break; }
         if (w == WAIT_OBJECT_0) {
@@ -1504,19 +1802,22 @@ static GpuHelperStatus gpu_child_transport(GpuHelperMode mode, int device, doubl
             avail = 0;
         }
         if (avail) {
-            if (avail > GPU_HELPER_MAX_WIRE - o->len) { status = GPU_HELPER_LIMIT; break; }
+            if (avail > (t ? t->reply_size : GPU_HELPER_MAX_WIRE) - o->len) { status = GPU_HELPER_LIMIT; break; }
             DWORD got = 0;
             if (!ReadFile(rd, o->payload + o->len, avail, &got, NULL) || !got) {
                 status = GPU_HELPER_IO; break;
             }
             o->len += got;
-        } else if (w == WAIT_OBJECT_0) { status = gpu_frame_finish(o); break; }
+        } else if (w == WAIT_OBJECT_0 && !writer) { status = child_finish(o, t); break; }
         else Sleep(1);
     }
 done:
     if (pi.hProcess && status != GPU_HELPER_OK)
         TerminateProcess(pi.hProcess, 1); /* handle, never a PID or the shared MCP job */
     if (job) CloseHandle(job); /* kernel terminates job even if caller cannot wait */
+    if (writer) { CancelSynchronousIo(writer); CloseHandle(writer); }
+    if (input) CloseHandle(input);
+    if (send) CloseHandle(send);
     if (pi.hThread) CloseHandle(pi.hThread);
     if (pi.hProcess) CloseHandle(pi.hProcess);
     if (attr_ready) DeleteProcThreadAttributeList(sx.lpAttributeList);
@@ -1533,6 +1834,7 @@ done:
 #elif defined(__linux__) || defined(__APPLE__)
 #include <limits.h>
 #include <signal.h>
+#include <sys/socket.h>
 #ifdef __linux__
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -1605,8 +1907,8 @@ static int gpu_private_fd(int fd) {
     if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) { close(fd); return -1; }
     return fd;
 }
-static GpuHelperStatus gpu_child_transport(GpuHelperMode mode, int device, double end,
-                                           GpuHelperReply *o) {
+static GpuHelperStatus child_transport(GpuHelperMode mode, int device, double end,
+                                       GpuHelperReply *o, const TuneInput *t) {
     struct sigaction sa;
     if (sigaction(SIGCHLD, NULL, &sa) != 0 || sa.sa_handler != SIG_DFL ||
         (sa.sa_flags & SA_NOCLDWAIT)) return GPU_HELPER_UNAVAILABLE;
@@ -1614,6 +1916,8 @@ static GpuHelperStatus gpu_child_transport(GpuHelperMode mode, int device, doubl
     if (status != GPU_HELPER_OK) return status;
     status = GPU_HELPER_LAUNCH;
     int pipefd[2] = {-1, -1}, nul = -1, eof = 0;
+    int input[2] = {-1, -1}, send_flags = 0;
+    size_t sent = 0;
     char *owned_image = NULL, index[32];
     const char *image;
     pid_t pid = 0;
@@ -1639,11 +1943,29 @@ static GpuHelperStatus gpu_child_transport(GpuHelperMode mode, int device, doubl
     if (nul < 0 || pipefd[0] < 0 || pipefd[1] < 0) goto done;
     int fl = fcntl(pipefd[0], F_GETFL);
     if (fl < 0 || fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK) < 0) goto done;
+    if (t) {
+        /* No process-wide SIGPIPE changes if a trial dies before reading. */
+#ifdef __linux__
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, input)) goto done;
+        send_flags = MSG_NOSIGNAL;
+#else
+        int one = 1;
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, input) ||
+            setsockopt(input[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one)) goto done;
+#endif
+        input[0] = gpu_private_fd(input[0]);
+        input[1] = gpu_private_fd(input[1]);
+        if (input[0] < 0 || input[1] < 0) goto done;
+        fl = fcntl(input[0], F_GETFL);
+        if (fl < 0 || fcntl(input[0], F_SETFL, fl | O_NONBLOCK) < 0) goto done;
+    }
     long maxfd = sysconf(_SC_OPEN_MAX);
     if (maxfd < 3 || maxfd > INT_MAX) goto done;
     snprintf(index, sizeof index, "%d", device);
     char *const argv[] = {(char *)"vkllm", (char *)GPU_HELPER_ARG,
                           mode == GPU_HELPER_LIST ? (char *)"list" : (char *)"probe", index, NULL};
+    char *const trial_argv[] = {(char *)"vkllm", (char *)TUNE_HELPER_ARG, NULL};
+    if (t && ctrlc_pressed()) goto done;
     if (gpu_clock() >= end) { status = GPU_HELPER_TIMEOUT; goto done; }
     pid = fork();
     if (pid < 0) goto done;
@@ -1651,18 +1973,20 @@ static GpuHelperStatus gpu_child_transport(GpuHelperMode mode, int device, doubl
 #ifdef __linux__
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent) _exit(127);
 #endif
-        if (dup2(nul, 0) < 0 || dup2(pipefd[1], 1) < 0 || dup2(nul, 2) < 0) _exit(127);
+        if (dup2(t ? input[1] : nul, 0) < 0 || dup2(pipefd[1], 1) < 0 || dup2(nul, 2) < 0) _exit(127);
 #if defined(__linux__) && defined(SYS_close_range)
         if (syscall(SYS_close_range, 3u, ~0u, 0u) != 0)
 #endif
             for (int fd = 3; fd < maxfd; ++fd) close(fd);
-        execv(image, argv);
+        execv(image, t ? trial_argv : argv);
         _exit(127); /* reserved pre-exec failure; fixed helper never uses it */
     }
     close(pipefd[1]); pipefd[1] = -1;
+    if (t) { close(input[1]); input[1] = -1; }
     close(nul); nul = -1;
     for (;;) {
         double left = (end - gpu_clock()) * 1000.0;
+        if (t && ctrlc_pressed()) { status = GPU_HELPER_IO; break; }
         if (left <= 0) { status = GPU_HELPER_TIMEOUT; break; }
         if (pid > 0) {
             int st;
@@ -1684,8 +2008,17 @@ static GpuHelperStatus gpu_child_transport(GpuHelperMode mode, int device, doubl
                 }
             }
         }
+        if (input[0] >= 0) {
+            ssize_t n = send(input[0], (const char *)t->request + sent, t->request_size - sent, send_flags);
+            if (n > 0) {
+                sent += (size_t)n;
+                if (sent == t->request_size) { close(input[0]); input[0] = -1; }
+            } else if (!n || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                status = GPU_HELPER_IO; break;
+            }
+        }
         if (!eof) {
-            size_t room = GPU_HELPER_MAX_WIRE - o->len;
+            size_t room = (t ? t->reply_size : GPU_HELPER_MAX_WIRE) - o->len;
             char extra;
             ssize_t nr = read(pipefd[0], room ? o->payload + o->len : &extra, room ? room : 1);
             if (nr > 0) {
@@ -1696,16 +2029,21 @@ static GpuHelperStatus gpu_child_transport(GpuHelperMode mode, int device, doubl
             else if (errno == EINTR) continue;
             else if (errno != EAGAIN && errno != EWOULDBLOCK) { status = GPU_HELPER_IO; break; }
         }
-        if (!pid) { status = gpu_frame_finish(o); break; }
+        if (!pid) {
+            status = t && (!eof || input[0] >= 0) ? GPU_HELPER_IO : child_finish(o, t);
+            break;
+        }
         /* Empty pipe is not completion, and EOF is not a successful exit. */
-        struct pollfd f = {eof ? -1 : pipefd[0], POLLIN, 0};
+        struct pollfd f[] = {{eof ? -1 : pipefd[0], POLLIN, 0}, {input[0], POLLOUT, 0}};
         int ms = left >= 5.0 ? 5 : (int)left;
-        if (poll(&f, 1, ms) < 0 && errno != EINTR) { status = GPU_HELPER_IO; break; }
+        if (poll(f, t ? 2 : 1, ms) < 0 && errno != EINTR) { status = GPU_HELPER_IO; break; }
     }
 done:
     if (nul >= 0) close(nul);
     if (pipefd[0] >= 0) close(pipefd[0]);
     if (pipefd[1] >= 0) close(pipefd[1]);
+    if (input[0] >= 0) close(input[0]);
+    if (input[1] >= 0) close(input[1]);
     free(owned_image);
     gpu_release_slot(pid);
     return status;
@@ -1719,12 +2057,99 @@ GpuHelperStatus gpu_helper_run(GpuHelperMode mode, int device, int timeout_ms, G
         (mode == GPU_HELPER_LIST && device != -1)) return GPU_HELPER_ARGUMENT;
 #if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
     double end = gpu_clock() + timeout_ms * 0.001;
-    GpuHelperStatus result = gpu_child_transport(mode, device, end, out);
+    GpuHelperStatus result = child_transport(mode, device, end, out, NULL);
     if (result == GPU_HELPER_OK && gpu_clock() >= end) result = GPU_HELPER_TIMEOUT;
     if (result != GPU_HELPER_OK) { out->payload[0] = 0; out->len = 0; }
     return result;
 #else
     return GPU_HELPER_UNAVAILABLE;
+#endif
+}
+
+int tune_child_run(const void *request, size_t request_size,
+                   void *reply, size_t reply_size, int timeout_ms) {
+    if (!request || !request_size || request_size > TUNE_REQUEST_MAX ||
+        !reply || !reply_size || reply_size > TUNE_REPLY_MAX) return TUNE_CHILD_ERROR;
+    if (ctrlc_pressed()) return TUNE_CHILD_CANCELLED;
+    if (timeout_ms <= 0) return TUNE_CHILD_TIMEOUT;
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+    double end = gpu_clock() + timeout_ms * 0.001;
+    TuneInput t = {request, request_size, reply_size};
+    GpuHelperReply frame;
+    frame.len = 0;
+    GpuHelperStatus status = child_transport(GPU_HELPER_LIST, -1, end, &frame, &t);
+    if (ctrlc_pressed()) return TUNE_CHILD_CANCELLED;
+    if (status == GPU_HELPER_TIMEOUT || gpu_clock() >= end) return TUNE_CHILD_TIMEOUT;
+    if (status != GPU_HELPER_OK || frame.len != reply_size) return TUNE_CHILD_ERROR;
+    memcpy(reply, frame.payload, reply_size);
+    return 0;
+#else
+    return TUNE_CHILD_ERROR;
+#endif
+}
+
+/* One request per child. Keep a private reply stream before generation can
+   write to stdout. Refuse a console, file or ordinary redirected CLI input. */
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+static HANDLE trial_output;
+#else
+static int trial_output = -1;
+#endif
+
+int tune_child_read(void *request, size_t size) {
+    if (!request || !size || size > TUNE_REQUEST_MAX) return -1;
+#ifdef _WIN32
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE), out = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE self = GetCurrentProcess(), reply;
+    if (trial_output || GetFileType(in) != FILE_TYPE_PIPE || GetFileType(out) != FILE_TYPE_PIPE ||
+        !DuplicateHandle(self, out, self, &reply, 0, FALSE, DUPLICATE_SAME_ACCESS)) return -1;
+    if (!freopen("NUL", "wb", stdout) || !freopen("NUL", "wb", stderr) ||
+        !SetStdHandle(STD_OUTPUT_HANDLE, (HANDLE)_get_osfhandle(_fileno(stdout))) ||
+        !SetStdHandle(STD_ERROR_HANDLE, (HANDLE)_get_osfhandle(_fileno(stderr))) ||
+        _setmode(_fileno(stdin), _O_BINARY) < 0) goto failed;
+#else
+    struct stat input, output;
+    if (trial_output >= 0 || fstat(0, &input) || !S_ISSOCK(input.st_mode) ||
+        fstat(1, &output) || !S_ISFIFO(output.st_mode)) return -1;
+    int reply = fcntl(1, F_DUPFD_CLOEXEC, 3);
+    if (reply < 0) return -1;
+    if (!freopen("/dev/null", "w", stdout) || !freopen("/dev/null", "w", stderr)) goto failed;
+#endif
+    if (fread(request, 1, size, stdin) != size || fgetc(stdin) != EOF || ferror(stdin)) goto failed;
+    trial_output = reply;
+    return 0;
+failed:
+#ifdef _WIN32
+    CloseHandle(reply);
+#else
+    close(reply);
+#endif
+    return -1;
+}
+
+int tune_child_reply(const void *reply, size_t size) {
+    if (!reply || !size || size > TUNE_REPLY_MAX) return -1;
+#ifdef _WIN32
+    if (!trial_output) return -1;
+    DWORD sent = 0;
+    int ok = WriteFile(trial_output, reply, (DWORD)size, &sent, NULL) && sent == size;
+    CloseHandle(trial_output);
+    trial_output = NULL;
+    return ok ? 0 : -1;
+#else
+    if (trial_output < 0) return -1;
+    size_t sent = 0;
+    while (sent < size) {
+        ssize_t n = write(trial_output, (const char *)reply + sent, size - sent);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        sent += (size_t)n;
+    }
+    close(trial_output);
+    trial_output = -1;
+    return sent == size ? 0 : -1;
 #endif
 }
 

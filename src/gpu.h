@@ -2,6 +2,7 @@
    everything else stays on the CPU. Built without a GPU backend, these are stubs. */
 #pragma once
 #include "model.h"
+#include "conv3d.h"
 
 typedef struct Gpu Gpu;
 
@@ -46,6 +47,36 @@ Gpu  *gpu_open(int device);                 /* NULL if no usable GPU (or no GPU 
    Never retry an identity error with gpu_open. Live driver calls are not time-bounded. */
 enum { GPU_OPEN_INVALID_IDENTITY = -8, GPU_OPEN_CHANGED_IDENTITY = -9, GPU_OPEN_UNVERIFIABLE = -10 };
 int gpu_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn);
+/* Private checked device for the native Lightning LM output projection. This
+   device is only for these calls and gpu_close. Setup uploads row-major F32
+   weights in batches. fill writes count * cols floats and returns 0 on success.
+   Run projects one normalized row and writes rows logits on success. The caller
+   must check the first output against the CPU before using it for inference.
+   All three calls return 0 or a negative status and supply an optional reason. */
+typedef int (*gpu_nl_head_rows_fn)(void *ud, size_t first, size_t count, float *dst);
+int gpu_nl_head_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn);
+int gpu_nl_head_setup(Gpu *g, int rows, int cols, gpu_nl_head_rows_fn fill, void *ud, char *err, int errn);
+int gpu_nl_head_run(Gpu *g, const float *x, float *logits, char *err, int errn);
+/* Dedicated gpu_nl_head_open_checked handle, no head setup. Cache only mapped immutable weights. */
+int gpu_fh_gemm(Gpu *g, const void *w, int half, int immutable, const float *x, float *y,
+                int rows, int in, int out, char *err, int errn);
+/* Private operation context. No layer state. Negotiation is per operation.
+   Optional kernels return 0 on success, 1 for reference fallback, -1 on failure.
+   No input/output overlap except attention, where dst can replace q on success. */
+enum { GPU_OP_ATTENTION=1, GPU_OP_CONV=2, GPU_OP_FFN=4, GPU_OP_FP16=8, GPU_OP_ALL=15 };
+int gpu_ops_open_checked(int raw_index,const GpuCatalogDevice *expected,Gpu **out,unsigned flags,char *err,int errn);
+unsigned gpu_ops_enabled(const Gpu *g);
+typedef int (*GpuOpCancel)(void *);
+int gpu_conv3d(Gpu *g,float *dst,const float *src,const void *weight,int weight_half,const float *bias,
+               const Conv3D *shape,GpuOpCancel cancel,void *cancel_ctx,char *err,int errn);
+int gpu_attention_project(Gpu *g,float *dst,const float *q,const float *k,const float *v,
+                          int groups,int queries,int keys,int heads,int dim,const void *weight,int weight_half,
+                          const float *bias,GpuOpCancel cancel,void *cancel_ctx,char *err,int errn);
+int gpu_gelu_ffn(Gpu *g,const float *x,float *y,int rows,int width,int hidden,
+                 const void *up,int up_half,const float *ub,const void *down,int down_half,const float *db,
+                 GpuOpCancel cancel,void *cancel_ctx,char *err,int errn);
+int gpu_project(Gpu *g,const void *w,int half,int immutable,const float *x,float *y,
+                int rows,int in,int out,int packed,GpuOpCancel cancel,void *ctx,char *err,int errn);
 /* Shared input check also used by the no-backend stub. A usable ordinal isn't a selector. */
 static inline int gpu_open_identity_valid(int raw_index, const GpuCatalogDevice *d) {
     if (!d || raw_index < 0 || raw_index >= GPU_CATALOG_MAX || d->raw_index != raw_index ||
@@ -56,6 +87,7 @@ static inline int gpu_open_identity_valid(int raw_index, const GpuCatalogDevice 
 const char *gpu_name(const Gpu *g);
 /* How many trailing layers to offload (want < 0: as many as fit in GPU memory). */
 int   gpu_plan(Gpu *g, Model *m, int want, int want_experts, int want_cache_mb);
+int gpu_expert_slots(const Gpu *g); /* actual allocated hot slots, excluding sentinel */
 /* MoE prompt and memory features, before gpu_plan: prefill = run a prompt chunk's experts grouped on the GPU,
    refill = fill the hot-expert cache with the prompt's experts before decoding, kv_initial = positions the key/value
    cache starts with (it grows; 0 = the whole context at once) */

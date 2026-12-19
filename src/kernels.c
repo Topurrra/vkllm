@@ -4,6 +4,9 @@
 #include "platform.h"
 #include <math.h>
 #include <string.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 #if !defined(__x86_64__) && !defined(_M_X64) && !defined(__aarch64__) && !defined(_M_ARM64)
 #error "vkllm supports x86-64 (AVX2) and ARM64 CPUs"
@@ -63,6 +66,8 @@ size_t qmat_row_bytes(int type, int cols) {
     int nb = cols / QBLOCK;
     switch (type) {
     case WT_F32: return (size_t)cols * 4;
+    case WT_GG_Q4_K: return (size_t)(cols / 256) * 144;
+    case WT_GG_Q6_K: return (size_t)(cols / 256) * 210;
     case WT_Q8: return (size_t)nb * 2 + cols;
     case WT_Q4: case WT_IQ4NL: case WT_KF4: return (size_t)nb * 2 + cols / 2;
     case WT_F16: return (size_t)cols * 2;
@@ -145,10 +150,92 @@ void dot_kf4_reference(const uint8_t *row, int cols, int nt, const int8_t *xq, c
     dot_kf4_ref(row, cols / QBLOCK, nt, xq, xd, cols, res);
 }
 
+/* Direct GGUF only. Each little-endian superblock stays in its original
+   mapping. Decode groups of eight in logical column order. For projections
+   the decoded vector feeds every token immediately, with no expanded row. */
+static float k_half(const uint8_t *p) {
+    uint16_t bits;
+    memcpy(&bits,p,sizeof bits);
+    return f16_to_f32(bits);
+}
+static void k_row(int type, const uint8_t *p, int cols, const float *x, int stride,
+                  int nt, float *res, float *out) {
+    const int q4=type==WT_GG_Q4_K;
+#if defined(__x86_64__) || defined(_M_X64)
+    __m256 acc[4];
+    for (int t=0;t<nt;t++) acc[t]=_mm256_setzero_ps();
+#else
+    for (int t=0;t<nt;t++) res[t]=0;
+#endif
+    for (int b=0;b<cols;b+=256,p+=q4?144:210) {
+        float d=k_half(p+(q4?0:208)), dm=q4?k_half(p+2):0;
+        for (int g=0;g<8;g++) {
+            const uint8_t *lo, *hi=NULL;
+            float gain[2],bias=0;
+            int shift;
+            if (q4) {
+                const uint8_t *sc=p+4;
+                int s=g<4?sc[g]&63:(sc[g+4]&15)|((sc[g-4]>>6)<<4);
+                int m=g<4?sc[g+4]&63:(sc[g+4]>>4)|((sc[g]>>6)<<4);
+                gain[0]=gain[1]=d*s;
+                bias=dm*m;
+                lo=p+16+32*(g/2);
+                shift=4*(g&1);
+            } else {
+                lo=p+64*(g/4)+32*(g&1);
+                hi=p+128+32*(g/4);
+                shift=4*((g>>1)&1);
+                for (int i=0;i<2;i++) {
+                    int s=p[192+2*g+i];
+                    gain[i]=d*(s>=128?s-256:s);
+                }
+            }
+            for (int j=0;j<32;j+=8) {
+                int at=b+32*g+j;
+#if defined(__x86_64__) || defined(_M_X64)
+                __m128i a=_mm_loadl_epi64((const __m128i *)(lo+j));
+                __m128i code=_mm_and_si128(shift?_mm_srli_epi16(a,4):a,_mm_set1_epi8(15));
+                if (!q4) {
+                    __m128i h=_mm_loadl_epi64((const __m128i *)(hi+j));
+                    h=_mm_srl_epi16(h,_mm_cvtsi32_si128(2*(g&3)));
+                    h=_mm_slli_epi16(_mm_and_si128(h,_mm_set1_epi8(3)),4);
+                    code=_mm_sub_epi8(_mm_or_si128(code,h),_mm_set1_epi8(32));
+                }
+                __m256 v=_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(code));
+                v=_mm256_mul_ps(v,_mm256_set1_ps(gain[j/16]));
+                if (q4) v=_mm256_sub_ps(v,_mm256_set1_ps(bias));
+                if (out) _mm256_storeu_ps(out+at,v);
+                for (int t=0;t<nt;t++) {
+                    const float *a0=x+(size_t)t*stride+at;
+                    acc[t]=_mm256_fmadd_ps(v,_mm256_loadu_ps(a0),acc[t]);
+                }
+#else
+                for (int i=0;i<8;i++) {
+                    int code=(lo[j+i]>>shift)&15;
+                    if (!q4) code+=(((hi[j+i]>>(2*(g&3)))&3)<<4)-32;
+                    float v=gain[j/16]*code-bias;
+                    if (out) out[at+i]=v;
+                    for (int t=0;t<nt;t++) res[t]+=x[(size_t)t*stride+at+i]*v;
+                }
+#endif
+            }
+        }
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    for (int t=0;t<nt;t++) {
+        __m128 a=_mm_add_ps(_mm256_castps256_ps128(acc[t]),_mm256_extractf128_ps(acc[t],1));
+        a=_mm_add_ps(a,_mm_movehl_ps(a,a));
+        res[t]=_mm_cvtss_f32(_mm_add_ss(a,_mm_shuffle_ps(a,a,0x55)));
+    }
+#endif
+}
+
 void dot_rows(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
               const int8_t *xq, const float *xd, int x_cols, float *res) {
     const uint8_t *row = W->data + (size_t)r * W->row_bytes;
     switch (W->type) {
+    case WT_GG_Q4_K: case WT_GG_Q6_K:
+        k_row(W->type,row,W->cols,xf,xf_stride,nt,res,NULL); break;
 #if defined(__x86_64__) || defined(_M_X64)
     case WT_Q3: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 3); break;
     case WT_Q2A: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 4); break;
@@ -238,6 +325,10 @@ size_t xq_pos(int n, int i) {
 void dequant_row_raw(int type, const uint8_t *row, int cols, float *out) {
     int nb = cols / QBLOCK;
     if (type == WT_F32) { memcpy(out, row, sizeof(float) * cols); return; }
+    if (type==WT_GG_Q4_K || type==WT_GG_Q6_K) {
+        k_row(type,row,cols,NULL,0,0,NULL,out);
+        return;
+    }
     if (type == WT_F16) { for (int i = 0; i < cols; i++) out[i] = f16_to_f32(((const uint16_t *)row)[i]); return; }
     if (type == WT_Q3 || type == WT_Q2A) {
         float dsc = f16_to_f32(((const uint16_t *)row)[0]), dmn = f16_to_f32(((const uint16_t *)row)[1]);

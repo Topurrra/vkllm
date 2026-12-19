@@ -15,6 +15,7 @@ typedef struct {
     int byte_tok[256];      /* token id of every single byte */
     int ignore_merges;      /* a piece that is a whole token is used directly (Qwen4) */
     int nfc;                /* normalise text to Unicode NFC first (Qwen3.5) */
+    int gg_qwen3;           /* raw GGUF Qwen3: NFC, letters without marks, one digit */
     int digits3;            /* MiniCPM5 rules: numbers in groups of up to 3 digits, marks are not letters */
     int gpt4o;              /* Inkling-2: GPT-4o style pre-tokenizer (case-aware words, numbers in groups of up to 3) */
     int gpt2;               /* GPT-2 regex (SmolLM, ...): case-sensitive contractions, optional space + letters / numbers / symbols */
@@ -30,9 +31,9 @@ typedef struct {
 /* Load from the tokenizer section of a .vklm file (memory block). Returns 0 on success. */
 int tok_load(Tokenizer *t, const uint8_t *data, size_t size);
 void tok_free(Tokenizer *t);
-/* Checked GGUF llama-bpe tables; caller owns *text until after tok_free.
+/* Checked GGUF llama-bpe or dense Qwen3 tables; caller owns *text until after tok_free.
    Byte extents exclude GGUF array headers. Returns requested heap bytes. */
-int tok_load_gguf_llama3(Tokenizer *t, uint8_t **text, uint64_t *owned,
+int tok_load_gguf_bpe(Tokenizer *t, int qwen3, uint8_t **text, uint64_t *owned,
                          const uint8_t *pieces, size_t piece_bytes,
                          const uint8_t *types, size_t type_bytes,
                          const uint8_t *pairs, size_t pair_bytes, uint32_t nm);

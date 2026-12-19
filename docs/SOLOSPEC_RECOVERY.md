@@ -1,5 +1,21 @@
 # 4.12.3 | SoloSpec recovery and parallel proposals
 
+## Shared engine and model-specific adapters
+
+**Reuse the speculation algorithm across architectures.** A new checkpoint in a supported family should need compatible trained weights and validation. A new architecture needs a binding for its projections, forward pass and mutable state. A LoRA trained on another base cannot be assumed to work even if the dimensions match.
+
+| Boundary | Responsibility |
+| --- | --- |
+| Common generation loop | Bound proposals by context, undo space and output budget. Draft with the adapter, restore the clean state, verify with the frozen target, apply sampling and stop rules, commit only the accepted prefix, then consume any correction once. Keep cancellation and failed-restore handling shared. |
+| Family binding | Identify the exact target and module names, validate tensor shapes, insert deltas only during drafting, and implement snapshot, restore and prefix commit for every mutable component. Include KV, recurrent and convolution state, routing effects, draft history and pending prediction rows where applicable. |
+| Checkpoint | Supply matching trained LoRA and any compatible optional head. Check base revision, vocabulary/token IDs, adapter configuration and module coverage. The current 16-field structural fingerprint cannot establish weight identity. |
+| Future policy | Reuse measurement, acceptance statistics and Auto selection once each binding has parity evidence. Keep LiteTree optional and separately gated by branch-state isolation and exact rollback. |
+
+**Current scope.** The CPU v1 reader in `src/model.c` maps attention Q/K/V/output and dense MLP gate/up/down deltas, checks the fingerprint, and accepts F16 A/B payloads within its 64 MiB file cap. It may skip unknown module names. Loading some projections does not establish full coverage. The writer can package extra data that the runtime cannot use. See [the usage notes](FULL_GUIDE.md#faster-writing-with-a-solospec-adapter-two-pass-lora-speculation).
+
+**Nemotron Lightning remains deferred.** The v4 native path rejects SoloSpec. Before enabling it, audit the NVIDIA adapter against Lightning's hybrid attention, Mamba and routed MoE modules, including fused projections and NVFP4 base layout. Require an explicit mapping for every trained target, reversible per-request state, and matching cached continuation after every acceptance length. Retain plain decoding when eligibility fails before drafting. Abort on an uncertain restore. Do not enable an adapter based on a filename or suggest that renaming a PEFT directory makes it compatible.
+
+
 **Decision: keep the existing CPU-owned two-pass sidecar and full occupied-state snapshot as the reference. Do not ship bounded rollback, masked parallel proposals, or LiteTree in Wave 10.** A narrowly gated CPU, append-only attention experiment is the first plausible future ticket. A CPU recurrent experiment needs an additional **pre-draft** state anchor. Neither is an approval to implement. This is a static decision: no model conversion, new mode, benchmark, or measured speedup.
 
 ## 1. Exactly which position is recoverable?

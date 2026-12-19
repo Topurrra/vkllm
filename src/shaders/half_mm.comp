@@ -1,0 +1,52 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+
+// F32 activations, packed row-major IEEE binary16 weights. Each invocation
+// computes 2x2 outputs. Native half products, widened before accumulation.
+// All storage accesses are 32-bit, no storageBuffer16BitAccess needed.
+layout(local_size_x=8,local_size_y=8) in;
+layout(push_constant) uniform P {
+    uvec2 w, x, y;
+    int rows, width, outputs;
+} p;
+
+shared f16vec2 a[16][8];
+shared f16vec2 b[16][8];
+
+void main() {
+    int col=int(gl_LocalInvocationID.x), row=int(gl_LocalInvocationID.y);
+    int x0=int(gl_WorkGroupID.x)*16, y0=int(gl_WorkGroupID.y)*16;
+    vec2 sums[2];
+    sums[0]=sums[1]=vec2(0.0);
+    for (int start=0;start<p.width;start+=16) {
+        int d=start+col*2;
+        for (int j=0;j<2;++j) {
+            int slot=row+8*j, ir=y0+slot, iw=x0+slot;
+            a[slot][col]=f16vec2(0.0);
+            b[slot][col]=f16vec2(0.0);
+            if (d<p.width && ir<p.rows) {
+                int pos=ir*p.width+d;
+                a[slot][col]=f16vec2(F32(p.x).v[pos],F32(p.x).v[pos+1]);
+            }
+            if (d<p.width && iw<p.outputs)
+                b[slot][col]=f16vec2(unpackHalf2x16(U32(p.w).v[(iw*p.width+d)/2]));
+        }
+        barrier();
+        for (int k=0;k<8;k++) {
+            f16vec4 coeff=f16vec4(b[col][k],b[col+8][k]);
+            for (int j=0;j<2;j++) {
+                f16vec2 x=a[row+8*j][k];
+                f16vec4 h=coeff*x.xyxy;
+                vec4 products=vec4(h);
+                sums[j]+=products.xz+products.yw;
+            }
+        }
+        barrier();
+    }
+    for (int j=0;j<2;j++) for (int i=0;i<2;i++) {
+        int r=y0+row+8*j, c=x0+col+8*i;
+        if (r<p.rows && c<p.outputs) F32(p.y).v[r*p.outputs+c]=sums[j][i];
+    }
+}

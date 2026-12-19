@@ -1,0 +1,16 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// In-place bias and tanh GELU on the intermediate rows of a dense FFN.
+layout(local_size_x=128) in;
+layout(push_constant) uniform P {
+    uvec2 data, bias;
+    int count, width;
+} p;
+void main() {
+    int i=int(gl_GlobalInvocationID.x);
+    if (i>=p.count) return;
+    float x=F32(p.data).v[i]+F32(p.bias).v[i%p.width];
+    F32(p.data).v[i]=0.5*x*(1.0+tanh(0.7978845608*(x+0.044715*x*x*x)));
+}

@@ -68,7 +68,11 @@ applies on the fly; the base model still verifies every guessed token, so output
   --solospec-q8              store the A / B matrices as q8 rows instead of fp16 (half the sidecar size)
 
 
-Only needs: numpy (and huggingface_hub for --download and --mtp-from with a repo).
+Needs numpy and, for repo downloads, huggingface_hub.
+Manual CPU text packages (fixed format, no quantization switches, sources retained):
+  --download nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 lightning.vklm
+  --download google/diffusiongemma-26B-A4B-it diffusion.vklm
+Use --hf-dir PATH for a pinned local snapshot. Lightning requires Hugging Face tokenizers.
 """
 import argparse, concurrent.futures as cf, json, math, os, re, struct, sys, time
 import numpy as np
@@ -260,7 +264,8 @@ def row_bytes(qtype, cols):
 DENSE_PILOT_VERSION = 3
 DENSE_PILOT_META = "vkllm.dense_layout"
 DENSE_PILOT_HEAD = struct.Struct("<8sIIQ")
-DENSE_PILOT_MODES = {"q4": 1, "q3": 2, "mixed": 3}
+DENSE_PILOT_MODES = {"q4": 1, "q3": 2, "mixed": 3, "importance": 4}
+DENSE_PILOT_MAX_Q2A_ERROR_RATIO = 2.0
 DENSE_PILOT_MAX_REPORT = 4 << 20
 DENSE_PILOT_DIRECTORY_MAX = 8192
 DENSE_PILOT_NAME = re.compile(r"layers\.(0|[1-9][0-9]{0,2})\.mlp\.(gate|up|down)_proj\.weight")
@@ -477,10 +482,26 @@ def dense_pilot_role(name, layers):
     return m[2] if m and 2 <= int(m[1]) < layers - 2 else None
 
 
-def dense_pilot_type(mode, role):
+def dense_pilot_reason(role, cols, source_type, coverage):
+    if role is None:
+        return "protected"
+    if cols % 256:
+        return "width-not-divisible-by-256"
+    if source_type not in DENSE_PILOT_SOURCE:
+        return "unsupported-source-codec"
+    return "calibrated" if coverage == "covered" else coverage
+
+
+def dense_pilot_type(mode, role, weighted_sse=None):
     if mode == "q4":
         return T_Q4
     if mode == "q3" or role == "down":
+        return T_Q3
+    if mode == "importance":
+        if role in ("gate", "up") and weighted_sse is not None:
+            q2a, q3 = weighted_sse["q2a"], weighted_sse["q3"]
+            if q3 > 0.0 and q2a <= DENSE_PILOT_MAX_Q2A_ERROR_RATIO * q3:
+                return T_Q2A
         return T_Q3
     return T_Q2A
 
@@ -1792,8 +1813,15 @@ def convert_inkling2(args):
 
 
 def main():
+    if any(a == "--flashhead-dir" or a.startswith("--flashhead-dir=") for a in sys.argv[1:]):
+        if __package__:
+            from .flashhead import convert
+        else:
+            from flashhead import convert
+        return convert(sys.argv[1:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("out", help="output .vklm file")
+    ap.add_argument("out", help="output .vklm model, or .vktxt legacy text package")
+    ap.add_argument("--flashhead-dir", metavar="DIR", help="pack FlashHead Lite or Pro + Wav2Vec2 and the matching VAE (optional --fh-variant pro, --fh-f16)")
     ap.add_argument("--hf-dir", help="folder with config.json and *.safetensors")
     ap.add_argument("--gguf", metavar="FILE", help="a llama.cpp GGUF file (Inkling-2-Mini); a -00001-of-000NN.gguf shard set is discovered automatically; see the top of this file")
     ap.add_argument("--download", metavar="REPO", help="download from Hugging Face, e.g. Qwen/Qwen4-35B-A3B")
@@ -1818,6 +1846,16 @@ def main():
     ap.add_argument("--solospec-adapter", metavar="DIR", help="write a SoloSpec draft sidecar (<out>.solospec) from this PEFT adapter directory")
     ap.add_argument("--solospec-q8", action="store_true", help="store the sidecar A / B matrices as q8 rows instead of fp16")
     args = ap.parse_args()
+    if args.download or args.hf_dir:
+        if __package__:
+            from .text_pack import maybe_convert
+        else:
+            from text_pack import maybe_convert
+        try:
+            if maybe_convert(args, ap):
+                return
+        except (ValueError, OSError, ImportError) as exc:
+            ap.error(str(exc))
     t0 = time.time()
 
     if "iq4nl" in (args.experts, args.dense) and not args.gguf:

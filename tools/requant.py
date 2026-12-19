@@ -269,7 +269,11 @@ def dense_importance(calibration, name):
     mean_square = rec.sums / rec.samples
     scale = float(mean_square.mean())
     if scale == 0.0:
-        return None
+        peak = float(rec.sums.max())
+        if peak == 0.0:
+            return None
+        mean_square = rec.sums / peak  # retain a nonzero signal if averages underflow
+        scale = float(mean_square.mean())
     return np.clip(mean_square / scale, 0.01, 50.0).astype(np.float32)
 
 
@@ -413,37 +417,78 @@ def dense_pilot_destination(path):
     return dst
 
 
-def dense_pilot_plan(entries, cal, mode, layers, allow_rounding):
+def dense_pilot_slabs(src, entry):
+    name, qt, shape, offset, _ = entry
+    rows, cols = shape
+    src.seek(offset)
+    row_bytes = C.row_bytes(qt, cols)
+    step = max(1, (1 << 20) // cols)  # at most ~4 MiB uncompressed per slab
+    for r in range(0, rows, step):
+        n = min(step, rows - r)
+        raw = C.dense_pilot_read_exact(src, n * row_bytes)
+        x = np.frombuffer(raw, dtype="<f4").reshape(n, cols) if qt == C.T_F32 else dequant(raw, qt, cols)
+        if not np.isfinite(x).all() or np.max(np.abs(x)) > 65504:
+            raise ValueError("non-finite/out-of-range matrix input: " + name)
+        yield x
+
+
+def dense_pilot_encode(x, target, weight, name):
+    encoded = C.encode(x, target, imp=weight)
+    rows, cols = x.shape
+    if len(encoded) != rows * C.row_bytes(target, cols):
+        raise ValueError("dense pilot encoder returned unexpected row extent: " + name)
+    return encoded
+
+
+def dense_pilot_score(src, entry, weight):
+    """Score the candidate rows in their stored formats, including packed scales."""
+    name, source_type, shape, _, _ = entry
+    errors = {"q2a": 0.0, "q3": 0.0}
+    for x in dense_pilot_slabs(src, entry):
+        for label, target in (("q2a", C.T_Q2A), ("q3", C.T_Q3)):
+            if target == source_type:
+                continue  # these rows would be copied, with zero reconstruction error
+            encoded = dense_pilot_encode(x, target, weight, name)
+            delta = np.subtract(dequant(encoded, target, shape[1]), x, dtype=np.float64)
+            np.square(delta, out=delta)
+            delta *= weight
+            errors[label] += float(delta.sum())
+    if not all(np.isfinite(err) for err in errors.values()):
+        raise ValueError("non-finite dense pilot reconstruction error: " + name)
+    return errors
+
+
+def dense_pilot_plan(src, entries, cal, mode, layers, allow_rounding):
     decisions = []
-    for name, qt, shape, off, nb in entries:
+    for entry in entries:
+        name, qt, shape, _, nb = entry
         role = C.dense_pilot_role(name, layers)
         rec = cal.records.get(name)
         coverage = "missing" if rec is None else "covered" if rec.sums.any() else "covered-zero"
+        cols = shape[-1] if shape else 1
+        reason = C.dense_pilot_reason(role, cols, qt, coverage)
         new_type = qt
-        if role is None:
-            reason = "protected"
-        elif shape[-1] % 256:
-            reason = "width-not-divisible-by-256"
-        elif qt not in C.DENSE_PILOT_SOURCE:
-            reason = "unsupported-source-codec"
-        elif coverage != "covered":
-            reason = coverage
-        else:
-            new_type, reason = C.dense_pilot_type(mode, role), "calibrated"
+        scores = None
+        if reason == "calibrated":
+            if mode == "importance" and role in ("gate", "up"):
+                scores = dense_pilot_score(src, entry, dense_importance(cal, name))
+            new_type = C.dense_pilot_type(mode, role, scores)
         rounded = new_type != qt and qt != C.T_F32
         if rounded and not allow_rounding:
             raise ValueError("would re-round a quantized source: " + name
                              + "; prefer original native F32 or pass --allow-requantized-source")
-        cols = shape[-1] if shape else 1
         rows = nb // C.row_bytes(qt, cols)
-        decisions.append({
+        decision = {
             "name": name, "shape": shape, "source_type": qt, "final_type": new_type,
             "coverage": coverage, "samples": rec.samples if rec is not None else 0,
             "reason": reason, "additional_rounding": rounded,
             "source_packed_bytes": nb, "packed_bytes": rows * C.row_bytes(new_type, cols),
             "source_scale_bytes": rows * C.dense_pilot_row_overhead(qt, cols),
             "scale_bytes": rows * C.dense_pilot_row_overhead(new_type, cols),
-        })
+        }
+        if scores is not None:
+            decision["weighted_sse"] = scores
+        decisions.append(decision)
     if not any(d["reason"] == "calibrated" for d in decisions):
         raise ValueError("no covered, nonzero, width-aligned middle dense MLP projections")
     return decisions
@@ -465,45 +510,35 @@ def dense_pilot_write(src, dst, h, entries, cal, mode, decisions):
 
     dst.seek(C.ENGRAM_ALIGN)
     directory = []
-    for (name, qt, shape, src_off, nb), d in zip(entries, decisions):
+    for entry, d in zip(entries, decisions):
+        name, qt, shape, src_off, nb = entry
         off = align_file()
-        src.seek(src_off)
         target = d["final_type"]
         if target == qt:
+            src.seek(src_off)
             dense_pilot_copy(dst, src, nb)
         else:
-            cols = shape[-1]
-            src_row = C.row_bytes(qt, cols)
-            step = max(1, (1 << 20) // cols)  # at most ~4 MiB uncompressed per slab
             weight = dense_importance(cal, name)
             if weight is None:
                 raise ValueError("calibration coverage changed for " + name)
-            for r in range(0, shape[0], step):
-                n = min(step, shape[0] - r)
-                raw = C.dense_pilot_read_exact(src, n * src_row)
-                if qt == C.T_F32:
-                    x = np.frombuffer(raw, dtype="<f4").reshape(n, cols)
-                else:
-                    x = dequant(raw, qt, cols)
-                if not np.isfinite(x).all() or np.max(np.abs(x)) > 65504:
-                    raise ValueError("non-finite/out-of-range matrix input: " + name)
-                encoded = C.encode(x, target, imp=weight)
-                if len(encoded) != n * C.row_bytes(target, cols):
-                    raise ValueError("dense pilot encoder returned unexpected row extent: " + name)
-                dst.write(encoded)
+            for x in dense_pilot_slabs(src, entry):
+                dst.write(dense_pilot_encode(x, target, weight, name))
         wrote = dst.tell() - off
         if wrote != d["packed_bytes"]:
             raise ValueError("dense pilot tensor extent disagrees with its plan")
         directory.append((name, target, shape, off, wrote))
 
     payload_total = sum(d["packed_bytes"] for d in decisions)
-    report = json.dumps({
+    report = {
         "schema": "vkllm-dense-layout-1", "native_version": C.DENSE_PILOT_VERSION, "layout": mode,
         "calibration_method": cal.method, "calibration_window": cal.window, "calibration_windows": cal.windows,
         "source_sha256": cal.sha256, "source_file_bytes": cal.file_size,
         "source_payload_bytes": sum(d["source_packed_bytes"] for d in decisions),
         "output_payload_bytes": payload_total, "tokenizer_bytes": h[5], "decisions": decisions,
-    }, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("ascii")
+    }
+    if mode == "importance":
+        report["importance_policy"] = {"max_q2a_to_q3_sse_ratio": C.DENSE_PILOT_MAX_Q2A_ERROR_RATIO}
+    report = json.dumps(report, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("ascii")
     if not 0 < len(report) <= C.DENSE_PILOT_MAX_REPORT:
         raise ValueError("dense pilot report exceeds bounds")
     off = align_file()
@@ -537,7 +572,9 @@ def run_dense_pilot(args):
         cal = load_dense_imatrix(args.dense_imatrix, src)
         if _file_stamp(src) != stamp:
             raise ValueError("native base changed while verifying the calibration")
-        plan = dense_pilot_plan(entries, cal, args.dense_pilot, h[7], args.allow_requantized_source)
+        plan = dense_pilot_plan(src, entries, cal, args.dense_pilot, h[7], args.allow_requantized_source)
+        if _file_stamp(src) != stamp:
+            raise ValueError("native base changed while planning the dense layout")
         rounded = sum(d["additional_rounding"] for d in plan)
         if rounded:
             print("warning: dequantize/re-round %d tensors from a quantized base; lost precision is not recovered" % rounded,
@@ -577,7 +614,7 @@ def main():
     ap.add_argument("--imatrix", help="expert input importance file (vkllm --imatrix-out)")
     ap.add_argument("--inspect-dense-imatrix", metavar="FILE", help="validate dense importance against src without writing a model")
     ap.add_argument("--dense-pilot", choices=tuple(C.DENSE_PILOT_MODES),
-                    help="CPU-only v3 middle-MLP layout; q4/q3 controls or mixed Q2A gate/up + Q3 down")
+                    help="CPU-only v3 middle-MLP layout; q4/q3 controls, fixed mixed, or importance-scored Q2A/Q3")
     ap.add_argument("--dense-imatrix", metavar="FILE", help="native-file-bound dense calibration for --dense-pilot")
     ap.add_argument("--allow-requantized-source", action="store_true",
                     help="acknowledge additional rounding when changing a quantized --dense-pilot source")

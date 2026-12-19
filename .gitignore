@@ -1,4 +1,10 @@
-# build output (the ready-made programs are in bin/)
+# Local output. Prebuilt executables are distributed through GitHub Releases.
+/build/
+/bin/*.exe
+/bin/*.dll
+/bin/*.pdb
+/flashhead-*.avi
+/flashhead-*.mp4
 /vkllm
 /vkllm.exe
 /vkllm-dev*
@@ -6,6 +12,18 @@
 /qwen4pc.exe
 # models and drafts (.q4pc = made before the rename, still loads)
 *.vklm
+*.gguf
+*.safetensors
+*.solospec
+*.nemo
+*.onnx
+*.vklm.ini
+*.q4pc.ini
+*.gguf.ini
+*.vktxt
+.vktext-*
+.vkfh-*
+/bin/nemotron-local/
 *.q4pc
 *.dflash
 *.dflash2
@@ -29,5 +47,5 @@ __pycache__/
 /handoff.md
 
 # raikiri workspace data
-/.raikiri/
+.raikiri/
 /raikiri.json

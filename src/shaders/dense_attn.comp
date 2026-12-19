@@ -1,0 +1,73 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Noncausal scaled dot-product attention on contiguous [time,head,channel]
+// tensors. Each dispatch addresses one independent sequence group. A workgroup
+// reuses a tile of keys across four queries and streams softmax in F32.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    uvec2 q, k, v, outp;
+    int queries, keys, heads, dim;
+} p;
+
+shared vec4 query[4][32];
+shared vec4 key[16][33];
+shared float score[4][16];
+shared float peak[4], denom[4], rescale[4];
+
+void main() {
+    int lane = int(gl_LocalInvocationID.x);
+    int head = int(gl_WorkGroupID.x);
+    int row = lane / 16, col = lane % 16;
+    int base = 4 * int(gl_WorkGroupID.y);
+    int queryRow = min(base + row, p.queries - 1);
+    int chunks = p.dim / 4;
+    int rowStride = p.heads * chunks;
+    int qoff = queryRow * rowStride + head * chunks;
+    for (int d = col; d < chunks; d += 16)
+        query[row][d] = V4(p.q).v[qoff + d];
+    if (col == 0) {
+        peak[row] = -3.402823466e38;
+        denom[row] = 0.0;
+    }
+    vec4 sum[2] = vec4[2](vec4(0.0), vec4(0.0));
+    float scale = inversesqrt(float(p.dim));
+    for (int first = 0; first < p.keys; first += 16) {
+        int count = min(16, p.keys - first);
+        for (int i = lane; i < count * chunks; i += 64) {
+            int j = i / chunks, d = i % chunks;
+            key[j][d] = V4(p.k).v[(first + j) * rowStride + head * chunks + d];
+        }
+        barrier();
+        float s = 0.0;
+        if (col < count)
+            for (int d = 0; d < chunks; ++d)
+                s += dot(query[row][d], key[col][d]);
+        score[row][col] = s * scale;
+        barrier();
+        if (col == 0) {
+            float m = peak[row];
+            for (int j = 0; j < count; ++j) m = max(m, score[row][j]);
+            rescale[row] = exp(peak[row] - m);
+            peak[row] = m;
+            float total = denom[row] * rescale[row];
+            for (int j = 0; j < count; ++j) {
+                score[row][j] = exp(score[row][j] - m);
+                total += score[row][j];
+            }
+            denom[row] = total;
+        }
+        barrier();
+        for (int d = col; d < chunks; d += 16) {
+            vec4 acc = sum[d / 16] * rescale[row];
+            for (int j = 0; j < count; ++j)
+                acc += score[row][j] * V4(p.v).v[(first + j) * rowStride + head * chunks + d];
+            sum[d / 16] = acc;
+        }
+        barrier();
+    }
+    if (base + row < p.queries)
+        for (int d = col; d < chunks; d += 16)
+            V4(p.outp).v[qoff + d] = sum[d / 16] / denom[row];
+}

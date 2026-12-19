@@ -90,12 +90,13 @@ typedef struct {
     QMat q, k, v, o, gate, up, down;
     const float *ac_base, *mc_base;      /* v2 conv base kernels [2][K][H], f32 */
     QMat ac_proj, mc_proj;               /* v2 conv kernel_projection */
-    uint16_t *kc, *vc;                   /* context key/value cache, by absolute position */
+    uint16_t *kc, *vc;                   /* CPU draft K/V, modulo ring_rows if enabled */
+    int ring_rows;
     int full;                            /* full attention (no sliding window) */
 } DLayer;
 
 typedef struct {
-    int present, on, v2;
+    int present, on, v2, ring_layers;
     int H, NL, nh, nkv, hd, I, block, mask, ncap, ids[8], window;
     int sel_rank, sel_topk, conv_k, conv_group, rot;
     float eps, theta;
@@ -196,6 +197,7 @@ struct Model {
     int pos, slot0;
     int *hist, *rp, *nrp;                     /* token ids, RoPE positions and next text position, per slot */
     int snap_n, spec_base;
+    int df_replay, q8_min_context;  /* opt-in CPU experiments, fixed for this load */
     float *mtp_dump;                          /* test hook: logits of every MTP row */
     float *lastx; int nlastx;                 /* final hidden rows behind the last logits (for model_rescore) */
     Gpu *gpu; int gpu_first, gpu_last;        /* layers [gpu_first, gpu_last) run on the GPU */

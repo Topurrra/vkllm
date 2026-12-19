@@ -361,6 +361,10 @@ static const char *status_text(int c) {
     case 200: return "OK"; case 204: return "No Content"; case 400: return "Bad Request"; case 401: return "Unauthorized";
     case 404: return "Not Found"; case 405: return "Method Not Allowed"; case 413: return "Payload Too Large";
     case 431: return "Request Header Fields Too Large"; case 500: return "Internal Server Error";
+    case 408: return "Request Timeout"; case 411: return "Length Required";
+    case 415: return "Unsupported Media Type"; case 417: return "Expectation Failed";
+    case 422: return "Unprocessable Entity"; case 499: return "Request Cancelled";
+    case 504: return "Gateway Timeout"; case 501: return "Not Implemented";
     case 503: return "Service Unavailable"; default: return "Error";
     }
 }
@@ -1278,14 +1282,19 @@ static void handle(sock_t s, const ServerEngine *eng, Req *rq, long n) {
 /* ------------------------------------------------------------------ connection workers
    Placed after the handlers they call: a thread per accepted connection reads, serves and
    streams one request, then closes the socket. */
+#include "http_service.inc"
 typedef struct { const ServerEngine *eng; sock_t s; long n; } ConnJob;
-static void conn_serve(ConnJob *c) {
+static void chat_serve(ConnJob *c) {
     Req r;
     int st = read_request(c->s, &r, c->eng->scoped_cache);
     if (st > 0) respond_error(c->s, st, 0, "bad request");
     else if (st == 0) handle(c->s, c->eng, &r, c->n);
     cache_scope_wipe(r.cache_scope);
     free(r.body);
+}
+static void conn_serve(ConnJob *c) {
+    if (service) http_handle(c->s);
+    else chat_serve(c);
     sock_close(c->s);
     free(c);
     worker_leave();
@@ -1324,23 +1333,39 @@ int server_run(const char *host, int port, const ServerEngine *eng) {
         sock_t t = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (t == SOCK_BAD) continue;
         int one = 1;
+#if defined(_WIN32)
+        if (service) setsockopt(t, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof one);
+        else
+#endif
         setsockopt(t, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
         if (bind(t, a->ai_addr, (int)a->ai_addrlen) == 0 && listen(t, 16) == 0) ls = t; else sock_close(t);
     }
     freeaddrinfo(ai);
     if (ls == SOCK_BAD) { fprintf(stderr, "error: cannot listen on %s:%d (is the port in use?)\n", host, port); return 1; }
+    if (service) {
+        if (sock_nonblock(ls)) { sock_close(ls); return 1; }
+        fprintf(stderr, "vkllm %s listening on %s port %d (%s)\n", service->name,host,port,
+                service->token && *service->token ? "bearer token required" : "local access");
+    } else {
     fprintf(stderr, "\nvkllm server: http://%s:%d  (model %s, mode %s)\n", strchr(host, ':') ? "[::1]" : host, port, eng->model_id, eng->jev ? "decide" : "chat");
     if (strcmp(host, "127.0.0.1") && strcmp(host, "localhost") && strcmp(host, "::1"))
         fprintf(stderr, "warning: reachable from other machines%s\n", getenv("VKLLM_API_KEY") ? " (API key required)" : " and without authentication (set VKLLM_API_KEY)");
     fprintf(stderr, eng->jev ? "  POST /v1/decide | GET /health\n" : "  POST /v1/chat/completions (OpenAI) | POST /v1/messages (Anthropic) | GET /v1/models | GET /health\n");
     if (eng->max_slots > 1) fprintf(stderr, "  %d conversation slots (the least recently used one is reused)\n", eng->max_slots);
+    }
     g_queue_limit = eng->server_queue;
     if (g_queue_limit) (void)now_sec(); /* initialize the platform clock before worker publication */
     eng_lock_init();
-    if (g_queue_limit)
+    if (g_queue_limit && !service)
         fprintf(stderr, "server FIFO: %d waiting, one engine job, %d live handlers (no concurrent decode)\n",
                 g_queue_limit, g_queue_limit + 1 + FIFO_EXTRA_HANDLERS);
     for (;;) {
+        if (service) {
+            if (http_stop) break;
+            int n=sock_wait_until(ls,0,now_sec()+0.25);
+            if (n<0) { http_stop=1; break; }
+            if (!n) continue;
+        }
         sock_t c = accept(ls, NULL, NULL);
         if (c == SOCK_BAD) continue;
         int one = 1;
@@ -1363,4 +1388,16 @@ int server_run(const char *host, int port, const ServerEngine *eng) {
         else pthread_detach(h);
 #endif
     }
+    sock_close(ls);
+    for (;;) {
+        eng_lock();
+        int active=g_handlers;
+        eng_unlock();
+        if (!active) break;
+        sleep_ms(20);
+    }
+#if defined(_WIN32)
+    WSACleanup();
+#endif
+    return 0;
 }

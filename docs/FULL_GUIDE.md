@@ -2,13 +2,23 @@
 
 # vkllm
 
-An LLM engine written from scratch in C for the newest Qwen models on a **Windows PC**:
-**Qwen4-35B-A3B** (with its 20-billion-parameter **Engram** n-gram table), plus the smaller **Qwen3.5 / Qwen3.6**
-models from 0.8B up to 35B-A3B, so you can pick one that's comfortable for your computer.
+The Windows examples below assume you saved the [release assets](https://github.com/Topurrra/vkllm/releases) in `bin\` as `vkllm.exe` (x64) or `vkllm-arm64.exe` (ARM64). The repository no longer tracks prebuilt executables. Use `.\vkllm.exe` for a default local Windows build. Read [v1.9.0-rc.1 notes](releases/v1.9.0-rc.1.md) before upgrading.
 
-There's no llama.cpp, no PyTorch, no ONNX: about 8,400 lines of hand-written C and GPU shaders that talk to Windows
-directly (memory-mapped files, unbuffered SSD reads, Win32 threads, Vulkan). It does things a general engine
-doesn't:
+Start with the [support matrix and file routes](../SUPPORTED_MODELS.md#model-file-routes). The native C engine supports several workloads. The commands and memory figures in each section apply to the indicated route.
+
+| Goal | Entry point | Details |
+| --- | --- | --- |
+| Chat, image questions on eligible models or JEV decisions | `-m MODEL` with the appropriate mode | [Setup and profiles](SETTINGS.md#per-model-setup) |
+| Lightning chat or DiffusionGemma single turn | `-m MODEL.vklm` | [Native v4 text](#nemotron-lightning-and-diffusiongemma) |
+| Animate a portrait with a WAV | `--animate -m MODEL.vklm --portrait face.png --audio speech.wav --video new.avi` | [FlashHead Lite and Pro](FLASHHEAD.md) and [loopback streaming, recovery and deployment](VIDEO_DEPLOYMENT.md) |
+| Serve animation directly | `--animate --serve -m MODEL.vklm --persistent --port 8091` | [Native API, cancellation and comparisons](NATIVE_SERVICES.md) |
+| Recognize speech | `--transcribe -m ASR.vklm --language ka --audio speech.wav` or replace the audio option with `--serve` | [FastConformer](ASR.md), [GigaAM](GIGAAM.md) or [optional Sherpa](SHERPA.md) |
+| Synthesize speech | `--synthesize -m omni-ka.vklm --text "გამარჯობა!" --output new.wav` or replace the text and output options with `--serve` | [OmniVoice](OMNIVOICE.md) and [native HTTP](NATIVE_SERVICES.md#native-gigaam-and-omnivoice) |
+| Raw CPU text from a compatible local GGUF | `-m MODEL.gguf --raw -p "Hello"` | [Direct GGUF limits](PHASE_B.md#w23--gguf) |
+
+The experimental v5 video route combines Wav2Vec2, an audio-conditioned denoiser and an LTX video decoder. A [short UHD 620 render](FLASHHEAD.md#owner-baseline-on-intel-uhd-620) completed on the previous path. Compare the current reference with [optional acceleration](FLASHHEAD.md#progress-and-optional-acceleration) and [persistent operation](FLASHHEAD.md#keeping-a-model-and-portrait-loaded) before using them in an application. See the [architecture audit](UNIVERSAL_ARCHITECTURE.md) for the shared operations and family-specific requirements.
+
+The following overview describes Qwen text generation, particularly Qwen4-35B-A3B and Qwen3.5/3.6. It uses memory-mapped files, CPU kernels and optional Vulkan shaders.
 
 - **A whole MoE layer runs as one fused parallel step.** All 8 chosen experts plus the shared expert are computed
   together, so every CPU core streams a long run of weights.
@@ -46,10 +56,10 @@ Tools (MCP servers and command-line programs) are in, for the Qwen3.5 / Qwen3.6 
 
 ## The short version: how to use everything
 
-**Set up once** (details in [Quick start](#quick-start-windows)):
+**Qwen text example** (details in [Quick start](#quick-start-windows))
 
 1. Install Python, then in Command Prompt: `pip install numpy huggingface_hub`
-2. Make a model file. Qwen3.5-4B in 4-bit is the best balance for most PCs:
+2. Make a model file. This example uses Qwen3.5-4B in 4-bit.
    ```bat
    python tools\convert.py --download Qwen/Qwen3.5-4B qwen3.5-4b.vklm --dense q4
    ```
@@ -660,13 +670,13 @@ On the 0.8B model: 39 → 45 words/s. Try `draft_tokens = 1, 2, 3` on your compu
 
 ### Faster writing with a SoloSpec adapter (two-pass LoRA speculation)
 
-A **SoloSpec adapter** drafts with the model's own weights plus a small LoRA applied on the fly, and the frozen model verifies the guessed block in one batched forward: whatever the adapter proposed wrong is undone, so the greedy output is exactly the model's own (and sampled probabilities stay the model's too). Make the sidecar once:
+A **SoloSpec adapter** applies a trained LoRA while proposing tokens. The frozen target then verifies the proposed block. Each adapter must match its base checkpoint and the runtime must support its architecture. **Nemotron Lightning does not yet accept SoloSpec.** See [the reusable core and architecture boundaries](SOLOSPEC_RECOVERY.md#shared-engine-and-model-specific-adapters). For a supported CPU target, convert the matching adapter with the base model.
 
-\`\`\`
-python tools\convert.py --hf-dir C:\\models\\Qwen3.5-4B --solospec-adapter C:\\models\\qwen38-solospec qwen3.5-4b.vklm
-\`\`\`
+```powershell
+python tools/convert.py --hf-dir C:/models/Qwen3.5-4B --solospec-adapter C:/models/qwen35-4b-solospec qwen3.5-4b.vklm
+```
 
-then set `solospec = qwen3.5-4b.solospec` (the sidecar name is the output name with `.vklm` replaced by `.solospec`). `draft_tokens` is how many words it guesses ahead (the CPU runs the adapter pass; the record state is snapshotted per step, so it is not yet worth it on models whose answers already draft). The sidecar layout (magic `SLSPEC1`, flags, rank / alpha, a 16-value model fingerprint, the target module map as in the .vklm directory, then A / B per module as f16 - `--solospec-q8` stores the A matrices as q8 - and optionally the raw `litetree/` head) is documented in the comment at the top of the writer in `tools/convert.py`; the engine refuses a sidecar whose fingerprint does not match the loaded model.
+Set `solospec = qwen3.5-4b.solospec` and choose `draft_tokens`. Check startup for a count of mapped CPU projections. The runtime requires CPU-owned target state, uses a full snapshot for proposals and rejects incompatible fingerprints. Use the default F16 sidecar. The converter can store Q8 A matrices and bundle an optional LiteTree head, but the current loader rejects quantized A and generation does not execute LiteTree. Compare end-to-end latency against plain generation with the same sampling policy.
 
 ### Faster writing with a DFlash draft
 
@@ -1562,7 +1572,7 @@ For both comparisons, verify matching outputs, continuation after rejection, rep
 
 The low-state policy samples at safe boundaries, waits for repeated low or recovered samples, and can discard or decline only a redundant unpinned HTTP system checkpoint. Active KV, parked conversations, pinned prefix caching and SSD error behavior are unchanged. SSD KV keeps its existing fixed positional slots; this is not a remapping or tiering implementation. Sampling an in-flight payload high-water mark does not imply extra staging was allocated. The requested subtotal already includes its listed repack/scratch breakdown; do not sum those columns. Without valid host-available bytes (including on platforms reporting only free pages), pressure remains unknown. These turns do not update matched latency history.
 
-**CPU expert and Engram pilots (4.13.2).** `VKLLM_CPU_EXPERT_MIB` reserves a bounded CPU arena (default absent/zero), including metadata and a spare for an unpublished gate/up + down pair. `VKLLM_CPU_EXPERT_POLICY=popular` freezes the selected hot pairs after warm-up; `adaptive` protects a subset and can rotate the flexible slots inside the same budget. No route, numeric format or aggregation order changes. A refusal, miss or shed uses canonical mapping. The original directory-order preload is the control. Use the same explicit `ram_budget`, CPU route and budget when comparing. Report actual owned bytes and observed RAM separately; forecasts do not include this optional arena.
+**CPU expert and Engram pilots (4.13.2).** `VKLLM_CPU_EXPERT_MIB` reserves a bounded CPU arena (default absent/zero), including metadata and a spare for an unpublished gate/up + down pair. `VKLLM_CPU_EXPERT_POLICY=popular` freezes the selected hot pairs after warm-up; `adaptive` protects a subset and can rotate the flexible slots inside the same budget. No route, numeric format or aggregation order changes. A refusal, miss or shed uses canonical mapping. The original directory-order preload is the control. Use the same explicit `ram_budget`, CPU route and budget when comparing. Report actual owned bytes and observed RAM separately; forecasts do not include this optional arena. The optional `guarded` policy requires prior demand before copying. See [Phase A](PHASE_A.md) for the controls, build variants and measurement limits.
 
 `VKLLM_ENGRAM_COALESCE=1` is independent. Eligible direct reads coalesce only the exact current row window, at most 32 rows and 64 KiB of existing aligned staging. Output remains in logical row order. This is synchronous demand, not asynchronous NVMe overlap or retained lookahead. A short/unavailable/slow read can fall back to mapping without changing the separate mandatory KV failure path. `CPU_EXPERT` and `ENGRAM_COALESCE` diagnostics distinguish ready hits from admissions, optional requests from physical reads, and extra work from useful bytes.
 
@@ -1701,7 +1711,9 @@ python tools\requant.py $otherBase --inspect-dense-imatrix $stats
 
 For a lower-cost smoke check, use fewer windows and a shorter valid corpus before the full collection. Accept only a fresh artifact with the expected records and counts. A different precision of the same checkpoint is a different input file and should fail inspection. Native F32 takes substantial disk, bandwidth and collection time (roughly four bytes per stored weight before overhead). Start with 4B; defer dense 27B F32 unless actual RAM and storage headroom support it.
 
-**Matched low-bit layouts (4.16.2).** All three explicit pilot arms use the same exact calibrated source and the same eligible middle-layer dense MLP matrices. The Q4 and Q3 arms are matched controls for those matrices, not whole-model Q4 or Q3 presets. Q4 uses the ordinary Q4 encoder; Q3 and Q2A use the calibration-weighted asymmetric encoder. Mixed uses Q2A on gate/up and Q3 on down. The first and last two layers, embedding and output head (including ties), attention, recurrence and other untouched weights retain source precision. Widths not divisible by 256, missing/zero energy and unsupported source codecs are reported and left as-is. Routed/MoE, aliased extents and stale column copies are outside this pilot. Prefer original native F32; an exact separately calibrated quantized source is accepted only with explicit `--allow-requantized-source` when any tensor would be re-rounded.
+**Matched low-bit layouts (4.16.2).** The three original pilot arms use the same exact calibrated source and the same eligible middle-layer dense MLP matrices. The Q4 and Q3 arms are matched controls for those matrices, not whole-model Q4 or Q3 presets. Q4 uses the ordinary Q4 encoder; Q3 and Q2A use the calibration-weighted asymmetric encoder. Mixed uses Q2A on gate/up and Q3 on down. The first and last two layers, embedding and output head (including ties), attention, recurrence and other untouched weights retain source precision. Widths not divisible by 256, missing/zero energy and unsupported source codecs are reported and left as-is. Routed/MoE, aliased extents and stale column copies are outside this pilot. Prefer original native F32; an exact separately calibrated quantized source is accepted only with explicit `--allow-requantized-source` when any tensor would be re-rounded.
+
+W22 adds the [importance-aware fourth arm](QUANT_MIX.md). It compares the calibrated reconstruction error of the actual Q2A and Q3 rows for each eligible gate or up tensor. Use `--dense-pilot importance` and `tools/xray.py FILE --dense-layout` to inspect the decisions.
 
 Native v3 is an experimental **manual CPU** model file, not an Auto/pull variant. Make it from a text-only native base (`--no-vision` for the local source conversion). It rejects GPU routes and external drafting or input skipping. Disk-backed tool/model state is disabled; start fresh. Existing in-memory state remains private to the loaded model. Existing standard native v1/v2 formats are unchanged. A bounded embedded report lists every source/final type, coverage, reason, additional rounding and actual packed bytes; x-ray checks that report against the physical directory. Size is not speed: less mapped data may not offset changed kernels, output quality or the other protected weights. These arms do not estimate physical RAM or memory traffic from byte totals.
 
@@ -1745,9 +1757,13 @@ Confirm `QUEST_VERIFY` actually reports verified rounds; short prefixes may simp
 
 ### Wave 14 direct GGUF and architecture assessments
 
-**Direct GGUF (5.1)** is an opt-in local `-m FILE` route, not a general importer. Use raw CPU text generation, token inspection, or offline planning. The input must be a single little-endian GGUF v3 file with validated dense `llama` geometry and the 128,256-piece Llama-3 `gpt2` / `llama-bpe` tokenizer. Q4_0 and Q8_0 matrices keep their exact encoded values: per-block scale/weight fields are rearranged into native rows in RAM without re-quantization. F32 matrices/vectors and F16 auxiliary vectors are admitted where their roles and shapes check out. A missing output matrix uses valid tied embeddings. Q/K use adjacent-pair RoPE for this route; supported frequency factors are checked. Setting a capacity does not prove reliable behavior at that depth.
+**Direct GGUF (5.1)** accepts a single little-endian v3 file for raw CPU text, token inspection or offline planning. Supported layouts are dense Llama-3 with the canonical 128,256-piece `llama-bpe` tokenizer and [dense Qwen3 with the 151,936-piece Qwen2 tokenizer](PHASE_B.md#w23--gguf). Llama uses adjacent-pair RoPE. Qwen3 uses split-half RoPE and Q/K normalization. Omitted output weights tie to embeddings.
 
-The embedded chat template is not executed or used. This path does not support chat, serving, tools, images, pulling, non-CPU pins, sidecar drafts, sparse/spilled KV, K-quants, IQ, sharded files, or native Wave 13 calibration/dense-layout/Quest pilots. Native `.vklm`/`.q4pc` and `.gguf` control vectors keep their separate paths. Do not edit the file while it is mapped. Auto checks the same retained file and can recommend CPU settings subject to pins; dry-run and forecast validate structure and tokenizer without converting weights or running inference. The forecast has no GGUF target traffic or speed estimate. Actual load also checks weight values and available host memory.
+At least one Q4_0, Q8_0, Q4_K or Q6_K matrix is required. K blocks require widths divisible by 256 and remain mapped. F32 tensors also remain mapped. The 16 GiB arena holds rearranged Q4_0/Q8_0 matrices and F16 tensors expanded to F32. Loading checks nonfinite values. The file's advertised context does not guarantee usable context.
+
+The embedded chat template is not executed or used. This path does not support chat, serving, tools, images, pulling, non-CPU pins, sidecar drafts, sparse/spilled KV, other K-quants, IQ, sharded files, or native Wave 13 calibration/dense-layout/Quest pilots. Native `.vklm`/`.q4pc` and `.gguf` control vectors keep their separate paths. Do not edit the file while it is mapped. Auto checks the same retained file and can recommend CPU settings subject to pins; dry-run and forecast validate structure and tokenizer without converting weights or running inference. The forecast has no GGUF target traffic or speed estimate. Actual load also checks weight values and available host memory.
+
+See [Phase B](PHASE_B.md) for `--doctor`, `--recommend`, `--auto-draft`, the CPU kernel switches, expert demand hints and the standalone Qwen and split-file directory inspector. The [deferred work table](PHASE_B.md#deferred-work-and-reopening-criteria) explains the remaining format limits and performance decisions.
 
 **Owner-only compatibility comparison.** Start with already local Q4_0 and Q8_0 copies of one qualifying Llama-3 checkpoint (for example a compatible Llama 3.2 1B variant). The filename/model card alone does not prove eligibility. Use an empty private config rather than changing `vkllm.ini`. Record exact file hashes, pinned executable/reference builds, free RAM, load time, peak process private bytes and working set separately. Source mapping, converted rows, tokenizer, CPU repack and their startup overlap are not all the same as RSS.
 
@@ -1785,9 +1801,101 @@ See the [GGUF specification](https://github.com/ggml-org/ggml/blob/master/docs/g
 
 **Assessed, not loadable in this route.**
 
-- **Alpie Seed:** the [pinned 169Pi release](https://huggingface.co/169Pi/Alpie_Seed_GGUF/tree/e6a11c808ddcd6efcc7a9c1206c739b1a377b808) lists `alpie_seed-text-q4_k_m.gguf` (5.63 GB) and a separate `alpie_seed-vl-mmproj-f16.gguf` (922 MB). Qwen3.5-9B, its published K-quants and tokenizer do not match this loader. Image input separately needs a validated projector/processor/position mapping. The advertised 262K is not usable-context evidence for the laptop.
+- **Alpie Seed:** the [pinned 169Pi release](https://huggingface.co/169Pi/Alpie_Seed_GGUF/tree/e6a11c808ddcd6efcc7a9c1206c739b1a377b808) lists `alpie_seed-text-q4_k_m.gguf` (5.63 GB) and a separate `alpie_seed-vl-mmproj-f16.gguf` (922 MB). The Qwen3.5-9B hybrid architecture and tokenizer still fall outside this Llama loader, even for recognized K blocks. Image input separately needs a validated projector/processor/position mapping. The advertised 262K is not usable-context evidence for the laptop.
 - **Nemotron Decision NVFP4:** NVIDIA's [pinned checkpoint](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4/tree/c6b695cf42f0130b159163e580d1af765c9fd804) is a mixed-precision Safetensors decision encoder, not GGUF or JEV. There is no verified vkllm CPU fallback or `/v1/decide` alias.
 - **JEPA, Fast-dLLM v2 and Spark/DSpark:** see the [assessment matrix](../SUPPORTED_MODELS.md#wave-14-assessments-not-runnable-backends). No backend was added for these models.
+
+### Wave 18 Smart Auto 2.0
+
+Use `--auto-tune -m FILE -p TEXT` to compare local configurations once. The command exits without answering the prompt in the terminal. Use `--auto --auto-use-tuning -m FILE -p TEXT` on later requests to allow a saved choice. Plain `--auto` retains its previous behavior. `--calibrate` still measures hardware kernels separately. `--auto-explain` shows hardware evidence and whether the CPU Q4 preference applied on a live run.
+
+The first scope is one fresh native v1/v2 Qwen3.5-family or Qwen4 text chat. Supply both the local model and prompt on the command line. Use `--vision off` for files containing a vision tower. Keep tools, external drafts, adapters, sparse or spilled KV, memory and sustained pilots, profiling and images off. Existing internal MTP can participate when compatible. Trials cannot be combined with serving, raw mode, pull, preview, calibration, reset or INI writes. GGUF, native v3 pilots and other architectures do not enter model trials.
+
+**What gets measured**
+
+- Stock Auto is the control. Candidates can vary free CPU workers, batch, x86 repacking, admitted Vulkan layer splits, resident expert layers and hot expert cache. A fixed worker pool, explicit pins or insufficient headroom can eliminate alternatives. The planner preserves the requested context, quality and generation settings. Unknown GPU budget prevents trials on that route. Estimates reserve 10% of available host memory and 20% of the device ceiling. Driver allocations remain uncertain.
+- One unscored stock run and three rotating rounds cover at most eight plans. Each child starts afresh, loads the model and generates under the same seed. Search time includes repeated startup and teardown. Allow at most 90 seconds per child and 300 seconds for the comparison loop, plus ordinary Auto startup and history I/O. Ctrl+C interrupts the comparison. The owner can inspect stderr for candidate numbers, placement, costs and rejection reasons.
+- Maximum input is 65,536 bytes and 16,384 rendered tokens, subject to context capacity. Trials stop at 64 generated tokens. For longer requested budgets only an earlier EOS qualifies. Use `-n 32` to compare completed fixed work. A budget stop is reported separately from a natural finish. A reasoning-only result, split UTF-8, route change or different committed token sequence cannot win. Use `--effort off` for the first control.
+- Balanced optimizes time from launching the child to its first visible answer for at most 512 input and 32 committed output tokens. Longer jobs, speed and quality optimize completion time. Battery retains stock because energy is unmeasured. Queue latency and network delivery are outside this single-request measurement. Setup time is included. Measured model rates are specific to the actual workload.
+- Both the objective and total duration must have a three-run range no larger than 10% of the median. The slowest winning repeat must beat the fastest control by at least 5%. A first-answer win may increase median completion by at most 5%. No win leaves existing history unchanged. The short sweep can miss better settings.
+
+**History and recovery**
+
+`placements-v1.bin` holds at most 24 preferences for 14 days under `%LOCALAPPDATA%\vkllm-auto` on Windows, `$XDG_CACHE_HOME/vkllm-auto` or `~/.vkllm-auto` elsewhere. It contains configuration, realized route, aggregate timings and hashed scope, with no prompts, output IDs, generated text or file paths. Matching includes executable, model file identity and header, hardware, driver, power, profile, relevant settings and the rendered prompt length rounded up to a power of two. A match still has to survive fresh admission and memory checks. A stable file identity is not a content signature.
+
+For a missing, expired, corrupt or infeasible preference, reuse keeps stock Auto. A changed route discovered after load stops before output and requests a one-hour cooldown. Retry without `--auto-use-tuning`. A failed generation can also suspend reuse for the next request. No live migration occurs. A comparison holds the history writer lock, so simultaneous writes, cooldown or reset can report busy. `--auto-reset` clears calibration, latency and placement history together. To disable reuse without deleting records, omit the reuse flag.
+
+#### Owner comparison on Windows x64
+
+Run in the repository with PowerShell and GCC. These commands stage a fresh `075431a` control without changing branches. The candidate uses the current source list. Both use Vulkan-capable builds so the same executable can also supply the CPU control. Keep the temporary directory and both executable hashes with the results.
+
+~~~powershell
+$out = Join-Path $env:TEMP ('vkllm-w18-' + [guid]::NewGuid().ToString('N'))
+$base = Join-Path $out 'stock'
+New-Item -ItemType Directory -Path $base -ErrorAction Stop | Out-Null
+git archive --format=zip --output="$out\stock.zip" 075431a
+if ($LASTEXITCODE) { throw 'Cannot archive control' }
+Expand-Archive -LiteralPath "$out\stock.zip" -DestinationPath $base
+$old = Join-Path $out 'control.exe'
+$new = Join-Path $out 'candidate.exe'
+$cfg = Join-Path $out 'empty.ini'
+New-Item -ItemType File -Path $cfg -ErrorAction Stop | Out-Null
+function Build-VkllmOwnerVersion($root, $target) {
+    Push-Location -LiteralPath $root
+    try {
+        $src = (Select-String -Path .\build.bat -Pattern '^set SRC=').Line.Substring(8) -split '\s+'
+        gcc -O3 -Wall -mavx2 -mfma -mf16c -std=c11 -static -Isrc -Isrc/third_party @src -o $target -lws2_32
+        if ($LASTEXITCODE) { throw "Build failed for $target" }
+    } finally { Pop-Location }
+}
+Build-VkllmOwnerVersion $base $old
+Build-VkllmOwnerVersion (Get-Location).Path $new
+Get-FileHash -LiteralPath $old,$new
+$model = Read-Host 'Full path to the local 4B native .vklm file'
+$common = @('--config',$cfg,'-m',$model,'--temp','0','--effort','off','--vision','off','-n','32')
+$route = @('--gpu','0','--draft-gpu-layers','0','--gpu-prefill-only','off')
+$training = 'Explain how a small town can reduce water use in one paragraph.'
+$held = 'Explain how a small town can reduce food waste in one paragraph.'
+& $old @common @route --auto --auto-explain -p $held
+& $new @common @route --auto --auto-explain -p $held
+& $new --config $cfg @route --calibrate
+& $new @common @route --auto --auto-explain -p $held
+& $new @common @route --auto-tune -p $training
+& $new @common @route --auto --auto-use-tuning --auto-explain -p $held
+foreach ($workers in 2,3,4) {
+    & $new @common @route --auto --auto-explain -t $workers -p $held
+}
+~~~
+
+Calibration and tuning write local history. Keep failures in the report. Repeat the comparison on the RTX 4060 with `$route = @()` to admit eligible GPUs. Compare CPU, intermediate splits and the largest admitted split manually with `--gpu 0`, a supported positive layer count and `--gpu -1` on separate ordinary Auto runs. Confirm actual device, layers, KV, cache slots and any fallback. Repeat on the 27B dense and 35B MoE files where available. Re-run with a longer prompt and a separate `-n 64` budget. Match the trial and held-out prompt length buckets. No match is a useful outcome to record.
+
+Record median and spread over at least three fresh held-out runs, first visible answer, total completion, committed tokens per decode second, peak host and device memory, failures and one-time search cost. Keep equal-setting cross-machine comparisons separate from each machine's best observed configuration. Inspect answers, EOS and continuation with the winning manual settings before considering a default change.
+
+## Profiling local CPU generation
+
+For Qwen3.5, Qwen4 and MiniCPM5 MoE text generation, a CPU-only CLI request with `--profile` adds the following stderr records. Compare speed in separate runs with profiling off. Timings overlap and cannot be added together.
+
+- `PROFILE local_cpu` reports actual stream and KV formats. The logical end payload counts K and V once per owning attention layer at the final model position. A sampled output token may still be pending. Capacity, attended positions, index data, recurrent state, draft storage and resident memory are different measurements.
+- The phase lines cover prompt, decode and verification. `mix_boundary_ms` spans the residual update after attention or DeltaNet through the input mix before the MLP. `update_rms_subset_ms` ends before any mixer projections. `attention_scan_ms` covers the attention head dispatch after key selection. Position totals count query rows across target layers before expanding by head count.
+- `expert_profile` gives overall and per-layer router observations. Divide adjacent overlap by adjacent pairs times top-k to estimate the fraction repeated from the preceding row in that layer and phase. A gap of zero means consecutive rows. Cold means first seen in this request phase. Grouped weight bytes are logical gate/up and down payloads counted once per selected expert per invocation. Cache copies, stalls and unused evictions appear separately in `PROFILE local_cache` and cumulative `CPU_EXPERT` diagnostics.
+- `PROFILE local_draft` shows the active DFlash capture layout. Use proposal and verification counts to confirm actual use. Legacy sidecars carry no tokenizer hash or target revision. Use trusted, compatible files. Verification work includes rejected candidates.
+
+## Nemotron Lightning and DiffusionGemma
+
+These experimental CPU paths use the unified version 4 `.vklm` container. Convert a pinned checkpoint or local snapshot with Python 3.10+, NumPy and `huggingface_hub`. Lightning also needs `tokenizers==0.22.1`. Conversion keeps source files and refuses to overwrite an existing output. Existing `.vktxt` files remain readable through the legacy `--text-cpu` path.
+
+```powershell
+python tools/convert.py --download nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 lightning.vklm
+.\vkllm.exe -m lightning.vklm -t 4 -c 4096 -n 64 -p "Why is the sky blue?"
+.\vkllm.exe -m lightning.vklm -t 4 -c 4096 -n 128
+
+python tools/convert.py --download google/diffusiongemma-26B-A4B-it diffusion.vklm
+.\vkllm.exe -m diffusion.vklm -t 4 -c 4096 -n 256 --seed 1 -p "Why is the sky blue?"
+```
+
+The same `-m MODEL.vklm` command accepts the INI, CLI overrides, `--auto --dry-run` and `--serve` with both chat APIs. Use [per-model setup](SETTINGS.md#per-model-setup) to generate the configuration. `-p TEXT` and `-f FILE` submit one prompt. `--raw` bypasses formatting. Lightning accepts `-s TEXT` for a system message, alternating text turns, and the usual sampling controls. Its optional Vulkan head requires explicit selection. DiffusionGemma uses the checkpoint's fixed sampler and block schedule with one user message per request. Neither family uses tools, MTP or cached HTTP slots.
+
+`--text-cpu` remains available for existing `.vktxt` packages. That compatibility path bypasses INI, Auto, GPU, serving and persistent sessions. See [Lightning](NEMOTRON_LIGHTNING.md) and [DiffusionGemma](DIFFUSIONGEMMA.md) for model-specific limits. Runtime validation is pending.
 
 ## Reference: details moved here from the README
 

@@ -99,7 +99,7 @@ jobs:
             exit 1
           fi
           # The Makefile owns the source list, architecture flags and Vulkan selection.
-          make -B OS=Windows_NT CC="$CC" GPU=1 LIBS="-static -lws2_32" EXE="$OUTPUT"
+          make -B OS=Windows_NT CC="$CC" GPU=1 LDFLAGS="-static" EXE="$OUTPUT"
           "./$OUTPUT" --show-config
 
       - uses: actions/upload-artifact@v7
@@ -108,11 +108,8 @@ jobs:
           path: vkllm-windows-${{ matrix.arch }}.exe
           if-no-files-found: error
 
-  release:
+  package:
     needs: [build-linux-x64, build-linux-arm64, build-macos-arm64, build-windows]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -128,14 +125,36 @@ jobs:
         run: |
           set -euo pipefail
           cp vkllm-example.ini dist/
+          cp docs/NATIVE_SERVICES.md dist/
+          python3 tools/release_notices.py > dist/THIRD_PARTY_NOTICES.txt
           cd dist
           files=(vkllm-linux-x64 vkllm-linux-arm64 vkllm-macos-arm64
-                 vkllm-windows-x64.exe vkllm-windows-arm64.exe vkllm-example.ini)
+                 vkllm-windows-x64.exe vkllm-windows-arm64.exe vkllm-example.ini
+                 NATIVE_SERVICES.md THIRD_PARTY_NOTICES.txt)
           for file in "${files[@]}"; do
             [[ -s "$file" ]] || { echo "Missing or empty artifact: $file" >&2; exit 1; }
           done
           chmod +x vkllm-linux-x64 vkllm-linux-arm64 vkllm-macos-arm64
           sha256sum "${files[@]}" > SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: package
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: dist
 
       - name: Publish GitHub Release
         env:
@@ -143,17 +162,18 @@ jobs:
         run: |
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
-          flags=(--verify-tag --generate-notes)
+          flags=(--verify-tag)
           if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z][0-9A-Za-z.-]*$ ]]; then
             flags+=(--prerelease --latest=false)
           elif [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Expected vX.Y.Z or vX.Y.Z-prerelease, got $tag" >&2
             exit 1
           fi
-          gh release create "$tag" dist/* "${flags[@]}" \
-            --title "vkllm $tag" \
-            --notes "Standalone C11 local inference engine with Vulkan support on Linux and Windows.
-
-          ### Pre-converted models (Hugging Face)
-          - [Topurrra/Qwen3.5-4B-VKLM](https://huggingface.co/Topurrra/Qwen3.5-4B-VKLM)
-          - [Topurrra/Qwen4-35B-A3B-VKLM](https://huggingface.co/Topurrra/Qwen4-35B-A3B-VKLM)"
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          notes="docs/releases/$tag.md"
+          if [[ -s "$notes" ]]; then
+            flags+=(--notes-file "$notes")
+          else
+            flags+=(--generate-notes)
+          fi
+          gh release create "$tag" dist/* "${flags[@]}" --title "vkllm $tag"

@@ -351,6 +351,27 @@ def inspect_dense_layout(path):
             result[key] = value
         return result
 
+    def importance_scores(d, name, role, cols, src_type, layers, expected_samples):
+        coverage = d.get("coverage")
+        samples = d.get("samples")
+        match = C.DENSE_PILOT_NAME.fullmatch(name)
+        if (coverage not in ("covered", "covered-zero", "missing")
+                or type(samples) is not int
+                or samples != (0 if coverage == "missing" else expected_samples)
+                or (samples and (match is None or int(match[1]) >= layers))
+                or d.get("reason") != C.dense_pilot_reason(role, cols, src_type, coverage)):
+            raise ValueError("invalid dense importance coverage or policy scope: " + name)
+        if d["reason"] != "calibrated" or role not in ("gate", "up"):
+            if "weighted_sse" in d:
+                raise ValueError("unexpected dense importance reconstruction errors: " + name)
+            return None
+        scores = d.get("weighted_sse")
+        if (not isinstance(scores, dict) or scores.keys() != {"q2a", "q3"}
+                or any(type(err) is not float or not math.isfinite(err) or err < 0 for err in scores.values())
+                or (src_type == C.T_Q3 and scores["q3"] != 0.0)):
+            raise ValueError("invalid dense importance reconstruction errors: " + name)
+        return scores
+
     with open(path, "rb") as f:
         h, entries, extent = C.dense_pilot_directory(f, output=True)
         by_name = {e[0]: e for e in entries}
@@ -373,8 +394,19 @@ def inspect_dense_layout(path):
             or report.get("native_version") != C.DENSE_PILOT_VERSION or report.get("layout") != modes[mode]
             or not isinstance(report.get("decisions"), list) or len(report["decisions"]) != len(by_name)):
         raise ValueError("dense layout report schema or tensor count does not agree with native file")
+    layout = modes[mode]
+    expected_samples = None
+    if layout == "importance":
+        method = report.get("calibration_method")
+        window, windows = report.get("calibration_window"), report.get("calibration_windows")
+        if (report.get("importance_policy") != {"max_q2a_to_q3_sse_ratio": C.DENSE_PILOT_MAX_Q2A_ERROR_RATIO}
+                or type(method) is not int or method != 1
+                or type(window) is not int or not 16 <= window <= 2048
+                or type(windows) is not int or not 1 <= windows <= 512):
+            raise ValueError("invalid dense importance policy or calibration dimensions")
+        expected_samples = window * windows
     seen = set()
-    file_payload = source_payload = 0
+    file_payload = source_payload = calibrated = 0
     for d in report["decisions"]:
         if not isinstance(d, dict) or not isinstance(d.get("name"), str):
             raise ValueError("invalid dense layout decision record")
@@ -396,8 +428,11 @@ def inspect_dense_layout(path):
             raise ValueError("dense layout report disagrees with directory: " + name)
         role = C.dense_pilot_role(name, h[7])
         chosen = d.get("reason") == "calibrated"
+        scores = None
+        if layout == "importance":
+            scores = importance_scores(d, name, role, cols, src_type, h[7], expected_samples)
         if (chosen and (role is None or cols % 256 or src_type not in C.DENSE_PILOT_SOURCE
-                        or qt != C.dense_pilot_type(modes[mode], role) or d.get("coverage") != "covered"
+                        or qt != C.dense_pilot_type(layout, role, scores) or d.get("coverage") != "covered"
                         or type(d.get("samples")) is not int or d["samples"] <= 0)
                 or (not chosen and src_type != qt)):
             raise ValueError("dense layout decision crosses its declared scope: " + name)
@@ -407,6 +442,9 @@ def inspect_dense_layout(path):
         d["actual_packed_bytes"] = size
         file_payload += size
         source_payload += d["source_packed_bytes"]
+        calibrated += chosen
+    if layout == "importance" and not calibrated:
+        raise ValueError("missing calibrated tensors in dense importance report")
     if (report.get("output_payload_bytes") != file_payload or report.get("source_payload_bytes") != source_payload
             or report.get("tokenizer_bytes") != h[5]):
         raise ValueError("dense layout report totals do not agree with directory")
@@ -417,7 +455,11 @@ def inspect_dense_layout(path):
     report["actual_non_payload_bytes"] = extent - file_payload
     report["actual_header_and_padding_bytes"] = extent - file_payload - marker[4] - directory_bytes - h[5]
     report["actual_quant_scale_bytes"] = sum(d["scale_bytes"] for d in report["decisions"])
-    report["notes"] = "Source provenance is recorded, not reverified here; runtime speed and quality are unmeasured."
+    if layout == "importance":
+        report["notes"] = ("X-ray checks the stored directory and report consistency. Verifying provenance or recomputing "
+                           "reconstruction errors requires the source and calibration. Runtime speed and quality are unmeasured.")
+    else:
+        report["notes"] = "Source provenance is recorded, not reverified here; runtime speed and quality are unmeasured."
     return report
 
 

@@ -322,19 +322,55 @@ FORCE_INLINE ATTR void V(dot_rp4)(const uint8_t *p, int nb, const int8_t *xq, co
         for (int i = 0; i < 4; i++) res[i * NT + t] = hsum256(acc[i * NT + t]);
 }
 
+#if !defined(DPBUSD) && VKLLM_EXPERIMENT_RP4_Q4_NT1
+/* Keep the four accumulators, but consume each activation pair across
+   all four rows before advancing. A row needs only one packed weight
+   register instead of a live eight-vector nibble expansion. */
+FORCE_INLINE void V(dot_rp4_q4_nt1)(const uint8_t *p, int nb, const int8_t *xq,
+                                    const float *xd, float *res) {
+    const __m256i mask = _mm256_set1_epi8(15);
+    const __m256 bias = _mm256_set1_ps(8.0f);
+    __m256 acc[4];
+    for (int i = 0; i < 4; ++i) acc[i] = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b += 8, p += 64 + 4 * 128) {
+        const int8_t *y = xq + (size_t)b * QBLOCK;
+        __m256i sum[4];
+        for (int i = 0; i < 4; ++i) sum[i] = _mm256_setzero_si256();
+        for (int j = 0; j < 4; ++j) {
+            __m256i a = _mm256_loadu_si256((const __m256i *)(y + 64*j));
+            __m256i z = _mm256_loadu_si256((const __m256i *)(y + 64*j + 32));
+            for (int i = 0; i < 4; ++i) {
+                __m256i q = _mm256_loadu_si256((const __m256i *)(p + 64 + 128*i + 32*j));
+                __m256i lo = _mm256_maddubs_epi16(_mm256_and_si256(q, mask), a);
+                __m256i hi = _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(q,4), mask), z);
+                /* 8 * 2 * 15 * 128 <= INT16_MAX. Widen once, as in gsum_u. */
+                sum[i] = _mm256_add_epi16(sum[i], _mm256_add_epi16(lo, hi));
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            __m256 dw = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(p + 16*i)));
+            __m256 v = _mm256_cvtepi32_ps(_mm256_madd_epi16(sum[i], _mm256_set1_epi16(1)));
+            v = _mm256_fnmadd_ps(bias, _mm256_loadu_ps(xd + nb + b), v);
+            acc[i] = _mm256_fmadd_ps(_mm256_mul_ps(dw, _mm256_loadu_ps(xd + b)), v, acc[i]);
+        }
+    }
+    for (int i = 0; i < 4; ++i) res[i] = hsum256(acc[i]);
+}
+#endif
+
 /* Task 4.11.3d: baseline AVX2 only. Compute a two-output-row subtile of
    the original four-row cells, then make a second pass for the other two
    rows. Reduces live accumulators from 4*NT to 2*NT; reloads activations
    and may revisit the same scale cacheline, but reads each row's weight
    bytes only once. No change to Q4 layout, nibble unpack, sums or FMA order. */
-#if !defined(DPBUSD) && (VKLLM_EXPERIMENT_RP4_Q4_NT2 || VKLLM_EXPERIMENT_RP4_Q4_NT3)
+#if !defined(DPBUSD) && (VKLLM_EXPERIMENT_RP4_Q4_NT2 || VKLLM_EXPERIMENT_RP4_Q4_NT3 || VKLLM_EXPERIMENT_RP4_Q4_NT4)
 FORCE_INLINE void V(dot_rp4_q4_pair)(const uint8_t *p, int nb, const int8_t *xq,
                                     const float *xd, int cols, float *res,
                                     int r0, const int NT) {
     const size_t xr = XD_ROW(nb);
     const __m256 off = _mm256_set1_ps(8.0f);
     const __m256i m4 = _mm256_set1_epi8(0x0F);
-    __m256 acc[6];
+    __m256 acc[8];   /* at most two output rows times four prompt rows */
     for (int j = 0; j < 2 * NT; j++) acc[j] = _mm256_setzero_ps();
     for (int b = 0; b < nb; b += 8, p += 576) {
         for (int i = 0; i < 2; i++) {
@@ -377,6 +413,9 @@ KQ_PAIR(2)
 #endif
 #if VKLLM_EXPERIMENT_RP4_Q4_NT3
 KQ_PAIR(3)
+#endif
+#if VKLLM_EXPERIMENT_RP4_Q4_NT4
+KQ_PAIR(4)
 #endif
 #undef KQ_PAIR
 #undef KQ_NOINLINE
@@ -429,6 +468,12 @@ void V(kq_rp4_q4_prefill8)(const uint8_t *row, int nb, const int8_t *xq,
 
 /* the mode and the row count are constants inside each call: every case gets its own loop */
 static ATTR void V(kq_rp4)(const uint8_t *row, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res, int mode) {
+#if !defined(DPBUSD) && VKLLM_EXPERIMENT_RP4_Q4_NT1
+    if (mode == KQ_RPQ4 && nt == 1) {
+        V(dot_rp4_q4_nt1)(row, nb, xq, xd, res);
+        return;
+    }
+#endif
     /* Numeric compile-time selectors, independent and off when undefined/0. */
 #if !defined(DPBUSD) && VKLLM_EXPERIMENT_RP4_Q4_NT2
     if (mode == KQ_RPQ4 && nt == 2) {
@@ -441,6 +486,13 @@ static ATTR void V(kq_rp4)(const uint8_t *row, int nb, int nt, const int8_t *xq,
     if (mode == KQ_RPQ4 && nt == 3) {
         V(dot_rp4_q4_pair_nt3)(row, nb, xq, xd, cols, res, 0);
         V(dot_rp4_q4_pair_nt3)(row, nb, xq, xd, cols, res + 6, 2);
+        return;
+    }
+#endif
+#if !defined(DPBUSD) && VKLLM_EXPERIMENT_RP4_Q4_NT4
+    if (mode == KQ_RPQ4 && nt == 4) {
+        V(dot_rp4_q4_pair_nt4)(row, nb, xq, xd, cols, res, 0);
+        V(dot_rp4_q4_pair_nt4)(row, nb, xq, xd, cols, res + 8, 2);
         return;
     }
 #endif

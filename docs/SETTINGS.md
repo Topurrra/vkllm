@@ -1,5 +1,54 @@
 # vkllm settings reference
 
+## Per-model setup
+
+```powershell
+.\vkllm.exe --setup
+.\vkllm.exe --setup -m lightning.vklm --dry-run
+.\vkllm.exe --setup -m lightning.vklm
+.\vkllm.exe -m lightning.vklm
+.\vkllm.exe -m lightning.vklm --show-config
+```
+
+The menu lists up to 256 local `.vklm`, `.q4pc` and `.gguf` files in the current folder. The menu filters by suffix. Each route still checks the file and supported modes. A v5 FlashHead package needs [portrait animation](#portrait-animation) instead of a text profile. Enter a number, provide a path or cancel with 0. Scripts and harnesses can supply `-m FILE` directly. Setup exits after saving. Use `--dry-run` for an offline preview. It neither writes nor probes the GPU. Live setup can check a GPU for supported models. GGUF still needs `--raw -p "Hello"` for inference.
+
+The generated file sits beside the resolved model, for example `lightning.vklm.ini`. It records an identity check for the file, CPU, RAM and available display inventory. The check uses file metadata and the first 4 KiB. It detects likely changes and provides no authentication. A stale profile is skipped. Repeat setup to refresh it. Unrelated existing files are protected. Keep a separate copy before changing devices if you want both profiles.
+
+A matching profile replaces model defaults from the generic INI. General settings such as the system prompt, quiet mode, server queue and tool policy remain with the main configuration. The profile cannot redirect the model or specify tool commands. CLI settings take priority. Use `--config FILE` to bypass automatic profile lookup. Edit the assignment below a generated comment to pin a value. Setup preserves manual pins and refuses conflicting replacements. Use `--auto` for a fresh plan. Generated GPU selections require fresh admission.
+
+The setup plan depends on the model and hardware. It cannot predict a measured winner. For example, `--auto-profile battery` reduces unpinned CPU workers. The native v4 planner selects mapped weights, sequence capacity, workers and output budget from family limits, CPU count and available memory. It reports a workspace lower bound. Supported v1/v2 models use Smart Auto's candidate and device checks. The v3 dense pilot is restricted to manual CPU text. See [file routes](../SUPPORTED_MODELS.md#model-file-routes).
+
+Nemotron Lightning supports temperature, top-k, top-p, presence penalty and seed. DiffusionGemma uses a fixed sampler with a seed. Both default to CPU. Lightning supports opt-in [Vulkan output projection](NEMOTRON_LIGHTNING.md#optional-vulkan-output-layer).
+
+## Portrait animation
+
+Start with `vkllm --animate --help`. Place `--animate` first. Its dedicated parser bypasses the text INI, profiles, `--setup` and chat server. See [FlashHead Lite and Pro](FLASHHEAD.md) for conversion, input limits and API settings.
+
+Use `--animate --serve` (8091), `--transcribe --serve` (8092) or `--synthesize --serve` (8093) for the [native services](NATIVE_SERVICES.md). Each loads an explicit model and defaults to loopback. Set `VKLLM_FLASHHEAD_TOKEN` for video or `VKLLM_SPEECH_TOKEN` for each speech process before launch. Text API keys and generated INI settings do not apply. GigaAM requires a language pin of `ka`, `en` or `ru`. OmniVoice accepts `ka` and `--seed 0..2147483647` (default 87021), fixed for each request on the listener.
+
+| Option | Effect in animation mode |
+| --- | --- |
+| `-m FILE` | Native v5 package for pinned Lite (`FH01`) or Pro (`FH02`) |
+| `--auto` | Plan animation threads, host workspace and optional F32 operations using available device evidence. Separate from text profiles. |
+| `--ram-limit-mib N` | Cap model mapping plus counted live tensor storage. Excludes GPU, driver, process and media overhead. |
+| `--diagnostics` | Inspect the model and open the selected backend, then emit JSON without rendering. Provide no media paths. |
+| `--segments` | Publish sequential self-contained AVI clips beside the output prefix. |
+| `--portrait IMAGE --audio WAV --video NEW.avi` | JPEG or PNG and PCM16 speech to a new AVI with sound |
+| `--gpu auto` | Attempt eligible Vulkan projections with CPU fallback |
+| `--gpu 0` | CPU only |
+| `--gpu -1` or `--gpu-device N` | Require Vulkan for eligible projections. Other operations still use CPU. An explicit device conflicts with CPU only. |
+| `-t N`, `--seed N` | CPU workers and sampling seed. The seed defaults to 42 and accepts 0 through 2147483647. |
+| `--progress` or `--no-progress` | Show or hide stage progress and rough stage ETA. Enabled by default for native CLI. Pass `--progress` to forward service logs to the console. |
+| `--gpu-attention`, `--gpu-conv`, `--gpu-ffn` | Opt into individual Vulkan operations where supported. |
+| `--fast` | Request all three operations above. Default off. |
+| `--fp16` | Opt into eligible Vulkan half products on mixed-weight packages. The launcher's `--f16` selects storage only. |
+
+The separate HTTP launcher accepts `--persistent` for one warm model and a one-entry portrait cache. Its default 600-second deadline is shorter than the [owner's UHD 620 reference render](FLASHHEAD.md#owner-baseline-on-intel-uhd-620). See [worker lifetime and timeout guidance](FLASHHEAD.md#keeping-a-model-and-portrait-loaded). For `--supervise`, `--first-clip-timeout`, `fallback` and streaming see [local deployment](VIDEO_DEPLOYMENT.md).
+
+The settings below apply to the text and decision routes where supported.
+
+## General settings
+
 Every setting of `vkllm.ini` (copy of [`../vkllm-example.ini`](../vkllm-example.ini)), every command-line option and every environment variable.
 
 - vkllm reads `vkllm.ini` from the folder you start it in, or else from the folder the program is in. `--config FILE` uses another file.
@@ -71,11 +120,11 @@ The model has a small built-in "draft" layer that guesses the next word(s); the 
 
 ### SoloSpec (two-pass LoRA speculative decoding)
 
-A SoloSpec adapter drafts with the model's own weights plus a small LoRA applied on the fly, and the frozen model verifies the guessed block in one batched forward - whatever the adapter got wrong is undone, so the greedy output is exactly the model's own. Make the sidecar once with `--solospec-adapter` (`tools/convert.py`; the SoloSpec checkpoint is a PEFT adapter directory: `adapter_config.json` + `adapter_model.safetensors`, optionally `litetree/`).
+SoloSpec drafts tokens with LoRA deltas, verifies them with the base model and restores rejected state. Convert a compatible PEFT checkpoint with `tools/convert.py --solospec-adapter`. The [reader and recovery limits](SOLOSPEC_RECOVERY.md#shared-engine-and-model-specific-adapters) cover F16 projection pairs and checkpoint identity. A converted package alone does not establish module coverage or output parity.
 
 | setting | default | what it does |
 |---|---|---|
-| `solospec` | empty | The SoloSpec sidecar (`.solospec`) made for this model. Replaces MTP drafting while it is set. The draft pass runs on the CPU (the adapter deltas are applied to the dense attention / MLP projections there; GPU-uploaded layers draft weaker but stay exact, because the verify pass is adapter-free); `draft_tokens` is how many words it guesses ahead. A sidecar whose fingerprint does not match the model is refused at load. |
+| `solospec` | empty | Matching `.solospec` sidecar for an eligible CPU-owned target. `draft_tokens` bounds the proposal. Inkling, sparse or spilled KV, active DFlash, a GPU head or GPU decode disable this path. Native v4 families and LiteTree execution are unsupported. |
 
 ### DFlash draft and small draft models
 
@@ -178,7 +227,11 @@ For Qwen4-35B-A3B there is a ready one (`qwen4-35b-a3b-cvec-nht.gguf` from `ales
 | `--decide FILE` (`-` = stdin), `--decide-max-state N`, `--decide-debug` | JEV decision mode, see [FULL_GUIDE, Decision mode](FULL_GUIDE.md#decision-mode---decide-jev) |
 | `--auto`, `--auto-explain`, `--auto-write [FILE]`, `--dry-run` | Select a plan, show the memory breakdown, save settings, or preview without inference, downloads or configuration writes. Explicit settings stay constraints; an unknown fit is not guaranteed headroom. |
 | `--auto --forecast`, `--forecast-json` | Offline effective CPU/metadata scenario and conditional target-pass forecast. Optional `--forecast-bandwidth GB/S` is assumed decimal GB/s; `--forecast-catalog FILE` supplies an offline listing with `--pull`. |
-| `-m FILE.gguf --raw` | Direct local CPU text for the checked single-file Llama-3 GGUF v3 subset (Q4_0/Q8_0); no template execution, server, GPU, drafts, images or pull. Auto can plan CPU memory; GGUF traffic/speed is not estimated. See the [Wave 14 guide](FULL_GUIDE.md#wave-14-direct-gguf-and-architecture-assessments). |
+| `--doctor`, `--recommend [--use-case chat\|coding\|long] [--context N] FILE...` | Standalone first arguments for offline CPU diagnostics and memory ranking. No INI or device discovery. |
+| `--auto-draft auto\|coding\|prose` | One CPU Qwen text prompt or dry run. Requires greedy decoding and reasoning off. See [Phase B](PHASE_B.md) for explicit draft and pin handling. |
+| `VKLLM_EXPERT_DEMAND_MIB`, `VKLLM_CPU_EXPERT_POLICY=reuse` | Independent opt-in CPU MoE experiments. The first caps routed page hints at 1–16 MiB per layer dispatch. The second needs a positive `VKLLM_CPU_EXPERT_MIB` budget. See [limits and counters](PHASE_B.md). |
+| `-m FILE.gguf --raw` | Direct local CPU text for the checked single-file dense Llama-3 and Qwen3 GGUF v3 subsets (Q4_0/Q8_0 rearranged in RAM, Q4_K/Q6_K mapped in place). No template execution, server, GPU, drafts, images or pull. Auto can plan CPU memory. GGUF traffic and speed remain unknown. See the [Wave 14 guide](FULL_GUIDE.md#wave-14-direct-gguf-and-architecture-assessments). |
+| `--text-cpu -m FILE --interactive` | [Nemotron Lightning](NEMOTRON_LIGHTNING.md) only. Put `--text-cpu` first. Context covers all turns. `/reset` and `/exit` control the session. |
 | `--observe-json` | Diagnose declared structured CLI output as one whole value without enforcing a schema, changing generation, or changing the exit status. |
 | `--pull REPO[:FILE]`, `--pull-dir DIR`, `--pull-only`, `--pull-dry` | download a `.vklm` model from Hugging Face and use it |
 | `--serve [HOST:PORT]`, `--port N`, `--host ADDR` | local HTTP server (OpenAI, Anthropic, JEV); default `127.0.0.1:8080`, see [FULL_GUIDE, Local server](FULL_GUIDE.md#local-server---serve) |
@@ -188,7 +241,7 @@ For Qwen4-35B-A3B there is a ready one (`qwen4-35b-a3b-cvec-nht.gguf` from `ales
 | `--quest-verify-pages N [--quest-verify-recent N]` | default `0` (off). Fresh raw greedy CPU/F16 pilot for plain attention-only native text models. Sparse proposals only; exact full target. Middle pages 1–128, recent pages 1–16 (default 4). No competing drafter, legacy sparse attention or SSD. |
 | `--config FILE`, `--show-config`, `--image FILE`, `--raw` | other settings file, print settings, attach a picture, no chat template |
 
-`tools/requant.py BASE NEW --dense-pilot q4|q3|mixed --dense-imatrix FILE` writes a text-only experimental native v3 layout. It uses the matching dense artifact and copies protected weights. Load with manual CPU flags (`--gpu 0 --gpu-prefill-only off --draft-gpu-layers 0`), not Auto or pull. Disk state, external drafts and input skipping are unavailable in this pilot. See the [Wave 13 owner commands](FULL_GUIDE.md#wave-13-dense-importance-low-bit-weights-and-quest-verify).
+`tools/requant.py BASE NEW --dense-pilot q4|q3|mixed|importance --dense-imatrix FILE` writes a text-only experimental native v3 layout. It uses the matching dense artifact and copies protected weights. Load with manual CPU flags (`--gpu 0 --gpu-prefill-only off --draft-gpu-layers 0`), not Auto or pull. Disk state, external drafts and input skipping are unavailable in this pilot. See the [Wave 13 owner commands](FULL_GUIDE.md#wave-13-dense-importance-low-bit-weights-and-quest-verify). The [importance policy](QUANT_MIX.md) uses a 2× Q3 weighted error ceiling for the Q2A candidate.
 
 ## Environment variables
 
@@ -264,5 +317,9 @@ A step of the CPU thread pool ends when its tasks are done (it used to wait for 
 | variable | effect |
 |---|---|
 | `VKLLM_GPU_PHASES=1\|2\|3` | GPU time per phase / kernel. |
+| `VKLLM_GPU_TRAFFIC=1` | Cumulative queue/wait timings and recorded logical I/O bytes. See [scope](PHASE_A.md). |
+| `VKLLM_CPU_EXPERT_MIB`, `VKLLM_CPU_EXPERT_POLICY` | Optional CPU cache budget and `popular`, `adaptive` or `guarded` admission. Unset budget disables the cache. |
+| `VKLLM_DFLASH_RING=1` | Experimental CPU-only DFlash2 sliding layer storage, ordinary text positions only. Disables disk state when active. |
+| `VKLLM_MIMALLOC_DIR` | Build-time path to optional mimalloc source. Produces a separate scoring allocator executable. |
 | `VKLLM_GPU_DEBUG=1` | GPU debug output. |
 | `VKLLM_CHECK_CACHE=file` | Keep the CPU scores of `--gpu-check`, so repeated checks skip the CPU pass. |

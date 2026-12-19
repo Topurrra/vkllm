@@ -1,12 +1,26 @@
 # vkllm
 
-A small inference engine for language models on ordinary PCs: C11 plus a Vulkan GPU backend, one ~1 MB program (`bin\vkllm.exe`), no Python at run time, no llama.cpp / PyTorch / ONNX.
-It memory-maps a `.vklm` model file and runs on the CPU (AVX2 / AVX-VNNI, ARM64 NEON) and, with a Vulkan 1.2 driver, on the GPU too.
-MoE models fit a small GPU: the GPU runs the dense part of every layer and a hot-expert cache; the CPU runs the rest at the same time.
+vkllm is a native C11 inference engine for local text generation, image understanding on selected models, and JEV decisions. It also includes experimental [speech recognition and synthesis](docs/NATIVE_SERVICES.md) and [talking portrait video](#portrait-animation-experimental) from a still image and speech.
 
-Also: faster writing with the same answers (MTP, DFlash2 draft, SoloSpec LoRA draft, copy-ahead), smaller 3-bit / 2-bit / KF4 weights, control vectors, pictures, MCP tools, a local OpenAI / Anthropic server.
+The engine runs on CPU with optional Vulkan acceleration. Supported operations depend on the model and device. On compatible mixture-of-experts models, the GPU can hold dense layers and frequently used experts while the CPU handles other experts. The native runtime needs no CUDA, Python, PyTorch or ONNX Runtime. Conversion and the optional video HTTP wrapper use Python.
 
-## What's new in v1.8.0
+Text features include quantized weights, MTP, DFlash, SoloSpec, copy-ahead, control vectors, MCP tools and local OpenAI and Anthropic APIs. Check [model and feature support](SUPPORTED_MODELS.md) before choosing a file.
+
+## Set up a local model
+
+For supported text and decision models, run `vkllm --setup` in your models folder or `vkllm --setup -m model.vklm` to generate a profile for this computer. Run `vkllm -m model.vklm` to use its matching profile. See [profile settings](docs/SETTINGS.md#per-model-setup). Portrait animation uses the separate command below.
+
+## What's new in v1.9.0-rc.1
+
+This is a **release candidate**. [Read the release notes](docs/releases/v1.9.0-rc.1.md) before upgrading. Keep your existing configuration and a working binary available for rollback.
+
+- Use model-specific profiles, inspect Auto's memory estimates and forecast traffic before loading a model.
+- Run selected Llama 3 GGUF files directly on CPU. Experimental native packages also cover Nemotron Lightning and DiffusionGemma. Check the [support matrix](SUPPORTED_MODELS.md) for the exact limitations.
+- Serve portrait animation, transcription or Georgian speech synthesis from the same executable with independent listeners. [Native service setup and validation](docs/NATIVE_SERVICES.md) covers the experimental paths. Models and optional external tools are distributed separately.
+
+For Windows, Linux and macOS select the matching asset from [v1.9.0-rc.1](https://github.com/Topurrra/vkllm/releases/tag/v1.9.0-rc.1). Verify it against `SHA256SUMS.txt`. To stay on a stable release see [latest stable](https://github.com/Topurrra/vkllm/releases/latest).
+
+## Previous changes in v1.8.0
 
 - **CPU & kernel speedups:** 4-row AVX2 register-blocked matmuls (`dot_rows4` / `dot_asym4`), contiguous 4-row `repack` (`Q4`/`KF4`/`Q8`), single-pass AVX2-fused DeltaNet state update, 4-row `q2_dot4` for two-step word scoring (`head2` now active for `Q3`/`KF4`/`IQ4_NL`), and huge-page allocations (`alloc_huge`) with silent fallback.
 - **Speculation, guardrails & observability:** `dflash_adapt`, `mtp_adapt`, `loop_guard` (thinking-cycle breaker), `solospec` (CPU two-pass LoRA drafting + `convert.py --solospec-adapter`), and per-request `timings` in `--serve`.
@@ -25,13 +39,49 @@ Also: faster writing with the same answers (MTP, DFlash2 draft, SoloSpec LoRA dr
 | Gemma 4 (text) | E2B, E4B, 12B, 31B |
 | Inkling-2-Mini | 26B looped MoE (GGUF) |
 | JEV-9B | decision model, see [Decision Mode](#decision-mode---decide-jev) |
+| [SoulX-FlashHead Lite and Pro](docs/FLASHHEAD.md) | Portrait and speech to video with sound, experimental |
+| [Georgian FastConformer](docs/ASR.md) | Experimental native AS01 and AS02 utterance recognition with CPU and optional Vulkan projections |
+| [GigaAM Multilingual v2](docs/GIGAAM.md) | Experimental full-utterance transcription for explicit Georgian, English or Russian |
+| [OmniVoice Georgian](docs/OMNIVOICE.md) | Experimental text-to-speech with the default instructed voice and a 24 kHz WAV decoder |
+| [English and Russian Nemotron ASR](docs/SHERPA.md) | Optional Sherpa-ONNX 2.0.3 CPU library and pinned INT8 bundle |
 
 Sizes, RAM needs and which to pick: [docs/FULL_GUIDE.md](docs/FULL_GUIDE.md#which-model), [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md).
 
+Experimental paths include [Nemotron Lightning CPU chat](docs/NEMOTRON_LIGHTNING.md), [direct dense Qwen3 and Llama-3 GGUF](docs/PHASE_B.md#w23--gguf), [calibrated dense quantization](docs/QUANT_MIX.md) and a [local read-only agent host](docs/LOCAL_AGENT.md).
+
+Nemotron Lightning and DiffusionGemma use native version 4 `.vklm` files. Convert and run them with the standard `-m MODEL.vklm` flow. Lightning starts interactive chat by default. DiffusionGemma takes one user turn. See the [full guide](docs/FULL_GUIDE.md#nemotron-lightning-and-diffusiongemma).
+
+## Portrait animation (experimental)
+
+Use a current build with `--animate --help`. With the [three required checkpoints](docs/FLASHHEAD.md#convert-existing-weights) under `.\models`, run these commands from the checkout.
+
+```powershell
+python tools/convert.py --flashhead-dir .\models flashhead-lite.vklm
+.\vkllm.exe --animate -m flashhead-lite.vklm --portrait portrait.png --audio speech.wav --video reply.avi --gpu auto
+```
+
+Put `--animate` first. Use a centered PNG or JPEG, a PCM16 WAV up to 35 seconds and a new AVI filename. Version 5 supports Lite (`FH01`, LTX) and Pro (`FH02`, Wan). Select Pro during conversion with `--fh-variant pro`. Use `--gpu 0` for CPU only. `--auto --diagnostics` reports device and memory decisions without rendering.
+
+### Native video and speech services
+
+The same executable now hosts [binary HTTP endpoints](docs/NATIVE_SERVICES.md). Each command starts its own process. The chat server remains available with plain `--serve`.
+
+~~~powershell
+.\vkllm.exe --animate --serve -m flashhead-lite.vklm --host 127.0.0.1 --port 8091 --persistent --timeout 1800
+.\vkllm.exe --transcribe --serve -m ka-conversation.vklm --language ka --host 127.0.0.1 --port 8092
+.\vkllm.exe --transcribe --serve -m gigaam.vklm --language en --port 8092
+.\vkllm.exe --synthesize --serve -m omni-ka.vklm --port 8093
+~~~
+
+FlashHead serves AVI without Python. Supply FFmpeg for MP4. Keep the [Python wrapper](tools/flashhead_server.py) for comparison. Speech and native video HTTP are experimental and await owner parity and timing. Choose one recognizer per port. [Convert a local GigaAM or OmniVoice checkpoint](docs/NATIVE_SERVICES.md#native-gigaam-and-omnivoice) to `.vklm` once. Both run in the executable with CPU and optional Vulkan projections.
+
+The [local deployment guide](docs/VIDEO_DEPLOYMENT.md) covers synchronized clip streaming, original-audio fallback, supervision, licensing and versioned installation. Keep Lite out of commercial deployments pending clearance for its LTX decoder. Pro, streaming and device performance await owner validation.
+
+The video plays at 512 × 512 and 25 frames/s. One [Intel UHD 620 owner run](docs/FLASHHEAD.md#owner-baseline-on-intel-uhd-620) took 20 min 30 s to render 0.96 seconds. The current build adds stage progress, [optional Vulkan operations](docs/FLASHHEAD.md#progress-and-optional-acceleration) (`--fast`), separate `--fp16` arithmetic and a [persistent loopback server](docs/FLASHHEAD.md#keeping-a-model-and-portrait-loaded). Speed and quality with these options still need comparison.
+
 ## Quick start (Windows)
 
-1. **Program.** Use `bin\vkllm.exe` (x64) or `bin\vkllm-arm64.exe` (Snapdragon), or build it with `build.bat` (Visual Studio "Native Tools Command Prompt", or MinGW-w64 UCRT GCC).
-   Build natively on Windows: a Linux cross-build with `GCC 13-win32` runs the CPU layers about 2x slower.
+1. **Program.** Save `vkllm-windows-x64.exe` as `bin\vkllm.exe` or `vkllm-windows-arm64.exe` as `bin\vkllm-arm64.exe`. Create the folder if needed. You can also run `build.bat` with a Visual Studio Native Tools Command Prompt or MinGW-w64 UCRT GCC. For a local build use `.\vkllm.exe` in the examples.
 2. **Model, the quick way.** Download a ready-made model and run it with settings that suit this PC:
    ```
    bin\vkllm.exe --pull Topurrra/Qwen3.5-4B-VKLM --auto
@@ -87,8 +137,7 @@ The full table (q3 / iq2_mix experts, prompt speeds, quality) is in [docs/FULL_G
 
 ## Settings
 
-Copy `vkllm-example.ini` to `vkllm.ini`. Every setting also works as `--name value` (underscores as dashes); the command line wins. `vkllm --show-config` prints what is in effect.
-The ones most people change:
+For the classic text and decision routes, copy `vkllm-example.ini` to `vkllm.ini`. Use `--name value` with underscores changed to dashes to override a setting. `vkllm --show-config` prints effective values. The table gives classic defaults. Native v4 has a smaller option set, and [animation settings](docs/SETTINGS.md#portrait-animation) are separate.
 
 | setting | default | what it does |
 |---|---|---|
@@ -110,10 +159,10 @@ All settings, the command line and the environment variables: [docs/SETTINGS.md]
 
 ## Autopilot (`--auto`) and one-command download (`--pull`)
 
-`--auto` looks at the PC (CPU, RAM, GPU, VRAM, tensor cores) and the model file, and sets `gpu_layers`, `gpu_experts`, `gpu_expert_cache`, `preload`, `engram_cache`, `mtp` and `draft_model` to suit them.
+For supported text models, `--auto` uses hardware and model information to plan settings. Eligible options include `gpu_layers`, `gpu_experts`, `gpu_expert_cache`, `preload`, `engram_cache`, `mtp` and `draft_model`. Native v4 packages use a smaller family-specific plan. See [file routes](SUPPORTED_MODELS.md#model-file-routes).
 Explicit settings stay constraints. With a local model, `--auto --dry-run` shows a CPU planning scenario without probing the GPU, running inference, downloading, or writing configuration. Unknown costs are listed separately. `--auto-write [FILE]` saves the settings atomically.
 
-`--pull REPO[:FILE]` downloads a Hugging Face repo of `.vklm` models into `models/<repo-name>/` (with its `config.json`, skipping what is there) and then loads it like `-m`:
+Use `--pull REPO[:FILE]` for compatible text catalogs like the examples below. It downloads the selection into `models/<repo-name>/` and can load it like `-m`. Use the [FlashHead converter or launcher](docs/FLASHHEAD.md) for portrait animation.
 
 ```
 bin\vkllm.exe --pull Topurrra/Qwen3.5-4B-VKLM                      # download once, then chat
@@ -123,11 +172,11 @@ bin\vkllm.exe --pull Topurrra/Qwen4-35B-A3B-VKLM:Qwen4-35B-A3B-Heretic-Q3.vklm -
 
 It uses the Hugging Face CLI (`hf`) or `curl`; vkllm has no networking code of its own. Rules per GPU size, the RAM plan and more: [docs/FULL_GUIDE.md](docs/FULL_GUIDE.md#autopilot---auto-and-one-command-download---pull).
 
-Use `--auto --forecast -m MODEL` for a strictly offline CPU fit and target-pass forecast; `--forecast-json` emits `vkllm.forecast/v1`. It does not inspect the GPU, fetch models, or predict committed speed without matched observations. See [forecast and owner validation](docs/FULL_GUIDE.md#wave-8-forecast-and-owner-validation). For opt-in, matched timings from eligible real runs, set `--latency-history on`. See [Wave 9 owner comparisons](docs/FULL_GUIDE.md#wave-9-matched-owner-comparisons).
+Use `--auto --forecast -m MODEL` for a strictly offline CPU plan. Native target-pass estimates cover eligible dense Qwen3.5/3.6 and Qwen4 MoE. `--forecast-json` emits `vkllm.forecast/v1`. It does not inspect the GPU, fetch models, or predict committed speed without matched observations. See [forecast and owner validation](docs/FULL_GUIDE.md#wave-8-forecast-and-owner-validation). For opt-in, matched timings from eligible real runs, set `--latency-history on`. See [Wave 9 owner comparisons](docs/FULL_GUIDE.md#wave-9-matched-owner-comparisons).
 
 ## Local Server (`--serve`)
 
-`bin\vkllm.exe -m qwen3.5-4b.vklm --serve` starts an HTTP server on `127.0.0.1:8080` (`--serve 0.0.0.0:9000`, `--port N`, `--host ADDR`). It speaks the **OpenAI** and **Anthropic** APIs, and the JEV decision API.
+`bin\vkllm.exe -m qwen3.5-4b.vklm --serve` starts an HTTP server on `127.0.0.1:8080` (`--serve 0.0.0.0:9000`, `--port N`, `--host ADDR`). It speaks the **OpenAI** and **Anthropic** APIs for supported chat models. JEV models use the decision API. [Portrait animation](docs/FLASHHEAD.md#loopback-api) has its own service on port 8091.
 
 | endpoint | what |
 |---|---|
@@ -158,8 +207,12 @@ About 122 ms per short decision on the RTX 4060. Converting, input / output form
 
 ## Pre-converted models (Hugging Face)
 
-- **[Topurrra/Qwen3.5-4B-VKLM](https://huggingface.co/Topurrra/Qwen3.5-4B-VKLM)**: `Qwen3.5-4B-Heretic` Q4 (~3.1 GB, fits 100% in 4 GB+ VRAM) + optional DFlash draft.
-- **[Topurrra/Qwen4-35B-A3B-VKLM](https://huggingface.co/Topurrra/Qwen4-35B-A3B-VKLM)**: `Qwen4-35B-A3B-Heretic` in `Q4` (32.7 GB), calibrated `Q3` (28.7 GB) and `IQ2mix` (26.8 GB, fits 100% in 16 GB VRAM) + optional DFlash2 draft.
+For provenance, licensing and checksum guidance see [sharing model packages](docs/MODEL_DISTRIBUTION.md).
+
+- **[Topurrra/Qwen3.5-4B-VKLM](https://huggingface.co/Topurrra/Qwen3.5-4B-VKLM)** offers `Qwen3.5-4B-Heretic` Q4 (about 3.1 GB) and an optional DFlash draft.
+- **[Topurrra/Qwen4-35B-A3B-VKLM](https://huggingface.co/Topurrra/Qwen4-35B-A3B-VKLM)** offers `Qwen4-35B-A3B-Heretic` in `Q4` (32.7 GB), calibrated `Q3` (28.7 GB) and `IQ2mix` (26.8 GB) plus an optional DFlash2 draft.
+
+These are file sizes. Memory use also depends on placement, context, caches, workspaces, drafts and available device memory.
 
 By hand: `hf download Topurrra/Qwen3.5-4B-VKLM --local-dir models/qwen3.5-4b`, then `bin\vkllm.exe --model models/qwen3.5-4b/Qwen3.5-4B-Heretic-Q4.vklm`.
 
@@ -168,5 +221,6 @@ By hand: `hf download Topurrra/Qwen3.5-4B-VKLM --local-dir models/qwen3.5-4b`, t
 - [docs/FULL_GUIDE.md](docs/FULL_GUIDE.md): the long guide (which model, tools / MCP, control vectors and Heretic models, DFlash, GPU, key/value cache, Llama-style and Gemma 4 models, Inkling-2-Mini, testing, file list).
 - [docs/SETTINGS.md](docs/SETTINGS.md): every setting, command-line option and environment variable.
 - [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md): model support matrix.
+- [Shared architecture and special cases](docs/UNIVERSAL_ARCHITECTURE.md) lists reusable engine features, current limits and proposed changes.
 - Tests: `tests/run_tests.sh` (Linux / WSL: needs torch + transformers), `python tests/test_asym.py`, `python tests/test_dflash_gpu.py EXE MODEL DRAFT`.
-- The GPU code was written and tested on an NVIDIA RTX 4060; other Vulkan 1.2 GPUs (AMD, Intel, Adreno) should work but are less tested. If the GPU output looks wrong, use `gpu_layers = 0`.
+- Earlier GPU text measurements used an NVIDIA RTX 4060. Vulkan support varies by operation, driver and device. For a CPU comparison use `gpu_layers = 0` for text or `--gpu 0` with `--animate`.

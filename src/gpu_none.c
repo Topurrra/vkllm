@@ -12,7 +12,53 @@ int gpu_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out,
         "missing or invalid GPU identity for requested raw index" : "unsupported: built without a GPU backend");
     return rc;
 }
+int gpu_nl_head_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn) {
+    return gpu_open_checked(raw_index, expected, out, err, errn);
+}
+int gpu_nl_head_setup(Gpu *g, int rows, int cols, gpu_nl_head_rows_fn fill, void *ud, char *err, int errn) {
+    (void)g; (void)rows; (void)cols; (void)fill; (void)ud;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
+    return GPU_PROBE_UNSUPPORTED;
+}
+int gpu_nl_head_run(Gpu *g, const float *x, float *logits, char *err, int errn) {
+    (void)g; (void)x; (void)logits;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
+    return GPU_PROBE_UNSUPPORTED;
+}
 const char *gpu_name(const Gpu *g) { (void)g; return "none"; }
+int gpu_ops_open_checked(int raw_index,const GpuCatalogDevice *expected,Gpu **out,unsigned flags,char *err,int errn) {
+    (void)flags; return gpu_nl_head_open_checked(raw_index,expected,out,err,errn);
+}
+unsigned gpu_ops_enabled(const Gpu *g) { (void)g; return 0; }
+int gpu_conv3d(Gpu *g,float *dst,const float *src,const void *weight,int weight_half,const float *bias,
+               const Conv3D *shape,GpuOpCancel cancel,void *cancel_ctx,char *err,int errn) {
+    (void)g;(void)dst;(void)src;(void)weight;(void)weight_half;(void)bias;(void)shape;
+    (void)cancel;(void)cancel_ctx;(void)err;(void)errn;return 1;
+}
+int gpu_attention_project(Gpu *g,float *dst,const float *q,const float *k,const float *v,
+                          int groups,int queries,int keys,int heads,int dim,const void *weight,int weight_half,
+                          const float *bias,GpuOpCancel cancel,void *cancel_ctx,char *err,int errn) {
+    (void)g;(void)dst;(void)q;(void)k;(void)v;(void)groups;(void)queries;(void)keys;(void)heads;(void)dim;
+    (void)weight;(void)weight_half;(void)bias;(void)cancel;(void)cancel_ctx;(void)err;(void)errn;return 1;
+}
+int gpu_gelu_ffn(Gpu *g,const float *x,float *y,int rows,int width,int hidden,
+                 const void *up,int up_half,const float *ub,const void *down,int down_half,const float *db,
+                 GpuOpCancel cancel,void *cancel_ctx,char *err,int errn) {
+    (void)g;(void)x;(void)y;(void)rows;(void)width;(void)hidden;(void)up;(void)up_half;(void)ub;
+    (void)down;(void)down_half;(void)db;(void)cancel;(void)cancel_ctx;(void)err;(void)errn;return 1;
+}
+int gpu_project(Gpu *g,const void *w,int half,int immutable,const float *x,float *y,
+                int rows,int in,int out,int packed,GpuOpCancel cancel,void *ctx,char *err,int errn) {
+    (void)half;(void)immutable;(void)packed;(void)cancel;(void)ctx;
+    (void)g;(void)w;(void)x;(void)y;(void)rows;(void)in;(void)out;(void)err;(void)errn;return 1;
+}
+int gpu_fh_gemm(Gpu *g, const void *w, int half, int immutable, const float *x, float *y,
+                int rows, int in, int out, char *err, int errn) {
+    (void)g; (void)w; (void)half; (void)immutable; (void)x; (void)y; (void)rows; (void)in; (void)out;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "built without Vulkan");
+    return GPU_PROBE_UNSUPPORTED;
+}
+int gpu_expert_slots(const Gpu *g) { (void)g; return 0; }
 int gpu_plan(Gpu *g, Model *m, int want, int want_experts, int want_cache_mb) { (void)g; (void)m; (void)want; (void)want_experts; (void)want_cache_mb; return 0; }
 void gpu_stats(Gpu *g, double *wait_ms, double *cpu_ms, long *syncs, double *cache_hit_pct, long *promotions) { (void)g; *wait_ms = *cpu_ms = *cache_hit_pct = 0; *syncs = *promotions = 0; }
 void gpu_moe_stats(Gpu *g, long *xp_layers, long *streamed, long *gpu_uses, long *cpu_uses, long *refilled, int *kv_cap) { (void)g; *xp_layers = *streamed = *gpu_uses = *cpu_uses = *refilled = 0; *kv_cap = 0; }

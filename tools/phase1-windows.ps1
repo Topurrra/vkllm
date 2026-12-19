@@ -7,10 +7,10 @@ param(
     [string]$Model35, [string]$BuildDir, [string]$BuildRevision = 'unspecified',
     [string]$OutputDir = [Environment]::GetFolderPath('DesktopDirectory'),
     [switch]$Quick, [switch]$Include35B, [switch]$SkipServer, [switch]$CpuOnly, [switch]$ServerOnly, [switch]$Trace35B,
-    [ValidateRange(60,7200)][int]$TimeoutSeconds = 600
+    [switch]$TraceLayers35B, [ValidateRange(60,7200)][int]$TimeoutSeconds = 600
 )
 $ErrorActionPreference = 'Stop'
-if ($Trace35B -and ($Machine -ne 'PC' -or !$Model35 -or $ServerOnly -or $CpuOnly -or $Quick -or $Include35B)) { throw 'Trace35B requires the PC preset, Model35 and both binaries. Run separately.' }
+if (($Trace35B -or $TraceLayers35B) -and ($Machine -ne 'PC' -or !$Model35 -or $ServerOnly -or $CpuOnly -or $Quick -or $Include35B -or ($Trace35B -and $TraceLayers35B))) { throw 'Choose one 35B trace with the PC preset, Model35 and both binaries. Run separately.' }
 if ($ServerOnly -and ($SkipServer -or $Include35B)) { throw 'ServerOnly requires the 4B server and excludes Include35B.' }
 $turns = @('A','B','A-again','A-new-question')
 $repo = Split-Path -Parent $PSScriptRoot
@@ -23,6 +23,7 @@ $id = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N
 $report = Join-Path $OutputDir "vkllm-phase1-$Machine-$id.txt"
 $scratch = Join-Path ([IO.Path]::GetTempPath()) "vkllm-$id"
 $ini = Join-Path $scratch 'empty.ini'
+$reference = Join-Path $scratch 'router-reference.bin'
 $cpu = Join-Path $BuildDir 'vkllm-cpu.exe'
 $vk = Join-Path $BuildDir 'vkllm-vulkan.exe'
 $notes = [Collections.Generic.List[string]]::new()
@@ -46,7 +47,7 @@ function Get-TextHash([string]$Value) {
     try { return [BitConverter]::ToString($h.ComputeHash($utf8.GetBytes($Value))).Replace('-','') }
     finally { $h.Dispose() }
 }
-function Start-Engine([string]$File,[string[]]$Options,[string]$Key='', [string]$TraceMode='') {
+function Start-Engine([string]$File,[string[]]$Options,[string]$Key='', [string]$TraceMode='', [string]$LayerMode='', [bool]$NoCoop=$false) {
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $File
     $psi.WorkingDirectory = $scratch
@@ -67,6 +68,12 @@ function Start-Engine([string]$File,[string[]]$Options,[string]$Key='', [string]
     $psi.EnvironmentVariables['LOCALAPPDATA'] = $scratch
     if ($Key) { $psi.EnvironmentVariables['VKLLM_API_KEY'] = $Key }
     if ($TraceMode) { $psi.EnvironmentVariables['VKLLM_GREEDY_TRACE'] = $TraceMode }
+    if ($LayerMode) {
+        $psi.EnvironmentVariables['VKLLM_MOE_TRACE'] = $LayerMode
+        $psi.EnvironmentVariables['VKLLM_MOE_REFERENCE'] = $reference
+        if ($NoCoop) { $psi.EnvironmentVariables['VKLLM_COOP'] = '0' }
+        Write-Record "MoE trace=$LayerMode disable_coop=$NoCoop"
+    }
     if ($Options -contains '--memory-report') { $psi.EnvironmentVariables['VKLLM_GPU_TRAFFIC'] = '1' }
     Write-Record ('Command: "' + $File + '" ' + $psi.Arguments)
     $p = [Diagnostics.Process]::Start($psi)
@@ -97,9 +104,9 @@ function Close-Engine($Run) {
         return [pscustomobject]@{ Code=$p.ExitCode; Output=$outText; Log=$errText }
     } finally { $p.Dispose() }
 }
-function Invoke-Engine([string]$Label,[string]$File,[string[]]$Options,[string]$TraceMode='') {
+function Invoke-Engine([string]$Label,[string]$File,[string[]]$Options,[string]$TraceMode='', [string]$LayerMode='', [bool]$NoCoop=$false) {
     Write-ProgressLine $Label
-    $run = Start-Engine $File $Options '' $TraceMode
+    $run = Start-Engine $File $Options '' $TraceMode $LayerMode $NoCoop
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $next = 20
     $expired = $false
@@ -204,7 +211,8 @@ function Invoke-GreedyComparison {
     $path = (Get-Item -LiteralPath $Model35).FullName
     Write-ProgressLine '35B diagnostic only. Hashing the model before collecting token IDs and scores.'
     Write-Record "Model SHA256 $((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash) $path"
-    $base = @('--memory-report') + @(Get-ModelOptions $path) + @('-n','64','-p',$promptText)
+    $limit = if ($TraceLayers35B) { '38' } else { '64' }
+    $base = @('--memory-report') + @(Get-ModelOptions $path) + @('-n',$limit,'-p',$promptText)
     $fixed = @('-t','24','-b','512','--kv-type','f16','--preload','on','--engram-cache','on',
         '--repack','off','--presence-penalty','1.5','--gpu-prefill-only','off','--gpu-experts','0')
     $hostHead = @('--gpu-head','0','--gpu-sample','0')
@@ -222,12 +230,42 @@ function Invoke-GreedyComparison {
         'gpu-pick' = $fixed + $cache + @('--gpu-head','1','--gpu-sample','0')
         'native' = $fixed + $head
     }
+    if ($TraceLayers35B) {
+        $layers = $routes['layers']
+        $grouped = $routes['grouped']
+        $routes = [ordered]@{
+            'cpu' = $routes['cpu']
+            'layers' = $layers
+            'layers-no-coop' = $layers
+            'layers-fixed' = $layers
+            'layers-fixed-no-coop' = $layers
+            'grouped' = $grouped
+            'grouped-no-coop' = $grouped
+        }
+    }
     $rows = @{}
     $previous = $null
     foreach ($name in $routes.Keys) {
         $file = if ($name -eq 'original-cpu') { $cpu } else { $vk }
         $mode = if ($name -in @('original-auto','gpu-pick','native')) { 'ids' } else { 'scores' }
-        $run = Invoke-Engine "35B $name trace=$mode" $file ($base + $routes[$name]) $mode
+        $layerMode = ''
+        if ($TraceLayers35B) {
+            $layerMode = if ($name -eq 'cpu') { 'record' } elseif ($name -like '*fixed*') { 'fixed' } else { 'compare' }
+        }
+        $noCoop = $name.EndsWith('-no-coop')
+        $run = Invoke-Engine "35B $name trace=$mode" $file ($base + $routes[$name]) $mode $layerMode $noCoop
+        if ($TraceLayers35B) {
+            if ($run.Log -notmatch 'MOE_TRACE end=ok calls=[1-9]') { throw "Missing layer evidence for $name" }
+            $coop = $run.Log -match 'coop-matrix on'
+            if ($noCoop -and $coop) { throw "Unexpected cooperative matrix path for $name" }
+            if ($name -ne 'cpu') {
+                $diff = [regex]::Matches($run.Log,'MOE_DIFF [^\r\n]+')
+                if (!$diff.Count) { throw "Missing paired layers for $name" }
+                $first = Get-Field $run.Log '(MOE_ROUTE [^\r\n]*missing=[1-9]\d*)'
+                Add-Observation "$name coop_banner=$coop layer_batches=$($diff.Count) first_changed_set=$first"
+                Write-Record "$name first boundary $($diff[0].Value)"
+            }
+        }
         $seq = [regex]::Matches($run.Log,'GREEDY_TRACE step=(\d+) id=(\d+)[^\r\n]*')
         if (!$seq.Count) { throw "No greedy trace for $name. Check the build and effective settings." }
         for ($j=0; $j -lt $seq.Count; $j++) {
@@ -235,8 +273,10 @@ function Invoke-GreedyComparison {
         }
         $rows[$name] = $seq
         Add-Observation "$name rows=$($seq.Count) stdout_SHA256=$(Get-TextHash $run.Output)"
-        foreach ($ref in @('original-cpu',$previous,'original-auto') | Select-Object -Unique) {
+        $refs = if ($TraceLayers35B) { @('cpu',$previous,'layers','layers-no-coop') } else { @('original-cpu',$previous,'original-auto') }
+        foreach ($ref in $refs | Select-Object -Unique) {
             if (!$ref -or $ref -eq $name -or !$rows.ContainsKey($ref)) { continue }
+            if ($TraceLayers35B -and ($name -like '*fixed*' -or $ref -like '*fixed*') -and $ref -ne 'cpu') { continue }
             $other = $rows[$ref]
             $n = [math]::Min($seq.Count,$other.Count)
             $j = 0
@@ -386,7 +426,7 @@ try {
         if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing production executable $file" }
         Write-Record "Executable SHA256 $((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash) $file"
     }
-    if ($Trace35B) {
+    if ($Trace35B -or $TraceLayers35B) {
         Invoke-GreedyComparison
         $finished=$true
         return
@@ -421,6 +461,7 @@ try {
     Add-Observation ("STOPPED: " + $_.Exception.Message + ' at script line ' + $_.InvocationInfo.ScriptLineNumber)
     throw
 } finally {
+    if ($TraceLayers35B -and (Test-Path -LiteralPath $reference -PathType Leaf)) { Remove-Item -LiteralPath $reference -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $ini -PathType Leaf) { Remove-Item -LiteralPath $ini -ErrorAction SilentlyContinue }
     try { [IO.Directory]::Delete($scratch,$false) } catch { Write-Record "Private working directory retained: $scratch" }
     Write-Record '===== SUMMARY ====='

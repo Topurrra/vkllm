@@ -20,7 +20,24 @@ Coordinate through [the shared policy](../AGENTS.md#working-across-machines). Th
 
 ### Phase 1.7 priority — isolate the 35B greedy split
 
-The [December measurements](PHASE_1_VALIDATION.md#december-2026-windows-results) establish stable but different outputs on two routes. First reproduce the original hashes and find the first unequal token on a common prefix. Compare native device selection with full score readback, then hold input policy fixed across layer placement, expert caching, grouped prompt processing and output projection. Inspect token margins, seen flags, actual placement and finite scores. If the split starts inside the body, compare router choices and layer activations on the last identical prefix before changing kernels. If the split starts at selection, check penalty, masking and ties on the same scores. Keep the numerical and quality gates open pending reference evidence.
+The [ten-route PC trace](PHASE_1_VALIDATION.md#35b-layer-investigation) reproduced the split at step 37 upstream of output selection. Compare cooperative matrices on/off, residuals and router inputs before the experts, then repeat with CPU expert IDs and weights held fixed. Stop comparisons at the first changed input. Reproduce the earliest suspect operation on identical tensors against a higher-precision reference before changing kernels or tolerances. The quantized CPU path is a comparison baseline, not ground truth. Preserve the 4B control.
+
+### Phase 2 — hybrid inference and JetBrains Strata
+
+[JetBrains' report](https://blog.jetbrains.com/junie/2026/12/qwen4-35b-junie-local/) and [Strata fork](https://github.com/JetBrains-Hardware/Strata) are design references. The 201 and 297 tok/s coding averages used a 4090 capped at 12 and 16 GB. The actual 12 GB 4070 SUPER peaked at 167 tok/s. The 500K run is separate. These CUDA, mixed-Q3 and DFlash2 results cannot forecast our 8 GB 4060 Q4 greedy workload. Equal scores on 57/100 private tasks do not guarantee equal accuracy. Check each upstream file and dependency license before reuse.
+
+| Order | Experiment and existing code to reuse | Evidence required before adoption |
+|---|---|---|
+| 2.1 | Profile the Vulkan expert pool using existing hit, wait, promotion and per-layer counters. Measure CPU misses and overlap separately for prefill and decode. | Replay matched coding, chat and topic shifts. Report cold/warm latency, throughput, transfer bytes, hit rate and resident bytes. Establish where time goes before tuning. |
+| 2.2 | Evaluate GPU DFlash2 with indexed access to the target head, prompt-derived draft vocabulary and only active selector rows resident. | Compare committed tokens per second, accepted tokens per step, verification cost, lost expert slots and peak memory. Keep the full target verifier. Check draft compatibility per checkpoint. |
+| 2.3 | Tune prefill warming, admission, promotion and asynchronous expert transfers against recorded routes. Preserve direct or OS-cached Engram reads. | The JetBrains backup pool addresses evictions that require a copy back. Our mapped weights are normally recoverable. Only stage a bounded backup if measured eviction stalls require it. |
+| 2.4 | Evaluate mixed precision per tensor role. Compress routed weights first, protect routers, recurrent paths, attention, shared experts and the output projection. Independently vary activation precision. | Compare held-out logits, router choices, coding accuracy, throughput and model size. Never infer quality from average bits alone. |
+| 2.5 | For block-sparse models, predict and prefetch KV blocks one layer early. Keep exact selection and fetch missed blocks on demand. | Compare selected blocks and output against synchronous execution, measure wasted bandwidth and long-context tail latency. |
+| 2.6 | Evaluate [adaptive prefix caching](#phase-2--adaptive-prefix-caching). | Require matched queue settings and a repeatable end-to-end benefit. |
+| 2.7 | Reassign idle prefill workspace to KV or expert cache during decode where lifetimes permit. This was demonstrated on Inkling upstream. | Account for in-flight work, rollback, next-turn prefill and replacement peaks. Preserve separate shared and discrete memory accounting. |
+| 2.8 | Feed validated choices into Smart Auto by backend, model metadata, budget and workload. | Preserve manual settings and conservative fallback. Require cross-device measurements before changing defaults. |
+
+After Phase 1, profiling and offline quantization research can proceed independently. Use the same budget ledger for draft, experts, KV and scratch. Evaluate each change separately before combining it with Auto.
 
 ### Phase 2 — adaptive prefix caching
 

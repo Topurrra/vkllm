@@ -3008,6 +3008,12 @@ static void mlp_hybrid(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
     copy_out(g, s[S_X], g->io_x_off, sizeof(float) * (size_t)T * D);
     copy_out(g, s[S_TOPI], g->io_topi_off, sizeof(int) * (size_t)T * K);
     copy_out(g, s[S_TOPW], g->io_topw_off, sizeof(float) * (size_t)T * K);
+    /* run_pre has consumed the input region. Borrow it until the existing
+       hybrid wait, before run_body writes the final residual back there. */
+    if (m->moe_trace) {
+        barrier(g);
+        copy_out(g, s[S_H], 0, sizeof(float)*(size_t)T*m->W);
+    }
     int pre = !m->snap_n && T > 8;   /* a prompt chunk (not a decoding step or a check of drafted tokens) */
     int xp = pre && g->xp_on && g->pool_n && G->cacheable && T >= g->xp_T;
     if (xp && g->xp_ahead) {   /* as wait_gpu, with the guessed experts laid out while the GPU runs */
@@ -3039,6 +3045,8 @@ static void mlp_hybrid(Gpu *g, Model *m, Layer *L, GLayer *G, int T) {
     memcpy(m->X, g->io.map + g->io_x_off, sizeof(float) * (size_t)T * D);
     memcpy(m->topi, g->io.map + g->io_topi_off, sizeof(int) * (size_t)T * K);
     memcpy(m->topw, g->io.map + g->io_topw_off, sizeof(float) * (size_t)T * K);
+    if (m->moe_trace)
+        moe_trace_rows(m,layer,T,(const float *)g->io.map,!g->pool_n && !xp);
     if (pre && g->pc && G->cacheable && g->pool_n) for (int i = 0; i < NA; i++) g->pc[layer * E + m->topi[i]]++;
     if (g->ec_prof >= 3 && G->cacheable) {   /* VKLLM_EC_PROF=3: the router's choices, one line per layer step, to ec_trace.txt */
         static FILE *tf; if (!tf) tf = fopen("ec_trace.txt", "w");

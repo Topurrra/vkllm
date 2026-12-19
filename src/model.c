@@ -3076,6 +3076,123 @@ static int mm_uses_quantized_input(int type) {
     }
 }
 #endif
+/* Private, same-build comparison stream. Kept out of the service and normal
+   forwards. Capture at the router boundary, before any expert reordering. */
+typedef struct MoeTrace {
+    FILE *f;
+    int record, fixed, failed, stopped, calls;
+    size_t bytes;
+    float *ref;
+} MoeTrace;
+
+int moe_trace_begin(Model *m, const char *mode, const char *path) {
+    int record=!strcmp(mode,"record"), fixed=!strcmp(mode,"fixed");
+    if (!path || !*path || (!record && !fixed && strcmp(mode,"compare")) ||
+        m->moe_trace || m->c[C_EXPERTS]<=0 || m->c[C_TOPK]<1 || m->c[C_TOPK]>64 ||
+        m->W<=0 || m->W>65536 || m->c[C_HIDDEN]<1 || m->c[C_HIDDEN]>m->W ||
+        m->loopres || m->ink || (record && m->gpu) || (!record && !m->gpu)) return -1;
+    for (int l=0;l<m->c[C_LAYERS];l++)
+        if (m->layers[l].moe && m->layers[l].gpu_experts) return -1;
+    MoeTrace *p=calloc(1,sizeof *p);
+    if (!p) return -1;
+    p->record=record; p->fixed=fixed;
+    p->ref=malloc((size_t)m->W*sizeof(float));
+    if (!p->ref || !(p->f=fopen_utf8(path,record?"wbx":"rb"))) {
+        free(p->ref); free(p); return -1;
+    }
+    m->moe_trace=p;
+    fprintf(stderr,"MOE_TRACE mode=%s boundary=post-attention-before-experts\n",mode);
+    return 0;
+}
+int moe_trace_end(Model *m) {
+    MoeTrace *p=m->moe_trace;
+    int bad=fclose(p->f)!=0 || p->failed || !p->calls;
+    fprintf(stderr,"MOE_TRACE end=%s calls=%d bytes=%zu prefix_ended=%d\n",
+            bad?"failed":"ok",p->calls,p->bytes,p->stopped);
+    m->moe_trace=NULL;
+    free(p->ref); free(p);
+    return bad ? -1 : 0;
+}
+static int trace_block(MoeTrace *p, const void *src, void *dst, size_t bytes) {
+    if (bytes>256u*1024*1024-p->bytes) return -1;
+    p->bytes+=bytes;
+    if (p->record) return fwrite(src,1,bytes,p->f)==bytes ? 0 : -1;
+    return fread(dst,1,bytes,p->f)==bytes ? 0 : -1;
+}
+typedef struct { double err, ref, peak; } TraceError;
+static int trace_vector(MoeTrace *p,const float *x,int n,TraceError *e) {
+    if (trace_block(p,x,p->ref,(size_t)n*sizeof(float))) return -1;
+    for (int i=0;i<n;i++) {
+        if (!isfinite(x[i])) return -1;
+        if (p->record) continue;
+        double y=p->ref[i], d=x[i]-y;
+        if (!isfinite(y)) return -1;
+        e->err+=d*d; e->ref+=y*y;
+        if (fabs(d)>e->peak) e->peak=fabs(d);
+    }
+    return 0;
+}
+static void trace_pairs(const char *name,const int *ids,const float *w,int k) {
+    fprintf(stderr," %s=",name);
+    for (int j=0;j<k;j++) fprintf(stderr,"%s%d:%.8g",j?",":"",ids[j],w[j]);
+}
+void moe_trace_rows(Model *m,int layer,int rows,const float *residual,int allow_fixed) {
+    MoeTrace *p=m->moe_trace;
+    if (p->failed || p->stopped) return;
+    const int k=m->c[C_TOPK], d=m->c[C_HIDDEN], e=m->c[C_EXPERTS];
+    int hdr[]={0x4d4f4501,m->slot0,layer,rows,m->W,d,e,k}, refhdr[8], tokens[128];
+    if (rows<1 || rows>128 || layer<0 || (p->fixed && !allow_fixed) ||
+        trace_block(p,hdr,refhdr,sizeof hdr) || (!p->record && memcmp(hdr,refhdr,sizeof hdr)) ||
+        trace_block(p,m->hist+m->slot0,tokens,(size_t)rows*sizeof(int))) goto bad;
+    if (!p->record && memcmp(tokens,m->hist+m->slot0,(size_t)rows*sizeof(int))) {
+        fprintf(stderr,"MOE_TRACE prefix_stop=%d reason=input-changed\n",m->slot0);
+        p->stopped=1;
+        return;
+    }
+    TraceError h={0}, x={0};
+    int changed=0, reordered=0;
+    double max_delta=0;
+    for (int t=0;t<rows;t++) {
+        int ids[64], *actual=m->topi+t*k;
+        float weights[64], *aw=m->topw+t*k;
+        if (trace_vector(p,residual+(size_t)t*m->W,m->W,&h) ||
+            trace_vector(p,m->X+(size_t)t*d,d,&x) ||
+            trace_block(p,actual,ids,k*sizeof(int)) ||
+            trace_block(p,aw,weights,k*sizeof(float))) goto bad;
+        if (p->record) continue;
+        int missing=0;
+        for (int i=0;i<k;i++) {
+            if (ids[i]<0 || ids[i]>=e || !isfinite(weights[i]) || weights[i]<0 ||
+                actual[i]<0 || actual[i]>=e || !isfinite(aw[i])) goto bad;
+            for (int j=0;j<i;j++) if (ids[j]==ids[i] || actual[j]==actual[i]) goto bad;
+            int j=0;
+            while (j<k && ids[i]!=actual[j]) j++;
+            if (j==k) missing++;
+            else max_delta=fmax(max_delta,fabs((double)weights[i]-aw[j]));
+        }
+        if ((missing && !changed) || t==rows-1) {
+            fprintf(stderr,"MOE_ROUTE layer=%d slot=%d missing=%d",layer,m->slot0+t,missing);
+            trace_pairs("cpu",ids,weights,k);
+            trace_pairs("observed",actual,aw,k);
+            fputc('\n',stderr);
+        }
+        if (missing) changed++;
+        else if (memcmp(actual,ids,k*sizeof(int))) reordered++;
+        if (p->fixed) {
+            memcpy(actual,ids,k*sizeof(int)); memcpy(aw,weights,k*sizeof(float));
+        }
+    }
+    p->calls++;
+    if (!p->record)
+        fprintf(stderr,"MOE_DIFF start=%d rows=%d layer=%d h_rel=%.8g h_max=%.8g x_rel=%.8g x_max=%.8g set_changes=%d order_only=%d matched_weight_max=%.8g fixed=%d\n",
+                m->slot0,rows,layer,sqrt(h.err/fmax(h.ref,1e-30)),h.peak,
+                sqrt(x.err/fmax(x.ref,1e-30)),x.peak,changed,reordered,max_delta,p->fixed);
+    return;
+bad:
+    fprintf(stderr,"MOE_TRACE invalid reference, unsupported placement, data or I/O failure at slot=%d layer=%d\n",m->slot0,layer);
+    p->failed=1;
+}
+
 static void moe(Model *m, Layer *L, int T) {
     int D = m->c[C_HIDDEN], E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER];
     int IM = MI > SI ? MI : SI, nb = D / QBLOCK;
@@ -3110,6 +3227,7 @@ static void moe(Model *m, Layer *L, int T) {
         if (m->c[C_NORM_TOPK]) { float s = sig ? 1e-20f : 0; for (int k = 0; k < K; k++) s += tw[k]; for (int k = 0; k < K; k++) tw[k] /= s; }
         for (int k = 0; k < K; k++) tw[k] *= scale;
     }
+    if (m->moe_trace) moe_trace_rows(m,expert_layer_id(m,L),T,m->H,0);
     if (profile) {
         ProjectionCoverage *c = local_target(m,L);
         if (c && c->experts) {

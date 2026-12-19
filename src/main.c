@@ -3056,7 +3056,16 @@ static int generate_core(Model *m, const Settings *s, Toks *prompt, Images *im, 
             else { memset(&cli_sustain,0,sizeof cli_sustain); pilot=&cli_sustain; }
             if (pilot) sustain_inputs(pilot,m,s,prompt,im,thinking,cs,spec);
         }
-        rc = generate_scoped(m, s, prompt, im, logits, thinking, st, cs, &d, seen, vl, pf,pilot);
+        const char *moe_diag = !g_hook ? getenv("VKLLM_MOE_TRACE") : NULL;
+        if (moe_diag && *moe_diag && (spec || cs || thinking || im->n || prompt->has_mm ||
+            s->fast_scores || s->temperature!=0 || s->copy_index || s->quest_pages || model_pos(m) ||
+            moe_trace_begin(m,moe_diag,getenv("VKLLM_MOE_REFERENCE")))) {
+            fputs("MoE trace requires a fresh plain greedy MoE request and private reference file\n",stderr);
+            rc = GEN_FORWARD_ERROR;
+        } else {
+            rc = generate_scoped(m, s, prompt, im, logits, thinking, st, cs, &d, seen, vl, pf,pilot);
+            if (m->moe_trace && moe_trace_end(m)) rc = GEN_FORWARD_ERROR;
+        }
         if (pilot) sustain_restore_spin(pilot); /* drained on all exits */
         model_draft_words_end(m); /* every exit, before reset, cache or next request */
         if (rc >= 0 && gen_stopped()) rc = GEN_CANCELLED;

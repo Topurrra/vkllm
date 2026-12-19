@@ -63,7 +63,29 @@ December 20 local reports, laptop 024930-9aad1c67 (e06160a) and PC 024217-ee4e2a
 
 4B stdout agreed across machines and routes. PC full-process time fell from 2.864 to 2.736 s on 4B. On 35B it rose from 5.274 to 7.086 s despite generation falling from 3.703 to 3.280 s. Each 35B route produced a different continuation, so timings include different token workloads. GPU owned peak bytes reconciled at 3,543,363,072 and 7,064,445,440 respectively. No observed device loss or uncertain completion. These runs did not induce failures.
 
-**Open 35B investigation.** The PC Q4 model hash begins E2ED1A73. Across all four runs per route, CPU stdout began with hash FF2F83B0 and Auto with 19DE6A59. After “sends a request to a specific”, CPU continued “address” and Auto “shelf”. Both words appeared earlier. Only per-token evidence can establish whether their precise IDs received the 1.5 presence penalty. Both used 24 threads and F16 KV. Auto changed preload, Engram reads, grouped prompt work, internal batch and arithmetic placement. Stable differences warrant investigation, but cannot establish which answer is more accurate.
+#### 35B layer investigation
+
+PC report 20261220-032220-c0160be8, build 7f10a90, Q4 SHA prefix E2ED1A73. All ten routes returned 64 decisions. Every one of the 448 full-score rows selected the highest adjusted score. CPU and Auto reproduced stdout hashes FF2F83B0 and 19DE6A59. After 37 identical IDs, “sends a request to a specific” continued differently. Both candidates were seen and incurred the same 1.5 penalty.
+
+| Step 37, zero-based | ID 2534, address | ID 26748, shelf | Address minus shelf |
+|---|---:|---:|---:|
+| CPU | 23.4098835 | 23.0542564 | +0.3556271 |
+| Grouped Vulkan body, CPU head | 23.1627445 | 23.3473091 | −0.1845646 |
+| Auto with full score readback | 23.1828938 | 23.3521652 | −0.1692714 |
+
+The grouped body changed the sign before the final projection moved to the GPU. Grouped CPU-head, manual GPU-head, device pick, device draw and both Auto variants agreed on all 64 IDs. Original and controlled CPU scores matched. Scores already differ at step zero. With 40 Vulkan layers, CPU head and CPU routed experts, the first different ID versus CPU was at step 11 (“vast” versus “giant”). Adding the 2174-slot cache without grouped prefill changed scores at step 1 and IDs at 29 versus that layer-only run. Grouped prefill restored “vast” and reproduced Auto. These observations locate sensitivity in the body. They do not identify a faulty kernel or prove harmless rounding.
+
+**Next owner capture on the PC**
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\Desktop\vkllm-phase1-pc.ps1" -TraceLayers35B
+```
+
+This separate 38-decision comparison requires builds with MoE tracing. One CPU reference is followed by three pairs with cooperative matrices at default and disabled in the child environment. The pairs are GPU layers with CPU routed experts, the same placement with CPU expert IDs and weights substituted, and grouped cached experts. All keep the CPU output head. Verify the cooperative matrix banner and effective placement in each log. Disabling cooperative matrices leaves other Vulkan kernels enabled. Compare original layer-only and grouped IDs through steps 11 and 37 before interpreting instrumentation.
+
+The shared diagnostic records all residual streams and the normalized router input after the attention or recurrent update at MoE layers. Vulkan borrows the input staging region after upload and reads it at the existing hybrid wait. It does not split the layer sequence. `MOE_DIFF` reports relative L2 and maximum absolute error across each batch, expert set changes, order-only changes and maximum weight difference on common IDs. `MOE_ROUTE` prints the first changed set and last row per batch. A missing cooperative banner alone does not prove that a particular kernel ran.
+
+The reference is a private temporary same-build stream of input IDs, vectors and expert decisions, limited to 256 MiB, 128 rows per batch and 64 selected experts per row. Use only the launcher's fresh synthetic run with matched weights. Do not import reference files. Cleanup runs on normal exit or handled errors. After a hard interruption check the reported temporary folder. At a changed input the diagnostic stops comparing and substituting. Ignore subsequent generations from that route. Fixed choices apply only to the uncached hybrid path with routed experts on CPU. They change the computation deliberately. The CPU reference is quantized. These are diagnostic runs, unsuitable for timing or proving quality.
 
 Use the private PC launcher with `-Trace35B` and freshly built executables. This diagnostic targets that 40-layer PC fixture only. It reproduces the two original routes and controls for the batch (512), input policy and device placement in a separate sweep. Check effective layer and expert counts in every log. A 3671 MiB manual expert allowance approximates the observed Auto allocation, without guaranteeing identical slots. Compare only through the first different ID. Zero-based steps include a stop decision if reached. A small score gap can explain sensitivity but cannot prove numerical accuracy.
 

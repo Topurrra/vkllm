@@ -30,6 +30,16 @@ Current behavior below describes the Wave 15 local working tree on `main` at `bb
 
 **Deferred until after the read-only pilot.** The host can save generation time by asking for the changed lines. For example, when adding a check to a 500-line file, request a small patch and reuse the rest of the file unchanged. This works independently of [Phase 2 syntax-aware speculative decoding](ENGINEERING_PLAN.md#phase-2--syntax-aware-speculative-decoding).
 
+### Small-model delegation
+
+**Deferred experiment.** Use the parser or formatter directly whenever it can do the job. Otherwise a small local model (for example, 0.8B or smaller) could fill a template or propose a patch for a completed function while the larger model works on the next one. This delegates a whole task. Speculative decoding verifies individual token guesses.
+
+- Give the helper only the required revision-bound spans and explicit block boundaries. Never ask it to guess lost Python indentation. Require a typed result with source references, no tools or write privileges, and the same host checks and review as any other patch.
+- Cap time, tokens, retries and memory. On invalid, uncertain or stale output, timeout or resource pressure, discard the result and return to the original workflow.
+- Compare the large model alone, deterministic tools, sequential delegation and optional parallel work on identical edits. Count verification, retries, fallback, extra model residency and shared bandwidth. Require equal correctness and a repeatable reduction in total time.
+
+### Edit workflow
+
 | Step | Host responsibility |
 |---|---|
 | Select context | Use scoped Raikiri reads for the relevant definitions and nearby examples. Bind each file and source span to a revision and content hash. Refresh stale context before requesting a new edit. |

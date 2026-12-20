@@ -1406,6 +1406,42 @@ const char *auto_origin_name(AutoOrigin origin) {
         default: return "built-in default";
     }
 }
+/* Keep diagnosis separate from actionable plan items. An infeasible plan
+   can retain the ledger but must never publish any settings. */
+void auto_print_pressure(const AutoPlan *p, const AutoInputs *in,
+                         const ModelFileInfo *fi, FILE *f) {
+    if (!p || !f || !p->error || p->costs.fit!=AUTO_FIT_INFEASIBLE) return;
+    const AutoCosts *c=&p->costs;
+    const ModelMemory *m=&c->bytes;
+    fprintf(f,"  Estimated CPU peak %.2f GiB",gib(c->shared_peak));
+    if (c->available_known) fprintf(f,", available %.2f GiB",gib(c->host_available));
+    else fputs(", available unknown",f);
+    if (c->capacity_known) fprintf(f,", installed %.2f GiB",gib(c->host_capacity));
+    if (c->available_known && c->shared_peak>c->host_available)
+        fprintf(f,", short by %.2f GiB",gib(c->shared_peak-c->host_available));
+    fputs(".\n",f);
+    uint64_t engram=fi && in && in->engram.value && fi->engram_bytes<=m->cache ? fi->engram_bytes : 0;
+    fprintf(f,"  Planned weight cache %.2f GiB (includes %.2f GiB Engram), repack %.2f, KV %.2f, index %.2f GiB.\n"
+              "  Recurrent %.2f, undo %.2f, scratch %.2f, snapshots %.2f, temporary %.2f, draft %.2f GiB.\n",
+            gib(m->cache),gib(engram),gib(m->repack),gib(m->kv),gib(m->head_index),
+            gib(m->recurrent),gib(m->undo),gib(m->scratch),gib(m->snapshots),gib(m->temporary),gib(m->draft));
+    if (!in) return;
+    const char *relax[]={
+        auto_fixed(in->preload.origin) && in->preload.value && m->cache>engram ? "preload":NULL,
+        auto_fixed(in->engram.origin) && engram ? "engram_cache":NULL,
+        auto_fixed(in->repack_origin) && m->repack ? "repack":NULL,
+        auto_fixed(in->context.origin) && in->context.value>4096 ? "context":NULL,
+        auto_fixed(in->batch.origin) && in->batch.value>SPEC_MAX+1 ? "batch":NULL
+    };
+    int any=0;
+    for (size_t i=0;i<sizeof relax/sizeof *relax;++i) if (relax[i]) {
+        if (!any++) fputs("  To relax these constraints append",f);
+        fprintf(f," --auto-unpin %s",relax[i]);
+    }
+    if (any) fputc('\n',f);
+    fputs("  Try --auto --dry-run with the same model for a fresh CPU estimate, or free RAM and retry.\n",f);
+}
+
 void auto_print_plan(const AutoPlan *p, FILE *f, const char *ind) {
     if (p->error) { fprintf(f, "%s%s; no recommendations were retained\n", ind, p->error); return; }
     for (int i = 0; i < p->n; i++) {

@@ -210,6 +210,8 @@ void auto_plan_meta(const Hardware *h, const ModelMeta *meta, const char *model_
 void auto_plan_effective(const Hardware *h, const ModelMeta *meta, const char *model_path,
                          const char *draft_path, const AutoInputs *inputs, AutoPlan *p);
 void auto_print_plan(const AutoPlan *p, FILE *f, const char *indent);
+void auto_print_pressure(const AutoPlan *p, const AutoInputs *in,
+                         const ModelFileInfo *fi, FILE *f);
 void auto_print_models(const Hardware *h, FILE *f);
 /* The index of the .vklm file (of the names of one repo) that suits this PC. */
 int  auto_pick_variant(const Hardware *h, const char *const *names, int n);

@@ -249,3 +249,6 @@ void *calibration_alloc64(size_t n); /* NULL on OOM; release with aligned_free *
 
 /* Read regular, bounded local history only; 0 OK, 1 absent, -1 unavailable, -2 invalid. */
 int history_read_bytes(const char *path,char *buf,size_t cap,size_t *len);
+
+/* Create an anonymous, seekable binary temporary stream, or return NULL. */
+FILE *private_temp_stream(void);

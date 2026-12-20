@@ -169,8 +169,9 @@ All settings, the command line and the environment variables: [docs/SETTINGS.md]
 
 ## Autopilot (`--auto`) and one-command download (`--pull`)
 
-For supported text models, `--auto` uses hardware and model information to plan settings. Eligible options include `gpu_layers`, `gpu_experts`, `gpu_expert_cache`, `preload`, `engram_cache`, `mtp` and `draft_model`. Native v4 packages use a smaller family-specific plan. See [file routes](SUPPORTED_MODELS.md#model-file-routes).
-Explicit settings stay constraints. With a local model, `--auto --dry-run` shows a CPU planning scenario without probing the GPU, running inference, downloading, or writing configuration. Unknown costs are listed separately. `--auto-write [FILE]` saves the settings atomically.
+If your INI already selects a text model, run `vkllm --auto` for a fresh session or `vkllm --auto-optimize` to see suggested changes and exit. Both leave your files intact.
+
+**Existing users:** `--auto` now takes only the model and library location from the INI. Pass any required overrides explicitly, including `--gpu 0` for CPU-only use. Launch without Auto to keep your saved settings. See [Smart Auto modes](docs/SETTINGS.md#smart-auto-for-text) for previews, temporary files and saving.
 
 Use `--pull REPO[:FILE]` for compatible text catalogs like the examples below. It downloads the selection into `models/<repo-name>/` and can load it like `-m`. Use the [FlashHead converter or launcher](docs/FLASHHEAD.md) for portrait animation.
 

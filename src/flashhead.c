@@ -1,6 +1,6 @@
 /* FlashHead renderer. History frames are context only.
    The last five new frames are held until the next overlap is available. */
-#include "flashhead.h"
+#include "fh_model.h"
 #include "fh_media.h"
 #include "platform.h"
 #include <math.h>

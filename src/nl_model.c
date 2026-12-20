@@ -77,10 +77,12 @@ typedef struct NLSoloSpec {
 } NLSoloSpec;
 
 struct NLModel {
-    Gpu *gpu_head;
+    void *head_ctx;
+    NLHeadProjectFn head_project;
+    NLHeadDestroyFn head_destroy;
     const TextPack *pack;
     NLSoloSpec *ss;
-    int gpu_checked, gpu_failed;
+    int head_checked, head_failed;
     int context, pos;
     uint8_t *kv;
     float *scores;
@@ -378,7 +380,7 @@ void nl_close(NLModel *m)
             free(m->ss);
         }
         free(m->kv);
-        if (m->gpu_head) gpu_close(m->gpu_head);
+        if (m->head_destroy) m->head_destroy(m->head_ctx);
         free(m->scores);
         free(m);
     }
@@ -572,9 +574,10 @@ static int project_input(NLModel *m, const Matrix *w, const NLLora *lora, float 
 }
 
 /* Compatibility path for devices without the packed projection pipeline. */
-static int head_rows(void *ctx, size_t first, size_t count, float *dst)
+int nl_head_rows(void *ctx, size_t first, size_t count, float *dst)
 {
-    const Matrix *w = ctx;
+    NLModel *m = ctx;
+    const Matrix *w = m ? &m->head : NULL;
     if (!w || w->type != TP_U8 || w->cols != NL_HIDDEN || w->rows != VOCAB ||
         !dst || first > VOCAB || count > VOCAB - first) return -1;
     for (size_t r = first; r < first + count; ++r) {
@@ -592,35 +595,36 @@ static int head_rows(void *ctx, size_t first, size_t count, float *dst)
     return 0;
 }
 
-int nl_enable_gpu_head(NLModel *m, const GpuCatalogDevice *dev, char *err, size_t cap)
-{
-    if (!m || !dev || m->gpu_head || m->pos || m->ss) return -1;
-    const Matrix *w = &m->head;
-    if (w->type != TP_U8 || w->rows != VOCAB || w->cols != NL_HIDDEN) return -1;
-    if (gpu_projection_open_checked(dev->raw_index, dev, &m->gpu_head, err, (int)cap)) return -1;
-    size_t elements = (size_t)w->rows * w->cols;
-    GpuNvfp4Matrix matrix = {w->rows, w->cols, w->data, w->blocks,
-                             elements / 2, elements / 16, w->value};
-    int rc = gpu_projection_setup_nvfp4(m->gpu_head, &matrix, err, (int)cap);
-    if (rc == GPU_PROBE_UNSUPPORTED) {
-        fprintf(stderr, "Lightning: packed Vulkan projection unavailable, using expanded FP32 Vulkan head\n");
-        rc = gpu_nl_head_setup(m->gpu_head, VOCAB, NL_HIDDEN, head_rows, &m->head, err, (int)cap);
-    }
-    return rc ? -1 : 0;
+int nl_head_view(const NLModel *m, NLHeadView *out) {
+    if (!m || !out || m->head.type != TP_U8 || m->head.rows != VOCAB ||
+        m->head.cols != NL_HIDDEN) return -1;
+    const size_t elements = (size_t)m->head.rows * (size_t)m->head.cols;
+    *out = (NLHeadView){m->head.data, m->head.blocks, m->head.rows, m->head.cols,
+                        m->head.type, elements / 2, elements / 16, {0}};
+    memcpy(out->scales, m->head.value, sizeof out->scales);
+    return 0;
 }
 
+int nl_head_bind_backend(NLModel *m, void *ctx, NLHeadProjectFn project_head,
+                         NLHeadDestroyFn destroy) {
+    if (!m || !ctx || !project_head || m->head_project || m->pos || m->ss) return -1;
+    m->head_ctx = ctx;
+    m->head_project = project_head;
+    m->head_destroy = destroy;
+    return 0;
+}
 static int output_head(NLModel *m)
 {
-    if (!m->gpu_head) return project(&m->head, m->x, m->logits);
-    if (m->gpu_failed) return 0;
+    if (!m->head_project) return project(&m->head, m->x, m->logits);
+    if (m->head_failed) return 0;
     char err[192] = "";
-    if (gpu_projection_run(m->gpu_head, m->x, m->logits, err, sizeof err) ||
+    if (m->head_project(m->head_ctx, m->x, m->logits, err, sizeof err) ||
         projection_f32_result(m->logits,1,VOCAB,NULL)!=PROJECTION_OK) {
         fprintf(stderr, "Lightning Vulkan output failed: %s\n", *err ? err : "nonfinite logits");
-        m->gpu_failed = 1;
+        m->head_failed = 1;
         return 0;
     }
-    if (!m->gpu_checked) {
+    if (!m->head_checked) {
         float *reference = malloc(sizeof(m->logits));
         int ok = reference && project(&m->head, m->x, reference);
         if (ok) ok=projection_f32_compare(reference,m->logits,VOCAB,0.001f,0.0001f)==PROJECTION_OK;
@@ -628,10 +632,10 @@ static int output_head(NLModel *m)
         free(reference);
         if (!ok) {
             fprintf(stderr, "Lightning Vulkan head failed first-row CPU verification\n");
-            m->gpu_failed = 1;
+            m->head_failed = 1;
             return 0;
         }
-        m->gpu_checked = 1;
+        m->head_checked = 1;
     }
     return 1;
 }

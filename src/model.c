@@ -13,6 +13,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "model_internal.h"
+#include "models/public/decoder_layers.h"
 #include "gpu_evidence.h"
 #include "solospec_round.h"
 #include "model_hash.h"
@@ -433,9 +434,7 @@ static void df_capture(Model *m, int slot, int T, const float *src);
 /* gpu_prefill_only (gpu_vk.c): the prefill / CPU handoff. The CPU owns every layer's conversation state;
    gpu_po_sync moves it across the boundary (the key/value rows written since the last handoff, and each
    layer's convolution ring / DeltaNet memory in full). */
-extern int  gpu_po(const Gpu *g);
-extern void gpu_po_set(Gpu *g, int on);
-extern void gpu_po_sync(Gpu *g, Model *m, int wr, int T);
+
 
 #define ROW_CHUNK 16
 #define PREFETCH_ROWS 1
@@ -5160,7 +5159,7 @@ static int df_draft(Model *m, int next_tok, int k, int *drafts, int cs0, int cT)
     if (k < 1 || (nc > k && strong && full)) {   /* no draft forward: only the cache rows */
         if (cT > 0) {
             MP_BEGIN;
-            if (m->df_gpu) { gpu_df_run(m->gpu, m, df->pos, cs0, cT, 0, 0, 0, NULL, NULL); if (gpu_failed(m->gpu)) return 0; df->pos += cT; }
+            if (m->df_gpu) { gpu_df_run(m->gpu, session_graph(m), df->pos, cs0, cT, 0, 0, 0, NULL, NULL); if (gpu_failed(m->gpu)) return 0; df->pos += cT; }
             else df_commit(m, cs0, cT);
             MP_END(MP_DRAFT_LAYER);
         }
@@ -5181,7 +5180,7 @@ static int df_draft(Model *m, int next_tok, int k, int *drafts, int cs0, int cT)
     int gpick = m->df_gpu && m->head_gpu && !df->v2 && !m->df_dump;   /* v1 drafts: the best word per row, picked on the GPU */
     if (m->df_gpu) {
         if (gpick) gpu_df_pick(m->gpu, drafts);
-        gpu_df_run(m->gpu, m, df->pos, cs0, cT, df->pos + cT, R, p0, df->x, df->xn + H);
+        gpu_df_run(m->gpu, session_graph(m), df->pos, cs0, cT, df->pos + cT, R, p0, df->x, df->xn + H);
         if (gpu_failed(m->gpu)) { MP_END(MP_GPU_HOST); return 0; }
         df->pos += cT;
     } else {
@@ -5567,7 +5566,7 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
     /* gpu_prefill_only: a prefill-sized chunk (not a verify batch) runs the whole stack on the GPU; single-token
        decode and small verify batches run on the CPU. The per-layer state crosses the boundary both ways below. */
     int gpo = gpu_po(m->gpu) && T >= 16 && !(flags & FWD_SPEC);
-    if (gpo) { MP_BEGIN; gpu_po_sync(m->gpu, m, 0, T); MP_END(MP_GPU_HOST); }  /* CPU rows -> GPU */
+    if (gpo) { MP_BEGIN; gpu_po_sync(m->gpu, session_graph(m), 0, T); MP_END(MP_GPU_HOST); }  /* CPU rows -> GPU */
     if (gpu_failed(m->gpu)) return -1;
     int gpo_gate = !gpu_po(m->gpu) || gpo;   /* in prefill-only mode the GPU serves prefill-sized chunks only */
     MP_BEGIN;
@@ -5581,13 +5580,13 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
             /* the Engram injection (CPU) sits before layer PLE: split the GPU run there */
             int a = l, b = m->gpu_last, ple = m->c[C_PLE_LAYER];
             if (ple >= a && ple < b) {
-                if (ple > a) { MP_BEGIN; gpu_run_layers(m->gpu, m, a, ple, T, (flags & FWD_SPEC) != 0); MP_END(MP_GPU_HOST); }
+                if (ple > a) { MP_BEGIN; gpu_run_layers(m->gpu, session_graph(m), a, ple, T, (flags & FWD_SPEC) != 0); MP_END(MP_GPU_HOST); }
                 if (gpu_failed(m->gpu)) { MP_END(MP_LAYERS); return -1; }
                 int rc=ple_forward(m,T);
                 if (rc) { MP_END(MP_LAYERS); return rc; }
                 a = ple;
             }
-            { MP_BEGIN; gpu_run_layers(m->gpu, m, a, b, T, (flags & FWD_SPEC) != 0); MP_END(MP_GPU_HOST); }
+            { MP_BEGIN; gpu_run_layers(m->gpu, session_graph(m), a, b, T, (flags & FWD_SPEC) != 0); MP_END(MP_GPU_HOST); }
             if (gpu_failed(m->gpu)) { MP_END(MP_LAYERS); return -1; }
             l = b - 1;
             continue;
@@ -5615,7 +5614,7 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
         }
     }
     MP_END(MP_LAYERS);
-    if (gpo) { MP_BEGIN; gpu_po_sync(m->gpu, m, 1, T); MP_END(MP_GPU_HOST); }  /* GPU chunk -> CPU caches */
+    if (gpo) { MP_BEGIN; gpu_po_sync(m->gpu, session_graph(m), 1, T); MP_END(MP_GPU_HOST); }  /* GPU chunk -> CPU caches */
     if (gpu_failed(m->gpu)) return -1;
     /* hidden states the MTP layer reads: final-normed (Qwen3.5) or the 4 streams (Qwen4) */
     Mtp *P = &m->mtp;
@@ -5654,7 +5653,7 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
     }
     if (m->df.on) {
         if (flags & FWD_SPEC) m->df.feat_n = T;   /* kept until model_dflash_accept */
-        else if (m->df_gpu) { gpu_df_run(m->gpu, m, m->df.pos, m->pos, T, 0, 0, 0, NULL, NULL); if (gpu_failed(m->gpu)) return -1; m->df.pos += T; }
+        else if (m->df_gpu) { gpu_df_run(m->gpu, session_graph(m), m->df.pos, m->pos, T, 0, 0, 0, NULL, NULL); if (gpu_failed(m->gpu)) return -1; m->df.pos += T; }
         else df_commit(m, m->pos, T);
     }
     m->pos += T;
@@ -6212,7 +6211,7 @@ static int state_io(Model *m, SIO *f, int wr, const StateHdr *h) {
     for (int l = 0; l <= nl; l++) {
         Layer *L = l < nl ? &m->layers[l] : (P->on ? &P->L : NULL);
         if (!L) break;
-        if (l < nl && L->gpu) { if (gpu_state_layer(m->gpu, m, l, wr, pos, sio_gpu, f)) return -1; continue; }
+        if (l < nl && L->gpu) { if (gpu_state_layer(m->gpu, session_graph(m), l, wr, pos, sio_gpu, f)) return -1; continue; }
         if (L->full) {
             if (L->kv_src < 0) {
                 size_t row = (size_t)L->nkv * L->kv_row;
@@ -6248,7 +6247,7 @@ static int state_io(Model *m, SIO *f, int wr, const StateHdr *h) {
         IO(P->rp, sizeof(int) * 3 * (pos + 1));
         IO(P->pend, sizeof(float) * P->HW);
     }
-    if (m->df.on && m->df_gpu) { if (gpu_df_state(m->gpu, m, wr, pos, sio_gpu, f)) return -1; }
+    if (m->df.on && m->df_gpu) { if (gpu_df_state(m->gpu, session_graph(m), wr, pos, sio_gpu, f)) return -1; }
     else if (m->df.on) {
         size_t kvd = (size_t)m->df.nkv * m->df.hd;
         for (int l = 0; l < m->df.NL; l++) {
@@ -6694,81 +6693,11 @@ int model_file_info(const char *path, ModelFileInfo *fi) {
 }
 
 /* ------------------------------------------------------------------ loading */
-static void load_hc(Model *m, HyperConn *hc, const char *prefix, int with_inj) {
-    char n[160];
-    snprintf(n, sizeof n, "%s.hc_norm.weight", prefix); hc->norm = get_f32(m, n);
-    snprintf(n, sizeof n, "%s.input_mix_weight_down.weight", prefix); hc->down = get_mat(m, n, 1);
-    snprintf(n, sizeof n, "%s.input_mix_weight_up.weight", prefix); hc->up = get_mat(m, n, 1);
-    if (with_inj) { snprintf(n, sizeof n, "%s.block_inject_weight.weight", prefix); hc->inj = get_mat(m, n, 1); }
+static QMat layer_matrix(void *m, const char *name, int required) {
+    return get_mat(m, name, required);
 }
-static void load_layer(Model *m, Layer *L, const char *pre, int full) {
-    char n[200];
-    L->full = full != 0; L->window = full == 2 ? m->c[C_WINDOW] : 0;
-    L->idx = -1; L->kv_src = -1; L->hd = m->c[C_HEAD_DIM]; L->nkv = m->c[C_KV_HEADS]; L->rot = m->c[C_ROT_DIM];
-#define M(field, nm) snprintf(n, sizeof n, "%s%s", pre, nm); L->field = get_mat(m, n, 1)
-#define F(field, nm) snprintf(n, sizeof n, "%s%s", pre, nm); L->field = get_f32(m, n)
-#define FO(field, nm) snprintf(n, sizeof n, "%s%s", pre, nm); L->field = find_tensor(m, n) ? get_f32(m, n) : NULL   /* optional */
-    if (m->HCn > 1) {
-        snprintf(n, sizeof n, "%sattn_hyper_connection", pre); load_hc(m, &L->attn_hc, n, 1);
-        snprintf(n, sizeof n, "%smlp_hyper_connection", pre); load_hc(m, &L->mlp_hc, n, 1);
-    } else {
-        F(in_norm, "input_layernorm.weight"); F(post_norm, "post_attention_layernorm.weight");
-    }
-    if (full) {
-        M(q, "self_attn.q_proj.weight"); M(o, "self_attn.o_proj.weight");
-        if (m->lfm3) { M(attn_gate, "self_attn.gate_proj.weight"); }
-        if (m->gemma) { snprintf(n, sizeof n, "%sself_attn.k_proj.weight", pre); L->k = get_mat(m, n, 0); snprintf(n, sizeof n, "%sself_attn.v_proj.weight", pre); L->v = get_mat(m, n, 0); }   /* none in layers that share KV; no v_proj with keys = values */
-        else { M(k, "self_attn.k_proj.weight"); M(v, "self_attn.v_proj.weight"); }
-        FO(q_b, "self_attn.q_proj.bias"); FO(k_b, "self_attn.k_proj.bias"); FO(v_b, "self_attn.v_proj.bias"); FO(o_b, "self_attn.o_proj.bias");
-        snprintf(n, sizeof n, "%sself_attn.q_norm.weight", pre);
-        if (find_tensor(m, n)) { F(q_norm, "self_attn.q_norm.weight"); FO(k_norm, "self_attn.k_norm.weight"); }   /* MiniCPM5 has none; Gemma 4's sharing layers have no k_norm */
-        snprintf(n, sizeof n, "%sself_attn.indexer.index_qk_proj.weight", pre);
-        L->has_idx = m->c[C_IDX_HEADS] > 0 && find_tensor(m, n) != NULL;
-        if (L->has_idx) {
-            M(idx_qk, "self_attn.indexer.index_qk_proj.weight");
-            F(idx_qn, "self_attn.indexer.q_layernorm.weight"); F(idx_kn, "self_attn.indexer.k_layernorm.weight");
-        }
-    } else if (m->lfm2) {
-        M(short_in,"shortconv.in_proj.weight");
-        M(short_out,"shortconv.out_proj.weight");
-        F(short_conv,"shortconv.conv.weight");
-    } else {
-        M(qkv, "linear_attn.in_proj_qkv.weight"); M(z, "linear_attn.in_proj_z.weight");
-        M(b, "linear_attn.in_proj_b.weight"); M(a, "linear_attn.in_proj_a.weight");
-        M(out, "linear_attn.out_proj.weight");
-        F(conv_w, "linear_attn.conv1d.weight"); F(A_log, "linear_attn.A_log");
-        F(dt_bias, "linear_attn.dt_bias"); F(gnorm, "linear_attn.norm.weight");
-    }
-    snprintf(n, sizeof n, "%smlp.gate.weight", pre);
-    L->moe = m->c[C_EXPERTS] > 0 && find_tensor(m, n) != NULL;   /* MiniCPM5: the first layer is dense */
-    if (L->moe) {
-        M(router, "mlp.gate.weight");
-        snprintf(n, sizeof n, "%smlp.shared_expert_gate.weight", pre); L->shared_gate = get_mat(m, n, 0);
-        snprintf(n, sizeof n, "%smlp.gate.e_score_correction_bias", pre);
-        L->router_bias = find_tensor(m, n) ? get_f32(m, n) : NULL;
-        M(sh_gate, "mlp.shared_expert.gate_proj.weight"); M(sh_up, "mlp.shared_expert.up_proj.weight");
-        M(sh_down, "mlp.shared_expert.down_proj.weight");
-        M(ex_gate_up, "mlp.experts.gate_up_proj"); M(ex_down, "mlp.experts.down_proj");
-    } else {
-        M(mlp_gate, "mlp.gate_proj.weight"); M(mlp_up, "mlp.up_proj.weight"); M(mlp_down, "mlp.down_proj.weight");
-        FO(gate_b, "mlp.gate_proj.bias"); FO(up_b, "mlp.up_proj.bias"); FO(down_b, "mlp.down_proj.bias");
-        L->inter = (int)L->mlp_gate.rows;
-    }
-    if (m->lfm3) {
-        F(pa_norm, "post_attn_out_norm.weight"); F(pf_norm, "post_ffn_out_norm.weight");
-    } else if (m->gemma) {
-        FO(pa_norm, "post_attn_out_norm.weight"); FO(pf_norm, "post_ffn_out_norm.weight");
-        snprintf(n, sizeof n, "%slayer_scalar", pre);
-        L->scalar = find_tensor(m, n) ? get_f32(m, n)[0] : 0.0f;
-        if (m->c[C_G_PLE]) { M(ple_gate, "per_layer_input_gate.weight"); M(ple_proj, "per_layer_projection.weight"); F(ple_norm, "post_per_layer_input_norm.weight"); }
-    }
-#define C(field, nm) snprintf(n, sizeof n, "%s%s", pre, nm); L->field = get_mat(m, n, 0)
-    C(c_in, "cols.attn_in"); C(c_out, "cols.attn_out"); C(c_gu, "cols.gate_up"); C(c_down, "cols.down");
-#undef C
-#undef M
-#undef F
-#undef FO
-}
+static const float *layer_vector(void *m, const char *name) { return get_f32(m, name); }
+static int layer_has(void *m, const char *name) { return find_tensor(m, name) != NULL; }
 /* Keep these calculations next to alloc_layer_state and the model allocator.
    Use requested bytes until an actual platform allocation is observed. */
 static int mem_add(uint64_t *dst, uint64_t a, uint64_t b, uint64_t c) {
@@ -7819,7 +7748,8 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     m->embed = get_mat(m, "embed_tokens.weight", 1);
     m->lm_head = get_mat(m, "lm_head.weight", 0);
     if (!m->lm_head.data) m->lm_head = m->embed;   /* tied embeddings (small models) */
-    if (HC > 1) load_hc(m, &m->final_hc, "hyper_connection_mixer", 0);
+    DecoderWeights weights = {m, m->c, HC, m->gemma, m->lfm2, m->lfm3, layer_matrix, layer_vector, layer_has};
+    if (HC > 1) decoder_hc(&weights, &m->final_hc, "hyper_connection_mixer", 0);
     else m->final_norm = get_f32(m, "norm.weight");
     char n[200];
     m->jev_n = m->c[C_JEV_SLOTS];
@@ -7834,12 +7764,17 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             if (m->jev_rg[2 * k] < 0 || m->jev_rg[2 * k] >= m->jev_rg[2 * k + 1] || m->jev_rg[2 * k + 1] > m->jev_n) { fprintf(stderr, "error: bad JEV slot ranges\n"); exit(1); }
         m->jev_cap = m->c[C_JEV_SOFTCAP] / 10000.0f;
     }
-    if (m->c[C_FAMILY] == FAMILY_INKLING2) { ink_load(m); ink_passes_set(m, opt->ink_passes); }
+    if (m->c[C_FAMILY] == FAMILY_INKLING2) {
+        m->ink = calloc(1, sizeof *m->ink);
+        if (!m->ink) { model_free(m); return NULL; }
+        decoder_loop_weights(&weights, hdr, m->ink, m->layers);
+        ink_passes_set(m, opt->ink_passes);
+    }
     else
     for (int l = 0; l < NL; l++) {
         int physical=m->loopres ? loopres_layer(m->loopres,l) : l;
         snprintf(n, sizeof n, "layers.%d.", physical);
-        load_layer(m, &m->layers[l], n, hdr->layer_types[physical]);
+        decoder_layer(&weights, &m->layers[l], n, hdr->layer_types[physical]);
         m->layers[l].idx = l;
     }
     m->qgate = 1; m->attn_mul = 1.0f;
@@ -7951,12 +7886,12 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         if (P->hc) {
             P->e_proj = get_mat(m, "mtp.fc_embedding.weight", 1);
             P->h_proj = get_mat(m, "mtp.fc_hidden.weight", 1);
-            load_hc(m, &P->mixer, "mtp.hyper_connection_mixer", 0);
+            decoder_hc(&weights, &P->mixer, "mtp.hyper_connection_mixer", 0);
         } else {
             P->fc = get_mat(m, "mtp.fc.weight", 1);
             P->norm = get_f32(m, "mtp.norm.weight");
         }
-        load_layer(m, &P->L, "mtp.layers.0.", 1);
+        decoder_layer(&weights, &P->L, "mtp.layers.0.", 1);
     }
 
     /* runtime buffers */
@@ -8150,14 +8085,14 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     }
     if (ink_open) {
         if (m->gpu) {
-            if (gpu_ink_setup(m->gpu, m, opt->gpu_expert_cache) == 0) {
+            if (gpu_ink_setup(m->gpu, session_graph(m), opt->gpu_expert_cache) == 0) {
                 m->ink->gpu_on = 1; m->gpu_first = 0; m->gpu_last = NL;
                 for (int l = 0; l < NL; l++) m->layers[l].gpu = 1;
             } else if (gpu_failed(m->gpu)) { model_free(m); return NULL; }
             else { abandon_gpu(m,"ink-setup-failed"); }
         }
     } else if (route_open) {
-        if (m->gpu && df_gpu_want) gpu_df_want(m->gpu, m, opt->draft_gpu_layers > 0);
+        if (m->gpu && df_gpu_want) gpu_df_want(m->gpu, session_graph(m), opt->draft_gpu_layers > 0);
         gpo = m->gpu && opt->gpu_prefill_only && !m->ink;
         if (gpo && m->c[C_IDX_DIM] > 0) {   /* the indexer's GPU ring is not the CPU's: its layer state could not cross the boundary */
             gpo = 0;
@@ -8175,7 +8110,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
                 for (int l = 0; l < NL; l++) m->layers[l].kv_row = kv_row_bytes(KV_F16, m->layers[l].hd);
             }
             int layers_wanted = opt->gpu_layers < 0 && opt->auto_gpu_limit > 0 ? opt->auto_gpu_limit : opt->gpu_layers;
-            int n_gpu = gpu_plan(m->gpu, m, gpo ? -1 : layers_wanted, opt->gpu_experts, opt->gpu_expert_cache, opt->auto_cache_base);
+            int n_gpu = gpu_plan(m->gpu, session_graph(m), gpo ? -1 : layers_wanted, opt->gpu_experts, opt->gpu_expert_cache, opt->auto_cache_base);
             if (n_gpu<=0) rm_store(m)->route_reason="no-layers-fit";
             if (gpo && n_gpu != NL) {   /* a chunk rests whole on the GPU or whole on the CPU: a partial fit cannot hand the state over */
                 fprintf(stderr, "gpu: gpu_prefill_only needs every layer in GPU memory (%d of %d fit); prefill stays on the CPU\n", n_gpu, NL);
@@ -8221,7 +8156,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             fprintf(stderr, "kv_ssd: cold pages spill to \"%s\" (%.1f GB at full context, %d hot pages a layer)\n",
                     m->qpath, off / 1e9, m->qhot);
     }
-    if (m->gpu && !m->ink && m->gpu_last > m->gpu_first && gpu_upload(m->gpu, m, m->gpu_first, m->gpu_last)) {
+    if (m->gpu && !m->ink && m->gpu_last > m->gpu_first && session_upload(m)) {
         rm_store(m)->route_reason="upload-failed";
         /* Managed plans also materialize optional GPU placement as a positive
            count. Only the admission decision knows whether it was pinned. */
@@ -8242,9 +8177,9 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         m->gpu_first = m->gpu_last = 0;
         gpo = 0; if (m->gpu) gpu_po_set(m->gpu, 0);
     }
-    if (m->gpu && df_gpu_want && gpu_df_setup(m->gpu, m) == 0) m->df_gpu = 1;
+    if (m->gpu && df_gpu_want && gpu_df_setup(m->gpu, session_graph(m)) == 0) m->df_gpu = 1;
     if (gpu_failed(m->gpu)) { model_free(m); return NULL; }
-    if (m->gpu && opt->gpu_head != 0 && !m->ink && !gpo && m->gpu_last == NL && m->gpu_first < NL && gpu_head_setup(m->gpu, m, 1) == 0) m->head_gpu = 1;
+    if (m->gpu && opt->gpu_head != 0 && !m->ink && !gpo && m->gpu_last == NL && m->gpu_first < NL && gpu_head_setup(m->gpu, session_graph(m), 1) == 0) m->head_gpu = 1;
     if (gpu_failed(m->gpu)) { model_free(m); return NULL; }
     if (m->gpu) gpu_set_replay(m->gpu, opt->gpu_replay);
     if (m->gpu && !m->df_gpu && opt->gpu_layers == 0 && !m->ink && !gpo)

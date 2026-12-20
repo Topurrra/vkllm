@@ -7,9 +7,9 @@
 #include <stdint.h>
 #include <stdio.h>
 
-/* The GPU API accepts models opaquely. Include model.h at call sites that
-   inspect model fields or use model-owned declarations. */
-typedef struct Model Model;
+/* Borrowed graph and completion contract. Only backend implementations
+   and the session binding need the full descriptor. */
+typedef struct GpuGraph GpuGraph;
 
 typedef struct Gpu Gpu;
 
@@ -153,7 +153,7 @@ int gpu_fh_gemm(Gpu *g, const void *w, int half, int immutable, const float *x, 
 /* Private operation context. No layer state. Negotiation is per operation.
    Optional kernels return 0 on success, 1 for reference fallback, -1 on failure.
    No input/output overlap except attention, where dst can replace q on success. */
-enum { GPU_OP_ATTENTION=1, GPU_OP_CONV=2, GPU_OP_FFN=4, GPU_OP_FP16=8, GPU_OP_ALL=15 };
+#include "core/public/compute_options.h"
 int gpu_ops_open_checked(int raw_index,const GpuCatalogDevice *expected,Gpu **out,unsigned flags,char *err,int errn);
 unsigned gpu_ops_enabled(const Gpu *g);
 typedef int (*GpuOpCancel)(void *);
@@ -176,7 +176,8 @@ static inline int gpu_open_identity_valid(int raw_index, const GpuCatalogDevice 
 }
 const char *gpu_name(const Gpu *g);
 /* How many trailing layers to offload (want < 0: as many as fit in GPU memory). */
-int   gpu_plan(Gpu *g, Model *m, int want, int want_experts, int want_cache_mb, uint64_t auto_cache_base);
+int   gpu_plan(Gpu *g, GpuGraph *m, int want, int want_experts, int want_cache_mb, uint64_t auto_cache_base);
+int gpu_layer_experts(const Gpu *g, int layer); /* uploaded whole experts only */
 int gpu_expert_slots(const Gpu *g); /* actual allocated hot slots, excluding sentinel */
 /* MoE prompt and memory features, before gpu_plan: prefill = run a prompt chunk's experts grouped on the GPU,
    refill = fill the hot-expert cache with the prompt's experts before decoding, kv_initial = positions the key/value
@@ -191,13 +192,17 @@ void  gpu_moe_min(Gpu *g, int min_rows);
 void  gpu_moe_stats(Gpu *g, long *xp_layers, long *streamed, long *gpu_uses, long *cpu_uses, long *refilled, int *kv_cap);
 /* ms spent waiting for the GPU / computing routed experts on the CPU, and CPU round trips, since the last call */
 void  gpu_stats(Gpu *g, double *wait_ms, double *cpu_ms, long *syncs, double *cache_hit_pct, long *promotions);
-int   gpu_upload(Gpu *g, Model *m, int first, int last);   /* 0 on success */
+int   gpu_upload(Gpu *g, GpuGraph *m, int first, int last);   /* 0 on success */
 /* Runs layers [first, last) on the T rows of the residual stream m->H (in place).
    verify: a speculative-check batch (word + drafts, FWD_SPEC): rows 1..T-1 may be rejected. */
-void  gpu_run_layers(Gpu *g, Model *m, int first, int last, int T, int verify);
-/* Liquid CLI. Returns completed rows, zero before submission if ineligible,
-   negative on failure. Caller may rewind the unconsumed suffix by position. */
-int gpu_chain_greedy(Model *m, int token, int *ids, int limit);
+void  gpu_run_layers(Gpu *g, GpuGraph *m, int first, int last, int T, int verify);
+int gpu_po(const Gpu *g);
+void gpu_po_set(Gpu *g, int on);
+void gpu_po_sync(Gpu *g, GpuGraph *m, int wr, int T);
+/* Bounded tied-head greedy replay. Returns completed rows, zero before submission if ineligible,
+   negative on failure. A positive count guarantees all IDs were validated.
+   Runtime commits the corresponding input rows and may trim the unused suffix. */
+int gpu_chain_greedy(Gpu *g, GpuGraph *m, int token, int *ids, int limit);
 void  gpu_restore_state(Gpu *g, int layer, int snap);      /* undo for speculative decoding */
 void  gpu_reset(Gpu *g);
 /* Sticky failure. Discard the current request and close the context.
@@ -208,27 +213,27 @@ void  gpu_close(Gpu *g);
    ring and the recurrent state out through io(ud, buf, n, 1), wr = 0 reads them back through io(ud, buf, n, 0). Returns 0 on
    success. gpu_state_done after the last layer of a restore. */
 typedef int (*gpu_io_fn)(void *ud, void *buf, size_t n, int wr);
-int   gpu_state_layer(Gpu *g, Model *m, int layer, int wr, int pos, gpu_io_fn io, void *ud);
+int   gpu_state_layer(Gpu *g, GpuGraph *m, int layer, int wr, int pos, gpu_io_fn io, void *ud);
 void  gpu_state_done(Gpu *g);
 /* Inkling-2: all layer visits on the GPU (see the end of gpu_vk.c). setup returns 0 on success. */
-int   gpu_ink_setup(Gpu *g, Model *m, int want_cache_mb);
-void  gpu_ink_forward(Gpu *g, Model *m, int T, const float *cur0, const float *tau, int rows, int stop_after, float *out);
+int   gpu_ink_setup(Gpu *g, GpuGraph *m, int want_cache_mb);
+void  gpu_ink_forward(Gpu *g, GpuGraph *m, int T, const float *cur0, const float *tau, int rows, int stop_after, float *out);
 void  gpu_ink_reset(Gpu *g);
 /* DFlash draft in GPU memory (see the end of gpu_vk.c). gpu_df_want before gpu_plan (force: place it before the
    layers); gpu_df_setup after gpu_upload (0 on success). gpu_df_run appends cT context rows to the draft cache at row
    crow and, with R > 0, runs the noise block x (R x hidden) at rows drow..; out gets the final-normed rows 1..R-1. */
-uint64_t gpu_df_bytes(const Model *m);
-void  gpu_df_want(Gpu *g, Model *m, int force);
-int   gpu_df_setup(Gpu *g, Model *m);
-void  gpu_df_run(Gpu *g, Model *m, int crow, int cslot0, int cT, int drow, int R, int p0, const float *x, float *out);
-int   gpu_df_state(Gpu *g, Model *m, int wr, int rows, gpu_io_fn io, void *ud);
+uint64_t gpu_df_bytes(const GpuGraph *m);
+void  gpu_df_want(Gpu *g, GpuGraph *m, int force);
+int   gpu_df_setup(Gpu *g, GpuGraph *m);
+void  gpu_df_run(Gpu *g, GpuGraph *m, int crow, int cslot0, int cT, int drow, int R, int p0, const float *x, float *out);
+int   gpu_df_state(Gpu *g, GpuGraph *m, int wr, int rows, gpu_io_fn io, void *ud);
 /* Output head in GPU memory (see the end of gpu_vk.c). setup after gpu_upload and gpu_df_setup (0 on success). A request
    makes the next gpu_run_layers that ends with the last layer also run the head on rows t0.. of its T rows: mode 1 copies
    their logits to logits, mode 2 their K best words to pick (temp != 0: the drawn words to draw instead, 4 ints a row, see
    pick.comp; u: a random number per row); x gets the final-normed rows. gpu_head_served says which mode the last request
    was served with (0 = not served: the CPU has to do it). */
 typedef struct { int mode, t0, n, K, spec, nban, ban[4]; float pen, temp, topp; const int *tok; const float *u; float *logits, *x; Pick *pick; int *draw; } GpuHeadReq;
-int   gpu_head_setup(Gpu *g, Model *m, int verbose);
+int   gpu_head_setup(Gpu *g, GpuGraph *m, int verbose);
 int   gpu_head_on(const Gpu *g);
 void  gpu_head_request(Gpu *g, const GpuHeadReq *r);
 int   gpu_head_served(const Gpu *g);

@@ -1,13 +1,15 @@
 #pragma once
 #include "v5_tensors.h"
-#include "gpu.h"
+#include "operations/public/speech_projection.h"
+typedef struct Gpu Gpu;
 typedef struct SpeechGraph SpeechGraph;
 typedef enum { SG_UNKNOWN, SG_FASTCONFORMER, SG_GIGAAM, SG_OMNIVOICE } SpeechFamily;
 /* Peeks at identity only. Every family validates again on the live mapping. */
 SpeechFamily sg_identify(const char *path);
 SpeechGraph *sg_open(const char *path,SpeechFamily family,char *err,int errn);
 void sg_close(SpeechGraph *g);
-void sg_begin(SpeechGraph *g,Gpu **gpu,int fallback,int (*cancel)(void *),void *ctx,char *err,int errn);
+void sg_begin(SpeechGraph *g,Gpu **gpu,const SpeechProjectionOps *ops,int fallback,
+              int (*cancel)(void *),void *ctx,char *err,int errn);
 int sg_end(SpeechGraph *g);
 int sg_utf8_next(const char **p);
 int sg_has_control(SpeechGraph *g,const char *text);

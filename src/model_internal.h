@@ -1,66 +1,16 @@
-/* Internal layout of a loaded model, shared by the CPU forward pass (model.c) and the GPU backend. */
+/* Private session ownership. Backends receive borrowed operation descriptions. */
 #pragma once
 #include "model.h"
-#include "kernels.h"
+#include "operations/public/quant_math.h"
+#include "operations/public/cpu_caps.h"
+#include "memory/public/prefetch.h"
+#include "operations/public/layer_graph.h"
 #include "platform.h"
 #include "gpu.h"
-
-#define MAX_LAYERS 256
-#define RING_EXTRA (SPEC_MAX + 4)   /* extra history slots so undone draft tokens never clobber needed ones */
-
-typedef struct { const float *norm; QMat down, up, inj; } HyperConn;
+#include "backends/public/graph.h"
 
 /* Inkling-2 (looped MoE): see model_inkling2.inc */
 typedef struct Ink Ink;
-
-typedef struct {
-    int full, has_idx, moe;
-    QMat short_in, short_out;
-    const float *short_conv; /* causal depthwise taps [hidden, kernel] */
-    int window;                               /* sliding-window attention: only the last `window` positions are visible (0 = all) */
-    HyperConn attn_hc, mlp_hc;                /* hyper-connections (Qwen4) */
-    const float *in_norm, *post_norm;         /* plain pre-norms (Qwen3.5) */
-    /* Gated DeltaNet */
-    QMat qkv, z, b, a, out;
-    const float *conv_w, *A_log, *dt_bias, *gnorm;
-    /* attention */
-    QMat q, k, v, o, idx_qk, attn_gate;
-    const float *q_norm, *k_norm, *idx_qn, *idx_kn;
-    const float *router_bias;   /* MiniCPM5: added to the expert scores when choosing (not when weighting) */
-    const float *q_b, *k_b, *v_b, *o_b;          /* Llama / Qwen2 style attention biases (NULL = none); q_b has one value per q_proj output row */
-    const float *gate_b, *up_b, *down_b;         /* dense MLP biases (Llama mlp_bias; NULL = none) */
-    /* MLP: experts or dense */
-    QMat router, shared_gate, sh_gate, sh_up, sh_down, ex_gate_up, ex_down;
-    QMat mlp_gate, mlp_up, mlp_down;
-    /* the same weights stored column by column, for input skipping (optional, made by
-       tools/requant.py --columns): attention/DeltaNet input projections (fused), output
-       projection, MLP gate+up (fused), MLP down */
-    QMat c_in, c_out, c_gu, c_down;
-    /* per-conversation state */
-    float *conv_ring;                         /* DeltaNet: recent inputs of the short convolution, by position */
-    float *S, *S_snap;                        /* DeltaNet: nv x dk x dv recurrent memory (+ copies for undo) */
-    uint8_t *kc, *vc;                         /* attention: key/value cache, one row per position and kv head (m->kv_row bytes; see kv_type) */
-    float *idx_raw, *idx_comp;                /* indexer: raw keys (ring by position), compressed block keys */
-    int *rp;                                  /* RoPE positions of each cache slot (3 ints: t, h, w) */
-    int gpu;                                  /* this layer's dense part (attention / DeltaNet / router / shared expert) runs on the GPU */
-    int gpu_experts;                          /* its routed experts are resident in GPU memory too */
-    const float *cvec; int cvec_k;            /* control vector: cvec_k directions applied to this layer's output */
-    /* attention geometry of this layer (the model's values, except for Gemma 4, whose global layers have wider heads) */
-    int idx;                                  /* layer number (-1: the MTP layer) */
-    int hd, nkv, rot, kv_row;                 /* head size, KV heads, rotated dims, bytes of one cache row */
-    const float *inv;                         /* RoPE table (NULL = the model's) */
-    float scale;                              /* score multiplier (0 = attn_mul / sqrt(hd); Gemma 4: 1) */
-    int kv_src;                               /* >= 0: reads the key/value cache of that layer (Gemma 4 KV sharing; no k / v projections here) */
-    /* Task 4.6.1: Quest sparse pages / SSD-backed paged KV (NULL / 0 with the default settings) */
-    float *kmin, *kmax;                       /* per-KV-head min/max key envelope of each full 16-token page (nkv x qnbl x hd) */
-    uint8_t *pfill, *res;                     /* tokens written in the page so far / resident-page bitmap (qnbl bytes each) */
-    int qpb;                                  /* bytes of one page record in the spill file (K rows then V rows); 0 = unpaged, RAM-only */
-    int vnorm, k_eq_v;                        /* Gemma 4: values are RMS-normalised (no weight); the value is the key projection (no v_proj) */
-    int inter;                                /* dense MLP width of this layer */
-    const float *pa_norm, *pf_norm;           /* Gemma 4: norms on the attention / MLP output before it joins the residual */
-    float scalar;                             /* Gemma 4: the residual stream is multiplied by this after the layer (0 = none) */
-    QMat ple_gate, ple_proj; const float *ple_norm;   /* Gemma 4 E-models: per-layer embedding gate / projection / norm */
-} Layer;
 
 typedef struct {
     QMat key, value;
@@ -86,16 +36,6 @@ typedef struct {
     float *logits;
     int best;                                 /* the guess from the last row (its best word) */
 } Mtp;
-
-typedef struct {
-    const float *in_norm, *post_norm, *q_norm, *k_norm;
-    QMat q, k, v, o, gate, up, down;
-    const float *ac_base, *mc_base;      /* v2 conv base kernels [2][K][H], f32 */
-    QMat ac_proj, mc_proj;               /* v2 conv kernel_projection */
-    uint16_t *kc, *vc;                   /* CPU draft K/V, modulo ring_rows if enabled */
-    int ring_rows;
-    int full;                            /* full attention (no sliding window) */
-} DLayer;
 
 typedef struct {
     int present, on, v2, ring_layers;
@@ -136,7 +76,8 @@ typedef struct Solospec Solospec;
 
 /* Single plain CLI generation only. The diagnostic never owns model state. */
 int moe_trace_begin(Model *m, const char *mode, const char *path);
-enum { MOE_STAGE_ROWS=8, MOE_STAGE_WIDTH=65536 };
+GpuGraph *session_graph(Model *m);
+int session_upload(Model *m);
 void moe_stage(Model *m,const char *name,int rows,int width,const float *values);
 void moe_trace_rows(Model *m, int layer, int rows, const float *residual, int allow_fixed,const float *router);
 int moe_trace_end(Model *m);
@@ -218,6 +159,7 @@ struct Model {
     int df_replay, q8_min_context;  /* opt-in CPU experiments, fixed for this load */
     float *mtp_dump;                          /* test hook: logits of every MTP row */
     float *lastx; int nlastx;                 /* final hidden rows behind the last logits (for model_rescore) */
+    GpuGraph dispatch;
     Gpu *gpu; int gpu_first, gpu_last;        /* layers [gpu_first, gpu_last) run on the GPU */
     /* Per-model CPU dispatch workspace, never part of a conversation snapshot. */
     struct MMJob *moe_jobs;
@@ -232,3 +174,4 @@ struct Model {
     uint8_t *iobuf;
 };
 
+void model_ink_moe_cpu(Model *m, int ip, int T, const float *X, const int *topi, const float *topw, const uint8_t *cpu, float *out);

@@ -30,9 +30,9 @@ Historical runs are narrower than these rows. The [RTX 4060 accounting record](V
 
 | Build or device | Evidence available | Open work |
 |---|---|---|
-| Windows x64 CPU-only | 4B control on both machines, 35B on PC | Compare other families with original implementations |
-| Windows x64 Vulkan | RTX 4060 fixed-input checks and 4B disconnect recovery passed, Intel probe | Failed state replacement, prefill interruption and fault paths |
-| Intel integrated GPU | UHD 620 Q4 probe passed, Auto chose CPU | Confirm full GPU paths and shared-pool pressure separately |
+| Windows x64 CPU-only | 4B control on both machines, [laptop comparison](PHASE_0_RESULTS.md) and PC 35B | Compare other families with original implementations |
+| Windows x64 Vulkan | RTX 4060 fixed-input checks and 4B disconnect recovery passed, Intel partial offload | Failed state replacement, prefill interruption and fault paths |
+| Intel integrated GPU | UHD 620 Q4 probe passed, Auto chose CPU. [Four-layer comparison](PHASE_0_RESULTS.md) | Confirm full GPU paths and shared-pool pressure separately |
 | NVIDIA discrete GPU | 4B output agreement and 35B divergence | Check per-operation accuracy and fault recovery |
 | AMD integrated and discrete Vulkan | No current owner evidence | Repeat independently, including queue and staging limits |
 | Linux x64, ARM64 and macOS | No new build or runtime evidence for this change | Check build, supported instruction dispatch, OS memory fields, mapping lifetime and atomic file replacement separately |
@@ -46,7 +46,7 @@ Treat each device UUID and driver revision as a separate result. The observation
 |---|---|---|---|---|
 | Windows CPU-only | Reference operations and unavailable-device stubs | No Vulkan backend | 4B and PC 35B controls | 4B output matched |
 | NVIDIA RTX 4060 | Vulkan decoder, optional head, experts, draft, dense and fused operations | 32.0.16.1742 | 4B and 35B layers, head placement varies by run | [Fixed-input scores and allocation sums passed for both, 4B service recovery passed](#finalpc-results) |
-| Intel UHD 620 | Same Vulkan binary, device limits apply | 31.0.101.2145 | Q4 probe only in this run | Auto chose CPU |
+| Intel UHD 620 | Same Vulkan binary, device limits apply | 31.0.101.2145 | [Four-layer hybrid](PHASE_0_RESULTS.md) after correcting upload staging | Auto chose CPU. Full placement unverified |
 | Other Intel, AMD, NVIDIA and mobile devices | Portable Vulkan source, individual pipeline eligibility unknown | Pending per UUID | Pending per operation | None recorded here |
 
 Use `GPU_EVIDENCE` to identify an opened handle. Match the UUID and driver to the owner's device inventory. Check `GPU_EVIDENCE_PLACEMENT` against the layer plan and `GPU_EVIDENCE_ROUTE` for completed layer calls. Read grouped CPU/GPU use and replay counts from `GPU_EVIDENCE_EXECUTION`. Compare `GPU_EVIDENCE_OPS` before and after a request. Counts are cumulative per handle. An enabled pipeline, a reserved buffer or a submitted command alone cannot establish a correct result. Require the output comparison, successful completion, no device fault and the actual requested route before recording owner validation.

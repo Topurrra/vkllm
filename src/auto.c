@@ -2,7 +2,9 @@
 #include "auto.h"
 #include "auto/public/offline.h"
 #include "platform.h"
-#include "kernels.h"
+#include "operations/public/cpu_caps.h"
+#include "operations/public/quant_math.h"
+#include "memory/public/prefetch.h"
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
@@ -484,7 +486,7 @@ int auto_gpu_collect(const AutoGpuPins *pins, int list_gpus, double deadline_s,
                 o->child_code = wire.child_code;
                 o->evidence.transport = helper_transport(o->helper_status);
                 if (o->helper_status == GPU_HELPER_OK) {
-                    if (gpu_helper_decode(o->mode, o->decision.device, wire.payload, wire.len, &o->result)) {
+                    if (backend_probe_decode(o->mode, o->decision.device, wire.payload, wire.len, &o->result)) {
                         o->payload = AUTO_PAYLOAD_INVALID;
                         o->evidence.transport = AUTO_GPU_BAD_REPLY;
                     } else {

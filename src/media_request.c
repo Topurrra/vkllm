@@ -1,5 +1,6 @@
 #include "media_request.h"
-#include "fh_media.h"
+#include "core/public/video_input.h"
+#include "runtime/public/video.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -132,11 +133,10 @@ int fh_media_request_parse(const char *json,size_t len,FHMediaRequest *out,FHMed
     if (!((out->portrait_len>=3 && !memcmp(out->portrait,"\xff\xd8\xff",3)) ||
           (out->portrait_len>=8 && !memcmp(out->portrait,"\x89PNG\r\n\x1a\n",8)))) goto bad;
     message="expected PCM16 WAV, 1-2 channels, 8-48 kHz, up to 35 seconds";
-    int rate,ch,samples;
-    size_t offset;
-    if (fh_pcm_info(out->audio,out->audio_len,&rate,&ch,&samples,&offset) ||
-        rate<8000 || rate>48000 || samples<=0 || samples>35*rate) goto bad;
-    out->frames=(unsigned)(((uint64_t)samples*FH_FPS+rate-1)/rate);
+    VideoInputPcm wav;
+    if (video_input_pcm_info(out->audio,out->audio_len,&wav) ||
+        wav.rate<8000 || wav.rate>48000 || wav.samples<=0 || wav.samples>35*wav.rate) goto bad;
+    out->frames=(unsigned)(((uint64_t)wav.samples*VIDEO_FPS+wav.rate-1)/wav.rate);
     return 0;
 bad:
     fh_media_request_free(out);
@@ -156,11 +156,12 @@ int fh_media_avi_validate(const char *path,uint32_t max_frames,uint32_t *actual,
     if (!fp) return fail(err,500,"cannot open AVI");
     if (size>INT32_MAX || fread(h,1,sizeof h,fp)!=sizeof h ||
         memcmp(h,"RIFF",4) || le32(h+4)+8ULL!=size || memcmp(h+8,"AVI LIST",8) ||
-        memcmp(h+20,"hdrlavih",8) || le32(h+28)!=56 || le32(h+32)!=1000000/FH_FPS ||
-        le32(h+56)!=2 || le32(h+64)!=FH_SIDE || le32(h+68)!=FH_SIDE) goto bad_avi;
+        memcmp(h+20,"hdrlavih",8) || le32(h+28)!=56 || le32(h+32)!=1000000/VIDEO_FPS ||
+        le32(h+56)!=2 || le32(h+64)!=VIDEO_SIDE || le32(h+68)!=VIDEO_SIDE) goto bad_avi;
     uint32_t frames=le32(h+48);
     uint64_t movie=20ULL+le32(h+16);
-    const uint32_t image=3*FH_SIDE*FH_SIDE,audio=2*FH_RATE/FH_FPS,stride=16+image+audio;
+    const uint32_t image=3*VIDEO_SIDE*VIDEO_SIDE,
+                   audio=2*VIDEO_RATE/VIDEO_FPS,stride=16+image+audio;
     if (!frames || frames>max_frames || movie<sizeof h || movie+12>size ||
         fseek(fp,(long)movie,SEEK_SET) || fread(m,1,12,fp)!=12 || memcmp(m,"LIST",4) ||
         memcmp(m+8,"movi",4) || le32(m+4)!=4+(uint64_t)stride*frames) goto bad_avi;

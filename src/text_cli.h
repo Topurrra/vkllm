@@ -1,56 +1,7 @@
 #pragma once
-#include "gpu.h"
-#include "session_caps.h"
-#include <stddef.h>
+#include "runtime/public/text_runtime.h"
 
-typedef struct TextRuntime TextRuntime;
-
-typedef struct {
-    int threads, context, verify_weights, quiet, expected_family;
-    const GpuCatalogDevice *head_device;
-} TextRuntimeOptions;
-
-typedef struct {
-    const char *prompt, *prompt_ids;
-    int limit, raw, ids, seed, seed_set;
-    const char *system;
-    /* Alternating user/assistant messages, ending with a user message. */
-    const char *const *turns;
-    int turn_count;
-    /* Lightning only. Return the selected ID or -1 on failure. */
-    int (*sample)(void *ctx, float *scores, int vocab, int generated_count);
-    void *sample_ctx;
-} TextRequest;
-
-typedef struct {
-    int prompt_tokens, output_tokens, stop_token, passes;
-    double prefill_s, first_token_s, generation_s;
-} TextResult;
-
-typedef int (*TextOutputFn)(void *ctx, const char *bytes, size_t count);
-typedef int (*TextCancelFn)(void *ctx);
-
-enum { TEXT_RUN_OK, TEXT_RUN_ERROR, TEXT_RUN_CANCELLED, TEXT_RUN_INVALID };
-
-/* The process owns the CPU pool. Serialize runtime operations, including
-   calls from callbacks, against any other use of the engine or pool. */
-TextRuntime *text_runtime_open(const char *path, const TextRuntimeOptions *opts,
-                               char *err, size_t cap);
-void text_runtime_close(TextRuntime *rt);
-int text_runtime_family(const TextRuntime *rt);
-unsigned text_runtime_caps(const TextRuntime *rt);
-
-/* Count the formatted prompt up to the runtime context, ignoring limit. */
-int text_runtime_count(TextRuntime *rt, const TextRequest *request, int *count);
-
-/* Start a fresh sequence. Output chunks contain complete UTF-8 scalars (or
-   decimal ID lines). A nonzero output return aborts, and cancel is polled on
-   the calling thread. Both callbacks and result are optional. first_token_s
-   is relative to prefill start, or -1 if no output token was generated. */
-int text_runtime_run(TextRuntime *rt, const TextRequest *request, TextOutputFn output,
-                     TextCancelFn cancel, void *ctx, TextResult *result,
-                     char *err, size_t cap);
-
+/* Command-line adapter around the shared runtime. */
 int text_cli_run(const char *path, const TextRuntimeOptions *opts,
                  const TextRequest *request, int interactive, int legacy);
 int text_cli(int argc, char **argv);

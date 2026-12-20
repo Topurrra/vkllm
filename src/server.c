@@ -742,35 +742,6 @@ const char *chat_json_name(ChatJson x) {
     default: return "not_requested";
     }
 }
-void chat_latency_finish(AutoLatencyTurn *t, const ChatDelivery *d, int failed,
-                         double prefill, double restore, double decode, double answer, double tool) {
-    if (!t->lookup) return;
-    if (t->lookup == OBS_UNKNOWN_SCOPE || t->power != history_power()) {
-        t->lookup = OBS_UNKNOWN_SCOPE;
-        memset(t->stage, 0, sizeof t->stage);
-    }
-    if (d->end == CHAT_END_CANCELLED) t->outcome = OBS_CANCELLED;
-    else if (failed || d->end == CHAT_END_ERROR) t->outcome = OBS_FAILED;
-    else if (d->end == CHAT_END_UNSET || d->end == CHAT_END_CONTEXT || d->incomplete_tool ||
-             d->interrupted_utf8 || d->json == CHAT_JSON_INCOMPLETE_OR_INVALID ||
-             d->json == CHAT_JSON_MISSING || d->json == CHAT_JSON_UNKNOWN) t->outcome = OBS_PARTIAL;
-    else if (!d->useful || t->committed <= 0) t->outcome = OBS_NOT_USEFUL;
-    else if (t->lookup == OBS_UNKNOWN_SCOPE) t->outcome = OBS_UNKNOWN_SCOPE;
-    else if (!isfinite(decode) || decode <= 0 || decode > 3600) t->outcome = OBS_BAD_SAMPLE;
-    else {
-        const AutoLatencyMetric dec = t->committed < 32 ? OBS_SHORT_DECODE : OBS_SUSTAINED_DECODE;
-        int ok = auto_latency_sample(t, dec, decode / t->committed, t->committed) > 0;
-        if (t->stage[OBS_FRESH].key)
-            ok &= auto_latency_sample(t, OBS_FRESH, prefill, t->processed) > 0;
-        if (t->stage[OBS_RESTORE].key)
-            ok &= auto_latency_sample(t, OBS_RESTORE, restore, t->restored) > 0;
-        if (d->visible && answer >= 0)
-            ok &= auto_latency_sample(t, OBS_ANSWER, answer, 0) >= 0;
-        if (d->tools && tool >= 0)
-            ok &= auto_latency_sample(t, OBS_TOOL, tool, 0) >= 0;
-        t->outcome = ok ? OBS_ELIGIBLE : OBS_BAD_SAMPLE;
-    }
-}
 static void latency_number(cJSON *o, const char *key, double value, int known) {
     if (known) cJSON_AddNumberToObject(o, key, value);
     else cJSON_AddNullToObject(o, key);
@@ -780,8 +751,8 @@ static void latency_json(cJSON *timings, const AutoLatencyTurn *lat) {
     cJSON *h = cJSON_AddObjectToObject(timings, "latency_history");
     if (!h) return;
     cJSON_AddStringToObject(h, "schema", "vkllm.latency/v1");
-    cJSON_AddStringToObject(h, "lookup", auto_latency_status_name(lat->lookup));
-    cJSON_AddStringToObject(h, "observation", auto_latency_status_name(lat->outcome));
+    cJSON_AddStringToObject(h, "lookup", request_history_status(lat->lookup));
+    cJSON_AddStringToObject(h, "observation", request_history_status(lat->outcome));
     cJSON_AddNumberToObject(h, "fresh_tokens", lat->processed);
     cJSON_AddNumberToObject(h, "cached_tokens", lat->cached);
     cJSON_AddNumberToObject(h, "restored_rows", lat->restored);
@@ -791,7 +762,7 @@ static void latency_json(cJSON *timings, const AutoLatencyTurn *lat) {
     if (!items) return;
     for (int i = OBS_FRESH; i < OBS_METRICS; ++i) {
         const AutoLatencyStage *a = &lat->stage[i];
-        cJSON *j = cJSON_AddObjectToObject(items, auto_latency_metric_name((AutoLatencyMetric)i));
+        cJSON *j = cJSON_AddObjectToObject(items, request_history_metric((AutoLatencyMetric)i));
         if (!j) continue;
         cJSON_AddStringToObject(j, "unit", i == OBS_SHORT_DECODE || i == OBS_SUSTAINED_DECODE ?
                                               "seconds_per_committed_token" : "seconds");
@@ -1201,7 +1172,7 @@ static void do_chat(sock_t s, const ServerEngine *eng, Req *rq, int anthropic, i
     int dead = eng->latency_history && !req.nstop && peer_failed(s);
     if (eng->latency_history && !req.nstop && !dead) {
         AutoLatencyTurn initial;
-        book = auto_latency_begin(&initial);
+        book = request_history_begin(&initial);
         req.latency_lookup = initial.lookup;
         req.latency_generation = initial.generation;
         req.latency_book = book;
@@ -1237,7 +1208,7 @@ static void do_chat(sock_t s, const ServerEngine *eng, Req *rq, int anthropic, i
     if (res.first_internal_s >= 0) res.first_internal_s += engine_start - t0;
     if (res.first_model_answer_s >= 0) res.first_model_answer_s += engine_start - t0;
     engine_leave();
-    auto_latency_release(book);
+    request_history_release(book);
     book = NULL;
     res.queue_s = queue_s;   /* chat initializes res; the wait is not part of engine TTFT */
     if (o.text.failed || o.reasoning.failed) {
@@ -1273,7 +1244,7 @@ static void do_chat(sock_t s, const ServerEngine *eng, Req *rq, int anthropic, i
            after a usable response and outside the serialized engine. A send
            success is not a guarantee of peer receipt. */
         if (!o.dead && res.latency.outcome == OBS_ELIGIBLE) {
-            int wr = auto_latency_commit(&res.latency);
+            int wr = request_history_publish(&res.latency);
             if (wr) fprintf(stderr, "[#%ld] latency history %s\n", n,
                             wr < 0 ? "write failed" : "not updated (busy, reset or unavailable)");
         }
@@ -1284,7 +1255,7 @@ abandoned:
     fprintf(stderr, "[#%ld] %s %s cancelled %s (%.0f ms); engine not invoked\n",
             n, rq->method, rq->path, stage, (now_sec() - t0) * 1e3);
 cleanup:
-    auto_latency_release(book);
+    request_history_release(book);
     free(o.text.s); free(o.reasoning.s); cJSON_Delete(o.calls);
     free_rq(&req); cJSON_Delete(j);
 }

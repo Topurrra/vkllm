@@ -4,7 +4,6 @@
 #include "omnivoice.h"
 #include "omni_codec.h"
 #include "platform.h"
-#include "cJSON.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -97,7 +96,7 @@ static int pack_voice(SpeechGraph *g,float *pcm,int samples,unsigned char **wav,
     return 0;
 }
 
-static int valid_input(const char *text) {
+int speech_synth_text_valid(const char *text) {
     int count=0,spoken=0;
     if (!text || strstr(text,"<|") || strstr(text,"|>")) return 0;
     for (const char *p=text;*p;) {
@@ -112,7 +111,7 @@ int speech_synthesize(SpeechGraph *g,const char *text,unsigned seed,unsigned cha
     int *codes=NULL,frames=0,samples=0;
     float *pcm=NULL;
     *wav=NULL; *length=0;
-    if (!valid_input(text)) return sg_fail(g,"expected 1 to 500 UTF-8 characters without control tokens");
+    if (!speech_synth_text_valid(text)) return sg_fail(g,"expected 1 to 500 UTF-8 characters without control tokens");
     double begin=now_sec();
     int rc=omnivoice_generate(g,text,seed,&codes,&frames);
     if (rc==-2) { free(codes); return -2; }
@@ -126,66 +125,4 @@ int speech_synthesize(SpeechGraph *g,const char *text,unsigned seed,unsigned cha
     fprintf(stderr,"speech: generation %.3f s, codec and WAV %.3f s, audio %.3f s, RTF %.3f\n",
             generated-begin,end-generated,duration,(end-begin)/duration);
     return 0;
-}
-
-int speech_write_wav(const char *path,const unsigned char *wav,size_t bytes) {
-    return atomic_create_utf8(path,wav,bytes);
-}
-
-/* Flat JSON only. Reject embedded NUL escapes before a value reaches
-   a NUL-terminated C interface, including inside a member name. */
-static cJSON *parse_tts(const char *body,size_t n) {
-    int quoted=0,depth=0;
-    for (size_t i=0;i<n;i++) {
-        unsigned c=(unsigned char)body[i];
-        if (c==0 || (c<32 && (quoted || (c!='\r' && c!='\n' && c!='\t')))) return NULL;
-        if (quoted && c=='\\') {
-            if (++i>=n || (n-i>=5 && !memcmp(body+i,"u0000",5))) return NULL;
-        } else if (c=='"') quoted=!quoted;
-        else if (!quoted && (c=='[' || c==']' || (c=='{' && ++depth>1) || (c=='}' && --depth<0)))
-            return NULL;
-    }
-    if (depth || quoted) return NULL;
-    cJSON *o=cJSON_ParseWithLengthOpts(body,n+1,NULL,1);
-    if (!cJSON_IsObject(o)) goto bad;
-    unsigned seen=0;
-    for (cJSON *v=o->child;v;v=v->next) {
-        const char *key=v->string;
-        unsigned bit=!strcmp(key,"input") ? 1 : !strcmp(key,"language") ? 2 : !strcmp(key,"model") ? 4 :
-                     !strcmp(key,"voice") ? 8 : !strcmp(key,"response_format") ? 16 : 0;
-        if (!bit || (seen&bit)) goto bad;
-        seen|=bit;
-        if (bit==4 && cJSON_IsNull(v)) continue;
-        if (!cJSON_IsString(v)) goto bad;
-        const char *s=v->valuestring;
-        if ((bit==1 && !valid_input(s)) || (bit==2 && strcmp(s,"ka")) ||
-            (bit==4 && strcmp(s,"omnivoice")) || (bit==8 && strcmp(s,"default")) ||
-            (bit==16 && strcmp(s,"wav"))) goto bad;
-    }
-    if ((seen&3)==3) return o;
-bad:
-    cJSON_Delete(o);
-    return NULL;
-}
-
-void speech_synthesis_http(SpeechGraph *g,HttpExchange *x,unsigned seed,const char *body,size_t n) {
-    cJSON *o=parse_tts(body,n);
-    if (!o) {
-        http_error(x,422,"expected input, language ka, model omnivoice, default voice and WAV format");
-        return;
-    }
-    const char *text=cJSON_GetObjectItemCaseSensitive(o,"input")->valuestring;
-    unsigned char *wav=NULL;
-    size_t bytes=0;
-    int rc=speech_synthesize(g,text,seed,&wav,&bytes);
-    cJSON_Delete(o);
-    if (http_cancelled(x)) http_error(x,499,"request cancelled");
-    else if (rc==-2) http_error(x,422,"use plain spoken text with estimated audio at most 30 seconds");
-    else if (rc) http_error(x,500,"speech synthesis failed");
-    else {
-        double until=now_sec()+30;
-        if (!http_begin(x,200,"audio/wav",bytes,"X-Voice-Engine: omnivoice-voice-ka\r\n",until))
-            http_write(x,wav,bytes,until);
-    }
-    free(wav);
 }

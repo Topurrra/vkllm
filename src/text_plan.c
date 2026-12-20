@@ -1,34 +1,16 @@
 #include "text_plan.h"
-#include "text_pack.h"
-#include "nl_model.h"
-#include "nl_token.h"
-#include "dg_model.h"
-#include "dg_math.h"
-#include "diffusiongemma.h"
-#include <stdio.h>
 
-/* Directory-only planning. Never claim a bound for the mapped working set,
-   tokenizer scratch, pool stacks, device allocations or OS overhead. */
-int text_plan_info(const char *path, int context, TextPlanInfo *info, char *err, size_t cap) {
-    if (!info) return -1;
-    *info=(TextPlanInfo){0};
-    TextPack *p=tp_open(path,0,err,cap);
-    if (!p) return -1;
-    int family=tp_family(p);
-    uint64_t core=family==TP_LIGHTNING ? nl_memory_for_context(context) :
-        (context>DG_CANVAS && context<=DG_CONTEXT ? dg_memory(context) : 0);
-    if (!core) {
-        snprintf(err,cap,"unsupported context for the selected architecture");
-        tp_close(p);
+/* Shared accounting composition. Family-specific cost providers supply every
+   graph and tokenizer byte count before this function is called. */
+int text_plan_compute(const TextPlanInputs *inputs, TextPlanInfo *info) {
+    if (!inputs || !info) return -1;
+    *info = (TextPlanInfo){0};
+    if (!inputs->family || !inputs->graph_bytes) return -1;
+    if (inputs->heap_bytes > UINT64_MAX - inputs->graph_bytes ||
+        inputs->heap_bytes + inputs->graph_bytes > UINT64_MAX - inputs->token_bytes)
         return -1;
-    }
-    info->family=family;
-    info->mapped=tp_mapped(p);
-    info->workspace=tp_heap(p)+core;
-    if (family==TP_LIGHTNING)
-        info->workspace+=(uint64_t)context*sizeof(int)+NL_TOKEN_VOCAB*sizeof(float);
-    else
-        info->workspace+=dg_canvas_workspace_bytes()+dg_math_workspace_bytes();
-    tp_close(p);
+    info->family = inputs->family;
+    info->mapped = inputs->mapped_bytes;
+    info->workspace = inputs->heap_bytes + inputs->graph_bytes + inputs->token_bytes;
     return 0;
 }

@@ -5,7 +5,6 @@
 #include "speech_rnnt.h"
 #include "v5_tensors.h"
 #include "tensor_projection.h"
-#include "gpu.h"
 #include "operations/public/vector_math.h"
 #include "platform.h"
 
@@ -148,9 +147,10 @@ static int validate_weights(const AsrFastConformer *m) {
 typedef struct {
     AsrFastConformer *model;
     Gpu *gpu;
+    const SpeechProjectionOps *ops;
     char *err;
     int errn;
-    GpuOpCancel cancel;
+    int (*cancel)(void *);
     void *ctx;
     int device_failed, accelerated, reference;
 } Run;
@@ -166,7 +166,8 @@ static int project(void *ctx, const float *x, float *y, int rows, int in, int ou
         return fail(r->err,r->errn,"invalid or overflowing FastConformer projection");
     int status=1;
     if (r->gpu && rows>=8 && !(in%4)) {
-        status=gpu_project(r->gpu,w,0,1,x,y,rows,in,out,0,r->cancel,r->ctx,r->err,r->errn);
+        status=r->ops && r->ops->project ?
+               r->ops->project(r->gpu,w,0,1,x,y,rows,in,out,r->cancel,r->ctx,r->err,r->errn) : -1;
         if (status<0 || (!status && projection_check(&p))) {
             if (r->cancel && r->cancel(r->ctx)) return fail(r->err,r->errn,"transcription cancelled");
             r->device_failed=1;
@@ -534,7 +535,7 @@ done:
 }
 
 int asr_fastconformer_transcribe(AsrFastConformer *model, const float *pcm, int samples,
-                                Gpu *gpu, char **text, char *err, int errn,
+                                Gpu *gpu,const SpeechProjectionOps *ops,char **text, char *err, int errn,
                                 int (*cancel)(void *),void *ctx) {
     if (text) *text=NULL;
     if (err && errn>0) *err=0;
@@ -542,7 +543,7 @@ int asr_fastconformer_transcribe(AsrFastConformer *model, const float *pcm, int 
         return fail(err,errn,"expected 16 kHz mono audio of 320 samples to 30 seconds");
     for (int i=0; i<samples; ++i) if (!isfinite(pcm[i]))
         return fail(err,errn,"non-finite audio");
-    Run r={.model=model,.gpu=gpu,.err=err,.errn=errn,.cancel=cancel,.ctx=ctx};
+    Run r={.model=model,.gpu=gpu,.ops=ops,.err=err,.errn=errn,.cancel=cancel,.ctx=ctx};
     int rows=(samples/HOP+7)/8, positions=2*rows-1;
     size_t stride=(size_t)rows*DIM, pos_stride=(size_t)positions*DIM;
     float *data=malloc((6*stride+2*pos_stride+(size_t)rows*FF)*sizeof *data);

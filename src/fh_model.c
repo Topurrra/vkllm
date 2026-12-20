@@ -1,16 +1,13 @@
 /* Private FlashHead execution context. One immutable map, one worker pool,
    one optional private Vulkan device. No dependency on text-model state. */
-#include "flashhead.h"
-#include "setup.h"
+#include "fh_model.h"
 #include "tensor_projection.h"
-#include "media_server.h"
-#include "auto.h"
 #include "fh_wan.h"
 #include "fh_pro_schema.h"
 #include "vk_alloc.h"
-#include "gpu_evidence.h"
-#include "cJSON.h"
-#include "kernels.h"
+#include "operations/public/cpu_caps.h"
+#include "operations/public/quant_math.h"
+#include "operations/public/vector_math.h"
 #include "platform.h"
 #include <math.h>
 #include <signal.h>
@@ -36,7 +33,7 @@ struct FH {
     uint64_t host_limit, workspace_estimate, gpu_budget;
     int gpu_index, integrated;
     char gpu_status[256];
-    Gpu *gpu;
+    ComputeDevice *gpu;
     int required;
     Noise diffusion, posterior;
     char error[256];
@@ -48,6 +45,7 @@ struct FH {
     unsigned long long attention_ops, conv_ops, ffn_ops, half_ops, skipped_ops;
     double start_time, stage_time, last_progress, chunk_time;
     int cache_hit;
+    FHModelRuntimeHooks hooks;
 };
 
 const FHGraph *fh_graph(const FH *f) { return f->graph; }
@@ -66,19 +64,13 @@ static volatile sig_atomic_t interrupted;
 static void stop_render(int sig) { (void)sig; interrupted = 1; }
 int fh_cancelled(FH *f) { return interrupted || f->error[0]; }
 
-enum { FH_NO_PROGRESS=256 };
-
-static int fh_parse_compute_option(unsigned *flags,const char *arg) {
-    if (!strcmp(arg,"--fast")) *flags |= GPU_OP_ATTENTION | GPU_OP_CONV | GPU_OP_FFN;
-    else if (!strcmp(arg,"--gpu-attention")) *flags |= GPU_OP_ATTENTION;
-    else if (!strcmp(arg,"--gpu-conv")) *flags |= GPU_OP_CONV;
-    else if (!strcmp(arg,"--gpu-ffn")) *flags |= GPU_OP_FFN;
-    else if (!strcmp(arg,"--fp16")) *flags |= GPU_OP_FP16;
-    else if (!strcmp(arg,"--no-progress")) *flags |= FH_NO_PROGRESS;
-    else if (!strcmp(arg,"--progress")) *flags &= ~FH_NO_PROGRESS;
-    else return 0;
-    return 1;
+static void fh_gpu_evidence(FH *f,const char *phase) {
+    if (f->hooks.evidence) f->hooks.evidence(phase,f->gpu);
 }
+
+const char *fh_model_error(const FH *f) { return f->error; }
+
+enum { FH_NO_PROGRESS=256 };
 
 void fh_progress_reset(FH *f) {
     f->start_time=f->stage_time=f->last_progress=f->chunk_time=now_sec();
@@ -189,10 +181,10 @@ static int multiply(FH *f, Projection m, const float *b, int immutable) {
     if (f->gpu && !(m.in%4) && (uint64_t)m.rows*m.out*m.in >= 262144) {
         char err[200]={0};
         if (immutable && m.w.half && (f->flags & GPU_OP_FP16)) {
-            int half_rc=gpu_project(f->gpu,m.w.data,1,1,m.x,m.y,m.rows,m.in,m.out,
+            int half_rc=f->hooks.ops->project(f->gpu,m.w.data,1,1,m.x,m.y,m.rows,m.in,m.out,
                                     1,fh_op_cancel,f,err,sizeof err);
             if (fh_cancelled(f)) return fh_fail(f,"render interrupted");
-            if (gpu_failed(f->gpu)) return fh_fail(f,"Vulkan failed: %s",err);
+            if (f->hooks.ops->failed(f->gpu)) return fh_fail(f,"Vulkan failed: %s",err);
             if (!half_rc && !projection_check(&m)) {
                 ++f->half_ops; ++f->gpu_calls; done=1;
             } else {
@@ -206,7 +198,7 @@ static int multiply(FH *f, Projection m, const float *b, int immutable) {
             }
         }
         if (!done) {
-            int rc=gpu_project(f->gpu,m.w.data,m.w.half,immutable,m.x,m.y,m.rows,m.in,m.out,
+            int rc=f->hooks.ops->project(f->gpu,m.w.data,m.w.half,immutable,m.x,m.y,m.rows,m.in,m.out,
                                0,fh_op_cancel,f,err,sizeof err);
             if (fh_cancelled(f)) return fh_fail(f,"render interrupted");
             if (!rc && !projection_check(&m)) { done=1; f->gpu_calls++; }
@@ -215,9 +207,9 @@ static int multiply(FH *f, Projection m, const float *b, int immutable) {
                 ++f->skipped_ops;
             } else {
                 ++f->skipped_ops;
-                if (gpu_failed(f->gpu)) return fh_fail(f,"Vulkan failed: %s",err);
-                if (sys_memory_reporting()) gpu_evidence_print(stderr,"flashhead","abandon",f->gpu);
-                gpu_close(f->gpu);
+                if (f->hooks.ops->failed(f->gpu)) return fh_fail(f,"Vulkan failed: %s",err);
+                fh_gpu_evidence(f,"abandon");
+                f->hooks.ops->close(f->gpu);
                 f->gpu=NULL;
                 const char *reason=err[0] ? err : "projection disagrees with CPU or is non-finite";
                 if (f->required) return fh_fail(f,"Vulkan failed: %s",reason);
@@ -260,9 +252,9 @@ static int op_result(FH *f,int rc,const char *name,const char *err,unsigned long
     if (!rc) { ++*counter; return 0; }
     ++f->skipped_ops;
     if (rc>0) return 1;  /* Unsupported shape or workspace. Keep the previous implementation. */
-    if (gpu_failed(f->gpu)) return fh_fail(f,"Vulkan %s failed: %s",name,err);
-    if (sys_memory_reporting()) gpu_evidence_print(stderr,"flashhead","abandon",f->gpu);
-    gpu_close(f->gpu);
+    if (f->hooks.ops->failed(f->gpu)) return fh_fail(f,"Vulkan %s failed: %s",name,err);
+    fh_gpu_evidence(f,"abandon");
+    f->hooks.ops->close(f->gpu);
     f->gpu=NULL;
     if (f->required) return fh_fail(f,"Vulkan %s: %s",name,*err ? err : "validation failed");
     fprintf(stderr,"FlashHead: Vulkan %s failed (%s). Recomputing on CPU.\n",
@@ -281,7 +273,7 @@ int fh_conv3d(FH *f,float *dst,const float *src,const char *weight,const char *b
     char err[192]={0};
     Conv3D op=*shape;
     op.host_work=&f->work;
-    int rc=gpu_conv3d(f->gpu,dst,src,w->data,w->half,b->data,&op,fh_op_cancel,f,err,sizeof err);
+    int rc=f->hooks.ops->conv3d(f->gpu,dst,src,w->data,w->half,b->data,&op,fh_op_cancel,f,err,sizeof err);
     return op_result(f,rc,"convolution",err,&f->conv_ops);
 }
 
@@ -349,7 +341,7 @@ int fh_attention_project(FH *f,float *dst,const float *q,const float *k,const fl
         return fh_fail(f,"invalid attention shape");
     if (projection_pair(f,weight,bias,dim*heads,dim*heads,&w,&b)) return -1;
     char err[192]={0};
-    int rc=gpu_attention_project(f->gpu,dst,q,k,v,groups,queries,keys,heads,dim,
+    int rc=f->hooks.ops->attention_project(f->gpu,dst,q,k,v,groups,queries,keys,heads,dim,
                                  w->data,w->half,b,fh_op_cancel,f,err,sizeof err);
     return op_result(f,rc,"attention",err,&f->attention_ops);
 }
@@ -362,7 +354,7 @@ int fh_gelu_ffn(FH *f,float *dst,const float *src,int rows,int width,int hidden,
     if (projection_pair(f,up,up_bias,width,hidden,&u,&ub) ||
         projection_pair(f,down,down_bias,hidden,width,&d,&db)) return -1;
     char err[192]={0};
-    int rc=gpu_gelu_ffn(f->gpu,src,dst,rows,width,hidden,u->data,u->half,ub,
+    int rc=f->hooks.ops->gelu_ffn(f->gpu,src,dst,rows,width,hidden,u->data,u->half,ub,
                         d->data,d->half,db,fh_op_cancel,f,err,sizeof err);
     return op_result(f,rc,"GELU feed-forward",err,&f->ffn_ops);
 }
@@ -410,81 +402,23 @@ static int plan_host(FH *f, int limit_mib, int threads) {
     return 0;
 }
 
-/* Only opt into F32 fusion with measured budget evidence. Q4 discovery
-   admits a device, it cannot establish video throughput or FP16 quality. */
-static unsigned auto_ops(FH *f, const GpuCatalogDevice *d) {
-    if (!f->automatic || (f->flags & GPU_OP_ALL) || !d->budget ||
-        !f->host_limit || f->work.limit<f->workspace_estimate) return 0;
-    uint64_t spare=f->work.limit-f->workspace_estimate;
-    uint64_t budget=d->budget;
-    if (d->kind!=2 && spare<budget) budget=spare; /* possible shared pool */
-    FHDiTCost cost=fh_dit_cost(f->graph);
-    unsigned flags=0;
-    if (cost.attention<=budget/3) flags|=GPU_OP_ATTENTION;
-    if (cost.ffn<=budget/3) flags|=GPU_OP_FFN;
-    if (budget>=(512ull<<20)) flags|=GPU_OP_CONV;
-    return flags;
-}
-
-static int open_gpu(FH *f, int device) {
-    AutoGpuCollection gpu={0};
-    int i=auto_ops_candidate(device,&gpu);
-    char err[256]={0};
-    if (i>=0) {
-        const GpuCatalogDevice *d=&gpu.result.devices.dev[i];
-        f->gpu_budget=d->budget;
-        f->integrated=d->kind==1;
-        f->flags |= auto_ops(f,d);
-    }
-    if (i<0 || gpu_ops_open_checked(i,&gpu.result.devices.dev[i],&f->gpu,f->flags & GPU_OP_ALL,err,sizeof err)) {
-        const char *reason=err[0] ? err : gpu.diagnostic;
-        snprintf(f->gpu_status,sizeof f->gpu_status,"%.250s",reason);
-        if (f->required) return fh_fail(f,"Vulkan unavailable: %s",reason);
-        fprintf(stderr,"FlashHead: using CPU. %s\n",reason);
-    }
-    if (f->gpu) f->gpu_index=i;
-    if (f->flags & GPU_OP_ALL) {
-        unsigned requested=f->flags & GPU_OP_ALL;
-        unsigned enabled=f->gpu ? gpu_ops_enabled(f->gpu) : 0;
-        if (!f->map.base[20]) enabled &= ~GPU_OP_FP16;
-        f->flags=(f->flags & ~GPU_OP_ALL) | (requested & enabled);
-        fprintf(stderr,"FlashHead: available fast paths for this request: attention=%d convolution=%d "
-                "resident_ffn=%d fp16=%d (shape and memory checks still apply)\n",
-                !!(f->flags & GPU_OP_ATTENTION),!!(f->flags & GPU_OP_CONV),
-                !!(f->flags & GPU_OP_FFN),!!(f->flags & GPU_OP_FP16));
-    }
+static int open_device(FH *f,int index) {
+    FHModelDeviceRequest request={
+        .device=index, .required=f->required, .automatic=f->automatic,
+        .mixed_f16=f->map.base[20]!=0, .flags=f->flags, .host_limit=f->host_limit,
+        .work_limit=f->work.limit, .workspace_estimate=f->workspace_estimate,
+        .cost=fh_dit_cost(f->graph)
+    };
+    FHModelDeviceResult r={0};
+    if (!f->hooks.open || !f->hooks.ops) return fh_fail(f,"missing device provider");
+    if (f->hooks.open(&request,&r)) return fh_fail(f,"Vulkan unavailable: %s",r.status);
+    f->gpu=r.handle;
+    f->gpu_index=r.index;
+    f->gpu_budget=r.budget;
+    f->integrated=r.integrated;
+    f->flags=r.enabled;
+    snprintf(f->gpu_status,sizeof f->gpu_status,"%s",r.status);
     return 0;
-}
-
-static int number(const char *value, int min, int *dst) {
-    unsigned n=0;
-    if (!*value) return -1;
-    for (; *value; value++) {
-        unsigned d=(unsigned)(*value-'0');
-        if (d>9 || n>(INT32_MAX-d)/10) return -1;
-        n=n*10+d;
-    }
-    if ((int)n<min) return -1;
-    *dst=(int)n;
-    return 0;
-}
-
-static int help(FILE *stream) {
-    fputs("vkllm --animate -m MODEL.vklm --portrait IMAGE --audio SPEECH.wav --video NEW.avi\n"
-          "vkllm --animate --serve -m MODEL.vklm [--host 127.0.0.1] [--port 8091]\n"
-          "  [--persistent] [--timeout 600] [--first-clip-timeout SEC] [--ffmpeg ABSOLUTE_PATH]\n"
-          "  POST /v1/animate or /v1/animate/stream. Bearer token via VKLLM_FLASHHEAD_TOKEN.\n"
-          "  [--gpu auto|0|-1] [--gpu-device INDEX] [-t N] [--seed N]\n"
-          "  [--fast] [--fp16] [--progress|--no-progress] [--worker]\n"
-          "  [--auto] [--ram-limit-mib N] [--segments]\n"
-          "  --diagnostics with -m MODEL reports the device and plan as JSON without a render.\n"
-          "  --segments emits indexed VIDEO.000000.avi clips instead of a complete file.\n"
-          "  --fast selects --gpu-attention, --gpu-conv and --gpu-ffn together.\n"
-          "  --worker reads RUN <seed> lines on stdin using the supplied paths.\n"
-          "  Remove each completed AVI before requesting the next one.\n"
-          "  FlashHead Lite or Pro. GPU 0 selects CPU, -1 requires Vulkan projections.\n"
-          "  JPEG/PNG, PCM16 WAV up to 35 seconds. Does not read or write the chat INI.\n",stream);
-    return stream==stderr;
 }
 
 int fh_reference_cached(FH *f, const float *rgb, float *reference) {
@@ -517,7 +451,8 @@ int fh_reference_cached(FH *f, const float *rgb, float *reference) {
     return 0;
 }
 
-static int render_request(FH *f, const char *portrait, const char *audio, const char *video, int seed) {
+int fh_model_render(FH *f, const char *portrait, const char *audio, const char *video, int seed) {
+    signal(SIGINT,stop_render);
     f->posterior=(Noise){.seed=UINT64_C(0x534f554c0000002a)};
     f->gpu_calls=f->cpu_calls=0;
     fh_progress_reset(f);
@@ -527,8 +462,7 @@ static int render_request(FH *f, const char *portrait, const char *audio, const 
                 " tracked_tensor_peak=%llu tracked_tensor_live=%llu\n",
                 (unsigned long long)f->map.size,(unsigned long long)f->workspace_estimate,
                 (unsigned long long)f->work.peak,(unsigned long long)f->work.live);
-    if (sys_memory_reporting())
-        gpu_evidence_print(stderr,"flashhead","turn-end",f->gpu);
+    if (sys_memory_reporting()) fh_gpu_evidence(f,"turn-end");
     sys_memory_report("video","turn-end");
     fprintf(stderr,"FlashHead: %u Vulkan projections, %u CPU projections\n",f->gpu_calls,f->cpu_calls);
     fh_report_ops(f);
@@ -537,229 +471,104 @@ static int render_request(FH *f, const char *portrait, const char *audio, const 
     return rc;
 }
 
-#ifdef _WIN32
-#include <io.h>
-#include <fcntl.h>
-#include <windows.h>
-#define fh_dup _dup
-#define fh_dup2 _dup2
-#define fh_close _close
-#define fh_write _write
-#else
-#include <unistd.h>
-#include <fcntl.h>
-#define fh_dup dup
-#define fh_dup2 dup2
-#define fh_close close
-#define fh_write write
-#endif
-
-/* Reserve the original stdout for protocol replies before opening any backend.
-   Libraries and child helpers can continue to log to the usual streams. */
-static int worker_replies(void) {
-    int fd=fh_dup(1);
-    if (fd<0) return -1;
-#ifdef _WIN32
-    if (SetHandleInformation((HANDLE)_get_osfhandle(fd),HANDLE_FLAG_INHERIT,0) &&
-        _setmode(fd,_O_BINARY)>=0 && fh_dup2(2,1)>=0 &&
-        SetStdHandle(STD_OUTPUT_HANDLE,(HANDLE)_get_osfhandle(1))) return fd;
-#else
-    if (fcntl(fd,F_SETFD,FD_CLOEXEC)>=0 && fh_dup2(2,1)>=0) return fd;
-#endif
-    fh_close(fd);
-    return -1;
+int fh_model_validate(const char *path, char *error, size_t error_capacity) {
+    if (error && error_capacity) error[0] = 0;
+    if (!path || !*path) {
+        if (error && error_capacity) snprintf(error,error_capacity,"missing model path");
+        return -1;
+    }
+    FH check={0};
+    if (map_file(path,&check.map)) {
+        if (error && error_capacity) snprintf(error,error_capacity,"cannot open model");
+        return -1;
+    }
+    int bad=read_directory(&check);
+    free(check.tensors);
+    unmap_file(&check.map);
+    if (bad && error && error_capacity)
+        snprintf(error,error_capacity,"unsupported or incomplete model directory");
+    return bad ? -1 : 0;
 }
 
-static int serve_worker(FH *f, int replies, const char *portrait, const char *audio, const char *video) {
-    /* While waiting on the pipe no render owns an output file. Use the
-       normal interrupt action so a restarted stdin read cannot hang. */
-    signal(SIGINT,SIG_DFL);
-    while (!fh_cancelled(f)) {
-        char command[20];
-        int c, seed;
-        size_t n=0;
-        while ((c=fgetc(stdin))!=EOF && c!='\n') {
-            if (!c || n==sizeof command-1) return fh_fail(f,"invalid worker command");
-            command[n++]=(char)c;
-        }
-        if (c==EOF && !n && feof(stdin) && !fh_cancelled(f)) return 0;
-        command[n]=0;
-        if (c!='\n' || strncmp(command,"RUN ",4) || number(command+4,0,&seed))
-            return fh_fail(f,"invalid worker command");
-        signal(SIGINT,stop_render);
-        if (render_request(f,portrait,audio,video,seed)) return -1;
-        signal(SIGINT,SIG_DFL);
-        if (fh_write(replies,"OK\n",3)!=3) return fh_fail(f,"worker reply failed");
+FH *fh_model_open(const char *path, const FHModelOptions *options,
+                  char *error, size_t error_capacity) {
+    if (error && error_capacity) error[0] = 0;
+    if (!path || !*path || !options) {
+        if (error && error_capacity) snprintf(error,error_capacity,"invalid model options");
+        return NULL;
     }
-    return fh_fail(f,"worker interrupted");
-}
-
-static int report_device(FH *f, int fd) {
-    cJSON *o=cJSON_CreateObject();
-    if (!o) return fh_fail(f,"cannot allocate diagnostic response");
-    int ok=cJSON_AddNumberToObject(o,"version",1) &&
-        cJSON_AddStringToObject(o,"family",f->graph->family) &&
-        cJSON_AddStringToObject(o,"variant",f->graph->name) &&
-        cJSON_AddStringToObject(o,"backend",f->gpu ? "vulkan" : "cpu") &&
-        cJSON_AddStringToObject(o,"gpu_status",f->gpu ? "opened" : f->gpu_status) &&
-        cJSON_AddStringToObject(o,"cpu_isa",cpu_isa_name()) &&
-        cJSON_AddNumberToObject(o,"threads",pool_size()) &&
-        cJSON_AddBoolToObject(o,"auto",f->automatic) &&
-        cJSON_AddBoolToObject(o,"mixed_f16",f->map.base[20]) &&
-        cJSON_AddNumberToObject(o,"mapped_bytes",(double)f->map.size) &&
-        cJSON_AddNumberToObject(o,"workspace_estimate_bytes",(double)f->workspace_estimate) &&
-        cJSON_AddNumberToObject(o,"denoiser_workspace_bytes",(double)fh_dit_cost(f->graph).host) &&
-        cJSON_AddNumberToObject(o,"window_frames",FH_FRAMES) &&
-        cJSON_AddNumberToObject(o,"stride_frames",fh_step(f->graph)) &&
-        cJSON_AddNumberToObject(o,"fps",FH_FPS) &&
-        cJSON_AddBoolToObject(o,"attention",f->flags&GPU_OP_ATTENTION) &&
-        cJSON_AddBoolToObject(o,"ffn",f->flags&GPU_OP_FFN) &&
-        cJSON_AddBoolToObject(o,"conv",f->flags&GPU_OP_CONV) &&
-        cJSON_AddBoolToObject(o,"fp16",f->flags&GPU_OP_FP16) &&
-        cJSON_AddNullToObject(o,"measured_fps");
-    if (ok && f->gpu) ok=cJSON_AddNumberToObject(o,"gpu_index",f->gpu_index) &&
-        cJSON_AddStringToObject(o,"gpu_name",gpu_name(f->gpu)) &&
-        cJSON_AddBoolToObject(o,"integrated",f->integrated);
-    ok=ok && (f->gpu && f->gpu_budget ? cJSON_AddNumberToObject(o,"gpu_budget_bytes",(double)f->gpu_budget)
-                                     : cJSON_AddNullToObject(o,"gpu_budget_bytes")) &&
-        (f->host.valid & SYS_MEM_HOST_AVAILABLE ?
-            cJSON_AddNumberToObject(o,"host_available_bytes",(double)f->host.host_available_bytes)
-            : cJSON_AddNullToObject(o,"host_available_bytes")) &&
-        (f->host_limit ? cJSON_AddNumberToObject(o,"host_limit_bytes",(double)f->host_limit)
-                       : cJSON_AddNullToObject(o,"host_limit_bytes"));
-    char *line=ok ? cJSON_PrintUnformatted(o) : NULL;
-    cJSON_Delete(o);
-    if (!line) return fh_fail(f,"could not format diagnostics");
-    int n=(int)strlen(line);
-    line[n++]='\n';
-    int wrote=fh_write(fd,line,n);
-    cJSON_free(line);
-    return wrote==n ? 0 : fh_fail(f,"could not write diagnostics");
-}
-
-int fh_cli(int argc, char **argv) {
-    const char *root=NULL;
-    char resolved[4096];
-    int model_arg=-1;
-    MediaServerConfig cfg={.host="127.0.0.1",.port=8091,.timeout=600};
-    int serve=0,service_opts=0,seed_pin=0;
-    const char *model=NULL, *portrait=NULL, *audio=NULL, *video=NULL;
-    int threads=0, device=-1, gpu=1, seed=42, worker=0;
-    unsigned flags=0;
-    int segments=0, automatic=0, diagnostics=0, limit_mib=0;
-    if (argc==3 && !strcmp(argv[2],"--help")) return help(stdout);
-    for (int i=2; i<argc; i++) {
-        const char *arg=argv[i];
-        if (!strcmp(arg,"--serve")) { serve=1; continue; }
-        if (!strcmp(arg,"--persistent")) { cfg.persistent=service_opts=1; continue; }
-        if (!strcmp(arg,"--host") || !strcmp(arg,"--port") || !strcmp(arg,"--ffmpeg") ||
-            !strcmp(arg,"--timeout") || !strcmp(arg,"--first-clip-timeout")) {
-            const char *v=argv[++i];
-            if (!v || !*v) return help(stderr);
-            service_opts=1;
-            if (!strcmp(arg,"--host")) cfg.host=v;
-            else if (!strcmp(arg,"--ffmpeg")) cfg.ffmpeg=v;
-            else if (!strcmp(arg,"--port")) {
-                if (number(v,1,&cfg.port) || cfg.port>65535) return help(stderr);
-            } else {
-                char *end=NULL;
-                double seconds=strtod(v,&end);
-                if (*end || !isfinite(seconds) || seconds<=0) return help(stderr);
-                if (!strcmp(arg,"--timeout")) cfg.timeout=seconds;
-                else cfg.first_clip=seconds;
-            }
-            continue;
-        }
-        if (cfg.count>=(int)(sizeof cfg.forward/sizeof cfg.forward[0])-1) return help(stderr);
-        cfg.forward[cfg.count++]=arg;
-        if (fh_parse_compute_option(&flags,arg)) continue;
-        if (!strcmp(arg,"--segments")) { segments=1; continue; }
-        if (!strcmp(arg,"--auto")) { automatic=1; continue; }
-        if (!strcmp(arg,"--diagnostics")) { diagnostics=1; continue; }
-        if (!strcmp(arg,"--worker")) { worker=1; continue; }
-        const char *v=argv[++i];
-        if (!v || !*v) return help(stderr);
-        cfg.forward[cfg.count++]=v;
-        if (!strcmp(arg,"-m") || !strcmp(arg,"--model")) {
-            model=v;
-            model_arg=cfg.count-1;
-        } else if (!strcmp(arg,"--models-dir")) {
-            root=v;
-            cfg.count-=2; /* Workers receive the resolved file. */
-        }
-        else if (!strcmp(arg,"--portrait")) portrait=v;
-        else if (!strcmp(arg,"--audio")) audio=v;
-        else if (!strcmp(arg,"--video")) video=v;
-        else if (!strcmp(arg,"--gpu")) {
-            if (!strcmp(v,"auto")) gpu=1;
-            else if (!strcmp(v,"0")) gpu=0;
-            else if (!strcmp(v,"-1")) gpu=-1;
-            else return help(stderr);
-        } else if (!strcmp(arg,"--gpu-device")) {
-            if (number(v,0,&device)) return help(stderr);
-        } else if (!strcmp(arg,"-t") || !strcmp(arg,"--threads")) {
-            if (number(v,1,&threads)) return help(stderr);
-        } else if (!strcmp(arg,"--ram-limit-mib")) {
-            if (number(v,1,&limit_mib)) return help(stderr);
-        } else if (!strcmp(arg,"--seed")) {
-            seed_pin=1;
-            if (number(v,0,&seed)) return help(stderr);
-        } else return help(stderr);
+    FH *f = calloc(1,sizeof *f);
+    if (!f) {
+        if (error && error_capacity) snprintf(error,error_capacity,"model allocation failed");
+        return NULL;
     }
-    if (library_file(root,&model,resolved,sizeof resolved)) return 1;
-    if (model_arg>=0) cfg.forward[model_arg]=model;
-    if (serve) {
-        if (!model || (!gpu && device>=0) || worker || diagnostics || audio || portrait ||
-            video || segments || seed_pin) return help(stderr);
-        FH check={0};
-        if (map_file(model,&check.map)) { fputs("FlashHead: cannot open model\n",stderr); return 1; }
-        int bad=read_directory(&check);
-        free(check.tensors);
-        unmap_file(&check.map);
-        if (bad) { fputs("FlashHead: unsupported or incomplete model directory\n",stderr); return 1; }
-        cfg.model=model;
-        return media_server_run(&cfg);
+    f->required=options->gpu<0 || options->device>=0;
+    f->flags=options->operations;
+    f->persistent=options->persistent;
+    f->segments=options->segments;
+    f->automatic=options->automatic;
+    f->hooks=options->hooks;
+    f->gpu_index=-1;
+    if (map_file(path,&f->map)) {
+        snprintf(f->error,sizeof f->error,"cannot open %s",path);
+        goto failed;
     }
-    if (service_opts || !model || (!gpu && device>=0) || (diagnostics && (worker || audio || portrait || video)) ||
-        (!diagnostics && (!portrait || !audio || !video))) return help(stderr);
-    const char *ext=video ? strrchr(video,'.') : NULL;
-    if (!diagnostics && (!ext || strlen(ext)!=4 || (ext[1]!='a' && ext[1]!='A') ||
-        (ext[2]!='v' && ext[2]!='V') || (ext[3]!='i' && ext[3]!='I'))) {
-        fputs("FlashHead: choose a new .avi output file\n",stderr);
-        return 1;
+    if (read_directory(f)) {
+        fh_fail(f,"expected a complete supported FlashHead VKLLM001 v5 file");
+        goto failed;
     }
-    FH f={.required=gpu<0 || device>=0,.flags=flags,.persistent=worker,
-          .segments=segments,.automatic=automatic,.gpu_index=-1};
-    int replies=(worker || diagnostics) ? worker_replies() : -1;
-    if ((worker || diagnostics) && replies<0) { fputs("FlashHead: worker pipe unavailable\n",stderr); return 1; }
-    if (map_file(model,&f.map)) {
-        fprintf(stderr,"FlashHead: cannot open %s\n",model);
-        if (replies>=0) fh_close(replies);
-        return 1;
-    }
-    int rc=-1;
-    if (read_directory(&f)) { fh_fail(&f,"expected a complete supported FlashHead VKLLM001 v5 file"); goto done; }
     signal(SIGINT,stop_render);
-    if (plan_host(&f,limit_mib,threads)) goto done;
-    if (gpu && open_gpu(&f,device)) goto done;
-    if (!gpu) strcpy(f.gpu_status,"CPU pinned");
-    if (!f.gpu) f.flags &= ~GPU_OP_ALL;
+    if (plan_host(f,options->limit_mib,options->threads)) goto failed;
+    if (options->gpu && open_device(f,options->device)) goto failed;
+    if (!options->gpu) strcpy(f->gpu_status,"CPU pinned");
+    if (!f->gpu) f->flags &= ~GPU_OP_ALL;
     kernels_init();
-    pool_init(f.threads);
+    pool_init(f->threads);
     sys_memory_report("video","load");
-    if (diagnostics) { rc=report_device(&f,replies); goto done; }
-    fprintf(stderr,"FlashHead %s: %s, %d CPU threads, %s weights\n",f.graph->name,
-            f.gpu ? gpu_name(f.gpu) : "CPU",pool_size(),f.map.base[20] ? "mixed F16" : "F32");
-    rc=worker ? serve_worker(&f,replies,portrait,audio,video) : render_request(&f,portrait,audio,video,seed);
-done:
-    if (rc) fprintf(stderr,"FlashHead: %s\n",f.error[0] ? f.error : "render failed");
-    if (f.gpu) gpu_close(f.gpu);
-    if (replies>=0) fh_close(replies);
-    fh_free(f.cached_rgb);
-    fh_free(f.cached_reference);
-    free(f.tensors);
-    unmap_file(&f.map);
-    return rc ? 1 : 0;
+    if (!options->diagnostics) fprintf(stderr,"FlashHead %s: %s, %d CPU threads, %s weights\n",f->graph->name,
+            f->gpu ? f->hooks.ops->name(f->gpu) : "CPU",pool_size(),f->map.base[20] ? "mixed F16" : "F32");
+    return f;
+failed:
+    if (error && error_capacity)
+        snprintf(error,error_capacity,"%s",f->error[0] ? f->error : "model load failed");
+    fh_model_close(f);
+    return NULL;
+}
+
+int fh_model_info(const FH *f, FHModelInfo *info) {
+    if (!f || !info) return -1;
+    memset(info,0,sizeof *info);
+    snprintf(info->family,sizeof info->family,"%s",f->graph->family);
+    snprintf(info->variant,sizeof info->variant,"%s",f->graph->name);
+    snprintf(info->gpu_status,sizeof info->gpu_status,"%s",f->gpu ? "opened" : f->gpu_status);
+    if (f->gpu) snprintf(info->gpu_name,sizeof info->gpu_name,"%s",f->hooks.ops->name(f->gpu));
+    info->cpu_isa=cpu_isa_name();
+    info->threads=pool_size();
+    info->automatic=f->automatic;
+    info->mixed_f16=f->map.base[20]!=0;
+    info->gpu_present=f->gpu!=NULL;
+    info->gpu_index=f->gpu_index;
+    info->integrated=f->integrated;
+    info->host_available_known=(f->host.valid & SYS_MEM_HOST_AVAILABLE)!=0;
+    info->mapped_bytes=f->map.size;
+    info->workspace_estimate_bytes=f->workspace_estimate;
+    info->denoiser_workspace_bytes=fh_dit_cost(f->graph).host;
+    info->gpu_budget_bytes=f->gpu_budget;
+    info->host_available_bytes=f->host.host_available_bytes;
+    info->host_limit_bytes=f->host_limit;
+    info->operations=f->flags;
+    info->stride_frames=fh_step(f->graph);
+    return 0;
+}
+
+void fh_model_close(FH *f) {
+    if (!f) return;
+    if (f->gpu) f->hooks.ops->close(f->gpu);
+    fh_free(f->cached_rgb);
+    fh_free(f->cached_reference);
+    free(f->tensors);
+    unmap_file(&f->map);
+    free(f);
 }
 
 /* The kiosk reseeds diffusion for each request. VAE posterior draws must

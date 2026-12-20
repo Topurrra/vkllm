@@ -1517,15 +1517,16 @@ static void skip_mm(Model *m, const QMat *WT, float frac, const float *x, int xs
     pool_run(skip_sum_task, &c, nth);
 }
 
-/* Full-precision activations (the vision encoder has a few tokens with huge values that
-   8-bit activation rounding would damage): each task unpacks 16 weight rows to floats and
-   multiplies them with all T rows. */
-typedef struct { const QMat *W; const float *X; int T; float *Y; } FMCtx;
+/* Full-activation projection shared by vision and CPU hyperconnections.
+   HC reuses a four-row tile per worker across all prompt and decode calls. */
+typedef struct { const QMat *W; const float *X; int T; float *Y; float *work; } FMCtx;
 static void fm_task(void *vc, int task, int th) {
-    (void)th; const FMCtx *c = (const FMCtx *)vc;
+    const FMCtx *c = (const FMCtx *)vc;
     int cols = c->W->cols;
-    int64_t r0 = (int64_t)task * 16, r1 = r0 + 16 < c->W->rows ? r0 + 16 : c->W->rows;
-    float *w = (float *)malloc(sizeof(float) * (size_t)16 * cols);
+    int tile = c->work ? 4 : 16;
+    int64_t r0 = (int64_t)task * tile, r1 = r0 + tile < c->W->rows ? r0 + tile : c->W->rows;
+    float *w = c->work ? c->work + (size_t)th * tile * cols :
+               (float *)malloc(sizeof(float) * (size_t)tile * cols);
     for (int64_t r = r0; r < r1; r++) dequant_row(c->W, r, w + (size_t)(r - r0) * cols);
     int64_t rows = c->W->rows, nr = r1 - r0;
     int t = 0;
@@ -1543,11 +1544,43 @@ static void fm_task(void *vc, int task, int th) {
         for (int64_t r = r0; r < r1; r++) y[r] = dot_f32(w + (size_t)(r - r0) * cols, x, cols);
     }
     (void)nr;
-    free(w);
+    if (!c->work) free(w);
 }
 void model_matmul(const QMat *W, const float *X, int T, float *Y) {
-    FMCtx c = {W, X, T, Y};
+    FMCtx c = {W, X, T, Y, NULL};
     pool_run(fm_task, &c, (int)((W->rows + 15) / 16));
+}
+static int hc_precision_pair(const HyperConn *a,int w,int r) {
+    const QMat *pair[]={&a->down,&a->up};
+    for (int i=0;i<2;i++) {
+        const QMat *v=pair[i];
+        if (!v->data || v->cols!=(i?r:w) || v->rows!=(i?w:r)) return 0;
+        if (v->type==WT_F32) continue;
+        if (v->cols%QBLOCK || (v->type!=WT_Q4 && v->type!=WT_Q8 &&
+            v->type!=WT_IQ4NL && v->type!=WT_KF4)) return 0;
+    }
+    return 1;
+}
+int model_hc_precision(Model *m,int full) {
+    int rank=m->c[C_HC_RANK], n=pool_size();
+    if (m->HCn<2 || rank<1 || m->W<1 || n<1 || m->gpu || m->pos || m->hc_measured) return -1;
+    if (!hc_precision_pair(&m->final_hc,m->W,rank)) return -1;
+    for (int l=0;l<m->c[C_LAYERS];l++)
+        if (!hc_precision_pair(&m->layers[l].attn_hc,m->W,rank) ||
+            !hc_precision_pair(&m->layers[l].mlp_hc,m->W,rank)) return -1;
+    int width=m->W>rank ? m->W : rank;
+    if ((size_t)width>SIZE_MAX/sizeof(float)/4/(size_t)n) return -1;
+    size_t bytes=full ? (size_t)width*4*n*sizeof(float) : 0;
+    if (full && !(m->hc_work=malloc(bytes))) return -1;
+    m->hc_measured=1;
+    fprintf(stderr,"HC_PRECISION policy=%s device=cpu scratch_bytes=%zu\n",full?"full":"default",bytes);
+    return 0;
+}
+static void hc_project(Model *m,const QMat *a,const float *x,int t,float *out) {
+    FMCtx c={a,x,t,out,m->hc_work};
+    MP_BEGIN;
+    pool_run(fm_task,&c,(int)((a->rows+3)/4));
+    MP_END(MP_PROJECT);
 }
 static inline float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 /* y[t][0..n) += b for T rows of stride `stride` (Llama attention_bias / mlp_bias) */
@@ -1625,10 +1658,14 @@ static void hyper_in(Model *m, const HyperConn *hc, int T, float *X, float *inj)
             c->mix_active->update_norm_s += now_sec() - c->mix_start;
     }
     MMJob j[2]; int nj = 0;
-    if (hc->down.type != WT_F32) quant_rows(m->normed, T, W, W, m->qa, m->qad);
-    j[nj++] = job(&hc->down, T, m->normed, W, m->qa, m->qad, m->mid, R);
+    int full_down=m->hc_work && hc->down.type!=WT_F32;
+    int full_up=m->hc_work && hc->up.type!=WT_F32;
+    if ((!full_down && hc->down.type!=WT_F32) || (m->hc_work && inj && hc->inj.type!=WT_F32))
+        quant_rows(m->normed, T, W, W, m->qa, m->qad);
+    if (full_down) hc_project(m,&hc->down,m->normed,T,m->mid);
+    else j[nj++] = job(&hc->down, T, m->normed, W, m->qa, m->qad, m->mid, R);
     if (inj) j[nj++] = job(&hc->inj, T, m->normed, W, m->qa, m->qad, m->injraw, HC);
-    mm_run(j, nj);
+    if (nj) mm_run(j, nj);
     int tap=m->moe_hc && !m->slot0 && hc==&m->layers[0].attn_hc;
     if (tap) {
         moe_stage(m,"hc_norm",T,W,m->normed);
@@ -1636,9 +1673,13 @@ static void hyper_in(Model *m, const HyperConn *hc, int T, float *X, float *inj)
         moe_stage(m,"hc_injraw",T,HC,m->injraw);
     }
     for (int i = 0; i < T * R; i++) m->mid[i] = siluf(m->mid[i] / (float)HC);
-    if (hc->up.type != WT_F32) quant_rows(m->mid, T, R, R, m->qb, m->qbd);
-    j[0] = job(&hc->up, T, m->mid, R, m->qb, m->qbd, m->upb, W);
-    mm_run(j, 1);
+    if (full_up) hc_project(m,&hc->up,m->mid,T,m->upb);
+    else {
+        if (hc->up.type != WT_F32) quant_rows(m->mid, T, R, R, m->qb, m->qbd);
+        j[0] = job(&hc->up, T, m->mid, R, m->qb, m->qbd, m->upb, W);
+        mm_run(j, 1);
+    }
+    if (m->hc_measured) m->hc_projections+=full_down+full_up;
     if (tap) {
         moe_stage(m,"hc_mid",T,R,m->mid);
         moe_stage(m,"hc_up",T,W,m->upb);
@@ -3124,11 +3165,12 @@ int moe_trace_begin(Model *m, const char *mode, const char *path) {
                (int64_t)m->HCn*m->c[C_HIDDEN]!=m->W)) return -1;
     if ((fixed==2 && !stages) || (stages && (!m->layers[0].moe || m->skip ||
         m->c[C_ROUTER] || m->c[C_EXPERTS]<=m->c[C_TOPK] ||
-        m->c[C_EXPERTS]>MOE_STAGE_WIDTH || (!record && (m->gpu_first!=0 || m->gpu_last!=m->c[C_LAYERS]))))) return -1;
+        m->c[C_EXPERTS]>MOE_STAGE_WIDTH || (!record && !m->hc_work && (m->gpu_first!=0 || m->gpu_last!=m->c[C_LAYERS]))))) return -1;
     if (!path || !*path || (!record && !fixed && strcmp(mode,"compare")) ||
         m->moe_trace || m->c[C_EXPERTS]<=0 || m->c[C_TOPK]<1 || m->c[C_TOPK]>64 ||
         m->W<=0 || m->W>65536 || m->c[C_HIDDEN]<1 || m->c[C_HIDDEN]>m->W ||
-        m->loopres || m->ink || (record && m->gpu) || (!record && !m->gpu)) return -1;
+        m->loopres || m->ink || (record && m->gpu) ||
+        (!record && !m->gpu && !(hc && m->hc_work && !fixed))) return -1;
     for (int l=0;l<m->c[C_LAYERS];l++)
         if (m->layers[l].moe && m->layers[l].gpu_experts) return -1;
     MoeTrace *p=calloc(1,sizeof *p);
@@ -8258,6 +8300,7 @@ Model *model_load_gguf(ModelMeta *meta, const ModelOptions *opt) {
 
 void model_free(Model *m) {
     if (!m) return;
+    free(m->hc_work);
     loopres_close(m->loopres);
     model_dense_imatrix_end(m);
     model_copy_index_end(m);

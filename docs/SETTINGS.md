@@ -320,6 +320,7 @@ Defaults are right for almost everyone. Most of these switch one kernel off so y
 | `VKLLM_KV_STEP` | `1024` | Round the growth of the GPU key/value cache to N positions. |
 | `VKLLM_KV_SQUEEZE` | off | `1` = every growth has to shrink the expert cache. |
 | `VKLLM_MOE_STATS` | off | `1` = print a summary line at exit. |
+| `--hc-precision default\|full` | unset | CLI-only CPU comparison for multi-stream text models. Use a single fresh `-p` prompt with `--gpu 0 --mtp off --fast-scores off --effort off --temp 0`. `default` measures ordinary execution. `full` keeps FP32 activations for supported packed hyperconnection down and up projections, including the final mixer. The injection projection keeps its normal route. Requires extra per-worker scratch. Auto, tuning, latency history, serving and saved conversation reuse are excluded. Check `HC_EXECUTION` for the actual number of full-activation projections. |
 | `VKLLM_MOE_HC` | off | `1` adds layer-zero hyperconnection captures and an FP64 reference to the staged MoE trace. Requires `VKLLM_MOE_STAGES=1` and the paired record/compare workflow described in [Phase 1 validation](PHASE_1_VALIDATION.md). Diagnostic only. |
 
 ### CPU thread pool

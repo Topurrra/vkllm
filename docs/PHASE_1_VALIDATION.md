@@ -133,6 +133,18 @@ Cooperative-off, register-off and grouped routes first differed at steps 37, 8 a
 
 #### Hyperconnection accuracy
 
+The PC run at `c6273be` found lower mixed-vector error on both Vulkan paths in all eight measured slots. For slot 3, relative L2 against decoded-weight FP64 was 1.355799e-2 on CPU, 8.584477e-5 on Vulkan and 1.124649e-7 on Vulkan without cooperative matrices. CPU normalization error was 2.026942e-7. CPU down and up projection errors against each projection's Q8-rounded input were 7.200411e-8 and 4.476179e-8, compared with 1.031875e-3 and 5.166492e-3 with full inputs. This isolates activation rounding in the two Q4 projections on this input. Injection used F32 weights.
+
+For the opt-in CPU correction, use the precision build with the matching Desktop wrapper.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\Desktop\vkllm-phase1-pc.ps1" -CompareHC35B
+```
+
+The comparison adds a full-activation CPU route to the three reference captures below. It uses the CPU default record for all comparisons. Interpret paired stages only while the input history matches. Look for lower down, up and mixed error against FP64, then inspect the router cutoff and first token disagreement. Other projections still use their existing arithmetic. Identical generated tokens are not guaranteed.
+
+After tracing, the launcher alternates the two CPU policies for a warm-up each and three timed runs each without trace or memory-report flags. Check the execution counts, median prompt and decode rates and output hashes. The prompt and token budget are matched. Different continuations can select different experts, which affects timing. Report any stopped run before interpreting the results.
+
 Run this separately with the PC hyperconnection build and the original 35B prompt.
 
 ```powershell

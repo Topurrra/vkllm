@@ -52,7 +52,7 @@
 #include "forecast_model.h"
 #include <inttypes.h>
 #include <time.h>
-#include "model_internal.h"       /* loaded identity and effective latency scope; no writes */
+#include "model_internal.h"       /* loaded identity, runtime scope and opt-in diagnostics */
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -438,6 +438,7 @@ static void usage(void) {
         "  --auto-profile balanced|speed|battery|quality   select Auto preferences (manual settings win)\n"
         "  --auto-reset    remove only vkllm local Auto history, then exit\n"
         "  --latency-history [on|off]  opt in to matched local aggregate timings (default off)\n"
+        "  --hc-precision default|full  compare CPU hyperconnection activations on one fresh prompt\n"
         "  --dry-run       with --auto: print the settings and why, then exit (nothing is run or written)\n"
         "  --forecast      offline Auto fit and ordinary target-pass forecast, then exit\n"
         "  --forecast-json machine-readable forecast (vkllm.forecast/v1); implies --forecast\n"
@@ -6989,6 +6990,7 @@ int main(int argc, char **argv) {
     int serve = 0, serve_port = 8080; char serve_host[128] = "127.0.0.1";
     AutoProfile profile=CAL_BALANCED;int profile_cli=0,calibrate=0,reset_history=0;
     int tune=0,use_tuning=0,explicit_auto=0;
+    int hc_precision=-1;
     TuneUse tuning={0};
     ForecastCLI forecast={.prompt_tokens=-1,.cached_tokens=-1};
     int list_models=0;
@@ -7059,6 +7061,12 @@ int main(int argc, char **argv) {
             auto_flag=1;
         }
         else if (!strcmp(a, "--auto-tune")) tune=1;
+        else if (!strcmp(a,"--hc-precision")) {
+            const char *mode=NEXT;
+            if (!strcmp(mode,"default")) hc_precision=0;
+            else if (!strcmp(mode,"full")) hc_precision=1;
+            else { fputs("--hc-precision expects default or full\n",stderr); return 1; }
+        }
         else if (!strcmp(a, "--auto-use-tuning")) use_tuning=1;
         else if (!strcmp(a, "--forecast") || !strcmp(a, "--forecast-json")) {
             forecast.enabled=auto_flag=1;
@@ -7212,6 +7220,18 @@ int main(int argc, char **argv) {
     if (*s.models_dir && !list_gpus && !bench_ram && !reset_history && !calibrate &&
         (resolve_setting(s.models_dir,cfg_path,s.draft_model,sizeof s.draft_model) ||
          resolve_setting(s.models_dir,cfg_path,s.solospec,sizeof s.solospec))) return 1;
+    if (hc_precision>=0 && (!prompt || raw || text_family || n_images || serve || loopres ||
+        auto_flag || tune || use_tuning || auto_write || calibrate || reset_history || pull_spec ||
+        show_cfg || gpu_check || list_gpus || bench_ram || prompt_dump || prompt_ids || imat_out ||
+        decide_file || tokenize_file || hidden_dump || list_columns || tools_dump || logits_test ||
+        mtp_out || dflash_out || vis_test[0] || s.tools[0] || s.latency_history || s.sustained_policy ||
+        s.memory_pressure || s.mtp || s.draft_model[0] || s.fast_scores || s.gpu_layers ||
+        s.gpu_head>0 || s.gpu_prefill_only || s.kv_ssd[0] || s.copy_index || s.skip_inputs ||
+        s.temperature!=0 || strcmp(s.effort,"off"))) {
+        fputs("--hc-precision requires a fresh CPU text prompt (-p, --gpu 0 --mtp off --fast-scores off "
+              "--effort off --temp 0) without Auto, history, tools, serving or other diagnostics\n",stderr);
+        return 1;
+    }
     const int auto_df_requested = s.auto_df_pilot || s.auto_draft;
     if (auto_df_requested && (!s.model[0] ||
         (s.auto_df_pilot && (s.auto_draft || !s.draft_model[0] || !opt_is_set(find_opt("draft_model")))) ||
@@ -7679,6 +7699,10 @@ int main(int argc, char **argv) {
                 model_gpu_layers(m),pool_size(),m->B,tuning.choice.repack_active,m->kvt,m->head_gpu,tuning.choice.cache_slots);
     }
     if (!m) { auto_latency_release(load_book); return 1; }
+    if (hc_precision>=0 && model_hc_precision(m,hc_precision)) {
+        fputs("HC precision requires supported multi-stream CPU projections and worker scratch memory\n",stderr);
+        model_free(m); return 1;
+    }
     if ((mo.gpu_head > 0 && opt_is_set(find_opt("gpu_head")) && !model_gpu_head(m)) ||
         (mo.gpu_prefill_only && opt_is_set(find_opt("gpu_prefill_only")) && !model_gpu_prefill_only(m)) ||
         (mo.gpu_layers > 0 && opt_is_set(find_opt("gpu_layers")) && model_gpu_layers(m) < mo.gpu_layers)) {
@@ -8190,6 +8214,14 @@ int main(int argc, char **argv) {
         out_write("\n", 1);
         cs.no_calls = 0;
         int stop = generate(m, &s, &p, &im, logits, thinking_on, &st, csp);
+        if (hc_precision>=0) {
+            fprintf(stderr,"HC_EXECUTION policy=%s full_projections=%llu\n",hc_precision?"full":"default",
+                    (unsigned long long)m->hc_projections);
+            if (hc_precision && !m->hc_projections) {
+                fputs("No packed CPU hyperconnection projections executed\n",stderr);
+                stop=GEN_FORWARD_ERROR;
+            }
+        }
         if (tuning.key && (stop<0 || !trial_confirm(m,&tuning))) {
             if (stop!=GEN_CANCELLED) auto_tune_cooldown(tuning.key,&tuning.choice);
             tuning.key=0;

@@ -7,9 +7,14 @@ param(
     [string]$Model35, [string]$BuildDir, [string]$BuildRevision = 'unspecified',
     [string]$OutputDir = [Environment]::GetFolderPath('DesktopDirectory'),
     [switch]$Quick, [switch]$Include35B, [switch]$SkipServer, [switch]$CpuOnly, [switch]$ServerOnly, [switch]$Trace35B,
-    [switch]$TraceLayers35B, [switch]$TraceStages35B, [switch]$TraceHC35B, [ValidateRange(60,7200)][int]$TimeoutSeconds = 600
+    [switch]$TraceLayers35B, [switch]$TraceStages35B, [switch]$TraceHC35B, [switch]$CompareHC35B,
+    [ValidateRange(60,7200)][int]$TimeoutSeconds = 600
 )
 $ErrorActionPreference = 'Stop'
+if ($CompareHC35B) {
+    if ($TraceHC35B) { throw 'Run CompareHC35B separately.' }
+    $TraceHC35B = $true
+}
 if ($TraceHC35B) {
     if ($TraceStages35B -or $TraceLayers35B) { throw 'Run TraceHC35B separately.' }
     $TraceStages35B = $true
@@ -224,6 +229,40 @@ function Invoke-Comparison([string]$Name,[string]$Path) {
     }
 }
 
+function Confirm-HCExecution([string]$Name,[string]$Log) {
+    $policy = if ($Name -eq 'cpu-full') { 'full' } else { 'default' }
+    $count = Get-Field $Log "HC_EXECUTION policy=$policy full_projections=(\d+)"
+    if ($count -eq 'unknown' -or (($policy -eq 'full') -ne ([long]$count -gt 0))) {
+        throw "Missing or inconsistent HC execution evidence for $Name"
+    }
+}
+function Invoke-HCTiming($Routes,[string[]]$BaseOptions) {
+    $prefill = @{}
+    $decode = @{}
+    $hashes = @{}
+    foreach ($arm in @('cpu','cpu-full')) { $prefill[$arm]=@(); $decode[$arm]=@() }
+    for ($i=0; $i -le $rounds; $i++) {
+        $order = if ($i % 2) { @('cpu-full','cpu') } else { @('cpu','cpu-full') }
+        foreach ($arm in $order) {
+            $run = Invoke-Engine "35B $arm untraced round $i ($rounds timed, 0 warm-up)" $vk ($BaseOptions + $Routes[$arm])
+            Confirm-HCExecution $arm $run.Log
+            $p = Get-Field $run.Log 'prompt: \d+ tokens, ([\d.]+) tok/s'
+            $d = Get-Field $run.Log 'answer: 38 tokens, ([\d.]+) tok/s'
+            if ($p -eq 'unknown' -or $d -eq 'unknown') { throw "Missing matched 38-token timings for $arm" }
+            $hash = Get-TextHash $run.Output
+            if (!$i) { $hashes[$arm]=$hash; continue }
+            if ($hashes[$arm] -ne $hash) { Add-Observation "$arm output changed since warm-up in round $i" }
+            $prefill[$arm] += [double]::Parse($p,$inv)
+            $decode[$arm] += [double]::Parse($d,$inv)
+        }
+    }
+    foreach ($arm in @('cpu','cpu-full')) {
+        $mid = [int][math]::Floor($rounds/2)
+        $p = @($prefill[$arm] | Sort-Object)[$mid]
+        $d = @($decode[$arm] | Sort-Object)[$mid]
+        Add-Observation "$arm untraced medians over $rounds rounds, prefill=$p decode=$d tok/s, warm-up stdout_SHA256=$($hashes[$arm])"
+    }
+}
 function Invoke-GreedyComparison {
     $path = (Get-Item -LiteralPath $Model35).FullName
     Write-ProgressLine '35B diagnostic only. Hashing the model before collecting token IDs and scores.'
@@ -271,6 +310,10 @@ function Invoke-GreedyComparison {
             }
             if ($TraceHC35B) {
                 $routes = [ordered]@{ 'cpu' = $routes['cpu']; 'layers' = $layers; 'layers-no-coop' = $layers }
+                if ($CompareHC35B) {
+                    $routes['cpu-full'] = $routes['cpu'] + @('--hc-precision','full')
+                    $routes['cpu'] += @('--hc-precision','default')
+                }
             }
         }
     }
@@ -286,6 +329,7 @@ function Invoke-GreedyComparison {
         }
         $noCoop = $name.EndsWith('-no-coop')
         $run = Invoke-Engine "35B $name trace=$mode" $file ($base + $routes[$name]) $mode $layerMode $noCoop
+        if ($CompareHC35B -and $name -in @('cpu','cpu-full')) { Confirm-HCExecution $name $run.Log }
         if ($TraceLayers35B) {
             if ($run.Log -notmatch 'MOE_TRACE end=ok calls=[1-9]') { throw "Missing layer evidence for $name" }
             if ($TraceStages35B) {
@@ -310,7 +354,8 @@ function Invoke-GreedyComparison {
                     $focus = Get-Field $run.Log '(MOE_HC stage=mixed slot=3 [^\r\n]+)'
                     Add-Observation "$name $focus"
                     if ($name -ne 'cpu') {
-                        Add-Observation "$name mixed FP64 relative error over 8 prompt slots: Vulkan lower=$closer CPU lower=$(8-$closer-$equal) tied=$equal"
+                        $candidate = if ($name -eq 'cpu-full') { 'CPU full' } else { 'Vulkan' }
+                        Add-Observation "$name mixed FP64 relative error over 8 prompt slots: $candidate lower=$closer CPU default lower=$(8-$closer-$equal) tied=$equal"
                     }
                 }
                 foreach ($entry in [regex]::Matches($run.Log,'MOE_DOT [^\r\n]+|MOE_STAGE name=\w+ slot=3 [^\r\n]+')) {
@@ -349,6 +394,9 @@ function Invoke-GreedyComparison {
             } else { Add-Observation "$ref vs $name shared rows=$n lengths=$($other.Count)/$($seq.Count)" }
         }
         $previous = $name
+    }
+    if ($CompareHC35B) {
+        Invoke-HCTiming $routes (@(Get-ModelOptions $path) + @('-n',$limit,'-p',$promptText))
     }
 }
 

@@ -7,6 +7,7 @@ Start with your task. The support matrix distinguishes implemented features from
 | Run a model | [Quick start](../README.md) | [Supported models](../SUPPORTED_MODELS.md) · [Settings](SETTINGS.md) · [Full guide](FULL_GUIDE.md) |
 | Review the architecture | [Phase 0 diagrams](PHASE_0.html) | [Decisions and priorities](ENGINEERING_PLAN.md) · [Source audit](UNIVERSAL_ARCHITECTURE.md) |
 | Change the code | [Agent rules](../AGENTS.md) · [Module map](MODULES.md) | [Projections](PROJECTION_CONTRACT.md) · [Sessions](SESSION_LIFECYCLE.md) · [Recovery](SERVICE_RECOVERY.md) |
+| Merge a change | [Hybrid GitHub workflow](GITHUB_FLOW.md) | [Required checks](../.github/workflows/architecture.yml) · [Owner review](../.github/workflows/owner-review.yml) |
 | Check speed or memory | [Owner scripts](../scripts/README.md) | [Evidence matrix](PHASE_1_VALIDATION.md) · [Memory](MEMORY_REPORT.md) · [Vulkan](VULKAN_ACCOUNTING.md) |
 | Understand a model | [Model inventory](../SUPPORTED_MODELS.md) | [Liquid](LFM2.md) · [Lightning](NEMOTRON_LIGHTNING.md) · [SoloSpec](SOLOSPEC_RECOVERY.md) · [LoopRes](LOOPRES.md) |
 | Use audio or video | [Native services](NATIVE_SERVICES.md) | [Recognition](ASR.md) · [Synthesis](OMNIVOICE.md) · [FlashHead](FLASHHEAD.md) |

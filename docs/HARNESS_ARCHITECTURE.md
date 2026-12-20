@@ -26,6 +26,33 @@ The first deliverable is a read-only question answered from one selected manual 
 
 Current behavior below describes the Wave 15 local working tree on `main` at `bb0be54` with prior waves uncommitted, not the behavior at the base commit alone. Evidence is static source, the reviewed 6.1a, 4.14.1 and 4.19.1 handoffs, the [Berry assessment](BERRY_AND_MIMALLOC.md), and the publisher references below. No runtime behavior, OS containment, memory overhead, energy or latency was measured here. The Wave 14 direct GGUF route is raw dense Llama CPU inference, not a chat, tool, vision or server route for this design.
 
+## Coding edits and formatting
+
+**Deferred until after the read-only pilot.** The host can save generation time by asking for the changed lines. For example, when adding a check to a 500-line file, request a small patch and reuse the rest of the file unchanged. This works independently of [Phase 2 syntax-aware speculative decoding](ENGINEERING_PLAN.md#phase-2--syntax-aware-speculative-decoding).
+
+| Step | Host responsibility |
+|---|---|
+| Select context | Use scoped Raikiri reads for the relevant definitions and nearby examples. Bind each file and source span to a revision and content hash. Refresh stale context before requesting a new edit. |
+| Request a patch | Prefer a bounded diff or exact replacement of a unique span. Copy unchanged source locally. For repeated boilerplate, let the model fill typed fields in a reviewed, versioned template. Keep ordinary source available for new files or unfamiliar patterns. |
+| Reconstruct and check | Apply only complete proposals to a scratch copy. Reject out-of-scope paths, conflicting edits and ambiguous matches. Parse the result. Use an approved formatter or linter only within its allowed scope. Show all resulting changes and flag failures. |
+| Review and apply | Present the final diff, recheck permissions and source identity at commit, and require separate write approval bound to that diff. Leave originals untouched on cancellation, stale input or failed validation. Never execute generated code as part of reconstruction. |
+
+**Keep Python block boundaries explicit.** In the first version below, logging always runs. In the second, it runs only when the service is ready.
+
+```python
+if ready:
+    start()
+log()
+
+if ready:
+    start()
+    log()
+```
+
+Removing newlines and indentation loses that distinction. A formatter cannot recover the author's intent. Only trial a compact representation if it encodes nesting, literals and comments unambiguously and can reconstruct the intended source deterministically. Reject incomplete structures and request ordinary source instead.
+
+Compare full-file generation, patches and template-assisted edits on identical tasks. Track input and output tokens, retries, unintended changes, correct edits and total time to a reviewable result, including retrieval, reconstruction and checks. Keep a shortcut only if it saves time without lowering correctness.
+
 ## What happens today
 
 The same illustrative `lookup_doc` call is used below for comparison; it is not a shipped tool or a call run for this study.

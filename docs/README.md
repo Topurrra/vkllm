@@ -12,5 +12,6 @@ Start with your task. The support matrix distinguishes implemented features from
 | Understand a model | [Model inventory](../SUPPORTED_MODELS.md) | [Liquid](LFM2.md) · [Lightning](NEMOTRON_LIGHTNING.md) · [SoloSpec](SOLOSPEC_RECOVERY.md) · [LoopRes](LOOPRES.md) |
 | Use audio or video | [Native services](NATIVE_SERVICES.md) | [Recognition](ASR.md) · [Synthesis](OMNIVOICE.md) · [FlashHead](FLASHHEAD.md) |
 | Integrate an application | [Harness design](HARNESS_ARCHITECTURE.md) | [Knowledge packs](CARTRIDGES.md) · [Video deployment](VIDEO_DEPLOYMENT.md) |
+| Explore planned coding improvements | [Syntax-aware speculative decoding](ENGINEERING_PLAN.md#phase-2--syntax-aware-speculative-decoding) | [Patches, templates and formatting](HARNESS_ARCHITECTURE.md#coding-edits-and-formatting) |
 
 **For contributors.** Update the page that owns the decision. Lead with status, the next action and the main limitation. Link to detailed evidence instead of duplicating it. Keep private reports, model paths and credentials out of shared pages.

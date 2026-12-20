@@ -1,6 +1,6 @@
 # Phase 0 module map
 
-**C11-first hybrid approved.** The dependency map below is a migration proposal under review. Each row describes ownership, not a claim that the source has moved. [Architecture diagrams](PHASE_0.html) · [Behavior audit](UNIVERSAL_ARCHITECTURE.md) · [Owner gate](ENGINEERING_PLAN.md#phase-0--architecture-review)
+**Owner-approved direction at `172f1ed`.** The map defines target ownership for the C11-first migration. Existing files still mix roles. [Architecture diagrams](PHASE_0.html) · [Behavior audit](UNIVERSAL_ARCHITECTURE.md) · [Owner gate](ENGINEERING_PLAN.md#phase-0--architecture-review)
 
 ## Who owns what
 
@@ -42,6 +42,27 @@ New directories use `src/<module>/public/` for exported headers. Concrete CPU an
 | 4. Runtime extraction | [CLI](../src/main.c) reads model internals. Speech and video mix service, device and graph decisions. | Migrate request lifecycle and model adapters one consumer at a time. Keep user-facing flags, cache scopes, stop reasons and HTTP semantics stable. |
 | 5. Retire old paths | Remaining direct imports and special cases in the source inventory. | Keep the prior route recoverable until owner evidence passes. Remove obsolete imports and their baseline entries together. Record the accepted exception or remove the duplicate. |
 
+## Dependency audit
+
+At `172f1ed`, [the inventory](../tools/architecture.json#L38) lists **73 direct imports from 34 files** outside the target map. Each is counted once by the module importing the header. The counts below classify the existing links for removal. None grants permission to add a new one. The step numbers refer to the migration order above.
+
+| Importing module | Existing imports by destination | First replacement and what must survive |
+|---|---|---|
+| Operations · 2 | Formats 1, CPU 1 | Steps 2–3. Replace the package tensor type with a checked view. Supply CPU work through an operation implementation. Preserve row layout, cancellation and error codes. |
+| Formats · 2 | Models 2 | Step 2. Move serialized fields into a format description that can be inspected before constructing a model. Preserve bounds and version checks. |
+| Backend interface and Vulkan · 4 | Models 3, diagnostics 1 | Step 3. Pass operation and state descriptions instead of private model headers. Return device facts through a snapshot. Preserve synchronization and failure reporting. |
+| Models · 24 | CPU 11, backend interface 4, diagnostics 4, server 2, CLI 1, Auto 1, speculation 1 | Steps 3–4. Request math through operations. Have the runtime supply settings, cancellation, verification and counters. Keep tokenizer, graph and state semantics with the family. |
+| Auto · 8 | Models 6, CPU 1, CLI 1 | Steps 2–4. Supply validated workload costs, CPU capabilities and isolated probe results. Preserve explicit settings and unknown capacity. |
+| Diagnostics · 1 | Models 1 | Step 4. Read an immutable expert summary after execution. Preserve counter units and collection boundaries. |
+| CLI · 20 | Models 13, backend interface 3, CPU 2, memory 1, speculation 1 | Step 4. Use runtime calls for load, generate and cancel. Preserve exit codes, flags and streaming. |
+| Server · 12 | Models 7, Auto 2, CLI 1, diagnostics 1, CPU 1 | Step 4. Submit typed requests and observe runtime events. Keep authentication, HTTP limits and client disconnects in the server. |
+
+**First concrete split.** [FastConformer](../src/asr_model.c#L158) wraps a plain F32 pointer in a package tensor. [FlashHead](../src/fh_model.c#L185) uses F16 or F32 weights. Both need a [dense projection](PROJECTION_CONTRACT.md). Start with a borrowed view carrying the byte span, row shape, stride, storage type and lifetime. Check it before work starts. The caller owns the output and optional bias. The executor budgets worker tiles and staging through completion. Neither caller should need a second copy of the entire matrix.
+
+Keep FastConformer's callback cancellation and failure on device disagreement. FlashHead retains signal cancellation and can retry only after confirmed completion with valid inputs and permitted placement. Keep the old entry points until both paths agree with their references. Preserve packed NVFP4 and GGUF block layouts through separate storage descriptions. Never reinterpret either as plain F16.
+
+**Retirement rule.** Remove an import and its inventory entry in the same change. Before retiring the previous implementation, record the owner comparison, affected consumers and the last known working revision. If evidence fails, keep the reference path and discard partial state. An uncertain device completion still requires quarantine.
+
 ## What the check can establish
 
 The initial scan of `4bfddd6` assigned **135 first-party native files** and recorded **75 distinct existing direct includes** outside the proposed map. After extracting the first shared header the static inventory covers **136 files and 73 remaining edges**. These are migration candidates. Most files are still flat. A legacy assignment names the destination for review, even when a file currently serves multiple roles.
@@ -50,4 +71,4 @@ The [static checker](../tools/architecture.py) reports new prohibited direct imp
 
 It scans literal include directives, including conditional ones. It does not resolve macros, all compiler paths, shader semantics, Rust imports, indirect calls, or family checks inside functions. Vendor code is excluded. Flat headers are treated as public except internal headers. Use manual review for semantic boundaries and verification on affected consumers.
 
-**Integration.** Use [the hybrid workflow](GITHUB_FLOW.md). The architecture status covers selected paths. Human reviewers must still evaluate semantics. Separate agent credentials are needed to isolate owner privileges.
+**Integration.** Use [the hybrid workflow](GITHUB_FLOW.md). The architecture status covers selected paths. Human reviewers must still evaluate semantics. The owner has deferred separate agent credentials.

@@ -16,7 +16,8 @@ The goal is local AI for everyone, from constrained laptops and integrated GPUs 
 - Follow the [module map](docs/MODULES.md). Use public interfaces across modules. Never add a migration exception or weaken a check without explicit human approval. The existing include inventory records debt only. Review model-specific dispatch and non-include dependencies manually.
 
 - Preserve proven code. Refactor behind strict public module interfaces and replace conflicting internals incrementally. Do not start a whole-engine rewrite. Use the [owner decisions](docs/ENGINEERING_PLAN.md#phase-0--architecture-review) for sequence and scope.
-- Obtain explicit owner approval for architectural exceptions. Record the boundary, technical reason, affected consumers, fallback and removal criteria. Agents cannot approve their own exceptions. Automated checks and protected integration are required before Phase 0 closure and are pending.
+- Obtain explicit owner approval for architectural exceptions. Record the boundary, technical reason, affected consumers, fallback and removal criteria. Agents cannot approve their own exceptions. Keep automated checks and protected integration in force.
+- For any owner decision, explain the change in plain technical English with a real example. Give the benefit, risk, what approval or rejection would do, and your recommendation. For protected reviews include the exact revision, diff and approval link. Distinguish PR approval, merge, phase closure and permission to start another phase.
 - Use the [knowledge base](docs/README.md). Maintain one authoritative page per topic, with short summaries and links to supporting evidence.
 - For every optimization, identify eligible consumers and prepare matched cross-model validation. Keep shared launchers in [scripts/](scripts/README.md) and machine settings private. Provide a copyable command and expected report. The owner runs benchmarks.
 
@@ -49,6 +50,8 @@ For comparisons, record the revision, build flags, device, driver, model, precis
 The owner selected [protected integration](docs/GITHUB_FLOW.md). Keep `main` as the integration branch. For authorized work use a temporary `codex/` branch and a pull request to `main`. Agents can enable auto-merge on ordinary reviewed work after static review. Keep outstanding owner validation explicit. This excludes releases, tags and model uploads.
 
 Never push directly to main, approve a protected deployment as the owner, use an administrative merge, spoof a status or modify protections to pass a check. Only the human owner can approve protected changes and architecture exceptions. If a semantic exception is outside automated path coverage, record it in the protected architecture documentation and wait for approval. No agent may treat shared credentials as approval.
+
+The owner deferred separate GitHub identities. Keep the existing account setup and the human-only approval rule. See [the limits of the shared login](docs/GITHUB_FLOW.md#limits-and-recovery).
 
 - Fetch before starting and before pushing. Agree on file ownership and push order directly. Stage only the assigned changes, check the staged diff and omit co-author trailers.
 - Integrate one machine at a time. After merge, send the merged main SHA to the other agent when the owner permits coordination. Fast-forward safe checkouts. If uncommitted changes overlap, branches diverge or a push is rejected, preserve work and coordinate integration. Never force-push or discard local changes to sync.

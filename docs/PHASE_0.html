@@ -65,7 +65,7 @@ footer{padding:30px 0 44px;font-size:14px;color:var(--sub)}.print{display:none}
 </header>
 <main>
 <div class="hero">
-<div><div class="eyebrow">Phase 0 &nbsp; / &nbsp; Architecture proposal &nbsp; · &nbsp; Draft 05</div>
+<div><div class="eyebrow">Phase 0 &nbsp; / &nbsp; Architecture review &nbsp; · &nbsp; Draft 06</div>
 <h1>One engine, many models.</h1>
 <p>Each model describes the work it needs. The engine selects the fastest verified way to do that work on the user's hardware.</p></div>
 <aside><strong>Who decides?</strong><p>Only the project owner can approve this design and close Phase 0. This page is for review. It cannot grant approval.</p></aside>
@@ -407,7 +407,8 @@ Auto tuning ──┘</pre><p>Two Auto components depended on HTTP declarations 
 Auto tuning ──┼──→ Core completion status
 HTTP server ──┘</pre><p>One small C header defines the same values for all three consumers. The server still owns the response format.</p></div>
 </div>
-<p class="note"><b>Static inventory.</b> The initial module map flagged 75 existing cross-module includes. The first extraction removed two. The remaining 73 need review. This count covers direct source dependencies only. It cannot establish runtime correctness or catch every model-specific decision.</p>
+<p class="note"><b>Static inventory at 172f1ed.</b> The initial module map flagged 75 direct imports. The first extraction removed two. We grouped the remaining 73 across 34 files by the change each needs. They remain in the code. The checker cannot see every choice inside a function.</p>
+<details><summary>Where do those 73 imports come from?</summary><p>Models account for 24, the command line 20, servers 12, Auto 8, backend code 4, operations 2, formats 2 and diagnostics 1. The next step is to let speech and video share a description of a matrix without knowing the file format. Each keeps its existing cancellation and failure rules.</p></details>
 <h3 style="margin-top:26px">Boundary decisions for the specification</h3>
 <div class="table"><table><thead><tr><th>Area</th><th>Belongs here</th><th>Must stay outside</th></tr></thead><tbody>
 <tr><td>Model family</td><td>Tensor names, tokenizer, graph order, unique state transitions and trained adapters.</td><td>Vendor checks, favorite GPU settings and device-specific kernels.</td></tr>
@@ -421,25 +422,31 @@ HTTP server ──┘</pre><p>One small C header defines the same values for all
 <details open><summary>What happens when hardware fails?</summary><p>The runtime cancels work at a safe boundary, stops publication of incomplete state and invalidates uncertain caches. The backend reports whether work finished. Quarantine a device with unknown completion. Restart the affected process when required. Never repeat externally visible output or a tool action automatically.</p></details>
 </section>
 <section>
-<div class="eyebrow">05 &nbsp; / &nbsp; Proposed enforcement</div>
+<div class="eyebrow">05 &nbsp; / &nbsp; Review and enforcement</div>
 <h2>Make exceptions visible and reviewable.</h2>
-<p>The owner selected temporary branches and pull requests. Ordinary changes can auto-merge after dependency checks and CPU and Vulkan builds. Protected changes also need the owner's GitHub environment review. Verify the approval path independently from the ordinary path.</p>
+<p>Two real changes showed how the rules work. A link in the documentation index passed the checks and merged automatically in PR #10. Changing the review guide in PR #11 stopped for owner approval. After approval the owner merged it. Both ran the dependency check and CPU and Vulkan builds.</p>
 <div class="grid">
 <div class="card"><div class="tag">Before coding</div><h3>Design record</h3><p>Every change names its operation, existing consumers, eligibility conditions, reference and fallback. A new special case must identify the missing capability, reason, affected scope, review owner and removal condition.</p></div>
 <div class="card"><div class="tag">Before integration</div><h3>Automated checks</h3><p>Flag new forbidden includes, unassigned native files and obsolete exceptions. Review model identifiers, operation declarations and execution semantics separately. Protect the checks themselves.</p></div>
-<div class="card"><div class="tag">Before acceptance</div><h3>Owner review</h3><p>Changes to the rules, exceptions, public interfaces and workflows require human approval for the specific revision. Use separate agent identities to keep that decision independent.</p></div>
+<div class="card"><div class="tag">Before acceptance</div><h3>Owner review</h3><p>Changes to the rules, exceptions, public interfaces and workflows require human approval for the specific revision. Explain the effect, example, tradeoff and recommendation before requesting a decision.</p></div>
 </div>
-<p class="note"><b>Authority matters.</b> The architecture-owner environment asks the owner to review sensitive work. When the owner and agents share one unrestricted account, GitHub cannot distinguish the human from an agent using those credentials. Never approve on the owner's behalf.</p>
+<p class="note"><b>One GitHub login for now.</b> The owner deferred separate identities. GitHub cannot tell who uses the shared credentials. Only the human may approve. No new account is required to finish Phase 0.</p>
+<h3>What would approving this design mean?</h3>
+<div class="grid">
+<div class="card"><div class="tag">Share</div><h3>One operation</h3><p>Speech recognition and portrait animation both multiply rows of numbers by a matrix. They can share the calculation and memory checks. Stopping a transcription and interrupting a video still follow their own rules.</p></div>
+<div class="card"><div class="tag">Keep distinct</div><h3>Different storage</h3><p>Liquid and Qwen can both say “four bits” and store those bits differently. Picking a calculation by the label alone can produce a fluent but wrong answer. Check how the bytes are packed first.</p></div>
+<div class="card"><div class="tag">Prove</div><h3>Keep a way back</h3><p>Compare the same input with the old and new calculations. Check the numbers, memory used and time to a useful answer. If a comparison fails, keep the working path available.</p></div>
+</div>
 </section>
 <section class="gate" id="gate">
 <div class="eyebrow">06 &nbsp; / &nbsp; Human decision required</div>
 <h2>Phase 0 stays open.</h2>
-<p>Review these decisions in order. Editing this page, completing benchmarks or merging a commit cannot substitute for the owner's approval.</p>
+<p>The owner accepted the direction, boundaries and migration order. The remaining decision is whether this written specification captures that agreement. A GitHub approval applies only to the changes in that revision.</p>
 <ol>
 <li><b>Direction confirmed.</b> Refactor with strict module boundaries. Replace conflicting internals incrementally. Keep proven implementations and complete the refactor before performance tuning.</li>
-<li><b>Specification pending.</b> C11-first is agreed. Review the module map, confirm the migration order and finish the audit of semantic exceptions. Maintain a concise knowledge base.</li>
-<li><b>Enforcement pending.</b> Verify mandatory rules, automated checks and protected integration. Define cross-model correctness and benchmark criteria. Agents prepare launchers under scripts/ and the owner runs them.</li>
-<li><b>Release of the hold.</b> The owner identifies the accepted revision, explicitly closes Phase 0 and authorizes Phase 2 when ready.</li>
+<li><b>Recommendation.</b> Accept the written boundaries and evidence requirements. They make future changes easier to reuse and review. The tradeoff is more work up front to compare callers and preserve a fallback.</li>
+<li><b>If approved.</b> Record the accepted revision and scope. Close Phase 0 only on the owner's explicit instruction. The next refactor separates matrix data from file formats. Existing models and settings stay unchanged by this review.</li>
+<li><b>If rejected.</b> Keep the current engine and protections. Revise the disputed rule or migration step before using it. Performance work remains paused until the owner explicitly releases Phase 2.</li>
 </ol>
 <span class="status">Awaiting owner review</span>
 </section>

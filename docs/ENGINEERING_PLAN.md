@@ -18,9 +18,9 @@ Work sequentially by machine. The laptop integrates and pushes first. The PC pul
 
 Coordinate through [the shared policy](../AGENTS.md#working-across-machines). The owner runs tests, inference, probes and benchmarks. [Local inference engine review](INFERENCE_REUSE.md) records candidate source leads and reuse terms.
 
-### Phase 1.7 priority — consolidate Windows validation
+### Phase 1.7 — Windows collection complete
 
-Run the [consolidated PC collection](PHASE_1_VALIDATION.md#consolidated-pc-collection) once. Review score tolerances on fixed inputs, actual placement and memory sums, recovery and request isolation. Resolve confirmed defects before advancing. Record missing evidence separately for each route. The report alone cannot close unexercised fault paths or other platforms.
+The [PC owner run](PHASE_1_VALIDATION.md#finalpc-results) passed both fixed-input score checks, allocation reconciliation and the exercised 4B service checks. No repeat required. For broader Phase 1 coverage prioritize failed state replacement and rollback, then interrupted prefill, stalled transport and allocation or device failure. Retain the [boundary and platform gaps](PHASE_1_VALIDATION.md#owner-evidence-sequence) until exercised. Use these Windows results as the baseline for Phase 2.
 
 Pause the 35B wording investigation. CPU activation rounding and routing feedback explain a measured source of drift. [Higher CPU precision](PHASE_1_VALIDATION.md#hyperconnection-accuracy) improved one operation but cost throughput and changed the answer earlier. Keep it opt-in. Reopen on nonfinite scores, a failed fixed-input check, instability within one route or a reproducible quality regression. Use matched token histories and multiple prompts then. Cross-device greedy wording alone is insufficient.
 

@@ -31,7 +31,7 @@ Historical runs are narrower than these rows. The [RTX 4060 accounting record](V
 | Build or device | Evidence available | Open work |
 |---|---|---|
 | Windows x64 CPU-only | 4B control on both machines, 35B on PC | Compare other families with original implementations |
-| Windows x64 Vulkan | RTX 4060 Qwen execution, Intel probe | Fixed-input score checks, cancellation and recovery |
+| Windows x64 Vulkan | RTX 4060 fixed-input checks and 4B disconnect recovery passed, Intel probe | Failed state replacement, prefill interruption and fault paths |
 | Intel integrated GPU | UHD 620 Q4 probe passed, Auto chose CPU | Confirm full GPU paths and shared-pool pressure separately |
 | NVIDIA discrete GPU | 4B output agreement and 35B divergence | Check per-operation accuracy and fault recovery |
 | AMD integrated and discrete Vulkan | No current owner evidence | Repeat independently, including queue and staging limits |
@@ -45,7 +45,7 @@ Treat each device UUID and driver revision as a separate result. The observation
 | Device or build | Compiled route | Detected on current build | Executed on current build | Owner validation |
 |---|---|---|---|---|
 | Windows CPU-only | Reference operations and unavailable-device stubs | No Vulkan backend | 4B and PC 35B controls | 4B output matched |
-| NVIDIA RTX 4060 | Vulkan decoder, optional head, experts, draft, dense and fused operations | 32.0.16.1742 | 4B and 35B layers and head | Partial. 35B rounding and routing sensitivity observed |
+| NVIDIA RTX 4060 | Vulkan decoder, optional head, experts, draft, dense and fused operations | 32.0.16.1742 | 4B and 35B layers, head placement varies by run | [Fixed-input scores and allocation sums passed for both, 4B service recovery passed](#finalpc-results) |
 | Intel UHD 620 | Same Vulkan binary, device limits apply | 31.0.101.2145 | Q4 probe only in this run | Auto chose CPU |
 | Other Intel, AMD, NVIDIA and mobile devices | Portable Vulkan source, individual pipeline eligibility unknown | Pending per UUID | Pending per operation | None recorded here |
 
@@ -184,6 +184,29 @@ The seven variants are CPU, Vulkan layers with CPU experts, cooperative matrices
 - `fixed=2` uses CPU IDs and recomputes weights from the Vulkan run's logits on the host, retaining the configured normalization and scale. Compare against natural selection and `fixed=1` (CPU IDs and weights). This changes both the expert set and its ordering and can introduce host softmax rounding. Never compare after the prefix diverges.
 
 The launcher sets the diagnostic environment only on its children. It needs the same fresh reference for all routes and sufficient unused staging space. It does not alter persistent settings. Stop on missing evidence or mismatched reference records.
+
+### FinalPC results
+
+Owner report `20261220-045202-bfd747c6`, launcher `3466105`, production binaries `ce384b7`, Windows i9-14900KF and RTX 4060 driver 32.0.16.1742. Collection complete with zero review items. The two packages loaded as QWEN4PC1 v2 and VKLLM001 v2.
+
+| Fixed inputs, F16 KV and CPU head | Mean normalized difference / limit | Largest | Top word agreement | Result |
+|---|---:|---:|---:|---|
+| 4B, 32 GPU layers | 0.020 / 0.20 | 0.25 | 57/57 | Passed |
+| 35B, 40 GPU layers, CPU experts | 0.191 / 0.26 | 2.73 | 51/57 | Passed |
+
+The limits apply to the mean. The 35B score check excludes GPU expert work. Separate generation runs were stable within each route. 4B matched across CPU, Auto and CPU-only Auto. The known 35B wording difference persisted without a new defect signal.
+
+| Placement | Owned bytes | Peak bytes | Execution |
+|---|---:|---:|---|
+| 4B Auto | 3,476,254,208 | 3,543,363,072 | 65 calls, GPU head |
+| 35B Auto | 6,741,464,320 | 6,741,464,320 | 130 calls, 2,174 slots used, 172 GPU and 11,988 CPU grouped assignments, CPU head to preserve 256 MB headroom |
+| 35B manual | 2,524,943,104 | 2,592,051,968 | CPU head and experts, zero GPU expert slots |
+
+Allocation sums reconciled with no reported allocation, submit, wait or device-loss failures. One timed repeat per route gave CPU → Auto prefill, decode and first-answer time of 51.2 → 346.4 tok/s, 25.5 → 64.8 tok/s and 528 → 79 ms for 4B. For 35B these were 36.6 → 66.6 tok/s, 23.3 → 22.5 tok/s and 1,037 → 571 ms. These observations do not establish sustained speed.
+
+4B HTTP returned the expected 401 and 400. A/B/A and the new question agreed across cache modes. The shared prefix reused 0 versus 30/51 tokens with first answer at 39 versus 92 ms in one observation. Both overlapping APIs returned 200. The server confirmed cancellation after stream reset and recovered. Each of three bursts accepted three requests and rejected two with queue-full 503. Health returned 200 and the recovery answer matched after each burst.
+
+Close this Windows collection. Keep failed replacement and rollback, prefill cancellation, stalled transport, allocation and device failure, other devices and other families unverified. No repeat of the wording trace is requested.
 
 ### Consolidated PC collection
 

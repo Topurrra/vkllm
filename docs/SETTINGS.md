@@ -21,6 +21,24 @@ An absolute filename is used as supplied. An existing relative file in the worki
 
 The same search works for text model, draft and SoloSpec file settings. `--recommend`, `--text-cpu` and native animation, transcription and synthesis accept `--models-dir` after the mode, or use the environment or library file. These dedicated modes ignore the text INI. Use explicit paths with `--identify`, `--solospec-check`, external speech libraries and converter tools. The download destination for `--pull` is independent.
 
+## Smart Auto for text
+
+| Goal | Command |
+|---|---|
+| Run with saved settings | `vkllm` |
+| Start a fresh automatic session | `vkllm --auto` |
+| Keep the automatic session on the CPU | `vkllm --auto --gpu 0` |
+| Compare the current configuration with a fresh plan and exit | `vkllm --auto-optimize` |
+| Preview either plan offline | Add `--dry-run` to either Auto command. This uses CPU evidence only. |
+
+**Fresh sessions.** Supply `-m FILE` or set `model` in the INI. With no model, `--auto` prints hardware advice. Only `model` and `models_dir` carry over from the INI, including an explicit `--config FILE`. Per-model profiles are bypassed. Auto starts from built-in defaults, then applies eligible hardware choices. Command-line settings win regardless of order. Reapply any required context, sampler, system prompt, tool or GPU restrictions explicitly. For example, `--auto --gpu 0 --temp 0 --effort off` requests CPU-only, greedy generation without thinking.
+
+For live text runs, vkllm writes the model and plan to a private temporary INI and reads it back before loading. A failed write or mismatch stops startup. Windows deletes it when the process closes the handle. POSIX removes the directory entry immediately. Each process has its own file. Previews and advice create no session file.
+
+**Advice.** `--auto-optimize` requires a local text model. It reads the normal INI and any applicable model profile, shows differences for plan settings and exits. It can probe hardware and use compatible calibration. Add `-p "representative prompt"` to look up a matching local Qwen trial if available. This runs no generation or tuning trials. A different default or a memory estimate alone cannot predict a speedup. A CPU configuration that exceeds available RAM can still receive advice. Some routes only support a settings comparison.
+
+**Existing workflows.** Use `--auto-explain` alone to plan with manual constraints, or `--auto --auto-explain` for the fresh plan. Use `--auto-write [FILE]` separately to persist a pin-aware plan, or `--setup` for a model profile. Neither is needed for normal sessions. `--auto-reset` clears local history and does not reset the INI. Dedicated speech and animation commands keep their own option handling.
+
 ## Per-model setup
 
 ```powershell
@@ -251,7 +269,7 @@ For Qwen4-35B-A3B there is a ready one (`qwen4-35b-a3b-cvec-nht.gguf` from `ales
 | `--gpu-sample 0` | the GPU sends back its best `top_k` words and the CPU does temperature, `top_p` and the draw |
 | `--gpu-replay 0` | rebuild the GPU commands of every decode step (to compare speed or answers) |
 | `--decide FILE` (`-` = stdin), `--decide-max-state N`, `--decide-debug` | JEV decision mode, see [FULL_GUIDE, Decision mode](FULL_GUIDE.md#decision-mode---decide-jev) |
-| `--auto`, `--auto-explain`, `--auto-write [FILE]`, `--dry-run` | Select a plan, show the memory breakdown, save settings, or preview without inference, downloads or configuration writes. Explicit settings stay constraints; an unknown fit is not guaranteed headroom. |
+| `--auto`, `--auto-optimize`, `--auto-explain`, `--auto-write [FILE]`, `--dry-run` | [Smart Auto for text](#smart-auto-for-text) covers fresh sessions, advice, explanations, persistence and offline previews. |
 | `--auto --forecast`, `--forecast-json` | Offline effective CPU/metadata scenario and conditional target-pass forecast. Optional `--forecast-bandwidth GB/S` is assumed decimal GB/s; `--forecast-catalog FILE` supplies an offline listing with `--pull`. |
 | `--doctor`, `--recommend [--use-case chat\|coding\|long] [--context N] FILE...` | Standalone first arguments for offline CPU diagnostics and memory ranking. No INI or device discovery. |
 | `--auto-draft auto\|coding\|prose` | One CPU Qwen text prompt or dry run. Requires greedy decoding and reasoning off. See [Phase B](PHASE_B.md) for explicit draft and pin handling. |

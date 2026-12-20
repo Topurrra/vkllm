@@ -111,7 +111,7 @@ Tools (MCP servers and command-line programs) are in, for the Qwen3.5 / Qwen3.6 
 | make a 4-bit copy of an 8-bit file | `python tools\requant.py old.vklm new.vklm --dense q4` |
 | see which settings are used | `--show-config` |
 | run a small model like MiniCPM5-1B or Llama 3.2 | `python tools\convert.py --download openbmb/MiniCPM5-1B minicpm5-1b.vklm --dense q8`, then `-m minicpm5-1b.vklm` |
-| get the best settings for my PC | `bin\vkllm.exe --auto` (prints them), `--auto-write` (puts them in `vkllm.ini`) |
+| choose settings for my PC | `--auto` runs a fresh session. `--auto-optimize` compares my settings and exits. |
 | download a model and chat in one step | `bin\vkllm.exe --pull Topurrra/Qwen3.5-4B-VKLM` |
 | use a very long conversation (64K+) | keep `kv_type = auto` and set `context = 131072` |
 | talk to it from another program (OpenAI / Claude Code) | `bin\vkllm.exe -m model.vklm --serve`, then `http://127.0.0.1:8080` |
@@ -196,7 +196,7 @@ Set-Location "$HOME\projects\vkllm"
 .\build.bat
 ```
 
-For a supported text model, replace the example path with your local file. Leave the old machine's `vkllm.ini`, generated profiles, calibration history and saved state behind. A manually pinned setting can override Auto on the new machine.
+For a supported text model, replace the example path with your local file. Leave the old machine's generated profiles, calibration history and saved state behind. A fresh `--auto` run reads only the model and library location from the text INI.
 
 ```powershell
 $model = ".\qwen3.5-4b-q3.vklm"
@@ -345,7 +345,7 @@ Command-line shortcuts:
 | `--profile` | after each answer, show where the time went |
 | `--raw` | no chat template: just continue the text given with `-p` |
 | `--kv-type X` | `auto`, `f16`, `q8` or `q4`: how the key/value cache is stored (same as `kv_type`) |
-| `--auto` / `--auto-write [FILE]` | set the speed settings for this PC and the model / write them into `vkllm.ini` and exit |
+| `--auto` / `--auto-optimize` | Run with fresh settings / suggest changes and exit. See [Smart Auto](SETTINGS.md#smart-auto-for-text) for explicit persistence. |
 | `--pull REPO[:FILE]` | download a Hugging Face repo of `.vklm` models (once) and load it; `--pull-only`, `--pull-dry`, `--pull-dir DIR` |
 | `--serve [HOST:PORT]` | start the local OpenAI / Anthropic / decision server |
 
@@ -1340,14 +1340,17 @@ just like on other PCs. The NPU isn't used: Windows only allows it through vendo
 
 ### Autopilot (`--auto`) and one-command download (`--pull`)
 
-For a local model, `--auto --dry-run` shows memory feasibility before inference. Compare mapped bytes, planned residency, retained allocations and temporary peak separately. On an integrated GPU, host and device allocations can use the same RAM; reported Vulkan heap budgets do not guarantee spare memory. Explicit settings stay constraints, and incompatible requests are explained rather than silently reduced. Explicitly name a draft model when you want one; Auto does not fetch an unpriced draft sidecar. The older hardware tiers below are illustrative, not fit guarantees.
+For a local text model, try the following from the directory containing the executable. Omit `-m model.vklm` if your INI already selects the model.
 
-**`--auto`** looks at the PC (the CPU and its instruction sets, RAM, the graphics card, its memory and how much of it
-the OS lets the program use) and sets `gpu_layers`, `gpu_experts`, `gpu_expert_cache`, `preload`, `engram_cache`, `mtp` and
-`draft_model` to suit it and the model file. Settings you give yourself (in `vkllm.ini` or on the command line) always
-win. Without a model it prints what it found and exits; with a model (`-m`, `--pull` or `model =`) it applies the
-settings and runs. `--auto-write [FILE]` writes the same settings into `vkllm.ini` (or FILE) instead, replacing existing
-`key = value` lines and keeping everything else.
+```powershell
+.\vkllm.exe -m model.vklm --auto-optimize
+.\vkllm.exe -m model.vklm --auto --dry-run
+.\vkllm.exe -m model.vklm --auto
+```
+
+The first command compares the current plan with a fresh candidate. The second previews a CPU scenario. The third starts a fresh session in a private temporary configuration. **Only the model and library location carry over from the INI.** Pass required settings directly, including `--gpu 0` if GPU discovery should stay off. See [Smart Auto for text](SETTINGS.md#smart-auto-for-text) for profiles, measurement and saving.
+
+Compare mapped bytes, planned residency, retained allocations and temporary peaks separately. Integrated GPUs can share system RAM. Older hardware tiers below are illustrative. With no model selected, Auto prints hardware advice and exits.
 
 ```
 > bin\vkllm.exe --auto
@@ -1863,7 +1866,7 @@ See the [GGUF specification](https://github.com/ggml-org/ggml/blob/master/docs/g
 
 ### Wave 18 Smart Auto 2.0
 
-Use `--auto-tune -m FILE -p TEXT` to compare local configurations once. The command exits without answering the prompt in the terminal. Use `--auto --auto-use-tuning -m FILE -p TEXT` on later requests to allow a saved choice. Plain `--auto` retains its previous behavior. `--calibrate` still measures hardware kernels separately. `--auto-explain` shows hardware evidence and whether the CPU Q4 preference applied on a live run.
+Use `--auto --auto-tune -m FILE -p TEXT` to compare local configurations from a fresh baseline. The command exits without answering the prompt. Use `--auto --auto-use-tuning -m FILE -p TEXT` on later requests to allow a saved choice. Plain `--auto` skips model-trial lookup. `--calibrate` measures hardware kernels separately. `--auto-explain` shows hardware evidence and whether the CPU Q4 preference applied on a live run.
 
 The first scope is one fresh native v1/v2 Qwen3.5-family or Qwen4 text chat. Supply both the local model and prompt on the command line. Use `--vision off` for files containing a vision tower. Keep tools, external drafts, adapters, sparse or spilled KV, memory and sustained pilots, profiling and images off. Existing internal MTP can participate when compatible. Trials cannot be combined with serving, raw mode, pull, preview, calibration, reset or INI writes. GGUF, native v3 pilots and other architectures do not enter model trials.
 

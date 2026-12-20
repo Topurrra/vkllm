@@ -26,6 +26,12 @@ The [module migration](MODULES.md#migration-order) now covers tensor views, back
 - Compare against `f0f35ed` for the runtime refactor and `b6d2ec4` for the full migration. Preserve flags, model files, device, precision, prompt or media and output limits.
 - Keep the existing operation guards and reference builds. Separate permission is required to change performance defaults or start Phase 2. A passing architecture check cannot validate the behavior of an unmeasured graph.
 
+### Smart Auto before Phase 2
+
+The owner requested this [text CLI change](SETTINGS.md#smart-auto-for-text) separately. Fresh sessions use the model locator, built-in defaults and CLI overrides. Advice compares saved settings with an independent plan. The same cost ledger, admission rules and model capabilities apply. No new tuning policy or Phase 2 authorization follows from this change.
+
+Owner validation remains open for manual and per-model INI preservation, temporary-file cleanup on failures and interruption, matching history, insufficient memory, and CPU/Vulkan placement. Compare ordinary launches with `440de1a` for the previous behavior.
+
 ## Phase 1 — correctness and shared infrastructure
 
 Work sequentially by machine. The laptop integrates and pushes first. The PC pulls that exact revision, owns the Vulkan work below, builds both production configurations and returns a scoped push for review. Keep model-specific acceleration on hold until its phase. [Owner evidence](PHASE_1_VALIDATION.md) is required before marking any row validated.

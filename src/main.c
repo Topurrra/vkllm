@@ -277,7 +277,7 @@ static int ini_parse(char *line, int *idx, char **value) {
     }
     *value=v; return 1;
 }
-static int load_config(Settings *s, const char *path) {
+static int load_config(Settings *s, const char *path, int locator_only, const unsigned char *unpin) {
     FILE *f=fopen_utf8(path,"rb"); if (!f) return -1;
     char line[8192], marker[8192]=""; int ln=0,bad=0;
     while (fgets(line,sizeof line,f)) {
@@ -287,7 +287,9 @@ static int load_config(Settings *s, const char *path) {
         int generated=marker[0] && !strcmp(marker,x); marker[0]=0;
         if (!strncmp(x,AUTO_MARK,sizeof AUTO_MARK-1)) { strcpy(marker,x+sizeof AUTO_MARK-1); continue; }
         int idx; char *v; int r=ini_parse(x,&idx,&v);
-        if (r<0 || (r && set_opt(s,idx,v,generated ? AUTO_SRC_SAVED : AUTO_SRC_INI))) { bad=1; break; }
+        /* Ignore unrelated or obsolete settings only in model-only mode. */
+        if (locator_only && (r<=0 || (idx!=find_opt("model") && idx!=find_opt("models_dir")))) continue;
+        if (r<0 || (r && !unpin[idx] && set_opt(s,idx,v,generated ? AUTO_SRC_SAVED : AUTO_SRC_INI))) { bad=1; break; }
     }
     if (ferror(f)) bad=1;
     if (fclose(f)) bad=1;
@@ -408,9 +410,10 @@ static void usage(void) {
         "  --gpu-check     compare GPU results with the CPU\n"
         "  --serve [HOST:PORT]  local HTTP server (OpenAI /v1/chat/completions, Anthropic /v1/messages, JEV /v1/decide); default 127.0.0.1:8080\n"
         "  --port N / --host ADDR   same as --serve with the port / address\n"
-        "  --auto          look at this PC (CPU, RAM, GPU) and set preload, engram_cache, gpu_layers, gpu_experts, gpu_expert_cache, gpu_prefill_only,\n"
-        "                  mtp, draft_model, draft_tokens, kv_type, context to suit it and the model (settings you give yourself win).\n"
-        "                  Without a model: print advice and exit\n"
+        "  --auto          fresh text plan using only the configured model and its library, plus CLI overrides\n"
+        "                  live settings use a private temporary config. Without a model, print advice and exit\n"
+        "  --auto-optimize compare your settings with hardware and available evidence, then exit without saving\n"
+        "                  optional -p TEXT checks compatible local trial history. --dry-run skips GPU discovery\n"
         "  --auto-explain  explain Auto and compare text memory estimates with load-time counters\n"
         "  --memory-report  put first to log host memory across CLI and service boundaries without enabling Auto\n"
         "  --auto-unpin KEY restore automatic selection for this invocation\n"
@@ -5211,6 +5214,96 @@ static int select_profile(ModelConfig *c,Settings *s,int explicit_config) {
     return 0;
 }
 
+/* A session file contains the selected model and the plan. Keep CLI-only
+   inputs (system prompts, tool paths, etc.) out of every generated record. */
+static int ini_assignment(char *line,size_t cap,int k,const char *value) {
+    if (strpbrk(value,"\r\n")) return -1;
+    int n=snprintf(line,cap,OPTS[k].type==T_STR ? "%s = \"%s\"" : "%s = %s",OPTS[k].name,value);
+    return n<0 || (size_t)n>=cap ? -1 : 0;
+}
+
+static FILE *session_ini;
+static void close_session_ini(void) {
+    if (session_ini) { fclose(session_ini); session_ini=NULL; }
+}
+
+/* One CLI invocation owns one stream. Never reopen by name. Reparse each
+   record into staging and require exact agreement before handing it to a
+   loader. Origins, verified device identity and allocation limits stay in
+   memory. A short write or read cannot activate a partial plan. */
+static int activate_session_ini(Settings *s,const AutoPlan *plan) {
+    if (session_ini || plan->error || plan->n<1 || plan->n>AUTO_MAX_ITEMS) return -1;
+    FILE *file=private_temp_stream();
+    if (!file) goto failed;
+    Settings staged=*s;
+    char line[1300],value[1160];
+    int keys[AUTO_MAX_ITEMS+1];
+    keys[0]=find_opt("model");
+    for (int i=0;i<plan->n;i++) keys[i+1]=find_opt(plan->item[i].key);
+    for (int i=0;i<=plan->n;i++) {
+        int k=keys[i];
+        if (k<0 || format_opt(s,k,value,sizeof value) ||
+            ini_assignment(line,sizeof line,k,value) || fprintf(file,"%s\n",line)<0) goto failed;
+    }
+    if (fflush(file) || ferror(file) || fseek(file,0,SEEK_SET)) goto failed;
+    for (int i=0;i<=plan->n;i++) {
+        int k; char *v;
+        if (!fgets(line,sizeof line,file) || !strchr(line,'\n')) goto failed;
+        strip_eol(line);
+        if (ini_parse(line,&k,&v)!=1 || k!=keys[i] ||
+            format_opt(s,k,value,sizeof value) || strcmp(value,v) ||
+            parse_opt(&staged,k,v)) goto failed;
+    }
+    if (fgetc(file)!=EOF || ferror(file) || atexit(close_session_ini)) goto failed;
+    session_ini=file;
+    *s=staged;
+    if (!s->quiet) fputs("Auto: using a private temporary configuration. Saved settings unchanged.\n",stderr);
+    return 0;
+failed:
+    if (file) fclose(file);
+    fputs("Auto: cannot create or verify the temporary configuration. Check temporary storage and permissions. Saved settings unchanged.\n",stderr);
+    return -1;
+}
+
+/* Only compare fields the planner actually owns. Never print prompt, tool
+   or credential values, or present a different workload as a measured win. */
+static int print_auto_advice(const Settings *before,const Settings *candidate,
+                             const AutoPlan *p,int measured,int dry) {
+    if (p->error) return 1;
+    fprintf(stderr,"Auto optimize: %s candidate. %s\n",p->tier,
+            measured?"Matching local model trial, live route unverified.":
+            "Hardware and memory recommendations, no measured model speedup.");
+    if (dry) fputs("Offline preview. No GPU discovery or live timing.\n",stderr);
+    fputs("Comparing configured values with a fresh plan. CLI overrides are held fixed.\n",stderr);
+    int changes=0;
+    for (int i=0;i<p->n;i++) {
+        const AutoItem *item=&p->item[i];
+        /* No server workload was specified. Do not recommend dropping
+           conversation slots or a prefix cache on the strength of a CLI run. */
+        if (!strcmp(item->key,"max_slots") || !strcmp(item->key,"prefix_cache")) continue;
+        int k=find_opt(item->key);
+        char old[1160],next[1160];
+        if (k<0 || format_opt(before,k,old,sizeof old) ||
+            format_opt(candidate,k,next,sizeof next)) return 1;
+        if (!strcmp(old,next)) continue;
+        if (!strcmp(item->key,"draft_model")) {
+            strcpy(old,*old?"configured":"none");
+            strcpy(next,*next?"configured":"none");
+        }
+        const char *why=item->why;
+        if (item->origin==AUTO_SRC_BUILTIN) why="fresh default only, no measured advantage";
+        else if (!strcmp(item->key,"threads") && !before->threads && candidate->threads==cpu_count())
+            continue; /* zero already requests this worker count */
+        fprintf(stderr,"  %s: %s -> %s  (%s)\n",item->key,old,next,why);
+        ++changes;
+    }
+    if (!changes) fputs("  No changes suggested for the compared settings.\n",stderr);
+    for (int i=0;i<p->nnotes;i++) fprintf(stderr,"  %s\n",p->notes[i]);
+    fputs("Review the differences together. Default changes alone do not predict speed.\n"
+          "No inference, settings writes or tuning trials were run.\n",stderr);
+    return 0;
+}
+
 static int write_ini_impl(const char *path,const AutoPlan *plan,const Settings *effective,const char *model_locator,const char *stamp) {
     if (!path || !*path || !plan || plan->error) return -1;
     enum { INI_CAP=16*1024*1024 };
@@ -5285,8 +5378,7 @@ static int write_ini_impl(const char *path,const AutoPlan *plan,const Settings *
             }
             continue;
         }
-        int n=snprintf(line,sizeof line,OPTS[k].type==T_STR ? "%s = \"%s\"" : "%s = %s",OPTS[k].name,want);
-        if(n<0 || (size_t)n>=sizeof line) goto done;
+        if(ini_assignment(line,sizeof line,k,want)) goto done;
         if(out.n && out.p[out.n-1]!='\n' && !(out.n==3 && !memcmp(out.p,"\xEF\xBB\xBF",3)) && ini_string(&out,eol)) goto done;
         if(g_set[k]<AUTO_SRC_INI &&
            (ini_string(&out,AUTO_MARK)||ini_string(&out,line)||ini_string(&out,eol))) goto done;
@@ -5494,6 +5586,34 @@ static AutoInputs current_inputs(const Settings *s,const AutoGpuDecision *gate,c
     return in;
 }
 
+/* Reprice the existing CPU configuration against the same host snapshot.
+   No second device probe or speculative open of an old draft path. */
+static void advice_baseline(const Settings *s,const ModelMeta *meta,const Hardware *hw) {
+    if (s->gpu_layers || s->gpu_prefill_only || s->draft_gpu_layers || *s->draft_model ||
+        *s->solospec || *s->control_vector || model_meta_gguf_info(meta)) {
+        fputs("Existing route peak unavailable. Comparing settings only.\n",stderr);
+        return;
+    }
+    AutoGpuDecision cpu={0};
+    AutoRuntimeInput run={0};
+    AutoInputs in=current_inputs(s,&cpu,&run);
+    /* Freeze even the generated and default values for this estimate. */
+    in.layers.origin=in.prefill.origin=in.context.origin=in.batch.origin=in.slots.origin=
+        in.preload.origin=in.engram.origin=in.kv.origin=in.budget_origin=AUTO_SRC_INI;
+    in.threads_origin=in.mtp_origin=in.fast_origin=in.repack_origin=in.prefix_origin=
+        in.experts_origin=in.expert_cache_origin=in.draft_gpu_origin=AUTO_SRC_INI;
+    AutoPlan current;
+    auto_plan_effective(hw,meta,s->model,"",&in,&current);
+    if (current.error) {
+        fprintf(stderr,"Current CPU settings: %s\n",current.error);
+        auto_print_pressure(&current,&in,model_meta_info(meta),stderr);
+    } else {
+        fprintf(stderr,"Current CPU settings: estimated host peak %.2f GiB%s\n",
+                current.costs.shared_peak/1073741824.,
+                current.costs.fit==AUTO_FIT_FEASIBLE?".":" (incomplete estimate).");
+    }
+}
+
 /* One plan transaction for preview, printing, persistence and use. Apply to a
    private settings copy, validate every key/value, and only then publish it. */
 /* Permission for one request only. Do not change the draft, placement,
@@ -5617,7 +5737,10 @@ static int resolve_auto(Settings *s, const Hardware *hw, const ModelMeta *meta,
         in.prefix=0;
     }
     auto_plan_effective(hw,meta,s->model,decision_mode?"":s->draft_model,&in,p);
-    if(bind_gpu_plan(p,pins,gate,run->silent_plan)) return -1;
+    if(bind_gpu_plan(p,pins,gate,run->silent_plan)) {
+        if (!run->silent_plan) auto_print_pressure(p,&in,meta?model_meta_info(meta):NULL,stderr);
+        return -1;
+    }
     const char *tracked[]={"context","batch","threads","max_slots","kv_type","ram_budget","preload","engram_cache","prefix_cache","repack",
         "gpu_layers","gpu_device","gpu_prefill_only","draft_gpu_layers","draft_model","gpu_experts","gpu_expert_cache","mtp","draft_tokens","draft_words","draft_words_strict","draft_words_adapt","fast_scores","skip_inputs"};
     _Static_assert(sizeof tracked / sizeof tracked[0] <= AUTO_MAX_ITEMS, "tracked keys must fit the Auto plan");
@@ -6836,6 +6959,8 @@ typedef struct {
     uint32_t allowed_modes;
     AutoProfile profile;
     ModelConfig *cfg;
+    int temporary;
+    const Settings *compare;
 } NativeRun;
 static int native_pinned(const char *key) {
     return g_set[find_opt(key)]==AUTO_SRC_CLI;
@@ -6981,6 +7106,7 @@ static int native_run(Settings *s,int family,const NativeRun *run) {
     }
     AutoPlan plan={0};
     if (native_plan(s,family,run,&plan)) return 1;
+    if (run->compare) return print_auto_advice(run->compare,s,&plan,0,run->dry);
     if (run->show) { show_config(s,run->config); return 0; }
     if (run->dry) return 0;
     if (run->write) {
@@ -6991,6 +7117,7 @@ static int native_run(Settings *s,int family,const NativeRun *run) {
         }
         fprintf(stderr,"wrote %s\n",ini); return 0;
     }
+    if (run->temporary && activate_session_ini(s,&plan)) return 1;
     AutoGpuCollection gpu={0};
     TextRuntimeOptions opts={.threads=s->threads,.context=s->context,.quiet=s->quiet,.expected_family=family};
     if (s->gpu_head) {
@@ -7092,35 +7219,18 @@ int main(int argc, char **argv) {
     int list_models=0;
     int auto_explain = 0, auto_flag = 0, auto_write = 0, auto_dry = 0, pull_only = 0, pull_dry = 0; const char *auto_write_path = NULL, *pull_spec = NULL, *pull_dir = NULL;
 
-    /* the config file is read first, so find --config before anything else */
-    for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--config")) cfg_arg = argv[i + 1];
-    char cfg_path[1100] = "";
-    if (cfg_arg) {
-        snprintf(cfg_path, sizeof cfg_path, "%s", cfg_arg);
-        int r = load_config(&s, cfg_path);
-        if (r == -1) { fprintf(stderr, "cannot read config file %s\n", cfg_path); return 1; }
-        if (r == -2) return 1;
-    } else if (argc<2 || strcmp(argv[1],"--loopres")) {
-        char dir[1024]; exe_dir(dir, sizeof dir);
-        char exe_new[1100], exe_old[1100];
-        snprintf(exe_new, sizeof exe_new, "%svkllm.ini", dir); snprintf(exe_old, sizeof exe_old, "%sqwen4pc.ini", dir);
-        const char *cands[4] = {"vkllm.ini", exe_new, "qwen4pc.ini", exe_old};   /* qwen4pc.ini (the old name) still works */
-        for (int c = 0; c < 4; c++)
-            if (file_exists(cands[c])) {
-                snprintf(cfg_path, sizeof cfg_path, "%s", cands[c]);
-                if (load_config(&s, cfg_path)) return 1;
-                break;
-            }
-    }
-
-    /* Static model selection is already represented by g_set. */   /* what the config file says (--auto-write saves a model given on the command line) */
+    /* Parse option boundaries once. A prompt that looks like a switch must
+       never change which settings are loaded. CLI origins outrank INI values. */
+    char cfg_path[1100]="";
+    int optimize=0;
+    unsigned char unpin[N_OPTS]={0};
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         int idx;
 #define NEXT (i + 1 < argc ? argv[++i] : (fprintf(stderr, "%s needs a value\n", a), exit(1), (char *)0))
 #define SET_AT(index_, value_) do { const char *arg_value_ = (value_); if (set_opt(&s, (index_), arg_value_, OPT_EXPLICIT)) { fprintf(stderr, "bad value for %s: %s\n", a, arg_value_); return 1; } } while (0)
 #define SETS(name, v) SET_AT(find_opt(name), v)
-        if (!strcmp(a, "--config")) { i++; }
+        if (!strcmp(a, "--config")) cfg_arg=NEXT;
         else if (!strcmp(a, "-m")) SETS("model", NEXT);
         else if (!strcmp(a, "-p")) prompt = NEXT;
         else if (!strcmp(a, "-f")) prompt_file = NEXT;
@@ -7147,6 +7257,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--port")) { serve = 1; serve_port = atoi(NEXT); }
         else if (!strcmp(a, "--host")) { serve = 1; snprintf(serve_host, sizeof serve_host, "%s", NEXT); }
         else if (!strcmp(a, "--auto")) explicit_auto = auto_flag = 1;
+        else if (!strcmp(a, "--auto-optimize")) optimize=auto_flag=1;
         else if (!strcmp(a, "--setup")) model_cfg_file.setup=1;
         else if (!strcmp(a, "--list-models")) list_models=1;
         else if (!strcmp(a, "--auto-dflash-pilot")) s.auto_df_pilot=auto_flag=1;
@@ -7189,7 +7300,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--auto-unpin")) {
             int k=find_opt(NEXT); Settings d; defaults(&d);
             if (k<0) { fprintf(stderr,"unknown key for --auto-unpin\n"); return 1; }
-            g_set[k]=AUTO_SRC_BUILTIN; const Opt *o=&OPTS[k];
+            unpin[k]=1; g_set[k]=AUTO_SRC_BUILTIN; const Opt *o=&OPTS[k];
             size_t z=o->type==T_STR ? o->size : o->type==T_DBL ? sizeof(double) :
                      o->off==offsetof(Settings,seed) ? sizeof(long long) : sizeof(int);
             memcpy((char *)&s+o->off,(char *)&d+o->off,z); auto_flag=1;
@@ -7231,6 +7342,42 @@ int main(int argc, char **argv) {
 #undef SETS
 #undef SET_AT
 #undef NEXT
+    if (optimize && (explicit_auto || auto_write || model_cfg_file.setup || show_cfg ||
+        pull_spec || pull_only || pull_dry || pull_dir || list_gpus || list_models || gpu_check ||
+        bench_ram || calibrate || reset_history || tune || use_tuning || forecast.enabled ||
+        forecast.catalog_path || s.auto_df_pilot || s.auto_draft || loopres || raw || serve ||
+        prompt_file || prompt_ids || n_images || decide_file || logits_test || tokenize_file ||
+        imat_out || dense_imat_out || imat_file || tools_dump || prompt_dump || hidden_dump ||
+        vis_test[0] || mtp_out || dflash_out || list_columns || fast_always || skip_all ||
+        quest_pages_arg || quest_recent_arg || g_observe_json)) {
+        fputs("--auto-optimize is local advice only. Use a text model, optional -p TEXT, --dry-run or CLI settings. No writes, pulls or other modes.\n",stderr);
+        return 1;
+    }
+    if (explicit_auto && (model_cfg_file.setup || (auto_write && !auto_dry) || calibrate || reset_history)) {
+        fputs("--auto is temporary. Use --setup, --auto-write, --calibrate or --auto-reset separately.\n",stderr);
+        return 1;
+    }
+    if (cfg_arg) {
+        if (!*cfg_arg || strlen(cfg_arg)>=sizeof cfg_path) { fputs("Invalid --config path\n",stderr); return 1; }
+        strcpy(cfg_path,cfg_arg);
+    } else if (!loopres) {
+        char dir[1024]; exe_dir(dir, sizeof dir);
+        char exe_new[1100], exe_old[1100];
+        snprintf(exe_new,sizeof exe_new,"%svkllm.ini",dir);
+        snprintf(exe_old,sizeof exe_old,"%sqwen4pc.ini",dir);
+        const char *cands[]={"vkllm.ini",exe_new,"qwen4pc.ini",exe_old};
+        for (size_t i=0;i<sizeof cands/sizeof *cands;++i)
+            if (file_exists(cands[i])) { strcpy(cfg_path,cands[i]); break; }
+    }
+    if (*cfg_path) {
+        int rc=load_config(&s,cfg_path,explicit_auto,unpin);
+        if (rc==-1) fprintf(stderr,"cannot read config file %s\n",cfg_path);
+        if (rc) return 1;
+    }
+    if (optimize && !*s.model) {
+        fputs("--auto-optimize needs a local model. Set model in the INI or pass -m FILE.\n",stderr);
+        return 1;
+    }
     int library_key=find_opt("models_dir");
     if (g_set[library_key]!=AUTO_SRC_CLI && (*s.model || model_cfg_file.setup || list_models || show_cfg ||
                                              *s.draft_model || *s.solospec)) {
@@ -7292,6 +7439,7 @@ int main(int argc, char **argv) {
     if (*s.models_dir && gpu_check && !pull_spec &&
         resolve_setting(s.models_dir,cfg_path,s.model,sizeof s.model)) return 1;
     int text_family=0;
+    Settings original_settings;
     PackageDecision local_route={0};
     int local_model=!pull_spec && !list_gpus && !gpu_check && !bench_ram && !reset_history && !calibrate && *s.model;
     if (local_model) {
@@ -7299,7 +7447,7 @@ int main(int argc, char **argv) {
                              auto_flag || auto_write ? PKG_INTENT_AUTO : PKG_INTENT_EXECUTE;
         int profile_ok=0;
         if (local_family(&s,cfg_path,intent,loopres,&text_family,&profile_ok,&local_route)<0) return 1;
-        if (profile_ok && select_profile(&model_cfg_file,&s,cfg_arg!=NULL)) {
+        if (profile_ok && !explicit_auto && select_profile(&model_cfg_file,&s,cfg_arg!=NULL)) {
             fputs("cannot resolve the local model profile\n",stderr); return 1;
         }
         /* Revalidate any previously generated GPU route with this process's
@@ -7312,6 +7460,12 @@ int main(int argc, char **argv) {
                     g_set[k]=AUTO_SRC_PROFILE;
             auto_flag=1;
         }
+    }
+    if (optimize) {
+        /* Compare the effective manual settings, including any matching
+           per-model profile, against exactly the fresh Auto policy. */
+        original_settings=s;
+        reset_model_defaults(&s,1);
     }
     if (*s.models_dir && !list_gpus && !bench_ram && !reset_history && !calibrate &&
         (resolve_setting(s.models_dir,cfg_path,s.draft_model,sizeof s.draft_model) ||
@@ -7472,7 +7626,8 @@ int main(int argc, char **argv) {
         NativeRun run={.prompt=prompt,.file=prompt_file,.ids=prompt_ids,.host=serve_host,.allowed_modes=local_route.allowed_modes,
             .config=cfg_path,.write_path=auto_write_path,.model_locator=original_locator,
             .raw=raw,.serve=serve,.port=serve_port,.auto_flag=auto_flag,.explain=auto_explain,
-            .show=show_cfg,.dry=auto_dry,.write=auto_write,.profile=profile,.cfg=&model_cfg_file};
+            .show=show_cfg,.dry=auto_dry,.write=auto_write,.profile=profile,.cfg=&model_cfg_file,
+            .temporary=explicit_auto,.compare=optimize?&original_settings:NULL};
         return native_run(&s,text_family,&run);
     }
     if ((auto_dry || pull_dry) && list_gpus) {
@@ -7531,7 +7686,7 @@ int main(int argc, char **argv) {
             model_meta_free(gguf_plan); return 1;
         }
         if ((!lfm2 && (serve || gpu_check || prompt_dump || gguf_gpu_pin(&pins) ||
-             (!model_cfg_file.setup && !auto_dry && !raw && !tokenize_file && !prompt_ids && !logits_test))) ||
+             (!model_cfg_file.setup && !optimize && !auto_dry && !raw && !tokenize_file && !prompt_ids && !logits_test))) ||
             gguf_setting_conflict(&s,lfm2) || (pins.draft_layers.pinned && pins.draft_layers.value)) {
             fputs(lfm2 ? "Liquid GGUF: use text only, full scores, no draft, adapter, sparse KV or tools\n" :
                   "direct GGUF: use --raw -p TEXT with CPU only and full scores\n",stderr);
@@ -7584,7 +7739,7 @@ int main(int argc, char **argv) {
             rc=auto_calibrate(&collection,profile,tr,stderr);ctrlc_set_writing(0);return rc;
         }
         if ((auto_flag || auto_write) &&
-            apply_auto_profile(&s,&collection,profile,profile_cli,auto_explain,1,&learned_q4_threads)) return 1;
+            apply_auto_profile(&s,&collection,profile,profile_cli,auto_explain || optimize,1,&learned_q4_threads)) return 1;
         if ((auto_flag || auto_write) && collection.hw.has_gpu && !pins.layers.pinned &&
             auto_selftest_wanted(&collection.hw) && !session_cpu_check()) {
             session_cpu_init(); pool_init(s.threads > 0 ? s.threads : cpu_count()); pool_ready = 1;
@@ -7683,6 +7838,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "autopilot: cannot plan %s: %s\n", s.model, detail); return 1;
         }
         ModelFileInfo fi = *model_meta_info(meta);
+        if (optimize) advice_baseline(&original_settings,meta,&hw);
         if (apply_cpu_q4_preference(&s,meta,learned_q4_threads,!!decide_file,&auto_run)) {
             model_meta_free(meta); return 1;
         }
@@ -7692,6 +7848,15 @@ int main(int argc, char **argv) {
         }
         auto_jev = fi.has_jev;
         AutoPlan pl; int bad = resolve_auto(&s,&hw,meta,&pins,&collection.decision,&auto_run,decide_file || (serve && fi.has_jev),decide_max_state,&pl);
+        if (!bad && optimize) {
+            if (prompt && !preview_only && !gguf_plan && !hw.fake && trial_supported(&s))
+                trial_manage(0,&s,prompt,meta,&collection,&auto_run,profile,&pl,&tuning);
+            if (auto_run.calibration_threads>0)
+                fprintf(stderr,"Auto: applicable calibrated CPU Q4 preference, %d threads.\n",auto_run.calibration_threads);
+            int rc=print_auto_advice(&original_settings,&s,&pl,tuning.key!=0,preview_only);
+            model_meta_free(meta);
+            return rc;
+        }
         if (!bad && !gguf_plan && !preview_only && (auto_explain || tune || use_tuning))
             trial_explain(&collection,&auto_run);
         if (!bad && !gguf_plan && (tune || use_tuning)) {
@@ -7723,6 +7888,9 @@ int main(int argc, char **argv) {
             if (write_ini(ini, &pl, &s, cfg_path[0] && !strcmp(ini,cfg_path) ? model_locator : NULL)) { fprintf(stderr, "\ncannot write %s\n", ini); return 1; }
             fprintf(stderr, "\nwrote %s\n", ini);
             return 0;
+        }
+        if (explicit_auto && activate_session_ini(&s,&pl)) {
+            model_meta_free(gguf_plan); return 1;
         }
         if (s.memory_pressure && !preview_only) {
             const ModelMemory *b=&pl.costs.bytes;

@@ -235,7 +235,7 @@ int auto_tune_lookup(uint64_t key,const TuneSet *set,TuneChoice *choice,FILE *ou
                                 (!c->cost.bytes.kv_auto_bound && c->cost.bytes.kv_format!=r->choice.kv))
                                 continue;
                             *choice=r->choice;
-                            fprintf(out,"tune: matched #%d, median %.3fs range %.3fs. Checking live route\n",
+                            fprintf(out,"tune: matched #%d, median %.3fs range %.3fs. Live route unverified.\n",
                                     i,r->median,r->spread);
                             return i;
                         }

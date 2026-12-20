@@ -2376,3 +2376,53 @@ int history_read_bytes(const char *path,char *buf,size_t cap,size_t *len) {
     close(fd);return rc;
 #endif
 }
+
+/* Private scratch streams must never expose their name to callers. */
+FILE *private_temp_stream(void) {
+#ifdef _WIN32
+    static volatile LONG sequence;
+    wchar_t dir[32768], path[32768];
+    DWORD n = GetTempPathW((DWORD)(sizeof dir / sizeof dir[0]), dir);
+    if (!n || n >= sizeof dir / sizeof dir[0]) return NULL;
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        LARGE_INTEGER qpc;
+        unsigned long long nonce;
+        HANDLE h;
+        int fd;
+        FILE *f;
+        QueryPerformanceCounter(&qpc);
+        nonce = ((unsigned long long)(unsigned long)GetCurrentProcessId() << 32) ^
+                (unsigned long long)qpc.QuadPart ^
+                ((unsigned long long)(unsigned long)InterlockedIncrement(&sequence) *
+                 0x9e3779b97f4a7c15ULL);
+        int len = _snwprintf(path, sizeof path / sizeof path[0],
+                             L"%lsvkllm-%08lx-%016llx.tmp", dir,
+                             (unsigned long)GetCurrentProcessId(), nonce);
+        if (len < 0 || (size_t)len >= sizeof path / sizeof path[0]) return NULL;
+        h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0,
+                        NULL, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+                        NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            if (GetLastError() == ERROR_FILE_EXISTS || GetLastError() == ERROR_ALREADY_EXISTS)
+                continue;
+            return NULL;
+        }
+        fd = _open_osfhandle((intptr_t)h, _O_BINARY | _O_RDWR | _O_NOINHERIT);
+        if (fd < 0) { CloseHandle(h); return NULL; }
+        f = _fdopen(fd, "w+b");
+        if (!f) { _close(fd); return NULL; }
+        return f;
+    }
+    return NULL;
+#else
+    char path[] = "/tmp/vkllm-private-XXXXXX";
+    int fd = mkstemp(path);
+    FILE *f;
+    if (fd < 0) return NULL;
+    if (unlink(path) != 0) { close(fd); return NULL; }
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) { close(fd); return NULL; }
+    f = fdopen(fd, "w+b");
+    if (!f) { close(fd); return NULL; }
+    return f;
+#endif
+}

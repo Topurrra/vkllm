@@ -6,15 +6,17 @@ The goal is local AI on hardware people control, from low-power laptops to serve
 
 **Open. Phase 2 is on hold by owner direction.** The human owner decides when Phase 0 is done. The [interactive proposal](PHASE_0.html) is for review. The [source audit](UNIVERSAL_ARCHITECTURE.md) describes existing code. All performance work below is backlog, including the shared Vulkan sequence. The scoped Liquid exception was integrated at `1dbb5fe`.
 
-**Design direction confirmed.** Share behavior wherever the semantics match. Keep genuine differences behind explicit model, format, backend or application interfaces. The proposed [reasoning controller](UNIVERSAL_ARCHITECTURE.md#shared-reasoning-controller) is an example. The runtime owns policy, the model declares safe transitions and the backend honors execution boundaries.
+**Owner decision after [PR #11](https://github.com/Topurrra/vkllm/pull/11), base `172f1ed`.** The owner approved the module boundaries, incremental migration order and cross-model review approach. Separate GitHub identities are deferred. The owner retains all approval decisions. The detailed audit and acceptance rules below are the implementation of that direction for review.
+
+Share behavior wherever the semantics match. Keep genuine differences behind model, format, backend or application interfaces. For example, in the proposed [reasoning controller](UNIVERSAL_ARCHITECTURE.md#shared-reasoning-controller), the runtime owns policy, the model declares safe transitions and the backend honors execution boundaries.
 
 | Owner decision | Remaining work |
 |---|---|
-| Refactor before performance tuning. Replace individual internals where separation requires it. Preserve working kernels, interfaces and model compatibility. | Finish the source audit and sequence migrations with reference behavior and rollback points. |
-| Strict module boundaries. Keep family, format, backend and product differences isolated. | Review the [module map and migration sequence](MODULES.md), refine operation contracts and classify remaining exceptions. |
+| Refactor before performance tuning. Preserve working kernels, interfaces and model compatibility. | Follow the [migration sequence](MODULES.md#migration-order). Begin the next extraction with two dense projection callers. Keep the original route until the owner validates its replacement. |
+| Strict module boundaries. Keep family, format, backend and product differences isolated. | The [dependency audit](MODULES.md#dependency-audit) groups all 73 known imports. Use the [behavior audit](UNIVERSAL_ARCHITECTURE.md#inventory) to catch decisions inside functions. Review each new exception individually. |
 | Keep one concise [knowledge base](README.md) for humans and agents. | Consolidate duplicated guidance as each subsystem moves. Link evidence rather than repeating reports. |
-| Require written rules, automated checks, protected integration and explicit owner approval for architectural exceptions. | Follow [the hybrid workflow](GITHUB_FLOW.md). Verify protected review with the human owner and separate agent credentials. |
-| Every optimization requires representative cross-model validation. Agents prepare [launchers](../scripts/README.md), the owner runs them. | Match eligible dense, recurrent, MoE and multimodal workloads. Record exclusions and actual execution. |
+| Require written rules, automated checks, protected integration and explicit owner approval for architectural exceptions. | [Ordinary merge and protected approval verified](GITHUB_FLOW.md#limits-and-recovery). Keep approval human-only under the shared account. |
+| Every optimization requires representative cross-model validation. Agents prepare [launchers](../scripts/README.md), the owner runs them. | Apply the [acceptance rules](UNIVERSAL_ARCHITECTURE.md#practical-acceptance-criteria) when changing behavior. No benchmark is needed to review this design. |
 | C11-first hybrid architecture approved. Keep other languages behind justified interfaces. | Preserve a portable C11 build. [Native conversion](#later--python-free-end-user-workflows) is approved and deferred. |
 
 **Exit criteria.** Final specification and dependency map approved, violation audit complete, migration plan documented, mandatory agent rules and automated protections verified, benchmark and correctness requirements defined, then explicit owner sign-off. Record the accepted revision and scope. Phase 0 closure and authorization to begin Phase 2 remain pending. The refactor precedes optimization.

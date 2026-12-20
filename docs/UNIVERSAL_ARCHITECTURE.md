@@ -150,7 +150,32 @@ The first column describes existing code. The second describes proposed work. Th
 | **F3** [Platform facilities](../src/platform.c#L482), [x86](../src/kernels_x86.c#L1) and [ARM](../src/kernels_arm.c#L1) depend on OS, build flags and instructions. | Report compiled and runtime capabilities separately. Reuse scheduling and memory observations with explicit availability. | Real instruction requirements, alignment, OS allocation semantics and numerical fallbacks. A vendor name never implies support. |
 | **F4** [Make](../Makefile#L13), [Windows build](../build.bat#L8) and [release workflow](../.github/workflows/release.yml#L102) encode overlapping build assumptions. | Maintain a common source and feature inventory, document the exact binary used, and derive capability documentation from agreed records where feasible. | Toolchain differences, CPU-only links, optional Vulkan loading, platform-specific packaging and portable examples. |
 
+### Liquid dispatch review
+
+These decisions live inside functions. The [direct dependency count](MODULES.md#dependency-audit) cannot see them. This review covers the integrated Liquid paths at `172f1ed`. Retain every current guard until the replacement expresses its full meaning and the owner verifies both eligible and excluded cases.
+
+| Current choice | What to share | What must stay explicit |
+|---|---|---|
+| [GGUF admission](../src/model.c#L6905) | Query support for a validated graph, mode and device before allocating. | Being able to read a tensor does not establish GPU execution, prefix restore or draft support for that graph. |
+| [Packed projections](../src/gpu_vk.c#L2617) | Single-row dispatch already checks the block type. Express prompt eligibility through the same storage and shape description. | Preserve alignment, row stride, block size, address bounds, row selection and activation precision. Native Q4, GGUF Q4_K and Q6_K have different layouts. |
+| [Attention](../src/gpu_vk.c#L2813) | Share a query group only if it reads the same KV rows with the same mask. | Current fast paths require dense F16 KV, one decode row and no query gate. Width 64 with 2 queries per KV head and width 128 with 4 have different row sizes and window rules. Preserve the general path. |
+| [Gate and up projections](../src/gpu_vk.c#L2971) | Select fused dense SwiGLU by activation, dimensions and weight layouts. | Preserve the no-bias condition and Q4_K requirements. GELU and routed experts need their own behavior. |
+| [Norm and residual](../src/gpu_vk.c#L2645) | Describe each scale and addition in evaluation order. [Fuse](../src/gpu_vk.c#L3440) only when intermediate values are disposable. | Multiplying by a learned scale and by one plus that scale produce different answers. Preserve the position of post-normalization, extra streams and draft features. |
+| [State and replay](../src/gpu_vk.c#L4784) | Let the [runtime](../src/main.c#L2438) bound work by legal stopping points, capacity and the ability to restore. | Preserve greedy selection, tied head and full placement constraints. Keep short-convolution history distinct from DeltaNet state. A thinking boundary, cancellation or EOS must never publish later guesses. Fall back to single steps if a safe batch cannot be formed. |
+
+The same GPU can run a Liquid Q4_K projection and a Qwen native Q4 projection. Both callers can share the request, memory checks and timing. Each needs a kernel that decodes its actual bytes. Removing a model-name check without replacing its constraints risks wrong answers.
+
 ## Practical acceptance criteria
+
+Before changing behavior, write down the operation, eligible callers, excluded cases, reference revision, numerical tolerances and rollback route. Attach the following evidence before promotion. A missing device or model limits the claim to the cases actually checked.
+
+1. **Selection.** Name two real consumers where possible and one near miss. Report eligibility, actual execution counts and fallback reasons separately. If only one model qualifies, explain the precise constraint and keep the result scoped to it.
+2. **Correctness.** Compare identical input tokens, rows or media features before comparing complete outputs. Require exact IDs for unchanged tokenization and exact state transitions. For floating point use the declared operation tolerance, reject non-finite results and explain any changed winner on the same prefix. Never loosen a tolerance after seeing a failure.
+3. **Recovery.** Exercise an unsupported shape, cancellation during work and a failed replacement. Verify the previous state is intact or invalidated, with no duplicate output. For device work also verify unknown completion cannot be reused.
+4. **Measurement.** Use the [owner launchers](../scripts/README.md) with identical inputs, limits, precision, placement and cache policy. Separate cold load from warm runs. Alternate reference and candidate, report individual runs and medians, first visible output, useful throughput, peak host/device memory and transfers. Disclose any quality or latency tradeoff before changing a default.
+5. **Coverage.** For a general text path include a dense or hybrid model such as Qwen 4B and a routed one such as Qwen 35B when eligible. Include Liquid for packed GGUF. For shared media math compare speech and video. A model outside the contract should demonstrate safe fallback or explicit rejection. Do not claim a speedup for an excluded path.
+
+### Compatibility during migration
 
 - **Another checkpoint** with the same validated schema uses existing routing and operations. Different tokenizer, revision, tensor coverage or adapter identity must trigger the appropriate validation.
 - **Another device** gets a fresh plan. Compare CPU-only, integrated shared memory, discrete GPU, unavailable telemetry, failed probes and explicit pins. Verify supported x86 and ARM builds independently.

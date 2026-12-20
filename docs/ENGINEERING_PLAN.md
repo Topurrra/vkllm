@@ -11,11 +11,11 @@ The goal is local AI on hardware people control, from low-power laptops to serve
 | Owner decision | Remaining work |
 |---|---|
 | Refactor before performance tuning. Replace individual internals where separation requires it. Preserve working kernels, interfaces and model compatibility. | Finish the source audit and sequence migrations with reference behavior and rollback points. |
-| Strict module boundaries. Keep family, format, backend and product differences isolated. | Specify public interfaces, allowed dependencies and ownership of state. Review current exceptions with the owner. |
+| Strict module boundaries. Keep family, format, backend and product differences isolated. | Review the [module map and migration sequence](MODULES.md), refine operation contracts and classify remaining exceptions. |
 | Keep one concise [knowledge base](README.md) for humans and agents. | Consolidate duplicated guidance as each subsystem moves. Link evidence rather than repeating reports. |
-| Require written rules, automated checks, protected integration and explicit owner approval for architectural exceptions. | Set up and verify enforcement with separate agent permissions and a human approval path. No branch protection or CI change has been made. |
+| Require written rules, automated checks, protected integration and explicit owner approval for architectural exceptions. | Direct-include lint and an Actions workflow are in the repository. Verify protected integration with separate agent permissions and a human approval path. A reporting workflow alone cannot block direct pushes. |
 | Every optimization requires representative cross-model validation. Agents prepare [launchers](../scripts/README.md), the owner runs them. | Match eligible dense, recurrent, MoE and multimodal workloads. Record exclusions and actual execution. |
-| Language choice remains open. | Evaluate the engine separately from conversion and developer tools. See [the language comparison](PHASE_0.html#languages). |
+| C11-first hybrid architecture approved. Keep other languages behind justified interfaces. | Preserve a portable C11 build. [Native conversion](#later--python-free-end-user-workflows) is approved and deferred. |
 
 **Exit criteria.** Final specification and dependency map approved, violation audit complete, migration plan documented, mandatory agent rules and automated protections verified, benchmark and correctness requirements defined, then explicit owner sign-off. Record the accepted revision and scope. Phase 0 closure and authorization to begin Phase 2 remain pending. The refactor precedes optimization.
 
@@ -137,6 +137,15 @@ Use the same checkpoint and tokenizer, prompt, context, seed, output limit and s
 | 6 | Other native backends | Evaluate CUDA, ROCm, Metal and NPU paths using matched workloads and suitable hardware. |
 | 7 | Speech, translation and multimodal maturity | Compare original models, long audio, streaming, quality and commercial licensing. |
 | 8 | Production deployment | Close sustained load, privacy, packaging and recovery gates for each deployment. |
+
+## Later — Python-free end-user workflows
+
+The owner wants every supported end-user task to work without installing Python. This is a later product requirement, outside Phase 0 acceptance and the immediate optimization queue. Native inference already works with ready packages and supported direct imports. The current source-checkpoint converter still needs Python and NumPy.
+
+1. Inventory end-user dependencies across download, inspection, conversion, quantization, setup, inference, serving and distribution. Keep Python available for developer automation and reference comparisons.
+2. Start with a bounded, streaming local checkpoint reader and a native writer for the existing versioned `.vklm` format. Reuse validated metadata, tensor layouts, packing kernels where semantics match, tokenizer handling and safe publication. Maintain one normal CLI. Do not duplicate a working direct importer.
+3. Add optional source downloads and remaining family adapters progressively. Handle interrupted downloads, missing shards, insufficient space, license restrictions and cancellation without replacing valid output. Declare unsupported formats explicitly.
+4. Validate offline on clean machines without Python. Compare metadata, tokenizer IDs, tensor bytes where deterministic, quantization error, output scores, peak memory and temporary disk use against the reference converter. Retire mandatory Python paths only after matching their supported scope.
 
 ## Deferred harness integration
 

@@ -12,6 +12,9 @@ The goal is local AI for everyone, from constrained laptops and integrated GPUs 
 
 ## Phase 0 working decisions
 
+- Use a C11-first hybrid architecture. Keep the portable runtime in C11. Isolate justified vendor languages, C++ or Rust behind narrow C interfaces with explicit ownership and errors. Keep extra toolchains optional for the portable build. Native end-user conversion is approved for later. Python remains available for development and existing conversion while native parity is pending.
+- Follow the [module map](docs/MODULES.md). Use public interfaces across modules. Never add a migration exception or weaken a check without explicit human approval. The existing include inventory records debt only. Review model-specific dispatch and non-include dependencies manually.
+
 - Preserve proven code. Refactor behind strict public module interfaces and replace conflicting internals incrementally. Do not start a whole-engine rewrite. Use the [owner decisions](docs/ENGINEERING_PLAN.md#phase-0--architecture-review) for sequence and scope.
 - Obtain explicit owner approval for architectural exceptions. Record the boundary, technical reason, affected consumers, fallback and removal criteria. Agents cannot approve their own exceptions. Automated checks and protected integration are required before Phase 0 closure and are pending.
 - Use the [knowledge base](docs/README.md). Maintain one authoritative page per topic, with short summaries and links to supporting evidence.

@@ -65,7 +65,7 @@ footer{padding:30px 0 44px;font-size:14px;color:var(--sub)}.print{display:none}
 </header>
 <main>
 <div class="hero">
-<div><div class="eyebrow">Phase 0 &nbsp; / &nbsp; Architecture proposal &nbsp; · &nbsp; Draft 04</div>
+<div><div class="eyebrow">Phase 0 &nbsp; / &nbsp; Architecture proposal &nbsp; · &nbsp; Draft 05</div>
 <h1>One engine, many models.</h1>
 <p>Each model describes the work it needs. The engine selects the fastest verified way to do that work on the user's hardware.</p></div>
 <aside><strong>Who decides?</strong><p>Only the project owner can approve this design and close Phase 0. This page is for review. It cannot grant approval.</p></aside>
@@ -373,7 +373,7 @@ plan = choose_verified(eligible, workload)</pre><p>Check every condition. A supp
 <p class="note"><b>Keep the fast path fast.</b> Resolve compatible variants when building a plan. Reuse that plan while its assumptions hold. Recheck changed shapes, memory pressure and device state. Avoid a registry search or allocation for every generated token.</p>
 </section>
 <section id="languages">
-<div class="eyebrow">Open decision &nbsp; / &nbsp; Language choice</div>
+<div class="eyebrow">Approved direction &nbsp; / &nbsp; C11-first hybrid</div>
 <h2>Separate inference from conversion</h2>
 <p class="subhead">Today, ready-to-run .vklm packages and supported direct GGUF files run without Python. The existing converter uses NumPy to process tensors and the Hugging Face client for repository downloads. Rebuilding the embedded shaders uses a separate Python helper and a shader compiler.</p>
 <div class="table"><table><thead><tr><th>Option</th><th>Benefit</th><th>Cost for vkllm</th></tr></thead><tbody>
@@ -382,7 +382,12 @@ plan = choose_verified(eligible, workload)</pre><p>Check every condition. A supp
 <tr><td>Rust</td><td>Safe Rust catches many lifetime and concurrency bugs at compile time. Attractive for parsing untrusted packages or building a standalone converter.</td><td>Adds a toolchain. Native interfaces, raw mapped memory and GPU calls still need carefully audited unsafe boundaries.</td></tr>
 <tr><td>Python tools today</td><td>Convenient checkpoint, tensor and download libraries. Array operations can run in compiled libraries.</td><td>Conversion requires an interpreter and dependencies. Keep it out of the per-token path.</td></tr>
 </tbody></table></div>
-<p class="note"><b>Recommendation for review.</b> Keep C11 as the portable core. Permit isolated C++ or Rust modules when they solve a measured problem. If one-command native conversion becomes a requirement, reuse existing readers and compare tensor bytes, scores, peak memory and portability against the Python converter before switching.</p>
+<p class="note"><b>Approved.</b> Keep C11 as the portable core. Isolate C++, Rust and vendor-specific languages behind narrow C interfaces when justified. Keep Python optional for developer tools. The long-term product goal is every supported user task without installing Python.</p>
+<div class="grid">
+<article class="card"><div class="tag">Available today</div><h3>Run a ready model</h3><p>Use the native engine with a supported .vklm or direct import. The standard runtime needs no Python interpreter.</p></article>
+<article class="card"><div class="tag">Later · approved</div><h3>Convert natively</h3><p>Read checkpoints in bounded chunks. Validate layouts, quantize, and publish a normal .vklm file through the same CLI. Preserve valid files if conversion stops.</p></article>
+<article class="card"><div class="tag">Before retiring Python</div><h3>Prove compatibility</h3><p>Compare metadata, token IDs, scores, quantization errors and resource use. Verify the full user workflow on clean machines without Python.</p></article>
+</div>
 </section>
 <section id="migration">
 <div class="eyebrow">04 &nbsp; / &nbsp; From today's code to the target</div>
@@ -393,7 +398,17 @@ plan = choose_verified(eligible, workload)</pre><p>Check every condition. A supp
 <div class="card"><div class="tag">B &nbsp; / &nbsp; First contract</div><h3>Start with projection</h3><p>Use the existing CPU projection contract as the starting point. Describe two real consumers and native versus GGUF storage. Keep packed buffers resident. Specify who allocates scratch and verifies results.</p></div>
 <div class="card"><div class="tag">C &nbsp; / &nbsp; Migration</div><h3>Move one path at a time</h3><p>After owner authorization, route one operation through the contract, retain the old reference and compare actual execution. Extend it only when the next consumer shares the semantics. Remove duplicates after validation.</p></div>
 </div>
-<h3>Boundary decisions for the specification</h3>
+<h3>First migration · share completion status</h3>
+<div class="rule">
+<div class="card"><h3>Before</h3><pre>Auto ranking ─┐
+              ├──→ HTTP server header
+Auto tuning ──┘</pre><p>Two Auto components depended on HTTP declarations just to understand why generation stopped.</p></div>
+<div class="card"><h3>After</h3><pre>Auto ranking ─┐
+Auto tuning ──┼──→ Core completion status
+HTTP server ──┘</pre><p>One small C header defines the same values for all three consumers. The server still owns the response format.</p></div>
+</div>
+<p class="note"><b>Static inventory.</b> The initial module map flagged 75 existing cross-module includes. The first extraction removed two. The remaining 73 need review. This count covers direct source dependencies only. It cannot establish runtime correctness or catch every model-specific decision.</p>
+<h3 style="margin-top:26px">Boundary decisions for the specification</h3>
 <div class="table"><table><thead><tr><th>Area</th><th>Belongs here</th><th>Must stay outside</th></tr></thead><tbody>
 <tr><td>Model family</td><td>Tensor names, tokenizer, graph order, unique state transitions and trained adapters.</td><td>Vendor checks, favorite GPU settings and device-specific kernels.</td></tr>
 <tr><td>Shared runtime</td><td>Immutable weight ownership, session state, queueing, batching, memory lifetimes and commit rules.</td><td>Customer prompts, kiosk behavior, personal paths and model-specific numerical shortcuts.</td></tr>
@@ -408,10 +423,10 @@ plan = choose_verified(eligible, workload)</pre><p>Check every condition. A supp
 <section>
 <div class="eyebrow">05 &nbsp; / &nbsp; Proposed enforcement</div>
 <h2>Make exceptions visible and reviewable.</h2>
-<p>The owner selected written rules, automated checks and protected integration. Architectural exceptions require owner approval. The technical protections still need implementation and verification.</p>
+<p>The owner selected written rules, automated checks and protected integration. Architectural exceptions require owner approval. Direct dependency lint is in place. Protected integration still needs configuration and verification.</p>
 <div class="grid">
 <div class="card"><div class="tag">Before coding</div><h3>Design record</h3><p>Every change names its operation, existing consumers, eligibility conditions, reference and fallback. A new special case must identify the missing capability, reason, affected scope, review owner and removal condition.</p></div>
-<div class="card"><div class="tag">Before integration</div><h3>Automated checks</h3><p>Propose checks for forbidden dependencies, model identifiers in backend selection, missing operation declarations and unreviewed exceptions. Require human review of semantic changes that a scanner cannot detect.</p></div>
+<div class="card"><div class="tag">Before integration</div><h3>Automated checks</h3><p>Flag new forbidden includes, unassigned native files and obsolete exceptions. Review model identifiers, operation declarations and execution semantics separately. Protect the checks themselves.</p></div>
 <div class="card"><div class="tag">Before acceptance</div><h3>Independent authority</h3><p>Protect the rules, exception list and checks themselves. Require owner review and restrict bypass rights. Keep owner-run evidence tied to the exact revision. Decide how to replace unrestricted direct pushes before enabling protections.</p></div>
 </div>
 <p class="note"><b>Authority matters.</b> An agent using the owner's unrestricted credentials can act with the owner's privileges. Strong enforcement requires limited agent credentials and a separate approval path controlled by the human owner. Repository settings have not been changed.</p>
@@ -422,7 +437,7 @@ plan = choose_verified(eligible, workload)</pre><p>Check every condition. A supp
 <p>Review these decisions in order. Editing this page, completing benchmarks or merging a commit cannot substitute for the owner's approval.</p>
 <ol>
 <li><b>Direction confirmed.</b> Refactor with strict module boundaries. Replace conflicting internals incrementally. Keep proven implementations and complete the refactor before performance tuning.</li>
-<li><b>Specification pending.</b> Resolve the language choice, approve interfaces and dependencies, finish the violation audit and document migration order. Maintain a concise knowledge base.</li>
+<li><b>Specification pending.</b> C11-first is agreed. Review the module map, confirm the migration order and finish the audit of semantic exceptions. Maintain a concise knowledge base.</li>
 <li><b>Enforcement pending.</b> Verify mandatory rules, automated checks and protected integration. Define cross-model correctness and benchmark criteria. Agents prepare launchers under scripts/ and the owner runs them.</li>
 <li><b>Release of the hold.</b> The owner identifies the accepted revision, explicitly closes Phase 0 and authorizes Phase 2 when ready.</li>
 </ol>

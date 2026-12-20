@@ -1,5 +1,5 @@
 #include "auto_rank.h"
-#include "server.h" /* CHAT_END_* */
+#include "core/public/chat_end.h"
 #include <math.h>
 
 /* Only the measured, one-shot CLI workload is eligible. Short balanced chat

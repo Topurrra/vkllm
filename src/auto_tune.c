@@ -1,7 +1,7 @@
 #include "auto_tune.h"
 #include "auto_rank.h"
 #include "platform.h"
-#include "server.h"
+#include "core/public/chat_end.h"
 #include <math.h>
 #include <stddef.h>
 #include <inttypes.h>

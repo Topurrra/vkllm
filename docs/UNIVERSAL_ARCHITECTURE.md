@@ -10,6 +10,8 @@ This is a source audit and migration proposal. For released or experimental feat
 
 ## Current integration and open work
 
+See [the Phase 0 module map](MODULES.md) for current dependencies, language boundaries and migration order. This inventory describes behavior. The include audit covers direct source dependencies separately.
+
 This table describes the source checkout after v1.9.0-rc.1. A successful build establishes compile and link coverage. Runtime acceptance still requires comparisons on the intended machines.
 
 | Area | Available in source | Next evidence or implementation |

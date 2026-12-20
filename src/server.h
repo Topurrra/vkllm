@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include "cJSON.h"
 #include "auto.h"
+#include "core/public/chat_end.h"
 
 #define CHAT_CACHE_SCOPE_BYTES 32
 #define SERVER_QUEUE_MAX 64
@@ -36,10 +37,6 @@ typedef struct {
 } ChatSink;
 
 /* Diagnostic state only. These do not decide protocol finish or generation policy. */
-typedef enum {
-    CHAT_END_UNSET, CHAT_END_EOS, CHAT_END_STOP_SEQUENCE, CHAT_END_BUDGET, CHAT_END_CONTEXT,
-    CHAT_END_CANCELLED, CHAT_END_ERROR
-} ChatEnd;
 typedef enum {
     CHAT_OUTPUT_NONE, CHAT_OUTPUT_ANSWER, CHAT_OUTPUT_TOOL_ONLY, CHAT_OUTPUT_REASONING_ONLY,
     CHAT_OUTPUT_REASONING_EXHAUSTED, CHAT_OUTPUT_PARTIAL_STRUCTURED, CHAT_OUTPUT_STRUCTURED_UNKNOWN, CHAT_OUTPUT_INTERRUPTED_UTF8,

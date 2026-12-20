@@ -423,13 +423,13 @@ HTTP server ──┘</pre><p>One small C header defines the same values for all
 <section>
 <div class="eyebrow">05 &nbsp; / &nbsp; Proposed enforcement</div>
 <h2>Make exceptions visible and reviewable.</h2>
-<p>The owner selected written rules, automated checks and protected integration. Architectural exceptions require owner approval. Direct dependency lint is in place. Protected integration still needs configuration and verification.</p>
+<p>The owner selected temporary branches and pull requests. Ordinary changes can auto-merge after dependency checks and CPU and Vulkan builds. Protected changes also need the owner's GitHub environment review. Verify the approval path independently from the ordinary path.</p>
 <div class="grid">
 <div class="card"><div class="tag">Before coding</div><h3>Design record</h3><p>Every change names its operation, existing consumers, eligibility conditions, reference and fallback. A new special case must identify the missing capability, reason, affected scope, review owner and removal condition.</p></div>
 <div class="card"><div class="tag">Before integration</div><h3>Automated checks</h3><p>Flag new forbidden includes, unassigned native files and obsolete exceptions. Review model identifiers, operation declarations and execution semantics separately. Protect the checks themselves.</p></div>
-<div class="card"><div class="tag">Before acceptance</div><h3>Independent authority</h3><p>Protect the rules, exception list and checks themselves. Require owner review and restrict bypass rights. Keep owner-run evidence tied to the exact revision. Decide how to replace unrestricted direct pushes before enabling protections.</p></div>
+<div class="card"><div class="tag">Before acceptance</div><h3>Owner review</h3><p>Changes to the rules, exceptions, public interfaces and workflows require human approval for the specific revision. Use separate agent identities to keep that decision independent.</p></div>
 </div>
-<p class="note"><b>Authority matters.</b> An agent using the owner's unrestricted credentials can act with the owner's privileges. Strong enforcement requires limited agent credentials and a separate approval path controlled by the human owner. Repository settings have not been changed.</p>
+<p class="note"><b>Authority matters.</b> The architecture-owner environment asks the owner to review sensitive work. When the owner and agents share one unrestricted account, GitHub cannot distinguish the human from an agent using those credentials. Never approve on the owner's behalf.</p>
 </section>
 <section class="gate" id="gate">
 <div class="eyebrow">06 &nbsp; / &nbsp; Human decision required</div>

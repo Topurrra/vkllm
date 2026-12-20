@@ -1,0 +1,109 @@
+name: Architecture review
+run-name: "Review PR #${{ github.event.pull_request.number }} at ${{ github.event.pull_request.head.sha }}"
+
+# Runs only trusted base-branch instructions. Never check out, build, cache or
+# execute PR contents here. The separate pull_request workflow has read access.
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+concurrency:
+  # An edit to title or body must never cancel a pending owner decision.
+  group: architecture-review-${{ github.event.pull_request.number }}-${{ github.event.action == 'edited' && github.event.changes.base == null && github.run_id || 'head' }}
+  cancel-in-progress: true
+env:
+  PR: ${{ github.event.pull_request.number }}
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+  BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  classify:
+    if: github.event.action != 'edited' || github.event.changes.base != null
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+      statuses: write
+    outputs:
+      protected: ${{ steps.paths.outputs.protected }}
+    steps:
+      - id: paths
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          gh api "$api/statuses/$HEAD_SHA" -f context=architecture/owner -f state=pending \
+            -f description="Checking scope or awaiting owner review" -f target_url="$RUN_URL" >/dev/null
+          gh api --paginate --slurp "$api/pulls/$PR/files?per_page=100" > "$RUNNER_TEMP/changes.json"
+          gh api "$api/pulls/$PR" > "$RUNNER_TEMP/pr.json"
+          python3 -I -B - <<'PY'
+          import json, os
+          from pathlib import Path, PurePosixPath
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          pr = json.loads((tmp / "pr.json").read_text())
+          files = [f for page in json.loads((tmp / "changes.json").read_text()) for f in page]
+          if (pr["head"]["sha"] != os.environ["HEAD_SHA"] or pr["base"]["sha"] != os.environ["BASE_SHA"]
+                  or pr["state"] != "open" or pr["base"]["ref"] != "main" or not files
+                  or len(files) != pr["changed_files"] or len({f["filename"] for f in files}) != len(files)):
+              raise SystemExit("Stale or incomplete file inventory. Update the branch or reopen the PR.")
+          def protected(name):
+              path = PurePosixPath(name.lower())
+              if path.name in {"agents.md", "codeowners"} or path.parts[0] == ".github":
+                  return True
+              if str(path) in {"makefile", "build.bat", "tools/architecture.json", "tools/architecture.py",
+                               "docs/modules.md", "docs/engineering_plan.md", "docs/phase_0.html",
+                               "docs/universal_architecture.md", "docs/github_flow.md",
+                               "docs/projection_contract.md", "docs/session_lifecycle.md",
+                               "docs/service_recovery.md"}:
+                  return True
+              if path.parts[0] != "src":
+                  return False
+              if "public" in path.parts or path.parts[1:2] == ("third_party",):
+                  return True
+              return (len(path.parts) == 2 and path.suffix in {".h", ".hpp", ".hh", ".hxx"}
+                      and path.name not in {"gpu_shaders.h", "unicode_tables.h"})
+          sensitive = any(protected(f[key]) for f in files for key in ("filename", "previous_filename") if key in f)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("protected=" + str(sensitive).lower(), file=out)
+          PY
+
+  owner:
+    needs: classify
+    if: needs.classify.outputs.protected == 'true'
+    name: Owner decision
+    runs-on: ubuntu-latest
+    environment: architecture-owner
+    timeout-minutes: 5
+    steps:
+      - run: echo "GitHub environment review completed."
+
+  report:
+    needs: [classify, owner]
+    if: always() && needs.classify.result != 'skipped' && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW: ${{ needs.owner.result }}
+          SENSITIVE: ${{ needs.classify.outputs.protected }}
+          CLASSIFIED: ${{ needs.classify.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          state=failure
+          description="Review rejected or file classification incomplete"
+          case "$CLASSIFIED:$SENSITIVE:$REVIEW" in
+            success:false:skipped) state=success; description="No protected files changed" ;;
+            success:true:success) state=success; description="Protected files approved" ;;
+          esac
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f context=architecture/owner \
+            -f state="$state" -f description="$description" -f target_url="$RUN_URL" >/dev/null
+          [[ "$state" == success ]]

@@ -10,6 +10,13 @@ Do not remove or weaken this gate or record approval without the owner's explici
 
 The goal is local AI for everyone, from constrained laptops and integrated GPUs to workstations and multi-user servers. Low-bit weights are one option. Preserve higher precision, quality, accessibility, privacy and efficient use of the hardware the user actually has. Optimize for the stated workload. Never make one device, precision, vendor or benchmark the product definition.
 
+## Phase 0 working decisions
+
+- Preserve proven code. Refactor behind strict public module interfaces and replace conflicting internals incrementally. Do not start a whole-engine rewrite. Use the [owner decisions](docs/ENGINEERING_PLAN.md#phase-0--architecture-review) for sequence and scope.
+- Obtain explicit owner approval for architectural exceptions. Record the boundary, technical reason, affected consumers, fallback and removal criteria. Agents cannot approve their own exceptions. Automated checks and protected integration are required before Phase 0 closure and are pending.
+- Use the [knowledge base](docs/README.md). Maintain one authoritative page per topic, with short summaries and links to supporting evidence.
+- For every optimization, identify eligible consumers and prepare matched cross-model validation. Keep shared launchers in [scripts/](scripts/README.md) and machine settings private. Provide a copyable command and expected report. The owner runs benchmarks.
+
 ## Definition of done
 
 Own the complete user-facing outcome. For a model support request, trace the reference implementation and the path from obtaining the checkpoint through usable output. Identify applicable acceleration, quality, memory, integration and deployment requirements before coding. Set concrete acceptance criteria and a matched baseline. Keep deliberate scope limits explicit. Do not silently downgrade a request to an MVP, parser, CPU prototype or first milestone.

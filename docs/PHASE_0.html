@@ -60,12 +60,12 @@ footer{padding:30px 0 44px;font-size:14px;color:var(--sub)}.print{display:none}
 <body>
 <header>
 <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M1 5h7l8 17L24 5h7L19 29h-6Z" fill="#00665c"/><path d="M12 5h8l-4 9Z" fill="#df7037"/></svg>vkllm</div>
-<nav aria-label="Sections"><a href="#overview">Overview</a><a href="#map">Layers</a><a href="#models">Models</a><a href="#harness">Harness</a><a href="#backends">Backends</a><a href="#reasoning">Reasoning</a><a href="#rules">Rules</a><a href="#migration">Migration</a><a href="#gate">Owner review</a></nav>
+<nav aria-label="Sections"><a href="#overview">Overview</a><a href="#map">Layers</a><a href="#models">Models</a><a href="#harness">Harness</a><a href="#backends">Backends</a><a href="#reasoning">Reasoning</a><a href="#rules">Rules</a><a href="#languages">Languages</a><a href="#migration">Migration</a><a href="#gate">Owner review</a></nav>
 <span class="status">Phase 2 paused</span>
 </header>
 <main>
 <div class="hero">
-<div><div class="eyebrow">Phase 0 &nbsp; / &nbsp; Architecture proposal &nbsp; · &nbsp; Draft 03</div>
+<div><div class="eyebrow">Phase 0 &nbsp; / &nbsp; Architecture proposal &nbsp; · &nbsp; Draft 04</div>
 <h1>One engine, many models.</h1>
 <p>Each model describes the work it needs. The engine selects the fastest verified way to do that work on the user's hardware.</p></div>
 <aside><strong>Who decides?</strong><p>Only the project owner can approve this design and close Phase 0. This page is for review. It cannot grant approval.</p></aside>
@@ -372,6 +372,18 @@ plan = choose_verified(eligible, workload)</pre><p>Check every condition. A supp
 </tbody></table></div>
 <p class="note"><b>Keep the fast path fast.</b> Resolve compatible variants when building a plan. Reuse that plan while its assumptions hold. Recheck changed shapes, memory pressure and device state. Avoid a registry search or allocation for every generated token.</p>
 </section>
+<section id="languages">
+<div class="eyebrow">Open decision &nbsp; / &nbsp; Language choice</div>
+<h2>Separate inference from conversion</h2>
+<p class="subhead">Today, ready-to-run .vklm packages and supported direct GGUF files run without Python. The existing converter uses NumPy to process tensors and the Hugging Face client for repository downloads. Rebuilding the embedded shaders uses a separate Python helper and a shader compiler.</p>
+<div class="table"><table><thead><tr><th>Option</th><th>Benefit</th><th>Cost for vkllm</th></tr></thead><tbody>
+<tr><td>C11 core today</td><td>Keep existing kernels, mature build paths and explicit control over buffers and threads. A small C interface can serve several languages.</td><td>Developers must manage ownership, bounds, cleanup and synchronization. Require narrow interfaces and checked lifetime rules.</td></tr>
+<tr><td>C++</td><td>Automatic resource cleanup, typed containers and templates can simplify device and model code. Useful for vendor libraries.</td><td>More compiler and binary compatibility decisions. Templates can increase compile time and code size. Keep a stable C-facing boundary.</td></tr>
+<tr><td>Rust</td><td>Safe Rust catches many lifetime and concurrency bugs at compile time. Attractive for parsing untrusted packages or building a standalone converter.</td><td>Adds a toolchain. Native interfaces, raw mapped memory and GPU calls still need carefully audited unsafe boundaries.</td></tr>
+<tr><td>Python tools today</td><td>Convenient checkpoint, tensor and download libraries. Array operations can run in compiled libraries.</td><td>Conversion requires an interpreter and dependencies. Keep it out of the per-token path.</td></tr>
+</tbody></table></div>
+<p class="note"><b>Recommendation for review.</b> Keep C11 as the portable core. Permit isolated C++ or Rust modules when they solve a measured problem. If one-command native conversion becomes a requirement, reuse existing readers and compare tensor bytes, scores, peak memory and portability against the Python converter before switching.</p>
+</section>
 <section id="migration">
 <div class="eyebrow">04 &nbsp; / &nbsp; From today's code to the target</div>
 <h2>Keep what already works.</h2>
@@ -396,7 +408,7 @@ plan = choose_verified(eligible, workload)</pre><p>Check every condition. A supp
 <section>
 <div class="eyebrow">05 &nbsp; / &nbsp; Proposed enforcement</div>
 <h2>Make exceptions visible and reviewable.</h2>
-<p>Written instructions guide agents. They cannot stop someone with write access from bypassing a rule. The following controls need owner approval and implementation.</p>
+<p>The owner selected written rules, automated checks and protected integration. Architectural exceptions require owner approval. The technical protections still need implementation and verification.</p>
 <div class="grid">
 <div class="card"><div class="tag">Before coding</div><h3>Design record</h3><p>Every change names its operation, existing consumers, eligibility conditions, reference and fallback. A new special case must identify the missing capability, reason, affected scope, review owner and removal condition.</p></div>
 <div class="card"><div class="tag">Before integration</div><h3>Automated checks</h3><p>Propose checks for forbidden dependencies, model identifiers in backend selection, missing operation declarations and unreviewed exceptions. Require human review of semantic changes that a scanner cannot detect.</p></div>
@@ -409,9 +421,9 @@ plan = choose_verified(eligible, workload)</pre><p>Check every condition. A supp
 <h2>Phase 0 stays open.</h2>
 <p>Review these decisions in order. Editing this page, completing benchmarks or merging a commit cannot substitute for the owner's approval.</p>
 <ol>
-<li><b>Design.</b> Are the layer boundaries, specialization rules and fallback behavior correct?</li>
-<li><b>Specification.</b> Which contracts, existing exceptions and migration milestones must be documented or implemented before closure?</li>
-<li><b>Enforcement.</b> Which checks and repository permissions must be active, and who can approve changes to the rules?</li>
+<li><b>Direction confirmed.</b> Refactor with strict module boundaries. Replace conflicting internals incrementally. Keep proven implementations and complete the refactor before performance tuning.</li>
+<li><b>Specification pending.</b> Resolve the language choice, approve interfaces and dependencies, finish the violation audit and document migration order. Maintain a concise knowledge base.</li>
+<li><b>Enforcement pending.</b> Verify mandatory rules, automated checks and protected integration. Define cross-model correctness and benchmark criteria. Agents prepare launchers under scripts/ and the owner runs them.</li>
 <li><b>Release of the hold.</b> The owner identifies the accepted revision, explicitly closes Phase 0 and authorizes Phase 2 when ready.</li>
 </ol>
 <span class="status">Awaiting owner review</span>

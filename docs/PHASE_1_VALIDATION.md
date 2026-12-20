@@ -235,8 +235,8 @@ The collection avoids forced out-of-memory conditions and driver disruption. Act
 From the checkout, point the launcher at local weights and a matching production pair named `vkllm-cpu.exe` and `vkllm-vulkan.exe`. Use absolute paths. The two private Desktop launchers supply these settings on the owner's machines.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\phase1-windows.ps1 -Machine Laptop -Model4 "C:\Models\4b.vklm" -BuildDir "C:\Builds\phase1"
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\phase1-windows.ps1 -Machine PC -Model4 "C:\Models\4b.vklm" -Model35 "C:\Models\35b.vklm" -BuildDir "C:\Builds\phase1"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\phase1-windows.ps1 -Machine Laptop -Model4 "C:\Models\4b.vklm" -BuildDir "C:\Builds\phase1"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\phase1-windows.ps1 -Machine PC -Model4 "C:\Models\4b.vklm" -Model35 "C:\Models\35b.vklm" -BuildDir "C:\Builds\phase1"
 ```
 
 Each run writes one timestamped Desktop text report. It includes local paths, hardware identifiers, hashes, generated answers and logs. Review it before sharing. No downloads or personal INI changes. The launcher uses a temporary empty configuration and fresh processes. It warms each route with diagnostics, then alternates three 64-token runs per route. Compare model hashes, token counts, effective settings and device work before interpreting medians. Auto can choose CPU. A matching stdout hash only covers the printed text.

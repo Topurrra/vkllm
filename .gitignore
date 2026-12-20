@@ -39,6 +39,11 @@ __pycache__/
 # benchmark / test scratch space
 /bench/*
 !/bench/prompt.txt
+# Private owner launchers and machine profiles. Shared scripts are tracked.
+/scripts/vkllm-*.ps1
+/scripts/liquid-chat.ps1
+/scripts/download_lfm*.ps1
+/scripts/*.local.*
 
 # Local planning and test gap tracking. AGENTS.md is shared across machines.
 /testgaps.md

@@ -8,12 +8,16 @@ The goal is local AI on hardware people control, from low-power laptops to serve
 
 **Design direction confirmed.** Share behavior wherever the semantics match. Keep genuine differences behind explicit model, format, backend or application interfaces. The proposed [reasoning controller](UNIVERSAL_ARCHITECTURE.md#shared-reasoning-controller) is an example. The runtime owns policy, the model declares safe transitions and the backend honors execution boundaries.
 
-1. Review the proposed boundaries, examples and failure rules. Resolve the owner's changes before adopting a specification.
-2. Write the approved contracts, map current code and exceptions to them, and agree on migration order. Record what can stay specialized and why.
-3. Agree on enforcement for both machines, including review authority, change control, automated checks and repository permissions. Verify the controls before claiming enforcement.
-4. Record the owner's explicit decision with the reviewed revision and scope. Approval of the final specification, Phase 0 completion and permission to begin Phase 2 remain pending. The owner can give them together explicitly.
+| Owner decision | Remaining work |
+|---|---|
+| Refactor before performance tuning. Replace individual internals where separation requires it. Preserve working kernels, interfaces and model compatibility. | Finish the source audit and sequence migrations with reference behavior and rollback points. |
+| Strict module boundaries. Keep family, format, backend and product differences isolated. | Specify public interfaces, allowed dependencies and ownership of state. Review current exceptions with the owner. |
+| Keep one concise [knowledge base](README.md) for humans and agents. | Consolidate duplicated guidance as each subsystem moves. Link evidence rather than repeating reports. |
+| Require written rules, automated checks, protected integration and explicit owner approval for architectural exceptions. | Set up and verify enforcement with separate agent permissions and a human approval path. No branch protection or CI change has been made. |
+| Every optimization requires representative cross-model validation. Agents prepare [launchers](../scripts/README.md), the owner runs them. | Match eligible dense, recurrent, MoE and multimodal workloads. Record exclusions and actual execution. |
+| Language choice remains open. | Evaluate the engine separately from conversion and developer tools. See [the language comparison](PHASE_0.html#languages). |
 
-The hold applies to every contributor and delegated agent. Documentation cannot technically lock a repository. No CI or branch protection change is implied here.
+**Exit criteria.** Final specification and dependency map approved, violation audit complete, migration plan documented, mandatory agent rules and automated protections verified, benchmark and correctness requirements defined, then explicit owner sign-off. Record the accepted revision and scope. Phase 0 closure and authorization to begin Phase 2 remain pending. The refactor precedes optimization.
 
 ## Phase 1 — correctness and shared infrastructure
 

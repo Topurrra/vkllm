@@ -1,0 +1,15 @@
+# vkllm knowledge base
+
+Start with your task. The support matrix distinguishes implemented features from owner-verified results.
+
+| I want to… | Start here | Details |
+|---|---|---|
+| Run a model | [Quick start](../README.md) | [Supported models](../SUPPORTED_MODELS.md) · [Settings](SETTINGS.md) · [Full guide](FULL_GUIDE.md) |
+| Review the architecture | [Phase 0 diagrams](PHASE_0.html) | [Decisions and priorities](ENGINEERING_PLAN.md) · [Source audit](UNIVERSAL_ARCHITECTURE.md) |
+| Change the code | [Agent rules](../AGENTS.md) | [Projections](PROJECTION_CONTRACT.md) · [Sessions](SESSION_LIFECYCLE.md) · [Recovery](SERVICE_RECOVERY.md) |
+| Check speed or memory | [Owner scripts](../scripts/README.md) | [Evidence matrix](PHASE_1_VALIDATION.md) · [Memory](MEMORY_REPORT.md) · [Vulkan](VULKAN_ACCOUNTING.md) |
+| Understand a model | [Model inventory](../SUPPORTED_MODELS.md) | [Liquid](LFM2.md) · [Lightning](NEMOTRON_LIGHTNING.md) · [SoloSpec](SOLOSPEC_RECOVERY.md) · [LoopRes](LOOPRES.md) |
+| Use audio or video | [Native services](NATIVE_SERVICES.md) | [Recognition](ASR.md) · [Synthesis](OMNIVOICE.md) · [FlashHead](FLASHHEAD.md) |
+| Integrate an application | [Harness design](HARNESS_ARCHITECTURE.md) | [Knowledge packs](CARTRIDGES.md) · [Video deployment](VIDEO_DEPLOYMENT.md) |
+
+**For contributors.** Update the page that owns the decision. Lead with status, the next action and the main limitation. Link to detailed evidence instead of duplicating it. Keep private reports, model paths and credentials out of shared pages.

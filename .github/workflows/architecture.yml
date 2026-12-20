@@ -20,3 +20,22 @@ jobs:
           persist-credentials: false
       - name: Inventory direct includes against the migration baseline
         run: python3 -I -B tools/architecture.py
+
+  production:
+    name: Production ${{ matrix.backend }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: CPU
+            gpu: 0
+          - backend: Vulkan
+            gpu: 1
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Compile and link without running inference
+        run: make -B -j2 CC=gcc GPU=${{ matrix.gpu }}

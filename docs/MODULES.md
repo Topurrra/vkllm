@@ -50,4 +50,4 @@ The [static checker](../tools/architecture.py) reports new prohibited direct imp
 
 It scans literal include directives, including conditional ones. It does not resolve macros, all compiler paths, shader semantics, Rust imports, indirect calls, or family checks inside functions. Vendor code is excluded. Flat headers are treated as public except internal headers. Use manual review for semantic boundaries and verification on affected consumers.
 
-**Still open.** Protect the policy, baseline, workflow and agent rules with independent owner review. Require the check before integration and restrict bypass credentials. Existing direct pushes can still land before CI runs. No repository permissions changed in this step.
+**Integration.** Use [the hybrid workflow](GITHUB_FLOW.md). The architecture status covers selected paths. Human reviewers must still evaluate semantics. Separate agent credentials are needed to isolate owner privileges.

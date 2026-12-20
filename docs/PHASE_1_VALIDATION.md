@@ -31,7 +31,7 @@ Historical runs are narrower than these rows. The [RTX 4060 accounting record](V
 | Build or device | Evidence available | Open work |
 |---|---|---|
 | Windows x64 CPU-only | 4B control on both machines, 35B on PC | Compare other families with original implementations |
-| Windows x64 Vulkan | RTX 4060 Qwen execution, Intel probe | Isolate 35B split, check cancellation and recovery |
+| Windows x64 Vulkan | RTX 4060 Qwen execution, Intel probe | Fixed-input score checks, cancellation and recovery |
 | Intel integrated GPU | UHD 620 Q4 probe passed, Auto chose CPU | Confirm full GPU paths and shared-pool pressure separately |
 | NVIDIA discrete GPU | 4B output agreement and 35B divergence | Check per-operation accuracy and fault recovery |
 | AMD integrated and discrete Vulkan | No current owner evidence | Repeat independently, including queue and staging limits |
@@ -45,7 +45,7 @@ Treat each device UUID and driver revision as a separate result. The observation
 | Device or build | Compiled route | Detected on current build | Executed on current build | Owner validation |
 |---|---|---|---|---|
 | Windows CPU-only | Reference operations and unavailable-device stubs | No Vulkan backend | 4B and PC 35B controls | 4B output matched |
-| NVIDIA RTX 4060 | Vulkan decoder, optional head, experts, draft, dense and fused operations | 32.0.16.1742 | 4B and 35B layers and head | Partial. 35B split open |
+| NVIDIA RTX 4060 | Vulkan decoder, optional head, experts, draft, dense and fused operations | 32.0.16.1742 | 4B and 35B layers and head | Partial. 35B rounding and routing sensitivity observed |
 | Intel UHD 620 | Same Vulkan binary, device limits apply | 31.0.101.2145 | Q4 probe only in this run | Auto chose CPU |
 | Other Intel, AMD, NVIDIA and mobile devices | Portable Vulkan source, individual pipeline eligibility unknown | Pending per UUID | Pending per operation | None recorded here |
 
@@ -135,7 +135,18 @@ Cooperative-off, register-off and grouped routes first differed at steps 37, 8 a
 
 The PC run at `c6273be` found lower mixed-vector error on both Vulkan paths in all eight measured slots. For slot 3, relative L2 against decoded-weight FP64 was 1.355799e-2 on CPU, 8.584477e-5 on Vulkan and 1.124649e-7 on Vulkan without cooperative matrices. CPU normalization error was 2.026942e-7. CPU down and up projection errors against each projection's Q8-rounded input were 7.200411e-8 and 4.476179e-8, compared with 1.031875e-3 and 5.166492e-3 with full inputs. This isolates activation rounding in the two Q4 projections on this input. Injection used F32 weights.
 
-For the opt-in CPU correction, use the precision build with the matching Desktop wrapper.
+Owner report `20261220-041817-6d04b889` on `ce384b7` completed all 12 runs. Full CPU activation precision executed 6,316 packed hyperconnection calls per full run with 3 MiB scratch. Mixed error fell in all eight sampled slots. Slot 3 reached 2.713461e-7, with down/up errors 2.90336e-7 and 2.861177e-7. Eighth expert agreement rose from 6/8 to 8/8. At slot 3 the ordered set matched Vulkan with 116 replacing 150, though weights differed.
+
+Full CPU diverged at zero-based step 8 (10220 versus 369 on default CPU and both Vulkan controls). Default CPU first differed from those GPU controls at steps 11 and 37. Paired inputs ended at slot 46. QKV, Z and output errors against local full-input dots remained 0.002772, 0.001828 and 0.006755 versus 5.13e-8, 4.74e-8 and 7.61e-8 for rounded inputs.
+
+| CPU policy, three timed medians after warm-up, 38 prompt and 38 output tokens | Prefill tok/s | Decode tok/s | First answer | Engine time |
+|---|---:|---:|---:|---:|
+| Default | 42.5 | 24.1 | 0.895 s | 2.466 s |
+| Full HC | 40.2 | 19.8 | 0.945 s | 2.866 s |
+
+Outputs were stable within each policy. Different continuations can change expert work. The 17.8% lower decode rate describes this workload only. Keep full precision opt-in. Whole-model quality remains unmeasured.
+
+For optional reproduction, use the precision build with the matching Desktop wrapper.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\Desktop\vkllm-phase1-pc.ps1" -CompareHC35B
@@ -173,6 +184,28 @@ The seven variants are CPU, Vulkan layers with CPU experts, cooperative matrices
 - `fixed=2` uses CPU IDs and recomputes weights from the Vulkan run's logits on the host, retaining the configured normalization and scale. Compare against natural selection and `fixed=1` (CPU IDs and weights). This changes both the expert set and its ordering and can introduce host softmax rounding. Never compare after the prefix diverges.
 
 The launcher sets the diagnostic environment only on its children. It needs the same fresh reference for all routes and sufficient unused staging space. It does not alter persistent settings. Stop on missing evidence or mismatched reference records.
+
+### Consolidated PC collection
+
+Run once on the prepared PC from any PowerShell directory. Close other inference jobs. The private wrapper selects the verified `ce384b7` binaries and both local models. Keep 36 GiB of host RAM available before the 35B stage. This conservative launcher threshold is specific to this collection.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$HOME\Desktop\vkllm-phase1-pc.ps1" -FinalPC
+```
+
+The shared launcher accepts `-Machine PC -FinalPC -Model4 ... -Model35 ... -BuildDir ... -BuildRevision ...` without the wrapper. Use the mode alone. It loads models sequentially and writes one Desktop `vkllm-phase1-PC-*.txt`. Keep the partial file on interruption. Rerunning starts a separate report.
+
+| Area | Expected evidence |
+|---|---|
+| 1.3 | Both models run the existing `--gpu-check` with F16 KV, CPU head and fixed input including eight incremental positions. 35B uses CPU experts. Check the printed normalized error and top-word agreement against the engine thresholds. A numerical exit 2 is flagged for review and collection continues. |
+| 1.4 | CPU and Auto each run a diagnostic and one uninstrumented repeat. Check target calls, buffer failures, role and heap sums and simultaneous peak contributions. Compare 35B Auto with CPU experts and head pinned on a separate 40-layer Vulkan run. 4B also exercises Auto on a CPU-only binary. |
+| 1.5 | 4B uses queue depth two in both cache modes. Check A/B/A isolation, positive shared system reuse only when enabled, and identical answers after reconnect. |
+| 1.6 | Check health, anonymous rejection, malformed request, overlapping chat APIs, a loopback reset after streamed content, server cancellation evidence and three five-request bursts. Expect accepted work and queue-full 503s, followed by health and the original answer after each burst. Missing contention is inconclusive. |
+| 1.7 | Review device identity, executable and model hashes, placement and every REVIEW line. Stable 35B wording differences across routes are recorded independently. One repeat cannot establish a speedup. |
+
+`Finished=True` means collection ended. Even zero review items require inspecting the reported routes and raw evidence. Timeouts, unexpected exits and detected device loss or uncertain completion stop collection. Review the partial report before retrying. Keep logs private until local paths have been reviewed.
+
+The collection avoids forced out-of-memory conditions and driver disruption. Actual allocation failure, device loss, disk corruption, scoped checkpoint rollback, prefill interruption, long soaks, other models and other devices remain separate evidence gaps under the [owner sequence](#owner-evidence-sequence). Record only observed coverage.
 
 ### Automated Windows evidence collection
 

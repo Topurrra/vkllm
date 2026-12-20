@@ -18,11 +18,11 @@ Work sequentially by machine. The laptop integrates and pushes first. The PC pul
 
 Coordinate through [the shared policy](../AGENTS.md#working-across-machines). The owner runs tests, inference, probes and benchmarks. [Local inference engine review](INFERENCE_REUSE.md) records candidate source leads and reuse terms.
 
-### Phase 1.7 priority — isolate the 35B greedy split
+### Phase 1.7 priority — consolidate Windows validation
 
-The [first-layer results](PHASE_1_VALIDATION.md#first-layer-results-on-the-rtx-4060) now show a difference between identical input and the mixed vector before DeltaNet. Prioritize [same-input hyperconnection accuracy](PHASE_1_VALIDATION.md#hyperconnection-accuracy) across CPU and Vulkan before changing precision. A lower error on this operation alone cannot establish better generated answers.
+Run the [consolidated PC collection](PHASE_1_VALIDATION.md#consolidated-pc-collection) once. Review score tolerances on fixed inputs, actual placement and memory sums, recovery and request isolation. Resolve confirmed defects before advancing. Record missing evidence separately for each route. The report alone cannot close unexercised fault paths or other platforms.
 
-The [PC traces](PHASE_1_VALIDATION.md#35b-layer-investigation) locate drift before the first routed expert. Fixing expert IDs and weights together restored 38/38 decisions on this prompt. Next isolate mixed inputs, projections, recurrent or attention math and the router cutoff with the [first-layer capture](PHASE_1_VALIDATION.md#first-layer-capture). Compare fixed IDs alone with fixed IDs and weights. Stop comparisons at the first changed input. Reproduce the earliest suspect operation on identical tensors before changing kernels or tolerances. Keep the 4B control. The quantized CPU path is one baseline and cannot establish model quality by itself.
+Pause the 35B wording investigation. CPU activation rounding and routing feedback explain a measured source of drift. [Higher CPU precision](PHASE_1_VALIDATION.md#hyperconnection-accuracy) improved one operation but cost throughput and changed the answer earlier. Keep it opt-in. Reopen on nonfinite scores, a failed fixed-input check, instability within one route or a reproducible quality regression. Use matched token histories and multiple prompts then. Cross-device greedy wording alone is insufficient.
 
 ### Phase 2 — hybrid inference and JetBrains Strata
 

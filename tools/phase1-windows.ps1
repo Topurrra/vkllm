@@ -8,9 +8,14 @@ param(
     [string]$OutputDir = [Environment]::GetFolderPath('DesktopDirectory'),
     [switch]$Quick, [switch]$Include35B, [switch]$SkipServer, [switch]$CpuOnly, [switch]$ServerOnly, [switch]$Trace35B,
     [switch]$TraceLayers35B, [switch]$TraceStages35B, [switch]$TraceHC35B, [switch]$CompareHC35B,
+    [switch]$FinalPC,
     [ValidateRange(60,7200)][int]$TimeoutSeconds = 600
 )
 $ErrorActionPreference = 'Stop'
+if ($FinalPC -and ($Machine -ne 'PC' -or !$Model35 -or $Quick -or $CpuOnly -or $ServerOnly -or $SkipServer -or $Include35B -or $Trace35B -or $TraceLayers35B -or $TraceStages35B -or $TraceHC35B -or $CompareHC35B)) {
+    throw 'Use FinalPC alone with the PC preset, both models and both executables.'
+}
+$review = [Collections.Generic.List[string]]::new()
 if ($CompareHC35B) {
     if ($TraceHC35B) { throw 'Run CompareHC35B separately.' }
     $TraceHC35B = $true
@@ -41,6 +46,7 @@ $cpu = Join-Path $BuildDir 'vkllm-cpu.exe'
 $vk = Join-Path $BuildDir 'vkllm-vulkan.exe'
 $notes = [Collections.Generic.List[string]]::new()
 $rounds = if ($Quick) { 1 } else { 3 }
+if ($FinalPC) { $rounds=1 }
 $tokens = if ($Quick) { 32 } else { 64 }
 $promptText = 'Explain how computer memory works. Give three numbered examples in plain English.'
 function Write-Record([string]$Line) {
@@ -54,6 +60,10 @@ function Write-ProgressLine([string]$Line) {
 function Add-Observation([string]$Line) {
     $notes.Add($Line)
     Write-ProgressLine $Line
+}
+function Request-Review([string]$Reason) {
+    $review.Add($Reason)
+    Add-Observation "REVIEW $Reason"
 }
 function Get-TextHash([string]$Value) {
     $h = [Security.Cryptography.SHA256]::Create()
@@ -120,6 +130,9 @@ function Close-Engine($Run) {
         $outText = $Run.StdOut.Result
         Write-Record ('stderr' + [Environment]::NewLine + $errText)
         Write-Record ('stdout' + [Environment]::NewLine + $outText)
+        if ($FinalPC -and $errText -match 'GPU_EVIDENCE_\w+ [^\r\n]*(?:buffer_failures|submit_fail|wait_fail)=[1-9]') {
+            Request-Review 'GPU allocation, submit or wait failure in preceding log'
+        }
         if ($errText -match 'device_lost=1|completion_unknown=1|GPU_EVIDENCE_OPS [^\r\n]*failed=1|completion unknown|VK_ERROR_DEVICE_LOST') {
             throw 'GPU fault recorded. Stopping before another run.'
         }
@@ -141,7 +154,9 @@ function Invoke-Engine([string]$Label,[string]$File,[string[]]$Options,[string]$
     } finally { $result = Close-Engine $run }
     if ($expired) { throw "$Label timed out after $TimeoutSeconds seconds." }
     Write-Record "Exit=$($result.Code) elapsed_ms=$($clock.ElapsedMilliseconds)"
-    if ($result.Code -ne 0) { throw "$Label exited with code $($result.Code). See stderr in report." }
+    if ($FinalPC -and $result.Code -eq 2 -and $Options -contains '--gpu-check' -and $result.Output -match 'PROBLEM: the GPU results differ') {
+        Request-Review "$Label outside built-in score tolerance"
+    } elseif ($result.Code -ne 0) { throw "$Label exited with code $($result.Code). See stderr in report." }
     return $result
 }
 function Get-Field([string]$Text,[string]$Pattern) {
@@ -149,15 +164,16 @@ function Get-Field([string]$Text,[string]$Pattern) {
     if ($match.Success) { return $match.Groups[1].Value }
     return 'unknown'
 }
-function Write-DeviceSummary([string]$Text) {
+function Write-DeviceSummary([string]$Text,[string]$Placement='Auto') {
     $lines = @($Text -split '\r?\n' | Where-Object { $_ -match '^GPU_EVIDENCE_\w+ role=target boundary=request-complete ' })
     $calls = Get-Field ($lines -join ' ') 'layer_calls=(\d+)'
     $device = Get-Field $Text 'GPU_EVIDENCE role=target boundary=request-complete device="([^"]+)"'
     $reason = Get-Field $Text 'GPU_ROUTE role=target boundary=request-complete reason=([^\r\n]+)'
-    Add-Observation "Auto diagnostic device=$device route=$reason completed layer calls=$calls"
+    Add-Observation "$Placement diagnostic device=$device route=$reason completed layer calls=$calls"
     $total = $lines | Where-Object { $_ -like 'GPU_EVIDENCE_TOTAL *' } | Select-Object -Last 1
     if (!($total -match ' reserved=(\d+) peak=(\d+)')) {
-        Add-Observation "Auto completed layer calls=$calls. No comparable target GPU allocation totals."
+        if ($FinalPC) { Request-Review 'Missing target GPU totals' }
+        Add-Observation "$Placement completed layer calls=$calls. No comparable target GPU allocation totals."
         return
     }
     $reserved = [decimal]$Matches[1]; $peak = [decimal]$Matches[2]
@@ -170,7 +186,8 @@ function Write-DeviceSummary([string]$Text) {
         if ($line -match '^GPU_EVIDENCE_HEAP .* owned=(\d+) ') { $heapSum += [decimal]$Matches[1]; $heaps++ }
     }
     $agreement = if (!$heaps -or !$roles) { 'unknown' } elseif ($reserved -eq $roleSum -and $reserved -eq $heapSum -and $peak -eq $peakSum) { 'equal' } else { 'REVIEW' }
-    Add-Observation "Auto completed layer calls=$calls GPU reserved=$reserved peak=$peak roleSum=$roleSum heapSum=$heapSum atPeak=$peakSum accounting=$agreement"
+    if ($FinalPC -and ($agreement -ne 'equal' -or $calls -eq 'unknown' -or [long]$calls -le 0 -or $peak -lt $reserved -or $reserved -eq 0)) { Request-Review 'Check GPU execution and allocation sums' }
+    Add-Observation "$Placement completed layer calls=$calls GPU reserved=$reserved peak=$peak roleSum=$roleSum heapSum=$heapSum atPeak=$peakSum accounting=$agreement"
 }
 
 function Get-ModelOptions([string]$Path) {
@@ -183,6 +200,14 @@ function Invoke-Comparison([string]$Name,[string]$Path) {
     Write-ProgressLine "Reading $Name model identity and SHA256 (large files can take a minute)"
     Write-Record "SHA256 $((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash) $Path"
     $null = Invoke-Engine "$Name identity" $cpu @('--identify',$Path)
+    if ($FinalPC) {
+        $check = @(Get-ModelOptions $Path) + @('--gpu-check','--gpu','-1','--kv-type','f16')
+        if ($Name -eq '35B') { $check += @('--gpu-experts','0','--gpu-expert-cache','0') }
+        $scores = Invoke-Engine "$Name fixed-input CPU/Vulkan scores" $vk $check
+        $summary = Get-Field $scores.Output '(\d+ positions on [^\r\n]+)'
+        Add-Observation "$Name gpu-check exit=$($scores.Code) $summary"
+        if ($summary -eq 'unknown' -or $summary -match 'nan|inf') { Request-Review "$Name missing or nonfinite score evidence" }
+    }
     $base = @(Get-ModelOptions $Path) + @('-n',"$tokens",'-p',$promptText)
     $pins = @('--gpu','0','--gpu-prefill-only','off')
     $arms = @('CPU')
@@ -216,9 +241,22 @@ function Invoke-Comparison([string]$Name,[string]$Path) {
             }
             $vsCpu = if (!$meaningful) { 'NO_VISIBLE_ANSWER' } elseif ($digest -eq $hashes.CPU) { 'equal' } else { 'different' }
             $sameArm = if ($digest -eq $hashes[$arm]) { 'equal' } else { 'different' }
+            if ($FinalPC -and (!$meaningful -or $sameArm -ne 'equal' -or ($Name -eq '4B' -and $vsCpu -ne 'equal'))) { Request-Review "$Name $arm $phase output" }
             Add-Observation "$Name $arm $phase prefill=$prefill answer_tokens=$count decode=$speed tok/s first_answer_s=$first vs_CPU=$vsCpu vs_diagnostic=$sameArm stdout_SHA256=$digest"
             if ($i -and $meaningful -and $speed -ne 'unknown') { $samples[$arm] += [double]::Parse($speed,$inv) }
         }
+    }
+    if ($FinalPC -and $Name -eq '4B') {
+        $fallback=Invoke-Engine '4B Auto without a Vulkan backend' $cpu (@('--memory-report','--auto','--auto-explain') + $base)
+        $same=(Get-TextHash $fallback.Output) -eq $hashes.CPU
+        Add-Observation "4B CPU-only Auto matches manual CPU=$same"
+        if (!$same -or [string]::IsNullOrWhiteSpace($fallback.Output)) { Request-Review 'CPU-only Auto fallback output' }
+    }
+    if ($FinalPC -and $Name -eq '35B') {
+        $limited = Invoke-Engine '35B reduced residency, CPU experts and head' $vk (@('--memory-report') + $base + @('--gpu','40','--gpu-experts','0','--gpu-expert-cache','0','--gpu-head','0'))
+        Add-Observation '35B reduced residency follows (manual placement, no Auto)'
+        Write-DeviceSummary $limited.Log '35B manual'
+        if ([string]::IsNullOrWhiteSpace($limited.Output)) { Request-Review '35B reduced residency empty answer' }
     }
     foreach ($arm in $arms) {
         $sorted = @($samples[$arm] | Sort-Object)
@@ -412,6 +450,69 @@ function Send-LocalRequest($Client,[string]$Path,[string]$Body='') {
         return [pscustomobject]@{ Status=$status; Text=$text }
     } finally { $resp.Dispose() }
 }
+function Invoke-ServiceRecovery($Client,[int]$Port,[string]$Key,[string]$ModelName,[string]$Body,[string]$Expected) {
+    $path='v1/chat/completions'
+    $request=@{ model=$ModelName; messages=@(@{role='user'; content='List integers from 1 to 300, one number per line.'}); max_tokens=192; temperature=0; stream=$true }
+    $payload=$request | ConvertTo-Json -Depth 5 -Compress
+    $request.stream=$false
+    $request.max_tokens=32
+    $burstBody=$request | ConvertTo-Json -Depth 5 -Compress
+    $bytes=$utf8.GetBytes($payload)
+    $header="POST /$path HTTP/1.1`r`nHost: 127.0.0.1:$Port`r`nAuthorization: Bearer $Key`r`nContent-Type: application/json`r`nContent-Length: $($bytes.Length)`r`nConnection: close`r`n`r`n"
+    Write-ProgressLine '4B HTTP disconnect after first streamed content'
+    $tcp=[Net.Sockets.TcpClient]::new()
+    try {
+        $tcp.Connect([Net.IPAddress]::Loopback,$Port)
+        $tcp.ReceiveTimeout=60000
+        $tcp.SendTimeout=10000
+        $stream=$tcp.GetStream()
+        $head=[Text.Encoding]::ASCII.GetBytes($header)
+        $stream.Write($head,0,$head.Length)
+        $stream.Write($bytes,0,$bytes.Length)
+        $buf=[byte[]]::new(4096)
+        $wire=''
+        while ($wire.Length -lt 65536 -and $wire -notmatch '"content"\s*:\s*"[^"]+' -and $wire -notmatch '\[DONE\]') {
+            $got=$stream.Read($buf,0,$buf.Length)
+            if (!$got) { break }
+            $wire+=$utf8.GetString($buf,0,$got)
+        }
+        $started=$wire -match '^HTTP/1\.\d 200 ' -and $wire -match 'data: ' -and $wire -match '"content"\s*:\s*"[^"]+' -and $wire -notmatch '\[DONE\]'
+        $tcp.Client.LingerState=[Net.Sockets.LingerOption]::new($true,0)
+    } finally { $tcp.Close() }
+    Add-Observation "4B stream reset during visible output=$started"
+    if (!$started) { Request-Review 'No live stream observed at reset' }
+    foreach ($stage in @('reset','burst-1','burst-2','burst-3')) {
+        if ($stage -ne 'reset') {
+            $jobs=@()
+            $ok=$full=0
+            try {
+                foreach ($i in 1..5) {
+                    $data=[Net.Http.StringContent]::new($burstBody,$utf8,'application/json')
+                    $jobs+=[pscustomobject]@{ Data=$data; Task=$Client.PostAsync($path,$data) }
+                }
+                foreach ($job in $jobs) {
+                    $r=$job.Task.GetAwaiter().GetResult()
+                    try {
+                        $raw=$r.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                        $status=[int]$r.StatusCode
+                        Write-Record "$stage HTTP $status $raw"
+                        if ($status -eq 503 -and $raw -match 'model queue is full') { $full++ }
+                        elseif ($status -eq 200 -and ![string]::IsNullOrWhiteSpace(($raw | ConvertFrom-Json).choices[0].message.content)) { $ok++ }
+                        else { Request-Review "$stage unexpected response HTTP $status" }
+                    } finally { $r.Dispose() }
+                }
+            } finally { foreach ($job in $jobs) { $job.Data.Dispose() } }
+            Add-Observation "4B $stage accepted=$ok queue_full=$full"
+            if (!$full -or !$ok) { Request-Review "$stage missing queue pressure or successful work" }
+        }
+        $health=Send-LocalRequest $Client 'health'
+        $reply=Send-LocalRequest $Client $path $Body
+        $answer=($reply.Text | ConvertFrom-Json).choices[0].message.content
+        $same=$reply.Status -eq 200 -and $answer -ceq $Expected -and ![string]::IsNullOrWhiteSpace($Expected)
+        Add-Observation "4B after $stage health=$($health.Status) recovery_answer_matches=$same"
+        if (!$same -or $health.Status -ne 200) { Request-Review "Service recovery after $stage" }
+    }
+}
 function Invoke-LocalService([int]$Queue,[string]$Cache,[string]$File,[string[]]$Route) {
     $label = "4B HTTP queue=$Queue cache=$Cache"
     Write-ProgressLine $label
@@ -424,8 +525,14 @@ function Invoke-LocalService([int]$Queue,[string]$Cache,[string]$File,[string[]]
     $handler = [Net.Http.HttpClientHandler]::new()
     $handler.UseProxy=$false
     $handler.AllowAutoRedirect=$false
+    if ($FinalPC -and $handler.PSObject.Properties['MaxConnectionsPerServer']) { $handler.MaxConnectionsPerServer=8 }
     $client = [Net.Http.HttpClient]::new($handler)
     $client.BaseAddress = [uri]"http://127.0.0.1:$port/"
+    if ($FinalPC -and $PSVersionTable.PSEdition -eq 'Desktop') {
+        # .NET Framework can otherwise serialize five submissions through two connections.
+        $point=[Net.ServicePointManager]::FindServicePoint($client.BaseAddress,$null)
+        $point.ConnectionLimit=8
+    }
     $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSeconds)
     $service=$null
     try {
@@ -451,6 +558,7 @@ function Invoke-LocalService([int]$Queue,[string]$Cache,[string]$File,[string[]]
         if ($anon.Status -ne 401) { throw "Unexpected anonymous HTTP status $($anon.Status)" }
         $client.DefaultRequestHeaders.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer',$secret)
         $bad = Send-LocalRequest $client 'v1/chat/completions' '{}'
+        if ($FinalPC -and $bad.Status -ne 400) { Request-Review "$label invalid request status" }
         Add-Observation "$label health=200 anonymous=$($anon.Status) missing_messages=$($bad.Status) (expected 401 and 400)"
         $answers = @{}
         # A/B/A checks isolation. Only the last pair deliberately shares the current system checkpoint.
@@ -470,6 +578,7 @@ function Invoke-LocalService([int]$Queue,[string]$Cache,[string]$File,[string[]]
             $answers[$turn] = $answer
             $match = if ($answer.Trim().TrimEnd('.') -eq $topic) { 'yes' } else { 'review' }
             $hits = $json.usage.prompt_tokens_details.cached_tokens
+            if ($FinalPC -and $match -ne 'yes') { Request-Review "$label $turn answer" }
             $total = $json.usage.prompt_tokens
             Add-Observation "$label $turn requested=$topic answer_matches=$match cached_tokens=$hits prompt_tokens=$total queue_s=$($json.timings.queue_s)"
             if ($turn -eq 'A-new-question') {
@@ -478,10 +587,12 @@ function Invoke-LocalService([int]$Queue,[string]$Cache,[string]$File,[string[]]
                     elseif ($Cache -eq 'on' -and $hits -gt 0 -and $hits -lt $total) { 'observed' }
                     else { 'REVIEW' }
                 Add-Observation "$label shared system prefix reuse=$reuse cached=$hits total=$total prefill_s=$($json.timings.prefill_s)"
+                if ($FinalPC -and $reuse -notin @('disabled','observed')) { Request-Review "$label prefix reuse" }
             }
         }
         $same = $answers.A -ceq $answers['A-again'] -and ![string]::IsNullOrWhiteSpace($answers.A)
         Add-Observation "$label repeated A identical and nonempty=$same"
+        if ($FinalPC -and !$same) { Request-Review "$label repeated A" }
         if ($Queue -gt 0) {
             Write-ProgressLine "$label sending two overlapping requests"
             $pending = @()
@@ -497,19 +608,31 @@ function Invoke-LocalService([int]$Queue,[string]$Cache,[string]$File,[string[]]
                         $raw = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
                         Write-Record $raw
                         $wait = Get-Field $raw '"queue_s"\s*:\s*([0-9.eE+-]+)'
+                        if ($FinalPC -and ([int]$response.StatusCode -ne 200 -or $wait -eq 'unknown')) { Request-Review "$label overlap $($job.Path)" }
                         Add-Observation "$label overlap $($job.Path) status=$([int]$response.StatusCode) queue_s=$wait"
                     } finally { $response.Dispose() }
                 }
             } finally { foreach ($job in $pending) { $job.Data.Dispose() } }
             $after = Send-LocalRequest $client 'health'
             Add-Observation "$label health after overlap=$($after.Status)"
+            if ($FinalPC -and $after.Status -ne 200) { Request-Review "$label health" }
+            if ($FinalPC -and $Cache -eq 'on') { Invoke-ServiceRecovery $client $port $secret $info.model $body $answers['A-new-question'] }
         }
         return $answers
     } finally {
         $client.Dispose()
         if ($service) {
             $early = $service.P.HasExited
-            $null = Close-Engine $service
+            $closed = Close-Engine $service
+            if ($FinalPC) {
+                if ($early) { Request-Review "$label exited early" }
+                if ($closed.Log -notmatch 'GPU_EVIDENCE_ROUTE role=target [^\r\n]*layer_calls=[1-9]') { Request-Review "$label missing GPU execution evidence" }
+                if ($Cache -eq 'on') {
+                    $cancelled=$closed.Log -match 'cancelled during engine work'
+                    Add-Observation "4B server confirmed cancellation=$cancelled"
+                    if (!$cancelled) { Request-Review 'Disconnect did not confirm engine cancellation' }
+                }
+            }
             if ($early) { Add-Observation "$label server exited early. Review stderr." }
             else { Write-Record 'Stopped temporary server after requests. No shutdown status inferred.' }
         }
@@ -540,6 +663,10 @@ try {
         $finished=$true
         return
     }
+    if ($FinalPC) {
+        $Model35=(Get-Item -LiteralPath $Model35).FullName
+        Write-ProgressLine 'FinalPC sequential evidence collection. No forced device loss or real allocation failure.'
+    }
     $Model4=(Get-Item -LiteralPath $Model4).FullName
     if (!$ServerOnly) { Invoke-Comparison '4B' $Model4 }
     else { Write-Record "Server only. Model SHA256 $((Get-FileHash -LiteralPath $Model4 -Algorithm SHA256).Hash) $Model4" }
@@ -548,20 +675,24 @@ try {
         $serverExe = $cpu
         $route = @('--gpu','0','--gpu-prefill-only','off')
         if (!$CpuOnly -and $Machine -eq 'PC') { $serverExe=$vk; $route=@('--auto','--auto-explain') }
-        $cold=Invoke-LocalService 0 'off' $serverExe $route
+        $coldQueue=if ($FinalPC) { 2 } else { 0 }
+        $cold=Invoke-LocalService $coldQueue 'off' $serverExe $route
         $cached=Invoke-LocalService 2 'on' $serverExe $route
         foreach ($turn in $turns) {
             $same = $cold[$turn] -ceq $cached[$turn] -and ![string]::IsNullOrWhiteSpace($cold[$turn])
             Add-Observation "HTTP $turn fresh vs cache-enabled identical and nonempty=$same"
+            if ($FinalPC -and !$same) { Request-Review "HTTP $turn cache policy changed answer" }
         }
     } else { Add-Observation 'HTTP checks skipped by request.' }
     if (!$ServerOnly -and ($Include35B -or ($Machine -eq 'PC' -and !$Quick))) {
         if (!$Model35 -or !(Test-Path -LiteralPath $Model35 -PathType Leaf)) {
             Add-Observation '35B skipped: no configured local file.'
+            if ($FinalPC) { Request-Review '35B model missing' }
         } else {
             $free=$null
             try { $free=(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory } catch {}
-            if (!$free -or $free -lt 12*1024*1024) { Add-Observation '35B skipped: less than 12 GiB available or unknown RAM.' }
+            if ($FinalPC -and (!$free -or $free -lt 36*1024*1024)) { Request-Review '35B skipped: need at least 36 GiB available for this PC run' }
+            elseif (!$free -or $free -lt 12*1024*1024) { Add-Observation '35B skipped: less than 12 GiB available or unknown RAM.' }
             else { Invoke-Comparison '35B' $Model35 }
         }
     }
@@ -575,6 +706,7 @@ try {
     try { [IO.Directory]::Delete($scratch,$false) } catch { Write-Record "Private working directory retained: $scratch" }
     Write-Record '===== SUMMARY ====='
     foreach ($item in $notes) { Write-Record $item }
+    if ($FinalPC) { Write-ProgressLine "FinalPC review_items=$($review.Count) collection_complete=$finished. Manual gaps remain. See docs/PHASE_1_VALIDATION.md." }
     Write-Record 'Hashes compare decoded stdout only. Auto may select CPU. No physical bus, device-loss, disk-fault or cross-family parity claims.'
     Write-ProgressLine "Finished=$finished. Review before sharing: $report"
 }

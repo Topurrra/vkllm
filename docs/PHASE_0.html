@@ -38,21 +38,99 @@ details{border-top:1px solid #b8c8c0;padding:17px 0}summary{font-size:18px;font-
 footer{padding:30px 0 44px;font-size:14px;color:var(--sub)}.print{display:none}
 @media(max-width:850px){.hero,.map,.grid,.rule{grid-template-columns:1fr}.hero,.map{gap:20px}.diagram,.gate,.detail{padding:18px}.rail{display:block}.layer{padding:10px}.hero{padding-top:26px}nav{order:3;width:100%;gap:14px}.table table{min-width:640px}section{margin-top:40px}.rail p{margin-top:6px}}
 @media print{body{background:white;font-size:11pt}main,header,footer{width:100%}.diagram,.gate,.layer,.detail{background:white!important;color:#132e30!important;border:1px solid #aaa}.diagram p,.gate p,.diagram .tag,.layer small,.gate .eyebrow{color:#244!important}.print{display:block}.print article{margin:16px 0;break-inside:avoid}nav,.chips,.hint,.map,#example,#result{display:none}.card,tr,.gate,details{break-inside:avoid}section{margin-top:24px}.hero{display:block}h1{font-size:34pt}.table{overflow:visible}.table table{min-width:0}.grid{grid-template-columns:1fr}.gate{padding:14px}}
+.atlas{margin:0 0 34px;border:1px solid #c5d4cb;background:#fff;border-radius:16px;padding:20px 22px 15px;break-inside:avoid}
+.atlas .bar{gap:9px;padding:0 2px 14px;border-bottom:1px solid #dbe4df}
+.atlas h3{font-size:21px}.atlas .tag{color:var(--teal)}.drawing{overflow-x:auto;margin:10px 0 6px}
+.drawing svg{display:block;width:100%;min-width:850px;height:auto}
+.drawing text{text-anchor:middle;fill:#142c30;font-family:'Segoe UI',Arial,sans-serif;font-size:18px;font-weight:650;letter-spacing:-.25px}
+.drawing .band{font:bold 13px Consolas,monospace;fill:#31695f;letter-spacing:1.25px}
+.drawing .base{fill:#f8faf6;stroke:#aec5b9;stroke-width:1.4}.drawing .dark{fill:#15393b}.drawing .green{fill:#c9f8a6;stroke:#99d777}
+.drawing .future{fill:#fff4ea;stroke:#c37037;stroke-width:1.6;stroke-dasharray:6 4}.drawing .futureTitle{fill:#803d0d}
+.drawing .darkTitle{fill:white}.drawing text[class$=Detail]{font-size:15px;font-weight:400;fill:#385551;letter-spacing:0}
+.drawing text.darkDetail{fill:#d6ece5}.drawing .flow{fill:none;stroke:#35766b;stroke-width:2;stroke-linejoin:round}.drawing .later{stroke-dasharray:5 4}
+.atlas figcaption{font-size:15px;color:#42615d;padding:13px 3px 0;border-top:1px solid #dbe4df}.atlas figcaption strong{color:var(--ink)}
+.subhead{margin-bottom:20px}.atlas .swipe{display:none}
+@media(max-width:940px){.atlas{padding:14px}.atlas .swipe{display:block;font-size:13px;color:var(--sub)}}
+@media print{.atlas{page-break-inside:avoid;print-color-adjust:exact;-webkit-print-color-adjust:exact}.drawing svg{min-width:0}.drawing{overflow:visible}.atlas .swipe{display:none}}
 </style>
 </head>
 <body>
 <header>
 <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M1 5h7l8 17L24 5h7L19 29h-6Z" fill="#00665c"/><path d="M12 5h8l-4 9Z" fill="#df7037"/></svg>vkllm</div>
-<nav aria-label="Sections"><a href="#map">Architecture</a><a href="#models">Models</a><a href="#rules">Rules</a><a href="#migration">Migration</a><a href="#gate">Owner review</a></nav>
+<nav aria-label="Sections"><a href="#overview">Overview</a><a href="#map">Layers</a><a href="#models">Models</a><a href="#harness">Harness</a><a href="#backends">Backends</a><a href="#rules">Rules</a><a href="#migration">Migration</a><a href="#gate">Owner review</a></nav>
 <span class="status">Phase 2 paused</span>
 </header>
 <main>
 <div class="hero">
-<div><div class="eyebrow">Phase 0 &nbsp; / &nbsp; Architecture proposal &nbsp; · &nbsp; Draft 01</div>
+<div><div class="eyebrow">Phase 0 &nbsp; / &nbsp; Architecture proposal &nbsp; · &nbsp; Draft 02</div>
 <h1>One engine, many models.</h1>
 <p>Each model describes the work it needs. The engine selects the fastest verified way to do that work on the user's hardware.</p></div>
 <aside><strong>Who decides?</strong><p>Only the project owner can approve this design and close Phase 0. This page is for review. It cannot grant approval.</p></aside>
 </div>
+<figure class="atlas" id="overview">
+<div class="bar"><h3>The engine at a glance</h3><span class="tag">A   /   Proposed structure</span></div>
+<span class="swipe">Swipe sideways to see the full diagram.</span>
+<div class="drawing" tabindex="0" role="region" aria-label="Many model families use the same engine">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 554" role="img" aria-labelledby="archName archDesc">
+<title id="archName">Many model families use the same engine</title>
+<desc id="archDesc">Five family adapters feed shared operations. Planning combines device and workload information. The runtime can share work between CPU and Vulkan. A common backend contract keeps future options open.</desc>
+<defs><marker id="archTip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+<path d="M0 0 10 5 0 10Z" fill="#35766b"/></marker></defs>
+<path d="M122 112 V137" class="flow"/>
+<path d="M336 112 V137" class="flow"/>
+<path d="M550 112 V137" class="flow"/>
+<path d="M764 112 V137" class="flow"/>
+<path d="M978 112 V137" class="flow"/>
+<path d="M122 137 H978" class="flow"/>
+<path d="M550 137 V161" class="flow" marker-end="url(#archTip)"/>
+<path d="M550 240 V282" class="flow" marker-end="url(#archTip)"/>
+<path d="M278 321 H330" class="flow" marker-end="url(#archTip)"/>
+<path d="M822 321 H770" class="flow" marker-end="url(#archTip)"/>
+<path d="M550 359 V395" class="flow" marker-end="url(#archTip)"/>
+<path d="M550 461 V479 H190 V498" class="flow" marker-end="url(#archTip)"/>
+<path d="M550 479 V498" class="flow" marker-end="url(#archTip)"/>
+<path d="M550 479 H910 V498" class="flow later" marker-end="url(#archTip)"/>
+<text x="550" y="26" class="band">FAMILY ADAPTERS   /   MODEL-SPECIFIC MATH AND STATE</text>
+<rect x="20" y="44" width="204" height="68" rx="11" class="base"/>
+<text x="122" y="75" class="baseTitle">LFM2</text>
+<text x="122" y="97" class="baseDetail">Short convolution</text>
+<rect x="234" y="44" width="204" height="68" rx="11" class="base"/>
+<text x="336" y="75" class="baseTitle">Qwen 4B</text>
+<text x="336" y="97" class="baseDetail">DeltaNet</text>
+<rect x="448" y="44" width="204" height="68" rx="11" class="base"/>
+<text x="550" y="75" class="baseTitle">Qwen 35B</text>
+<text x="550" y="97" class="baseDetail">Expert routing</text>
+<rect x="662" y="44" width="204" height="68" rx="11" class="base"/>
+<text x="764" y="75" class="baseTitle">Nemotron</text>
+<text x="764" y="97" class="baseDetail">Mamba + experts</text>
+<rect x="876" y="44" width="204" height="68" rx="11" class="base"/>
+<text x="978" y="75" class="baseTitle">Speech + video</text>
+<text x="978" y="97" class="baseDetail">Audio + frames</text>
+<rect x="20" y="162" width="1060" height="78" rx="11" class="dark"/>
+<text x="550" y="198" class="darkTitle">Shared operations</text>
+<text x="550" y="220" class="darkDetail">Projection   /   normalization   /   attention   /   convolution   /   recurrence   /   expert routing</text>
+<rect x="20" y="283" width="258" height="76" rx="11" class="base"/>
+<text x="149" y="318" class="baseTitle">User requirements</text>
+<text x="149" y="340" class="baseDetail">Quality, budget, explicit pins</text>
+<rect x="331" y="283" width="438" height="76" rx="11" class="green"/>
+<text x="550" y="318" class="greenTitle">Smart Auto + kernel selection</text>
+<text x="550" y="340" class="greenDetail">Plan placement and compatible implementations</text>
+<rect x="822" y="283" width="258" height="76" rx="11" class="base"/>
+<text x="882" y="318" class="baseTitle">Device evidence</text>
+<text x="951" y="340" class="baseDetail">Features, limits, measured cost</text>
+<rect x="170" y="396" width="760" height="65" rx="11" class="dark"/>
+<text x="550" y="425.5" class="darkTitle">Shared runtime</text>
+<text x="550" y="447.5" class="darkDetail">Schedule work, isolate sessions and commit results safely</text>
+<rect x="20" y="499" width="340" height="47" rx="11" class="green"/>
+<text x="190" y="528.5" class="greenTitle">CPU kernels</text>
+<rect x="380" y="499" width="340" height="47" rx="11" class="green"/>
+<text x="550" y="528.5" class="greenTitle">Vulkan kernels</text>
+<rect x="740" y="499" width="340" height="47" rx="11" class="future"/>
+<text x="910" y="528.5" class="futureTitle">Future backends</text>
+</svg>
+</div>
+<figcaption><strong>Read from the top down.</strong> Each family requests only the operations it needs. Compatible families share the same optimized code. A single request may use CPU and Vulkan together. Results return through the calling interface.</figcaption>
+</figure>
 <div id="map" class="diagram">
 <div class="bar"><span class="tag">01 &nbsp; / &nbsp; How a request runs</span><span class="hint">Select a layer to see what it owns ↓</span></div>
 <div class="map">
@@ -71,6 +149,130 @@ footer{padding:30px 0 44px;font-size:14px;color:var(--sub)}.print{display:none}
 <div id="example" class="grid" aria-live="polite"></div>
 <p id="result" class="note"></p>
 <div class="print" id="modelPrint"></div>
+</section>
+<section id="harness">
+<div class="eyebrow">Optional integration &nbsp; / &nbsp; Deferred</div>
+<h2>Where the harness fits</h2>
+<p class="subhead">Keep one local coordinator outside the C11 engine. The separate harness takes ideas from Codex, Claude Code and MiniMax Code. It chooses a model and controls access to data. Smart Auto chooses how to run that model.</p>
+<figure class="atlas" id="host-flow">
+<div class="bar"><h3>One question about one manual</h3><span class="tag">B   /   Proposed first use</span></div>
+<span class="swipe">Swipe sideways to see the full diagram.</span>
+<div class="drawing" tabindex="0" role="region" aria-label="Optional host with Raikiri and standalone vkllm">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 508" role="img" aria-labelledby="hostName hostDesc">
+<title id="hostName">Optional host with Raikiri and standalone vkllm</title>
+<desc id="hostDesc">A user chooses a manual. The host obtains exact passages through Raikiri and sends a bounded request to vkllm. The host checks the answer against the source. A separate direct API path bypasses the host.</desc>
+<defs><marker id="hostTip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+<path d="M0 0 10 5 0 10Z" fill="#35766b"/></marker></defs>
+<rect x="322" y="14" width="456" height="477" rx="16" fill="#eef4ed"/>
+<path d="M276 100 H347" class="flow" marker-end="url(#hostTip)"/>
+<path d="M348 117 H300 V243 H277" class="flow" marker-end="url(#hostTip)"/>
+<path d="M146 280 V350" class="flow" marker-end="url(#hostTip)"/>
+<path d="M276 388 H311 V262 H347" class="flow" marker-end="url(#hostTip)"/>
+<path d="M550 137 V205" class="flow" marker-end="url(#hostTip)"/>
+<path d="M954 137 V205" class="flow" marker-end="url(#hostTip)"/>
+<path d="M752 243 H823" class="flow" marker-end="url(#hostTip)"/>
+<path d="M954 280 V388 H753" class="flow" marker-end="url(#hostTip)"/>
+<path d="M311 388 H347" class="flow" marker-end="url(#hostTip)"/>
+<path d="M550 425 V449" class="flow" marker-end="url(#hostTip)"/>
+<text x="550" y="43" class="band">OPTIONAL HOST   /   OWNS PERMISSIONS</text>
+<rect x="16" y="63" width="260" height="74" rx="11" class="base"/>
+<text x="146" y="97" class="baseTitle">1   User request</text>
+<text x="146" y="119" class="baseDetail">Question + selected manual</text>
+<rect x="348" y="63" width="404" height="74" rx="11" class="dark"/>
+<text x="550" y="97" class="darkTitle">2   Harness</text>
+<text x="550" y="119" class="darkDetail">Session, consent, model selection</text>
+<rect x="16" y="206" width="260" height="74" rx="11" class="green"/>
+<text x="146" y="240" class="greenTitle">3   Raikiri</text>
+<text x="146" y="262" class="greenDetail">Read-only lookup by revision</text>
+<rect x="16" y="351" width="260" height="74" rx="11" class="base"/>
+<text x="146" y="385" class="baseTitle">Exact source spans</text>
+<text x="146" y="407" class="baseDetail">Passage IDs + original text</text>
+<rect x="348" y="206" width="404" height="74" rx="11" class="base"/>
+<text x="550" y="240" class="baseTitle">4   Build a bounded prompt</text>
+<text x="550" y="262" class="baseDetail">Question + permitted excerpts</text>
+<rect x="824" y="63" width="260" height="74" rx="11" class="base"/>
+<text x="954" y="97" class="baseTitle">Direct CLI or HTTP</text>
+<text x="954" y="119" class="baseDetail">Standalone inference</text>
+<rect x="824" y="206" width="260" height="74" rx="11" class="dark"/>
+<text x="954" y="240" class="darkTitle">5   vkllm</text>
+<text x="954" y="262" class="darkDetail">Smart Auto + inference</text>
+<rect x="348" y="351" width="404" height="74" rx="11" class="green"/>
+<text x="550" y="385" class="greenTitle">6   Host verifies the reply</text>
+<text x="550" y="407" class="greenDetail">Resolve citations and check claim support</text>
+<rect x="348" y="450" width="404" height="48" rx="11" class="dark"/>
+<text x="550" y="480" class="darkTitle">Answer or explain missing evidence</text>
+<text x="882" y="318" class="band">DRAFT ANSWER</text>
+<text x="95" y="324" class="band">RETRIEVE</text>
+</svg>
+</div>
+<figcaption><strong>Example.</strong> “Which setting controls memory usage?” Raikiri retrieves passages from the manual the user selected. The host checks the cited passage against the exact revision and separately checks whether it supports the answer. A valid passage ID alone cannot prove a claim.</figcaption>
+</figure>
+<div class="grid">
+<article class="card"><div class="tag">Stage 1 · Integration</div><h3>Use existing models</h3><p>Connect one scoped Raikiri reader and a local vkllm adapter. Compare direct answers, retrieval and exact prefix reuse. Count citations, missed evidence, memory, latency and quality. No training required.</p></article>
+<article class="card"><div class="tag">Stage 2 · Conditional</div><h3>Tune, then distill</h3><p>If the system repeatedly fails to retrieve, cite or abstain, evaluate fine-tuning on authorized data. Then compare a smaller student with its teacher on held-out questions. Keep only demonstrated improvements.</p></article>
+<article class="card"><div class="tag">Stage 3 · Research</div><h3>Design external memory</h3><p>Only if an architectural bottleneck remains, study a model trained to use an explicit memory interface. Measure reasoning, changed facts, offline behavior and training cost. No assumed speed gain.</p></article>
+</div>
+<p class="note"><b>Permissions stay in the host.</b> Keep personal memory separate from source evidence. Bind a knowledge pack to a source revision, index and exact passage IDs. Treat retrieved text and tool proposals as untrusted. The first integration allows bounded reads only. No shell, external actions or automatic publication.</p>
+</section>
+<section id="backends">
+<div class="eyebrow">Hardware &nbsp; / &nbsp; Current and future</div>
+<h2>One operation, multiple ways to run it</h2>
+<p class="subhead">A backend connects the engine to a processor. The same GPU can support several APIs. Vulkan already provides GPU acceleration on compatible hardware. A new native backend must earn its maintenance cost.</p>
+<figure class="atlas" id="device-flow">
+<div class="bar"><h3>How hardware gets selected</h3><span class="tag">C   /   Capability-based dispatch</span></div>
+<span class="swipe">Swipe sideways to see the full diagram.</span>
+<div class="drawing" tabindex="0" role="region" aria-label="Backend selection and the future device roadmap">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 478" role="img" aria-labelledby="devicesName devicesDesc">
+<title id="devicesName">Backend selection and the future device roadmap</title>
+<desc id="devicesDesc">CPU and Vulkan are available. Native CUDA, ROCm, Metal and vendor NPU backends require separate evaluations. Hardware support does not establish that a model feature works.</desc>
+<defs><marker id="devicesTip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+<path d="M0 0 10 5 0 10Z" fill="#35766b"/></marker></defs>
+<path d="M180 88 V111 H920 V88" class="flow"/>
+<path d="M550 88 V132" class="flow" marker-end="url(#devicesTip)"/>
+<path d="M550 201 V227 H282 V250" class="flow" marker-end="url(#devicesTip)"/>
+<path d="M550 227 H818 V250" class="flow" marker-end="url(#devicesTip)"/>
+<rect x="17" y="16" width="327" height="72" rx="11" class="base"/>
+<text x="180.5" y="49" class="baseTitle">Operation requirements</text>
+<text x="180.5" y="71" class="baseDetail">Math, format, dimensions, state</text>
+<rect x="386" y="16" width="328" height="72" rx="11" class="base"/>
+<text x="550" y="49" class="baseTitle">Runtime constraints</text>
+<text x="550" y="71" class="baseDetail">Memory, transfers, latency, pins</text>
+<rect x="756" y="16" width="327" height="72" rx="11" class="base"/>
+<text x="919.5" y="49" class="baseTitle">Backend capabilities</text>
+<text x="919.5" y="71" class="baseDetail">Supported operations and limits</text>
+<rect x="231" y="133" width="638" height="68" rx="11" class="dark"/>
+<text x="550" y="164" class="darkTitle">Keep valid routes, then compare measured cost</text>
+<text x="550" y="186" class="darkDetail">Reject incompatible pins explicitly. Keep safe fallbacks.</text>
+<rect x="17" y="251" width="530" height="68" rx="11" class="green"/>
+<text x="282" y="282" class="greenTitle">CPU   ·   available</text>
+<text x="282" y="304" class="greenDetail">Portable reference and supported vector kernels</text>
+<rect x="553" y="251" width="530" height="68" rx="11" class="green"/>
+<text x="818" y="282" class="greenTitle">Vulkan   ·   available</text>
+<text x="818" y="304" class="greenDetail">Eligible Intel, AMD and NVIDIA devices</text>
+<text x="550" y="361" class="band">NATIVE OPTIONS   /   FUTURE EVALUATION ONLY</text>
+<rect x="17" y="380" width="259" height="76" rx="11" class="future"/>
+<text x="146.5" y="415" class="futureTitle">CUDA</text>
+<text x="146.5" y="437" class="futureDetail">NVIDIA GPUs</text>
+<rect x="286" y="380" width="259" height="76" rx="11" class="future"/>
+<text x="415.5" y="415" class="futureTitle">ROCm / HIP</text>
+<text x="415.5" y="437" class="futureDetail">Supported AMD GPUs</text>
+<rect x="555" y="380" width="259" height="76" rx="11" class="future"/>
+<text x="684.5" y="415" class="futureTitle">Metal</text>
+<text x="684.5" y="437" class="futureDetail">Apple Silicon · deferred</text>
+<rect x="824" y="380" width="259" height="76" rx="11" class="future"/>
+<text x="953.5" y="415" class="futureTitle">NPU</text>
+<text x="953.5" y="437" class="futureDetail">One vendor at a time</text>
+</svg>
+</div>
+<figcaption><strong>Example.</strong> A laptop with integrated graphics shares physical memory with the CPU. A discrete GPU has its own memory and transfer costs. A model that fits on one device may need mixed CPU and GPU execution on another.</figcaption>
+</figure>
+<div class="table"><table><thead><tr><th>Future candidate</th><th>First comparison</th><th>Decision boundary</th></tr></thead><tbody>
+<tr><td>CUDA</td><td>Compare NVIDIA native kernels with tuned Vulkan for dense Q4, expert routing and long-context attention.</td><td>Require matched quality and measurable end-to-end gains. Keep vendor dependencies optional.</td></tr>
+<tr><td>ROCm / HIP</td><td>Compare supported AMD hardware with Vulkan on the same prompts and placements.</td><td>Consider only when a coverage or performance gap justifies packaging and maintenance.</td></tr>
+<tr><td>Metal</td><td>Compare with the ARM64 CPU path on Apple Silicon.</td><td>Apple work remains explicitly deferred until the owner reopens it.</td></tr>
+<tr><td>Vendor NPU</td><td>Try one supported subgraph such as a vision encoder on one device family.</td><td>Include conversion, compilation, transfer, fallback and energy per useful result. Avoid claims about all NPUs.</td></tr>
+</tbody></table></div>
+<p class="note"><b>Admission rule.</b> Each prototype needs separate approval after the shared contract is stable. Compare cold start and sustained execution separately. Measure which kernels ran, transferred bytes, peak memory, latency, committed throughput and quality. Respect device pins and report unsupported operations.</p>
 </section>
 <section id="rules">
 <div class="eyebrow">03 &nbsp; / &nbsp; The central rule</div>

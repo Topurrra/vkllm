@@ -1,0 +1,33 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "mm_gguf.glsl"
+
+// A single workgroup publishes the greedy ID, advances the replay position
+// and gathers the next input directly from the tied output matrix.
+layout(local_size_x=128) in;
+layout(push_constant) uniform P {
+    uvec2 pick, ids, dyn, rp, hidden, weight;
+    int width, vocab, type;
+} p;
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+    I32 choice=I32(p.pick);
+    int id=choice.v[2];
+    bool ok=choice.v[0]==1 && id>=0 && id<p.vocab &&
+            !isnan(F32(p.pick).v[1]) && !isinf(F32(p.pick).v[1]);
+    if (lane==0u) {
+        I32 state=I32(p.dyn);
+        int pos=state.v[0]+1, index=state.v[2];
+        I32(p.ids).v[index]=ok?id:-1;
+        state.v[2]=index+1;
+        state.v[0]=pos;
+        for (int d=0;d<3;++d) I32(p.rp).v[3*pos+d]=pos;
+    }
+    bool q4=p.type==50;
+    uint start=uint(ok?id:0)*uint(p.width)/256u;
+    for (uint c=lane*4u;c<uint(p.width);c+=512u) {
+        uint off=(start+c/256u)*(q4?144u:210u);
+        V4(p.hidden).v[c/4u]=k_weights(U32(p.weight),off,c%256u,q4);
+    }
+}

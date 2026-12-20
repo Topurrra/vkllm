@@ -14,6 +14,7 @@
  * SmolLM (gpt2, digits1): the GPT-2 regex after every digit has been cut out on its own, see next_piece_gpt2.
  */
 #include "tokenizer.h"
+#include <limits.h>
 #include <stdio.h>
 #include "unicode_tables.h"
 #include <stdlib.h>
@@ -67,11 +68,9 @@ static uint32_t utf8_at(const uint8_t *s, size_t n, size_t i, int *len) {
 
 /* returns the end (byte index) of the piece that starts at i */
 /* MiniCPM5's regex has \p{L} where Qwen's has [\p{L}\p{M}]: marks are not letters there */
-static int g_marks = 1;
-static int g_ngroup = 1;   /* digits per number piece: 1 (Qwen), 3 (Llama 3) */
-static int is_LX(uint32_t c) { return g_marks ? is_LM(c) : is_L(c); }
-static int is_PX(uint32_t c) { return g_marks ? is_P(c) : (!is_WS(c) && !is_L(c) && !is_N(c)); }
-static size_t next_piece(const uint8_t *s, size_t n, size_t i) {
+static int is_LX(uint32_t c, int marks) { return marks ? is_LM(c) : is_L(c); }
+static int is_PX(uint32_t c, int marks) { return marks ? is_P(c) : (!is_WS(c) && !is_L(c) && !is_N(c)); }
+static size_t next_piece(const uint8_t *s, size_t n, size_t i, int marks, int ngroup) {
     int l0, l1;
     uint32_t c0 = utf8_at(s, n, i, &l0);
     size_t j;
@@ -88,21 +87,21 @@ static size_t next_piece(const uint8_t *s, size_t n, size_t i) {
     /* 2: optional prefix char, then letters/marks */
     if (!is_NL(c0) && !is_L(c0) && !is_N(c0) && i + l0 < n) {
         uint32_t c1 = utf8_at(s, n, i + l0, &l1);
-        if (is_LX(c1)) {
+        if (is_LX(c1, marks)) {
             j = i + l0;
-            while (j < n) { uint32_t c = utf8_at(s, n, j, &l1); if (!is_LX(c)) break; j += l1; }
+            while (j < n) { uint32_t c = utf8_at(s, n, j, &l1); if (!is_LX(c, marks)) break; j += l1; }
             return j;
         }
     }
-    if (is_LX(c0)) {
+    if (is_LX(c0, marks)) {
         j = i;
-        while (j < n) { uint32_t c = utf8_at(s, n, j, &l1); if (!is_LX(c)) break; j += l1; }
+        while (j < n) { uint32_t c = utf8_at(s, n, j, &l1); if (!is_LX(c, marks)) break; j += l1; }
         return j;
     }
     /* 3: a number (a single digit; Llama 3: up to three) */
     if (is_N(c0)) {
         size_t e = i + (size_t)l0;
-        for (int k = 1; k < g_ngroup && e < n; k++) { uint32_t c = utf8_at(s, n, e, &l1); if (!is_N(c)) break; e += (size_t)l1; }
+        for (int k = 1; k < ngroup && e < n; k++) { uint32_t c = utf8_at(s, n, e, &l1); if (!is_N(c)) break; e += (size_t)l1; }
         return e;
     }
     /* 4: optional space, punctuation run, trailing newlines */
@@ -110,12 +109,12 @@ static size_t next_piece(const uint8_t *s, size_t n, size_t i) {
         size_t st = (size_t)-1;
         if (c0 == ' ' && i + 1 < n) {
             uint32_t c1 = utf8_at(s, n, i + 1, &l1);
-            if (is_PX(c1)) st = i + 1;
+            if (is_PX(c1, marks)) st = i + 1;
         }
-        if (st == (size_t)-1 && is_PX(c0)) st = i;
+        if (st == (size_t)-1 && is_PX(c0, marks)) st = i;
         if (st != (size_t)-1) {
             j = st;
-            while (j < n) { uint32_t c = utf8_at(s, n, j, &l1); if (!is_PX(c)) break; j += l1; }
+            while (j < n) { uint32_t c = utf8_at(s, n, j, &l1); if (!is_PX(c, marks)) break; j += l1; }
             while (j < n && (s[j] == '\r' || s[j] == '\n')) j++;
             return j;
         }
@@ -469,9 +468,11 @@ int tok_load(Tokenizer *t, const uint8_t *data, size_t size) {
 }
 
 
-/* The canonical Llama-3 BPE uses the GPT-2 byte alphabet for its first
-   128000 entries and literal control strings for the last 256. No fallback. */
-enum { GG_LLAMA_NORM=128000, GG_LLAMA_VOCAB=128256, GG_MAX_PIECE=1024, GG_HASH_PROBES=512 };
+/* GGUF byte BPE stores regular entries in the GPT-2 byte alphabet. The
+   accepted vocabulary layouts differ in where they store control entries. */
+enum { GG_LLAMA_NORM=128000, GG_LLAMA_VOCAB=128256, GG_LFM2_VOCAB=65536,
+       GG_LFM3_NORM=124893, GG_LFM3_VOCAB=128000,
+       GG_MAX_PIECE=1024, GG_HASH_PROBES=512 };
 static int gg_tok_string(const uint8_t **p, const uint8_t *end, const uint8_t **s, size_t *n) {
     if ((size_t)(end-*p)<8) return -1;
     uint64_t l=0;
@@ -504,12 +505,57 @@ static int gg_tok_exact(const Tokenizer *t, const uint8_t *s, size_t n) {
     }
     return -1;
 }
-int tok_load_gguf_bpe(Tokenizer *t, int qwen3, uint8_t **text, uint64_t *owned,
+static int gg_tok_equal(const uint8_t *s, size_t n, const char *name) {
+    return n==strlen(name) && !memcmp(s,name,n);
+}
+static int gg_tok_pad(const uint8_t *s, size_t n, int id) {
+    char pad[16];
+    int k=snprintf(pad,sizeof pad,"[PAD%d]",id);
+    return k>0 && (size_t)k==n && !memcmp(s,pad,n);
+}
+static int gg_tok_control(const Tokenizer *t, const uint8_t *s, size_t n, int base, int id) {
+    if (n<5 || n>128 || s[0]!='<' || s[1]!='|' || s[n-2]!='|' || s[n-1]!='>') return 0;
+    for (size_t k=2;k+2<n;++k)
+        if (s[k]<0x21 || s[k]>0x7e || s[k]=='|' || s[k]=='<' || s[k]=='>') return 0;
+    for (int k=base;k<id;++k)
+        if (t->is_special[k] && t->tok_len[k]==n && !memcmp(t->tok[k],s,n)) return 0;
+    return 1;
+}
+static int gg_tok_lfm3_extra(const uint8_t *s, size_t n, uint32_t type, int id) {
+    static const char *const prefix[]={
+        "<|pad|>","<|startoftext|>","<|endoftext|>","<|fim_pre|>","<|fim_mid|>","<|fim_suf|>",
+        "<|im_start|>","<|im_end|>","<think>","</think>","<|tool_list_start|>","<|tool_list_end|>",
+        "<|tool_call_start|>","<|tool_call_end|>","<image>"
+    };
+    static const char *const suffix[]={
+        "<|img_thumbnail|>","<|vision_start|>","<|vision_end|>","<|image_split|>",
+        "<|audio_start|>","<|text_start|>","<|text_end|>","<|mixed_start|>","<|mixed_end|>",
+        "<tools>","</tools>","<tool_call>","</tool_call>","<function=","</function>",
+        "<parameter=","</parameter>","<tool_response>","</tool_response>",
+        "<additional_tools>","</additional_tools>","<|video|>","<|image|>","<|audio|>","<|audio_out|>"
+    };
+    if (id<124908)
+        return type==((id==124901 || id==124902)?4u:3u) && gg_tok_equal(s,n,prefix[id-GG_LFM3_NORM]);
+    if (id<125008) {
+        char tile[32];
+        int tile_id=id-124908;
+        int len=snprintf(tile,sizeof tile,"<|img_row_%d_col_%d|>",1+tile_id/10,1+tile_id%10);
+        return type==3 && len>0 && (size_t)len==n && !memcmp(tile,s,n);
+    }
+    if (id<125033)
+        return type==((id>=125017 && id<=125028)?4u:3u) && gg_tok_equal(s,n,suffix[id-125008]);
+    return type==5 && gg_tok_pad(s,n,id);
+}
+int tok_load_gguf_bpe(Tokenizer *t, TokGgufBpeKind kind, uint8_t **text, uint64_t *owned,
                          const uint8_t *pieces, size_t piece_bytes,
                          const uint8_t *types, size_t type_bytes,
                          const uint8_t *pairs, size_t pair_bytes, uint32_t nm) {
-    int vocab=qwen3?151936:GG_LLAMA_VOCAB,base=qwen3?151643:GG_LLAMA_NORM;
     memset(t,0,sizeof *t);*text=NULL;*owned=0;
+    int qwen3=kind==TOK_GGUF_BPE_QWEN3, lfm2=kind==TOK_GGUF_BPE_LFM2;
+    int lfm3=kind==TOK_GGUF_BPE_LFM3;
+    if (!qwen3 && !lfm2 && !lfm3 && kind!=TOK_GGUF_BPE_LLAMA3) return -1;
+    int vocab=qwen3?151936:lfm2?GG_LFM2_VOCAB:lfm3?GG_LFM3_VOCAB:GG_LLAMA_VOCAB;
+    int base=qwen3?151643:lfm2?0:lfm3?GG_LFM3_NORM:GG_LLAMA_NORM;
     if (!nm || nm>524287 || !pieces || !types || !pairs || piece_bytes>(16u<<20) ||
         type_bytes!=vocab*4u || pair_bytes>(32u<<20)) return -1;
     uint32_t vh=1,mh=1;
@@ -545,8 +591,14 @@ int tok_load_gguf_bpe(Tokenizer *t, int qwen3, uint8_t **text, uint64_t *owned,
         uint32_t type=rd32(&ty);
         size_t len;
         const uint8_t *b;
-        if (i<base) {
-            if (type!=1) goto fail;
+        if (i<base || (lfm2 && (type==1 || type==4))) {
+            if (type!=1) {
+                /* The LFM2 tokenizer treats these visible pieces as literal
+                   input matches before byte BPE. They also occur in merges. */
+                if (!lfm2 || t->n_user_defined>=2 ||
+                    (!gg_tok_equal(s,n,"Mathias") && !gg_tok_equal(s,n,"python"))) goto fail;
+                t->user_defined[t->n_user_defined++]=i;
+            }
             int k=gg_tok_decode(s,n,inv,bytes);
             if (k<0) goto fail;
             len=(size_t)k;b=bytes;
@@ -570,21 +622,20 @@ int tok_load_gguf_bpe(Tokenizer *t, int qwen3, uint8_t **text, uint64_t *owned,
             };
             int j=i-base;
             if ((unsigned)j<sizeof extras/sizeof *extras) {
-                if (type!=((j==14||j==15||j>=22)?4u:3u) ||
-                    strlen(extras[j])!=n || memcmp(s,extras[j],n)) goto fail;
+                if (type!=((j==14||j==15||j>=22)?4u:3u) || !gg_tok_equal(s,n,extras[j])) goto fail;
             } else {
-                char pad[16];
-                int k=snprintf(pad,sizeof pad,"[PAD%d]",i);
-                if (type!=5 || k<0 || (size_t)k!=n || memcmp(s,pad,n)) goto fail;
+                if (type!=5 || !gg_tok_pad(s,n,i)) goto fail;
             }
             len=n;b=s;t->is_special[i]=1;
+        } else if (lfm3) {
+            if (!gg_tok_lfm3_extra(s,n,type,i)) goto fail;
+            /* Only the template may insert these added pieces. Keep their
+               literal bytes for output and exclude them from plain-text BPE. */
+            len=n;b=s;t->is_special[i]=1;
         } else {
-            if ((type!=3 && type!=4) || n<5 || n>128 || s[0]!='<' || s[1]!='|' ||
-                s[n-2]!='|' || s[n-1]!='>') goto fail;
-            for (size_t k=2;k+2<n;++k)
-                if (s[k]<0x21 || s[k]>0x7e || s[k]=='|' || s[k]=='<' || s[k]=='>') goto fail;
-            for (int k=base;k<i;++k)
-                if (t->tok_len[k]==n && !memcmp(t->tok[k],s,n)) goto fail;
+            if (lfm2 && type==5) {
+                if (!gg_tok_pad(s,n,i)) goto fail;
+            } else if ((type!=3 && (lfm2 || type!=4)) || !gg_tok_control(t,s,n,base,i)) goto fail;
             len=n;b=s;t->is_special[i]=1;
         }
         if (len>piece_bytes-used) goto fail;
@@ -592,6 +643,17 @@ int tok_load_gguf_bpe(Tokenizer *t, int qwen3, uint8_t **text, uint64_t *owned,
         memcpy(*text+used,b,len);used+=len;
     }
     if (p!=end) goto fail;
+    if (lfm2) {
+        static const struct { int id; const char *name; } required[]={
+            {0,"<|pad|>"},{1,"<|startoftext|>"},{2,"<|endoftext|>"},
+            {6,"<|im_start|>"},{7,"<|im_end|>"}
+        };
+        if (t->n_user_defined!=2) goto fail;
+        for (size_t j=0;j<sizeof required/sizeof *required;++j) {
+            int id=required[j].id;
+            if (!t->is_special[id] || !gg_tok_equal(t->tok[id],t->tok_len[id],required[j].name)) goto fail;
+        }
+    }
     for (int b=0;b<256;++b) {
         uint8_t c=(uint8_t)b;
         if ((t->byte_tok[b]=gg_tok_exact(t,&c,1))<0) goto fail;
@@ -767,17 +829,11 @@ static int bpe_piece(const Tokenizer *t, const uint8_t *s, int n, int *out, int 
     return m;
 }
 
-int tok_encode(const Tokenizer *t, const char *text, size_t len, int *out, int cap) {
-    if (t->spm) return tok_encode_spm(t, text, len, out, cap, t->spm_prefix);
-    size_t nlen = 0;
-    char *norm = t->nfc ? nfc((const uint8_t *)text, len, &nlen) : NULL;
-    if (nlen == SIZE_MAX) return -1;
-    const uint8_t *s = norm ? (const uint8_t *)norm : (const uint8_t *)text;
-    if (norm) len = nlen;
+static int encode_bpe_text(const Tokenizer *t, const uint8_t *s, size_t len, int *out, int cap) {
     size_t i = 0;
     int count = 0;
-    g_marks = !(t->digits3 || t->llama3 || t->gg_qwen3);
-    g_ngroup = t->llama3 ? 3 : 1;
+    int marks = !(t->digits3 || t->llama3 || t->gg_qwen3);
+    int ngroup = t->llama3 ? 3 : 1;
     while (i < len) {
         size_t seg = len;   /* MiniCPM5: numbers are cut out first (groups of up to 3 digits) and the */
         int dg = t->digits1 ? 1 : t->digits3 ? 3 : 0;   /* rules below then run on the text between them as if it ended there    */
@@ -789,18 +845,61 @@ int tok_encode(const Tokenizer *t, const char *text, size_t len, int *out, int c
                 size_t e = i;
                 for (int d = 0; d < dg && e < len; d++) { if (!is_N(utf8_at(s, len, e, &l))) break; e += (size_t)l; }
                 int k = bpe_piece(t, s + i, (int)(e - i), out + count, cap - count);
-                if (k < 0) { free(norm); return -1; }
+                if (k < 0) return -1;
                 count += k; i = e;
                 continue;
             }
         }
         while (i < seg) {
-            size_t e = t->gpt4o ? next_piece_g4(s, seg, i) : t->gpt2 ? next_piece_gpt2(s, seg, i) : next_piece(s, seg, i);
+            size_t e = t->gpt4o ? next_piece_g4(s, seg, i) : t->gpt2 ? next_piece_gpt2(s, seg, i) :
+                next_piece(s, seg, i, marks, ngroup);
+            if (e - i > INT_MAX) return -1;
             int k = bpe_piece(t, s + i, (int)(e - i), out + count, cap - count);
-            if (k < 0) { free(norm); return -1; }
+            if (k < 0) return -1;
             count += k;
             i = e;
         }
+    }
+    return count;
+}
+
+/* Split out visible user-defined pieces even in a larger word, as llama.cpp
+   does for BPE with control-token parsing disabled. The two accepted LFM2
+   literals cannot overlap. */
+static int next_user_defined(const Tokenizer *t, const uint8_t *s, size_t len, size_t *at) {
+    for (size_t i = 0; i < len; ++i) {
+        for (int j = 0; j < t->n_user_defined; ++j) {
+            int id = t->user_defined[j];
+            size_t n = t->tok_len[id];
+            if (n <= len - i && !memcmp(s + i, t->tok[id], n)) {
+                *at = i;
+                return id;
+            }
+        }
+    }
+    *at = len;
+    return -1;
+}
+
+int tok_encode(const Tokenizer *t, const char *text, size_t len, int *out, int cap) {
+    if (t->spm) return tok_encode_spm(t, text, len, out, cap, t->spm_prefix);
+    size_t nlen = 0;
+    char *norm = t->nfc ? nfc((const uint8_t *)text, len, &nlen) : NULL;
+    if (nlen == SIZE_MAX) return -1;
+    const uint8_t *s = norm ? (const uint8_t *)norm : (const uint8_t *)text;
+    if (norm) len = nlen;
+    int count = 0;
+    for (size_t i = 0; i < len;) {
+        size_t plain = len - i;
+        int id = t->n_user_defined ? next_user_defined(t, s + i, plain, &plain) : -1;
+        int written = encode_bpe_text(t, s + i, plain, out + count, cap - count);
+        if (written < 0) { count = -1; break; }
+        count += written;
+        i += plain;
+        if (id < 0) break;
+        if (count >= cap) { count = -1; break; }
+        out[count++] = id;
+        i += t->tok_len[id];
     }
     free(norm);
     return count;

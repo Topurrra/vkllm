@@ -1,0 +1,76 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+#include "mm_gguf.glsl"
+
+// FP32 Q6_K decode with even block count, 32-lane subgroups and two rows
+// per subgroup. Each lane handles both nibbles in one contiguous low word.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 w, sc, x, y, idx, m;
+    int type, rows, cols, T, xs, ys, xdiv, quant;
+} p;
+
+uint load_word(U32 w, uint word, bool shifted) {
+    uint lo = w.v[word];
+    return shifted ? (lo >> 16u) | (w.v[word + 1u] << 16u) : lo;
+}
+
+float q6_dot(U32 w, uint block, uint lane, vec4 x_lo, vec4 x_hi, bool shifted) {
+    uint group = (lane >> 3u) & 1u;
+    uint half_index = lane >> 4u;
+    uint within = lane & 7u;
+    uint low = load_word(w, block + lane, shifted);
+    uint high = load_word(w, block + 32u + half_index * 8u + within, shifted);
+    uint scale_addr = block + 48u + half_index * 2u;
+    uint scale_byte = group * 2u + (within >> 2u) + (shifted ? 2u : 0u);
+    uint scales_lo = w.v[scale_addr + (scale_byte >> 2u)];
+    uint scales_hi = w.v[scale_addr + (scale_byte >> 2u) + 1u];
+    int scale_shift = int((scale_byte & 3u) * 8u);
+    int scale_lo = bitfieldExtract(int(scales_lo), scale_shift, 8);
+    int scale_hi = bitfieldExtract(int(scales_hi), scale_shift, 8);
+    // The last half is in the low (even block) or high (odd block)
+    // half of its containing word. Avoid reading past the packed row.
+    vec2 d_pair = unpackHalf2x16(w.v[block + 52u]);
+    float d = shifted ? d_pair.y : d_pair.x;
+    vec4 q_lo = k_codes(low, 0u, 15u) + 16.0 * k_codes(high, group * 2u, 3u) - 32.0;
+    vec4 q_hi = k_codes(low, 4u, 15u) + 16.0 * k_codes(high, group * 2u + 4u, 3u) - 32.0;
+    return dot(q_lo * (d * float(scale_lo)), x_lo)
+         + dot(q_hi * (d * float(scale_hi)), x_hi);
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint row = gl_WorkGroupID.x * 8u + gl_SubgroupID * 2u;
+    uint rows = uint(p.rows);
+    vec2 sum = vec2(0.0);
+    if (row < rows) {
+        U32 w = U32(p.w);
+        V4 x = V4(p.x);
+        uint pairs = uint(p.cols) / 512u;
+        uint stride = pairs * 105u;
+        uint block = row * stride;
+        uint a = (lane >> 4u) * 32u + (lane & 15u);
+        uint b = a + 16u;
+        bool second = row + 1u < rows;
+        for (uint i = 0u; i < pairs; ++i) {
+            uint j = i * 128u;
+            vec4 x_lo = x.v[j + a];
+            vec4 x_hi = x.v[j + b];
+            sum.x += q6_dot(w, block, lane, x_lo, x_hi, false);
+            if (second) sum.y += q6_dot(w, block + stride, lane, x_lo, x_hi, false);
+            x_lo = x.v[j + 64u + a];
+            x_hi = x.v[j + 64u + b];
+            sum.x += q6_dot(w, block + 52u, lane, x_lo, x_hi, true);
+            if (second) sum.y += q6_dot(w, block + stride + 52u, lane, x_lo, x_hi, true);
+            block += 105u;
+        }
+    }
+    sum = subgroupAdd(sum);
+    if (lane == 0u && row < rows) {
+        F32(p.y).v[row] = sum.x;
+        if (row + 1u < rows) F32(p.y).v[row + 1u] = sum.y;
+    }
+}

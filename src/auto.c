@@ -887,7 +887,7 @@ static void plan_checked(const Hardware *h,const ModelMeta *meta,const char *dra
     if ((gate && gate->conflict) || (required & ~allowed) || !isfinite(in->ram_budget) || in->ram_budget<0) {
         plan_fail(p,"no Auto plan: conflicting GPU intent or invalid host cap"); return;
     }
-    if (gg) {
+    if (gg && !gg->lfm2) {
         if (required || (auto_fixed(in->layers.origin) && in->layers.value!=0) ||
             (auto_fixed(in->prefill.origin) && in->prefill.value!=0) ||
             (auto_fixed(in->draft_gpu_origin) && initial.o.draft_gpu_layers) ||
@@ -1021,7 +1021,10 @@ static void plan_checked(const Hardware *h,const ModelMeta *meta,const char *dra
               fit_name(c_best.fit),gib(m->host_peak));
     note(p,"Mapped target %.2f GiB, planned file-cache residence %.2f GiB (not extra private memory); repack %.2f, vocabulary index %.2f, KV %.2f, recurrent %.2f, undo %.2f GiB.",
          gib(m->mapped),gib(m->cache),gib(m->repack),gib(m->head_index),gib(m->kv),gib(m->recurrent),gib(m->undo));
-    if (gg)
+    if (gg && gg->lfm2)
+        note(p,gg->lfm3 ? "Direct LFM3 GGUF: short convolution, gated local/global attention, no draft." :
+             "Direct LFM2 GGUF: hybrid short convolution and attention, mapped K blocks, no draft.");
+    else if (gg)
         note(p,"Direct GGUF raw CPU: converted %.3f GiB, metadata/tokenizer %.3f, parser workspace %.3f (separate peak), row staging 0. Mapped source charged once at overlap with CPU repack.",
              gib(m->converted_weights),gib(m->format_metadata),gib(m->format_parse_workspace));
     note(p,"Retained scratch %.2f GiB, snapshots %.2f, peak workspace %.2f, draft %.2f (mapped %.2f); CPU batch workspace %d rows; repack kernel %s.",

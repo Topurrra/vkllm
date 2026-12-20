@@ -1,20 +1,51 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-// DeltaNet short causal convolution + SiLU, one invocation per channel, rows in order.
-// The last inputs are kept in a ring indexed by position (so undone tokens never clobber them).
+// Causal depthwise convolution with a position-indexed input ring.
+// DeltaNet applies SiLU in place. The gated form convolves B*x then multiplies by C from [B,C,x].
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uvec2 qkv, ring, w;
     int CD, K, NS, T, slot0;
     uvec2 dyn;   // replayed decode step: slot0 is read from here (0 = use slot0)
+    uvec2 out_rows;   // nonzero for projected gates
+    int retain_only;
 } p;
 // (the load always goes to a valid address: a compiler may do it before the test)
 int slot0() { bool d = p.dyn != uvec2(0); int v = I32(d ? p.dyn : p.qkv).v[0]; return d ? v : p.slot0; }
+float gated_input(F32 Q, int t, int ch) {
+    int base = t * (3 * p.CD) + ch;
+    return Q.v[base] * Q.v[base + 2 * p.CD];
+}
+void gated_conv(F32 Q, F32 R, F32 W, int ch) {
+    int t = int(gl_WorkGroupID.y), first = slot0();
+    if (p.retain_only != 0) {
+        // Each surviving input maps to a different ring slot.
+        t += max(0, p.T - p.NS);
+        R.v[((first + t) % p.NS) * p.CD + ch] = gated_input(Q, t, ch);
+        return;
+    }
+    float x = gated_input(Q, t, ch);
+    float y = W.v[ch * p.K + p.K - 1] * x;
+    for (int j = 0; j < p.K - 1; j++) {
+        int prev = t - (p.K - 1) + j, pos = first + prev;
+        if (pos >= 0) {
+            float v = prev >= 0 ? gated_input(Q, prev, ch) : R.v[(pos % p.NS) * p.CD + ch];
+            y += W.v[ch * p.K + j] * v;
+        }
+    }
+    F32(p.out_rows).v[t * p.CD + ch] = Q.v[t * (3 * p.CD) + p.CD + ch] * y;
+    // Single-row decode reads only earlier slots and writes only the current slot.
+    if (p.T == 1) R.v[(first % p.NS) * p.CD + ch] = x;
+}
 void main() {
     int ch = int(gl_GlobalInvocationID.x);
     if (ch >= p.CD) return;
     F32 Q = F32(p.qkv), R = F32(p.ring), W = F32(p.w);
+    if (p.out_rows != uvec2(0)) {
+        gated_conv(Q, R, W, ch);
+        return;
+    }
     for (int t = 0; t < p.T; t++) {
         int pos = slot0() + t;
         float x = Q.v[t * p.CD + ch], y = W.v[ch * p.K + p.K - 1] * x;

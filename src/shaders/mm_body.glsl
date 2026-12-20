@@ -72,6 +72,10 @@ void main() {
 #define ADDACC(r, k, v) acc[r][k] += (v)
 #include "mm_asym.glsl"
 #undef ADDACC
+    } else if (go && (p.type == 50 || p.type == 51)) {
+#define ADDACC(r, k, v) acc[r][k] += (v)
+#include "mm_gguf_body.glsl"
+#undef ADDACC
     } else if (go) {
         UV4 W = UV4(p.w); U32 S = U32(p.sc);
         for (int b = lane + 32 * g0; b < int(nb); b += 32 * gs) {   // one 32-weight block = 16 bytes per lane

@@ -71,7 +71,7 @@ The [direct loader](FULL_GUIDE.md#wave-14-direct-gguf-and-architecture-assessmen
 .\vkllm.exe -m .\models\Qwen3-0.6B-Q4_K_M.gguf --raw --gpu 0 --mtp off --fast-scores off --temp 0 -c 4096 -n 64 -p "The capital of France is"
 ```
 
-The direct reader does not execute chat templates. Hybrid Qwen3.5, Qwen4, Qwen3 MoE, split execution, vision and GPU GGUF are outside this contract. Their native checkpoints follow their existing paths where supported.
+The direct reader never executes embedded chat templates. [Dense LFM2](LFM2.md) has its own built-in chat formatting and CPU and Vulkan routes. Llama-3 and Qwen3 GGUF remain raw CPU only. Hybrid Qwen3.5, Qwen4, Qwen3 MoE, split execution and vision remain outside this GGUF contract.
 
 ```powershell
 python tools/gguf_inspect.py .\models\example-00001-of-00002.gguf

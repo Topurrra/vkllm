@@ -212,6 +212,8 @@ int    model_is_dense_pilot(const Model *m);   /* accepted mapped native v3 targ
    checked open on another model. expected is borrowed until both loads return. */
 struct GpuCatalogDevice;
 typedef struct { const struct GpuCatalogDevice *expected; int failed, explicit_device; } ModelGpuAdmission;
+Model *model_load_gguf_admitted(struct ModelMeta *meta,const ModelOptions *opt,
+                                ModelGpuAdmission *gate,int require_target);
 Model *model_load_admitted(const char *path, const ModelOptions *opt, ModelGpuAdmission *gate,
                            int require_target, int require_draft);
 void   model_free(Model *m);

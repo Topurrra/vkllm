@@ -1,0 +1,45 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+#include "mm_gguf.glsl"
+
+// A subgroup decodes one packed row once for eight prompt positions.
+// Fixed accumulators avoid dynamic register indexing and shared reductions.
+layout(local_size_x=128) in;
+layout(push_constant) uniform P {
+    uvec2 w, sc, x, y, idx, m;
+    int type, rows, cols, T, xs, ys, xdiv, pad;
+} p;
+void main() {
+    uint row=gl_WorkGroupID.x*4u+gl_SubgroupID, lane=gl_SubgroupInvocationID;
+    if (row>=uint(p.rows)) return;
+    uint t0=gl_WorkGroupID.y*8u;
+    uint nt=min(8u,uint(p.T)-t0);
+    bool q4=p.type==50;
+    uint bytes=q4?144u:210u, blocks=uint(p.cols)/256u;
+    U32 w=U32(p.w);
+    V4 x=V4(p.x);
+    vec4 a=vec4(0), b=vec4(0);
+    for (uint j=0u;j<blocks;++j) {
+        uint off=(row*blocks+j)*bytes;
+        vec4 lo=k_weights(w,off,lane*4u,q4);
+        vec4 hi=k_weights(w,off,lane*4u+128u,q4);
+        uint ix=t0*uint(p.xs)/4u+j*64u+lane;
+        for (uint k=0u;k<8u;++k) {
+            if (k<nt) {
+                float v=dot(lo,x.v[ix])+dot(hi,x.v[ix+32u]);
+                if (k<4u) a[k]+=v;
+                else b[k-4u]+=v;
+            }
+            ix+=uint(p.xs)/4u;
+        }
+    }
+    a=subgroupAdd(a);
+    b=subgroupAdd(b);
+    if (lane==0u) {
+        for (uint k=0u;k<nt;++k)
+            F32(p.y).v[(t0+k)*uint(p.ys)+row]=k<4u?a[k]:b[k-4u];
+    }
+}

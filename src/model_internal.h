@@ -15,6 +15,8 @@ typedef struct Ink Ink;
 
 typedef struct {
     int full, has_idx, moe;
+    QMat short_in, short_out;
+    const float *short_conv; /* causal depthwise taps [hidden, kernel] */
     int window;                               /* sliding-window attention: only the last `window` positions are visible (0 = all) */
     HyperConn attn_hc, mlp_hc;                /* hyper-connections (Qwen4) */
     const float *in_norm, *post_norm;         /* plain pre-norms (Qwen3.5) */
@@ -22,7 +24,7 @@ typedef struct {
     QMat qkv, z, b, a, out;
     const float *conv_w, *A_log, *dt_bias, *gnorm;
     /* attention */
-    QMat q, k, v, o, idx_qk;
+    QMat q, k, v, o, idx_qk, attn_gate;
     const float *q_norm, *k_norm, *idx_qn, *idx_kn;
     const float *router_bias;   /* MiniCPM5: added to the expert scores when choosing (not when weighting) */
     const float *q_b, *k_b, *v_b, *o_b;          /* Llama / Qwen2 style attention biases (NULL = none); q_b has one value per q_proj output row */
@@ -144,6 +146,8 @@ struct Model {
     int c[C_COUNT];
     struct MoeTrace *moe_trace;
     int moe_stages, moe_hc;
+    int lfm2, lfm3; /* lfm2 denotes the shared Liquid graph, lfm3 its gated variant */
+    int cli_chain;
     float *hc_work;             /* optional per-worker full-activation tile */
     int hc_measured;
     uint64_t hc_projections;

@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-// Per-head RMSNorm (1 + w; skipped when w is absent) + multimodal RoPE of one row (workgroup = group g, row t).
+// Per-head RMSNorm (1 + w or direct gamma; skipped when w is absent) + split-half RoPE (workgroup = head g, row t).
 // mode 0: write floats to y;  mode 1: write to the cache row of the row's position (key: y, and also the value head v -> vc),
 // as f16 (kvt 0), q8 (kvt 1) or q4 (kvt 2) rows, see kv_row_bytes in kernels.h;  mode 2: just copy x to y (indexer raw key ring).
 layout(local_size_x = 64) in;
@@ -11,6 +11,7 @@ layout(push_constant) uniform P {
     float eps;
     int kvt, rowb;
     int vn;     // mode 1: normalise the value head (RMS, no weight; Gemma 4)
+    int direct_gamma;
     uvec2 dyn;   // replayed decode step: slot0 is read from here (0 = use slot0)
 } p;
 // (the load always goes to a valid address: a compiler may do it before the test)
@@ -36,7 +37,10 @@ void main() {
         barrier();
         for (int s = 32; s > 0; s >>= 1) { if (tid < s) red[tid] += red[tid + s]; barrier(); }
         float inv = inversesqrt(red[0] / float(n) + p.eps);
-        for (int i = tid; i < n; i += 64) buf[i] = buf[i] * inv * (1.0 + F32(p.w).v[i]);
+        for (int i = tid; i < n; i += 64) {
+            float w = F32(p.w).v[i];
+            buf[i] = buf[i] * inv * (p.direct_gamma != 0 ? w : 1.0 + w);
+        }
     }
     barrier();
     I32 RP = I32(p.rp);

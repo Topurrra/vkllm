@@ -256,6 +256,7 @@ For Qwen4-35B-A3B there is a ready one (`qwen4-35b-a3b-cvec-nht.gguf` from `ales
 | `--doctor`, `--recommend [--use-case chat\|coding\|long] [--context N] FILE...` | Standalone first arguments for offline CPU diagnostics and memory ranking. No INI or device discovery. |
 | `--auto-draft auto\|coding\|prose` | One CPU Qwen text prompt or dry run. Requires greedy decoding and reasoning off. See [Phase B](PHASE_B.md) for explicit draft and pin handling. |
 | `VKLLM_EXPERT_DEMAND_MIB`, `VKLLM_CPU_EXPERT_POLICY=reuse` | Independent opt-in CPU MoE experiments. The first caps routed page hints at 1–16 MiB per layer dispatch. The second needs a positive `VKLLM_CPU_EXPERT_MIB` budget. See [limits and counters](PHASE_B.md). |
+| `-m FILE.gguf` (dense Liquid) | Direct [LFM2 and LFM3-1.7B](LFM2.md) text with built-in chat formatting or `--raw`. Existing CPU, Vulkan, Auto and text server options apply. Use a clean config with no drafts, tools, fast scores or sparse KV. |
 | `-m FILE.gguf --raw` | Direct local CPU text for the checked single-file dense Llama-3 and Qwen3 GGUF v3 subsets (Q4_0/Q8_0 rearranged in RAM, Q4_K/Q6_K mapped in place). No template execution, server, GPU, drafts, images or pull. Auto can plan CPU memory. GGUF traffic and speed remain unknown. See the [Wave 14 guide](FULL_GUIDE.md#wave-14-direct-gguf-and-architecture-assessments). |
 | `--text-cpu -m FILE --interactive` | [Nemotron Lightning](NEMOTRON_LIGHTNING.md) only. Put `--text-cpu` first. Context covers all turns. `/reset` and `/exit` control the session. |
 | `--observe-json` | Diagnose declared structured CLI output as one whole value without enforcing a schema, changing generation, or changing the exit status. |
@@ -345,8 +346,14 @@ A step of the CPU thread pool ends when its tasks are done (it used to wait for 
 
 | variable | effect |
 |---|---|
-| `VKLLM_GPU_PHASES=1\|2\|3` | GPU time per phase / kernel. |
-| `VKLLM_GPU_TRAFFIC=1` | Cumulative queue/wait timings and recorded logical I/O bytes. See [scope](PHASE_A.md). |
+| `VKLLM_GPU_PHASES=1\|2\|3\|4` | 1 times phases with extra waits, 2 measures host submit and wait per kernel, 3 collects GPU dispatch timestamps without replay, 4 samples every 32nd eligible single-row Vulkan replay without extra submissions. Read measured forward counts and dropped buffers. |
+| `VKLLM_K_DECODE=0\|1\|portable\|q8` | Experimental [Liquid](LFM2.md) packed Q4_K/Q6_K single-row projection. Default 0. Use 1 for FP32 activations with a 32-lane subgroup reduction where available, portable for shared memory, q8 for symmetric per-four-value activation quantization for raw CLI or diagnostics only. Float paths also support CLI chat. |
+| `VKLLM_GQA_DECODE=0\|1` | Experimental FP16 Liquid grouped attention. Default 0. Two queries per 64-wide KV head, or four per 128-wide KV head with mask bit 8 and suitable subgroups. |
+| `VKLLM_GPU_FUSE=0..31` | Experimental [Liquid kernels](LFM2.md#additional-decode-kernels), default 0. Add 1 for SwiGLU, 2 for Q6_K, 4 for residual and RMSNorm including sandwich norms, 8 for grouped attention and 16 for multi-row K prefill. Bits 1 and 2 require `VKLLM_K_DECODE=1` or `portable`. Bit 8 requires `VKLLM_GQA_DECODE=1`. |
+| `VKLLM_GPU_CHAIN=0\|2\|4\|8\|16` | Maximum GPU-resident greedy steps per submission in Liquid raw or interactive CLI generation including LFM3 thinking. Default 0. Requires full offload, tied packed head, replay, GPU sampling and zero temperature and presence penalty. Profiling disables chaining. |
+| `VKLLM_GPU_TRAFFIC=1` | Cumulative queue/wait timings and recorded logical I/O bytes. Liquid CLI also prints prompt wall time and initial position. See [scope](PHASE_A.md). |
+| `VKLLM_LIQUID_ROWS=1..16` | Optional Liquid `--logits-test IDS OUTPUT` batch size for full-score export. Uses fresh output files. Set 1 for single-row decode. Unset preserves the original diagnostic. |
+| `VKLLM_LIQUID_COMPARE=FILE` | Optional FP32 reference for that export. Same model, vocabulary order, input IDs and number of rows required. Reports top-1 changes and score errors. Unset disables comparison. |
 | `VKLLM_CPU_EXPERT_MIB`, `VKLLM_CPU_EXPERT_POLICY` | Optional CPU cache budget and `popular`, `adaptive` or `guarded` admission. Unset budget disables the cache. |
 | `VKLLM_DFLASH_RING=1` | Experimental CPU-only DFlash2 sliding layer storage, ordinary text positions only. Disables disk state when active. |
 | `VKLLM_MIMALLOC_DIR` | Build-time path to optional mimalloc source. Produces a separate scoring allocator executable. |

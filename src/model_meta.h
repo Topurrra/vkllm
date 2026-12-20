@@ -45,6 +45,9 @@ typedef struct {
     uint32_t context, version, q4_tensors, q8_tensors, q4_k_tensors, q6_k_tensors;
     float rope_multiplier;
     int qwen3; /* dense Qwen3 uses split-half rotation and Q/K RMS */
+    int lfm2;  /* dense Liquid short-convolution/attention stack */
+    int lfm3;
+    float swa_theta;
 } ModelGgufInfo;
 typedef struct {
     uint64_t source_bytes, converted_offset; /* UINT64_MAX = mapped F32 or K block */

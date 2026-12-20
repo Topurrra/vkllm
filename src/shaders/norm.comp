@@ -4,6 +4,7 @@
 // RMSNorm of `groups` groups of n values per row: y = x / rms(x) * (1 + w) (or * w).
 // one_plus = 2: control vector, remove direction w: y = x - eps * (x.w) w; one_plus = 3: y = x + eps * w;
 // one_plus = 4: Gemma 4's post norm joining the residual stream: y = (y + x / rms(x) * (1 + w)) * mul.
+// one_plus = 5: post norm and residual with direct gamma: y = (y + x / rms(x) * w) * mul.
 layout(local_size_x = 64) in;
 layout(push_constant) uniform P {
     uvec2 x, y, w;
@@ -34,9 +35,10 @@ void main() {
     }
     float inv = inversesqrt(red[0] / float(p.n) + p.eps);
     bool hw = p.w != uvec2(0);
+    bool add_one = p.one_plus == 1 || p.one_plus == 4;
     for (int i = tid; i < p.n; i += 64) {
-        float wv = hw ? F32(p.w).v[g * p.wg + i] : (p.one_plus != 0 ? 0.0 : 1.0);
-        float val = X.v[xo + i] * inv * (p.one_plus != 0 ? 1.0 + wv : wv);
-        Y.v[yo + i] = p.one_plus == 4 ? (Y.v[yo + i] + val) * p.mul : val;
+        float wv = hw ? F32(p.w).v[g * p.wg + i] : (add_one ? 0.0 : 1.0);
+        float val = X.v[xo + i] * inv * (add_one ? 1.0 + wv : wv);
+        Y.v[yo + i] = p.one_plus >= 4 ? (Y.v[yo + i] + val) * p.mul : val;
     }
 }

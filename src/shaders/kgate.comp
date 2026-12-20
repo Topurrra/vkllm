@@ -1,0 +1,55 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define KDECODE_SUBGROUP32 0
+#define KDECODE_GATE
+#include "kdecode_body.glsl"
+
+// Fuse two dense Q4_K projections and SwiGLU for one FP32 activation row.
+// Use the portable K decode lane order. The four logical groups each emit
+// two rows, sharing the same input loads across both rows and matrices.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 gate, up, x, y;
+    int rows, cols;
+} p;
+shared vec4 partial[128];
+
+void main() {
+    uint local = gl_LocalInvocationIndex;
+    uint lane = local & 31u;
+    uint row = gl_WorkGroupID.x * 8u + (local >> 5u) * 2u;
+    uint rows = uint(p.rows);
+    vec4 sum = vec4(0.0);
+    if (row < rows) {
+        U32 gate = U32(p.gate), up = U32(p.up);
+        V4 x = V4(p.x);
+        uint blocks = uint(p.cols) / 256u;
+        uint stride = blocks * 144u;
+        uint block = row * stride;
+        uint aidx = (lane / 8u) * 16u + (lane & 7u);
+        bool second = row + 1u < rows;
+        for (uint i = 0u; i < blocks; ++i) {
+            Activation a = activation(x.v[i * 64u + aidx], false);
+            Activation b = activation(x.v[i * 64u + aidx + 8u], false);
+            sum.x += q4_pair(gate, block, lane, a, b);
+            sum.y += q4_pair(up, block, lane, a, b);
+            if (second) {
+                sum.z += q4_pair(gate, block + stride, lane, a, b);
+                sum.w += q4_pair(up, block + stride, lane, a, b);
+            }
+            block += 144u;
+        }
+    }
+
+    partial[local] = sum;
+    barrier();
+    for (uint k = 16u; k > 0u; k >>= 1u) {
+        if (lane < k) partial[local] += partial[local + k];
+        barrier();
+    }
+    if (lane == 0u && row < rows) {
+        vec4 reduced = partial[local];
+        F32(p.y).v[row] = silu(reduced.x) * reduced.y;
+        if (row + 1u < rows) F32(p.y).v[row + 1u] = silu(reduced.z) * reduced.w;
+    }
+}

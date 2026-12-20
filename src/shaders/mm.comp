@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
+#include "mm_gguf.glsl"
 // Y[t][r] = sum_c W[r][c] * X[t][c]. One workgroup = 8 output rows (4 groups of 32 lanes, 2 rows each) x up to
 // 8 input rows. The lanes read the quantized weights 16 bytes at a time (what keeps the memory system busy) and
 // the activations as vec4 (xs and the buffer start must be multiples of 4 floats); each activation vector read
@@ -73,6 +74,13 @@ void main() {
 #define ADDACC(r, k, v) { if ((r) == 0) acc0[k] += (v); else acc1[k] += (v); }
         uint wr[2] = uint[2](wr0, wr1);
 #include "mm_asym.glsl"
+#undef ADDACC
+#undef NR
+    } else if (go && (p.type == 50 || p.type == 51)) {
+#define NR 2
+#define ADDACC(r, k, v) { if ((r) == 0) acc0[k] += (v); else acc1[k] += (v); }
+        uint wr[2] = uint[2](wr0, wr1);
+#include "mm_gguf_body.glsl"
 #undef ADDACC
 #undef NR
     } else if (go) {

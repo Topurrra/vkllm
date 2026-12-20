@@ -8,7 +8,7 @@ typedef struct {
     uint8_t **tok;          /* bytes of each token */
     uint16_t *tok_len;
     uint8_t *is_special;
-    /* hash: token bytes -> id (regular tokens only) */
+    /* hash: token bytes -> id (regular and user-defined BPE pieces) */
     int32_t *vhash; uint32_t vhash_mask;
     /* hash: (left id, right id) -> merge rank */
     uint64_t *mkeys; int32_t *mrank; uint32_t mhash_mask;
@@ -26,14 +26,22 @@ typedef struct {
     int fb[256]; int16_t *fbv; uint8_t fbtab[256];   /* spm: <0xXX> token of every byte; for every token the byte it stands for (-1: none) */
     int unk;
     int digits1;            /* every digit is its own piece (a Digits(individual_digits) pre-tokenizer in front of the regex: SmolLM) */
+    int n_user_defined;     /* literal input matches that still decode as ordinary output */
+    int user_defined[2];    /* LFM2's user-defined BPE pieces */
 } Tokenizer;
 
 /* Load from the tokenizer section of a .vklm file (memory block). Returns 0 on success. */
 int tok_load(Tokenizer *t, const uint8_t *data, size_t size);
 void tok_free(Tokenizer *t);
-/* Checked GGUF llama-bpe or dense Qwen3 tables; caller owns *text until after tok_free.
+typedef enum {
+    TOK_GGUF_BPE_LLAMA3,
+    TOK_GGUF_BPE_QWEN3,
+    TOK_GGUF_BPE_LFM2,
+    TOK_GGUF_BPE_LFM3
+} TokGgufBpeKind;
+/* Checked GGUF Llama 3, dense Qwen3 or Liquid tables; caller owns *text until after tok_free.
    Byte extents exclude GGUF array headers. Returns requested heap bytes. */
-int tok_load_gguf_bpe(Tokenizer *t, int qwen3, uint8_t **text, uint64_t *owned,
+int tok_load_gguf_bpe(Tokenizer *t, TokGgufBpeKind kind, uint8_t **text, uint64_t *owned,
                          const uint8_t *pieces, size_t piece_bytes,
                          const uint8_t *types, size_t type_bytes,
                          const uint8_t *pairs, size_t pair_bytes, uint32_t nm);

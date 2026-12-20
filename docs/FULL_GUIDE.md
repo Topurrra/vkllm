@@ -1811,6 +1811,8 @@ Confirm `QUEST_VERIFY` actually reports verified rounds; short prefixes may simp
 
 ### Wave 14 direct GGUF and architecture assessments
 
+For [dense LFM2 and LFM3-1.7B GGUF](LFM2.md), use the separate CPU and Vulkan instructions. The raw CPU restrictions below apply to the original Llama-3 and Qwen3 routes.
+
 **Direct GGUF (5.1)** accepts a single little-endian v3 file for raw CPU text, token inspection or offline planning. Supported layouts are dense Llama-3 with the canonical 128,256-piece `llama-bpe` tokenizer and [dense Qwen3 with the 151,936-piece Qwen2 tokenizer](PHASE_B.md#w23--gguf). Llama uses adjacent-pair RoPE. Qwen3 uses split-half RoPE and Q/K normalization. Omitted output weights tie to embeddings.
 
 At least one Q4_0, Q8_0, Q4_K or Q6_K matrix is required. K blocks require widths divisible by 256 and remain mapped. F32 tensors also remain mapped. The 16 GiB arena holds rearranged Q4_0/Q8_0 matrices and F16 tensors expanded to F32. Loading checks nonfinite values. The file's advertised context does not guarantee usable context.

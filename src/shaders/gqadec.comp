@@ -1,0 +1,122 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Dense FP16-cache decode with two 64-dimensional query heads per KV head.
+// Partial states use the same per-query-head layout as attn.comp.
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    uvec2 q, kc, vc, qp, ao, fl, part;
+    int nh, nkv, hd, slot0, sparse, ratio, gb, maxg;
+    int kvt, rowb, gate;
+    float smul;
+    int nsplit, chunk, mode, window;
+    uvec2 dyn;
+} p;
+
+shared vec2 queries[64];
+shared vec2 dots[64];
+shared vec2 scores[16];
+shared vec2 probabilities[16];
+shared vec2 tile_max;
+
+void main() {
+    int lane = int(gl_LocalInvocationID.x);
+    int group = int(gl_WorkGroupID.x);
+    int kv_head = group % p.nkv;
+    int split = group / p.nkv;
+    int head = kv_head * 2;
+    bool dynamic_slot = p.dyn != uvec2(0);
+    int slot = I32(dynamic_slot ? p.dyn : p.q).v[0];
+    int pos = dynamic_slot ? slot : p.slot0;
+    int lo = p.window > 0 ? max(0, pos - p.window + 1) : 0;
+    int hi = pos;
+    if (p.mode == 1) {
+        lo += split * p.chunk;
+        hi = min(pos, lo + p.chunk - 1);
+    }
+
+    F32 Q = F32(p.q);
+    int qi = head * 64 + lane * 2;
+    queries[lane] = vec2(Q.v[qi], Q.v[qi + 1]);
+    barrier();
+
+    U32 keys = U32(p.kc), values = U32(p.vc);
+    vec2 running_max = vec2(-1e30), denominator = vec2(0.0);
+    vec2 acc0 = vec2(0.0), acc1 = vec2(0.0);
+    float scale = inversesqrt(64.0) * p.smul;
+    int key_pos = lane >> 2;
+    int key_pair = lane & 3;
+    for (int start = lo; start <= hi; start += 16) {
+        int count = min(16, hi - start + 1);
+        vec2 score = vec2(0.0);
+        if (key_pos < count) {
+            uint offset = (uint(start + key_pos) * uint(p.nkv) + uint(kv_head)) * 32u;
+            for (int pair = key_pair; pair < 32; pair += 4) {
+                vec2 key = unpackHalf2x16(keys.v[offset + uint(pair)]);
+                score += vec2(dot(key, queries[pair]), dot(key, queries[32 + pair]));
+            }
+        }
+        dots[lane] = score;
+        barrier();
+        if (lane < 16) {
+            int base = lane * 4;
+            scores[lane] = lane < count ?
+                (dots[base] + dots[base + 1] + dots[base + 2] + dots[base + 3]) * scale :
+                vec2(-1e30);
+        }
+        barrier();
+        if (lane == 0) {
+            vec2 largest = scores[0];
+            for (int i = 1; i < count; ++i) largest = max(largest, scores[i]);
+            tile_max = largest;
+        }
+        barrier();
+        vec2 next_max = max(running_max, tile_max);
+        if (lane < 16)
+            probabilities[lane] = lane < count ? exp(scores[lane] - next_max) : vec2(0.0);
+        barrier();
+        if (lane < 32) {
+            vec2 correction = exp(running_max - next_max);
+            acc0 *= correction.x;
+            acc1 *= correction.y;
+            vec2 weight_sum = vec2(0.0);
+            for (int i = 0; i < count; ++i) {
+                vec2 weight = probabilities[i];
+                uint offset = (uint(start + i) * uint(p.nkv) + uint(kv_head)) * 32u;
+                vec2 value = unpackHalf2x16(values.v[offset + uint(lane)]);
+                acc0 += weight.x * value;
+                acc1 += weight.y * value;
+                weight_sum += weight;
+            }
+            denominator = denominator * correction + weight_sum;
+        }
+        running_max = next_max;
+        barrier();
+    }
+
+    if (lane >= 32) return;
+    int pair = lane * 2;
+    if (p.mode == 1) {
+        F32 partials = F32(p.part);
+        int base0 = (head * p.nsplit + split) * 66;
+        int base1 = base0 + p.nsplit * 66;
+        partials.v[base0 + pair] = acc0.x;
+        partials.v[base0 + pair + 1] = acc0.y;
+        partials.v[base1 + pair] = acc1.x;
+        partials.v[base1 + pair + 1] = acc1.y;
+        if (lane == 0) {
+            partials.v[base0 + 64] = running_max.x;
+            partials.v[base0 + 65] = denominator.x;
+            partials.v[base1 + 64] = running_max.y;
+            partials.v[base1 + 65] = denominator.y;
+        }
+    } else {
+        F32 output_row = F32(p.ao);
+        int base = head * 64 + pair;
+        output_row.v[base] = acc0.x / denominator.x;
+        output_row.v[base + 1] = acc0.y / denominator.x;
+        output_row.v[base + 64] = acc1.x / denominator.y;
+        output_row.v[base + 65] = acc1.y / denominator.y;
+    }
+}

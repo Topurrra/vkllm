@@ -686,7 +686,7 @@ typedef struct { ImgSpan s[16]; int n; } Images;
 static int g_ink;
 /* LlamaForCausalLM models (FAMILY_LLAMA): ChatML (MiniCPM5-1B / 2B, SmolLM, ...) or Llama-3 headers (<|start_header_id|>role<|end_header_id|>\n\n ... <|eot_id|>);
    the converter stores which, see C_CHAT in model.h */
-static int g_llama3, g_chat_flags, g_chat_bos = -1, g_hdr_end = -1;
+static int g_llama3, g_lfm3, g_chat_flags, g_chat_bos = -1, g_hdr_end = -1;
 static int g_tools_json;   /* Llama 3.1+: {"name": "...", "parameters": {...}} as the whole answer; the tool list is in the first user message */
 static char *g_tools_hold;  /* ... the text that goes in front of the first user message */
 static int g_env_ipython;   /* ... and "Environment: ipython" in the system header */
@@ -2267,6 +2267,10 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         fprintf(stderr, "forward failed\n"); return GEN_FORWARD_ERROR;
     }
     double t1 = now_sec();
+    if (m->lfm2 && !g_hook && env_get("GPU_TRAFFIC") && atoi(env_get("GPU_TRAFFIC"))) {
+        fprintf(stderr,"LIQUID_PREFILL start_pos=%d tokens=%d wall_ms=%.3f gpu_layers=%d gpu_head=%d\n",
+                trusted_floor,prompt->n,1000.0*(t1-t0),m->gpu_last-m->gpu_first,!!m->head_gpu);
+    }
     if (sustain) sustain_decode_begin(sustain,t1); /* prefill jobs are drained */
     if (pf) { pf->phase = MP_DECODE; pf->decode_started = 1; }
     int n_gen = 0, stop = 0, forward_rc = 0;
@@ -2430,6 +2434,11 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         !s->fast_scores && s->temperature==0 ? getenv("VKLLM_GREEDY_TRACE") : NULL;
     int trace_scores = trace && !strcmp(trace,"scores");
     int trace_ids = trace_scores || (trace && !strcmp(trace,"ids"));
+    int queued[16], next_id=0, pending_ids=0;
+    int chain=m->cli_chain && !g_hook && !cs && (!thinking || m->lfm3) && !im->n && !prompt->has_mm &&
+        !use_df && !use_ss && !use_mtp && !use_lm && !indexed && !qv && !cost.on &&
+        !trace_scores && !pf && !sustain && s->temperature==0 && s->presence_penalty==0 &&
+        s->gpu_sample && s->gpu_replay && !s->gpu_prefill_only ? m->cli_chain : 0;
     while (n_gen < s->max_tokens) {
         if (gen_stopped()) goto cancelled;
         if (trace_ids) trace_greedy_row(n_gen,tok_id,trace_scores ? logits : NULL,V,seen,(float)s->presence_penalty);
@@ -2450,6 +2459,11 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                 if (think_loop(tok, prompt, &tgd, &td_copies)) {
                     fprintf(stderr, GRAY "[loop guard: the model repeated the same phrase %d times in a row while thinking; ending it]" RESET "\n", td_copies);
                     td = 0; tgd.n = 0;
+                    /* The loop guard replaces the current ID before it is
+                       delivered. Undo that input and all later queued inputs.
+                       The last predicted ID was never consumed. */
+                    if (next_id<pending_ids) m->pos-=pending_ids-next_id;
+                    next_id=pending_ids=0;
                     tok_id = SP.think_end;   /* the model reads the think-end marker instead of the looping word */
                     grammar_forced = 0;
                     nd = 0;                  /* the drafts pending for the looping word no longer apply */
@@ -2484,6 +2498,9 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         n_gen++;
         if (gen_stopped()) goto cancelled;   /* includes stop strings found while routing */
         if (grammar_forced) { ++cs->grammar.forced; grammar_forced = 0; }
+        /* A chained group already consumed these inputs. Each output still
+           passes the ordinary stop, cancellation and delivery checks. */
+        if (next_id<pending_ids) { tok_id=queued[next_id++]; continue; }
         if (n_gen >= s->max_tokens) {
             forward_rc = qv ? model_quest_full_one(m,qv,tok_id,NULL) : model_forward(m, &tok_id, 1, NULL, 0);
             if (forward_rc) goto forward_failed;
@@ -2690,6 +2707,23 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         }
         if ((!use_mtp && !use_df && !use_lm && !indexed) || (cost.on && (!cost.depth || !nd))) {
             int pick = !trace_scores && pick_setup(m, s, cs);
+            if (chain && pick && (!td || m->lfm3)) {
+                int count=s->max_tokens-n_gen;
+                if (count>chain) count=chain;
+                if (count>room) count=room;
+                pending_ids=gpu_chain_greedy(m,tok_id,queued,count);
+                if (pending_ids<0) { forward_rc=-1; goto forward_failed; }
+                /* Output i was predicted by input i. Commit through that
+                   input only. Later KV rows are masked by position and the
+                   bounded chain preserves the live short-convolution ring. */
+                for (int i=0;i<pending_ids;++i) {
+                    if (!is_stop(queued[i]) && queued[i]!=SP.think && queued[i]!=SP.think_end) continue;
+                    m->pos-=pending_ids-i-1;
+                    pending_ids=i+1;
+                    break;
+                }
+                if (pending_ids) { tok_id=queued[0]; next_id=1; continue; }
+            }
             if (pick) gpu_rand(m, s, 1);
             int ids[MODEL_GRAMMAR_HEAD_MAX], nids = 0, sparse = 0, reason = GH_MODEL;
             int attempt = !grammar_inactive && cs && cs->in_call && !thinking;
@@ -3140,6 +3174,79 @@ static int read_ids(const char *path, Toks *t) {
     return 0;
 }
 
+/* Bounded teacher-forced score export for Liquid. Every row uses the
+   caller's IDs, even after an argmax disagreement. Keep all-logit batches
+   within the Vulkan head's capacity and use the ordinary forward path. */
+static int liquid_scores(Model *m,const Toks *ids,int batch,const char *output,const char *reference) {
+    int v=model_vocab(m), rc=1, first=-1, changes=0, worst_row=-1, worst_id=-1;
+    double max_abs=0, squared=0, sum_abs=0;
+    FILE *ref=NULL, *out=NULL;
+    float *scores=NULL, *expected=NULL;
+    if (ids->n<1 || ids->n>model_ctx(m) || batch<1 || batch>SPEC_MAX || v<1 ||
+        (size_t)v>SIZE_MAX/sizeof(float)/(size_t)batch) goto done;
+    for (int i=0;i<ids->n;++i) if ((unsigned)ids->v[i]>=(unsigned)v) goto done;
+    size_t bytes=(size_t)v*sizeof(float);
+    scores=malloc(bytes*batch);
+    if (!scores) goto done;
+    if (reference && *reference) {
+        if (!strcmp(reference,output)) goto done;
+        ref=fopen_utf8(reference,"rb");
+        expected=malloc(bytes);
+        if (!ref || !expected) goto done;
+    }
+    /* Exclusive create protects reference files even through an alias. */
+    out=fopen_utf8(output,"wbx");
+    if (!out) { fprintf(stderr,"cannot create new score file %s\n",output); goto done; }
+    for (int pos=0;pos<ids->n;) {
+        int n=ids->n-pos<batch?ids->n-pos:batch;
+        if (model_forward(m,ids->v+pos,n,scores,FWD_ALL_LOGITS)) goto done;
+        if (m->head_gpu && gpu_head_served(m->gpu)!=1) {
+            fputs("requested Vulkan score head did not serve the batch\n",stderr);
+            goto done;
+        }
+        for (int j=0;j<n;++j) {
+            float *x=scores+(size_t)j*v;
+            if (ref && fread(expected,1,bytes,ref)!=bytes) goto done;
+            int a=0,b=0;
+            for (int k=0;k<v;++k) {
+                if (!isfinite(x[k])) goto done;
+                if (!ref) continue;
+                if (!isfinite(expected[k])) goto done;
+                double diff=fabs((double)x[k]-expected[k]);
+                if (diff>max_abs) { max_abs=diff; worst_row=pos+j; worst_id=k; }
+                sum_abs+=diff; squared+=diff*diff;
+                if (x[k]>x[a]) a=k;
+                if (expected[k]>expected[b]) b=k;
+            }
+            if (a!=b) {
+                if (first<0) {
+                    first=pos+j;
+                    fprintf(stderr,"LIQUID_FIRST row=%d reference_id=%d actual_id=%d reference_margin=%.9g actual_margin=%.9g\n",
+                            first,b,a,(double)expected[b]-expected[a],(double)x[a]-x[b]);
+                }
+                ++changes;
+            }
+            if (fwrite(x,1,bytes,out)!=bytes) goto done;
+        }
+        pos+=n;
+    }
+    if (ref && (fgetc(ref)!=EOF || ferror(ref))) goto done;
+    if (fflush(out)) goto done;
+    double count=(double)ids->n*v;
+    fprintf(stderr,"LIQUID_SCORES rows=%d vocab=%d batch=%d gpu_layers=%d gpu_head=%d compared=%d",
+            ids->n,v,batch,m->gpu_last-m->gpu_first,!!m->head_gpu,!!ref);
+    if (ref) fprintf(stderr," top1_changes=%d first=%d mae=%.9g rmse=%.9g max_abs=%.9g worst_row=%d worst_id=%d",
+                     changes,first,sum_abs/count,sqrt(squared/count),max_abs,worst_row,worst_id);
+    fputc('\n',stderr);
+    rc=0;
+done:
+    if (out && fclose(out)) rc=1;
+    if (ref) fclose(ref);
+    free(scores); free(expected);
+    if (rc) fputs("Liquid score export failed. Check input IDs, batch, reference size, finite scores and output path. Discard any partial export.\n",stderr);
+    return rc;
+}
+
 /* File position as 64 bits: on Windows ftell returns a 32-bit long and overflows past 2 GB. */
 static long long tell64(FILE *f) {
 #ifdef _WIN32
@@ -3189,14 +3296,15 @@ static int run_bench_ram(const char *model_path) {
 /* ================================================================ GPU self-check */
 /* Runs the same text through the model on the CPU and on the GPU and compares the scores.
    The prompt is processed in one batch and then token by token, like a real answer. */
-static int run_gpu_check(const Settings *s, const ModelOptions *mo0) {
+static int run_gpu_check(const Settings *s, const ModelOptions *mo0, ModelMeta *gguf) {
     static const char *text =
         "The quick brown fox jumps over the lazy dog. In 1969, Apollo 11 landed on the Moon; "
         "def add(a, b):\n    return a + b\nПривет, мир! 你好，世界。 The answer is 42.";
     float *res[2] = {NULL, NULL};
     int n = 0, V = 0, tail = 8, ngpu = 0, kvt = 0, gem = 0;
     /* VKLLM_CHECK_CACHE=file: keep the CPU pass's scores in a file, so repeated checks of GPU settings skip it */
-    const char *cache = env_get("CHECK_CACHE");
+    const char *cache = gguf ? NULL : env_get("CHECK_CACHE");
+    int ref_n=0,ref_v=0,ref_ids[256];
     for (int pass = 0; pass < 2; pass++) {
         if (pass == 0 && cache) {
             FILE *cf = fopen(cache, "rb");
@@ -3216,13 +3324,31 @@ static int run_gpu_check(const Settings *s, const ModelOptions *mo0) {
         if (pass == 0 && rex) { mo.gpu_layers = -1; mo.gpu_experts = atoi(rex); }
         mo.ctx_len = 512; mo.mtp = 0; mo.fast_scores = 0; mo.skip_inputs = 0; mo.gpu_head = 0;   /* the check compares full logits read back to the CPU */
         if (pass == 0) { mo.draft_gpu_layers = 0; mo.gpu_prefill_only = 0; }   /* pass 0 is the CPU reference */
-        Model *m = model_load(s->model, &mo);
+        Model *m;
+        if (gguf) {
+            ModelMeta *source=gguf;
+            if (!pass) {
+                char why[256]={0};
+                source=NULL;
+                if (model_meta_open_local(s->model,&source,why,sizeof why)!=MODEL_META_OK ||
+                    !model_meta_gguf_info(source) || !model_meta_gguf_info(source)->lfm2) {
+                    fprintf(stderr,"GPU check: LFM2 GGUF unavailable %s\n",why);
+                    model_meta_free(source); return 1;
+                }
+            }
+            m=model_load_gguf(source,&mo);
+        } else m=model_load(s->model,&mo);
         if (!m) { fprintf(stderr, "cannot load %s\n", s->model); return 1; }
         if (pass == 1) { ngpu = model_gpu_layers(m); kvt = model_kv_type(m); gem = model_cfg(m, C_FAMILY) == FAMILY_LLAMA && (model_cfg(m, C_G_FLAGS) & 2); }
         if (pass == 1 && !model_gpu_layers(m)) { fprintf(stderr, "\nThe GPU could not be used (see the messages above).\n"); return 1; }
         int ids[256];
         n = tok_encode(model_tokenizer(m), text, strlen(text), ids, 256);
         V = model_vocab(m);
+        if (n<=tail || n>256 || V<=0) { fputs("GPU check: invalid tokenizer output\n",stderr); return 1; }
+        if (!pass) { ref_n=n; ref_v=V; memcpy(ref_ids,ids,(size_t)n*sizeof(int)); }
+        else if (ref_n && (ref_n!=n || ref_v!=V || memcmp(ref_ids,ids,(size_t)n*sizeof(int)))) {
+            fputs("GPU check: tokenizer or vocabulary changed between loads\n",stderr); return 1;
+        }
         res[pass] = (float *)malloc(sizeof(float) * (size_t)n * V);
         int bad = model_forward(m, ids, n - tail, res[pass], FWD_ALL_LOGITS);
         for (int i = n - tail; i < n && !bad; i++) bad = model_forward(m, ids + i, 1, res[pass] + (size_t)i * V, 0);
@@ -3602,7 +3728,7 @@ static void assistant_start_(Toks *p, const Tokenizer *tok, int family, int thin
     turn_start(p, tok, "assistant");
     if (g_ink) return;   /* no thinking tokens */
     if (family == FAMILY_LLAMA && (!g_llama_think || g_think_unset)) return;   /* no <think> switch, or effort = auto: the model decides */
-    if (family == FAMILY_QWEN4) {
+    if (family == FAMILY_QWEN4 || g_lfm3) {
         tk_push(p, SP.think);
         if (!thinking_on) tk_push(p, SP.think_end);
     } else {
@@ -4124,10 +4250,15 @@ static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinkin
                 P->n=before; P->spm_started=started; g_pend_n=pending;
                 int accum_before = g_accum;
                 if (g_tools_xml) g_accum = 1;   /* MiniCPM5: the answer and its tool calls are one run of text between special tokens */
-                if (S->family == FAMILY_LLAMA) turn_start(P, tok, "assistant"); else assistant_start(P, tok, S->family, 0);   /* history: no think tags */
+                if (S->family == FAMILY_LLAMA && !g_lfm3) turn_start(P, tok, "assistant"); else assistant_start(P, tok, S->family, 0);
                 const char *a = content; size_t n = strlen(a);
                 if (g_tools_json && nc) { a = ""; n = 0; }   /* Llama 3.1+: a message with a tool call is just the call */
-                if (S->family != FAMILY_LLAMA || g_llama3 || g_kind == CHAT_KIND_MISTRAL3 || g_kind == CHAT_KIND_LLAMA2 || g_kind == CHAT_KIND_GEMMA4) {   /* the templates of Qwen, Llama-3, Mistral v0.3 and Llama 2 strip the answer; the ChatML ones of MiniCPM5-1B / SmolLM2 keep it as it is */
+                if (g_lfm3) {
+                    const char *end;
+                    while ((end=strstr(a,"</think>"))!=NULL) a=end+8;
+                    n=strlen(a);
+                }
+                if (S->family != FAMILY_LLAMA || g_llama3 || g_lfm3 || g_kind == CHAT_KIND_MISTRAL3 || g_kind == CHAT_KIND_LLAMA2 || g_kind == CHAT_KIND_GEMMA4) {
                     while (srv_ws((unsigned char)*a)) a++;
                     n = strlen(a); while (n && srv_ws((unsigned char)a[n - 1])) n--;
                 }
@@ -4506,8 +4637,8 @@ static int srv_stop(void *u) { Stream *x = (Stream *)u; return x->stopped || sin
 static void srv_effort(Srv *S, const ChatRequest *rq, int *thinking_on, char *msg, size_t n) {
     const char *e = rq->effort[0] ? rq->effort : S->effort_default;
     int off = !strcmp(e, "off") || !strcmp(e, "none") || !strcmp(e, "minimal");
-    g_think_unset = S->family == FAMILY_LLAMA && g_llama_think && !strcmp(e, "auto");   /* no <think> tag: the model decides */
-    if (!strcmp(e, "auto")) off = 1;
+    g_think_unset = !g_lfm3 && S->family == FAMILY_LLAMA && g_llama_think && !strcmp(e, "auto");
+    if (!strcmp(e, "auto")) off = !g_lfm3;
     *thinking_on = !off && !g_ink && (S->family != FAMILY_LLAMA || g_llama_think);
     if (g_kind == CHAT_KIND_GEMMA4) { g_gemma_think = !off; *thinking_on = 0; }   /* Gemma 4: <|think|> in the system turn; the answer itself starts outside the thought (it opens <|channel>thought itself) */
     snprintf(msg, n, "Reasoning effort is set to %s.", !strcmp(e, "on") || !strcmp(e, "medium") ? "high" : off ? "off" : e);
@@ -5356,8 +5487,8 @@ static int gguf_gpu_pin(const AutoGpuPins *p) {
         (p->prefill_only.pinned && p->prefill_only.value!=0) ||
         (p->draft_layers.pinned && p->draft_layers.value!=0);
 }
-static int gguf_setting_conflict(const Settings *s) {
-    return (s->gpu_head>0 && opt_is_set(find_opt("gpu_head"))) ||
+static int gguf_setting_conflict(const Settings *s,int lfm2) {
+    return (!lfm2 && s->gpu_head>0 && opt_is_set(find_opt("gpu_head"))) ||
         (s->gpu_experts!=0 && opt_is_set(find_opt("gpu_experts"))) ||
         (s->gpu_expert_cache!=0 && opt_is_set(find_opt("gpu_expert_cache"))) ||
         s->draft_model[0] || s->solospec[0] || s->kv_ssd[0] || s->kv_sparse_pages ||
@@ -5489,13 +5620,15 @@ static int resolve_auto(Settings *s, const Hardware *hw, const ModelMeta *meta,
             (s->max_tokens<4*COST_RUN+2 && !opt_is_set(find_opt("mtp")))) in.model.mtp=0;
     }
     if (model_meta_gguf_info(meta)) {
-        if (gguf_gpu_pin(pins) || gguf_setting_conflict(s) || decision_mode || run->serve || run->fast_always) {
-            memset(p,0,sizeof *p);p->error="direct GGUF needs CPU-only raw settings without other draft/attention/scoring pilots";
+        int lfm2=model_meta_gguf_info(meta)->lfm2;
+        if ((!lfm2 && (gguf_gpu_pin(pins) || run->serve)) || gguf_setting_conflict(s,lfm2) || decision_mode || run->fast_always) {
+            memset(p,0,sizeof *p);p->error="unsupported direct GGUF placement, draft or scoring options";
             if (!run->silent_plan) fprintf(stderr,"autopilot: %s\n",p->error);
             return -1;
         }
-        in.model.mtp=0;in.model.fast_scores=0;in.model.gpu_device=-1;
-        in.prefix=0;in.vision=0;in.calibration_threads=0;
+        in.model.mtp=0;in.model.fast_scores=0;
+        if (!lfm2) { in.model.gpu_device=-1; in.prefix=0; }
+        in.vision=0;in.calibration_threads=0;
     }
     int cap_ctx=decision_mode && max_state>0 && max_state<INT_MAX-3072 ? max_state+3072 : INT_MAX;
     int min_batch=decision_mode && !env_get("DECIDE_KEEP_BATCH") ? 512 : 0;
@@ -5958,10 +6091,10 @@ static void forecast_entry(ForecastReport *r,cJSON *list,const Settings *s,const
     fr_u(r,obj,"hidden",(uint64_t)fi->hidden,1);
     const ModelGgufInfo *gg=model_meta_gguf_info(m);
     if (gg) {
-        fr_s(r,obj,"format",gg->qwen3?"GGUF v3 direct CPU Qwen3 raw":"GGUF v3 direct CPU Llama raw");
+        fr_s(r,obj,"format",gg->lfm3?"GGUF v3 direct LFM3":gg->lfm2?"GGUF v3 direct LFM2":gg->qwen3?"GGUF v3 direct CPU Qwen3 raw":"GGUF v3 direct CPU Llama raw");
         fr_u(r,obj,"context_limit",gg->context,1);
         if (!r->json)
-            printf("  GGUF v3 raw CPU: mapped %" PRIu64 " B, converted %" PRIu64
+            printf("  GGUF v3 host: mapped %" PRIu64 " B, converted %" PRIu64
                    " B, metadata+tokenizer %" PRIu64 " B, parse workspace %" PRIu64
                    " B; zero separate row staging. Repack charged separately.\n",
                    fi->file_bytes,gguf_arena_bytes(gg),gg->metadata_bytes+gg->tokenizer_bytes,gg->parse_workspace);
@@ -7392,18 +7525,14 @@ int main(int argc, char **argv) {
     };
     if (forecast.enabled) return run_forecast(&s,cfg_path,&pins,&forecast,profile,pull_spec,pull_dir,raw);
     ModelMeta *gguf_plan=NULL;
+    int lfm2=0;
     /* Explicit --pull still selects its own target and uses the legacy
        native-only catalog; never import a GGUF from that path. */
     if (!pull_spec && gguf_local_target(&s,cfg_path)) {
-        if (calibrate || (auto_write && !model_cfg_file.setup) || serve || decide_file || list_gpus || gpu_check || bench_ram ||
+        if (calibrate || (auto_write && !model_cfg_file.setup) || decide_file || list_gpus || bench_ram ||
             imat_out || dense_imat_out || hidden_dump || dflash_out || mtp_out || vis_test[0] || n_images ||
-            fast_always || skip_all || tools_dump || prompt_dump || list_columns ||
-            (!model_cfg_file.setup && !auto_dry && !raw && !tokenize_file && !prompt_ids && !logits_test)) {
-            fputs("direct GGUF: use local -m FILE --raw with a prompt (or token inspection / offline Auto); no chat template, server, images, draft, pull or diagnostics that change the engine\n",stderr);
-            return 1;
-        }
-        if (gguf_gpu_pin(&pins) || gguf_setting_conflict(&s)) {
-            fputs("direct GGUF: CPU-only full attention and full head; remove explicit GPU, draft, adapter, tools, sparse/spill or competing pilot settings (use --fast-scores off if pinned)\n",stderr);
+            fast_always || skip_all || tools_dump || list_columns || tune || use_tuning) {
+            fputs("direct GGUF: unsupported training, tuning, media or diagnostic mode\n",stderr);
             return 1;
         }
         char detail[256]="";
@@ -7412,7 +7541,41 @@ int main(int argc, char **argv) {
             fprintf(stderr,"direct GGUF: %s\n",detail[0]?detail:"model changed during admission");
             model_meta_free(gguf_plan);return 1;
         }
-        s.gpu_layers=s.gpu_prefill_only=s.draft_gpu_layers=0;s.gpu_device=-1;
+        lfm2=model_meta_gguf_info(gguf_plan)->lfm2;
+        const char *kd=env_get("K_DECODE"), *ga=env_get("GQA_DECODE"), *ch=env_get("GPU_CHAIN");
+        const char *fuse=env_get("GPU_FUSE");
+        if (lfm2 && fuse && *fuse) {
+            if (strlen(fuse)>2 || strspn(fuse,"0123456789")!=strlen(fuse) || atoi(fuse)>31) {
+                fputs("Liquid: VKLLM_GPU_FUSE requires a decimal mask from 0 to 31\n",stderr);
+                model_meta_free(gguf_plan); return 1;
+            }
+            int mask=atoi(fuse);
+            if (((mask&3) && (!kd || (strcmp(kd,"1") && strcmp(kd,"portable")))) ||
+                ((mask&8) && (!ga || strcmp(ga,"1")))) {
+                fputs("Liquid: gate and Q6 paths require VKLLM_K_DECODE=1 or portable, grouped attention requires VKLLM_GQA_DECODE=1\n",stderr);
+                model_meta_free(gguf_plan); return 1;
+            }
+        }
+        if (lfm2 && ((kd && *kd && strcmp(kd,"0") && strcmp(kd,"1") && strcmp(kd,"portable") && strcmp(kd,"q8")) ||
+            (ga && *ga && strcmp(ga,"0") && strcmp(ga,"1")) ||
+            (ch && *ch && strcmp(ch,"0") && strcmp(ch,"2") && strcmp(ch,"4") && strcmp(ch,"8") && strcmp(ch,"16")))) {
+            fputs("LFM2: use K_DECODE=0/1/portable/q8, GQA_DECODE=0/1 and GPU_CHAIN=0/2/4/8/16 (VKLLM_ prefix)\n",stderr);
+            model_meta_free(gguf_plan); return 1;
+        }
+        if (lfm2 && ((kd && *kd && strcmp(kd,"0")) || (ga && *ga && strcmp(ga,"0")) || (fuse && atoi(fuse))) &&
+            (serve || (kd && !strcmp(kd,"q8") && !raw && !gpu_check && !logits_test && !prompt_ids))) {
+            fputs("Liquid experimental kernels require CLI mode. Q8 activations require raw generation or score diagnostics.\n",stderr);
+            model_meta_free(gguf_plan); return 1;
+        }
+        if ((!lfm2 && (serve || gpu_check || prompt_dump || gguf_gpu_pin(&pins) ||
+             (!model_cfg_file.setup && !auto_dry && !raw && !tokenize_file && !prompt_ids && !logits_test))) ||
+            gguf_setting_conflict(&s,lfm2) || (pins.draft_layers.pinned && pins.draft_layers.value)) {
+            fputs(lfm2 ? "Liquid GGUF: use text only, full scores, no draft, adapter, sparse KV or tools\n" :
+                  "direct GGUF: use --raw -p TEXT with CPU only and full scores\n",stderr);
+            model_meta_free(gguf_plan); return 1;
+        }
+        if (!lfm2) { s.gpu_layers=s.gpu_prefill_only=0; s.gpu_device=-1; }
+        s.draft_gpu_layers=0;
         s.mtp=s.fast_scores=s.vision=s.tool_cache=0;s.copy_ahead=0;
         if (!opt_is_set(find_opt("context")) && (unsigned)s.context>model_meta_gguf_info(gguf_plan)->context)
             s.context=(int)model_meta_gguf_info(gguf_plan)->context;
@@ -7424,7 +7587,7 @@ int main(int argc, char **argv) {
     if(calibrate){console_init();ctrlc_set_writing(1);fputs("calibration: Ctrl+C cancels; isolated GPU discovery is deadline-bounded\n",stderr);}
     if (managed) {
         int rc;
-        if (gguf_plan) {
+        if (gguf_plan && !lfm2) {
             rc=auto_forecast_host(&pins,&collection);
             snprintf(collection.diagnostic,sizeof collection.diagnostic,"validated direct GGUF: CPU only; GPU discovery skipped");
         } else if (preview_only) {
@@ -7681,10 +7844,10 @@ int main(int argc, char **argv) {
         latency_runtime.raw = raw;
     }
     double tl = now_sec();
-    if (gpu_check) return run_gpu_check(&s, &mo);
+    if (gpu_check) return run_gpu_check(&s, &mo,gguf_plan);
     if (bench_ram) return run_bench_ram(s.model[0] && file_exists(s.model) ? s.model : NULL);
     if (memory_live) pressure_sample();
-    Model *m = gguf_plan ? model_load_gguf(gguf_plan,&mo) : managed ? model_load_admitted(s.model, &mo, &admission,
+    Model *m = gguf_plan ? model_load_gguf_admitted(gguf_plan,&mo,managed && lfm2 ? &admission : NULL,require_target) : managed ? model_load_admitted(s.model, &mo, &admission,
                     require_target && (mo.gpu_layers != 0 || mo.gpu_prefill_only),
                     require_draft && mo.draft_gpu_layers != 0 && mo.draft_model && *mo.draft_model && !lm_path[0]) : model_load(s.model, &mo);
     if (tuning.key) {
@@ -7854,6 +8017,13 @@ int main(int argc, char **argv) {
     if (logits_test) { /* run the model on given ids and dump all logits (model test) */
         Toks t = {0};
         if (read_ids(logits_test, &t)) { fprintf(stderr, "cannot read %s\n", logits_test); return 1; }
+        const char *rows=env_get("LIQUID_ROWS");
+        if (m->lfm2 && rows && *rows) {
+            int batch=strlen(rows)<=2 && strspn(rows,"0123456789")==strlen(rows)?atoi(rows):0;
+            int rc=liquid_scores(m,&t,batch,logits_out,env_get("LIQUID_COMPARE"));
+            free(t.v); model_free(m);
+            return rc;
+        }
         float *lg = (float *)malloc(sizeof(float) * (size_t)t.n * model_vocab(m));
         float *mtp = mtp_out ? (float *)calloc((size_t)t.n * model_vocab(m), sizeof(float)) : NULL;
         if (mtp) model_set_mtp_dump(m, mtp);
@@ -7949,12 +8119,14 @@ int main(int argc, char **argv) {
             SP.think = SP.think_end = -1;
             if (SP.im_start < 0 || g_hdr_end < 0 || SP.im_end < 0) { fprintf(stderr, "error: tokenizer lacks the Llama-3 chat tokens\n"); return 1; }
         } else if (style == 0 && (SP.im_start < 0 || SP.im_end < 0)) { fprintf(stderr, "error: tokenizer lacks chat tokens\n"); return 1; }
+        g_lfm3=m->lfm3;
         g_llama_think = style == 0 && (g_chat_flags & CHAT_THINK) && SP.think >= 0 && SP.think_end >= 0;
         if (style == 2) { SP.im_start = SP.im_end = -1; }
-        if (model_is_gguf(m) && tok->gg_qwen3) {
+        if (model_is_gguf(m) && (tok->gg_qwen3 || m->lfm2)) {
             SP.eot=tok_special(tok,"<|endoftext|>");
             SP.im_end=tok_special(tok,"<|im_end|>");
-            SP.think=SP.think_end=g_eom=-1;
+            if (!g_lfm3) SP.think=SP.think_end=-1;
+            g_eom=-1;
         } else if (model_is_gguf(m)) {
             /* Validated canonical Llama-3 EOG ids, not ChatML fallbacks.
                The retained descriptor checked metadata EOS against this set. */
@@ -7971,6 +8143,7 @@ int main(int argc, char **argv) {
     g_tools_json = family == FAMILY_LLAMA && g_llama3 && (g_chat_flags & CHAT_TOOLS_JSON) && (g_chat_flags & CHAT_PREAMBLE);   /* Llama 3.1+'s tool format */
     g_tools_xml = family == FAMILY_LLAMA && (g_chat_flags & CHAT_TOOLS_XML) && SP.tr >= 0 && SP.tr_end >= 0;   /* MiniCPM5's tool format */
     SP.added0 = model_is_gguf(m) ? g_chat_bos : SP.im_start >= 0 ? SP.im_start : tok->n_vocab;   /* the template's words are at the end of the vocabulary */
+    if (m->lfm3) SP.added0=tok_special(tok,"<|pad|>");
     if (SP.eot >= 0 && SP.eot < SP.added0) SP.added0 = SP.eot;
     if (SP.im_end >= 0 && SP.im_end < SP.added0) SP.added0 = SP.im_end;
     if (g_ink) SP.added0 = tok->n_vocab - 60;   /* the control tokens */
@@ -8015,7 +8188,7 @@ int main(int argc, char **argv) {
     Images im = {0};
     SpecStats st = {0};
     int llama_auto = 0;
-    if (!strcmp(e, "auto") && family == FAMILY_LLAMA) {   /* the template's own default: no <think> tag unless asked (effort = on / off) */
+    if (!strcmp(e, "auto") && family == FAMILY_LLAMA && !g_lfm3) {
         llama_auto = g_llama_think; e = "off";
         if (!s.quiet && g_llama_think) fprintf(stderr, "thinking: the model's own choice (effort = on writes <think>, effort = off skips it)\n");
     }
@@ -8128,6 +8301,10 @@ int main(int argc, char **argv) {
         cli_end(); model_free(m);
         return stop < 0;
     }
+    if (m->lfm2 && !serve) {
+        const char *chain_env=env_get("GPU_CHAIN");
+        if (chain_env) m->cli_chain=atoi(chain_env);
+    }
     if (raw) {
         if (!prompt) { fprintf(stderr, "--raw needs -p or -f\n"); return 1; }
         cli_begin();
@@ -8145,6 +8322,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     int first = 1, pending_end = 0, generation_error = 0;
+    int liquid_thought = -1;
     char *line = (char *)malloc(1 << 16);
     const char *queued[16]; int n_queued = 0;
     for (int i = 0; i < n_images; i++) queued[n_queued++] = images[i];
@@ -8163,6 +8341,7 @@ int main(int argc, char **argv) {
             if (!strcmp(line, "/exit") || !strcmp(line, "/quit")) break;
             if (!strcmp(line, "/reset")) {
                 model_reset(m); first = 1; pending_end = 0; n_queued = 0;
+                liquid_thought=-1;
                 if (tools) {
                     int rc = tools_system(m, &s, tools, state_path, effort_msg);
                     if (rc) { generation_error = rc == MODEL_KV_IO_ERROR; break; }
@@ -8196,6 +8375,21 @@ int main(int argc, char **argv) {
             user = line;
         }
         cli_begin();   /* arm before tokenization, image preparation and any prompt work */
+        /* LFM3 history replaces previous reasoning with an empty pair.
+           Re-prefill only on a follow-up after a reasoning turn. The hidden
+           state after a nonempty thought cannot be reused for this prefix. */
+        if (pending_end && liquid_thought>=0 && liquid_thought<m->pos) {
+            int answer=m->pos;
+            for (int j=liquid_thought;j<m->pos;++j)
+                if (m->hist[j]==SP.think_end) answer=j+1;
+            if (answer!=liquid_thought+1 || m->hist[liquid_thought]!=SP.think_end) {
+                for (int j=0;j<liquid_thought;++j) tk_push_raw(&p,m->hist[j]);
+                tk_push_raw(&p,SP.think_end);
+                for (int j=answer;j<m->pos;++j) tk_push_raw(&p,m->hist[j]);
+                model_reset(m);
+            }
+        }
+        liquid_thought=-1;
         if (pending_end) turn_end(&p, tok);
         if (first) { chat_start(&p, tok, family, s.system, effort_msg); first = 0; }
         turn_start(&p, tok, "user");
@@ -8204,6 +8398,7 @@ int main(int argc, char **argv) {
         tk_content(&p, tok, user);
         turn_end(&p, tok);
         assistant_start(&p, tok, family, thinking_on);
+        if (g_lfm3 && thinking_on) liquid_thought=m->pos+p.n;
         if (prompt_dump) {
             FILE *f = fopen_utf8(prompt_dump, "wb");
             if (!f) { cli_end(); return 1; }
@@ -8243,7 +8438,7 @@ int main(int argc, char **argv) {
         if (gen_stopped() && stop != GEN_KV_IO_ERROR) stop = GEN_CANCELLED;
         cli_delivery_report(m, &s, csp, stop);
         cli_end();
-        pending_end = stop == SP.im_end || (g_eom >= 0 && stop == g_eom) || stop == 0;
+        pending_end = stop == SP.im_end || (m->lfm2 && stop==SP.eot) || (g_eom >= 0 && stop == g_eom) || stop == 0;
         if (stop < 0) {
             p.n = 0;
             for (int i = 0; i < im.n; i++) free(im.s[i].emb);

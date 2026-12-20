@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
+#include "mm_gguf.glsl"
 #define NR 4
 #include "mm_body.glsl"

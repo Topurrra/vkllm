@@ -629,6 +629,16 @@ static const float *get_f32(Model *m, const char *name) {
     return (const float *)q.data;
 }
 
+/* LFM3 GGUF represents half-rotary global attention with an inactive
+   trailing half of the frequency pairs. Keep the full split-half stride.
+   Accept the large divisor only as a complete suffix, never piecemeal. */
+static int gg_partial_rope(const ModelGgufInfo *gg, const float *f, uint64_t n) {
+    if (!gg->lfm3 || !n || n%2) return 0;
+    for (uint64_t j=n/2;j<n;++j)
+        if (f[j]!=1.0e30f) return 0;
+    return 1;
+}
+
 /* GGML packs each block as fp16 scale plus payload, while native rows
    collect all scales first. Q4_0 nibbles are j/j+16 exactly like WT_Q4,
    with the same biased codes and signed scale. Q8_0 bytes stay signed.
@@ -637,35 +647,53 @@ static int gg_load_weights(Model *m) {
     ModelStorage *r=rm_store(m);
     const ModelMeta *meta=r->gguf_meta;
     const ModelGgufInfo *gg=model_meta_gguf_info(meta);
-    if (!gg || gg->converted_bytes>SIZE_MAX-63) return -1;
+    if (!gg || gg->converted_bytes>SIZE_MAX-63) {
+        fputs("error: invalid GGUF conversion storage size\n",stderr);
+        return -1;
+    }
     if (gg->converted_bytes) {
         r->gguf_allocation=malloc((size_t)gguf_arena_bytes(gg));
-        if (!r->gguf_allocation) return -1;
+        if (!r->gguf_allocation) {
+            fprintf(stderr,"error: cannot allocate %zu bytes for GGUF rows\n",(size_t)gguf_arena_bytes(gg));
+            return -1;
+        }
         r->gguf_weights=(uint8_t *)(((uintptr_t)r->gguf_allocation+63u)&~(uintptr_t)63u);
     }
     rm_count(m,RM_GGUF,gguf_arena_bytes(gg)+gg->tokenizer_bytes+gg->metadata_bytes);
     for (int i=0;i<m->ndir;++i) {
         const VkllmTensor *a=&m->dir[i];
         const ModelGgufTensor *g=model_meta_gguf_tensor(meta,(uint32_t)i);
-        if (!g) return -1;
+        if (!g) {
+            fprintf(stderr,"error: missing GGUF descriptor for %s\n",a->name);
+            return -1;
+        }
         const uint8_t *src=m->mf.base+a->offset;
         const uint64_t cols=a->shape[a->ndim-1],rows=a->ndim==1?1:a->shape[0];
         if (a->type==WT_GG_Q4_K || a->type==WT_GG_Q6_K) {
             int four=a->type==WT_GG_Q4_K;
             size_t step=four?144:210;
             if (!rows || !cols || cols%256 || g->converted_offset!=UINT64_MAX ||
-                g->ggml_type!=(four?12u:14u) || g->source_bytes!=rows*(cols/256)*step) return -1;
+                g->ggml_type!=(four?12u:14u) || g->source_bytes!=rows*(cols/256)*step) {
+                fprintf(stderr,"error: invalid GGUF K-block layout in %s\n",a->name);
+                return -1;
+            }
             /* Keep the finite-value admission check even for mapped rows. */
             for (size_t off=0;off<g->source_bytes;off+=step) {
                 const uint8_t *b=src+off;
                 if (four ? ((b[1]&0x7c)==0x7c || (b[3]&0x7c)==0x7c) :
-                           (b[209]&0x7c)==0x7c) return -1;
+                           (b[209]&0x7c)==0x7c) {
+                    fprintf(stderr,"error: nonfinite GGUF scale in %s block %zu\n",a->name,off/step);
+                    return -1;
+                }
             }
             continue;
         }
         if (g->converted_offset==UINT64_MAX) {
             const float *p=(const float *)src;
-            for (uint64_t j=0;j<a->nbytes/4;++j) if (!isfinite(p[j])) return -1;
+            for (uint64_t j=0;j<a->nbytes/4;++j) if (!isfinite(p[j])) {
+                fprintf(stderr,"error: nonfinite GGUF value in %s at %zu\n",a->name,(size_t)j);
+                return -1;
+            }
             continue;
         }
         uint8_t *dst=r->gguf_weights+g->converted_offset;
@@ -677,7 +705,10 @@ static int gg_load_weights(Model *m) {
                     uint16_t raw;
                     memcpy(&raw,x+2*j,2);
                     float v=f16_to_f32(raw);
-                    if (!isfinite(v)) return -1;
+                    if (!isfinite(v)) {
+                        fprintf(stderr,"error: nonfinite GGUF value in %s row %zu column %zu\n",a->name,(size_t)row,(size_t)j);
+                        return -1;
+                    }
                     memcpy(y+4*j,&v,4);
                 }
             }
@@ -691,7 +722,10 @@ static int gg_load_weights(Model *m) {
                     const uint8_t *b=x+j*(payload+2u);
                     uint16_t raw;
                     memcpy(&raw,b,2);
-                    if ((raw&0x7c00u)==0x7c00u) return -1;
+                    if ((raw&0x7c00u)==0x7c00u) {
+                        fprintf(stderr,"error: nonfinite GGUF scale in %s row %zu block %zu\n",a->name,(size_t)row,j);
+                        return -1;
+                    }
                     memcpy(y+2*j,b,2);
                     memcpy(y+2*nb+payload*j,b+2,payload);
                 }
@@ -701,8 +735,13 @@ static int gg_load_weights(Model *m) {
     const VkllmTensor *t=find_tensor(m,"gguf.rope_factors");
     if (t) {
         const float *f=get_f32(m,"gguf.rope_factors");
-        for (uint64_t j=0;j<t->shape[0];++j)
-            if (!isfinite(f[j]) || f[j]<0.0625f || f[j]>1048576.0f) return -1;
+        uint64_t active=t->shape[0];
+        if (gg_partial_rope(gg,f,active)) active/=2;
+        for (uint64_t j=0;j<active;++j)
+            if (!isfinite(f[j]) || f[j]<0.0625f || f[j]>1048576.0f) {
+                fprintf(stderr,"error: unsupported GGUF rope_freqs.weight[%zu] = %.9g\n",(size_t)j,(double)f[j]);
+                return -1;
+            }
     }
     return 0;
 }
@@ -1612,7 +1651,7 @@ static void rope3(const Model *m, float *x, const int *p3) {
 static void rope_l(const Model *m, const Layer *L, float *x, const int *p3) {
     int half = L->rot / 2, sh = m->c[C_MROPE_H], sw = m->c[C_MROPE_W];
     const float *inv = L->inv ? L->inv : m->inv_freq;
-    if (model_is_gguf(m) && !m->tok.gg_qwen3) {
+    if (model_is_gguf(m) && !m->tok.gg_qwen3 && !m->lfm2) {
         /* Llama GGUF stores Q/K projection rows in interleaved rotary
            order. Pair adjacent channels; V and output stay untouched. */
         for (int i=0;i<half;++i) {
@@ -1938,20 +1977,23 @@ static void lin_conv_task(void *v, int task, int th) {
     LinCtx *c = (LinCtx *)v; Model *m = c->m; Layer *L = c->L;
     int K = m->c[C_CONV_K], CD = 2 * m->c[C_LIN_NK] * m->c[C_LIN_DK] + m->c[C_LIN_NV] * m->c[C_LIN_DV];
     int NS = conv_slots(m);
+    int gated = L->short_conv!=NULL;
+    if (gated) CD=m->c[C_HIDDEN];
     int c0 = task * 256, c1 = c0 + 256 < CD ? c0 + 256 : CD;
     for (int t = 0; t < c->T; t++) {
         int p = m->slot0 + t;
-        float *x = m->QKV + (size_t)t * CD;
+        float *x = m->QKV + (size_t)t * CD * (gated ? 3 : 1);
         float *keep = L->conv_ring + (size_t)(p % NS) * CD;
         for (int ch = c0; ch < c1; ch++) {
-            const float *w = L->conv_w + (size_t)ch * K;
-            float in = x[ch], y = w[K - 1] * in;
+            const float *w = (gated ? L->short_conv : L->conv_w) + (size_t)ch * K;
+            float in = gated ? x[ch]*x[2*CD+ch] : x[ch], y = w[K - 1] * in;
             for (int j = 0; j < K - 1; j++) {
                 int pp = p - (K - 1) + j;
                 if (pp >= 0) y += w[j] * L->conv_ring[(size_t)(pp % NS) * CD + ch];
             }
             keep[ch] = in;
-            x[ch] = siluf(y);
+            if (gated) m->CORE[(size_t)t*CD+ch]=x[CD+ch]*y;
+            else x[ch] = siluf(y);
         }
     }
 }
@@ -2596,6 +2638,20 @@ static int needs_packed_input(const QMat *w) {
     return w->type!=WT_F32 && w->type!=WT_GG_Q4_K && w->type!=WT_GG_Q6_K;
 }
 
+/* LFM2 projects [B,C,X], filters B*X causally, then gates by C.
+   The same absolute-position ring is used across prompt chunks and decode. */
+static void shortconv(Model *m,Layer *l,int t) {
+    int d=m->c[C_HIDDEN];
+    if (needs_packed_input(&l->short_in)) quant_rows(m->X,t,d,d,m->qa,m->qad);
+    MMJob j=job(&l->short_in,t,m->X,d,m->qa,m->qad,m->QKV,3*d);
+    mm_run(&j,1);
+    LinCtx c={m,l,t};
+    pool_run(lin_conv_task,&c,(d+255)/256);
+    if (needs_packed_input(&l->short_out)) quant_rows(m->CORE,t,d,d,m->qa,m->qad);
+    j=job(&l->short_out,t,m->CORE,d,m->qa,m->qad,m->Y,d);
+    mm_run(&j,1);
+}
+
 static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int phase) {
     int D = m->c[C_HIDDEN], nh = m->c[C_HEADS], nkv = L->nkv, hd = L->hd;
     int ih = m->c[C_IDX_HEADS], id = m->c[C_IDX_DIM], ratio = m->c[C_IDX_RATIO];
@@ -2604,7 +2660,7 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
     int own = L->kv_src < 0;   /* Gemma 4: a layer that shares the cache of an earlier one has only q and o */
     uint8_t *fork_k=qv ? qv_tail(qv,L->idx,0) : NULL;
     uint8_t *fork_v=qv ? qv_tail(qv,L->idx,1) : NULL;
-    MMJob j[4]; int nj = 0;
+    MMJob j[5]; int nj = 0;
     if (own && !L->has_idx && skip_on(m, &L->c_in, T, 0.5f * m->skip)) {   /* fused columns: q (with gate) | k | v */
         int QW = nh * hd * qm, KW = nkv * hd, O = QW + 2 * KW;
         skip_mm(m, &L->c_in, 0.5f * m->skip, m->X, D, T, m->sk_y, O);
@@ -2615,7 +2671,8 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
             memcpy(m->VP + (size_t)t * KW, r + QW + KW, sizeof(float) * KW);
         }
     } else {
-        if (needs_packed_input(&L->q) || (own && (needs_packed_input(&L->k) || needs_packed_input(&L->v))) || L->has_idx)
+        if (needs_packed_input(&L->q) || (own && (needs_packed_input(&L->k) || needs_packed_input(&L->v))) || L->has_idx ||
+            (L->attn_gate.data && needs_packed_input(&L->attn_gate)))
             quant_rows(m->X, T, D, D, m->qa, m->qad);
         j[nj++] = job(&L->q, T, m->X, D, m->qa, m->qad, m->QP, nh * hd * qm);
         if (own) {
@@ -2623,6 +2680,7 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
             if (L->v.data) j[nj++] = job(&L->v, T, m->X, D, m->qa, m->qad, m->VP, nkv * hd);
         }
         if (L->has_idx) j[nj++] = job(&L->idx_qk, T, m->X, D, m->qa, m->qad, m->IDX, IW);
+        if (L->attn_gate.data) j[nj++] = job(&L->attn_gate,T,m->X,D,m->qa,m->qad,m->Z,nh);
         mm_run_mode(j,nj,-1,phase==QVA_VERIFY);
         if (m->ss_on && m->ss && L->idx >= 0) {   /* SoloSpec: adapter deltas on the fly (draft pass, CPU layers) */
             int *sl = m->ss->slot + L->idx * 7;
@@ -2734,6 +2792,12 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
             int actual = picked>=0 ? picked : L->window && L->window<all ? L->window : all;
             coverage_add(&w->causal,(unsigned)all);
             coverage_add(&w->visible,(unsigned)actual);
+        }
+    }
+    if (L->attn_gate.data) {
+        for (size_t h=0; h<(size_t)T*nh; ++h) {
+            float gate=1.0f/(1.0f+expf(-m->Z[h]));
+            for (int d=0; d<hd; ++d) m->AO[h*hd+d]*=gate;
         }
     }
     if (skip_on(m, &L->c_out, T, m->skip)) { skip_mm(m, &L->c_out, m->skip, m->AO, nh * hd, T, m->Y, D); bias_rows(m->Y, D, L->o_b, D, T); return 0; }
@@ -3645,7 +3709,7 @@ static void post_norm_rows(Model *m, const float *w, int T) {
     int D = m->c[C_HIDDEN];
     for (int t = 0; t < T; t++) {
         float *y = m->Y + (size_t)t * D;
-        rmsnorm(m->tmp, y, w, D, m->eps, 1);
+        rmsnorm(m->tmp, y, w, D, m->eps, !m->lfm3);
         memcpy(y, m->tmp, sizeof(float) * D);
     }
 }
@@ -3697,7 +3761,8 @@ static int layer_forward_mode(Model *m, Layer *L, int T, int spill, QuestVerify 
         int rc = attention(m,L,T,spill,qv,phase);
         MP_END(MP_ATTN);
         if (rc) return rc;
-    } else { MP_BEGIN; deltanet(m, L, T); MP_END(MP_DELTA); }
+    } else if (L->short_conv) { MP_BEGIN; shortconv(m,L,T); MP_END(MP_CONV); }
+    else { MP_BEGIN; deltanet(m, L, T); MP_END(MP_DELTA); }
     if (tap) moe_stage(m,"output",T,m->c[C_HIDDEN],m->Y);
     if (L->pa_norm) post_norm_rows(m, L->pa_norm, T);
     ProjectionCoverage *trace = profile ? local_target(m,L) : NULL;
@@ -5984,8 +6049,8 @@ void model_reset(Model *m) {
     for (int l = 0; l < m->c[C_LAYERS]; l++) {
         Layer *L = &m->layers[l];
         if (L->full || L->gpu) continue;
-        memset(L->conv_ring, 0, sizeof(float) * conv_slots(m) * CD);
-        memset(L->S, 0, sizeof(float) * m->c[C_LIN_NV] * m->c[C_LIN_DK] * m->c[C_LIN_DV]);
+        memset(L->conv_ring, 0, sizeof(float) * conv_slots(m) * (L->short_conv?m->c[C_HIDDEN]:CD));
+        if (L->S) memset(L->S, 0, sizeof(float) * m->c[C_LIN_NV] * m->c[C_LIN_DK] * m->c[C_LIN_DV]);
     }
     if (m->ple.ring) memset(m->ple.ring, 0, sizeof(float) * m->ple.nslot * m->W);
     if (m->qsp > 0 || m->qssd) {   /* Task 4.6.1: the new conversation starts with empty pages */
@@ -6177,8 +6242,8 @@ static int state_io(Model *m, SIO *f, int wr, const StateHdr *h) {
                 IO(L->idx_comp, sizeof(float) * (size_t)(pos / m->c[C_IDX_RATIO] + 1) * m->c[C_IDX_DIM]);
             }
         } else {
-            IO(L->conv_ring, sizeof(float) * (size_t)conv_slots(m) * CD);
-            IO(L->S, sizeof(float) * ssz);
+            IO(L->conv_ring, sizeof(float) * (size_t)conv_slots(m) * (L->short_conv?D:CD));
+            if (ssz) IO(L->S, sizeof(float) * ssz);
         }
     }
     if (m->ple.ring) IO(m->ple.ring, sizeof(float) * (size_t)m->ple.nslot * m->W);
@@ -6654,6 +6719,7 @@ static void load_layer(Model *m, Layer *L, const char *pre, int full) {
     }
     if (full) {
         M(q, "self_attn.q_proj.weight"); M(o, "self_attn.o_proj.weight");
+        if (m->lfm3) { M(attn_gate, "self_attn.gate_proj.weight"); }
         if (m->gemma) { snprintf(n, sizeof n, "%sself_attn.k_proj.weight", pre); L->k = get_mat(m, n, 0); snprintf(n, sizeof n, "%sself_attn.v_proj.weight", pre); L->v = get_mat(m, n, 0); }   /* none in layers that share KV; no v_proj with keys = values */
         else { M(k, "self_attn.k_proj.weight"); M(v, "self_attn.v_proj.weight"); }
         FO(q_b, "self_attn.q_proj.bias"); FO(k_b, "self_attn.k_proj.bias"); FO(v_b, "self_attn.v_proj.bias"); FO(o_b, "self_attn.o_proj.bias");
@@ -6665,6 +6731,10 @@ static void load_layer(Model *m, Layer *L, const char *pre, int full) {
             M(idx_qk, "self_attn.indexer.index_qk_proj.weight");
             F(idx_qn, "self_attn.indexer.q_layernorm.weight"); F(idx_kn, "self_attn.indexer.k_layernorm.weight");
         }
+    } else if (m->lfm2) {
+        M(short_in,"shortconv.in_proj.weight");
+        M(short_out,"shortconv.out_proj.weight");
+        F(short_conv,"shortconv.conv.weight");
     } else {
         M(qkv, "linear_attn.in_proj_qkv.weight"); M(z, "linear_attn.in_proj_z.weight");
         M(b, "linear_attn.in_proj_b.weight"); M(a, "linear_attn.in_proj_a.weight");
@@ -6687,7 +6757,9 @@ static void load_layer(Model *m, Layer *L, const char *pre, int full) {
         FO(gate_b, "mlp.gate_proj.bias"); FO(up_b, "mlp.up_proj.bias"); FO(down_b, "mlp.down_proj.bias");
         L->inter = (int)L->mlp_gate.rows;
     }
-    if (m->gemma) {
+    if (m->lfm3) {
+        F(pa_norm, "post_attn_out_norm.weight"); F(pf_norm, "post_ffn_out_norm.weight");
+    } else if (m->gemma) {
         FO(pa_norm, "post_attn_out_norm.weight"); FO(pf_norm, "post_ffn_out_norm.weight");
         snprintf(n, sizeof n, "%slayer_scalar", pre);
         L->scalar = find_tensor(m, n) ? get_f32(m, n)[0] : 0.0f;
@@ -6770,12 +6842,16 @@ int model_memory_plain_draft(const ModelMeta *meta) {
 static int mem_head_type(const VkllmTensor *t) {
     return t && t->ndim==2 && !(t->shape[1]%4) &&
         (t->type==WT_F32 || t->type==WT_Q8 || t->type==WT_Q4 ||
-         t->type==WT_IQ4NL || t->type==WT_Q3 || t->type==WT_Q2A);
+         t->type==WT_IQ4NL || t->type==WT_Q3 || t->type==WT_Q2A ||
+         ((t->type==WT_GG_Q4_K || t->type==WT_GG_Q6_K) && !(t->shape[1]%256)));
 }
 static int mem_head_matrix(uint64_t *dst,const VkllmTensor *t,uint64_t rows) {
     uint64_t cols=t->shape[1], blocks=cols/QBLOCK, n=0;
     if (t->type==WT_F32) {
         MADD(n,rows,cols,4); MADD(*dst,mem_align(n,256),1,1);
+    } else if (t->type==WT_GG_Q4_K || t->type==WT_GG_Q6_K) {
+        MADD(n,rows,qmat_row_bytes(t->type,(int)cols),1);
+        MADD(*dst,mem_align(n,256),1,1);
     } else if (t->type==WT_Q3 || t->type==WT_Q2A) {
         MADD(n,rows,blocks/8,t->type==WT_Q3?96:64); MADD(*dst,mem_align(n,256),1,1);
         n=0; MADD(n,rows,4+blocks,1); MADD(*dst,mem_align(n,256),1,1);
@@ -6826,12 +6902,12 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     const int nl = c[C_LAYERS];
     if (gpu_layers < 0 || gpu_layers > nl) return -1;
     const ModelGgufInfo *gg=model_meta_gguf_info(meta);
-    if (gg && (gpu_layers || o->gpu_layers || o->gpu_prefill_only || o->draft_gpu_layers ||
-        o->gpu_device>=0 || o->batch>1024 || (unsigned)o->ctx_len>gg->context ||
+    if (gg && ((!gg->lfm2 && (gpu_layers || o->gpu_layers || o->gpu_prefill_only || o->gpu_device>=0)) ||
+        o->draft_gpu_layers || o->batch>1024 || (unsigned)o->ctx_len>gg->context ||
         o->skip_inputs || o->skip_all || o->fast_scores || o->kv_sparse_pages ||
         (o->kv_ssd && o->kv_ssd[0]) || (o->draft_model && o->draft_model[0]) ||
         (o->control_vector && o->control_vector[0]) || (o->solospec && o->solospec[0]) ||
-        prefix || !isfinite(o->ram_budget) || o->ram_budget<0)) return -1;
+        (prefix && !gg->lfm2) || !isfinite(o->ram_budget) || o->ram_budget<0)) return -1;
     const int ink = c[C_FAMILY] == FAMILY_INKLING2;
     int gemma = c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 2);
     int first_share = gemma && c[C_G_KVSHARE] > 0 ? nl - c[C_G_KVSHARE] : nl;
@@ -6883,6 +6959,7 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     MADD(W,D,HC,1);
     uint64_t nk = c[C_LIN_NK], nv = c[C_LIN_NV], dk = c[C_LIN_DK], dv = c[C_LIN_DV], VD = 0, CD = 0;
     MADD(VD,nv,dv,1); MADD(CD,nk,dk,2); MADD(CD,VD,1,1);
+    if (gg && gg->lfm2) { CD=3*D; VD=D; }
     uint64_t kvh[MAX_LAYERS], head[MAX_LAYERS], idx[MAX_LAYERS], DI = c[C_INTER];
     for (int l = 0; l < nl; ++l) {
         head[l] = c[C_HEAD_DIM]; kvh[l] = c[C_KV_HEADS];
@@ -6967,6 +7044,7 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     MADD(m->scratch,threads,65536,1);
     MADD(m->scratch,ctx+1,20,1);
     MADD(m->scratch,c[C_ROT_DIM]/2+1,4,1);
+    if (gg && gg->lfm3) MADD(m->scratch,c[C_ROT_DIM]/2+1,4,1);
     MADD(m->scratch,D,SPEC_MAX+1,4);
     if (c[C_EXPERTS] > 0 && !ink) {
         uint64_t jobs = B*K < E ? B*K : E;
@@ -6983,7 +7061,7 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     if (spec > SPEC_MAX) spec = SPEC_MAX;
     if (df) spec = SPEC_MAX; /* block depth and copy-ahead may exceed the CLI proposal depth */
     MADD(S,nv,dk,dv*4);
-    MADD(conv,((c[C_CONV_K]>1?(uint64_t)c[C_CONV_K]-1:1)+RING_EXTRA),CD,4);
+    MADD(conv,((c[C_CONV_K]>1?(uint64_t)c[C_CONV_K]-1:1)+RING_EXTRA),(gg && gg->lfm2 ? D : CD),4);
     if (ink) {
         int start = c[C_INK_LOOP_START], end = c[C_INK_LOOP_END];
         int np = o->ink_passes > 0 ? o->ink_passes : c[C_INK_PASSES];
@@ -7305,7 +7383,9 @@ static void alloc_layer_state(Model *m, Layer *L, int spec) {
             }
         }
     } else {
+        if (L->short_conv) CD=m->c[C_HIDDEN];
         L->conv_ring = (float *)rm_aligned(m,RM_CONV,sizeof(float) * (size_t)conv_slots(m) * CD);
+        if (L->short_conv) return;
         L->S = (float *)rm_aligned(m,RM_STATE,sizeof(float) * (size_t)nv * dk * dv);
         if (spec) L->S_snap = (float *)rm_aligned(m,RM_UNDO,sizeof(float) * undo_elements(m, m->spec_cap));
     }
@@ -7633,6 +7713,8 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     if (!m) { model_meta_free(gg_meta); fprintf(stderr, "error: cannot allocate model\n"); return NULL; }
     rm_store(m)->evidence_role=opt->evidence_role;
     const ModelGgufInfo *gg=model_meta_gguf_info(gg_meta);
+    m->lfm2=gg && gg->lfm2;
+    m->lfm3=gg && gg->lfm3;
     if (gg) {
         /* This is the exact mapping checked and retained by planning. Never
            reopen the path, even if an unrelated file replaced that name. */
@@ -7722,12 +7804,11 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         m->dir=model_meta_tensor(gg_meta,0);
         m->tok=*model_meta_gguf_tokenizer(gg_meta); /* borrowed from owned metadata */
         if (gg_load_weights(m)) {
-            fputs("error: GGUF row allocation failed, or tensor has invalid scale/values\n",stderr);
             free(rm_store(m)->gguf_allocation);model_meta_free(gg_meta);free(m);return NULL;
         }
-        fprintf(stderr,"direct GGUF v3 %s raw CPU: %u Q4_0 + %u Q8_0 tensors, %u Q4_K + %u Q6_K in place; mapped %" PRIu64
+        fprintf(stderr,"direct GGUF v3 %s: %u Q4_0 + %u Q8_0 tensors, %u Q4_K + %u Q6_K in place; mapped %" PRIu64
                 " B, converted arena + alignment %" PRIu64 " B, tokenizer %" PRIu64 " B\n",
-                gg->qwen3?"Qwen3":"Llama",gg->q4_tensors,gg->q8_tensors,gg->q4_k_tensors,gg->q6_k_tensors,m->mf.size,gguf_arena_bytes(gg),gg->tokenizer_bytes);
+                gg->lfm3?"LFM3":gg->lfm2?"LFM2":gg->qwen3?"Qwen3 raw CPU":"Llama raw CPU",gg->q4_tensors,gg->q8_tensors,gg->q4_k_tensors,gg->q6_k_tensors,m->mf.size,gguf_arena_bytes(gg),gg->tokenizer_bytes);
     } else {
         m->dir = (const VkllmTensor *)(m->mf.base + hdr->dir_offset);
         if (tok_load(&m->tok, m->mf.base + hdr->tok_offset, hdr->tok_size)) { fprintf(stderr, "error: bad tokenizer\n"); exit(1); }
@@ -7905,6 +7986,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     int nh = m->c[C_HEADS], nkv = m->nkvm, hd = m->hdm;
     int nk = m->c[C_LIN_NK], nv = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV];
     int CD = 2 * nk * dk + nv * dv, VD = nv * dv, E = m->c[C_EXPERTS] > 0 ? m->c[C_EXPERTS] : 1, K = m->c[C_TOPK];
+    if (m->lfm2) { CD=3*D; VD=D; }
     int MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER], IM = MI > SI ? MI : SI, DI = m->imax;
     int ih = m->c[C_IDX_HEADS], id = m->c[C_IDX_DIM], ratio = m->c[C_IDX_RATIO] > 0 ? m->c[C_IDX_RATIO] : 1, budget = m->c[C_IDX_BUDGET];
     int PD = m->c[C_PLE_DIM], R = m->c[C_HC_RANK] > 0 ? m->c[C_HC_RANK] : 1;
@@ -7995,6 +8077,16 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             for (int i = 0; i < half; i++) m->inv_freq[i] = (float)(1.0 / ((double)ext[i] * pow((double)m->theta, (2.0 * i) / rot)));
             m->attn_mul = f[1] > 0 ? f[1] : 1.0f;
         }
+    }
+    if (m->lfm3) {
+        /* Only the global layers use the checkpoint's scaling factors. */
+        int rot=m->c[C_ROT_DIM];
+        m->inv_freq_g=m->inv_freq;
+        m->inv_freq=AF(rot/2+1);
+        for (int i=0;i<rot/2;++i)
+            m->inv_freq[i]=(float)(1.0/pow((double)gg->swa_theta,2.0*i/rot));
+        for (int l=0;l<NL;++l)
+            if (m->layers[l].full && !m->layers[l].window) m->layers[l].inv=m->inv_freq_g;
     }
     if (m->gemma) {   /* the global layers' RoPE table */
         const VkllmTensor *rg = find_tensor(m, "rope.inv_freq_g");
@@ -8277,11 +8369,12 @@ Model *model_load_admitted(const char *path, const ModelOptions *opt, ModelGpuAd
                            int require_target, int require_draft) {
     return model_load_impl(path,opt,gate,require_target,require_draft,NULL);
 }
-Model *model_load_gguf(ModelMeta *meta, const ModelOptions *opt) {
+Model *model_load_gguf_admitted(ModelMeta *meta, const ModelOptions *opt,
+                                ModelGpuAdmission *gate,int require_target) {
     const ModelGgufInfo *gg=model_meta_gguf_info(meta);
     ModelMemory ledger;
     if (!gg || !opt || model_memory_estimate(meta,opt,pool_size(),0,1,0,0,&ledger)) {
-        fputs("error: GGUF needs supported CPU-only settings and context within its declared limit\n",stderr);
+        fputs("error: GGUF needs supported placement and context within its declared limit\n",stderr);
         model_meta_free(meta);return NULL;
     }
     SysMemorySnapshot mem;
@@ -8295,7 +8388,10 @@ Model *model_load_gguf(ModelMeta *meta, const ModelOptions *opt) {
                 " B currently available; lower context/batch or turn repack off\n",ledger.host_peak,mem.host_available_bytes);
         model_meta_free(meta);return NULL;
     }
-    return model_load_impl("<validated local GGUF>",opt,NULL,0,0,meta);
+    return model_load_impl("<validated local GGUF>",opt,gate,require_target,0,meta);
+}
+Model *model_load_gguf(ModelMeta *meta,const ModelOptions *opt) {
+    return model_load_gguf_admitted(meta,opt,NULL,0);
 }
 
 void model_free(Model *m) {
@@ -8349,7 +8445,7 @@ void model_print_info(const Model *m) {
     for (int l = 0; l < m->c[C_LAYERS]; l++) nfull += m->layers[l].full;
     if (m->ink) ink_print_info(m);
     else {
-    fprintf(stderr, "model: %d layers (%d DeltaNet + %d attention), hidden %d", m->c[C_LAYERS], m->c[C_LAYERS] - nfull, nfull, m->c[C_HIDDEN]);
+    fprintf(stderr, "model: %d layers (%d %s + %d attention), hidden %d", m->c[C_LAYERS], m->c[C_LAYERS] - nfull, m->lfm2?"short convolution":"DeltaNet", nfull, m->c[C_HIDDEN]);
     if (m->HCn > 1) fprintf(stderr, " x %d streams", m->HCn);
     if (m->c[C_EXPERTS] > 0) fprintf(stderr, ", %d experts (top %d)", m->c[C_EXPERTS], m->c[C_TOPK]);
     else fprintf(stderr, ", dense MLP %d", m->c[C_INTER]);

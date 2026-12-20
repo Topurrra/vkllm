@@ -1,0 +1,54 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Single dense row. Commit the residual as well as producing the normalized
+// input for the next projection. Each invocation owns its vectors throughout.
+layout(local_size_x=256) in;
+layout(push_constant) uniform P {
+    uvec2 hidden, delta, gamma, dst;
+    uint n4;
+    float eps;
+    uvec2 pre_gamma; // optional direct-gamma norm on delta before adding it
+} p;
+shared float energy[256];
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+    V4 h=V4(p.hidden), y=V4(p.delta), w=V4(p.gamma), x=V4(p.dst);
+    vec4 first=vec4(0);
+    float total=0.0;
+    bool sandwich=p.pre_gamma!=uvec2(0);
+    float pre_inv=1.0;
+    if (sandwich) {
+        for (uint i=lane;i<p.n4;i+=256u) {
+            vec4 v=y.v[i];
+            total+=dot(v,v);
+        }
+        energy[lane]=total;
+        barrier();
+        for (uint stride=128u;stride>0u;stride>>=1u) {
+            if (lane<stride) energy[lane]+=energy[lane+stride];
+            barrier();
+        }
+        pre_inv=inversesqrt(energy[0]/float(4u*p.n4)+p.eps);
+        barrier();
+        total=0.0;
+    }
+    for (uint i=lane;i<p.n4;i+=256u) {
+        vec4 update=y.v[i];
+        if (sandwich) update=(update*pre_inv)*V4(p.pre_gamma).v[i];
+        vec4 v=h.v[i]+update;
+        h.v[i]=v;
+        if (i==lane) first=v;
+        total+=dot(v,v);
+    }
+    energy[lane]=total;
+    barrier();
+    for (uint stride=128u;stride>0u;stride>>=1u) {
+        if (lane<stride) energy[lane]+=energy[lane+stride];
+        barrier();
+    }
+    float inv=inversesqrt(energy[0]/float(4u*p.n4)+p.eps);
+    if (lane<p.n4) x.v[lane]=(first*inv)*w.v[lane];
+    for (uint i=lane+256u;i<p.n4;i+=256u) x.v[i]=(h.v[i]*inv)*w.v[i];
+}

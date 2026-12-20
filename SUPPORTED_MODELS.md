@@ -32,6 +32,8 @@ Use the [Phase 1.7 validation matrix](docs/PHASE_1_VALIDATION.md) for backend sc
 
 | Route | Status | What is admitted |
 |---|---|---|
+| Local dense LFM2 `.gguf` | Experimental CPU and Vulkan, owner parity pending | [Single-file v3 LFM2](docs/LFM2.md) with canonical 65,536-entry BPE, gated short convolution, normalized grouped attention and dense SwiGLU. Raw text, built-in chat formatting and text serving. No MoE, vision or drafts. |
+| Local LFM3-1.7B `.gguf` | Experimental CPU and Vulkan, owner parity pending | [Liquid text](docs/LFM2.md) with the 128,000-entry BPE, gated global and sliding attention, short convolution and post norms. Raw, ChatML, thinking control and text serving. No multimodal, tools or drafts. |
 | Native v1/v2 `.vklm` and legacy `.q4pc` | Established text and decision routes | Feature support varies by family above, weight layout and execution device. |
 | Native v3 `.vklm` | Opt-in dense pilot | Restricted manual CPU text route. See [quantization limits](docs/QUANT_MIX.md). |
 | Native v4 `.vklm` | Experimental CPU text | [Lightning](docs/NEMOTRON_LIGHTNING.md) chat with optional Vulkan output projection or [DiffusionGemma](docs/DIFFUSIONGEMMA.md) single turn. No SoloSpec. |

@@ -339,7 +339,7 @@ static int gg_flag(const GgKey *k, int def, int *out) {
     if (k && k->type!=GG_BOOL) return 0;
     *out=k?k->data[0]:def;return 1;
 }
-static int gg_known(const char *key) {
+static int gg_known(const char *key, int lfm2, int lfm3) {
     static const char *const handled[]={
         "llama.context_length","llama.embedding_length","llama.block_count","llama.feed_forward_length",
         "llama.attention.head_count","llama.attention.head_count_kv","llama.attention.causal",
@@ -354,6 +354,11 @@ static int gg_known(const char *key) {
         "tokenizer.ggml.add_space_prefix","tokenizer.ggml.remove_extra_whitespaces",
     };
     if (!strncmp(key,"split.",6)) return 0;
+    if (lfm3 && (!strcmp(key,"llama.rope.freq_base_swa") ||
+                 !strcmp(key,"llama.attention.sliding_window") ||
+                 !strcmp(key,"llama.attention.sliding_window_pattern"))) return 1;
+    if (lfm2 && (!strcmp(key,"llama.shortconv.l_cache") ||
+                 !strcmp(key,"tokenizer.ggml.add_sep_token"))) return 1;
     /* Descriptive metadata is length/type validated but cannot select math. */
     if (strncmp(key,"llama.",6) && strncmp(key,"tokenizer.ggml.",15)) return 1;
     for (size_t i=0;i<sizeof handled/sizeof *handled;++i)
@@ -361,17 +366,22 @@ static int gg_known(const char *key) {
     return 0;
 }
 
-static int gg_tensor_name(const char *s, const int32_t *c, int qwen3, char name[96],
-                          unsigned *cols, unsigned *rows, int *vector) {
+static int gg_tensor_name(const char *s, const VkllmHeader *h, int qwen3, int lfm2, int lfm3,
+                          char name[96], unsigned *cols, unsigned *rows,
+                          int *vector, int *float_only) {
+    const int32_t *c=h->cfg;
     int d=c[C_HIDDEN],i=c[C_INTER],v=c[C_VOCAB],kv=c[C_KV_HEADS]*c[C_HEAD_DIM];
-    *vector=0;
+    *vector=*float_only=0;
     if (!strcmp(s,"token_embd.weight") || !strcmp(s,"output.weight")) {
         strcpy(name,s[0]=='t'?"embed_tokens.weight":"lm_head.weight");
         *cols=(unsigned)d;*rows=(unsigned)v;return 1;
     }
-    if (!strcmp(s,"output_norm.weight") || !strcmp(s,"rope_freqs.weight")) {
-        strcpy(name,s[0]=='o'?"norm.weight":"gguf.rope_factors");
-        *cols=(unsigned)(s[0]=='o'?d:c[C_ROT_DIM]/2);*rows=1;*vector=1;return 1;
+    if (!strcmp(s,lfm2 && !lfm3?"token_embd_norm.weight":"output_norm.weight")) {
+        strcpy(name,"norm.weight");*cols=(unsigned)d;*rows=1;*vector=1;return 1;
+    }
+    if ((!lfm2 || lfm3) && !strcmp(s,"rope_freqs.weight")) {
+        strcpy(name,"gguf.rope_factors");
+        *cols=(unsigned)(c[C_ROT_DIM]/2);*rows=1;*vector=1;return 1;
     }
     if (strncmp(s,"blk.",4)) return 0;
     const char *p=s+4;
@@ -385,21 +395,65 @@ static int gg_tensor_name(const char *s, const int32_t *c, int qwen3, char name[
         "self_attn.q_proj.weight","self_attn.k_proj.weight","self_attn.v_proj.weight","self_attn.o_proj.weight",
         "mlp.gate_proj.weight","mlp.up_proj.weight","mlp.down_proj.weight"};
     int q=c[C_HEADS]*c[C_HEAD_DIM];
-    if (qwen3 && (!strcmp(p,"attn_q_norm.weight") || !strcmp(p,"attn_k_norm.weight"))) {
+    int conv=lfm2 && h->layer_types[l]==0;
+    if (lfm3) {
+        int post_attn=!strcmp(p,"post_attention_norm.weight");
+        if (post_attn || !strcmp(p,"post_ffw_norm.weight")) {
+            snprintf(name,96,"layers.%d.%s",l,post_attn?"post_attn_out_norm.weight":"post_ffn_out_norm.weight");
+            *cols=(unsigned)d;*rows=1;*vector=1;return 1;
+        }
+        if (!conv && !strcmp(p,"attn_gate.weight")) {
+            snprintf(name,96,"layers.%d.self_attn.gate_proj.weight",l);
+            *cols=(unsigned)d;*rows=(unsigned)c[C_HEADS];return 1;
+        }
+    }
+    if (conv) {
+        if (!strcmp(p,"shortconv.conv.weight")) {
+            snprintf(name,96,"layers.%d.%s",l,p);
+            *cols=(unsigned)c[C_CONV_K];*rows=(unsigned)d;*float_only=1;return 1;
+        }
+        int in=!strcmp(p,"shortconv.in_proj.weight");
+        if (in || !strcmp(p,"shortconv.out_proj.weight")) {
+            snprintf(name,96,"layers.%d.%s",l,p);
+            *cols=(unsigned)d;*rows=(unsigned)(in?3*d:d);return 1;
+        }
+    }
+    if (!conv && (qwen3 || lfm2) && (!strcmp(p,"attn_q_norm.weight") || !strcmp(p,"attn_k_norm.weight"))) {
         snprintf(name,96,"layers.%d.self_attn.%c_norm.weight",l,p[5]);
         *cols=(unsigned)c[C_HEAD_DIM];*rows=1;*vector=1;return 1;
     }
     int qr[]={1,1,q,kv,kv,d,i,i,d};
     for (unsigned j=0;j<sizeof src/sizeof *src;++j) if (!strcmp(p,src[j])) {
+        if (conv && j>=2 && j<=5) return 0;
         snprintf(name,96,"layers.%d.%s",l,dst[j]);*vector=j<2;
         *cols=(unsigned)(j==8?i:j==5?q:d);*rows=(unsigned)qr[j];return 1;
     }
     return 0;
 }
 
+/* LFM2 encodes the operator of each block in its KV head count. The CPU
+   attention cache uses a common KV width across its participating layers. */
+static int gg_lfm2_layers(const GgKey *kv, VkllmHeader *h, int *attention) {
+    int32_t *c=h->cfg;
+    int heads=0, nh=c[C_HEADS], n=c[C_LAYERS];
+    if (!kv || kv->type!=GG_ARRAY || (kv->elem!=GG_I32 && kv->elem!=GG_U32) ||
+        kv->count!=(uint32_t)n) return 0;
+    *attention=0;
+    for (int l=0;l<n;++l) {
+        uint32_t count=(uint32_t)gg_le(kv->data+4*l,4);
+        if (!count) continue;
+        if (count>(uint32_t)nh || (unsigned)nh%count || (heads && count!=(uint32_t)heads)) return 0;
+        heads=(int)count;
+        h->layer_types[l]=1;
+        ++*attention;
+    }
+    c[C_KV_HEADS]=heads;
+    return *attention>0 && *attention<n;
+}
 
 static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err, size_t cap) {
     const char *why="";
+    char detail[256];
     ModelMetaStatus rc=MODEL_META_OK;
     ModelMeta *m=NULL;
     GgKey *keys=NULL;
@@ -434,23 +488,42 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
             !gg_val(&r,(unsigned)type,&keys[j]))
             GG_FAIL(MODEL_META_MALFORMED,"invalid GGUF key, value, array or metadata extent");
     }
-    /* Reuse the strict dense dimension schema only after identifying the
-       architecture. Never mix namespaces or accept a hybrid as dense Qwen3. */
-    int qwen3=0;
+    /* Normalize shared architecture fields before the sorted lookup. */
+    const GgKey *architecture=NULL;
     for (uint32_t j=0;j<nk;++j)
-        if (!strcmp(keys[j].key,"general.architecture")) qwen3=gg_match(&keys[j],"qwen3");
-    if (qwen3) for (uint32_t j=0;j<nk;++j) {
-        if (!strncmp(keys[j].key,"llama.",6)) GG_FAIL(MODEL_META_MALFORMED,"mixed GGUF architectures");
-        if (!strncmp(keys[j].key,"qwen3.",6)) memcpy(keys[j].key,"llama.",6);
+        if (!strcmp(keys[j].key,"general.architecture")) architecture=&keys[j];
+    int lfm3=gg_match(architecture,"lfm3");
+    int qwen3=gg_match(architecture,"qwen3"), lfm2=lfm3 || gg_match(architecture,"lfm2");
+    if (!qwen3 && !lfm2 && !gg_match(architecture,"llama"))
+        GG_FAIL(MODEL_META_UNSUPPORTED,"direct GGUF accepts Llama-3, dense Qwen3, dense LFM2 or dense LFM3 text models");
+    for (uint32_t j=0;j<nk;++j) {
+        char *key=keys[j].key;
+        int llama_key=!strncmp(key,"llama.",6), qwen_key=!strncmp(key,"qwen3.",6),
+            lfm2_key=!strncmp(key,"lfm2.",5), lfm3_key=!strncmp(key,"lfm3.",5),
+            lfm_key=lfm2_key || lfm3_key;
+        if ((llama_key && (qwen3 || lfm2)) || (qwen_key && !qwen3) ||
+            (lfm2_key && (!lfm2 || lfm3)) || (lfm3_key && !lfm3))
+            GG_FAIL(MODEL_META_MALFORMED,"mixed GGUF architectures");
+        if (lfm_key) {
+            size_t suffix=strlen(key+5)+1;
+            if (6+suffix>sizeof keys[j].key)
+                GG_FAIL(MODEL_META_MALFORMED,"GGUF architecture metadata key is too long");
+            memmove(key+6,key+5,suffix);
+        }
+        if (qwen_key || lfm_key) memcpy(key,"llama.",6);
     }
     m->gguf.qwen3=qwen3;
+    m->gguf.lfm2=lfm2;
+    m->gguf.lfm3=lfm3;
     qsort(keys,(size_t)nk,sizeof *keys,gg_key_cmp);
     size_t template_bytes=0;
     for (uint32_t j=0;j<nk;++j) {
         if (j && !strcmp(keys[j-1].key,keys[j].key))
             GG_FAIL(MODEL_META_MALFORMED,"duplicate GGUF metadata key");
-        if (!gg_known(keys[j].key))
-            GG_FAIL(MODEL_META_UNSUPPORTED,"split or unsupported dense model/tokenizer metadata");
+        if (!gg_known(keys[j].key,lfm2,lfm3)) {
+            snprintf(detail,sizeof detail,"split or unsupported dense model/tokenizer metadata: %s",keys[j].key);
+            GG_FAIL(MODEL_META_UNSUPPORTED,detail);
+        }
         if (!strncmp(keys[j].key,"tokenizer.chat_template",23) &&
             (keys[j].key[23]==0 || keys[j].key[23]=='.')) {
             /* Raw only: bound opaque template bytes, never parse or run them. */
@@ -461,10 +534,10 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
     }
 #define GG_KEY(name) gg_find(keys,(uint32_t)nk,name)
     const GgKey *model_kind=GG_KEY("general.type");
-    if (!gg_match(GG_KEY("general.architecture"),qwen3?"qwen3":"llama") || (model_kind && !gg_match(model_kind,"model")))
-        GG_FAIL(MODEL_META_UNSUPPORTED,"direct GGUF accepts dense Llama-3 or dense Qwen3 text models only");
+    if (model_kind && !gg_match(model_kind,"model"))
+        GG_FAIL(MODEL_META_UNSUPPORTED,"direct GGUF requires a complete model");
     if (!gg_match(GG_KEY("tokenizer.ggml.model"),"gpt2") ||
-        !gg_match(GG_KEY("tokenizer.ggml.pre"),qwen3?"qwen2":"llama-bpe"))
+        !gg_match(GG_KEY("tokenizer.ggml.pre"),lfm2?"lfm2":qwen3?"qwen2":"llama-bpe"))
         GG_FAIL(MODEL_META_UNSUPPORTED,"expected matching GPT-2 byte BPE tokenizer and pre-tokenizer");
     int al=32,qversion=2,ctx=0;
     const GgKey *kv=GG_KEY("general.alignment");
@@ -477,7 +550,7 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
     int32_t *c=h->cfg;
     /* Synthetic in-memory engine descriptor, not a native header or identity. */
     memcpy(h->magic,"GGUFLLM3",8);h->version=0;h->n_tensors=(uint32_t)nt;
-    c[C_FAMILY]=FAMILY_LLAMA;c[C_PLE_LAYER]=-1;c[C_CHAT]=2; /* no Jinja or chat */
+    c[C_FAMILY]=FAMILY_LLAMA;c[C_PLE_LAYER]=-1;c[C_CHAT]=lfm2?0:2;
     if (!gg_uint(GG_KEY("llama.context_length"),1,262144,&ctx) ||
         !gg_uint(GG_KEY("llama.embedding_length"),32,8192,&c[C_HIDDEN]) ||
         !gg_uint(GG_KEY("llama.block_count"),1,128,&c[C_LAYERS]) ||
@@ -486,7 +559,7 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         !gg_float(GG_KEY("llama.attention.layer_norm_rms_epsilon"),1e-12f,1.0f,&h->rms_eps))
         GG_FAIL(MODEL_META_UNSUPPORTED,"invalid or unsupported dense GGUF dimensions/RMS norm/context");
     int d=c[C_HIDDEN],nh=c[C_HEADS],hd=d/nh,causal;
-    int vocab=qwen3?151936:GG_VOCAB;
+    int vocab=lfm3?128000:lfm2?65536:qwen3?151936:GG_VOCAB;
     if (qwen3 && (!gg_uint(GG_KEY("llama.attention.key_length"),128,128,&hd) ||
         !GG_KEY("llama.attention.value_length") || !GG_KEY("llama.attention.head_count_kv") ||
         !GG_KEY("llama.rope.freq_base")))
@@ -496,8 +569,28 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         !gg_flag(GG_KEY("llama.attention.causal"),1,&causal) || !causal)
         GG_FAIL(MODEL_META_UNSUPPORTED,"noncausal or unsupported GGUF head/block geometry");
     kv=GG_KEY("llama.attention.head_count_kv");
-    if ((kv && !gg_uint(kv,1,(unsigned)nh,&c[C_KV_HEADS])) || nh%c[C_KV_HEADS])
+    int attention=c[C_LAYERS];
+    if (lfm2) {
+        if (!gg_uint(GG_KEY("llama.shortconv.l_cache"),1,64,&c[C_CONV_K]) ||
+            !gg_lfm2_layers(kv,h,&attention))
+            GG_FAIL(MODEL_META_UNSUPPORTED,"dense Liquid GGUF requires bounded short convolution and per-layer KV counts with uniform attention grouping");
+    } else if ((kv && !gg_uint(kv,1,(unsigned)nh,&c[C_KV_HEADS])) || nh%c[C_KV_HEADS])
         GG_FAIL(MODEL_META_UNSUPPORTED,"invalid GGUF KV grouping");
+    if (lfm3) {
+        const GgKey *pattern=GG_KEY("llama.attention.sliding_window_pattern");
+        if (!pattern || pattern->type!=GG_ARRAY || pattern->elem!=GG_BOOL ||
+            pattern->count!=(unsigned)c[C_LAYERS] ||
+            !gg_uint(GG_KEY("llama.attention.sliding_window"),1,(unsigned)ctx,&c[C_WINDOW]) ||
+            !gg_float(GG_KEY("llama.rope.freq_base_swa"),1.0f,1e12f,&m->gguf.swa_theta) ||
+            !GG_KEY("llama.rope.freq_base"))
+            GG_FAIL(MODEL_META_UNSUPPORTED,"LFM3 requires explicit SWA pattern, window and RoPE bases");
+        for (int l=0;l<c[C_LAYERS];++l) {
+            if (!pattern->data[l]) continue;
+            if (!h->layer_types[l])
+                GG_FAIL(MODEL_META_UNSUPPORTED,"LFM3 SWA pattern selects a short-convolution layer");
+            h->layer_types[l]=2;
+        }
+    }
     int tmp=0;
     const char *head_keys[]={"llama.attention.key_length","llama.attention.value_length","llama.rope.dimension_count"};
     for (size_t i=0;i<sizeof head_keys/sizeof *head_keys;++i) {
@@ -514,7 +607,7 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         GG_FAIL(MODEL_META_UNSUPPORTED,"invalid RoPE frequency base");
     const GgKey *scaling=GG_KEY("llama.rope.scaling.type");
     int linear=gg_match(scaling,"linear");
-    if (qwen3 && linear) GG_FAIL(MODEL_META_UNSUPPORTED,"only unscaled dense Qwen3 RoPE is supported");
+    if ((qwen3 || lfm2) && linear) GG_FAIL(MODEL_META_UNSUPPORTED,"linear RoPE is unsupported for dense Qwen3 and Liquid GGUF");
     if (scaling && !linear && !gg_match(scaling,"none"))
         GG_FAIL(MODEL_META_UNSUPPORTED,"only unscaled or linear RoPE metadata is supported alongside optional llama3 factors");
     float scale=1.0f;
@@ -527,10 +620,23 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
     kv=GG_KEY("llama.rope.scaling.finetuned");
     if (kv && !gg_flag(kv,0,&tmp)) GG_FAIL(MODEL_META_MALFORMED,"invalid RoPE finetuned flag");
     m->gguf.rope_multiplier=1.0f/scale;
-    memset(h->layer_types,1,(size_t)c[C_LAYERS]);
+    if (!lfm2) memset(h->layer_types,1,(size_t)c[C_LAYERS]);
 
     int bos,eos,bos_white,extra;
-    if (qwen3) {
+    if (lfm3) {
+        if (!gg_uint(GG_KEY("tokenizer.ggml.bos_token_id"),124894,124894,&bos) ||
+            !gg_uint(GG_KEY("tokenizer.ggml.eos_token_id"),124900,124900,&eos) ||
+            !gg_flag(GG_KEY("tokenizer.ggml.add_bos_token"),0,&bos_white) || bos_white ||
+            !gg_flag(GG_KEY("tokenizer.ggml.add_sep_token"),0,&extra) || extra)
+            GG_FAIL(MODEL_META_UNSUPPORTED,"unsupported LFM3 BOS/EOS/separator metadata");
+        c[C_CHAT]|=CHAT_BOS|CHAT_THINK;
+    } else if (lfm2) {
+        if (!gg_uint(GG_KEY("tokenizer.ggml.bos_token_id"),1,1,&bos) ||
+            !gg_uint(GG_KEY("tokenizer.ggml.eos_token_id"),7,7,&eos) ||
+            !gg_flag(GG_KEY("tokenizer.ggml.add_bos_token"),1,&bos_white) ||
+            !gg_flag(GG_KEY("tokenizer.ggml.add_sep_token"),0,&extra) || extra)
+            GG_FAIL(MODEL_META_UNSUPPORTED,"unsupported LFM2 BOS/EOS/separator metadata");
+    } else if (qwen3) {
         bos=151643;
         kv=GG_KEY("tokenizer.ggml.bos_token_id");
         if ((kv && !gg_uint(kv,151643,151643,&bos)) ||
@@ -546,21 +652,28 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         !gg_flag(GG_KEY("tokenizer.ggml.remove_extra_whitespaces"),0,&extra) || extra)
         GG_FAIL(MODEL_META_UNSUPPORTED,"unsupported GGUF text normalization or automatic EOS");
     if (bos_white) c[C_CHAT]|=CHAT_RAW_BOS;
+    if (lfm2 && bos_white) c[C_CHAT]|=CHAT_BOS;
     c[C_BOS]=bos;c[C_EOS]=eos;
 
     for (uint32_t j=0;j<nt;++j) {
         VkllmTensor *t=&m->tensor[j];
         ModelGgufTensor *g=&m->gg_tensor[j];
         uint64_t nd,cols,rows=1,typ,off;
-        size_t len=0;char name[96];unsigned cr,rr;int vector;
+        size_t len=0;char name[96];unsigned cr,rr;int vector,float_only;
         const uint8_t *s=gg_string(&r,sizeof name-1,&len);
         if (!gg_name(name,sizeof name,s,len) || !gg_num(&r,4,&nd) || nd<1 || nd>2 ||
             !gg_num(&r,8,&cols) || (nd==2 && !gg_num(&r,8,&rows)) || !gg_num(&r,4,&typ) || !gg_num(&r,8,&off))
             GG_FAIL(MODEL_META_MALFORMED,"invalid or truncated GGUF tensor descriptor");
-        if (!gg_tensor_name(name,c,qwen3,t->name,&cr,&rr,&vector))
-            GG_FAIL(MODEL_META_UNSUPPORTED,"unknown tensor name for dense GGUF direct load");
-        if ((vector?1u:2u)!=nd || cols!=cr || rows!=rr || off%(unsigned)al)
-            GG_FAIL(MODEL_META_MALFORMED,"GGUF tensor shape or start alignment mismatch");
+        if (!gg_tensor_name(name,h,qwen3,lfm2,lfm3,t->name,&cr,&rr,&vector,&float_only)) {
+            snprintf(detail,sizeof detail,"unsupported tensor for GGUF architecture or layer type: %s",name);
+            GG_FAIL(MODEL_META_UNSUPPORTED,detail);
+        }
+        if ((vector?1u:2u)!=nd || cols!=cr || rows!=rr || off%(unsigned)al) {
+            snprintf(detail,sizeof detail,"GGUF tensor shape or start alignment mismatch: %s",name);
+            GG_FAIL(MODEL_META_MALFORMED,detail);
+        }
+        if (float_only && typ!=GG_T_F32 && typ!=GG_T_F16)
+            GG_FAIL(MODEL_META_UNSUPPORTED,"LFM2 short-convolution filters require F32 or F16 weights");
         if (typ==GG_T_F32) t->type=WT_F32;
         else if (typ==GG_T_F16) t->type=WT_F32;
         else if (typ==GG_T_Q4_0 && !vector) {t->type=WT_Q4;++m->gguf.q4_tensors;}
@@ -589,7 +702,7 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         }
         m->index[j]=t;
     }
-    if (!m->gguf.q4_tensors && !m->gguf.q8_tensors && !m->gguf.q4_k_tensors && !m->gguf.q6_k_tensors)
+    if (!lfm2 && !m->gguf.q4_tensors && !m->gguf.q8_tensors && !m->gguf.q4_k_tensors && !m->gguf.q6_k_tensors)
         GG_FAIL(MODEL_META_UNSUPPORTED,"no Q4_0/Q8_0/Q4_K/Q6_K matrix in GGUF model");
     uint64_t data=((uint64_t)(r.p-base)+(unsigned)al-1)&~((uint64_t)al-1);
     if (data>size || data>GG_META_CAP) GG_FAIL(MODEL_META_MALFORMED,"GGUF data start out of bounds");
@@ -618,7 +731,12 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
     if (linear && factors) GG_FAIL(MODEL_META_UNSUPPORTED,"cannot combine linear RoPE and llama3 frequency tensors");
     if (!model_meta_find(m,"embed_tokens.weight") || !model_meta_find(m,"norm.weight"))
         GG_FAIL(MODEL_META_MALFORMED,"GGUF embedding or final norm missing");
-    if (nt!=(uint64_t)((qwen3?11:9)*c[C_LAYERS]+2+(factors!=NULL)+(model_meta_find(m,"lm_head.weight")!=NULL)))
+    int layer_tensors=lfm2?8*(c[C_LAYERS]-attention)+11*attention:(qwen3?11:9)*c[C_LAYERS];
+    if (lfm3) {
+        layer_tensors+=2*c[C_LAYERS]+attention;
+        if (!factors) GG_FAIL(MODEL_META_MALFORMED,"LFM3 full-attention RoPE factors missing");
+    }
+    if (nt!=(uint64_t)(layer_tensors+2+(factors!=NULL)+(model_meta_find(m,"lm_head.weight")!=NULL)))
         GG_FAIL(MODEL_META_MALFORMED,"one or more required GGUF layer tensors missing");
     /* A strict per-layer name grammar with unique names plus the exact
        count above proves each mandatory slot exists. Omitted output ties
@@ -630,10 +748,21 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         !types || types->type!=GG_ARRAY || types->elem!=GG_I32 || types->count!=(uint32_t)vocab ||
         !merges || merges->type!=GG_ARRAY || merges->elem!=GG_STRING ||
         (qwen3 && merges->count!=151387) ||
-        tok_load_gguf_bpe(&m->gg_tok,qwen3,&m->gg_text,&m->gguf.tokenizer_bytes,tokens->data,tokens->bytes,
+        (lfm3 && merges->count!=293320) ||
+        tok_load_gguf_bpe(&m->gg_tok,lfm3?TOK_GGUF_BPE_LFM3:lfm2?TOK_GGUF_BPE_LFM2:qwen3?TOK_GGUF_BPE_QWEN3:TOK_GGUF_BPE_LLAMA3,
+                            &m->gg_text,&m->gguf.tokenizer_bytes,tokens->data,tokens->bytes,
                             types->data,types->bytes,merges->data,merges->bytes,(uint32_t)merges->count))
         GG_FAIL(MODEL_META_UNSUPPORTED,"invalid or unsupported GGUF byte BPE vocabulary/types/merges");
-    if (qwen3) {
+    if (lfm2) {
+        kv=GG_KEY("tokenizer.ggml.padding_token_id");
+        unsigned pad=lfm3?124893:0;
+        if ((kv && !gg_uint(kv,pad,pad,&tmp)) ||
+            GG_KEY("tokenizer.ggml.unknown_token_id") || GG_KEY("tokenizer.ggml.eom_token_id"))
+            GG_FAIL(MODEL_META_UNSUPPORTED,"unsupported Liquid padding, unknown or EOM token");
+        kv=GG_KEY("tokenizer.ggml.eot_token_id");
+        if (kv && !gg_uint(kv,(unsigned)eos,(unsigned)eos,&tmp))
+            GG_FAIL(MODEL_META_UNSUPPORTED,"unexpected Liquid EOT token");
+    } else if (qwen3) {
         kv=GG_KEY("tokenizer.ggml.padding_token_id");
         if ((kv && (!gg_uint(kv,151643,151654,&tmp) || (tmp!=151643 && tmp!=151654))) ||
             GG_KEY("tokenizer.ggml.unknown_token_id") || GG_KEY("tokenizer.ggml.eom_token_id"))
@@ -666,9 +795,9 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
     m->gguf.metadata_bytes=sizeof *m+nt*(sizeof *m->tensor+sizeof *m->index+sizeof *m->gg_tensor);
     m->gguf.parse_workspace=nk*sizeof *keys;
 done:
+    if (err && cap) snprintf(err,cap,"%s",why);
     free(keys);
     if (rc==MODEL_META_OK) *out=m; else model_meta_free(m);
-    if (err && cap) snprintf(err,cap,"%s",why);
     return rc;
 #undef GG_KEY
 #undef GG_FAIL

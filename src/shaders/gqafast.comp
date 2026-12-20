@@ -1,0 +1,192 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+
+// One 32-lane subgroup per KV head and context split. Eight keys per tile,
+// with four lanes per key and one output dimension pair per lane.
+layout(local_size_x = 32) in;
+layout(push_constant) uniform P {
+    uvec2 q, kc, vc, qp, ao, fl, part;
+    int nh, nkv, hd, slot0, sparse, ratio, gb, maxg;
+    int kvt, rowb, gate;
+    float smul;
+    int nsplit, chunk, mode, window;
+    uvec2 dyn;
+} p;
+
+// Four wide query heads share each key/value load. Each lane keeps two
+// dimension pairs per head, one from each half of the 128-wide row.
+void wide_decode(uint lane, int kv_head, int split, int lo, int hi) {
+    int head = kv_head * 4;
+    F32 queries = F32(p.q);
+    vec2 query_lo[4], query_hi[4], acc_lo[4], acc_hi[4];
+    for (int h = 0; h < 4; ++h) {
+        int base = (head + h) * 128 + int(lane) * 2;
+        query_lo[h] = vec2(queries.v[base], queries.v[base + 1]);
+        query_hi[h] = vec2(queries.v[base + 64], queries.v[base + 65]);
+        acc_lo[h] = vec2(0.0);
+        acc_hi[h] = vec2(0.0);
+    }
+    U32 keys = U32(p.kc), values = U32(p.vc);
+    vec4 running_max = vec4(-1e30), denominator = vec4(0.0);
+    float scale = inversesqrt(128.0) * p.smul;
+    uint key_id = lane >> 2;
+    uint pair_id = lane & 3u;
+    uint stride = uint(p.nkv) * 64u;
+    for (int start = lo; start <= hi; start += 8) {
+        int count = min(8, hi - start + 1);
+        bool valid = key_id < uint(count);
+        uint tile_offset = uint(start) * stride + uint(kv_head) * 64u;
+        uint key_offset = tile_offset + key_id * stride;
+        vec4 score = vec4(0.0);
+        for (uint pair = pair_id; pair < 32u; pair += 4u) {
+            vec2 key_lo = vec2(0.0), key_hi = vec2(0.0);
+            if (valid) {
+                key_lo = unpackHalf2x16(keys.v[key_offset + pair]);
+                key_hi = unpackHalf2x16(keys.v[key_offset + pair + 32u]);
+            }
+            for (int h = 0; h < 4; ++h) {
+                vec2 qlo = subgroupShuffle(query_lo[h], pair);
+                vec2 qhi = subgroupShuffle(query_hi[h], pair);
+                score[h] += dot(key_lo, qlo) + dot(key_hi, qhi);
+            }
+        }
+        score += subgroupShuffle(score, lane ^ 1u);
+        score += subgroupShuffle(score, lane ^ 2u);
+        bool leader = valid && pair_id == 0u;
+        vec4 next_max = max(running_max,
+            subgroupMax(leader ? score * scale : vec4(-1e30)));
+        vec4 weight = leader ? exp(score * scale - next_max) : vec4(0.0);
+        vec4 correction = exp(running_max - next_max);
+        denominator = denominator * correction + subgroupAdd(weight);
+        for (int h = 0; h < 4; ++h) {
+            acc_lo[h] *= correction[h];
+            acc_hi[h] *= correction[h];
+        }
+        for (int i = 0; i < count; ++i) {
+            vec4 probability = subgroupShuffle(weight, uint(i) * 4u);
+            uint offset = tile_offset + uint(i) * stride + lane;
+            vec2 value_lo = unpackHalf2x16(values.v[offset]);
+            vec2 value_hi = unpackHalf2x16(values.v[offset + 32u]);
+            for (int h = 0; h < 4; ++h) {
+                acc_lo[h] += probability[h] * value_lo;
+                acc_hi[h] += probability[h] * value_hi;
+            }
+        }
+        running_max = next_max;
+    }
+    int pair = int(lane) * 2;
+    if (p.mode == 1) {
+        F32 partials = F32(p.part);
+        for (int h = 0; h < 4; ++h) {
+            int base = ((head + h) * p.nsplit + split) * 130;
+            partials.v[base + pair] = acc_lo[h].x;
+            partials.v[base + pair + 1] = acc_lo[h].y;
+            partials.v[base + pair + 64] = acc_hi[h].x;
+            partials.v[base + pair + 65] = acc_hi[h].y;
+            if (lane == 0u) {
+                partials.v[base + 128] = running_max[h];
+                partials.v[base + 129] = denominator[h];
+            }
+        }
+    } else {
+        F32 output_row = F32(p.ao);
+        for (int h = 0; h < 4; ++h) {
+            int base = (head + h) * 128 + pair;
+            output_row.v[base] = acc_lo[h].x / denominator[h];
+            output_row.v[base + 1] = acc_lo[h].y / denominator[h];
+            output_row.v[base + 64] = acc_hi[h].x / denominator[h];
+            output_row.v[base + 65] = acc_hi[h].y / denominator[h];
+        }
+    }
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    int group = int(gl_WorkGroupID.x);
+    int kv_head = group % p.nkv;
+    int split = group / p.nkv;
+    int head = kv_head * 2;
+    bool dynamic_slot = p.dyn != uvec2(0);
+    int pos = dynamic_slot ? I32(dynamic_slot ? p.dyn : p.q).v[0] : p.slot0;
+    int lo = p.window > 0 ? max(0, pos - p.window + 1) : 0;
+    int hi = pos;
+    if (p.mode == 1) {
+        lo += split * p.chunk;
+        hi = min(pos, lo + p.chunk - 1);
+    }
+    if (p.hd == 128) {
+        wide_decode(lane, kv_head, split, lo, hi);
+        return;
+    }
+
+    F32 queries = F32(p.q);
+    int base = head * 64 + int(lane) * 2;
+    vec2 query0 = vec2(queries.v[base], queries.v[base + 1]);
+    vec2 query1 = vec2(queries.v[base + 64], queries.v[base + 65]);
+    U32 keys = U32(p.kc), values = U32(p.vc);
+    vec2 running_max = vec2(-1e30), denominator = vec2(0.0);
+    vec2 acc0 = vec2(0.0), acc1 = vec2(0.0);
+    float scale = inversesqrt(64.0) * p.smul;
+    uint key_id = lane >> 2;
+    uint pair_id = lane & 3u;
+    uint stride = uint(p.nkv) * 32u;
+    for (int start = lo; start <= hi; start += 8) {
+        int count = min(8, hi - start + 1);
+        bool valid = key_id < uint(count);
+        uint tile_offset = uint(start) * stride + uint(kv_head) * 32u;
+        uint key_offset = tile_offset + key_id * stride;
+        vec2 score = vec2(0.0);
+        for (uint pair = pair_id; pair < 32; pair += 4) {
+            vec2 q0 = subgroupShuffle(query0, pair);
+            vec2 q1 = subgroupShuffle(query1, pair);
+            if (valid) {
+                vec2 key = unpackHalf2x16(keys.v[key_offset + pair]);
+                score += vec2(dot(key, q0), dot(key, q1));
+            }
+        }
+        score += subgroupShuffle(score, lane ^ 1u);
+        score += subgroupShuffle(score, lane ^ 2u);
+        bool leader = valid && pair_id == 0;
+        vec2 next_max = max(running_max,
+            subgroupMax(leader ? score * scale : vec2(-1e30)));
+        vec2 weight = leader ? exp(score * scale - next_max) : vec2(0.0);
+        vec2 correction = exp(running_max - next_max);
+        denominator = denominator * correction + subgroupAdd(weight);
+        acc0 *= correction.x;
+        acc1 *= correction.y;
+        for (int i = 0; i < count; ++i) {
+            vec2 probability = subgroupShuffle(weight, uint(i) * 4u);
+            vec2 value = unpackHalf2x16(values.v[tile_offset + uint(i) * stride + lane]);
+            acc0 += probability.x * value;
+            acc1 += probability.y * value;
+        }
+        running_max = next_max;
+    }
+
+    int pair = int(lane) * 2;
+    if (p.mode == 1) {
+        F32 partials = F32(p.part);
+        int base0 = (head * p.nsplit + split) * 66;
+        int base1 = base0 + p.nsplit * 66;
+        partials.v[base0 + pair] = acc0.x;
+        partials.v[base0 + pair + 1] = acc0.y;
+        partials.v[base1 + pair] = acc1.x;
+        partials.v[base1 + pair + 1] = acc1.y;
+        if (lane == 0) {
+            partials.v[base0 + 64] = running_max.x;
+            partials.v[base0 + 65] = denominator.x;
+            partials.v[base1 + 64] = running_max.y;
+            partials.v[base1 + 65] = denominator.y;
+        }
+    } else {
+        F32 output_row = F32(p.ao);
+        output_row.v[base] = acc0.x / denominator.x;
+        output_row.v[base + 1] = acc0.y / denominator.x;
+        output_row.v[base + 64] = acc1.x / denominator.y;
+        output_row.v[base + 65] = acc1.y / denominator.y;
+    }
+}

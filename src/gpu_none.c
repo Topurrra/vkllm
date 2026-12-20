@@ -120,6 +120,9 @@ void gpu_head_seen(Gpu *g, int id) { (void)g; (void)id; }
 void gpu_head_free(Gpu *g) { (void)g; }
 void gpu_df_pick(Gpu *g, int *ids) { (void)g; (void)ids; }
 void gpu_set_replay(Gpu *g, int on) { (void)g; (void)on; }
+int gpu_chain_greedy(Model *m,int token,int *ids,int limit) {
+    (void)m; (void)token; (void)ids; (void)limit; return 0;
+}
 void gpu_replay_stats(const Gpu *g, long *runs, long *replayed, long *recorded) { (void)g; *runs = *replayed = *recorded = 0; }
 int gpu_po(const Gpu *g) { (void)g; return 0; }
 void gpu_po_set(Gpu *g, int on) { (void)g; (void)on; }

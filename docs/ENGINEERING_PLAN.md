@@ -4,12 +4,14 @@ The goal is local AI on hardware people control, from low-power laptops to serve
 
 ## Phase 0 — architecture review
 
-**Open. Phase 2 is on hold by owner direction.** The human owner decides when Phase 0 is done. The [interactive proposal](PHASE_0.html) is for review. The [source audit](UNIVERSAL_ARCHITECTURE.md) describes existing code. All performance work below is backlog, including the shared Vulkan sequence. Preserve the PC's local LFM2 work.
+**Open. Phase 2 is on hold by owner direction.** The human owner decides when Phase 0 is done. The [interactive proposal](PHASE_0.html) is for review. The [source audit](UNIVERSAL_ARCHITECTURE.md) describes existing code. All performance work below is backlog, including the shared Vulkan sequence. The scoped Liquid exception was integrated at `1dbb5fe`.
+
+**Design direction confirmed.** Share behavior wherever the semantics match. Keep genuine differences behind explicit model, format, backend or application interfaces. The proposed [reasoning controller](UNIVERSAL_ARCHITECTURE.md#shared-reasoning-controller) is an example. The runtime owns policy, the model declares safe transitions and the backend honors execution boundaries.
 
 1. Review the proposed boundaries, examples and failure rules. Resolve the owner's changes before adopting a specification.
 2. Write the approved contracts, map current code and exceptions to them, and agree on migration order. Record what can stay specialized and why.
 3. Agree on enforcement for both machines, including review authority, change control, automated checks and repository permissions. Verify the controls before claiming enforcement.
-4. Record the owner's explicit decision with the reviewed revision and scope. Architecture approval, Phase 0 completion and permission to begin Phase 2 are separate decisions. The owner can give them together explicitly. None has been recorded.
+4. Record the owner's explicit decision with the reviewed revision and scope. Approval of the final specification, Phase 0 completion and permission to begin Phase 2 remain pending. The owner can give them together explicitly.
 
 The hold applies to every contributor and delegated agent. Documentation cannot technically lock a repository. No CI or branch protection change is implied here.
 

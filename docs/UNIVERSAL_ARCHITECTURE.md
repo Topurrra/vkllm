@@ -25,6 +25,32 @@ This table describes the source checkout after v1.9.0-rc.1. A successful build e
 
 **Current priority is [Phase 0](ENGINEERING_PLAN.md#phase-0--architecture-review).** Compare this source inventory with the [proposed architecture](PHASE_0.html). The owner has paused Phase 2. Existing Phase 1 evidence and open checks remain in the validation matrix.
 
+## Shared reasoning controller
+
+**Phase 0 design proposal, no runtime change.** See [the request flow and token example](PHASE_0.html#reasoning). A single runtime policy should serve CLI and HTTP across ordinary, speculative and chained decoding. Keep one mutable controller per request. Bind protocol details to the validated template, tokenizer and generation mode. Do not select reasoning behavior by model name or GPU type.
+
+### Existing behavior to reuse
+
+- [Generation and output routing](../src/main.c) already track thinking markers, stop handling and a short repetition guard. The [settings reference](SETTINGS.md) documents `loop_guard`. A recognized marker alone does not establish that inserting it is safe.
+- Liquid greedy chains already stop at selected boundaries. Review the family guards in [Vulkan dispatch](../src/gpu_vk.c) and the CLI before extending them. The operation contract should state exactly which boundaries can be detected or restored. Keep ordinary stepping available.
+- On the owner's RTX 4060, both greedy routes for the same 19-token LFM3 prompt exhausted 4,096 output tokens without a visible answer. The sampled run ended at 1,330 tokens with flawed code. Sampling and presence penalty changed together. This motivates separate budget, delivery and quality checks. It establishes no universal sampling default.
+
+### Proposed ownership and invariants
+
+| Owner | Contract |
+|---|---|
+| CLI and server | Normalize request limits and pins identically. Explain unsupported explicit requests before generation. Keep the existing defaults until approved and verified. |
+| Family adapter | Describe initial phase, natural transitions, legal forced exit sequence, maximum exit cost and incompatible modes. Recognition and forced closure are separate capabilities. Share protocols with identical semantics. No universal closing string. |
+| Runtime | Count committed tokens once, track reasoning, transition and answer usage separately, and record first visible output. Treat repetition as a signal under the configured policy. Never silently retry or change sampling. Keep tool calls and direct answers distinct. |
+| Backend | Bound the next submission by remaining work. Stop at markers or restore to a verified boundary. If a batch cannot do either, use ordinary stepping. Roll back counters, sampler and model state together. Quarantine unknown completion. |
+| Evidence | Report natural versus policy-driven transition, limit or cancellation, visible answer status and token counts. Avoid logging hidden text. A valid tool proposal is separate from a text answer. |
+
+For a request that explicitly enables a verified reserve, let `B` be usable output capacity after context and hard limits, `R` the requested answer allowance and `C` the maximum charged transition cost. Validate nonnegative inputs and check `R <= B` and `C <= B - R` before subtraction. Cap reasoning at `min(explicit reasoning limit if present, B - R - C)`. A natural transition releases unused capacity. Debit any forced transition through normal committed state, including every token of a multi-token sequence. Never exceed the original total. A reserve is capacity, not a promise of an answer.
+
+If the request explicitly requires a reserve and the reasoning protocol cannot safely honor it, reject before execution. For ordinary requests with no recognized reasoning phase, leave generation alone. If a legal exit becomes unavailable mid-turn, stop with an explicit reason. End of sequence, cancellation, tool boundaries, hard limits and faults take precedence over a forced transition. Never reinterpret hidden output as an answer.
+
+**Evidence required before adoption.** Compare the same inputs and settings across eligible model families, CLI and both chat APIs, CPU and Vulkan, ordinary steps and accelerated decoding. Cover natural exits, exact limits, disabled thinking, unsupported protocols, multi-token boundaries, false repetition signals, rejected drafts, cancellation, rollback, tool calls and follow-up history. Measure visible completion and task correctness separately. Hold sampling and penalty settings fixed when isolating the controller.
+
 ## Package identification
 
 Use a build from this checkout. The earlier v1.9.0-rc.1 binary predates these commands. Native identification is a first-argument mode before INI loading, profiles, discovery, downloads and writes. Python X-ray requires NumPy. Both inspect at most 16 bytes in this mode.

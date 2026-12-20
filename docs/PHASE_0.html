@@ -52,17 +52,20 @@ footer{padding:30px 0 44px;font-size:14px;color:var(--sub)}.print{display:none}
 .subhead{margin-bottom:20px}.atlas .swipe{display:none}
 @media(max-width:940px){.atlas{padding:14px}.atlas .swipe{display:block;font-size:13px;color:var(--sub)}}
 @media print{.atlas{page-break-inside:avoid;print-color-adjust:exact;-webkit-print-color-adjust:exact}.drawing svg{min-width:0}.drawing{overflow:visible}.atlas .swipe{display:none}}
+.budget{margin-top:22px}.budget p{margin:12px 0}.budget input{width:100%;accent-color:var(--teal);cursor:pointer;margin:14px 0 0}.budget output{font-weight:700;color:var(--teal)}
+.meter{display:flex;height:22px;border-radius:6px;overflow:hidden;margin:18px 0 10px}.meter span:first-child{background:var(--ink);flex:3072}.meter span:last-child{background:#9cde65;flex:1024}
+@media print{.budget input{display:none}.meter{print-color-adjust:exact}}
 </style>
 </head>
 <body>
 <header>
 <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M1 5h7l8 17L24 5h7L19 29h-6Z" fill="#00665c"/><path d="M12 5h8l-4 9Z" fill="#df7037"/></svg>vkllm</div>
-<nav aria-label="Sections"><a href="#overview">Overview</a><a href="#map">Layers</a><a href="#models">Models</a><a href="#harness">Harness</a><a href="#backends">Backends</a><a href="#rules">Rules</a><a href="#migration">Migration</a><a href="#gate">Owner review</a></nav>
+<nav aria-label="Sections"><a href="#overview">Overview</a><a href="#map">Layers</a><a href="#models">Models</a><a href="#harness">Harness</a><a href="#backends">Backends</a><a href="#reasoning">Reasoning</a><a href="#rules">Rules</a><a href="#migration">Migration</a><a href="#gate">Owner review</a></nav>
 <span class="status">Phase 2 paused</span>
 </header>
 <main>
 <div class="hero">
-<div><div class="eyebrow">Phase 0 &nbsp; / &nbsp; Architecture proposal &nbsp; · &nbsp; Draft 02</div>
+<div><div class="eyebrow">Phase 0 &nbsp; / &nbsp; Architecture proposal &nbsp; · &nbsp; Draft 03</div>
 <h1>One engine, many models.</h1>
 <p>Each model describes the work it needs. The engine selects the fastest verified way to do that work on the user's hardware.</p></div>
 <aside><strong>Who decides?</strong><p>Only the project owner can approve this design and close Phase 0. This page is for review. It cannot grant approval.</p></aside>
@@ -274,6 +277,80 @@ footer{padding:30px 0 44px;font-size:14px;color:var(--sub)}.print{display:none}
 </tbody></table></div>
 <p class="note"><b>Admission rule.</b> Each prototype needs separate approval after the shared contract is stable. Compare cold start and sustained execution separately. Measure which kernels ran, transferred bytes, peak memory, latency, committed throughput and quality. Respect device pins and report unsupported operations.</p>
 </section>
+<section id="reasoning">
+<div class="eyebrow">Shared runtime &nbsp; / &nbsp; Proposed policy</div>
+<h2>Leave room for the answer</h2>
+<p class="subhead">A model can spend its entire output allowance thinking. A single controller in the runtime should manage that allowance across CLI, HTTP, CPU and GPU. The model adapter describes how to recognize reasoning and whether it can be ended safely.</p>
+<figure class="atlas" id="reason-flow">
+<div class="bar"><h3>Shared reasoning controller</h3><span class="tag">D   /   Proposed request flow</span>
+</div>
+<span class="swipe">Swipe sideways to see the full diagram.</span>
+<div class="drawing" tabindex="0" role="region" aria-label="How the shared reasoning controller protects the answer budget">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 562" role="img" aria-labelledby="reasonName reasonDesc">
+<title id="reasonName">How the shared reasoning controller protects the answer budget</title>
+<desc id="reasonDesc">Request limits and a verified model protocol feed the runtime. Natural closure goes to the answer. At the limit, only an allowed and verified transition can start the answer. Otherwise stop with an explicit reason.</desc>
+<defs><marker id="reasonTip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+<path d="M0 0 10 5 0 10Z" fill="#35766b"/></marker></defs>
+<path d="M185 87 V110 H915 V87" class="flow"/>
+<path d="M550 87 V136" class="flow" marker-end="url(#reasonTip)"/>
+<path d="M268 215 V236 H185 V265" class="flow" marker-end="url(#reasonTip)"/>
+<path d="M832 215 V236 H915 V265" class="flow" marker-end="url(#reasonTip)"/>
+<path d="M550 215 V265" class="flow" marker-end="url(#reasonTip)"/>
+<path d="M550 336 V354 H366 V216" class="flow" marker-end="url(#reasonTip)"/>
+<path d="M915 336 V375" class="flow" marker-end="url(#reasonTip)"/>
+<path d="M660 412 H185 V470" class="flow" marker-end="url(#reasonTip)"/>
+<path d="M185 336 V411" class="flow" marker-end="url(#reasonTip)"/>
+<path d="M871 448 V470" class="flow" marker-end="url(#reasonTip)"/>
+<rect x="18" y="15" width="335" height="72" rx="11" class="base"/>
+<text x="185.5" y="48" class="baseTitle">Request settings</text>
+<text x="185.5" y="70" class="baseDetail">Total limit, reserve, user pins</text>
+<rect x="382" y="15" width="336" height="72" rx="11" class="base"/>
+<text x="550" y="48" class="baseTitle">Model adapter</text>
+<text x="550" y="70" class="baseDetail">Recognized boundaries, safe exit</text>
+<rect x="747" y="15" width="335" height="72" rx="11" class="base"/>
+<text x="914.5" y="48" class="baseTitle">Session state</text>
+<text x="914.5" y="70" class="baseDetail">Context space, stop and cancel</text>
+<rect x="217" y="137" width="666" height="78" rx="11" class="dark"/>
+<text x="550" y="173" class="darkTitle">Shared controller  /  one per request</text>
+<text x="550" y="195" class="darkDetail">Count committed tokens. Check the next safe boundary before decoding.</text>
+<rect x="18" y="266" width="335" height="70" rx="11" class="green"/>
+<text x="185.5" y="298" class="greenTitle">Answer already allowed</text>
+<text x="185.5" y="320" class="greenDetail">Direct answer or natural end</text>
+<rect x="382" y="266" width="336" height="70" rx="11" class="base"/>
+<text x="550" y="298" class="baseTitle">Still reasoning</text>
+<text x="550" y="320" class="baseDetail">Budget remains, no stop signal</text>
+<rect x="747" y="266" width="335" height="70" rx="11" class="base"/>
+<text x="914.5" y="298" class="baseTitle">Reasoning limit reached</text>
+<text x="914.5" y="320" class="baseDetail">Or an enabled loop guard fires</text>
+<rect x="660" y="376" width="422" height="72" rx="11" class="base"/>
+<text x="871" y="409" class="baseTitle">Safe exit allowed and fits?</text>
+<text x="871" y="431" class="baseDetail">Verify the sequence and commit it once.</text>
+<text x="420" y="400" class="band">YES   /   SWITCH TO ANSWER</text>
+<rect x="18" y="471" width="490" height="76" rx="11" class="green"/>
+<text x="263" y="506" class="greenTitle">Generate the visible answer</text>
+<text x="263" y="528" class="greenDetail">Use remaining space within the original total.</text>
+<rect x="592" y="471" width="490" height="76" rx="11" class="future"/>
+<text x="837" y="506" class="futureTitle">No safe exit  /  stop</text>
+<text x="837" y="528" class="futureDetail">Report exhaustion. Do not invent a closing token.</text>
+</svg>
+</div>
+<figcaption><strong>Stop signals take priority.</strong> Cancellation, errors, end of sequence and hard limits stop the turn before any forced transition. A model without a recognizable reasoning phase follows normal generation. A tool request follows its own protocol. Neither is an invitation to inject a marker.</figcaption>
+</figure>
+<div class="atlas budget">
+<div class="bar"><h3>Try an answer reserve</h3><span class="tag">Illustration only · 4,096 available tokens</span></div>
+<p>Assume the model has a verified one-token exit and the request permits it. Move the slider to change the minimum space left for the answer.</p>
+<div class="meter" aria-hidden="true"><span id="thinkBar"></span><span id="reserveBar"></span></div>
+<div class="bar"><strong id="thinkLabel">3,071 reasoning + 1 exit</strong><label for="reserve">Answer reserve <output id="reserveOut" for="reserve">1,024</output></label></div>
+<input id="reserve" type="range" min="256" max="3072" step="256" value="1024" aria-label="Reserved answer tokens">
+<p>When reasoning ends naturally, the answer can use the saved space too. A reserve protects capacity. It cannot guarantee a correct or complete answer.</p>
+</div>
+<div class="grid">
+<article class="card"><div class="tag">Shared policy</div><h3>Count once</h3><p>Cap the turn by the request and remaining context. Count accepted tokens once. Rejected drafts cost compute but consume no output allowance. Restore counters and state together after rollback.</p></article>
+<article class="card"><div class="tag">Family adapter</div><h3>Define a safe exit</h3><p>Bind the protocol to the template, tokenizer and mode. Recognizing an end marker does not prove it is safe to force. Reuse an adapter across compatible models and reject incompatible reserve requests before generation.</p></article>
+<article class="card"><div class="tag">Backend contract</div><h3>Respect the boundary</h3><p>Limit chained or speculative work to a recoverable boundary. Use ordinary steps if the backend cannot stop safely. Never silently change sampling, repeat the request or expose hidden reasoning as the answer.</p></article>
+</div>
+<p class="note"><b>Why this matters.</b> In one LFM3 exercise, greedy generation with chaining on and off exhausted 4,096 tokens without a visible answer. A sampled run stopped at 1,330 tokens but produced faulty code. Both sampling and presence penalty changed. Track visible completion and task correctness separately. Existing loop detection is not a reserved answer budget.</p>
+</section>
 <section id="rules">
 <div class="eyebrow">03 &nbsp; / &nbsp; The central rule</div>
 <h2>Choose by capability, never by brand.</h2>
@@ -300,7 +377,7 @@ plan = choose_verified(eligible, workload)</pre><p>Check every condition. A supp
 <h2>Keep what already works.</h2>
 <p>vkllm already has shared package checks, projection helpers, memory reports, session capabilities and server controls. The proposal extends those components incrementally. It does not require rewriting the engine or introducing a mandatory runtime dependency.</p>
 <div class="grid">
-<div class="card"><div class="tag">A &nbsp; / &nbsp; Inventory</div><h3>Find the boundaries</h3><p>Map each model branch to a real difference in math, data or state. Record duplicated decisions, the current fallback and the files that own them. Include the PC's unpublished LFM2 work separately.</p></div>
+<div class="card"><div class="tag">A &nbsp; / &nbsp; Inventory</div><h3>Find the boundaries</h3><p>Map each model branch to a real difference in math, data or state. Record duplicated decisions, the current fallback and the files that own them. Include the Liquid paths integrated at 1dbb5fe.</p></div>
 <div class="card"><div class="tag">B &nbsp; / &nbsp; First contract</div><h3>Start with projection</h3><p>Use the existing CPU projection contract as the starting point. Describe two real consumers and native versus GGUF storage. Keep packed buffers resident. Specify who allocates scratch and verifies results.</p></div>
 <div class="card"><div class="tag">C &nbsp; / &nbsp; Migration</div><h3>Move one path at a time</h3><p>After owner authorization, route one operation through the contract, retain the old reference and compare actual execution. Extend it only when the next consumer shares the semantics. Remove duplicates after validation.</p></div>
 </div>
@@ -347,12 +424,12 @@ const layers=[
 ['Model and graph','Package reader · family adapter · state definition','Describe the computation','Validate package version and tensor directory, then build the ordered operations and state dependencies. Preserve the normal .vklm workflow and supported direct imports.','A graph or equivalent ordered plan with tensor views, tokenizer or preprocessor, state layout and required operations.','Nemotron describes Mamba recurrence. Qwen describes DeltaNet. Both can request a compatible projection.'],
 ['Operation contracts','Math · tensor layouts · precision · reference','Define the shared work','Give each mathematical operation one meaning. Describe weights, input precision, output layout, state effects and acceptable error. Allow multiple optimized kernels.','A versioned operation description that any backend can accept or reject with a reason.','A projection multiplies input by weights. Q4_K and native Q4 need different readers but share the projection contract.'],
 ['Planning and dispatch','Smart Auto · eligibility · memory · fusion','Select a safe execution plan','Filter by hard requirements first. Rank legal candidates using measured device and workload evidence. Plan transfers, peak memory and fusion across operations.','An executable plan with selected kernels, placement, workspace, fallback reasons and invalidation conditions.','On an integrated GPU count shared memory once. On a discrete GPU budget host and VRAM separately. Honor explicit CPU-only requests.'],
-['Runtime and sessions','Scheduling · cache · commit · cancellation','Own every mutable state','Share immutable weights. Give each session isolated KV and recurrent state. Schedule batches under memory limits and publish checkpoints only on success.','Bounded work submissions and a defined commit or recovery point, including what has already been delivered.','A disconnected client must not leave state that the next request can accidentally reuse.'],
+['Runtime and sessions','Scheduling · reasoning · cache · recovery','Own every mutable state','Share immutable weights. Isolate each session’s KV and recurrent state. A request-local reasoning controller tracks committed tokens, answer capacity and stop reasons.','Bounded submissions, safe state commits and a record of visible output.','A GPU chain must stop at the same reasoning boundary as ordinary CPU steps. See the Reasoning diagram below.'],
 ['Execution backends','CPU · Vulkan · future backends','Run the selected kernels','Implement the operation for the available device. Specialize for vector instructions, subgroup width, layout and shape. Keep CPU reference or explicit unsupported status.','Results, completion status, actual kernel calls, memory and transfer counters, and timing when enabled.','A Vulkan shader uses an eligible subgroup path. A portable implementation handles devices without that feature. CUDA, ROCm, Metal and NPU remain future options.'],
 ['Result and evidence','Output · metrics · recovery status','Return observable results','Deliver only committed tokens, frames or audio. Report execution, timing and errors separately from model output. Keep prompts and credentials private.','A user-visible result plus evidence of the path that actually ran. Feed only validated measurements back into planning.','A selected GPU path with zero completed calls gets no GPU performance credit.']
 ];
 const models=[
-['LFM2 350M','Short convolution history, attention order and the associated state updates.','Packed projections, normalization, grouped attention and an eligible greedy decode loop.','The measured path used GGUF Q4_K and Q6_K with a tied head. Its dimensions and state constraints must be explicit.','The earlier PC run reached 468.7 tok/s on one RTX 4060. The PC work is local. This is a reference for review, not a general forecast.'],
+['LFM2 350M','Short convolution history, attention order and the associated state updates.','Packed projections, normalization, grouped attention and an eligible greedy decode loop.','The measured path used GGUF Q4_K and Q6_K with a tied head. Its dimensions and state constraints must be explicit.','The owner measured 663.1 tok/s on one RTX 4060 with All16 and 512 generated tokens. Liquid code was integrated at 1dbb5fe. Other models need their own evidence.'],
 ['Qwen 4B','DeltaNet recurrence, gated attention and the checkpoint’s exact graph.','Native Q4 projections, compatible attention components and reusable scheduling for resident layers.','Check gate semantics, KV layout, output head and score processing before chaining. Never reinterpret native Q4 as GGUF Q4_K.','First dense consumer to evaluate after approval. Verify deterministic outputs and next-turn state against its own unchanged path.'],
 ['Qwen 35B','Hyperconnection mixing, routing rules and per-layer expert choices.','Native Q4 projections, expert scheduling, staging, bounded caching and device accounting.','CPU expert misses interrupt a GPU-only chain. A valid plan may keep the head on CPU to protect VRAM headroom.','Measure CPU waits, actual expert transfers and end-to-end throughput. A resident 4B result cannot predict this hybrid path.'],
 ['Nemotron','Mamba recurrence, graph ordering, router semantics and checkpoint-specific trained adapters.','Projection contracts, attention when compatible, MoE scheduling, lifecycle and memory budgeting.','NVFP4 needs its own scale decoding. A Vulkan output head alone leaves the rest of the graph unaccelerated.','Expose Mamba as a reusable operation wherever state semantics match. Full Lightning acceleration remains separate work.'],
@@ -377,6 +454,13 @@ attach('choices',models,([name,family,shared,limits,note])=>{
  el('result').textContent=note
 },1);
 for(const [id,items] of [['layerPrint',layers],['modelPrint',models]])el(id).innerHTML=items.map(([name,...rest])=>'<article><h3>'+name+'</h3><p>'+rest.join(' ')+'</p></article>').join('');
+el('reserve').addEventListener('input',e=>{
+ const n=Number(e.target.value);
+ el('reserveOut').value=n.toLocaleString('en-US');
+ el('thinkLabel').textContent=(4095-n).toLocaleString('en-US')+' reasoning + 1 exit';
+ el('thinkBar').style.flex=String(4096-n);
+ el('reserveBar').style.flex=String(n);
+});
 </script>
 </body>
 </html>

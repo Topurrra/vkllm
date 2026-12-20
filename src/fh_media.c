@@ -45,14 +45,6 @@ static long long media_tell(FILE *file) {
 #endif
 }
 
-int fh_pcm_info(const unsigned char *data,size_t length,int *rate,int *channels,int *samples,size_t *offset) {
-    MediaPcmWave wav;
-    if (!rate || !channels || !samples || !offset ||
-        media_pcm_wave_info(data, length, 48000, AUDIO_SECONDS, &wav)) return -1;
-    *rate=wav.rate; *channels=wav.channels; *samples=wav.samples; *offset=(size_t)wav.data_offset;
-    return 0;
-}
-
 static int media_wave_read(FILE *file, const MediaPcmWave *wav, float *samples) {
     uint8_t packed[4096];
     const int align = 2 * wav->channels;

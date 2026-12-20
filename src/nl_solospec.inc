@@ -218,7 +218,7 @@ int nl_solospec_check_file(const char *base, const char *dir, char *err, size_t 
 
 int nl_solospec_attach(NLModel *m, const char *dir, char *err, size_t cap)
 {
-    if (!m || m->ss || m->pos || m->context < NL_SOLOSPEC_WIDTH || m->gpu_head)
+    if (!m || m->ss || m->pos || m->context < NL_SOLOSPEC_WIDTH || m->head_project)
         return ss_error(err, cap, "SoloSpec attachment requires an idle CPU-only Lightning target", "");
     const uint64_t available = sys_ram_avail();
     const size_t adapter = sizeof(ss_release) / sizeof(ss_release[0]) - 1;
@@ -237,7 +237,7 @@ int nl_solospec_attach(NLModel *m, const char *dir, char *err, size_t cap)
 
 static int ss_ready(const NLModel *m)
 {
-    return m && m->ss && !m->ss->verify_count && !m->ss->failed && !m->gpu_head &&
+    return m && m->ss && !m->ss->verify_count && !m->ss->failed && !m->head_project &&
            !ctrlc_pressed();
 }
 

@@ -4,6 +4,7 @@ Keep benchmark launchers here. Agents prepare the command and the owner runs it.
 
 | Entry | Purpose |
 |---|---|
+| [phase0-compare.ps1](phase0-compare.ps1) | Rotating reference and candidate builds. [Instructions and results](../docs/PHASE_0_RESULTS.md). The optional Vulkan-only run checks layer placement. |
 | [phase1-windows.ps1](phase1-windows.ps1) | Shared Windows launcher. See the [commands, modes and results](../docs/PHASE_1_VALIDATION.md#automated-windows-evidence-collection). |
 | `vkllm-phase1-laptop.ps1` and `vkllm-phase1-pc.ps1` | Private presets on their respective machines. They select historical build paths and revisions. |
 | Other `vkllm-*.ps1` and `liquid-chat.ps1` | Private historical launchers. Verify their model paths and binary revisions before reuse. |

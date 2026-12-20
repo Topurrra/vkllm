@@ -1,6 +1,5 @@
 /* Shared checked v5 packages and execution for native speech graphs. */
 #include "speech_graph.h"
-#include "gpu_evidence.h"
 #include "platform.h"
 #include "package_identity.h"
 #include "model_hash.h"
@@ -40,6 +39,7 @@ struct SpeechGraph {
     uint8_t *bpe;
     Tokenizer tokenizer;
     Gpu **gpu;
+    const SpeechProjectionOps *gpu_ops;
     int allow_fallback,failed,accelerated,reference;
     int (*cancel)(void *);
     void *ctx;
@@ -168,8 +168,9 @@ void sg_close(SpeechGraph *g) {
     unmap_file(&g->map);
     free(g);
 }
-void sg_begin(SpeechGraph *g,Gpu **gpu,int fallback,int (*cancel)(void *),void *ctx,char *err,int errn) {
-    g->gpu=gpu; g->allow_fallback=fallback; g->cancel=cancel; g->ctx=ctx;
+void sg_begin(SpeechGraph *g,Gpu **gpu,const SpeechProjectionOps *ops,int fallback,
+              int (*cancel)(void *),void *ctx,char *err,int errn) {
+    g->gpu=gpu; g->gpu_ops=ops; g->allow_fallback=fallback; g->cancel=cancel; g->ctx=ctx;
     g->err=err; g->errn=errn;
     g->failed=g->accelerated=g->reference=0;
     if (err && errn>0) *err=0;
@@ -177,7 +178,7 @@ void sg_begin(SpeechGraph *g,Gpu **gpu,int fallback,int (*cancel)(void *),void *
 int sg_end(SpeechGraph *g) {
     int status=sg_stop(g);
     if (!status) fprintf(stderr,"speech: %d Vulkan projections, %d CPU projections\n",g->accelerated,g->reference);
-    g->gpu=NULL; g->err=NULL; g->errn=0; g->cancel=NULL; g->ctx=NULL;
+    g->gpu=NULL; g->gpu_ops=NULL; g->err=NULL; g->errn=0; g->cancel=NULL; g->ctx=NULL;
     return status ? -1 : 0;
 }
 int sg_fail(SpeechGraph *g,const char *format,...) {
@@ -206,14 +207,13 @@ int sg_project(SpeechGraph *g,const float *x,float *y,int rows,int in,int out,co
         char reason[200]={0};
         uintptr_t delta=(uintptr_t)w-(uintptr_t)g->map.base;
         int immutable=delta<g->map.size && p.w.bytes<=g->map.size-delta;
-        status=gpu_project(*g->gpu,w,0,immutable,x,y,rows,in,out,0,g->cancel,g->ctx,reason,sizeof reason);
+        status=g->gpu_ops && g->gpu_ops->project ?
+              g->gpu_ops->project(*g->gpu,w,0,immutable,x,y,rows,in,out,g->cancel,g->ctx,reason,sizeof reason) : -1;
         if (sg_stop(g)) return -1;
         if (status<0 || (!status && projection_check(&p))) {
-            if (!g->allow_fallback || gpu_failed(*g->gpu)) return sg_fail(g,"Vulkan projection failed. %s",reason);
-            if (sys_memory_reporting()) gpu_evidence_print(stderr,"speech","abandon",*g->gpu);
-            fprintf(stderr,"speech: Vulkan projection failed, reverting to CPU. %s\n",reason);
-            gpu_close(*g->gpu);
-            *g->gpu=NULL;
+            if (!g->allow_fallback || !g->gpu_ops || !g->gpu_ops->failed || g->gpu_ops->failed(*g->gpu))
+                return sg_fail(g,"Vulkan projection failed. %s",reason);
+            if (g->gpu_ops->abandon) g->gpu_ops->abandon(g->gpu,reason);
             status=1;
         }
     }

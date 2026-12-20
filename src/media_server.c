@@ -5,7 +5,7 @@
 #include "media_worker.h"
 #include "media_request.h"
 #include "http_service.h"
-#include "flashhead.h"
+#include "runtime/public/video.h"
 #include "platform.h"
 #include <ctype.h>
 #include <math.h>
@@ -102,14 +102,14 @@ static int write_video(VideoResponse *v,const char *avi) {
         until=fmin(until,v->deadline);
         char mime[128],part[640];
         snprintf(mime,sizeof mime,"multipart/mixed; boundary=%s",v->boundary);
-        unsigned spf=FH_RATE/FH_FPS;
+        unsigned spf=VIDEO_RATE/VIDEO_FPS;
         int n=snprintf(part,sizeof part,
             "--%s\r\nContent-Type: %s\r\nContent-Length: %llu\r\n"
             "Content-Disposition: inline; filename=segment-%06u.%s\r\n"
             "X-Sequence: %u\r\nX-Frame-Offset: %u\r\nX-Frame-Count: %u\r\n"
             "X-Frame-Rate: %u\r\nX-Sample-Offset: %u\r\nX-Sample-Count: %u\r\nX-Sample-Rate: %u\r\n\r\n",
             v->boundary,type,(unsigned long long)size,v->next,ffmpeg ? "mp4" : "avi",v->next,
-            v->sent,frames,FH_FPS,v->sent*spf,frames*spf,FH_RATE);
+            v->sent,frames,VIDEO_FPS,v->sent*spf,frames*spf,VIDEO_RATE);
         failed=n<0 || (size_t)n>=sizeof part ||
             (!v->sent && http_begin(v->x,200,mime,UINT64_MAX,NULL,until)) ||
             http_write(v->x,part,(size_t)n,until);

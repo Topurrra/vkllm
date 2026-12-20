@@ -63,6 +63,8 @@ Non-OK results clear a supplied destination. Report unavailable metrics as unkno
 
 ## Allocation semantics
 
+**Shared-memory uploads.** A shared heap can contain device-only scratch. Copy directly only when the actual allocation has a coherent host mapping. Otherwise use a host-visible staging buffer and the checked submit/wait path. The usual discrete-device staging allocation is unchanged. A lazy allocation starts at 64 KiB for small uploads and is capped at 64 MiB. It counts under `STAGING` until released. Compare its peak with its live reservation after load. [Intel evidence](PHASE_0_RESULTS.md#what-broke-on-integrated-graphics).
+
 All sizes are bytes. `accounting_valid` gates the allocation breakdown and matrix byte totals. On a counter invariant failure the ledger stops updating. `buffer_failures` is the saturating count of unsuccessful buffer constructions, including creation, selection, allocation, binding, required mapping and address lookup. A failed optional attempt can coexist with a successful route.
 
 | Field in `GpuAllocation` | Meaning |

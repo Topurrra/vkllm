@@ -1,4 +1,5 @@
 #pragma once
+#include "operations/public/speech_projection.h"
 
 typedef struct Gpu Gpu;
 typedef struct AsrFastConformer AsrFastConformer;
@@ -13,5 +14,5 @@ AsrFastConformer *asr_fastconformer_open(const char *model_path, char *err, int 
 void asr_fastconformer_close(AsrFastConformer *model);
 int asr_fastconformer_conversational(const AsrFastConformer *model);
 int asr_fastconformer_transcribe(AsrFastConformer *model, const float *pcm, int samples,
-                                Gpu *gpu, char **text, char *err, int errn,
+                                Gpu *gpu,const SpeechProjectionOps *ops,char **text, char *err, int errn,
                                 int (*cancel)(void *),void *ctx);

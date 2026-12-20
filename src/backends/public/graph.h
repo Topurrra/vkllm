@@ -1,0 +1,37 @@
+#pragma once
+#include "operations/public/layer_graph.h"
+
+/* Borrowed for one serialized model lifetime. The runtime refreshes cursor,
+   scratch and placement at each entry. An implementation may retain this
+   address until close, never a pointer to the application's Model. */
+typedef struct GpuGraph {
+    const int *c;
+    const Layer *layers;
+    int ctx, Bcap, W, HCn, hdm, nkvm, imax, gple_dim, kvt;
+    int slot0, pos, snap_n, gpu_first, gpu_last, head_gpu;
+    int qgate, gelu, cvec_mode, mtp_present;
+    float eps, attn_mul, cvec_scale, softcap, embed_scale;
+    const float *inv_freq, *inv_freq_g, *final_norm;
+    const int *nrp;
+    int *rp, *topi;
+    float *H, *X, *Y, *PLI, *topw;
+    QMat embed, lm_head;
+    HyperConn final_hc;
+    DraftGraph df;
+    LoopGraph loop;
+    const LoopGraph *ink;
+
+    /* Operator semantics and opt-in routes granted by the validated graph.
+       A grant still requires each backend's geometry and resource checks. */
+    int short_conv, direct_gamma, scalar_gate, separate_rope, post_norm;
+    int packed_prompt, packed_gate, grouped_decode, wide_decode, residual_norm, greedy_replay;
+
+    /* Callbacks consume ready host data synchronously. Expert work can overlap
+       other queued device work. Do not re-enter the session or retain views. */
+    void *user;
+    void (*experts)(void *, const Layer *, int, const float *, const int *, const float *, const uint8_t *, float *);
+    void (*loop_experts)(void *, int, int, const float *, const int *, const float *, const uint8_t *, float *);
+    int moe_stages, moe_hc;
+    void (*stage)(void *, const char *, int, int, const float *);
+    void (*trace)(void *, int, int, const float *, int, const float *);
+} GpuGraph;

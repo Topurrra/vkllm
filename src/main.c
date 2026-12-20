@@ -13,15 +13,11 @@
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
-#include "kernels.h"
-#include "vk_alloc.h"
-#include "model.h"
-#include "solospec_round.h"
-#include "nl_model.h"
+#include "runtime/public/request.h"
+#include "gpu_helper.h"
 #include "platform.h"
 #include "env.h"
-#include "vision.h"
-#include "gpu.h"
+
 #include "tools.h"
 #include "cJSON.h"
 #include <ctype.h>
@@ -38,13 +34,12 @@
 #include "auto_candidates.h"
 #include "auto_tune.h"
 #include "text_cli.h"
-#include "flashhead.h"
-#include "speech_server.h"
+#include "cli/public/video.h"
+#include "cli/public/speech_cli.h"
 #include "text_pack.h"
 #include "package_identity.h"
 #include "text_plan.h"
-#include "nl_token.h"
-#include "diffusiongemma.h"
+
 #include "setup.h"
 #include "model_profile.h"
 #include "advisor.h"
@@ -52,7 +47,7 @@
 #include "forecast_model.h"
 #include <inttypes.h>
 #include <time.h>
-#include "model_internal.h"       /* loaded identity, runtime scope and opt-in diagnostics */
+
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -1187,34 +1182,7 @@ static struct {
     uint64_t scope, file_stamp;
     int raw;
 } latency_runtime;
-static uint64_t mapped_stamp(const MappedFile *f) {
-#ifdef _WIN32
-    BY_HANDLE_FILE_INFORMATION st;
-    if (!f->file_handle || !GetFileInformationByHandle((HANDLE)f->file_handle, &st) ||
-        (st.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return 0;
-    uint64_t size = ((uint64_t)st.nFileSizeHigh << 32) | st.nFileSizeLow;
-    const uint64_t id[] = {st.dwVolumeSerialNumber, st.nFileIndexHigh, st.nFileIndexLow,
-                           size, st.ftCreationTime.dwHighDateTime, st.ftCreationTime.dwLowDateTime,
-                           st.ftLastWriteTime.dwHighDateTime, st.ftLastWriteTime.dwLowDateTime};
-    if (!(st.nFileIndexHigh || st.nFileIndexLow)) return 0;
-#else
-    struct stat st;
-    if (f->fd < 0 || fstat(f->fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || !st.st_ino) return 0;
-    uint64_t size = (uint64_t)st.st_size;
-#ifdef __APPLE__
-    const uint64_t id[] = {(uint64_t)st.st_dev, (uint64_t)st.st_ino, size,
-                           (uint64_t)st.st_mtimespec.tv_sec, (uint64_t)st.st_mtimespec.tv_nsec,
-                           (uint64_t)st.st_ctimespec.tv_sec, (uint64_t)st.st_ctimespec.tv_nsec};
-#else
-    const uint64_t id[] = {(uint64_t)st.st_dev, (uint64_t)st.st_ino, size,
-                           (uint64_t)st.st_mtim.tv_sec, (uint64_t)st.st_mtim.tv_nsec,
-                           (uint64_t)st.st_ctim.tv_sec, (uint64_t)st.st_ctim.tv_nsec};
-#endif
-#endif
-    return size == f->size ? auto_latency_hash(0, id, sizeof id) : 0;
-}
 
-static uint64_t latency_file_stamp(const Model *m) { return mapped_stamp(&m->mf); }
 
 #ifndef VKLLM_EXPERIMENT_RP4_Q4_NT2
 #define VKLLM_EXPERIMENT_RP4_Q4_NT2 0
@@ -1250,26 +1218,27 @@ static int runtime_weight_pilot_configured(void) {
 static void latency_model_ready(const Model *m, const ModelOptions *o, const Settings *s,
                                 const ModelGpuAdmission *a, const AutoGpuCollection *g,
                                 int managed, AutoProfile profile, int serving, int sidecar) {
-    if (m->weight_io || s->sustained_policy) return;
+    SessionIdentity id=session_identity(m);
+    if (session_features(m).weight_io || s->sustained_policy) return;
     const uint64_t image = history_build_stamp(), file = latency_file_stamp(m);
     const uint64_t repack = model_repack_tag(m);
     char cpu[256] = {0};
     cpu_brand(cpu, sizeof cpu);
-    const char *isa = kernels_isa();
+    const char *isa = session_cpu_isa();
     uint64_t ram = sys_ram_total();
     int cores = cpu_count(), logical = cpu_threads();
     if (!image || !file || !repack || !*cpu || !isa || !*isa ||
-        !ram || cores <= 0 || logical <= 0 || m->ndir <= 0 || !m->dir ||
-        (size_t)m->ndir > SIZE_MAX / sizeof *m->dir || (managed && g->hw.fake))
+        !ram || cores <= 0 || logical <= 0 || id.ndir <= 0 || !id.dir ||
+        (size_t)id.ndir > SIZE_MAX / sizeof *id.dir || (managed && g->hw.fake))
         return;
     /* Sidecar/dynamic routing, spills, local model-control vectors and Inkling
        don't expose enough stable identity here. Unmanaged loaded Vulkan has
        no checked driver identity; don't open a device merely to learn it. */
-    if (sidecar || (s->control_vector[0] && s->control_vector_scale != 0) || m->df.on ||
-        m->ss || m->ink || m->qssd ||
-        (m->gpu && (m->c[C_EXPERTS] || m->head_gpu || model_gpu_prefill_only(m))))
+    if (sidecar || (s->control_vector[0] && s->control_vector_scale != 0) || id.dflash ||
+        id.solospec || id.looped || id.spill ||
+        (id.accelerated && (id.c[C_EXPERTS] || model_gpu_head(m) || model_gpu_prefill_only(m))))
         return;
-    int route = model_gpu_layers(m) > 0 ? 2 : m->gpu || o->gpu_layers || o->gpu_prefill_only || o->draft_gpu_layers ||
+    int route = model_gpu_layers(m) > 0 ? 2 : id.accelerated || o->gpu_layers || o->gpu_prefill_only || o->draft_gpu_layers ||
                             (managed && g->decision.candidates) ? 1 : 0;
     if (route == 2 && (!managed || !a->expected || a->failed)) return;
     /* A failed/denied GPU selection with no driver fingerprint is not a
@@ -1286,13 +1255,13 @@ static void latency_model_ready(const Model *m, const ModelOptions *o, const Set
 #endif
     };
     const uint64_t base[] = {image, file, repack, ram, (unsigned)cores, (unsigned)logical};
-    const int opts[] = {route, managed, a->failed, profile, serving, m->ctx, m->B, m->Bcap, m->nthreads,
-                        pool_size(), m->kvt, m->qsp, m->qhot, m->engram_direct, m->gpu_first, m->gpu_last,
-                        model_gpu_prefill_only(m), m->head_gpu, m->mtp.on, m->mtp.hc, m->verify_cap,
-                        m->head_c, m->draft_c, m->draft_v, s->profile, s->preload, s->repack, s->quiet,
+    const int opts[] = {route, managed, a->failed, profile, serving, model_ctx(m), id.B, id.Bcap, id.nthreads,
+                        pool_size(), model_kv_type(m), id.qsp, id.qhot, id.engram_direct, id.gpu_first, id.gpu_last,
+                        model_gpu_prefill_only(m), model_gpu_head(m), model_mtp_available(m), id.mtp_hc, id.verify_cap,
+                        id.head_c, id.draft_c, id.draft_v, s->profile, s->preload, s->repack, s->quiet,
                         s->gpu_expert_cache, s->gpu_experts, s->gpu_replay, s->gpu_sample, s->moe_prefill_gpu,
                         s->moe_prefill_min, s->prompt_refill, s->kv_initial};
-    const double limits[] = {s->ram_budget, m->skip, m->skip_min};
+    const double limits[] = {s->ram_budget, id.skip, id.skip_min};
     static const char schema[] = "vkllm.latency.scope/1 " __DATE__ " " __TIME__;
     uint64_t h = auto_latency_hash(0, schema, sizeof schema);
     h = auto_latency_hash(h, base, sizeof base);
@@ -1301,8 +1270,8 @@ static void latency_model_ready(const Model *m, const ModelOptions *o, const Set
     h = auto_latency_hash(h, limits, sizeof limits);
     h = auto_latency_hash(h, cpu, strlen(cpu) + 1);
     h = auto_latency_hash(h, isa, strlen(isa) + 1);
-    h = auto_latency_hash(h, m->c, sizeof m->c);
-    h = auto_latency_hash(h, m->dir, (size_t)m->ndir * sizeof *m->dir); /* includes each tensor's actual quant */
+    h = auto_latency_hash(h, id.c, sizeof id.c);
+    h = auto_latency_hash(h, id.dir, (size_t)id.ndir * sizeof *id.dir); /* includes each tensor's actual quant */
     if (route) {
         const GpuCatalogDevice *d = a->expected;
         const uint32_t gpu[] = {d->kind, d->vendor, d->product, d->api_version, d->driver_version,
@@ -1334,7 +1303,7 @@ static void latency_model_ready(const Model *m, const ModelOptions *o, const Set
     }
     /* A grown device cache can survive a logical reset; without its live
        capacity, equally sized prompts can still pay different copy costs. */
-    if (route == 2 && gpu_kv_initial > 0 && gpu_kv_initial < m->ctx) return;
+    if (route == 2 && gpu_kv_initial > 0 && gpu_kv_initial < model_ctx(m)) return;
     latency_runtime.scope = h;
     latency_runtime.file_stamp = file;
     /* Power state is sampled per request. */
@@ -1353,11 +1322,11 @@ static uint64_t latency_request_scope(const Model *m, const Settings *s, int sur
                                       int prefix_cache, int slots, int power) {
     /* Request-local experiments have no stable effective strategy to pool. */
     if (s->spec_cost || s->copy_index || s->memory_pressure || s->sustained_policy || s->grammar_head || s->quest_pages ||
-        m->weight_io || !latency_runtime.scope || latency_file_stamp(m) != latency_runtime.file_stamp || stop_count ||
+        session_features(m).weight_io || !latency_runtime.scope || latency_file_stamp(m) != latency_runtime.file_stamp || stop_count ||
         !isfinite(s->temperature) || !isfinite(s->top_p) || !isfinite(s->presence_penalty)) return 0;
     const int i[] = {surface, stream, reasoning, thinking, tools, filter, json, prefix_cache, slots,
                      s->loop_guard, s->fast_scores, s->temperature <= 0 ? 1 : s->top_k,
-                     s->mtp && m->mtp.on, s->draft_tokens, s->mtp_adapt, s->copy_ahead,
+                     s->mtp && model_mtp_available(m), s->draft_tokens, s->mtp_adapt, s->copy_ahead,
                      s->copy_max, s->copy_strong, s->draft_words_strict, s->draft_words_adapt,
                      opt_is_set(find_opt("draft_words")),
                      latency_bucket(s->max_tokens), power};
@@ -2069,7 +2038,7 @@ static void sustain_inputs(SustainTurn *t, const Model *m, const Settings *s,
     else if (!t->measure || thinking || cs || im->n || prompt->has_mm || s->temperature!=0 ||
              s->presence_penalty!=0 || s->draft_words_adapt || s->memory_pressure ||
              g_print_ids || g_observe_json) t->reason="dynamic-request";
-    else if (m->weight_io || !sustained.file || sustained.file!=latency_file_stamp(m) ||
+    else if (session_features(m).weight_io || !sustained.file || sustained.file!=latency_file_stamp(m) ||
              prompt->n<=0 || (size_t)prompt->n>SIZE_MAX/sizeof *prompt->v)
         t->reason="unverified-model";
     if (!t->reason) {
@@ -2206,7 +2175,7 @@ static void sustain_finish(SustainTurn *t, const Model *m, int useful, int commi
 #else
             "unavailable",
 #endif
-            m->gpu?"vulkan-or-hybrid":"cpu",t->cache?t->cache:"unknown",t->cached,t->processed,
+            session_features(m).accelerated?"vulkan-or-hybrid":"cpu",t->cache?t->cache:"unknown",t->cached,t->processed,
             t->reduced?"reduced":"static",decision?decision:"insufficient-matched-evidence");
     if (useful) fprintf(stderr," fresh_prefill_s=%.3f committed=%d committed_decode_s=%.3f",
                         prefill,committed,g_gt.decode_s);
@@ -2267,9 +2236,9 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         fprintf(stderr, "forward failed\n"); return GEN_FORWARD_ERROR;
     }
     double t1 = now_sec();
-    if (m->lfm2 && !g_hook && env_get("GPU_TRAFFIC") && atoi(env_get("GPU_TRAFFIC"))) {
+    if (session_features(m).short_conv && !g_hook && env_get("GPU_TRAFFIC") && atoi(env_get("GPU_TRAFFIC"))) {
         fprintf(stderr,"LIQUID_PREFILL start_pos=%d tokens=%d wall_ms=%.3f gpu_layers=%d gpu_head=%d\n",
-                trusted_floor,prompt->n,1000.0*(t1-t0),m->gpu_last-m->gpu_first,!!m->head_gpu);
+                trusted_floor,prompt->n,1000.0*(t1-t0),model_gpu_layers(m),!!model_gpu_head(m));
     }
     if (sustain) sustain_decode_begin(sustain,t1); /* prefill jobs are drained */
     if (pf) { pf->phase = MP_DECODE; pf->decode_started = 1; }
@@ -2305,7 +2274,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     const char *grammar_inactive = !s->grammar_head ? "off" :
         !cs || !cs->filter || cs->no_calls ? "no-filtered-qwen-tools" :
         use_mtp || use_df || use_lm || use_ss || s->copy_index || s->spec_cost ? "competing-draft" :
-        s->memory_pressure || s->sustained_policy || m->weight_io ? "competing-runtime-pilot" :
+        s->memory_pressure || s->sustained_policy || session_features(m).weight_io ? "competing-runtime-pilot" :
         !model_grammar_head_available(m) ? "unsupported-model-or-device" :
         im->n || prompt->has_mm ? "multimodal" :
         !tools_grammar_head_supported(cs->tools) ? "unsupported-schema" : NULL;
@@ -2351,15 +2320,15 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     SpecCost cost = {0};
     cost.producer = producer;
     int safe_width = model_spec_limit(m);
-    SoloSpecRound ss_round={.ops=model_ss_ops(),.ctx=m,.rows=seq,.capacity=safe_width};
+    SoloSpecRound ss_round=request_draft_begin(m,seq,safe_width);
     /* Request-local experiment. Never change a fixed depth or combine
        controllers. Copy blocks can exceed neural depth, so exclude them. */
     const char *df_env = use_df ? getenv("VKLLM_DFLASH_PILOT") : NULL;
     int df_requested = (use_df && s->auto_df_pilot) || (df_env && !strcmp(df_env, "1"));
     const char *df_inactive = !df_requested ? "off" : !adapt ? "adaptive-depth-required" :
         g_hook || cs || im->n || prompt->has_mm || thinking ? "requires-cli-text" :
-        m->gpu || m->df_gpu || s->temperature != 0 ? "requires-greedy-cpu" :
-        m->copy_on || s->copy_index || s->spec_cost ? "competing-policy" :
+        session_features(m).accelerated || session_features(m).draft_accelerated || s->temperature != 0 ? "requires-greedy-cpu" :
+        session_features(m).copying || s->copy_index || s->spec_cost ? "competing-policy" :
         safe_width < 1 ? "no-safe-width" : NULL;
     int df_pilot = !df_inactive, df_saved = 0, df_up = 0, df_down = 0;
     int df_full = 0, df_partial = 0;
@@ -2408,7 +2377,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         cost.previous=model_spec_meter_bind(&cost.meter);
         adapt=mtp_adapt=0;
     } else if (!cost_inactive) {
-        if (use_mtp && m->mtp.hc && !s->copy_ahead) K = 1; /* native HC cannot chain guesses */
+        if (use_mtp && session_features(m).mtp_hc && !s->copy_ahead) K = 1; /* native HC cannot chain guesses */
         if (use_df && K > model_dflash_block(m)-1) K = model_dflash_block(m)-1;
         if (K > safe_width) K = safe_width;
         if (K < 1) cost_inactive = "no-loaded-depth";
@@ -2435,10 +2404,10 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     int trace_scores = trace && !strcmp(trace,"scores");
     int trace_ids = trace_scores || (trace && !strcmp(trace,"ids"));
     int queued[16], next_id=0, pending_ids=0;
-    int chain=m->cli_chain && !g_hook && !cs && (!thinking || m->lfm3) && !im->n && !prompt->has_mm &&
+    int chain=session_features(m).chain_limit && !g_hook && !cs && (!thinking || session_features(m).thinking_chain) && !im->n && !prompt->has_mm &&
         !use_df && !use_ss && !use_mtp && !use_lm && !indexed && !qv && !cost.on &&
         !trace_scores && !pf && !sustain && s->temperature==0 && s->presence_penalty==0 &&
-        s->gpu_sample && s->gpu_replay && !s->gpu_prefill_only ? m->cli_chain : 0;
+        s->gpu_sample && s->gpu_replay && !s->gpu_prefill_only ? session_features(m).chain_limit : 0;
     while (n_gen < s->max_tokens) {
         if (gen_stopped()) goto cancelled;
         if (trace_ids) trace_greedy_row(n_gen,tok_id,trace_scores ? logits : NULL,V,seen,(float)s->presence_penalty);
@@ -2462,7 +2431,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                     /* The loop guard replaces the current ID before it is
                        delivered. Undo that input and all later queued inputs.
                        The last predicted ID was never consumed. */
-                    if (next_id<pending_ids) m->pos-=pending_ids-next_id;
+                    if (next_id<pending_ids && session_chain_trim(m,pending_ids-next_id)) goto forward_failed;
                     next_id=pending_ids=0;
                     tok_id = SP.think_end;   /* the model reads the think-end marker instead of the looping word */
                     grammar_forced = 0;
@@ -2618,7 +2587,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                     ss_rc=ss_round_propose(&ss_round,tok_id,k,s->max_tokens-n_gen,&nd);
                     if (nd) memcpy(drafts,seq+1,(size_t)nd*sizeof *drafts);
                 }
-                if (gpu_failed(m->gpu) || (use_lm && gpu_failed(g_dlm->gpu))) goto forward_failed;
+                if (session_failed(m) || (use_lm && session_failed(g_dlm))) goto forward_failed;
                 enum ModelProfSource charged=indexed && (!idx_try || independent ||
                     (pf && pf->copy_without_forward!=no_forward_before)) ? MP_COPY : producer;
                 proposal = profile_proposed(pf, pp, charged, nd, attempt);
@@ -2707,18 +2676,18 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         }
         if ((!use_mtp && !use_df && !use_lm && !indexed) || (cost.on && (!cost.depth || !nd))) {
             int pick = !trace_scores && pick_setup(m, s, cs);
-            if (chain && pick && (!td || m->lfm3)) {
+            if (chain && pick && (!td || session_features(m).thinking_chain)) {
                 int count=s->max_tokens-n_gen;
                 if (count>chain) count=chain;
                 if (count>room) count=room;
-                pending_ids=gpu_chain_greedy(m,tok_id,queued,count);
+                pending_ids=model_chain_greedy(m,tok_id,queued,count);
                 if (pending_ids<0) { forward_rc=-1; goto forward_failed; }
                 /* Output i was predicted by input i. Commit through that
                    input only. Later KV rows are masked by position and the
                    bounded chain preserves the live short-convolution ring. */
                 for (int i=0;i<pending_ids;++i) {
                     if (!is_stop(queued[i]) && queued[i]!=SP.think && queued[i]!=SP.think_end) continue;
-                    m->pos-=pending_ids-i-1;
+                    if (session_chain_trim(m,pending_ids-i-1)) goto forward_failed;
                     pending_ids=i+1;
                     break;
                 }
@@ -2883,7 +2852,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
             if (g_dhn > model_pos(m)) dlm_cut(model_pos(m));
             int attempt = redraft && !gen_stopped();
             nd = attempt ? dlm_draft(m, next, redraft, drafts) : 0;
-            if (gpu_failed(g_dlm->gpu)) goto forward_failed;
+            if (session_failed(g_dlm)) goto forward_failed;
             proposal = profile_proposed(pf, pp, producer, nd, attempt);
         } else {
             ProfileProposal pp = profile_propose(pf);
@@ -2922,10 +2891,7 @@ ss_failed:
     fprintf(stderr, "\n[solospec: generation aborted; target state cannot be reused]\n");
     stop = GEN_SS_ERROR;
 gen_cleanup:
-    if (ss_round.phase==SS_OFFERED || ss_round.phase==SS_VERIFYING) {
-        ss_round_abort(&ss_round);
-        if (stop>=0) stop=GEN_SS_ERROR;
-    }
+    if (request_draft_finish(&ss_round) && stop>=0) stop=GEN_SS_ERROR;
     if (cost.on) {
         /* Cancellation/failed validation: retain elapsed attempts with NO
            committed-token sample. A final unscored budget/context row is
@@ -3063,9 +3029,10 @@ static int generate_core(Model *m, const Settings *s, Toks *prompt, Images *im, 
     }
     Dist d = { NULL, k, 0, 0 };
     const double alloc_start = pf ? now_sec() : 0;
-    d.c = (Cand *)vk_score_alloc((size_t)k * sizeof *d.c);
-    uint8_t *seen = (uint8_t *)vk_score_zero((size_t)V);
-    float *vl = spec ? (float *)vk_score_alloc((size_t)V * (SPEC_MAX + 1) * sizeof *vl) : NULL;
+    ScoreScratch scratch=request_scores((size_t)k*sizeof *d.c,V,spec);
+    d.c=scratch.candidates;
+    uint8_t *seen=scratch.seen;
+    float *vl=scratch.verification;
     const double alloc_s = pf ? now_sec() - alloc_start : 0;
     int allocated = !!d.c + !!seen + !!vl;
     int rc = GEN_SCORE_ERROR;
@@ -3099,7 +3066,7 @@ static int generate_core(Model *m, const Settings *s, Toks *prompt, Images *im, 
             rc = GEN_FORWARD_ERROR;
         } else {
             rc = generate_scoped(m, s, prompt, im, logits, thinking, st, cs, &d, seen, vl, pf,pilot);
-            if (m->moe_trace && moe_trace_end(m)) rc = GEN_FORWARD_ERROR;
+            if (session_finish_trace(m)) rc = GEN_FORWARD_ERROR;
         }
         if (pilot) sustain_restore_spin(pilot); /* drained on all exits */
         model_draft_words_end(m); /* every exit, before reset, cache or next request */
@@ -3120,11 +3087,11 @@ static int generate_core(Model *m, const Settings *s, Toks *prompt, Images *im, 
         sys_memory_report("text","turn-end");
     }
     const double free_start = pf ? now_sec() : 0;
-    vk_score_free(vl); vk_score_free(seen); vk_score_free(d.c);
+    request_scores_release(&scratch);
     if (pf) {
         double free_s = now_sec() - free_start;
         fprintf(stderr, "PROFILE scoring_allocator backend=%s attempts=%d allocated=%d alloc_us=%.3f free_us=%.3f\n",
-                vk_score_allocator(), 2 + !!spec, allocated, alloc_s * 1e6, free_s * 1e6);
+                request_allocator(), 2 + !!spec, allocated, alloc_s * 1e6, free_s * 1e6);
     }
     if (s->memory_pressure) {
         model_runtime_set(m,MODEL_RT_SCORING,0);
@@ -3200,7 +3167,7 @@ static int liquid_scores(Model *m,const Toks *ids,int batch,const char *output,c
     for (int pos=0;pos<ids->n;) {
         int n=ids->n-pos<batch?ids->n-pos:batch;
         if (model_forward(m,ids->v+pos,n,scores,FWD_ALL_LOGITS)) goto done;
-        if (m->head_gpu && gpu_head_served(m->gpu)!=1) {
+        if (model_gpu_head(m) && session_head_served(m)!=1) {
             fputs("requested Vulkan score head did not serve the batch\n",stderr);
             goto done;
         }
@@ -3234,7 +3201,7 @@ static int liquid_scores(Model *m,const Toks *ids,int batch,const char *output,c
     if (fflush(out)) goto done;
     double count=(double)ids->n*v;
     fprintf(stderr,"LIQUID_SCORES rows=%d vocab=%d batch=%d gpu_layers=%d gpu_head=%d compared=%d",
-            ids->n,v,batch,m->gpu_last-m->gpu_first,!!m->head_gpu,!!ref);
+            ids->n,v,batch,model_gpu_layers(m),!!model_gpu_head(m),!!ref);
     if (ref) fprintf(stderr," top1_changes=%d first=%d mae=%.9g rmse=%.9g max_abs=%.9g worst_row=%d worst_id=%d",
                      changes,first,sum_abs/count,sqrt(squared/count),max_abs,worst_row,worst_id);
     fputc('\n',stderr);
@@ -6446,15 +6413,14 @@ static int trial_launch(void *context,const TuneCandidate *c,double start,int ti
 static int trial_route(Model *m,const TunePlan *p,TuneSample *v) {
     ModelRuntimeMemory used;
     model_runtime_memory(m,&used);
-    int resident=0;
-    for (int i=0;i<m->c[C_LAYERS];++i) resident+=!!m->layers[i].gpu_experts;
+    int resident=session_resident_experts(m);
     v->actual=*p;
     v->actual.threads=pool_size();
     v->actual.layers=model_gpu_layers(m);
     v->actual.experts=resident;
-    v->cache_slots=gpu_expert_slots(m->gpu);
-    v->batch_rows=m->B; v->repack_active=!!used.repack;
-    v->kv=m->kvt; v->gpu_head=!!model_gpu_head(m); v->mtp=!!m->mtp.on;
+    v->cache_slots=session_expert_slots(m);
+    v->batch_rows=session_batch(m); v->repack_active=!!used.repack;
+    v->kv=model_kv_type(m); v->gpu_head=!!model_gpu_head(m); v->mtp=!!model_mtp_available(m);
     return auto_tune_equal(v->actual,*p) && !model_gpu_prefill_only(m) &&
            (p->cache_mb>0)==(v->cache_slots>0);
 }
@@ -6477,25 +6443,25 @@ static int trial_child(void) {
         s->context<=r.n+s->max_tokens+1 || s->gpu_layers<0 || s->gpu_layers>MAX_LAYERS ||
         s->gpu_experts<0 || s->gpu_experts>s->gpu_layers || s->gpu_expert_cache<0 ||
         s->draft_tokens<0 || s->draft_tokens>SPEC_MAX || s->vision || s->latency_history ||
-        loader_kv(s->kv_type)<-1 || kernels_cpu_check()) return 1;
+        loader_kv(s->kv_type)<-1 || session_cpu_check()) return 1;
     if (!auto_tune_equal(r.plan,(TunePlan){s->threads,s->batch,s->repack,s->gpu_layers,
                                          s->gpu_experts,s->gpu_expert_cache})) return 1;
     ModelGpuAdmission admission={0};
     ModelOptions mo=loader_options(s,0,0,0,0);
     if (s->gpu_layers) {
-        if (!gpu_open_identity_valid(r.device.raw_index,&r.device) ||
+        if (!session_identity_valid(r.device.raw_index,&r.device) ||
             (s->gpu_device>=0 && s->gpu_device!=r.device.raw_index)) return 1;
         admission.expected=&r.device;
         mo.gpu_device=r.device.raw_index;
         mo.auto_gpu_limit=s->gpu_layers;
     }
-    kernels_init();
+    session_cpu_init();
     pool_idle_spin_prepare(0);
     pool_init(s->threads);
     rng_state^=s->seed?(uint64_t)s->seed:UINT64_C(0x573138);
     Model *m=model_load_admitted(s->model,&mo,&admission,s->gpu_layers>0,0);
     if (!m || admission.failed || latency_file_stamp(m)!=r.file ||
-        (m->c[C_FAMILY]!=FAMILY_QWEN35 && m->c[C_FAMILY]!=FAMILY_QWEN4) ||
+        (model_cfg(m,C_FAMILY)!=FAMILY_QWEN35 && model_cfg(m,C_FAMILY)!=FAMILY_QWEN4) ||
         model_is_dense_pilot(m) || trial_tokens(model_tokenizer(m))) return 1;
     for (int i=0;i<r.n;i++) if ((unsigned)r.ids[i]>=(unsigned)model_vocab(m)) return 1;
     TuneReply reply={0};
@@ -6705,11 +6671,8 @@ typedef struct {
 
 static int native_draw(void *ud,float *scores,int n,int generated) {
     NativeSampler *a=ud;
-    if (n!=NL_TOKEN_VOCAB) return -1;
+    if (request_lightning_scores(scores,n,a->plain)) return -1;
     if (!generated) memset(a->seen,0,(size_t)n);
-    if (!a->plain)
-        for (int j=0;j<NL_TOKEN_ADDED;++j)
-            if (j!=NL_TOKEN_EOS && j!=NL_TOKEN_IM_END) scores[j]=-INFINITY;
     make_dist(scores,n,a->settings,a->seen,&a->dist);
     if (!a->dist.n) return -1;
     int id=a->dist.greedy ? a->dist.c[0].id : dist_sample(&a->dist,-1);
@@ -6721,10 +6684,10 @@ static int native_sampling(NativeSampler *a,TextRequest *q,const Settings *s) {
         s->top_p<=0 || s->top_p>1 || s->top_k<0 || !isfinite(s->presence_penalty) ||
         fabs(s->presence_penalty)>FLT_MAX) return -1;
     int cap=s->temperature<=0 ? 1 :
-            s->top_k>0 && s->top_k<NL_TOKEN_VOCAB ? s->top_k : NL_TOKEN_VOCAB;
+            s->top_k>0 && s->top_k<request_lightning_vocab() ? s->top_k : request_lightning_vocab();
     a->settings=s; a->plain=q->raw || q->prompt_ids;
     a->dist.cap=cap; a->dist.c=malloc(sizeof(Cand)*(size_t)cap);
-    a->seen=malloc(NL_TOKEN_VOCAB);
+    a->seen=malloc(request_lightning_vocab());
     if (!a->dist.c || !a->seen) { free(a->dist.c); free(a->seen); return -1; }
     q->sample=native_draw; q->sample_ctx=a;
     return 0;
@@ -6794,7 +6757,7 @@ static int native_chat(void *user,const ChatRequest *rq,const ChatSink *sk,ChatR
         res->status=400; return -1;
     }
     int room=s.context-n;
-    if (!nl) room=room/DG_CANVAS*DG_CANVAS;
+    if (!nl) room=request_canvas_room(room);
     if (room<=0) {
         res->status=400; snprintf(res->error,sizeof res->error,"context has no space for an answer"); return -1;
     }
@@ -6953,7 +6916,7 @@ static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *pla
         s->max_tokens=s->context<1024 ? s->context/4 : nl ? 512 : 256;
     int reserve=nl && !run->prompt && !run->file && !run->ids && !run->serve ? 2 : 0;
     if (s->max_tokens<=0 || s->max_tokens>=s->context-reserve ||
-        (!nl && s->max_tokens>((s->context-1)/DG_CANVAS)*DG_CANVAS)) {
+        (!nl && s->max_tokens>request_canvas_room(s->context-1))) {
         fputs("Output budget leaves no prompt space. Reduce -n or increase -c.\n",stderr); return 1;
     }
     if (nl) {
@@ -7039,7 +7002,7 @@ static int native_run(Settings *s,int family,const NativeRun *run) {
         if (rc || gpu.decision.conflict || !(gpu.decision.allowed&AUTO_GPU_DECODE) ||
             gpu.evidence.transport!=AUTO_GPU_REPLY || gpu.payload!=AUTO_PAYLOAD_VALID ||
             gpu.result.kind!=GPU_RESULT_Q4_OK || i<0 || i>=gpu.result.devices.count ||
-            !gpu_open_identity_valid(i,&gpu.result.devices.dev[i])) {
+            !session_identity_valid(i,&gpu.result.devices.dev[i])) {
             fprintf(stderr,"Vulkan head unavailable: %s\n",gpu.diagnostic); return 1;
         }
         opts.head_device=&gpu.result.devices.dev[i];
@@ -7082,7 +7045,7 @@ int main(int argc, char **argv) {
         console_init();
         fputs("Checking Lightning tensors and hashing the adapter files and full base. This can take a few minutes.\n",stderr);
         ctrlc_set_writing(1);
-        int rc=nl_solospec_check_file(argv[2],argv[3],err,sizeof err);
+        int rc=request_adapter_check(argv[2],argv[3],err,sizeof err);
         ctrlc_set_writing(0);
         if (rc) {
             fprintf(stderr,"SoloSpec check refused: %s\n",*err?err:"validation failed");
@@ -7609,7 +7572,7 @@ int main(int argc, char **argv) {
             int i = collection.result.selected;
             if (collection.evidence.transport != AUTO_GPU_REPLY || collection.payload != AUTO_PAYLOAD_VALID ||
                 collection.result.kind != GPU_RESULT_Q4_OK || i < 0 || i >= collection.result.devices.count ||
-                !gpu_open_identity_valid(i, &collection.result.devices.dev[i])) {
+                !session_identity_valid(i, &collection.result.devices.dev[i])) {
                 fprintf(stderr, "gpu: inconsistent validated GPU decision\n"); return 1;
             }
             admission.expected = &collection.result.devices.dev[i];
@@ -7623,8 +7586,8 @@ int main(int argc, char **argv) {
         if ((auto_flag || auto_write) &&
             apply_auto_profile(&s,&collection,profile,profile_cli,auto_explain,1,&learned_q4_threads)) return 1;
         if ((auto_flag || auto_write) && collection.hw.has_gpu && !pins.layers.pinned &&
-            auto_selftest_wanted(&collection.hw) && !kernels_cpu_check()) {
-            kernels_init(); pool_init(s.threads > 0 ? s.threads : cpu_count()); pool_ready = 1;
+            auto_selftest_wanted(&collection.hw) && !session_cpu_check()) {
+            session_cpu_init(); pool_init(s.threads > 0 ? s.threads : cpu_count()); pool_ready = 1;
             auto_gpu_compare_cpu(&pins, &collection, pool_size());
             if (collection.decision.conflict) { fprintf(stderr, "gpu: %s\n", collection.decision.reason); return 1; }
         }
@@ -7773,10 +7736,10 @@ int main(int argc, char **argv) {
         if (auto_explain) auto_print_plan(&pl,stderr,"  ");
         else for (int i = 0; i < pl.nnotes && !s.quiet; i++) fprintf(stderr, "  * %s\n", pl.notes[i]);
     }
-    const char *cpu_err = kernels_cpu_check();
+    const char *cpu_err = session_cpu_check();
     if (cpu_err) { fprintf(stderr, "error: %s\n", cpu_err); return 1; }
     console_init();
-    if (!pool_ready) kernels_init();
+    if (!pool_ready) session_cpu_init();
     rng_state ^= s.seed ? (uint64_t)s.seed : (uint64_t)(now_sec() * 1e6);
     if (!pool_ready) {
         pool_idle_spin_prepare(s.sustained_policy && pins.layers.pinned && !pins.layers.value &&
@@ -7859,7 +7822,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         fprintf(stderr,"tune: applied verified placement, layers=%d threads=%d batch_rows=%d repack=%d kv=%d head=%d slots=%d\n",
-                model_gpu_layers(m),pool_size(),m->B,tuning.choice.repack_active,m->kvt,m->head_gpu,tuning.choice.cache_slots);
+                model_gpu_layers(m),pool_size(),session_batch(m),tuning.choice.repack_active,model_kv_type(m),model_gpu_head(m),tuning.choice.cache_slots);
     }
     if (!m) { auto_latency_release(load_book); return 1; }
     if (hc_precision>=0 && model_hc_precision(m,hc_precision)) {
@@ -7905,12 +7868,12 @@ int main(int argc, char **argv) {
             !pins.layers.pinned || pins.layers.value ||
             (pins.prefill_only.pinned && pins.prefill_only.value) ||
             (pins.draft_layers.pinned && pins.draft_layers.value) ||
-            mo.gpu_layers || mo.gpu_prefill_only || mo.draft_gpu_layers || m->gpu ||
+            mo.gpu_layers || mo.gpu_prefill_only || mo.draft_gpu_layers || session_features(m).accelerated ||
             (managed && (admission.failed || collection.hw.fake)) ?
                 "unverified-cpu-route" :
-            !mo.preload || m->c[C_EXPERTS] || m->ple.table.data || m->qssd || m->qsp ||
-            mo.kv_sparse_pages || m->ink ||
-            mo.skip_inputs || mo.skip_all || mo.control_vector || m->weight_io || runtime_weight_pilot_configured() ||
+            !mo.preload || model_cfg(m,C_EXPERTS) || session_features(m).has_table || session_features(m).paged_or_looped ||
+            mo.kv_sparse_pages ||
+            mo.skip_inputs || mo.skip_all || mo.control_vector || session_features(m).weight_io || runtime_weight_pilot_configured() ||
             s.draft_model[0] || s.solospec[0] || lm_path[0] || fast_always ?
                 "unmatched-model-or-storage-policy" : NULL;
         if (!sustained.reason) {
@@ -8018,7 +7981,7 @@ int main(int argc, char **argv) {
         Toks t = {0};
         if (read_ids(logits_test, &t)) { fprintf(stderr, "cannot read %s\n", logits_test); return 1; }
         const char *rows=env_get("LIQUID_ROWS");
-        if (m->lfm2 && rows && *rows) {
+        if (session_features(m).short_conv && rows && *rows) {
             int batch=strlen(rows)<=2 && strspn(rows,"0123456789")==strlen(rows)?atoi(rows):0;
             int rc=liquid_scores(m,&t,batch,logits_out,env_get("LIQUID_COMPARE"));
             free(t.v); model_free(m);
@@ -8119,10 +8082,10 @@ int main(int argc, char **argv) {
             SP.think = SP.think_end = -1;
             if (SP.im_start < 0 || g_hdr_end < 0 || SP.im_end < 0) { fprintf(stderr, "error: tokenizer lacks the Llama-3 chat tokens\n"); return 1; }
         } else if (style == 0 && (SP.im_start < 0 || SP.im_end < 0)) { fprintf(stderr, "error: tokenizer lacks chat tokens\n"); return 1; }
-        g_lfm3=m->lfm3;
+        g_lfm3=session_features(m).liquid_thinking_template;
         g_llama_think = style == 0 && (g_chat_flags & CHAT_THINK) && SP.think >= 0 && SP.think_end >= 0;
         if (style == 2) { SP.im_start = SP.im_end = -1; }
-        if (model_is_gguf(m) && (tok->gg_qwen3 || m->lfm2)) {
+        if (model_is_gguf(m) && (tok->gg_qwen3 || session_features(m).liquid_chat)) {
             SP.eot=tok_special(tok,"<|endoftext|>");
             SP.im_end=tok_special(tok,"<|im_end|>");
             if (!g_lfm3) SP.think=SP.think_end=-1;
@@ -8143,7 +8106,7 @@ int main(int argc, char **argv) {
     g_tools_json = family == FAMILY_LLAMA && g_llama3 && (g_chat_flags & CHAT_TOOLS_JSON) && (g_chat_flags & CHAT_PREAMBLE);   /* Llama 3.1+'s tool format */
     g_tools_xml = family == FAMILY_LLAMA && (g_chat_flags & CHAT_TOOLS_XML) && SP.tr >= 0 && SP.tr_end >= 0;   /* MiniCPM5's tool format */
     SP.added0 = model_is_gguf(m) ? g_chat_bos : SP.im_start >= 0 ? SP.im_start : tok->n_vocab;   /* the template's words are at the end of the vocabulary */
-    if (m->lfm3) SP.added0=tok_special(tok,"<|pad|>");
+    if (session_features(m).liquid_thinking_template) SP.added0=tok_special(tok,"<|pad|>");
     if (SP.eot >= 0 && SP.eot < SP.added0) SP.added0 = SP.eot;
     if (SP.im_end >= 0 && SP.im_end < SP.added0) SP.added0 = SP.im_end;
     if (g_ink) SP.added0 = tok->n_vocab - 60;   /* the control tokens */
@@ -8301,9 +8264,9 @@ int main(int argc, char **argv) {
         cli_end(); model_free(m);
         return stop < 0;
     }
-    if (m->lfm2 && !serve) {
+    if (session_features(m).short_conv && !serve) {
         const char *chain_env=env_get("GPU_CHAIN");
-        if (chain_env) m->cli_chain=atoi(chain_env);
+        if (chain_env) session_chain_limit(m,atoi(chain_env));
     }
     if (raw) {
         if (!prompt) { fprintf(stderr, "--raw needs -p or -f\n"); return 1; }
@@ -8378,14 +8341,14 @@ int main(int argc, char **argv) {
         /* LFM3 history replaces previous reasoning with an empty pair.
            Re-prefill only on a follow-up after a reasoning turn. The hidden
            state after a nonempty thought cannot be reused for this prefix. */
-        if (pending_end && liquid_thought>=0 && liquid_thought<m->pos) {
-            int answer=m->pos;
-            for (int j=liquid_thought;j<m->pos;++j)
-                if (m->hist[j]==SP.think_end) answer=j+1;
-            if (answer!=liquid_thought+1 || m->hist[liquid_thought]!=SP.think_end) {
-                for (int j=0;j<liquid_thought;++j) tk_push_raw(&p,m->hist[j]);
+        if (pending_end && liquid_thought>=0 && liquid_thought<model_pos(m)) {
+            int answer=model_pos(m);
+            for (int j=liquid_thought;j<model_pos(m);++j)
+                if (session_history_id(m,j)==SP.think_end) answer=j+1;
+            if (answer!=liquid_thought+1 || session_history_id(m,liquid_thought)!=SP.think_end) {
+                for (int j=0;j<liquid_thought;++j) tk_push_raw(&p,session_history_id(m,j));
                 tk_push_raw(&p,SP.think_end);
-                for (int j=answer;j<m->pos;++j) tk_push_raw(&p,m->hist[j]);
+                for (int j=answer;j<model_pos(m);++j) tk_push_raw(&p,session_history_id(m,j));
                 model_reset(m);
             }
         }
@@ -8398,7 +8361,7 @@ int main(int argc, char **argv) {
         tk_content(&p, tok, user);
         turn_end(&p, tok);
         assistant_start(&p, tok, family, thinking_on);
-        if (g_lfm3 && thinking_on) liquid_thought=m->pos+p.n;
+        if (g_lfm3 && thinking_on) liquid_thought=model_pos(m)+p.n;
         if (prompt_dump) {
             FILE *f = fopen_utf8(prompt_dump, "wb");
             if (!f) { cli_end(); return 1; }
@@ -8411,8 +8374,8 @@ int main(int argc, char **argv) {
         int stop = generate(m, &s, &p, &im, logits, thinking_on, &st, csp);
         if (hc_precision>=0) {
             fprintf(stderr,"HC_EXECUTION policy=%s full_projections=%llu\n",hc_precision?"full":"default",
-                    (unsigned long long)m->hc_projections);
-            if (hc_precision && !m->hc_projections) {
+                    (unsigned long long)session_hc_projections(m));
+            if (hc_precision && !session_hc_projections(m)) {
                 fputs("No packed CPU hyperconnection projections executed\n",stderr);
                 stop=GEN_FORWARD_ERROR;
             }
@@ -8438,7 +8401,7 @@ int main(int argc, char **argv) {
         if (gen_stopped() && stop != GEN_KV_IO_ERROR) stop = GEN_CANCELLED;
         cli_delivery_report(m, &s, csp, stop);
         cli_end();
-        pending_end = stop == SP.im_end || (m->lfm2 && stop==SP.eot) || (g_eom >= 0 && stop == g_eom) || stop == 0;
+        pending_end = stop == SP.im_end || (session_features(m).liquid_chat && stop==SP.eot) || (g_eom >= 0 && stop == g_eom) || stop == 0;
         if (stop < 0) {
             p.n = 0;
             for (int i = 0; i < im.n; i++) free(im.s[i].emb);

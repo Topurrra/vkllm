@@ -34,23 +34,28 @@ New directories use `src/<module>/public/` for exported headers. Concrete CPU an
 
 ## Migration order
 
-| Step | Current coupling | First change and evidence required |
+| Step | Implementation | Evidence and limits |
 |---|---|---|
 | 1. Completion status | [Auto ranking](../src/auto_rank.c), [tuning](../src/auto_tune.c) and [server.h](../src/server.h) now use [the core enum](../src/core/public/chat_end.h). | Two imports removed. Existing numeric order and outward status strings retained. Owner comparison of ranking eligibility for EOS, truncation, cancellation and failure remains open. |
-| 2. Tensor views | [Dense projections](../src/tensor_projection.h) use borrowed weights. [Metadata](../src/model_meta.h) uses public format contracts. [GPU](../src/gpu.h) uses an opaque model handle. | Implemented across all four dense callers. Check [owner comparisons](PROJECTION_CONTRACT.md#owner-comparison) against `b6d2ec4`. |
-| 3. Backend isolation | [Vulkan](../src/gpu_vk.c) reads private model state and Inkling layouts. Packed prefill and fast GQA mix Liquid checks with geometry. | Introduce operation descriptors alongside the old route. Inventory scaling, gates, KV, windows, alignment, state and replay before replacing any guard. Require matching dispatch and output evidence. |
-| 4. Runtime extraction | [CLI](../src/main.c) reads model internals. Speech and video mix service, device and graph decisions. | Migrate request lifecycle and model adapters one consumer at a time. Keep user-facing flags, cache scopes, stop reasons and HTTP semantics stable. |
-| 5. Retire old paths | Remaining direct imports and special cases in the source inventory. | Keep the prior route recoverable until owner evidence passes. Remove obsolete imports and their baseline entries together. Record the accepted exception or remove the duplicate. |
+| 2. Tensor views | [Dense projections](../src/tensor_projection.h) borrow validated weights. [Metadata](../src/model_meta.h) reads the format without loading a session. | Four dense consumers share the contract. [Owner comparisons](PROJECTION_CONTRACT.md#owner-comparison) use `b6d2ec4`. |
+| 3. Backend isolation | [Runtime binding](../src/runtime/dispatch.c) supplies a [borrowed graph](../src/backends/public/graph.h). Vulkan reads layer descriptors and returns placement and validated replay IDs. | Preserve the [eligibility rules](UNIVERSAL_ARCHITECTURE.md#liquid-dispatch-review). Confirm dispatch, state and outputs for each accelerated operation before broadening support. |
+| 4. Runtime extraction | [Session services](../src/runtime/public/request.h) own history, scratch and draft cleanup. [Text](../src/runtime/public/text_runtime.h), [speech](../src/runtime/public/speech.h) and [video](../src/runtime/public/video.h) expose request APIs. | Verify cache scope, error handling, cancellation, streaming, worker protocol and CLI output against the prior build. |
+| 5. Retire old imports | Removed the old dependencies and their inventory entries together. The [comparison launcher](../scripts/phase0-compare.ps1) runs prior builds alongside a candidate. | See [measured coverage](PHASE_0_RESULTS.md). Keep the earlier builds and CPU fallbacks available while other consumers await evidence. |
 
 ## Dependency audit
 
-**Current inventory** covers 143 native files and **58 remaining direct imports from 20 files**. The tensor-view change removed 15 dependencies without adding exceptions. Nine came from model code, two from operations, two from formats, one from the GPU header and one from diagnostics. See the [live inventory](../tools/architecture.json#L38).
+The [live map](../tools/architecture.json) has **zero legacy edges** across 188 native files. No permission was added. The original 73 exceptions fell to 58 after tensor views at `f0f35ed`. The remaining 58 were accounted for as follows.
 
-| Ownership | What remains |
+| Before | Current owner |
 |---|---|
-| CLI · 20 and server · 12 | Lifecycle, memory, model-specific calls, setup and device access |
-| Models · 15 and Auto · 8 | CPU-specific setup, backend calls, host policy and request services |
-| Vulkan · 3 | Private model state, Inkling layouts and direct diagnostics |
+| CLI 20, server 12 | Request adapters own input, output and HTTP. The runtime owns session access, the probe child, speech device setup and video admission. HTTP reports delivery before publishing eligible [history](../src/runtime/latency.c). |
+| Models 15 | Ten imports were removed by separating speech, video and Lightning adapters. Five imports belonged to the live decoder executor and now fall under runtime ownership. |
+| Auto 8 | The planner receives [workload data](../src/auto/public/workload.h) and [text cost inputs](../src/auto/public/text_plan_inputs.h). Family readers price the graph without giving Auto a loaded session. |
+| Vulkan 3 | The private model and loop headers were replaced by operation data and callbacks. Evidence formatting uses a passive snapshot. |
+
+**Why three flat files moved to runtime ownership.** `model.c`, `model_internal.h` and `model_inkling2.inc` own execution, placement, scratch, rollback and live session state. Family tensor binding now lives in [decoder layers](../src/models/decoder_layers.c) and [loop weights](../src/models/loop_weights.c). New family rules belong in models. The executor still contains CPU execution loops and orchestration. An empty exception list does not mean that all math or sampling code has moved to separate files.
+
+**Ownership example.** A backend can borrow cache buffers and write an operation's output. It cannot advance the conversation. For chained decoding it returns checked IDs, then the runtime records the input rows and trims any unused suffix. If upload fails, the runtime can discard placement without exposing partially resident experts. Host callbacks run synchronously and must not re-enter the same session.
 
 <details>
 <summary>Approved baseline at b6d2ec4 · 73 imports across 34 files</summary>

@@ -4,8 +4,7 @@
 #pragma once
 #include <stddef.h>
 #include "cJSON.h"
-#include "auto.h"
-#include "core/public/chat_end.h"
+#include "runtime/public/latency.h"
 
 #define CHAT_CACHE_SCOPE_BYTES 32
 #define SERVER_QUEUE_MAX 64
@@ -36,21 +35,6 @@ typedef struct {
     int  (*alive)(void *u);                                /* 0 = the client has gone: stop writing */
 } ChatSink;
 
-/* Diagnostic state only. These do not decide protocol finish or generation policy. */
-typedef enum {
-    CHAT_OUTPUT_NONE, CHAT_OUTPUT_ANSWER, CHAT_OUTPUT_TOOL_ONLY, CHAT_OUTPUT_REASONING_ONLY,
-    CHAT_OUTPUT_REASONING_EXHAUSTED, CHAT_OUTPUT_PARTIAL_STRUCTURED, CHAT_OUTPUT_STRUCTURED_UNKNOWN, CHAT_OUTPUT_INTERRUPTED_UTF8,
-    CHAT_OUTPUT_INCOMPLETE_TOOL, CHAT_OUTPUT_CANCELLED, CHAT_OUTPUT_ERROR
-} ChatOutput;
-typedef enum {
-    CHAT_JSON_NOT_REQUESTED, CHAT_JSON_MISSING, CHAT_JSON_VALID, CHAT_JSON_INCOMPLETE_OR_INVALID, CHAT_JSON_UNKNOWN
-} ChatJson;
-typedef struct {
-    ChatEnd end;
-    ChatOutput outcome;
-    ChatJson json;
-    int visible, reasoning, tools, incomplete_tool, interrupted_utf8, useful; /* UTF-8 field is a router-role bitset */
-} ChatDelivery;
 const char *chat_end_name(ChatEnd x);
 const char *chat_output_name(ChatOutput x);
 const char *chat_json_name(ChatJson x);
@@ -88,12 +72,6 @@ typedef struct {
        499 + NULL means known peer failure, no partial results or outgoing message. */
     char *(*decide_live)(void *user, cJSON *body, int *status, int (*alive)(void *), void *client);
 } ServerEngine;
-
-/* Reject invalid, partial, cancelled or anomalous completions before scoring history.
-   Answer/tool timestamps passed here must already exclude HTTP wait time. */
-void chat_latency_finish(AutoLatencyTurn *t, const ChatDelivery *d, int failed,
-                         double prefill_s, double restore_s, double decode_s,
-                         double answer_s, double tool_s);
 
 /* Bundled cJSON's parse diagnostic has shared writes. Hold this nonrecursive
    lock only during parsing (including tools_parse), never engine work or I/O. */

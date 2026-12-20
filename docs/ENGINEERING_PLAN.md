@@ -21,9 +21,10 @@ Share behavior wherever the semantics match. Keep genuine differences behind mod
 
 ### Refactoring before Phase 2
 
-- **Shared tensor views implemented, owner validation pending.** FastConformer, speech graphs, FlashHead and LoopRes now bind a borrowed dense matrix without constructing a file record. Package metadata and the GPU interface no longer import the executable model header. See [what to compare](PROJECTION_CONTRACT.md#owner-comparison).
-- **Next in the approved sequence** is backend isolation. Pass checked operation and state descriptions to Vulkan while retaining the current guards, then separate runtime and service ownership. Retire old execution paths only after comparison. These steps do not authorize new optimizations.
-- **Compatibility baseline** is `b6d2ec4`. Keep the same model files, config, prompt or media, precision and device. A successful link alone cannot establish output parity.
+The [module migration](MODULES.md#migration-order) now covers tensor views, backend descriptors, runtime ownership and removal of the approved include inventory. [Laptop evidence and remaining checks](PHASE_0_RESULTS.md) distinguish measured paths from code that has only compiled.
+
+- Compare against `f0f35ed` for the runtime refactor and `b6d2ec4` for the full migration. Preserve flags, model files, device, precision, prompt or media and output limits.
+- Keep the existing operation guards and reference builds. Separate permission is required to change performance defaults or start Phase 2. A passing architecture check cannot validate the behavior of an unmeasured graph.
 
 ## Phase 1 — correctness and shared infrastructure
 

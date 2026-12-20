@@ -1,7 +1,7 @@
 /* A required graph is admitted only after its complete record is recognized.
    Physical layer numbers select weights. Visit indices select mutable state. */
 #pragma once
-#include "model.h"
+#include "formats/public/vklm_format.h"
 #include "platform.h"
 
 typedef struct LoopRes LoopRes;

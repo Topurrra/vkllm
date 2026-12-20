@@ -1,10 +1,8 @@
 #pragma once
 
-#include "flashhead.h"
+#include "fh_model.h"
 
 typedef struct FHAvi FHAvi;
-int fh_pcm_info(const unsigned char *data, size_t length, int *rate, int *channels,
-                int *samples, size_t *offset);
 
 /* Returns unpadded sample and video frame counts. The caller frees pcm.
    Audio storage is zero-padded to a multiple of the graph step. */

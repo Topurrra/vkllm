@@ -2,7 +2,8 @@
    vision encoder (a ViT), producing one vector per 2x2 group of patches. Those vectors are
    put into the conversation in place of <|image_pad|> tokens. */
 #pragma once
-#include "model.h"
+#include "models/public/tensor_source.h"
+#include "operations/public/matrix.h"
 
 typedef struct Vision Vision;
 

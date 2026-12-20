@@ -108,6 +108,29 @@ Owner report 20261220-033904-e1525f61, PC build c690f58, same 35B checkpoint. Al
 
 Counts in fixed runs describe choices observed before substitution. Both grouped runs processed 172 GPU and 11,988 CPU expert assignments during prefill. Compare only identical histories. The layer-only default route stopped matching inputs at slot 49, the layer-only cooperative-off and grouped default routes at 75. The controls show that routing feedback amplifies earlier differences on this workload. The first disagreement predates routing. Disabling cooperative matrices can change the trajectory but does not eliminate the initial drift. No default or tolerance change follows from this prompt.
 
+#### First-layer results on the RTX 4060
+
+Owner report 20261220-035657-e007d477 on af77162. All seven routes completed. The loaded first layer is DeltaNet with four 2048-wide residual streams, 16 key heads, 32 value heads, key/value dimensions of 128, convolution width 4 and Engram at layer 1. At zero-based prompt slot 3 the initial residuals matched exactly. The first measured difference was already in the mixed input. With cooperative matrices disabled the mixed difference was still 1.36039%.
+
+| Layer 0 stage, default Vulkan layers vs CPU | Relative L2 at slot 3 |
+|---|---:|
+| Mixed input | 1.35275% |
+| Injection | 0.000083% |
+| QKV / Z / B and A | 1.80549% / 1.65239% / 1.61974% |
+| Convolution / recurrent core / output projection | 2.05414% / 1.62509% / 1.66723% |
+
+For QKV, Z and output respectively, the CPU matched its own Q8-rounded dot reference to relative errors 5.25e-8, 4.70e-8 and 8.04e-8. Vulkan full-activation reference errors were 1.153e-4, 7.55e-5 and 1.908e-4 at default, or 5.73e-8, 5.03e-8 and 8.21e-8 with cooperative matrices disabled. These projections consumed different mixed inputs. They cannot explain the earlier mixing drift.
+
+At the eighth-expert cutoff CPU favored 150 over 116 by 0.000353813. Vulkan favored 116 by 0.00177956, or 0.00179672 with cooperative matrices off. Disabling the register DeltaNet kernel barely changed the initial core error and left this cutoff unchanged.
+
+| Control | First unequal output step vs CPU, zero-based | Layer 39 prefill residual / router input relative L2 |
+|---|---:|---:|
+| Vulkan layers, CPU routed experts | 11 | 12.65% / 16.01% |
+| CPU IDs, recomputed weights | 15 | 2.85% / 3.49% |
+| CPU IDs and weights | All 38 matched | 2.48% / 3.01% |
+
+Cooperative-off, register-off and grouped routes first differed at steps 37, 8 and 37 respectively. Expert membership and order account for much of the amplification in this example. The weighting control changes both weights and softmax arithmetic. No individual kernel is proven incorrect. Compare the first hyper-connection against a common double-precision calculation from identical inputs and stored weights. Keep accuracy relative to stored weights separate from original checkpoint quality. No default changes.
+
 #### Hyperconnection accuracy
 
 Run this separately with the PC hyperconnection build and the original 35B prompt.

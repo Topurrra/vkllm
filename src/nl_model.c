@@ -3,7 +3,7 @@
 #include "nl_model.h"
 #include "tensor_projection.h"
 #include "nemotron_lightning.h"
-#include "kernels.h"
+#include "operations/public/vector_math.h"
 #include "model_hash.h"
 #include "platform.h"
 #include "third_party/cJSON.h"

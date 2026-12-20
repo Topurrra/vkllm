@@ -2,7 +2,6 @@
    Time-major activations throughout. The CTC head is intentionally unused. */
 #include "flashhead.h"
 #include "platform.h"
-#include "kernels.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

@@ -104,7 +104,7 @@ static int valid_shape(const VkllmTensor *t) {
     }
     if (t->type != WT_F32 && t->type != WT_F16 && t->type != WT_I64 && cols % QBLOCK) return 0;
     if ((t->type == WT_Q3 || t->type == WT_Q2A) && cols % (8 * QBLOCK)) return 0;
-    uint64_t rb = qmat_row_bytes((int)t->type, (int)cols);
+    uint64_t rb = weight_row_bytes((int)t->type, (int)cols);
     return rb && rb <= UINT64_MAX / rows && t->nbytes == rows * rb;
 }
 
@@ -686,7 +686,7 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         t->ndim=(uint32_t)nd;t->offset=off;
         if (vector) t->shape[0]=cols;
         else { t->shape[0]=rows;t->shape[1]=cols; }
-        t->nbytes=(uint64_t)qmat_row_bytes((int)t->type,(int)cols)*rows;
+        t->nbytes=(uint64_t)weight_row_bytes((int)t->type,(int)cols)*rows;
         if (typ==GG_T_Q4_K || typ==GG_T_Q6_K)
             g->source_bytes=(cols/256)*(typ==GG_T_Q4_K?144u:210u)*rows;
         else g->source_bytes=typ==GG_T_F16?cols*rows*2:t->nbytes;

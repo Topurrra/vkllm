@@ -1,37 +1,11 @@
 /* Math kernels for x86-64 CPUs with AVX2 + FMA + F16C (Intel Haswell / AMD Zen and newer). */
 #pragma once
-#include <stdint.h>
-#include <stddef.h>
+#include "core/public/weight_layout.h"
+#include "operations/public/vector_math.h"
 
-enum { WT_F32 = 0, WT_Q8 = 1, WT_Q4 = 2, WT_I64 = 3, WT_F16 = 4, WT_Q2 = 5, WT_Q3 = 6, WT_Q2A = 7, WT_IQ4NL = 8, WT_KF4 = 9 };   /* F16: vision encoder; Q2: quick word scores; Q3, Q2A: routed experts; KF4: the 16-level non-uniform grid (Q4 layout) */
-#define QBLOCK 32   /* weights share one scale per 32 values */
-/* Runtime-only direct GGUF types. Never accepted in the native directory. */
-enum { WT_GG_Q4_K=50, WT_GG_Q6_K=51 };
-
-/* A weight matrix. Quantized rows are stored as [scales (f16, one per 32)] [packed values].
-   Q8: one signed byte per weight. Q4: two weights per byte (low nibble = weight j,
-   high nibble = weight j+16 of the block), stored as value+8.
-   Q2 (built in memory, never stored in files): the values come in groups of 4 blocks, 32
-   bytes per group (the last group may be partial): byte i of group g holds weight i of block
-   4g+k in bits 2k..2k+1, stored as value+2 (values -2..1). One load gives 4 blocks. */
-/* IQ4NL (llama.cpp's IQ4_NL, kept as it is in the Inkling-2 files): laid out like Q4 (scales, then 16 bytes per block of 32:
-   low nibble = weight j, high nibble = weight j+16) but a nibble is an index into IQ4NL_VALUES, and weight = scale * value. */
 extern const int8_t IQ4NL_VALUES[16];
-/* Q3 and Q2A (stored in files, for the routed experts of MoE models; the width must be a multiple of 256):
-   asymmetric 3-bit / 2-bit blocks of 32, value = d_b * q - m_b with q = 0..7 / 0..3. A row is
-     [f16 dsc, f16 dmn] [u8 sc8 x nb] [u8 mn8 x nb] [groups of 8 blocks = 256 weights: 96 bytes (Q3) / 64 bytes (Q2A)]
-   with d_b = dsc * sc8[b] and m_b = dmn * mn8[b] (8-bit block scales and minimums, scaled per row: 3.5 / 2.5 bits per
-   weight in all). A group is two 32-byte vectors G0, G1 (+ H for Q3): byte 4k+s of G_h holds, in bits 2i..2i+1, the low
-   two bits of weight 16h+4i+s of block k (k = 0..7, s = 0..3); byte 4k+s of H holds in bit v = 2i+h the high bit of the
-   same weight. The CPU kernel and the GPU shader read the groups as they are. */
-typedef struct {
-    const uint8_t *data;
-    int type;
-    int64_t rows;
-    int cols;
-    size_t row_bytes;
-} QMat;
-
+/* Preserve the standalone kernel ABI. Readers can use weight_row_bytes
+   directly without linking a CPU backend. */
 size_t qmat_row_bytes(int type, int cols);
 
 /* ask the CPU to start loading n bytes at p into cache */
@@ -100,16 +74,6 @@ void dot_asym_reference(const uint8_t *row, int type, int cols, int nt, const in
 void dot_iq4nl_reference(const uint8_t *row, int cols, int nt, const int8_t *xq, const float *xd, float *res);
 void dequant_row_raw(int type, const uint8_t *row, int cols, float *out);
 
-/* vector helpers */
-float dot_f32(const float *a, const float *b, int n);
-/* out[i] = dot(a + i*stride, x) for i = 0..3 */
-void  dot4_f32(const float *a, int stride, const float *x, int n, float *out);
-/* out[t*ostride + i] = dot(a + i*stride, x + t*xstride) for i = 0..3, t = 0..2 */
-void  dot4x3_f32(const float *a, int stride, const float *x, int xstride, int n, float *out, int ostride);
-void  axpy_f32(float *y, float a, const float *x, int n);              /* y += a*x */
-void  rmsnorm(float *out, const float *x, const float *w, int n, float eps, int one_plus_w);
-float sum_sq(const float *x, int n);
-
 /* Gated delta rule, one step for one value head (state S is dk x dv, row = key index):
    S = decay*S;  delta = beta*(v - S^T k);  S += k delta^T;  out = S^T q */
 void gated_delta_step(float *S, const float *q, const float *k, const float *v,
@@ -125,17 +89,7 @@ void gated_delta_step(float *S, const float *q, const float *k, const float *v,
 void deltanet_step_f32(float *S, int dk, int dv, float g, float beta,
                        const float *k, const float *v, const float *q, float *out);
 
-/* attention helpers on fp16 caches */
-float dot_f32_f16(const float *a, const uint16_t *b, int n);
-void  axpy_f16(float *y, float a, const uint16_t *x, int n);
-void  store_f16(uint16_t *dst, const float *src, int n);
-
-/* Key / value cache rows (one row = the hd values of one position and one kv head). kv_type: 0 = f16, 1 = q8, 2 = q4.
-   q8: [hd/32 x f16 scale][hd x int8]; value = scale * q.
-   q4: [hd/32 x (f16 scale, f16 minimum)][hd/2 bytes: element j of a block of 32 is the low nibble of byte j (j < 16) or the
-       high nibble of byte j - 16]; value = scale * nibble + minimum.  hd must be a multiple of 64 for q8 / q4 (the GPU reads whole words). */
-enum { KV_F16 = 0, KV_Q8 = 1, KV_Q4 = 2 };
-int   kv_row_bytes(int type, int hd);
+/* Key/value row storage is described in core/public/weight_layout.h. */
 void  kv_store(int type, uint8_t *row, const float *src, int hd);
 float kv_dot(int type, const float *q, const uint8_t *row, int hd);
 void  kv_axpy(int type, float *y, float a, const uint8_t *row, int hd);

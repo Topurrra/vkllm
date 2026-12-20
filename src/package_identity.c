@@ -1,5 +1,5 @@
 #include "package_identity.h"
-#include "model.h"
+#include "formats/public/vklm_format.h"
 #include "text_pack.h"
 #include "platform.h"
 #include <errno.h>

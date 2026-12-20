@@ -1,5 +1,5 @@
 #include "omnivoice.h"
-#include "kernels.h"
+#include "operations/public/vector_math.h"
 #include "platform.h"
 #include "unicode_tables.h"
 #include <math.h>

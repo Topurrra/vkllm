@@ -30,10 +30,23 @@ Discard partial output on error. Check cancellation before upload, between stagi
 
 FlashHead can retry eligible operations when the inputs remain live, the device operation has ended safely and caller policy permits fallback. Lightning uses CPU when no head device is configured. With a GPU head, it compares the first row against the CPU reference and stops on a bad result. Preserve fence checks and device quarantine after uncertain submission.
 
-## Migration order
+## Borrowed matrix views
 
-1. One integrator owns the shared declarations, checked sizes, statuses and dispatch policy in `tensor_projection.h/.c`.
-2. The Lightning owner adapts `nl_model.c`, `gpu.h` and the private resident-head path in `gpu_vk.c`. The media owner can work independently in `fh_model.c` once the contract is fixed.
-3. Review dispatch and overlapping peaks together. Before promotion, the owner compares intermediate rows, first-row rejection, forced-device failure, cancellation, device loss, upload counts, peak host/device memory and matched performance on both paths.
+Use `projection_bind` for a validated mapped matrix. Supply the readable weight span in bytes, storage flag (0 for F32 or 1 for F16) and contiguous dimensions. Use `projection_bind_f32` for a raw F32 matrix when the caller guarantees the implied allocation lengths. Neither function owns or copies the weights. X and W may share read-only storage. Y must be disjoint from both. Keep any bias separate from Y through the final addition.
+
+The CPU, Vulkan and CPU-only stub reject invalid dimensions, unaligned pointers, address overflow and overlapping output. The binder also rejects a short weight span and clears the result on failure. A pointer and a shape cannot prove the size of a raw allocation. The loader still owns file bounds and the caller keeps all buffers alive until work completes.
+
+| Consumer | Storage and behavior retained |
+|---|---|
+| FastConformer | Raw F32, callback cancellation, stop on device disagreement |
+| Speech graph | Raw F32, check whether the weights are inside the immutable mapping before allowing upload reuse |
+| FlashHead | Checked mapped F16/F32 span or temporary F32, signal cancellation, caller-controlled retry |
+| LoopRes | Raw F32, CPU execution, interruption and finite-value check |
+
+The internal C `Projection` structure changed. Rebuild native callers and use a binder instead of passing a `V5Tensor *`. Include the header for the declarations you use. For example, `gpu.h` now treats the model as opaque. The command line, HTTP schema and serialized tensor fields are unchanged. Existing model files require no conversion.
+
+## Owner comparison
+
+Use the same model, inputs and device settings with the pre-refactor revision `b6d2ec4` and the candidate. Compare CPU and selected Vulkan routes separately. Check single-row, odd-size and batched projections, both weight precisions, optional bias, intermediate values and final outputs. Check fallback, interruption, device failure and resource use. Keep Lightning's packed head and GGUF block matrices on their existing paths. For metadata changes, compare model identification, GGUF tokenizer IDs and offline recommendations with the same capacity inputs. Treat unmatched devices or missing models as unverified.
 
 The source build shares checked F32 projection sizes across FlashHead, FastConformer, speech graph projections, LoopRes and Lightning's resident head. FastConformer, speech graph and LoopRes CPU references now use the common cancellation-aware tiled implementation; LoopRes also checks its linear outputs for finite values. FlashHead retains its signal-based interruption path. Lightning's FP32 validation and each GPU runtime's ownership/retry policy remain runtime-specific. No family graph wiring was changed. Runtime/reference comparisons, cancellation and numerical checks across CPU and Vulkan remain owner validation work.

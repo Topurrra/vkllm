@@ -12,13 +12,8 @@
 #error "vkllm supports x86-64 (AVX2) and ARM64 CPUs"
 #endif
 
-/* Task 4.6.3 / 4.7.1 (repack = on): the row types of the load-transposed weights built by model.c
-   and read by dot_rows4 (kernels.h's WT_* enum cannot change: duplicated in model.c and
-   kernels_x86.c - keep in sync). The repacked view holds each whole 8-block group already in the
-   kernel's group order, four rows per contiguous block (Task 4.7.1: 64 B scales + 4 x 128/256 B
-   weights per (4-row, 8-block) cell), so kq_dot_rp4 streams one pointer instead of transposing
-   per token. */
-enum { WT_RP_Q8 = 40, WT_RP_Q4 = 41, WT_RP_KF4 = 42 };
+/* The repacked layouts in weight_layout.h store one 8-block group for
+   four rows per cell. kq_dot_rp4 streams these cells without transposing. */
 
 /* implemented per CPU type */
 /* mode: 0 = Q8, 1 = Q4, 2 = Q2 */
@@ -63,19 +58,7 @@ const int8_t IQ4NL_VALUES[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13
 const int8_t KF4_VALUES[16] = {-127, -96, -75, -58, -43, -30, -18, -6, 6, 18, 30, 43, 58, 75, 96, 127};
 
 size_t qmat_row_bytes(int type, int cols) {
-    int nb = cols / QBLOCK;
-    switch (type) {
-    case WT_F32: return (size_t)cols * 4;
-    case WT_GG_Q4_K: return (size_t)(cols / 256) * 144;
-    case WT_GG_Q6_K: return (size_t)(cols / 256) * 210;
-    case WT_Q8: return (size_t)nb * 2 + cols;
-    case WT_Q4: case WT_IQ4NL: case WT_KF4: return (size_t)nb * 2 + cols / 2;
-    case WT_F16: return (size_t)cols * 2;
-    case WT_Q2: return (size_t)nb * 2 + (size_t)(nb + 3) / 4 * 32;
-    case WT_Q3: return 4 + (size_t)nb * 2 + (size_t)(nb / 8) * 96;
-    case WT_Q2A: return 4 + (size_t)nb * 2 + (size_t)(nb / 8) * 64;
-    default: return (size_t)cols * 8;
-    }
+    return weight_row_bytes(type,cols);
 }
 
 /* weight code (0..7 / 0..3) j of block b of a Q3 / Q2A row */

@@ -197,18 +197,15 @@ int sg_stop(SpeechGraph *g) {
 
 int sg_project(SpeechGraph *g,const float *x,float *y,int rows,int in,int out,const float *w,const float *bias) {
     if (sg_stop(g)) return -1;
-    size_t weight_bytes,output_bytes;
-    if (!x || !y || !w || projection_f32_bytes(rows,in,out,&weight_bytes,&output_bytes)!=PROJECTION_OK ||
+    Projection p;
+    if (projection_bind_f32(&p,w,x,y,rows,in,out)!=PROJECTION_OK ||
         (uint64_t)rows*out>INT_MAX || (uint64_t)rows*in>INT_MAX || (uint64_t)in*out>INT_MAX)
         return sg_fail(g,"invalid speech projection");
-    (void)weight_bytes; (void)output_bytes;
-    V5Tensor weight={.data=w};
-    Projection p={&weight,x,y,rows,in,out};
     int status=1;
     if (g->gpu && *g->gpu && rows>=4 && !(in%4) && (uint64_t)rows*in*out>=262144) {
         char reason[200]={0};
         uintptr_t delta=(uintptr_t)w-(uintptr_t)g->map.base;
-        int immutable=delta<g->map.size && (uint64_t)in*out*sizeof(float)<=g->map.size-delta;
+        int immutable=delta<g->map.size && p.w.bytes<=g->map.size-delta;
         status=gpu_project(*g->gpu,w,0,immutable,x,y,rows,in,out,0,g->cancel,g->ctx,reason,sizeof reason);
         if (sg_stop(g)) return -1;
         if (status<0 || (!status && projection_check(&p))) {

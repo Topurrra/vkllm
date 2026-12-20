@@ -4,22 +4,26 @@ The goal is local AI on hardware people control, from low-power laptops to serve
 
 ## Phase 0 — architecture review
 
-**Open. Phase 2 is on hold by owner direction.** The human owner decides when Phase 0 is done. The [interactive proposal](PHASE_0.html) is for review. The [source audit](UNIVERSAL_ARCHITECTURE.md) describes existing code. All performance work below is backlog, including the shared Vulkan sequence. The scoped Liquid exception was integrated at `1dbb5fe`.
+**Closed by the owner on [PR #12](https://github.com/Topurrra/vkllm/pull/12), merge `b6d2ec4`. Phase 2 remains paused.** The owner accepted the [architecture](PHASE_0.html), dependency map, migration order, review rules and evidence requirements. The [source audit](UNIVERSAL_ARCHITECTURE.md) records existing constraints. Performance proposals remain backlog, including the shared Vulkan sequence. The scoped Liquid exception was integrated at `1dbb5fe`.
 
-**Owner decision after [PR #11](https://github.com/Topurrra/vkllm/pull/11), base `172f1ed`.** The owner approved the module boundaries, incremental migration order and cross-model review approach. Separate GitHub identities are deferred. The owner retains all approval decisions. The detailed audit and acceptance rules below are the implementation of that direction for review.
+Separate GitHub identities remain deferred. The owner retains all approval decisions.
 
 Share behavior wherever the semantics match. Keep genuine differences behind model, format, backend or application interfaces. For example, in the proposed [reasoning controller](UNIVERSAL_ARCHITECTURE.md#shared-reasoning-controller), the runtime owns policy, the model declares safe transitions and the backend honors execution boundaries.
 
 | Owner decision | Remaining work |
 |---|---|
-| Refactor before performance tuning. Preserve working kernels, interfaces and model compatibility. | Follow the [migration sequence](MODULES.md#migration-order). Begin the next extraction with two dense projection callers. Keep the original route until the owner validates its replacement. |
-| Strict module boundaries. Keep family, format, backend and product differences isolated. | The [dependency audit](MODULES.md#dependency-audit) groups all 73 known imports. Use the [behavior audit](UNIVERSAL_ARCHITECTURE.md#inventory) to catch decisions inside functions. Review each new exception individually. |
+| Refactor before performance tuning. Preserve working kernels, interfaces and model compatibility. | Follow the [migration sequence](MODULES.md#migration-order). Keep the previous implementation available until the owner validates its replacement. |
+| Strict module boundaries. Keep family, format, backend and product differences isolated. | Track remaining imports in the [dependency audit](MODULES.md#dependency-audit). Use the [behavior audit](UNIVERSAL_ARCHITECTURE.md#inventory) for decisions inside functions. Review each new exception individually. |
 | Keep one concise [knowledge base](README.md) for humans and agents. | Consolidate duplicated guidance as each subsystem moves. Link evidence rather than repeating reports. |
 | Require written rules, automated checks, protected integration and explicit owner approval for architectural exceptions. | [Ordinary merge and protected approval verified](GITHUB_FLOW.md#limits-and-recovery). Keep approval human-only under the shared account. |
 | Every optimization requires representative cross-model validation. Agents prepare [launchers](../scripts/README.md), the owner runs them. | Apply the [acceptance rules](UNIVERSAL_ARCHITECTURE.md#practical-acceptance-criteria) when changing behavior. No benchmark is needed to review this design. |
 | C11-first hybrid architecture approved. Keep other languages behind justified interfaces. | Preserve a portable C11 build. [Native conversion](#later--python-free-end-user-workflows) is approved and deferred. |
 
-**Exit criteria.** Final specification and dependency map approved, violation audit complete, migration plan documented, mandatory agent rules and automated protections verified, benchmark and correctness requirements defined, then explicit owner sign-off. Record the accepted revision and scope. Phase 0 closure and authorization to begin Phase 2 remain pending. The refactor precedes optimization.
+### Refactoring before Phase 2
+
+- **Shared tensor views implemented, owner validation pending.** FastConformer, speech graphs, FlashHead and LoopRes now bind a borrowed dense matrix without constructing a file record. Package metadata and the GPU interface no longer import the executable model header. See [what to compare](PROJECTION_CONTRACT.md#owner-comparison).
+- **Next in the approved sequence** is backend isolation. Pass checked operation and state descriptions to Vulkan while retaining the current guards, then separate runtime and service ownership. Retire old execution paths only after comparison. These steps do not authorize new optimizations.
+- **Compatibility baseline** is `b6d2ec4`. Keep the same model files, config, prompt or media, precision and device. A successful link alone cannot establish output parity.
 
 ## Phase 1 — correctness and shared infrastructure
 
@@ -130,7 +134,7 @@ Use the same checkpoint and tokenizer, prompt, context, seed, output limit and s
 
 | Priority | Domain and result | Why in this order |
 |---|---|---|
-| 0 | Architecture and enforcement | Owner review and explicit release of the Phase 2 hold. |
+| 0 | Architecture and enforcement | Closed at `b6d2ec4`. Complete the approved refactor before performance work. |
 | 1 | Correctness, shared operations and accounting | Close items 1.1–1.7 on the intended devices before promoting support. |
 | 2 | CPU, Vulkan and hybrid performance | Optimize the measured bottleneck on a reliable Qwen path first. |
 | 3 | Complete existing model support | Resume Lightning, then other partial models. Keep graph acceleration, trained adapters and state recovery separate. |

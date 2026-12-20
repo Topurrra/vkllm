@@ -1,5 +1,5 @@
 #include "flashhead.h"
-#include "kernels.h"
+#include "operations/public/vector_math.h"
 #include "platform.h"
 
 #include <math.h>

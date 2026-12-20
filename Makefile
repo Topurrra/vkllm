@@ -59,7 +59,7 @@ ifneq ($(strip $(VKLLM_MIMALLOC_DIR)),)
   .PHONY: $(EXE)
 endif
 
-$(EXE): $(SRC) src/*.h src/*.inc
+$(EXE): $(SRC) src/*.h src/*.inc $(wildcard src/*/public/*.h src/backends/*/public/*.h)
 	$(CC) $(CFLAGS) $(MI_FLAGS) $(LDFLAGS) -o $@ $(SRC) $(MI_SRC) $(LIBS)
 
 shaders:

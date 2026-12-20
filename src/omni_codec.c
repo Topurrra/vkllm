@@ -1,5 +1,5 @@
 #include "omni_codec.h"
-#include "kernels.h"
+#include "operations/public/vector_math.h"
 
 #include <limits.h>
 #include <math.h>

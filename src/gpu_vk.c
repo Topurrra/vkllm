@@ -138,7 +138,7 @@ struct Gpu {
     int coop_rss;                /* has_coop enabled through required 32-lane full subgroups (VK_EXT_subgroup_size_control) */
     VkDeviceSize vram;
     GLayer L[MAX_LAYERS];
-    struct { const char *name; int width; size_t off; } trace_taps[12];
+    struct { const char *name; int width; size_t off; } trace_taps[16];
     int stage_count;
     size_t stage_end;
     Buf scratch, io, stage;
@@ -2574,6 +2574,7 @@ static void debug_latency(Gpu *g) {   /* fixed cost of one GPU round trip, and o
     }
 }
 
+static void stage_copy(Gpu *g,const char *name,Addr src,int rows,int width);
 static void mix_in(Gpu *g, Model *m, const GHc *hc, Addr plain_norm, int T) {
     int D = m->c[C_HIDDEN], HC = m->HCn, W = m->W, R = m->c[C_HC_RANK];
     Addr *s = g->s;
@@ -2583,11 +2584,21 @@ static void mix_in(Gpu *g, Model *m, const GHc *hc, Addr plain_norm, int T) {
     mm(g, &hc->down, s[S_NRM], W, s[S_MID], R, T, 0, 0, 1);
     mm(g, &hc->inj, s[S_NRM], W, s[S_INJR], HC, T, 0, 0, 1);
     group(g, 0);
+    int tap=m->moe_hc && !m->slot0 && hc==&g->L[0].ahc;
+    if (tap) {
+        stage_copy(g,"hc_norm",s[S_NRM],T,W);
+        stage_copy(g,"hc_down",s[S_MID],T,R);
+        stage_copy(g,"hc_injraw",s[S_INJR],T,HC);
+    }
     group(g, 1);
     PcEw e = {0}; e.op = 3; e.a = s[S_MID]; e.count = T * R; e.n = R; e.f = 1.0f / HC; ew(g, e);
     PcEw j = {0}; j.op = 4; j.a = s[S_INJ]; j.b = s[S_INJR]; j.count = T * HC; j.n = HC; j.f = 1.0f / HC; ew(g, j);
     group(g, 0);
     mm(g, &hc->up, s[S_MID], R, s[S_UPB], W, T, 0, 0, 1);
+    if (tap) {
+        stage_copy(g,"hc_mid",s[S_MID],T,R);
+        stage_copy(g,"hc_up",s[S_UPB],T,W);
+    }
     PcEw x = {0}; x.op = 2; x.a = s[S_X]; x.b = s[S_UPB]; x.c = s[S_NRM]; x.count = T * D; x.n = D; x.as = D; x.bs = W; x.hc = HC;
     ew(g, x);
 }
@@ -2604,7 +2615,7 @@ static void stage_copy(Gpu *g,const char *name,Addr src,int rows,int width) {
     int i=g->stage_count;
     if (i<0) return;
     size_t n=(size_t)(rows<MOE_STAGE_ROWS ? rows : MOE_STAGE_ROWS)*width*sizeof(float);
-    if (i>=12 || width<1 || width>MOE_STAGE_WIDTH || g->stage_end>g->io_pli_off ||
+    if ((size_t)i>=sizeof g->trace_taps/sizeof g->trace_taps[0] || width<1 || width>MOE_STAGE_WIDTH || g->stage_end>g->io_pli_off ||
         n>g->io_pli_off-g->stage_end) { g->stage_count=-1; return; }
     g->trace_taps[i].name=name; g->trace_taps[i].width=width; g->trace_taps[i].off=g->stage_end;
     barrier(g);

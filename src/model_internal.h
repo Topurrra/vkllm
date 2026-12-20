@@ -142,7 +142,7 @@ int moe_trace_end(Model *m);
 struct Model {
     int c[C_COUNT];
     struct MoeTrace *moe_trace;
-    int moe_stages;
+    int moe_stages, moe_hc;
     struct LoopRes *loopres;          /* graph scratch only; state lives in layers[visit] */
     struct Solospec *ss; int ss_on;   /* the adapter delta is applied while ss_on (the draft pass only) */
     float eps, theta;

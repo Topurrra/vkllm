@@ -108,6 +108,20 @@ Owner report 20261220-033904-e1525f61, PC build c690f58, same 35B checkpoint. Al
 
 Counts in fixed runs describe choices observed before substitution. Both grouped runs processed 172 GPU and 11,988 CPU expert assignments during prefill. Compare only identical histories. The layer-only default route stopped matching inputs at slot 49, the layer-only cooperative-off and grouped default routes at 75. The controls show that routing feedback amplifies earlier differences on this workload. The first disagreement predates routing. Disabling cooperative matrices can change the trajectory but does not eliminate the initial drift. No default or tolerance change follows from this prompt.
 
+#### Hyperconnection accuracy
+
+Run this separately with the PC hyperconnection build and the original 35B prompt.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\Desktop\vkllm-phase1-pc.ps1" -TraceHC35B
+```
+
+The launcher runs CPU, Vulkan layers with CPU experts, and the same Vulkan route with cooperative matrices disabled. It uses the same Vulkan-capable executable for all three. The trace requires identical layer-zero input bits across the first eight prompt slots. A mismatch stops comparison. The CPU route supplies the inputs for comparison. Each route independently computes the reference from those inputs and the loaded, decoded weights.
+
+- `MOE_HC_INFO` identifies the rank and projection storage types (0 F32, 1 Q8, 2 Q4). `MOE_HC` reports relative L2 and maximum absolute error against the FP64 calculation, including per-stream RMS normalization, down projection, scaled SiLU, up projection, sigmoid-weighted mixing and the separate injection branch. Compare slot 3 and the summary counts over all eight slots. Lower error means closer to the stored model's arithmetic for that row.
+- `MOE_DOT` checks individual projections using each backend's own input at slot 3. Compare full and Q8-rounded activation errors to separate local rounding from inherited differences. `MOE_STAGE` still measures the CPU/Vulkan difference. A forced reference trace adds work, so timing is unsuitable for throughput comparisons.
+- This diagnostic cannot determine accuracy against original unquantized weights, whole-model output quality or another model's best execution policy. Keep the default paths unchanged until owner evidence identifies a reproducible source of error.
+
 #### First-layer capture
 
 Run the following on the PC with the dedicated stage build and the original synthetic prompt.

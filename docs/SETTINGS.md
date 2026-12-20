@@ -320,6 +320,7 @@ Defaults are right for almost everyone. Most of these switch one kernel off so y
 | `VKLLM_KV_STEP` | `1024` | Round the growth of the GPU key/value cache to N positions. |
 | `VKLLM_KV_SQUEEZE` | off | `1` = every growth has to shrink the expert cache. |
 | `VKLLM_MOE_STATS` | off | `1` = print a summary line at exit. |
+| `VKLLM_MOE_HC` | off | `1` adds layer-zero hyperconnection captures and an FP64 reference to the staged MoE trace. Requires `VKLLM_MOE_STAGES=1` and the paired record/compare workflow described in [Phase 1 validation](PHASE_1_VALIDATION.md). Diagnostic only. |
 
 ### CPU thread pool
 

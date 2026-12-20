@@ -1629,10 +1629,20 @@ static void hyper_in(Model *m, const HyperConn *hc, int T, float *X, float *inj)
     j[nj++] = job(&hc->down, T, m->normed, W, m->qa, m->qad, m->mid, R);
     if (inj) j[nj++] = job(&hc->inj, T, m->normed, W, m->qa, m->qad, m->injraw, HC);
     mm_run(j, nj);
+    int tap=m->moe_hc && !m->slot0 && hc==&m->layers[0].attn_hc;
+    if (tap) {
+        moe_stage(m,"hc_norm",T,W,m->normed);
+        moe_stage(m,"hc_down",T,R,m->mid);
+        moe_stage(m,"hc_injraw",T,HC,m->injraw);
+    }
     for (int i = 0; i < T * R; i++) m->mid[i] = siluf(m->mid[i] / (float)HC);
     if (hc->up.type != WT_F32) quant_rows(m->mid, T, R, R, m->qb, m->qbd);
     j[0] = job(&hc->up, T, m->mid, R, m->qb, m->qbd, m->upb, W);
     mm_run(j, 1);
+    if (tap) {
+        moe_stage(m,"hc_mid",T,R,m->mid);
+        moe_stage(m,"hc_up",T,W,m->upb);
+    }
     for (int t = 0; t < T; t++) {
         const float *nr = m->normed + (size_t)t * W, *u = m->upb + (size_t)t * W;
         float *x = X + (size_t)t * D;
@@ -3099,12 +3109,19 @@ typedef struct MoeTrace {
     float *ref;
     float *input;
     int input_width;
+    double *hc;
+    size_t hc_stride;
 } MoeTrace;
 
 int moe_trace_begin(Model *m, const char *mode, const char *path) {
     int record=!strcmp(mode,"record"), fixed=!strcmp(mode,"fixed") ? 1 : !strcmp(mode,"ids") ? 2 : 0;
     const char *v=getenv("VKLLM_MOE_STAGES");
     int stages=v && !strcmp(v,"1");
+    const char *h=getenv("VKLLM_MOE_HC");
+    int hc=stages && h && !strcmp(h,"1");
+    int rank=m->c[C_HC_RANK];
+    if (hc && (m->HCn<2 || rank<1 || rank>MOE_STAGE_WIDTH ||
+               (int64_t)m->HCn*m->c[C_HIDDEN]!=m->W)) return -1;
     if ((fixed==2 && !stages) || (stages && (!m->layers[0].moe || m->skip ||
         m->c[C_ROUTER] || m->c[C_EXPERTS]<=m->c[C_TOPK] ||
         m->c[C_EXPERTS]>MOE_STAGE_WIDTH || (!record && (m->gpu_first!=0 || m->gpu_last!=m->c[C_LAYERS]))))) return -1;
@@ -3118,11 +3135,21 @@ int moe_trace_begin(Model *m, const char *mode, const char *path) {
     if (!p) return -1;
     p->record=record; p->fixed=fixed;
     p->ref=malloc((stages ? 2u*MOE_STAGE_WIDTH : (size_t)m->W)*sizeof(float));
-    if (!p->ref || !(p->f=fopen_utf8(path,record?"wbx":"rb"))) {
-        free(p->ref); free(p); return -1;
+    if (hc) {
+        p->hc_stride=2u*(m->W+rank+m->HCn)+m->c[C_HIDDEN];
+        p->hc=calloc(MOE_STAGE_ROWS*p->hc_stride,sizeof(double));
+    }
+    if (!p->ref || (hc && !p->hc) || !(p->f=fopen_utf8(path,record?"wbx":"rb"))) {
+        free(p->hc); free(p->ref); free(p); return -1;
     }
     m->moe_trace=p;
     m->moe_stages=stages;
+    m->moe_hc=hc;
+    if (hc) {
+        const HyperConn *a=&m->layers[0].attn_hc;
+        fprintf(stderr,"MOE_HC_INFO reference=fp64_stored_weights rank=%d down=%d up=%d inj=%d\n",
+                rank,a->down.type,a->up.type,a->inj.type);
+    }
     if (stages) {
         p->input=p->ref+MOE_STAGE_WIDTH;
         fprintf(stderr,"MOE_STAGE layer=0 kind=%s hidden=%d streams=%d nk=%d nv=%d dk=%d dv=%d conv=%d ple=%d\n",
@@ -3137,7 +3164,8 @@ int moe_trace_end(Model *m) {
     int bad=fclose(p->f)!=0 || p->failed || !p->calls;
     fprintf(stderr,"MOE_TRACE end=%s calls=%d bytes=%zu prefix_ended=%d\n",
             bad?"failed":"ok",p->calls,p->bytes,p->stopped);
-    m->moe_trace=NULL; m->moe_stages=0;
+    m->moe_trace=NULL; m->moe_stages=0; m->moe_hc=0;
+    free(p->hc);
     free(p->ref); free(p);
     return bad ? -1 : 0;
 }
@@ -3164,12 +3192,79 @@ static void trace_pairs(const char *name,const int *ids,const float *w,int k) {
     fprintf(stderr," %s=",name);
     for (int j=0;j<k;j++) fprintf(stderr,"%s%d:%.8g",j?",":"",ids[j],w[j]);
 }
+/* Evaluate the entire first mixer without feeding backend intermediates back
+   into the reference. Weights are decoded from the loaded model. */
+static int hc_ref_mm(const QMat *a,int n,int rows,const double *x,double *y,float *w) {
+    if (!a->data || a->cols!=n || a->rows!=rows ||
+        (a->type!=WT_F32 && a->type!=WT_F16 && a->type!=WT_Q4 &&
+         a->type!=WT_Q8 && a->type!=WT_IQ4NL && a->type!=WT_KF4)) return -1;
+    for (int j=0;j<rows;j++) {
+        dequant_row(a,j,w);
+        double sum=0;
+        for (int i=0;i<n;i++) sum+=(double)w[i]*x[i];
+        if (!isfinite(sum)) return -1;
+        y[j]=sum;
+    }
+    return 0;
+}
+static double hc_ref_sigmoid(double x) {
+    double e=exp(-fabs(x));
+    return (x>=0 ? 1.0 : e)/(1.0+e);
+}
+static int hc_evidence(Model *m,const char *name,int t,int width,const float *v) {
+    MoeTrace *p=m->moe_trace;
+    const HyperConn *a=&m->layers[0].attn_hc;
+    int d=m->c[C_HIDDEN], h=m->HCn, w=m->W, r=m->c[C_HC_RANK];
+    double *norm=p->hc+t*p->hc_stride, *down=norm+w, *raw=down+r;
+    double *mid=raw+h, *up=mid+r, *mixed=up+w, *inj=mixed+d;
+    if (!strcmp(name,"input")) {
+        if (width!=w || !a->norm || (!p->record && memcmp(v,p->ref,(size_t)w*sizeof(float)))) return -1;
+        for (int s=0;s<h;s++) {
+            double ss=0;
+            for (int j=s*d;j<(s+1)*d;j++) ss+=(double)v[j]*v[j];
+            double inv=1.0/sqrt(ss/d+(double)m->eps);
+            for (int j=s*d;j<(s+1)*d;j++) norm[j]=v[j]*inv*(1.0+a->norm[j]);
+        }
+        /* The projection probe's input scratch is idle until hc_norm. */
+        if (hc_ref_mm(&a->down,w,r,norm,down,p->input) ||
+            hc_ref_mm(&a->inj,w,h,norm,raw,p->input)) return -1;
+        for (int j=0;j<r;j++) mid[j]=(down[j]/h)*hc_ref_sigmoid(down[j]/h);
+        if (hc_ref_mm(&a->up,r,w,mid,up,p->input)) return -1;
+        for (int s=0;s<h;s++) inj[s]=2*hc_ref_sigmoid(raw[s]/h);
+        for (int i=0;i<d;i++) {
+            double sum=0;
+            for (int j=i;j<w;j+=d) sum+=hc_ref_sigmoid(up[j])*norm[j];
+            mixed[i]=sum/h;
+        }
+        return 0;
+    }
+    const struct { const char *key; const double *value; int n; } stages[]={
+        {"hc_norm",norm,w},{"hc_down",down,r},{"hc_injraw",raw,h},{"hc_mid",mid,r},
+        {"hc_up",up,w},{"mixed",mixed,d},{"injection",inj,h}
+    };
+    for (size_t j=0;j<sizeof stages/sizeof stages[0];j++) {
+        if (strcmp(name,stages[j].key)) continue;
+        if (width!=stages[j].n) return -1;
+        double err=0, ref=0, peak=0;
+        for (int i=0;i<width;i++) {
+            double y=stages[j].value[i], delta=v[i]-y;
+            err+=delta*delta; ref+=y*y; peak=fmax(peak,fabs(delta));
+        }
+        if (!isfinite(err+ref)) return -1;
+        fprintf(stderr,"MOE_HC stage=%s slot=%d rel=%.6e max=%.6e\n",
+                name,t,sqrt(err/fmax(ref,1e-30)),peak);
+        break;
+    }
+    return 0;
+}
 /* Independent dot reductions on one early row, using each backend's own
    input. Compare both full activations and reconstructed Q8 activations. */
 static void projection_probe(Model *m,const char *name,const float *out,int width,int row) {
     MoeTrace *p=m->moe_trace;
     Layer *l=m->layers;
-    const QMat *a=!strcmp(name,"qkv") ? &l->qkv : !strcmp(name,"q") ? &l->q :
+    const QMat *a=!strcmp(name,"hc_down") ? &l->attn_hc.down :
+        !strcmp(name,"hc_injraw") ? &l->attn_hc.inj : !strcmp(name,"hc_up") ? &l->attn_hc.up :
+        !strcmp(name,"qkv") ? &l->qkv : !strcmp(name,"q") ? &l->q :
         !strcmp(name,"z") ? &l->z : !strcmp(name,"output") && !l->o_b ? (l->full ? &l->o : &l->out) : NULL;
     int n=p->input_width;
     if (!a || !a->data || !n || n%QBLOCK || a->cols!=n || a->rows!=width ||
@@ -3189,7 +3284,9 @@ static void projection_probe(Model *m,const char *name,const float *out,int widt
         norm+=f*f; full+=(out[j]-f)*(out[j]-f); rounded+=(out[j]-b)*(out[j]-b);
     }
     if (!isfinite(norm+full+rounded)) p->failed=1;
-    fprintf(stderr,"MOE_DOT stage=%s slot=%d type=%d rows=%d full_rel=%.9g q8_rel=%.9g\n",
+    fprintf(stderr,m->moe_hc ?
+        "MOE_DOT stage=%s slot=%d type=%d rows=%d full_rel=%.6e q8_rel=%.6e\n" :
+        "MOE_DOT stage=%s slot=%d type=%d rows=%d full_rel=%.9g q8_rel=%.9g\n",
         name,row,a->type,width,sqrt(full/fmax(norm,1e-30)),sqrt(rounded/fmax(norm,1e-30)));
 done:
     free(w); free(d); free(q);
@@ -3225,11 +3322,13 @@ void moe_stage(Model *m,const char *name,int rows,int width,const float *values)
         TraceError err={0};
         const float *v=values+(size_t)t*width;
         if (trace_vector(p,v,width,&err)) goto bad;
+        if (p->hc && hc_evidence(m,name,t,width,v)) goto bad;
         if (!p->record) fprintf(stderr,"MOE_STAGE name=%s slot=%d rel=%.9g max=%.9g\n",
             name,t,sqrt(err.err/fmax(err.ref,1e-30)),err.peak);
         if (!strcmp(name,"router")) router_cut(v,width,m->c[C_TOPK],t);
         if (t==(count>3 ? 3 : count-1)) {
-            if (!strcmp(name,"mixed") || !strcmp(name,"core") || !strcmp(name,"attention")) {
+            if (!strcmp(name,"mixed") || !strcmp(name,"core") || !strcmp(name,"attention") ||
+                !strcmp(name,"hc_norm") || !strcmp(name,"hc_mid")) {
                 memcpy(p->input,v,(size_t)width*sizeof(float)); p->input_width=width;
             } else projection_probe(m,name,v,width,t);
         }

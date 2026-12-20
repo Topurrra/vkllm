@@ -7,9 +7,13 @@ param(
     [string]$Model35, [string]$BuildDir, [string]$BuildRevision = 'unspecified',
     [string]$OutputDir = [Environment]::GetFolderPath('DesktopDirectory'),
     [switch]$Quick, [switch]$Include35B, [switch]$SkipServer, [switch]$CpuOnly, [switch]$ServerOnly, [switch]$Trace35B,
-    [switch]$TraceLayers35B, [switch]$TraceStages35B, [ValidateRange(60,7200)][int]$TimeoutSeconds = 600
+    [switch]$TraceLayers35B, [switch]$TraceStages35B, [switch]$TraceHC35B, [ValidateRange(60,7200)][int]$TimeoutSeconds = 600
 )
 $ErrorActionPreference = 'Stop'
+if ($TraceHC35B) {
+    if ($TraceStages35B -or $TraceLayers35B) { throw 'Run TraceHC35B separately.' }
+    $TraceStages35B = $true
+}
 if ($TraceStages35B) {
     if ($TraceLayers35B) { throw 'Run TraceStages35B separately.' }
     $TraceLayers35B = $true
@@ -75,6 +79,7 @@ function Start-Engine([string]$File,[string[]]$Options,[string]$Key='', [string]
     if ($LayerMode) {
         if ($TraceStages35B) {
             $psi.EnvironmentVariables['VKLLM_MOE_STAGES'] = '1'
+            if ($TraceHC35B) { $psi.EnvironmentVariables['VKLLM_MOE_HC'] = '1' }
             if ($LayerMode -eq 'delta-off') {
                 $psi.EnvironmentVariables['VKLLM_DELTA_REG'] = '0'
                 Write-Record 'VKLLM_DELTA_REG=0'
@@ -264,9 +269,13 @@ function Invoke-GreedyComparison {
                 'layers-fixed' = $layers
                 'grouped' = $grouped
             }
+            if ($TraceHC35B) {
+                $routes = [ordered]@{ 'cpu' = $routes['cpu']; 'layers' = $layers; 'layers-no-coop' = $layers }
+            }
         }
     }
     $rows = @{}
+    $cpuMix = @{}
     $previous = $null
     foreach ($name in $routes.Keys) {
         $file = if ($name -eq 'original-cpu') { $cpu } else { $vk }
@@ -283,6 +292,27 @@ function Invoke-GreedyComparison {
                 $cut = Get-Field $run.Log '(MOE_CUTOFF slot=3 [^\r\n]+)'
                 if ($cut -eq 'unknown') { throw "Missing layer zero cutoff for $name. Verify the stage build." }
                 Add-Observation "$name $cut"
+                if ($TraceHC35B) {
+                    $mix = [regex]::Matches($run.Log,'MOE_HC stage=mixed slot=(\d+) rel=([0-9.eE+-]+) max=')
+                    $slots = @{}
+                    $closer = 0
+                    $equal = 0
+                    foreach ($entry in $mix) {
+                        $slot = [int]$entry.Groups[1].Value
+                        if ($slot -ge 8 -or $slots.ContainsKey($slot)) { throw "Invalid HC slot for $name" }
+                        $value = [double]::Parse($entry.Groups[2].Value,[Globalization.CultureInfo]::InvariantCulture)
+                        $slots[$slot] = $value
+                        if ($name -eq 'cpu') { $cpuMix[$slot] = $value }
+                        elseif ($value -lt $cpuMix[$slot]) { $closer++ }
+                        elseif ($value -eq $cpuMix[$slot]) { $equal++ }
+                    }
+                    if ($slots.Count -ne 8) { throw "Expected eight mixed HC rows for $name. Check the HC build and trace." }
+                    $focus = Get-Field $run.Log '(MOE_HC stage=mixed slot=3 [^\r\n]+)'
+                    Add-Observation "$name $focus"
+                    if ($name -ne 'cpu') {
+                        Add-Observation "$name mixed FP64 relative error over 8 prompt slots: Vulkan lower=$closer CPU lower=$(8-$closer-$equal) tied=$equal"
+                    }
+                }
                 foreach ($entry in [regex]::Matches($run.Log,'MOE_DOT [^\r\n]+|MOE_STAGE name=\w+ slot=3 [^\r\n]+')) {
                     Write-Record "$name $($entry.Value)"
                 }

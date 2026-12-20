@@ -17,7 +17,9 @@ Protected paths include agent instructions, CODEOWNERS, GitHub workflows and set
 
 ## Limits and recovery
 
-The intended main ruleset requires a current PR, the three build and lint checks, and `architecture/owner`. Direct and force pushes and deletion are blocked. Review rules cannot determine correctness from filenames. Treat ordinary auto-merge as an option for each PR, never as blanket approval of outside contributions.
+The [main ruleset](https://github.com/Topurrra/vkllm/rules/30041429) requires an up-to-date PR, resolved review threads, the three build and lint checks, and `architecture/owner`. Direct pushes, force pushes and deletion are blocked. Review rules cannot determine correctness from filenames. Enable auto-merge separately for each authorized PR.
+
+If **Architecture review** fails before any job starts, check the [repository Actions policy](https://github.com/Topurrra/vkllm/settings/actions/rules/36683). GitHub [blocks `pull_request_target` by default on public repositories](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target). Only `.github/workflows/owner-review.yml` has explicit permission to use this event. Keep the permission scoped to that path and the workflow limited to trusted metadata. Never run PR code in it.
 
 This personal repository has one administrator. Environment review allows that account to review its own initiated runs. Agents must never approve or bypass a review. Move agents to separate least-privilege identities without administration, protected environment review or workflow-management access before relying on identity separation. The shared administrator can still change repository settings.
 

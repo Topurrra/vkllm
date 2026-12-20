@@ -82,6 +82,7 @@ Report median prefill, decode, first answer and wall time, host and device peaks
 | 2.6 | Evaluate [adaptive prefix caching](#phase-2--adaptive-prefix-caching). | Require matched queue settings and a repeatable end-to-end benefit. |
 | 2.7 | Reassign idle prefill workspace to KV or expert cache during decode where lifetimes permit. This was demonstrated on Inkling upstream. | Account for in-flight work, rollback, next-turn prefill and replacement peaks. Preserve separate shared and discrete memory accounting. |
 | 2.8 | Feed validated choices into Smart Auto by backend, model metadata, budget and workload. | Preserve manual settings and conservative fallback. Require cross-device measurements before changing defaults. |
+| 2.9 | Evaluate [syntax-aware speculative decoding](#phase-2--syntax-aware-speculative-decoding) for code, starting with greedy generation. | Require identical committed IDs, stopping and continuation against ordinary decoding. Measure wall time against both ordinary and copy-ahead decoding before considering 2.8. |
 
 After Phase 1, profiling and offline quantization research can proceed independently. Use the same budget ledger for draft, experts, KV and scratch. Evaluate each change separately before combining it with Auto.
 
@@ -92,6 +93,21 @@ Keep exact identity, scope, cancellation and atomic replacement in Phase 1.5. Op
 1. Hold queue depth, slots, settings, model, prompt suffix and output length constant. Alternate warm cache-on/off runs across short and long prefixes, exact continuations and alternating conversations. Measure capture, lookup, restore, fresh prefill, first visible answer, post-decode work, total time and retained host/device bytes separately. Report median and tail latency, cache hits, evictions and output agreement.
 2. Compare saved prefill work against lookup and restore cost. Amortize checkpoint creation over observed reuse. Learn conservative estimates per model fingerprint, actual backend/driver, state format, prefix length range and load. Invalidate stale data, separate cold starts, honor explicit pins and retain current behavior when evidence is weak.
 3. Only consider multiple bounded system checkpoints after measuring churn. Price replacement peaks and shared pages once. Evict within the memory ledger, enforce scope isolation, discard failed captures and rebuild safely on invalid state. Require repeatable end-to-end benefit without correctness, tail latency or memory regressions before enabling adaptive defaults.
+
+### Phase 2 — syntax-aware speculative decoding
+
+**Planned, opt-in experiment.** Keep the Phase 2 hold and the existing priority order. A syntax hint can suggest a newline and indentation after a Python block header or a closing delimiter after a call. The target model decides whether to accept each token. The experiment needs no new weights and no harness.
+
+1. **Propose.** Track syntax from committed text within one request. Keep language rules in small adapters. Bound each draft and reuse exact spans through `copy_ahead` or `copy_index` where eligible. Encode guesses with the active tokenizer without changing the prefix. Skip unsupported languages, uncertain token boundaries and ambiguous strings or comments.
+2. **Verify.** Use the target's ordinary greedy scores, penalties, stops and context limits. Never force a token, mask alternatives or draft across tool or output-channel boundaries. Defer sampling until the target distribution can be preserved.
+3. **Recover.** After a mismatch keep the accepted prefix and apply the target correction. Keep parser state, token history, KV and recurrent state synchronized through rejection and cancellation. Use ordinary decoding if the route lacks compatible verification or rollback. Abort on failed restore.
+
+Compare plain greedy, eligible copy-ahead alone and syntax drafts on matched Qwen 4B and 35B prompts across CPU and Vulkan. Include nested Python, multiline strings, braces, repeated edits and prose controls.
+
+- Check committed IDs, stop reasons and cached continuation. Require repeatable end-to-end savings without correctness regressions.
+- Report accepted tokens per verification, proposal and verification time, first visible answer, committed tokens/s, total latency and peak memory. Count actual tokens, since several spaces can share one token.
+
+The [coding harness](HARNESS_ARCHITECTURE.md#coding-edits-and-formatting) can reduce how much code the model needs to emit. File access, patch application and formatting stay outside the decoder.
 
 ### Phase 3 backlog — Lightning acceleration, deferred
 
@@ -156,7 +172,7 @@ The owner wants every supported end-user task to work without installing Python.
 
 ## Deferred harness integration
 
-The [optional host and Raikiri integration plan](HARNESS_ARCHITECTURE.md#deferred-integration-plan) reuses the separate harness already in development. Revisit it when host integration is scheduled. It does not change the eight priorities above or block Phase 1. The initial scope is one read-only documentation lookup with verifiable citations.
+The [optional host and Raikiri integration plan](HARNESS_ARCHITECTURE.md#deferred-integration-plan) reuses the separate harness already in development. Start with one read-only documentation lookup with verifiable citations. Evaluate [patches, source reuse, templates and formatting](HARNESS_ARCHITECTURE.md#coding-edits-and-formatting) later under separate permissions. The eight priorities above stay in order.
 
 ## Reusing upstream work
 

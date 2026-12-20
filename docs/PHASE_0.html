@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>vkllm • Phase 0 architecture review</title>
+<style>
+:root{--ink:#142c30;--sub:#476263;--paper:#f6f6ef;--line:#cdd8d1;--teal:#00665c;--bright:#bdff82;--orange:#ffad72;--mono:Consolas,'SFMono-Regular',monospace}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.55 'Segoe UI',Arial,sans-serif}
+main,header,footer{width:min(1180px,92%);margin:auto}a{color:var(--teal);text-underline-offset:4px}
+header,nav,.brand,.status,.chips,.bar{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+header,.bar{justify-content:space-between}header{padding:21px 0;border-bottom:1px solid var(--line)}
+.brand{font:bold 23px var(--mono);letter-spacing:-1px;gap:10px}.brand svg{width:32px;height:32px}
+nav a{color:var(--sub);text-decoration:none;font-size:14px;font-weight:600}nav a:hover{text-decoration:underline}
+.tag,.status,.eyebrow,.num{font: bold 12px/1.4 var(--mono);text-transform:uppercase;letter-spacing:1.3px}
+.status{background:#ffead8;color:#84390b;padding:7px 12px;border-radius:4px;gap:8px}.status:before{content:'';height:10px;width:8px;border-inline:3px solid currentColor;box-sizing:border-box}
+.hero{padding:42px 0 30px;display:grid;grid-template-columns:1fr 305px;align-items:end;gap:38px}
+h1,h2,h3,p{margin:0}h1,h2,h3{line-height:1.1;letter-spacing:-.045em}h1{font-size:clamp(40px,5vw,68px);font-weight:650;margin:12px 0 16px}h2{font-size:clamp(30px,3vw,44px);margin:9px 0 15px}h3{font-size:22px;letter-spacing:-.025em}
+.eyebrow{color:var(--teal)}p{color:var(--sub);max-width:76ch}.hero p{font-size:18px}.hero aside{border-left:3px solid #da743b;padding:4px 0 4px 20px}.hero aside p{font-size:15px;margin-top:6px}
+.diagram{background:#102e30;color:white;border-radius:18px;padding:26px 30px 30px;overflow:hidden;background-image:radial-gradient(#265053 0.75px,transparent 0.9px);background-size:17px 17px}
+.diagram p{color:#c5d8d6}.diagram .tag{color:var(--bright)}.diagram .bar{margin-bottom:21px}.hint{font-size:14px;color:#c5d8d6}
+.map{display:grid;grid-template-columns:1.35fr 1fr;gap:30px;align-items:stretch}
+button,summary{cursor:pointer}button{font:inherit;color:inherit}button:focus-visible,summary:focus-visible,a:focus-visible{outline:3px solid #df723a;outline-offset:4px}
+.stack{display:grid;gap:10px;position:relative}.stack:before{position:absolute;content:'';left:30px;width:1px;top:8px;bottom:8px;background:#9bc9c0}
+.layer{position:relative;text-align:left;display:grid;grid-template-columns:38px 1fr 18px;gap:6px;align-items:center;padding:11px 15px;border:1px solid #4d7271;background:#193c3e;border-radius:9px;transition:background .15s}
+.layer:hover{background:#265354}.layer[aria-pressed=true]{background:var(--bright);border-color:var(--bright);color:var(--ink)}
+.layer b{font-size:17px;line-height:1.25}.layer small{display:block;color:#c1d6d4;font-size:13px;line-height:1.4}.layer[aria-pressed=true] small{color:#27483b}.num{opacity:.8}
+.detail{background:#f7faf4;border-radius:12px;padding:25px;color:var(--ink);display:flex;flex-direction:column;gap:14px}
+.detail h3{font-size:30px}.detail p{color:#3a5858;font-size:15px}.detail .case{margin-top:auto;border-radius:7px;background:#e4f0e7;padding:15px}.detail strong,.card strong{display:block;font-size:14px;margin-bottom:3px}
+.detail .case strong{color:var(--teal)}.rail{border-top:1px solid #476767;padding-top:16px;margin-top:20px;display:flex;gap:20px;align-items:baseline}.rail p{font-size:14px}
+section{margin-top:60px;scroll-margin-top:14px}.chips{gap:7px;margin:22px 0 14px}.chips button{background:transparent;border-radius:25px;border:1px solid #a5b9b4;padding:8px 16px;font-size:15px;font-weight:600}.chips button[aria-pressed=true]{background:var(--teal);border-color:var(--teal);color:white}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin:18px 0}.card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:21px}.card p,.card li{font-size:15px}.card h3{margin:12px 0}.card .tag{color:var(--teal)}.card:last-child .tag{color:#963e10}
+.note{border-left:3px solid var(--teal);padding:8px 16px;background:#e8efe8;font-size:15px;max-width:none}
+table{border-collapse:collapse;width:100%;text-align:left;font-size:15px;margin:20px 0}th,td{padding:15px 13px;vertical-align:top;border-bottom:1px solid var(--line)}th{background:#e4ebe5;font-size:14px}td:first-child{width:22%;font-weight:650}td{width:39%}.table{overflow:auto}code{font: .91em var(--mono);overflow-wrap:anywhere}
+details{border-top:1px solid #b8c8c0;padding:17px 0}summary{font-size:18px;font-weight:650}details p{margin:10px 0 0 21px}
+.rule{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin:18px 0}.rule .card{border-top:4px solid var(--teal)}.rule .card:first-child{border-top-color:#cc6731}pre{font:14px/1.55 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;background:#edf2ed;padding:16px;border-radius:7px}
+.gate{background:#183637;padding:30px;color:white;border-radius:16px}.gate .eyebrow{color:var(--orange)}.gate p{color:#ccdedb}.gate ol{padding-left:24px;max-width:94ch}.gate li{padding:6px 0 6px 6px}.gate li::marker{color:var(--bright);font:bold 15px var(--mono)}.gate .status{display:inline-flex;margin-top:10px}
+footer{padding:30px 0 44px;font-size:14px;color:var(--sub)}.print{display:none}
+@media(max-width:850px){.hero,.map,.grid,.rule{grid-template-columns:1fr}.hero,.map{gap:20px}.diagram,.gate,.detail{padding:18px}.rail{display:block}.layer{padding:10px}.hero{padding-top:26px}nav{order:3;width:100%;gap:14px}.table table{min-width:640px}section{margin-top:40px}.rail p{margin-top:6px}}
+@media print{body{background:white;font-size:11pt}main,header,footer{width:100%}.diagram,.gate,.layer,.detail{background:white!important;color:#132e30!important;border:1px solid #aaa}.diagram p,.gate p,.diagram .tag,.layer small,.gate .eyebrow{color:#244!important}.print{display:block}.print article{margin:16px 0;break-inside:avoid}nav,.chips,.hint,.map,#example,#result{display:none}.card,tr,.gate,details{break-inside:avoid}section{margin-top:24px}.hero{display:block}h1{font-size:34pt}.table{overflow:visible}.table table{min-width:0}.grid{grid-template-columns:1fr}.gate{padding:14px}}
+</style>
+</head>
+<body>
+<header>
+<div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M1 5h7l8 17L24 5h7L19 29h-6Z" fill="#00665c"/><path d="M12 5h8l-4 9Z" fill="#df7037"/></svg>vkllm</div>
+<nav aria-label="Sections"><a href="#map">Architecture</a><a href="#models">Models</a><a href="#rules">Rules</a><a href="#migration">Migration</a><a href="#gate">Owner review</a></nav>
+<span class="status">Phase 2 paused</span>
+</header>
+<main>
+<div class="hero">
+<div><div class="eyebrow">Phase 0 &nbsp; / &nbsp; Architecture proposal &nbsp; · &nbsp; Draft 01</div>
+<h1>One engine, many models.</h1>
+<p>Each model describes the work it needs. The engine selects the fastest verified way to do that work on the user's hardware.</p></div>
+<aside><strong>Who decides?</strong><p>Only the project owner can approve this design and close Phase 0. This page is for review. It cannot grant approval.</p></aside>
+</div>
+<div id="map" class="diagram">
+<div class="bar"><span class="tag">01 &nbsp; / &nbsp; How a request runs</span><span class="hint">Select a layer to see what it owns ↓</span></div>
+<div class="map">
+<div class="stack" id="layers" role="group" aria-label="Architecture layers"></div>
+<div class="detail" id="detail" aria-live="polite"></div>
+</div>
+<div class="rail"><span class="tag">Across all layers</span><p>Memory budgets · request isolation · cancellation · recovery · timing · numerical evidence</p></div>
+<div class="print" id="layerPrint"></div>
+</div>
+<noscript><p>Enable JavaScript to explore the diagram and model examples. The boundaries, migration plan and owner review below are readable without scripts.</p></noscript>
+<section id="models">
+<div class="eyebrow">02 &nbsp; / &nbsp; What actually gets reused</div>
+<h2>Follow a model through the engine</h2>
+<p>Select a workload. Each example describes the proposed design. A shared operation can have several implementations, called kernels, for different hardware and weight layouts.</p>
+<div class="chips" id="choices" role="group" aria-label="Choose a workload"></div>
+<div id="example" class="grid" aria-live="polite"></div>
+<p id="result" class="note"></p>
+<div class="print" id="modelPrint"></div>
+</section>
+<section id="rules">
+<div class="eyebrow">03 &nbsp; / &nbsp; The central rule</div>
+<h2>Choose by capability, never by brand.</h2>
+<p>A model name helps identify the correct architecture. After that, the operation and its inputs determine which implementation is safe. Changing the name of an otherwise identical request must never change the selected kernel.</p>
+<div class="rule">
+<div class="card"><h3>Reject this shortcut</h3><pre>if model.family == LFM2:
+    use_fast_attention()</pre><p>This can admit unsupported variants and exclude a compatible future model. A good benchmark cannot make the condition correct.</p></div>
+<div class="card"><h3>Require explicit conditions</h3><pre>eligible = kernels.supporting(operation,
+    layout, state, device, budget, pins)
+plan = choose_verified(eligible, workload)</pre><p>Check every condition. A supported implementation may still be slow. Preserve a reference route and record why a candidate was skipped.</p></div>
+</div>
+<h3>What every operation must declare</h3>
+<div class="table"><table><thead><tr><th>Contract</th><th>Required information</th><th>Why it matters</th></tr></thead><tbody>
+<tr><td>Meaning</td><td>Versioned math, order, axes, masks, optional gates, inputs, outputs and state mutations.</td><td>Two operations with matching dimensions can compute different results.</td></tr>
+<tr><td>Data</td><td>Shape, strides, storage format, packing, scales, alignment, aliases and allowed precision.</td><td>Native Q4, GGUF Q4_K and NVFP4 each need their own decoding rules.</td></tr>
+<tr><td>Execution</td><td>Required device features, batch and context limits, synchronization, workspace, transfers and residency.</td><td>A fast kernel can lose its advantage when it forces weights out of memory.</td></tr>
+<tr><td>Correctness</td><td>Reference implementation or independent source, accuracy tolerance, state effects and reproducible owner evidence.</td><td>Verify a fused sequence against its original operations. Keep approximate math explicit and opt-in.</td></tr>
+<tr><td>Failure</td><td>Unsupported inputs, cancellation points, completion status, rollback and retry rules.</td><td>Fallback is safe before mutation or after verified restoration. Never replay a request with unknown completion.</td></tr>
+</tbody></table></div>
+<p class="note"><b>Keep the fast path fast.</b> Resolve compatible variants when building a plan. Reuse that plan while its assumptions hold. Recheck changed shapes, memory pressure and device state. Avoid a registry search or allocation for every generated token.</p>
+</section>
+<section id="migration">
+<div class="eyebrow">04 &nbsp; / &nbsp; From today's code to the target</div>
+<h2>Keep what already works.</h2>
+<p>vkllm already has shared package checks, projection helpers, memory reports, session capabilities and server controls. The proposal extends those components incrementally. It does not require rewriting the engine or introducing a mandatory runtime dependency.</p>
+<div class="grid">
+<div class="card"><div class="tag">A &nbsp; / &nbsp; Inventory</div><h3>Find the boundaries</h3><p>Map each model branch to a real difference in math, data or state. Record duplicated decisions, the current fallback and the files that own them. Include the PC's unpublished LFM2 work separately.</p></div>
+<div class="card"><div class="tag">B &nbsp; / &nbsp; First contract</div><h3>Start with projection</h3><p>Use the existing CPU projection contract as the starting point. Describe two real consumers and native versus GGUF storage. Keep packed buffers resident. Specify who allocates scratch and verifies results.</p></div>
+<div class="card"><div class="tag">C &nbsp; / &nbsp; Migration</div><h3>Move one path at a time</h3><p>After owner authorization, route one operation through the contract, retain the old reference and compare actual execution. Extend it only when the next consumer shares the semantics. Remove duplicates after validation.</p></div>
+</div>
+<h3>Boundary decisions for the specification</h3>
+<div class="table"><table><thead><tr><th>Area</th><th>Belongs here</th><th>Must stay outside</th></tr></thead><tbody>
+<tr><td>Model family</td><td>Tensor names, tokenizer, graph order, unique state transitions and trained adapters.</td><td>Vendor checks, favorite GPU settings and device-specific kernels.</td></tr>
+<tr><td>Shared runtime</td><td>Immutable weight ownership, session state, queueing, batching, memory lifetimes and commit rules.</td><td>Customer prompts, kiosk behavior, personal paths and model-specific numerical shortcuts.</td></tr>
+<tr><td>Smart Auto</td><td>Eligible placement, budgets, latency versus throughput, explicit pins and measured profiles.</td><td>Changing model semantics or enabling weaker precision without consent.</td></tr>
+<tr><td>CPU and accelerators</td><td>Device limits, optimized math, dispatch, synchronization and measured resource use.</td><td>Model-name allowlists, product policy and silently overriding a placement pin.</td></tr>
+<tr><td>Harness and applications</td><td>Retrieval, orchestration, UI, knowledge packs, external tools and deployment preferences.</td><td>Private forks of model math or direct access to shared mutable inference state.</td></tr>
+</tbody></table></div>
+<details open><summary>How does the design avoid another LFM2-only optimization?</summary><p>Require a second consumer analysis. For example, a paired attention implementation may need head width 64, two queries per KV head, F16 cache and no gate. Publish those constraints. A compatible new family can use the same code. A gated Qwen operation stays on a compatible fallback until its math is supported. Record eligible, selected and executed separately.</p></details>
+<details open><summary>Which existing problems do we keep visible?</summary><p>Phase 1 measured fixed-input agreement within the engine's thresholds for both Qwen models on one RTX 4060. It did not establish every model's quality or recovery under device loss. Keep rollback, forced allocation failure, prefill interruption, other platforms and unverified model paths open. No LFM2 speedup transfers to Qwen without measurements.</p></details>
+<details open><summary>What happens when hardware fails?</summary><p>The runtime cancels work at a safe boundary, stops publication of incomplete state and invalidates uncertain caches. The backend reports whether work finished. Quarantine a device with unknown completion. Restart the affected process when required. Never repeat externally visible output or a tool action automatically.</p></details>
+</section>
+<section>
+<div class="eyebrow">05 &nbsp; / &nbsp; Proposed enforcement</div>
+<h2>Make exceptions visible and reviewable.</h2>
+<p>Written instructions guide agents. They cannot stop someone with write access from bypassing a rule. The following controls need owner approval and implementation.</p>
+<div class="grid">
+<div class="card"><div class="tag">Before coding</div><h3>Design record</h3><p>Every change names its operation, existing consumers, eligibility conditions, reference and fallback. A new special case must identify the missing capability, reason, affected scope, review owner and removal condition.</p></div>
+<div class="card"><div class="tag">Before integration</div><h3>Automated checks</h3><p>Propose checks for forbidden dependencies, model identifiers in backend selection, missing operation declarations and unreviewed exceptions. Require human review of semantic changes that a scanner cannot detect.</p></div>
+<div class="card"><div class="tag">Before acceptance</div><h3>Independent authority</h3><p>Protect the rules, exception list and checks themselves. Require owner review and restrict bypass rights. Keep owner-run evidence tied to the exact revision. Decide how to replace unrestricted direct pushes before enabling protections.</p></div>
+</div>
+<p class="note"><b>Authority matters.</b> An agent using the owner's unrestricted credentials can act with the owner's privileges. Strong enforcement requires limited agent credentials and a separate approval path controlled by the human owner. Repository settings have not been changed.</p>
+</section>
+<section class="gate" id="gate">
+<div class="eyebrow">06 &nbsp; / &nbsp; Human decision required</div>
+<h2>Phase 0 stays open.</h2>
+<p>Review these decisions in order. Editing this page, completing benchmarks or merging a commit cannot substitute for the owner's approval.</p>
+<ol>
+<li><b>Design.</b> Are the layer boundaries, specialization rules and fallback behavior correct?</li>
+<li><b>Specification.</b> Which contracts, existing exceptions and migration milestones must be documented or implemented before closure?</li>
+<li><b>Enforcement.</b> Which checks and repository permissions must be active, and who can approve changes to the rules?</li>
+<li><b>Release of the hold.</b> The owner identifies the accepted revision, explicitly closes Phase 0 and authorizes Phase 2 when ready.</li>
+</ol>
+<span class="status">Awaiting owner review</span>
+</section>
+</main>
+<footer>vkllm &nbsp; / &nbsp; Phase 0 &nbsp; · &nbsp; Standalone review draft &nbsp; · &nbsp; No network, telemetry or saved decisions</footer>
+<script>
+const layers=[
+['Interfaces','CLI · HTTP · setup · external harness','Translate requests','Normalize input, validate settings, authenticate and bound requests. CLI and HTTP should request the same operation with the same settings.','A typed request including explicit zero and off values, cancellation, output mode and user constraints.','A kiosk sends a portrait and WAV file. Rendering policy stays in the application.'],
+['Model and graph','Package reader · family adapter · state definition','Describe the computation','Validate package version and tensor directory, then build the ordered operations and state dependencies. Preserve the normal .vklm workflow and supported direct imports.','A graph or equivalent ordered plan with tensor views, tokenizer or preprocessor, state layout and required operations.','Nemotron describes Mamba recurrence. Qwen describes DeltaNet. Both can request a compatible projection.'],
+['Operation contracts','Math · tensor layouts · precision · reference','Define the shared work','Give each mathematical operation one meaning. Describe weights, input precision, output layout, state effects and acceptable error. Allow multiple optimized kernels.','A versioned operation description that any backend can accept or reject with a reason.','A projection multiplies input by weights. Q4_K and native Q4 need different readers but share the projection contract.'],
+['Planning and dispatch','Smart Auto · eligibility · memory · fusion','Select a safe execution plan','Filter by hard requirements first. Rank legal candidates using measured device and workload evidence. Plan transfers, peak memory and fusion across operations.','An executable plan with selected kernels, placement, workspace, fallback reasons and invalidation conditions.','On an integrated GPU count shared memory once. On a discrete GPU budget host and VRAM separately. Honor explicit CPU-only requests.'],
+['Runtime and sessions','Scheduling · cache · commit · cancellation','Own every mutable state','Share immutable weights. Give each session isolated KV and recurrent state. Schedule batches under memory limits and publish checkpoints only on success.','Bounded work submissions and a defined commit or recovery point, including what has already been delivered.','A disconnected client must not leave state that the next request can accidentally reuse.'],
+['Execution backends','CPU · Vulkan · future backends','Run the selected kernels','Implement the operation for the available device. Specialize for vector instructions, subgroup width, layout and shape. Keep CPU reference or explicit unsupported status.','Results, completion status, actual kernel calls, memory and transfer counters, and timing when enabled.','A Vulkan shader uses an eligible subgroup path. A portable implementation handles devices without that feature. CUDA, ROCm, Metal and NPU remain future options.'],
+['Result and evidence','Output · metrics · recovery status','Return observable results','Deliver only committed tokens, frames or audio. Report execution, timing and errors separately from model output. Keep prompts and credentials private.','A user-visible result plus evidence of the path that actually ran. Feed only validated measurements back into planning.','A selected GPU path with zero completed calls gets no GPU performance credit.']
+];
+const models=[
+['LFM2 350M','Short convolution history, attention order and the associated state updates.','Packed projections, normalization, grouped attention and an eligible greedy decode loop.','The measured path used GGUF Q4_K and Q6_K with a tied head. Its dimensions and state constraints must be explicit.','The earlier PC run reached 468.7 tok/s on one RTX 4060. The PC work is local. This is a reference for review, not a general forecast.'],
+['Qwen 4B','DeltaNet recurrence, gated attention and the checkpoint’s exact graph.','Native Q4 projections, compatible attention components and reusable scheduling for resident layers.','Check gate semantics, KV layout, output head and score processing before chaining. Never reinterpret native Q4 as GGUF Q4_K.','First dense consumer to evaluate after approval. Verify deterministic outputs and next-turn state against its own unchanged path.'],
+['Qwen 35B','Hyperconnection mixing, routing rules and per-layer expert choices.','Native Q4 projections, expert scheduling, staging, bounded caching and device accounting.','CPU expert misses interrupt a GPU-only chain. A valid plan may keep the head on CPU to protect VRAM headroom.','Measure CPU waits, actual expert transfers and end-to-end throughput. A resident 4B result cannot predict this hybrid path.'],
+['Nemotron','Mamba recurrence, graph ordering, router semantics and checkpoint-specific trained adapters.','Projection contracts, attention when compatible, MoE scheduling, lifecycle and memory budgeting.','NVFP4 needs its own scale decoding. A Vulkan output head alone leaves the rest of the graph unaccelerated.','Expose Mamba as a reusable operation wherever state semantics match. Full Lightning acceleration remains separate work.'],
+['Speech and video','Audio features, alignment, conditioning, denoising schedule and temporal state vary by family.','Projection, convolution, attention, memory planning, request limits, cancellation and output delivery.','Time axes, padding, receptive fields and causal state must match. A text token loop does not define a video pipeline.','Measure transcript accuracy, audio latency or frames per second as appropriate. Keep application policy outside the numerical engine.']
+];
+const el=id=>document.getElementById(id);
+function attach(id,items,draw,initial){
+ const parent=el(id);
+ items.forEach((item,i)=>{
+  const b=document.createElement('button'); b.type='button';
+  if(id==='layers'){b.className='layer';b.innerHTML='<span class="num">0'+(i+1)+'</span><span><b>'+item[0]+'</b><small>'+item[1]+'</small></span><span aria-hidden="true">→</span>'}
+  else b.textContent=item[0];
+  b.onclick=()=>{for(const btn of parent.children)btn.setAttribute('aria-pressed',String(btn===b));draw(item,i)};
+  parent.append(b)
+ });parent.children[initial].click()
+}
+attach('layers',layers,([title,parts,action,owns,output,example],i)=>{
+ el('detail').innerHTML='<div class="eyebrow">Layer 0'+(i+1)+' / '+title+'</div><h3>'+action+'</h3><p>'+owns+'</p><div><strong>What it hands back</strong><p>'+output+'</p></div><div class="case"><strong>In practice</strong><p>'+example+'</p></div>'
+},2);
+attach('choices',models,([name,family,shared,limits,note])=>{
+ el('example').innerHTML=[family,shared,limits].map((value,i)=>'<article class="card"><div class="tag">'+['Model family','Shared engine','Eligibility'][i]+'</div><h3>'+['What stays specific','What we can reuse','What to check'][i]+'</h3><p>'+value+'</p></article>').join('');
+ el('result').textContent=note
+},1);
+for(const [id,items] of [['layerPrint',layers],['modelPrint',models]])el(id).innerHTML=items.map(([name,...rest])=>'<article><h3>'+name+'</h3><p>'+rest.join(' ')+'</p></article>').join('');
+</script>
+</body>
+</html>

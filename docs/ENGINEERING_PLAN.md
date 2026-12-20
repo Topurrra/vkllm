@@ -2,6 +2,17 @@
 
 The goal is local AI on hardware people control, from low-power laptops to servers. Choose precision and execution strategy for the user's quality, latency, throughput, memory and power requirements. A useful improvement on one device can be a regression on another.
 
+## Phase 0 — architecture review
+
+**Open. Phase 2 is on hold by owner direction.** The human owner decides when Phase 0 is done. The [interactive proposal](PHASE_0.html) is for review. The [source audit](UNIVERSAL_ARCHITECTURE.md) describes existing code. All performance work below is backlog, including the shared Vulkan sequence. Preserve the PC's local LFM2 work.
+
+1. Review the proposed boundaries, examples and failure rules. Resolve the owner's changes before adopting a specification.
+2. Write the approved contracts, map current code and exceptions to them, and agree on migration order. Record what can stay specialized and why.
+3. Agree on enforcement for both machines, including review authority, change control, automated checks and repository permissions. Verify the controls before claiming enforcement.
+4. Record the owner's explicit decision with the reviewed revision and scope. Architecture approval, Phase 0 completion and permission to begin Phase 2 are separate decisions. The owner can give them together explicitly. None has been recorded.
+
+The hold applies to every contributor and delegated agent. Documentation cannot technically lock a repository. No CI or branch protection change is implied here.
+
 ## Phase 1 — correctness and shared infrastructure
 
 Work sequentially by machine. The laptop integrates and pushes first. The PC pulls that exact revision, owns the Vulkan work below, builds both production configurations and returns a scoped push for review. Keep model-specific acceleration on hold until its phase. [Owner evidence](PHASE_1_VALIDATION.md) is required before marking any row validated.
@@ -26,7 +37,7 @@ Pause the 35B wording investigation. CPU activation rounding and routing feedbac
 
 ### Phase 2 — shared Vulkan optimizations after LFM2
 
-Finish the current LFM2 round first. Record its revision, defaults, correctness and timings before changing shared dispatch. Then run the five tasks below in order. They extend the existing Phase 2 experiments, including expert profiling (2.1), placement (2.3) and Smart Auto (2.8). Keep those identifiers stable.
+After owner authorization, review the preserved LFM2 work and record its revision, defaults, correctness and timings before changing shared dispatch. The five tasks below extend the existing Phase 2 experiments, including expert profiling (2.1), placement (2.3) and Smart Auto (2.8). Keep those identifiers stable.
 
 The PC owner's earlier LFM2-350M Q4_K_M run `054233` on an RTX 4060 measured 285.3 → 468.7 tok/s for reference versus combined chained decode on 7 input and 512 output tokens. All 33 non-Q8 outputs matched. Experimental activation Q8 changed outputs and stays off. These results apply to the PC build used for that run. Neither native Qwen package uses those GGUF K-quant kernels.
 
@@ -111,6 +122,7 @@ Use the same checkpoint and tokenizer, prompt, context, seed, output limit and s
 
 | Priority | Domain and result | Why in this order |
 |---|---|---|
+| 0 | Architecture and enforcement | Owner review and explicit release of the Phase 2 hold. |
 | 1 | Correctness, shared operations and accounting | Close items 1.1–1.7 on the intended devices before promoting support. |
 | 2 | CPU, Vulkan and hybrid performance | Optimize the measured bottleneck on a reliable Qwen path first. |
 | 3 | Complete existing model support | Resume Lightning, then other partial models. Keep graph acceleration, trained adapters and state recovery separate. |

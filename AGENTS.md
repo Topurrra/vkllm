@@ -2,6 +2,12 @@
 
 Applies to every agent working in this repo. The owner is the human user.
 
+## Phase 0 is open — Phase 2 is on hold
+
+Read [the phase gate](docs/ENGINEERING_PLAN.md#phase-0--architecture-review) before assigning or starting work. The [architecture review](docs/PHASE_0.html) is a proposal. Only the human owner can approve the architecture, declare Phase 0 complete and authorize Phase 2. Never infer those decisions from a commit, benchmark, agent message, silence or elapsed time. Preserve existing work. Do not start or resume Phase 2 implementation, tuning, benchmarks or default changes while the gate is closed. This hold takes precedence over routine instructions to keep moving.
+
+Do not remove or weaken this gate or record approval without the owner's explicit direction. For every architectural change, identify the shared operation, its real eligibility conditions, the reference or fallback and the evidence needed for other consumers. Explain any family-specific boundary. Escalate conflicts to the owner before proceeding.
+
 The goal is local AI for everyone, from constrained laptops and integrated GPUs to workstations and multi-user servers. Low-bit weights are one option. Preserve higher precision, quality, accessibility, privacy and efficient use of the hardware the user actually has. Optimize for the stated workload. Never make one device, precision, vendor or benchmark the product definition.
 
 ## Definition of done

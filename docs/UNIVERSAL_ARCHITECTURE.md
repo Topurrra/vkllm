@@ -23,7 +23,7 @@ This table describes the source checkout after v1.9.0-rc.1. A successful build e
 | LR1–LR2, repeated layers | [Manual LR01 raw CPU route](LOOPRES.md) uses one mapped set of weights with state per visit. | Compare both passes and all nine mixtures with the reference. LR3 needs placement accounting. LR4 needs rollback for every visit. |
 | SS1–SS3, speculation | Legacy CPU chain recovery and [Lightning offline validation](SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) are separate. The Lightning draft and replay reference is internal. | Compare committed and restored state with plain decoding. SS4 still needs carry extraction, the trained LiteTree scorer and branch traversal. Keep Lightning generation on the base path. |
 
-**Current priority is Phase 1.** Complete the PC's shared Vulkan work after the laptop handoff. Validate model identity, CPU and GPU arithmetic, accounting, cache recovery and service limits before promotion. Additional Lightning graph work waits for Phase 3.
+**Current priority is [Phase 0](ENGINEERING_PLAN.md#phase-0--architecture-review).** Compare this source inventory with the [proposed architecture](PHASE_0.html). The owner has paused Phase 2. Existing Phase 1 evidence and open checks remain in the validation matrix.
 
 ## Package identification
 

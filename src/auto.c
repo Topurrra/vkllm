@@ -1,6 +1,6 @@
 /* Model autopilot (--auto): hardware probe, tiers, recommended settings and models. See auto.h. */
 #include "auto.h"
-#include <limits.h>
+#include "auto/public/offline.h"
 #include "platform.h"
 #include "kernels.h"
 #include <limits.h>
@@ -15,6 +15,35 @@ extern void gpu_print_caps(FILE *f);
 
 #define GIB 1073741824.0
 static double gib(uint64_t b) { return (double)b / GIB; }
+
+OfflineHost auto_offline_host(void) {
+    SysMemorySnapshot ram={0};
+    sys_memory_snapshot(&ram);
+    OfflineHost h={0};
+    h.threads=cpu_count();
+    if (h.threads<1) h.threads=1;
+    if (h.threads>256) h.threads=256;
+    h.total_known=!!(ram.valid&SYS_MEM_HOST_TOTAL);
+    h.available_known=!!(ram.valid&SYS_MEM_HOST_AVAILABLE);
+    h.total=ram.host_total_bytes;
+    h.available=ram.host_available_bytes;
+    if (h.total_known && h.available>h.total) h.available=h.total;
+    h.budget=h.available/4*3;
+    h.cpu_error=kernels_cpu_check();
+    return h;
+}
+
+int auto_offline_cost(const ModelMeta *meta,int threads,int context,OfflineCost *out) {
+    if (!out) return 0;
+    *out=(OfflineCost){0};
+    ModelMemory m;
+    ModelOptions o={0};
+    o.gpu_device=-1; o.ctx_len=context; o.batch=64; o.preload=1; o.kv_type=KV_Q8;
+    if (!meta || model_memory_estimate(meta,&o,threads,0,1,0,0,&m) || m.unknown || !m.host_peak)
+        return 0;
+    *out=(OfflineCost){m.host_peak,m.kv,m.kv_format};
+    return 1;
+}
 
 /* Policy only. No access to hw_probe, driver state, environment or I/O.
    The caller validates the framing and device identity before normalization;

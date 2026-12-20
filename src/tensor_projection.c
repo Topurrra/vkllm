@@ -1,5 +1,5 @@
 #include "tensor_projection.h"
-#include "kernels.h"
+#include "operations/public/vector_math.h"
 #include "platform.h"
 #include <math.h>
 #include <limits.h>
@@ -16,6 +16,54 @@ ProjectionStatus projection_f32_bytes(int rows,int in,int out,size_t *weight_byt
     *weight_bytes=(size_t)in*(size_t)out*sizeof(float);
     *output_bytes=(size_t)rows*(size_t)out*sizeof(float);
     return PROJECTION_OK;
+}
+
+/* All extent and pointer arithmetic is checked before any dereference.
+   Read-only X and W may alias. Writable Y must be disjoint from both. */
+static int span_ok(const void *p,size_t bytes,size_t alignment) {
+    return p && bytes && !((uintptr_t)p%alignment) && bytes<=UINTPTR_MAX-(uintptr_t)p;
+}
+
+static int overlaps(const void *a,size_t na,const void *b,size_t nb) {
+    return (uintptr_t)a<(uintptr_t)b+nb && (uintptr_t)b<(uintptr_t)a+na;
+}
+
+static ProjectionStatus projection_validate(const Projection *p) {
+    size_t wb,yb;
+    if (!p || (p->w.half!=0 && p->w.half!=1) ||
+        projection_f32_bytes(p->rows,p->in,p->out,&wb,&yb)!=PROJECTION_OK)
+        return PROJECTION_INVALID;
+    const size_t xb=(size_t)p->rows*p->in*sizeof(float);
+    const size_t row=(size_t)p->in*(p->w.half?sizeof(uint16_t):sizeof(float));
+    wb=row*(size_t)p->out;
+    if (p->w.row_bytes!=row || p->w.bytes<wb ||
+        !span_ok(p->w.data,p->w.bytes,p->w.half?_Alignof(uint16_t):_Alignof(float)) ||
+        !span_ok(p->x,xb,_Alignof(float)) || !span_ok(p->y,yb,_Alignof(float)) ||
+        overlaps(p->y,yb,p->x,xb) || overlaps(p->y,yb,p->w.data,wb))
+        return PROJECTION_INVALID;
+    return PROJECTION_OK;
+}
+
+ProjectionStatus projection_bind(Projection *p,const void *w,size_t weight_bytes,int half,
+                                 const float *x,float *y,int rows,int in,int out) {
+    if (!p) return PROJECTION_INVALID;
+    *p=(Projection){0};
+    if (in<=0 || (size_t)in>SIZE_MAX/sizeof(float)) return PROJECTION_INVALID;
+    size_t stride=(size_t)in*(half?sizeof(uint16_t):sizeof(float));
+    Projection candidate={{w,weight_bytes,stride,half},x,y,rows,in,out};
+    if (projection_validate(&candidate)!=PROJECTION_OK) return PROJECTION_INVALID;
+    *p=candidate;
+    return PROJECTION_OK;
+}
+
+ProjectionStatus projection_bind_f32(Projection *p,const float *w,const float *x,float *y,
+                                     int rows,int in,int out) {
+    size_t bytes,output;
+    if (projection_f32_bytes(rows,in,out,&bytes,&output)!=PROJECTION_OK) {
+        if (p) *p=(Projection){0};
+        return PROJECTION_INVALID;
+    }
+    return projection_bind(p,w,bytes,0,x,y,rows,in,out);
 }
 
 ProjectionStatus projection_f32_result(const float *y,int rows,int out,const volatile sig_atomic_t *stop) {
@@ -46,9 +94,9 @@ typedef struct {
 
 static float product(const Projection *m, int r, int j) {
     const float *x = m->x + (size_t)r*m->in;
-    size_t start = (size_t)j*m->in;
-    return m->w->half ? dot_f32_f16(x,(const uint16_t *)m->w->data+start,m->in)
-                      : dot_f32(x,(const float *)m->w->data+start,m->in);
+    const uint8_t *w=(const uint8_t *)m->w.data+(size_t)j*m->w.row_bytes;
+    return m->w.half ? dot_f32_f16(x,(const uint16_t *)w,m->in)
+                     : dot_f32(x,(const float *)w,m->in);
 }
 
 static void cpu_tile(void *arg, int task, int thread) {
@@ -61,8 +109,8 @@ static void cpu_tile(void *arg, int task, int thread) {
     int end=m->rows-first>12 ? first+12 : m->rows;
     int right=m->out-left>32 ? left+32 : m->out;
     for (int j=left; j<right && (!job->stop || !*job->stop);) {
-        if (right-j>=4 && !m->w->half) {
-            const float *w=(const float *)m->w->data+(size_t)j*m->in;
+        if (right-j>=4 && !m->w.half) {
+            const float *w=(const float *)m->w.data+(size_t)j*m->in;
             int r=first;
             for (; end-r>=3; r+=3)
                 dot4x3_f32(w,m->in,m->x+(size_t)r*m->in,m->in,m->in,
@@ -80,26 +128,18 @@ static void cpu_tile(void *arg, int task, int thread) {
 /* The Q4 helper only admits the device. Sample actual F32 results on every
    projection and check all elements before allowing the next layer to run. */
 int projection_check(const Projection *m) {
-    size_t weight_bytes,output_bytes;
-    if (!m || !m->w || !m->w->data || !m->x || !m->y ||
-        projection_f32_bytes(m->rows,m->in,m->out,&weight_bytes,&output_bytes)!=PROJECTION_OK)
-        return -1;
+    if (projection_validate(m)!=PROJECTION_OK) return -1;
     for (int i=0; i<3; i++) {
         int r=(int)((int64_t)(m->rows-1)*i/2), j=(int)((int64_t)(m->out-1)*i/2);
         float expected=product(m,r,j), got=m->y[(size_t)r*m->out+j];
         if (projection_f32_compare(&expected,&got,1,0.002f,0.002f)!=PROJECTION_OK) return -1;
     }
-    (void)weight_bytes; (void)output_bytes;
     return projection_f32_result(m->y,m->rows,m->out,NULL)==PROJECTION_OK ? 0 : -1;
 }
 
 static ProjectionStatus projection_run(const Projection *p,const volatile sig_atomic_t *stop,
                                        int (*cancel)(void *),void *ctx) {
-    size_t weight_bytes,output_bytes;
-    if (!p || !p->w || !p->w->data || !p->x || !p->y ||
-        projection_f32_bytes(p->rows,p->in,p->out,&weight_bytes,&output_bytes)!=PROJECTION_OK)
-        return PROJECTION_INVALID;
-    (void)weight_bytes; (void)output_bytes;
+    if (projection_validate(p)!=PROJECTION_OK) return PROJECTION_INVALID;
     int row_tiles=(p->rows-1)/12+1,blocks=(p->out-1)/32+1;
     if (row_tiles>INT_MAX/blocks) return PROJECTION_INVALID;
     TileJob job={p,stop,0};
@@ -127,10 +167,12 @@ ProjectionStatus projection_cpu(const Projection *p,const volatile sig_atomic_t 
 }
 
 int projection_finish(const Projection *p,const float *bias) {
-    size_t weight_bytes,output_bytes;
-    if (!p || !p->y || projection_f32_bytes(p->rows,p->in,p->out,&weight_bytes,&output_bytes)!=PROJECTION_OK)
-        return -1;
-    (void)weight_bytes; (void)output_bytes;
+    if (projection_validate(p)!=PROJECTION_OK) return -1;
+    if (bias) {
+        size_t bytes=(size_t)p->out*sizeof(float);
+        if (!span_ok(bias,bytes,_Alignof(float)) ||
+            overlaps(bias,bytes,p->y,(size_t)p->rows*bytes)) return -1;
+    }
     if (bias) for (int i=0;i<p->rows;i++) {
         float *row=p->y+(size_t)i*p->out;
         for (int j=0;j<p->out;j++) {

@@ -1,8 +1,15 @@
 /* Optional GPU backend (Vulkan compute). The last N decoder layers can run on the GPU;
    everything else stays on the CPU. Built without a GPU backend, these are stubs. */
 #pragma once
-#include "model.h"
 #include "conv3d.h"
+#include "core/public/token_candidates.h"
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+/* The GPU API accepts models opaquely. Include model.h at call sites that
+   inspect model fields or use model-owned declarations. */
+typedef struct Model Model;
 
 typedef struct Gpu Gpu;
 

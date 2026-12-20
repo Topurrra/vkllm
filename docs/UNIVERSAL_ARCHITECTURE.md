@@ -25,7 +25,7 @@ This table describes the source checkout after v1.9.0-rc.1. A successful build e
 | LR1–LR2, repeated layers | [Manual LR01 raw CPU route](LOOPRES.md) uses one mapped set of weights with state per visit. | Compare both passes and all nine mixtures with the reference. LR3 needs placement accounting. LR4 needs rollback for every visit. |
 | SS1–SS3, speculation | Legacy CPU chain recovery and [Lightning offline validation](SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) are separate. The Lightning draft and replay reference is internal. | Compare committed and restored state with plain decoding. SS4 still needs carry extraction, the trained LiteTree scorer and branch traversal. Keep Lightning generation on the base path. |
 
-**Current priority is [Phase 0](ENGINEERING_PLAN.md#phase-0--architecture-review).** Compare this source inventory with the [proposed architecture](PHASE_0.html). The owner has paused Phase 2. Existing Phase 1 evidence and open checks remain in the validation matrix.
+**Phase 0 closed at `b6d2ec4`.** The [incremental refactor](MODULES.md#migration-order) is active. The [architecture](PHASE_0.html) defines the target. Phase 2 stays paused. Existing Phase 1 evidence and open checks remain in the validation matrix.
 
 ## Shared reasoning controller
 

@@ -65,10 +65,10 @@ footer{padding:30px 0 44px;font-size:14px;color:var(--sub)}.print{display:none}
 </header>
 <main>
 <div class="hero">
-<div><div class="eyebrow">Phase 0 &nbsp; / &nbsp; Architecture review &nbsp; · &nbsp; Draft 06</div>
+<div><div class="eyebrow">Phase 0 &nbsp; / &nbsp; Approved design &nbsp; · &nbsp; b6d2ec4</div>
 <h1>One engine, many models.</h1>
 <p>Each model describes the work it needs. The engine selects the fastest verified way to do that work on the user's hardware.</p></div>
-<aside><strong>Who decides?</strong><p>Only the project owner can approve this design and close Phase 0. This page is for review. It cannot grant approval.</p></aside>
+<aside><strong>Phase 0 complete</strong><p>The owner approved the architecture and the incremental refactor. Performance work still needs a separate decision.</p></aside>
 </div>
 <figure class="atlas" id="overview">
 <div class="bar"><h3>The engine at a glance</h3><span class="tag">A   /   Proposed structure</span></div>
@@ -395,7 +395,7 @@ plan = choose_verified(eligible, workload)</pre><p>Check every condition. A supp
 <p>vkllm already has shared package checks, projection helpers, memory reports, session capabilities and server controls. The proposal extends those components incrementally. It does not require rewriting the engine or introducing a mandatory runtime dependency.</p>
 <div class="grid">
 <div class="card"><div class="tag">A &nbsp; / &nbsp; Inventory</div><h3>Find the boundaries</h3><p>Map each model branch to a real difference in math, data or state. Record duplicated decisions, the current fallback and the files that own them. Include the Liquid paths integrated at 1dbb5fe.</p></div>
-<div class="card"><div class="tag">B &nbsp; / &nbsp; First contract</div><h3>Start with projection</h3><p>Use the existing CPU projection contract as the starting point. Describe two real consumers and native versus GGUF storage. Keep packed buffers resident. Specify who allocates scratch and verifies results.</p></div>
+<div class="card"><div class="tag">B &nbsp; / &nbsp; First contract</div><h3>Share the matrix view</h3><p>Speech, video and LoopRes supply a matrix and its limits. The operation checks the storage and dimensions. The caller keeps its own cancellation and retry decisions.</p></div>
 <div class="card"><div class="tag">C &nbsp; / &nbsp; Migration</div><h3>Move one path at a time</h3><p>After owner authorization, route one operation through the contract, retain the old reference and compare actual execution. Extend it only when the next consumer shares the semantics. Remove duplicates after validation.</p></div>
 </div>
 <h3>First migration · share completion status</h3>
@@ -407,8 +407,18 @@ Auto tuning ──┘</pre><p>Two Auto components depended on HTTP declarations 
 Auto tuning ──┼──→ Core completion status
 HTTP server ──┘</pre><p>One small C header defines the same values for all three consumers. The server still owns the response format.</p></div>
 </div>
-<p class="note"><b>Static inventory at 172f1ed.</b> The initial module map flagged 75 direct imports. The first extraction removed two. We grouped the remaining 73 across 34 files by the change each needs. They remain in the code. The checker cannot see every choice inside a function.</p>
-<details><summary>Where do those 73 imports come from?</summary><p>Models account for 24, the command line 20, servers 12, Auto 8, backend code 4, operations 2, formats 2 and diagnostics 1. The next step is to let speech and video share a description of a matrix without knowing the file format. Each keeps its existing cancellation and failure rules.</p></details>
+<p class="note"><b>Static inventory.</b> The initial module map flagged 75 direct imports. Sharing the completion code removed two. Separating matrix views and metadata removed another 15. The checker cannot see every choice inside a function.</p>
+<details><summary>Where are the remaining 58 imports?</summary><p>The command line accounts for 20, models 15, servers 12, Auto 8 and Vulkan 3. The next step is to describe operations and state to Vulkan without exposing private model structures.</p></details>
+<h3>One computation, four callers</h3>
+<div class="rule">
+<div class="card"><h3>Before</h3><pre>File record ──→ calculation
+Raw matrix ──→ synthetic file record ──→ calculation</pre><p>A speech model already knew where its weights lived. It still had to construct a file record for the math code.</p></div>
+<div class="card"><h3>After</h3><pre>FastConformer · Speech · FlashHead · LoopRes
+                    ↓
+       Checked borrowed matrix view
+                    ↓
+     Existing CPU or eligible GPU path</pre><p>The calculation reads the same bytes. It checks the shape, row size and output range. The caller owns the data and chooses how to handle errors. LoopRes retains CPU execution.</p></div>
+</div>
 <h3 style="margin-top:26px">Boundary decisions for the specification</h3>
 <div class="table"><table><thead><tr><th>Area</th><th>Belongs here</th><th>Must stay outside</th></tr></thead><tbody>
 <tr><td>Model family</td><td>Tensor names, tokenizer, graph order, unique state transitions and trained adapters.</td><td>Vendor checks, favorite GPU settings and device-specific kernels.</td></tr>
@@ -439,19 +449,18 @@ HTTP server ──┘</pre><p>One small C header defines the same values for all
 </div>
 </section>
 <section class="gate" id="gate">
-<div class="eyebrow">06 &nbsp; / &nbsp; Human decision required</div>
-<h2>Phase 0 stays open.</h2>
-<p>The owner accepted the direction, boundaries and migration order. The remaining decision is whether this written specification captures that agreement. A GitHub approval applies only to the changes in that revision.</p>
+<div class="eyebrow">06 &nbsp; / &nbsp; Owner decision</div>
+<h2>Phase 0 is complete.</h2>
+<p>The owner accepted the architecture, dependency map, migration order and evidence requirements at merge b6d2ec4. Shared GitHub credentials remain in use. Only the human may approve a protected change.</p>
 <ol>
-<li><b>Direction confirmed.</b> Refactor with strict module boundaries. Replace conflicting internals incrementally. Keep proven implementations and complete the refactor before performance tuning.</li>
-<li><b>Recommendation.</b> Accept the written boundaries and evidence requirements. They make future changes easier to reuse and review. The tradeoff is more work up front to compare callers and preserve a fallback.</li>
-<li><b>If approved.</b> Record the accepted revision and scope. Close Phase 0 only on the owner's explicit instruction. The next refactor separates matrix data from file formats. Existing models and settings stay unchanged by this review.</li>
-<li><b>If rejected.</b> Keep the current engine and protections. Revise the disputed rule or migration step before using it. Performance work remains paused until the owner explicitly releases Phase 2.</li>
+<li><b>Current work.</b> Refactor behind the approved interfaces. Keep public commands, model bytes and proven numerical paths stable.</li>
+<li><b>Before retiring a route.</b> Compare the same input and execution settings against the baseline. Record the owner's results. Retain an available fallback on failure.</li>
+<li><b>Next decision.</b> Complete backend and runtime isolation before performance tuning. A merge cannot release the Phase 2 hold.</li>
 </ol>
-<span class="status">Awaiting owner review</span>
+<span class="status">Phase 2 paused</span>
 </section>
 </main>
-<footer>vkllm &nbsp; / &nbsp; Phase 0 &nbsp; · &nbsp; Standalone review draft &nbsp; · &nbsp; No network, telemetry or saved decisions</footer>
+<footer>vkllm &nbsp; / &nbsp; Phase 0 &nbsp; · &nbsp; Approved architecture &nbsp; · &nbsp; No network, telemetry or tracking</footer>
 <script>
 const layers=[
 ['Interfaces','CLI · HTTP · setup · external harness','Translate requests','Normalize input, validate settings, authenticate and bound requests. CLI and HTTP should request the same operation with the same settings.','A typed request including explicit zero and off values, cancellation, output mode and user constraints.','A kiosk sends a portrait and WAV file. Rendering policy stays in the application.'],

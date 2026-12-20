@@ -185,15 +185,11 @@ static int fh_op_cancel(void *ctx) { return fh_cancelled((FH *)ctx); }
 
 static int multiply(FH *f, Projection m, const float *b, int immutable) {
     if (fh_cancelled(f)) return fh_fail(f,"render interrupted");
-    size_t weight_bytes,output_bytes;
-    if (!m.w || !m.x || !m.y || projection_f32_bytes(m.rows,m.in,m.out,&weight_bytes,&output_bytes)!=PROJECTION_OK)
-        return fh_fail(f,"invalid or overflowing projection shape");
-    (void)weight_bytes; (void)output_bytes;
     int done=0;
     if (f->gpu && !(m.in%4) && (uint64_t)m.rows*m.out*m.in >= 262144) {
         char err[200]={0};
-        if (immutable && m.w->half && (f->flags & GPU_OP_FP16)) {
-            int half_rc=gpu_project(f->gpu,m.w->data,1,1,m.x,m.y,m.rows,m.in,m.out,
+        if (immutable && m.w.half && (f->flags & GPU_OP_FP16)) {
+            int half_rc=gpu_project(f->gpu,m.w.data,1,1,m.x,m.y,m.rows,m.in,m.out,
                                     1,fh_op_cancel,f,err,sizeof err);
             if (fh_cancelled(f)) return fh_fail(f,"render interrupted");
             if (gpu_failed(f->gpu)) return fh_fail(f,"Vulkan failed: %s",err);
@@ -210,7 +206,7 @@ static int multiply(FH *f, Projection m, const float *b, int immutable) {
             }
         }
         if (!done) {
-            int rc=gpu_project(f->gpu,m.w->data,m.w->half,immutable,m.x,m.y,m.rows,m.in,m.out,
+            int rc=gpu_project(f->gpu,m.w.data,m.w.half,immutable,m.x,m.y,m.rows,m.in,m.out,
                                0,fh_op_cancel,f,err,sizeof err);
             if (fh_cancelled(f)) return fh_fail(f,"render interrupted");
             if (!rc && !projection_check(&m)) { done=1; f->gpu_calls++; }
@@ -245,13 +241,18 @@ int fh_linear(FH *f, float *y, const float *x, const char *weight, const char *b
         return fh_fail(f,"invalid projection shape for %s",weight);
     if (bias && (!b || b->half || b->ndim!=1 || b->n!=(size_t)out))
         return fh_fail(f,"invalid bias shape for %s",bias);
-    return multiply(f,(Projection){w,x,y,rows,in,out},b ? b->data : NULL,1);
+    const size_t element=w->half ? sizeof(uint16_t) : sizeof(float);
+    Projection m;
+    if (w->n>SIZE_MAX/element ||
+        projection_bind(&m,w->data,w->n*element,w->half,x,y,rows,in,out)!=PROJECTION_OK)
+        return fh_fail(f,"invalid or overflowing projection shape");
+    return multiply(f,m,b ? b->data : NULL,1);
 }
 int fh_matmul(FH *f, float *y, const float *x, const float *w, const float *b,
               int rows, int in, int out) {
-    FHTensor t={.data=w};
-    if (!x || !y || !w || rows<=0 || in<=0 || out<=0) return fh_fail(f,"invalid projection");
-    return multiply(f,(Projection){&t,x,y,rows,in,out},b,0);
+    Projection m;
+    if (projection_bind_f32(&m,w,x,y,rows,in,out)!=PROJECTION_OK) return fh_fail(f,"invalid projection");
+    return multiply(f,m,b,0);
 }
 
 static int op_result(FH *f,int rc,const char *name,const char *err,unsigned long long *counter) {

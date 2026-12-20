@@ -3,7 +3,7 @@
 #include "gigaam.h"
 #include "speech_graph.h"
 #include "speech_rnnt.h"
-#include "kernels.h"
+#include "operations/public/vector_math.h"
 #include "platform.h"
 
 #include <math.h>

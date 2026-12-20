@@ -11,6 +11,7 @@
  *  4. The merger joins each 2x2 group into one vector of the language model's width.
  */
 #include "vision.h"
+#include "operations/public/vector_math.h"
 #include "platform.h"
 #include <math.h>
 #include <stdio.h>

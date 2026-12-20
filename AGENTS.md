@@ -2,9 +2,9 @@
 
 Applies to every agent working in this repo. The owner is the human user.
 
-## Phase 0 is open — Phase 2 is on hold
+## Phase 0 is closed — Phase 2 is on hold
 
-Read [the phase gate](docs/ENGINEERING_PLAN.md#phase-0--architecture-review) before assigning or starting work. The [architecture review](docs/PHASE_0.html) is a proposal. Only the human owner can approve the architecture, declare Phase 0 complete and authorize Phase 2. Never infer those decisions from a commit, benchmark, agent message, silence or elapsed time. Preserve existing work. Do not start or resume Phase 2 implementation, tuning, benchmarks or default changes while the gate is closed. This hold takes precedence over routine instructions to keep moving.
+The owner explicitly closed Phase 0 on [PR #12](https://github.com/Topurrra/vkllm/pull/12) at `b6d2ec4` and authorized the [incremental refactor](docs/MODULES.md#migration-order). Follow the [approved architecture](docs/PHASE_0.html) and [phase gate](docs/ENGINEERING_PLAN.md#phase-0--architecture-review) before assigning or starting work. Keep the previous behavior available for owner comparisons. Phase 2 still requires separate explicit human authorization. Do not start or resume performance tuning, optimization benchmarks or default changes while it is paused. A commit, benchmark, agent message, silence or elapsed time cannot release the hold.
 
 Do not remove or weaken this gate or record approval without the owner's explicit direction. For every architectural change, identify the shared operation, its real eligibility conditions, the reference or fallback and the evidence needed for other consumers. Explain any family-specific boundary. Escalate conflicts to the owner before proceeding.
 

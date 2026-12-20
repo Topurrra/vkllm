@@ -6,7 +6,7 @@
 #include "v5_tensors.h"
 #include "tensor_projection.h"
 #include "gpu.h"
-#include "kernels.h"
+#include "operations/public/vector_math.h"
 #include "platform.h"
 
 #include <float.h>
@@ -160,13 +160,10 @@ static int project(void *ctx, const float *x, float *y, int rows, int in, int ou
     Run *r=ctx;
     if (!w) return fail(r->err,r->errn,"missing FastConformer projection weights");
     if (r->cancel && r->cancel(r->ctx)) return fail(r->err,r->errn,"transcription cancelled");
-    size_t weight_bytes,output_bytes;
-    if (!x || !y || projection_f32_bytes(rows,in,out,&weight_bytes,&output_bytes)!=PROJECTION_OK ||
+    Projection p;
+    if (projection_bind_f32(&p,w,x,y,rows,in,out)!=PROJECTION_OK ||
         (uint64_t)rows*out>INT_MAX || (uint64_t)rows*in>INT_MAX || (uint64_t)in*out>INT_MAX)
         return fail(r->err,r->errn,"invalid or overflowing FastConformer projection");
-    (void)weight_bytes; (void)output_bytes;
-    V5Tensor weight={.data=w};
-    Projection p={&weight,x,y,rows,in,out};
     int status=1;
     if (r->gpu && rows>=8 && !(in%4)) {
         status=gpu_project(r->gpu,w,0,1,x,y,rows,in,out,0,r->cancel,r->ctx,r->err,r->errn);

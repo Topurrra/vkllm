@@ -258,13 +258,8 @@ FORCE_INLINE void group_q3_h(const uint8_t *q, int h, __m256i w[4]) {
    (AMD Zen 4, Intel 11th gen). Chosen at start-up (kernels_init); VKLLM_ISA=avx2 forces
    the plain one. The VNNI versions need GCC 11+ or Clang 12+ (a Visual Studio build uses
    plain AVX2). */
-/* Task 4.6.3 / 4.7.1 (repack = on): the types / kq_dot modes of the load-transposed rows model.c
-   builds and dot_rows4 reads (kernels.h's WT_* enum cannot change: duplicated in model.c and
-   kernels.c - keep in sync). A repacked view holds each whole 8-block group already in the kernel's
-   group order, four rows per contiguous (4-row, 8-block) cell (64 B scales + 4 x 128/256 B weights;
-   Q4/KF4 nibbles stay compact, KF4 table-mapped), so kq_rp4_* streams one pointer instead of
-   running tr8x4 + shifts per token. */
-enum { WT_RP_Q8 = 40, WT_RP_Q4 = 41, WT_RP_KF4 = 42 };
+/* Repacked weight IDs are shared in core/public/weight_layout.h.
+   These mode numbers are private to the x86 row kernel. */
 enum { KQ_RPQ8 = 7, KQ_RPQ4 = 8, KQ_RPKF4 = 9 };
 
 #define VARIANT avx2

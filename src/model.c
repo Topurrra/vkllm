@@ -459,9 +459,6 @@ extern void gpu_po_sync(Gpu *g, Model *m, int wr, int T);
    the lm_head (scored row by row), the c_* column copies of input skipping, matrices of layers
    fully on the GPU, and the Inkling-2 / vision / DFlash paths. */
 #if defined(__x86_64__) || defined(_M_X64)
-/* repacked row types (kernels.h's WT_* enum cannot change): duplicated in kernels.c and
-   kernels_x86.c - keep in sync */
-enum { WT_RP_Q8 = 40, WT_RP_Q4 = 41, WT_RP_KF4 = 42 };
 extern const int8_t KF4_VALUES[16];   /* in kernels.c */
 typedef struct { Model *m; const uint8_t *src; int type, cols; int64_t rows4; QMat rp; size_t nbytes; uint8_t *buf; } RpMat;
 static RpMat *g_rp; static int g_rp_n, g_rp_cap;

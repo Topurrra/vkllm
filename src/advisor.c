@@ -1,6 +1,7 @@
 /* Offline CPU-only planning. Inspect one candidate at a time, retain no
    pointers into its directory, tokenizer or mapping after the estimate. */
 #include "advisor.h"
+#include "auto/public/offline.h"
 #include "setup.h"
 #include "package_identity.h"
 #include "model_meta.h"
@@ -29,11 +30,6 @@ static int usage(void) {
     fputs("usage: vkllm --doctor | --recommend [--use-case chat|coding|long] [--context N] MODEL...\n",stderr);
     return 2;
 }
-static int estimate(const ModelMeta *meta, int threads, int context, ModelMemory *m) {
-    ModelOptions o={0};
-    o.gpu_device=-1; o.ctx_len=context; o.batch=64; o.preload=1; o.kv_type=KV_Q8;
-    return !model_memory_estimate(meta,&o,threads,0,1,0,0,m) && !m->unknown && m->host_peak;
-}
 static void price(Candidate *c,int threads,int requested,int known,uint64_t budget) {
     ModelMeta *meta=NULL;
     if (model_meta_open_local(c->path,&meta,c->reason,sizeof c->reason)!=MODEL_META_OK) return;
@@ -41,13 +37,13 @@ static void price(Candidate *c,int threads,int requested,int known,uint64_t budg
     const ModelFileInfo *info=model_meta_info(meta);
     c->is_gguf=gg!=NULL;
     c->cap=gg && gg->context<CONTEXT_LIMIT ? (int)gg->context : CONTEXT_LIMIT;
-    ModelMemory m;
+    OfflineCost m;
     c->reason[0]=0;
     if (!info || info->has_jev || info->family<FAMILY_QWEN4 || info->family>FAMILY_LLAMA)
         strcpy(c->reason,"unsupported text model");
     else if (requested>c->cap)
         strcpy(c->reason,"requested context above GGUF header limit");
-    else if (!estimate(meta,threads,requested,&m))
+    else if (!auto_offline_cost(meta,threads,requested,&m))
         strcpy(c->reason,"unsupported layout or incomplete memory estimate");
     else {
         c->priced=1; c->peak=m.host_peak; c->kv=m.kv; c->format=m.kv_format;
@@ -57,7 +53,7 @@ static void price(Candidate *c,int threads,int requested,int known,uint64_t budg
         int lo=0,hi=c->cap;
         while (lo<hi) {
             int mid=lo+(hi-lo+1)/2;
-            if (estimate(meta,threads,mid,&m) && m.host_peak<=budget) lo=mid;
+            if (auto_offline_cost(meta,threads,mid,&m) && m.host_peak<=budget) lo=mid;
             else hi=mid-1;
         }
         c->max_context=lo;
@@ -115,22 +111,16 @@ int advisor_cli(int argc,char **argv) {
         text_models[i].path=models[i].path;
     }
     if (!ctx) ctx=longest?65536:code?16384:4096;
-    SysMemorySnapshot ram={0};
-    sys_memory_snapshot(&ram);
-    int threads=cpu_count();
-    if (threads<1) threads=1;
-    if (threads>256) threads=256;
-    int known=!!(ram.valid&SYS_MEM_HOST_AVAILABLE);
-    uint64_t avail=ram.host_available_bytes;
-    if ((ram.valid&SYS_MEM_HOST_TOTAL) && avail>ram.host_total_bytes) avail=ram.host_total_bytes;
-    uint64_t budget=avail/4*3;
+    const OfflineHost host=auto_offline_host();
+    int threads=host.threads,known=host.available_known;
+    uint64_t avail=host.available,budget=host.budget;
     char brand[192]={0};
     cpu_brand(brand,sizeof brand);
     printf("CPU: %s | %s | %d suggested workers, %d logical threads\n",
            *brand?brand:"unknown",cpu_isa_name(),threads,cpu_threads());
-    const char *err=kernels_cpu_check();
+    const char *err=host.cpu_error;
     if (err) fprintf(stderr,"CPU backend unavailable: %s\n",err);
-    if (ram.valid&SYS_MEM_HOST_TOTAL) printf("Total RAM %.2f GiB\n",gib(ram.host_total_bytes));
+    if (host.total_known) printf("Total RAM %.2f GiB\n",gib(host.total));
     if (known) printf("Available RAM %.2f GiB, planning budget %.2f GiB (75%%)\n",gib(avail),gib(budget));
     else puts("Host availability unknown. No fit recommendation.");
     puts("CPU-only, no GPU discovery. Use --list-gpus separately for device information.");

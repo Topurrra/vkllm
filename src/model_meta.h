@@ -2,7 +2,8 @@
    validator: names/layouts needed by a particular architecture, tokenizer
    contents and weight values are the responsibilities of its loader. */
 #pragma once
-#include "model.h"
+#include "formats/public/vklm_format.h"
+#include "formats/public/gguf_tokenizer.h"
 #include "platform.h"
 
 typedef struct ModelMeta ModelMeta;

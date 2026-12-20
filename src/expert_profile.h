@@ -1,7 +1,8 @@
 #ifndef VKLLM_EXPERT_PROFILE_H
 #define VKLLM_EXPERT_PROFILE_H
 
-#include "model.h"
+#include "core/public/profile_phase.h"
+#include <stdint.h>
 
 typedef struct ExpertProfile ExpertProfile;
 /* Return -1 when residency is unknown, 0 when absent, 1 when resident. */

@@ -1,6 +1,7 @@
 /* Required repeated-layer graphs. A binding owns the depth mixing semantics,
    never the underlying decoder, KV addressing, token history or sampler. */
 #include "loopres.h"
+#include "operations/public/vector_math.h"
 #include "model_hash.h"
 #include "package_identity.h"
 #include "tensor_projection.h"
@@ -129,8 +130,8 @@ static int projection_cancel(void *ctx) {
 }
 
 static int linear(const float *w,const float *x,float *y,int rows,int in,int out) {
-    V5Tensor weight={.ndim=2,.shape={out,in},.n=(size_t)out*in,.data=w};
-    Projection p={&weight,x,y,rows,in,out};
+    Projection p;
+    if (projection_bind_f32(&p,w,x,y,rows,in,out)!=PROJECTION_OK) return -1;
     if (projection_cpu_cancel(&p,projection_cancel,NULL)!=PROJECTION_OK) return -1;
     return projection_f32_result(y,rows,out,NULL)==PROJECTION_OK ? 0 : -1;
 }

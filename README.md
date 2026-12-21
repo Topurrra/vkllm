@@ -110,12 +110,12 @@ Coming from qwen4pc? Old `.q4pc` files, `qwen4pc.ini` and `QWEN4PC_*` still work
 ## Quick start (Linux, macOS)
 
 ```
-make            # CPU + Vulkan (x86-64 AVX2 or ARM64 NEON)
-make GPU=0      # CPU only (macOS: CPU only, untested)
+make                 # Linux CPU + Vulkan
+make CC=clang GPU=0  # macOS Apple Silicon CPU build
 ./vkllm -m qwen3.5-4b.vklm
 ```
 
-Needs gcc and `libdl`. Model conversion is the same as on Windows. More: [docs/FULL_GUIDE.md](docs/FULL_GUIDE.md#linux-and-macos).
+On macOS install the Xcode Command Line Tools. The Apple Silicon CPU build compiles locally. Runtime parity is pending and Metal is unavailable. Linux needs GCC and `libdl`. More: [docs/FULL_GUIDE.md](docs/FULL_GUIDE.md#linux-and-macos).
 
 ## Benchmarks
 

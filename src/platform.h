@@ -149,8 +149,17 @@ char **utf8_argv(int argc, char **argv);
 #include <stdio.h>
 /* fopen with a UTF-8 path (Windows needs the wide-character version). */
 FILE *fopen_utf8(const char *path, const char *mode);
+#ifdef __APPLE__
+/* Canonical path of the running Mach-O image. Caller frees it. NULL on failure. */
+char *platform_executable_path(void);
+#endif
 /* Folder that contains the running program, with a trailing separator. */
 void  exe_dir(char *buf, int cap);
+
+#ifndef _WIN32
+/* Consumes fd. Returns an owned close-on-exec descriptor above stderr or -1. */
+int platform_private_fd(int fd);
+#endif
 
 /* Child processes (tool programs). argv[0] is looked up on PATH. The child's input and output
    are pipes; its error output goes to the output pipe (merge_err), to the file err_path

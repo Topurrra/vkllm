@@ -22,6 +22,7 @@
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #include <mach/mach.h>
+#include <mach-o/dyld.h>
 #endif
 #endif
 
@@ -1189,7 +1190,13 @@ static void pool_start(int n, int calibration) {
         CloseHandle(t);
     }
 #else
-    pthread_mutex_init(&P.mu, NULL); pthread_cond_init(&P.cv, NULL);
+    /* A single caller can still run all tasks without worker synchronization. */
+    if (pthread_mutex_init(&P.mu, NULL)) { P.n = 1; return; }
+    if (pthread_cond_init(&P.cv, NULL)) {
+        pthread_mutex_destroy(&P.mu);
+        P.n = 1;
+        return;
+    }
     for (int i = 1; i < n; i++) { pthread_t th; if (pthread_create(&th, NULL, worker, (void *)(intptr_t)i)) { P.n=i; break; } pthread_detach(th); }
 #endif
 }
@@ -1460,7 +1467,20 @@ int atomic_create_utf8(const char *path, const void *bytes, size_t len) {
     return atomic_publish_utf8(path, bytes, len, 0, NULL, NULL);
 }
 
+#ifdef __APPLE__
+char *platform_executable_path(void) {
+    uint32_t size = 0;
+    (void)_NSGetExecutablePath(NULL, &size);
+    char *raw = size ? malloc(size) : NULL;
+    if (!raw) return NULL;
+    char *path = _NSGetExecutablePath(raw, &size) == 0 ? realpath(raw, NULL) : NULL;
+    free(raw);
+    return path;
+}
+#endif
+
 void exe_dir(char *buf, int cap) {
+    if (!buf || cap <= 0) return;
     buf[0] = 0;
 #ifdef _WIN32
     wchar_t w[1024];
@@ -1469,6 +1489,16 @@ void exe_dir(char *buf, int cap) {
     while (n > 0 && w[n - 1] != L'\\' && w[n - 1] != L'/') n--;
     w[n] = 0;
     WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, cap, NULL, NULL);
+#elif defined(__APPLE__)
+    char *path = platform_executable_path();
+    if (!path) return;
+    const char *slash = strrchr(path, '/');
+    size_t len = slash ? (size_t)(slash - path) + 1 : 0;
+    if (len && len < (size_t)cap) {
+        memcpy(buf, path, len);
+        buf[len] = 0;
+    }
+    free(path);
 #else
     ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
     if (n <= 0) { buf[0] = 0; return; }
@@ -1662,6 +1692,16 @@ void proc_free(Proc *p) {
 #include <poll.h>
 #include <sys/wait.h>
 #include <time.h>
+int platform_private_fd(int fd) {
+    if (fd < 0) return -1;
+    if (fd > STDERR_FILENO && fcntl(fd, F_SETFD, FD_CLOEXEC) == 0) return fd;
+    int high = fd <= STDERR_FILENO ? fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1) : -1;
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return high;
+}
+
 struct Proc { pid_t pid; int in_w, out_r, exited, code; };
 static Proc *g_procs[64]; static int g_nprocs;
 static void procs_atexit(void) { for (int i = 0; i < g_nprocs; i++) if (g_procs[i] && !g_procs[i]->exited) kill(g_procs[i]->pid, SIGTERM); }
@@ -1674,43 +1714,80 @@ Proc *proc_start(const char *const *argv, const char *const *env, const char *cw
     if (!argv || !argv[0] || !argv[0][0]) { snprintf(err, errcap, "no command given"); return NULL; }
     static int once;
     if (!once) { once = 1; signal(SIGPIPE, SIG_IGN); atexit(procs_atexit); }
+    Proc *p = calloc(1, sizeof *p);
+    if (!p) { snprintf(err, errcap, "cannot allocate child process"); return NULL; }
     int pin[2], pout[2], perr[2];
-    if (pipe(pin) || pipe(pout) || pipe(perr)) { snprintf(err, errcap, "pipe: %s", strerror(errno)); return NULL; }
-    fcntl(pin[1], F_SETFD, FD_CLOEXEC); fcntl(pout[0], F_SETFD, FD_CLOEXEC);
-    fcntl(perr[0], F_SETFD, FD_CLOEXEC); fcntl(perr[1], F_SETFD, FD_CLOEXEC);
+    int *pipes[] = {pin, pout, perr};
+    int opened = 0;
+    const char *operation = "pipe";
+    for (int i = 0; i < 3; ++i) {
+        if (pipe(pipes[i])) goto launch_failed;
+        ++opened;
+        /* A GUI launch may leave stdin/stdout closed. Keep pipe ends out of
+           the stdio range so dup2 and subsequent closes cannot alias them. */
+        for (int j = 0; j < 2; ++j) {
+            pipes[i][j] = platform_private_fd(pipes[i][j]);
+            if (pipes[i][j] < 0) goto launch_failed;
+        }
+    }
+    operation = "fork";
     pid_t pid = fork();
-    if (pid < 0) { snprintf(err, errcap, "fork: %s", strerror(errno)); return NULL; }
+    if (pid < 0) goto launch_failed;
     if (pid == 0) {
-        dup2(pin[0], 0); dup2(pout[1], 1);
-        if (merge_err) dup2(pout[1], 2);
-        else {
+        if (dup2(pin[0], 0) < 0 || dup2(pout[1], 1) < 0 ||
+            (merge_err && dup2(pout[1], 2) < 0)) goto child_failed;
+        if (!merge_err) {
             int fd = err_path && err_path[0] ? open(err_path, O_WRONLY | O_CREAT | O_APPEND, 0644) : open("/dev/null", O_WRONLY);
-            if (fd >= 0) { dup2(fd, 2); close(fd); }
+            if (fd >= 0 && fd != 2) {
+                if (dup2(fd, 2) < 0) goto child_failed;
+                close(fd);
+            }
         }
         close(pin[0]); close(pout[1]);
         for (int i = 0; env && env[i]; i++) putenv((char *)env[i]);
-        if (cwd && cwd[0] && chdir(cwd)) { int e = errno; if (write(perr[1], &e, sizeof e)) {} _exit(127); }
+        if (cwd && cwd[0] && chdir(cwd)) goto child_failed;
         execvp(argv[0], (char *const *)argv);
-        int e = errno;
-        if (write(perr[1], &e, sizeof e)) {}
+child_failed: {
+            int e = errno;
+            while (write(perr[1], &e, sizeof e) < 0 && errno == EINTR) {}
+        }
         _exit(127);
     }
     close(pin[0]); close(pout[1]); close(perr[1]);
     int e = 0;
     ssize_t r;
     do r = read(perr[0], &e, sizeof e); while (r < 0 && errno == EINTR);
+    if (r < 0) e = errno;
     close(perr[0]);
-    if (r == sizeof e) {
-        waitpid(pid, NULL, 0);
+    if (r != 0) {
+        if (r != sizeof e) {
+            if (r > 0) e = EIO;
+            kill(pid, SIGKILL);
+        }
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        free(p);
         close(pin[1]); close(pout[0]);
         if (e == ENOENT) snprintf(err, errcap, "program '%s' not found (is it installed and on PATH?)", argv[0]);
         else snprintf(err, errcap, "cannot start '%s': %s", argv[0], strerror(e));
         return NULL;
     }
-    Proc *p = (Proc *)calloc(1, sizeof(Proc));
     p->pid = pid; p->in_w = pin[1]; p->out_r = pout[0];
-    if (g_nprocs < 64) g_procs[g_nprocs++] = p;
+    int slot = 0;
+    while (slot < g_nprocs && g_procs[slot]) ++slot;
+    if (slot < 64) {
+        g_procs[slot] = p;
+        if (slot == g_nprocs) ++g_nprocs;
+    }
     return p;
+
+launch_failed:
+    snprintf(err, errcap, "%s: %s", operation, strerror(errno));
+    for (int i = 0; i < opened; ++i) {
+        if (pipes[i][0] >= 0) close(pipes[i][0]);
+        if (pipes[i][1] >= 0) close(pipes[i][1]);
+    }
+    free(p);
+    return NULL;
 }
 int proc_write(Proc *p, const char *buf, size_t n) {
     while (n > 0) {
@@ -1738,6 +1815,7 @@ int proc_wait(Proc *p, int timeout_ms, int *code) {
         int st;
         pid_t r = waitpid(p->pid, &st, WNOHANG);
         if (r == p->pid) { p->exited = 1; p->code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + (WIFSIGNALED(st) ? WTERMSIG(st) : 0); break; }
+        if (r < 0 && errno == EINTR) continue;
         if (r < 0) { p->exited = 1; p->code = -1; break; }
         if ((now_sec() - t0) * 1000 >= timeout_ms) return 0;
         sleep_ms(2);
@@ -1934,8 +2012,6 @@ done:
 #ifdef __linux__
 #include <sys/prctl.h>
 #include <sys/syscall.h>
-#else
-#include <mach-o/dyld.h>
 #endif
 
 static double gpu_clock(void) { return now_sec(); }
@@ -1994,15 +2070,6 @@ static void gpu_release_slot(pid_t pid) {
     else gpu_slot_busy = 0;
     pthread_mutex_unlock(&gpu_reap_mu);
 }
-static int gpu_private_fd(int fd) {
-    if (fd < 0) return -1;
-    if (fd <= STDERR_FILENO) {
-        int hi = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
-        close(fd); return hi;
-    }
-    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) { close(fd); return -1; }
-    return fd;
-}
 static GpuHelperStatus child_transport(GpuHelperMode mode, int device, double end,
                                        GpuHelperReply *o, const TuneInput *t) {
     struct sigaction sa;
@@ -2024,18 +2091,13 @@ static GpuHelperStatus child_transport(GpuHelperMode mode, int device, double en
     pid_t parent = getpid();
     if (pipe2(pipefd, O_CLOEXEC)) goto done;
 #else
-    uint32_t size = 0;
-    (void)_NSGetExecutablePath(NULL, &size);
-    if (!size || !(owned_image = (char *)malloc(size)) || _NSGetExecutablePath(owned_image, &size))
-        goto done;
-    char *resolved = realpath(owned_image, NULL);
-    free(owned_image); owned_image = resolved;
+    owned_image = platform_executable_path();
     if (!owned_image || owned_image[0] != '/') goto done;
     image = owned_image;
     if (pipe(pipefd)) goto done;
 #endif
-    pipefd[0] = gpu_private_fd(pipefd[0]); pipefd[1] = gpu_private_fd(pipefd[1]);
-    nul = gpu_private_fd(open("/dev/null", O_RDWR | O_CLOEXEC));
+    pipefd[0] = platform_private_fd(pipefd[0]); pipefd[1] = platform_private_fd(pipefd[1]);
+    nul = platform_private_fd(open("/dev/null", O_RDWR | O_CLOEXEC));
     if (nul < 0 || pipefd[0] < 0 || pipefd[1] < 0) goto done;
     int fl = fcntl(pipefd[0], F_GETFL);
     if (fl < 0 || fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK) < 0) goto done;
@@ -2049,8 +2111,8 @@ static GpuHelperStatus child_transport(GpuHelperMode mode, int device, double en
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, input) ||
             setsockopt(input[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one)) goto done;
 #endif
-        input[0] = gpu_private_fd(input[0]);
-        input[1] = gpu_private_fd(input[1]);
+        input[0] = platform_private_fd(input[0]);
+        input[1] = platform_private_fd(input[1]);
         if (input[0] < 0 || input[1] < 0) goto done;
         fl = fcntl(input[0], F_GETFL);
         if (fl < 0 || fcntl(input[0], F_SETFL, fl | O_NONBLOCK) < 0) goto done;
@@ -2333,7 +2395,11 @@ uint64_t history_build_stamp(void) {
     if(stat("/proc/self/exe",&s))return 0;
     return (uint64_t)s.st_size ^ ((uint64_t)s.st_mtim.tv_sec<<32) ^ (uint64_t)s.st_mtim.tv_nsec;
 #elif defined(__APPLE__)
-    char path[4096]; uint32_t n=sizeof path;if(_NSGetExecutablePath(path,&n)||stat(path,&s))return 0;
+    char *path = platform_executable_path();
+    if (!path) return 0;
+    int rc = stat(path, &s);
+    free(path);
+    if (rc) return 0;
     return (uint64_t)s.st_size ^ ((uint64_t)s.st_mtimespec.tv_sec<<32) ^ (uint64_t)s.st_mtimespec.tv_nsec;
 #else
     return 0;

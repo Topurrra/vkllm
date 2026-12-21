@@ -315,8 +315,6 @@ static void child_destroy(MediaChild *child) {
 #ifdef __linux__
 #include <sys/prctl.h>
 #include <sys/syscall.h>
-#elif defined(__APPLE__)
-#include <mach-o/dyld.h>
 #endif
 
 typedef struct {
@@ -330,12 +328,7 @@ static char *media_executable(void) {
 #ifdef __linux__
     return strdup("/proc/self/exe"); /* resolves to the calling process after fork */
 #elif defined(__APPLE__)
-    uint32_t capacity = 0;
-    _NSGetExecutablePath(NULL, &capacity);
-    char *path = capacity ? malloc(capacity) : NULL;
-    char *result = path && !_NSGetExecutablePath(path, &capacity) ? realpath(path, NULL) : NULL;
-    free(path);
-    return result;
+    return platform_executable_path();
 #else
     return NULL;
 #endif
@@ -368,14 +361,6 @@ static char **media_environment(void) {
     for (size_t i = 0; i < count; ++i)
         if (strncmp(environ[i], token, sizeof token - 1)) env[kept++] = environ[i];
     return env;
-}
-
-static int media_private_fd(int fd) {
-    if (fd < 0) return -1;
-    if (fd > STDERR_FILENO && !fcntl(fd, F_SETFD, FD_CLOEXEC)) return fd;
-    int safe = fd <= STDERR_FILENO ? fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1) : -1;
-    close(fd);
-    return safe;
 }
 
 static int media_nonblocking(int fd) {
@@ -424,7 +409,7 @@ static int child_start(MediaChild *child, const char *const argv[], int protocol
     pid_t pid = -1;
     long maxfd = sysconf(_SC_OPEN_MAX);
     if (!env || maxfd <= 3 || maxfd > INT_MAX) goto done;
-    nullfd = media_private_fd(open("/dev/null", O_RDWR | O_CLOEXEC));
+    nullfd = platform_private_fd(open("/dev/null", O_RDWR | O_CLOEXEC));
     if (nullfd < 0) goto done;
     log = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
     if (protocol) {
@@ -437,8 +422,8 @@ static int child_start(MediaChild *child, const char *const argv[], int protocol
         if (setsockopt(in[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one)) goto done;
 #endif
         for (int i = 0; i < 2; ++i) {
-            in[i] = media_private_fd(in[i]);
-            out[i] = media_private_fd(out[i]);
+            in[i] = platform_private_fd(in[i]);
+            out[i] = platform_private_fd(out[i]);
             if (in[i] < 0 || out[i] < 0) goto done;
         }
         if (media_nonblocking(in[0]) || media_nonblocking(out[0])) goto done;

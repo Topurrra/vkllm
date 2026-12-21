@@ -2007,8 +2007,14 @@ make GPU=0      # CPU only
 
 Needs gcc and `libdl`; `python3 tools/build_shaders.py` (glslangValidator) only after editing `src/shaders`. Model conversion is the same as on Windows.
 
-**macOS (CPU only, untested):** `make GPU=0` (the Makefile also does this by itself on macOS) should build the CPU version for Apple Silicon (NEON) or Intel (AVX2).
-There is no Metal backend, and it has not been built or run on a Mac.
+**macOS on Apple Silicon (M1 and later)**
+
+Install the Xcode Command Line Tools and run `make CC=clang GPU=0` at the repository root. Darwin defaults to the CPU backend. The ARM64 production build compiled locally with NEON and dot product enabled. Model execution and Windows workflow parity still need owner validation. Metal acceleration is unavailable. Intel Macs are outside this validation scope.
+
+- Use `--config FILE` to choose settings explicitly. Otherwise the current directory takes precedence over the executable directory for each filename. The search considers `vkllm.ini` before legacy `qwen4pc.ini`. On macOS a symlink points discovery to the real executable directory.
+- For library discovery, explicit `--models-dir` or configured `models_dir` takes precedence over `VKLLM_MODELS_DIR`, then `vkllm-models.ini` beside the executable. A relative library entry in that file resolves from its directory.
+- From another working directory, invoke the binary by absolute path with `--show-config` and `--list-models` separately. Check the effective settings and model list against your installation. These commands do not establish inference quality.
+- Phase 1 still needs owner evidence for CPU output with one and multiple threads, memory mapping and atomic file replacement, tool and media worker startup and cancellation, and local server streaming, disconnect and recovery. Compare the same package, prompt and settings with the Windows CPU reference. Record the revision, chip, macOS version and any errors.
 
 The GPU code was written and tested on an NVIDIA RTX 4060; other Vulkan 1.2 GPUs (AMD, Intel, Adreno) should work but are less tested. If the GPU output looks wrong, use `gpu_layers = 0`.
 

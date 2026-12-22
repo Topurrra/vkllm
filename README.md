@@ -115,7 +115,7 @@ make CC=clang GPU=0  # macOS Apple Silicon CPU build
 ./vkllm -m qwen3.5-4b.vklm
 ```
 
-On macOS install the Xcode Command Line Tools. The Apple Silicon CPU build compiles locally. Runtime parity is pending and Metal is unavailable. Linux needs GCC and `libdl`. More: [docs/FULL_GUIDE.md](docs/FULL_GUIDE.md#linux-and-macos).
+On macOS install the Xcode Command Line Tools. The [Apple Silicon guide](docs/MACOS_WORKFLOWS.md) covers the CPU build, opt-in partial Metal offload and optional Vulkan portability build. Runtime parity is pending. Linux needs GCC and `libdl`. More: [docs/FULL_GUIDE.md](docs/FULL_GUIDE.md#linux-and-macos).
 
 ## Benchmarks
 

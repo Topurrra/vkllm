@@ -84,6 +84,10 @@ int moe_trace_end(Model *m);
 int model_hc_precision(Model *m,int full);
 
 struct Model {
+#ifdef VKLLM_METAL
+    struct AppleCompute *apple;
+    int apple_head_only;
+#endif
     int c[C_COUNT];
     struct MoeTrace *moe_trace;
     int moe_stages, moe_hc;

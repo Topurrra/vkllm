@@ -1,7 +1,9 @@
-# Linux / MinGW build (on Windows with Visual Studio, use build.bat instead)
+# Linux / macOS / MinGW build (on Windows with Visual Studio, use build.bat instead)
 #   make            CPU + Vulkan GPU support (the Vulkan driver is loaded at run time;
 #                   without one the program simply runs on the CPU)
 #   make GPU=0      CPU only
+#   make GPU=metal  Apple Silicon partial Metal backend (vkllm-metal)
+#   make GPU=1      optional macOS Vulkan portability build (vkllm-vulkan)
 #   make shaders    rebuild src/gpu_shaders.h after editing src/shaders (needs glslangValidator)
 ifeq ($(OS)-$(origin CC),Windows_NT-default)
   CC = gcc
@@ -25,7 +27,8 @@ endif
 CFLAGS ?= -O3 $(CPUFLAGS) -std=c11 -Wall -Wno-unused-function
 CFLAGS += -Isrc -Isrc/third_party
 ifneq ($(OS),Windows_NT)
-ifeq ($(shell uname -s),Darwin)
+HOST_OS := $(shell uname -s)
+ifeq ($(HOST_OS),Darwin)
   # Retain Darwin's nanosecond stat members in POSIX-enabled translation units.
   CFLAGS += -D_DARWIN_C_SOURCE
   GPU = 0
@@ -49,6 +52,24 @@ else
   LIBS = -lm -lpthread -ldl
 endif
 
+# Optional Apple Silicon operation backend. Keep the CPU and Vulkan builds
+# independent of Objective-C++ and give each Darwin variant its own binary.
+ifeq ($(HOST_OS),Darwin)
+  ifeq ($(GPU),metal)
+    ifeq (,$(filter aarch64% arm64%,$(ARCH)))
+      $(error GPU=metal requires an Apple Silicon target)
+    endif
+    EXE = vkllm-metal
+    METAL_FLAGS = -DVKLLM_METAL
+    METAL_OBJ = $(EXE).metal.o
+    LIBS += -framework Foundation -framework Metal -lc++
+  else ifeq ($(GPU),1)
+    EXE = vkllm-vulkan
+  endif
+else ifeq ($(GPU),metal)
+  $(error GPU=metal requires macOS)
+endif
+
 # Optional source-only allocator experiment. Keep the normal binary separate.
 ifneq ($(strip $(VKLLM_MIMALLOC_DIR)),)
   EXE := $(basename $(EXE))-mi$(suffix $(EXE))
@@ -60,13 +81,19 @@ ifneq ($(strip $(VKLLM_MIMALLOC_DIR)),)
   .PHONY: $(EXE)
 endif
 
-$(EXE): $(SRC) src/*.h src/*.inc $(wildcard src/*/*.h src/*/public/*.h src/backends/*/public/*.h)
-	$(CC) $(CFLAGS) $(MI_FLAGS) $(LDFLAGS) -o $@ $(SRC) $(MI_SRC) $(LIBS)
+ifneq ($(METAL_OBJ),)
+$(METAL_OBJ): src/backends/metal.mm src/backends/metal_decode.inc src/backends/metal_v6.inc src/backends/metal_v7.inc src/backends/metal_delta7.inc src/backends/metal_v8.inc src/backends/metal_prefill8.inc src/backends/metal_v9.inc src/backends/metal_v10.inc src/backends/metal_v11.inc src/backends/metal_v12.inc src/backends/metal_v13.inc src/backends/metal_v14.inc src/backends/metal_v16.inc src/operations/public/attention_exp.h src/operations/public/q8_projection.h src/operations/public/delta_decode.h src/operations/public/layer_graph.h src/backends/public/apple_compute.h src/core/public/weight_layout.h src/operations/public/quant_math.h
+	$(CXX) -std=c++17 -O3 -Wall -fobjc-arc -Isrc -c $< -o $@
+.DEFAULT_GOAL := $(EXE)
+endif
+
+$(EXE): $(METAL_OBJ) $(SRC) src/*.h src/*.inc $(wildcard src/*/*.h src/*/public/*.h src/backends/*/public/*.h)
+	$(CC) $(CFLAGS) $(METAL_FLAGS) $(MI_FLAGS) $(LDFLAGS) -o $@ $(SRC) $(MI_SRC) $(METAL_OBJ) $(LIBS)
 
 shaders:
 	python3 tools/build_shaders.py
 
 clean:
-	rm -f vkllm vkllm.exe vkllm-mi vkllm-mi.exe
+	rm -f vkllm-metal vkllm-metal.metal.o vkllm-vulkan vkllm vkllm.exe vkllm-mi vkllm-mi.exe
 
 .PHONY: shaders clean

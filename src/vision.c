@@ -177,7 +177,7 @@ int vision_encode_patches(Vision *v, const float *patches, int gh, int gw, float
     float *vt = (float *)malloc(sizeof(float) * (size_t)N * D);
 
     /* patch embedding + interpolated learned positions */
-    model_matmul(&v->patch_w, patches, N, x);
+    model_tensor_project(v->m, &v->patch_w, patches, N, x);
     add_bias(x, v->patch_b, N, D);
     int bw = gw / M, side = v->side;
     int *ph = (int *)malloc(sizeof(int) * N), *pw = (int *)malloc(sizeof(int) * N);
@@ -210,7 +210,7 @@ int vision_encode_patches(Vision *v, const float *patches, int gh, int gw, float
     for (int l = 0; l < v->depth; l++) {
         const VBlock *b = &v->blk[l];
         for (int t = 0; t < N; t++) layernorm(h + (size_t)t * D, x + (size_t)t * D, b->n1w, b->n1b, D);
-        model_matmul(&b->qkv, h, N, big);
+        model_tensor_project(v->m, &b->qkv, h, N, big);
         add_bias(big, b->qkv_b, N, 3 * D);
         for (int t = 0; t < N; t++)   /* rotate q and k of every head */
             for (int part = 0; part < 2; part++)
@@ -226,15 +226,15 @@ int vision_encode_patches(Vision *v, const float *patches, int gh, int gw, float
         AttCtx ac = {big, vt, att, N, D, hd, v->heads};
         pool_run(transpose_task, &ac, v->heads);
         pool_run(att_task, &ac, v->heads * ((N + QBLK - 1) / QBLK));
-        model_matmul(&b->proj, att, N, h);
+        model_tensor_project(v->m, &b->proj, att, N, h);
         add_bias(h, b->proj_b, N, D);
         for (size_t i = 0; i < (size_t)N * D; i++) x[i] += h[i];
         for (int t = 0; t < N; t++) layernorm(h + (size_t)t * D, x + (size_t)t * D, b->n2w, b->n2b, D);
-        model_matmul(&b->fc1, h, N, big);
+        model_tensor_project(v->m, &b->fc1, h, N, big);
         add_bias(big, b->fc1_b, N, v->inter);
         ActCtx gc = {big, N, v->inter, 0};
         pool_run(act_task, &gc, N);
-        model_matmul(&b->fc2, big, N, h);
+        model_tensor_project(v->m, &b->fc2, big, N, h);
         add_bias(h, b->fc2_b, N, D);
         for (size_t i = 0; i < (size_t)N * D; i++) x[i] += h[i];
     }
@@ -243,12 +243,12 @@ int vision_encode_patches(Vision *v, const float *patches, int gh, int gw, float
     int G = N / (M * M), GD = D * M * M;
     for (int t = 0; t < N; t++) layernorm(h + (size_t)t * D, x + (size_t)t * D, v->mn_w, v->mn_b, D);
     float *g1 = (float *)malloc(sizeof(float) * (size_t)G * GD);
-    model_matmul(&v->mfc1, h, G, g1);   /* h viewed as G rows of GD */
+    model_tensor_project(v->m, &v->mfc1, h, G, g1);   /* h viewed as G rows of GD */
     add_bias(g1, v->mfc1_b, G, GD);
     ActCtx gc = {g1, G, GD, 1};
     pool_run(act_task, &gc, G);
     float *o = (float *)malloc(sizeof(float) * (size_t)G * v->out);
-    model_matmul(&v->mfc2, g1, G, o);
+    model_tensor_project(v->m, &v->mfc2, g1, G, o);
     add_bias(o, v->mfc2_b, G, v->out);
     free(g1); free(x); free(h); free(big); free(att); free(vt); free(ph); free(pw); free(cs);
     *emb = o;

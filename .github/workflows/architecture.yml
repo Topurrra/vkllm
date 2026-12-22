@@ -39,3 +39,17 @@ jobs:
           persist-credentials: false
       - name: Compile and link without running inference
         run: make -B -j2 CC=gcc GPU=${{ matrix.gpu }}
+
+  apple-silicon:
+    name: Apple Silicon production builds
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Link all three macOS variants without launching them
+        run: |
+          make -B CC=clang GPU=0
+          make -B CC=clang CXX=clang++ GPU=metal
+          make -B CC=clang GPU=1

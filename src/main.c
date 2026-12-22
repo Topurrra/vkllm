@@ -62,6 +62,7 @@ typedef struct {
     char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16], kv_ssd[1024];
     int threads, context, batch, max_tokens, top_k, preload, repack, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache, latency_history, sustained_policy, grammar_head, shared_prefix_pages, server_queue;
+    int metal_compute, metal_q8, metal_head;
     int quest_pages, quest_recent;  /* raw CLI only, zero off */
     int auto_df_pilot;  /* one CLI request, never an INI key or learned preference */
     int auto_draft;     /* CLI workload hint, resolved once before loading */
@@ -153,6 +154,11 @@ static const Opt OPTS[] = {
     {"profile", S_BOOL(profile), "after each answer, show where the time went"},
     {"latency_history", S_BOOL(latency_history), "opt in to private matched aggregate latency observations (default off)"},
     {"sustained_policy", S_BOOL(sustained_policy), "opt in to process-local matched CPU idle-spin trials for balanced/battery (default off; never persisted as performance history)"},
+#ifdef VKLLM_METAL
+    {"metal_head", S_BOOL(metal_head), "only the full Q8 output projection on Metal"},
+    {"metal_q8", S_BOOL(metal_q8), "mapped Q8 projections only, CPU for other operations"},
+    {"metal", S_BOOL(metal_compute), "opt in to Apple Silicon partial text offload"},
+#endif
 };
 #define N_OPTS (int)(sizeof OPTS / sizeof OPTS[0])
 
@@ -405,6 +411,11 @@ static void usage(void) {
         "  --observe-json diagnose whether visible CLI output is one JSON value (no enforcement)\n"
         "  --no-mtp        turn off the fast-writing draft layer (same as --mtp off)\n"
         "  --gpu N         run N layers on the GPU (-1 = as many as fit, the default; 0 = CPU only; setting: gpu_layers)\n"
+#ifdef VKLLM_METAL
+        "  --metal-head  only the Q8 output projection, CPU decoder layers\n"
+        "  --metal-q8  mapped Q8 projections only, CPU attention and activations\n"
+        "  --metal  Apple Silicon partial offload for native text (manual mode)\n"
+#endif
         "  --list-gpus     show the GPUs the program can use\n"
         "  --gpu-info      show the GPUs with vendor, driver and subgroup size (the --list-gpus list)\n"
         "  --gpu-check     compare GPU results with the CPU\n"
@@ -1704,6 +1715,9 @@ static void explain_memory_loaded(const AutoCosts *c,const Model *m) {
 }
 static void pressure_report(Model *model,const char *boundary,uint64_t reclaimable,uint64_t reclaimed) {
     int state=pressure_sample();
+#ifdef VKLLM_METAL
+    if (state==SYS_PRESSURE_LOW) model_release_apple_workspace(model);
+#endif
     const SysMemorySnapshot *s=&observed_pressure.observation;
     ModelRuntimeMemory main_mem,draft_mem;
     model_runtime_memory(model,&main_mem);
@@ -2196,7 +2210,7 @@ static void sustain_finish(SustainTurn *t, const Model *m, int useful, int commi
 
 /* Diagnostic only. The native path may return only one device ID. Scores
    mode requests the full row instead, keeping the selected projection backend. */
-static void trace_greedy_row(int step, int id, const float *scores, int vocab,
+static void trace_greedy_row(int step, int id, int reference, const float *scores, int vocab,
                              const uint8_t *seen, float penalty) {
     fprintf(stderr,"GREEDY_TRACE step=%d id=%d",step,id);
     if (scores) {
@@ -2206,6 +2220,10 @@ static void trace_greedy_row(int step, int id, const float *scores, int vocab,
             if (!isfinite(x.p)) continue;
             if (cand_better(x,best)) { second=best; best=x; }
             else if (cand_better(x,second)) second=x;
+        }
+        if (reference>=0) {
+            float target=scores[reference]-(seen[reference]?penalty:0.0f);
+            fprintf(stderr," reference=%d target=%.9g loss=%.9g",reference,target,(double)best.p-target);
         }
         if (second.id>=0)
             fprintf(stderr," best=%d score=%.9g seen=%d second=%d score2=%.9g seen2=%d gap=%.9g",
@@ -2405,6 +2423,10 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         !use_df && !use_ss && !use_mtp && !use_lm && !indexed && !qv &&
         !s->fast_scores && s->temperature==0 ? getenv("VKLLM_GREEDY_TRACE") : NULL;
     int trace_scores = trace && !strcmp(trace,"scores");
+    // Diagnostic CLI only. Compare the unforced winner on each supplied
+    // reference prefix, then advance KV and the penalty set with that ID.
+    const char *reference_ids=trace_scores ? getenv("VKLLM_GREEDY_PREFIX") : NULL;
+    if (reference_ids && !*reference_ids) reference_ids=NULL;
     int trace_ids = trace_scores || (trace && !strcmp(trace,"ids"));
     int queued[16], next_id=0, pending_ids=0;
     int chain=session_features(m).chain_limit && !g_hook && !cs && (!thinking || session_features(m).thinking_chain) && !im->n && !prompt->has_mm &&
@@ -2413,7 +2435,24 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         s->gpu_sample && s->gpu_replay && !s->gpu_prefill_only ? session_features(m).chain_limit : 0;
     while (n_gen < s->max_tokens) {
         if (gen_stopped()) goto cancelled;
-        if (trace_ids) trace_greedy_row(n_gen,tok_id,trace_scores ? logits : NULL,V,seen,(float)s->presence_penalty);
+        if (trace_ids) {
+            int ref=-1;
+            if (reference_ids) {
+                char *end=NULL;
+                long value=strtol(reference_ids,&end,10);
+                if (*reference_ids<'0' || *reference_ids>'9' || value<0 || value>=V ||
+                    (*end && *end!=',') || (*end==',' && !end[1]) ||
+                    is_stop((int)value) || value==SP.think || value==SP.think_end ||
+                    !isfinite(logits[value])) {
+                    fprintf(stderr,"Invalid fixed prefix at step %d\n",n_gen);
+                    goto score_failed;
+                }
+                ref=(int)value;
+                reference_ids=*end?end+1:NULL;
+            }
+            trace_greedy_row(n_gen,tok_id,ref,trace_scores ? logits : NULL,V,seen,(float)s->presence_penalty);
+            if (ref>=0) tok_id=ref;
+        }
         if (is_stop(tok_id)) { stop = tok_id; g_gt.end = CHAT_END_EOS; break; }
         cost_begin(&cost, m, thinking, s->max_tokens - n_gen, n_gen);
         if (indexed && idx_failed) { cost.depth=0; cost.viable=0; }
@@ -2679,6 +2718,12 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         }
         if ((!use_mtp && !use_df && !use_lm && !indexed) || (cost.on && (!cost.depth || !nd))) {
             int pick = !trace_scores && pick_setup(m, s, cs);
+#ifdef VKLLM_METAL
+            if (!pick && !trace_scores && !qv && !use_mtp && !use_df && !use_lm && !indexed &&
+                !use_ss && !s->fast_scores && s->gpu_sample && s->temperature<=0 &&
+                !(cs && (cs->filter || cs->no_calls || cs->in_call)))
+                pick=model_apple_greedy(m,(float)s->presence_penalty);
+#endif
             if (chain && pick && (!td || session_features(m).thinking_chain)) {
                 int count=s->max_tokens-n_gen;
                 if (count>chain) count=chain;
@@ -5003,7 +5048,11 @@ static int srv_chat_observe(void *user, const ChatRequest *rq, const ChatSink *s
     if (S->base.memory_pressure) {
         model_runtime_begin(S->m);
         pressure_parked(S);
-        if (pressure_sample() == SYS_PRESSURE_LOW && pressure_ckpt_optional(S) && S->ckpt) {
+        int low = pressure_sample() == SYS_PRESSURE_LOW;
+#ifdef VKLLM_METAL
+        if (low) model_release_apple_workspace(S->m);
+#endif
+        if (low && pressure_ckpt_optional(S) && S->ckpt) {
             /* No request can currently borrow ckpt: the engine serializes this
                boundary. Live model and parked conversations are not reclaimed. */
             reclaimed=srv_drop_root(S);
@@ -7250,6 +7299,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--decide")) decide_file = NEXT;
         else if (!strcmp(a, "--decide-max-state")) decide_max_state = atoi(NEXT);
         else if (!strcmp(a, "--decide-debug")) decide_debug = 1;
+#ifndef VKLLM_METAL
+        else if (!strcmp(a, "--metal")) {
+            fputs("--metal requires make GPU=metal on Apple Silicon\n",stderr);
+            return 1;
+        }
+#endif
         else if (!strcmp(a, "--list-gpus")) list_gpus = 1;
         else if (!strcmp(a, "--gpu-info")) list_gpus = 1;
         else if (!strcmp(a, "--gpu-check")) gpu_check = 1;
@@ -7615,6 +7670,26 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (auto_dry) auto_write = 0; /* dry always wins, regardless of flag order */
+    const int metal_compute=s.metal_compute || s.metal_q8 || s.metal_head;
+    if (s.metal_compute+s.metal_q8+s.metal_head>1) {
+        fputs("Choose one of --metal, --metal-q8 or --metal-head.\n",stderr);
+        return 1;
+    }
+#ifdef VKLLM_METAL
+    if (metal_compute && !list_gpus) {
+        if (text_family || auto_flag || auto_write || auto_dry || calibrate || optimize || tune ||
+            use_tuning || pull_spec || list_gpus || gpu_check || bench_ram || forecast.enabled ||
+            s.gpu_layers!=-1 || s.gpu_device!=-1 || s.gpu_prefill_only || s.gpu_head!=-1 || s.gpu_experts!=-1 ||
+            s.draft_gpu_layers>0 || s.sustained_policy || s.auto_draft || s.auto_df_pilot || s.quest_pages || loopres || hidden_dump || imat_out || dense_imat_out || tokenize_file ||
+            list_columns || tools_dump || prompt_dump || s.shared_prefix_pages) {
+            fputs("Metal operations require manual text mode without GPU pins, Auto, diagnostics or shared prefix pages.\n",stderr);
+            return 1;
+        }
+        s.gpu_layers=0;
+        s.gpu_head=0;
+        s.draft_gpu_layers=0;
+    }
+#endif
     if (text_family) {
         if (pull_only || pull_dry || pull_dir || n_images || decide_file || imat_out || imat_file ||
             dense_imat_out || hidden_dump || logits_test || prompt_dump || tools_dump || tokenize_file ||
@@ -7634,6 +7709,9 @@ int main(int argc, char **argv) {
         fputs("--list-gpus is a separate live discovery command; cannot combine with a dry run\n", stderr);
         return 1;
     }
+#ifdef VKLLM_METAL
+    if (list_gpus) { model_list_apple_device(); return 0; }
+#endif
     const int preview_only = auto_dry || pull_dry;
     const int managed = list_gpus || pull_spec || auto_flag || auto_write || calibrate;
     if (!list_gpus && managed && gpu_check) { fprintf(stderr, "--gpu-check is a separate manual diagnostic; do not combine with Auto or pull\n"); return 1; }
@@ -7964,7 +8042,7 @@ int main(int argc, char **argv) {
     int regular_load = !preview_only && !gpu_check && !bench_ram && !decide_file && !jev_serve &&
         !tokenize_file && !list_columns && !tools_dump && !prompt_dump && !hidden_dump && !imat_out &&
         !logits_test && !mtp_out && !dflash_out && !prompt_ids && !vis_test[0];
-    int latency_live=s.latency_history && !gguf_plan && !s.quest_pages && !s.memory_pressure && !s.sustained_policy &&
+    int latency_live=!metal_compute && s.latency_history && !gguf_plan && !s.quest_pages && !s.memory_pressure && !s.sustained_policy &&
                      !auto_df_requested && !runtime_weight_pilot_configured() && regular_load;
     int memory_live=s.memory_pressure && regular_load;
     mo.evidence_role=(sys_memory_reporting() || (regular_load && (auto_explain || memory_live))) ? 1 : 0;
@@ -7993,6 +8071,12 @@ int main(int argc, char **argv) {
                 model_gpu_layers(m),pool_size(),session_batch(m),tuning.choice.repack_active,model_kv_type(m),model_gpu_head(m),tuning.choice.cache_slots);
     }
     if (!m) { auto_latency_release(load_book); return 1; }
+#ifdef VKLLM_METAL
+    if (metal_compute && model_enable_apple_compute(m,s.metal_q8,s.metal_head)) {
+        fputs("Metal setup failed or unsupported package. Omit --metal for CPU.\n",stderr);
+        model_free(m); auto_latency_release(load_book); return 1;
+    }
+#endif
     if (hc_precision>=0 && model_hc_precision(m,hc_precision)) {
         fputs("HC precision requires supported multi-stream CPU projections and worker scratch memory\n",stderr);
         model_free(m); return 1;

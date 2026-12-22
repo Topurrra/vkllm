@@ -114,6 +114,9 @@ int    model_gpu_head(const Model *m);          /* 1 if the output head runs on 
 /* For FWD_PICK: keep the K best words (1..PICK_MAX) of each row after subtracting pen from the words marked with model_pick_seen
    (and, with FWD_SPEC, row r also from tokens 1..r of that forward: the guesses before it) and setting the nban words of ban to -inf. */
 void   model_pick_config(Model *m, int K, float pen, const int *ban, int nban);
+#ifdef VKLLM_METAL
+int model_apple_greedy(Model *,float);
+#endif
 void   model_pick_seen(Model *m, int id);       /* id < 0: forget all */
 const Pick *model_picks(const Model *m);        /* the rows of the last forward if it picked on the GPU, else NULL */
 /* FWD_PICK can also draw the word on the GPU: temp > 0 temperature (then top_p, then a draw with u[row] as main.c's
@@ -149,6 +152,11 @@ int    model_dense_imatrix_begin(Model *m, int window, int windows, ModelStopFn 
 int    model_dense_imatrix_feed(Model *m, const int *tokens, ModelStopFn stop, void *user);
 int    model_dense_imatrix_write(Model *m, const char *path, ModelStopFn stop, void *user);
 void   model_dense_imatrix_end(Model *m);
+#ifdef VKLLM_METAL
+int model_enable_apple_compute(Model *m, int q8_only, int head_only);
+void model_release_apple_workspace(Model *m);
+void model_list_apple_device(void);
+#endif
 int    model_gpu_layers(const Model *m);   /* how many layers run on the GPU */
 int    model_gpu_prefill_only(const Model *m);   /* 1 if gpu_prefill_only is active: prefill-sized chunks run on the GPU,
                                                      decode and small verify batches on the CPU */

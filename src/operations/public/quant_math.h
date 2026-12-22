@@ -5,6 +5,7 @@
 #include "operations/public/vector_math.h"
 
 extern const int8_t IQ4NL_VALUES[16];
+extern const int8_t KF4_VALUES[16];
 /* Preserve the standalone kernel ABI. Readers can use weight_row_bytes
    directly without linking a CPU backend. */
 size_t qmat_row_bytes(int type, int cols);

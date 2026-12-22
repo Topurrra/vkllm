@@ -18,7 +18,7 @@
 /* implemented per CPU type */
 /* mode: 0 = Q8, 1 = Q4, 2 = Q2 */
 void kq_dot_quant(const uint8_t *row, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res, int mode);
-/* x86 only: four weight rows row, row + row_bytes... at once. mode: 0 = Q8, 1 = Q4, 5 = IQ4_NL, 6 = KF4;
+/* x86 and ARM64 SDOT decode: four weight rows row, row + row_bytes... at once. mode: 0 = Q8, 1 = Q4, 5 = IQ4_NL, 6 = KF4;
    res[i * nt + t] = dot(weight row i, activation row t). */
 void kq_dot_quant4(const uint8_t *row, size_t row_bytes, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res, int mode);
 /* x86 only: the 4-row version of the Q3 / Q2A row kernel, same shapes as kq_dot_quant4 (mode 3 = Q3, 4 = Q2A). */
@@ -213,10 +213,33 @@ static void k_row(int type, const uint8_t *p, int cols, const float *x, int stri
 #endif
 }
 
+static float q8a64_bf16(const uint8_t *p) {
+    uint32_t bits = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 24);
+    float value;
+    memcpy(&value, &bits, sizeof value);
+    return value;
+}
+
+static void q8a64_row(const uint8_t *row, int cols, const float *x, int stride,
+                      int count, float *result, float *dequantized) {
+    const uint8_t *codes = row + (size_t)(cols / Q8A64_BLOCK) * 4;
+    for (int t = 0; t < count; t++) result[t] = 0;
+    for (int i = 0; i < cols; i += Q8A64_BLOCK, row += 4) {
+        float scale = q8a64_bf16(row), bias = q8a64_bf16(row + 2);
+        for (int j = i; j < i + Q8A64_BLOCK; j++) {
+            float weight = scale * codes[j] + bias;
+            if (dequantized) dequantized[j] = weight;
+            else for (int t = 0; t < count; t++)
+                result[t] += weight * x[(size_t)t * stride + j];
+        }
+    }
+}
+
 void dot_rows(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
               const int8_t *xq, const float *xd, int x_cols, float *res) {
     const uint8_t *row = W->data + (size_t)r * W->row_bytes;
     switch (W->type) {
+    case WT_Q8A64: q8a64_row(row, W->cols, xf, xf_stride, nt, res, NULL); break;
     case WT_GG_Q4_K: case WT_GG_Q6_K:
         k_row(W->type,row,W->cols,xf,xf_stride,nt,res,NULL); break;
 #if defined(__x86_64__) || defined(_M_X64)
@@ -238,11 +261,17 @@ void dot_rows(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
 }
 
 /* Four weight rows r..r+3 at once: out[i * nt + t] = dot(W row r+i, x_t). The x86 fast path
-   covers Q8 / Q4 / IQ4_NL / KF4 and Q3 / Q2A (with kq_dot_asym4); all other types (and ARM64)
+   covers Q8 / Q4 / IQ4_NL / KF4 and Q3 / Q2A (with kq_dot_asym4). Apple SDOT handles Q8 decode. Other paths
    fall back to dot_rows, so the fallback results stay bit-identical to dot_rows. */
 void dot_rows4(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
                const int8_t *xq, const float *xd, int x_cols, float *res) {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD) && !defined(VKLLM_ARM_Q8_REFERENCE)
+    if (nt == 1 && W->type == WT_Q8 && xq && xd) {
+        kq_dot_quant4(W->data+(size_t)r*W->row_bytes,W->row_bytes,W->cols/QBLOCK,
+                      nt,xq,xd,x_cols,res,0);
+        return;
+    }
+#elif defined(__x86_64__) || defined(_M_X64)
     const uint8_t *row = W->data + (size_t)r * W->row_bytes;
     int nb = W->cols / QBLOCK;
     switch (W->type) {
@@ -307,6 +336,7 @@ size_t xq_pos(int n, int i) {
 
 void dequant_row_raw(int type, const uint8_t *row, int cols, float *out) {
     int nb = cols / QBLOCK;
+    if (type == WT_Q8A64) { q8a64_row(row, cols, NULL, 0, 0, NULL, out); return; }
     if (type == WT_F32) { memcpy(out, row, sizeof(float) * cols); return; }
     if (type==WT_GG_Q4_K || type==WT_GG_Q6_K) {
         k_row(type,row,cols,NULL,0,0,NULL,out);

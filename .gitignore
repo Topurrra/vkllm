@@ -6,6 +6,9 @@
 /flashhead-*.avi
 /flashhead-*.mp4
 /vkllm
+/vkllm-metal
+/vkllm-metal.metal.o
+/vkllm-vulkan
 /vkllm.exe
 /vkllm-dev*
 /qwen4pc

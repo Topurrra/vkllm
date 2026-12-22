@@ -74,7 +74,7 @@ Manual CPU text packages (fixed format, no quantization switches, sources retain
   --download google/diffusiongemma-26B-A4B-it diffusion.vklm
 Use --hf-dir PATH for a pinned local snapshot. Lightning requires Hugging Face tokenizers.
 """
-import argparse, concurrent.futures as cf, json, math, os, re, struct, sys, time
+import argparse, concurrent.futures as cf, json, math, os, re, struct, sys, tempfile, time
 import numpy as np
 if __package__:
     from . import loopres
@@ -85,6 +85,7 @@ T_F32, T_Q8, T_Q4, T_I64, T_F16 = 0, 1, 2, 3, 4
 T_Q3, T_Q2A = 6, 7   # asymmetric 3 / 2-bit blocks (see src/kernels.h)
 T_IQ4NL = 8          # llama.cpp's IQ4_NL kept as it is (Inkling-2 GGUF files only): Q4 layout, nibble = index into a value table
 T_KF4 = 9            # the 16-level KF4 grid (QEngine): Q4 layout, nibble = index into the KF4 value table
+T_Q8A64 = 10         # MLX affine groups of 64, BF16 scale and bias, unsigned byte codes
 QB = 32
 CFG_N = 64
 HEADER_FMT = "<8sII3Q64i2f256s"
@@ -257,6 +258,10 @@ def encode(x, qtype, imp=None):
 
 
 def row_bytes(qtype, cols):
+    if qtype == T_Q8A64:
+        if cols <= 0 or cols % 64:
+            raise ValueError("affine64 requires complete 64-value groups")
+        return cols + 4 * (cols // 64)
     nb = cols // QB
     return {T_F32: cols * 4, T_Q8: nb * 2 + cols, T_Q4: nb * 2 + cols // 2, T_IQ4NL: nb * 2 + cols // 2, T_KF4: nb * 2 + cols // 2, T_I64: cols * 8, T_F16: cols * 2,
             T_Q3: 4 + nb * 2 + nb // 8 * 96, T_Q2A: 4 + nb * 2 + nb // 8 * 64}[qtype]
@@ -863,11 +868,15 @@ class Writer:
         self.dir = []
 
     def add(self, name, qtype, shape, data):
+        self.add_chunks(name, qtype, shape, (data,))
+
+    def add_chunks(self, name, qtype, shape, chunks):
         self.end = (self.end + 63) // 64 * 64
         self.f.seek(self.end)
-        self.f.write(data)
-        self.dir.append((name, qtype, shape, self.end, len(data)))
-        self.end += len(data)
+        start = self.end
+        for chunk in chunks:
+            self.end += self.f.write(chunk)
+        self.dir.append((name, qtype, shape, start, self.end - start))
 
     def write_engram_rows(self, row0, rb, data):
         self.f.seek(self.engram_off + row0 * rb)
@@ -1851,6 +1860,147 @@ def convert_loopres(args):
     print(f"Wrote {out} (LR01, {metadata['schedule']['visits']} visits, experimental --loopres raw CPU only)")
 
 
+def mlx_tensor_bytes(entry, dtype):
+    path, base, info = entry
+    start, end = info["data_offsets"]
+    shape = info["shape"]
+    if start < 0 or end - start != math.prod(shape) * np.dtype(dtype).itemsize or base + end > os.path.getsize(path):
+        raise ValueError(f"invalid safetensors bounds in {path}")
+    return np.memmap(path, dtype=dtype, mode="r", offset=base + start, shape=tuple(shape))
+
+
+def write_mlx_affine(conv, name, weight, scale, bias):
+    w, s, b = (entry[2] for entry in (weight, scale, bias))
+    if len(w["shape"]) != 2:
+        raise ValueError(f"{name} must be a packed matrix")
+    rows, words = w["shape"]
+    cols = words * 4
+    groups = cols // 64
+    if not rows or not cols or cols % 64 or any(
+        p["dtype"] != "BF16" or p["shape"] != [rows, groups] for p in (s, b)
+    ):
+        raise ValueError(f"{name} requires BF16 affine parameters for every group of 64")
+    codes = mlx_tensor_bytes(weight, "<u4").view("u1")
+    scales = mlx_tensor_bytes(scale, "<u2")
+    biases = mlx_tensor_bytes(bias, "<u2")
+    shape = (rows, cols)
+    if name.endswith((".in_proj_a.weight", ".in_proj_b.weight")):
+        scale_f32 = (scales.astype("<u4") << 16).view("<f4")
+        bias_f32 = (biases.astype("<u4") << 16).view("<f4")
+        values = codes.reshape(rows, groups, 64) * scale_f32[..., None] + bias_f32[..., None]
+        conv.w.add(name, T_F32, shape, values.astype("<f4", copy=False).tobytes())
+    else:
+        def chunks():
+            step = max(1, (1 << 20) // cols)
+            for r in range(0, rows, step):
+                stop = min(r + step, rows)
+                data = np.empty((stop - r, row_bytes(T_Q8A64, cols)), dtype="u1")
+                pairs = data[:, :groups * 4].view("<u2").reshape(stop - r, groups, 2)
+                pairs[..., 0] = scales[r:stop]
+                pairs[..., 1] = biases[r:stop]
+                data[:, groups * 4:] = codes[r:stop]
+                yield data.tobytes()
+
+        conv.w.add_chunks(name, T_Q8A64, shape, chunks())
+    conv.seen.add(name)
+
+
+def convert_mlx_affine(args):
+    root = os.path.abspath(args.hf_dir)
+    with open(os.path.join(root, "config.json"), encoding="utf-8") as f:
+        cfg = json.load(f)
+    quant = cfg.get("quantization", cfg.get("quantization_config"))
+    if not isinstance(quant, dict) or quant != {"bits": 8, "group_size": 64, "mode": "affine"}:
+        raise ValueError("expected uniform MLX affine 8-bit quantization with group_size 64")
+    text = cfg.get("text_config", cfg)
+    if text.get("model_type") not in ("qwen3_5", "qwen3_5_text") or text.get("num_experts"):
+        raise ValueError("MLX affine import supports dense Qwen3.5 text weights")
+    rope = text.get("rope_parameters") or text.get("rope_scaling") or {}
+    if rope.get("rope_type", rope.get("type", "default")) != "default":
+        raise ValueError("MLX affine import requires default Qwen3.5 RoPE")
+    layer_types = text.get("layer_types") or []
+    if (len(layer_types) != text["num_hidden_layers"]
+            or any(layer not in ("full_attention", "linear_attention") for layer in layer_types)):
+        raise ValueError("MLX affine import requires explicit Qwen3.5 attention layer types")
+    cfg = {**cfg, "vision_config": {}}
+    index = os.path.join(root, "model.safetensors.index.json")
+    if os.path.isfile(index):
+        with open(index, encoding="utf-8") as f:
+            shards = sorted(set(json.load(f)["weight_map"].values()))
+    else:
+        shards = ["model.safetensors"]
+    entries = {}
+    for shard in shards:
+        if os.path.basename(shard) != shard or not shard.endswith(".safetensors"):
+            raise ValueError(f"invalid safetensors shard name {shard!r}")
+        path = os.path.join(root, shard)
+        hdr, base = read_header(path)
+        for raw, info in hdr.items():
+            name = normalize(raw.removeprefix("language_model."))
+            if name.startswith(("vision_tower.", "visual.", "mtp.")):
+                continue
+            if name.startswith("lm_head.") and cfg.get("tie_word_embeddings", text.get("tie_word_embeddings", False)):
+                continue
+            if name in entries:
+                raise ValueError(f"duplicate MLX text tensor {name}")
+            entries[name] = path, base, info
+
+    # The MLX converter already moves depthwise kernels to [channels, taps, 1]
+    # and adds one to its gamma-only RMSNorms. The VKLLM text runtime uses
+    # gamma-minus-one for those norms and uses raw gamma for delta output.
+    width = text["linear_conv_kernel_dim"]
+    if any(name.endswith(".conv1d.weight") and info["shape"][-2:] != [width, 1]
+           for name, (_, _, info) in entries.items()):
+        raise ValueError("expected sanitized MLX depthwise convolution layout")
+
+    output = os.path.abspath(args.out)
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(output), prefix=".mlx-", delete=False) as f:
+        temporary = f.name
+    conv = None
+    try:
+        args.out = temporary
+        conv = Converter(args, cfg, args.tokenizer or os.path.join(root, "tokenizer.json"))
+        dense_pilot_tokenizer(conv.tok, conv.vals[2])
+        conv.vals[49] = set_chat(conv, cfg, read_template(lambda name: os.path.join(root, name)))
+        while entries:
+            name = next(iter(entries))
+            if name.endswith((".scales", ".biases")):
+                stem = name.rsplit(".", 1)[0]
+                name = stem + ".weight"
+                if name not in entries:
+                    raise ValueError(f"orphan affine parameters for {stem}")
+            entry = entries.pop(name)
+            path, base, info = entry
+            if info["dtype"] == "U32" and name.endswith(".weight"):
+                stem = name.removesuffix(".weight")
+                scale = entries.pop(stem + ".scales", None)
+                bias = entries.pop(stem + ".biases", None)
+                if scale is None or bias is None:
+                    raise ValueError(f"missing affine parameters for {name}")
+                write_mlx_affine(conv, name, entry, scale, bias)
+                continue
+            if info["dtype"] not in ("BF16", "F16", "F32"):
+                raise ValueError(f"unsupported MLX text tensor {name} ({info['dtype']})")
+            values = load_tensor(path, base, info)
+            if name == "norm.weight" or name.endswith(("layernorm.weight", ".q_norm.weight", ".k_norm.weight")):
+                values -= 1.0
+            if name.endswith(".conv1d.weight"):
+                values = values[..., 0]
+            conv.w.add(name, T_F32, values.shape, values.astype("<f4", copy=False).tobytes())
+            conv.seen.add(name)
+        tensors = {entry[0]: entry for entry in conv.w.dir}
+        dense_pilot_text_shapes(conv.w.f, conv.vals, conv.lt, tensors)
+        conv.finish()
+        os.replace(temporary, output)
+        print(f"Wrote {output} (MLX affine 8-bit, text only)")
+    finally:
+        args.out = output
+        if conv is not None:
+            conv.w.f.close()
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def main():
     if any(a == "--flashhead-dir" or a.startswith("--flashhead-dir=") for a in sys.argv[1:]):
         if __package__:
@@ -1861,6 +2011,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out", help="output .vklm model, or .vktxt legacy text package")
     ap.add_argument("--flashhead-dir", metavar="DIR", help="pack FlashHead Lite or Pro + Wav2Vec2 and the matching VAE (optional --fh-variant pro, --fh-f16)")
+    ap.add_argument("--mlx-affine64", action="store_true", help="import local dense Qwen3.5 MLX affine-8 weights for text")
     ap.add_argument("--hf-dir", help="folder with config.json and *.safetensors")
     ap.add_argument("--loopres", action="store_true",
                     help="package a pinned LoopRes graph as text-only .vklm v6 (manual --loopres raw CPU)")
@@ -1887,6 +2038,16 @@ def main():
     ap.add_argument("--solospec-adapter", metavar="DIR", help="write a SoloSpec draft sidecar (<out>.solospec) from this PEFT adapter directory")
     ap.add_argument("--solospec-q8", action="store_true", help="store the sidecar A / B matrices as q8 rows instead of fp16")
     args = ap.parse_args()
+    if args.mlx_affine64:
+        if (not args.hf_dir or args.download or args.gguf or args.flashhead_dir or args.loopres
+                or args.lora or args.lora_alpha is not None or args.mtp_from or args.draft_model
+                or args.solospec_adapter or args.dense != "q8" or args.engram != "q4" or args.experts != "q4"
+                or not args.out or not args.out.lower().endswith(".vklm")):
+            ap.error("--mlx-affine64 requires --hf-dir and a .vklm output, with no weight overrides or sidecars")
+        try:
+            return convert_mlx_affine(args)
+        except (KeyError, ValueError, OSError) as exc:
+            ap.error(str(exc))
     if loopres.requested(args):
         try:
             return convert_loopres(args)

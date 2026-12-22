@@ -90,7 +90,8 @@ typedef struct {
 /* Windows: GlobalMemoryStatusEx + kernel32 process counters (working sets,
    PrivateUsage). Linux: one scan each of /proc/meminfo (MemAvailable estimate)
    and /proc/self/status (approximate VmRSS/VmHWM); private commit is unknown.
-   macOS: sysctls + Mach task info; available and private commit are unknown.
+   macOS: Mach free (excluding speculative), available estimate (free including
+   speculative + inactive capped by external pages), task RSS. Commit unknown.
    No polling, GPU calls or allocation changes; call off the per-token path. */
 void sys_memory_snapshot(SysMemorySnapshot *out); /* overwrites out; NULL is a no-op */
 /* Enable once at startup, before any mappings or worker threads. */

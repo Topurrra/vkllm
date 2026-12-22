@@ -13,6 +13,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "model_internal.h"
+#ifdef VKLLM_METAL
+#include "backends/public/apple_compute.h"
+#endif
 #include "models/public/decoder_layers.h"
 #include "gpu_evidence.h"
 #include "solospec_round.h"
@@ -23,6 +26,7 @@
 #include <limits.h>
 #include <inttypes.h>
 #include <math.h>
+#include "operations/public/attention_exp.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,8 +97,25 @@ static void rm_count(Model *m, int kind, uint64_t n) {
     ModelStorage *r=rm_store(m);
     r->load[kind]=rm_add(r->load[kind],n,&r->overflow);
 }
+#ifdef VKLLM_METAL
+static size_t metal_ring_extent(size_t n) {
+    long page=sysconf(_SC_PAGESIZE);
+    if (page<=0 || n>SIZE_MAX-(size_t)page) return n;
+    return ((n+(size_t)page-1)/(size_t)page)*(size_t)page;
+}
+#endif
 static void *rm_aligned(Model *m, int kind, size_t n) {
-    void *p=aligned_alloc64(n);
+    void *p=NULL;
+#ifdef VKLLM_METAL
+    /* Only whole, independently owned VM pages may become Metal buffers.
+       A CPU-only or unaligned allocation remains valid through aligned_free. */
+    if (kind==RM_CONV) n=metal_ring_extent(n);
+    if (n && (kind==RM_KV || kind==RM_STATE || kind==RM_CONV)) {
+        long page=sysconf(_SC_PAGESIZE);
+        if (page>0 && !(n%(size_t)page) && !posix_memalign(&p,(size_t)page,n)) memset(p,0,n);
+    }
+#endif
+    if (!p) p=aligned_alloc64(n);
     if (p) rm_count(m,kind,n);
     return p;
 }
@@ -1272,8 +1293,15 @@ MM_INLINE void mm_task_impl(void *vctx, int task, int thread, int exact_nt1) {
             for (; t0 < j->T; t0 += width) {
                 int nt = j->T - t0 < width ? j->T - t0 : width;
                 float res16[16];   /* res16[i * nt + t] = dot(row r+i, x_t) */
+                /* A single token already has destination order. For wider
+                   batches retain the row-to-token transpose below. */
+                float *dst=res16;
+#ifndef VKLLM_DECODE_SCRATCH
+                if (j->T==1 && !exact_nt1) dst=j->out+r;
+#endif
                 dot_rows4(&j->W, r, nt, j->xf ? j->xf + (size_t)t0 * j->xf_stride : NULL, j->xf_stride,
-                          j->xq ? j->xq + (size_t)t0 * cols : NULL, j->xd ? j->xd + t0 * XD_ROW(nb) : NULL, cols, res16);
+                          j->xq ? j->xq + (size_t)t0 * cols : NULL, j->xd ? j->xd + t0 * XD_ROW(nb) : NULL, cols, dst);
+                if (dst!=res16) continue;
                 for (int t = 0; t < nt; t++)
                     for (int i = 0; i < 4; i++)
                         j->out[(size_t)(t0 + t) * j->out_stride + r + i] = res16[i * nt + t];
@@ -1313,7 +1341,7 @@ static void mm_dispatch(MMJob *jobs, int n, const uint64_t *first, const int *ch
 }
 /* nrouted < 0 is an ordinary list; otherwise expert jobs precede shared jobs.
    Keep descriptors in their checked existing model or caller scratch. */
-static void mm_run_mode(MMJob *jobs, int njobs, int nrouted, int exact_nt1) {
+static void mm_run_mode(Model *m, MMJob *jobs, int njobs, int nrouted, int exact_nt1) {
     MP_BEGIN;
     ProjectionCoverage *cov = profile ? active_projection_coverage() : NULL;
     unsigned prof_jobs = 0;
@@ -1330,8 +1358,43 @@ static void mm_run_mode(MMJob *jobs, int njobs, int nrouted, int exact_nt1) {
     /* Each task streams a contiguous run of rows (long runs keep the hardware prefetcher
        busy), while leaving ~6 tasks per thread for load balancing. */
     int64_t target = all_rows / ((int64_t)pool_size() * 6);
+#ifdef VKLLM_METAL
+    unsigned metal_done=0;
+    int mixed_q8=0;
+    if (m && m->apple && apple_compute_cpu_decode(m->apple))
+        for (int i=0;i<njobs;i++) mixed_q8 |= weight_is_q8(jobs[i].W0.type);
+#endif
     for (int i = 0; i < njobs; i++) {
+#ifdef VKLLM_METAL
+        if (m && m->apple && !exact_nt1 &&
+            (!m->apple_head_only || (njobs==1 && jobs[i].W0.data==m->lm_head.data))) {
+            if (i%APPLE_BATCH_MAX==0) {
+                AppleQ8Job group[APPLE_BATCH_MAX];
+                int count=njobs-i < APPLE_BATCH_MAX ? njobs-i : APPLE_BATCH_MAX;
+                for (int k=0;k<count;k++) {
+                    const MMJob *j=&jobs[i+k];
+                    /* Keep standalone decode work on the CPU when we cannot
+                       share its output. The vocabulary projection is terminal. */
+                    int local=j->T==1 && j->W0.data!=m->lm_head.data &&
+                              apple_compute_cpu_decode(m->apple);
+                    group[k]=(AppleQ8Job){local ? NULL : &j->W0,j->xq,j->xd,j->out,j->T,j->out_stride,j->xf,j->xf_stride};
+                }
+                metal_done=apple_compute_q8(m->apple,group,count);
+            }
+            if (metal_done & (1u<<(i%APPLE_BATCH_MAX))) continue;
+        }
+#endif
         if (jobs[i].T <= 0 || jobs[i].W.rows <= 0) continue;
+#ifdef VKLLM_METAL
+        /* Verification uses the original singleton arithmetic. No GPU
+           writes become visible to a dependent operation until completion. */
+        const MMJob *j = &jobs[i];
+        if (m && m->apple && !m->apple_head_only && !exact_nt1 &&
+            !apple_compute_project(m->apple,mixed_q8,&j->W0,j->T,j->xf,j->xf_stride,
+                                   j->xq,j->xd,j->out,j->out_stride)) continue;
+#else
+        (void)m;
+#endif
         if (cov) {
             mp_projection_job(cov, &jobs[i], nrouted < 0 ? 0 : i < nrouted ? 1 : 2, exact_nt1);
             ++prof_jobs;
@@ -1357,8 +1420,8 @@ static void mm_run_mode(MMJob *jobs, int njobs, int nrouted, int exact_nt1) {
     }
     MP_END(MP_PROJECT);
 }
-static void mm_run_ex(MMJob *jobs, int njobs, int nrouted) { mm_run_mode(jobs, njobs, nrouted, 0); }
-static void mm_run(MMJob *jobs, int njobs) { mm_run_ex(jobs, njobs, -1); }
+static void mm_run_ex(Model *m, MMJob *jobs, int njobs, int nrouted) { mm_run_mode(m, jobs, njobs, nrouted, 0); }
+static void mm_run(Model *m, MMJob *jobs, int njobs) { mm_run_ex(m, jobs, njobs, -1); }
 static MMJob job(const QMat *W, int T, const float *xf, int xf_stride, const int8_t *xq, const float *xd,
                  float *out, int out_stride) {
     MMJob j; j.dispatch_chunk = 0; j.dispatch_first = 0; j.W = *W; j.W0 = *W; j.T = T; j.xf = xf; j.xf_stride = xf_stride; j.xq = xq; j.xd = xd;
@@ -1585,6 +1648,17 @@ void model_matmul(const QMat *W, const float *X, int T, float *Y) {
     FMCtx c = {W, X, T, Y, NULL};
     pool_run(fm_task, &c, (int)((W->rows + 15) / 16));
 }
+void model_tensor_project(Model *m, const QMat *w, const float *x, int tokens, float *out) {
+#ifdef VKLLM_METAL
+    /* Preserve full activation precision for vision. Quantized vision
+       matrices need the dequantizing reference, not text Q8 activations. */
+    if (m && m->apple && (w->type==WT_F32 || w->type==WT_F16) && w->rows<=INT_MAX &&
+        !apple_compute_project(m->apple,0,w,tokens,x,w->cols,NULL,NULL,out,(int)w->rows)) return;
+#else
+    (void)m;
+#endif
+    model_matmul(w,x,tokens,out);
+}
 static int hc_precision_pair(const HyperConn *a,int w,int r) {
     const QMat *pair[]={&a->down,&a->up};
     for (int i=0;i<2;i++) {
@@ -1700,7 +1774,7 @@ static void hyper_in(Model *m, const HyperConn *hc, int T, float *X, float *inj)
     if (full_down) hc_project(m,&hc->down,m->normed,T,m->mid);
     else j[nj++] = job(&hc->down, T, m->normed, W, m->qa, m->qad, m->mid, R);
     if (inj) j[nj++] = job(&hc->inj, T, m->normed, W, m->qa, m->qad, m->injraw, HC);
-    if (nj) mm_run(j, nj);
+    if (nj) mm_run(m, j, nj);
     int tap=m->moe_hc && !m->slot0 && hc==&m->layers[0].attn_hc;
     if (tap) {
         moe_stage(m,"hc_norm",T,W,m->normed);
@@ -1712,7 +1786,7 @@ static void hyper_in(Model *m, const HyperConn *hc, int T, float *X, float *inj)
     else {
         if (hc->up.type != WT_F32) quant_rows(m->mid, T, R, R, m->qb, m->qbd);
         j[0] = job(&hc->up, T, m->mid, R, m->qb, m->qbd, m->upb, W);
-        mm_run(j, 1);
+        mm_run(m, j, 1);
     }
     if (m->hc_measured) m->hc_projections+=full_down+full_up;
     if (tap) {
@@ -1921,7 +1995,7 @@ static int ple_forward(Model *m, int T) {
     MMJob j[2];
     j[0] = job(&P->key, T, m->E, PD, m->qa, m->qad, m->KB, W);
     j[1] = job(&P->value, T, m->E, PD, m->qa, m->qad, m->VB, D);
-    mm_run(j, 2);
+    mm_run(m, j, 2);
 
     float *kn = m->tmp, *qn = m->tmp + D, *gvn = m->tmp + 2 * D;
     for (int t = 0; t < T; t++) {
@@ -2035,7 +2109,57 @@ static void lin_head_task(void *v, int h, int th) {
         }
     }
 }
-static void deltanet(Model *m, Layer *L, int T) {
+/* Bounded first-block diagnostics. Fingerprint the whole prompt because
+   the last recurrent output depends on all preceding rows. */
+static void prompt_stage(const char *name,const float *x,int rows,int width) {
+    double square=0,peak=0;
+    uint32_t hash=2166136261u;
+    size_t count=(size_t)rows*width;
+    for (size_t i=0;i<count;i++) {
+        uint32_t bits;
+        memcpy(&bits,x+i,sizeof bits);
+        hash=(hash^bits)*16777619u;
+        square+=(double)x[i]*x[i];
+        if (fabs(x[i])>peak) peak=fabs(x[i]);
+    }
+    fprintf(stderr,"PROMPT_STAGE name=%s fingerprint=%08x rows=%d width=%d rms=%.9g peak=%.9g\n",
+            name,hash,rows,width,sqrt(square/count),peak);
+}
+
+#ifdef VKLLM_METAL
+/* A dense block with a single residual stream can publish the whole
+   output projection and MLP together. The mixer has already advanced
+   state, so failure resumes at its projection, never at the recurrence. */
+static int prompt_tail(Model *m,Layer *l,int tokens,const float *input,int cols,float *trace) {
+    if (!m->apple || m->apple_head_only || tokens<8 || profile || m->HCn!=1 ||
+        !dense_run_common(l) || l->o_b || m->gelu || m->ss_on || m->skip || m->moe_stages ||
+        m->df.on || m->snap_n || m->spec_rows || rm_store(m)->dense_imatrix) return 0;
+    ApplePromptTail tail={l->full?&l->o:&l->out,l->post_norm,trace,cols,!model_is_gguf(m),m->eps};
+    return apple_compute_prompt_mlp(m->apple,&l->mlp_gate,&l->mlp_up,&l->mlp_down,
+        input,m->H,tokens,m->c[C_HIDDEN],l->inter?l->inter:m->c[C_INTER],&tail);
+}
+/* Only independent projections with disjoint destinations can retry the
+   whole batch. Do not advance recurrent state or add bias until it succeeds. */
+static int direct_prompt_jobs(Model *m,const MMJob *jobs,int n) {
+    if (n<1 || n>APPLE_BATCH_MAX || jobs[0].T<2 || profile || m->apple_head_only ||
+        !apple_compute_defer_pack(m->apple)) return 0;
+    AppleQ8Job batch[APPLE_BATCH_MAX];
+    for (int i=0;i<n;i++) {
+        const MMJob *j=jobs+i;
+        if (!weight_is_q8(j->W0.type) || j->T!=jobs[0].T || j->xf_stride!=j->W0.cols) return 0;
+        batch[i]=(AppleQ8Job){&j->W0,NULL,NULL,j->out,j->T,j->out_stride,j->xf,j->xf_stride};
+    }
+    return apple_compute_q8(m->apple,batch,n)==((1u<<n)-1);
+}
+static void independent_rates(void *ctx) {
+    /* mm_run compacts its job list. Preserve the original fallback jobs. */
+    MMJob jobs[2];
+    memcpy(jobs,ctx,sizeof jobs);
+    mm_run(NULL,jobs,2);
+}
+#endif
+static void deltanet(Model *m, Layer *L, int T, int *finished) {
+    (void)finished;
     int D = m->c[C_HIDDEN], nk = m->c[C_LIN_NK], nv = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV];
     int CD = 2 * nk * dk + nv * dv, VD = nv * dv;
     MMJob j[4];
@@ -2049,12 +2173,37 @@ static void deltanet(Model *m, Layer *L, int T) {
             memcpy(m->BA + (size_t)t * 2 * nv, r + CD + VD, sizeof(float) * 2 * nv);
         }
     } else {
-        quant_rows(m->X, T, D, D, m->qa, m->qad);
         j[0] = job(&L->qkv, T, m->X, D, m->qa, m->qad, m->QKV, CD);
         j[1] = job(&L->z, T, m->X, D, m->qa, m->qad, m->Z, VD);
         j[2] = job(&L->b, T, m->X, D, m->qa, m->qad, m->BA, 2 * nv);
         j[3] = job(&L->a, T, m->X, D, m->qa, m->qad, m->BA + nv, 2 * nv);
-        mm_run(j, 4);
+#ifdef VKLLM_METAL
+        int submitted=0, deferred=T>1 && apple_compute_defer_pack(m->apple);
+        if (!deferred) quant_rows(m->X, T, D, D, m->qa, m->qad);
+        if (m->apple && !m->apple_head_only && !profile && T>1 &&
+            weight_is_q8(L->qkv.type) && weight_is_q8(L->z.type) && L->a.type==WT_F32 && L->b.type==WT_F32) {
+            AppleQ8Job inputs[2]={
+                {&L->qkv,deferred?NULL:m->qa,deferred?NULL:m->qad,m->QKV,T,CD,m->X,D},
+                {&L->z,deferred?NULL:m->qa,deferred?NULL:m->qad,m->Z,T,VD,m->X,D}
+            };
+            submitted=apple_compute_overlap(m->apple,inputs,2,independent_rates,j+2);
+        }
+        if (!submitted) {
+            if (deferred) quant_rows(m->X, T, D, D, m->qa, m->qad);
+            mm_run(m, j, 4);
+        }
+#else
+        quant_rows(m->X, T, D, D, m->qa, m->qad);
+        mm_run(m, j, 4);
+#endif
+    }
+    const char *inspect=(!m->slot0 && L==m->layers && T>1 && T<=256)?getenv("VKLLM_RESIDUAL_TRACE"):NULL;
+    int stages=inspect && !strcmp(inspect,"1");
+    if (stages) {
+        prompt_stage("normalized",m->X,T,D);
+        prompt_stage("qkv",m->QKV,T,CD);
+        prompt_stage("z",m->Z,T,VD);
+        prompt_stage("ba",m->BA,T,2*nv);
     }
     int tap=m->moe_stages && !m->slot0 && L==m->layers;
     if (tap) {
@@ -2065,21 +2214,36 @@ static void deltanet(Model *m, Layer *L, int T) {
     LinCtx c = {m, L, T};
     { MP_BEGIN; pool_run(lin_conv_task, &c, (CD + 255) / 256); MP_END(MP_CONV); }
     if (tap) moe_stage(m,"conv",T,CD,m->QKV);
+    if (stages) prompt_stage("conv",m->QKV,T,CD);
     { MP_BEGIN; pool_run(lin_head_task, &c, nv); MP_END(MP_UPDATE); }
     if (tap) moe_stage(m,"core",T,VD,m->CORE);
+    if (stages) prompt_stage("core",m->CORE,T,VD);
     if (profile && m->snap_n > 0)
         profile->recur_saves += undo_elements(m, m->snap_n) * sizeof(float);
     if (skip_on(m, &L->c_out, T, m->skip)) { skip_mm(m, &L->c_out, m->skip, m->CORE, VD, T, m->Y, D); return; }
-    quant_rows(m->CORE, T, VD, VD, m->qa, m->qad);
+#ifdef VKLLM_METAL
+    if (finished && prompt_tail(m,L,T,m->CORE,VD,stages?m->Y:NULL)) {
+        *finished=1;
+        if (stages) prompt_stage("delta_out",m->Y,T,D);
+        return;
+    }
+#endif
     j[0] = job(&L->out, T, m->CORE, VD, m->qa, m->qad, m->Y, D);
-    mm_run(j, 1);
+#ifdef VKLLM_METAL
+    if (!direct_prompt_jobs(m,j,1))
+#endif
+    {
+        quant_rows(m->CORE, T, VD, VD, m->qa, m->qad);
+        mm_run(m, j, 1);
+    }
+    if (stages) prompt_stage("delta_out",m->Y,T,D);
 }
 
 /* ------------------------------------------------------------------ gated attention (+ QSA indexer)
    Classic attention over the key/value cache. In Qwen4, for long chats the indexer picks
    the most relevant 2,048 earlier tokens (in blocks of 4) so the cost stays bounded. */
 typedef struct {
-    Model *m; Layer *L; int T, quest;
+    Model *m; Layer *L; int T, quest, shared_exp;
     const uint8_t *fork_k, *fork_v;   /* absolute slots >= slot0 map to private tail rows */
     const int *fork_sel; int fork_n;
 } AttCtx;
@@ -2178,7 +2342,7 @@ static void att_head_task(void *v, int task, int th) {
         if (sc[i] > mx) mx = sc[i];
     }
     float sum = 0;
-    for (int i = i0; i < n; i++) { sc[i] = expf(sc[i] - mx); sum += sc[i]; }
+    for (int i = i0; i < n; i++) { sc[i] = c->shared_exp ? attention_exp_shared(sc[i]-mx) : expf(sc[i] - mx); sum += sc[i]; }
     float *o = m->AO + (size_t)t * nh * hd + h * hd;
     memset(o, 0, sizeof(float) * hd);
     if (c->fork_v) {
@@ -2640,15 +2804,70 @@ static void shortconv(Model *m,Layer *l,int t) {
     int d=m->c[C_HIDDEN];
     if (needs_packed_input(&l->short_in)) quant_rows(m->X,t,d,d,m->qa,m->qad);
     MMJob j=job(&l->short_in,t,m->X,d,m->qa,m->qad,m->QKV,3*d);
-    mm_run(&j,1);
+    mm_run(m, &j,1);
     LinCtx c={m,l,t};
     pool_run(lin_conv_task,&c,(d+255)/256);
     if (needs_packed_input(&l->short_out)) quant_rows(m->CORE,t,d,d,m->qa,m->qad);
     j=job(&l->short_out,t,m->CORE,d,m->qa,m->qad,m->Y,d);
-    mm_run(&j,1);
+    mm_run(m, &j,1);
 }
 
-static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int phase) {
+#ifdef VKLLM_METAL
+/* Measure each stage against the same upstream values used on the device.
+   No result from this diagnostic is fed back into the model. */
+static void attention_trace(const Model *m,const Layer *l,int tokens,int heads,
+                            float scale,const AppleScanTrace *view) {
+    if (!view->planes) return;
+    int hd=l->hd, length=m->slot0+tokens;
+    size_t span=view->span;
+    float errors[7]={0},shared_error=0;
+    int cpu_round=0,gpu_round=0,different=0;
+    int at[7]={0};
+    for (int t=0;t<tokens;t++) for (int h=0;h<heads;h++) {
+        int slot=t*heads+h,kv=h/(heads/l->nkv),n=m->slot0+t+1;
+        const float *s=view->planes+(size_t)slot*length;
+        const float *query=m->QH+(size_t)slot*hd;
+        const float *out=m->AO+(size_t)slot*hd;
+        float peak=-1.0e30f,sum=0,acc[512]={0};
+        float actualPeak=s[4*span],total=s[5*span];
+        for (int j=0;j<n;j++) {
+            size_t off=((size_t)j*l->nkv+kv)*l->kv_row;
+            float raw=s[span+j],score=s[2*span+j],num=s[3*span+j];
+            float arg=score-actualPeak;
+            shared_error=fmaxf(shared_error,fabsf(attention_exp_shared(arg)-num));
+            if (expf(arg)!=num) {
+                float ref=(float)exp((double)arg);
+                ++different;
+                cpu_round+=ref==expf(arg);
+                gpu_round+=ref==num;
+            }
+            float delta[4]={fabsf(kv_dot(KV_F16,query,l->kc+off,hd)-raw),
+                fabsf(raw*scale-score),fabsf(expf(score-actualPeak)-num),fabsf(num/total-s[j])};
+            for (int k=0;k<4;k++) if (delta[k]>errors[k]) {
+                errors[k]=delta[k]; at[k]=slot*length+j;
+            }
+            if (score>peak) peak=score;
+            sum+=num;
+            kv_axpy(KV_F16,acc,s[j],l->vc+off,hd);
+        }
+        float delta[2]={fabsf(peak-actualPeak),fabsf(sum-total)};
+        for (int k=0;k<2;k++) if (delta[k]>errors[4+k]) {
+            errors[4+k]=delta[k]; at[4+k]=slot;
+        }
+        for (int j=0;j<hd;j++) if (fabsf(acc[j]-out[j])>errors[6]) {
+            errors[6]=fabsf(acc[j]-out[j]); at[6]=slot*hd+j;
+        }
+    }
+    fprintf(stderr,"EXP_ROUND differing=%d cpu_nearest=%d gpu_nearest=%d shared_error=%.9g\n",
+            different,cpu_round,gpu_round,shared_error);
+    fprintf(stderr,"ATTENTION_TRACE layer=%d start=%d tokens=%d heads=%d width=%d dot=%.9g scale=%.9g peak=%.9g exp=%.9g sum=%.9g normalize=%.9g value=%.9g max_indices=%d,%d,%d,%d,%d,%d,%d\n",
+        l->idx,m->slot0,tokens,heads,hd,errors[0],errors[1],errors[4],errors[2],errors[5],errors[3],errors[6],
+        at[0],at[1],at[4],at[2],at[5],at[3],at[6]);
+}
+#endif
+
+static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int phase, int *finished) {
+    (void)finished;
     int D = m->c[C_HIDDEN], nh = m->c[C_HEADS], nkv = L->nkv, hd = L->hd;
     int ih = m->c[C_IDX_HEADS], id = m->c[C_IDX_DIM], ratio = m->c[C_IDX_RATIO];
     int IW = (ih + 1) * id, NSI = L->has_idx ? idx_slots(m) : 1;
@@ -2667,9 +2886,6 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
             memcpy(m->VP + (size_t)t * KW, r + QW + KW, sizeof(float) * KW);
         }
     } else {
-        if (needs_packed_input(&L->q) || (own && (needs_packed_input(&L->k) || needs_packed_input(&L->v))) || L->has_idx ||
-            (L->attn_gate.data && needs_packed_input(&L->attn_gate)))
-            quant_rows(m->X, T, D, D, m->qa, m->qad);
         j[nj++] = job(&L->q, T, m->X, D, m->qa, m->qad, m->QP, nh * hd * qm);
         if (own) {
             j[nj++] = job(&L->k, T, m->X, D, m->qa, m->qad, m->KP, nkv * hd);
@@ -2677,7 +2893,15 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
         }
         if (L->has_idx) j[nj++] = job(&L->idx_qk, T, m->X, D, m->qa, m->qad, m->IDX, IW);
         if (L->attn_gate.data) j[nj++] = job(&L->attn_gate,T,m->X,D,m->qa,m->qad,m->Z,nh);
-        mm_run_mode(j,nj,-1,phase==QVA_VERIFY);
+#ifdef VKLLM_METAL
+        if (phase==QVA_VERIFY || !direct_prompt_jobs(m,j,nj))
+#endif
+        {
+            if (needs_packed_input(&L->q) || (own && (needs_packed_input(&L->k) || needs_packed_input(&L->v))) || L->has_idx ||
+                (L->attn_gate.data && needs_packed_input(&L->attn_gate)))
+                quant_rows(m->X, T, D, D, m->qa, m->qad);
+            mm_run_mode(m, j,nj,-1,phase==QVA_VERIFY);
+        }
         if (m->ss_on && m->ss && L->idx >= 0) {   /* SoloSpec: adapter deltas on the fly (draft pass, CPU layers) */
             int *sl = m->ss->slot + L->idx * 7;
             ss_apply(m, sl[0], m->X, D, m->QP, nh * hd * qm, nh * hd * qm, T);
@@ -2758,7 +2982,16 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
         int rc = ssd_ensure(m, L, T);   /* resolve the shared owner before any attention reads */
         if (rc) return rc;
     }
-    AttCtx c = {.m=m,.L=L,.T=T,.quest=QL,.fork_k=fork_k,.fork_v=fork_v};
+    const char *shared_exp=getenv("VKLLM_SHARED_ATTENTION_EXP");
+    int use_shared=shared_exp && !strcmp(shared_exp,"1");
+#if defined(__APPLE__) && defined(__aarch64__)
+    /* Use the Metal exponential for matching native dense Q8 attention.
+       An explicit zero keeps the platform libm route for comparison. */
+    if (!shared_exp || !*shared_exp)
+        use_shared=weight_is_q8(L->q.type) && !model_is_gguf(m) && !qv && !QL &&
+                   !L->has_idx && !L->qpb && !spill && !m->qssd && !m->qsp && phase!=QVA_VERIFY;
+#endif
+    AttCtx c = {.shared_exp=use_shared && m->kvt==KV_F16,.m=m,.L=L,.T=T,.quest=QL,.fork_k=fork_k,.fork_v=fork_v};
     if (phase==QVA_PROPOSE) {
         int rc=qv_select(qv,m,L);
         if (rc) return rc;
@@ -2767,6 +3000,24 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
     if (!qv) pool_run(att_select_task, &c, T);
     ProjectionCoverage *trace = profile ? local_target(m,L) : NULL;
     double scan_start = trace ? now_sec() : 0;
+#ifdef VKLLM_METAL
+    /* Only initialized contiguous rows are eligible. Selection, paging,
+       forks and exact verification retain the CPU reference implementation. */
+    AppleScanTrace scan_trace={0};
+    const char *inspect=m->apple?getenv("VKLLM_ATTENTION_TRACE"):NULL;
+    float scan_scale=L->scale>0 ? L->scale : m->attn_mul/sqrtf((float)hd);
+    int scanned = m->apple && !qv && !QL && !L->has_idx && !L->qpb && !spill &&
+        !m->qssd && !m->qsp && phase!=QVA_VERIFY &&
+        !apple_compute_attention(m->apple,weight_is_q8(L->q.type),m->QH,L->kc,L->vc,m->AO,m->slot0,T,nh,nkv,
+                                hd,m->kvt,L->kv_row,L->window,
+                                scan_scale,inspect && !strcmp(inspect,"1")?&scan_trace:NULL);
+    if (scanned && scan_trace.planes) attention_trace(m,L,T,nh,scan_scale,&scan_trace);
+    if (scanned && m->qgate) {
+        for (size_t h=0;h<(size_t)T*nh;h++)
+            for (int i=0;i<hd;i++) m->AO[h*hd+i]*=sigmoidf(m->QP[h*hd*2+hd+i]);
+    }
+    if (!scanned)
+#endif
 #ifdef GROUPED_Q8_ATTENTION
     if (qv || !att_q8_tiles(&c, nh, trace ? &trace->work[profile->phase] : NULL))
 #endif
@@ -2798,9 +3049,20 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
     }
     if (skip_on(m, &L->c_out, T, m->skip)) { skip_mm(m, &L->c_out, m->skip, m->AO, nh * hd, T, m->Y, D); bias_rows(m->Y, D, L->o_b, D, T); return 0; }
     if (m->moe_stages && !m->slot0 && L==m->layers) moe_stage(m,"attention",T,nh*hd,m->AO);
-    if (needs_packed_input(&L->o)) quant_rows(m->AO, T, nh * hd, nh * hd, m->qa, m->qad);
+#ifdef VKLLM_METAL
+    if (finished && prompt_tail(m,L,T,m->AO,nh*hd,NULL)) {
+        *finished=1;
+        return 0;
+    }
+#endif
     j[0] = job(&L->o, T, m->AO, nh * hd, m->qa, m->qad, m->Y, D);
-    mm_run_mode(j,1,-1,phase==QVA_VERIFY);
+#ifdef VKLLM_METAL
+    if (phase==QVA_VERIFY || !direct_prompt_jobs(m,j,1))
+#endif
+    {
+        if (needs_packed_input(&L->o)) quant_rows(m->AO, T, nh * hd, nh * hd, m->qa, m->qad);
+        mm_run_mode(m, j,1,-1,phase==QVA_VERIFY);
+    }
     if (m->ss_on && m->ss && L->idx >= 0) ss_apply(m, m->ss->slot[L->idx * 7 + 3], m->AO, nh * hd, m->Y, D, D, T);
     bias_rows(m->Y, D, L->o_b, D, T);
     return 0;
@@ -3127,23 +3389,55 @@ int model_dense_imatrix_write(Model *m, const char *path, ModelStopFn stop, void
 static void dense_mlp(Model *m, Layer *L, int T, int exact_nt1) {
     int D = m->c[C_HIDDEN], I = L->inter ? L->inter : m->c[C_INTER];
     MMJob j[2];
+    const float *pair=m->GU, *down_input=m->Hs;
+#ifdef VKLLM_METAL
+    if (m->apple && !m->apple_head_only && T>=8 && !exact_nt1 && !profile && !m->ss_on &&
+        !m->gelu && !L->gate_b && !L->up_b && !L->down_b && !rm_store(m)->dense_imatrix &&
+        !skip_on(m,&L->c_gu,T,0.5f*m->skip) && !skip_on(m,&L->c_down,T,m->skip) &&
+        apple_compute_prompt_mlp(m->apple,&L->mlp_gate,&L->mlp_up,&L->mlp_down,m->X,m->Y,T,D,I,NULL)) return;
+    int activated=0;
+#endif
     if (skip_on(m, &L->c_gu, T, 0.5f * m->skip)) skip_mm(m, &L->c_gu, 0.5f * m->skip, m->X, D, T, m->GU, 2 * I);
     else {
         if (needs_packed_input(&L->mlp_gate) || needs_packed_input(&L->mlp_up))
             quant_rows(m->X, T, D, D, m->qa, m->qad);
-        j[0] = job(&L->mlp_gate, T, m->X, D, m->qa, m->qad, m->GU, 2 * I);
-        j[1] = job(&L->mlp_up, T, m->X, D, m->qa, m->qad, m->GU + I, 2 * I);
-        mm_run_mode(j,2,-1,exact_nt1);
-        if (m->ss_on && m->ss && L->idx >= 0) {   /* SoloSpec: adapter deltas on the fly (draft pass, CPU layers) */
-            int *sl = m->ss->slot + L->idx * 7;
-            ss_apply(m, sl[4], m->X, D, m->GU, 2 * I, I, T);
-            ss_apply(m, sl[5], m->X, D, m->GU + I, 2 * I, I, T);
+#ifdef VKLLM_METAL
+        /* Consume borrowed outputs before the next Metal dispatch. Bypass
+           consumers that require writable, persistent or instrumented GU. */
+        if (m->apple && !exact_nt1 && !m->ss_on && !L->gate_b && !L->up_b &&
+            !rm_store(m)->dense_imatrix && weight_is_q8(L->mlp_gate.type) && weight_is_q8(L->mlp_up.type)) {
+            int silu=!m->gelu;
+            const float *shared=apple_compute_pair(m->apple,&L->mlp_gate,&L->mlp_up,
+                                                   m->qa,m->qad,m->X,T,D,I,&silu);
+            if (shared) { pair=shared; activated=silu; }
+        }
+        if (pair==m->GU)
+#endif
+        {
+            j[0] = job(&L->mlp_gate, T, m->X, D, m->qa, m->qad, m->GU, 2 * I);
+            j[1] = job(&L->mlp_up, T, m->X, D, m->qa, m->qad, m->GU + I, 2 * I);
+            mm_run_mode(m, j,2,-1,exact_nt1);
+            if (m->ss_on && m->ss && L->idx >= 0) {   /* SoloSpec: adapter deltas on the fly (draft pass, CPU layers) */
+                int *sl = m->ss->slot + L->idx * 7;
+                ss_apply(m, sl[4], m->X, D, m->GU, 2 * I, I, T);
+                ss_apply(m, sl[5], m->X, D, m->GU + I, 2 * I, I, T);
+            }
         }
     }
     bias_rows(m->GU, 2 * I, L->gate_b, I, T);
     bias_rows(m->GU + I, 2 * I, L->up_b, I, T);
+#ifdef VKLLM_METAL
+    if (activated) {
+        /* Native Q8 down uses only the packed activation after quant_rows.
+           Other formats can still need floats during the next dispatch. */
+        if (L->mlp_down.type==WT_Q8 && !skip_on(m,&L->c_down,T,m->skip))
+            down_input=pair;
+        else memcpy(m->Hs,pair,(size_t)T*I*sizeof(float));
+    } else if (!m->apple || exact_nt1 ||
+        apple_compute_gate(m->apple,weight_is_q8(L->mlp_gate.type),pair,m->Hs,T,I,m->gelu))
+#endif
     for (int t = 0; t < T; t++) {
-        const float *g = m->GU + (size_t)t * 2 * I;
+        const float *g = pair + (size_t)t * 2 * I;
         float *h = m->Hs + (size_t)t * I;
         if (m->gelu) for (int i = 0; i < I; i++) h[i] = gelu_tanhf(g[i]) * g[I + i];
         else for (int i = 0; i < I; i++) h[i] = siluf(g[i]) * g[I + i];
@@ -3151,9 +3445,9 @@ static void dense_mlp(Model *m, Layer *L, int T, int exact_nt1) {
     DenseImatrix *di=rm_store(m)->dense_imatrix;
     if (di) dim_collect(di,m,L,T,D,I);
     if (skip_on(m, &L->c_down, T, m->skip)) { skip_mm(m, &L->c_down, m->skip, m->Hs, I, T, m->Y, D); bias_rows(m->Y, D, L->down_b, D, T); return; }
-    if (needs_packed_input(&L->mlp_down)) quant_rows(m->Hs, T, I, I, m->qb, m->qbd);
-    j[0] = job(&L->mlp_down, T, m->Hs, I, m->qb, m->qbd, m->Y, D);
-    mm_run_mode(j,1,-1,exact_nt1);
+    if (needs_packed_input(&L->mlp_down)) quant_rows(down_input, T, I, I, m->qb, m->qbd);
+    j[0] = job(&L->mlp_down, T, down_input==m->Hs ? m->Hs : NULL, I, m->qb, m->qbd, m->Y, D);
+    mm_run_mode(m, j,1,-1,exact_nt1);
     if (m->ss_on && m->ss && L->idx >= 0) ss_apply(m, m->ss->slot[L->idx * 7 + 6], m->Hs, I, m->Y, D, D, T);
     bias_rows(m->Y, D, L->down_b, D, T);
 }
@@ -3519,7 +3813,7 @@ static void moe(Model *m, Layer *L, int T) {
     int nj0 = 0, sig = m->c[C_ROUTER] == 1;
     j[nj0++] = job(&L->router, T, m->X, D, NULL, NULL, m->RL, E);
     if (L->shared_gate.data) j[nj0++] = job(&L->shared_gate, T, m->X, D, NULL, NULL, m->SG, 1);
-    mm_run(j, nj0);
+    mm_run(m, j, nj0);
     if (m->moe_stages && !m->slot0 && L==m->layers) moe_stage(m,"router",T,E,m->RL);
     /* routing. Qwen: softmax over experts, keep top-K. MiniCPM5: sigmoid scores; the top-K are
        chosen by score + bias, but weighted by the score alone. Then renormalise and scale. */
@@ -3608,7 +3902,7 @@ static void moe(Model *m, Layer *L, int T) {
     if (spec_meter) spec_meter->cpu_expert_sets += (unsigned)nj;
     jobs[nj++] = job(&L->sh_gate, T, m->Xs + (size_t)NA * D, D, qsh, dsh, m->GU + (size_t)NA * 2 * IM, 2 * IM);
     jobs[nj++] = job(&L->sh_up, T, m->Xs + (size_t)NA * D, D, qsh, dsh, m->GU + (size_t)NA * 2 * IM + SI, 2 * IM);
-    mm_run_ex(jobs, nj, nrouted);
+    mm_run_ex(m, jobs, nj, nrouted);
     /* SwiGLU */
     for (int s = 0; s < NA + T; s++) {
         int I = s < NA ? MI : SI;
@@ -3632,7 +3926,7 @@ static void moe(Model *m, Layer *L, int T) {
     }
     nrouted = nj;
     jobs[nj++] = job(&L->sh_down, T, m->Hs + (size_t)NA * IM, IM, qs, ds, m->DS + (size_t)NA * D, D);
-    mm_run_ex(jobs, nj, nrouted);
+    mm_run_ex(m, jobs, nj, nrouted);
     /* combine */
     memset(m->Y, 0, sizeof(float) * T * D);
     for (int s = 0; s < NA; s++) axpy_f32(m->Y + (size_t)m->slot_tok[s] * D, m->slot_w[s], m->DS + (size_t)s * D, D);
@@ -3678,7 +3972,7 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
                          m->GU + (size_t)s0 * 2 * MI, 2 * MI);
     }
     if (spec_meter) spec_meter->cpu_expert_sets += (unsigned)nj;
-    mm_run_ex(jobs, nj, nj);
+    mm_run_ex(m, jobs, nj, nj);
     for (int s = 0; s < NA; s++) {
         const float *g = m->GU + (size_t)s * 2 * MI;
         float *h = m->Hs + (size_t)s * MI;
@@ -3694,7 +3988,7 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
         jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * MI, MI, qe + (size_t)s0 * MI, de + s0 * XD_ROW(MI / QBLOCK),
                          m->DS + (size_t)s0 * D, D);
     }
-    mm_run_ex(jobs, nj, nj);
+    mm_run_ex(m, jobs, nj, nj);
     for (int s = 0; s < NA; s++) axpy_f32(out + (size_t)m->slot_tok[s] * D, m->slot_w[s], m->DS + (size_t)s * D, D);
     expert_prepare(m,L);
 }
@@ -3714,7 +4008,7 @@ static void gple_prepare(Model *m, const int *tokens, int T) {
     int D = m->c[C_HIDDEN], NL = m->c[C_LAYERS], pd = m->gple_dim, PW = NL * pd;
     quant_rows(m->X, T, D, D, m->qa, m->qad);
     MMJob j = job(&m->gple_proj, T, m->X, D, m->qa, m->qad, m->PLP, PW);
-    mm_run(&j, 1);
+    mm_run(m, &j, 1);
     float *tab = m->PG;   /* scratch: one table row */
     for (int t = 0; t < T; t++) {
         dequant_row(&m->gple_embed, tokens[t], tab);
@@ -3731,7 +4025,7 @@ static void ple_block(Model *m, Layer *L, int T) {
     int D = m->c[C_HIDDEN], NL = m->c[C_LAYERS], pd = m->gple_dim;
     quant_rows(m->H, T, D, D, m->qa, m->qad);
     MMJob j = job(&L->ple_gate, T, m->H, D, m->qa, m->qad, m->PG, pd);
-    mm_run(&j, 1);
+    mm_run(m, &j, 1);
     for (int t = 0; t < T; t++) {
         float *g = m->PG + (size_t)t * pd;
         const float *pli = m->PLI + ((size_t)t * NL + L->idx) * pd;
@@ -3739,11 +4033,14 @@ static void ple_block(Model *m, Layer *L, int T) {
     }
     quant_rows(m->PG, T, pd, pd, m->qb, m->qbd);
     j = job(&L->ple_proj, T, m->PG, pd, m->qb, m->qbd, m->Y, D);
-    mm_run(&j, 1);
+    mm_run(m, &j, 1);
     post_norm_rows(m, L->ple_norm, T);
     mix_out(m, T);
 }
 static int layer_forward_mode(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int phase) {
+    const char *timing=T>1?getenv("VKLLM_PROMPT_TIMING"):NULL;
+    int measure=timing && !strcmp(timing,"1");
+    double start=measure?now_sec():0;
     int tap=m->moe_stages && !m->slot0 && L==m->layers;
     if (tap) moe_stage(m,"input",T,m->W,m->H);
     mix_in(m, &L->attn_hc, L->in_norm, T);
@@ -3752,13 +4049,22 @@ static int layer_forward_mode(Model *m, Layer *L, int T, int spill, QuestVerify 
         if (m->HCn>1) moe_stage(m,"injection",T,m->HCn,m->inj);
     }
     if (m->df.on && m->cap_slot >= 0) { df_capture(m, m->cap_slot, T, m->X); m->cap_slot = -1; }
+    int finished=0;
+    int *tail=phase==QVA_LEGACY && !spill && !qv && T>=8 ? &finished : NULL;
+    double before=measure?now_sec():0;
     if (L->full) {
         MP_BEGIN;
-        int rc = attention(m,L,T,spill,qv,phase);
+        int rc = attention(m,L,T,spill,qv,phase,tail);
         MP_END(MP_ATTN);
         if (rc) return rc;
     } else if (L->short_conv) { MP_BEGIN; shortconv(m,L,T); MP_END(MP_CONV); }
-    else { MP_BEGIN; deltanet(m, L, T); MP_END(MP_DELTA); }
+    else { MP_BEGIN; deltanet(m, L, T,tail); MP_END(MP_DELTA); }
+    double mixer=measure?now_sec():0;
+    if (finished) {
+        if (measure) fprintf(stderr,"PROMPT_TIMING layer=%d tokens=%d mixer=joined mixer_ms=%.6f mlp_ms=0 other_ms=%.6f total_ms=%.6f\n",
+            L->idx,T,1000*(mixer-before),1000*(before-start),1000*(mixer-start));
+        return 0;
+    }
     if (tap) moe_stage(m,"output",T,m->c[C_HIDDEN],m->Y);
     if (L->pa_norm) post_norm_rows(m, L->pa_norm, T);
     ProjectionCoverage *trace = profile ? local_target(m,L) : NULL;
@@ -3777,13 +4083,21 @@ static int layer_forward_mode(Model *m, Layer *L, int T, int spill, QuestVerify 
         ++w->mix_calls;
         coverage_add(&w->mix_rows,(unsigned)T);
     }
+    double premlp=measure?now_sec():0;
     { MP_BEGIN; if (L->moe) moe(m, L, T); else dense_mlp(m,L,T,phase==QVA_VERIFY); MP_END(MP_MLP); }
+    double postmlp=measure?now_sec():0;
     if (L->pf_norm) post_norm_rows(m, L->pf_norm, T);
     mix_out(m, T);
     if (L->ple_gate.data) ple_block(m, L, T);
     if (L->scalar != 0.0f) {
         int D = m->c[C_HIDDEN];
         for (size_t i = 0; i < (size_t)T * D; i++) m->H[i] *= L->scalar;
+    }
+    if (measure) {
+        double end=now_sec();
+        fprintf(stderr,"PROMPT_TIMING layer=%d tokens=%d mixer=%s mixer_ms=%.6f mlp_ms=%.6f other_ms=%.6f total_ms=%.6f\n",
+            L->idx,T,L->full?"attention":L->short_conv?"conv":"delta",1000*(mixer-before),
+            1000*(postmlp-premlp),1000*((before-start)+(premlp-mixer)+(end-postmlp)),1000*(end-start));
     }
     return 0;
 }
@@ -3809,7 +4123,7 @@ static void lm_head_mode(Model *m, const float *x, int n, float *logits, int exa
     if (profile) profile->full_rows[profile->phase] += (uint64_t)n;
     if (needs_packed_input(&m->lm_head)) quant_rows(x, n, D, D, m->qa, m->qad);
     MMJob j = job(&m->lm_head, n, x, D, m->qa, m->qad, logits, m->c[C_VOCAB]);
-    mm_run_mode(&j,1,-1,exact_nt1);
+    mm_run_mode(m, &j,1,-1,exact_nt1);
     MP_END(MP_FULL_HEAD);
 }
 static void lm_head(Model *m, const float *x, int n, float *logits) {
@@ -4248,17 +4562,17 @@ static void mtp_rows(Model *m, const float *hid, const int *next, int slot0, int
         }
         if (P->fc.type != WT_F32) quant_rows(m->cat2, R, 2 * D, 2 * D, m->qa, m->qad);
         MMJob j = job(&P->fc, R, m->cat2, 2 * D, m->qa, m->qad, m->H, D);
-        mm_run(&j, 1);
+        mm_run(m, &j, 1);
     } else {
         if (P->e_proj.type != WT_F32) quant_rows(e, R, D, D, m->qa, m->qad);
         MMJob j = job(&P->e_proj, R, e, D, m->qa, m->qad, m->Y, D);
-        mm_run(&j, 1);
+        mm_run(m, &j, 1);
         for (int r = 0; r < R; r++)
             for (int s = 0; s < HC; s++)
                 rmsnorm(m->cat2 + (size_t)r * W + s * D, hid + (size_t)r * W + s * D, P->hnorm + s * D, D, m->eps, 1);
         if (P->h_proj.type != WT_F32) quant_rows(m->cat2, R * HC, D, D, m->qa, m->qad);
         j = job(&P->h_proj, R * HC, m->cat2, D, m->qa, m->qad, m->H, D);
-        mm_run(&j, 1);
+        mm_run(m, &j, 1);
         for (int r = 0; r < R; r++)
             for (int s = 0; s < HC; s++) axpy_f32(m->H + (size_t)r * W + s * D, 1.0f, m->Y + (size_t)r * D, D);
     }
@@ -4853,7 +5167,7 @@ static void df_commit(Model *m, int slot0, int T) {
         const float *feat = df->feat + (size_t)c0 * fw;
         if (df->fc.type != WT_F32) quant_rows(feat, Tc, fw, fw, df->qa, df->qad);
         MMJob j = job(&df->fc, Tc, feat, fw, df->qa, df->qad, df->ctxproj, H);
-        mm_run(&j, 1);
+        mm_run(m, &j, 1);
         for (int t = 0; t < Tc; t++)
             rmsnorm(df->ctxproj + (size_t)t * H, df->ctxproj + (size_t)t * H, df->hidden_norm, H, df->eps, 0);
         for (int l = 0; l < df->NL; l++) {
@@ -4862,7 +5176,7 @@ static void df_commit(Model *m, int slot0, int T) {
             MMJob jj[2];
             jj[0] = job(&L->k, Tc, df->ctxproj, H, df->qa, df->qad, df->k, nkv * hd);
             jj[1] = job(&L->v, Tc, df->ctxproj, H, df->qa, df->qad, df->v, nkv * hd);
-            mm_run(jj, 2);
+            mm_run(m, jj, 2);
             for (int t = 0; t < Tc; t++) {
                 int p = slot0 + c0 + t;
                 size_t slot = df_slot(L, df->pos + c0 + t);
@@ -5031,11 +5345,11 @@ static void df_load(Model *m, const char *path, int cpu_ring) {
 /* v2 grouped dynamic causal conv. prepare: y = conv(x) with base[0] + dynamic[0], and keeps
    dynamic[1] for finish (applied to the block output before the residual add). The conv sees
    only the noise block, zero-padded on the left, exactly as in the reference. */
-static void df_conv_prepare(DFlash *df, const QMat *proj, const float *base, const float *x, float *y, float *dyn, int R) {
+static void df_conv_prepare(Model *m, DFlash *df, const QMat *proj, const float *base, const float *x, float *y, float *dyn, int R) {
     int H = df->H, K = df->conv_k, groups = H / df->conv_group, dw = 2 * K * groups;
     if (proj->type != WT_F32) quant_rows(x, R, H, H, df->qa, df->qad);
     MMJob j = job(proj, R, x, H, df->qa, df->qad, dyn, dw);
-    mm_run(&j, 1);
+    mm_run(m, &j, 1);
     for (int t = 0; t < R; t++) {
         for (int c = 0; c < H; c++) {
             int g = c / df->conv_group;
@@ -5103,7 +5417,7 @@ static void df_selector(Model *m, int anchor, int k, int *drafts) {
     int V = m->c[C_VOCAB], rank = df->sel_rank, K = df->sel_topk;
     if (df->sel_proj.type != WT_F32) quant_rows(df->xn + df->H, k, df->H, df->H, df->qa, df->qad);
     MMJob j = job(&df->sel_proj, k, df->xn + df->H, df->H, df->qa, df->qad, df->hproj, rank);
-    mm_run(&j, 1);
+    mm_run(m, &j, 1);
     int prev = anchor;
     for (int i = 0; i < k; i++) {
         const float *lg = df->logits + (size_t)i * V;
@@ -5189,13 +5503,13 @@ static int df_draft(Model *m, int next_tok, int k, int *drafts, int cs0, int cT)
             DLayer *L = &df->L[l];
             for (int t = 0; t < R; t++) rmsnorm(df->xn + (size_t)t * H, df->x + (size_t)t * H, L->in_norm, H, df->eps, 0);
             const float *ain = df->xn;
-            if (df->v2) { df_conv_prepare(df, &L->ac_proj, L->ac_base, df->xn, df->convx, df->dyn, R); ain = df->convx; }
+            if (df->v2) { df_conv_prepare(m, df, &L->ac_proj, L->ac_base, df->xn, df->convx, df->dyn, R); ain = df->convx; }
             if (L->q.type != WT_F32) quant_rows(ain, R, H, H, df->qa, df->qad);
             MMJob j[3];
             j[0] = job(&L->q, R, ain, H, df->qa, df->qad, df->q, nh * hd);
             j[1] = job(&L->k, R, ain, H, df->qa, df->qad, df->k, nkv * hd);
             j[2] = job(&L->v, R, ain, H, df->qa, df->qad, df->v, nkv * hd);
-            mm_run(j, 3);
+            mm_run(m, j, 3);
             for (int t = 0; t < R; t++) {
                 for (int h = 0; h < nh; h++) {
                     float *qh = df->q + (size_t)t * nh * hd + h * hd;
@@ -5214,7 +5528,7 @@ static int df_draft(Model *m, int next_tok, int k, int *drafts, int cs0, int cT)
             pool_run(df_att_task, &ac, R * nh);
             if (L->o.type != WT_F32) quant_rows(df->o, R, nh * hd, nh * hd, df->qa, df->qad);
             MMJob jo = job(&L->o, R, df->o, nh * hd, df->qa, df->qad, df->xn, H);
-            mm_run(&jo, 1);
+            mm_run(m, &jo, 1);
             if (df->v2) {
                 df_conv_finish(df, L->ac_base, df->xn, df->convx, df->dyn, R);
                 for (int t = 0; t < R; t++) axpy_f32(df->x + (size_t)t * H, 1.0f, df->convx + (size_t)t * H, H);
@@ -5223,12 +5537,12 @@ static int df_draft(Model *m, int next_tok, int k, int *drafts, int cs0, int cT)
             }
             for (int t = 0; t < R; t++) rmsnorm(df->xn + (size_t)t * H, df->x + (size_t)t * H, L->post_norm, H, df->eps, 0);
             const float *min = df->xn;
-            if (df->v2) { df_conv_prepare(df, &L->mc_proj, L->mc_base, df->xn, df->convx, df->dyn, R); min = df->convx; }
+            if (df->v2) { df_conv_prepare(m, df, &L->mc_proj, L->mc_base, df->xn, df->convx, df->dyn, R); min = df->convx; }
             if (L->gate.type != WT_F32) quant_rows(min, R, H, H, df->qa, df->qad);
             MMJob jm[2];
             jm[0] = job(&L->gate, R, min, H, df->qa, df->qad, df->gu, 2 * df->I);
             jm[1] = job(&L->up, R, min, H, df->qa, df->qad, df->gu + df->I, 2 * df->I);
-            mm_run(jm, 2);
+            mm_run(m, jm, 2);
             for (int t = 0; t < R; t++) {
                 const float *g = df->gu + (size_t)t * 2 * df->I;
                 float *h = df->hs + (size_t)t * df->I;
@@ -5236,7 +5550,7 @@ static int df_draft(Model *m, int next_tok, int k, int *drafts, int cs0, int cT)
             }
             if (L->down.type != WT_F32) quant_rows(df->hs, R, df->I, df->I, df->qa, df->qad);
             MMJob jd = job(&L->down, R, df->hs, df->I, df->qa, df->qad, df->xn, H);
-            mm_run(&jd, 1);
+            mm_run(m, &jd, 1);
             if (df->v2) {
                 df_conv_finish(df, L->mc_base, df->xn, df->convx, df->dyn, R);
                 for (int t = 0; t < R; t++) axpy_f32(df->x + (size_t)t * H, 1.0f, df->convx + (size_t)t * H, H);
@@ -5536,6 +5850,22 @@ static void lm_head_grammar(Model *m, const float *x, float *logits, const int *
 }
 
 #define FWD_QUEST_FULL 16  /* private; checked CPU full-target singleton */
+/* Optional numerical evidence from published residuals. Only summarize
+   the last prompt row or the final decode layer. Never dump model data. */
+static void trace_residual(const float *x,int d,int pos,int layer) {
+    double square=0,peak=0;
+    uint32_t hash=2166136261u;
+    for (int i=0;i<d;i++) {
+        uint32_t bits;
+        memcpy(&bits,x+i,sizeof bits);
+        hash=(hash^bits)*16777619u;
+        square+=(double)x[i]*x[i];
+        if (fabs(x[i])>peak) peak=fabs(x[i]);
+    }
+    fprintf(stderr,"RESIDUAL_TRACE pos=%d layer=%d fingerprint=%08x rms=%.9g peak=%.9g\n",
+            pos,layer,hash,sqrt(square/d),peak);
+}
+
 static int forward_chunk(Model *m, const int *tokens, const float *embeds, const uint8_t *is_embed, int T,
                           float *logits, int flags, int has_following, const int *score_ids, int score_n) {
     int D = m->c[C_HIDDEN], HC = m->HCn, W = m->W;
@@ -5569,6 +5899,8 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
     if (gpo) { MP_BEGIN; gpu_po_sync(m->gpu, session_graph(m), 0, T); MP_END(MP_GPU_HOST); }  /* CPU rows -> GPU */
     if (gpu_failed(m->gpu)) return -1;
     int gpo_gate = !gpu_po(m->gpu) || gpo;   /* in prefill-only mode the GPU serves prefill-sized chunks only */
+    const char *trace_env=getenv("VKLLM_RESIDUAL_TRACE");
+    int trace_rows=trace_env && !strcmp(trace_env,"1") && m->HCn==1 && !ghead && logits;
     MP_BEGIN;
     for (int l = 0; l < m->c[C_LAYERS]; l++) {
         Layer *L = &m->layers[l];
@@ -5591,6 +5923,34 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
             l = b - 1;
             continue;
         }
+#ifdef VKLLM_METAL
+        if (T==1 && apple_compute_stack_enabled(m->apple) && !profile &&
+            !(flags & (FWD_SPEC|FWD_QUEST_FULL)) && !m->snap_n && !m->spec_rows &&
+            m->HCn==1 && !m->loopres && !m->df.on && !m->ss_on && !m->gelu &&
+            !m->hid_dump && !m->moe_stages && !m->skip && !rm_store(m)->dense_imatrix) {
+            int count=0;
+            int join=apple_compute_chain_enabled(m->apple) && m->qgate==1 && !model_is_gguf(m) &&
+                m->kvt==KV_F16 && !m->qssd && !m->qsp && !m->ci_active;
+            while (count<(join?DENSE_RUN_MAX:APPLE_BATCH_MAX) && l+count<m->c[C_LAYERS] &&
+                   l+count!=m->c[C_PLE_LAYER] && (delta_dense_block(L+count) ||
+                   (join && gated_attention_block(L+count)))) ++count;
+            if (count) {
+                DeltaDecodeRun run={L,m->H,count,m->slot0,conv_slots(m),D,m->c[C_INTER],
+                    m->c[C_LIN_NK],m->c[C_LIN_NV],m->c[C_LIN_DK],m->c[C_LIN_DV],
+                    m->c[C_CONV_K],m->c[C_OUT_GATE_SIGMOID],!model_is_gguf(m),m->eps,
+                    join?m->c[C_HEADS]:0,m->attn_mul,m->inv_freq};
+                AppleFinalPick last={&m->lm_head,m->final_norm,m->X,m->pick_pen,
+                                     m->picks[0].id,m->picks[0].v,0};
+                int terminal=l+count==m->c[C_LAYERS] && flags==FWD_PICK && logits && !ghead &&
+                    !m->mtp.on && !m->ss && !score_n && !m->head_c && !m->pick_nban &&
+                    m->pick_K==1 && m->softcap<=0 &&
+                    apple_compute_pick_ready(m->apple,&m->lm_head,D,m->c[C_VOCAB]);
+                int done=apple_compute_delta(m->apple,&run,terminal?&last:NULL);
+                if (last.served) m->picked=m->picks[0].n=1;
+                if (done>0) { l+=done-1; continue; }
+            }
+        }
+#endif
         if (l == m->c[C_PLE_LAYER]) {
             int rc=ple_forward(m,T);
             if (rc) { MP_END(MP_LAYERS); return rc; }
@@ -5599,9 +5959,11 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
         int rc = layer_forward_mode(m,L,T,m->qssd,NULL,flags&FWD_QUEST_FULL ? QVA_FULL : QVA_LEGACY);
         if (rc) { m->cap_slot = -1; MP_END(MP_LAYERS); return rc; }
         if (L->cvec) cvec_apply(m, L, T);
+        if (trace_rows && T>1) trace_residual(m->H+(size_t)(T-1)*W,D,m->pos+T-1,l);
         if (m->hid_dump) hid_capture(m, l, T);
         if (m->df.on && m->df.cap_after[l] >= 0) df_capture(m, m->df.cap_after[l], T, m->H);
     }
+    if (trace_rows && T==1) trace_residual(m->H,D,m->pos,m->c[C_LAYERS]-1);
     m->cap_slot = -1;
     if (m->df.on && m->df.cap_final >= 0) {   /* the final mix/norm is the last capture slot */
         if (m->HCn > 1) {
@@ -5635,14 +5997,25 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
             if (served == 1 && m->softcap > 0) softcap_rows(m, logits, n);
             m->drew = served == 2 && (flags & FWD_PICK) && m->samp_temp != 0;
             m->picked = served == 2 && !m->drew;
-        } else {
+        } else if (!m->picked) {
             if (need_hid && !P->hc) memcpy(m->X, hid + (size_t)t0 * D, sizeof(float) * (size_t)n * D);
             else final_mix(m, t0, n);
             if (flags & FWD_HIDDEN) memcpy(logits, m->X + (size_t)(n - 1) * D, sizeof(float) * D);
             else if (score_n) {
                 MP_BEGIN; lm_head_grammar(m, m->X, logits, score_ids, score_n); MP_END(MP_TARGET_HEAD);
             } else {
-                MP_BEGIN; head_scores(m, m->X, n, logits, drafting ? m->head_capacity : m->head_c); MP_END(MP_TARGET_HEAD);
+                MP_BEGIN;
+#ifdef VKLLM_METAL
+                if (flags==FWD_PICK && T==1 && n==1 && !drafting && !m->head_c && !m->pick_nban &&
+                    m->pick_K==1 && m->softcap<=0 && apple_compute_pick_ready(m->apple,&m->lm_head,D,m->c[C_VOCAB])) {
+                    quant_rows(m->X,1,D,D,m->qa,m->qad);
+                    m->picked=apple_compute_pick(m->apple,&m->lm_head,m->qa,m->qad,m->pick_pen,
+                                                 m->picks[0].id,m->picks[0].v);
+                    m->picks[0].n=m->picked;
+                }
+#endif
+                if (!m->picked) head_scores(m, m->X, n, logits, drafting ? m->head_capacity : m->head_c);
+                MP_END(MP_TARGET_HEAD);
                 if (m->softcap > 0) softcap_rows(m, logits, n);
             }
         }
@@ -5981,7 +6354,20 @@ void model_pick_config(Model *m, int K, float pen, const int *ban, int nban) {
     m->pick_nban = nban < 0 ? 0 : nban > 4 ? 4 : nban;
     for (int i = 0; i < 4; i++) m->pick_ban[i] = i < m->pick_nban ? ban[i] : -1;
 }
-void model_pick_seen(Model *m, int id) { if (m->head_gpu) gpu_head_seen(m->gpu, id); }
+#ifdef VKLLM_METAL
+int model_apple_greedy(Model *m,float pen) {
+    if (m->head_c || m->softcap>0 || !apple_compute_pick_ready(m->apple,&m->lm_head,m->c[C_HIDDEN],m->c[C_VOCAB])) return 0;
+    model_pick_config(m,1,pen,NULL,0);
+    model_sample_config(m,0,1,NULL,0);
+    return 1;
+}
+#endif
+void model_pick_seen(Model *m, int id) {
+    if (m->head_gpu) gpu_head_seen(m->gpu, id);
+#ifdef VKLLM_METAL
+    apple_compute_seen(m->apple,id,m->c[C_VOCAB]);
+#endif
+}
 const Pick *model_picks(const Model *m) { return m->picked ? m->picks : NULL; }
 void model_sample_config(Model *m, float temp, float top_p, const float *u, int n) {
     m->samp_temp = temp; m->samp_topp = top_p;
@@ -7111,6 +7497,7 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     for (uint32_t i=0; i<h->n_tensors; ++i) {
         const VkllmTensor *t = model_meta_tensor(meta,i);
         const char *tail = t->name;
+        if (t->type==WT_Q8A64 && (gpu_layers || o->gpu_prefill_only || o->draft_gpu_layers>0)) return -1;
         int l = mem_layer_name(t->name,&tail);
         if (o->skip_inputs>0 && l>=0 && l<nl && t->ndim==2 &&
             (!strcmp(tail,"cols.attn_in") || !strcmp(tail,"cols.attn_out") ||
@@ -7372,7 +7759,8 @@ static int dp_by_offset(const void *a, const void *b) {
     return (ta->offset>tb->offset)-(ta->offset<tb->offset);
 }
 static int dp_row_extent(const VkllmTensor *t) {
-    if (t->ndim>4 || t->type>WT_KF4 || t->type==WT_Q2) return 0;
+    if (t->ndim>4 || t->type>WT_Q8A64 || t->type==WT_Q2) return 0;
+    if (t->type==WT_Q8A64 && t->ndim!=2) return 0;
     for (unsigned j=t->ndim;j<4;j++) if (t->shape[j]) return 0;
     uint64_t rows=1, cols=t->ndim ? t->shape[t->ndim-1] : 1;
     if (!cols || cols>INT_MAX || cols>SIZE_MAX/8) return 0;
@@ -7485,7 +7873,7 @@ static int dp_positive_float_table(const Model *m, const char *name, int count, 
     return 1;
 }
 
-static const char *dense_text_preflight(Model *m, const VkllmHeader *h) {
+static const char *dense_text_preflight(Model *m, const VkllmHeader *h, int affine64) {
     const int required_graph=h->version==6;
     const int32_t *c=h->cfg;
     uint64_t size=m->mf.size, tok=h->tok_offset, nt=h->tok_size, dir=h->dir_offset;
@@ -7526,6 +7914,11 @@ static const char *dense_text_preflight(Model *m, const VkllmHeader *h) {
             t->offset>tok || t->nbytes>tok-t->offset || t->offset%8 ||
             strstr(t->name,".cols.") || strstr(t->name,".mlp.experts.") ||
             strstr(t->name,".mlp.shared_expert") || strstr(t->name,".ple.engram")) goto done;
+        if (affine64 && t->type!=WT_Q8A64 && t->type!=WT_F32 && t->type!=WT_I64) {
+            err="affine64 cannot share a package with another quantized encoding";
+            goto done;
+        }
+        if (!affine64 && t->type==WT_Q8A64) goto done;
         if (required_graph && (t->offset<4096 || t->offset%64 || t->type==WT_IQ4NL)) goto done;
         if (!strcmp(t->name,"vkllm.dense_layout")) mark=t;
         if (t->type==WT_Q2A) {
@@ -7539,7 +7932,9 @@ static const char *dense_text_preflight(Model *m, const VkllmHeader *h) {
     err="duplicate tensor names";
     qsort(order,h->n_tensors,sizeof *order,dp_by_name);
     for (uint32_t j=1;j<h->n_tensors;j++) if (!strcmp(order[j]->name,order[j-1]->name)) goto done;
-    if (required_graph) {
+    if (affine64) {
+        if (mark || n_q2a) goto done;
+    } else if (required_graph) {
         err="unsupported dense layout in required graph";
         if (mark || n_q2a) goto done;
     } else {
@@ -7578,7 +7973,7 @@ static const char *dense_text_preflight(Model *m, const VkllmHeader *h) {
         else if (dp_matrix(m,n,2*full_rows,d,0)) qrows=2*full_rows;
         else goto done;
     }
-    if (!qrows || (required_graph && qrows!=2*full_rows)) goto done;
+    if ((!qrows && !affine64) || (required_graph && qrows!=2*full_rows)) goto done;
     if (required_graph) {
         /* Three global weights, five common per layer, nine linear or six
            attention roles, 23 router weights. Only chat metadata is optional. */
@@ -7613,8 +8008,53 @@ int model_is_dense_pilot(const Model *m) {
            ((const VkllmHeader *)m->mf.base)->version==VKLLM_DENSE_PILOT_VERSION;
 }
 
+#ifdef VKLLM_METAL
+void model_list_apple_device(void) { apple_compute_list(); }
+void model_release_apple_workspace(Model *m) {
+    if (!m || !m->apple) return;
+    apple_compute_destroy(m->apple);
+    m->apple=NULL;
+    fputs("METAL_ROUTE reason=host-pressure fallback=cpu\n",stderr);
+}
+int model_enable_apple_compute(Model *m, int q8_only, int head_only) {
+    if (!m || m->gpu || m->apple) return -1;
+    if (head_only && (!weight_is_q8(m->lm_head.type) || !m->lm_head.data ||
+                      m->lm_head.cols%64 || m->lm_head.rows!=m->c[C_VOCAB])) return -1;
+    int affine64=0;
+    for (int i=0;i<m->ndir;i++) affine64 |= m->dir[i].type==WT_Q8A64;
+    m->apple_head_only=head_only;
+    SysMemorySnapshot ram;
+    sys_memory_snapshot(&ram);
+    if (!(ram.valid & SYS_MEM_HOST_AVAILABLE)) return -1;
+    uint64_t cap=ram.host_available_bytes/16;
+    if (cap > (64u<<20)) cap=64u<<20;
+    m->apple=apple_compute_create(cap,m->mf.base,m->mf.size,ram.host_available_bytes/2,q8_only || head_only,affine64);
+    if (apple_compute_stack_enabled(m->apple)) {
+        for (int i=0;i<m->c[C_LAYERS];i++) {
+            Layer *l=&m->layers[i];
+            if (l->full && l->kv_src<0 && !l->qpb && !l->has_idx) {
+                size_t bytes=(size_t)m->ctx*l->nkv*l->kv_row;
+                apple_compute_bind(m->apple,l->kc,bytes,NULL);
+                apple_compute_bind(m->apple,l->vc,bytes,NULL);
+            } else if (delta_dense_block(l)) {
+                size_t bytes=sizeof(float)*(size_t)m->c[C_LIN_NV]*m->c[C_LIN_DK]*m->c[C_LIN_DV];
+                apple_compute_bind(m->apple,l->S,bytes,&l->S);
+                size_t cd=2*(size_t)m->c[C_LIN_NK]*m->c[C_LIN_DK]+(size_t)m->c[C_LIN_NV]*m->c[C_LIN_DV];
+                apple_compute_bind(m->apple,l->conv_ring,metal_ring_extent(cd*conv_slots(m)*sizeof(float)),NULL);
+            }
+        }
+    }
+    apple_compute_split_head(m->apple,&m->lm_head);
+    if (m->apple && head_only) fputs("METAL_SCOPE full-q8-output-only\n",stderr);
+    return m->apple ? 0 : -1;
+}
+#endif
+
 static void report_device(const Model *m,const char *boundary) {
     if (!m || !rm_view(m)->evidence_role) return;
+#ifdef VKLLM_METAL
+    if (m->apple) { apple_compute_report(m->apple,boundary); return; }
+#endif
     const char *role=rm_view(m)->evidence_role==2?"draft":"target";
     fprintf(stderr,"GPU_ROUTE role=%s boundary=%s reason=%s\n",role,boundary,
             rm_view(m)->route_reason?rm_view(m)->route_reason:"no-device-request");
@@ -7669,10 +8109,30 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         }
         fprintf(stderr, "error: '%s' is not a vkllm model file (run tools/convert.py first)\n", path); exit(1);
     }
-    if (dense_pilot || opt->loopres) {
+    int affine64=0;
+    if (!gg && !opt->loopres) {
+        if (hdr->dir_offset > m->mf.size || hdr->n_tensors > INT_MAX ||
+            hdr->n_tensors > (m->mf.size-hdr->dir_offset)/sizeof(VkllmTensor)) {
+            fputs("error: native tensor directory exceeds the model file\n",stderr);
+            unmap_file(&m->mf); free(m); return NULL;
+        }
+        const uint8_t *dir=m->mf.base+hdr->dir_offset;
+        for (uint32_t i=0;i<hdr->n_tensors;i++,dir+=sizeof(VkllmTensor)) {
+            uint32_t type;
+            memcpy(&type,dir+offsetof(VkllmTensor,type),sizeof type);
+            affine64 |= type==WT_Q8A64;
+        }
+    }
+    if (dense_pilot || opt->loopres || affine64) {
         const char *err=NULL;
         if (memcmp(hdr->magic,VKLLM_MAGIC,8)) err="legacy magic is not legal for native v3";
-        else if (gate || require_target || require_draft || opt->gpu_layers || opt->gpu_prefill_only || opt->draft_gpu_layers)
+        else if (affine64 && (dense_pilot || hdr->cfg[C_FAMILY]!=FAMILY_QWEN35))
+            err="affine64 requires a native dense Qwen3.5 package";
+        else if (affine64 && (opt->gpu_layers || opt->gpu_prefill_only || opt->draft_gpu_layers ||
+                 opt->skip_inputs || opt->skip_all || (opt->draft_model && *opt->draft_model) ||
+                 (opt->solospec && *opt->solospec)))
+            err="affine64 requires Vulkan offload, input skipping and external draft/adapters to be disabled";
+        else if (!affine64 && (gate || require_target || require_draft || opt->gpu_layers || opt->gpu_prefill_only || opt->draft_gpu_layers))
             err="manual CPU only; select -m with --gpu 0 --gpu-prefill-only off --draft-gpu-layers 0";
         else if (opt->skip_inputs!=0 || opt->skip_all || (opt->draft_model && opt->draft_model[0]) ||
                  (opt->solospec && opt->solospec[0])) err="input skipping and external draft/adapter paths are not supported";
@@ -7682,9 +8142,9 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
                  opt->kv_sparse_pages || (opt->kv_ssd && *opt->kv_ssd) ||
                  (opt->control_vector && *opt->control_vector)))
             err="LR01 requires raw CPU text, full scores, f16 KV, context <=8192, batch 1..128, no extras";
-        else err=dense_text_preflight(m,hdr);
+        else err=dense_text_preflight(m,hdr,affine64);
         if (err) {
-            fprintf(stderr,"error: %s: %s\n",opt->loopres?"LoopRes":"dense layout pilot",err);
+            fprintf(stderr,"error: %s: %s\n",opt->loopres?"LoopRes":affine64?"affine64":"dense layout pilot",err);
             unmap_file(&m->mf); free(m); return NULL;
         }
         if (dense_pilot) fputs("dense layout pilot: native v3, manual CPU only (quality/throughput unverified)\n",stderr);
@@ -8338,6 +8798,9 @@ void model_free(Model *m) {
     free(m->moe_jobs);
     weight_io_free(m);
     snap_pool_release(rm_store(m)->snap_pool);
+#ifdef VKLLM_METAL
+    apple_compute_destroy(m->apple);
+#endif
     if (m->gpu) gpu_close(m->gpu);
     raw_close(&m->raw);
     aligned_free(m->iobuf);
@@ -8371,7 +8834,7 @@ int model_cfg(const Model *m, int key) { return key >= 0 && key < C_COUNT ? m->c
 const Tokenizer *model_tokenizer(const Model *m) { return &m->tok; }
 const uint8_t *model_file_base(const Model *m) { return m->mf.base; }
 
-static const char *tname(int t) { return t == WT_GG_Q4_K ? "q4_k" : t == WT_GG_Q6_K ? "q6_k" : t == WT_F32 ? "f32" : t == WT_Q8 ? "q8" : t == WT_Q4 ? "q4" : t == WT_IQ4NL ? "iq4_nl" : t == WT_KF4 ? "kf4" : t == WT_Q3 ? "q3" : t == WT_Q2A ? "q2" : "?"; }
+static const char *tname(int t) { return t == WT_GG_Q4_K ? "q4_k" : t == WT_GG_Q6_K ? "q6_k" : t == WT_F32 ? "f32" : t == WT_Q8 ? "q8" : t == WT_Q8A64 ? "q8a64" : t == WT_Q4 ? "q4" : t == WT_IQ4NL ? "iq4_nl" : t == WT_KF4 ? "kf4" : t == WT_Q3 ? "q3" : t == WT_Q2A ? "q2" : "?"; }
 void model_print_info(const Model *m) {
     int nfull = 0;
     for (int l = 0; l < m->c[C_LAYERS]; l++) nfull += m->layers[l].full;

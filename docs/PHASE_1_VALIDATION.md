@@ -35,8 +35,8 @@ Historical runs are narrower than these rows. The [RTX 4060 accounting record](V
 | Intel integrated GPU | UHD 620 Q4 probe passed, Auto chose CPU. [Four-layer comparison](PHASE_0_RESULTS.md) | Confirm full GPU paths and shared-pool pressure separately |
 | NVIDIA discrete GPU | 4B output agreement and 35B divergence | Check per-operation accuracy and fault recovery |
 | AMD integrated and discrete Vulkan | No current owner evidence | Repeat independently, including queue and staging limits |
-| Linux x64, ARM64 and macOS | No new build or runtime evidence for this change | Check build, supported instruction dispatch, OS memory fields, mapping lifetime and atomic file replacement separately |
-| CUDA, ROCm, Metal and NPU native paths | Unsupported here | Deferred to backend work. Vendor Vulkan support does not imply a native backend |
+| Linux x64, ARM64 and macOS | CI compiles/links Linux x64 (`GPU=0`, `GPU=1`) and macOS arm64 (`GPU=0`, `GPU=metal`, `GPU=1`); initial M1 Pro 0.8B Q8 runs recorded in [macOS workflows](MACOS_WORKFLOWS.md) | Mac/Metal work paused in favor of Windows CPU + Vulkan; full OS memory, worker recovery, MoltenVK and cross-family runtime parity remain open |
+| CUDA, ROCm, Metal and NPU native paths | Opt-in Apple Silicon Metal (`V6–V18`, `WT_Q8A64`) checkpointed on dense Qwen text; CUDA/ROCm/NPU unsupported | Metal paused (*Implemented / unverified* for V8–V18 + V18 Q8 head score audit); resume after Windows CPU + Vulkan goals |
 
 ## Phase 1.7 — GPU evidence by device
 

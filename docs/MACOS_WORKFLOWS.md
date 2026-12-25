@@ -1,6 +1,6 @@
 # vkllm on Apple Silicon
 
-**Partial support, M1 and newer.** All three executables link on an arm64 Mac. The owner still needs to confirm device execution, output quality, memory recovery and Windows workflow parity. Intel Macs are outside this scope.
+**Partial support (M1 and newer) — checkpointed and paused while Windows CPU + Vulkan take priority.** All three executables link on an arm64 Mac. Unified memory lets Apple Silicon hold larger models, but active tuning is paused in favor of Windows x64 CPU and Vulkan (`i9` + discrete RTX and integrated Intel GPU laptops); see [engineering priorities](ENGINEERING_PLAN.md#active-hardware-focus--windows-cpu-and-vulkan-first-apple-silicon-paused). The owner still needs to confirm broader device execution, output quality, memory recovery and Windows workflow parity when macOS work resumes. Intel Macs are outside this scope.
 
 ## Build from the repository root
 
@@ -391,7 +391,7 @@ Standalone M1 Pro oMLX medians were 146.62, 147.93 and 145.91 decode tokens/s fo
 
 ### V18 owner comparison
 
-**Implemented / unverified** on the macOS worktree based on c79f28e. Run
+**Implemented / unverified (paused checkpoint from `9ed0c63`).** Note from the V18 native Q8 head audit: `VK_HEAD18` (`project_four_direct`) flagged 13 of 47 score/token pairs despite matching generated text; keep `VKLLM_METAL_COMPARE=v17` and `no-head18` controls available when macOS validation resumes. Run
 `bash scripts/macos-q8.sh /path/to/original-q8.vklm`. Pass the actual original
 file including its legacy extension. The launcher looks for archived V17 binaries
 in the build directory. Keep oMLX closed so the isolated before/after comparison

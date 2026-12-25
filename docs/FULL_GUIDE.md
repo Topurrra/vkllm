@@ -2009,7 +2009,7 @@ Needs gcc and `libdl`; `python3 tools/build_shaders.py` (glslangValidator) only 
 
 **macOS on Apple Silicon (M1 and later)**
 
-Install the Xcode Command Line Tools and run `make CC=clang GPU=0` at the repository root. Darwin defaults to the CPU backend. The ARM64 production build compiled locally with NEON and dot product enabled. Model execution and Windows workflow parity still need owner validation. Metal acceleration is unavailable. Intel Macs are outside this validation scope.
+Install the Xcode Command Line Tools and run `make CC=clang GPU=0` at the repository root. Darwin defaults to the CPU backend. The ARM64 production build compiled locally with NEON and dot product enabled. Model execution and Windows workflow parity still need owner validation. See [macOS workflows](MACOS_WORKFLOWS.md) for optional partial native Metal offload and Vulkan portability builds. Intel Macs are outside this validation scope.
 
 - Use `--config FILE` to choose settings explicitly. Otherwise the current directory takes precedence over the executable directory for each filename. The search considers `vkllm.ini` before legacy `qwen4pc.ini`. On macOS a symlink points discovery to the real executable directory.
 - For library discovery, explicit `--models-dir` or configured `models_dir` takes precedence over `VKLLM_MODELS_DIR`, then `vkllm-models.ini` beside the executable. A relative library entry in that file resolves from its directory.

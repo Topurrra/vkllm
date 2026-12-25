@@ -118,9 +118,22 @@ void sys_memory_report(const char *route,const char *boundary) {
     unsigned long pid=(unsigned long)getpid();
 #endif
     char b[9][24];
+#ifdef __APPLE__
+    /* Collect only for an explicit report. Footprint overlaps RSS and mapped
+       memory and must never be added to either by the planner. */
+    task_vm_info_data_t task = {0};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    int footprint_known = task_info(mach_task_self(), TASK_VM_INFO,
+        (task_info_t)&task, &count) == KERN_SUCCESS && count >= TASK_VM_INFO_REV1_COUNT;
+    char footprint[24];
+#endif
     fprintf(stderr,"MEMORY_PROCESS pid=%lu route=%s boundary=%s units=bytes"
             " mapped_views=%s mapped_views_peak=%s rss=%s rss_os_peak=%s private_commit=%s"
-            " commit_room=%s host_available=%s host_free=%s host_total=%s\n",
+            " commit_room=%s host_available=%s host_free=%s host_total=%s"
+#ifdef __APPLE__
+            " host_available_source=mach_vm_estimate phys_footprint=%s"
+#endif
+            "\n",
             pid,route,boundary,report_value(b[0],valid,live),report_value(b[1],valid,peak),
             report_value(b[2],m.valid&SYS_MEM_RSS_CURRENT,m.rss_current_bytes),
             report_value(b[3],m.valid&SYS_MEM_RSS_PEAK,m.rss_peak_bytes),
@@ -128,7 +141,11 @@ void sys_memory_report(const char *route,const char *boundary) {
             report_value(b[5],m.valid&SYS_MEM_COMMIT_ROOM,m.commit_room_bytes),
             report_value(b[6],m.valid&SYS_MEM_HOST_AVAILABLE,m.host_available_bytes),
             report_value(b[7],m.valid&SYS_MEM_HOST_FREE,m.host_free_bytes),
-            report_value(b[8],m.valid&SYS_MEM_HOST_TOTAL,m.host_total_bytes));
+            report_value(b[8],m.valid&SYS_MEM_HOST_TOTAL,m.host_total_bytes)
+#ifdef __APPLE__
+            , report_value(footprint,footprint_known,task.phys_footprint)
+#endif
+    );
 }
 static void report_exit(void) { sys_memory_report("process","exit"); }
 void sys_memory_report_enable(void) {
@@ -663,14 +680,44 @@ uint64_t sys_ram_total(void) {
     return pages > 0 && ps > 0 ? (uint64_t)pages * (uint64_t)ps : 0;
 #endif
 }
+#ifdef __APPLE__
+/* One host sample for all planners. Mach free_count includes speculative
+   pages. Do not add them or purgeable pages a second time. Inactive pages
+   can include anonymous data, so cap the reclaim estimate at the file-backed
+   population. This is an estimate, not a count of clean inactive pages. */
+static void darwin_host_memory(SysMemorySnapshot *out) {
+    out->host_total_bytes = sys_ram_total();
+    if (out->host_total_bytes) out->valid |= SYS_MEM_HOST_TOTAL;
+    mach_port_t host = mach_host_self();
+    if (!MACH_PORT_VALID(host)) return;
+    vm_size_t page = 0;
+    vm_statistics64_data_t vm = {0};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    int ok = host_page_size(host, &page) == KERN_SUCCESS && page &&
+        host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count) == KERN_SUCCESS &&
+        count >= HOST_VM_INFO64_COUNT;
+    mach_port_deallocate(mach_task_self(), host);
+    if (!ok || vm.speculative_count > vm.free_count) return;
+    uint64_t reclaim = vm.inactive_count;
+    if (reclaim > vm.external_page_count) reclaim = vm.external_page_count;
+    uint64_t pages = (uint64_t)vm.free_count + reclaim;
+    if (pages > UINT64_MAX / page) return;
+    uint64_t available = pages * page;
+    if ((out->valid & SYS_MEM_HOST_TOTAL) && available > out->host_total_bytes) return;
+    out->host_free_bytes = (uint64_t)(vm.free_count - vm.speculative_count) * page;
+    out->host_available_bytes = available;
+    out->valid |= SYS_MEM_HOST_FREE | SYS_MEM_HOST_AVAILABLE;
+}
+#endif
+
 uint64_t sys_ram_avail(void) {
 #if defined(_WIN32)
     MEMORYSTATUSEX ms; ms.dwLength = sizeof ms;
     return GlobalMemoryStatusEx(&ms) ? (uint64_t)ms.ullAvailPhys : 0;
 #elif defined(__APPLE__)
-    uint32_t pages = 0, ps = 0; size_t n = sizeof pages, m = sizeof ps;
-    if (sysctlbyname("vm.page_free_count", &pages, &n, NULL, 0) || sysctlbyname("hw.pagesize", &ps, &m, NULL, 0)) return 0;
-    return (uint64_t)pages * ps;
+    SysMemorySnapshot ram = {0};
+    darwin_host_memory(&ram);
+    return ram.host_available_bytes;
 #else
     return meminfo_kb("MemAvailable:") * 1024;
 #endif
@@ -795,15 +842,7 @@ void sys_memory_snapshot(SysMemorySnapshot *out) {
     proc_memory_pair("/proc/self/status", "VmRSS:", SYS_MEM_RSS_CURRENT, &out->rss_current_bytes,
                      "VmHWM:", SYS_MEM_RSS_PEAK, &out->rss_peak_bytes, &out->valid);
 #elif defined(__APPLE__)
-    out->host_total_bytes = sys_ram_total();
-    if (out->host_total_bytes) out->valid |= SYS_MEM_HOST_TOTAL;
-    uint32_t pages = 0, ps = 0;
-    size_t n = sizeof pages, m = sizeof ps;
-    if (!sysctlbyname("vm.page_free_count", &pages, &n, NULL, 0) && n == sizeof pages &&
-        !sysctlbyname("hw.pagesize", &ps, &m, NULL, 0) && m == sizeof ps && ps) {
-        out->host_free_bytes = (uint64_t)pages * ps; /* uint32 x uint32 fits */
-        out->valid |= SYS_MEM_HOST_FREE;
-    }
+    darwin_host_memory(out);
     mach_task_basic_info_data_t ti;
     mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
     if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&ti, &count) == KERN_SUCCESS &&

@@ -13,7 +13,7 @@ An arrow means “may directly include the public interface of”. Every module 
 | formats | Package validation and borrowed tensor descriptions | core |
 | operations | Math semantics, layouts, validation, reference contracts | memory |
 | models | Family graphs, tokenizer protocols and state schemas | formats, operations, memory |
-| backends | Backend-neutral device and submission interface | operations, memory |
+| backends | Backend-neutral device and submission interface, plus opt-in Apple Silicon Metal (`GPU=metal`) behind `apple_compute.h` | operations, memory |
 | backends/cpu, backends/vulkan | Actual resource handles, kernels and execution | backends, operations, memory |
 | sampling, speculative | Token selection and proposal/verification rules respectively | operations |
 | reasoning | Per-request budgets, counters and transition decisions | core |
@@ -44,7 +44,7 @@ New directories use `src/<module>/public/` for exported headers. Concrete CPU an
 
 ## Dependency audit
 
-The [live map](../tools/architecture.json) has **zero legacy edges** across 188 native files. No permission was added. The original 73 exceptions fell to 58 after tensor views at `f0f35ed`. The remaining 58 were accounted for as follows.
+The [live map](../tools/architecture.json) has **zero legacy edges** across 206 native files (including the isolated Apple Silicon Metal files and shared projection/attention headers added on `codex/macos-support`). No permission was added. The original 73 exceptions fell to 58 after tensor views at `f0f35ed`. The remaining 58 were accounted for as follows.
 
 | Before | Current owner |
 |---|---|

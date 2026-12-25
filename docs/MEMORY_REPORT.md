@@ -11,6 +11,22 @@ Place `--memory-report` first to collect measurements without enabling Auto, cal
 - `MEMORY_NATIVE` labels Lightning's retained host subtotal and DiffusionGemma's workspace estimate. `MEMORY_VIDEO` separates budgeted workspace from tracked tensor bytes. Video HTTP forwards the flag to the rendering child. Read each PID separately. Speech reports process-level measurements. Internal library allocations, tokenizer overhead and transient buffers may lack detailed counters.
 - The operator sees start, successful load, completed inference attempts and normal exit as applicable. A forced exit or invalid request may omit later records. The OS peak can include other requests. A dry run reports no model load. No telemetry changes a placement decision. Use `--auto-explain` separately when comparing with a compatible Auto plan.
 
+## Apple Silicon memory readings
+
+Run `./vkllm --memory-report --show-config` from the build directory for startup and exit observations without loading weights. Look for `MEMORY_PROCESS` on standard error. Values are bytes. Unknown fields remain unknown even when another measurement is available.
+
+| Field | Interpretation on macOS |
+|---|---|
+| `host_total` | Physical memory shared by CPU and integrated graphics. Count this capacity once. |
+| `host_free` | Mach free pages excluding speculative pages. |
+| `host_available` | Planning estimate from Mach free pages including speculative pages, plus inactive pages capped at the file-backed page count. |
+| `phys_footprint` | Current task footprint from Mach. Read independently of RSS and mapped views. |
+| `private_commit`, `commit_room` | Unknown on this path. |
+
+The [Mach VM statistics definitions](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/vm_statistics.h) include speculative pages in the free count. The estimate never adds purgeable pages separately. The inactive and file-backed counts describe overlapping populations. The estimate can overstate immediately reclaimable space, especially if inactive pages are dirty or anonymous. It cannot guarantee an allocation or predict swap.
+
+Smart Auto, host admission checks and the optional pressure controller consume the same availability estimate. A failed or inconsistent Mach observation leaves availability unknown. The controller keeps its existing sample interval and recovery thresholds. The existing shared-pool planner compares the larger of primary and fallback peaks against host room, including overlapping device allocations when applicable. The opt-in [Metal session](MACOS_WORKFLOWS.md) reports one shared workspace separately. It is allocated after CPU model load, outside Auto. Do not add that allocation to observed RSS. Under sustained low pressure the enabled controller drops the workspace at a serialized boundary and continues on CPU. Actual combined peaks and recovery still need device evidence.
+
 ## Owner example on Windows
 
 From the repository root, choose the executable you built and a compatible local Qwen3.5 4B model. A temporary empty configuration keeps existing profiles out of the comparison. The following example uses the laptop build and local checkpoint.
@@ -48,3 +64,6 @@ Classic text with `--memory-report`, `--auto-explain` or `--memory-pressure on` 
 Compare vkllm reservations, their peaks, driver heap use and traffic separately. Two handles on one UUID can observe the same heap. Never sum their driver readings or assume their peaks coincide. Counters may span earlier turns. Missing values in the separate pressure summary remain unknown. Pressure mode can evict optional cached state, so leave it unchanged for matched comparisons.
 
 See the [work split](ENGINEERING_PLAN.md), [forecast accounting](FORECAST_ACCOUNTING.md) and [clone review](INFERENCE_REUSE.md).
+
+
+The V5 `METAL_DECODE` record reports bytes for directly bound model-owned allocations (`shared_bytes`) separately from additional tentative recurrent banks (`state_extra`). Only the latter adds state storage. Both share the admission budget with the mapped weights and arena. The model owns the primary banks, KV and convolution rings. Rounded ring sizes are counted in host allocation totals. On session teardown, committed alternate state is restored to primary storage before GPU resources are released. For the 18 × 16 × 128 × 128 F32 example, fully eligible tentative banks add 18 MiB. Verify actual footprint, failed admission and pressure teardown on device.

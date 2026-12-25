@@ -58,8 +58,25 @@ static int vk_load_library(void) {
     if (!lib) return -1;
     vkGetInstanceProcAddr_ = (PFN_vkGetInstanceProcAddr)(void (*)(void))GetProcAddress(lib, "vkGetInstanceProcAddr");
 #else
-    void *lib = dlopen("libvulkan.so.1", RTLD_NOW);
+    void *lib = NULL;
+#ifdef __APPLE__
+    /* MoltenVK is commonly installed with the Vulkan SDK in one of these
+       standard locations. Avoid searching the current directory or PATH. */
+    static const char *const paths[] = {
+        "/Library/Frameworks/MoltenVK.framework/MoltenVK",
+        "/opt/homebrew/lib/libvulkan.1.dylib",
+        "/usr/local/lib/libvulkan.1.dylib",
+        "/usr/local/lib/libvulkan.dylib",
+        "/opt/homebrew/lib/libvulkan.dylib",
+        "/usr/local/lib/libMoltenVK.dylib",
+        "/opt/homebrew/lib/libMoltenVK.dylib"
+    };
+    for (size_t i = 0; i < sizeof paths / sizeof paths[0] && !lib; i++)
+        lib = dlopen(paths[i], RTLD_NOW | RTLD_LOCAL);
+#else
+    lib = dlopen("libvulkan.so.1", RTLD_NOW);
     if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW);
+#endif
     if (!lib) return -1;
     vkGetInstanceProcAddr_ = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
 #endif
@@ -575,6 +592,32 @@ static int probe_setup_error(VkResult r) {
         return GPU_PROBE_UNSUPPORTED;
     return GPU_PROBE_SETUP;
 }
+#ifdef __APPLE__
+/* The loader may hide portability devices until the instance opts in.
+   A direct MoltenVK ICD need not expose the loader extension. */
+static int apple_extension(VkPhysicalDevice pd, const char *name) {
+    PFN_vkEnumerateInstanceExtensionProperties enumerate = NULL;
+    if (!pd) {
+        enumerate = (PFN_vkEnumerateInstanceExtensionProperties)
+            vkGetInstanceProcAddr_(VK_NULL_HANDLE,"vkEnumerateInstanceExtensionProperties");
+        if (!enumerate) return -1;
+    } else if (!vkEnumerateDeviceExtensionProperties) return -1;
+    uint32_t n = 0;
+    VkResult r = pd ? vkEnumerateDeviceExtensionProperties(pd,NULL,&n,NULL) : enumerate(NULL,&n,NULL);
+    if (r != VK_SUCCESS || n > 1024) return -1;
+    if (!n) return 0;
+    VkExtensionProperties *props = calloc(n,sizeof *props);
+    if (!props) return -1;
+    uint32_t cap=n;
+    r = pd ? vkEnumerateDeviceExtensionProperties(pd,NULL,&n,props) : enumerate(NULL,&n,props);
+    int found = r==VK_SUCCESS && n<=cap ? 0 : -1;
+    for (uint32_t i=0; !found && i<n; i++)
+        if (!strncmp(props[i].extensionName,name,VK_MAX_EXTENSION_NAME_SIZE)) found=1;
+    free(props);
+    return found;
+}
+#endif
+
 static VkInstance make_instance(int *probe) {
     if (vk_load_library()) return VK_NULL_HANDLE;
     uint32_t ver = VK_API_VERSION_1_0;
@@ -587,6 +630,16 @@ static VkInstance make_instance(int *probe) {
     ai.pApplicationName = "vkllm"; ai.apiVersion = VK_API_VERSION_1_2;
     VkInstanceCreateInfo ci = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo = &ai;
+#ifdef __APPLE__
+    const char *port = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+    int enumerate_portability = apple_extension(VK_NULL_HANDLE,port);
+    if (enumerate_portability<0) { if (probe) *probe=GPU_PROBE_SETUP; return VK_NULL_HANDLE; }
+    if (enumerate_portability) {
+        ci.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+        ci.enabledExtensionCount=1;
+        ci.ppEnabledExtensionNames=&port;
+    }
+#endif
     VkInstance inst;
     VkResult r = vkCreateInstance(&ci, NULL, &inst);
     if (r != VK_SUCCESS) { if (probe) *probe = probe_setup_error(r); return VK_NULL_HANDLE; }
@@ -1037,7 +1090,16 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
     }
     /* tensor cores: VK_KHR_cooperative_matrix with 16x16x16 fp16 x fp16 -> fp32 matrices at subgroup scope, and 32-lane subgroups */
     static const char *coop_ext = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
-    const char *exts[3]; uint32_t nexts = 0;
+    const char *exts[4]; uint32_t nexts = 0;
+#ifdef __APPLE__
+    const char *subset = "VK_KHR_portability_subset";
+    int portability = apple_extension(g->phys,subset);
+    if (portability < 0) {
+        *rc = GPU_PROBE_SETUP;
+        vkDestroyInstance(inst,NULL); free(g); return NULL;
+    }
+    if (portability) exts[nexts++] = subset;
+#endif
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
     if (mode == VK_OPEN_FULL) {
         const char *env = env_get("COOP");

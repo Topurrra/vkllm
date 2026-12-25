@@ -54,6 +54,12 @@ The [PC owner run](PHASE_1_VALIDATION.md#finalpc-results) passed both fixed-inpu
 
 Pause the 35B wording investigation. CPU activation rounding and routing feedback explain a measured source of drift. [Higher CPU precision](PHASE_1_VALIDATION.md#hyperconnection-accuracy) improved one operation but cost throughput and changed the answer earlier. Keep it opt-in. Reopen on nonfinite scores, a failed fixed-input check, instability within one route or a reproducible quality regression. Use matched token histories and multiple prompts then. Cross-device greedy wording alone is insufficient.
 
+### Active hardware focus — Windows CPU and Vulkan first, Apple Silicon paused
+
+Active development moves back to the **Windows PC (`i9-14900KF`, 64 GB RAM, 8 GB RTX 4060)** alongside **x64 laptops with integrated Intel Vulkan GPUs** (such as older dual-channel ThinkPad-class systems). Prioritize making Windows CPU and Vulkan execution—from constrained integrated GPUs and partial CPU/GPU MoE offload up to resident discrete GPUs—as reliable and capable as possible before resuming Apple Silicon tuning. **Phase 2 remains paused** until separate explicit human authorization on the Windows workflow.
+
+The initial [Apple Silicon CPU, MoltenVK portability and opt-in Metal V6–V18 checkpoint](MACOS_WORKFLOWS.md) (including `WT_Q8A64` `affine64` import) is integrated so both machines share one `main` baseline, then **paused**. Unified memory allows MacBooks to hold larger checkpoints, but measured efficiency lags behind the Windows CPU/Vulkan targets and several Metal paths—including the V18 native Q8 output-head score discrepancy (`13/47` score/token pairs flagged despite matching text)—still await owner validation. Do not expand Metal scope until the Windows CPU and Vulkan milestones are satisfied.
+
 ### Phase 2 — shared Vulkan optimizations after LFM2
 
 After owner authorization, review the preserved LFM2 work and record its revision, defaults, correctness and timings before changing shared dispatch. The five tasks below extend the existing Phase 2 experiments, including expert profiling (2.1), placement (2.3) and Smart Auto (2.8). Keep those identifiers stable.
@@ -163,7 +169,7 @@ Use the same checkpoint and tokenizer, prompt, context, seed, output limit and s
 | 3 | Complete existing model support | Resume Lightning, then other partial models. Keep graph acceleration, trained adapters and state recovery separate. |
 | 4 | Concurrent inference | Compare replicas, chunked prefill and continuous batching for latency and aggregate throughput. |
 | 5 | RAM, VRAM and storage optimization | Improve residency and paging with measured working sets and storage traffic. |
-| 6 | Other native backends | Evaluate CUDA, ROCm, Metal and NPU paths using matched workloads and suitable hardware. |
+| 6 | Other native backends | Initial Apple Silicon Metal (`V6–V18`, `affine64`) is checkpointed and paused while Windows CPU + Vulkan lead; evaluate CUDA, ROCm, Metal parity and NPU paths later using matched workloads. |
 | 7 | Speech, translation and multimodal maturity | Compare original models, long audio, streaming, quality and commercial licensing. |
 | 8 | Production deployment | Close sustained load, privacy, packaging and recovery gates for each deployment. |
 

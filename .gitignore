@@ -1,4 +1,5 @@
 # Local output. Prebuilt executables are distributed through GitHub Releases.
+.DS_Store
 /build/
 /bin/*.exe
 /bin/*.dll
@@ -6,6 +7,9 @@
 /flashhead-*.avi
 /flashhead-*.mp4
 /vkllm
+/vkllm-metal
+/vkllm-metal.metal.o
+/vkllm-vulkan
 /vkllm.exe
 /vkllm-dev*
 /qwen4pc

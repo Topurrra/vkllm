@@ -276,7 +276,16 @@ void hw_print(const Hardware *h, FILE *f) {
     else fprintf(f, "total unknown");
     if (have_ram_avail(h)) fprintf(f, ", %.1f GiB available", gib(h->ram_avail));
     else fprintf(f, ", available unknown");
+#ifdef __APPLE__
+    if (!h->fake && have_ram_avail(h)) fprintf(f, " (Mach estimate)");
+#endif
     fprintf(f, "%s\n", h->fake ? " (simulated)" : "");
+#ifdef __APPLE__
+    if (!h->fake && !h->has_gpu) {
+        fprintf(f, "  GPU   CPU execution only (no active GPU backend)\n");
+        return;
+    }
+#endif
     if (!h->has_gpu) { fprintf(f, "  GPU   none found (no Vulkan 1.2 driver or GPU): the CPU does everything\n"); return; }
     fprintf(f, "  GPU   %s, %.1f GB %s", h->gpu.name, gib(h->gpu.vram), h->gpu.integrated ? "shared with the system RAM" : "VRAM");
     if (h->gpu.budget) fprintf(f, " (%.1f GB usable now)", gib(h->gpu.budget));

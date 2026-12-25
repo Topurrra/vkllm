@@ -104,6 +104,7 @@ static int valid_shape(const VkllmTensor *t) {
     }
     if (t->type != WT_F32 && t->type != WT_F16 && t->type != WT_I64 && cols % QBLOCK) return 0;
     if ((t->type == WT_Q3 || t->type == WT_Q2A) && cols % (8 * QBLOCK)) return 0;
+    if (t->type == WT_Q8A64 && t->ndim != 2) return 0;
     uint64_t rb = weight_row_bytes((int)t->type, (int)cols);
     return rb && rb <= UINT64_MAX / rows && t->nbytes == rows * rb;
 }
@@ -191,10 +192,13 @@ ModelMetaStatus model_meta_open(const char *path, ModelMeta **out, char *err, si
     m->info.file_bytes = extent;
     m->info.family = h.cfg[C_FAMILY]; m->info.layers = h.cfg[C_LAYERS]; m->info.hidden = h.cfg[C_HIDDEN];
     m->info.experts = h.cfg[C_EXPERTS]; m->info.topk = h.cfg[C_TOPK];
+    int affine64=0, other_encoding=0;
     for (uint32_t i = 0; i < h.n_tensors; ++i) {
         const VkllmTensor *t = &m->tensor[i];
+        affine64 |= t->type == WT_Q8A64;
+        other_encoding |= t->type != WT_Q8A64 && t->type != WT_F32 && t->type != WT_I64;
         if (!valid_name(t->name)) FAIL(MODEL_META_MALFORMED, "invalid tensor name");
-        if (t->type > WT_KF4) FAIL(MODEL_META_UNSUPPORTED, "unknown tensor encoding");
+        if (t->type > WT_Q8A64) FAIL(MODEL_META_UNSUPPORTED, "unknown tensor encoding");
         if (!valid_shape(t) || t->offset < sizeof h || !in_file(t->offset, t->nbytes, extent) ||
             overlaps(t->offset, t->nbytes, h.dir_offset, dbytes) ||
             overlaps(t->offset, t->nbytes, h.tok_offset, h.tok_size))
@@ -202,6 +206,9 @@ ModelMetaStatus model_meta_open(const char *path, ModelMeta **out, char *err, si
         if (!summarize(&m->info, t)) FAIL(MODEL_META_MALFORMED, "logical category byte count overflow");
         m->index[i] = t;
     }
+    if (affine64 && (other_encoding || h.cfg[C_FAMILY]!=FAMILY_QWEN35 ||
+        h.cfg[C_EXPERTS] || h.cfg[C_V_DEPTH] || memcmp(h.magic,VKLLM_MAGIC,8)))
+        FAIL(MODEL_META_UNSUPPORTED, "affine64 requires a pure dense Qwen3.5 text package");
     /* Ranges are independently validated. Distinct named views of shared
        storage are legal: count their union, not one payload per name. */
     qsort(m->index, h.n_tensors, sizeof *m->index, cmp_region);

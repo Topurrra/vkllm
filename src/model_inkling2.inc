@@ -31,7 +31,7 @@ static void ink_mm_n(Model *m, const float *X, int T, int cols, const QMat **W, 
     for (int i = 0; i < n; i++) if (W[i]->type != WT_F32) quant = 1;
     if (quant) quant_rows(X, T, cols, cols, m->qa, m->qad);
     for (int i = 0; i < n; i++) jobs[i] = job(W[i], T, X, cols, quant ? m->qa : NULL, quant ? m->qad : NULL, Y[i], (int)W[i]->rows);
-    mm_run(jobs, n);
+    mm_run(m, jobs, n);
 }
 static void ink_mm(Model *m, const QMat *W, const float *X, int T, float *Y) { const QMat *w[1] = {W}; float *y[1] = {Y}; ink_mm_n(m, X, T, W->cols, w, y, 1); }
 
@@ -117,7 +117,7 @@ static void ink_moe(Model *m, const InkLayer *IL, int T) {
     int D = m->c[C_HIDDEN], E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], nb = D / QBLOCK;
     float scale = m->c[C_ROUTE_SCALE] > 0 ? (float)m->c[C_ROUTE_SCALE] / 10000.0f : 1.0f;
     MMJob j0 = job(&IL->router, T, m->X, D, NULL, NULL, m->RL, E);
-    mm_run(&j0, 1);
+    mm_run(m, &j0, 1);
     float *pick = m->tmp;
     for (int t = 0; t < T; t++) {
         float *r = m->RL + (size_t)t * E;
@@ -165,7 +165,7 @@ static void ink_moe(Model *m, const InkLayer *IL, int T) {
         QMat w = sub_rows(&IL->ex_gate_up, (int64_t)e * 2 * MI, 2 * MI);
         jobs[nj++] = job(&w, n, m->Xs + (size_t)s0 * D, D, m->qa + (size_t)s0 * D, m->qad + s0 * XD_ROW(nb), m->GU + (size_t)s0 * 2 * MI, 2 * MI);
     }
-    mm_run(jobs, nj);
+    mm_run(m, jobs, nj);
     const float beta = k->situ_b, lb = k->situ_lb;
     for (int s = 0; s < NA; s++) {
         const float *g = m->GU + (size_t)s * 2 * MI;
@@ -184,7 +184,7 @@ static void ink_moe(Model *m, const InkLayer *IL, int T) {
         QMat w = sub_rows(&IL->ex_down, (int64_t)e * D, D);
         jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * MI, MI, m->qb + (size_t)s0 * MI, m->qbd + s0 * XD_ROW(MI / QBLOCK), m->DS + (size_t)s0 * D, D);
     }
-    mm_run(jobs, nj);
+    mm_run(m, jobs, nj);
     free(jobs);
     memset(m->Y, 0, sizeof(float) * (size_t)T * D);
     for (int s = 0; s < NA; s++) axpy_f32(m->Y + (size_t)m->slot_tok[s] * D, m->slot_w[s], m->DS + (size_t)s * D, D);
@@ -221,7 +221,7 @@ void model_ink_moe_cpu(Model *m, int ip, int T, const float *X, const int *topi,
         QMat w = sub_rows(&IL->ex_gate_up, (int64_t)e * 2 * MI, 2 * MI);
         jobs[nj++] = job(&w, n, m->Xs + (size_t)s0 * D, D, m->qa + (size_t)s0 * D, m->qad + s0 * XD_ROW(nb), m->GU + (size_t)s0 * 2 * MI, 2 * MI);
     }
-    mm_run(jobs, nj);
+    mm_run(m, jobs, nj);
     const float beta = k->situ_b, lb = k->situ_lb;
     for (int s = 0; s < NA; s++) {
         const float *g = m->GU + (size_t)s * 2 * MI;
@@ -240,7 +240,7 @@ void model_ink_moe_cpu(Model *m, int ip, int T, const float *X, const int *topi,
         QMat w = sub_rows(&IL->ex_down, (int64_t)e * D, D);
         jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * MI, MI, m->qb + (size_t)s0 * MI, m->qbd + s0 * XD_ROW(MI / QBLOCK), m->DS + (size_t)s0 * D, D);
     }
-    mm_run(jobs, nj);
+    mm_run(m, jobs, nj);
     free(jobs);
     for (int s = 0; s < NA; s++) axpy_f32(out + (size_t)m->slot_tok[s] * D, m->slot_w[s], m->DS + (size_t)s * D, D);
 }

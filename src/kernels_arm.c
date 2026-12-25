@@ -35,6 +35,8 @@ uint16_t f32_to_f16(float f) {
     return vget_lane_u16(vreinterpret_u16_f16(h), 0);
 }
 
+static inline float32x4_t load_f16x4(const uint16_t *p) { return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(p))); }
+
 void quantize_row_q8(const float *x, int8_t *q, float *d, int n) {
     for (int b = 0; b < n / QBLOCK; b++) {
         const float *xb = x + b * QBLOCK;
@@ -114,6 +116,65 @@ void kq_dot_quant(const uint8_t *row, int nb, int nt, const int8_t *xq, const fl
     default: dot_n(row, nb, xq, xd, cols, res, mode, 4); break;
     }
 }
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+/* Share the two activation vectors and one scale across four output rows.
+   Each accumulator follows dot_n's SDOT lanes, block order and final reduction. */
+void kq_dot_quant4(const uint8_t *row, size_t rb, int nb, int nt,
+                   const int8_t *xq, const float *xd, int cols, float *out, int mode) {
+    if (nt != 1 || mode != 0) {
+        for (int r=0;r<4;r++)
+            kq_dot_quant(row+r*rb,nb,nt,xq,xd,cols,out+r*nt,mode);
+        return;
+    }
+    float32x4_t acc[4] = {0};
+    int b=0;
+    /* Widen four adjacent block scales in hardware instead of sixteen
+       scattered table reads. Keep each row's FMA sequence unchanged. */
+#if defined(VKLLM_ARM_Q8_VECTOR) || (defined(__APPLE__) && !defined(VKLLM_ARM_Q8_TABLE))
+    for (;b+4<=nb;b+=4) {
+        float32x4_t scales[4];
+        float32x4_t xs=vld1q_f32(xd+b);
+        for (int r=0;r<4;r++) {
+            scales[r]=vmulq_f32(load_f16x4((const uint16_t *)(row+r*rb)+b),xs);
+        }
+#ifdef __clang__
+#pragma clang loop unroll(full)
+#endif
+        for (int k=0;k<4;k++) {
+            const int8_t *x=xq+(size_t)(b+k)*QBLOCK;
+            int8x16_t a=vld1q_s8(x), c=vld1q_s8(x+16);
+#ifdef __clang__
+#pragma clang loop unroll(full)
+#endif
+            for (int r=0;r<4;r++) {
+                const int8_t *w=(const int8_t *)(row+r*rb+2*(size_t)nb)+(size_t)(b+k)*QBLOCK;
+                int32x4_t dot=vdotq_s32(vdupq_n_s32(0),vld1q_s8(w),a);
+                dot=vdotq_s32(dot,vld1q_s8(w+16),c);
+                acc[r]=vfmaq_n_f32(acc[r],vcvtq_f32_s32(dot),scales[r][k]);
+            }
+        }
+    }
+#endif
+    for (;b<nb;b++) {
+        const int8_t *x=xq+(size_t)b*QBLOCK;
+        int8x16_t a=vld1q_s8(x), c=vld1q_s8(x+16);
+        const float scale=xd[b];
+#ifdef __clang__
+#pragma clang loop unroll(full)
+#endif
+        for (int r=0;r<4;r++) {
+            const uint8_t *base=row+r*rb;
+            const int8_t *w=(const int8_t *)(base+2*(size_t)nb)+(size_t)b*QBLOCK;
+            int32x4_t dot=vdotq_s32(vdupq_n_s32(0),vld1q_s8(w),a);
+            dot=vdotq_s32(dot,vld1q_s8(w+16),c);
+            float dw=f16_to_f32(((const uint16_t *)base)[b]);
+            acc[r]=vfmaq_n_f32(acc[r],vcvtq_f32_s32(dot),dw*scale);
+        }
+    }
+    for (int r=0;r<4;r++) out[r]=vaddvq_f32(acc[r]);
+}
+#endif
 
 float dot_f32(const float *a, const float *b, int n) {
     float32x4_t s0 = vdupq_n_f32(0), s1 = s0, s2 = s0, s3 = s0;
@@ -220,8 +281,6 @@ void dot4x3_f32(const float *a, int stride, const float *x, int xstride, int n, 
             out[t * ostride + r] = v;
         }
 }
-
-static inline float32x4_t load_f16x4(const uint16_t *p) { return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(p))); }
 
 float dot_f32_f16(const float *a, const uint16_t *b, int n) {
     float32x4_t s0 = vdupq_n_f32(0), s1 = s0;

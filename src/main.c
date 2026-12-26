@@ -66,7 +66,7 @@ typedef struct {
     int quest_pages, quest_recent;  /* raw CLI only, zero off */
     int auto_df_pilot;  /* one CLI request, never an INI key or learned preference */
     int auto_draft;     /* CLI workload hint, resolved once before loading */
-    int mtp, mtp_adapt, spec_cost, copy_index, memory_pressure, draft_tokens, draft_words, draft_words_strict, draft_words_adapt, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, gpu_prefill_only, moe_prefill_gpu, moe_prefill_min, prompt_refill, kv_initial, kv_sparse_pages, vision, image_max_pixels, dflash_block, dflash_adapt, loop_guard, thinking_budget, ink_passes, max_slots, prefix_cache;
+    int mtp, mtp_adapt, spec_cost, copy_index, memory_pressure, draft_tokens, draft_words, draft_words_strict, draft_words_adapt, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, gpu_prefill_only, moe_prefill_gpu, moe_prefill_min, prompt_refill, kv_initial, gpu_kv_max, kv_sparse_pages, vision, image_max_pixels, dflash_block, dflash_adapt, loop_guard, thinking_budget, ink_passes, max_slots, prefix_cache;
     double temperature, top_p, presence_penalty, skip_inputs, control_vector_scale, ram_budget;
     long long seed;
 } Settings;
@@ -138,6 +138,7 @@ static const Opt OPTS[] = {
     {"moe_prefill_min", S_INT(moe_prefill_min), "MoE grouped prefill: an expert the hot-expert cache lacks is copied to the GPU when at least this many tokens of a prompt chunk chose it, otherwise the CPU runs it (-1 = tune it from timings: can be faster, but the same prompt can then give a different answer each run)"},
     {"prompt_refill", S_INT(prompt_refill), "MoE models on the GPU: before answering, fill the hot-expert cache with the experts the prompt used most (0 = off)"},
     {"kv_initial", S_INT(kv_initial), "GPU: the key/value cache starts with this many positions and grows with the conversation; until then the memory serves the hot-expert cache (0 = the whole context from the start)"},
+    {"gpu_kv_max", S_INT(gpu_kv_max), "GPU long-context O(1) virtual KV cap in tokens (0 = off, -1 = auto 4096 for >8K context, >=512 = fixed cap paged to C: cache)"},
     {"vision", S_BOOL(vision), "load the image encoder (if the model has one)"},
     {"image_max_pixels", S_INT(image_max_pixels), "bigger pictures are scaled down to this"},
     {"control_vector", S_STR(control_vector), "control vector file (.gguf) that steers the model, e.g. one that removes refusals; empty = none"},
@@ -2507,10 +2508,23 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     if (reference_ids && !*reference_ids) reference_ids=NULL;
     int trace_ids = trace_scores || (trace && !strcmp(trace,"ids"));
     int queued[16], next_id=0, pending_ids=0;
-    int chain=session_features(m).chain_limit && !g_hook && !cs && (!thinking || session_features(m).thinking_chain) && !im->n && !prompt->has_mm &&
+    const char *chain_env = getenv("VKLLM_GPU_CHAIN");
+    int chain_lim = session_features(m).chain_limit;
+    if (chain_env && *chain_env) {
+        int v = atoi(chain_env);
+        if (v <= 0) chain_lim = 0;
+        else if (v == 1) { if (chain_lim <= 0) chain_lim = 8; }
+        else chain_lim = v;
+    } else if (chain_lim <= 0 && model_gpu_layers(m) > 0) {
+        chain_lim = 8;
+    }
+    if (chain_lim > 16) chain_lim = 16;
+    int chain = chain_lim > 1 && !g_hook && !cs &&
+        (!thinking || session_features(m).thinking_chain || model_truncatable(m)) &&
+        !im->n && !prompt->has_mm &&
         !use_df && !use_ss && !use_mtp && !use_lm && !indexed && !qv && !cost.on &&
-        !trace_scores && !pf && !sustain && s->temperature==0 && s->presence_penalty==0 &&
-        s->gpu_sample && s->gpu_replay && !s->gpu_prefill_only ? session_features(m).chain_limit : 0;
+        !trace_scores && !pf && !sustain && s->temperature <= 0 && s->presence_penalty == 0 &&
+        s->gpu_sample && s->gpu_replay && !s->gpu_prefill_only ? chain_lim : 0;
     while (n_gen < s->max_tokens) {
         if (gen_stopped()) goto cancelled;
         if (trace_ids) {
@@ -2560,7 +2574,12 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                     /* The guard replaces the current ID before it is
                        delivered. Undo that input and all later queued inputs.
                        The last predicted ID was never consumed. */
-                    if (next_id<pending_ids && session_chain_trim(m,pending_ids-next_id)) goto forward_failed;
+                    if (next_id<pending_ids) {
+                        int trim = pending_ids - next_id;
+                        if (session_chain_trim(m, trim) != 0 &&
+                            !(model_truncatable(m) && model_truncate(m, model_pos(m) - trim) == 0))
+                            goto forward_failed;
+                    }
                     next_id=pending_ids=0;
                     tok_id = SP.think_end;   /* the model reads the think-end marker instead of the replaced word */
                     grammar_forced = 0;
@@ -2822,22 +2841,32 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                 !(cs && (cs->filter || cs->no_calls || cs->in_call)))
                 pick=model_apple_greedy(m,(float)s->presence_penalty);
 #endif
-            if (chain && pick && (!td || session_features(m).thinking_chain)) {
+            if (chain && pick && (!td || session_features(m).thinking_chain || model_truncatable(m))) {
                 int count=s->max_tokens-n_gen;
                 if (count>chain) count=chain;
                 if (count>room) count=room;
-                pending_ids=model_chain_greedy(m,tok_id,queued,count);
-                if (pending_ids<0) { forward_rc=-1; goto forward_failed; }
-                /* Output i was predicted by input i. Commit through that
-                   input only. Later KV rows are masked by position and the
-                   bounded chain preserves the live short-convolution ring. */
-                for (int i=0;i<pending_ids;++i) {
-                    if (!is_stop(queued[i]) && queued[i]!=SP.think && queued[i]!=SP.think_end) continue;
-                    if (session_chain_trim(m,pending_ids-i-1)) goto forward_failed;
-                    pending_ids=i+1;
-                    break;
+                if (td && think_cap > 0) {
+                    int rem = think_cap - think_tokens;
+                    if (rem < 2) count = 0;
+                    else if (count > rem) count = rem;
                 }
-                if (pending_ids) { tok_id=queued[0]; next_id=1; continue; }
+                if (count >= 2) {
+                    pending_ids=model_chain_greedy(m,tok_id,queued,count);
+                    if (pending_ids<0) { forward_rc=-1; goto forward_failed; }
+                    /* Output i was predicted by input i. Commit through that
+                       input only. Later KV rows are masked by position and the
+                       bounded chain preserves the live short-convolution ring. */
+                    for (int i=0;i<pending_ids;++i) {
+                        if (!is_stop(queued[i]) && queued[i]!=SP.think && queued[i]!=SP.think_end) continue;
+                        int trim = pending_ids - i - 1;
+                        if (trim > 0 && session_chain_trim(m, trim) != 0 &&
+                            !(model_truncatable(m) && model_truncate(m, model_pos(m) - trim) == 0))
+                            goto forward_failed;
+                        pending_ids=i+1;
+                        break;
+                    }
+                    if (pending_ids) { tok_id=queued[0]; next_id=1; continue; }
+                }
             }
             if (pick) gpu_rand(m, s, 1);
             int ids[MODEL_GRAMMAR_HEAD_MAX], nids = 0, sparse = 0, reason = GH_MODEL;
@@ -4188,6 +4217,8 @@ typedef struct {
     SrvSlot *slots;
     Span spans[SRV_SPANS]; int span_next;                /* what the model wrote for earlier answers (see srv_key) */
     long served;
+    double ema_prefill_tps;
+    double ema_restore_mbps;
     char model_id[1100];
     char ini_path[1100];
 } Srv;
@@ -4512,12 +4543,50 @@ static int srv_restore_mode(Model *m, const ModelSnap *snap, int rows, LatencyCa
     }
     return rc;
 }
+static double srv_fixed_state_mib(const Model *m) {
+    if (!m || model_gpu_layers(m) <= 0) return 0.0;
+    int nl = model_cfg(m, C_LAYERS);
+    int nv = model_cfg(m, C_LIN_NV);
+    int dk = model_cfg(m, C_LIN_DK);
+    int dv = model_cfg(m, C_LIN_DV);
+    if (nl <= 0 || nv <= 0 || dk <= 0 || dv <= 0) return 0.0;
+    uint64_t ssm_per_layer = (uint64_t)nv * (uint64_t)dk * (uint64_t)dv * 4ULL;
+    int rec_layers = (nl * 3) / 4;
+    if (rec_layers < 1) rec_layers = 1;
+    return (double)((uint64_t)rec_layers * ssm_per_layer) / (1024.0 * 1024.0);
+}
+static int srv_snap_min_tokens(const Srv *S) {
+    const char *env = getenv("VKLLM_PREFIX_ADAPT");
+    if (env && !strcmp(env, "0")) return 16;
+    if (!S || !S->m) return 16;
+    double fixed_mib = srv_fixed_state_mib(S->m);
+    if (fixed_mib <= 0.0) return 16;
+    double prefill_tps = S->ema_prefill_tps > 0.0 ? S->ema_prefill_tps :
+                         (model_gpu_layers(S->m) > 0 ? 200.0 : 40.0);
+    double restore_mbps = S->ema_restore_mbps > 0.0 ? S->ema_restore_mbps : 750.0;
+    double t_snap = fixed_mib / restore_mbps;
+    int min_toks = (int)ceil(t_snap * prefill_tps * 1.15);
+    if (min_toks < 16) min_toks = 16;
+    if (min_toks > 512) min_toks = 512;
+    return min_toks;
+}
 static int srv_restore(Srv *s,int slot,LatencyCache *h) {
     SrvSlot *q=slot>=0?&s->slots[slot]:NULL;
     int n=q?q->n:s->ckpt_n;
+    double t0 = now_sec();
     if (srv_restore_mode(s->m,q?q->snap:s->ckpt,n,h,NULL)) {
         if (q) srv_drop_slot(q); else srv_drop_root(s);
         return -1;
+    }
+    double dt = (h && h->restore_s > 0.0) ? h->restore_s : (now_sec() - t0);
+    if (dt > 1e-4) {
+        double fixed_mib = srv_fixed_state_mib(s->m);
+        if (fixed_mib > 0.0) {
+            double mbps = fixed_mib / dt;
+            if (mbps > 10.0 && mbps < 50000.0)
+                s->ema_restore_mbps = s->ema_restore_mbps > 0.0 ?
+                    (0.75 * s->ema_restore_mbps + 0.25 * mbps) : mbps;
+        }
     }
     if (srv_set_live(s,q?q->tok:s->ckpt_tok,n)) return -1;
     s->cur_slot=slot;
@@ -4601,6 +4670,7 @@ static int srv_prepare(Srv *S, const Toks *P, LatencyCache *h) {
         model_reset(m); S->nlive = 0; S->cur_slot = -1;
         return 0;
     }
+    int min_toks = srv_snap_min_tokens(S);
     if (S->max_slots > 1) {
         int best = -1, bl = -1;
         for (int i = 0; i < S->max_slots; i++)
@@ -4614,25 +4684,28 @@ static int srv_prepare(Srv *S, const Toks *P, LatencyCache *h) {
             return S->nlive;
         }
         if (best >= 0 && bl > 0) {
-            if (S->cur_slot != best || model_pos(m) != S->slots[best].n) {   /* bring this conversation's state back */
-                if (srv_restore(S,best,h)<0) return -1;
-            }
-            if (S->cur_slot == best) {
-                int L = srv_lcp(S->live, S->nlive, P->v, P->n);
-                if (L > P->n - 1) L = P->n - 1;
-                if (L < 0) L = 0;
-                S->slots[best].last = ++S->srv_clock;
-                if (L == S->nlive) return L;
-                if (L > 0 && model_truncatable(m) && !model_truncate(m, L)) {
-                    if (h) h->kind = h->attempts ? LH_RESTORED_TRUNCATED : LH_TRUNCATED;
-                    S->nlive=L;
-                    return L;
+            int need_restore = (S->cur_slot != best || model_pos(m) != S->slots[best].n);
+            if (!need_restore || bl >= min_toks) {
+                if (need_restore) {   /* bring this conversation's state back */
+                    if (srv_restore(S,best,h)<0) return -1;
                 }
-                /* the conversation was edited mid-way: rebuild from the shared checkpoint below */
+                if (S->cur_slot == best) {
+                    int L = srv_lcp(S->live, S->nlive, P->v, P->n);
+                    if (L > P->n - 1) L = P->n - 1;
+                    if (L < 0) L = 0;
+                    S->slots[best].last = ++S->srv_clock;
+                    if (L == S->nlive) return L;
+                    if (L > 0 && model_truncatable(m) && !model_truncate(m, L)) {
+                        if (h) h->kind = h->attempts ? LH_RESTORED_TRUNCATED : LH_TRUNCATED;
+                        S->nlive=L;
+                        return L;
+                    }
+                    /* the conversation was edited mid-way: rebuild from the shared checkpoint below */
+                }
             }
         }
         model_reset(m); S->nlive = 0; S->cur_slot = -1;
-        if (S->ckpt && S->ckpt_n < P->n && srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n)
+        if (S->ckpt && S->ckpt_n >= min_toks && S->ckpt_n < P->n && srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n)
             return srv_restore(S,-1,h);
         return 0;
     }
@@ -4646,7 +4719,7 @@ static int srv_prepare(Srv *S, const Toks *P, LatencyCache *h) {
         S->nlive = L;
         return L;
     }   /* a plain KV cache: cut it */
-    if (S->ckpt && S->ckpt_n <= L && srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n)
+    if (S->ckpt && S->ckpt_n >= min_toks && S->ckpt_n <= L && srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n)
         return srv_restore(S,-1,h);
     model_reset(m); S->nlive = 0;
     return 0;
@@ -4933,11 +5006,12 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     }
     double restored = now_sec();
     int cached = from;
+    int snap_min = scoped ? 16 : srv_snap_min_tokens(S);
     if (hkey) {
         double begin = now_sec();
         if (hcache.unknown || (hcache.attempts && !cached)) res->latency.lookup = OBS_UNKNOWN_SCOPE;
         else {
-            int split = S->prefix_cache && from < sys_end && sys_end >= 16 && sys_end < P.n && !S->ink;
+            int split = S->prefix_cache && from < sys_end && sys_end >= snap_min && sys_end < P.n && !S->ink;
             int take = split && !(S->ckpt && S->ckpt_n == sys_end &&
                                    !memcmp(S->ckpt_tok, P.v, sizeof(int) * (size_t)sys_end));
             const int mode[] = {latency_bucket(hcache.restored_rows), split ? latency_bucket(sys_end - from) : 0, take};
@@ -4956,7 +5030,7 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
         srv_discard_live(S);
         res->status = 499; free(P.v); tools_free(tl); return -1;
     }
-    if (S->prefix_cache && (!scoped || scope.key) && from < sys_end && sys_end >= 16 && sys_end < P.n && !S->ink) {
+    if (S->prefix_cache && (!scoped || scope.key) && from < sys_end && sys_end >= snap_min && sys_end < P.n && !S->ink) {
         /* Read and capture the legal root checkpoint before decoding.
            No split or cache metadata is touched on ineligible scoped turns. */
         /* The generation hook does not yet exist: poll this request's own sink. */
@@ -5053,6 +5127,12 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     res->prefill_s = pre_s + g_gt.prefill_s; res->decode_s = g_gt.decode_s;
     res->restore_s = restored - tp0;
     res->fresh_prefill_s = fresh_prefix_s + g_gt.prefill_s;   /* excludes prefix snapshot creation */
+    if (P.n - cached >= 32 && res->fresh_prefill_s > 1e-4) {
+        double tps = (double)(P.n - cached) / res->fresh_prefill_s;
+        if (tps > 1.0 && tps < 100000.0)
+            S->ema_prefill_tps = S->ema_prefill_tps > 0.0 ?
+                (0.75 * S->ema_prefill_tps + 0.25 * tps) : tps;
+    }
     res->first_internal_s = g_gt.first_internal >= 0 ? g_gt.first_internal - t_start : -1;
     res->ttft_s = (x.t_first >= 0 ? x.t_first : now_sec()) - t_start;
     free(suffix.v);
@@ -5790,6 +5870,7 @@ static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
     mo.gpu_replay=s->gpu_replay; mo.gpu_prefill_only=s->gpu_prefill_only;
     mo.moe_prefill_gpu=s->moe_prefill_gpu; mo.moe_prefill_min=s->moe_prefill_min;
     mo.prompt_refill=s->prompt_refill; mo.kv_initial=s->kv_initial; mo.ink_passes=s->ink_passes;
+    model_set_gpu_kv_max(s->gpu_kv_max);
     mo.kv_sparse_pages=s->kv_sparse_pages; mo.kv_ssd=resolve_kv_ssd_path(s->kv_ssd); mo.repack=s->repack; mo.repack_experts=s->repack_experts; mo.repack_cache=s->repack_cache;
     /* Server defaults do not describe later requests; target permission is per request. */
     mo.fast_scores=s->fast_scores && !logits_test &&
@@ -5980,6 +6061,16 @@ static int srv_pkg_is_servable(const char *path) {
             id.kind == PKG_GGUF || id.kind == PKG_DENSE_PILOT);
 }
 
+static int srv_format_opt(const Settings *s, int k, char *dst, size_t n) {
+    if (k >= 0 && k < N_OPTS && OPTS[k].type == T_DBL) {
+        double v;
+        memcpy(&v, (const char *)s + OPTS[k].off, sizeof v);
+        int len = snprintf(dst, n, "%.6g", v);
+        return (len > 0 && (size_t)len < n) ? 0 : -1;
+    }
+    return format_opt(s, k, dst, n);
+}
+
 /* Updates selected keys in an INI file while preserving all user comments,
    blank lines, line endings, and untouched settings. */
 static int srv_save_ini_keys(const char *path, const Settings *s, const int *keys, int nkeys) {
@@ -6028,7 +6119,7 @@ static int srv_save_ini_keys(const char *path, const Settings *s, const int *key
         }
         if (match >= 0) {
             char want[4096], line[4400];
-            if (format_opt(s, k, want, sizeof want) || ini_assignment(line, sizeof line, k, want)) goto done;
+            if (srv_format_opt(s, k, want, sizeof want) || ini_assignment(line, sizeof line, k, want)) goto done;
             if (!updated[match]) {
                 if (ini_string(&out, line) || ini_string(&out, eol)) goto done;
                 updated[match] = 1;
@@ -6041,7 +6132,7 @@ static int srv_save_ini_keys(const char *path, const Settings *s, const int *key
     for (int i = 0; i < nkeys; ++i) {
         if (updated[i] || keys[i] < 0) continue;
         char want[4096], line[4400];
-        if (format_opt(s, keys[i], want, sizeof want) || ini_assignment(line, sizeof line, keys[i], want)) goto done;
+        if (srv_format_opt(s, keys[i], want, sizeof want) || ini_assignment(line, sizeof line, keys[i], want)) goto done;
         if (out.n && out.p[out.n - 1] != '\n' && !(out.n == 3 && !memcmp(out.p, "\xEF\xBB\xBF", 3)) &&
             ini_string(&out, eol)) goto done;
         if (ini_string(&out, line) || ini_string(&out, eol)) goto done;
@@ -6248,8 +6339,11 @@ static int srv_reload_model(Srv *S, const char *new_path, char *err, size_t err_
     }
     snprintf(S->base.model, sizeof S->base.model, "%s", new_path);
 
-    if (srv_activate_path(S, new_path, err, err_cap) == 0)
+    if (srv_activate_path(S, new_path, err, err_cap) == 0) {
+        S->ema_prefill_tps = 0.0;
+        S->ema_restore_mbps = 0.0;
         return 0;
+    }
 
     if (different && prev_path[0] && file_exists(prev_path)) {
         snprintf(S->base.model, sizeof S->base.model, "%s", prev_path);
@@ -6375,6 +6469,7 @@ static char *srv_build_config_json(const Srv *S, int is_post, int saved, int rel
             cJSON_AddStringToObject(adv, "effort", S->base.effort);
             cJSON_AddNumberToObject(adv, "thinking_budget", S->base.thinking_budget);
             cJSON_AddNumberToObject(adv, "gpu_expert_cache", S->base.gpu_expert_cache);
+            cJSON_AddNumberToObject(adv, "gpu_kv_max", S->base.gpu_kv_max);
             cJSON_AddNumberToObject(adv, "threads", S->base.threads);
         }
     }
@@ -6397,6 +6492,7 @@ static char *srv_manage_config(void *user, cJSON *body, int is_post, int *status
     int changed[32], nchanged = 0;
     int hw_changed = 0;
     int old_gpu_cache = S->base.gpu_expert_cache;
+    int old_gpu_kv_max = S->base.gpu_kv_max;
     int old_threads = S->base.threads;
 
     cJSON *jstyle = cJSON_GetObjectItemCaseSensitive(body, "style");
@@ -6502,6 +6598,11 @@ static char *srv_manage_config(void *user, cJSON *body, int is_post, int *status
             S->base.gpu_expert_cache = n < -1 ? -1 : n > 65536 ? 65536 : n;
             srv_add_changed(changed, &nchanged, 32, "gpu_expert_cache");
         }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "gpu_kv_max")) && cJSON_IsNumber(v)) {
+            int n = (int)v->valuedouble;
+            S->base.gpu_kv_max = n < -1 ? -1 : n > 65536 ? 65536 : n;
+            srv_add_changed(changed, &nchanged, 32, "gpu_kv_max");
+        }
         if ((v = cJSON_GetObjectItemCaseSensitive(adv, "threads")) && cJSON_IsNumber(v)) {
             int n = (int)v->valuedouble;
             S->base.threads = n < 0 ? 0 : n > 256 ? 256 : n;
@@ -6509,7 +6610,7 @@ static char *srv_manage_config(void *user, cJSON *body, int is_post, int *status
         }
     }
 
-    if (S->base.gpu_expert_cache != old_gpu_cache || S->base.threads != old_threads)
+    if (S->base.gpu_expert_cache != old_gpu_cache || S->base.gpu_kv_max != old_gpu_kv_max || S->base.threads != old_threads)
         hw_changed = 1;
 
     cJSON *japply = cJSON_GetObjectItemCaseSensitive(body, "apply_hardware");

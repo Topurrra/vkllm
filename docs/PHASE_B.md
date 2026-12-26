@@ -82,6 +82,14 @@ python tools/gguf_inspect.py .\models\example-00001-of-00002.gguf
 
 The optional standard-library inspector lists GGUF v2/v3 directories, tensor types, Qwen group names and tokenizer counts. It follows numbered siblings in the same directory, checks split numbering, conflicting fields and duplicate tensors, and skips weight payloads. Limits include 64 shards, 50,000 total tensors and 256 MiB of directory data across the set. Inspection cannot certify weight extents, tokenizer parity or execution. Native Qwen files continue to use the existing native path.
 
+## Milestone M1 · Vulkan Virtual KV, GQA FlashDecoding, Workspace Lending, Resident Chaining & Adaptive Prefix Crossover
+
+- **`O(1)` Vulkan Virtual KV (`gpu_kv_max` / `--gpu-kv-max`, `VKLLM_GPU_VIRTUAL_KV`, `VKLLM_GPU_KV_MAX`):** opt-in (`0` default) 3-zone physical KV cap per full-attention layer (`-1` = auto `4096` tokens when `context > 8192`, `>= 512` = fixed cap) that pages cold 16-token KV blocks to the local `C:` cache (`%LOCALAPPDATA%\vkllm\cache` / `$XDG_CACHE_HOME/vkllm` / `VKLLM_CACHE_DIR`). Exposed in CLI, `vkllm.ini`, and `--serve` `/v1/settings` `advanced.gpu_kv_max` (with hardware reload).
+- **Shared-KV GQA FlashDecoding (`PL_ATTNGQA`, `attn_gqa.comp`, `VKLLM_GPU_ATTN_GQA`):** reuses KV reads across grouped query heads for `T = 1..8` decode and speculative verify steps; `VKLLM_GPU_ATTN_GQA=0` falls back to per-query attention.
+- **Idle prefill workspace lending & persistent state staging (`VKLLM_GPU_WS_LEND`):** lends idle prefill `VkDeviceMemory` to the hot-expert cache during decode and avoids per-snapshot staging churn when capturing/restoring GPU state.
+- **Universal resident GPU greedy chaining (`chain.comp`, `VKLLM_GPU_CHAIN`):** extends bounded greedy GPU decode chaining beyond LFM2 to eligible native `.vklm` models (`temperature <= 0`, no active drafter, `gpu_sample` + `gpu_replay` on), bounding chained steps against `thinking_budget - think_tokens` and preserving stop-token, `<think>`/`</think>`, and trim/truncate invariants.
+- **Phase 2.6 adaptive prefix-cache crossover (`VKLLM_PREFIX_ADAPT`):** in `--serve`, computes `srv_snap_min_tokens` from fixed GPU DeltaNet/recurrent state bytes and online EMAs (`ema_prefill_tps`, `ema_restore_mbps`) so short system prompts skip net-negative GPU snapshot capture/restore while pure-attention models (`min_toks = 16`), scoped cache, and live in-place prefix hits stay unchanged (`VKLLM_PREFIX_ADAPT=0` forces `16`).
+
 ## Deferred work and reopening criteria
 
 | Work on hold | Why | Reopen when |

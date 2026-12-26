@@ -59,6 +59,10 @@ Model *model_load_gguf_admitted(struct ModelMeta *meta,const ModelOptions *opt,
                                 ModelGpuAdmission *gate,int require_target);
 Model *model_load_admitted(const char *path, const ModelOptions *opt, ModelGpuAdmission *gate,
                            int require_target, int require_draft);
+/* O(1) Vulkan Virtual KV cap for the next model load (0 = off / classic linear kv_grow;
+   > 0 = cap GPU physical KV cache per full-attention layer at max_tokens and page older
+   16-token blocks to local cache; -1 = automatic 4096 tokens when ctx > 8192). */
+void   model_set_gpu_kv_max(int max_tokens);
 void   model_free(Model *m);
 void   model_reset(Model *m);
 unsigned model_session_caps(const Model *m);

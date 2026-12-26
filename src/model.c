@@ -484,6 +484,35 @@ static void df_capture(Model *m, int slot, int T, const float *src);
    single-row path still read it). Excluded by design: the routed experts (too big to duplicate),
    the lm_head (scored row by row), the c_* column copies of input skipping, matrices of layers
    fully on the GPU, and the Inkling-2 / vision / DFlash paths. */
+static int rp_local_cache_dir(char *out, size_t cap) {
+    if (!out || cap < 16) return -1;
+    const char *env = getenv("VKLLM_CACHE_DIR");
+    int n = -1;
+    if (env && env[0]) {
+        n = snprintf(out, cap, "%s", env);
+    } else {
+#ifdef _WIN32
+        const char *la = getenv("LOCALAPPDATA");
+        const char *tmp = getenv("TEMP");
+        if (la && la[0]) n = snprintf(out, cap, "%s\\vkllm\\cache", la);
+        else if (tmp && tmp[0]) n = snprintf(out, cap, "%s\\vkllm-cache", tmp);
+        else return -1;
+#else
+        const char *xdg = getenv("XDG_CACHE_HOME");
+        const char *home = getenv("HOME");
+        if (xdg && xdg[0]) n = snprintf(out, cap, "%s/vkllm", xdg);
+        else if (home && home[0]) n = snprintf(out, cap, "%s/.cache/vkllm", home);
+        else n = snprintf(out, cap, "/tmp/vkllm-cache");
+#endif
+    }
+    if (n <= 0 || (size_t)n >= cap) return -1;
+    if (make_dirs(out) != 0) return -1;
+    return 0;
+}
+
+static int g_gpu_kv_max = 0;
+void model_set_gpu_kv_max(int max_tokens) { g_gpu_kv_max = max_tokens; }
+
 #if defined(__x86_64__) || defined(_M_X64)
 extern const int8_t KF4_VALUES[16];   /* in kernels.c */
 typedef struct { Model *m; const uint8_t *src; int type, cols; int64_t rows4; QMat rp; size_t nbytes; uint8_t *buf; int mapped; } RpMat;
@@ -878,32 +907,6 @@ static int rp_cache_write_cb(FILE *f, void *vctx) {
         return -1;
     }
     free_huge(scratch, ctx->max_nbytes);
-    return 0;
-}
-
-static int rp_local_cache_dir(char *out, size_t cap) {
-    if (!out || cap < 16) return -1;
-    const char *env = getenv("VKLLM_CACHE_DIR");
-    int n = -1;
-    if (env && env[0]) {
-        n = snprintf(out, cap, "%s", env);
-    } else {
-#ifdef _WIN32
-        const char *la = getenv("LOCALAPPDATA");
-        const char *tmp = getenv("TEMP");
-        if (la && la[0]) n = snprintf(out, cap, "%s\\vkllm\\cache", la);
-        else if (tmp && tmp[0]) n = snprintf(out, cap, "%s\\vkllm-cache", tmp);
-        else return -1;
-#else
-        const char *xdg = getenv("XDG_CACHE_HOME");
-        const char *home = getenv("HOME");
-        if (xdg && xdg[0]) n = snprintf(out, cap, "%s/vkllm", xdg);
-        else if (home && home[0]) n = snprintf(out, cap, "%s/.cache/vkllm", home);
-        else n = snprintf(out, cap, "/tmp/vkllm-cache");
-#endif
-    }
-    if (n <= 0 || (size_t)n >= cap) return -1;
-    if (make_dirs(out) != 0) return -1;
     return 0;
 }
 
@@ -9810,6 +9813,12 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         if (m->gpu && (opt->gpu_layers != 0 || gpo)) {
             gpu_moe_options(m->gpu, opt->moe_prefill_gpu, opt->prompt_refill, opt->kv_initial);
             gpu_moe_min(m->gpu, opt->moe_prefill_min);
+            {
+                char vkv_dir[1024] = "";
+                if (rp_local_cache_dir(vkv_dir, sizeof vkv_dir) != 0) vkv_dir[0] = 0;
+                int vkv_tok = g_gpu_kv_max < 0 ? (m->ctx > 8192 ? 4096 : 0) : g_gpu_kv_max;
+                gpu_kv_virtual(m->gpu, vkv_tok, vkv_dir);
+            }
             kv_pick(m, opt, m->gpu);   /* before the plan: the caches of the full-attention layers are part of what it fits into VRAM */
             if (gpo && m->kvt != KV_F16) {   /* both sides share the cache bytes, so both must store them the same: exact f16 only */
                 if (opt->kv_type > 0) fprintf(stderr, "note: gpu_prefill_only keeps the key/value cache in f16 (kv_type %s would not round-trip)\n",

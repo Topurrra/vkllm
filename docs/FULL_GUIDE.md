@@ -1148,6 +1148,13 @@ not use yet goes to the hot-expert cache. When the key/value cache grows into it
 keeping its hottest experts. `kv_initial = 0` reserves the whole context at the start, as before. The prefix-cache
 snapshots of the server, MTP / DFlash rollback and `--gpu-check` work with a cache of any size.
 
+**Milestone M1 Vulkan & serving optimizations (`gpu_kv_max`, `PL_ATTNGQA`, workspace lending, resident GPU chaining, adaptive prefix crossover):**
+- *`O(1)` GPU Virtual KV (`gpu_kv_max` / `--gpu-kv-max`, `VKLLM_GPU_VIRTUAL_KV`, `VKLLM_GPU_KV_MAX`):* caps physical VRAM per full-attention layer at `gpu_kv_max` tokens (`0` = off, `-1` = auto `4096` when `context > 8192`, `>= 512` = fixed cap) using a 3-zone layout (pinned sink blocks + resident ring + 16-token cold blocks paged to the `C:` local cache under `%LOCALAPPDATA%\vkllm\cache` or `VKLLM_CACHE_DIR`).
+- *Grouped-Query FlashDecoding (`PL_ATTNGQA`, `attn_gqa.comp`, `VKLLM_GPU_ATTN_GQA`):* shares loaded KV heads across query heads in a GQA group for `T = 1..8` decode and verify batches.
+- *Idle workspace lending & persistent state staging (`VKLLM_GPU_WS_LEND`):* lends idle prefill `VkDeviceMemory` workspace to the hot-expert cache during decode and keeps persistent host-visible staging buffers for GPU state snapshots.
+- *Universal resident GPU greedy chaining (`chain.comp`, `VKLLM_GPU_CHAIN`):* chains up to 16 greedy GPU decode steps without per-token CPU round trips across eligible `.vklm` and GGUF models (`temperature <= 0`, no active speculative drafter), preserving stop-token, `<think>` / `</think>`, `thinking_budget`, and truncation/trim checks.
+- *Adaptive prefix-cache crossover (`VKLLM_PREFIX_ADAPT`):* in `--serve`, estimates fixed GPU recurrent state transfer cost from model geometry and online EMAs (`ema_prefill_tps`, `ema_restore_mbps`) so short prefixes skip net-negative snapshot capture/restore while live in-place prefixes still reuse in `0 ms` (`VKLLM_PREFIX_ADAPT=0` keeps the fixed 16-token threshold).
+
 **Measured on an RTX 4060 8 GB** (`--profile`; before = `--moe-prefill-gpu 0 --prompt-refill 0 --kv-initial 0`):
 
 | model, prompt | prompt tok/s before / after | answer tok/s before / after | expert cache hits in the first 64 answer words, before / after | cache slots before / after |

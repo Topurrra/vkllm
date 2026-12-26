@@ -239,7 +239,7 @@ done:
    accident. Every offset below is bounded before a pointer is formed. */
 enum { GG_U8=0, GG_I8, GG_U16, GG_I16, GG_U32, GG_I32, GG_F32, GG_BOOL,
        GG_STRING, GG_ARRAY, GG_U64, GG_I64, GG_F64 };
-enum { GG_T_F32=0, GG_T_F16=1, GG_T_Q4_0=2, GG_T_Q8_0=8, GG_T_Q4_K=12, GG_T_Q6_K=14 };
+enum { GG_T_F32=0, GG_T_F16=1, GG_T_Q4_0=2, GG_T_Q8_0=8, GG_T_Q4_K=12, GG_T_Q6_K=14, GG_T_BF16=30 };
 
 /* Q4_K and Q6_K retain their native block layout inside the mapping. */
 enum { GG_META_CAP=64u<<20, GG_KEYS_CAP=4096, GG_TENSORS_CAP=2048, GG_VOCAB=128256 };
@@ -348,27 +348,21 @@ static int gg_flag(const GgKey *k, int def, int *out) {
     *out=k?k->data[0]:def;return 1;
 }
 static int gg_known(const char *key, int lfm2, int lfm3) {
+    (void)lfm2; (void)lfm3;
+    if (!strncmp(key,"split.",6)) return 0;
+    /* Harmless descriptive, tokenizer, RoPE, attention and quantization metadata
+       is length/type validated; unsupported structural values (e.g. MoE experts,
+       unknown RoPE scaling) are rejected explicitly where those keys are read. */
+    if (!strncmp(key,"general.",8) || !strncmp(key,"quantize.",9) ||
+        !strncmp(key,"tokenizer.",10) || !strncmp(key,"llama.rope.",11) ||
+        !strncmp(key,"llama.attention.",16) || !strncmp(key,"llama.shortconv.",16)) return 1;
+    if (strncmp(key,"llama.",6)) return 1;
     static const char *const handled[]={
         "llama.context_length","llama.embedding_length","llama.block_count","llama.feed_forward_length",
-        "llama.attention.head_count","llama.attention.head_count_kv","llama.attention.causal",
-        "llama.attention.key_length","llama.attention.value_length","llama.attention.layer_norm_rms_epsilon",
-        "llama.vocab_size","llama.rope.dimension_count","llama.rope.freq_base",
-        "llama.rope.scaling.type","llama.rope.scaling.factor","llama.rope.scaling.original_context_length",
-        "llama.rope.scaling.finetuned",
-        "tokenizer.ggml.model","tokenizer.ggml.pre","tokenizer.ggml.tokens","tokenizer.ggml.token_type",
-        "tokenizer.ggml.merges","tokenizer.ggml.bos_token_id","tokenizer.ggml.eos_token_id",
-        "tokenizer.ggml.eot_token_id","tokenizer.ggml.eom_token_id","tokenizer.ggml.padding_token_id",
-        "tokenizer.ggml.unknown_token_id","tokenizer.ggml.add_bos_token","tokenizer.ggml.add_eos_token",
-        "tokenizer.ggml.add_space_prefix","tokenizer.ggml.remove_extra_whitespaces",
+        "llama.vocab_size","llama.tie_word_embeddings","llama.expert_count","llama.expert_used_count",
+        "llama.use_parallel_residual","llama.logit_scale","llama.final_logit_softcapping",
+        "llama.attn_logit_softcapping","llama.residual_scale","llama.embedding_scale"
     };
-    if (!strncmp(key,"split.",6)) return 0;
-    if (lfm3 && (!strcmp(key,"llama.rope.freq_base_swa") ||
-                 !strcmp(key,"llama.attention.sliding_window") ||
-                 !strcmp(key,"llama.attention.sliding_window_pattern"))) return 1;
-    if (lfm2 && (!strcmp(key,"llama.shortconv.l_cache") ||
-                 !strcmp(key,"tokenizer.ggml.add_sep_token"))) return 1;
-    /* Descriptive metadata is length/type validated but cannot select math. */
-    if (strncmp(key,"llama.",6) && strncmp(key,"tokenizer.ggml.",15)) return 1;
     for (size_t i=0;i<sizeof handled/sizeof *handled;++i)
         if (!strcmp(key,handled[i])) return 1;
     return 0;
@@ -376,10 +370,10 @@ static int gg_known(const char *key, int lfm2, int lfm3) {
 
 static int gg_tensor_name(const char *s, const VkllmHeader *h, int qwen3, int lfm2, int lfm3,
                           char name[96], unsigned *cols, unsigned *rows,
-                          int *vector, int *float_only) {
+                          int *vector, int *float_only, int *optional, int *is_qk) {
     const int32_t *c=h->cfg;
     int d=c[C_HIDDEN],i=c[C_INTER],v=c[C_VOCAB],kv=c[C_KV_HEADS]*c[C_HEAD_DIM];
-    *vector=*float_only=0;
+    *vector=*float_only=*optional=*is_qk=0;
     if (!strcmp(s,"token_embd.weight") || !strcmp(s,"output.weight")) {
         strcpy(name,s[0]=='t'?"embed_tokens.weight":"lm_head.weight");
         *cols=(unsigned)d;*rows=(unsigned)v;return 1;
@@ -426,17 +420,292 @@ static int gg_tensor_name(const char *s, const VkllmHeader *h, int qwen3, int lf
             *cols=(unsigned)d;*rows=(unsigned)(in?3*d:d);return 1;
         }
     }
-    if (!conv && (qwen3 || lfm2) && (!strcmp(p,"attn_q_norm.weight") || !strcmp(p,"attn_k_norm.weight"))) {
+    if (!conv && (!strcmp(p,"attn_q_norm.weight") || !strcmp(p,"attn_k_norm.weight"))) {
         snprintf(name,96,"layers.%d.self_attn.%c_norm.weight",l,p[5]);
-        *cols=(unsigned)c[C_HEAD_DIM];*rows=1;*vector=1;return 1;
+        *cols=(unsigned)c[C_HEAD_DIM];*rows=1;*vector=1;
+        *optional=!(qwen3 || lfm2);
+        return 1;
+    }
+    if (!conv) {
+        static const char *const bsrc[]={"attn_q.bias","attn_k.bias","attn_v.bias","attn_output.bias"};
+        static const char *const bdst[]={"self_attn.q_proj.bias","self_attn.k_proj.bias",
+            "self_attn.v_proj.bias","self_attn.o_proj.bias"};
+        int bcols[]={q,kv,kv,d};
+        for (unsigned j=0;j<4;++j) if (!strcmp(p,bsrc[j])) {
+            snprintf(name,96,"layers.%d.%s",l,bdst[j]);
+            *cols=(unsigned)bcols[j];*rows=1;*vector=1;*optional=1;
+            *is_qk=(j<2);
+            return 1;
+        }
     }
     int qr[]={1,1,q,kv,kv,d,i,i,d};
     for (unsigned j=0;j<sizeof src/sizeof *src;++j) if (!strcmp(p,src[j])) {
         if (conv && j>=2 && j<=5) return 0;
         snprintf(name,96,"layers.%d.%s",l,dst[j]);*vector=j<2;
-        *cols=(unsigned)(j==8?i:j==5?q:d);*rows=(unsigned)qr[j];return 1;
+        *cols=(unsigned)(j==8?i:j==5?q:d);*rows=(unsigned)qr[j];
+        *is_qk=(j==2 || j==3);
+        return 1;
     }
     return 0;
+}
+
+static uint32_t gg_fnv(const uint8_t *p, size_t n) {
+    uint32_t h=2166136261u;
+    for (size_t i=0;i<n;++i) { h^=p[i]; h*=16777619u; }
+    return h;
+}
+static uint32_t gg_mix64(uint64_t k) {
+    k^=k>>33; k*=0xff51afd7ed558ccdULL; k^=k>>33; k*=0xc4ceb9fe1a85ec53ULL; k^=k>>33;
+    return (uint32_t)k;
+}
+static int gg_tok_str(const uint8_t **p, const uint8_t *end, const uint8_t **s, size_t *n) {
+    if ((size_t)(end-*p)<8) return -1;
+    uint64_t l=gg_le(*p,8); *p+=8;
+    if (l>(size_t)(end-*p) || l>4096) return -1;
+    *s=*p;*n=(size_t)l;*p+=*n;
+    return 0;
+}
+static int gg_tok_gpt2_dec(const uint8_t *s, size_t n, const int16_t inv[324], uint8_t *out, size_t cap) {
+    size_t at=0, k=0;
+    while (at<n) {
+        unsigned x=s[at++];
+        if (x>=128) {
+            if (x<0xc2 || x>0xc5 || at==n || (s[at]&0xc0)!=0x80) return -1;
+            x=((x&0x1f)<<6)|(s[at++]&0x3f);
+        }
+        if (x>=324 || inv[x]<0 || k==cap) return -1;
+        out[k++]=(uint8_t)inv[x];
+    }
+    return (int)k;
+}
+static size_t gg_tok_spm_unescape(const uint8_t *s, size_t n, uint8_t *out, size_t cap) {
+    size_t k=0;
+    for (size_t i=0;i<n && k<cap;) {
+        if (i+2<n && s[i]==0xe2 && s[i+1]==0x96 && s[i+2]==0x81) { out[k++]=' '; i+=3; }
+        else { out[k++]=s[i++]; }
+    }
+    return k;
+}
+static int gg_tok_vfind(const Tokenizer *t, const uint8_t *s, size_t n) {
+    uint32_t h=gg_fnv(s,n)&t->vhash_mask;
+    for (unsigned j=0;j<=t->vhash_mask;++j,h=(h+1)&t->vhash_mask) {
+        int id=t->vhash[h];
+        if (id<0) return -1;
+        if (t->tok_len[id]==n && !memcmp(t->tok[id],s,n)) return id;
+    }
+    return -1;
+}
+static void gg_tok_vput(Tokenizer *t, int id, const uint8_t *s, size_t n) {
+    if (!n) return;
+    uint32_t h=gg_fnv(s,n)&t->vhash_mask;
+    while (t->vhash[h]>=0) {
+        int q=t->vhash[h];
+        if (t->tok_len[q]==n && !memcmp(t->tok[q],s,n)) return;
+        h=(h+1)&t->vhash_mask;
+    }
+    t->vhash[h]=id;
+}
+static void gg_tok_mput(Tokenizer *t, int a, int b, int32_t rank, int res) {
+    uint64_t key=((uint64_t)(uint32_t)a<<32)|(uint32_t)b;
+    uint32_t h=gg_mix64(key)&t->mhash_mask;
+    while (t->mrank[2*h]>=0) {
+        if (t->mkeys[h]==key) return;
+        h=(h+1)&t->mhash_mask;
+    }
+    t->mkeys[h]=key;
+    t->mrank[2*h]=rank;
+    t->mrank[2*h+1]=res;
+}
+static int gg_tok_find_any(const Tokenizer *t, const char *s) {
+    if (!t || !s || !t->tok) return -1;
+    size_t n=strlen(s);
+    for (int i=0;i<t->n_vocab;++i)
+        if (t->is_special[i] && t->tok_len[i]==n && !memcmp(t->tok[i],s,n)) return i;
+    for (int i=0;i<t->n_vocab;++i)
+        if (t->tok_len[i]==n && !memcmp(t->tok[i],s,n)) return i;
+    return -1;
+}
+typedef struct { float score; int id; } GgSpmOrd;
+static int gg_spm_cmp(const void *a, const void *b) {
+    const GgSpmOrd *x=(const GgSpmOrd *)a, *y=(const GgSpmOrd *)b;
+    if (x->score>y->score) return -1;
+    if (x->score<y->score) return 1;
+    return x->id-y->id;
+}
+static int gg_tok_load_general(Tokenizer *t, uint8_t **text, uint64_t *owned,
+                               int is_spm, const GgKey *pre_key, int add_space_prefix, int vocab,
+                               const uint8_t *pieces, size_t piece_bytes,
+                               const uint8_t *types, size_t type_bytes,
+                               const uint8_t *merges, size_t merge_bytes, uint32_t nm,
+                               const uint8_t *scores, size_t score_bytes) {
+    memset(t,0,sizeof *t);*text=NULL;*owned=0;
+    if (vocab<256 || vocab>524288 || !pieces || piece_bytes>(64u<<20)) return -1;
+    if (types && type_bytes!=(size_t)vocab*4u) return -1;
+    if (merges && (nm>1048575u || merge_bytes>(64u<<20))) return -1;
+    if (scores && score_bytes!=(size_t)vocab*4u) return -1;
+    uint32_t vh=1;
+    while (vh<2u*(unsigned)vocab) vh<<=1;
+    t->n_vocab=vocab;
+    t->vhash_mask=vh-1;
+    t->tok=malloc((size_t)vocab*sizeof *t->tok);
+    t->tok_len=malloc((size_t)vocab*sizeof *t->tok_len);
+    t->is_special=calloc((size_t)vocab,1);
+    t->vhash=malloc((size_t)vh*sizeof *t->vhash);
+    *text=malloc(piece_bytes+1);
+    if (!t->tok || !t->tok_len || !t->is_special || !t->vhash || !*text) goto fail;
+    memset(t->vhash,0xff,(size_t)vh*sizeof *t->vhash);
+    int16_t inv[324];
+    for (int i=0;i<324;++i) inv[i]=-1;
+    int next=256;
+    for (int i=0;i<256;++i) {
+        int plain=(i>=33 && i<=126)||(i>=161 && i<=172)||(i>=174 && i<=255);
+        inv[plain?i:next++]=(int16_t)i;
+    }
+    if (is_spm) {
+        t->spm=1;
+        t->spm_prefix=add_space_prefix?1:0;
+    } else if (gg_match(pre_key,"qwen2")) {
+        /* Default next_piece(marks=1, ngroup=1) matches Qwen2/Qwen2.5 regex. */
+    } else if (gg_match(pre_key,"llama-bpe") || gg_match(pre_key,"llama3") || gg_match(pre_key,"tekken")) {
+        t->llama3=1; t->ignore_merges=1;
+    } else if (gg_match(pre_key,"smollm")) {
+        t->gpt2=1; t->digits1=1;
+    } else {
+        t->gpt2=1;
+    }
+    const uint8_t *end=pieces+piece_bytes, *p=pieces;
+    size_t used=0;
+    uint8_t buf[1024], right[1024], joined[2048];
+    for (int i=0;i<vocab;++i) {
+        const uint8_t *s; size_t n;
+        if (gg_tok_str(&p,end,&s,&n)) goto fail;
+        uint32_t ty=types?(uint32_t)gg_le(types+4u*(unsigned)i,4):1u;
+        size_t len=n; const uint8_t *b=s;
+        if (is_spm) {
+            if (ty==3u || ty==4u || ty==5u) {
+                t->is_special[i]=1;
+            } else {
+                len=gg_tok_spm_unescape(s,n,buf,sizeof buf);
+                b=buf;
+            }
+        } else {
+            if (ty==1u || ty==4u) {
+                int k=n?gg_tok_gpt2_dec(s,n,inv,buf,sizeof buf):-1;
+                if (k>0) { len=(size_t)k; b=buf; }
+                else t->is_special[i]=1;
+            } else {
+                t->is_special[i]=1;
+            }
+        }
+        if (len>piece_bytes-used) goto fail;
+        t->tok[i]=*text+used; t->tok_len[i]=(uint16_t)len;
+        if (len) memcpy(*text+used,b,len);
+        used+=len;
+        if (!t->is_special[i] && len>0) gg_tok_vput(t,i,t->tok[i],len);
+    }
+    if (p!=end) goto fail;
+    if (is_spm) {
+        t->fbv=malloc((size_t)vocab*sizeof *t->fbv);
+        if (!t->fbv) goto fail;
+        for (int b=0;b<256;++b) { t->fb[b]=-1; t->fbtab[b]=(uint8_t)b; }
+        for (int i=0;i<vocab;++i) {
+            t->fbv[i]=-1;
+            const uint8_t *q=t->tok[i];
+            if (t->tok_len[i]==6 && q[0]=='<' && q[1]=='0' && q[2]=='x' && q[5]=='>') {
+                int hi=q[3]<='9'?q[3]-'0':(q[3]>='A'&&q[3]<='F'?q[3]-'A'+10:q[3]-'a'+10);
+                int lo=q[4]<='9'?q[4]-'0':(q[4]>='A'&&q[4]<='F'?q[4]-'A'+10:q[4]-'a'+10);
+                if (hi>=0 && hi<16 && lo>=0 && lo<16) {
+                    t->fb[hi*16+lo]=i; t->fbv[i]=(int16_t)(hi*16+lo);
+                }
+            }
+        }
+        t->unk=gg_tok_find_any(t,"<unk>");
+        for (int b=0;b<256;++b) {
+            uint8_t c=(uint8_t)b;
+            int id=gg_tok_vfind(t,&c,1);
+            t->byte_tok[b]=id>=0?id:t->fb[b];
+        }
+    } else {
+        for (int b=0;b<256;++b) {
+            uint8_t c=(uint8_t)b;
+            if ((t->byte_tok[b]=gg_tok_vfind(t,&c,1))<0) goto fail;
+        }
+    }
+    uint32_t mh=4;
+    if (merges && nm>0) {
+        while (mh<2u*nm+2u) mh<<=1;
+        t->mhash_mask=mh-1;
+        t->mkeys=calloc(mh,sizeof *t->mkeys);
+        t->mrank=malloc((size_t)mh*2u*sizeof *t->mrank);
+        if (!t->mkeys || !t->mrank) goto fail;
+        memset(t->mrank,0xff,(size_t)mh*2u*sizeof *t->mrank);
+        end=merges+merge_bytes; p=merges;
+        for (uint32_t i=0;i<nm;++i) {
+            const uint8_t *s; size_t n;
+            if (gg_tok_str(&p,end,&s,&n)) goto fail;
+            const uint8_t *sep=memchr(s,' ',n);
+            if (!sep || sep==s || sep+1==s+n) continue;
+            int la, lb;
+            if (is_spm) {
+                la=(int)gg_tok_spm_unescape(s,(size_t)(sep-s),buf,sizeof buf);
+                lb=(int)gg_tok_spm_unescape(sep+1,(size_t)(s+n-sep-1),right,sizeof right);
+            } else {
+                la=gg_tok_gpt2_dec(s,(size_t)(sep-s),inv,buf,sizeof buf);
+                lb=gg_tok_gpt2_dec(sep+1,(size_t)(s+n-sep-1),inv,right,sizeof right);
+            }
+            if (la<=0 || lb<=0 || la+lb>(int)sizeof joined) continue;
+            int a=gg_tok_vfind(t,buf,(size_t)la), b=gg_tok_vfind(t,right,(size_t)lb);
+            if (a<0 || b<0) continue;
+            memcpy(joined,buf,(size_t)la); memcpy(joined+la,right,(size_t)lb);
+            int c=gg_tok_vfind(t,joined,(size_t)(la+lb));
+            if (c<0) continue;
+            gg_tok_mput(t,a,b,(int32_t)i,c);
+        }
+        if (p!=end) goto fail;
+    } else if (is_spm && scores) {
+        GgSpmOrd *ord=malloc((size_t)vocab*sizeof *ord);
+        if (!ord) goto fail;
+        int n_ord=0;
+        uint64_t npairs=0;
+        for (int i=0;i<vocab;++i) {
+            if (t->is_special[i] || t->tok_len[i]<2 || t->fbv[i]>=0) continue;
+            uint32_t u=(uint32_t)gg_le(scores+4u*(unsigned)i,4);
+            float sc; memcpy(&sc,&u,4);
+            ord[n_ord++]=(GgSpmOrd){isfinite(sc)?sc:-1e30f, i};
+            for (int k=1;k<t->tok_len[i];++k)
+                if (gg_tok_vfind(t,t->tok[i],(size_t)k)>=0 &&
+                    gg_tok_vfind(t,t->tok[i]+k,(size_t)(t->tok_len[i]-k))>=0) ++npairs;
+        }
+        qsort(ord,(size_t)n_ord,sizeof *ord,gg_spm_cmp);
+        while (mh<2u*(uint32_t)npairs+2u && mh<(1u<<24)) mh<<=1;
+        t->mhash_mask=mh-1;
+        t->mkeys=calloc(mh,sizeof *t->mkeys);
+        t->mrank=malloc((size_t)mh*2u*sizeof *t->mrank);
+        if (!t->mkeys || !t->mrank) { free(ord); goto fail; }
+        memset(t->mrank,0xff,(size_t)mh*2u*sizeof *t->mrank);
+        for (int r=0;r<n_ord;++r) {
+            int id=ord[r].id, tl=t->tok_len[id];
+            for (int k=1;k<tl;++k) {
+                int a=gg_tok_vfind(t,t->tok[id],(size_t)k);
+                int b=a>=0?gg_tok_vfind(t,t->tok[id]+k,(size_t)(tl-k)):-1;
+                if (a>=0 && b>=0) gg_tok_mput(t,a,b,(int32_t)r,id);
+            }
+        }
+        free(ord);
+    } else {
+        t->mhash_mask=mh-1;
+        t->mkeys=calloc(mh,sizeof *t->mkeys);
+        t->mrank=malloc((size_t)mh*2u*sizeof *t->mrank);
+        if (!t->mkeys || !t->mrank) goto fail;
+        memset(t->mrank,0xff,(size_t)mh*2u*sizeof *t->mrank);
+    }
+    *owned=(uint64_t)(piece_bytes+1)+(uint64_t)vocab*(sizeof *t->tok+sizeof *t->tok_len+1u+(is_spm?sizeof *t->fbv:0u))
+        +(uint64_t)vh*sizeof *t->vhash+(uint64_t)mh*(sizeof *t->mkeys+2u*sizeof *t->mrank);
+    return 0;
+fail:
+    tok_free(t);
+    free(*text);*text=NULL;
+    return -1;
 }
 
 /* LFM2 encodes the operator of each block in its KV head count. The CPU
@@ -500,29 +769,37 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
     const GgKey *architecture=NULL;
     for (uint32_t j=0;j<nk;++j)
         if (!strcmp(keys[j].key,"general.architecture")) architecture=&keys[j];
-    int lfm3=gg_match(architecture,"lfm3");
-    int qwen3=gg_match(architecture,"qwen3"), lfm2=lfm3 || gg_match(architecture,"lfm2");
-    if (!qwen3 && !lfm2 && !gg_match(architecture,"llama"))
-        GG_FAIL(MODEL_META_UNSUPPORTED,"direct GGUF accepts Llama-3, dense Qwen3, dense LFM2 or dense LFM3 text models");
+    static const char *const archs[]={"llama","mistral","qwen2","qwen3","lfm2","lfm3"};
+    const char *arch_name=NULL;
+    for (size_t a=0;a<sizeof archs/sizeof *archs;++a)
+        if (gg_match(architecture,archs[a])) { arch_name=archs[a]; break; }
+    if (!arch_name)
+        GG_FAIL(MODEL_META_UNSUPPORTED,"direct GGUF accepts llama, mistral, qwen2, qwen3, lfm2 or lfm3 text models");
+    int lfm3=!strcmp(arch_name,"lfm3"), lfm2=lfm3 || !strcmp(arch_name,"lfm2");
+    int qwen3=!strcmp(arch_name,"qwen3"), qwen2=!strcmp(arch_name,"qwen2");
     for (uint32_t j=0;j<nk;++j) {
         char *key=keys[j].key;
-        int llama_key=!strncmp(key,"llama.",6), qwen_key=!strncmp(key,"qwen3.",6),
-            lfm2_key=!strncmp(key,"lfm2.",5), lfm3_key=!strncmp(key,"lfm3.",5),
-            lfm_key=lfm2_key || lfm3_key;
-        if ((llama_key && (qwen3 || lfm2)) || (qwen_key && !qwen3) ||
-            (lfm2_key && (!lfm2 || lfm3)) || (lfm3_key && !lfm3))
-            GG_FAIL(MODEL_META_MALFORMED,"mixed GGUF architectures");
-        if (lfm_key) {
-            size_t suffix=strlen(key+5)+1;
-            if (6+suffix>sizeof keys[j].key)
-                GG_FAIL(MODEL_META_MALFORMED,"GGUF architecture metadata key is too long");
-            memmove(key+6,key+5,suffix);
+        for (size_t a=0;a<sizeof archs/sizeof *archs;++a) {
+            size_t alen=strlen(archs[a]);
+            if (!strncmp(key,archs[a],alen) && key[alen]=='.') {
+                if (strcmp(archs[a],arch_name))
+                    GG_FAIL(MODEL_META_MALFORMED,"mixed GGUF architectures");
+                if (alen!=5) {
+                    size_t suffix=strlen(key+alen+1)+1;
+                    if (6+suffix>sizeof keys[j].key)
+                        GG_FAIL(MODEL_META_MALFORMED,"GGUF architecture metadata key is too long");
+                    memmove(key+6,key+alen+1,suffix);
+                }
+                memcpy(key,"llama.",6);
+                break;
+            }
         }
-        if (qwen_key || lfm_key) memcpy(key,"llama.",6);
     }
     m->gguf.qwen3=qwen3;
     m->gguf.lfm2=lfm2;
     m->gguf.lfm3=lfm3;
+    m->gguf.rope_neox=qwen2 || qwen3 || lfm2;
+    snprintf(m->gguf.arch,sizeof m->gguf.arch,"%s",arch_name);
     qsort(keys,(size_t)nk,sizeof *keys,gg_key_cmp);
     size_t template_bytes=0;
     for (uint32_t j=0;j<nk;++j) {
@@ -534,9 +811,8 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         }
         if (!strncmp(keys[j].key,"tokenizer.chat_template",23) &&
             (keys[j].key[23]==0 || keys[j].key[23]=='.')) {
-            /* Raw only: bound opaque template bytes, never parse or run them. */
             if (keys[j].type!=GG_STRING || keys[j].bytes>(256u<<10)-template_bytes)
-                GG_FAIL(MODEL_META_UNSUPPORTED,"GGUF chat template metadata exceeds opaque raw-route bounds");
+                GG_FAIL(MODEL_META_UNSUPPORTED,"GGUF chat template metadata exceeds opaque bounds");
             template_bytes+=keys[j].bytes;
         }
     }
@@ -544,9 +820,15 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
     const GgKey *model_kind=GG_KEY("general.type");
     if (model_kind && !gg_match(model_kind,"model"))
         GG_FAIL(MODEL_META_UNSUPPORTED,"direct GGUF requires a complete model");
-    if (!gg_match(GG_KEY("tokenizer.ggml.model"),"gpt2") ||
-        !gg_match(GG_KEY("tokenizer.ggml.pre"),lfm2?"lfm2":qwen3?"qwen2":"llama-bpe"))
-        GG_FAIL(MODEL_META_UNSUPPORTED,"expected matching GPT-2 byte BPE tokenizer and pre-tokenizer");
+    int experts=0;
+    if (GG_KEY("llama.expert_count") && gg_uint(GG_KEY("llama.expert_count"),1,65536,&experts) && experts>0)
+        GG_FAIL(MODEL_META_UNSUPPORTED,"direct GGUF MoE models are not yet supported");
+    const GgKey *tok_model=GG_KEY("tokenizer.ggml.model");
+    int is_gpt2=gg_match(tok_model,"gpt2"), is_spm=gg_match(tok_model,"llama");
+    if (!is_gpt2 && !is_spm)
+        GG_FAIL(MODEL_META_UNSUPPORTED,"direct GGUF requires gpt2 byte-BPE or llama SentencePiece tokenizer");
+    if (lfm2 && (!is_gpt2 || !gg_match(GG_KEY("tokenizer.ggml.pre"),"lfm2")))
+        GG_FAIL(MODEL_META_UNSUPPORTED,"expected matching LFM2 byte BPE tokenizer and pre-tokenizer");
     int al=32,qversion=2,ctx=0;
     const GgKey *kv=GG_KEY("general.alignment");
     if ((kv && !gg_uint(kv,32,4096,&al)) || (al&(al-1)))
@@ -554,26 +836,39 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
     kv=GG_KEY("general.quantization_version");
     if (kv && !gg_uint(kv,2,2,&qversion))
         GG_FAIL(MODEL_META_UNSUPPORTED,"unsupported GGUF quantization version");
+    const GgKey *tokens=GG_KEY("tokenizer.ggml.tokens"), *types=GG_KEY("tokenizer.ggml.token_type"),
+                *merges=GG_KEY("tokenizer.ggml.merges"), *scores=GG_KEY("tokenizer.ggml.scores");
+    if (!tokens || tokens->type!=GG_ARRAY || tokens->elem!=GG_STRING ||
+        tokens->count<256 || tokens->count>524288)
+        GG_FAIL(MODEL_META_UNSUPPORTED,"missing or out-of-range GGUF tokenizer.ggml.tokens");
+    int vocab=(int)tokens->count;
     VkllmHeader *h=&m->h;
     int32_t *c=h->cfg;
     /* Synthetic in-memory engine descriptor, not a native header or identity. */
     memcpy(h->magic,"GGUFLLM3",8);h->version=0;h->n_tensors=(uint32_t)nt;
     c[C_FAMILY]=FAMILY_LLAMA;c[C_PLE_LAYER]=-1;c[C_CHAT]=lfm2?0:2;
     if (!gg_uint(GG_KEY("llama.context_length"),1,262144,&ctx) ||
-        !gg_uint(GG_KEY("llama.embedding_length"),32,8192,&c[C_HIDDEN]) ||
+        !gg_uint(GG_KEY("llama.embedding_length"),32,16384,&c[C_HIDDEN]) ||
         !gg_uint(GG_KEY("llama.block_count"),1,128,&c[C_LAYERS]) ||
-        !gg_uint(GG_KEY("llama.feed_forward_length"),32,49152,&c[C_INTER]) ||
+        !gg_uint(GG_KEY("llama.feed_forward_length"),32,65536,&c[C_INTER]) ||
         !gg_uint(GG_KEY("llama.attention.head_count"),1,128,&c[C_HEADS]) ||
         !gg_float(GG_KEY("llama.attention.layer_norm_rms_epsilon"),1e-12f,1.0f,&h->rms_eps))
         GG_FAIL(MODEL_META_UNSUPPORTED,"invalid or unsupported dense GGUF dimensions/RMS norm/context");
-    int d=c[C_HIDDEN],nh=c[C_HEADS],hd=d/nh,causal;
-    int vocab=lfm3?128000:lfm2?65536:qwen3?151936:GG_VOCAB;
-    if (qwen3 && (!gg_uint(GG_KEY("llama.attention.key_length"),128,128,&hd) ||
-        !GG_KEY("llama.attention.value_length") || !GG_KEY("llama.attention.head_count_kv") ||
-        !GG_KEY("llama.rope.freq_base")))
-        GG_FAIL(MODEL_META_UNSUPPORTED,"dense Qwen3 requires explicit 128-wide attention geometry and RoPE base");
-    c[C_HEAD_DIM]=hd;c[C_KV_HEADS]=nh;c[C_ROT_DIM]=hd;c[C_VOCAB]=vocab;
-    if ((!qwen3 && d%nh) || hd<2 || hd>512 || hd%2 || d%QBLOCK || c[C_INTER]%QBLOCK ||
+    int d=c[C_HIDDEN],nh=c[C_HEADS],hd=0,causal;
+    kv=GG_KEY("llama.attention.key_length");
+    if (kv) {
+        if (!gg_uint(kv,32,512,&hd) || (hd%32)!=0)
+            GG_FAIL(MODEL_META_UNSUPPORTED,"unsupported GGUF attention.key_length (requires multiple of 32 in 32..512)");
+    } else {
+        if (d%nh) GG_FAIL(MODEL_META_UNSUPPORTED,"hidden size not divisible by head count without attention.key_length");
+        hd=d/nh;
+    }
+    int rot=hd;
+    kv=GG_KEY("llama.rope.dimension_count");
+    if (kv && (!gg_uint(kv,2,(unsigned)hd,&rot) || (rot%2)!=0))
+        GG_FAIL(MODEL_META_UNSUPPORTED,"invalid GGUF rope.dimension_count");
+    c[C_HEAD_DIM]=hd;c[C_KV_HEADS]=nh;c[C_ROT_DIM]=rot;c[C_VOCAB]=vocab;
+    if (hd<2 || hd>512 || hd%2 || d%QBLOCK || c[C_INTER]%QBLOCK ||
         !gg_flag(GG_KEY("llama.attention.causal"),1,&causal) || !causal)
         GG_FAIL(MODEL_META_UNSUPPORTED,"noncausal or unsupported GGUF head/block geometry");
     kv=GG_KEY("llama.attention.head_count_kv");
@@ -600,15 +895,12 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         }
     }
     int tmp=0;
-    const char *head_keys[]={"llama.attention.key_length","llama.attention.value_length","llama.rope.dimension_count"};
-    for (size_t i=0;i<sizeof head_keys/sizeof *head_keys;++i) {
-        kv=GG_KEY(head_keys[i]);
-        if (kv && !gg_uint(kv,(unsigned)hd,(unsigned)hd,&tmp))
-            GG_FAIL(MODEL_META_UNSUPPORTED,"nonuniform or partial RoPE head dimensions are unsupported");
-    }
+    kv=GG_KEY("llama.attention.value_length");
+    if (kv && !gg_uint(kv,(unsigned)hd,(unsigned)hd,&tmp))
+        GG_FAIL(MODEL_META_UNSUPPORTED,"nonuniform attention value_length is unsupported");
     kv=GG_KEY("llama.vocab_size");
-    if (kv && !gg_uint(kv,(unsigned)vocab,(unsigned)vocab,&tmp))
-        GG_FAIL(MODEL_META_UNSUPPORTED,"noncanonical dense GGUF vocabulary size");
+    if (kv && !gg_uint(kv,(unsigned)vocab,524288u,&tmp))
+        GG_FAIL(MODEL_META_UNSUPPORTED,"GGUF vocab_size smaller than tokenizer vocabulary");
     h->rope_theta=10000.0f;
     kv=GG_KEY("llama.rope.freq_base");
     if (kv && !gg_float(kv,1.0f,1e12f,&h->rope_theta))
@@ -630,7 +922,7 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
     m->gguf.rope_multiplier=1.0f/scale;
     if (!lfm2) memset(h->layer_types,1,(size_t)c[C_LAYERS]);
 
-    int bos,eos,bos_white,extra;
+    int bos=0,eos=0,bos_white=0,extra=0,add_space_prefix=0;
     if (lfm3) {
         if (!gg_uint(GG_KEY("tokenizer.ggml.bos_token_id"),124894,124894,&bos) ||
             !gg_uint(GG_KEY("tokenizer.ggml.eos_token_id"),124900,124900,&eos) ||
@@ -644,46 +936,51 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
             !gg_flag(GG_KEY("tokenizer.ggml.add_bos_token"),1,&bos_white) ||
             !gg_flag(GG_KEY("tokenizer.ggml.add_sep_token"),0,&extra) || extra)
             GG_FAIL(MODEL_META_UNSUPPORTED,"unsupported LFM2 BOS/EOS/separator metadata");
-    } else if (qwen3) {
-        bos=151643;
+    } else {
         kv=GG_KEY("tokenizer.ggml.bos_token_id");
-        if ((kv && !gg_uint(kv,151643,151643,&bos)) ||
-            !gg_uint(GG_KEY("tokenizer.ggml.eos_token_id"),151643,151645,&eos) || eos==151644 ||
-            !gg_flag(GG_KEY("tokenizer.ggml.add_bos_token"),0,&bos_white) || bos_white)
-            GG_FAIL(MODEL_META_UNSUPPORTED,"unsupported Qwen3 BOS/EOS metadata");
-    } else if (!gg_uint(GG_KEY("tokenizer.ggml.bos_token_id"),128000,128000,&bos) ||
-               !gg_uint(GG_KEY("tokenizer.ggml.eos_token_id"),128001,GG_VOCAB-1,&eos) ||
-               !gg_flag(GG_KEY("tokenizer.ggml.add_bos_token"),1,&bos_white))
-        GG_FAIL(MODEL_META_UNSUPPORTED,"unsupported Llama-3 BOS/EOS metadata");
+        if (kv && !gg_uint(kv,0,(unsigned)(vocab-1),&bos))
+            GG_FAIL(MODEL_META_UNSUPPORTED,"invalid GGUF bos_token_id");
+        kv=GG_KEY("tokenizer.ggml.eos_token_id");
+        if (!kv) kv=GG_KEY("tokenizer.ggml.eot_token_id");
+        if (!kv || !gg_uint(kv,0,(unsigned)(vocab-1),&eos))
+            GG_FAIL(MODEL_META_UNSUPPORTED,"missing or invalid GGUF eos_token_id");
+        if (!gg_flag(GG_KEY("tokenizer.ggml.add_bos_token"),is_spm?1:0,&bos_white))
+            GG_FAIL(MODEL_META_MALFORMED,"invalid GGUF add_bos_token flag");
+    }
     if (!gg_flag(GG_KEY("tokenizer.ggml.add_eos_token"),0,&extra) || extra ||
-        !gg_flag(GG_KEY("tokenizer.ggml.add_space_prefix"),0,&extra) || extra ||
+        !gg_flag(GG_KEY("tokenizer.ggml.add_space_prefix"),is_spm?1:0,&add_space_prefix) ||
+        (!is_spm && add_space_prefix) ||
         !gg_flag(GG_KEY("tokenizer.ggml.remove_extra_whitespaces"),0,&extra) || extra)
         GG_FAIL(MODEL_META_UNSUPPORTED,"unsupported GGUF text normalization or automatic EOS");
     if (bos_white) c[C_CHAT]|=CHAT_RAW_BOS;
     if (lfm2 && bos_white) c[C_CHAT]|=CHAT_BOS;
     c[C_BOS]=bos;c[C_EOS]=eos;
 
+    int opt_tensors=0;
     for (uint32_t j=0;j<nt;++j) {
         VkllmTensor *t=&m->tensor[j];
         ModelGgufTensor *g=&m->gg_tensor[j];
         uint64_t nd,cols,rows=1,typ,off;
-        size_t len=0;char name[96];unsigned cr,rr;int vector,float_only;
+        size_t len=0;char name[96];unsigned cr,rr;int vector,float_only,optional,is_qk;
         const uint8_t *s=gg_string(&r,sizeof name-1,&len);
         if (!gg_name(name,sizeof name,s,len) || !gg_num(&r,4,&nd) || nd<1 || nd>2 ||
             !gg_num(&r,8,&cols) || (nd==2 && !gg_num(&r,8,&rows)) || !gg_num(&r,4,&typ) || !gg_num(&r,8,&off))
             GG_FAIL(MODEL_META_MALFORMED,"invalid or truncated GGUF tensor descriptor");
-        if (!gg_tensor_name(name,h,qwen3,lfm2,lfm3,t->name,&cr,&rr,&vector,&float_only)) {
+        if (!gg_tensor_name(name,h,qwen3,lfm2,lfm3,t->name,&cr,&rr,&vector,&float_only,&optional,&is_qk)) {
             snprintf(detail,sizeof detail,"unsupported tensor for GGUF architecture or layer type: %s",name);
             GG_FAIL(MODEL_META_UNSUPPORTED,detail);
         }
-        if ((vector?1u:2u)!=nd || cols!=cr || rows!=rr || off%(unsigned)al) {
+        int is_emb=!strcmp(t->name,"embed_tokens.weight") || !strcmp(t->name,"lm_head.weight");
+        int rows_ok=is_emb ? (rows>=rr && rows<=524288u) : (rows==rr);
+        if ((vector?1u:2u)!=nd || cols!=cr || !rows_ok || off%(unsigned)al) {
             snprintf(detail,sizeof detail,"GGUF tensor shape or start alignment mismatch: %s",name);
             GG_FAIL(MODEL_META_MALFORMED,detail);
         }
-        if (float_only && typ!=GG_T_F32 && typ!=GG_T_F16)
-            GG_FAIL(MODEL_META_UNSUPPORTED,"LFM2 short-convolution filters require F32 or F16 weights");
+        if (optional) ++opt_tensors;
+        if (float_only && typ!=GG_T_F32 && typ!=GG_T_F16 && typ!=GG_T_BF16)
+            GG_FAIL(MODEL_META_UNSUPPORTED,"LFM2 short-convolution filters require F32, F16 or BF16 weights");
         if (typ==GG_T_F32) t->type=WT_F32;
-        else if (typ==GG_T_F16) t->type=WT_F32;
+        else if (typ==GG_T_F16 || typ==GG_T_BF16) t->type=WT_F32;
         else if (typ==GG_T_Q4_0 && !vector) {t->type=WT_Q4;++m->gguf.q4_tensors;}
         else if (typ==GG_T_Q8_0 && !vector) {t->type=WT_Q8;++m->gguf.q8_tensors;}
         else if ((typ==GG_T_Q4_K || typ==GG_T_Q6_K) && !vector && cols%256==0) {
@@ -697,11 +994,12 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         t->nbytes=(uint64_t)weight_row_bytes((int)t->type,(int)cols)*rows;
         if (typ==GG_T_Q4_K || typ==GG_T_Q6_K)
             g->source_bytes=(cols/256)*(typ==GG_T_Q4_K?144u:210u)*rows;
-        else g->source_bytes=typ==GG_T_F16?cols*rows*2:t->nbytes;
+        else g->source_bytes=(typ==GG_T_F16 || typ==GG_T_BF16)?cols*rows*2:t->nbytes;
         g->ggml_type=(uint32_t)typ;g->converted_offset=UINT64_MAX;
         if (!valid_shape(t) || g->source_bytes>size)
             GG_FAIL(MODEL_META_MALFORMED,"invalid GGUF packed tensor size");
-        if (typ!=GG_T_F32 && typ!=GG_T_Q4_K && typ!=GG_T_Q6_K) {
+        int need_unperm=!m->gguf.rope_neox && is_qk;
+        if (need_unperm || (typ!=GG_T_F32 && typ!=GG_T_Q4_K && typ!=GG_T_Q6_K)) {
             uint64_t at=(m->gguf.converted_bytes+63u)&~UINT64_C(63);
             if (at>GG_CONVERT_CAP || t->nbytes>GG_CONVERT_CAP-at || at+t->nbytes>SIZE_MAX)
                 GG_FAIL(MODEL_META_UNSUPPORTED,"GGUF converted row arena exceeds 16 GiB safety cap");
@@ -710,8 +1008,6 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         }
         m->index[j]=t;
     }
-    if (!lfm2 && !m->gguf.q4_tensors && !m->gguf.q8_tensors && !m->gguf.q4_k_tensors && !m->gguf.q6_k_tensors)
-        GG_FAIL(MODEL_META_UNSUPPORTED,"no Q4_0/Q8_0/Q4_K/Q6_K matrix in GGUF model");
     uint64_t data=((uint64_t)(r.p-base)+(unsigned)al-1)&~((uint64_t)al-1);
     if (data>size || data>GG_META_CAP) GG_FAIL(MODEL_META_MALFORMED,"GGUF data start out of bounds");
     for (uint32_t j=0;j<nt;++j) {
@@ -744,23 +1040,42 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         layer_tensors+=2*c[C_LAYERS]+attention;
         if (!factors) GG_FAIL(MODEL_META_MALFORMED,"LFM3 full-attention RoPE factors missing");
     }
-    if (nt!=(uint64_t)(layer_tensors+2+(factors!=NULL)+(model_meta_find(m,"lm_head.weight")!=NULL)))
+    if (nt!=(uint64_t)(layer_tensors+opt_tensors+2+(factors!=NULL)+(model_meta_find(m,"lm_head.weight")!=NULL)))
         GG_FAIL(MODEL_META_MALFORMED,"one or more required GGUF layer tensors missing");
-    /* A strict per-layer name grammar with unique names plus the exact
-       count above proves each mandatory slot exists. Omitted output ties
-       logically to token_embd; overlapping named file ranges are rejected. */
 
-    const GgKey *tokens=GG_KEY("tokenizer.ggml.tokens"), *types=GG_KEY("tokenizer.ggml.token_type"),
-                *merges=GG_KEY("tokenizer.ggml.merges");
-    if (!tokens || tokens->type!=GG_ARRAY || tokens->elem!=GG_STRING || tokens->count!=(uint32_t)vocab ||
-        !types || types->type!=GG_ARRAY || types->elem!=GG_I32 || types->count!=(uint32_t)vocab ||
-        !merges || merges->type!=GG_ARRAY || merges->elem!=GG_STRING ||
-        (qwen3 && merges->count!=151387) ||
-        (lfm3 && merges->count!=293320) ||
-        tok_load_gguf_bpe(&m->gg_tok,lfm3?TOK_GGUF_BPE_LFM3:lfm2?TOK_GGUF_BPE_LFM2:qwen3?TOK_GGUF_BPE_QWEN3:TOK_GGUF_BPE_LLAMA3,
-                            &m->gg_text,&m->gguf.tokenizer_bytes,tokens->data,tokens->bytes,
-                            types->data,types->bytes,merges->data,merges->bytes,(uint32_t)merges->count))
-        GG_FAIL(MODEL_META_UNSUPPORTED,"invalid or unsupported GGUF byte BPE vocabulary/types/merges");
+    const GgKey *pre_key=GG_KEY("tokenizer.ggml.pre");
+    int canonical_bpe=0;
+    TokGgufBpeKind bpe_kind=TOK_GGUF_BPE_LLAMA3;
+    if (is_gpt2 && types && types->type==GG_ARRAY && types->elem==GG_I32 && types->count==(uint32_t)vocab &&
+        merges && merges->type==GG_ARRAY && merges->elem==GG_STRING) {
+        if (lfm3 && vocab==128000 && merges->count==293320) { canonical_bpe=1; bpe_kind=TOK_GGUF_BPE_LFM3; }
+        else if (lfm2 && !lfm3 && vocab==65536) { canonical_bpe=1; bpe_kind=TOK_GGUF_BPE_LFM2; }
+        else if (qwen3 && vocab==151936 && merges->count==151387 && gg_match(pre_key,"qwen2")) { canonical_bpe=1; bpe_kind=TOK_GGUF_BPE_QWEN3; }
+        else if (!strcmp(arch_name,"llama") && vocab==GG_VOCAB && gg_match(pre_key,"llama-bpe")) { canonical_bpe=1; bpe_kind=TOK_GGUF_BPE_LLAMA3; }
+    }
+    int tok_rc=-1;
+    if (canonical_bpe) {
+        tok_rc=tok_load_gguf_bpe(&m->gg_tok,bpe_kind,&m->gg_text,&m->gguf.tokenizer_bytes,
+                                 tokens->data,tokens->bytes,types->data,types->bytes,
+                                 merges->data,merges->bytes,(uint32_t)merges->count);
+    }
+    if (tok_rc!=0 && !lfm2) {
+        const uint8_t *ty_data=(types && types->type==GG_ARRAY && types->elem==GG_I32 && types->count==(uint32_t)vocab)?types->data:NULL;
+        size_t ty_bytes=ty_data?types->bytes:0;
+        const uint8_t *mg_data=(merges && merges->type==GG_ARRAY && merges->elem==GG_STRING)?merges->data:NULL;
+        size_t mg_bytes=mg_data?merges->bytes:0;
+        uint32_t mg_count=mg_data?(uint32_t)merges->count:0;
+        const uint8_t *sc_data=(scores && scores->type==GG_ARRAY && scores->elem==GG_F32 && scores->count==(uint32_t)vocab)?scores->data:NULL;
+        size_t sc_bytes=sc_data?scores->bytes:0;
+        if (!is_spm && !mg_data)
+            GG_FAIL(MODEL_META_UNSUPPORTED,"missing GGUF byte-BPE merges array");
+        tok_rc=gg_tok_load_general(&m->gg_tok,&m->gg_text,&m->gguf.tokenizer_bytes,
+                                   is_spm,pre_key,add_space_prefix,vocab,
+                                   tokens->data,tokens->bytes,ty_data,ty_bytes,
+                                   mg_data,mg_bytes,mg_count,sc_data,sc_bytes);
+    }
+    if (tok_rc!=0)
+        GG_FAIL(MODEL_META_UNSUPPORTED,"invalid or unsupported GGUF vocabulary/types/merges");
     if (lfm2) {
         kv=GG_KEY("tokenizer.ggml.padding_token_id");
         unsigned pad=lfm3?124893:0;
@@ -770,32 +1085,31 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         kv=GG_KEY("tokenizer.ggml.eot_token_id");
         if (kv && !gg_uint(kv,(unsigned)eos,(unsigned)eos,&tmp))
             GG_FAIL(MODEL_META_UNSUPPORTED,"unexpected Liquid EOT token");
-    } else if (qwen3) {
-        kv=GG_KEY("tokenizer.ggml.padding_token_id");
-        if ((kv && (!gg_uint(kv,151643,151654,&tmp) || (tmp!=151643 && tmp!=151654))) ||
-            GG_KEY("tokenizer.ggml.unknown_token_id") || GG_KEY("tokenizer.ggml.eom_token_id"))
-            GG_FAIL(MODEL_META_UNSUPPORTED,"unsupported Qwen3 padding, unknown or EOM token");
-        kv=GG_KEY("tokenizer.ggml.eot_token_id");
-        if (kv && !gg_uint(kv,151645,151645,&tmp))
-            GG_FAIL(MODEL_META_UNSUPPORTED,"unexpected Qwen3 EOT token");
+        m->gguf.chat_ok=1;
     } else {
-        int end=tok_gguf_llama3_special(&m->gg_tok,"<|end_of_text|>"),
-            turn=tok_gguf_llama3_special(&m->gg_tok,"<|eot_id|>"),
-            eom=tok_gguf_llama3_special(&m->gg_tok,"<|eom_id|>");
-        if (tok_gguf_llama3_special(&m->gg_tok,"<|begin_of_text|>")!=bos || end<0 || turn<0 ||
-            (eos!=end && eos!=turn && eos!=eom))
-            GG_FAIL(MODEL_META_UNSUPPORTED,"GGUF EOS/BOS metadata disagrees with Llama-3 special tokens");
-        kv=GG_KEY("tokenizer.ggml.eot_token_id");
-        if (kv && (!gg_uint(kv,128000,GG_VOCAB-1,&tmp) || tmp!=turn))
-            GG_FAIL(MODEL_META_UNSUPPORTED,"invalid Llama-3 EOT id");
-        kv=GG_KEY("tokenizer.ggml.eom_token_id");
-        if (kv && (!gg_uint(kv,128000,GG_VOCAB-1,&tmp) || tmp!=eom))
-            GG_FAIL(MODEL_META_UNSUPPORTED,"invalid Llama-3 EOM id");
-        const char *other_ids[]={"tokenizer.ggml.padding_token_id","tokenizer.ggml.unknown_token_id"};
-        for (size_t i=0;i<sizeof other_ids/sizeof *other_ids;++i) {
-            kv=GG_KEY(other_ids[i]);
-            if (kv && !gg_uint(kv,128000,GG_VOCAB-1,&tmp))
-                GG_FAIL(MODEL_META_UNSUPPORTED,"invalid optional Llama-3 special id");
+        /* Automatic built-in chat template detection from vocabulary special tokens. */
+        int im_s=gg_tok_find_any(&m->gg_tok,"<|im_start|>"),
+            im_e=gg_tok_find_any(&m->gg_tok,"<|im_end|>");
+        int sh_id=gg_tok_find_any(&m->gg_tok,"<|start_header_id|>"),
+            eh_id=gg_tok_find_any(&m->gg_tok,"<|end_header_id|>"),
+            eot_id=gg_tok_find_any(&m->gg_tok,"<|eot_id|>");
+        int inst_s=gg_tok_find_any(&m->gg_tok,"[INST]"),
+            inst_e=gg_tok_find_any(&m->gg_tok,"[/INST]");
+        int chat_flags=bos_white?CHAT_RAW_BOS:0;
+        if (im_s>=0 && im_e>=0) {
+            int has_think=gg_tok_find_any(&m->gg_tok,"<think>")>=0 &&
+                          gg_tok_find_any(&m->gg_tok,"</think>")>=0;
+            c[C_CHAT]=0 | (has_think?CHAT_THINK:0) | chat_flags;
+            m->gguf.chat_ok=1;
+        } else if (sh_id>=0 && eh_id>=0 && eot_id>=0) {
+            c[C_CHAT]=1 | CHAT_BOS | chat_flags;
+            m->gguf.chat_ok=1;
+        } else if (inst_s>=0 && inst_e>=0) {
+            c[C_CHAT]=3 | (CHAT_KIND_MISTRAL3<<CHAT_KIND_SHIFT) | CHAT_BOS | chat_flags;
+            m->gguf.chat_ok=1;
+        } else {
+            c[C_CHAT]=2 | chat_flags;
+            m->gguf.chat_ok=0;
         }
     }
     m->info.file_bytes=size;m->info.family=FAMILY_LLAMA;m->info.layers=c[C_LAYERS];m->info.hidden=d;

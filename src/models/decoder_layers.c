@@ -53,8 +53,10 @@ void decoder_layer(const DecoderWeights *m, Layer *L, const char *pre, int full)
         snprintf(n, sizeof n, "%smlp.shared_expert_gate.weight", pre); L->shared_gate = m->matrix(m->source, n, 0);
         snprintf(n, sizeof n, "%smlp.gate.e_score_correction_bias", pre);
         L->router_bias = m->has(m->source, n) ? m->vector(m->source, n) : NULL;
-        M(sh_gate, "mlp.shared_expert.gate_proj.weight"); M(sh_up, "mlp.shared_expert.up_proj.weight");
-        M(sh_down, "mlp.shared_expert.down_proj.weight");
+        int req_sh = m->c[C_SHARED_INTER] > 0;
+        snprintf(n, sizeof n, "%smlp.shared_expert.gate_proj.weight", pre); L->sh_gate = m->matrix(m->source, n, req_sh);
+        snprintf(n, sizeof n, "%smlp.shared_expert.up_proj.weight", pre); L->sh_up = m->matrix(m->source, n, req_sh);
+        snprintf(n, sizeof n, "%smlp.shared_expert.down_proj.weight", pre); L->sh_down = m->matrix(m->source, n, req_sh);
         M(ex_gate_up, "mlp.experts.gate_up_proj"); M(ex_down, "mlp.experts.down_proj");
     } else {
         M(mlp_gate, "mlp.gate_proj.weight"); M(mlp_up, "mlp.up_proj.weight"); M(mlp_down, "mlp.down_proj.weight");

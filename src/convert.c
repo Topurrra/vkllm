@@ -1,0 +1,4088 @@
+/* Native C11 HuggingFace safetensors -> .vklm v2 converter (0 Python/NumPy).
+   Streams memory-mapped safetensors shards through a multi-threaded quantizer
+   (WT_Q8, WT_Q4, WT_KF4, WT_F16, WT_F32) with optional direct WT_RP_* 4-row
+   tile pre-transposition and atomic .part -> final rename. */
+
+#include "convert.h"
+#include "formats/public/vklm_format.h"
+#include "platform.h"
+#include "cJSON.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
+#define CONV_PI           3.14159265358979323846
+#define CONV_ENGRAM_ALIGN 4096ull
+#define CONV_DATA_ALIGN   64ull
+#define CONV_MAX_HDR_JSON (128ull * 1024ull * 1024ull)
+#define CONV_MAX_CFG_JSON (64u * 1024u * 1024u)
+#define CONV_CHUNK_BYTES  (64u * 1024u * 1024u)
+
+/* ============================================================================
+ * Utilities: error reporting, strings, paths, UTF-8 file ops
+ * ============================================================================ */
+
+static void set_err(char *err, size_t cap, const char *fmt, ...) {
+    if (!err || cap == 0) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(err, cap, fmt, ap);
+    va_end(ap);
+    err[cap - 1] = '\0';
+}
+
+static char *xstrndup(const char *s, size_t n) {
+    char *p = (char *)malloc(n + 1);
+    if (!p) return NULL;
+    memcpy(p, s, n);
+    p[n] = '\0';
+    return p;
+}
+
+static char *xstrdup(const char *s) {
+    return xstrndup(s, strlen(s));
+}
+
+static int starts_with(const char *s, const char *pre) {
+    return strncmp(s, pre, strlen(pre)) == 0;
+}
+
+static int ends_with(const char *s, const char *suf) {
+    size_t ls = strlen(s), lf = strlen(suf);
+    return ls >= lf && memcmp(s + ls - lf, suf, lf) == 0;
+}
+
+static int join_path(char *dst, size_t cap, const char *dir, const char *name) {
+    size_t ld = strlen(dir);
+    while (ld > 0 && (dir[ld - 1] == '/' || dir[ld - 1] == '\\')) ld--;
+    int n = snprintf(dst, cap, "%.*s/%s", (int)ld, dir, name);
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+static char *read_whole_file(const char *path, size_t max_bytes, size_t *out_len) {
+    uint64_t sz = file_size_utf8(path);
+    if (sz > (uint64_t)max_bytes) return NULL;
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f) return NULL;
+    size_t len = (size_t)sz;
+    char *buf = (char *)malloc(len + 1);
+    if (!buf) { fclose(f); return NULL; }
+    if (len > 0 && fread(buf, 1, len, f) != len) {
+        free(buf);
+        fclose(f);
+        return NULL;
+    }
+    buf[len] = '\0';
+    fclose(f);
+    if (out_len) *out_len = len;
+    return buf;
+}
+
+static int file_exists_utf8(const char *path) {
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
+static void remove_utf8(const char *path) {
+    if (!path || !*path) return;
+#ifdef _WIN32
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (wlen > 0) {
+        wchar_t *w = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+        if (w) {
+            MultiByteToWideChar(CP_UTF8, 0, path, -1, w, wlen);
+            DeleteFileW(w);
+            free(w);
+        }
+    }
+#else
+    remove(path);
+#endif
+}
+
+static int atomic_rename_utf8(const char *src, const char *dst) {
+#ifdef _WIN32
+    int ws_len = MultiByteToWideChar(CP_UTF8, 0, src, -1, NULL, 0);
+    int wd_len = MultiByteToWideChar(CP_UTF8, 0, dst, -1, NULL, 0);
+    if (ws_len <= 0 || wd_len <= 0) return -1;
+    wchar_t *ws = (wchar_t *)malloc((size_t)ws_len * sizeof(wchar_t));
+    wchar_t *wd = (wchar_t *)malloc((size_t)wd_len * sizeof(wchar_t));
+    if (!ws || !wd) { free(ws); free(wd); return -1; }
+    MultiByteToWideChar(CP_UTF8, 0, src, -1, ws, ws_len);
+    MultiByteToWideChar(CP_UTF8, 0, dst, -1, wd, wd_len);
+    BOOL ok = MoveFileExW(ws, wd, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    free(ws);
+    free(wd);
+    return ok ? 0 : -1;
+#else
+    return rename(src, dst) == 0 ? 0 : -1;
+#endif
+}
+
+static uint64_t align_up(uint64_t v, uint64_t a) {
+    return (v + a - 1) / a * a;
+}
+
+/* ============================================================================
+ * Self-contained IEEE-754 float conversions & quantization math
+ * (Exact parity with tools/convert.py, no dependency on operations/ or kernels)
+ * ============================================================================ */
+
+static const float CONV_KF4_VALUES[16] = {
+    -127.0f, -96.0f, -75.0f, -58.0f, -43.0f, -30.0f, -18.0f, -6.0f,
+       6.0f,  18.0f,  30.0f,  43.0f,  58.0f,  75.0f,  96.0f, 127.0f
+};
+
+static inline uint16_t conv_f32_to_f16(float f) {
+    uint32_t x;
+    memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    uint32_t exp = (x >> 23) & 0xFFu;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp == 0xFFu) {
+        if (mant != 0) return (uint16_t)(sign | 0x7E00u | (mant >> 13));
+        return (uint16_t)(sign | 0x7C00u);
+    }
+    int32_t new_exp = (int32_t)exp - 127 + 15;
+    if (new_exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    if (new_exp <= 0) {
+        if (new_exp < -10) return (uint16_t)sign;
+        mant |= 0x800000u;
+        int shift = 14 - new_exp;
+        uint32_t sub = mant >> shift;
+        uint32_t rem = mant & ((1u << shift) - 1u);
+        uint32_t half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (sub & 1u))) sub++;
+        return (uint16_t)(sign | sub);
+    }
+    uint32_t rounded = mant + 0x0FFFu + ((mant >> 13) & 1u);
+    if (rounded & 0x800000u) {
+        rounded = 0;
+        new_exp++;
+        if (new_exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    }
+    return (uint16_t)(sign | ((uint32_t)new_exp << 10) | (rounded >> 13));
+}
+
+static inline float conv_f16_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t out;
+    if (exp == 0) {
+        if (mant == 0) {
+            out = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x0400u) == 0) { mant <<= 1; exp--; }
+            mant &= 0x03FFu;
+            out = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float f;
+    memcpy(&f, &out, 4);
+    return f;
+}
+
+static inline float conv_bf16_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static inline float conv_fp8_e4m3_to_f32(uint8_t x) {
+    uint32_t sign = (uint32_t)(x >> 7) << 31;
+    uint32_t exp = (x >> 3) & 0x0Fu;
+    uint32_t mant = x & 0x07u;
+    if (exp == 15 && mant == 7) return 0.0f; /* E4M3FN NaN */
+    uint32_t out;
+    if (exp == 0) {
+        if (mant == 0) {
+            out = sign;
+        } else {
+            int e = 1 - 7;
+            while ((mant & 0x08u) == 0) { mant <<= 1; e--; }
+            mant &= 0x07u;
+            out = sign | ((uint32_t)(e + 127) << 23) | (mant << 20);
+        }
+    } else {
+        out = sign | ((exp + (127 - 7)) << 23) | (mant << 20);
+    }
+    float f;
+    memcpy(&f, &out, 4);
+    return f;
+}
+
+static void quant_row_q8(const float *x, int cols, uint8_t *dst) {
+    int nb = cols / QBLOCK;
+    uint16_t *sc = (uint16_t *)dst;
+    int8_t *qs = (int8_t *)(dst + (size_t)nb * 2);
+    for (int b = 0; b < nb; b++) {
+        const float *xb = x + (size_t)b * QBLOCK;
+        float amax = 0.0f;
+        for (int j = 0; j < QBLOCK; j++) {
+            float a = fabsf(xb[j]);
+            if (a > amax) amax = a;
+        }
+        uint16_t d16 = conv_f32_to_f16(amax / 127.0f);
+        float df = conv_f16_to_f32(d16);
+        sc[b] = d16;
+        int8_t *qb = qs + (size_t)b * QBLOCK;
+        if (df > 0.0f) {
+            float inv = 1.0f / df;
+            for (int j = 0; j < QBLOCK; j++) {
+                int q = (int)nearbyintf(xb[j] * inv);
+                if (q < -127) q = -127;
+                else if (q > 127) q = 127;
+                qb[j] = (int8_t)q;
+            }
+        } else {
+            memset(qb, 0, QBLOCK);
+        }
+    }
+}
+
+static void quant_row_q4(const float *x, int cols, uint8_t *dst) {
+    static const float cs[4] = { -8.0f, -7.5f, -7.0f, -6.5f };
+    int nb = cols / QBLOCK;
+    uint16_t *sc = (uint16_t *)dst;
+    uint8_t *pk = dst + (size_t)nb * 2;
+    for (int b = 0; b < nb; b++) {
+        const float *xb = x + (size_t)b * QBLOCK;
+        float mx = xb[0], amax = fabsf(xb[0]);
+        for (int j = 1; j < QBLOCK; j++) {
+            float a = fabsf(xb[j]);
+            if (a > amax) { amax = a; mx = xb[j]; }
+        }
+        uint16_t best_d16 = 0;
+        uint8_t best_q[QBLOCK];
+        float best_e = 1e38f;
+        for (int ci = 0; ci < 4; ci++) {
+            uint16_t d16 = conv_f32_to_f16(mx / cs[ci]);
+            float df = conv_f16_to_f32(d16);
+            uint8_t qtmp[QBLOCK];
+            float err = 0.0f;
+            if (df != 0.0f) {
+                float inv = 1.0f / df;
+                for (int j = 0; j < QBLOCK; j++) {
+                    int q = (int)nearbyintf(xb[j] * inv);
+                    if (q < -8) q = -8;
+                    else if (q > 7) q = 7;
+                    float diff = (float)q * df - xb[j];
+                    err += diff * diff;
+                    qtmp[j] = (uint8_t)(q + 8);
+                }
+            } else {
+                for (int j = 0; j < QBLOCK; j++) {
+                    err += xb[j] * xb[j];
+                    qtmp[j] = 8;
+                }
+            }
+            if (ci == 0 || err < best_e) {
+                best_e = err;
+                best_d16 = d16;
+                memcpy(best_q, qtmp, QBLOCK);
+            }
+        }
+        sc[b] = best_d16;
+        uint8_t *pb = pk + (size_t)b * 16;
+        for (int j = 0; j < 16; j++)
+            pb[j] = (uint8_t)(best_q[j] | (best_q[j + 16] << 4));
+    }
+}
+
+static void quant_row_kf4(const float *x, int cols, uint8_t *dst) {
+    static const float divs[4] = { 127.0f, 121.0f, 115.0f, 109.0f };
+    int nb = cols / QBLOCK;
+    uint16_t *sc = (uint16_t *)dst;
+    uint8_t *pk = dst + (size_t)nb * 2;
+    for (int b = 0; b < nb; b++) {
+        const float *xb = x + (size_t)b * QBLOCK;
+        float amax = 0.0f;
+        for (int j = 0; j < QBLOCK; j++) {
+            float a = fabsf(xb[j]);
+            if (a > amax) amax = a;
+        }
+        uint16_t best_d16 = 0;
+        uint8_t best_idx[QBLOCK];
+        float best_e = 1e38f;
+        for (int di = 0; di < 4; di++) {
+            uint16_t d16 = conv_f32_to_f16(amax / divs[di]);
+            float df = conv_f16_to_f32(d16);
+            uint8_t itmp[QBLOCK];
+            float err = 0.0f;
+            float inv = df != 0.0f ? (1.0f / df) : 0.0f;
+            for (int j = 0; j < QBLOCK; j++) {
+                float nz = df != 0.0f ? (xb[j] * inv) : 0.0f;
+                int best_k = 0;
+                float best_d = fabsf(nz - CONV_KF4_VALUES[0]);
+                for (int k = 1; k < 16; k++) {
+                    float dd = fabsf(nz - CONV_KF4_VALUES[k]);
+                    if (dd < best_d) { best_d = dd; best_k = k; }
+                }
+                float diff = CONV_KF4_VALUES[best_k] * df - xb[j];
+                err += diff * diff;
+                itmp[j] = (uint8_t)best_k;
+            }
+            if (di == 0 || err < best_e) {
+                best_e = err;
+                best_d16 = d16;
+                memcpy(best_idx, itmp, QBLOCK);
+            }
+        }
+        sc[b] = best_d16;
+        uint8_t *pb = pk + (size_t)b * 16;
+        for (int j = 0; j < 16; j++)
+            pb[j] = (uint8_t)(best_idx[j] | (best_idx[j + 16] << 4));
+    }
+}
+
+static void quant_row_f16(const float *x, int cols, uint8_t *dst) {
+    uint16_t *out = (uint16_t *)dst;
+    for (int j = 0; j < cols; j++) out[j] = conv_f32_to_f16(x[j]);
+}
+
+static void quant_row_dispatch(int qtype, const float *x, int cols, uint8_t *dst) {
+    switch (qtype) {
+    case WT_Q8:  quant_row_q8(x, cols, dst); break;
+    case WT_Q4:  quant_row_q4(x, cols, dst); break;
+    case WT_KF4: quant_row_kf4(x, cols, dst); break;
+    case WT_F16: quant_row_f16(x, cols, dst); break;
+    default:     memcpy(dst, x, (size_t)cols * 4); break;
+    }
+}
+
+/* ============================================================================
+ * Safetensors reader (single-file & sharded index, zero-copy mmap)
+ * ============================================================================ */
+
+enum {
+    ST_F32 = 0,
+    ST_F16 = 1,
+    ST_BF16 = 2,
+    ST_F8_E4M3 = 3,
+    ST_I64 = 4,
+    ST_I32 = 5
+};
+
+static int st_parse_dtype(const char *s, size_t *elem_sz) {
+    if (!s) return -1;
+    if (!strcmp(s, "F32"))     { *elem_sz = 4; return ST_F32; }
+    if (!strcmp(s, "F16"))     { *elem_sz = 2; return ST_F16; }
+    if (!strcmp(s, "BF16"))    { *elem_sz = 2; return ST_BF16; }
+    if (!strcmp(s, "F8_E4M3")) { *elem_sz = 1; return ST_F8_E4M3; }
+    if (!strcmp(s, "I64"))     { *elem_sz = 8; return ST_I64; }
+    if (!strcmp(s, "I32"))     { *elem_sz = 4; return ST_I32; }
+    return -1;
+}
+
+static void decode_row_to_f32(const uint8_t *src, int dtype, int cols, float *dst, int norm_shift) {
+    switch (dtype) {
+    case ST_F32:
+        memcpy(dst, src, (size_t)cols * 4);
+        break;
+    case ST_BF16: {
+        const uint16_t *p = (const uint16_t *)src;
+        for (int i = 0; i < cols; i++) dst[i] = conv_bf16_to_f32(p[i]);
+        break;
+    }
+    case ST_F16: {
+        const uint16_t *p = (const uint16_t *)src;
+        for (int i = 0; i < cols; i++) dst[i] = conv_f16_to_f32(p[i]);
+        break;
+    }
+    case ST_F8_E4M3:
+        for (int i = 0; i < cols; i++) dst[i] = conv_fp8_e4m3_to_f32(src[i]);
+        break;
+    case ST_I32: {
+        const int32_t *p = (const int32_t *)src;
+        for (int i = 0; i < cols; i++) dst[i] = (float)p[i];
+        break;
+    }
+    case ST_I64: {
+        const int64_t *p = (const int64_t *)src;
+        for (int i = 0; i < cols; i++) dst[i] = (float)p[i];
+        break;
+    }
+    default:
+        memset(dst, 0, (size_t)cols * 4);
+        break;
+    }
+    if (norm_shift) {
+        for (int i = 0; i < cols; i++) dst[i] -= 1.0f;
+    }
+}
+
+typedef struct {
+    char *raw_name;
+    char *norm_name;
+    int dtype;
+    size_t elem_size;
+    int ndim;
+    uint64_t shape[4];
+    const uint8_t *data;
+    uint64_t nbytes;
+    int consumed;
+} StTensor;
+
+typedef struct {
+    MappedFile *shards;
+    int n_shards;
+    StTensor *tensors;
+    int n_tensors, cap_tensors;
+} StIndex;
+
+static void st_index_free(StIndex *idx) {
+    if (!idx) return;
+    for (int i = 0; i < idx->n_tensors; i++) {
+        free(idx->tensors[i].raw_name);
+        free(idx->tensors[i].norm_name);
+    }
+    free(idx->tensors);
+    for (int i = 0; i < idx->n_shards; i++) unmap_file(&idx->shards[i]);
+    free(idx->shards);
+    memset(idx, 0, sizeof *idx);
+}
+
+static const char *normalize_name(const char *raw) {
+    if (starts_with(raw, "model.visual.")) return raw + 6;
+    if (starts_with(raw, "model.mtp.")) return raw + 6;
+    if (starts_with(raw, "model.language_model.")) return raw + 21;
+    if (starts_with(raw, "model.")) return raw + 6;
+    return raw;
+}
+
+static int st_add_shard(StIndex *idx, const char *path, char *err, size_t err_cap) {
+    MappedFile *ns = (MappedFile *)realloc(idx->shards, (size_t)(idx->n_shards + 1) * sizeof(MappedFile));
+    if (!ns) { set_err(err, err_cap, "Out of memory mapping shard '%s'.", path); return -1; }
+    idx->shards = ns;
+    MappedFile *mf = &idx->shards[idx->n_shards];
+    memset(mf, 0, sizeof *mf);
+    if (map_file(path, mf) != 0) {
+        set_err(err, err_cap, "Failed to open/map safetensors file '%s'.", path);
+        return -1;
+    }
+    idx->n_shards++;
+
+    if (mf->size < 8) {
+        set_err(err, err_cap, "Safetensors file '%s' is truncated (< 8 bytes).", path);
+        return -1;
+    }
+    uint64_t hdr_len = 0;
+    memcpy(&hdr_len, mf->base, 8);
+    if (hdr_len == 0 || hdr_len > mf->size - 8 || hdr_len > CONV_MAX_HDR_JSON) {
+        set_err(err, err_cap, "Invalid safetensors header length (%" PRIu64 " bytes) in '%s'.", hdr_len, path);
+        return -1;
+    }
+    cJSON *root = cJSON_ParseWithLength((const char *)(mf->base + 8), (size_t)hdr_len);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        set_err(err, err_cap, "Malformed JSON header in safetensors file '%s'.", path);
+        return -1;
+    }
+    uint64_t data_base = 8 + hdr_len;
+    for (cJSON *it = root->child; it; it = it->next) {
+        if (!it->string || !strcmp(it->string, "__metadata__")) continue;
+        if (!cJSON_IsObject(it)) continue;
+        const cJSON *jdt = cJSON_GetObjectItemCaseSensitive(it, "dtype");
+        const cJSON *jsh = cJSON_GetObjectItemCaseSensitive(it, "shape");
+        const cJSON *jof = cJSON_GetObjectItemCaseSensitive(it, "data_offsets");
+        if (!cJSON_IsString(jdt) || !cJSON_IsArray(jsh) || !cJSON_IsArray(jof) || cJSON_GetArraySize(jof) != 2) {
+            cJSON_Delete(root);
+            set_err(err, err_cap, "Tensor '%s' in '%s' has missing or invalid metadata.", it->string, path);
+            return -1;
+        }
+        size_t esz = 0;
+        int dt = st_parse_dtype(jdt->valuestring, &esz);
+        if (dt < 0) {
+            cJSON_Delete(root);
+            set_err(err, err_cap, "Unsupported safetensors dtype '%s' for tensor '%s' in '%s'.",
+                    jdt->valuestring, it->string, path);
+            return -1;
+        }
+        int nd = cJSON_GetArraySize(jsh);
+        if (nd < 1 || nd > 4) {
+            cJSON_Delete(root);
+            set_err(err, err_cap, "Unsupported tensor rank %d for '%s' in '%s'.", nd, it->string, path);
+            return -1;
+        }
+        uint64_t shape[4] = { 0, 0, 0, 0 };
+        uint64_t numel = 1;
+        for (int d = 0; d < nd; d++) {
+            const cJSON *sd = cJSON_GetArrayItem(jsh, d);
+            if (!cJSON_IsNumber(sd) || sd->valuedouble < 0) {
+                cJSON_Delete(root);
+                set_err(err, err_cap, "Invalid shape dimension for '%s' in '%s'.", it->string, path);
+                return -1;
+            }
+            shape[d] = (uint64_t)sd->valuedouble;
+            if (shape[d] > 0 && numel > UINT64_MAX / shape[d]) {
+                cJSON_Delete(root);
+                set_err(err, err_cap, "Shape overflow for '%s' in '%s'.", it->string, path);
+                return -1;
+            }
+            numel *= shape[d];
+        }
+        const cJSON *jb = cJSON_GetArrayItem(jof, 0);
+        const cJSON *je = cJSON_GetArrayItem(jof, 1);
+        if (!cJSON_IsNumber(jb) || !cJSON_IsNumber(je) || jb->valuedouble < 0 || je->valuedouble < jb->valuedouble) {
+            cJSON_Delete(root);
+            set_err(err, err_cap, "Invalid data_offsets for '%s' in '%s'.", it->string, path);
+            return -1;
+        }
+        uint64_t begin = (uint64_t)jb->valuedouble;
+        uint64_t end = (uint64_t)je->valuedouble;
+        if (end > mf->size - data_base || (end - begin) != numel * (uint64_t)esz) {
+            cJSON_Delete(root);
+            set_err(err, err_cap, "Data offsets out of bounds or size mismatch for '%s' in '%s'.", it->string, path);
+            return -1;
+        }
+        if (idx->n_tensors == idx->cap_tensors) {
+            int nc = idx->cap_tensors ? idx->cap_tensors * 2 : 256;
+            StTensor *nt = (StTensor *)realloc(idx->tensors, (size_t)nc * sizeof(StTensor));
+            if (!nt) { cJSON_Delete(root); set_err(err, err_cap, "Out of memory indexing tensors."); return -1; }
+            idx->tensors = nt;
+            idx->cap_tensors = nc;
+        }
+        StTensor *t = &idx->tensors[idx->n_tensors++];
+        memset(t, 0, sizeof *t);
+        t->raw_name = xstrdup(it->string);
+        t->norm_name = xstrdup(normalize_name(it->string));
+        if (!t->raw_name || !t->norm_name) {
+            cJSON_Delete(root);
+            set_err(err, err_cap, "Out of memory copying tensor name.");
+            return -1;
+        }
+        t->dtype = dt;
+        t->elem_size = esz;
+        t->ndim = nd;
+        memcpy(t->shape, shape, sizeof shape);
+        t->data = mf->base + data_base + begin;
+        t->nbytes = end - begin;
+    }
+    cJSON_Delete(root);
+    return 0;
+}
+
+static int cmp_str_ptr(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static int st_load_dir(StIndex *idx, const char *src_dir, char *err, size_t err_cap) {
+    memset(idx, 0, sizeof *idx);
+    char idx_path[1200];
+    if (join_path(idx_path, sizeof idx_path, src_dir, "model.safetensors.index.json") != 0) {
+        set_err(err, err_cap, "Source directory path is too long.");
+        return -1;
+    }
+    if (file_exists_utf8(idx_path)) {
+        size_t len = 0;
+        char *txt = read_whole_file(idx_path, CONV_MAX_CFG_JSON, &len);
+        if (!txt) {
+            set_err(err, err_cap, "Failed to read '%s'.", idx_path);
+            return -1;
+        }
+        cJSON *root = cJSON_ParseWithLength(txt, len);
+        free(txt);
+        if (!root || !cJSON_IsObject(root)) {
+            cJSON_Delete(root);
+            set_err(err, err_cap, "Malformed JSON in '%s'.", idx_path);
+            return -1;
+        }
+        const cJSON *wm = cJSON_GetObjectItemCaseSensitive(root, "weight_map");
+        if (!cJSON_IsObject(wm)) {
+            cJSON_Delete(root);
+            set_err(err, err_cap, "'%s' has no 'weight_map' object.", idx_path);
+            return -1;
+        }
+        char **files = NULL;
+        int n_files = 0, cap_files = 0;
+        for (cJSON *it = wm->child; it; it = it->next) {
+            if (!cJSON_IsString(it) || !it->valuestring[0]) continue;
+            int dup = 0;
+            for (int i = 0; i < n_files; i++) {
+                if (!strcmp(files[i], it->valuestring)) { dup = 1; break; }
+            }
+            if (dup) continue;
+            if (n_files == cap_files) {
+                int nc = cap_files ? cap_files * 2 : 16;
+                char **nf = (char **)realloc(files, (size_t)nc * sizeof(char *));
+                if (!nf) {
+                    for (int i = 0; i < n_files; i++) free(files[i]);
+                    free(files);
+                    cJSON_Delete(root);
+                    set_err(err, err_cap, "Out of memory collecting shard list.");
+                    return -1;
+                }
+                files = nf;
+                cap_files = nc;
+            }
+            files[n_files++] = xstrdup(it->valuestring);
+        }
+        cJSON_Delete(root);
+        if (n_files == 0) {
+            free(files);
+            set_err(err, err_cap, "'%s' weight_map lists no safetensors shards.", idx_path);
+            return -1;
+        }
+        qsort(files, (size_t)n_files, sizeof(char *), cmp_str_ptr);
+        for (int i = 0; i < n_files; i++) {
+            char spath[1200];
+            if (join_path(spath, sizeof spath, src_dir, files[i]) != 0 ||
+                st_add_shard(idx, spath, err, err_cap) != 0) {
+                for (int j = 0; j < n_files; j++) free(files[j]);
+                free(files);
+                st_index_free(idx);
+                return -1;
+            }
+        }
+        for (int i = 0; i < n_files; i++) free(files[i]);
+        free(files);
+        return 0;
+    }
+
+    char single_path[1200];
+    if (join_path(single_path, sizeof single_path, src_dir, "model.safetensors") != 0) {
+        set_err(err, err_cap, "Source directory path is too long.");
+        return -1;
+    }
+    if (!file_exists_utf8(single_path)) {
+        set_err(err, err_cap,
+                "No model.safetensors or model.safetensors.index.json found in '%s'. "
+                "Point --convert at a HuggingFace model folder containing config.json, tokenizer.json, and .safetensors files.",
+                src_dir);
+        return -1;
+    }
+    if (st_add_shard(idx, single_path, err, err_cap) != 0) {
+        st_index_free(idx);
+        return -1;
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * Model configuration, families, Engram row count, and RoPE tables
+ * ============================================================================ */
+
+static int j_int(const cJSON *obj, const char *key, int def) {
+    if (!obj) return def;
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!it || cJSON_IsNull(it)) return def;
+    if (cJSON_IsBool(it)) return cJSON_IsTrue(it) ? 1 : 0;
+    if (cJSON_IsNumber(it)) return (int)llround(it->valuedouble);
+    return def;
+}
+
+static double j_dbl(const cJSON *obj, const char *key, double def) {
+    if (!obj) return def;
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!it || cJSON_IsNull(it)) return def;
+    if (cJSON_IsNumber(it)) return it->valuedouble;
+    return def;
+}
+
+static int j_bool(const cJSON *obj, const char *key, int def) {
+    if (!obj) return def;
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!it || cJSON_IsNull(it)) return def;
+    if (cJSON_IsBool(it)) return cJSON_IsTrue(it) ? 1 : 0;
+    if (cJSON_IsNumber(it)) return it->valuedouble != 0.0 ? 1 : 0;
+    return def;
+}
+
+static const char *j_str(const cJSON *obj, const char *key, const char *def) {
+    if (!obj) return def;
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (cJSON_IsString(it) && it->valuestring) return it->valuestring;
+    return def;
+}
+
+static int j_first_int(const cJSON *obj, const char *key, int def) {
+    if (!obj) return def;
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!it || cJSON_IsNull(it)) return def;
+    if (cJSON_IsNumber(it)) return (int)llround(it->valuedouble);
+    if (cJSON_IsArray(it) && cJSON_GetArraySize(it) > 0) {
+        const cJSON *f = cJSON_GetArrayItem(it, 0);
+        if (cJSON_IsNumber(f)) return (int)llround(f->valuedouble);
+    }
+    return def;
+}
+
+static int is_prime_u64(uint64_t v) {
+    if (v < 2) return 0;
+    if ((v & 1) == 0) return v == 2;
+    for (uint64_t d = 3; d * d <= v; d += 2) {
+        if (v % d == 0) return 0;
+    }
+    return 1;
+}
+
+static uint64_t compute_engram_rows(const cJSON *t) {
+    int ngram = j_int(t, "ngram_size", 3);
+    int hpn = j_int(t, "heads_per_ngram", 8);
+    int heads = (ngram - 1) * hpn;
+    uint64_t base = (uint64_t)j_int(t, "ngram_vocab_size_base", 0);
+    if (base < 2 || heads <= 0) return 0;
+    uint64_t total = 0, p = base - 1;
+    for (int i = 0; i < heads; i++) {
+        p++;
+        while (!is_prime_u64(p)) p++;
+        total += p;
+    }
+    uint64_t div = (uint64_t)j_int(t, "make_ngram_vocab_size_divisible_by", 128);
+    if (div == 0) div = 128;
+    return align_up(total, div);
+}
+
+typedef struct {
+    int32_t cfg[VKLLM_CFG_N];
+    uint8_t layer_types[256];
+    float rms_eps;
+    float rope_theta;
+    int is_llama;
+    int is_gemma;
+    int is_minicpm;
+    int is_qwen_dense;
+    int tied_embeddings;
+    int ple_layer;
+    uint64_t engram_rows;
+    int engram_dim;
+    int engram_q;
+    size_t engram_rb;
+    /* Optional RoPE tables */
+    float *rope_inv_freq;    /* rot_dim/2 + 1 floats (last = attn_mul) */
+    int rope_inv_len;
+    float *rope_inv_freq_g;  /* Gemma 4 global head_dim/2 floats */
+    int rope_inv_g_len;
+    char rope_extra_name[32];
+    float *rope_extra_vals;
+    int rope_extra_len;
+    /* Optional chat.default_system */
+    char *default_system;
+} ModelCfg;
+
+static void model_cfg_free(ModelCfg *mc) {
+    free(mc->rope_inv_freq);
+    free(mc->rope_inv_freq_g);
+    free(mc->rope_extra_vals);
+    free(mc->default_system);
+    memset(mc, 0, sizeof *mc);
+}
+
+static int str_in_list(const char *s, const char *const *list) {
+    if (!s) return 0;
+    for (int i = 0; list[i]; i++) {
+        if (!strcmp(s, list[i])) return 1;
+    }
+    return 0;
+}
+
+static double yarn_mscale(double s, double m) {
+    return s <= 1.0 ? 1.0 : (0.1 * m * log(s) + 1.0);
+}
+
+static int build_rope_tables(ModelCfg *mc, const cJSON *t, char *err, size_t err_cap) {
+    if (mc->is_gemma) {
+        const cJSON *rp = cJSON_GetObjectItemCaseSensitive(t, "rope_parameters");
+        if (!cJSON_IsObject(rp)) {
+            set_err(err, err_cap, "Gemma 4 config.json is missing 'rope_parameters'.");
+            return -1;
+        }
+        int hd = mc->cfg[C_HEAD_DIM];
+        int ghd = j_int(t, "global_head_dim", 0);
+        if (ghd <= 0) {
+            ghd = hd;
+            const cJSON *plc = cJSON_GetObjectItemCaseSensitive(t, "per_layer_config");
+            if (cJSON_IsObject(plc)) {
+                for (cJSON *it = plc->child; it; it = it->next) {
+                    int v = j_int(it, "head_dim", hd);
+                    if (v > ghd) ghd = v;
+                }
+            }
+        }
+        const cJSON *sa = cJSON_GetObjectItemCaseSensitive(rp, "sliding_attention");
+        const cJSON *fa = cJSON_GetObjectItemCaseSensitive(rp, "full_attention");
+        if (!cJSON_IsObject(sa) || !cJSON_IsObject(fa)) {
+            set_err(err, err_cap, "Gemma 4 rope_parameters must include sliding_attention and full_attention.");
+            return -1;
+        }
+        const char *styp = j_str(sa, "rope_type", "default");
+        const char *ftyp = j_str(fa, "rope_type", "default");
+        if (strcmp(styp, "default") != 0 || (strcmp(ftyp, "proportional") != 0 && strcmp(ftyp, "default") != 0)) {
+            set_err(err, err_cap, "Unsupported Gemma 4 rope_type (sliding='%s', full='%s').", styp, ftyp);
+            return -1;
+        }
+        double s_theta = j_dbl(sa, "rope_theta", 10000.0);
+        mc->rope_inv_len = hd / 2 + 1;
+        mc->rope_inv_freq = (float *)calloc((size_t)mc->rope_inv_len, sizeof(float));
+        if (!mc->rope_inv_freq) return -1;
+        for (int i = 0; i < hd / 2; i++)
+            mc->rope_inv_freq[i] = (float)(1.0 / pow(s_theta, (double)(2 * i) / (double)hd));
+        mc->rope_inv_freq[hd / 2] = 1.0f;
+
+        double f_theta = j_dbl(fa, "rope_theta", 1000000.0);
+        double prop = j_dbl(fa, "partial_rotary_factor", 1.0);
+        double factor = j_dbl(fa, "factor", 1.0);
+        mc->rope_inv_g_len = ghd / 2;
+        mc->rope_inv_freq_g = (float *)calloc((size_t)mc->rope_inv_g_len, sizeof(float));
+        if (!mc->rope_inv_freq_g) return -1;
+        if (!strcmp(ftyp, "default")) {
+            for (int i = 0; i < ghd / 2; i++)
+                mc->rope_inv_freq_g[i] = (float)(1.0 / pow(f_theta, (double)(2 * i) / (double)ghd));
+        } else {
+            int ang = (int)(prop * (double)ghd / 2.0);
+            if (ang > ghd / 2) ang = ghd / 2;
+            for (int i = 0; i < ang; i++)
+                mc->rope_inv_freq_g[i] = (float)((1.0 / pow(f_theta, (double)(2 * i) / (double)ghd)) / factor);
+        }
+        return 0;
+    }
+
+    if (!mc->is_llama) return 0;
+
+    const cJSON *rs = cJSON_GetObjectItemCaseSensitive(t, "rope_parameters");
+    if (!cJSON_IsObject(rs)) rs = cJSON_GetObjectItemCaseSensitive(t, "rope_scaling");
+    if (!cJSON_IsObject(rs)) return 0;
+
+    const char *typ = j_str(rs, "rope_type", NULL);
+    if (!typ) typ = j_str(rs, "type", "default");
+    if (!typ || !strcmp(typ, "default")) return 0;
+
+    int rot = mc->cfg[C_ROT_DIM];
+    double theta = (double)mc->rope_theta;
+    double maxpos = j_dbl(t, "max_position_embeddings", 2048.0);
+
+    if (!strcmp(typ, "dynamic")) {
+        double factor = j_dbl(rs, "factor", 1.0);
+        snprintf(mc->rope_extra_name, sizeof mc->rope_extra_name, "rope.dyn");
+        mc->rope_extra_len = 2;
+        mc->rope_extra_vals = (float *)malloc(2 * sizeof(float));
+        if (!mc->rope_extra_vals) return -1;
+        mc->rope_extra_vals[0] = (float)factor;
+        mc->rope_extra_vals[1] = (float)maxpos;
+        return 0;
+    }
+    if (!strcmp(typ, "longrope")) {
+        double orig = j_dbl(rs, "original_max_position_embeddings", 0.0);
+        if (orig <= 0.0) orig = j_dbl(t, "original_max_position_embeddings", 0.0);
+        double factor = orig > 0.0 ? (maxpos / orig) : j_dbl(rs, "factor", 1.0);
+        if (orig <= 0.0) orig = maxpos;
+        const cJSON *jaf = cJSON_GetObjectItemCaseSensitive(rs, "attention_factor");
+        double af = cJSON_IsNumber(jaf) ? jaf->valuedouble
+                  : (factor <= 1.0 ? 1.0 : sqrt(1.0 + log(factor) / log(orig)));
+        const cJSON *sf = cJSON_GetObjectItemCaseSensitive(rs, "short_factor");
+        const cJSON *lf = cJSON_GetObjectItemCaseSensitive(rs, "long_factor");
+        if (!cJSON_IsArray(sf) || !cJSON_IsArray(lf) ||
+            cJSON_GetArraySize(sf) != rot / 2 || cJSON_GetArraySize(lf) != rot / 2) {
+            set_err(err, err_cap, "longrope short_factor / long_factor must each have %d values.", rot / 2);
+            return -1;
+        }
+        snprintf(mc->rope_extra_name, sizeof mc->rope_extra_name, "rope.long");
+        mc->rope_extra_len = 2 + rot;
+        mc->rope_extra_vals = (float *)malloc((size_t)mc->rope_extra_len * sizeof(float));
+        if (!mc->rope_extra_vals) return -1;
+        mc->rope_extra_vals[0] = (float)orig;
+        mc->rope_extra_vals[1] = (float)(af * af);
+        for (int i = 0; i < rot / 2; i++) {
+            const cJSON *si = cJSON_GetArrayItem(sf, i);
+            const cJSON *li = cJSON_GetArrayItem(lf, i);
+            mc->rope_extra_vals[2 + i] = cJSON_IsNumber(si) ? (float)si->valuedouble : 1.0f;
+            mc->rope_extra_vals[2 + rot / 2 + i] = cJSON_IsNumber(li) ? (float)li->valuedouble : 1.0f;
+        }
+        return 0;
+    }
+
+    int half = rot / 2;
+    mc->rope_inv_len = half + 1;
+    mc->rope_inv_freq = (float *)malloc((size_t)mc->rope_inv_len * sizeof(float));
+    if (!mc->rope_inv_freq) return -1;
+    double mul = 1.0;
+
+    if (!strcmp(typ, "linear")) {
+        double factor = j_dbl(rs, "factor", 1.0);
+        for (int i = 0; i < half; i++) {
+            double inv = 1.0 / pow(theta, (double)(2 * i) / (double)rot);
+            mc->rope_inv_freq[i] = (float)(inv / factor);
+        }
+    } else if (!strcmp(typ, "llama3")) {
+        double factor = j_dbl(rs, "factor", 8.0);
+        double lo = j_dbl(rs, "low_freq_factor", 1.0);
+        double hi = j_dbl(rs, "high_freq_factor", 4.0);
+        double old = j_dbl(rs, "original_max_position_embeddings", 8192.0);
+        for (int i = 0; i < half; i++) {
+            double inv = 1.0 / pow(theta, (double)(2 * i) / (double)rot);
+            double wavelen = 2.0 * CONV_PI / inv;
+            double out;
+            if (wavelen < old / hi) {
+                out = inv;
+            } else if (wavelen > old / lo) {
+                out = inv / factor;
+            } else {
+                double smooth = (old / wavelen - lo) / (hi - lo);
+                out = (1.0 - smooth) * (inv / factor) + smooth * inv;
+            }
+            mc->rope_inv_freq[i] = (float)out;
+        }
+    } else if (!strcmp(typ, "yarn")) {
+        double factor = j_dbl(rs, "factor", 1.0);
+        double old = j_dbl(rs, "original_max_position_embeddings", 0.0);
+        if (old <= 0.0) old = maxpos;
+        const cJSON *jaf = cJSON_GetObjectItemCaseSensitive(rs, "attention_factor");
+        double af;
+        if (cJSON_IsNumber(jaf)) {
+            af = jaf->valuedouble;
+        } else {
+            double ms = j_dbl(rs, "mscale", 0.0);
+            double msa = j_dbl(rs, "mscale_all_dim", 0.0);
+            af = (ms != 0.0 && msa != 0.0) ? (yarn_mscale(factor, ms) / yarn_mscale(factor, msa))
+                                           : yarn_mscale(factor, 1.0);
+        }
+        double bf = j_dbl(rs, "beta_fast", 32.0);
+        double bs = j_dbl(rs, "beta_slow", 1.0);
+        double low = ((double)rot * log(old / (bf * 2.0 * CONV_PI))) / (2.0 * log(theta));
+        double high = ((double)rot * log(old / (bs * 2.0 * CONV_PI))) / (2.0 * log(theta));
+        if (j_bool(rs, "truncate", 1)) {
+            low = floor(low);
+            high = ceil(high);
+        }
+        if (low < 0.0) low = 0.0;
+        if (high > (double)(rot - 1)) high = (double)(rot - 1);
+        if (low == high) high += 0.001;
+        for (int i = 0; i < half; i++) {
+            double pos_f = pow(theta, (double)(2 * i) / (double)rot);
+            double ramp = ((double)i - low) / (high - low);
+            if (ramp < 0.0) ramp = 0.0;
+            if (ramp > 1.0) ramp = 1.0;
+            double ext = 1.0 - ramp;
+            double inv = (1.0 / (factor * pos_f)) * (1.0 - ext) + (1.0 / pos_f) * ext;
+            mc->rope_inv_freq[i] = (float)inv;
+        }
+        mul = af * af;
+    } else {
+        set_err(err, err_cap,
+                "Unsupported rope_scaling type '%s' (supported: default, linear, llama3, yarn, dynamic, longrope).",
+                typ);
+        return -1;
+    }
+    mc->rope_inv_freq[half] = (float)mul;
+    return 0;
+}
+
+static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err_cap) {
+    memset(mc, 0, sizeof *mc);
+    const cJSON *t = cJSON_GetObjectItemCaseSensitive(cfg, "text_config");
+    if (!cJSON_IsObject(t)) t = cfg;
+
+    const cJSON *qcfg = cJSON_GetObjectItemCaseSensitive(cfg, "quantization_config");
+    if (!cJSON_IsObject(qcfg)) qcfg = cJSON_GetObjectItemCaseSensitive(t, "quantization_config");
+    if (cJSON_IsObject(qcfg)) {
+        const char *qm = j_str(qcfg, "quant_method", "pre-quantized");
+        set_err(err, err_cap,
+                "Pre-quantized '%s' safetensors checkpoints are not supported; pick the standard BF16/FP16 HuggingFace repo or a -GGUF / -VKLM repo.",
+                qm);
+        return -1;
+    }
+
+    const char *mt_root = j_str(cfg, "model_type", "");
+    const char *mt_text = j_str(t, "model_type", mt_root);
+    char mt_both[256];
+    snprintf(mt_both, sizeof mt_both, "%s%s", mt_root, mt_text);
+
+    static const char *const GEMMA4_TYPES[] = { "gemma4_text", "gemma4_unified_text", "gemma4", "gemma4_unified", NULL };
+    static const char *const LLAMA_TYPES[]  = { "llama", "mistral", "smollm", "smollm2", "smollm3", "qwen3_moe", "mixtral", NULL };
+    static const char *const QWEN_DENSE_TYPES[] = { "qwen2", "qwen3", NULL };
+
+    int has_lin = cJSON_GetObjectItemCaseSensitive(t, "linear_num_key_heads") != NULL;
+    int experts = j_int(t, "num_experts", 0);
+    if (!experts) experts = j_int(t, "n_routed_experts", 0);
+    if (!experts) experts = j_int(t, "num_local_experts", 0);
+
+    mc->is_gemma = str_in_list(mt_text, GEMMA4_TYPES) || str_in_list(mt_root, GEMMA4_TYPES);
+    if (mc->is_gemma && (j_bool(t, "enable_moe_block", 0) || experts > 0)) {
+        set_err(err, err_cap, "Gemma 4 MoE is not supported by vkllm; dense Gemma 4 models (E2B, E4B, 12B, 31B) are.");
+        return -1;
+    }
+    mc->is_qwen_dense = !has_lin && experts == 0 && str_in_list(mt_text, QWEN_DENSE_TYPES);
+    mc->is_minicpm = strstr(mt_both, "minicpm5") != NULL;
+    mc->is_llama = mc->is_gemma || mc->is_qwen_dense || (!has_lin && str_in_list(mt_text, LLAMA_TYPES));
+
+    if (!has_lin && !mc->is_gemma && !mc->is_llama && !mc->is_minicpm) {
+        set_err(err, err_cap,
+                "Unsupported HuggingFace model_type '%s' (supported: Qwen3/3.5/3.6/4, Qwen3-MoE, Llama 3, Mistral, Mixtral, Gemma 4, MiniCPM5, SmolLM).",
+                mt_text[0] ? mt_text : "unknown");
+        return -1;
+    }
+
+    if (mc->is_minicpm && (j_int(t, "n_group", 1) != 1 || j_int(t, "topk_group", 1) != 1)) {
+        set_err(err, err_cap, "MiniCPM5 with expert groups (n_group / topk_group != 1) is not supported.");
+        return -1;
+    }
+
+    int hidden = j_int(t, "hidden_size", 0);
+    int layers = j_int(t, "num_hidden_layers", 0);
+    int vocab  = j_int(t, "vocab_size", 0);
+    int heads  = j_int(t, "num_attention_heads", 0);
+    if (hidden <= 0 || layers <= 0 || layers > MAX_LAYERS || vocab <= 0 || heads <= 0) {
+        set_err(err, err_cap,
+                "config.json is missing required model dimensions (hidden_size=%d, num_hidden_layers=%d, vocab_size=%d, num_attention_heads=%d).",
+                hidden, layers, vocab, heads);
+        return -1;
+    }
+    int kv_heads = j_int(t, "num_key_value_heads", 0);
+    if (kv_heads <= 0) kv_heads = heads;
+    int hd = j_int(t, "head_dim", 0);
+    if (hd <= 0) hd = hidden / heads;
+
+    const cJSON *rp = cJSON_GetObjectItemCaseSensitive(t, "rope_parameters");
+    double prf = j_dbl(rp, "partial_rotary_factor", j_dbl(t, "partial_rotary_factor", 1.0));
+    int rot_dim = (int)(hd * prf);
+
+    const cJSON *ple_ids = cJSON_GetObjectItemCaseSensitive(t, "ple_layer_ids");
+    int n_ple = cJSON_IsArray(ple_ids) ? cJSON_GetArraySize(ple_ids) : 0;
+    if (n_ple > 1) {
+        set_err(err, err_cap, "Only one PLE layer is supported (found %d in ple_layer_ids).", n_ple);
+        return -1;
+    }
+    int ple_layer = n_ple == 1 ? (int)llround(cJSON_GetArrayItem(ple_ids, 0)->valuedouble) - 1 : -1;
+
+    int eos = j_first_int(t, "eos_token_id", j_first_int(cfg, "eos_token_id", 0));
+    const char *gate = j_str(t, "output_gate_type", "silu");
+
+    int sec[3] = { 0, 0, 0 };
+    const cJSON *jsec = rp ? cJSON_GetObjectItemCaseSensitive(rp, "mrope_section") : NULL;
+    if (cJSON_IsArray(jsec) && cJSON_GetArraySize(jsec) >= 3) {
+        for (int i = 0; i < 3; i++) sec[i] = (int)llround(cJSON_GetArrayItem(jsec, i)->valuedouble);
+    }
+    if (rp && cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(rp, "mrope_interleaved")) && (sec[0] || sec[1] || sec[2])) {
+        set_err(err, err_cap, "Non-interleaved multimodal RoPE is not supported.");
+        return -1;
+    }
+
+    int moe_inter = experts ? j_int(t, "moe_intermediate_size", 0) : 0;
+    if (experts && !moe_inter) moe_inter = j_int(t, "ffn_dim", 0);
+    if (experts && !moe_inter) moe_inter = j_int(t, "intermediate_size", 0);
+    int shared_inter = 0;
+    if (experts) {
+        shared_inter = j_int(t, "shared_expert_intermediate_size", 0);
+        if (!shared_inter) shared_inter = j_int(t, "n_shared_experts", 0) * moe_inter;
+    }
+
+    int family = mc->is_llama ? FAMILY_LLAMA
+               : mc->is_minicpm ? FAMILY_MINICPM5
+               : (strstr(mt_both, "qwen4") != NULL ? FAMILY_QWEN4 : FAMILY_QWEN35);
+
+    const cJSON *vc = cJSON_GetObjectItemCaseSensitive(cfg, "vision_config");
+    if (!cJSON_IsObject(vc)) vc = NULL;
+    const cJSON *vrp = vc ? cJSON_GetObjectItemCaseSensitive(vc, "rope_parameters") : NULL;
+
+    int32_t *c = mc->cfg;
+    c[C_HIDDEN]           = hidden;
+    c[C_LAYERS]           = layers;
+    c[C_VOCAB]            = vocab;
+    c[C_HEADS]            = heads;
+    c[C_KV_HEADS]         = kv_heads;
+    c[C_HEAD_DIM]         = hd;
+    c[C_ROT_DIM]          = rot_dim;
+    c[C_LIN_NK]           = j_int(t, "linear_num_key_heads", 0);
+    c[C_LIN_NV]           = j_int(t, "linear_num_value_heads", 0);
+    c[C_LIN_DK]           = j_int(t, "linear_key_head_dim", 0);
+    c[C_LIN_DV]           = j_int(t, "linear_value_head_dim", 0);
+    c[C_CONV_K]           = j_int(t, "linear_conv_kernel_dim", 0);
+    c[C_EXPERTS]          = experts;
+    c[C_TOPK]             = experts ? j_int(t, "num_experts_per_tok", 0) : 0;
+    c[C_MOE_INTER]        = moe_inter;
+    c[C_SHARED_INTER]     = shared_inter;
+    c[C_HC]               = j_int(t, "hc_count", 1);
+    c[C_HC_RANK]          = j_int(t, "hc_lowrank", 0);
+    c[C_PLE_LAYER]        = ple_layer;
+    c[C_PLE_DIM]          = ple_layer >= 0 ? j_int(t, "ple_embed_dim", hidden) : 0;
+    c[C_NGRAM]            = j_int(t, "ngram_size", 3);
+    c[C_HEADS_PER_NGRAM]  = j_int(t, "heads_per_ngram", 8);
+    c[C_PLE_CONV_K]       = j_int(t, "ple_conv_kernel_size", 4);
+    c[C_EOS]              = eos;
+    c[C_IDX_HEADS]        = j_int(t, "indexer_n_heads", 0);
+    c[C_IDX_DIM]          = j_int(t, "indexer_head_dim", 0);
+    c[C_IDX_BUDGET]       = j_int(t, "indexer_budget", 0);
+    c[C_IDX_RATIO]        = j_int(t, "indexer_compress_ratio", 0);
+    c[C_OUT_GATE_SIGMOID] = !strcmp(gate, "sigmoid") ? 1 : 0;
+    c[C_NORM_TOPK]        = j_bool(t, "norm_topk_prob", 1);
+    c[C_INTER]            = (mc->is_minicpm || mc->is_llama || !experts) ? j_int(t, "intermediate_size", 0) : 0;
+    c[C_MROPE_T]          = sec[0];
+    c[C_MROPE_H]          = sec[1];
+    c[C_MROPE_W]          = sec[2];
+    c[C_MTP_LAYERS]       = 0;
+    c[C_FAMILY]           = family;
+    c[C_IMG_TOKEN]        = j_int(cfg, "image_token_id", 0);
+    c[C_VIS_START]        = j_int(cfg, "vision_start_token_id", 0);
+    c[C_VIS_END]          = j_int(cfg, "vision_end_token_id", 0);
+    if (vc && !mc->is_gemma) {
+        c[C_V_DEPTH]  = j_int(vc, "depth", 0);
+        c[C_V_HIDDEN] = j_int(vc, "hidden_size", 0);
+        c[C_V_HEADS]  = j_int(vc, "num_heads", 0);
+        c[C_V_INTER]  = j_int(vc, "intermediate_size", 0);
+        c[C_V_PATCH]  = j_int(vc, "patch_size", 0);
+        c[C_V_TPATCH] = j_int(vc, "temporal_patch_size", 0);
+        c[C_V_MERGE]  = j_int(vc, "spatial_merge_size", 0);
+        c[C_V_NPOS]   = j_int(vc, "num_position_embeddings", 0);
+        c[C_V_OUT]    = j_int(vc, "out_hidden_size", 0);
+        c[C_V_THETA]  = j_int(vrp, "rope_theta", j_int(vc, "rope_theta", 10000));
+    }
+    c[C_THINK_DEFAULT] = 0;
+    c[C_ROUTER]        = mc->is_minicpm ? 1 : 0;
+    c[C_ROUTE_SCALE]   = mc->is_minicpm ? (int)llround(j_dbl(t, "routed_scaling_factor", 1.0) * 10000.0) : 0;
+
+    /* layer_types */
+    const cJSON *jlt = cJSON_GetObjectItemCaseSensitive(t, "layer_types");
+    if (mc->is_gemma) {
+        if (cJSON_IsArray(jlt) && cJSON_GetArraySize(jlt) == layers) {
+            for (int i = 0; i < layers; i++) {
+                const cJSON *li = cJSON_GetArrayItem(jlt, i);
+                const char *s = cJSON_IsString(li) ? li->valuestring : NULL;
+                mc->layer_types[i] = (s && !strcmp(s, "full_attention")) ? 1 : 2;
+            }
+        } else {
+            for (int i = 0; i < layers; i++) mc->layer_types[i] = ((i + 1) % 6) ? 2 : 1;
+        }
+        mc->layer_types[layers - 1] = 1;
+    } else if (mc->is_llama) {
+        int sw = !strcmp(mt_text, "mistral") ? j_int(t, "sliding_window", 0) : 0;
+        for (int i = 0; i < layers; i++) mc->layer_types[i] = sw > 0 ? 2 : 1;
+    } else {
+        if (cJSON_IsArray(jlt) && cJSON_GetArraySize(jlt) == layers) {
+            for (int i = 0; i < layers; i++) {
+                const cJSON *li = cJSON_GetArrayItem(jlt, i);
+                const char *s = cJSON_IsString(li) ? li->valuestring : NULL;
+                mc->layer_types[i] = (s && (!strcmp(s, "full_attention") || !strcmp(s, "indexed_attention"))) ? 1 : 0;
+            }
+        } else {
+            for (int i = 0; i < layers; i++) mc->layer_types[i] = 1;
+        }
+    }
+
+    const cJSON *rs = cJSON_IsObject(rp) ? rp : cJSON_GetObjectItemCaseSensitive(t, "rope_scaling");
+    double theta = j_dbl(rs, "rope_theta", j_dbl(t, "rope_theta", mc->is_llama ? 10000.0 : 1e7));
+    if (mc->is_gemma) {
+        const cJSON *sa = rp ? cJSON_GetObjectItemCaseSensitive(rp, "sliding_attention") : NULL;
+        theta = j_dbl(sa, "rope_theta", 10000.0);
+        c[C_G_FLAGS] = (j_bool(t, "attention_k_eq_v", 0) ? 1 : 0) | 2 | (j_bool(t, "use_double_wide_mlp", 0) ? 4 : 0);
+        c[C_G_SOFTCAP] = (int)llround(j_dbl(t, "final_logit_softcapping", 0.0) * 1000.0);
+        c[C_G_PLE] = j_int(t, "hidden_size_per_layer_input", 0);
+        c[C_G_KVSHARE] = j_int(t, "num_kv_shared_layers", 0);
+    }
+
+    mc->rms_eps = (float)j_dbl(t, "rms_norm_eps", 1e-6);
+    mc->rope_theta = (float)theta;
+    mc->tied_embeddings = j_bool(cfg, "tie_word_embeddings", j_bool(t, "tie_word_embeddings", 0));
+
+    mc->ple_layer = ple_layer;
+    if (ple_layer >= 0) {
+        mc->engram_rows = compute_engram_rows(t);
+        int denom = (c[C_NGRAM] - 1) * c[C_HEADS_PER_NGRAM];
+        mc->engram_dim = denom > 0 ? (c[C_PLE_DIM] / denom) : 0;
+        mc->engram_q = WT_Q4;
+        mc->engram_rb = weight_row_bytes(mc->engram_q, mc->engram_dim);
+    }
+
+    if (build_rope_tables(mc, t, err, err_cap) != 0) return -1;
+    return 0;
+}
+
+/* ============================================================================
+ * Tokenizer builder (5-part .vklm blob from tokenizer.json + chat template)
+ * ============================================================================ */
+
+typedef struct {
+    uint8_t *data;
+    size_t len, cap;
+} ByteBuf;
+
+static int bb_reserve(ByteBuf *b, size_t add) {
+    if (b->len + add <= b->cap) return 0;
+    size_t nc = b->cap ? b->cap * 2 : 4096;
+    while (nc < b->len + add) nc *= 2;
+    uint8_t *p = (uint8_t *)realloc(b->data, nc);
+    if (!p) return -1;
+    b->data = p;
+    b->cap = nc;
+    return 0;
+}
+
+static int bb_append(ByteBuf *b, const void *src, size_t n) {
+    if (bb_reserve(b, n) != 0) return -1;
+    if (n > 0) memcpy(b->data + b->len, src, n);
+    b->len += n;
+    return 0;
+}
+
+static int bb_u16(ByteBuf *b, uint16_t v) { return bb_append(b, &v, 2); }
+static int bb_u32(ByteBuf *b, uint32_t v) { return bb_append(b, &v, 4); }
+
+/* Open-addressed string -> uint32_t hash table for O(1) merge lookup */
+typedef struct {
+    const char **keys;
+    uint32_t *vals;
+    uint32_t mask;
+} StrIdMap;
+
+static uint64_t fnv1a_str(const char *s, size_t n) {
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint8_t)s[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static int smap_init(StrIdMap *m, size_t count) {
+    uint32_t sz = 16;
+    while ((size_t)sz < count * 2 + 16) sz <<= 1;
+    m->keys = (const char **)calloc(sz, sizeof(const char *));
+    m->vals = (uint32_t *)calloc(sz, sizeof(uint32_t));
+    if (!m->keys || !m->vals) { free(m->keys); free(m->vals); m->keys = NULL; m->vals = NULL; return -1; }
+    m->mask = sz - 1;
+    return 0;
+}
+
+static void smap_free(StrIdMap *m) {
+    free(m->keys);
+    free(m->vals);
+    m->keys = NULL;
+    m->vals = NULL;
+}
+
+static void smap_put(StrIdMap *m, const char *key, uint32_t val) {
+    uint32_t h = (uint32_t)fnv1a_str(key, strlen(key)) & m->mask;
+    while (m->keys[h]) {
+        if (!strcmp(m->keys[h], key)) { m->vals[h] = val; return; }
+        h = (h + 1) & m->mask;
+    }
+    m->keys[h] = key;
+    m->vals[h] = val;
+}
+
+static int smap_get(const StrIdMap *m, const char *key, size_t len, uint32_t *out) {
+    uint32_t h = (uint32_t)fnv1a_str(key, len) & m->mask;
+    while (m->keys[h]) {
+        if (strlen(m->keys[h]) == len && memcmp(m->keys[h], key, len) == 0) {
+            *out = m->vals[h];
+            return 1;
+        }
+        h = (h + 1) & m->mask;
+    }
+    return 0;
+}
+
+/* GPT-2 bytes_to_unicode inverse table: unicode codepoint [0..323] -> byte [0..255] or -1 */
+static void init_gpt2_u2b(int16_t u2b[324]) {
+    int used[256];
+    memset(used, 0, sizeof used);
+    for (int i = 0; i < 324; i++) u2b[i] = -1;
+    for (int b = 33; b <= 126; b++) { u2b[b] = (int16_t)b; used[b] = 1; }
+    for (int b = 161; b <= 172; b++) { u2b[b] = (int16_t)b; used[b] = 1; }
+    for (int b = 174; b <= 255; b++) { u2b[b] = (int16_t)b; used[b] = 1; }
+    int n = 0;
+    for (int b = 0; b < 256; b++) {
+        if (!used[b]) { u2b[256 + n] = (int16_t)b; n++; }
+    }
+}
+
+static size_t decode_gpt2_token(const char *s, const int16_t u2b[324], uint8_t *dst, size_t cap) {
+    const uint8_t *p = (const uint8_t *)s;
+    size_t o = 0;
+    while (*p && o + 4 <= cap) {
+        uint32_t cp = 0;
+        size_t adv = 1;
+        if (p[0] < 0x80) {
+            cp = p[0];
+        } else if ((p[0] & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+            cp = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F);
+            adv = 2;
+        } else if ((p[0] & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+            cp = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+            adv = 3;
+        } else if ((p[0] & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+            cp = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) | ((uint32_t)(p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+            adv = 4;
+        } else {
+            dst[o++] = p[0];
+            p++;
+            continue;
+        }
+        if (cp < 324 && u2b[cp] >= 0) {
+            dst[o++] = (uint8_t)u2b[cp];
+        } else {
+            memcpy(dst + o, p, adv);
+            o += adv;
+        }
+        p += adv;
+    }
+    return o;
+}
+
+static int is_spm_byte_tok(const char *s) {
+    if (strlen(s) != 6) return 0;
+    if (s[0] != '<' || s[1] != '0' || s[2] != 'x' || s[5] != '>') return 0;
+    for (int i = 3; i <= 4; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) return 0;
+    }
+    return 1;
+}
+
+static size_t decode_spm_token(const char *s, uint8_t *dst, size_t cap) {
+    if (is_spm_byte_tok(s)) {
+        if (cap < 6) return 0;
+        memcpy(dst, s, 6);
+        return 6;
+    }
+    const uint8_t *p = (const uint8_t *)s;
+    size_t o = 0;
+    while (*p && o < cap) {
+        if (p[0] == 0xE2 && p[1] == 0x96 && p[2] == 0x81) {
+            dst[o++] = ' ';
+            p += 3;
+        } else {
+            dst[o++] = *p++;
+        }
+    }
+    return o;
+}
+
+static int detect_spm_kind(const cJSON *tj, const char *pre_json, const char *norm_json) {
+    const cJSON *mdl = cJSON_GetObjectItemCaseSensitive(tj, "model");
+    const char *mtype = j_str(mdl, "type", "BPE");
+    if (strcmp(mtype, "BPE") != 0) return 0;
+    int bf = j_bool(mdl, "byte_fallback", 0);
+    int has_meta = pre_json && strstr(pre_json, "Metaspace") != NULL;
+    int has_u2581 = norm_json && (strstr(norm_json, "\xE2\x96\x81") != NULL || strstr(norm_json, "\\u2581") != NULL);
+    if (!bf && !has_meta && !has_u2581) return 0;
+    if (has_meta) {
+        const cJSON *pre = cJSON_GetObjectItemCaseSensitive(tj, "pre_tokenizer");
+        const char *scheme = j_str(pre, "prepend_scheme", "always");
+        if (pre && !strcmp(j_str(pre, "type", ""), "Sequence")) {
+            const cJSON *steps = cJSON_GetObjectItemCaseSensitive(pre, "pretokenizers");
+            int ns = cJSON_IsArray(steps) ? cJSON_GetArraySize(steps) : 0;
+            for (int i = 0; i < ns; i++) {
+                const cJSON *st = cJSON_GetArrayItem(steps, i);
+                if (!strcmp(j_str(st, "type", ""), "Metaspace"))
+                    scheme = j_str(st, "prepend_scheme", "always");
+            }
+        }
+        if (!strcmp(scheme, "first")) return 2;
+        if (!strcmp(scheme, "never")) return 3;
+        return 1;
+    }
+    return (norm_json && strstr(norm_json, "\"Prepend\"")) ? 1 : 3;
+}
+
+static int detect_gpt2_rules(const cJSON *tj) {
+    const cJSON *pre = cJSON_GetObjectItemCaseSensitive(tj, "pre_tokenizer");
+    if (!cJSON_IsObject(pre)) return 0;
+    int has_bytelevel_regex = 0;
+    if (!strcmp(j_str(pre, "type", ""), "Sequence")) {
+        const cJSON *steps = cJSON_GetObjectItemCaseSensitive(pre, "pretokenizers");
+        int ns = cJSON_IsArray(steps) ? cJSON_GetArraySize(steps) : 0;
+        for (int i = 0; i < ns; i++) {
+            const cJSON *st = cJSON_GetArrayItem(steps, i);
+            const char *tp = j_str(st, "type", "");
+            if (!strcmp(tp, "Split")) return 0;
+            if (!strcmp(tp, "ByteLevel") && j_bool(st, "use_regex", 1)) has_bytelevel_regex = 1;
+        }
+    } else {
+        const char *tp = j_str(pre, "type", "");
+        if (!strcmp(tp, "Split")) return 0;
+        if (!strcmp(tp, "ByteLevel") && j_bool(pre, "use_regex", 1)) has_bytelevel_regex = 1;
+    }
+    return has_bytelevel_regex;
+}
+
+static int build_tokenizer_blob(const cJSON *tj, ByteBuf *out, char *err, size_t err_cap) {
+    memset(out, 0, sizeof *out);
+    const cJSON *mdl = cJSON_GetObjectItemCaseSensitive(tj, "model");
+    const cJSON *vocab = cJSON_IsObject(mdl) ? cJSON_GetObjectItemCaseSensitive(mdl, "vocab") : NULL;
+    if (!cJSON_IsObject(vocab)) {
+        set_err(err, err_cap, "tokenizer.json is missing model.vocab.");
+        return -1;
+    }
+    const cJSON *added = cJSON_GetObjectItemCaseSensitive(tj, "added_tokens");
+    const cJSON *merges = cJSON_GetObjectItemCaseSensitive(mdl, "merges");
+
+    char *pre_json = cJSON_PrintUnformatted(cJSON_GetObjectItemCaseSensitive(tj, "pre_tokenizer"));
+    char *norm_json = cJSON_PrintUnformatted(cJSON_GetObjectItemCaseSensitive(tj, "normalizer"));
+    int spm = detect_spm_kind(tj, pre_json, norm_json);
+
+    /* Determine total vocab size N = max(id) + 1 */
+    uint32_t max_id = 0;
+    size_t vocab_count = 0;
+    for (cJSON *it = vocab->child; it; it = it->next) {
+        if (cJSON_IsNumber(it) && it->valuedouble >= 0) {
+            uint32_t id = (uint32_t)llround(it->valuedouble);
+            if (id > max_id) max_id = id;
+            vocab_count++;
+        }
+    }
+    int n_added = cJSON_IsArray(added) ? cJSON_GetArraySize(added) : 0;
+    for (int i = 0; i < n_added; i++) {
+        const cJSON *a = cJSON_GetArrayItem(added, i);
+        int id = j_int(a, "id", -1);
+        if (id >= 0 && (uint32_t)id > max_id) max_id = (uint32_t)id;
+    }
+    uint32_t nv = max_id + 1;
+    if (nv == 0 || nv > 2000000u) {
+        free(pre_json); free(norm_json);
+        set_err(err, err_cap, "Invalid tokenizer vocabulary size (%u).", nv);
+        return -1;
+    }
+
+    uint8_t **tok_bytes = (uint8_t **)calloc(nv, sizeof(uint8_t *));
+    uint16_t *tok_len = (uint16_t *)calloc(nv, sizeof(uint16_t));
+    StrIdMap smap;
+    if (!tok_bytes || !tok_len || smap_init(&smap, vocab_count) != 0) {
+        free(tok_bytes); free(tok_len); free(pre_json); free(norm_json);
+        set_err(err, err_cap, "Out of memory building tokenizer tables.");
+        return -1;
+    }
+
+    int16_t u2b[324];
+    init_gpt2_u2b(u2b);
+    uint8_t scratch[65536];
+
+    for (cJSON *it = vocab->child; it; it = it->next) {
+        if (!it->string || !cJSON_IsNumber(it) || it->valuedouble < 0) continue;
+        uint32_t id = (uint32_t)llround(it->valuedouble);
+        if (id >= nv) continue;
+        smap_put(&smap, it->string, id);
+        size_t len = spm ? decode_spm_token(it->string, scratch, sizeof scratch)
+                         : decode_gpt2_token(it->string, u2b, scratch, sizeof scratch);
+        if (len > 65535) len = 65535;
+        free(tok_bytes[id]);
+        tok_bytes[id] = len > 0 ? (uint8_t *)malloc(len) : NULL;
+        if (len > 0 && !tok_bytes[id]) goto oom;
+        if (len > 0) memcpy(tok_bytes[id], scratch, len);
+        tok_len[id] = (uint16_t)len;
+    }
+
+    uint32_t *specials = n_added > 0 ? (uint32_t *)malloc((size_t)n_added * sizeof(uint32_t)) : NULL;
+    uint32_t n_special = 0;
+    for (int i = 0; i < n_added; i++) {
+        const cJSON *a = cJSON_GetArrayItem(added, i);
+        int id = j_int(a, "id", -1);
+        const char *content = j_str(a, "content", "");
+        if (id < 0 || (uint32_t)id >= nv) continue;
+        size_t len = strlen(content);
+        if (len > 65535) len = 65535;
+        free(tok_bytes[id]);
+        tok_bytes[id] = len > 0 ? (uint8_t *)malloc(len) : NULL;
+        if (len > 0 && !tok_bytes[id]) { free(specials); goto oom; }
+        if (len > 0) memcpy(tok_bytes[id], content, len);
+        tok_len[id] = (uint16_t)len;
+        if (j_bool(a, "special", 1)) specials[n_special++] = (uint32_t)id;
+    }
+
+    /* Part 1: n_vocab + [u16 len + bytes] * n_vocab */
+    if (bb_u32(out, nv) != 0) { free(specials); goto oom; }
+    for (uint32_t i = 0; i < nv; i++) {
+        if (bb_u16(out, tok_len[i]) != 0) { free(specials); goto oom; }
+        if (tok_len[i] > 0 && bb_append(out, tok_bytes[i], tok_len[i]) != 0) { free(specials); goto oom; }
+    }
+
+    /* Part 2: merges [u32 n_merges] + [u32 a, u32 b] * n_merges */
+    int n_raw_merges = cJSON_IsArray(merges) ? cJSON_GetArraySize(merges) : 0;
+    size_t merge_count_off = out->len;
+    if (bb_u32(out, 0) != 0) { free(specials); goto oom; }
+    uint32_t n_merges_written = 0;
+    for (int i = 0; i < n_raw_merges; i++) {
+        const cJSON *mg = cJSON_GetArrayItem(merges, i);
+        const char *sa = NULL, *sb = NULL;
+        size_t la = 0, lb = 0;
+        if (cJSON_IsString(mg) && mg->valuestring) {
+            const char *sp = strchr(mg->valuestring, ' ');
+            if (!sp) continue;
+            sa = mg->valuestring;
+            la = (size_t)(sp - sa);
+            sb = sp + 1;
+            lb = strlen(sb);
+        } else if (cJSON_IsArray(mg) && cJSON_GetArraySize(mg) == 2) {
+            const cJSON *ma = cJSON_GetArrayItem(mg, 0);
+            const cJSON *mb = cJSON_GetArrayItem(mg, 1);
+            if (!cJSON_IsString(ma) || !cJSON_IsString(mb)) continue;
+            sa = ma->valuestring; la = strlen(sa);
+            sb = mb->valuestring; lb = strlen(sb);
+        } else {
+            continue;
+        }
+        uint32_t ida = 0, idb = 0;
+        if (smap_get(&smap, sa, la, &ida) && smap_get(&smap, sb, lb, &idb)) {
+            if (bb_u32(out, ida) != 0 || bb_u32(out, idb) != 0) { free(specials); goto oom; }
+            n_merges_written++;
+        }
+    }
+    memcpy(out->data + merge_count_off, &n_merges_written, 4);
+
+    /* Part 3: specials [u32 n_special] + [u32 id] * n_special */
+    if (bb_u32(out, n_special) != 0) { free(specials); goto oom; }
+    for (uint32_t i = 0; i < n_special; i++) {
+        if (bb_u32(out, specials[i]) != 0) { free(specials); goto oom; }
+    }
+    free(specials);
+
+    /* Part 4: flags u32 */
+    uint32_t flags = 0;
+    if (spm) {
+        flags = 128u | (spm != 3 ? ((uint32_t)(spm & 3) << 8) : 0u);
+    } else {
+        const cJSON *norm = cJSON_GetObjectItemCaseSensitive(tj, "normalizer");
+        int nfc = 0;
+        if (cJSON_IsObject(norm)) {
+            if (!strcmp(j_str(norm, "type", ""), "NFC")) nfc = 1;
+            const cJSON *nl = cJSON_GetObjectItemCaseSensitive(norm, "normalizers");
+            int nn = cJSON_IsArray(nl) ? cJSON_GetArraySize(nl) : 0;
+            for (int i = 0; i < nn; i++) {
+                if (!strcmp(j_str(cJSON_GetArrayItem(nl, i), "type", ""), "NFC")) nfc = 1;
+            }
+        }
+        int digits3 = 0;
+        const cJSON *pre = cJSON_GetObjectItemCaseSensitive(tj, "pre_tokenizer");
+        const cJSON *steps = cJSON_IsObject(pre) ? cJSON_GetObjectItemCaseSensitive(pre, "pretokenizers") : NULL;
+        if (cJSON_IsArray(steps) && cJSON_GetArraySize(steps) > 0) {
+            const cJSON *s0 = cJSON_GetArrayItem(steps, 0);
+            if (!strcmp(j_str(s0, "type", ""), "Split")) {
+                const cJSON *pat = cJSON_GetObjectItemCaseSensitive(s0, "pattern");
+                const char *rx = j_str(pat, "Regex", "");
+                if (!strcmp(rx, "\\p{N}{1,3}")) digits3 = 1;
+            }
+        }
+        int llama3 = !digits3 && pre_json && (strstr(pre_json, "\\\\p{N}{1,3}") != NULL || strstr(pre_json, "\\p{N}{1,3}") != NULL);
+        if (j_bool(mdl, "ignore_merges", 0)) flags |= 1u;
+        if (nfc) flags |= 2u;
+        if (digits3) flags |= 4u;
+        if (detect_gpt2_rules(tj)) {
+            flags |= 16u;
+            if (pre_json && strstr(pre_json, "\"individual_digits\":true") != NULL) flags |= 32u;
+        }
+        if (llama3) flags |= 64u;
+    }
+    if (bb_u32(out, flags) != 0) goto oom;
+
+    for (uint32_t i = 0; i < nv; i++) free(tok_bytes[i]);
+    free(tok_bytes);
+    free(tok_len);
+    smap_free(&smap);
+    free(pre_json);
+    free(norm_json);
+    return 0;
+
+oom:
+    for (uint32_t i = 0; i < nv; i++) free(tok_bytes[i]);
+    free(tok_bytes);
+    free(tok_len);
+    smap_free(&smap);
+    free(pre_json);
+    free(norm_json);
+    free(out->data);
+    memset(out, 0, sizeof *out);
+    set_err(err, err_cap, "Out of memory encoding tokenizer blob.");
+    return -1;
+}
+
+static char *read_chat_template(const char *src_dir) {
+    char p[1200];
+    if (join_path(p, sizeof p, src_dir, "chat_template.jinja") == 0 && file_exists_utf8(p)) {
+        char *txt = read_whole_file(p, 4u * 1024u * 1024u, NULL);
+        if (txt && txt[0]) return txt;
+        free(txt);
+    }
+    static const char *const json_files[] = { "chat_template.json", "tokenizer_config.json", NULL };
+    for (int i = 0; json_files[i]; ++i) {
+        if (join_path(p, sizeof p, src_dir, json_files[i]) == 0 && file_exists_utf8(p)) {
+            size_t len = 0;
+            char *txt = read_whole_file(p, 16u * 1024u * 1024u, &len);
+            if (txt) {
+                cJSON *tc = cJSON_ParseWithLength(txt, len);
+                free(txt);
+                if (cJSON_IsObject(tc)) {
+                    const cJSON *ct = cJSON_GetObjectItemCaseSensitive(tc, "chat_template");
+                    char *res = NULL;
+                    if (cJSON_IsString(ct) && ct->valuestring[0]) res = xstrdup(ct->valuestring);
+                    else if (ct && !cJSON_IsNull(ct)) res = cJSON_PrintUnformatted(ct);
+                    cJSON_Delete(tc);
+                    if (res) return res;
+                } else {
+                    cJSON_Delete(tc);
+                }
+            }
+        }
+    }
+    return xstrdup("");
+}
+
+static int detect_chat_kind(const char *tmpl) {
+    if (!tmpl || !tmpl[0]) return 0;
+    if (strstr(tmpl, "<|turn>") && strstr(tmpl, "<turn|>")) return CHAT_KIND_GEMMA4;
+    if (strstr(tmpl, "<<SYS>>")) return CHAT_KIND_LLAMA2;
+    if (strstr(tmpl, "[INST]")) {
+        return (strstr(tmpl, "' [/INST]") || strstr(tmpl, "\" [/INST]")) ? CHAT_KIND_MISTRAL1 : CHAT_KIND_MISTRAL3;
+    }
+    if (strstr(tmpl, "<|user|>") && strstr(tmpl, "<|assistant|>") && strstr(tmpl, "eos_token")) return CHAT_KIND_ZEPHYR;
+    return 0;
+}
+
+static char *extract_default_system(const char *tmpl) {
+    if (!tmpl) return NULL;
+    const char *m = strstr(tmpl, "messages[0]['role'] != 'system'");
+    if (!m) return NULL;
+    const char *s = strstr(m, "<|im_start|>system");
+    if (!s) return NULL;
+    s += strlen("<|im_start|>system");
+    if (s[0] == '\\' && s[1] == 'n') s += 2;
+    else if (s[0] == '\n') s += 1;
+    else return NULL;
+    const char *e = strstr(s, "<|im_end|>");
+    if (!e || e <= s) return NULL;
+    size_t n = (size_t)(e - s);
+    char *out = (char *)malloc(n + 1);
+    if (!out) return NULL;
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '\\' && i + 1 < n && s[i + 1] == 'n') { out[o++] = '\n'; i++; }
+        else out[o++] = s[i];
+    }
+    out[o] = '\0';
+    return out;
+}
+
+static void apply_chat_settings(ModelCfg *mc, const cJSON *cfg, const cJSON *tj, const char *tmpl) {
+    const cJSON *t = cJSON_GetObjectItemCaseSensitive(cfg, "text_config");
+    if (!cJSON_IsObject(t)) t = cfg;
+
+    if (!mc->is_llama) {
+        if (!tmpl || !tmpl[0]) mc->cfg[C_THINK_DEFAULT] = 0;
+        else if (strstr(tmpl, "enable_thinking is defined and enable_thinking is true")) mc->cfg[C_THINK_DEFAULT] = 2;
+        else mc->cfg[C_THINK_DEFAULT] = 1;
+        return;
+    }
+
+    int flags = 0;
+    int kind = detect_chat_kind(tmpl);
+    if (kind) {
+        flags |= 3 | (kind << CHAT_KIND_SHIFT);
+    } else if (tmpl && strstr(tmpl, "<|start_header_id|>")) {
+        flags |= 1;
+    } else if (!tmpl || !tmpl[0] || !strstr(tmpl, "<|im_start|>")) {
+        flags |= 2; /* no recognized chat template: --raw only */
+    }
+    if (tmpl && strstr(tmpl, "bos_token")) flags |= CHAT_BOS;
+    if (tmpl && strstr(tmpl, "enable_thinking")) flags |= CHAT_THINK;
+    if (tmpl && strstr(tmpl, "Cutting Knowledge Date")) flags |= CHAT_PREAMBLE;
+    if (tmpl && strstr(tmpl, "strftime_now")) flags |= CHAT_DATE_NOW;
+    if (tmpl && strstr(tmpl, "<function name=\"") && strstr(tmpl, "<tool_response>")) flags |= CHAT_TOOLS_XML;
+    if (tmpl && strstr(tmpl, "Given the following functions") && strstr(tmpl, "tojson(indent=4)")) flags |= CHAT_TOOLS_JSON;
+    if (tmpl && strstr(tmpl, "<tool_call>") && strstr(tmpl, "<function=")) flags |= CHAT_TOOLS_QWEN;
+
+    int bos = j_first_int(t, "bos_token_id", j_first_int(cfg, "bos_token_id", -1));
+    if (bos >= 0 && cJSON_IsObject(tj)) {
+        const cJSON *pp = cJSON_GetObjectItemCaseSensitive(tj, "post_processor");
+        if (cJSON_IsObject(pp)) {
+            const cJSON *procs = !strcmp(j_str(pp, "type", ""), "Sequence")
+                               ? cJSON_GetObjectItemCaseSensitive(pp, "processors") : NULL;
+            int np = cJSON_IsArray(procs) ? cJSON_GetArraySize(procs) : 1;
+            for (int i = 0; i < np; i++) {
+                const cJSON *p = procs ? cJSON_GetArrayItem(procs, i) : pp;
+                if (!cJSON_IsObject(p) || strcmp(j_str(p, "type", ""), "TemplateProcessing") != 0) continue;
+                const cJSON *single = cJSON_GetObjectItemCaseSensitive(p, "single");
+                if (!cJSON_IsArray(single) || cJSON_GetArraySize(single) == 0) continue;
+                const cJSON *s0 = cJSON_GetArrayItem(single, 0);
+                const cJSON *st = cJSON_GetObjectItemCaseSensitive(s0, "SpecialToken");
+                const char *sid = j_str(st, "id", NULL);
+                if (!sid) continue;
+                const cJSON *spt = cJSON_GetObjectItemCaseSensitive(p, "special_tokens");
+                const cJSON *ent = spt ? cJSON_GetObjectItemCaseSensitive(spt, sid) : NULL;
+                const cJSON *ids = ent ? cJSON_GetObjectItemCaseSensitive(ent, "ids") : NULL;
+                if (cJSON_IsArray(ids) && cJSON_GetArraySize(ids) > 0 &&
+                    cJSON_IsNumber(cJSON_GetArrayItem(ids, 0)) &&
+                    (int)llround(cJSON_GetArrayItem(ids, 0)->valuedouble) == bos) {
+                    flags |= CHAT_RAW_BOS;
+                }
+            }
+        }
+    }
+
+    mc->cfg[C_CHAT] = flags;
+    mc->cfg[C_BOS] = bos;
+    for (int i = 0; i < mc->cfg[C_LAYERS]; i++) {
+        if (mc->layer_types[i] == 2) {
+            mc->cfg[C_WINDOW] = j_int(t, "sliding_window", 0);
+            break;
+        }
+    }
+    if ((flags & 1) == 0) mc->default_system = extract_default_system(tmpl);
+}
+
+/* ============================================================================
+ * .vklm v2 Streaming Writer
+ * ============================================================================ */
+
+typedef struct {
+    FILE *f;
+    char part_path[1200];
+    uint64_t engram_off;
+    uint64_t end;
+    VkllmTensor *dir;
+    uint32_t n_dir, cap_dir;
+} VklmWriter;
+
+static int writer_open(VklmWriter *w, const char *out_path, uint64_t n_engram_bytes, char *err, size_t err_cap) {
+    memset(w, 0, sizeof *w);
+    if (snprintf(w->part_path, sizeof w->part_path, "%s.part", out_path) >= (int)sizeof w->part_path) {
+        set_err(err, err_cap, "Output file path is too long.");
+        return -1;
+    }
+    w->f = fopen_utf8(w->part_path, "wb");
+    if (!w->f) {
+        set_err(err, err_cap, "Failed to create output file '%s': %s.", w->part_path, strerror(errno));
+        return -1;
+    }
+    uint8_t zeros[CONV_ENGRAM_ALIGN];
+    memset(zeros, 0, sizeof zeros);
+    if (fwrite(zeros, 1, sizeof zeros, w->f) != sizeof zeros) {
+        fclose(w->f); w->f = NULL; remove_utf8(w->part_path);
+        set_err(err, err_cap, "Failed to write initial header space to '%s'.", w->part_path);
+        return -1;
+    }
+    w->engram_off = CONV_ENGRAM_ALIGN;
+    w->end = CONV_ENGRAM_ALIGN + align_up(n_engram_bytes, CONV_ENGRAM_ALIGN);
+    if (w->end > CONV_ENGRAM_ALIGN) {
+        if (fseek64(w->f, (long long)(w->end - 1), SEEK_SET) != 0 || fputc(0, w->f) == EOF) {
+            fclose(w->f); w->f = NULL; remove_utf8(w->part_path);
+            set_err(err, err_cap, "Failed to reserve Engram space in '%s'.", w->part_path);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void writer_abort(VklmWriter *w) {
+    if (w->f) { fclose(w->f); w->f = NULL; }
+    remove_utf8(w->part_path);
+    free(w->dir);
+    w->dir = NULL;
+    w->n_dir = w->cap_dir = 0;
+}
+
+static int writer_add_dir(VklmWriter *w, const char *name, uint32_t type, int ndim,
+                          const uint64_t shape[4], uint64_t offset, uint64_t nbytes) {
+    if (w->n_dir == w->cap_dir) {
+        uint32_t nc = w->cap_dir ? w->cap_dir * 2 : 256;
+        VkllmTensor *nd = (VkllmTensor *)realloc(w->dir, (size_t)nc * sizeof(VkllmTensor));
+        if (!nd) return -1;
+        w->dir = nd;
+        w->cap_dir = nc;
+    }
+    VkllmTensor *e = &w->dir[w->n_dir++];
+    memset(e, 0, sizeof *e);
+    size_t ln = strlen(name);
+    if (ln > 95) ln = 95;
+    memcpy(e->name, name, ln);
+    e->type = type;
+    e->ndim = (uint32_t)ndim;
+    for (int i = 0; i < ndim && i < 4; i++) e->shape[i] = shape[i];
+    e->offset = offset;
+    e->nbytes = nbytes;
+    return 0;
+}
+
+static int writer_begin_tensor(VklmWriter *w, uint64_t *out_start, char *err, size_t err_cap) {
+    uint64_t aligned = align_up(w->end, CONV_DATA_ALIGN);
+    if (aligned > w->end) {
+        uint8_t pad[64];
+        memset(pad, 0, sizeof pad);
+        if (fseek64(w->f, (long long)w->end, SEEK_SET) != 0 ||
+            fwrite(pad, 1, (size_t)(aligned - w->end), w->f) != (size_t)(aligned - w->end)) {
+            set_err(err, err_cap, "Write failed while aligning output file.");
+            return -1;
+        }
+        w->end = aligned;
+    } else {
+        if (fseek64(w->f, (long long)w->end, SEEK_SET) != 0) {
+            set_err(err, err_cap, "Seek failed on output file.");
+            return -1;
+        }
+    }
+    *out_start = w->end;
+    return 0;
+}
+
+static int writer_write_chunk(VklmWriter *w, const void *data, size_t nbytes, char *err, size_t err_cap) {
+    if (nbytes == 0) return 0;
+    if (fwrite(data, 1, nbytes, w->f) != nbytes) {
+        set_err(err, err_cap, "Write failed on '%s' (disk full or I/O error).", w->part_path);
+        return -1;
+    }
+    w->end += (uint64_t)nbytes;
+    return 0;
+}
+
+static int writer_add_blob(VklmWriter *w, const char *name, uint32_t type, int ndim,
+                           const uint64_t shape[4], const void *data, size_t nbytes,
+                           char *err, size_t err_cap) {
+    uint64_t start = 0;
+    if (writer_begin_tensor(w, &start, err, err_cap) != 0) return -1;
+    if (writer_write_chunk(w, data, nbytes, err, err_cap) != 0) return -1;
+    if (writer_add_dir(w, name, type, ndim, shape, start, (uint64_t)nbytes) != 0) {
+        set_err(err, err_cap, "Out of memory growing tensor directory.");
+        return -1;
+    }
+    return 0;
+}
+
+static int writer_finish(VklmWriter *w, const char *out_path, const ModelCfg *mc,
+                         const ByteBuf *tok, char *err, size_t err_cap) {
+    uint64_t tok_off = 0;
+    if (writer_begin_tensor(w, &tok_off, err, err_cap) != 0) return -1;
+    if (writer_write_chunk(w, tok->data, tok->len, err, err_cap) != 0) return -1;
+
+    uint64_t dir_off = 0;
+    if (writer_begin_tensor(w, &dir_off, err, err_cap) != 0) return -1;
+    size_t dir_bytes = (size_t)w->n_dir * sizeof(VkllmTensor);
+    if (writer_write_chunk(w, w->dir, dir_bytes, err, err_cap) != 0) return -1;
+
+    VkllmHeader hdr;
+    memset(&hdr, 0, sizeof hdr);
+    memcpy(hdr.magic, VKLLM_MAGIC, 8);
+    hdr.version = VKLLM_VERSION;
+    hdr.n_tensors = w->n_dir;
+    hdr.dir_offset = dir_off;
+    hdr.tok_offset = tok_off;
+    hdr.tok_size = (uint64_t)tok->len;
+    memcpy(hdr.cfg, mc->cfg, sizeof hdr.cfg);
+    hdr.rms_eps = mc->rms_eps;
+    hdr.rope_theta = mc->rope_theta;
+    memcpy(hdr.layer_types, mc->layer_types, sizeof hdr.layer_types);
+
+    if (fseek64(w->f, 0, SEEK_SET) != 0 || fwrite(&hdr, 1, sizeof hdr, w->f) != sizeof hdr) {
+        set_err(err, err_cap, "Failed to write .vklm header to '%s'.", w->part_path);
+        return -1;
+    }
+    if (fflush(w->f) != 0 || fclose(w->f) != 0) {
+        w->f = NULL;
+        set_err(err, err_cap, "Failed to flush/close '%s'.", w->part_path);
+        return -1;
+    }
+    w->f = NULL;
+
+    if (atomic_rename_utf8(w->part_path, out_path) != 0) {
+        set_err(err, err_cap, "Failed to rename '%s' to '%s'.", w->part_path, out_path);
+        return -1;
+    }
+    free(w->dir);
+    w->dir = NULL;
+    w->n_dir = w->cap_dir = 0;
+    return 0;
+}
+
+/* ============================================================================
+ * Multi-threaded chunked quantizer + direct WT_RP_* tile packer
+ * ============================================================================ */
+
+typedef struct {
+    const uint8_t *src;
+    int src_dtype;
+    size_t src_elem_size;
+    int cols;
+    int qtype;
+    int do_repack;
+    int norm_shift;
+    size_t dst_rb;
+    uint8_t *dst;
+    float *thread_f32;
+    uint8_t *thread_tmp4;
+    int max_threads;
+    int64_t n_rows;
+    int rows_per_task;
+} QuantJobCtx;
+
+static void quant_worker(void *vctx, int task, int thread) {
+    const QuantJobCtx *c = (const QuantJobCtx *)vctx;
+    int tid = (thread >= 0 && thread < c->max_threads) ? thread : 0;
+    float *fbuf = c->thread_f32 + (size_t)tid * (size_t)c->cols;
+    uint8_t *tmp4 = c->thread_tmp4 ? (c->thread_tmp4 + (size_t)tid * 4u * c->dst_rb) : NULL;
+
+    int64_t r0 = (int64_t)task * c->rows_per_task;
+    int64_t r1 = r0 + c->rows_per_task;
+    if (r1 > c->n_rows) r1 = c->n_rows;
+    size_t src_rb = (size_t)c->cols * c->src_elem_size;
+
+    if (c->do_repack) {
+        for (int64_t r = r0; r < r1; r += 4) {
+            for (int i = 0; i < 4; i++) {
+                decode_row_to_f32(c->src + (size_t)(r + i) * src_rb, c->src_dtype, c->cols, fbuf, c->norm_shift);
+                quant_row_dispatch(c->qtype, fbuf, c->cols, tmp4 + (size_t)i * c->dst_rb);
+            }
+            weight_repack_tile(c->qtype, tmp4, c->cols, c->dst + (size_t)r * c->dst_rb);
+        }
+    } else {
+        for (int64_t r = r0; r < r1; r++) {
+            decode_row_to_f32(c->src + (size_t)r * src_rb, c->src_dtype, c->cols, fbuf, c->norm_shift);
+            quant_row_dispatch(c->qtype, fbuf, c->cols, c->dst + (size_t)r * c->dst_rb);
+        }
+    }
+}
+
+static int stream_quantize_rows(VklmWriter *w, const uint8_t *src, int src_dtype, size_t src_elem_size,
+                                int64_t total_rows, int cols, int qtype, int do_repack, int norm_shift,
+                                int max_threads, char *err, size_t err_cap) {
+    size_t dst_rb = weight_row_bytes(qtype, cols);
+    if (dst_rb == 0) {
+        set_err(err, err_cap, "Invalid row width %d for quantization type %d.", cols, qtype);
+        return -1;
+    }
+
+    int64_t chunk_rows = (int64_t)(CONV_CHUNK_BYTES / (dst_rb > 0 ? dst_rb : 1));
+    if (chunk_rows > 1024) chunk_rows = 1024;
+    chunk_rows = (chunk_rows / 4) * 4;
+    if (chunk_rows < 4) chunk_rows = 4;
+    if (chunk_rows > total_rows) chunk_rows = total_rows;
+
+    uint8_t *dst_buf = (uint8_t *)malloc((size_t)chunk_rows * dst_rb);
+    float *thread_f32 = (float *)malloc((size_t)max_threads * (size_t)cols * sizeof(float));
+    uint8_t *thread_tmp4 = do_repack ? (uint8_t *)malloc((size_t)max_threads * 4u * dst_rb) : NULL;
+    if (!dst_buf || !thread_f32 || (do_repack && !thread_tmp4)) {
+        free(dst_buf); free(thread_f32); free(thread_tmp4);
+        set_err(err, err_cap, "Out of memory allocating quantization buffers.");
+        return -1;
+    }
+
+    size_t src_rb = (size_t)cols * src_elem_size;
+    int rpt = do_repack ? 4 : 16;
+
+    for (int64_t r0 = 0; r0 < total_rows; r0 += chunk_rows) {
+        int64_t nr = total_rows - r0;
+        if (nr > chunk_rows) nr = chunk_rows;
+        QuantJobCtx ctx;
+        ctx.src = src + (size_t)r0 * src_rb;
+        ctx.src_dtype = src_dtype;
+        ctx.src_elem_size = src_elem_size;
+        ctx.cols = cols;
+        ctx.qtype = qtype;
+        ctx.do_repack = do_repack;
+        ctx.norm_shift = norm_shift;
+        ctx.dst_rb = dst_rb;
+        ctx.dst = dst_buf;
+        ctx.thread_f32 = thread_f32;
+        ctx.thread_tmp4 = thread_tmp4;
+        ctx.max_threads = max_threads;
+        ctx.n_rows = nr;
+        ctx.rows_per_task = rpt;
+
+        int ntasks = (int)((nr + rpt - 1) / rpt);
+        if (max_threads > 1 && ntasks > 1) {
+            pool_run(quant_worker, &ctx, ntasks);
+        } else {
+            for (int t = 0; t < ntasks; t++) quant_worker(&ctx, t, 0);
+        }
+        if (writer_write_chunk(w, dst_buf, (size_t)nr * dst_rb, err, err_cap) != 0) {
+            free(dst_buf); free(thread_f32); free(thread_tmp4);
+            return -1;
+        }
+    }
+
+    free(dst_buf);
+    free(thread_f32);
+    free(thread_tmp4);
+    return 0;
+}
+
+/* ============================================================================
+ * Tensor naming, filtering, quantization type & repack eligibility
+ * ============================================================================ */
+
+static int is_f32_key(const char *name) {
+    static const char *const F32_KEYS[] = {
+        "mlp.gate.weight", "shared_expert_gate", "block_inject_weight",
+        "in_proj_a", "in_proj_b", "pos_embed", NULL
+    };
+    if (ends_with(name, "conv1d.weight")) return 1;
+    if (strstr(name, "norm") != NULL || strstr(name, "bias") != NULL) return 1;
+    if (ends_with(name, "A_log")) return 1;
+    for (int i = 0; F32_KEYS[i]; i++) {
+        if (strstr(name, F32_KEYS[i]) != NULL) return 1;
+    }
+    return 0;
+}
+
+static int select_qtype(const char *name, int ndim, const uint64_t shape[4], int st_dtype,
+                        int dense_type, int expert_type) {
+    if (st_dtype == ST_I64 || st_dtype == ST_I32) return WT_I64;
+    if (ndim == 1 || is_f32_key(name)) return WT_F32;
+    int q;
+    if (starts_with(name, "visual.")) q = WT_F16;
+    else if (strstr(name, ".mlp.experts.") != NULL) q = expert_type;
+    else q = dense_type;
+    uint64_t cols = shape[ndim - 1];
+    if (q != WT_F16 && q != WT_F32 && (cols % QBLOCK) != 0) q = WT_F32;
+    return q;
+}
+
+static int is_repack_eligible(const char *name, int qtype, int ndim, const uint64_t shape[4], int want_repack) {
+    if (!want_repack) return 0;
+    if (qtype != WT_Q8 && qtype != WT_Q4 && qtype != WT_KF4) return 0;
+    if (ndim < 2 || ndim > 4) return 0;
+    if (!strcmp(name, "embed_tokens.weight") || !strcmp(name, "lm_head.weight")) return 0;
+    if (starts_with(name, "visual.") || starts_with(name, "embed_tokens_per_layer")) return 0;
+    if (strstr(name, ".ple.engram") != NULL) return 0;
+    uint64_t cols = shape[ndim - 1];
+    if (cols < 256 || cols > INT_MAX || (cols % 256) != 0) return 0;
+    uint64_t rows = 1;
+    for (int i = 0; i < ndim - 1; i++) rows *= shape[i];
+    if (rows < 4 || (rows % 4) != 0) return 0;
+    if (ndim == 3 && (shape[1] < 4 || (shape[1] % 4) != 0)) return 0;
+    return 1;
+}
+
+static int needs_norm_shift(const ModelCfg *mc, const char *name) {
+    int fam = mc->cfg[C_FAMILY];
+    if (fam != FAMILY_MINICPM5 && fam != FAMILY_LLAMA) return 0;
+    if (mc->is_gemma) return ends_with(name, "norm.weight");
+    if (ends_with(name, "layernorm.weight") || !strcmp(name, "norm.weight")) return 1;
+    if (fam == FAMILY_LLAMA && (ends_with(name, "q_norm.weight") || ends_with(name, "k_norm.weight"))) return 1;
+    return 0;
+}
+
+static void replace_substr(char *buf, size_t cap, const char *old_s, const char *new_s) {
+    char *pos = strstr(buf, old_s);
+    if (!pos) return;
+    size_t lo = strlen(old_s), ln = strlen(new_s), tail = strlen(pos + lo);
+    if ((size_t)(pos - buf) + ln + tail + 1 > cap) return;
+    memmove(pos + ln, pos + lo, tail + 1);
+    memcpy(pos, new_s, ln);
+}
+
+static void map_tensor_name(const ModelCfg *mc, const char *norm, char *out, size_t cap) {
+    snprintf(out, cap, "%s", norm);
+    if (mc->is_gemma) {
+        replace_substr(out, cap, "post_attention_layernorm.weight", "post_attn_out_norm.weight");
+        replace_substr(out, cap, "pre_feedforward_layernorm.weight", "post_attention_layernorm.weight");
+        replace_substr(out, cap, "post_feedforward_layernorm.weight", "post_ffn_out_norm.weight");
+    }
+    replace_substr(out, cap, "mlp.shared_experts.", "mlp.shared_expert.");
+    replace_substr(out, cap, "block_sparse_moe.gate.weight", "mlp.gate.weight");
+    replace_substr(out, cap, "ple.ple_embedding.layer_multipliers", "ple.layer_multipliers");
+    replace_substr(out, cap, "ple.ple_embedding.ngram_heads_vocab_sizes", "ple.head_vocab_sizes");
+    replace_substr(out, cap, "ple.ple_embedding.ngram_heads_offsets", "ple.head_offsets");
+}
+
+static int should_skip_tensor(const ModelCfg *mc, const char *name) {
+    if (mc->is_gemma) {
+        int keep = starts_with(name, "layers.") || starts_with(name, "embed_tokens.") ||
+                   starts_with(name, "embed_tokens_per_layer.") || starts_with(name, "per_layer_") ||
+                   !strcmp(name, "norm.weight") || starts_with(name, "lm_head.");
+        if (!keep) return 1;
+        if (mc->cfg[C_G_PLE] == 0 && (starts_with(name, "embed_tokens_per_layer") || starts_with(name, "per_layer_")))
+            return 1;
+        if (mc->cfg[C_G_KVSHARE] > 0 && starts_with(name, "layers.")) {
+            int l = atoi(name + 7);
+            if (l >= mc->cfg[C_LAYERS] - mc->cfg[C_G_KVSHARE]) {
+                if (strstr(name, ".self_attn.k_proj.") || strstr(name, ".self_attn.v_proj.") ||
+                    strstr(name, ".self_attn.k_norm."))
+                    return 1;
+            }
+        }
+    }
+    if (ends_with(name, "rotary_emb.inv_freq")) return 1;
+    if (starts_with(name, "visual.") && mc->cfg[C_V_DEPTH] == 0) return 1;
+    return 0;
+}
+
+/* Parse split expert pattern: "<prefix>.<E>.(gate_proj|up_proj|down_proj|w1|w3|w2).weight"
+   where <prefix> ends with ".mlp.experts" (or ".block_sparse_moe.experts" normalized to ".mlp.experts").
+   Returns part: 0=gate, 1=up, 2=down, -1=no match. */
+static int parse_split_expert(const char *name, char *prefix_out, size_t pcap, int *exp_out) {
+    const char *m = strstr(name, ".mlp.experts.");
+    int is_mixtral = 0;
+    if (!m) { m = strstr(name, ".block_sparse_moe.experts."); is_mixtral = (m != NULL); }
+    if (!m) return -1;
+    const char *p = m + strlen(is_mixtral ? ".block_sparse_moe.experts." : ".mlp.experts.");
+    if (!isdigit((unsigned char)*p)) return -1;
+    char *endp = NULL;
+    long e = strtol(p, &endp, 10);
+    if (!endp || *endp != '.' || e < 0 || e > 65535) return -1;
+    const char *part = endp + 1;
+    int pk = -1;
+    if (!strcmp(part, "gate_proj.weight") || !strcmp(part, "w1.weight")) pk = 0;
+    else if (!strcmp(part, "up_proj.weight") || !strcmp(part, "w3.weight")) pk = 1;
+    else if (!strcmp(part, "down_proj.weight") || !strcmp(part, "w2.weight")) pk = 2;
+    else return -1;
+    size_t head_len = (size_t)(m - name);
+    int k = snprintf(prefix_out, pcap, "%.*s.mlp.experts", (int)head_len, name);
+    if (k < 0 || (size_t)k >= pcap) return -1;
+    *exp_out = (int)e;
+    return pk;
+}
+
+/* Parse Engram shard pattern: "layers.<L>.ple.ple_embedding.ngram_embedding.(shard_<S>.)?weight" */
+static int parse_engram_shard(const char *name, int *shard_out) {
+    const char *m = strstr(name, ".ple.ple_embedding.ngram_embedding.");
+    if (!m || !starts_with(name, "layers.")) return 0;
+    const char *tail = m + strlen(".ple.ple_embedding.ngram_embedding.");
+    if (!strcmp(tail, "weight")) { *shard_out = 0; return 1; }
+    if (starts_with(tail, "shard_") && ends_with(tail, ".weight")) {
+        *shard_out = atoi(tail + 6);
+        return 1;
+    }
+    return 0;
+}
+
+/* Stream one Engram shard directly into the reserved offset at w->engram_off */
+static int write_engram_shard(VklmWriter *w, const ModelCfg *mc, const StTensor *t,
+                              int shard, int max_threads, char *err, size_t err_cap) {
+    if (t->ndim != 2 || (int)t->shape[1] != mc->engram_dim) {
+        set_err(err, err_cap, "Unexpected Engram shard shape for '%s'.", t->norm_name);
+        return -1;
+    }
+    uint64_t rows = t->shape[0];
+    uint64_t row0 = (uint64_t)shard * rows;
+    if (row0 + rows > mc->engram_rows) {
+        set_err(err, err_cap, "Engram table rows (%" PRIu64 ") exceed config size (%" PRIu64 ").",
+                row0 + rows, mc->engram_rows);
+        return -1;
+    }
+    uint64_t saved_end = w->end;
+    w->end = w->engram_off + row0 * (uint64_t)mc->engram_rb;
+    if (fseek64(w->f, (long long)w->end, SEEK_SET) != 0) {
+        set_err(err, err_cap, "Failed to seek for Engram shard %d.", shard);
+        return -1;
+    }
+    int rc = stream_quantize_rows(w, t->data, t->dtype, t->elem_size,
+                                  (int64_t)rows, mc->engram_dim, mc->engram_q,
+                                  0, 0, max_threads, err, err_cap);
+    w->end = saved_end;
+    return rc;
+}
+
+/* ============================================================================
+ * Public entry point: vkllm_convert_safetensors
+ * ============================================================================ */
+
+static int valid_quant_opt(int qt) {
+    return qt == WT_F32 || qt == WT_Q8 || qt == WT_Q4 || qt == WT_KF4;
+}
+
+static int is_gguf_path(const char *path) {
+    if (!path || !*path) return 0;
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f) return 0;
+    uint8_t magic[4] = {0};
+    int ok = fread(magic, 1, 4, f) == 4 && memcmp(magic, "GGUF", 4) == 0;
+    fclose(f);
+    return ok;
+}
+
+static int conv_report_progress(const ConvertOptions *opt, double t0, double *last_t,
+                                uint64_t done_src, uint64_t total_src, uint64_t written_bytes,
+                                const char *detail, int force, char *err, size_t err_cap) {
+    if (!opt || !opt->progress_cb) return 0;
+    double now = now_sec();
+    if (!force && *last_t > 0.0 && (now - *last_t) < 0.25) return 0;
+    *last_t = now;
+    double pct = 0.0;
+    if (force == 2) pct = 100.0;
+    else if (total_src > 0) {
+        pct = 100.0 * (double)done_src / (double)total_src;
+        if (pct < 0.0) pct = 0.0;
+        if (pct > 99.9) pct = 99.9;
+    }
+    double elapsed = now - t0;
+    double eta = -1.0;
+    if (done_src > 0 && total_src > done_src && elapsed > 0.3)
+        eta = elapsed * (double)(total_src - done_src) / (double)done_src;
+    if (opt->progress_cb(opt->progress_user, pct, written_bytes, detail ? detail : "", eta) != 0) {
+        set_err(err, err_cap, "Conversion cancelled.");
+        return -1;
+    }
+    return 0;
+}
+
+int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_cap) {
+    if (!opt || !opt->src_dir || !opt->src_dir[0] || !opt->out_path || !opt->out_path[0]) {
+        set_err(err, err_cap, "ConvertOptions requires non-empty src_dir and out_path.");
+        return -1;
+    }
+    if (is_gguf_path(opt->src_dir) || ends_with(opt->src_dir, ".gguf"))
+        return vkllm_convert_gguf(opt, err, err_cap);
+    if (!valid_quant_opt(opt->expert_type) || !valid_quant_opt(opt->dense_type)) {
+        set_err(err, err_cap, "Unsupported quantization type (supported: WT_Q4, WT_KF4, WT_Q8, WT_F32).");
+        return -1;
+    }
+
+    double t0 = now_sec();
+
+    /* 1. Locate and parse config.json and tokenizer.json */
+    char cfg_path[1200], tok_path[1200];
+    if (join_path(cfg_path, sizeof cfg_path, opt->src_dir, "config.json") != 0 ||
+        join_path(tok_path, sizeof tok_path, opt->src_dir, "tokenizer.json") != 0) {
+        set_err(err, err_cap, "Source directory path is too long.");
+        return -1;
+    }
+    if (!file_exists_utf8(cfg_path)) {
+        set_err(err, err_cap,
+                "No config.json found in '%s'. Point --convert at a HuggingFace model folder "
+                "containing config.json, tokenizer.json, and .safetensors files.",
+                opt->src_dir);
+        return -1;
+    }
+    if (!file_exists_utf8(tok_path)) {
+        set_err(err, err_cap,
+                "No tokenizer.json found in '%s'. Point --convert at a HuggingFace model folder "
+                "containing config.json, tokenizer.json, and .safetensors files.",
+                opt->src_dir);
+        return -1;
+    }
+
+    size_t cfg_len = 0, tok_len = 0;
+    char *cfg_txt = read_whole_file(cfg_path, CONV_MAX_CFG_JSON, &cfg_len);
+    if (!cfg_txt) { set_err(err, err_cap, "Failed to read '%s'.", cfg_path); return -1; }
+    cJSON *cfg_json = cJSON_ParseWithLength(cfg_txt, cfg_len);
+    free(cfg_txt);
+    if (!cfg_json || !cJSON_IsObject(cfg_json)) {
+        cJSON_Delete(cfg_json);
+        set_err(err, err_cap, "Malformed JSON in '%s'.", cfg_path);
+        return -1;
+    }
+
+    char *tok_txt = read_whole_file(tok_path, CONV_MAX_HDR_JSON, &tok_len);
+    if (!tok_txt) {
+        cJSON_Delete(cfg_json);
+        set_err(err, err_cap, "Failed to read '%s'.", tok_path);
+        return -1;
+    }
+    cJSON *tok_json = cJSON_ParseWithLength(tok_txt, tok_len);
+    free(tok_txt);
+    if (!tok_json || !cJSON_IsObject(tok_json)) {
+        cJSON_Delete(cfg_json);
+        cJSON_Delete(tok_json);
+        set_err(err, err_cap, "Malformed JSON in '%s'.", tok_path);
+        return -1;
+    }
+
+    ModelCfg mc;
+    if (build_model_cfg(&mc, cfg_json, err, err_cap) != 0) {
+        cJSON_Delete(cfg_json);
+        cJSON_Delete(tok_json);
+        return -1;
+    }
+
+    ByteBuf tok_blob;
+    if (build_tokenizer_blob(tok_json, &tok_blob, err, err_cap) != 0) {
+        model_cfg_free(&mc);
+        cJSON_Delete(cfg_json);
+        cJSON_Delete(tok_json);
+        return -1;
+    }
+
+    char *chat_tmpl = read_chat_template(opt->src_dir);
+    apply_chat_settings(&mc, cfg_json, tok_json, chat_tmpl);
+    free(chat_tmpl);
+    cJSON_Delete(cfg_json);
+    cJSON_Delete(tok_json);
+
+    /* 2. Index and memory-map all safetensors shards */
+    StIndex st;
+    if (st_load_dir(&st, opt->src_dir, err, err_cap) != 0) {
+        free(tok_blob.data);
+        model_cfg_free(&mc);
+        return -1;
+    }
+
+    /* 3. Initialize worker thread pool */
+    int nthreads = opt->threads > 0 ? opt->threads : cpu_count();
+    if (nthreads < 1) nthreads = 1;
+    if (nthreads > 64) nthreads = 64;
+    if (pool_size() <= 0) pool_init(nthreads);
+    int max_threads = pool_size() > 0 ? pool_size() : 1;
+
+    /* 4. Open atomic .part output file */
+    VklmWriter w;
+    uint64_t n_engram_bytes = mc.ple_layer >= 0 ? (mc.engram_rows * (uint64_t)mc.engram_rb) : 0;
+    if (writer_open(&w, opt->out_path, n_engram_bytes, err, err_cap) != 0) {
+        st_index_free(&st);
+        free(tok_blob.data);
+        model_cfg_free(&mc);
+        return -1;
+    }
+
+    if (!opt->quiet) {
+        fprintf(stderr, "convert: %s -> %s (%d shards, %d tensors, %d threads%s)\n",
+                opt->src_dir, opt->out_path, st.n_shards, st.n_tensors, max_threads,
+                opt->repack ? ", native WT_RP" : "");
+    }
+
+    int has_embed = 0, has_lm_head = 0, has_vision = 0, has_mtp = 0, has_mtp_norm = 0;
+    uint64_t engram_done = 0;
+    uint64_t total_src = 0, done_src = 0;
+    double last_prog = 0.0;
+    for (int i = 0; i < st.n_tensors; i++)
+        if (!should_skip_tensor(&mc, st.tensors[i].norm_name)) total_src += st.tensors[i].nbytes;
+    int rc = conv_report_progress(opt, t0, &last_prog, 0, total_src, w.end, "Starting conversion...", 1, err, err_cap);
+
+    /* 5. Pass A: stream per-expert split MoE groups (zero extra RAM copy!) */
+    int n_experts = mc.cfg[C_EXPERTS];
+    if (n_experts > 0) {
+        for (int i = 0; i < st.n_tensors && rc == 0; i++) {
+            StTensor *ti = &st.tensors[i];
+            if (ti->consumed) continue;
+            char prefix[128];
+            int e0 = -1;
+            if (parse_split_expert(ti->norm_name, prefix, sizeof prefix, &e0) < 0) continue;
+            if (should_skip_tensor(&mc, ti->norm_name)) { ti->consumed = 1; continue; }
+
+            StTensor **gates = (StTensor **)calloc((size_t)n_experts, sizeof(StTensor *));
+            StTensor **ups   = (StTensor **)calloc((size_t)n_experts, sizeof(StTensor *));
+            StTensor **downs = (StTensor **)calloc((size_t)n_experts, sizeof(StTensor *));
+            if (!gates || !ups || !downs) {
+                free(gates); free(ups); free(downs);
+                set_err(err, err_cap, "Out of memory assembling MoE experts for '%s'.", prefix);
+                rc = -1;
+                break;
+            }
+            for (int j = i; j < st.n_tensors; j++) {
+                StTensor *tj = &st.tensors[j];
+                if (tj->consumed) continue;
+                char p2[128];
+                int ej = -1;
+                int pk = parse_split_expert(tj->norm_name, p2, sizeof p2, &ej);
+                if (pk < 0 || strcmp(p2, prefix) != 0) continue;
+                if (ej >= 0 && ej < n_experts) {
+                    if (pk == 0) gates[ej] = tj;
+                    else if (pk == 1) ups[ej] = tj;
+                    else downs[ej] = tj;
+                }
+                tj->consumed = 1;
+            }
+            int complete = 1;
+            for (int e = 0; e < n_experts; e++) {
+                if (!gates[e] || !ups[e] || !downs[e] ||
+                    gates[e]->ndim != 2 || ups[e]->ndim != 2 || downs[e]->ndim != 2) {
+                    complete = 0;
+                    break;
+                }
+            }
+            if (!complete) {
+                free(gates); free(ups); free(downs);
+                set_err(err, err_cap, "Incomplete split expert tensors for '%s' (expected %d experts).", prefix, n_experts);
+                rc = -1;
+                break;
+            }
+
+            if (starts_with(prefix, "mtp.")) has_mtp = 1;
+
+            /* Emit <prefix>.gate_up_proj [E, 2*MI, D] */
+            char gu_name[160], dn_name[160];
+            snprintf(gu_name, sizeof gu_name, "%s.gate_up_proj", prefix);
+            snprintf(dn_name, sizeof dn_name, "%s.down_proj", prefix);
+
+            uint64_t mi = gates[0]->shape[0], d = gates[0]->shape[1];
+            uint64_t gu_shape[4] = { (uint64_t)n_experts, 2 * mi, d, 0 };
+            int gu_qt = select_qtype(gu_name, 3, gu_shape, ST_BF16, opt->dense_type, opt->expert_type);
+            int gu_rp = (mi >= 4 && (mi % 4) == 0) && is_repack_eligible(gu_name, gu_qt, 3, gu_shape, opt->repack);
+            uint64_t start_off = 0;
+            if (writer_begin_tensor(&w, &start_off, err, err_cap) != 0) { rc = -1; }
+            for (int e = 0; e < n_experts && rc == 0; e++) {
+                if (stream_quantize_rows(&w, gates[e]->data, gates[e]->dtype, gates[e]->elem_size,
+                                         (int64_t)mi, (int)d, gu_qt, gu_rp, 0, max_threads, err, err_cap) != 0 ||
+                    stream_quantize_rows(&w, ups[e]->data, ups[e]->dtype, ups[e]->elem_size,
+                                         (int64_t)mi, (int)d, gu_qt, gu_rp, 0, max_threads, err, err_cap) != 0) {
+                    rc = -1;
+                } else {
+                    done_src += gates[e]->nbytes + ups[e]->nbytes;
+                    if (((e & 7) == 7 || e + 1 == n_experts) && opt->progress_cb) {
+                        char msg[224];
+                        snprintf(msg, sizeof msg, "Quantizing %s (%d / %d)", prefix, e + 1, n_experts);
+                        if (conv_report_progress(opt, t0, &last_prog, done_src, total_src, w.end, msg, 0, err, err_cap) != 0) rc = -1;
+                    }
+                }
+            }
+            if (rc == 0) {
+                uint32_t stored_qt = (uint32_t)(gu_rp ? weight_to_rp(gu_qt) : gu_qt);
+                if (writer_add_dir(&w, gu_name, stored_qt, 3, gu_shape, start_off, w.end - start_off) != 0) {
+                    set_err(err, err_cap, "Out of memory recording tensor '%s'.", gu_name);
+                    rc = -1;
+                }
+            }
+
+            /* Emit <prefix>.down_proj [E, D, MI] */
+            if (rc == 0) {
+                uint64_t dn_rows = downs[0]->shape[0], dn_cols = downs[0]->shape[1];
+                uint64_t dn_shape[4] = { (uint64_t)n_experts, dn_rows, dn_cols, 0 };
+                int dn_qt = select_qtype(dn_name, 3, dn_shape, ST_BF16, opt->dense_type, opt->expert_type);
+                int dn_rp = is_repack_eligible(dn_name, dn_qt, 3, dn_shape, opt->repack);
+                if (writer_begin_tensor(&w, &start_off, err, err_cap) != 0) { rc = -1; }
+                for (int e = 0; e < n_experts && rc == 0; e++) {
+                    if (stream_quantize_rows(&w, downs[e]->data, downs[e]->dtype, downs[e]->elem_size,
+                                             (int64_t)dn_rows, (int)dn_cols, dn_qt, dn_rp, 0, max_threads, err, err_cap) != 0) {
+                        rc = -1;
+                    } else {
+                        done_src += downs[e]->nbytes;
+                        if (((e & 7) == 7 || e + 1 == n_experts) && opt->progress_cb) {
+                            char msg[224];
+                            snprintf(msg, sizeof msg, "Quantizing %s down (%d / %d)", prefix, e + 1, n_experts);
+                            if (conv_report_progress(opt, t0, &last_prog, done_src, total_src, w.end, msg, 0, err, err_cap) != 0) rc = -1;
+                        }
+                    }
+                }
+                if (rc == 0) {
+                    uint32_t stored_qt = (uint32_t)(dn_rp ? weight_to_rp(dn_qt) : dn_qt);
+                    if (writer_add_dir(&w, dn_name, stored_qt, 3, dn_shape, start_off, w.end - start_off) != 0) {
+                        set_err(err, err_cap, "Out of memory recording tensor '%s'.", dn_name);
+                        rc = -1;
+                    }
+                }
+            }
+
+            free(gates); free(ups); free(downs);
+        }
+    }
+
+    /* 6. Pass B: stream all remaining tensors */
+    for (int i = 0; i < st.n_tensors && rc == 0; i++) {
+        StTensor *t = &st.tensors[i];
+        if (t->consumed) continue;
+        t->consumed = 1;
+
+        if (should_skip_tensor(&mc, t->norm_name)) continue;
+
+        /* Engram shard? */
+        int shard = 0;
+        if (mc.ple_layer >= 0 && parse_engram_shard(t->norm_name, &shard)) {
+            if (write_engram_shard(&w, &mc, t, shard, max_threads, err, err_cap) != 0) { rc = -1; break; }
+            engram_done += t->shape[0];
+            continue;
+        }
+
+        char name[160];
+        map_tensor_name(&mc, t->norm_name, name, sizeof name);
+
+        if (!strcmp(name, "embed_tokens.weight")) {
+            has_embed = 1;
+            if (t->ndim == 2 && t->shape[0] > 0 && (int32_t)t->shape[0] != mc.cfg[C_VOCAB])
+                mc.cfg[C_VOCAB] = (int32_t)t->shape[0];
+        }
+        if (!strcmp(name, "lm_head.weight")) has_lm_head = 1;
+        if (starts_with(name, "visual.")) has_vision = 1;
+        if (starts_with(name, "mtp.")) has_mtp = 1;
+        if (!strcmp(name, "mtp.pre_fc_norm_embedding.weight")) has_mtp_norm = 1;
+
+        int ndim = t->ndim;
+        uint64_t shape[4];
+        memcpy(shape, t->shape, sizeof shape);
+        if (ndim > 2 && starts_with(name, "visual.")) {
+            uint64_t flat = 1;
+            for (int d = 1; d < ndim; d++) flat *= shape[d];
+            shape[1] = flat;
+            shape[2] = shape[3] = 0;
+            ndim = 2;
+        }
+
+        int qt = select_qtype(name, ndim, shape, t->dtype, opt->dense_type, opt->expert_type);
+        if (qt == WT_I64) {
+            if (t->dtype == ST_I64) {
+                if (writer_add_blob(&w, name, WT_I64, ndim, shape, t->data, (size_t)t->nbytes, err, err_cap) != 0) {
+                    rc = -1; break;
+                }
+            } else {
+                uint64_t numel = t->nbytes / 4;
+                int64_t *tmp = (int64_t *)malloc((size_t)numel * sizeof(int64_t));
+                if (!tmp) { set_err(err, err_cap, "Out of memory widening I32 tensor '%s'.", name); rc = -1; break; }
+                const int32_t *src32 = (const int32_t *)t->data;
+                for (uint64_t k = 0; k < numel; k++) tmp[k] = (int64_t)src32[k];
+                int wr = writer_add_blob(&w, name, WT_I64, ndim, shape, tmp, (size_t)numel * 8, err, err_cap);
+                free(tmp);
+                if (wr != 0) { rc = -1; break; }
+            }
+            continue;
+        }
+
+        int do_rp = is_repack_eligible(name, qt, ndim, shape, opt->repack);
+        int norm_shift = needs_norm_shift(&mc, name);
+        int cols = (int)shape[ndim - 1];
+        int64_t rows = 1;
+        for (int d = 0; d < ndim - 1; d++) rows *= (int64_t)shape[d];
+
+        uint64_t start_off = 0;
+        if (writer_begin_tensor(&w, &start_off, err, err_cap) != 0) { rc = -1; break; }
+        if (stream_quantize_rows(&w, t->data, t->dtype, t->elem_size, rows, cols,
+                                 qt, do_rp, norm_shift, max_threads, err, err_cap) != 0) {
+            rc = -1; break;
+        }
+        uint32_t stored_qt = (uint32_t)(do_rp ? weight_to_rp(qt) : qt);
+        if (writer_add_dir(&w, name, stored_qt, ndim, shape, start_off, w.end - start_off) != 0) {
+            set_err(err, err_cap, "Out of memory recording tensor '%s'.", name);
+            rc = -1; break;
+        }
+
+        done_src += t->nbytes;
+        if (opt->progress_cb) {
+            char msg[128];
+            snprintf(msg, sizeof msg, "Quantizing tensor %d / %d", i + 1, st.n_tensors);
+            if (conv_report_progress(opt, t0, &last_prog, done_src, total_src, w.end, msg, 0, err, err_cap) != 0) {
+                rc = -1; break;
+            }
+        }
+        if (!opt->quiet && ((i + 1) % 64 == 0 || i + 1 == st.n_tensors)) {
+            fprintf(stderr, "\rconvert: %d/%d tensors (%.2f GB)   ",
+                    i + 1, st.n_tensors, (double)w.end / 1e9);
+            fflush(stderr);
+        }
+    }
+
+    if (rc == 0) {
+        if (!has_embed) {
+            set_err(err, err_cap, "Checkpoint is missing embed_tokens.weight.");
+            rc = -1;
+        } else if (!has_lm_head && !mc.tied_embeddings) {
+            set_err(err, err_cap, "Checkpoint is missing lm_head.weight (and tie_word_embeddings is false).");
+            rc = -1;
+        }
+    }
+
+    /* 7. Finalize metadata & auxiliary tensors (Engram dir, default_system, RoPE tables) */
+    if (rc == 0) {
+        mc.cfg[C_MTP_LAYERS] = (has_mtp && has_mtp_norm) ? 1 : 0;
+        if (!has_vision) mc.cfg[C_V_DEPTH] = 0;
+        if (mc.ple_layer >= 0) {
+            char ename[96];
+            snprintf(ename, sizeof ename, "layers.%d.ple.engram.weight", mc.ple_layer);
+            uint64_t eshape[4] = { mc.engram_rows, (uint64_t)mc.engram_dim, 0, 0 };
+            if (writer_add_dir(&w, ename, (uint32_t)mc.engram_q, 2, eshape,
+                               w.engram_off, mc.engram_rows * (uint64_t)mc.engram_rb) != 0) {
+                set_err(err, err_cap, "Out of memory recording Engram directory entry.");
+                rc = -1;
+            }
+            (void)engram_done;
+        }
+    }
+    if (rc == 0 && mc.default_system && mc.default_system[0]) {
+        size_t slen = strlen(mc.default_system);
+        int64_t *sb = (int64_t *)malloc(slen * sizeof(int64_t));
+        if (!sb) { set_err(err, err_cap, "Out of memory writing chat.default_system."); rc = -1; }
+        else {
+            for (size_t k = 0; k < slen; k++) sb[k] = (int64_t)(uint8_t)mc.default_system[k];
+            uint64_t sh[4] = { (uint64_t)slen, 0, 0, 0 };
+            if (writer_add_blob(&w, "chat.default_system", WT_I64, 1, sh, sb, slen * 8, err, err_cap) != 0) rc = -1;
+            free(sb);
+        }
+    }
+    if (rc == 0 && mc.rope_extra_vals && mc.rope_extra_len > 0) {
+        uint64_t sh[4] = { (uint64_t)mc.rope_extra_len, 0, 0, 0 };
+        if (writer_add_blob(&w, mc.rope_extra_name, WT_F32, 1, sh,
+                            mc.rope_extra_vals, (size_t)mc.rope_extra_len * 4, err, err_cap) != 0) rc = -1;
+    }
+    if (rc == 0 && mc.rope_inv_freq_g && mc.rope_inv_g_len > 0) {
+        uint64_t sh[4] = { (uint64_t)mc.rope_inv_g_len, 0, 0, 0 };
+        if (writer_add_blob(&w, "rope.inv_freq_g", WT_F32, 1, sh,
+                            mc.rope_inv_freq_g, (size_t)mc.rope_inv_g_len * 4, err, err_cap) != 0) rc = -1;
+    }
+    if (rc == 0 && mc.rope_inv_freq && mc.rope_inv_len > 0) {
+        uint64_t sh[4] = { (uint64_t)mc.rope_inv_len, 0, 0, 0 };
+        if (writer_add_blob(&w, "rope.inv_freq", WT_F32, 1, sh,
+                            mc.rope_inv_freq, (size_t)mc.rope_inv_len * 4, err, err_cap) != 0) rc = -1;
+    }
+
+    if (rc == 0) {
+        uint64_t final_bytes = w.end;
+        rc = writer_finish(&w, opt->out_path, &mc, &tok_blob, err, err_cap);
+        if (rc == 0 && !opt->quiet) {
+            double dt = now_sec() - t0;
+            fprintf(stderr, "\rconvert: done %s (%.2f GB in %.1fs)\n",
+                    opt->out_path, (double)final_bytes / 1e9, dt);
+        }
+    }
+    if (rc != 0) writer_abort(&w);
+
+    st_index_free(&st);
+    free(tok_blob.data);
+    model_cfg_free(&mc);
+    return rc;
+}
+
+int vkllm_preflight_safetensors_json(const char *json_text, size_t json_len, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!json_text || json_len == 0) {
+        set_err(err, err_cap, "Empty config.json.");
+        return -1;
+    }
+    cJSON *cfg_json = cJSON_ParseWithLength(json_text, json_len);
+    if (!cfg_json || !cJSON_IsObject(cfg_json)) {
+        cJSON_Delete(cfg_json);
+        set_err(err, err_cap, "Malformed config.json in HuggingFace repository.");
+        return -1;
+    }
+    ModelCfg mc;
+    int rc = build_model_cfg(&mc, cfg_json, err, err_cap);
+    model_cfg_free(&mc);
+    cJSON_Delete(cfg_json);
+    return rc;
+}
+
+/* ============================================================================
+ * Native C11 Streaming .gguf -> .vklm v2 Converter
+ * ============================================================================ */
+
+enum {
+    GG_V_U8 = 0, GG_V_I8 = 1, GG_V_U16 = 2, GG_V_I16 = 3,
+    GG_V_U32 = 4, GG_V_I32 = 5, GG_V_F32 = 6, GG_V_BOOL = 7,
+    GG_V_STR = 8, GG_V_ARR = 9, GG_V_U64 = 10, GG_V_I64 = 11, GG_V_F64 = 12
+};
+
+enum {
+    GG_T_F32 = 0, GG_T_F16 = 1, GG_T_Q4_0 = 2, GG_T_Q4_1 = 3,
+    GG_T_Q5_0 = 6, GG_T_Q5_1 = 7, GG_T_Q8_0 = 8,
+    GG_T_Q2_K = 10, GG_T_Q3_K = 11, GG_T_Q4_K = 12, GG_T_Q5_K = 13, GG_T_Q6_K = 14,
+    GG_T_IQ4_NL = 20, GG_T_IQ4_XS = 23, GG_T_BF16 = 30
+};
+
+static const int8_t CONV_IQ4NL_VALUES[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+static uint16_t gg_rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static uint32_t gg_rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint64_t gg_rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static float    gg_rdf32(const uint8_t *p) { float v; memcpy(&v, p, 4); return v; }
+static double   gg_rdf64(const uint8_t *p) { double v; memcpy(&v, p, 8); return v; }
+
+static int gg_type_info(uint32_t t, int *blk_elems, size_t *blk_bytes, const char **name_out) {
+    int be = 0; size_t bb = 0; const char *nm = "unknown";
+    switch (t) {
+    case GG_T_F32:    be = 1;   bb = 4;   nm = "F32";    break;
+    case GG_T_F16:    be = 1;   bb = 2;   nm = "F16";    break;
+    case GG_T_BF16:   be = 1;   bb = 2;   nm = "BF16";   break;
+    case GG_T_Q4_0:   be = 32;  bb = 18;  nm = "Q4_0";   break;
+    case GG_T_Q4_1:   be = 32;  bb = 20;  nm = "Q4_1";   break;
+    case GG_T_Q5_0:   be = 32;  bb = 22;  nm = "Q5_0";   break;
+    case GG_T_Q5_1:   be = 32;  bb = 24;  nm = "Q5_1";   break;
+    case GG_T_Q8_0:   be = 32;  bb = 34;  nm = "Q8_0";   break;
+    case GG_T_Q2_K:   be = 256; bb = 84;  nm = "Q2_K";   break;
+    case GG_T_Q3_K:   be = 256; bb = 110; nm = "Q3_K";   break;
+    case GG_T_Q4_K:   be = 256; bb = 144; nm = "Q4_K";   break;
+    case GG_T_Q5_K:   be = 256; bb = 176; nm = "Q5_K";   break;
+    case GG_T_Q6_K:   be = 256; bb = 210; nm = "Q6_K";   break;
+    case GG_T_IQ4_NL: be = 32;  bb = 18;  nm = "IQ4_NL"; break;
+    case GG_T_IQ4_XS: be = 256; bb = 136; nm = "IQ4_XS"; break;
+    default:
+        if (name_out) *name_out = nm;
+        return -1;
+    }
+    if (blk_elems) *blk_elems = be;
+    if (blk_bytes) *blk_bytes = bb;
+    if (name_out)  *name_out = nm;
+    return 0;
+}
+
+static size_t gg_row_bytes(uint32_t t, int cols) {
+    int be = 0; size_t bb = 0;
+    if (cols <= 0 || gg_type_info(t, &be, &bb, NULL) != 0 || (cols % be) != 0) return 0;
+    return ((size_t)cols / (size_t)be) * bb;
+}
+
+static void gg_decode_row_to_f32(const uint8_t *src, uint32_t gtype, int cols, float *dst, int norm_shift) {
+    switch (gtype) {
+    case GG_T_F32:
+        memcpy(dst, src, (size_t)cols * 4);
+        break;
+    case GG_T_F16:
+        for (int i = 0; i < cols; i++) dst[i] = conv_f16_to_f32(gg_rd16(src + (size_t)i * 2));
+        break;
+    case GG_T_BF16:
+        for (int i = 0; i < cols; i++) dst[i] = conv_bf16_to_f32(gg_rd16(src + (size_t)i * 2));
+        break;
+    case GG_T_Q4_0:
+        for (int b = 0; b < cols; b += 32, src += 18) {
+            float d = conv_f16_to_f32(gg_rd16(src));
+            const uint8_t *q = src + 2;
+            for (int j = 0; j < 16; j++) {
+                dst[b + j]      = (float)((int)(q[j] & 0x0Fu) - 8) * d;
+                dst[b + j + 16] = (float)((int)(q[j] >> 4) - 8) * d;
+            }
+        }
+        break;
+    case GG_T_Q4_1:
+        for (int b = 0; b < cols; b += 32, src += 20) {
+            float d = conv_f16_to_f32(gg_rd16(src));
+            float m = conv_f16_to_f32(gg_rd16(src + 2));
+            const uint8_t *q = src + 4;
+            for (int j = 0; j < 16; j++) {
+                dst[b + j]      = (float)(q[j] & 0x0Fu) * d + m;
+                dst[b + j + 16] = (float)(q[j] >> 4) * d + m;
+            }
+        }
+        break;
+    case GG_T_Q5_0:
+        for (int b = 0; b < cols; b += 32, src += 22) {
+            float d = conv_f16_to_f32(gg_rd16(src));
+            uint32_t qh = gg_rd32(src + 2);
+            const uint8_t *q = src + 6;
+            for (int j = 0; j < 16; j++) {
+                int xh0 = (int)(((qh >> j) << 4) & 0x10u);
+                int xh1 = (int)((qh >> (j + 12)) & 0x10u);
+                dst[b + j]      = (float)((int)((q[j] & 0x0Fu) | (uint32_t)xh0) - 16) * d;
+                dst[b + j + 16] = (float)((int)((q[j] >> 4) | (uint32_t)xh1) - 16) * d;
+            }
+        }
+        break;
+    case GG_T_Q5_1:
+        for (int b = 0; b < cols; b += 32, src += 24) {
+            float d = conv_f16_to_f32(gg_rd16(src));
+            float m = conv_f16_to_f32(gg_rd16(src + 2));
+            uint32_t qh = gg_rd32(src + 4);
+            const uint8_t *q = src + 8;
+            for (int j = 0; j < 16; j++) {
+                int xh0 = (int)(((qh >> j) << 4) & 0x10u);
+                int xh1 = (int)((qh >> (j + 12)) & 0x10u);
+                dst[b + j]      = (float)((q[j] & 0x0Fu) | (uint32_t)xh0) * d + m;
+                dst[b + j + 16] = (float)((q[j] >> 4) | (uint32_t)xh1) * d + m;
+            }
+        }
+        break;
+    case GG_T_Q8_0:
+        for (int b = 0; b < cols; b += 32, src += 34) {
+            float d = conv_f16_to_f32(gg_rd16(src));
+            const int8_t *q = (const int8_t *)(src + 2);
+            for (int j = 0; j < 32; j++) dst[b + j] = (float)q[j] * d;
+        }
+        break;
+    case GG_T_Q2_K:
+        for (int b = 0; b < cols; b += 256, src += 84) {
+            const uint8_t *scales = src;
+            const uint8_t *q = src + 16;
+            float d    = conv_f16_to_f32(gg_rd16(src + 80));
+            float dmin = conv_f16_to_f32(gg_rd16(src + 82));
+            float *y = dst + b;
+            int is = 0;
+            for (int n = 0; n < 256; n += 128) {
+                int shift = 0;
+                for (int j = 0; j < 4; j++) {
+                    uint8_t sc = scales[is++];
+                    float dl = d * (float)(sc & 0x0Fu), ml = dmin * (float)(sc >> 4);
+                    for (int l = 0; l < 16; l++) *y++ = dl * (float)((q[l] >> shift) & 3u) - ml;
+                    sc = scales[is++];
+                    dl = d * (float)(sc & 0x0Fu); ml = dmin * (float)(sc >> 4);
+                    for (int l = 0; l < 16; l++) *y++ = dl * (float)((q[l + 16] >> shift) & 3u) - ml;
+                    shift += 2;
+                }
+                q += 32;
+            }
+        }
+        break;
+    case GG_T_Q3_K:
+        for (int b = 0; b < cols; b += 256, src += 110) {
+            const uint8_t *hm = src;
+            const uint8_t *q = src + 32;
+            uint32_t aux[4];
+            memcpy(aux, src + 96, 12);
+            uint32_t tmp = aux[2];
+            aux[2] = ((aux[0] >> 4) & 0x0f0f0f0fu) | (((tmp >> 4) & 0x03030303u) << 4);
+            aux[3] = ((aux[1] >> 4) & 0x0f0f0f0fu) | (((tmp >> 6) & 0x03030303u) << 4);
+            aux[0] = (aux[0] & 0x0f0f0f0fu)        | (((tmp >> 0) & 0x03030303u) << 4);
+            aux[1] = (aux[1] & 0x0f0f0f0fu)        | (((tmp >> 2) & 0x03030303u) << 4);
+            const int8_t *scales = (const int8_t *)aux;
+            float d_all = conv_f16_to_f32(gg_rd16(src + 108));
+            float *y = dst + b;
+            int is = 0;
+            uint8_t m = 1;
+            for (int n = 0; n < 256; n += 128) {
+                int shift = 0;
+                for (int j = 0; j < 4; j++) {
+                    float dl = d_all * (float)((int)scales[is++] - 32);
+                    for (int l = 0; l < 16; l++)
+                        *y++ = dl * (float)((int)((q[l] >> shift) & 3u) - ((hm[l] & m) ? 0 : 4));
+                    dl = d_all * (float)((int)scales[is++] - 32);
+                    for (int l = 0; l < 16; l++)
+                        *y++ = dl * (float)((int)((q[l + 16] >> shift) & 3u) - ((hm[l + 16] & m) ? 0 : 4));
+                    shift += 2;
+                    m <<= 1;
+                }
+                q += 32;
+            }
+        }
+        break;
+    case GG_T_Q4_K:
+        for (int b = 0; b < cols; b += 256, src += 144) {
+            float d    = conv_f16_to_f32(gg_rd16(src));
+            float dmin = conv_f16_to_f32(gg_rd16(src + 2));
+            const uint8_t *sc = src + 4;
+            const uint8_t *qs = src + 16;
+            for (int g = 0; g < 8; g++) {
+                int s = g < 4 ? (sc[g] & 63)     : ((sc[g + 4] & 15) | ((sc[g - 4] >> 6) << 4));
+                int m = g < 4 ? (sc[g + 4] & 63) : ((sc[g + 4] >> 4) | ((sc[g] >> 6) << 4));
+                float dl = d * (float)s, ml = dmin * (float)m;
+                const uint8_t *lo = qs + 32 * (g / 2);
+                int shift = 4 * (g & 1);
+                for (int l = 0; l < 32; l++)
+                    dst[b + 32 * g + l] = dl * (float)((lo[l] >> shift) & 0x0Fu) - ml;
+            }
+        }
+        break;
+    case GG_T_Q5_K:
+        for (int b = 0; b < cols; b += 256, src += 176) {
+            float d    = conv_f16_to_f32(gg_rd16(src));
+            float dmin = conv_f16_to_f32(gg_rd16(src + 2));
+            const uint8_t *sc = src + 4;
+            const uint8_t *qh = src + 16;
+            const uint8_t *qs = src + 48;
+            for (int g = 0; g < 8; g++) {
+                int s = g < 4 ? (sc[g] & 63)     : ((sc[g + 4] & 15) | ((sc[g - 4] >> 6) << 4));
+                int m = g < 4 ? (sc[g + 4] & 63) : ((sc[g + 4] >> 4) | ((sc[g] >> 6) << 4));
+                float dl = d * (float)s, ml = dmin * (float)m;
+                const uint8_t *ql = qs + 32 * (g / 2);
+                int shift = 4 * (g & 1);
+                uint8_t u = (uint8_t)(1u << g);
+                for (int l = 0; l < 32; l++) {
+                    int qv = (int)((ql[l] >> shift) & 0x0Fu) + ((qh[l] & u) ? 16 : 0);
+                    dst[b + 32 * g + l] = dl * (float)qv - ml;
+                }
+            }
+        }
+        break;
+    case GG_T_Q6_K:
+        for (int b = 0; b < cols; b += 256, src += 210) {
+            const uint8_t *ql = src;
+            const uint8_t *qh = src + 128;
+            const int8_t  *sc = (const int8_t *)(src + 192);
+            float d = conv_f16_to_f32(gg_rd16(src + 208));
+            for (int n = 0; n < 256; n += 128, ql += 64, qh += 32, sc += 8) {
+                for (int l = 0; l < 32; l++) {
+                    int is = l / 16;
+                    int q1 = (int)((ql[l]      & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                    int q2 = (int)((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                    int q3 = (int)((ql[l]      >> 4)    | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                    int q4 = (int)((ql[l + 32] >> 4)    | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                    dst[b + n + l + 0]  = d * (float)sc[is + 0] * (float)q1;
+                    dst[b + n + l + 32] = d * (float)sc[is + 2] * (float)q2;
+                    dst[b + n + l + 64] = d * (float)sc[is + 4] * (float)q3;
+                    dst[b + n + l + 96] = d * (float)sc[is + 6] * (float)q4;
+                }
+            }
+        }
+        break;
+    case GG_T_IQ4_NL:
+        for (int b = 0; b < cols; b += 32, src += 18) {
+            float d = conv_f16_to_f32(gg_rd16(src));
+            const uint8_t *q = src + 2;
+            for (int j = 0; j < 16; j++) {
+                dst[b + j]      = d * (float)CONV_IQ4NL_VALUES[q[j] & 0x0Fu];
+                dst[b + j + 16] = d * (float)CONV_IQ4NL_VALUES[q[j] >> 4];
+            }
+        }
+        break;
+    case GG_T_IQ4_XS:
+        for (int b = 0; b < cols; b += 256, src += 136) {
+            float d = conv_f16_to_f32(gg_rd16(src));
+            uint16_t sh = gg_rd16(src + 2);
+            const uint8_t *sl = src + 4;
+            const uint8_t *qs = src + 8;
+            for (int ib = 0; ib < 8; ib++) {
+                int ls = (int)(((sl[ib / 2] >> (4 * (ib & 1))) & 0x0Fu) | (((sh >> (2 * ib)) & 3u) << 4));
+                float dl = d * (float)(ls - 32);
+                const uint8_t *q = qs + (size_t)ib * 16;
+                for (int j = 0; j < 16; j++) {
+                    dst[b + ib * 32 + j]      = dl * (float)CONV_IQ4NL_VALUES[q[j] & 0x0Fu];
+                    dst[b + ib * 32 + j + 16] = dl * (float)CONV_IQ4NL_VALUES[q[j] >> 4];
+                }
+            }
+        }
+        break;
+    default:
+        memset(dst, 0, (size_t)cols * 4);
+        break;
+    }
+    if (norm_shift) {
+        for (int i = 0; i < cols; i++) dst[i] -= 1.0f;
+    }
+}
+
+static inline int64_t gg_conv_unperm_row(int64_t dst_r, int hd, int rot) {
+    if (hd <= 0 || rot <= 0) return dst_r;
+    int64_t h = dst_r / hd;
+    int j = (int)(dst_r % hd);
+    int half = rot / 2;
+    int src_j = j < half ? 2 * j : j < rot ? 2 * (j - half) + 1 : j;
+    return h * hd + src_j;
+}
+
+typedef struct {
+    const uint8_t *src;
+    uint32_t gtype;
+    size_t src_rb;
+    int cols;
+    int qtype;
+    int do_repack;
+    int norm_shift;
+    int unperm_hd;
+    int unperm_rot;
+    int64_t base_row;
+    size_t dst_rb;
+    uint8_t *dst;
+    float *thread_f32;
+    uint8_t *thread_tmp4;
+    int max_threads;
+    int64_t n_rows;
+    int rows_per_task;
+} GgQuantJobCtx;
+
+static void gg_quant_worker(void *vctx, int task, int thread) {
+    const GgQuantJobCtx *c = (const GgQuantJobCtx *)vctx;
+    int tid = (thread >= 0 && thread < c->max_threads) ? thread : 0;
+    float *fbuf = c->thread_f32 + (size_t)tid * (size_t)c->cols;
+    uint8_t *tmp4 = c->thread_tmp4 ? (c->thread_tmp4 + (size_t)tid * 4u * c->dst_rb) : NULL;
+
+    int64_t r0 = (int64_t)task * c->rows_per_task;
+    int64_t r1 = r0 + c->rows_per_task;
+    if (r1 > c->n_rows) r1 = c->n_rows;
+
+    if (c->do_repack) {
+        for (int64_t r = r0; r < r1; r += 4) {
+            for (int i = 0; i < 4; i++) {
+                int64_t sr = gg_conv_unperm_row(c->base_row + r + i, c->unperm_hd, c->unperm_rot);
+                gg_decode_row_to_f32(c->src + (size_t)sr * c->src_rb, c->gtype, c->cols, fbuf, c->norm_shift);
+                quant_row_dispatch(c->qtype, fbuf, c->cols, tmp4 + (size_t)i * c->dst_rb);
+            }
+            weight_repack_tile(c->qtype, tmp4, c->cols, c->dst + (size_t)r * c->dst_rb);
+        }
+    } else {
+        for (int64_t r = r0; r < r1; r++) {
+            int64_t sr = gg_conv_unperm_row(c->base_row + r, c->unperm_hd, c->unperm_rot);
+            gg_decode_row_to_f32(c->src + (size_t)sr * c->src_rb, c->gtype, c->cols, fbuf, c->norm_shift);
+            quant_row_dispatch(c->qtype, fbuf, c->cols, c->dst + (size_t)r * c->dst_rb);
+        }
+    }
+}
+
+static int gg_stream_quantize_rows(VklmWriter *w, const uint8_t *src, uint32_t gtype,
+                                   int64_t total_rows, int cols, int qtype, int do_repack,
+                                   int norm_shift, int unperm_hd, int unperm_rot,
+                                   int max_threads, char *err, size_t err_cap) {
+    size_t src_rb = gg_row_bytes(gtype, cols);
+    size_t dst_rb = weight_row_bytes(qtype, cols);
+    if (!src_rb || !dst_rb) {
+        set_err(err, err_cap, "Invalid GGUF row geometry (type=%u, cols=%d, qtype=%d).", gtype, cols, qtype);
+        return -1;
+    }
+
+    int64_t chunk_rows = (int64_t)(CONV_CHUNK_BYTES / (dst_rb > 0 ? dst_rb : 1));
+    if (chunk_rows > 1024) chunk_rows = 1024;
+    chunk_rows = (chunk_rows / 4) * 4;
+    if (chunk_rows < 4) chunk_rows = 4;
+    if (chunk_rows > total_rows) chunk_rows = total_rows;
+
+    uint8_t *dst_buf = (uint8_t *)malloc((size_t)chunk_rows * dst_rb);
+    float *thread_f32 = (float *)malloc((size_t)max_threads * (size_t)cols * sizeof(float));
+    uint8_t *thread_tmp4 = do_repack ? (uint8_t *)malloc((size_t)max_threads * 4u * dst_rb) : NULL;
+    if (!dst_buf || !thread_f32 || (do_repack && !thread_tmp4)) {
+        free(dst_buf); free(thread_f32); free(thread_tmp4);
+        set_err(err, err_cap, "Out of memory allocating GGUF conversion buffers.");
+        return -1;
+    }
+
+    int rpt = do_repack ? 4 : 16;
+    for (int64_t r0 = 0; r0 < total_rows; r0 += chunk_rows) {
+        int64_t nr = total_rows - r0;
+        if (nr > chunk_rows) nr = chunk_rows;
+        GgQuantJobCtx ctx;
+        ctx.src = src;
+        ctx.gtype = gtype;
+        ctx.src_rb = src_rb;
+        ctx.cols = cols;
+        ctx.qtype = qtype;
+        ctx.do_repack = do_repack;
+        ctx.norm_shift = norm_shift;
+        ctx.unperm_hd = unperm_hd;
+        ctx.unperm_rot = unperm_rot;
+        ctx.base_row = r0;
+        ctx.dst_rb = dst_rb;
+        ctx.dst = dst_buf;
+        ctx.thread_f32 = thread_f32;
+        ctx.thread_tmp4 = thread_tmp4;
+        ctx.max_threads = max_threads;
+        ctx.n_rows = nr;
+        ctx.rows_per_task = rpt;
+
+        int ntasks = (int)((nr + rpt - 1) / rpt);
+        if (max_threads > 1 && ntasks > 1) pool_run(gg_quant_worker, &ctx, ntasks);
+        else for (int t = 0; t < ntasks; t++) gg_quant_worker(&ctx, t, 0);
+
+        if (writer_write_chunk(w, dst_buf, (size_t)nr * dst_rb, err, err_cap) != 0) {
+            free(dst_buf); free(thread_f32); free(thread_tmp4);
+            return -1;
+        }
+    }
+
+    free(dst_buf);
+    free(thread_f32);
+    free(thread_tmp4);
+    return 0;
+}
+
+typedef struct {
+    const uint8_t *base, *end, *p;
+} GgCur;
+
+static int gg_read_bytes(GgCur *c, void *dst, size_t n) {
+    if ((size_t)(c->end - c->p) < n) return -1;
+    if (dst && n) memcpy(dst, c->p, n);
+    c->p += n;
+    return 0;
+}
+static int gg_read_u32(GgCur *c, uint32_t *out) {
+    if ((size_t)(c->end - c->p) < 4) return -1;
+    *out = gg_rd32(c->p); c->p += 4; return 0;
+}
+static int gg_read_u64(GgCur *c, uint64_t *out) {
+    if ((size_t)(c->end - c->p) < 8) return -1;
+    *out = gg_rd64(c->p); c->p += 8; return 0;
+}
+static int gg_read_str_view(GgCur *c, const char **s, size_t *len) {
+    uint64_t n = 0;
+    if (gg_read_u64(c, &n) != 0 || n > (size_t)(c->end - c->p)) return -1;
+    *s = (const char *)c->p;
+    *len = (size_t)n;
+    c->p += (size_t)n;
+    return 0;
+}
+static size_t gg_scalar_size(uint32_t vtype) {
+    switch (vtype) {
+    case GG_V_U8: case GG_V_I8: case GG_V_BOOL: return 1;
+    case GG_V_U16: case GG_V_I16: return 2;
+    case GG_V_U32: case GG_V_I32: case GG_V_F32: return 4;
+    case GG_V_U64: case GG_V_I64: case GG_V_F64: return 8;
+    default: return 0;
+    }
+}
+static int gg_skip_val(GgCur *c, uint32_t vtype, int depth) {
+    if (depth > 8) return -1;
+    size_t sz = gg_scalar_size(vtype);
+    if (sz) return gg_read_bytes(c, NULL, sz);
+    if (vtype == GG_V_STR) {
+        const char *s; size_t n;
+        return gg_read_str_view(c, &s, &n);
+    }
+    if (vtype == GG_V_ARR) {
+        uint32_t et = 0; uint64_t cnt = 0;
+        if (gg_read_u32(c, &et) != 0 || gg_read_u64(c, &cnt) != 0) return -1;
+        size_t esz = gg_scalar_size(et);
+        if (esz) {
+            if (cnt > (uint64_t)(c->end - c->p) / esz) return -1;
+            c->p += (size_t)(cnt * esz);
+            return 0;
+        }
+        for (uint64_t i = 0; i < cnt; i++) {
+            if (gg_skip_val(c, et, depth + 1) != 0) return -1;
+        }
+        return 0;
+    }
+    return -1;
+}
+static int gg_val_to_i64(GgCur *c, uint32_t vtype, int64_t *out) {
+    switch (vtype) {
+    case GG_V_U8:  { uint8_t  v; if (gg_read_bytes(c, &v, 1)) return -1; *out = (int64_t)v; return 0; }
+    case GG_V_I8:  { int8_t   v; if (gg_read_bytes(c, &v, 1)) return -1; *out = (int64_t)v; return 0; }
+    case GG_V_U16: { uint16_t v; if (gg_read_bytes(c, &v, 2)) return -1; *out = (int64_t)v; return 0; }
+    case GG_V_I16: { int16_t  v; if (gg_read_bytes(c, &v, 2)) return -1; *out = (int64_t)v; return 0; }
+    case GG_V_U32: { uint32_t v; if (gg_read_u32(c, &v)) return -1;      *out = (int64_t)v; return 0; }
+    case GG_V_I32: { int32_t  v; if (gg_read_bytes(c, &v, 4)) return -1; *out = (int64_t)v; return 0; }
+    case GG_V_U64: { uint64_t v; if (gg_read_u64(c, &v)) return -1;      *out = (int64_t)v; return 0; }
+    case GG_V_I64: { int64_t  v; if (gg_read_bytes(c, &v, 8)) return -1; *out = v; return 0; }
+    case GG_V_BOOL:{ uint8_t  v; if (gg_read_bytes(c, &v, 1)) return -1; *out = v ? 1 : 0; return 0; }
+    default: return -1;
+    }
+}
+static int gg_val_to_dbl(GgCur *c, uint32_t vtype, double *out) {
+    if (vtype == GG_V_F32) {
+        if ((size_t)(c->end - c->p) < 4) return -1;
+        *out = (double)gg_rdf32(c->p); c->p += 4; return 0;
+    }
+    if (vtype == GG_V_F64) {
+        if ((size_t)(c->end - c->p) < 8) return -1;
+        *out = gg_rdf64(c->p); c->p += 8; return 0;
+    }
+    int64_t iv = 0;
+    if (gg_val_to_i64(c, vtype, &iv) == 0) { *out = (double)iv; return 0; }
+    return -1;
+}
+
+typedef struct {
+    char name[128];
+    int ndim;
+    uint64_t ne[4];
+    uint32_t gtype;
+    uint64_t rel_off;
+    const uint8_t *data;
+    uint64_t nbytes;
+    int consumed;
+} GgConvTensor;
+
+typedef struct {
+    char arch[64];
+    uint64_t alignment;
+    int layers, hidden, inter, heads, kv_heads, head_dim, rot_dim, sliding_window;
+    int experts, topk, moe_inter, shared_experts, shared_inter;
+    double rms_eps, rope_theta, rope_factor, rope_orig_ctx;
+    char rope_scaling_type[32];
+    char tok_model[32], tok_pre[64];
+    const uint8_t *tok_pieces; uint64_t tok_n; size_t tok_pieces_bytes;
+    const uint8_t *tok_types;  uint64_t tok_types_n;
+    const uint8_t *tok_merges; uint64_t tok_merges_n; size_t tok_merges_bytes;
+    const uint8_t *tok_scores; uint64_t tok_scores_n;
+    int bos_id, eos_id, add_bos, add_space_prefix;
+    char *chat_tmpl;
+} GgConvMeta;
+
+static int gg_key_eq(const char *k, size_t kl, const char *lit) {
+    size_t n = strlen(lit);
+    return kl == n && memcmp(k, lit, n) == 0;
+}
+static int gg_key_suf(const char *k, size_t kl, const char *arch, const char *suf) {
+    size_t al = strlen(arch), sl = strlen(suf);
+    if (!al || kl != al + 1 + sl) return 0;
+    return memcmp(k, arch, al) == 0 && k[al] == '.' && memcmp(k + al + 1, suf, sl) == 0;
+}
+
+typedef struct { float score; uint32_t id; } GgConvSpmOrd;
+static int gg_conv_spm_cmp(const void *a, const void *b) {
+    const GgConvSpmOrd *x = (const GgConvSpmOrd *)a, *y = (const GgConvSpmOrd *)b;
+    if (x->score > y->score) return -1;
+    if (x->score < y->score) return 1;
+    return x->id < y->id ? -1 : x->id > y->id ? 1 : 0;
+}
+
+static int gg_build_tokenizer_blob(const GgConvMeta *gm, ByteBuf *out,
+                                   int *out_im_start, int *out_llama3_hdr, int *out_inst,
+                                   int *out_think, int *out_eos_guess,
+                                   char *err, size_t err_cap) {
+    memset(out, 0, sizeof *out);
+    *out_im_start = *out_llama3_hdr = *out_inst = *out_think = *out_eos_guess = -1;
+    if (!gm->tok_pieces || gm->tok_n < 256 || gm->tok_n > 2000000u) {
+        set_err(err, err_cap, "GGUF file is missing a valid tokenizer.ggml.tokens array.");
+        return -1;
+    }
+    uint32_t nv = (uint32_t)gm->tok_n;
+    int is_spm = !strcmp(gm->tok_model, "llama");
+
+    uint8_t **tok_bytes = (uint8_t **)calloc(nv, sizeof(uint8_t *));
+    uint16_t *tok_len   = (uint16_t *)calloc(nv, sizeof(uint16_t));
+    uint8_t  *is_spec   = (uint8_t *)calloc(nv, 1);
+    uint32_t *specials  = (uint32_t *)malloc((size_t)nv * sizeof(uint32_t));
+    uint32_t n_special  = 0;
+    StrIdMap smap;
+    if (!tok_bytes || !tok_len || !is_spec || !specials || smap_init(&smap, nv) != 0) {
+        free(tok_bytes); free(tok_len); free(is_spec); free(specials);
+        set_err(err, err_cap, "Out of memory building GGUF tokenizer.");
+        return -1;
+    }
+
+    int16_t u2b[324];
+    init_gpt2_u2b(u2b);
+    uint8_t scratch[65536];
+    char raw_tmp[65536];
+    GgCur pc = { gm->tok_pieces, gm->tok_pieces + gm->tok_pieces_bytes, gm->tok_pieces };
+
+    for (uint32_t i = 0; i < nv; i++) {
+        const char *s = NULL; size_t slen = 0;
+        if (gg_read_str_view(&pc, &s, &slen) != 0) goto bad_tok;
+        uint32_t ty = (gm->tok_types && i < gm->tok_types_n) ? gg_rd32(gm->tok_types + (size_t)i * 4) : 1u;
+        int spec = is_spm ? (ty == 3u || ty == 4u || ty == 5u) : (ty != 1u && ty != 4u);
+
+        if (slen == 12 && memcmp(s, "<|im_start|>", 12) == 0) *out_im_start = (int)i;
+        else if (slen == 19 && memcmp(s, "<|start_header_id|>", 19) == 0) *out_llama3_hdr = (int)i;
+        else if (slen == 6 && memcmp(s, "[INST]", 6) == 0) *out_inst = (int)i;
+        else if (slen == 7 && memcmp(s, "<think>", 7) == 0) *out_think = (int)i;
+        if (*out_eos_guess < 0 && ((slen == 10 && memcmp(s, "<|im_end|>", 10) == 0) ||
+            (slen == 10 && memcmp(s, "<|eot_id|>", 10) == 0) ||
+            (slen == 4 && memcmp(s, "</s>", 4) == 0) ||
+            (slen == 13 && memcmp(s, "<|endoftext|>", 13) == 0)))
+            *out_eos_guess = (int)i;
+
+        size_t copy_n = slen < sizeof(raw_tmp) - 1 ? slen : sizeof(raw_tmp) - 1;
+        memcpy(raw_tmp, s, copy_n);
+        raw_tmp[copy_n] = '\0';
+
+        size_t dlen = 0;
+        if (spec) {
+            is_spec[i] = 1;
+            specials[n_special++] = i;
+            dlen = copy_n;
+            memcpy(scratch, raw_tmp, dlen);
+        } else {
+            smap_put(&smap, raw_tmp, i);
+            dlen = is_spm ? decode_spm_token(raw_tmp, scratch, sizeof scratch)
+                          : decode_gpt2_token(raw_tmp, u2b, scratch, sizeof scratch);
+        }
+        if (dlen > 65535) dlen = 65535;
+        tok_bytes[i] = dlen > 0 ? (uint8_t *)malloc(dlen) : NULL;
+        if (dlen > 0 && !tok_bytes[i]) goto oom_tok;
+        if (dlen > 0) memcpy(tok_bytes[i], scratch, dlen);
+        tok_len[i] = (uint16_t)dlen;
+    }
+
+    /* Part 1: vocab */
+    if (bb_u32(out, nv) != 0) goto oom_tok;
+    for (uint32_t i = 0; i < nv; i++) {
+        if (bb_u16(out, tok_len[i]) != 0) goto oom_tok;
+        if (tok_len[i] > 0 && bb_append(out, tok_bytes[i], tok_len[i]) != 0) goto oom_tok;
+    }
+
+    /* Part 2: merges */
+    size_t merge_count_off = out->len;
+    if (bb_u32(out, 0) != 0) goto oom_tok;
+    uint32_t n_merges_written = 0;
+    if (gm->tok_merges && gm->tok_merges_n > 0) {
+        GgCur mc = { gm->tok_merges, gm->tok_merges + gm->tok_merges_bytes, gm->tok_merges };
+        for (uint64_t i = 0; i < gm->tok_merges_n; i++) {
+            const char *ms = NULL; size_t mlen = 0;
+            if (gg_read_str_view(&mc, &ms, &mlen) != 0) goto bad_tok;
+            const char *sp = (const char *)memchr(ms, ' ', mlen);
+            if (!sp || sp == ms || sp + 1 >= ms + mlen) continue;
+            size_t la = (size_t)(sp - ms);
+            size_t lb = (size_t)((ms + mlen) - (sp + 1));
+            uint32_t ida = 0, idb = 0;
+            if (smap_get(&smap, ms, la, &ida) && smap_get(&smap, sp + 1, lb, &idb)) {
+                if (bb_u32(out, ida) != 0 || bb_u32(out, idb) != 0) goto oom_tok;
+                n_merges_written++;
+            }
+        }
+    } else if (is_spm && gm->tok_scores && gm->tok_scores_n >= nv) {
+        /* Synthesize ranked SPM BPE merges from scores, matching model_meta.c */
+        StrIdMap dmap;
+        if (smap_init(&dmap, nv) != 0) goto oom_tok;
+        for (uint32_t i = 0; i < nv; i++) {
+            if (!is_spec[i] && tok_len[i] > 0 && tok_len[i] < sizeof(raw_tmp) - 1) {
+                memcpy(raw_tmp, tok_bytes[i], tok_len[i]);
+                raw_tmp[tok_len[i]] = '\0';
+                smap_put(&dmap, raw_tmp, i);
+            }
+        }
+        GgConvSpmOrd *ord = (GgConvSpmOrd *)malloc((size_t)nv * sizeof(GgConvSpmOrd));
+        if (!ord) { smap_free(&dmap); goto oom_tok; }
+        uint32_t nord = 0;
+        for (uint32_t i = 0; i < nv; i++) {
+            if (is_spec[i] || tok_len[i] < 2) continue;
+            if (tok_len[i] == 6 && memcmp(tok_bytes[i], "<0x", 3) == 0 && tok_bytes[i][5] == '>') continue;
+            float sc = gg_rdf32(gm->tok_scores + (size_t)i * 4);
+            ord[nord].score = isfinite(sc) ? sc : -1e30f;
+            ord[nord].id = i;
+            nord++;
+        }
+        qsort(ord, nord, sizeof(GgConvSpmOrd), gg_conv_spm_cmp);
+        for (uint32_t r = 0; r < nord; r++) {
+            uint32_t id = ord[r].id;
+            uint16_t tl = tok_len[id];
+            for (uint16_t k = 1; k < tl; k++) {
+                uint32_t ida = 0, idb = 0;
+                if (smap_get(&dmap, (const char *)tok_bytes[id], k, &ida) &&
+                    smap_get(&dmap, (const char *)tok_bytes[id] + k, tl - k, &idb)) {
+                    if (bb_u32(out, ida) != 0 || bb_u32(out, idb) != 0) { free(ord); smap_free(&dmap); goto oom_tok; }
+                    n_merges_written++;
+                }
+            }
+        }
+        free(ord);
+        smap_free(&dmap);
+    }
+    memcpy(out->data + merge_count_off, &n_merges_written, 4);
+
+    /* Part 3: specials */
+    if (bb_u32(out, n_special) != 0) goto oom_tok;
+    for (uint32_t i = 0; i < n_special; i++) {
+        if (bb_u32(out, specials[i]) != 0) goto oom_tok;
+    }
+
+    /* Part 4: flags */
+    uint32_t flags = 0;
+    if (is_spm) {
+        flags = 128u | (gm->add_space_prefix ? (1u << 8) : 0u);
+    } else if (!strcmp(gm->tok_pre, "qwen2")) {
+        flags = 0u;
+    } else if (!strcmp(gm->tok_pre, "llama-bpe") || !strcmp(gm->tok_pre, "llama3") || !strcmp(gm->tok_pre, "tekken")) {
+        flags = 64u | 1u;
+    } else if (!strcmp(gm->tok_pre, "smollm")) {
+        flags = 16u | 32u;
+    } else if (gm->tok_pre[0] == '\0' && (starts_with(gm->arch, "qwen"))) {
+        flags = 0u;
+    } else {
+        flags = 16u;
+    }
+    if (bb_u32(out, flags) != 0) goto oom_tok;
+
+    for (uint32_t i = 0; i < nv; i++) free(tok_bytes[i]);
+    free(tok_bytes); free(tok_len); free(is_spec); free(specials);
+    smap_free(&smap);
+    return 0;
+
+bad_tok:
+    set_err(err, err_cap, "Malformed GGUF tokenizer section.");
+    goto fail_tok;
+oom_tok:
+    set_err(err, err_cap, "Out of memory encoding GGUF tokenizer.");
+fail_tok:
+    for (uint32_t i = 0; i < nv; i++) free(tok_bytes[i]);
+    free(tok_bytes); free(tok_len); free(is_spec); free(specials);
+    smap_free(&smap);
+    free(out->data);
+    memset(out, 0, sizeof *out);
+    return -1;
+}
+
+static int gg_map_tensor_name(const char *gg_name, char *out, size_t cap, int *is_qk_out) {
+    if (is_qk_out) *is_qk_out = 0;
+    if (!strcmp(gg_name, "token_embd.weight"))  { snprintf(out, cap, "embed_tokens.weight"); return 1; }
+    if (!strcmp(gg_name, "output_norm.weight")) { snprintf(out, cap, "norm.weight"); return 1; }
+    if (!strcmp(gg_name, "output.weight"))      { snprintf(out, cap, "lm_head.weight"); return 1; }
+    if (!starts_with(gg_name, "blk.")) return 0;
+    const char *p = gg_name + 4;
+    if (!isdigit((unsigned char)*p)) return 0;
+    char *endp = NULL;
+    long l = strtol(p, &endp, 10);
+    if (!endp || *endp != '.' || l < 0 || l >= MAX_LAYERS) return 0;
+    const char *s = endp + 1;
+    const char *dst = NULL;
+    int is_qk = 0;
+    if (!strcmp(s, "attn_norm.weight"))           dst = "input_layernorm.weight";
+    else if (!strcmp(s, "ffn_norm.weight"))       dst = "post_attention_layernorm.weight";
+    else if (!strcmp(s, "attn_q.weight"))       { dst = "self_attn.q_proj.weight"; is_qk = 1; }
+    else if (!strcmp(s, "attn_k.weight"))       { dst = "self_attn.k_proj.weight"; is_qk = 1; }
+    else if (!strcmp(s, "attn_v.weight"))         dst = "self_attn.v_proj.weight";
+    else if (!strcmp(s, "attn_output.weight"))    dst = "self_attn.o_proj.weight";
+    else if (!strcmp(s, "attn_q.bias"))         { dst = "self_attn.q_proj.bias"; is_qk = 1; }
+    else if (!strcmp(s, "attn_k.bias"))         { dst = "self_attn.k_proj.bias"; is_qk = 1; }
+    else if (!strcmp(s, "attn_v.bias"))           dst = "self_attn.v_proj.bias";
+    else if (!strcmp(s, "attn_output.bias"))      dst = "self_attn.o_proj.bias";
+    else if (!strcmp(s, "attn_q_norm.weight"))    dst = "self_attn.q_norm.weight";
+    else if (!strcmp(s, "attn_k_norm.weight"))    dst = "self_attn.k_norm.weight";
+    else if (!strcmp(s, "ffn_gate.weight"))       dst = "mlp.gate_proj.weight";
+    else if (!strcmp(s, "ffn_up.weight"))         dst = "mlp.up_proj.weight";
+    else if (!strcmp(s, "ffn_down.weight"))       dst = "mlp.down_proj.weight";
+    else if (!strcmp(s, "ffn_gate.bias"))         dst = "mlp.gate_proj.bias";
+    else if (!strcmp(s, "ffn_up.bias"))           dst = "mlp.up_proj.bias";
+    else if (!strcmp(s, "ffn_down.bias"))         dst = "mlp.down_proj.bias";
+    else if (!strcmp(s, "ffn_gate_inp.weight"))        dst = "mlp.gate.weight";
+    else if (!strcmp(s, "ffn_gate_inp_shexp.weight"))  dst = "mlp.shared_expert_gate.weight";
+    else if (!strcmp(s, "ffn_gate_shexp.weight"))      dst = "mlp.shared_expert.gate_proj.weight";
+    else if (!strcmp(s, "ffn_up_shexp.weight"))        dst = "mlp.shared_expert.up_proj.weight";
+    else if (!strcmp(s, "ffn_down_shexp.weight"))      dst = "mlp.shared_expert.down_proj.weight";
+    else return 0;
+    if (is_qk_out) *is_qk_out = is_qk;
+    snprintf(out, cap, "layers.%ld.%s", l, dst);
+    return 1;
+}
+
+/* Parse GGUF packed or split MoE expert name:
+   - "blk.L.ffn_{gate,up,down}_exps.weight" -> packed=1, kind=0|1|2
+   - "blk.L.ffn_{gate,up,down}.E.weight"    -> packed=0, kind=0|1|2, exp=E */
+static int gg_parse_expert_name(const char *gg_name, int *layer_out, int *exp_out, int *packed_out) {
+    if (!starts_with(gg_name, "blk.")) return -1;
+    const char *p = gg_name + 4;
+    if (!isdigit((unsigned char)*p)) return -1;
+    char *endp = NULL;
+    long l = strtol(p, &endp, 10);
+    if (!endp || *endp != '.' || l < 0 || l >= MAX_LAYERS) return -1;
+    const char *s = endp + 1;
+    *layer_out = (int)l;
+    if (!strcmp(s, "ffn_gate_exps.weight")) { *packed_out = 1; *exp_out = -1; return 0; }
+    if (!strcmp(s, "ffn_up_exps.weight"))   { *packed_out = 1; *exp_out = -1; return 1; }
+    if (!strcmp(s, "ffn_down_exps.weight")) { *packed_out = 1; *exp_out = -1; return 2; }
+    int kind = -1;
+    const char *ep = NULL;
+    if (starts_with(s, "ffn_gate."))      { kind = 0; ep = s + 9; }
+    else if (starts_with(s, "ffn_up."))   { kind = 1; ep = s + 7; }
+    else if (starts_with(s, "ffn_down.")) { kind = 2; ep = s + 9; }
+    else return -1;
+    if (!isdigit((unsigned char)*ep)) return -1;
+    long e = strtol(ep, &endp, 10);
+    if (!endp || strcmp(endp, ".weight") != 0 || e < 0 || e > 65535) return -1;
+    *packed_out = 0;
+    *exp_out = (int)e;
+    return kind;
+}
+
+int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
+    if (!opt || !opt->src_dir || !opt->src_dir[0] || !opt->out_path || !opt->out_path[0]) {
+        set_err(err, err_cap, "ConvertOptions requires non-empty input .gguf path and out_path.");
+        return -1;
+    }
+    if (!valid_quant_opt(opt->expert_type) || !valid_quant_opt(opt->dense_type)) {
+        set_err(err, err_cap, "Unsupported quantization type (supported: WT_Q4, WT_KF4, WT_Q8, WT_F32).");
+        return -1;
+    }
+
+    double t0 = now_sec();
+    MappedFile mf;
+    memset(&mf, 0, sizeof mf);
+    if (map_file(opt->src_dir, &mf) != 0 || !mf.base || mf.size < 24) {
+        set_err(err, err_cap, "Cannot open or map GGUF file '%s'.", opt->src_dir);
+        return -1;
+    }
+
+    GgConvMeta gm;
+    memset(&gm, 0, sizeof gm);
+    gm.alignment = 32;
+    gm.bos_id = -1;
+    gm.eos_id = -1;
+    gm.add_bos = -1;
+    gm.add_space_prefix = 1;
+
+    GgConvTensor *tensors = NULL;
+    uint64_t n_tensors = 0;
+    ModelCfg mc;
+    memset(&mc, 0, sizeof mc);
+    ByteBuf tok_blob;
+    memset(&tok_blob, 0, sizeof tok_blob);
+    VklmWriter w;
+    memset(&w, 0, sizeof w);
+    int writer_open_ok = 0;
+    int rc = -1;
+
+    GgCur cur = { mf.base, mf.base + mf.size, mf.base };
+    if (memcmp(cur.p, "GGUF", 4) != 0) {
+        set_err(err, err_cap, "'%s' is not a valid GGUF file.", opt->src_dir);
+        goto cleanup;
+    }
+    cur.p += 4;
+    uint32_t ver = 0;
+    uint64_t n_kv = 0;
+    if (gg_read_u32(&cur, &ver) != 0 || (ver != 2 && ver != 3) ||
+        gg_read_u64(&cur, &n_tensors) != 0 || gg_read_u64(&cur, &n_kv) != 0 ||
+        n_tensors == 0 || n_tensors > 200000u || n_kv > 100000u) {
+        set_err(err, err_cap, "Unsupported or malformed GGUF header (version %u).", ver);
+        goto cleanup;
+    }
+
+    /* Pass 1: parse KV metadata */
+    for (uint64_t i = 0; i < n_kv; i++) {
+        const char *k = NULL; size_t kl = 0; uint32_t vt = 0;
+        if (gg_read_str_view(&cur, &k, &kl) != 0 || gg_read_u32(&cur, &vt) != 0) {
+            set_err(err, err_cap, "Truncated GGUF KV metadata.");
+            goto cleanup;
+        }
+        int handled = 1;
+        if (gg_key_eq(k, kl, "general.architecture") && vt == GG_V_STR) {
+            const char *s; size_t n;
+            if (gg_read_str_view(&cur, &s, &n) != 0) goto kv_err;
+            size_t cn = n < sizeof(gm.arch) - 1 ? n : sizeof(gm.arch) - 1;
+            memcpy(gm.arch, s, cn); gm.arch[cn] = '\0';
+        } else if (gg_key_eq(k, kl, "general.alignment")) {
+            int64_t v = 32; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err;
+            if (v > 0 && (v & (v - 1)) == 0 && v <= 4096) gm.alignment = (uint64_t)v;
+        } else if (gg_key_eq(k, kl, "tokenizer.ggml.model") && vt == GG_V_STR) {
+            const char *s; size_t n; if (gg_read_str_view(&cur, &s, &n) != 0) goto kv_err;
+            size_t cn = n < sizeof(gm.tok_model) - 1 ? n : sizeof(gm.tok_model) - 1;
+            memcpy(gm.tok_model, s, cn); gm.tok_model[cn] = '\0';
+        } else if (gg_key_eq(k, kl, "tokenizer.ggml.pre") && vt == GG_V_STR) {
+            const char *s; size_t n; if (gg_read_str_view(&cur, &s, &n) != 0) goto kv_err;
+            size_t cn = n < sizeof(gm.tok_pre) - 1 ? n : sizeof(gm.tok_pre) - 1;
+            memcpy(gm.tok_pre, s, cn); gm.tok_pre[cn] = '\0';
+        } else if (gg_key_eq(k, kl, "tokenizer.chat_template") && vt == GG_V_STR) {
+            const char *s; size_t n; if (gg_read_str_view(&cur, &s, &n) != 0) goto kv_err;
+            free(gm.chat_tmpl);
+            gm.chat_tmpl = (char *)malloc(n + 1);
+            if (!gm.chat_tmpl) { set_err(err, err_cap, "Out of memory reading chat_template."); goto cleanup; }
+            memcpy(gm.chat_tmpl, s, n); gm.chat_tmpl[n] = '\0';
+        } else if (gg_key_eq(k, kl, "tokenizer.ggml.bos_token_id")) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err;
+            gm.bos_id = (int)v;
+        } else if (gg_key_eq(k, kl, "tokenizer.ggml.eos_token_id")) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err;
+            gm.eos_id = (int)v;
+        } else if (gg_key_eq(k, kl, "tokenizer.ggml.add_bos_token")) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err;
+            gm.add_bos = v ? 1 : 0;
+        } else if (gg_key_eq(k, kl, "tokenizer.ggml.add_space_prefix")) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err;
+            gm.add_space_prefix = v ? 1 : 0;
+        } else if (gg_key_eq(k, kl, "tokenizer.ggml.tokens") && vt == GG_V_ARR) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            if (gg_read_u32(&cur, &et) != 0 || gg_read_u64(&cur, &cnt) != 0 || et != GG_V_STR) goto kv_err;
+            gm.tok_pieces = cur.p; gm.tok_n = cnt;
+            for (uint64_t j = 0; j < cnt; j++) { const char *s; size_t n; if (gg_read_str_view(&cur, &s, &n) != 0) goto kv_err; }
+            gm.tok_pieces_bytes = (size_t)(cur.p - gm.tok_pieces);
+        } else if (gg_key_eq(k, kl, "tokenizer.ggml.token_type") && vt == GG_V_ARR) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            if (gg_read_u32(&cur, &et) != 0 || gg_read_u64(&cur, &cnt) != 0 || (et != GG_V_I32 && et != GG_V_U32)) goto kv_err;
+            if (cnt > (uint64_t)(cur.end - cur.p) / 4u) goto kv_err;
+            gm.tok_types = cur.p; gm.tok_types_n = cnt; cur.p += (size_t)(cnt * 4u);
+        } else if (gg_key_eq(k, kl, "tokenizer.ggml.merges") && vt == GG_V_ARR) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            if (gg_read_u32(&cur, &et) != 0 || gg_read_u64(&cur, &cnt) != 0 || et != GG_V_STR) goto kv_err;
+            gm.tok_merges = cur.p; gm.tok_merges_n = cnt;
+            for (uint64_t j = 0; j < cnt; j++) { const char *s; size_t n; if (gg_read_str_view(&cur, &s, &n) != 0) goto kv_err; }
+            gm.tok_merges_bytes = (size_t)(cur.p - gm.tok_merges);
+        } else if (gg_key_eq(k, kl, "tokenizer.ggml.scores") && vt == GG_V_ARR) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            if (gg_read_u32(&cur, &et) != 0 || gg_read_u64(&cur, &cnt) != 0 || et != GG_V_F32) goto kv_err;
+            if (cnt > (uint64_t)(cur.end - cur.p) / 4u) goto kv_err;
+            gm.tok_scores = cur.p; gm.tok_scores_n = cnt; cur.p += (size_t)(cnt * 4u);
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "block_count")) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.layers = (int)v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "embedding_length")) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.hidden = (int)v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "feed_forward_length")) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.inter = (int)v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "attention.head_count")) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.heads = (int)v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "attention.head_count_kv")) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.kv_heads = (int)v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "attention.key_length")) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.head_dim = (int)v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "attention.layer_norm_rms_epsilon")) {
+            double v; if (gg_val_to_dbl(&cur, vt, &v) != 0) goto kv_err; gm.rms_eps = v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "rope.freq_base")) {
+            double v; if (gg_val_to_dbl(&cur, vt, &v) != 0) goto kv_err; gm.rope_theta = v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "rope.dimension_count")) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.rot_dim = (int)v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "rope.scaling.type") && vt == GG_V_STR) {
+            const char *s; size_t n; if (gg_read_str_view(&cur, &s, &n) != 0) goto kv_err;
+            size_t cn = n < sizeof(gm.rope_scaling_type) - 1 ? n : sizeof(gm.rope_scaling_type) - 1;
+            memcpy(gm.rope_scaling_type, s, cn); gm.rope_scaling_type[cn] = '\0';
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "rope.scaling.factor")) {
+            double v; if (gg_val_to_dbl(&cur, vt, &v) != 0) goto kv_err; gm.rope_factor = v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "rope.scaling.original_context_length")) {
+            double v; if (gg_val_to_dbl(&cur, vt, &v) != 0) goto kv_err; gm.rope_orig_ctx = v;
+        } else if (gm.arch[0] && (gg_key_suf(k, kl, gm.arch, "attention.sliding_window") ||
+                                  gg_key_suf(k, kl, gm.arch, "sliding_window"))) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.sliding_window = (int)v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "expert_count")) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.experts = (int)v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "expert_used_count")) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.topk = (int)v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "expert_feed_forward_length")) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.moe_inter = (int)v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "expert_shared_count")) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.shared_experts = (int)v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "expert_shared_feed_forward_length")) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.shared_inter = (int)v;
+        } else {
+            handled = 0;
+        }
+        if (!handled && gg_skip_val(&cur, vt, 0) != 0) goto kv_err;
+    }
+
+    int arch_ok = !strcmp(gm.arch, "llama") || !strcmp(gm.arch, "mistral") ||
+                  !strcmp(gm.arch, "qwen2") || !strcmp(gm.arch, "qwen3") || !strcmp(gm.arch, "qwen3moe");
+    if (!arch_ok) {
+        set_err(err, err_cap,
+                "Unsupported GGUF architecture '%s' (supported: llama, mistral, qwen2, qwen3, qwen3moe).",
+                gm.arch[0] ? gm.arch : "unknown");
+        goto cleanup;
+    }
+    int is_neox = starts_with(gm.arch, "qwen");
+
+    /* Parse tensor directory */
+    tensors = (GgConvTensor *)calloc((size_t)n_tensors, sizeof(GgConvTensor));
+    if (!tensors) { set_err(err, err_cap, "Out of memory allocating GGUF tensor directory."); goto cleanup; }
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        const char *tn = NULL; size_t tl = 0; uint32_t nd = 0;
+        if (gg_read_str_view(&cur, &tn, &tl) != 0 || gg_read_u32(&cur, &nd) != 0 || nd < 1 || nd > 4) {
+            set_err(err, err_cap, "Malformed GGUF tensor entry %llu.", (unsigned long long)i);
+            goto cleanup;
+        }
+        GgConvTensor *gt = &tensors[i];
+        size_t cn = tl < sizeof(gt->name) - 1 ? tl : sizeof(gt->name) - 1;
+        memcpy(gt->name, tn, cn); gt->name[cn] = '\0';
+        gt->ndim = (int)nd;
+        for (uint32_t d = 0; d < nd; d++) {
+            if (gg_read_u64(&cur, &gt->ne[d]) != 0 || gt->ne[d] == 0) {
+                set_err(err, err_cap, "Malformed dimensions in GGUF tensor '%s'.", gt->name);
+                goto cleanup;
+            }
+        }
+        if (gg_read_u32(&cur, &gt->gtype) != 0 || gg_read_u64(&cur, &gt->rel_off) != 0) {
+            set_err(err, err_cap, "Truncated GGUF tensor metadata for '%s'.", gt->name);
+            goto cleanup;
+        }
+    }
+    uint64_t data_off = align_up((uint64_t)(cur.p - mf.base), gm.alignment);
+    if (data_off > mf.size) { set_err(err, err_cap, "GGUF tensor payload offset exceeds file size."); goto cleanup; }
+
+    /* Validate extents & quant types up front (fail fast before writing GBs!) */
+    const GgConvTensor *rope_freqs_t = NULL;
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        GgConvTensor *gt = &tensors[i];
+        if (!strcmp(gt->name, "rope_freqs.weight")) rope_freqs_t = gt;
+        char mapped_tmp[160]; int qk_tmp = 0;
+        int el = -1, ee = -1, ep = 0;
+        int is_used = gg_map_tensor_name(gt->name, mapped_tmp, sizeof mapped_tmp, &qk_tmp) ||
+                      gg_parse_expert_name(gt->name, &el, &ee, &ep) >= 0 ||
+                      !strcmp(gt->name, "rope_freqs.weight");
+        if (!is_used) continue;
+        size_t rb = gg_row_bytes(gt->gtype, (int)gt->ne[0]);
+        if (!rb) {
+            set_err(err, err_cap,
+                    "Unsupported GGUF quantization type %u on tensor '%s'. "
+                    "Use Q4_K_M, Q5_K_M, Q6_K, Q8_0, Q4_0, IQ4_NL, IQ4_XS, Q3_K_M, Q2_K, BF16, F16, or F32.",
+                    gt->gtype, gt->name);
+            goto cleanup;
+        }
+        uint64_t nrows = 1;
+        for (int d = 1; d < gt->ndim; d++) nrows *= gt->ne[d];
+        uint64_t nb = nrows * (uint64_t)rb;
+        if (gt->rel_off > mf.size - data_off || nb > mf.size - data_off - gt->rel_off) {
+            set_err(err, err_cap, "GGUF tensor '%s' exceeds file size.", gt->name);
+            goto cleanup;
+        }
+        gt->data = mf.base + data_off + gt->rel_off;
+        gt->nbytes = nb;
+    }
+
+    /* Infer missing dimensions from tensors if needed */
+    uint64_t embd_vocab = gm.tok_n;
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        if ((!strcmp(tensors[i].name, "token_embd.weight") || !strcmp(tensors[i].name, "output.weight")) &&
+            tensors[i].ndim >= 2 && tensors[i].ne[1] > embd_vocab)
+            embd_vocab = tensors[i].ne[1];
+    }
+    if (gm.kv_heads <= 0) gm.kv_heads = gm.heads;
+    if (gm.head_dim <= 0 && gm.heads > 0) gm.head_dim = gm.hidden / gm.heads;
+    if (gm.rot_dim <= 0) gm.rot_dim = gm.head_dim;
+    if (gm.rms_eps <= 0.0) gm.rms_eps = 1e-6;
+    if (gm.rope_theta <= 0.0) gm.rope_theta = is_neox ? 1000000.0 : 10000.0;
+    if (gm.experts > 0 && gm.moe_inter <= 0) {
+        for (uint64_t i = 0; i < n_tensors; i++) {
+            int el = -1, ee = -1, ep = 0;
+            if (gg_parse_expert_name(tensors[i].name, &el, &ee, &ep) == 0) {
+                gm.moe_inter = (int)tensors[i].ne[1];
+                break;
+            }
+        }
+    }
+    if (gm.experts > 0 && gm.shared_inter <= 0 && gm.shared_experts > 0)
+        gm.shared_inter = gm.shared_experts * gm.moe_inter;
+    if (gm.layers <= 0 || gm.layers > MAX_LAYERS || gm.hidden <= 0 || gm.heads <= 0 || gm.head_dim <= 0) {
+        set_err(err, err_cap, "GGUF metadata is missing required dimensions (layers=%d, hidden=%d, heads=%d).",
+                gm.layers, gm.hidden, gm.heads);
+        goto cleanup;
+    }
+
+    /* Build tokenizer blob */
+    int tok_im_start = -1, tok_llama3 = -1, tok_inst = -1, tok_think = -1, tok_eos_guess = -1;
+    if (gg_build_tokenizer_blob(&gm, &tok_blob, &tok_im_start, &tok_llama3, &tok_inst,
+                                &tok_think, &tok_eos_guess, err, err_cap) != 0)
+        goto cleanup;
+
+    /* Populate ModelCfg */
+    mc.is_llama = 1;
+    mc.rms_eps = (float)gm.rms_eps;
+    mc.rope_theta = (float)gm.rope_theta;
+    mc.ple_layer = -1;
+    int32_t *c = mc.cfg;
+    c[C_HIDDEN]       = gm.hidden;
+    c[C_LAYERS]       = gm.layers;
+    c[C_VOCAB]        = (int)embd_vocab;
+    c[C_HEADS]        = gm.heads;
+    c[C_KV_HEADS]     = gm.kv_heads;
+    c[C_HEAD_DIM]     = gm.head_dim;
+    c[C_ROT_DIM]      = gm.rot_dim;
+    c[C_EXPERTS]      = gm.experts;
+    c[C_TOPK]         = gm.experts > 0 ? gm.topk : 0;
+    c[C_MOE_INTER]    = gm.experts > 0 ? gm.moe_inter : 0;
+    c[C_SHARED_INTER] = gm.experts > 0 ? gm.shared_inter : 0;
+    c[C_HC]           = 1;
+    c[C_PLE_LAYER]    = -1;
+    c[C_NGRAM]        = 3;
+    c[C_HEADS_PER_NGRAM] = 8;
+    c[C_PLE_CONV_K]   = 4;
+    c[C_EOS]          = gm.eos_id >= 0 ? gm.eos_id : (tok_eos_guess >= 0 ? tok_eos_guess : 0);
+    c[C_NORM_TOPK]    = 1;
+    c[C_INTER]        = gm.experts > 0 ? 0 : gm.inter;
+    c[C_FAMILY]       = FAMILY_LLAMA;
+    c[C_BOS]          = gm.bos_id;
+    c[C_WINDOW]       = gm.sliding_window;
+    for (int l = 0; l < gm.layers; l++) mc.layer_types[l] = gm.sliding_window > 0 ? 2 : 1;
+
+    /* Chat template flags */
+    {
+        const char *tmpl = gm.chat_tmpl ? gm.chat_tmpl : "";
+        int flags = 0;
+        int kind = detect_chat_kind(tmpl);
+        if (kind) {
+            flags |= 3 | (kind << CHAT_KIND_SHIFT);
+        } else if (strstr(tmpl, "<|start_header_id|>")) {
+            flags |= 1;
+        } else if (strstr(tmpl, "<|im_start|>")) {
+            flags |= 0;
+        } else if (tok_im_start >= 0) {
+            flags |= 0;
+        } else if (tok_llama3 >= 0) {
+            flags |= 1 | CHAT_BOS;
+        } else if (tok_inst >= 0) {
+            flags |= 3 | (CHAT_KIND_MISTRAL3 << CHAT_KIND_SHIFT) | CHAT_BOS;
+        } else {
+            flags |= 2;
+        }
+        if (strstr(tmpl, "bos_token") || gm.add_bos == 1) flags |= CHAT_BOS;
+        if (gm.add_bos == 1) flags |= CHAT_RAW_BOS;
+        if (strstr(tmpl, "enable_thinking") || (tok_think >= 0 && strstr(tmpl, "<think>"))) flags |= CHAT_THINK;
+        if (strstr(tmpl, "Cutting Knowledge Date")) flags |= CHAT_PREAMBLE;
+        if (strstr(tmpl, "strftime_now")) flags |= CHAT_DATE_NOW;
+        if (strstr(tmpl, "<function name=\"") && strstr(tmpl, "<tool_response>")) flags |= CHAT_TOOLS_XML;
+        if (strstr(tmpl, "Given the following functions") && strstr(tmpl, "tojson(indent=4)")) flags |= CHAT_TOOLS_JSON;
+        if (strstr(tmpl, "<tool_call>") && strstr(tmpl, "<function=")) flags |= CHAT_TOOLS_QWEN;
+        c[C_CHAT] = flags;
+        if ((flags & CHAT_STYLE_MASK) == 0 && tmpl[0]) mc.default_system = extract_default_system(tmpl);
+    }
+
+    /* Build RoPE inv_freq table */
+    {
+        int half = gm.rot_dim / 2;
+        mc.rope_inv_len = half + 1;
+        mc.rope_inv_freq = (float *)malloc((size_t)mc.rope_inv_len * sizeof(float));
+        if (!mc.rope_inv_freq) { set_err(err, err_cap, "Out of memory allocating RoPE table."); goto cleanup; }
+        double lin_factor = (!strcmp(gm.rope_scaling_type, "linear") && gm.rope_factor > 0.0) ? gm.rope_factor : 1.0;
+        for (int i = 0; i < half; i++) {
+            double inv = 1.0 / pow(gm.rope_theta, (double)(2 * i) / (double)gm.rot_dim);
+            mc.rope_inv_freq[i] = (float)(inv / lin_factor);
+        }
+        mc.rope_inv_freq[half] = 1.0f;
+        if (rope_freqs_t && rope_freqs_t->data && (int)rope_freqs_t->ne[0] >= half) {
+            float *rf = (float *)malloc((size_t)rope_freqs_t->ne[0] * sizeof(float));
+            if (rf) {
+                gg_decode_row_to_f32(rope_freqs_t->data, rope_freqs_t->gtype, (int)rope_freqs_t->ne[0], rf, 0);
+                for (int i = 0; i < half; i++) if (rf[i] > 0.0f && isfinite(rf[i])) mc.rope_inv_freq[i] /= rf[i];
+                free(rf);
+            }
+        }
+    }
+
+    /* Initialize thread pool */
+    int nthreads = opt->threads > 0 ? opt->threads : cpu_count();
+    if (nthreads < 1) nthreads = 1;
+    if (nthreads > 64) nthreads = 64;
+    if (pool_size() <= 0) pool_init(nthreads);
+    int max_threads = pool_size() > 0 ? pool_size() : 1;
+
+    if (writer_open(&w, opt->out_path, 0, err, err_cap) != 0) goto cleanup;
+    writer_open_ok = 1;
+
+    if (!opt->quiet) {
+        fprintf(stderr, "convert(gguf): %s (%s, %d layers%s) -> %s (%d threads%s)\n",
+                opt->src_dir, gm.arch, gm.layers, gm.experts ? ", MoE" : "",
+                opt->out_path, max_threads, opt->repack ? ", native WT_RP" : "");
+    }
+
+    int has_embed = 0, has_lm_head = 0;
+    uint64_t total_src = 0, done_src = 0;
+    double last_prog = 0.0;
+    for (uint64_t i = 0; i < n_tensors; i++)
+        if (tensors[i].data && strcmp(tensors[i].name, "rope_freqs.weight") != 0) total_src += tensors[i].nbytes;
+    rc = conv_report_progress(opt, t0, &last_prog, 0, total_src, w.end, "Starting GGUF conversion...", 1, err, err_cap);
+
+    /* Pass A: MoE experts (packed 3D *_exps.weight or split per-expert) */
+    if (gm.experts > 0) {
+        for (int l = 0; l < gm.layers && rc == 0; l++) {
+            GgConvTensor *p_gate = NULL, *p_up = NULL, *p_down = NULL;
+            GgConvTensor **s_gate = NULL, **s_up = NULL, **s_down = NULL;
+            int found_split = 0;
+            for (uint64_t i = 0; i < n_tensors; i++) {
+                if (tensors[i].consumed) continue;
+                int el = -1, ee = -1, ep = 0;
+                int kind = gg_parse_expert_name(tensors[i].name, &el, &ee, &ep);
+                if (kind < 0 || el != l) continue;
+                if (ep) {
+                    if (kind == 0) p_gate = &tensors[i];
+                    else if (kind == 1) p_up = &tensors[i];
+                    else p_down = &tensors[i];
+                    tensors[i].consumed = 1;
+                } else if (ee >= 0 && ee < gm.experts) {
+                    if (!s_gate) {
+                        s_gate = (GgConvTensor **)calloc((size_t)gm.experts, sizeof(GgConvTensor *));
+                        s_up   = (GgConvTensor **)calloc((size_t)gm.experts, sizeof(GgConvTensor *));
+                        s_down = (GgConvTensor **)calloc((size_t)gm.experts, sizeof(GgConvTensor *));
+                        if (!s_gate || !s_up || !s_down) {
+                            free(s_gate); free(s_up); free(s_down);
+                            set_err(err, err_cap, "Out of memory collecting GGUF split experts.");
+                            rc = -1; break;
+                        }
+                    }
+                    if (kind == 0) s_gate[ee] = &tensors[i];
+                    else if (kind == 1) s_up[ee] = &tensors[i];
+                    else s_down[ee] = &tensors[i];
+                    tensors[i].consumed = 1;
+                    found_split = 1;
+                }
+            }
+            if (rc != 0) break;
+            if (!p_gate && !found_split) continue; /* e.g., dense layer in hybrid MoE */
+
+            char gu_name[128], dn_name[128];
+            snprintf(gu_name, sizeof gu_name, "layers.%d.mlp.experts.gate_up_proj", l);
+            snprintf(dn_name, sizeof dn_name, "layers.%d.mlp.experts.down_proj", l);
+
+            if (p_gate && p_up && p_down) {
+                if (p_gate->ndim != 3 || p_up->ndim != 3 || p_down->ndim != 3 ||
+                    (int)p_gate->ne[2] != gm.experts || (int)p_up->ne[2] != gm.experts || (int)p_down->ne[2] != gm.experts) {
+                    set_err(err, err_cap, "Unexpected 3D MoE tensor shapes at layer %d.", l);
+                    rc = -1;
+                } else {
+                    uint64_t d = p_gate->ne[0], mi = p_gate->ne[1], E = (uint64_t)gm.experts;
+                    size_t gate_rb = gg_row_bytes(p_gate->gtype, (int)d);
+                    size_t up_rb   = gg_row_bytes(p_up->gtype, (int)d);
+                    uint64_t gu_shape[4] = { E, 2 * mi, d, 0 };
+                    int gu_qt = select_qtype(gu_name, 3, gu_shape, ST_BF16, opt->dense_type, opt->expert_type);
+                    int gu_rp = (mi >= 4 && (mi % 4) == 0) && is_repack_eligible(gu_name, gu_qt, 3, gu_shape, opt->repack);
+                    uint64_t start_off = 0;
+                    if (writer_begin_tensor(&w, &start_off, err, err_cap) != 0) rc = -1;
+                    uint64_t gu_eb = (p_gate->nbytes + p_up->nbytes) / E;
+                    for (uint64_t e = 0; e < E && rc == 0; e++) {
+                        const uint8_t *ge = p_gate->data + e * mi * gate_rb;
+                        const uint8_t *ue = p_up->data   + e * mi * up_rb;
+                        if (gg_stream_quantize_rows(&w, ge, p_gate->gtype, (int64_t)mi, (int)d,
+                                                    gu_qt, gu_rp, 0, 0, 0, max_threads, err, err_cap) != 0 ||
+                            gg_stream_quantize_rows(&w, ue, p_up->gtype, (int64_t)mi, (int)d,
+                                                    gu_qt, gu_rp, 0, 0, 0, max_threads, err, err_cap) != 0)
+                            rc = -1;
+                        else {
+                            done_src += gu_eb;
+                            if (((e & 7) == 7 || e + 1 == E) && opt->progress_cb) {
+                                char msg[128];
+                                snprintf(msg, sizeof msg, "Quantizing MoE layer %d / %d", l + 1, gm.layers);
+                                if (conv_report_progress(opt, t0, &last_prog, done_src, total_src, w.end, msg, 0, err, err_cap) != 0) rc = -1;
+                            }
+                        }
+                    }
+                    if (rc == 0) {
+                        uint32_t stored_qt = (uint32_t)(gu_rp ? weight_to_rp(gu_qt) : gu_qt);
+                        if (writer_add_dir(&w, gu_name, stored_qt, 3, gu_shape, start_off, w.end - start_off) != 0) {
+                            set_err(err, err_cap, "Out of memory recording '%s'.", gu_name);
+                            rc = -1;
+                        }
+                    }
+                    if (rc == 0) {
+                        uint64_t dn_cols = p_down->ne[0], dn_rows = p_down->ne[1];
+                        size_t dn_rb = gg_row_bytes(p_down->gtype, (int)dn_cols);
+                        uint64_t dn_shape[4] = { E, dn_rows, dn_cols, 0 };
+                        int dn_qt = select_qtype(dn_name, 3, dn_shape, ST_BF16, opt->dense_type, opt->expert_type);
+                        int dn_rp = is_repack_eligible(dn_name, dn_qt, 3, dn_shape, opt->repack);
+                        if (writer_begin_tensor(&w, &start_off, err, err_cap) != 0) rc = -1;
+                        uint64_t dn_eb = p_down->nbytes / E;
+                        for (uint64_t e = 0; e < E && rc == 0; e++) {
+                            const uint8_t *de = p_down->data + e * dn_rows * dn_rb;
+                            if (gg_stream_quantize_rows(&w, de, p_down->gtype, (int64_t)dn_rows, (int)dn_cols,
+                                                        dn_qt, dn_rp, 0, 0, 0, max_threads, err, err_cap) != 0)
+                                rc = -1;
+                            else {
+                                done_src += dn_eb;
+                                if (((e & 7) == 7 || e + 1 == E) && opt->progress_cb) {
+                                    char msg[128];
+                                    snprintf(msg, sizeof msg, "Quantizing MoE layer %d / %d", l + 1, gm.layers);
+                                    if (conv_report_progress(opt, t0, &last_prog, done_src, total_src, w.end, msg, 0, err, err_cap) != 0) rc = -1;
+                                }
+                            }
+                        }
+                        if (rc == 0) {
+                            uint32_t stored_qt = (uint32_t)(dn_rp ? weight_to_rp(dn_qt) : dn_qt);
+                            if (writer_add_dir(&w, dn_name, stored_qt, 3, dn_shape, start_off, w.end - start_off) != 0) {
+                                set_err(err, err_cap, "Out of memory recording '%s'.", dn_name);
+                                rc = -1;
+                            }
+                        }
+                    }
+                }
+            } else if (found_split) {
+                int complete = 1;
+                for (int e = 0; e < gm.experts; e++)
+                    if (!s_gate[e] || !s_up[e] || !s_down[e]) { complete = 0; break; }
+                if (!complete) {
+                    set_err(err, err_cap, "Incomplete split GGUF experts at layer %d.", l);
+                    rc = -1;
+                } else {
+                    uint64_t d = s_gate[0]->ne[0], mi = s_gate[0]->ne[1], E = (uint64_t)gm.experts;
+                    uint64_t gu_shape[4] = { E, 2 * mi, d, 0 };
+                    int gu_qt = select_qtype(gu_name, 3, gu_shape, ST_BF16, opt->dense_type, opt->expert_type);
+                    int gu_rp = (mi >= 4 && (mi % 4) == 0) && is_repack_eligible(gu_name, gu_qt, 3, gu_shape, opt->repack);
+                    uint64_t start_off = 0;
+                    if (writer_begin_tensor(&w, &start_off, err, err_cap) != 0) rc = -1;
+                    for (int e = 0; e < gm.experts && rc == 0; e++) {
+                        if (gg_stream_quantize_rows(&w, s_gate[e]->data, s_gate[e]->gtype, (int64_t)mi, (int)d,
+                                                    gu_qt, gu_rp, 0, 0, 0, max_threads, err, err_cap) != 0 ||
+                            gg_stream_quantize_rows(&w, s_up[e]->data, s_up[e]->gtype, (int64_t)mi, (int)d,
+                                                    gu_qt, gu_rp, 0, 0, 0, max_threads, err, err_cap) != 0)
+                            rc = -1;
+                        else {
+                            done_src += s_gate[e]->nbytes + s_up[e]->nbytes;
+                            if (((e & 7) == 7 || e + 1 == gm.experts) && opt->progress_cb) {
+                                char msg[128];
+                                snprintf(msg, sizeof msg, "Quantizing MoE layer %d / %d", l + 1, gm.layers);
+                                if (conv_report_progress(opt, t0, &last_prog, done_src, total_src, w.end, msg, 0, err, err_cap) != 0) rc = -1;
+                            }
+                        }
+                    }
+                    if (rc == 0) {
+                        uint32_t stored_qt = (uint32_t)(gu_rp ? weight_to_rp(gu_qt) : gu_qt);
+                        if (writer_add_dir(&w, gu_name, stored_qt, 3, gu_shape, start_off, w.end - start_off) != 0) rc = -1;
+                    }
+                    if (rc == 0) {
+                        uint64_t dn_cols = s_down[0]->ne[0], dn_rows = s_down[0]->ne[1];
+                        uint64_t dn_shape[4] = { E, dn_rows, dn_cols, 0 };
+                        int dn_qt = select_qtype(dn_name, 3, dn_shape, ST_BF16, opt->dense_type, opt->expert_type);
+                        int dn_rp = is_repack_eligible(dn_name, dn_qt, 3, dn_shape, opt->repack);
+                        if (writer_begin_tensor(&w, &start_off, err, err_cap) != 0) rc = -1;
+                        for (int e = 0; e < gm.experts && rc == 0; e++) {
+                            if (gg_stream_quantize_rows(&w, s_down[e]->data, s_down[e]->gtype, (int64_t)dn_rows, (int)dn_cols,
+                                                        dn_qt, dn_rp, 0, 0, 0, max_threads, err, err_cap) != 0)
+                                rc = -1;
+                            else {
+                                done_src += s_down[e]->nbytes;
+                                if (((e & 7) == 7 || e + 1 == gm.experts) && opt->progress_cb) {
+                                    char msg[128];
+                                    snprintf(msg, sizeof msg, "Quantizing MoE layer %d / %d", l + 1, gm.layers);
+                                    if (conv_report_progress(opt, t0, &last_prog, done_src, total_src, w.end, msg, 0, err, err_cap) != 0) rc = -1;
+                                }
+                            }
+                        }
+                        if (rc == 0) {
+                            uint32_t stored_qt = (uint32_t)(dn_rp ? weight_to_rp(dn_qt) : dn_qt);
+                            if (writer_add_dir(&w, dn_name, stored_qt, 3, dn_shape, start_off, w.end - start_off) != 0) rc = -1;
+                        }
+                    }
+                }
+            } else {
+                set_err(err, err_cap, "Incomplete packed GGUF experts at layer %d.", l);
+                rc = -1;
+            }
+            free(s_gate); free(s_up); free(s_down);
+            if (!opt->quiet && rc == 0) {
+                fprintf(stderr, "\rconvert(gguf): experts layer %d/%d (%.2f GB)   ",
+                        l + 1, gm.layers, (double)w.end / 1e9);
+                fflush(stderr);
+            }
+            if (rc == 0 && opt->progress_cb) {
+                char msg[128];
+                snprintf(msg, sizeof msg, "Quantizing MoE layer %d / %d", l + 1, gm.layers);
+                if (conv_report_progress(opt, t0, &last_prog, done_src, total_src, w.end, msg, 1, err, err_cap) != 0) rc = -1;
+            }
+        }
+    }
+
+    /* Pass B: all dense, norm, embedding, and router tensors */
+    for (uint64_t i = 0; i < n_tensors && rc == 0; i++) {
+        GgConvTensor *gt = &tensors[i];
+        if (gt->consumed) continue;
+        char name[160];
+        int is_qk = 0;
+        if (!gg_map_tensor_name(gt->name, name, sizeof name, &is_qk)) continue;
+        gt->consumed = 1;
+
+        if (!strcmp(name, "embed_tokens.weight")) has_embed = 1;
+        if (!strcmp(name, "lm_head.weight")) has_lm_head = 1;
+
+        uint64_t shape[4] = { 0, 0, 0, 0 };
+        int ndim = gt->ndim;
+        for (int d = 0; d < ndim; d++) shape[d] = gt->ne[ndim - 1 - d];
+
+        int qt = select_qtype(name, ndim, shape, ST_BF16, opt->dense_type, opt->expert_type);
+        int do_rp = is_repack_eligible(name, qt, ndim, shape, opt->repack);
+        int norm_shift = needs_norm_shift(&mc, name);
+        int unperm = (!is_neox && is_qk);
+        int cols = (int)shape[ndim - 1];
+        int64_t rows = 1;
+        for (int d = 0; d < ndim - 1; d++) rows *= (int64_t)shape[d];
+
+        if (ndim == 1 && unperm) {
+            /* Un-permute 1D Q/K bias */
+            float *raw = (float *)malloc((size_t)cols * sizeof(float));
+            float *out_b = (float *)malloc((size_t)cols * sizeof(float));
+            if (!raw || !out_b) { free(raw); free(out_b); set_err(err, err_cap, "Out of memory converting bias."); rc = -1; break; }
+            gg_decode_row_to_f32(gt->data, gt->gtype, cols, raw, 0);
+            for (int r = 0; r < cols; r++) out_b[r] = raw[gg_conv_unperm_row(r, gm.head_dim, gm.rot_dim)];
+            rc = writer_add_blob(&w, name, WT_F32, 1, shape, out_b, (size_t)cols * 4, err, err_cap);
+            free(raw); free(out_b);
+            continue;
+        }
+
+        uint64_t start_off = 0;
+        if (writer_begin_tensor(&w, &start_off, err, err_cap) != 0) { rc = -1; break; }
+        if (gg_stream_quantize_rows(&w, gt->data, gt->gtype, rows, cols, qt, do_rp, norm_shift,
+                                    unperm ? gm.head_dim : 0, unperm ? gm.rot_dim : 0,
+                                    max_threads, err, err_cap) != 0) {
+            rc = -1; break;
+        }
+        uint32_t stored_qt = (uint32_t)(do_rp ? weight_to_rp(qt) : qt);
+        if (writer_add_dir(&w, name, stored_qt, ndim, shape, start_off, w.end - start_off) != 0) {
+            set_err(err, err_cap, "Out of memory recording tensor '%s'.", name);
+            rc = -1; break;
+        }
+        done_src += gt->nbytes;
+        if (opt->progress_cb) {
+            char msg[224];
+            snprintf(msg, sizeof msg, "Quantizing %s", name);
+            if (conv_report_progress(opt, t0, &last_prog, done_src, total_src, w.end, msg, 0, err, err_cap) != 0) {
+                rc = -1; break;
+            }
+        }
+    }
+
+    if (rc == 0 && !has_embed) {
+        set_err(err, err_cap, "GGUF file is missing token_embd.weight.");
+        rc = -1;
+    }
+    (void)has_lm_head; /* tied embeddings are allowed when output.weight is absent */
+
+    if (rc == 0 && mc.default_system && mc.default_system[0]) {
+        size_t slen = strlen(mc.default_system);
+        int64_t *sb = (int64_t *)malloc(slen * sizeof(int64_t));
+        if (!sb) { set_err(err, err_cap, "Out of memory writing chat.default_system."); rc = -1; }
+        else {
+            for (size_t k = 0; k < slen; k++) sb[k] = (int64_t)(uint8_t)mc.default_system[k];
+            uint64_t sh[4] = { (uint64_t)slen, 0, 0, 0 };
+            if (writer_add_blob(&w, "chat.default_system", WT_I64, 1, sh, sb, slen * 8, err, err_cap) != 0) rc = -1;
+            free(sb);
+        }
+    }
+    if (rc == 0 && mc.rope_inv_freq && mc.rope_inv_len > 0) {
+        uint64_t sh[4] = { (uint64_t)mc.rope_inv_len, 0, 0, 0 };
+        if (writer_add_blob(&w, "rope.inv_freq", WT_F32, 1, sh,
+                            mc.rope_inv_freq, (size_t)mc.rope_inv_len * 4, err, err_cap) != 0) rc = -1;
+    }
+
+    if (rc == 0) {
+        uint64_t final_bytes = w.end;
+        rc = writer_finish(&w, opt->out_path, &mc, &tok_blob, err, err_cap);
+        if (rc == 0 && !opt->quiet) {
+            double dt = now_sec() - t0;
+            fprintf(stderr, "\rconvert(gguf): done %s (%.2f GB in %.1fs)\n",
+                    opt->out_path, (double)final_bytes / 1e9, dt);
+        }
+    }
+    goto cleanup;
+
+kv_err:
+    set_err(err, err_cap, "Malformed GGUF metadata value.");
+    rc = -1;
+
+cleanup:
+    if (rc != 0 && writer_open_ok) writer_abort(&w);
+    free(tensors);
+    free(gm.chat_tmpl);
+    free(tok_blob.data);
+    model_cfg_free(&mc);
+    unmap_file(&mf);
+    return rc;
+}

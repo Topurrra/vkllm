@@ -53,6 +53,7 @@ static inline void vk_cpu_pause(void) {}
     X(vkResetCommandBuffer) X(vkCmdBindPipeline) X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) \
     X(vkCmdCopyBuffer) X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) X(vkQueueSubmit) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkGetFenceStatus) \
     X(vkResetFences) X(vkDeviceWaitIdle) X(vkCreateSemaphore) X(vkDestroySemaphore) \
+    X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults)
 #define DECL(f) static PFN_##f f;
 VK_GLOBAL(DECL) VK_INSTANCE(DECL) VK_DEVICE(DECL)
@@ -1059,6 +1060,96 @@ static const char *open_failure(int rc) {
 enum { VK_OPEN_FULL, VK_OPEN_Q4, VK_OPEN_NL_HEAD, VK_OPEN_PROJECTION, VK_OPEN_OPS=4 };
 /* Opening and the backend function tables are serialized by the caller. */
 /* Quarantine is shared with the full decoder submission path. */
+static int vk_pipeline_cache_path(const VkPhysicalDeviceProperties *pr, char *out, size_t cap) {
+    if (!pr || !out || cap < 64) return -1;
+    const char *env = getenv("VKLLM_CACHE_DIR");
+    char dir[960] = "";
+    int n = -1;
+    if (env && env[0]) n = snprintf(dir, sizeof dir, "%s", env);
+    else {
+#ifdef _WIN32
+        const char *la = getenv("LOCALAPPDATA");
+        const char *tmp = getenv("TEMP");
+        if (la && la[0]) n = snprintf(dir, sizeof dir, "%s\\vkllm\\cache", la);
+        else if (tmp && tmp[0]) n = snprintf(dir, sizeof dir, "%s\\vkllm-cache", tmp);
+#else
+        const char *xdg = getenv("XDG_CACHE_HOME");
+        const char *home = getenv("HOME");
+        if (xdg && xdg[0]) n = snprintf(dir, sizeof dir, "%s/vkllm", xdg);
+        else if (home && home[0]) n = snprintf(dir, sizeof dir, "%s/.cache/vkllm", home);
+        else n = snprintf(dir, sizeof dir, "/tmp/vkllm-cache");
+#endif
+    }
+    if (n <= 0 || (size_t)n >= sizeof dir || make_dirs(dir) != 0) return -1;
+#ifdef _WIN32
+    int k = snprintf(out, cap, "%s\\vk_pipe_%04x_%04x_%08x.bin",
+                     dir, (unsigned)pr->vendorID, (unsigned)pr->deviceID, (unsigned)pr->driverVersion);
+#else
+    int k = snprintf(out, cap, "%s/vk_pipe_%04x_%04x_%08x.bin",
+                     dir, (unsigned)pr->vendorID, (unsigned)pr->deviceID, (unsigned)pr->driverVersion);
+#endif
+    return (k > 0 && (size_t)k < cap) ? 0 : -1;
+}
+
+static VkPipelineCache vk_pipeline_cache_load(Gpu *g, char *path_out, size_t path_cap, size_t *loaded_bytes) {
+    if (loaded_bytes) *loaded_bytes = 0;
+    if (path_out && path_cap) path_out[0] = 0;
+    const char *pc_env = env_get("GPU_PIPE_CACHE");
+    if ((pc_env && !strcmp(pc_env, "0")) || !vkCreatePipelineCache || !vkDestroyPipelineCache)
+        return VK_NULL_HANDLE;
+    char *blob = NULL;
+    size_t blen = 0;
+    if (vk_pipeline_cache_path(&g->props, path_out, path_cap) == 0) {
+        uint64_t fsz = file_size_utf8(path_out);
+        if (fsz >= 32 && fsz <= (64u << 20)) {
+            FILE *fp = fopen_utf8(path_out, "rb");
+            if (fp) {
+                blob = (char *)malloc((size_t)fsz);
+                if (blob && fread(blob, 1, (size_t)fsz, fp) == (size_t)fsz) blen = (size_t)fsz;
+                else { free(blob); blob = NULL; }
+                fclose(fp);
+            }
+        }
+        if (blob) {
+            /* Validate Vulkan 1.0+ 32-byte pipeline cache header + exact 16-byte pipelineCacheUUID. */
+            uint32_t hdr_sz = 0, hdr_ver = 0, vid = 0, did = 0;
+            memcpy(&hdr_sz, blob + 0, 4);
+            memcpy(&hdr_ver, blob + 4, 4);
+            memcpy(&vid, blob + 8, 4);
+            memcpy(&did, blob + 12, 4);
+            int valid = (hdr_sz == 32 && hdr_ver == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+                         vid == g->props.vendorID && did == g->props.deviceID &&
+                         memcmp(blob + 16, g->props.pipelineCacheUUID, VK_UUID_SIZE) == 0);
+            if (!valid) { free(blob); blob = NULL; blen = 0; }
+        }
+    }
+    VkPipelineCacheCreateInfo cci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    cci.initialDataSize = blen;
+    cci.pInitialData = blob;
+    VkPipelineCache pc = VK_NULL_HANDLE;
+    if (vkCreatePipelineCache(g->dev, &cci, NULL, &pc) != VK_SUCCESS) pc = VK_NULL_HANDLE;
+    else if (loaded_bytes) *loaded_bytes = blen;
+    free(blob);
+    return pc;
+}
+
+static void vk_pipeline_cache_save_close(Gpu *g, VkPipelineCache pc, const char *path, size_t loaded_bytes) {
+    if (!pc) return;
+    if (path && path[0] && vkGetPipelineCacheData && !gpu_failed(g)) {
+        size_t sz = 0;
+        if (vkGetPipelineCacheData(g->dev, pc, &sz, NULL) == VK_SUCCESS &&
+            sz >= 32 && sz <= (64u << 20) && sz != loaded_bytes) {
+            char *buf = (char *)malloc(sz);
+            if (buf) {
+                if (vkGetPipelineCacheData(g->dev, pc, &sz, buf) == VK_SUCCESS && sz >= 32)
+                    (void)atomic_write_utf8(path, buf, sz);
+                free(buf);
+            }
+        }
+    }
+    if (vkDestroyPipelineCache) vkDestroyPipelineCache(g->dev, pc, NULL);
+}
+
 static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected, int *rc) {
     *rc = GPU_PROBE_UNSUPPORTED;
     if (atomic_load(&op_quarantined)) {
@@ -1082,14 +1173,16 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
         if (match) { *rc = match; vkDestroyInstance(inst, NULL); return NULL; }
     }
     uint32_t qfam = 0;
-    if (device < 0) {   /* auto: a graphics card first, then a built-in GPU (never a software driver) */
+    if (device < 0) {   /* auto: a graphics card first, then a built-in GPU (never a software driver unless VKLLM_ALLOW_SW_VULKAN=1 for CI) */
+        const char *sw_env = env_get("ALLOW_SW_VULKAN");
+        int sw_ok = sw_env && !strcmp(sw_env, "1");
         int best = -1, best_score = 0;
         for (uint32_t i = 0; i < n; i++) {
             VkPhysicalDeviceProperties pr;
             vkGetPhysicalDeviceProperties(pd[i], &pr);
             int sc = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3
                    : pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2
-                   : pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 0 : 1;
+                   : pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? (sw_ok ? 1 : 0) : 1;
             if (sc > best_score && usable(pd[i], &qfam)) { best = (int)i; best_score = sc; }
         }
         if (best < 0) {
@@ -1312,6 +1405,11 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
     if ((vr = vkCreatePipelineLayout(g->dev, &lci, NULL, &g->layout)) != VK_SUCCESS) goto setup_failed;
     const char *fuse_env=env_get("GPU_FUSE");
     unsigned fuse=fuse_env?(unsigned)strtoul(fuse_env,NULL,10):0;
+    int kdecode_no_sub32 = 0;
+    char pcache_path[1024] = "";
+    size_t pcache_loaded = 0;
+    VkPipelineCache pcache = mode == VK_OPEN_FULL ?
+        vk_pipeline_cache_load(g, pcache_path, sizeof pcache_path, &pcache_loaded) : VK_NULL_HANDLE;
     for (int i = 0; i < PL_COUNT; i++) {
         unsigned optional = op_pipeline_bit(i);
         if (i == PL_ATTNGQA) {
@@ -1341,16 +1439,20 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
         } else if (i >= PL_KDECODE) {
             if (mode != VK_OPEN_FULL) continue;
             const char *v=env_get(i==PL_KDECODE?"K_DECODE":"GQA_DECODE");
-            if (!v || !*v || !strcmp(v,"0")) continue;
             if (i==PL_KDECODE) {
-                g->kdecode=!strcmp(v,"q8")?2:1;
-                VkPhysicalDeviceSubgroupProperties sg={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
-                VkPhysicalDeviceProperties2 props={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&sg};
-                vkGetPhysicalDeviceProperties2(g->phys,&props);
-                unsigned need=VK_SUBGROUP_FEATURE_BASIC_BIT|VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-                g->subgroup_k=strcmp(v,"portable") && sg.subgroupSize==32 &&
-                    (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (sg.supportedOperations & need)==need;
-            }
+                if (v && !strcmp(v,"0")) continue;
+                g->kdecode=(v && !strcmp(v,"q8"))?2:1;
+                if (!kdecode_no_sub32) {
+                    VkPhysicalDeviceSubgroupProperties sg={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+                    VkPhysicalDeviceProperties2 props={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&sg};
+                    vkGetPhysicalDeviceProperties2(g->phys,&props);
+                    unsigned need=VK_SUBGROUP_FEATURE_BASIC_BIT|VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+                    g->subgroup_k=(!v || strcmp(v,"portable")) && sg.subgroupSize==32 &&
+                        (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (sg.supportedOperations & need)==need;
+                } else {
+                    g->subgroup_k = 0;
+                }
+            } else if (!v || !*v || !strcmp(v,"0")) continue;
             optional=1;
         } else if (i == PL_NVFP4) {
             if (mode != VK_OPEN_PROJECTION) continue;
@@ -1374,10 +1476,14 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
                 i--;
                 continue;
             }
+            if (i == PL_KDECODE && g->subgroup_k && vr != VK_ERROR_DEVICE_LOST) {
+                g->subgroup_k = 0; kdecode_no_sub32 = 1; i--; continue;
+            }
             if (optional && vr!=VK_ERROR_DEVICE_LOST) {
                 if (i == PL_Q8ACT || i == PL_MMDP4A) g->has_dp4a = 0;
                 continue;
             }
+            if (pcache && vkDestroyPipelineCache) { vkDestroyPipelineCache(g->dev, pcache, NULL); pcache = VK_NULL_HANDLE; }
             goto setup_failed;
         }
         VkComputePipelineCreateInfo pci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -1394,7 +1500,7 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             pci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
         }
         pci.layout = g->layout;
-        VkResult r = vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &pci, NULL, &g->pipe[i]);
+        VkResult r = vkCreateComputePipelines(g->dev, pcache, 1, &pci, NULL, &g->pipe[i]);
         vkDestroyShaderModule(g->dev, sm, NULL);
         if (r != VK_SUCCESS && use_mm32 && r != VK_ERROR_DEVICE_LOST) {
             fprintf(stderr, "gpu: subgroup-32 matrix pipeline %d rejected (%d), falling back to portable shader\n", i, r);
@@ -1402,6 +1508,9 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             if (!env_get("GPU_EX_MM4")) g->ex_mm4 = 0;
             i--;
             continue;
+        }
+        if (r != VK_SUCCESS && i == PL_KDECODE && g->subgroup_k && r != VK_ERROR_DEVICE_LOST) {
+            g->subgroup_k = 0; kdecode_no_sub32 = 1; i--; continue;
         }
         if (r != VK_SUCCESS && optional && r!=VK_ERROR_DEVICE_LOST) {
             if (i == PL_Q8ACT || i == PL_MMDP4A) g->has_dp4a = 0;
@@ -1414,9 +1523,12 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
                 fprintf(stderr, "gpu: %s rejected the tensor-core pipeline (%d); running the plain matrix/attention kernels\n", g->props.deviceName, r);
                 continue;
             }
-            fprintf(stderr, "gpu: shader %d failed to build\n", i); vr = r; goto setup_failed;
+            fprintf(stderr, "gpu: shader %d failed to build\n", i);
+            if (pcache && vkDestroyPipelineCache) { vkDestroyPipelineCache(g->dev, pcache, NULL); pcache = VK_NULL_HANDLE; }
+            vr = r; goto setup_failed;
         }
     }
+    if (pcache) { vk_pipeline_cache_save_close(g, pcache, pcache_path, pcache_loaded); pcache = VK_NULL_HANDLE; }
     VkCommandPoolCreateInfo cpi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; cpi.queueFamilyIndex = qfam;
     if ((vr = vkCreateCommandPool(g->dev, &cpi, NULL, &g->pool)) != VK_SUCCESS) goto setup_failed;
@@ -1507,7 +1619,7 @@ void gpu_close(Gpu *g) {
     if (g && g->m && env_get("GPU_FUSE"))
         fprintf(stderr,"GPU_FUSE gate_forwards=%ld q6_forwards=%ld resnorm_forwards=%ld paired_forwards=%ld\n",
             g->gate_forwards,g->q6_forwards,g->resnorm_forwards,g->paired_forwards);
-    if (g && g->m && (g->pipe[PL_KDECODE] || g->pipe[PL_GQADEC] || (g->pipe[PL_CHAIN] && (g->chain_batches || env_get("GPU_CHAIN")))))
+    if (g && g->m && ((g->pipe[PL_KDECODE] && (g->k_forwards || env_get("K_DECODE"))) || g->pipe[PL_GQADEC] || (g->pipe[PL_CHAIN] && (g->chain_batches || env_get("GPU_CHAIN")))))
         fprintf(stderr,"GPU_DECODE k_pipeline=%s activation=%s gqa_pipeline=%d chain_batches=%ld chain_steps=%ld k_forwards=%ld gqa_forwards=%ld\n",
             !g->pipe[PL_KDECODE]?"off":g->subgroup_k?"subgroup32":"portable",
             g->pipe[PL_KDECODE] && g->kdecode==2?"q8":"float",!!g->pipe[PL_GQADEC],
@@ -3312,6 +3424,7 @@ static void mm(Gpu *g, const GMat *W, Addr x, int xs, Addr y, int ys, int T, Add
     }
     int four = (!idx && (T > 2 || (g->mm_sub32 && ((T >= 2 && p.rows >= 1024) || p.rows >= 3072) && !(p.rows & 15)))) ||
                (idx && g->ex_mm4 && p.rows >= 512 && !(p.rows & 15)), nr = four ? 4 : 2;   /* 4 rows per lane group, so each activation read serves 4 rows */
+    if (gguf_k_type(W->type) && !g->mm_sub32) { four = 0; nr = 2; }   /* portable mm4.comp lacks GGUF K-quant decoders; mm.comp handles them */
     p.pad = !idx && p.rows < 512;   /* few rows: split the columns over the workgroup's lane groups (see mm.comp) */
     uint32_t gy = idx ? (uint32_t)T : (uint32_t)((T + 7) / 8);
     dispatch(g, four ? PL_MM4 : PL_MM, &p, sizeof p, (uint32_t)(p.pad ? (p.rows + nr - 1) / nr : (p.rows + 4 * nr - 1) / (4 * nr)), gy);
@@ -3717,23 +3830,26 @@ static void mlp(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T) {
         return;
     }
     int E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER], NA = T * K;
+    int has_sh = SI > 0 && G->sh_gate.rows > 0 && G->sh_up.rows > 0 && G->sh_down.rows > 0;
     group(g, 1);
     mm(g, &G->router, s[S_X], D, s[S_RL], E, T, 0, 0, 1);
-    if (G->shared_gate.rows) mm(g, &G->shared_gate, s[S_X], D, s[S_SG], 1, T, 0, 0, 1);   /* none: the shared expert is always fully on */
-    mm(g, &G->sh_gate, s[S_X], D, s[S_GUS], 2 * SI, T, 0, 0, 1);
-    mm(g, &G->sh_up, s[S_X], D, s[S_GUS] + 4 * (Addr)SI, 2 * SI, T, 0, 0, 1);
+    if (has_sh && G->shared_gate.rows) mm(g, &G->shared_gate, s[S_X], D, s[S_SG], 1, T, 0, 0, 1);   /* none: the shared expert is always fully on */
+    if (has_sh) {
+        mm(g, &G->sh_gate, s[S_X], D, s[S_GUS], 2 * SI, T, 0, 0, 1);
+        mm(g, &G->sh_up, s[S_X], D, s[S_GUS] + 4 * (Addr)SI, 2 * SI, T, 0, 0, 1);
+    }
     group(g, 0);
     group(g, 1);
     dispatch(g, PL_ROUTE, &(PcRoute){s[S_RL], s[S_TOPI], s[S_TOPW], G->router_bias, E, K, m->c[C_NORM_TOPK], m->c[C_ROUTER] == 1, route_scale(m)}, sizeof(PcRoute), (uint32_t)T, 1);
-    PcEw f = {0}; f.op = 0; f.a = s[S_HSS]; f.b = s[S_GUS]; f.count = T * SI; f.n = SI; f.as = SI; f.bs = 2 * SI; ew(g, f);
+    if (has_sh) { PcEw f = {0}; f.op = 0; f.a = s[S_HSS]; f.b = s[S_GUS]; f.count = T * SI; f.n = SI; f.as = SI; f.bs = 2 * SI; ew(g, f); }
     group(g, 0);
     mm(g, &G->ex_gate_up, s[S_X], D, s[S_GU], 2 * MI, NA, s[S_TOPI], 2 * MI, K);
     PcEw e = {0}; e.op = 0; e.a = s[S_HS]; e.b = s[S_GU]; e.count = NA * MI; e.n = MI; e.as = MI; e.bs = 2 * MI; ew(g, e);
     group(g, 1);
     mm(g, &G->ex_down, s[S_HS], MI, s[S_DS], D, NA, s[S_TOPI], D, 1);
-    mm(g, &G->sh_down, s[S_HSS], SI, s[S_DSS], D, T, 0, 0, 1);
+    if (has_sh) mm(g, &G->sh_down, s[S_HSS], SI, s[S_DSS], D, T, 0, 0, 1);
     group(g, 0);
-    PcEw c = {0}; c.op = 5; c.a = s[S_Y]; c.b = s[S_DS]; c.c = s[S_TOPW]; c.d = G->shared_gate.rows ? s[S_SG] : 0; c.e = s[S_DSS];
+    PcEw c = {0}; c.op = 5; c.a = s[S_Y]; c.b = s[S_DS]; c.c = s[S_TOPW]; c.d = (has_sh && G->shared_gate.rows) ? s[S_SG] : 0; c.e = has_sh ? s[S_DSS] : 0;
     c.count = T * D; c.n = D; c.as = D; c.bs = D; c.es = D; c.k = K;
     ew(g, c);
 }
@@ -3900,10 +4016,13 @@ static void xp_layer(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T, doub
     barrier(g);
     if (xtq) g->xsem_wait = g->xs[layer];   /* cmd_submit waits at COMPUTE_SHADER_BIT so the transfer copies above overlap with tq */
     if (xq) vkCmdWriteTimestamp(g->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->xqp, 1);
+    int has_sh = SI > 0 && G->sh_gate.rows > 0 && G->sh_up.rows > 0 && G->sh_down.rows > 0;
     group(g, 1);
-    if (G->shared_gate.rows) mm(g, &G->shared_gate, s[S_X], D, s[S_SG], 1, T, 0, 0, 1);
-    mm(g, &G->sh_gate, s[S_X], D, s[S_GUS], 2 * SI, T, 0, 0, 1);
-    mm(g, &G->sh_up, s[S_X], D, s[S_GUS] + 4 * (Addr)SI, 2 * SI, T, 0, 0, 1);
+    if (has_sh && G->shared_gate.rows) mm(g, &G->shared_gate, s[S_X], D, s[S_SG], 1, T, 0, 0, 1);
+    if (has_sh) {
+        mm(g, &G->sh_gate, s[S_X], D, s[S_GUS], 2 * SI, T, 0, 0, 1);
+        mm(g, &G->sh_up, s[S_X], D, s[S_GUS] + 4 * (Addr)SI, 2 * SI, T, 0, 0, 1);
+    }
     for (int e = 0; e < E; e++) {
         if (slot[e] < 0 || !cnt[e]) continue;
         GMat w = pool_sub(&g->pgu, slot[e], 2 * MI);
@@ -3911,11 +4030,11 @@ static void xp_layer(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T, doub
     }
     group(g, 0);
     group(g, 1);
-    PcEw f = {0}; f.op = 0; f.a = s[S_HSS]; f.b = s[S_GUS]; f.count = T * SI; f.n = SI; f.as = SI; f.bs = 2 * SI; ew(g, f);
+    if (has_sh) { PcEw f = {0}; f.op = 0; f.a = s[S_HSS]; f.b = s[S_GUS]; f.count = T * SI; f.n = SI; f.as = SI; f.bs = 2 * SI; ew(g, f); }
     if (ngpu) { PcEw e = {0}; e.op = 0; e.a = s[S_HS]; e.b = s[S_GU]; e.count = ngpu * MI; e.n = MI; e.as = MI; e.bs = 2 * MI; ew(g, e); }
     group(g, 0);
     group(g, 1);
-    mm(g, &G->sh_down, s[S_HSS], SI, s[S_DSS], D, T, 0, 0, 1);
+    if (has_sh) mm(g, &G->sh_down, s[S_HSS], SI, s[S_DSS], D, T, 0, 0, 1);
     for (int e = 0; e < E; e++) {
         if (slot[e] < 0 || !cnt[e]) continue;
         GMat w = pool_sub(&g->pdn, slot[e], D);
@@ -3931,7 +4050,7 @@ static void xp_layer(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T, doub
         record_buffer_copy(g, &g->evidence.local_recorded, g->xg.buf, g->scratch.buf, (uint32_t)ngpu, g->xreg);
         barrier(g);
     }
-    PcEw cb = {0}; cb.op = 5; cb.a = s[S_Y]; cb.b = s[S_DS]; cb.c = ngpu ? s[S_W2] : s[S_TOPW]; cb.d = G->shared_gate.rows ? s[S_SG] : 0; cb.e = s[S_DSS];
+    PcEw cb = {0}; cb.op = 5; cb.a = s[S_Y]; cb.b = s[S_DS]; cb.c = ngpu ? s[S_W2] : s[S_TOPW]; cb.d = (has_sh && G->shared_gate.rows) ? s[S_SG] : 0; cb.e = has_sh ? s[S_DSS] : 0;
     cb.count = T * D; cb.n = D; cb.as = D; cb.bs = D; cb.es = D; cb.k = ngpu ? K : 0;
     ew(g, cb);
     if (!ncpu) return;
@@ -3975,10 +4094,11 @@ static void mlp_hybrid(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T) {
     int layer = (int)(L - m->layers), NA = T * K;
     int npq = 0;   /* side queue: promotions handed to the copy queue in this layer step */
     Addr *s = g->s;
+    int has_sh = SI > 0 && G->sh_gate.rows > 0 && G->sh_up.rows > 0 && G->sh_down.rows > 0;
     /* part 1: what the CPU needs to know - the router's choice */
     group(g, 1);
     mm(g, &G->router, s[S_X], D, s[S_RL], E, T, 0, 0, 1);
-    if (G->shared_gate.rows) mm(g, &G->shared_gate, s[S_X], D, s[S_SG], 1, T, 0, 0, 1);
+    if (has_sh && G->shared_gate.rows) mm(g, &G->shared_gate, s[S_X], D, s[S_SG], 1, T, 0, 0, 1);
     group(g, 0);
     dispatch(g, PL_ROUTE, &(PcRoute){s[S_RL], s[S_TOPI], s[S_TOPW], G->router_bias, E, K, m->c[C_NORM_TOPK], m->c[C_ROUTER] == 1, route_scale(m)}, sizeof(PcRoute), (uint32_t)T, 1);
     copy_out(g, s[S_X], g->io_x_off, sizeof(float) * (size_t)T * D);
@@ -4086,19 +4206,21 @@ static void mlp_hybrid(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T) {
         barrier(g);
     }
     group(g, 1);
-    mm(g, &G->sh_gate, s[S_X], D, s[S_GUS], 2 * SI, T, 0, 0, 1);
-    mm(g, &G->sh_up, s[S_X], D, s[S_GUS] + 4 * (Addr)SI, 2 * SI, T, 0, 0, 1);
+    if (has_sh) {
+        mm(g, &G->sh_gate, s[S_X], D, s[S_GUS], 2 * SI, T, 0, 0, 1);
+        mm(g, &G->sh_up, s[S_X], D, s[S_GUS] + 4 * (Addr)SI, 2 * SI, T, 0, 0, 1);
+    }
     if (nhit) mm(g, &g->pgu, s[S_X], D, s[S_GU], 2 * MI, NA, s[S_IDX2], 2 * MI, K);
     group(g, 0);
     group(g, 1);
-    PcEw f = {0}; f.op = 0; f.a = s[S_HSS]; f.b = s[S_GUS]; f.count = T * SI; f.n = SI; f.as = SI; f.bs = 2 * SI; ew(g, f);
+    if (has_sh) { PcEw f = {0}; f.op = 0; f.a = s[S_HSS]; f.b = s[S_GUS]; f.count = T * SI; f.n = SI; f.as = SI; f.bs = 2 * SI; ew(g, f); }
     if (nhit) { PcEw e = {0}; e.op = 0; e.a = s[S_HS]; e.b = s[S_GU]; e.count = NA * MI; e.n = MI; e.as = MI; e.bs = 2 * MI; ew(g, e); }
     group(g, 0);
     group(g, 1);
-    mm(g, &G->sh_down, s[S_HSS], SI, s[S_DSS], D, T, 0, 0, 1);
+    if (has_sh) mm(g, &G->sh_down, s[S_HSS], SI, s[S_DSS], D, T, 0, 0, 1);
     if (nhit) mm(g, &g->pdn, s[S_HS], MI, s[S_DS], D, NA, s[S_IDX2], D, 1);
     group(g, 0);
-    PcEw cb = {0}; cb.op = 5; cb.a = s[S_Y]; cb.b = s[S_DS]; cb.c = nhit ? s[S_W2] : s[S_TOPW]; cb.d = G->shared_gate.rows ? s[S_SG] : 0; cb.e = s[S_DSS];
+    PcEw cb = {0}; cb.op = 5; cb.a = s[S_Y]; cb.b = s[S_DS]; cb.c = nhit ? s[S_W2] : s[S_TOPW]; cb.d = (has_sh && G->shared_gate.rows) ? s[S_SG] : 0; cb.e = has_sh ? s[S_DSS] : 0;
     cb.count = T * D; cb.n = D; cb.as = D; cb.bs = D; cb.es = D; cb.k = nhit ? K : 0;
     ew(g, cb);
     if (!nmiss) return;   /* everything ran on the GPU: no wait, the next layer continues in the same command buffer */

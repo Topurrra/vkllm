@@ -493,7 +493,8 @@ static void *huge_add(void *base, size_t bytes) {   /* registers the block; retu
     huge_unlock();
     return p;
 }
-void *alloc_huge(size_t n) {
+static void *alloc_huge_raw(size_t n) {
+    (void)n;
 #ifdef _WIN32
     {
         size_t lp = GetLargePageMinimum();   /* 0 when large pages are not available */
@@ -525,7 +526,22 @@ void *alloc_huge(size_t n) {
         }
     }
 #endif
-    return aligned_alloc64(n);   /* silent fallback: small block, no huge pages or refused */
+    return NULL;
+}
+void *alloc_huge(size_t n) {
+    void *p = alloc_huge_raw(n);
+    return p ? p : aligned_alloc64(n);   /* silent fallback: small block, no huge pages or refused */
+}
+void *alloc_huge_try(size_t n) {
+    if (n == 0) n = 64;
+    void *p = alloc_huge_raw(n);
+    if (p) return p;
+#ifdef _WIN32
+    return _aligned_malloc(n, 64);
+#else
+    if (posix_memalign(&p, 64, n)) p = NULL;
+    return p;
+#endif
 }
 void free_huge(void *p, size_t n) {
     (void)n;   /* the registry records everything free_huge needs */
@@ -584,6 +600,45 @@ int cpu_count(void) {
 #else
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (int)n : 1;
+#endif
+}
+
+int cpu_pcore_count(void) {
+#ifdef _WIN32
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
+    if (!len) return 0;
+    char *buf = (char *)malloc(len);
+    if (!buf) return 0;
+    int classes = 0, max_cnt = 0, have = 0;
+    unsigned max_cls = 0;
+    if (GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) {
+        unsigned char seen[256] = {0};
+        for (DWORD off = 0; off < len;) {
+            PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX r = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off);
+            if (!r->Size || r->Size > len - off) break;
+            if (r->Relationship == RelationProcessorCore) {
+                unsigned c = r->Processor.EfficiencyClass;
+                if (!seen[c]) { seen[c] = 1; classes++; }
+                if (!have || c > max_cls) { max_cls = c; max_cnt = 1; have = 1; }
+                else if (c == max_cls) { max_cnt++; }
+            }
+            off += r->Size;
+        }
+    }
+    free(buf);
+    return classes > 1 ? max_cnt : 0;
+#elif defined(__APPLE__)
+    uint64_t nlevels = 0, pcores = 0;
+    size_t sz = sizeof nlevels;
+    if (sysctlbyname("hw.nperflevels", &nlevels, &sz, NULL, 0) == 0 && nlevels > 1) {
+        sz = sizeof pcores;
+        if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &sz, NULL, 0) == 0 && pcores > 0)
+            return (int)pcores;
+    }
+    return 0;
+#else
+    return 0;
 #endif
 }
 
@@ -1136,9 +1191,11 @@ static struct {
 static int cal_pool;
 static atomic_t cal_width;
 static int g_spin = 2000;     /* pause loops an idle worker spins before it sleeps */
+static int g_active_spin = 120000; /* pause loops an idle worker spins during an active forward pass */
 static int g_wait = 50000;    /* pause loops the caller spins on unfinished tasks before it yields */
 static int g_spin_pilot;      /* immutable after workers start */
 static atomic_t g_spin_reduced;
+static atomic_t g_pool_active; /* nestable active-pass counter */
 
 /* This hint does not publish job data; the unchanged generation protocol
    still orders all worker work. Do not acquire a shared cache line on GNU/Clang. */
@@ -1186,9 +1243,11 @@ static void *worker(void *arg)
     unsigned seen = 0;
     for (;;) {
         int spins = 0;
-        const int spin = g_spin_pilot && pool_spin_snapshot() ? g_spin / 2 : g_spin;
+        const int reduced = pool_spin_snapshot();
+        const int base_spin = g_spin_pilot && reduced ? g_spin / 2 : g_spin;
         while (WORK_GEN(PEEK(&P.work)) == seen) {
-            if (++spins < spin) { cpu_relax(); continue; }
+            const int target_spin = (PEEK(&g_pool_active) > 0 && !reduced) ? g_active_spin : base_spin;
+            if (++spins < target_spin) { cpu_relax(); continue; }
             /* Sleep. Lost-wakeup proof: sleepers is raised (a full barrier) before the
                generation is read again, and pool_run stores the generation (a full
                barrier) before it reads sleepers, so either this thread sees the new
@@ -1209,23 +1268,120 @@ static void *worker(void *arg)
     return 0;
 }
 
+#ifdef _WIN32
+/* Order group-0 logical processors:
+   1) primary logical CPU of each highest-EfficiencyClass (P-core) physical core,
+   2) primary logical CPU of each lower-EfficiencyClass (E-core) physical core,
+   3) remaining SMT sibling logical CPUs of P-cores. */
+static int win_build_ordered_cpus(DWORD *out, int cap) {
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
+    if (!len) return 0;
+    char *buf = (char *)malloc(len);
+    if (!buf) return 0;
+    int n_out = 0;
+    if (GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) {
+        const DWORD max_bits = (DWORD)(sizeof(KAFFINITY) * 8);
+        unsigned max_cls = 0;
+        int have = 0;
+        for (DWORD off = 0; off < len;) {
+            PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX r = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off);
+            if (!r->Size || r->Size > len - off) break;
+            if (r->Relationship == RelationProcessorCore && r->Processor.GroupCount > 0 &&
+                r->Processor.GroupMask[0].Group == 0 && r->Processor.GroupMask[0].Mask != 0) {
+                unsigned c = r->Processor.EfficiencyClass;
+                if (!have || c > max_cls) { max_cls = c; have = 1; }
+            }
+            off += r->Size;
+        }
+        if (have) {
+            /* Pass 1: primary logical CPU of each P-core (highest EfficiencyClass). */
+            for (DWORD off = 0; off < len && n_out < cap;) {
+                PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX r = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off);
+                if (!r->Size || r->Size > len - off) break;
+                if (r->Relationship == RelationProcessorCore && r->Processor.GroupCount > 0 &&
+                    r->Processor.GroupMask[0].Group == 0 && r->Processor.EfficiencyClass == max_cls) {
+                    KAFFINITY m = r->Processor.GroupMask[0].Mask;
+                    for (DWORD bit = 0; bit < max_bits; bit++) {
+                        if (m & ((KAFFINITY)1 << bit)) { out[n_out++] = bit; break; }
+                    }
+                }
+                off += r->Size;
+            }
+            /* Pass 2: primary logical CPU of each E-core (lower EfficiencyClass). */
+            for (DWORD off = 0; off < len && n_out < cap;) {
+                PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX r = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off);
+                if (!r->Size || r->Size > len - off) break;
+                if (r->Relationship == RelationProcessorCore && r->Processor.GroupCount > 0 &&
+                    r->Processor.GroupMask[0].Group == 0 && r->Processor.EfficiencyClass < max_cls) {
+                    KAFFINITY m = r->Processor.GroupMask[0].Mask;
+                    for (DWORD bit = 0; bit < max_bits; bit++) {
+                        if (m & ((KAFFINITY)1 << bit)) { out[n_out++] = bit; break; }
+                    }
+                }
+                off += r->Size;
+            }
+            /* Pass 3: remaining SMT sibling logical CPUs of P-cores. */
+            for (DWORD off = 0; off < len && n_out < cap;) {
+                PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX r = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off);
+                if (!r->Size || r->Size > len - off) break;
+                if (r->Relationship == RelationProcessorCore && r->Processor.GroupCount > 0 &&
+                    r->Processor.GroupMask[0].Group == 0 && r->Processor.EfficiencyClass == max_cls) {
+                    KAFFINITY m = r->Processor.GroupMask[0].Mask;
+                    int skipped_first = 0;
+                    for (DWORD bit = 0; bit < max_bits && n_out < cap; bit++) {
+                        if (m & ((KAFFINITY)1 << bit)) {
+                            if (!skipped_first) { skipped_first = 1; continue; }
+                            out[n_out++] = bit;
+                        }
+                    }
+                }
+                off += r->Size;
+            }
+        }
+    }
+    free(buf);
+    return n_out;
+}
+#endif
+
 static void pool_start(int n, int calibration) {
     cal_pool = calibration; at_store(&cal_width, 1);
     if (n < 1) n = 1;
     if (n > MAX_THREADS) n = MAX_THREADS;
     P.n = n;
     const char *spin = getenv("VKLLM_POOL_SPIN"), *wait = getenv("VKLLM_POOL_WAIT");
+    const char *aspin = getenv("VKLLM_POOL_ACTIVE_SPIN");
     if (spin) g_spin = atoi(spin);
     if (wait) g_wait = atoi(wait);
+    g_active_spin = 120000;
+    if (aspin) {
+        g_active_spin = atoi(aspin);
+        if (g_active_spin < 0) g_active_spin = 0;
+    } else if (spin) {
+        g_active_spin = g_spin;
+    }
     if (cal_pool || spin || wait || g_spin < 2) g_spin_pilot = 0;
 #ifdef _WIN32
     { const char *e = getenv("VKLLM_POOL_PRIO"); SetThreadPriority(GetCurrentThread(), e ? atoi(e) : 1); }
-#endif
-#ifdef _WIN32
+    DWORD ordered_cpu[64];
+    int n_ordered = win_build_ordered_cpus(ordered_cpu, 64);
+    const char *pin_env = getenv("VKLLM_PIN_CORES");
+    int pin_cores = (pin_env && strcmp(pin_env, "1") == 0);
+    if (n_ordered > 0) {
+        DWORD cpu0 = ordered_cpu[0];
+        SetThreadIdealProcessor(GetCurrentThread(), cpu0);
+        if (pin_cores) SetThreadAffinityMask(GetCurrentThread(), ((DWORD_PTR)1) << cpu0);
+    }
     InitializeCriticalSection(&P.mu); InitializeConditionVariable(&P.cv);
     for (int i = 1; i < n; i++) {
         HANDLE t = CreateThread(NULL, 0, worker, (LPVOID)(intptr_t)i, 0, NULL);
         if (!t) { P.n = i; break; }
+        if (n_ordered > 0) {
+            DWORD cpui = ordered_cpu[i % n_ordered];
+            SetThreadIdealProcessor(t, cpui);
+            if (pin_cores) SetThreadAffinityMask(t, ((DWORD_PTR)1) << cpui);
+        }
         CloseHandle(t);
     }
 #else
@@ -1251,6 +1407,21 @@ int pool_idle_spin_set(int reduced) {
     if (!pool_idle_spin_available()) return 0;
     at_store(&g_spin_reduced, reduced != 0);
     return reduced != 0;
+}
+void pool_active_begin(void) {
+    at_inc(&g_pool_active);
+}
+void pool_active_end(void) {
+    for (;;) {
+        long cur = (long)at_load(&g_pool_active);
+        if (cur <= 0) return;
+#ifdef _WIN32
+        if (InterlockedCompareExchange((LONG volatile *)&g_pool_active, (LONG)(cur - 1), (LONG)cur) == (LONG)cur) return;
+#else
+        int exp = (int)cur;
+        if (__atomic_compare_exchange_n(&g_pool_active, &exp, exp - 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
+#endif
+    }
 }
 
 void pool_run(task_fn fn, void *ctx, int ntasks) {

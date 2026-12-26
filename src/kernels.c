@@ -334,6 +334,58 @@ size_t xq_pos(int n, int i) {
     return (size_t)i;
 }
 
+#if !defined(__x86_64__) && !defined(_M_X64)
+void swiglu_quant_q8_rows(const float *gu, int rows, int inter, int gu_stride,
+                          float *hs, int hs_stride, int8_t *q, float *d) {
+    if (rows <= 0 || inter <= 0) return;
+    const int do_q = (q != NULL && d != NULL && (inter % QBLOCK) == 0);
+    if (!hs && !do_q) return;
+    const int nb = inter / QBLOCK;
+    const size_t d_stride = XD_ROW(nb);
+    for (int r = 0; r < rows; r++) {
+        const float *g = gu + (size_t)r * (size_t)gu_stride;
+        const float *u = g + inter;
+        float *hr = hs ? hs + (size_t)r * (size_t)hs_stride : NULL;
+        if (!do_q) {
+            if (hr) {
+                for (int i = 0; i < inter; i++) {
+                    float gi = g[i];
+                    hr[i] = (gi / (1.0f + expf(-gi))) * u[i];
+                }
+            }
+            continue;
+        }
+        int8_t *qr = q + (size_t)r * (size_t)inter;
+        float *dr = d + (size_t)r * d_stride;
+        for (int b = 0; b < nb; b++) {
+            float hb[QBLOCK], amax = 0.0f;
+            int base = b * QBLOCK;
+            for (int j = 0; j < QBLOCK; j++) {
+                int i = base + j;
+                float gi = g[i];
+                float v = (gi / (1.0f + expf(-gi))) * u[i];
+                hb[j] = v;
+                if (hr) hr[i] = v;
+                float a = fabsf(v);
+                if (a > amax) amax = a;
+            }
+            float scale = amax / 127.0f;
+            float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+            dr[b] = scale;
+            int sum = 0;
+            for (int j = 0; j < QBLOCK; j++) {
+                int qv = (int)lrintf(hb[j] * inv);
+                if (qv > 127) qv = 127;
+                else if (qv < -127) qv = -127;
+                qr[xq_pos(inter, base + j)] = (int8_t)qv;
+                sum += qv;
+            }
+            dr[nb + b] = (float)sum;
+        }
+    }
+}
+#endif
+
 void dequant_row_raw(int type, const uint8_t *row, int cols, float *out) {
     int nb = cols / QBLOCK;
     if (type == WT_Q8A64) { q8a64_row(row, cols, NULL, 0, 0, NULL, out); return; }

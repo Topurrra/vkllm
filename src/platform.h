@@ -56,10 +56,12 @@ void  aligned_free(void *p);
    Linux THP is best effort), so it either succeeds or exits like aligned_alloc64. free_huge must
    pair with alloc_huge (accepts NULL; n is the size passed to alloc_huge). */
 void *alloc_huge(size_t n);
+void *alloc_huge_try(size_t n);    /* unzeroed fallback, returns NULL on OOM instead of exit(1) */
 void  free_huge(void *p, size_t n);
 
 double now_sec(void);
 int    cpu_count(void);            /* physical cores if known, else logical */
+int    cpu_pcore_count(void);      /* performance-core count on hybrid CPUs, else 0 */
 int    cpu_has_avx2_fma_f16c(void);   /* x86-64 */
 int    cpu_x86_vnni(void);             /* x86-64: 1 = AVX-VNNI, 2 = AVX512-VNNI (256-bit usable), 0 = none */
 int    cpu_x86_vnni_512(void);
@@ -133,6 +135,11 @@ int  pool_size(void);
 void pool_idle_spin_prepare(int enabled);
 int  pool_idle_spin_available(void);
 int  pool_idle_spin_set(int reduced);
+/* Nestable active-pass spin window: while > 0, idle workers spin longer between
+   dispatches so hybrid GPU+CPU passes avoid kernel sleep/wake overhead, then
+   immediately revert to the short idle spin (0% idle CPU) on pool_active_end(). */
+void pool_active_begin(void);
+void pool_active_end(void);
 /* Runs fn(ctx, i, thread) for i in [0, ntasks) on all threads and waits. */
 void pool_run(task_fn fn, void *ctx, int ntasks);
 

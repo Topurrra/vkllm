@@ -70,10 +70,8 @@ static void to_group_order(const uint8_t *src, uint8_t *dst) {
     }
 }
 
-FORCE_INLINE __m256i quantize_q8_block(const float *xb, float *d, float *sum) {
+FORCE_INLINE __m256i quantize_q8_vecs(__m256 v0, __m256 v1, __m256 v2, __m256 v3, float *d, float *sum) {
     const __m256 signbit = _mm256_set1_ps(-0.0f);
-    __m256 v0 = _mm256_loadu_ps(xb), v1 = _mm256_loadu_ps(xb + 8);
-    __m256 v2 = _mm256_loadu_ps(xb + 16), v3 = _mm256_loadu_ps(xb + 24);
     __m256 m = _mm256_max_ps(_mm256_max_ps(_mm256_andnot_ps(signbit, v0), _mm256_andnot_ps(signbit, v1)),
                              _mm256_max_ps(_mm256_andnot_ps(signbit, v2), _mm256_andnot_ps(signbit, v3)));
     __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
@@ -95,6 +93,11 @@ FORCE_INLINE __m256i quantize_q8_block(const float *xb, float *d, float *sum) {
     return p;
 }
 
+FORCE_INLINE __m256i quantize_q8_block(const float *xb, float *d, float *sum) {
+    return quantize_q8_vecs(_mm256_loadu_ps(xb), _mm256_loadu_ps(xb + 8),
+                            _mm256_loadu_ps(xb + 16), _mm256_loadu_ps(xb + 24), d, sum);
+}
+
 void quantize_row_q8(const float *x, int8_t *q, float *d, int n) {
     int nb = n / QBLOCK, nb8 = nb & ~7;
     uint8_t grp[8 * QBLOCK];
@@ -103,6 +106,130 @@ void quantize_row_q8(const float *x, int8_t *q, float *d, int n) {
         if (b >= nb8) { _mm256_storeu_si256((__m256i *)(q + b * QBLOCK), p); continue; }
         _mm256_storeu_si256((__m256i *)(grp + (b & 7) * QBLOCK), p);
         if ((b & 7) == 7) to_group_order(grp, (uint8_t *)q + (b - 7) * QBLOCK);
+    }
+}
+
+/* Fast AVX2+FMA expf(x) with Cody-Waite range reduction and degree-6 polynomial (< 2 ULP).
+   Clamps x to [-87.33654475f, 88.0f] so 2^n stays strictly normal and exp(-g) never overflows
+   to Inf/NaN when computing silu(g) = g / (1 + exp(-g)) for extreme negative g. */
+FORCE_INLINE __m256 exp_avx2(__m256 x) {
+    const __m256 lo = _mm256_set1_ps(-87.33654475f);
+    const __m256 hi = _mm256_set1_ps(88.0f);
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693145751953125f);
+    const __m256 ln2_lo = _mm256_set1_ps(1.428606765330187045e-6f);
+    const __m256 c6 = _mm256_set1_ps(1.3888888889e-3f);
+    const __m256 c5 = _mm256_set1_ps(8.3333333333e-3f);
+    const __m256 c4 = _mm256_set1_ps(4.1666666667e-2f);
+    const __m256 c3 = _mm256_set1_ps(1.6666666667e-1f);
+    const __m256 c2 = _mm256_set1_ps(5.0000000000e-1f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    x = _mm256_min_ps(_mm256_max_ps(x, lo), hi);
+    __m256 n = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(n, ln2_hi, x);
+    r = _mm256_fnmadd_ps(n, ln2_lo, r);
+    __m256 p = _mm256_fmadd_ps(c6, r, c5);
+    p = _mm256_fmadd_ps(p, r, c4);
+    p = _mm256_fmadd_ps(p, r, c3);
+    p = _mm256_fmadd_ps(p, r, c2);
+    p = _mm256_fmadd_ps(p, r, one);
+    p = _mm256_fmadd_ps(p, r, one);
+    __m256i ni = _mm256_cvtps_epi32(n);
+    __m256i pow2n = _mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(p, _mm256_castsi256_ps(pow2n));
+}
+
+FORCE_INLINE __m256 swiglu_vec_avx2(__m256 g, __m256 u) {
+    const __m256 signbit = _mm256_set1_ps(-0.0f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    __m256 denom = _mm256_add_ps(one, exp_avx2(_mm256_xor_ps(g, signbit)));
+    return _mm256_mul_ps(_mm256_div_ps(g, denom), u);
+}
+
+static void swiglu_quant_q8_rows_scalar(const float *gu, int rows, int inter, int gu_stride,
+                                        float *hs, int hs_stride, int8_t *q, float *d, int do_q) {
+    const int nb = inter / QBLOCK;
+    const size_t d_stride = XD_ROW(nb);
+    for (int r = 0; r < rows; r++) {
+        const float *g = gu + (size_t)r * (size_t)gu_stride;
+        const float *u = g + inter;
+        float *hr = hs ? hs + (size_t)r * (size_t)hs_stride : NULL;
+        if (!do_q) {
+            if (hr) {
+                for (int i = 0; i < inter; i++) {
+                    float gi = g[i];
+                    hr[i] = (gi / (1.0f + expf(-gi))) * u[i];
+                }
+            }
+            continue;
+        }
+        int8_t *qr = q + (size_t)r * (size_t)inter;
+        float *dr = d + (size_t)r * d_stride;
+        for (int b = 0; b < nb; b++) {
+            float hb[QBLOCK], amax = 0.0f;
+            int base = b * QBLOCK;
+            for (int j = 0; j < QBLOCK; j++) {
+                int i = base + j;
+                float gi = g[i];
+                float v = (gi / (1.0f + expf(-gi))) * u[i];
+                hb[j] = v;
+                if (hr) hr[i] = v;
+                float a = fabsf(v);
+                if (a > amax) amax = a;
+            }
+            float scale = amax / 127.0f;
+            float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+            dr[b] = scale;
+            int sum = 0;
+            for (int j = 0; j < QBLOCK; j++) {
+                int qv = (int)lrintf(hb[j] * inv);
+                if (qv > 127) qv = 127;
+                else if (qv < -127) qv = -127;
+                qr[xq_pos(inter, base + j)] = (int8_t)qv;
+                sum += qv;
+            }
+            dr[nb + b] = (float)sum;
+        }
+    }
+}
+
+void swiglu_quant_q8_rows(const float *gu, int rows, int inter, int gu_stride,
+                          float *hs, int hs_stride, int8_t *q, float *d) {
+    if (rows <= 0 || inter <= 0) return;
+    const int do_q = (q != NULL && d != NULL && (inter % QBLOCK) == 0);
+    if (!hs && !do_q) return;
+    if ((inter % QBLOCK) != 0 || !cpu_has_avx2_fma_f16c()) {
+        swiglu_quant_q8_rows_scalar(gu, rows, inter, gu_stride, hs, hs_stride, q, d, do_q);
+        return;
+    }
+    const int nb = inter / QBLOCK, nb8 = nb & ~7;
+    const size_t d_stride = XD_ROW(nb);
+    uint8_t grp[8 * QBLOCK];
+    for (int r = 0; r < rows; r++) {
+        const float *g = gu + (size_t)r * (size_t)gu_stride;
+        const float *u = g + inter;
+        float *hr = hs ? hs + (size_t)r * (size_t)hs_stride : NULL;
+        int8_t *qr = do_q ? q + (size_t)r * (size_t)inter : NULL;
+        float *dr = do_q ? d + (size_t)r * d_stride : NULL;
+        for (int b = 0; b < nb; b++) {
+            const size_t off = (size_t)b * QBLOCK;
+            __m256 h0 = swiglu_vec_avx2(_mm256_loadu_ps(g + off),      _mm256_loadu_ps(u + off));
+            __m256 h1 = swiglu_vec_avx2(_mm256_loadu_ps(g + off + 8),  _mm256_loadu_ps(u + off + 8));
+            __m256 h2 = swiglu_vec_avx2(_mm256_loadu_ps(g + off + 16), _mm256_loadu_ps(u + off + 16));
+            __m256 h3 = swiglu_vec_avx2(_mm256_loadu_ps(g + off + 24), _mm256_loadu_ps(u + off + 24));
+            if (hr) {
+                _mm256_storeu_ps(hr + off,      h0);
+                _mm256_storeu_ps(hr + off + 8,  h1);
+                _mm256_storeu_ps(hr + off + 16, h2);
+                _mm256_storeu_ps(hr + off + 24, h3);
+            }
+            if (do_q) {
+                __m256i p = quantize_q8_vecs(h0, h1, h2, h3, dr + b, dr + nb + b);
+                if (b >= nb8) { _mm256_storeu_si256((__m256i *)(qr + off), p); continue; }
+                _mm256_storeu_si256((__m256i *)(grp + (b & 7) * QBLOCK), p);
+                if ((b & 7) == 7) to_group_order(grp, (uint8_t *)qr + (size_t)(b - 7) * QBLOCK);
+            }
+        }
     }
 }
 

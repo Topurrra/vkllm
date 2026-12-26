@@ -85,6 +85,10 @@ typedef struct {
     int (*prefill_chat)(void *user, const ChatRequest *rq, int (*alive)(void *), void *client, int *out_cached, int *out_prefilled);
     char *(*manage_sessions)(void *user, const char *action, cJSON *body, int *status);
     char *(*import_model)(void *user, const char *action, cJSON *body, const ImportSink *sink, int *status);
+    char *(*transcribe_audio)(void *user, const unsigned char *data, size_t len, const char *content_type,
+                              const char *language, int partial, int (*alive)(void *), void *client, int *status);
+    int   (*synthesize_speech)(void *user, cJSON *body, int (*alive)(void *), void *client,
+                               unsigned char **out_wav, size_t *out_len, char *err, size_t err_cap, int *status);
 } ServerEngine;
 
 /* Bundled cJSON's parse diagnostic has shared writes. Hold this nonrecursive

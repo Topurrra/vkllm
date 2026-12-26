@@ -36,6 +36,7 @@
 #include "text_cli.h"
 #include "cli/public/video.h"
 #include "cli/public/speech_cli.h"
+#include "runtime/public/speech.h"
 #include "text_pack.h"
 #include "package_identity.h"
 #include "text_plan.h"
@@ -4207,15 +4208,20 @@ static void cli_delivery_report(const Model *m, const Settings *s, const CallSta
    server.c turns HTTP requests into a ChatRequest; this part renders the conversation into tokens with the model's chat template,
    reuses what the model has already read (prefix cache), generates, and splits the words into thinking, answer and tool calls. */
 #define SRV_SHARED_CAP (UINT64_C(256) * 1024 * 1024)
+#define SRV_IMG_CACHE 4
 typedef struct { char *key; int *tok; int n, prefix, route; size_t bytes; } Span;
 typedef struct { const unsigned char *key; int route; } SrvScope;
 typedef struct { unsigned char key[CHAT_CACHE_SCOPE_BYTES]; int route; } SrvScopeKey;
-typedef struct { int *tok; int n; uint64_t last; ModelSnap *snap; uint64_t pfx; int pfx_n; SrvScopeKey scope; } SrvSlot;
+typedef struct { uint64_t hash; int rows, cols, n; float *emb; uint64_t last; } SrvImgCache;
+typedef struct { int at; uint64_t hash; } SrvImgTag;
+typedef struct { int *tok; int n; uint64_t last; ModelSnap *snap; uint64_t pfx; int pfx_n; SrvScopeKey scope; SrvImgTag imgs[16]; int nimgs; } SrvSlot;
 typedef struct {
-    Model *m; TextRuntime *text_rt; Settings base; int family, tools_ok, ink, decide_max_state;
+    Model *m; TextRuntime *text_rt; Vision *vis; Settings base; int family, tools_ok, ink, decide_max_state;
     char effort_default[16];
     float *logits; SpecStats st;
     int *live; int nlive, caplive;                       /* the tokens the model has read (its state is exactly these) */
+    SrvImgTag live_img[16]; int nlive_img;               /* (at, hash) tags for images resident in live KV */
+    SrvImgCache img_cache[SRV_IMG_CACHE]; uint64_t img_clock;
     ModelSnap *ckpt; int *ckpt_tok; int ckpt_n;          /* a snapshot after the system prompt / tool descriptions */
     int max_slots, cur_slot, prefix_cache; uint64_t srv_clock;
     SrvScopeKey ckpt_scope;
@@ -4226,7 +4232,128 @@ typedef struct {
     double ema_restore_mbps;
     char model_id[1100];
     char ini_path[1100];
+    SpeechSession *asr_sess, *tts_sess;
+    char asr_path[1024], asr_lang[32], tts_path[1024];
 } Srv;
+
+static void srv_img_free(Images *im) {
+    if (!im) return;
+    for (int i = 0; i < im->n; i++) { free(im->s[i].emb); im->s[i].emb = NULL; }
+    im->n = 0;
+}
+static void srv_clear_img_cache(Srv *S) {
+    if (!S) return;
+    for (int i = 0; i < SRV_IMG_CACHE; i++) {
+        free(S->img_cache[i].emb);
+        memset(&S->img_cache[i], 0, sizeof S->img_cache[i]);
+    }
+}
+static void srv_close_speech(Srv *S) {
+    if (!S) return;
+    if (S->asr_sess) { speech_session_close(S->asr_sess); S->asr_sess = NULL; }
+    if (S->tts_sess) { speech_session_close(S->tts_sess); S->tts_sess = NULL; }
+    S->asr_path[0] = 0; S->asr_lang[0] = 0; S->tts_path[0] = 0;
+}
+static int srv_has_images(const ChatRequest *rq) {
+    if (!rq || !cJSON_IsArray(rq->messages)) return 0;
+    for (const cJSON *m = rq->messages->child; m; m = m->next) {
+        const cJSON *parts = cJSON_GetObjectItemCaseSensitive(m, "parts");
+        if (!cJSON_IsArray(parts)) continue;
+        for (const cJSON *p = parts->child; p; p = p->next) {
+            const cJSON *t = cJSON_GetObjectItemCaseSensitive(p, "type");
+            if (cJSON_IsString(t) && !strcmp(t->valuestring, "image")) return 1;
+        }
+    }
+    return 0;
+}
+static uint64_t srv_hash_bytes(const uint8_t *p, size_t n) {
+    uint64_t h = UINT64_C(1469598103934665603);
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * UINT64_C(1099511628211);
+    return h ? h : 1;
+}
+static int srv_b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+static int srv_b64_decode(const char *s, uint8_t **out, size_t *out_len) {
+    *out = NULL; *out_len = 0;
+    if (!s || !s[0]) return -1;
+    size_t slen = strlen(s);
+    if (slen > (size_t)32u * 1024u * 1024u) return -1;
+    size_t cap = (slen / 4) * 3 + 4;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) return -1;
+    size_t n = 0;
+    uint32_t acc = 0;
+    int bits = 0, pad = 0;
+    for (size_t i = 0; i < slen; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == '=') { pad++; continue; }
+        if (pad) { free(buf); return -1; }
+        int v = srv_b64_val(c);
+        if (v < 0) { free(buf); return -1; }
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (n >= cap) { free(buf); return -1; }
+            buf[n++] = (uint8_t)((acc >> bits) & 0xFFu);
+        }
+    }
+    if (!n) { free(buf); return -1; }
+    *out = buf; *out_len = n;
+    return 0;
+}
+static int srv_encode_b64_image(Srv *S, const char *b64, float **out_emb, int *out_rows, int *out_cols,
+                                uint64_t *out_hash, char *err, size_t errn) {
+    *out_emb = NULL; *out_rows = 0; *out_cols = 0;
+    if (!S->vis || SP.vstart < 0 || SP.img < 0 || SP.vend < 0) {
+        snprintf(err, errn, "this model does not support image input (load a vision model such as Qwen3.5 / Qwen4)");
+        return -1;
+    }
+    uint8_t *raw = NULL; size_t raw_len = 0;
+    if (srv_b64_decode(b64, &raw, &raw_len) != 0) {
+        snprintf(err, errn, "invalid base64 image data");
+        return -1;
+    }
+    uint64_t h = srv_hash_bytes(raw, raw_len);
+    int D = model_cfg(S->m, C_HIDDEN);
+    for (int i = 0; i < SRV_IMG_CACHE; i++) {
+        if (S->img_cache[i].hash == h && S->img_cache[i].emb && S->img_cache[i].n > 0) {
+            size_t bytes = (size_t)S->img_cache[i].n * (size_t)D * sizeof(float);
+            float *copy = (float *)malloc(bytes);
+            free(raw);
+            if (!copy) { snprintf(err, errn, "out of memory copying cached image embedding"); return -1; }
+            memcpy(copy, S->img_cache[i].emb, bytes);
+            S->img_cache[i].last = ++S->img_clock;
+            *out_emb = copy; *out_rows = S->img_cache[i].rows; *out_cols = S->img_cache[i].cols;
+            if (out_hash) *out_hash = h;
+            return S->img_cache[i].n;
+        }
+    }
+    float *emb = NULL; int rows = 0, cols = 0;
+    int n = vision_encode_memory(S->vis, raw, raw_len, &emb, &rows, &cols, err, (int)errn);
+    free(raw);
+    if (n < 0 || !emb) return -1;
+    int lru = 0;
+    for (int i = 1; i < SRV_IMG_CACHE; i++)
+        if (!S->img_cache[i].emb || S->img_cache[i].last < S->img_cache[lru].last) lru = i;
+    size_t bytes = (size_t)n * (size_t)D * sizeof(float);
+    float *cached = (float *)malloc(bytes);
+    if (cached) {
+        memcpy(cached, emb, bytes);
+        free(S->img_cache[lru].emb);
+        S->img_cache[lru] = (SrvImgCache){ h, rows, cols, n, cached, ++S->img_clock };
+    }
+    *out_emb = emb; *out_rows = rows; *out_cols = cols;
+    if (out_hash) *out_hash = h;
+    return n;
+}
 
 typedef struct { TextRuntime *rt; const Settings *base; } NativeServer;
 static int native_count(void *user, const ChatRequest *rq, int *n);
@@ -4277,7 +4404,7 @@ static uint64_t srv_drop_root(Srv *s) {
 static uint64_t srv_drop_slot(SrvSlot *slot) {
     uint64_t bytes = pressure_snapshot_reclaim(slot->snap,slot->tok,slot->n);
     model_snap_free(slot->snap); slot->snap = NULL;
-    free(slot->tok); slot->tok = NULL; slot->n = 0; slot->last = 0;
+    free(slot->tok); slot->tok = NULL; slot->n = 0; slot->last = 0; slot->nimgs = 0;
     srv_scope_clear(&slot->scope);
     return bytes;
 }
@@ -4366,7 +4493,7 @@ static void srv_remember(Srv *S,char *key,int prefix,int route) {
 /* The conversation as the model's chat template writes it. sys_end: the end of the system prompt (and tool descriptions), base_end: the end
    of the last message (the answer starts after it). 0 on success. */
 static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinking_on, const char *effort_msg, Toks *P, int *sys_end, int *base_end,
-                      char *err, size_t errn) {
+                      Images *im, uint64_t *img_hashes, char *err, size_t errn) {
     const Tokenizer *tok = model_tokenizer(S->m);
     int nmsg = cJSON_GetArraySize(rq->messages), nuser = 0;
     Sb sys = {0};
@@ -4394,7 +4521,37 @@ static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinkin
         if (!strcmp(role, "system")) continue;
         if (!strcmp(role, "user")) {
             if (g_kind == CHAT_KIND_MISTRAL3 && i == last_user && system[0]) g_sys_hold = system;
-            turn_start(P, tok, "user"); tk_content(P, tok, content); turn_end(P, tok); nuser++;
+            turn_start(P, tok, "user");
+            const cJSON *parts = cJSON_GetObjectItemCaseSensitive(msg, "parts");
+            if (cJSON_IsArray(parts) && cJSON_GetArraySize(parts) > 0) {
+                for (const cJSON *pt = parts->child; pt; pt = pt->next) {
+                    const cJSON *jpt = cJSON_GetObjectItemCaseSensitive(pt, "type");
+                    const char *ty = cJSON_IsString(jpt) ? jpt->valuestring : "";
+                    if (!strcmp(ty, "text")) {
+                        const cJSON *jtx = cJSON_GetObjectItemCaseSensitive(pt, "text");
+                        if (cJSON_IsString(jtx) && jtx->valuestring[0]) tk_content(P, tok, jtx->valuestring);
+                    } else if (!strcmp(ty, "image")) {
+                        if (!im) { snprintf(err, errn, "image input is not supported here"); free(sys.s); return -1; }
+                        if (im->n >= 16) { snprintf(err, errn, "at most 16 images per request"); free(sys.s); return -1; }
+                        const cJSON *jb = cJSON_GetObjectItemCaseSensitive(pt, "b64");
+                        const char *b64 = cJSON_IsString(jb) ? jb->valuestring : NULL;
+                        float *emb = NULL; int rows = 0, cols = 0; uint64_t h = 0;
+                        tk_flush(P);
+                        int nt = srv_encode_b64_image(S, b64, &emb, &rows, &cols, &h, err, errn);
+                        if (nt < 0) { free(sys.s); return -1; }
+                        tk_push(P, SP.vstart);
+                        ImgSpan *sp = &im->s[im->n];
+                        sp->at = P->n; sp->rows = rows; sp->cols = cols; sp->emb = emb;
+                        if (img_hashes) img_hashes[im->n] = h;
+                        im->n++;
+                        for (int k = 0; k < nt; k++) tk_push(P, SP.img);
+                        tk_push(P, SP.vend);
+                    }
+                }
+            } else {
+                tk_content(P, tok, content);
+            }
+            turn_end(P, tok); nuser++;
         } else if (!strcmp(role, "assistant")) {
             const cJSON *calls = cJSON_GetObjectItemCaseSensitive(msg, "tool_calls");
             int nc = cJSON_IsArray(calls) ? cJSON_GetArraySize(calls) : 0;
@@ -4491,10 +4648,10 @@ static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinkin
 /* Both count and generation use the serialized template engine. No pending
    header or borrowed system prompt may survive a malformed request. */
 static int srv_render(Srv *s,const ChatRequest *rq,Tools *tl,int thinking,const char *effort,
-                      Toks *p,int *sys_end,int *base_end,char *err,size_t cap) {
+                      Toks *p,int *sys_end,int *base_end,Images *im,uint64_t *img_hashes,char *err,size_t cap) {
     int accum=g_accum;
     g_pend_n=0; g_sys_hold=NULL; g_role=""; g_keep_lead=0;
-    int rc=srv_render_core(s,rq,tl,thinking,effort,p,sys_end,base_end,err,cap);
+    int rc=srv_render_core(s,rq,tl,thinking,effort,p,sys_end,base_end,im,img_hashes,err,cap);
     g_pend_n=0; g_pend_tok=NULL; g_sys_hold=NULL; g_role=""; g_keep_lead=0;
     g_accum=accum;
     free(g_tools_hold); g_tools_hold=NULL;
@@ -4520,6 +4677,7 @@ static int srv_set_live(Srv *S, const int *a, int n) {
 static void srv_discard_live(Srv *s) {
     discard_turn(s->m);
     s->nlive=0;
+    s->nlive_img=0;
     s->cur_slot=-1;
 }
 /* How much of the prompt P the model has already read, after undoing whatever of its state does not belong to P.
@@ -4594,6 +4752,8 @@ static int srv_restore(Srv *s,int slot,LatencyCache *h) {
         }
     }
     if (srv_set_live(s,q?q->tok:s->ckpt_tok,n)) return -1;
+    s->nlive_img = q ? q->nimgs : 0;
+    if (q && q->nimgs > 0) memcpy(s->live_img, q->imgs, sizeof(SrvImgTag) * (size_t)q->nimgs);
     s->cur_slot=slot;
     return n;
 }
@@ -4871,9 +5031,10 @@ static int srv_count(void *user, const ChatRequest *rq, int *n) {
     Tools *tl = rq->tools && cJSON_GetArraySize(rq->tools) ? tools_from_defs(rq->tools) : NULL;
     int thinking_on; char emsg[64], err[200];
     srv_effort(S, rq, &thinking_on, emsg, sizeof emsg);
-    Toks P = {0}; int se, be;
-    int r = srv_render(S, rq, tl, thinking_on, emsg, &P, &se, &be, err, sizeof err);
+    Toks P = {0}; Images im = {0}; int se, be;
+    int r = srv_render(S, rq, tl, thinking_on, emsg, &P, &se, &be, &im, NULL, err, sizeof err);
     *n = r ? -1 : P.n;
+    srv_img_free(&im);
     free(P.v); tools_free(tl);
     return r;
 }
@@ -4889,7 +5050,7 @@ static int srv_prefill_chat(void *user, const ChatRequest *rq, int (*alive)(void
     if (out_cached) *out_cached = 0;
     if (out_prefilled) *out_prefilled = 0;
     Srv *S = (Srv *)user;
-    if (!S || S->text_rt || !S->m || S->base.shared_prefix_pages || !S->prefix_cache) return 0;
+    if (!S || S->text_rt || !S->m || S->base.shared_prefix_pages || !S->prefix_cache || srv_has_images(rq)) return 0;
     if (alive && !alive(client)) return 0;
     ChatResult tmp; memset(&tmp, 0, sizeof tmp);
     if (!srv_tools_ok(S, rq, &tmp)) return 0;
@@ -4898,7 +5059,7 @@ static int srv_prefill_chat(void *user, const ChatRequest *rq, int (*alive)(void
     int thinking_on = 0; char emsg[64], err[200] = "";
     srv_effort(S, rq, &thinking_on, emsg, sizeof emsg);
     Toks P = {0}; int se = 0, be = 0;
-    if (srv_render(S, rq, tl, thinking_on, emsg, &P, &se, &be, err, sizeof err) != 0) {
+    if (srv_render(S, rq, tl, thinking_on, emsg, &P, &se, &be, NULL, NULL, err, sizeof err) != 0) {
         free(P.v); tools_free(tl); return 0;
     }
     int target_n = be > 12 ? be - 4 : 0;
@@ -4931,6 +5092,44 @@ static int srv_prefill_chat(void *user, const ChatRequest *rq, int (*alive)(void
     return 0;
 }
 
+/* Clamp KV reuse position `from` whenever resident live images differ in (at, hash)
+   from the current request's images, or whenever `from` lands inside an image span. */
+static int srv_img_clamp_from(Srv *S, int from, const Images *im, const uint64_t *hashes) {
+    if (from <= 0) return 0;
+    if (!im->n && !S->nlive_img) return from;
+    int limit = from;
+    int ni = 0, nl = 0;
+    while (ni < im->n && im->s[ni].at < limit) {
+        if (nl < S->nlive_img && S->live_img[nl].at == im->s[ni].at && S->live_img[nl].hash == hashes[ni]) {
+            int span_end = im->s[ni].at + im->s[ni].rows * im->s[ni].cols;
+            if (span_end > limit) {
+                if (im->s[ni].at < limit) limit = im->s[ni].at;
+                break;
+            }
+            ni++; nl++;
+        } else {
+            int cut = im->s[ni].at;
+            if (nl < S->nlive_img && S->live_img[nl].at < cut) cut = S->live_img[nl].at;
+            if (cut < limit) limit = cut;
+            break;
+        }
+    }
+    if (nl < S->nlive_img && S->live_img[nl].at < limit) limit = S->live_img[nl].at;
+    if (limit >= from) return from;
+    if (limit > 0 && model_truncatable(S->m) && !model_truncate(S->m, limit)) {
+        S->nlive = limit;
+        int keep = 0;
+        while (keep < S->nlive_img && S->live_img[keep].at < limit) keep++;
+        S->nlive_img = keep;
+        return limit;
+    }
+    model_reset(S->m);
+    S->nlive = 0;
+    S->nlive_img = 0;
+    S->cur_slot = -1;
+    return 0;
+}
+
 static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, ChatResult *res, ModelProfile *pf) {
     Srv *S = (Srv *)user; Model *m = S->m;
     const Tokenizer *tok = model_tokenizer(m);
@@ -4943,13 +5142,14 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     if (tl && !tools_count(tl)) { tools_free(tl); tl = NULL; }
     int thinking_on; char emsg[64], err[200] = "";
     srv_effort(S, rq, &thinking_on, emsg, sizeof emsg);
-    Toks P = {0}; int sys_end = 0, base_end = 0;
-    if (srv_render(S, rq, tl, thinking_on, emsg, &P, &sys_end, &base_end, err, sizeof err)) {
-        res->status = 400; snprintf(res->error, sizeof res->error, "%s", err); free(P.v); tools_free(tl); return -1;
+    Toks P = {0}; Images im = {0}; uint64_t img_hashes[16] = {0}; int sys_end = 0, base_end = 0;
+    if (srv_render(S, rq, tl, thinking_on, emsg, &P, &sys_end, &base_end, &im, img_hashes, err, sizeof err)) {
+        res->status = 400; snprintf(res->error, sizeof res->error, "%s", err);
+        srv_img_free(&im); free(P.v); tools_free(tl); return -1;
     }
     if (pf) pf->prompt_tokens = P.n;
     SrvScope scope = {NULL, rq->latency_anthropic ? 2 : 1};
-    int scoped = S->base.shared_prefix_pages;
+    int scoped = S->base.shared_prefix_pages && !im.n;
     if (scoped && S->prefix_cache && !tl && rq->cache_scope && !g_dlm &&
         !P.has_mm && !P.is_emb && !P.pos3 && model_snap_scoped_supported(m)) scope.key = rq->cache_scope;
     if (!scoped) { const char *dump = env_get("SERVER_DUMP");   /* test hook: VKLLM_SERVER_DUMP=file keeps the ids of the last rendered prompt */
@@ -4966,7 +5166,7 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
         res->delivery.json = rq->observe_json ? CHAT_JSON_MISSING : CHAT_JSON_NOT_REQUESTED;
         delivery_finish(&res->delivery);
         res->status = 400; snprintf(res->error, sizeof res->error, "the prompt is %d tokens but the context is %d (start the server with --context N)", P.n, model_ctx(m));
-        free(P.v); tools_free(tl); return -1;
+        srv_img_free(&im); free(P.v); tools_free(tl); return -1;
     }
     int requested_cap = rq->max_tokens > 0 ? rq->max_tokens : ss.max_tokens;
     int context_cap = requested_cap <= 0 || requested_cap > room;
@@ -5006,9 +5206,10 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
         srv_discard_live(S);
         res->status=500;
         snprintf(res->error,sizeof res->error,"conversation restore failed, retry with a fresh prompt");
-        free(P.v); tools_free(tl);
+        srv_img_free(&im); free(P.v); tools_free(tl);
         return -1;
     }
+    if (!scoped && (im.n || S->nlive_img)) from = srv_img_clamp_from(S, from, &im, img_hashes);
     double restored = now_sec();
     int cached = from;
     int snap_min = scoped ? 16 : srv_snap_min_tokens(S);
@@ -5033,9 +5234,10 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     ModelSnap *candidate = NULL;  /* unpublished until this request succeeds */
     if (sink_gone((void *)sk)) {
         srv_discard_live(S);
-        res->status = 499; free(P.v); tools_free(tl); return -1;
+        res->status = 499; srv_img_free(&im); free(P.v); tools_free(tl); return -1;
     }
-    if (S->prefix_cache && (!scoped || scope.key) && from < sys_end && sys_end >= snap_min && sys_end < P.n && !S->ink) {
+    int img_before_sys = (im.n > 0 && im.s[0].at < sys_end);
+    if (S->prefix_cache && (!scoped || scope.key) && !img_before_sys && from < sys_end && sys_end >= snap_min && sys_end < P.n && !S->ink) {
         /* Read and capture the legal root checkpoint before decoding.
            No split or cache metadata is touched on ineligible scoped turns. */
         /* The generation hook does not yet exist: poll this request's own sink. */
@@ -5048,7 +5250,7 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
             res->status = pref == MODEL_PREFILL_CANCELLED || sink_gone((void *)sk) ? 499 : 500;
             snprintf(res->error, sizeof res->error, "%s",
                      pref == MODEL_KV_IO_ERROR ? kv_io_error : "prefix prefill interrupted or failed");
-            srv_discard_live(S); free(P.v); tools_free(tl); return -1;
+            srv_discard_live(S); srv_img_free(&im); free(P.v); tools_free(tl); return -1;
         }
         from = sys_end;
         if (!(S->ckpt && (!scoped || srv_scope_equal(&S->ckpt_scope,scope)) &&
@@ -5073,7 +5275,14 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     x.xml = g_tools_xml && tl != NULL; x.jsonf = g_tools_json && tl != NULL;
     x.profile = pf; x.profile_start = t_start;
     GenHook hook = {srv_tok, srv_stop, &x};
-    Images noimg; memset(&noimg, 0, sizeof noimg);
+    Images suffix_im; memset(&suffix_im, 0, sizeof suffix_im);
+    for (int k = 0; k < im.n; k++) {
+        if (im.s[k].at >= from) {
+            ImgSpan sp = im.s[k];
+            sp.at -= from;
+            suffix_im.s[suffix_im.n++] = sp;
+        }
+    }
     SustainTurn turn_sustain;
     if (ss.sustained_policy) {
         memset(&turn_sustain,0,sizeof turn_sustain);
@@ -5102,7 +5311,7 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     g_turn_user_text = last_user_text;
     g_turn_effort = rq->effort[0] ? rq->effort : S->effort_default;
     g_hook = &hook;
-    int stop = generate(m, &ss, &suffix, &noimg, S->logits, thinking_on, &S->st, tl ? &cs : NULL);
+    int stop = generate(m, &ss, &suffix, &suffix_im, S->logits, thinking_on, &S->st, tl ? &cs : NULL);
     g_hook = NULL;
     g_turn_user_text = NULL;
     g_turn_effort = NULL;
@@ -5175,8 +5384,10 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
             memcpy(S->live,P.v,sizeof(int)*(size_t)P.n);
             if (pos > P.n) memcpy(S->live+P.n,x.gen,sizeof(int)*(size_t)(pos-P.n));
             S->nlive = pos;
-        } else { model_reset(m); S->nlive=0; }
-    } else { model_reset(m); S->nlive = 0; }
+            S->nlive_img = im.n;
+            for (int k = 0; k < im.n; k++) S->live_img[k] = (SrvImgTag){ im.s[k].at, img_hashes[k] };
+        } else { model_reset(m); S->nlive=0; S->nlive_img=0; }
+    } else { model_reset(m); S->nlive = 0; S->nlive_img = 0; }
     /* tool calls */
     cJSON *calls = cJSON_CreateArray();
     for (int i = 0; i < cs.ncalls; i++) {
@@ -5254,6 +5465,8 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
                 memcpy(next.tok,S->live,sizeof(int)*(size_t)next.n);
                 next.pfx_n=next.n<64?next.n:64;
                 next.pfx=srv_pfx_hash(next.tok,next.n,next.pfx_n);
+                next.nimgs=S->nlive_img;
+                if (next.nimgs>0) memcpy(next.imgs,S->live_img,sizeof(SrvImgTag)*(size_t)next.nimgs);
             }
         }
         int *ids = candidate ? (int *)malloc(sizeof *ids * (size_t)sys_end) : NULL;
@@ -5310,6 +5523,7 @@ done:
                 scope.key ? "scoped" : "fresh",model_snap_page_bytes(m),model_snap_page_savings(m),
                 srv_shared_used(S),budget_reclaimed,cached,hcache.restore_s < 0 ? -1.0 : 1000*hcache.restore_s);
     }
+    srv_img_free(&im);
     free(P.v); free(x.gen); free(x.hold); free(x.text.s);
     for (int i = 0; i < cs.ncalls; i++) free(cs.calls[i]);
     free(cs.buf);
@@ -5360,6 +5574,12 @@ static int srv_chat_observe(void *user, const ChatRequest *rq, const ChatSink *s
 static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatResult *res) {
     Srv *s = (Srv *)user;
     if (s->text_rt) {
+        if (srv_has_images(rq)) {
+            memset(res, 0, sizeof *res);
+            res->status = 400;
+            snprintf(res->error, sizeof res->error, "this model does not support image input (switch to a vision model such as Qwen3.5 / Qwen4)");
+            return -1;
+        }
         NativeServer ns = { s->text_rt, &s->base };
         return native_chat(&ns, rq, sk, res);
     }
@@ -6252,6 +6472,160 @@ static int srv_list_add_root(cJSON *arr, const Srv *S, const char *root, int ful
     return count;
 }
 
+static void srv_discover_speech(const Srv *S, char *asr_out, size_t asr_cap, char *tts_out, size_t tts_cap) {
+    if (asr_out && asr_cap) asr_out[0] = 0;
+    if (tts_out && tts_cap) tts_out[0] = 0;
+    const char *e_asr = env_get("ASR_MODEL");
+    if (asr_out && asr_cap && e_asr && e_asr[0] && file_exists(e_asr))
+        snprintf(asr_out, asr_cap, "%s", e_asr);
+    const char *e_tts = env_get("TTS_MODEL");
+    if (tts_out && tts_cap && e_tts && e_tts[0] && file_exists(e_tts))
+        snprintf(tts_out, tts_cap, "%s", e_tts);
+    if ((!asr_out || asr_out[0]) && (!tts_out || tts_out[0])) return;
+
+    char root[1024];
+    srv_resolve_root(S, root, sizeof root);
+    const char *roots[2] = { root, NULL };
+    int nroots = 1;
+#ifdef _WIN32
+    if (!srv_path_equal(root, "C:\\Models")) roots[nroots++] = "C:\\Models";
+#endif
+    for (int ri = 0; ri < nroots; ++ri) {
+        if ((!asr_out || asr_out[0]) && (!tts_out || tts_out[0])) break;
+        SetupModelEntry *items = NULL;
+        int count = 0;
+        if (setup_list_models(roots[ri], &items, &count) == 0 && items) {
+            for (int i = 0; i < count; ++i) {
+                PackageIdentity id = package_identify(items[i].path);
+                if (id.status != PKG_RECOGNIZED) continue;
+                if (asr_out && asr_cap && !asr_out[0] && id.kind == PKG_TRANSCRIPTION)
+                    snprintf(asr_out, asr_cap, "%s", items[i].path);
+                if (tts_out && tts_cap && !tts_out[0] && id.kind == PKG_SYNTHESIS)
+                    snprintf(tts_out, tts_cap, "%s", items[i].path);
+            }
+            free(items);
+        }
+    }
+}
+
+static void srv_add_capabilities(cJSON *res, const Srv *S) {
+    if (!res || !S) return;
+    char asr_p[1024] = "", tts_p[1024] = "";
+    srv_discover_speech(S, asr_p, sizeof asr_p, tts_p, sizeof tts_p);
+    cJSON *cap = cJSON_AddObjectToObject(res, "capabilities");
+    if (!cap) return;
+    cJSON_AddBoolToObject(cap, "vision", S->vis != NULL);
+    cJSON_AddBoolToObject(cap, "asr", asr_p[0] != 0);
+    cJSON_AddBoolToObject(cap, "tts", tts_p[0] != 0);
+}
+
+static char *srv_transcribe_audio(void *user, const unsigned char *data, size_t len, const char *content_type,
+                                  const char *language, int partial, int (*alive)(void *), void *client, int *status) {
+    Srv *S = (Srv *)user;
+    if (!S || !data || !len) return srv_json_err(status, 400, "Empty audio payload.");
+    char asr_p[1024] = "";
+    srv_discover_speech(S, asr_p, sizeof asr_p, NULL, 0);
+    if (!asr_p[0])
+        return srv_json_err(status, 503, "No local speech-to-text model (.vklm) found. Place a GigaAM or FastConformer .vklm in your models folder or set VKLLM_ASR_MODEL.");
+    const char *lang = (language && language[0]) ? language : "";
+    if (!S->asr_sess || !srv_path_equal(S->asr_path, asr_p) || strcmp(S->asr_lang, lang)) {
+        if (S->asr_sess) { speech_session_close(S->asr_sess); S->asr_sess = NULL; }
+        S->asr_path[0] = 0; S->asr_lang[0] = 0;
+        SpeechOptions so; memset(&so, 0, sizeof so);
+        so.model = asr_p;
+        so.language = lang[0] ? lang : NULL;
+        so.synthesis = 0;
+        so.gpu = 0; /* CPU-only so active LLM VRAM is never disturbed */
+        so.device = -1;
+        so.threads = S->base.threads > 0 ? S->base.threads : 0;
+        char serr[256] = "";
+        S->asr_sess = speech_session_open(&so, serr, (int)sizeof serr);
+        if (!S->asr_sess)
+            return srv_json_err(status, 500, serr[0] ? serr : "Failed to open local speech-to-text model.");
+        snprintf(S->asr_path, sizeof S->asr_path, "%s", asr_p);
+        snprintf(S->asr_lang, sizeof S->asr_lang, "%s", lang);
+    }
+    int is_wav = !(content_type && strstr(content_type, "audio/pcm"));
+    if (len >= 4 && !memcmp(data, "RIFF", 4)) is_wav = 1;
+    SrvPrefillStop sc = { alive, client };
+    char *json = NULL;
+    char serr[256] = "";
+    SpeechResult sr = speech_session_transcribe(S->asr_sess, data, len, partial, is_wav, &json, serr, (int)sizeof serr,
+                                                alive ? srv_prefill_stop : NULL, &sc);
+    if (sr == SPEECH_OK && json) {
+        size_t jn = strlen(json);
+        char *copy = (char *)malloc(jn + 1);
+        if (copy) memcpy(copy, json, jn + 1);
+        speech_transcript_free(json);
+        *status = copy ? 200 : 500;
+        return copy;
+    }
+    if (json) speech_transcript_free(json);
+    if (sr == SPEECH_CANCELLED) { *status = 499; return NULL; }
+    if (sr == SPEECH_INVALID_AUDIO)
+        return srv_json_err(status, 400, serr[0] ? serr : "Invalid audio payload (expected 16 kHz mono WAV or PCM).");
+    return srv_json_err(status, 500, serr[0] ? serr : "Speech transcription failed.");
+}
+
+static int srv_synthesize_speech(void *user, cJSON *body, int (*alive)(void *), void *client,
+                                 unsigned char **out_wav, size_t *out_len, char *err, size_t err_cap, int *status) {
+    Srv *S = (Srv *)user;
+    if (out_wav) *out_wav = NULL;
+    if (out_len) *out_len = 0;
+    if (!S || !body || !cJSON_IsObject(body)) {
+        *status = 400;
+        if (err && err_cap) snprintf(err, err_cap, "Expected JSON object with 'input' or 'text'.");
+        return -1;
+    }
+    const cJSON *ji = cJSON_GetObjectItemCaseSensitive(body, "input");
+    if (!cJSON_IsString(ji)) ji = cJSON_GetObjectItemCaseSensitive(body, "text");
+    const char *text = cJSON_IsString(ji) ? ji->valuestring : NULL;
+    if (!text || !text[0] || !speech_synthesis_input_valid(text)) {
+        *status = 400;
+        if (err && err_cap) snprintf(err, err_cap, "Provide a non-empty valid 'input' or 'text' string for speech synthesis.");
+        return -1;
+    }
+    char tts_p[1024] = "";
+    srv_discover_speech(S, NULL, 0, tts_p, sizeof tts_p);
+    if (!tts_p[0]) {
+        *status = 503;
+        if (err && err_cap) snprintf(err, err_cap, "No local text-to-speech model (.vklm) found. Place an OmniVoice .vklm in your models folder or set VKLLM_TTS_MODEL.");
+        return -1;
+    }
+    if (!S->tts_sess || !srv_path_equal(S->tts_path, tts_p)) {
+        if (S->tts_sess) { speech_session_close(S->tts_sess); S->tts_sess = NULL; }
+        S->tts_path[0] = 0;
+        SpeechOptions so; memset(&so, 0, sizeof so);
+        so.model = tts_p;
+        so.synthesis = 1;
+        so.gpu = 0; /* CPU-only so active LLM VRAM is never disturbed */
+        so.device = -1;
+        so.threads = S->base.threads > 0 ? S->base.threads : 0;
+        char serr[256] = "";
+        S->tts_sess = speech_session_open(&so, serr, (int)sizeof serr);
+        if (!S->tts_sess) {
+            *status = 500;
+            if (err && err_cap) snprintf(err, err_cap, "%s", serr[0] ? serr : "Failed to open local text-to-speech model.");
+            return -1;
+        }
+        snprintf(S->tts_path, sizeof S->tts_path, "%s", tts_p);
+    }
+    SrvPrefillStop sc = { alive, client };
+    char serr[256] = "";
+    SpeechResult sr = speech_session_synthesize(S->tts_sess, text, out_wav, out_len, serr, (int)sizeof serr,
+                                                alive ? srv_prefill_stop : NULL, &sc);
+    if (sr == SPEECH_OK && out_wav && *out_wav && out_len && *out_len) {
+        *status = 200;
+        return 0;
+    }
+    if (out_wav && *out_wav) { free(*out_wav); *out_wav = NULL; }
+    if (out_len) *out_len = 0;
+    if (sr == SPEECH_CANCELLED) { *status = 499; return -1; }
+    *status = (sr == SPEECH_INVALID_TEXT) ? 400 : 500;
+    if (err && err_cap) snprintf(err, err_cap, "%s", serr[0] ? serr : "Speech synthesis failed.");
+    return -1;
+}
+
 static char *srv_list_library(void *user, int *status) {
     Srv *S = (Srv *)user;
     char root[1024], def_dest[1024];
@@ -6271,6 +6645,7 @@ static char *srv_list_library(void *user, int *status) {
     cJSON_AddStringToObject(res, "default_dest_dir", def_dest);
     if (dest_free >= 0.0)
         cJSON_AddNumberToObject(res, "dest_free_gb", floor(dest_free * 10.0 + 0.5) / 10.0);
+    srv_add_capabilities(res, S);
     cJSON *arr = cJSON_AddArrayToObject(res, "models");
 
     if (arr && seen) {
@@ -6303,7 +6678,7 @@ static TextRuntime *srv_open_text_model(const char *path, const Settings *s, int
         .expected_family = family
     };
     static AutoGpuCollection gpu_col;
-    if (family == TP_LIGHTNING && s->gpu_layers != 0 && s->gpu_head != 0) {
+    if (family == TP_LIGHTNING && (s->gpu_layers != 0 || s->gpu_head == 1)) {
         memset(&gpu_col, 0, sizeof gpu_col);
         AutoGpuPins gate = {{1, 1}, {s->gpu_device, s->gpu_device >= 0}, {0, 1}, {0, 1}};
         int rc = auto_gpu_collect(&gate, 0, now_sec() + 10, NULL, &gpu_col);
@@ -6312,6 +6687,10 @@ static TextRuntime *srv_open_text_model(const char *path, const Settings *s, int
             gpu_col.evidence.transport == AUTO_GPU_REPLY && gpu_col.payload == AUTO_PAYLOAD_VALID &&
             gpu_col.result.kind == GPU_RESULT_Q4_OK && idx >= 0 && idx < gpu_col.result.devices.count) {
             opts.head_device = &gpu_col.result.devices.dev[idx];
+            if (s->gpu_layers != 0) {
+                opts.full_gpu = 1;
+                opts.gpu_cache_mib = s->gpu_expert_cache > 0 ? s->gpu_expert_cache : 0;
+            }
         }
     }
     return text_runtime_open(path, &opts, err, err_cap);
@@ -6342,6 +6721,7 @@ static int srv_activate_path(Srv *S, const char *target_path, char *err, size_t 
         }
         S->text_rt = nrt;
         S->m = NULL;
+        S->vis = NULL;
         S->family = 0;
         S->ink = 0;
         S->tools_ok = 0;
@@ -6355,6 +6735,7 @@ static int srv_activate_path(Srv *S, const char *target_path, char *err, size_t 
 
     ModelOptions mo = loader_options(&S->base, 1, 0, 0, 0);
     Model *nm = srv_load_one_model(target_path, &mo);
+    Vision *nvis = NULL;
     int family = 0, tools_ok = 0, thinking_on = 0;
     char gerr[256] = "";
     if (!nm) {
@@ -6362,14 +6743,17 @@ static int srv_activate_path(Srv *S, const char *target_path, char *err, size_t 
         return -1;
     }
     if (!model_jev_available(nm)) {
-        if (init_chat_model_globals(nm, &S->base, NULL, &family, &tools_ok, &thinking_on,
+        nvis = S->base.vision ? vision_load(nm, S->base.image_max_pixels) : NULL;
+        if (init_chat_model_globals(nm, &S->base, &nvis, &family, &tools_ok, &thinking_on,
                                     S->effort_default, sizeof S->effort_default, gerr, sizeof gerr) != 0) {
             if (err && err_cap) snprintf(err, err_cap, "Model cannot be served: %s", gerr[0] ? gerr : "unsupported chat template");
+            vision_free(nvis);
             model_free(nm);
             return -1;
         }
         if (family == FAMILY_LLAMA && (g_chat_flags & CHAT_STYLE_MASK) == 2) {
             if (err && err_cap) snprintf(err, err_cap, "Base model has no chat template and cannot be served.");
+            vision_free(nvis);
             model_free(nm);
             return -1;
         }
@@ -6379,17 +6763,22 @@ static int srv_activate_path(Srv *S, const char *target_path, char *err, size_t 
     float *nlogits = (float *)malloc(sizeof(float) * (size_t)model_vocab(nm));
     if (!nlogits) {
         if (err && err_cap) snprintf(err, err_cap, "Out of memory allocating logits buffer.");
+        vision_free(nvis);
         model_free(nm);
         return -1;
     }
     S->m = nm;
+    S->vis = nvis;
     S->text_rt = NULL;
     S->logits = nlogits;
     S->family = family;
     S->ink = g_ink;
     S->tools_ok = tools_ok;
     srv_stem(target_path, S->model_id, sizeof S->model_id);
-    if (!S->base.quiet) model_print_info(S->m);
+    if (!S->base.quiet) {
+        model_print_info(S->m);
+        if (S->vis) fprintf(stderr, "vision: enabled for %s\n", S->model_id);
+    }
     return 0;
 }
 
@@ -6401,7 +6790,8 @@ static int srv_reload_model(Srv *S, const char *new_path, char *err, size_t err_
     /* Tear down current model state cleanly before loading the next model. */
     srv_drop_root(S);
     if (S->slots) for (int k = 0; k < S->max_slots; ++k) srv_drop_slot(&S->slots[k]);
-    free(S->live); S->live = NULL; S->nlive = 0; S->caplive = 0;
+    free(S->live); S->live = NULL; S->nlive = 0; S->caplive = 0; S->nlive_img = 0;
+    srv_clear_img_cache(S);
     for (int k = 0; k < SRV_SPANS; ++k) {
         free(S->spans[k].key); S->spans[k].key = NULL;
         free(S->spans[k].tok); S->spans[k].tok = NULL;
@@ -6411,6 +6801,7 @@ static int srv_reload_model(Srv *S, const char *new_path, char *err, size_t err_
     S->cur_slot = -1;
     free(S->logits); S->logits = NULL;
     if (g_dlm) { model_free(g_dlm); g_dlm = NULL; g_dhn = 0; free(g_dlogits); g_dlogits = NULL; }
+    if (S->vis) { vision_free(S->vis); S->vis = NULL; }
     if (S->m) { model_free(S->m); S->m = NULL; }
     if (S->text_rt) { text_runtime_close(S->text_rt); S->text_rt = NULL; }
 
@@ -6514,6 +6905,7 @@ static char *srv_switch_model(void *user, cJSON *body, int *status,
         cJSON_AddStringToObject(res, "path", S->base.model);
         cJSON_AddBoolToObject(res, "jev", is_jev);
         cJSON_AddBoolToObject(res, "saved", saved);
+        srv_add_capabilities(res, S);
     }
     char *out = res ? cJSON_PrintUnformatted(res) : NULL;
     cJSON_Delete(res);
@@ -10127,18 +10519,28 @@ static int native_serve(const Settings *s,const TextRuntimeOptions *opts,const c
     S->cur_slot = -1;
     S->text_rt = rt;
     S->base = *s;
-    S->max_slots = 1;
+    S->prefix_cache = s->prefix_cache;
+    S->max_slots = s->max_slots >= 1 ? (s->max_slots > 16 ? 16 : s->max_slots) : 1;
+    if (S->max_slots > 1 || s->shared_prefix_pages) S->slots = (SrvSlot *)calloc((size_t)S->max_slots, sizeof *S->slots);
+    if (!S->slots) S->max_slots = 1;
     snprintf(S->effort_default, sizeof S->effort_default, "%s", "off");
     srv_stem(s->model, id, sizeof id);
     snprintf(S->model_id, sizeof S->model_id, "%s", id);
     snprintf(S->ini_path, sizeof S->ini_path, "%s", (ini_path && ini_path[0]) ? ini_path : "vkllm.ini");
     ServerEngine eng = {
-        .user = S, .model_id = id, .max_slots = 1, .server_queue = s->server_queue,
+        .user = S, .model_id = id, .max_slots = S->max_slots, .server_queue = s->server_queue,
         .chat = srv_chat, .count_tokens = srv_count, .decide = srv_decide, .decide_live = srv_decide_live,
         .list_library = srv_list_library, .switch_model = srv_switch_model, .manage_config = srv_manage_config,
-        .prefill_chat = srv_prefill_chat, .manage_sessions = srv_manage_sessions, .import_model = srv_import_model
+        .prefill_chat = srv_prefill_chat, .manage_sessions = srv_manage_sessions, .import_model = srv_import_model,
+        .transcribe_audio = srv_transcribe_audio, .synthesize_speech = srv_synthesize_speech
     };
     int rc = server_run(host,port,&eng);
+    srv_clear_img_cache(S);
+    srv_close_speech(S);
+    if (S->vis) vision_free(S->vis);
+    srv_drop_root(S);
+    if (S->slots) for (int k = 0; k < S->max_slots; k++) srv_drop_slot(&S->slots[k]);
+    free(S->slots);
     if (S->text_rt) text_runtime_close(S->text_rt);
     if (S->m) model_free(S->m);
     free(S->logits);
@@ -10198,10 +10600,16 @@ static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *pla
     int nl=family==TP_LIGHTNING;
     const char *name=nl?"Nemotron Lightning":"DiffusionGemma";
     int head=s->gpu_head==1 && opt_is_set(find_opt("gpu_head"));
+    int nl_gpu_allowed=nl && (run->allowed_modes&PKG_MODE_VULKAN);
+    int full_gpu=nl_gpu_allowed && s->gpu_layers!=0;
     if (s->gpu_head>1 || s->gpu_head<-1 || s->gpu_device<-1 ||
-        (head && !(run->allowed_modes&PKG_MODE_VOCAB_HEAD)) || (s->gpu_layers!=0 && opt_is_set(find_opt("gpu_layers"))) ||
-        s->gpu_prefill_only || s->draft_gpu_layers || (!head && s->gpu_device>=0 && native_pinned("gpu_device"))) {
-        fputs("No transformer layer offload for this model. Use --gpu 0. Lightning supports --gpu-head 1 for its output only.\n",stderr);
+        (head && !(run->allowed_modes&PKG_MODE_VOCAB_HEAD)) ||
+        (!nl_gpu_allowed && s->gpu_layers!=0 && opt_is_set(find_opt("gpu_layers"))) ||
+        s->gpu_prefill_only || s->draft_gpu_layers ||
+        (!head && !full_gpu && s->gpu_device>=0 && native_pinned("gpu_device")) ||
+        (!full_gpu && s->gpu_expert_cache>0 && native_pinned("gpu_expert_cache"))) {
+        fputs(nl ? "Invalid GPU options for Nemotron Lightning. Use --gpu 0 for CPU, --gpu 0 --gpu-head 1 for Vulkan head only, or --gpu 99 (default) for full 52-layer Vulkan.\n"
+                 : "No transformer layer offload for DiffusionGemma. Use --gpu 0.\n",stderr);
         return 1;
     }
     if (s->tools[0] || s->solospec[0] || s->draft_model[0] || s->control_vector[0] ||
@@ -10245,8 +10653,11 @@ static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *pla
         (*run->config || run->explain))
         fprintf(stderr,"%s uses mapped weights and its own KV layout. Generic preload, repack, fast scores and MTP are inactive.\n",name);
     strcpy(s->effort,"off"); strcpy(s->kv_type,"auto");
-    s->gpu_layers=0; s->gpu_head=head; s->gpu_sample=s->gpu_replay=s->moe_prefill_gpu=s->prompt_refill=0;
-    s->gpu_experts=s->gpu_expert_cache=0;
+    s->gpu_layers=full_gpu ? (s->gpu_layers<0 || s->gpu_layers>52 ? 52 : s->gpu_layers) : 0;
+    s->gpu_head=full_gpu ? 1 : head;
+    s->gpu_sample=s->gpu_replay=s->moe_prefill_gpu=s->prompt_refill=0;
+    s->gpu_experts=0;
+    s->gpu_expert_cache=full_gpu ? (s->gpu_expert_cache>0 ? s->gpu_expert_cache : 0) : 0;
     s->mtp=s->mtp_adapt=s->copy_ahead=s->fast_scores=s->preload=s->repack=s->engram_cache=0;
     s->prefix_cache=s->vision=s->loop_guard=s->thinking_budget=0; s->max_slots=1; s->batch=1;
     TextPlanInfo info; char err[256]="";
@@ -10274,7 +10685,8 @@ static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *pla
     }
     if (!s->quiet || run->dry || run->explain || run->write || run->show) {
         fprintf(stderr,"%s | %s | %d threads | %d context | %d output | %s\n",
-                name,head?"CPU + requested Vulkan output head":"CPU",s->threads,s->context,s->max_tokens,
+                name,full_gpu?"Vulkan 52-layer + AVX2 cold experts":head?"CPU + requested Vulkan output head":"CPU",
+                s->threads,s->context,s->max_tokens,
                 nl?(s->temperature>0?"sampled":"greedy"):"diffusion");
         if (run->auto_flag || run->show || run->write) {
             fprintf(stderr,"Mapped %.2f GiB, workspace lower bound %.3f GiB. ",
@@ -10282,7 +10694,8 @@ static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *pla
             if (known) fprintf(stderr,"Host available %.2f GiB. ",avail/1073741824.);
             else fputs("Host availability unknown. ",stderr);
             fputs("Residency and peak fit unverified.\n",stderr);
-            if (head) fputs("Vulkan head matrix estimate 189 MiB packed or 1344 MiB expanded, plus buffers, staging and driver memory. Preview does not probe devices.\n",stderr);
+            if (full_gpu) fputs("Vulkan 52-layer resident backbone ~1.64 GiB + dynamic NVFP4 expert cache (capped <= 60% VRAM).\n",stderr);
+            else if (head) fputs("Vulkan head matrix estimate 189 MiB packed or 1344 MiB expanded, plus buffers, staging and driver memory. Preview does not probe devices.\n",stderr);
             if (known && info.mapped>avail-info.workspace)
                 fputs("The full mapping exceeds available headroom. Paging may slow generation.\n",stderr);
         }
@@ -10297,6 +10710,7 @@ static int native_run(Settings *s,int family,const NativeRun *run) {
         fputs("Select one prompt source or --serve. Raw text and token IDs bypass system prompts.\n",stderr);
         return 1;
     }
+    Settings srv_base = *s;
     AutoPlan plan={0};
     if (native_plan(s,family,run,&plan)) return 1;
     if (run->compare) return print_auto_advice(run->compare,s,&plan,0,run->dry);
@@ -10313,22 +10727,36 @@ static int native_run(Settings *s,int family,const NativeRun *run) {
     if (run->temporary && activate_session_ini(s,&plan)) return 1;
     AutoGpuCollection gpu={0};
     TextRuntimeOptions opts={.threads=s->threads,.context=s->context,.quiet=s->quiet,.expected_family=family};
-    if (s->gpu_head) {
-        /* Only the explicit projection uses Vulkan. No ordinary decoder layers
-           are advertised. Q4 evidence gates device access, not head accuracy. */
+    int want_full = (family == TP_LIGHTNING && s->gpu_layers != 0);
+    int want_gpu = want_full || s->gpu_head == 1;
+    if (want_gpu) {
+        /* Q4 evidence gates Vulkan device access for Lightning full-52 or head-only offload. */
         AutoGpuPins gate={{1,1},{s->gpu_device,s->gpu_device>=0},{0,1},{0,1}};
         int rc=auto_gpu_collect(&gate,0,now_sec()+10,NULL,&gpu);
         int i=gpu.result.selected;
-        if (rc || gpu.decision.conflict || !(gpu.decision.allowed&AUTO_GPU_DECODE) ||
-            gpu.evidence.transport!=AUTO_GPU_REPLY || gpu.payload!=AUTO_PAYLOAD_VALID ||
-            gpu.result.kind!=GPU_RESULT_Q4_OK || i<0 || i>=gpu.result.devices.count ||
-            !session_identity_valid(i,&gpu.result.devices.dev[i])) {
-            fprintf(stderr,"Vulkan head unavailable: %s\n",gpu.diagnostic); return 1;
+        int ok=!rc && !gpu.decision.conflict && (gpu.decision.allowed&AUTO_GPU_DECODE) &&
+            gpu.evidence.transport==AUTO_GPU_REPLY && gpu.payload==AUTO_PAYLOAD_VALID &&
+            gpu.result.kind==GPU_RESULT_Q4_OK && i>=0 && i<gpu.result.devices.count &&
+            session_identity_valid(i,&gpu.result.devices.dev[i]);
+        if (!ok) {
+            int explicit_gpu=(want_full && native_pinned("gpu_layers")) || (!want_full && s->gpu_head==1);
+            if (explicit_gpu) {
+                fprintf(stderr,"Vulkan %s unavailable: %s\n",want_full?"acceleration":"head",gpu.diagnostic);
+                return 1;
+            }
+            if (!s->quiet)
+                fprintf(stderr,"gpu: unavailable (%s); running Nemotron Lightning on CPU\n",gpu.diagnostic);
+        } else {
+            opts.head_device=&gpu.result.devices.dev[i];
+            opts.full_gpu=want_full;
+            opts.gpu_cache_mib=want_full && s->gpu_expert_cache>0 ? s->gpu_expert_cache : 0;
         }
-        opts.head_device=&gpu.result.devices.dev[i];
     }
     rng_state ^= s->seed ? (uint64_t)s->seed : (uint64_t)(now_sec()*1e6);
-    if (run->serve) return native_serve(s,&opts,run->host,run->port,run->config);
+    if (run->serve) {
+        if (!srv_base.threads) srv_base.threads = s->threads;
+        return native_serve(&srv_base,&opts,run->host,run->port,run->config);
+    }
     TextRequest q={.prompt=run->prompt,.prompt_ids=run->ids,.limit=s->max_tokens,.raw=run->raw,.ids=!!run->ids};
     if (family==TP_LIGHTNING && !run->raw && !run->ids) q.system=s->system;
     char *text=NULL;
@@ -11488,7 +11916,7 @@ int main(int argc, char **argv) {
         Srv *S = (Srv *)calloc(1, sizeof *S);
         if (!S) { fputs("server: cannot allocate session state\n",stderr); return 1; }
         S->cur_slot=-1;
-        S->m = m; S->base = s; S->family = family; S->ink = g_ink; S->logits = logits; S->decide_max_state = decide_max_state;
+        S->m = m; S->vis = vis; S->base = s; S->family = family; S->ink = g_ink; S->logits = logits; S->decide_max_state = decide_max_state;
         S->tools_ok = tools_ok;
         S->max_slots = s.max_slots >= 1 ? (s.max_slots > 16 ? 16 : s.max_slots) : 1;
         S->prefix_cache = s.prefix_cache;
@@ -11511,8 +11939,13 @@ int main(int argc, char **argv) {
         eng.prefill_chat = srv_prefill_chat;
         eng.manage_sessions = srv_manage_sessions;
         eng.import_model = srv_import_model;
+        eng.transcribe_audio = srv_transcribe_audio;
+        eng.synthesize_speech = srv_synthesize_speech;
         int rc = server_run(serve_host, serve_port, &eng);
         /* server_run only returns on startup failure, before worker creation. */
+        srv_clear_img_cache(S);
+        srv_close_speech(S);
+        if (S->vis) vision_free(S->vis);
         srv_drop_root(S);
         if (S->slots) for (int k = 0; k < S->max_slots; k++) srv_drop_slot(&S->slots[k]);
         free(S->slots); free(S);

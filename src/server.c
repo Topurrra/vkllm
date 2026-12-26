@@ -245,7 +245,7 @@ static int recv_request(sock_t s, char *buf, int cap, double legacy_wait, double
 
 /* ------------------------------------------------------------------ HTTP requests */
 typedef struct {
-    char method[16], path[256], auth[300], xkey[300];
+    char method[16], path[256], query[128], content_type[128], auth[300], xkey[300];
     char *body; size_t blen;
     unsigned char cache_scope[CHAT_CACHE_SCOPE_BYTES];
     int scope_seen, scope_bad, auth_seen, xkey_seen;
@@ -325,7 +325,8 @@ static int read_request(sock_t s, Req *r, int scoped_cache) {
     *eol = 0;
     char proto[32] = "";
     if (sscanf(line, "%15s %255s %31s", r->method, r->path, proto) < 2) { free(in.s); return 400; }
-    char *q = strchr(r->path, '?'); if (q) *q = 0;
+    char *q = strchr(r->path, '?');
+    if (q) { *q = 0; snprintf(r->query, sizeof r->query, "%s", q + 1); }
     const size_t body_limit = g_queue_limit ? FIFO_BODY_LIMIT : MAX_BODY;
     const size_t buf_ceiling = body_limit + sizeof tmp + 1;
     size_t clen = 0; int have_clen = 0, chunked = 0, have_te = 0, bad_framing = 0, expect = 0;
@@ -352,6 +353,7 @@ static int read_request(sock_t s, Req *r, int scoped_cache) {
                 else chunked = 1;
             }
             else if (ci_eq(h, "expect") && ci_prefix(v, "100")) expect = 1;
+            else if (ci_eq(h, "content-type")) snprintf(r->content_type, sizeof r->content_type, "%s", v);
             else if (ci_eq(h, "authorization")) {
                 if (scoped_cache && (++r->auth_seen != 1 || strlen(v) >= sizeof r->auth)) r->scope_bad = 1;
                 snprintf(r->auth, sizeof r->auth, "%s", v);
@@ -609,6 +611,19 @@ static const char WEBUI_HTML[] =
 "<div id='slist' class='slist'><div class='sempty'>No saved sessions yet.</div></div>"
 "</div></section>";
 static const char WEBUI_HTML_B[] =
+"<style>"
+".role{display:flex;align-items:center;gap:8px}"
+".spk{margin-left:auto;padding:2px 8px;font-size:11px;color:var(--mu)}"
+".spk.on{border-color:var(--ac);color:var(--ac)}"
+".imgbar{display:flex;flex-wrap:wrap;gap:8px;padding:6px 0 2px}.imgbar[hidden]{display:none}"
+".ith{position:relative;width:54px;height:54px;border:1px solid var(--bd);border-radius:6px;overflow:hidden;background:#050505}"
+".ith img{width:100%;height:100%;object-fit:cover;display:block}"
+".ith button{position:absolute;top:2px;right:2px;width:18px;height:18px;padding:0;border-radius:50%;font-size:11px;line-height:1;background:rgba(0,0,0,.85);border:1px solid var(--bd);color:var(--tx)}"
+".mimgs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}"
+".mimgs img{max-width:220px;max-height:180px;border-radius:6px;border:1px solid var(--bd);display:block}"
+".mic.rec{border-color:#f87171;color:#f87171;background:#1a0808}"
+"body.drop footer{border-top-color:var(--ac)}"
+"</style>"
 "<section id='addm' hidden><div class='pcard'>"
 "<div class='phd'><strong>Add Model</strong><span class='cfgst' id='addSt'></span><span class='sp'></span><button id='aclose' type='button'>Done</button></div>"
 "<div class='pbox' id='impProg' hidden>"
@@ -645,7 +660,12 @@ static const char WEBUI_HTML_B[] =
 "<main id='log'><div id='empty'>Enter to send &middot; Shift+Enter newline &middot; Esc stop &middot; Ctrl+K new chat</div></main>"
 "<footer><div class='fin'>"
 "<div class='met'><span id='hint'>Local private session</span><span class='st' id='st'>Idle</span></div>"
-"<div class='comp'><textarea id='in' rows='2' placeholder='Message...' aria-label='Message'></textarea>"
+"<div id='imgBar' class='imgbar' hidden></div>"
+"<input id='imgIn' type='file' accept='image/*' multiple hidden>"
+"<div class='comp'>"
+"<button id='imgBtn' type='button' title='Attach image (or paste / drag &amp; drop)' hidden>Image</button>"
+"<button id='micBtn' class='mic' type='button' title='Push-to-talk local voice input' hidden>Mic</button>"
+"<textarea id='in' rows='2' placeholder='Message...' aria-label='Message'></textarea>"
 "<button id='go' class='pri' type='button'>Send</button></div>"
 "</div></footer>";
 static const char WEBUI_SCRIPT_A[] =
@@ -732,6 +752,7 @@ static const char WEBUI_SCRIPT_A[] =
 "if(j.default_dest_dir&&!destDirDirty){destDir.value=j.default_dest_dir;}"
 "else if(j.models_dir&&!destDirDirty&&!destDir.value){destDir.value=j.models_dir;}"
 "if(typeof j.dest_free_gb==='number'&&j.dest_free_gb>=0){destFree.textContent=j.dest_free_gb.toFixed(1)+' GB free';}"
+"if(j.capabilities)applyCaps(j.capabilities);"
 "setSt('Idle');"
 "}).catch(function(){setSt('Cannot reach server');});"
 "}"
@@ -756,6 +777,7 @@ static const char WEBUI_SCRIPT_A[] =
 "}).then(function(j){"
 "activePath=path;modelId=(j&&(j.model||j.id))||modelId;isJev=!!(j&&j.jev);"
 "mbadge.textContent=isJev?'Decision model':'';"
+"if(j&&j.capabilities)applyCaps(j.capabilities);"
 "clearChat();loadLibrary();loadSettings();setSt('Idle');"
 "}).catch(function(e){"
 "msel.value=activePath;mbadge.textContent=isJev?'Decision model':'';setSt(e.message||'Switch failed');"
@@ -788,16 +810,23 @@ static const char WEBUI_SCRIPT_A[] =
 "}"
 "return {t:think,a:ans};"
 "}"
-"function addMsg(role,text){"
+"function addMsg(role,text,imgs){"
 "var em=$('empty');if(em)em.remove();"
 "var d=document.createElement('div');d.className='msg '+(role==='user'?'u':'a');"
-"var rl=document.createElement('div');rl.className='role';rl.textContent=role==='user'?'You':'Assistant';d.appendChild(rl);"
-"if(role==='user'){var b=document.createElement('div');b.className='body';b.textContent=text;d.appendChild(b);}"
+"var rl=document.createElement('div');rl.className='role';"
+"var rn=document.createElement('span');rn.textContent=role==='user'?'You':'Assistant';rl.appendChild(rn);"
+"if(role==='assistant'&&canSpeak()){var sb=document.createElement('button');sb.type='button';sb.className='spk';sb.textContent='Speak';rl.appendChild(sb);}"
+"d.appendChild(rl);"
+"if(role==='user'){"
+"if(imgs&&imgs.length){var mg=document.createElement('div');mg.className='mimgs';for(var i=0;i<imgs.length;i++){var im=document.createElement('img');im.src=imgs[i];im.alt='Attached image';mg.appendChild(im);}d.appendChild(mg);}"
+"if(text){var b=document.createElement('div');b.className='body';b.textContent=text;d.appendChild(b);}"
+"}"
 "log.appendChild(d);log.scrollTop=log.scrollHeight;return d;"
 "}"
 "function clearChat(){"
 "cancelPrefill();pfLast='';"
 "if(ctrl){ctrl.abort();ctrl=null;}"
+"clearMediaState();"
 "msgs=[];log.innerHTML=\"<div id='empty'>\"+emptyHint()+'</div>';"
 "ms.textContent='-- tok/s';mf.textContent='-- ms';mt.textContent='0';setSt('Idle');go.textContent='Send';"
 "}"
@@ -805,13 +834,19 @@ static const char WEBUI_SCRIPT_A[] =
 "log.innerHTML='';msgs=[];"
 "if(!Array.isArray(arr)||!arr.length){log.innerHTML=\"<div id='empty'>\"+emptyHint()+'</div>';return;}"
 "for(var i=0;i<arr.length;i++){"
-"var m=arr[i];if(!m||typeof m.content!=='string')continue;"
+"var m=arr[i];if(!m)continue;"
 "var r=m.role==='assistant'?'assistant':'user';"
+"if(typeof m.content==='string'){"
 "msgs.push({role:r,content:m.content});"
 "if(r==='user'){addMsg('user',m.content);}"
 "else{var card=addMsg('assistant',''),sp2=splitThink(m.content);"
 "if(sp2.t.trim()){var rk=document.createElement('details');rk.className='rk';var rks=document.createElement('summary');rks.textContent='Thinking';var rkp=document.createElement('pre');rkp.textContent=sp2.t.trim();rk.appendChild(rks);rk.appendChild(rkp);card.appendChild(rk);}"
 "var bd=document.createElement('div');bd.className='body';renderText(bd,sp2.a);card.appendChild(bd);}"
+"}else if(Array.isArray(m.content)&&r==='user'){"
+"var tx='',ims=[];"
+"for(var k=0;k<m.content.length;k++){var p=m.content[k];if(p&&p.type==='text'&&p.text)tx+=(tx?'\\n':'')+p.text;else if(p&&p.type==='image_url'&&p.image_url&&p.image_url.url)ims.push(p.image_url.url);}"
+"msgs.push({role:'user',content:m.content});addMsg('user',tx,ims);"
+"}"
 "}"
 "log.scrollTop=log.scrollHeight;"
 "}";
@@ -821,8 +856,12 @@ static const char WEBUI_SCRIPT_B[] =
 "if(ctrl){ctrl.abort();return;}"
 "if(isJev){setSt('Select a chat model above to chat');return;}"
 "cancelPrefill();pfLast='';"
-"var txt=inp.value.trim();if(!txt)return;"
-"inp.value='';msgs.push({role:'user',content:txt});addMsg('user',txt);"
+"var txt=inp.value.trim(),curImgs=pendImgs.slice();if(!txt&&!curImgs.length)return;"
+"if(curImgs.length&&!caps.vision){setSt('Active model has no vision encoder — switch to a vision model');return;}"
+"inp.value='';pendImgs=[];renderImgBar();"
+"var uContent=txt;"
+"if(curImgs.length){uContent=[];for(var ci=0;ci<curImgs.length;ci++)uContent.push({type:'image_url',image_url:{url:curImgs[ci]}});if(txt)uContent.push({type:'text',text:txt});}"
+"msgs.push({role:'user',content:uContent});addMsg('user',txt,curImgs);"
 "var card=addMsg('assistant','');"
 "var rk=document.createElement('details');rk.className='rk';rk.style.display='none';"
 "var rks=document.createElement('summary');rks.textContent='Thinking';var rkp=document.createElement('pre');rk.appendChild(rks);rk.appendChild(rkp);card.appendChild(rk);"
@@ -924,7 +963,7 @@ static const char WEBUI_SCRIPT_B[] =
 "function saveSession(){"
 "if(ctrl||busyLoad)return;"
 "var ttl=sname.value.trim();"
-"if(!ttl){for(var i=0;i<msgs.length;i++)if(msgs[i].role==='user'&&msgs[i].content){ttl=msgs[i].content.trim().slice(0,48);break;}}"
+"if(!ttl){for(var i=0;i<msgs.length;i++){if(msgs[i].role!=='user')continue;if(typeof msgs[i].content==='string'&&msgs[i].content){ttl=msgs[i].content.trim().slice(0,48);break;}if(Array.isArray(msgs[i].content)){for(var k=0;k<msgs[i].content.length;k++)if(msgs[i].content[k].type==='text'&&msgs[i].content[k].text){ttl=msgs[i].content[k].text.trim().slice(0,48);break;}if(ttl)break;}}}"
 "setPanelSt(sessSt,'Saving...',false);"
 "fetch('/v1/sessions/save',{method:'POST',headers:hdrs(true),body:JSON.stringify({title:ttl||'Untitled session',messages:msgs})}).then(function(r){"
 "if(r.status===401){needAuth();throw new Error('Unauthorized');}"
@@ -990,7 +1029,9 @@ static const char WEBUI_SCRIPT_B[] =
 "});"
 "msel.addEventListener('change',function(){switchModel(msel.value);});"
 "log.addEventListener('click',function(e){"
-"var b=e.target;if(!b||!b.classList||!b.classList.contains('cp'))return;"
+"var b=e.target;if(!b||!b.classList)return;"
+"if(b.classList.contains('spk')){speakMsg(b);return;}"
+"if(!b.classList.contains('cp'))return;"
 "var pre=b.closest('.cb')&&b.closest('.cb').querySelector('code');"
 "if(pre&&navigator.clipboard)navigator.clipboard.writeText(pre.textContent).then(function(){b.textContent='Copied';});"
 "});"
@@ -1001,7 +1042,7 @@ static const char WEBUI_SCRIPT_B[] =
 "inp.addEventListener('input',function(){"
 "cancelPrefill();"
 "var v=inp.value.trim();"
-"if(!ctrl&&!busyLoad&&!isJev&&v.length>=48&&v!==pfLast){"
+"if(!ctrl&&!busyLoad&&!isJev&&!pendImgs.length&&v.length>=48&&v!==pfLast){"
 "pfTimer=setTimeout(function(){"
 "pfTimer=null;if(ctrl||busyLoad||isJev)return;"
 "var cur=inp.value.trim();if(cur.length<48||cur===pfLast)return;"
@@ -1190,7 +1231,164 @@ static const char WEBUI_SCRIPT_C[] =
 "cgo.addEventListener('click',doConvert);"
 "pgo.addEventListener('click',doPull);"
 "cdir.addEventListener('keydown',function(e){if(e.key==='Enter')doConvert();});"
-"prepo.addEventListener('keydown',function(e){if(e.key==='Enter')doPull();});"
+"prepo.addEventListener('keydown',function(e){if(e.key==='Enter')doPull();});";
+static const char WEBUI_SCRIPT_D[] =
+"var imgBar=$('imgBar'),imgIn=$('imgIn'),imgBtn=$('imgBtn'),micBtn=$('micBtn');"
+"var caps={vision:false,asr:false,tts:false},pendImgs=[];"
+"var recOn=false,recCtx=null,recStream=null,recNode=null,recChunks=[],recRate=16000;"
+"var curAudio=null,curAudioUrl='',curSpkBtn=null;"
+"function localVoices(){"
+"if(!window.speechSynthesis||!window.speechSynthesis.getVoices)return [];"
+"var vs=window.speechSynthesis.getVoices()||[],out=[];"
+"for(var i=0;i<vs.length;i++)if(vs[i]&&vs[i].localService===true)out.push(vs[i]);"
+"return out;"
+"}"
+"function canSpeak(){return !!caps.tts||!!window.speechSynthesis;}"
+"function applyCaps(c){"
+"if(!c)return;"
+"caps.vision=!!c.vision;caps.asr=!!c.asr;caps.tts=!!c.tts;"
+"imgBtn.hidden=isJev||!caps.vision;"
+"micBtn.hidden=isJev||!caps.asr;"
+"if(!caps.vision&&pendImgs.length){pendImgs=[];renderImgBar();}"
+"}"
+"function renderImgBar(){"
+"imgBar.innerHTML='';"
+"if(!pendImgs.length){imgBar.hidden=true;return;}"
+"imgBar.hidden=false;"
+"for(var i=0;i<pendImgs.length;i++){"
+"(function(idx){"
+"var d=document.createElement('div');d.className='ith';"
+"var im=document.createElement('img');im.src=pendImgs[idx];im.alt='Pending image';"
+"var x=document.createElement('button');x.type='button';x.textContent='x';x.title='Remove image';"
+"x.addEventListener('click',function(){pendImgs.splice(idx,1);renderImgBar();});"
+"d.appendChild(im);d.appendChild(x);imgBar.appendChild(d);"
+"})(i);"
+"}"
+"}"
+"function addImageFile(file){"
+"if(!file||!file.type||file.type.indexOf('image/')!==0)return;"
+"if(!caps.vision){setSt('Active model has no vision encoder \\u2014 switch to a vision model');return;}"
+"if(pendImgs.length>=8){setSt('At most 8 images per message');return;}"
+"var rd=new FileReader();"
+"rd.onload=function(){"
+"var im=new Image();"
+"im.onload=function(){"
+"var w=im.naturalWidth||im.width,h=im.naturalHeight||im.height,mx=1280;"
+"if(w>mx||h>mx){var sc=mx/Math.max(w,h);w=Math.max(1,Math.round(w*sc));h=Math.max(1,Math.round(h*sc));}"
+"var cv=document.createElement('canvas');cv.width=w;cv.height=h;"
+"var ctx=cv.getContext('2d');ctx.fillStyle='#ffffff';ctx.fillRect(0,0,w,h);ctx.drawImage(im,0,0,w,h);"
+"var url=cv.toDataURL('image/jpeg',0.88);"
+"if(pendImgs.length<8){pendImgs.push(url);renderImgBar();}"
+"};"
+"im.onerror=function(){setSt('Could not decode image');};"
+"im.src=String(rd.result||'');"
+"};"
+"rd.readAsDataURL(file);"
+"}"
+"function stopSpeak(){"
+"if(curAudio){try{curAudio.pause();}catch(e){}curAudio=null;}"
+"if(curAudioUrl){try{URL.revokeObjectURL(curAudioUrl);}catch(e){}curAudioUrl='';}"
+"if(window.speechSynthesis){try{window.speechSynthesis.cancel();}catch(e){}}"
+"if(curSpkBtn){curSpkBtn.textContent='Speak';curSpkBtn.classList.remove('on');curSpkBtn=null;}"
+"}"
+"function speakMsg(btn){"
+"if(curSpkBtn===btn){stopSpeak();return;}"
+"stopSpeak();"
+"var card=btn.closest('.msg'),bd=card&&card.querySelector('.body');"
+"var txt=bd?(bd.innerText||bd.textContent||'').trim():'';"
+"if(!txt)return;"
+"curSpkBtn=btn;btn.textContent='Stop';btn.classList.add('on');"
+"if(caps.tts){"
+"setSt('Synthesizing speech...');"
+"fetch('/v1/audio/speech',{method:'POST',headers:hdrs(true),body:JSON.stringify({input:txt})}).then(function(r){"
+"if(r.status===401){needAuth();throw new Error('Unauthorized');}"
+"if(!r.ok)return parseErr(r);"
+"return r.blob();"
+"}).then(function(blob){"
+"if(curSpkBtn!==btn)return;"
+"curAudioUrl=URL.createObjectURL(blob);"
+"curAudio=new Audio(curAudioUrl);"
+"curAudio.onended=function(){stopSpeak();setSt('Idle');};"
+"curAudio.onerror=function(){stopSpeak();setSt('Audio playback failed');};"
+"setSt('Speaking...');curAudio.play().catch(function(){stopSpeak();});"
+"}).catch(function(e){stopSpeak();setSt(e.message||'Speech failed');});"
+"return;"
+"}"
+"var lv=localVoices();"
+"if(!lv.length){stopSpeak();setSt('No local TTS model (.vklm) or offline OS voice available');return;}"
+"var u=new SpeechSynthesisUtterance(txt);u.voice=lv[0];"
+"u.onend=function(){stopSpeak();};u.onerror=function(){stopSpeak();};"
+"window.speechSynthesis.speak(u);"
+"}"
+"function encodeWav16k(chunks,inRate){"
+"var total=0;for(var i=0;i<chunks.length;i++)total+=chunks[i].length;"
+"var pcm=new Float32Array(total),off=0;"
+"for(var j=0;j<chunks.length;j++){pcm.set(chunks[j],off);off+=chunks[j].length;}"
+"var ratio=inRate/16000,outN=Math.max(1,Math.floor(total/ratio));"
+"var buf=new ArrayBuffer(44+outN*2),dv=new DataView(buf);"
+"function ws(o,s){for(var k=0;k<s.length;k++)dv.setUint8(o+k,s.charCodeAt(k));}"
+"ws(0,'RIFF');dv.setUint32(4,36+outN*2,true);ws(8,'WAVE');ws(12,'fmt ');"
+"dv.setUint32(16,16,true);dv.setUint16(20,1,true);dv.setUint16(22,1,true);"
+"dv.setUint32(24,16000,true);dv.setUint32(28,32000,true);dv.setUint16(32,2,true);dv.setUint16(34,16,true);"
+"ws(36,'data');dv.setUint32(40,outN*2,true);"
+"for(var n=0;n<outN;n++){"
+"var pos=n*ratio,i0=Math.floor(pos),i1=Math.min(total-1,i0+1),f=pos-i0;"
+"var v=(pcm[i0]||0)*(1-f)+(pcm[i1]||0)*f;"
+"v=Math.max(-1,Math.min(1,v));dv.setInt16(44+n*2,v<0?v*32768:v*32767,true);"
+"}"
+"return new Blob([buf],{type:'audio/wav'});"
+"}"
+"function releaseMic(){"
+"if(recNode){try{recNode.disconnect();}catch(e){}recNode=null;}"
+"if(recStream){var ts=recStream.getTracks();for(var i=0;i<ts.length;i++)ts[i].stop();recStream=null;}"
+"if(recCtx){try{recCtx.close();}catch(e){}recCtx=null;}"
+"recOn=false;micBtn.classList.remove('rec');micBtn.textContent='Mic';"
+"}"
+"function toggleMic(){"
+"if(recOn){"
+"var ch=recChunks,sr=recRate;recChunks=[];releaseMic();"
+"if(!ch.length){setSt('Idle');return;}"
+"var wav=encodeWav16k(ch,sr);setSt('Transcribing...');"
+"var h={};h['Content-Type']='audio/wav';if(apiKey)h['Authorization']='Bearer '+apiKey;"
+"fetch('/v1/audio/transcriptions',{method:'POST',headers:h,body:wav}).then(function(r){"
+"if(r.status===401){needAuth();throw new Error('Unauthorized');}"
+"if(!r.ok)return parseErr(r);"
+"return r.json();"
+"}).then(function(j){"
+"var t=(j&&(j.text||''))||'';t=t.trim();"
+"if(t){inp.value=(inp.value.trim()?inp.value.trim()+' ':'')+t;inp.focus();}"
+"setSt('Idle');"
+"}).catch(function(e){setSt(e.message||'Transcription failed');});"
+"return;"
+"}"
+"if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){setSt('Microphone unavailable in this browser');return;}"
+"navigator.mediaDevices.getUserMedia({audio:true}).then(function(stream){"
+"var AC=window.AudioContext||window.webkitAudioContext;"
+"recStream=stream;recCtx=new AC();recRate=recCtx.sampleRate||16000;recChunks=[];"
+"var src=recCtx.createMediaStreamSource(stream);"
+"recNode=recCtx.createScriptProcessor(4096,1,1);"
+"recNode.onaudioprocess=function(ev){if(recOn)recChunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));};"
+"src.connect(recNode);recNode.connect(recCtx.destination);"
+"recOn=true;micBtn.classList.add('rec');micBtn.textContent='Stop';setSt('Recording...');"
+"}).catch(function(){releaseMic();setSt('Microphone permission denied');});"
+"}"
+"function clearMediaState(){pendImgs=[];renderImgBar();stopSpeak();if(recOn){recChunks=[];releaseMic();}}"
+"imgBtn.addEventListener('click',function(){imgIn.value='';imgIn.click();});"
+"imgIn.addEventListener('change',function(){var fs=imgIn.files||[];for(var i=0;i<fs.length;i++)addImageFile(fs[i]);});"
+"micBtn.addEventListener('click',toggleMic);"
+"inp.addEventListener('paste',function(e){"
+"var it=(e.clipboardData&&e.clipboardData.items)||[];"
+"for(var i=0;i<it.length;i++)if(it[i].type&&it[i].type.indexOf('image/')===0){e.preventDefault();addImageFile(it[i].getAsFile());}"
+"});"
+"document.body.addEventListener('dragover',function(e){if(e.dataTransfer&&e.dataTransfer.types&&e.dataTransfer.types.indexOf('Files')>=0){e.preventDefault();document.body.classList.add('drop');}});"
+"document.body.addEventListener('dragleave',function(e){if(e.target===document.body)document.body.classList.remove('drop');});"
+"document.body.addEventListener('drop',function(e){"
+"document.body.classList.remove('drop');"
+"var fs=(e.dataTransfer&&e.dataTransfer.files)||[];"
+"var any=false;for(var i=0;i<fs.length;i++)if(fs[i].type&&fs[i].type.indexOf('image/')===0){any=true;addImageFile(fs[i]);}"
+"if(any)e.preventDefault();"
+"});"
+"localVoices();"
 "loadAll();"
 "})();</script></body></html>";
 static int respond_webui(sock_t s) {
@@ -1199,24 +1397,29 @@ static int respond_webui(sock_t s) {
         "Content-Type: text/html; charset=utf-8\r\n"
         "Cache-Control: no-store\r\n"
         "X-Content-Type-Options: nosniff\r\n"
-        "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'\r\n"
+        "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:\r\n"
         "Content-Length: %zu\r\n"
         "Connection: close\r\n\r\n";
     char hdr[512];
     size_t blen1 = sizeof(WEBUI_HTML) - 1, blen1b = sizeof(WEBUI_HTML_B) - 1;
-    size_t blen2 = sizeof(WEBUI_SCRIPT_A) - 1, blen3 = sizeof(WEBUI_SCRIPT_B) - 1, blen4 = sizeof(WEBUI_SCRIPT_C) - 1;
-    size_t blen = blen1 + blen1b + blen2 + blen3 + blen4;
+    size_t blen2 = sizeof(WEBUI_SCRIPT_A) - 1, blen3 = sizeof(WEBUI_SCRIPT_B) - 1;
+    size_t blen4 = sizeof(WEBUI_SCRIPT_C) - 1, blen5 = sizeof(WEBUI_SCRIPT_D) - 1;
+    size_t blen = blen1 + blen1b + blen2 + blen3 + blen4 + blen5;
     int k = snprintf(hdr, sizeof hdr, h, blen);
     if (k < 0 || (size_t)k >= sizeof hdr) return -1;
-    Buf all = {0};
-    buf_add(&all, hdr, (size_t)k);
-    buf_add(&all, WEBUI_HTML, blen1);
-    buf_add(&all, WEBUI_HTML_B, blen1b);
-    buf_add(&all, WEBUI_SCRIPT_A, blen2);
-    buf_add(&all, WEBUI_SCRIPT_B, blen3);
-    buf_add(&all, WEBUI_SCRIPT_C, blen4);
-    int rc = all.failed ? -1 : send_all(s, all.s, all.n);
-    free(all.s);
+    size_t total = (size_t)k + blen;
+    char *all = (char *)malloc(total);
+    if (!all) return -1;
+    char *p = all;
+    memcpy(p, hdr, (size_t)k); p += k;
+    memcpy(p, WEBUI_HTML, blen1); p += blen1;
+    memcpy(p, WEBUI_HTML_B, blen1b); p += blen1b;
+    memcpy(p, WEBUI_SCRIPT_A, blen2); p += blen2;
+    memcpy(p, WEBUI_SCRIPT_B, blen3); p += blen3;
+    memcpy(p, WEBUI_SCRIPT_C, blen4); p += blen4;
+    memcpy(p, WEBUI_SCRIPT_D, blen5);
+    int rc = send_all(s, all, total);
+    free(all);
     return rc;
 }
 static void respond_error(sock_t s, int status, int anthropic, const char *msg) {
@@ -1236,6 +1439,46 @@ static void respond_error(sock_t s, int status, int anthropic, const char *msg) 
 }
 
 /* ------------------------------------------------------------------ request bodies -> ChatRequest */
+#define MAX_REQUEST_IMAGES 16
+#define MAX_IMAGE_B64_BYTES ((size_t)32u * 1024u * 1024u)
+
+static const char *extract_data_url_b64(const char *url, char *err, size_t en) {
+    if (!url || !url[0]) { snprintf(err, en, "image URL is empty"); return NULL; }
+    if (ci_prefix(url, "http://") || ci_prefix(url, "https://")) {
+        snprintf(err, en, "remote image URLs are not fetched (offline server): pass a data:image/...;base64,... URL");
+        return NULL;
+    }
+    if (!ci_prefix(url, "data:image/")) {
+        snprintf(err, en, "image URL must be a base64 data:image/...;base64,... URL");
+        return NULL;
+    }
+    const char *semi = strstr(url, ";base64,");
+    if (!semi) {
+        snprintf(err, en, "image data URL must use ;base64, encoding");
+        return NULL;
+    }
+    const char *b64 = semi + 8;
+    size_t n = strlen(b64);
+    if (!n) { snprintf(err, en, "empty base64 image data"); return NULL; }
+    if (n > MAX_IMAGE_B64_BYTES) { snprintf(err, en, "image exceeds 32 MB base64 limit"); return NULL; }
+    return b64;
+}
+
+static void parts_add_text(cJSON *parts, const char *s) {
+    if (!parts || !s || !s[0]) return;
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "type", "text");
+    cJSON_AddStringToObject(o, "text", s);
+    cJSON_AddItemToArray(parts, o);
+}
+
+static void parts_add_image(cJSON *parts, const char *b64) {
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "type", "image");
+    cJSON_AddStringToObject(o, "b64", b64);
+    cJSON_AddItemToArray(parts, o);
+}
+
 /* text of a "content" field: a string, or an array of {"type": "text", "text"} parts; -1 if it has something else (pictures) */
 static int content_text(const cJSON *c, Buf *out) {
     if (cJSON_IsString(c)) { buf_str(out, c->valuestring); return out->failed ? -2 : 0; }
@@ -1249,13 +1492,96 @@ static int content_text(const cJSON *c, Buf *out) {
     }
     return out->failed ? -2 : 0;
 }
-static void add_msg(ChatRequest *rq, const char *role, const char *content, cJSON *calls, const char *call_id) {
+
+/* Like content_text, but when allow_images != 0 normalizes OpenAI image_url/input_image and base64 image
+   blocks into an ordered *out_parts array of {"type":"text","text":...} and {"type":"image","b64":...}. */
+static int content_parts(const cJSON *c, int allow_images, Buf *out, cJSON **out_parts, int *img_count, char *err, size_t en) {
+    *out_parts = NULL;
+    if (cJSON_IsString(c)) {
+        buf_str(out, c->valuestring);
+        if (out->failed) { snprintf(err, en, "message allocation failed"); return -1; }
+        return 0;
+    }
+    if (!cJSON_IsArray(c)) return 0;
+    cJSON *parts = NULL;
+    for (const cJSON *p = c->child; p; p = p->next) {
+        if (cJSON_IsString(p)) {
+            buf_str(out, p->valuestring);
+            if (parts) parts_add_text(parts, p->valuestring);
+            continue;
+        }
+        const char *t = jstr(p, "type");
+        if (t && (!strcmp(t, "text") || !strcmp(t, "input_text") || !strcmp(t, "output_text"))) {
+            const char *x = jstr(p, "text");
+            if (x) {
+                buf_str(out, x);
+                if (parts) parts_add_text(parts, x);
+            }
+        } else if (t && (!strcmp(t, "image_url") || !strcmp(t, "input_image") || !strcmp(t, "image"))) {
+            if (!allow_images) {
+                cJSON_Delete(parts);
+                snprintf(err, en, "pictures are only supported in user messages");
+                return -1;
+            }
+            if (*img_count >= MAX_REQUEST_IMAGES) {
+                cJSON_Delete(parts);
+                snprintf(err, en, "too many images in one request (max %d)", MAX_REQUEST_IMAGES);
+                return -1;
+            }
+            const char *b64 = NULL;
+            if (!strcmp(t, "image_url")) {
+                const cJSON *iu = cJSON_GetObjectItemCaseSensitive(p, "image_url");
+                const char *url = cJSON_IsString(iu) ? iu->valuestring : jstr(iu, "url");
+                b64 = extract_data_url_b64(url, err, en);
+            } else if (!strcmp(t, "input_image")) {
+                const cJSON *iu = cJSON_GetObjectItemCaseSensitive(p, "image_url");
+                const char *url = cJSON_IsString(iu) ? iu->valuestring : jstr(iu, "url");
+                if (!url) url = jstr(p, "url");
+                b64 = extract_data_url_b64(url, err, en);
+            } else {
+                const cJSON *src = cJSON_GetObjectItemCaseSensitive(p, "source");
+                const char *st = jstr(src, "type");
+                if (st && !strcmp(st, "base64")) {
+                    const char *d = jstr(src, "data");
+                    size_t dn = d ? strlen(d) : 0;
+                    if (!dn) snprintf(err, en, "empty base64 image data");
+                    else if (dn > MAX_IMAGE_B64_BYTES) snprintf(err, en, "image exceeds 32 MB base64 limit");
+                    else b64 = d;
+                } else if (st && !strcmp(st, "url")) {
+                    snprintf(err, en, "remote image URLs are not fetched (offline server): pass a base64 image source");
+                } else {
+                    b64 = extract_data_url_b64(jstr(p, "url"), err, en);
+                }
+            }
+            if (!b64) { cJSON_Delete(parts); return -1; }
+            if (!parts) {
+                parts = cJSON_CreateArray();
+                if (out->n) parts_add_text(parts, out->s);
+            }
+            parts_add_image(parts, b64);
+            (*img_count)++;
+        }
+    }
+    if (out->failed) {
+        cJSON_Delete(parts);
+        snprintf(err, en, "message allocation failed");
+        return -1;
+    }
+    *out_parts = parts;
+    return 0;
+}
+
+static void add_msg_parts(ChatRequest *rq, const char *role, const char *content, cJSON *parts, cJSON *calls, const char *call_id) {
     cJSON *m = cJSON_CreateObject();
     cJSON_AddStringToObject(m, "role", role);
     cJSON_AddStringToObject(m, "content", content ? content : "");
+    if (parts && cJSON_GetArraySize(parts)) cJSON_AddItemToObject(m, "parts", parts); else cJSON_Delete(parts);
     if (calls && cJSON_GetArraySize(calls)) cJSON_AddItemToObject(m, "tool_calls", calls); else cJSON_Delete(calls);
     if (call_id) cJSON_AddStringToObject(m, "tool_call_id", call_id);
     cJSON_AddItemToArray(rq->messages, m);
+}
+static void add_msg(ChatRequest *rq, const char *role, const char *content, cJSON *calls, const char *call_id) {
+    add_msg_parts(rq, role, content, NULL, calls, call_id);
 }
 static void init_rq(ChatRequest *rq) {
     memset(rq, 0, sizeof *rq);
@@ -1281,12 +1607,14 @@ static int parse_openai(const cJSON *j, ChatRequest *rq, char *err, size_t en) {
     rq->observe_json = rf && (!strcmp(rf, "json_object") || !strcmp(rf, "json_schema"));
     const cJSON *ms = cJSON_GetObjectItemCaseSensitive(j, "messages");
     if (!cJSON_IsArray(ms) || !cJSON_GetArraySize(ms)) { snprintf(err, en, "'messages' must be a non-empty array"); return -1; }
+    int img_count = 0;
     for (const cJSON *m = ms->child; m; m = m->next) {
         const char *role = jstr(m, "role");
         if (!role) { snprintf(err, en, "a message has no 'role'"); return -1; }
-        Buf t = {0};
-        if (content_text(cJSON_GetObjectItemCaseSensitive(m, "content"), &t)) {
-            free(t.s); snprintf(err,en,"%s",t.failed?"message allocation failed":"pictures in messages are not supported by this server"); return -1;
+        Buf t = {0}; cJSON *parts = NULL;
+        int allow_img = !strcmp(role, "user");
+        if (content_parts(cJSON_GetObjectItemCaseSensitive(m, "content"), allow_img, &t, &parts, &img_count, err, en)) {
+            free(t.s); cJSON_Delete(parts); return -1;
         }
         cJSON *calls = NULL;
         const cJSON *tc = cJSON_GetObjectItemCaseSensitive(m, "tool_calls");
@@ -1307,9 +1635,9 @@ static int parse_openai(const cJSON *j, ChatRequest *rq, char *err, size_t en) {
         }
         if (!strcmp(role, "developer")) role = "system";
         if (strcmp(role, "system") && strcmp(role, "user") && strcmp(role, "assistant") && strcmp(role, "tool") && strcmp(role, "function")) {
-            free(t.s); cJSON_Delete(calls); snprintf(err, en, "unknown message role '%s'", role); return -1;
+            free(t.s); cJSON_Delete(parts); cJSON_Delete(calls); snprintf(err, en, "unknown message role '%s'", role); return -1;
         }
-        add_msg(rq, !strcmp(role, "function") ? "tool" : role, t.s, calls, jstr(m, "tool_call_id"));
+        add_msg_parts(rq, !strcmp(role, "function") ? "tool" : role, t.s, parts, calls, jstr(m, "tool_call_id"));
         free(t.s);
     }
     const cJSON *ts = cJSON_GetObjectItemCaseSensitive(j, "tools"), *tcho = cJSON_GetObjectItemCaseSensitive(j, "tool_choice");
@@ -1363,19 +1691,22 @@ static int parse_anthropic(const cJSON *j, ChatRequest *rq, char *err, size_t en
         if (t.n) add_msg(rq, "system", t.s, NULL, NULL);
         free(t.s);
     }
+    int img_count = 0;
     for (const cJSON *m = ms->child; m; m = m->next) {
         const char *role = jstr(m, "role");
         const cJSON *c = cJSON_GetObjectItemCaseSensitive(m, "content");
         if (!role || (strcmp(role, "user") && strcmp(role, "assistant"))) { snprintf(err, en, "message roles must be 'user' or 'assistant'"); return -1; }
         if (cJSON_IsString(c)) { add_msg(rq, role, c->valuestring, NULL, NULL); continue; }
         if (!cJSON_IsArray(c)) { snprintf(err, en, "a message has no content"); return -1; }
-        Buf t = {0}; cJSON *calls = cJSON_CreateArray();
+        Buf t = {0}; cJSON *parts = NULL; cJSON *calls = cJSON_CreateArray();
         cJSON *results = cJSON_CreateArray();
         for (const cJSON *b = c->child; b; b = b->next) {
             const char *ty = jstr(b, "type");
             if (!ty) continue;
-            if (!strcmp(ty, "text")) { const char *x = jstr(b, "text"); if (x) buf_str(&t, x); }
-            else if (!strcmp(ty, "tool_use")) {
+            if (!strcmp(ty, "text")) {
+                const char *x = jstr(b, "text");
+                if (x) { buf_str(&t, x); if (parts) parts_add_text(parts, x); }
+            } else if (!strcmp(ty, "tool_use")) {
                 cJSON *o = cJSON_CreateObject();
                 cJSON_AddStringToObject(o, "id", jstr(b, "id") ? jstr(b, "id") : ""); cJSON_AddStringToObject(o, "name", jstr(b, "name") ? jstr(b, "name") : "");
                 const cJSON *in = cJSON_GetObjectItemCaseSensitive(b, "input");
@@ -1385,18 +1716,49 @@ static int parse_anthropic(const cJSON *j, ChatRequest *rq, char *err, size_t en
             } else if (!strcmp(ty, "tool_result")) {
                 Buf r = {0};
                 if (content_text(cJSON_GetObjectItemCaseSensitive(b, "content"), &r)) {
-                    free(r.s); free(t.s); cJSON_Delete(calls); cJSON_Delete(results);
+                    free(r.s); free(t.s); cJSON_Delete(parts); cJSON_Delete(calls); cJSON_Delete(results);
                     snprintf(err,en,"%s",r.failed?"tool result allocation failed":"pictures in tool results are not supported by this server"); return -1;
                 }
                 cJSON *o = cJSON_CreateObject();
                 cJSON_AddStringToObject(o, "id", jstr(b, "tool_use_id") ? jstr(b, "tool_use_id") : "");
                 cJSON_AddStringToObject(o, "content", r.s ? r.s : "");
                 cJSON_AddItemToArray(results, o); free(r.s);
-            } else if (!strcmp(ty, "image")) { free(t.s); cJSON_Delete(calls); cJSON_Delete(results); snprintf(err, en, "pictures in messages are not supported by this server"); return -1; }
+            } else if (!strcmp(ty, "image")) {
+                if (strcmp(role, "user")) {
+                    free(t.s); cJSON_Delete(parts); cJSON_Delete(calls); cJSON_Delete(results);
+                    snprintf(err, en, "pictures are only supported in user messages"); return -1;
+                }
+                if (img_count >= MAX_REQUEST_IMAGES) {
+                    free(t.s); cJSON_Delete(parts); cJSON_Delete(calls); cJSON_Delete(results);
+                    snprintf(err, en, "too many images in one request (max %d)", MAX_REQUEST_IMAGES); return -1;
+                }
+                const cJSON *src = cJSON_GetObjectItemCaseSensitive(b, "source");
+                const char *st = jstr(src, "type");
+                const char *b64 = NULL;
+                if (st && !strcmp(st, "base64")) {
+                    const char *d = jstr(src, "data");
+                    size_t dn = d ? strlen(d) : 0;
+                    if (!dn) snprintf(err, en, "empty base64 image data");
+                    else if (dn > MAX_IMAGE_B64_BYTES) snprintf(err, en, "image exceeds 32 MB base64 limit");
+                    else b64 = d;
+                } else if (st && !strcmp(st, "url")) {
+                    snprintf(err, en, "remote image URLs are not fetched (offline server): pass a base64 image source");
+                } else {
+                    snprintf(err, en, "Anthropic image block requires source.type='base64' and source.data");
+                }
+                if (!b64) { free(t.s); cJSON_Delete(parts); cJSON_Delete(calls); cJSON_Delete(results); return -1; }
+                if (!parts) {
+                    parts = cJSON_CreateArray();
+                    if (t.n) parts_add_text(parts, t.s);
+                }
+                parts_add_image(parts, b64);
+                img_count++;
+            }
         }
-        if (t.failed || !results) { free(t.s); cJSON_Delete(calls); cJSON_Delete(results); snprintf(err,en,"message allocation failed"); return -1; }
+        if (t.failed || !results) { free(t.s); cJSON_Delete(parts); cJSON_Delete(calls); cJSON_Delete(results); snprintf(err,en,"message allocation failed"); return -1; }
         for (const cJSON *r = results->child; r; r = r->next) add_msg(rq, "tool", jstr(r, "content"), NULL, jstr(r, "id"));
-        if (t.n || !cJSON_GetArraySize(results) || cJSON_GetArraySize(calls)) add_msg(rq, role, t.s, calls, NULL); else cJSON_Delete(calls);
+        if (t.n || parts || !cJSON_GetArraySize(results) || cJSON_GetArraySize(calls)) add_msg_parts(rq, role, t.s, parts, calls, NULL);
+        else { cJSON_Delete(parts); cJSON_Delete(calls); }
         cJSON_Delete(results); free(t.s);
     }
     const cJSON *ts = cJSON_GetObjectItemCaseSensitive(j, "tools"), *tcho = cJSON_GetObjectItemCaseSensitive(j, "tool_choice");
@@ -2364,8 +2726,119 @@ static void handle(sock_t s, const ServerEngine *eng, Req *rq, long n) {
         }
         cJSON_Delete(j);
         log_request(n, rq, status, NULL, now_sec() - t0);
+    } else if (!strcmp(p, "/v1/audio/transcriptions") && is_post) {
+        if (!eng->transcribe_audio) { respond_error(s, 501, 0, "speech transcription is not enabled on this server"); log_request(n, rq, 501, NULL, now_sec() - t0); return; }
+        const unsigned char *audio = (const unsigned char *)rq->body;
+        size_t alen = rq->blen;
+        char ct_buf[128] = "", lang[32] = "";
+        const char *ct = rq->content_type;
+        int partial = 0;
+        /* Parse optional query string (?language=xx&partial=1). */
+        for (const char *q = rq->query; *q; ) {
+            const char *amp = strchr(q, '&');
+            size_t len = amp ? (size_t)(amp - q) : strlen(q);
+            if (len > 9 && !strncmp(q, "language=", 9)) {
+                size_t k = len - 9; if (k >= sizeof lang) k = sizeof lang - 1;
+                memcpy(lang, q + 9, k); lang[k] = 0;
+            } else if (len >= 9 && !strncmp(q, "partial=1", 9)) partial = 1;
+            if (!amp) break;
+            q = amp + 1;
+        }
+        /* Support OpenAI-compatible multipart/form-data (file + optional language field). */
+        if (ci_prefix(rq->content_type, "multipart/form-data")) {
+            const char *bpos = strstr(rq->content_type, "boundary=");
+            audio = NULL; alen = 0;
+            if (bpos) {
+                bpos += 9;
+                if (*bpos == '"') bpos++;
+                char bnd[128] = "--";
+                size_t bn = 2;
+                while (*bpos && *bpos != '"' && *bpos != ';' && *bpos != ' ' && bn + 1 < sizeof bnd) bnd[bn++] = *bpos++;
+                bnd[bn] = 0;
+                const unsigned char *cur = (const unsigned char *)rq->body, *end = cur + rq->blen;
+                while (bn > 2 && cur + bn < end) {
+                    const unsigned char *hit = NULL;
+                    for (const unsigned char *sc = cur; sc + bn <= end; sc++)
+                        if (!memcmp(sc, bnd, bn)) { hit = sc; break; }
+                    if (!hit) break;
+                    const unsigned char *hdr = hit + bn;
+                    if (hdr + 2 <= end && hdr[0] == '-' && hdr[1] == '-') break;
+                    if (hdr + 2 <= end && hdr[0] == '\r' && hdr[1] == '\n') hdr += 2;
+                    const unsigned char *hend = NULL;
+                    for (const unsigned char *sc = hdr; sc + 4 <= end; sc++)
+                        if (sc[0] == '\r' && sc[1] == '\n' && sc[2] == '\r' && sc[3] == '\n') { hend = sc; break; }
+                    if (!hend) break;
+                    const unsigned char *val = hend + 4;
+                    const unsigned char *nxt = NULL;
+                    for (const unsigned char *sc = val; sc + bn <= end; sc++)
+                        if (!memcmp(sc, bnd, bn)) { nxt = sc; break; }
+                    if (!nxt) break;
+                    size_t vlen = (size_t)(nxt - val);
+                    if (vlen >= 2 && val[vlen - 2] == '\r' && val[vlen - 1] == '\n') vlen -= 2;
+                    size_t hlen = (size_t)(hend - hdr);
+                    char htmp[512];
+                    if (hlen >= sizeof htmp) hlen = sizeof htmp - 1;
+                    memcpy(htmp, hdr, hlen); htmp[hlen] = 0;
+                    if (strstr(htmp, "name=\"file\"")) {
+                        audio = val; alen = vlen;
+                        const char *pct = strstr(htmp, "Content-Type:");
+                        if (!pct) pct = strstr(htmp, "content-type:");
+                        if (pct) {
+                            pct += 13; while (*pct == ' ' || *pct == '\t') pct++;
+                            size_t ci = 0;
+                            while (pct[ci] && pct[ci] != '\r' && pct[ci] != '\n' && ci + 1 < sizeof ct_buf) { ct_buf[ci] = pct[ci]; ci++; }
+                            ct_buf[ci] = 0; ct = ct_buf;
+                        } else ct = "audio/wav";
+                    } else if (strstr(htmp, "name=\"language\"") && !lang[0] && vlen > 0 && vlen < sizeof lang) {
+                        memcpy(lang, val, vlen); lang[vlen] = 0;
+                    }
+                    cur = nxt;
+                }
+            }
+        }
+        int status = 200;
+        if (!audio || !alen) {
+            status = 400; respond_error(s, status, 0, "empty audio payload: send audio/wav, audio/pcm, or multipart/form-data file");
+        } else {
+            Admission a = engine_enter(s, NULL);
+            if (a != ADMIT_OK) status = admission_error(s, a, 0);
+            else {
+                Out probe = {0}; probe.s = s;
+                char *out = eng->transcribe_audio(eng->user, audio, alen, ct, lang[0] ? lang : NULL, partial, cb_alive, &probe, &status);
+                engine_leave();
+                if (status != 499) {
+                    if (out) respond(s, status, "application/json", out, strlen(out));
+                    else { status = status >= 400 ? status : 500; respond_error(s, status, 0, "transcription failed"); }
+                }
+                free(out);
+            }
+        }
+        log_request(n, rq, status, NULL, now_sec() - t0);
+    } else if (!strcmp(p, "/v1/audio/speech") && is_post) {
+        if (!eng->synthesize_speech) { respond_error(s, 501, 0, "speech synthesis is not enabled on this server"); log_request(n, rq, 501, NULL, now_sec() - t0); return; }
+        cJSON *j = parse_request_json(rq);
+        int status = 200;
+        if (!j) {
+            status = 400; respond_error(s, status, 0, "the request body is not valid JSON");
+        } else {
+            Admission a = engine_enter(s, NULL);
+            if (a != ADMIT_OK) status = admission_error(s, a, 0);
+            else {
+                Out probe = {0}; probe.s = s;
+                unsigned char *wav = NULL; size_t wav_len = 0; char err[256] = "";
+                int rc = eng->synthesize_speech(eng->user, j, cb_alive, &probe, &wav, &wav_len, err, sizeof err, &status);
+                engine_leave();
+                if (status != 499) {
+                    if (!rc && wav && wav_len) respond(s, 200, "audio/wav", (const char *)wav, wav_len);
+                    else { status = status >= 400 ? status : 500; respond_error(s, status, 0, err[0] ? err : "speech synthesis failed"); }
+                }
+                free(wav);
+            }
+        }
+        cJSON_Delete(j);
+        log_request(n, rq, status, NULL, now_sec() - t0);
     } else {
-        respond_error(s, strcmp(rq->method, "GET") && !is_post ? 405 : 404, 0, "not found: GET /health, GET /v1/models, GET /v1/library, POST /v1/models/load|convert|pull, GET/POST /v1/settings, GET /v1/sessions, POST /v1/sessions/save|load|delete, POST /v1/chat/prefill, POST /v1/chat/completions, POST /v1/messages, POST /v1/decide");
+        respond_error(s, strcmp(rq->method, "GET") && !is_post ? 405 : 404, 0, "not found: GET /health, GET /v1/models, GET /v1/library, POST /v1/models/load|convert|pull, GET/POST /v1/settings, GET /v1/sessions, POST /v1/sessions/save|load|delete, POST /v1/chat/prefill, POST /v1/chat/completions, POST /v1/messages, POST /v1/decide, POST /v1/audio/transcriptions, POST /v1/audio/speech");
         log_request(n, rq, 404, NULL, now_sec() - t0);
     }
 }

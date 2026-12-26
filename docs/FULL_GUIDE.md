@@ -1427,10 +1427,12 @@ with plain-English presets for answer style, thinking depth, reply length, compu
 `vkllm.ini` persistence and collapsed advanced parameters, 1-click persistent cold **Sessions** save/resume/delete via
 `GET /v1/sessions` and `POST /v1/sessions/save|load|delete` stored strictly on `C:` in `%LOCALAPPDATA%\vkllm\sessions`,
 idle-safe typing-time speculative prompt prefill via `POST /v1/chat/prefill` (`VKLLM_SPEC_PREFILL=0` to disable),
+multimodal base64 image input (file picker, drag-and-drop, and `Ctrl+V` paste with client-side `<= 1280px` downscaling for vision models),
+local-only voice controls (`Mic` push-to-talk via `POST /v1/audio/transcriptions` and `Speak` via `POST /v1/audio/speech` or offline `localService` OS voices),
 collapsible `<think>` / `reasoning_content` blocks, code-block
 copy, live decode/TTFT/token metrics, keyboard shortcuts: `Enter` send, `Shift+Enter` newline, `Esc` abort, `Ctrl+K` new
 chat; available even if the server booted on a JEV model so you can switch models in the browser; set `VKLLM_WEBUI=0` to
-disable it for headless deployments) and speaks the **OpenAI** (`/v1/chat/completions`, `/v1/models`) and **Anthropic**
+disable it for headless deployments) and speaks the **OpenAI** (`/v1/chat/completions`, `/v1/models`, `/v1/audio/transcriptions`, `/v1/audio/speech`) and **Anthropic**
 (`/v1/messages`) APIs, and the JEV decision API (`/v1/decide`) for decision models. When `VKLLM_API_KEY` is set, `GET /`
 serves only the static HTML shell with no model data or secrets; enter the key in the prompt bar (kept in memory only) to
 call `/v1/*`.
@@ -1973,7 +1975,7 @@ python tools/convert.py --download google/diffusiongemma-26B-A4B-it diffusion.vk
 .\vkllm.exe -m diffusion.vklm -t 4 -c 4096 -n 256 --seed 1 -p "Why is the sky blue?"
 ```
 
-The same `-m MODEL.vklm` command accepts the INI, CLI overrides, `--auto --dry-run` and `--serve` with both chat APIs. Use [per-model setup](SETTINGS.md#per-model-setup) to generate the configuration. `-p TEXT` and `-f FILE` submit one prompt. `--raw` bypasses formatting. Lightning accepts `-s TEXT` for a system message, alternating text turns, and the usual sampling controls. Its optional Vulkan head requires explicit selection. DiffusionGemma uses the checkpoint's fixed sampler and block schedule with one user message per request. Neither family uses tools, MTP or cached HTTP slots.
+The same `-m MODEL.vklm` command accepts the INI, CLI overrides, `--auto --dry-run` and `--serve` with both chat APIs. Use [per-model setup](SETTINGS.md#per-model-setup) to generate the configuration. `-p TEXT` and `-f FILE` submit one prompt. `--raw` bypasses formatting. Lightning accepts `-s TEXT` for a system message, alternating text turns, and the usual sampling controls; by default (`--gpu 99`) it uses full 52-layer Vulkan acceleration with dynamic NVFP4 expert caching and overlapped AVX2 CPU cold experts *(Implemented / unverified; use `--gpu 0 --gpu-head 1` or `VKLLM_NL_GPU=0` for head-only, `--gpu 0` for pure CPU)*. DiffusionGemma uses the checkpoint's fixed sampler and block schedule with one user message per request. Neither family uses tools, MTP or cached HTTP slots.
 
 `--text-cpu` remains available for existing `.vktxt` packages. That compatibility path bypasses INI, Auto, GPU, serving and persistent sessions. See [Lightning](NEMOTRON_LIGHTNING.md) and [DiffusionGemma](DIFFUSIONGEMMA.md) for model-specific limits. Runtime validation is pending.
 
@@ -2210,16 +2212,18 @@ Debugging aids: `VKLLM_INK_HIDDEN=file` appends the final hidden rows of a `--lo
 |---|---|
 | `GET /health` | `{"status":"ok","model":"…","mode":"chat"\|"decide"}` |
 | `GET /v1/models` | OpenAI model list with the currently loaded model's name |
-| `GET /v1/library` | Discovered local models (`models: [{id, name, path, size_gb, active}]`) for the Web Studio switcher |
-| `POST /v1/models/load` | Live model switch (`{"model":"path","save":true\|false}`): reloads the server onto another `.vklm` or `.gguf` model without restarting, optionally saving to `vkllm.ini` |
+| `GET /v1/library` | Discovered local models (`models: [{id, name, path, size_gb, active}]`) plus `capabilities: {vision, asr, tts}` for the Web Studio switcher |
+| `POST /v1/models/load` | Live model switch (`{"model":"path","save":true\|false}`): reloads the server onto another `.vklm` or `.gguf` model without restarting, returning updated `capabilities` and optionally saving to `vkllm.ini` |
 | `POST /v1/models/convert` | 100% Python-free C11 conversion (`{"src_dir":"...","quant":"q4\|kf4\|q8\|f32","out_name":"...","stream":true}`) of a local Hugging Face safetensors folder or `.gguf` file into `models_dir`, with optional live SSE progress (`stream: true`), exposed in Web Studio's **+ Add** drawer |
 | `POST /v1/models/browse`, `POST /v1/models/pull` | Browse and download `.vklm`, `.gguf`, or raw Hugging Face `.safetensors` repos (`{"repo":"Qwen/Qwen3-8B","file":"__safetensors__:q4","stream":true}`) into `models_dir` (auto-converting `.gguf`/`.safetensors` to native pre-transposed `.vklm` and cleaning up staging files) without blocking active chat during network downloads |
 | `POST /v1/models/cancel` | Cancel an in-progress `/v1/models/pull` or `/v1/models/convert` job immediately and remove `.part` / temporary staging files |
 | `GET /v1/settings`, `POST /v1/settings` | Read or live-update comfort presets (`style`, `thinking`, `length`, `pc_mode`, `system`, `apply_hardware`, `save`) and advanced sampling numbers (`temperature`, `top_p`, `top_k`, `repeat_penalty`, `max_tokens`) |
 | `GET /v1/sessions`, `POST /v1/sessions/save\|load\|delete` | List, save, cold-resume (restoring KV/DeltaNet/indexer state + chat history in milliseconds), or delete persistent sessions stored strictly on `C:` (`%LOCALAPPDATA%\vkllm\sessions` or `VKLLM_SESSIONS_DIR`) |
-| `POST /v1/chat/prefill` | Non-blocking typing-time speculative prompt prefill (skips immediately when the engine is busy/queued; aborts immediately on client disconnect; `VKLLM_SPEC_PREFILL=0` to disable) |
-| `POST /v1/chat/completions` | OpenAI chat: `messages`, `stream` (SSE), `temperature`, `top_p`, `top_k`, `max_tokens` / `max_completion_tokens`, `presence_penalty`, `stop`, `seed`, `reasoning_effort` (`none`/`off`/`low`/`medium`/`high`/`xhigh`; the thinking comes as `reasoning_content`), `tools` / `tool_calls`, `stream_options.include_usage`; `usage` has `prompt_tokens_details.cached_tokens` |
-| `POST /v1/messages` | Anthropic messages: `system`, `messages`, `max_tokens`, `stream` (the full event sequence), `temperature`, `top_p`, `top_k`, `stop_sequences`, `tools` / `tool_use` / `tool_result`, `thinking`; `usage.cache_read_input_tokens`. `POST /v1/messages/count_tokens` too |
+| `POST /v1/chat/prefill` | Non-blocking typing-time speculative prompt prefill (skips immediately when the engine is busy/queued or images are attached; aborts immediately on client disconnect; `VKLLM_SPEC_PREFILL=0` to disable) |
+| `POST /v1/chat/completions` | OpenAI chat: `messages` (including base64 `image_url`/`input_image` `data:image/...;base64,...` parts for vision models; remote `http(s)://` URLs are rejected offline), `stream` (SSE), `temperature`, `top_p`, `top_k`, `max_tokens` / `max_completion_tokens`, `presence_penalty`, `stop`, `seed`, `reasoning_effort` (`none`/`off`/`low`/`medium`/`high`/`xhigh`; the thinking comes as `reasoning_content`), `tools` / `tool_calls`, `stream_options.include_usage`; `usage` has `prompt_tokens_details.cached_tokens` |
+| `POST /v1/messages` | Anthropic messages: `system`, `messages` (including `type: "image"` with `source.type: "base64"` for vision models; remote `source.type: "url"` is rejected offline), `max_tokens`, `stream` (the full event sequence), `temperature`, `top_p`, `top_k`, `stop_sequences`, `tools` / `tool_use` / `tool_result`, `thinking`; `usage.cache_read_input_tokens`. `POST /v1/messages/count_tokens` too |
+| `POST /v1/audio/transcriptions` | Local speech-to-text (`audio/wav`, `audio/pcm`, or OpenAI `multipart/form-data` `file` + optional `language` query/field), lazily opening an auto-discovered CPU `GigaAM` / `FastConformer` `.vklm` (or `VKLLM_ASR_MODEL`) without touching active LLM VRAM *(Implemented / unverified)* |
+| `POST /v1/audio/speech` | Local text-to-speech (`{"input":"..."}` or `{"text":"..."}` -> `audio/wav`), lazily opening an auto-discovered CPU `OmniVoice` `.vklm` (or `VKLLM_TTS_MODEL`) without touching active LLM VRAM *(Implemented / unverified)* |
 | `POST /v1/decide` | JEV models: the same JSON as `--decide FILE`, the same answer (byte for byte the same results), without starting the program each time |
 
 The server is part of the same ~1.3 MB executable: plain sockets (Winsock2 on Windows, POSIX elsewhere), no libraries, no extra process, and the model stays loaded between requests.

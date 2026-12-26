@@ -289,25 +289,30 @@ static void resample_axis(const uint8_t *in, int n_in, size_t is, size_t il, uin
     free(w);
 }
 
-int vision_encode_file(Vision *v, const char *path, float **emb, int *rows, int *cols, char *err, int errcap) {
-    FILE *f = fopen_utf8(path, "rb");
-    if (!f) { snprintf(err, errcap, "cannot open '%s'", path); return -1; }
-    fseek(f, 0, SEEK_END); long len = ftell(f); fseek(f, 0, SEEK_SET);
-    uint8_t *buf = (uint8_t *)malloc(len > 0 ? len : 1);
-    size_t got = fread(buf, 1, len, f);
-    fclose(f);
+int vision_encode_memory(Vision *v, const uint8_t *data, size_t size, float **emb, int *rows, int *cols, char *err, int errcap) {
+    if (!v || !data || !size || size > 64u * 1024u * 1024u) {
+        if (err && errcap > 0) snprintf(err, (size_t)errcap, "invalid image buffer");
+        return -1;
+    }
     int W, H, ch;
-    uint8_t *img = stbi_load_from_memory(buf, (int)got, &W, &H, &ch, 4);
-    free(buf);
-    if (!img) { snprintf(err, errcap, "cannot read picture '%s': %s", path, stbi_failure_reason()); return -1; }
+    uint8_t *img = stbi_load_from_memory(data, (int)size, &W, &H, &ch, 4);
+    if (!img) {
+        if (err && errcap > 0) snprintf(err, (size_t)errcap, "cannot decode picture: %s", stbi_failure_reason());
+        return -1;
+    }
     /* transparent parts become white; RGBA -> RGB */
     uint8_t *rgb = (uint8_t *)malloc((size_t)W * H * 3);
+    if (!rgb) { stbi_image_free(img); if (err && errcap > 0) snprintf(err, (size_t)errcap, "out of memory decoding image"); return -1; }
     for (size_t i = 0; i < (size_t)W * H; i++) {
         int a = img[4 * i + 3];
         for (int c = 0; c < 3; c++) rgb[3 * i + c] = (uint8_t)((img[4 * i + c] * a + 255 * (255 - a) + 127) / 255);
     }
     stbi_image_free(img);
-    if ((W > H ? W : H) > 200 * (W < H ? W : H)) { free(rgb); snprintf(err, errcap, "picture is too narrow"); return -1; }
+    if (W <= 0 || H <= 0 || (W > H ? W : H) > 200 * (W < H ? W : H)) {
+        free(rgb);
+        if (err && errcap > 0) snprintf(err, (size_t)errcap, "picture is too narrow");
+        return -1;
+    }
 
     /* target size (the reference smart_resize) */
     int factor = v->patch * v->merge;
@@ -326,6 +331,11 @@ int vision_encode_file(Vision *v, const char *path, float **emb, int *rows, int 
     if (wb < factor) wb = factor;
     /* resize: rows first, then columns */
     uint8_t *tmp = (uint8_t *)malloc((size_t)wb * H * 3), *rs = (uint8_t *)malloc((size_t)wb * hb * 3);
+    if (!tmp || !rs) {
+        free(rgb); free(tmp); free(rs);
+        if (err && errcap > 0) snprintf(err, (size_t)errcap, "out of memory resizing image");
+        return -1;
+    }
     for (int c = 0; c < 3; c++) {
         resample_axis(rgb + c, W, 3, (size_t)W * 3, tmp + c, wb, 3, (size_t)wb * 3, H);
         resample_axis(tmp + c, H, (size_t)wb * 3, 3, rs + c, hb, (size_t)wb * 3, 3, wb);
@@ -335,6 +345,11 @@ int vision_encode_file(Vision *v, const char *path, float **emb, int *rows, int 
     /* patches in 2x2-group order, each (colour, frame, y, x) */
     int P = v->patch, TP = v->tpatch, M = v->merge, gh = hb / P, gw = wb / P, PD = 3 * TP * P * P;
     float *pt = (float *)malloc(sizeof(float) * (size_t)gh * gw * PD);
+    if (!pt) {
+        free(rs);
+        if (err && errcap > 0) snprintf(err, (size_t)errcap, "out of memory patchifying image");
+        return -1;
+    }
     int idx = 0;
     for (int br = 0; br < gh / M; br++)
         for (int bc = 0; bc < gw / M; bc++)
@@ -351,7 +366,28 @@ int vision_encode_file(Vision *v, const char *path, float **emb, int *rows, int 
     free(rs);
     int n = vision_encode_patches(v, pt, gh, gw, emb);
     free(pt);
-    if (n < 0) { snprintf(err, errcap, "vision encoder failed"); return -1; }
+    if (n < 0) {
+        if (err && errcap > 0) snprintf(err, (size_t)errcap, "vision encoder failed");
+        return -1;
+    }
     *rows = gh / M; *cols = gw / M;
+    return n;
+}
+
+int vision_encode_file(Vision *v, const char *path, float **emb, int *rows, int *cols, char *err, int errcap) {
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f) { if (err && errcap > 0) snprintf(err, (size_t)errcap, "cannot open '%s'", path); return -1; }
+    fseek(f, 0, SEEK_END); long len = ftell(f); fseek(f, 0, SEEK_SET);
+    if (len <= 0 || (size_t)len > 64u * 1024u * 1024u) {
+        fclose(f);
+        if (err && errcap > 0) snprintf(err, (size_t)errcap, "cannot read picture '%s': invalid file size", path);
+        return -1;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)len);
+    if (!buf) { fclose(f); if (err && errcap > 0) snprintf(err, (size_t)errcap, "out of memory reading '%s'", path); return -1; }
+    size_t got = fread(buf, 1, (size_t)len, f);
+    fclose(f);
+    int n = vision_encode_memory(v, buf, got, emb, rows, cols, err, errcap);
+    free(buf);
     return n;
 }

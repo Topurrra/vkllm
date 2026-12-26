@@ -7,8 +7,9 @@
 // and gathers the next input directly from the tied output matrix.
 layout(local_size_x=128) in;
 layout(push_constant) uniform P {
-    uvec2 pick, ids, dyn, rp, hidden, weight;
+    uvec2 pick, ids, dyn, rp, hidden, weight, scales;
     int width, vocab, type;
+    float escale;
 } p;
 void main() {
     uint lane=gl_LocalInvocationIndex;
@@ -24,10 +25,50 @@ void main() {
         state.v[0]=pos;
         for (int d=0;d<3;++d) I32(p.rp).v[3*pos+d]=pos;
     }
-    bool q4=p.type==50;
-    uint start=uint(ok?id:0)*uint(p.width)/256u;
-    for (uint c=lane*4u;c<uint(p.width);c+=512u) {
-        uint off=(start+c/256u)*(q4?144u:210u);
-        V4(p.hidden).v[c/4u]=k_weights(U32(p.weight),off,c%256u,q4);
+    uint row=uint(ok?id:0);
+    float es=p.escale>0.0?p.escale:1.0;
+    if (p.type==50 || p.type==51) {
+        bool q4=p.type==50;
+        uint start=row*uint(p.width)/256u;
+        for (uint c=lane*4u;c<uint(p.width);c+=512u) {
+            uint off=(start+c/256u)*(q4?144u:210u);
+            V4(p.hidden).v[c/4u]=k_weights(U32(p.weight),off,c%256u,q4)*es;
+        }
+        return;
+    }
+    F32 H=F32(p.hidden);
+    if (p.type==0) {
+        F32 W=F32(p.weight);
+        uint base=row*uint(p.width);
+        for (uint c=lane;c<uint(p.width);c+=128u) H.v[c]=W.v[base+c]*es;
+        return;
+    }
+    U32 W=U32(p.weight);
+    U32 S=U32(p.scales);
+    uint nb=uint(p.width)/32u;
+    if (p.type==1) {
+        for (uint c=lane;c<uint(p.width);c+=128u) {
+            uint b=c/32u;
+            float d=f16_at(S,row*nb+b);
+            uint bo=row*uint(p.width)+c;
+            float q=float(bitfieldExtract(int(W.v[bo>>2]),int(bo&3u)*8,8));
+            H.v[c]=q*d*es;
+        }
+        return;
+    }
+    // type 2 = WT_Q4, type 8 = WT_IQ4NL, type 9 = WT_KF4
+    uint row_bytes=uint(p.width)>>1;
+    for (uint c=lane;c<uint(p.width);c+=128u) {
+        uint b=c/32u;
+        uint j=c&31u;
+        float d=f16_at(S,row*nb+b);
+        uint bo=row*row_bytes+b*16u+(j&15u);
+        uint by=bitfieldExtract(W.v[bo>>2],int(bo&3u)*8,8);
+        uint nib=(j<16u)?(by&15u):(by>>4);
+        float val;
+        if (p.type==8) val=iq4nl(nib)*d;
+        else if (p.type==9) val=kf4(nib)*d;
+        else val=(float(nib)-8.0)*d;
+        H.v[c]=val*es;
     }
 }

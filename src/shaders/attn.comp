@@ -73,6 +73,12 @@ float kv_val(U32 c, uint ro, int hd, int d) {
     uint by = kv_b(c, ro + uint(nb * 4 + b * 16 + (d & 15)));
     return float((d & 16) != 0 ? by >> 4 : by & 15u) * dm.x + dm.y;
 }
+// map virtual index to physical KV cache slot (3-zone virtual KV when p.sparse == 2)
+int phys_slot(int vidx, int ret_n, int hot_start, int hot_base, int hot_cap) {
+    if (p.sparse != 2 || vidx < 64 + ret_n) return vidx;
+    int lp = hot_start + (vidx - 64 - ret_n);
+    return hot_base + (lp % hot_cap);
+}
 void main() {
     int t = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x);
     int h = int(gl_WorkGroupID.x), sp = 0;
@@ -93,14 +99,24 @@ void main() {
         }
         return;
     }
-    int lo = 0, hi = pos;   // the positions this workgroup looks at (inclusive)
-    if (p.window > 0) lo = max(0, pos - p.window + 1);
-    if (p.mode == 1) { lo += sp * p.chunk; hi = min(pos, lo + p.chunk - 1); }
+    int ret_n = p.ratio;
+    int hot_start = p.gb;
+    int hot_cap = p.maxg & 0xFFFF;
+    int hot_base = (p.maxg >> 16) & 0xFFFF;
+    int hot_n = max(0, pos - hot_start + 1);
+    int vtotal = (pos < 64) ? (pos + 1) : (64 + ret_n + hot_n);
+    int lo = 0, hi = (p.sparse == 2) ? (vtotal - 1) : pos;   // the positions this workgroup looks at (inclusive)
+    if (p.sparse != 2 && p.window > 0) lo = max(0, pos - p.window + 1);
+    if (p.mode == 1) {
+        int hi_full = hi;
+        lo += sp * p.chunk;
+        hi = min(hi_full, lo + p.chunk - 1);
+    }
     F32 Qf = F32(p.q);
     for (int i = tid; i < hd; i += 64) qv[i] = Qf.v[(t * p.nh + h) * hd + i];
     barrier();
-    int cg = (pos + 1) / p.ratio;
-    bool sparse = p.sparse != 0 && cg > p.gb;
+    int cg = (p.sparse == 1 && p.ratio > 0) ? (pos + 1) / p.ratio : 0;
+    bool sparse = p.sparse == 1 && cg > p.gb;
     U32 KC = U32(p.kc), VC = U32(p.vc);
     float scale = inversesqrt(float(hd)) * p.smul, m = -1e30, l = 0.0;
     float acc[8] = float[8](0, 0, 0, 0, 0, 0, 0, 0);
@@ -110,7 +126,8 @@ void main() {
         if (ok && sparse && j < cg * p.ratio) ok = I32(p.fl).v[t * p.maxg + j / p.ratio] != 0;
         float s = -1e30;
         if (ok) {
-            s = kv_dot(KC, (uint(j) * uint(p.nkv) + uint(kvh)) * uint(p.rowb), hd) * scale;
+            int pslot = phys_slot(j, ret_n, hot_start, hot_base, hot_cap);
+            s = kv_dot(KC, (uint(pslot) * uint(p.nkv) + uint(kvh)) * uint(p.rowb), hd) * scale;
         }
         red[tid] = s;
         barrier();
@@ -133,7 +150,8 @@ void main() {
         for (int k = 0; k < nj; k++) {
             float pk = pr[k];
             if (pk == 0.0) continue;
-            uint ro = (uint(j0 + k) * uint(p.nkv) + uint(kvh)) * uint(p.rowb);
+            int pslot = phys_slot(j0 + k, ret_n, hot_start, hot_base, hot_cap);
+            uint ro = (uint(pslot) * uint(p.nkv) + uint(kvh)) * uint(p.rowb);
             for (int c = 0; c < 8; c++) {
                 int d = tid + c * 64;
                 if (d >= hd) break;

@@ -56,7 +56,7 @@ GpuGraph *session_graph(Model *m) {
     g->grouped_decode = g->short_conv;
     g->wide_decode = g->scalar_gate;
     g->residual_norm = g->direct_gamma || g->post_norm;
-    g->greedy_replay = g->short_conv;
+    g->greedy_replay = g->short_conv || (!m->ink && m->HCn == 1 && !m->gple_dim && !m->ple.ring && model_truncatable(m));
     if (m->ink) {
         const Ink *k = m->ink;
         g->loop = (LoopGraph){

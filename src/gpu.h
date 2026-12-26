@@ -183,6 +183,9 @@ int gpu_expert_slots(const Gpu *g); /* actual allocated hot slots, excluding sen
    refill = fill the hot-expert cache with the prompt's experts before decoding, kv_initial = positions the key/value
    cache starts with (it grows; 0 = the whole context at once) */
 void  gpu_moe_options(Gpu *g, int prefill, int refill, int kv_initial);
+/* Virtual / NVMe-paged O(1) 3-zone GPU KV cache (before gpu_plan): caps GPU KV to max_tokens
+   (rounded up to multiple of 64, min 512; 0 = off) and spills cold pages to cache_dir. */
+void  gpu_kv_virtual(Gpu *g, int max_tokens, const char *cache_dir);
 /* Grouped prefill, before gpu_plan: an expert the cache lacks is streamed to the GPU when at least min_rows rows of a
    chunk chose it (0 = the built-in default). -1 = tune the cutoff from measured times, as v1.6.0 did: it can be faster,
    but the same prompt can then give a different answer on each run (the GPU and the CPU round differently). */

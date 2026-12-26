@@ -364,7 +364,12 @@ static int text_runtime_bind(TextRuntime *rt,const TextRuntimeOptions *opts,char
         snprintf(err,cap,"incomplete or unexpected text model tensors");
         return 0;
     }
-    if (opts->head_device && runtime_nl_gpu_head_enable(rt->nl,opts->head_device,err,cap)) return 0;
+    if (opts->head_device) {
+        int grc = opts->full_gpu
+            ? runtime_nl_gpu_full_enable(rt->nl, opts->head_device, rt->context, opts->gpu_cache_mib, err, cap)
+            : runtime_nl_gpu_head_enable(rt->nl, opts->head_device, err, cap);
+        if (grc) return 0;
+    }
     if (sys_memory_reporting()) {
         fprintf(stderr,"MEMORY_NATIVE family=%s mapped=%" PRIu64 " workspace=%" PRIu64
                 " basis=%s units=bytes\n",rt->nl?"lightning":"diffusiongemma",
@@ -541,14 +546,18 @@ void text_runtime_reset(TextRuntime *rt) {
 static int prepared_turn(Run *r,int n,const int *close_ids) {
     r->result.prompt_tokens=n;
     if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
+    pool_active_begin();
+    int status;
     if (r->rt->nl) {
         if (!close_ids) nl_reset(r->rt->nl);
-        return lightning_turn(r,n,close_ids);
+        status=lightning_turn(r,n,close_ids);
+    } else {
+        dg_reset(r->rt->dg);
+        dg_set_cancel(r->rt->dg,run_cancelled,r);
+        status=diffusion_turn(r,n);
+        dg_set_cancel(r->rt->dg,NULL,NULL);
     }
-    dg_reset(r->rt->dg);
-    dg_set_cancel(r->rt->dg,run_cancelled,r);
-    int status=diffusion_turn(r,n);
-    dg_set_cancel(r->rt->dg,NULL,NULL);
+    pool_active_end();
     return status;
 }
 

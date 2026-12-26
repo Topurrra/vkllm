@@ -147,6 +147,43 @@ typedef int (*gpu_nl_head_rows_fn)(void *ud, size_t first, size_t count, float *
 int gpu_nl_head_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn);
 int gpu_nl_head_setup(Gpu *g, int rows, int cols, gpu_nl_head_rows_fn fill, void *ud, char *err, int errn);
 int gpu_nl_head_run(Gpu *g, const float *x, float *logits, char *err, int errn);
+/* Full 52-layer Vulkan Nemotron-3.5-Lightning engine (FP8 Mamba-2 + BF16/FP8 Attention +
+   NVFP4 shared & hot-cached routed MoE experts + packed NVFP4 lm_head). */
+typedef struct { const uint8_t *data; int rows, cols; float input_scale; const float *lut; } GpuNLFp8Mat;
+typedef struct { const uint8_t *data, *blocks; int rows, cols; const float *lut; } GpuNLNvfp4Mat;
+typedef struct { const uint8_t *data; int rows, cols; } GpuNLBf16Mat;
+typedef struct {
+    GpuNLFp8Mat in, out;
+    const float *taps, *bias, *a_log, *d, *dt_bias, *gamma;
+} GpuNLMambaLayer;
+typedef struct {
+    const float *gate, *correction;
+    GpuNLNvfp4Mat up[129], down[129]; /* shared expert at [128] */
+} GpuNLMoeLayer;
+typedef struct {
+    GpuNLBf16Mat q, k, v, o;
+    float k_scale, v_scale;
+    const float *k_lut, *v_lut;
+} GpuNLAttnLayer;
+typedef struct {
+    const char *schedule;
+    const float *e4;
+    const float *gamma[52];
+    const float *final_gamma;
+    GpuNLMambaLayer mamba[23];
+    GpuNLMoeLayer moe[23];
+    GpuNLAttnLayer attn[6];
+    GpuNLNvfp4Mat head;
+} GpuNLModelDesc;
+typedef int (*gpu_nl_cold_experts_fn)(void *ud, int moe_idx, const float *x,
+                                      const int *ids, const float *weights,
+                                      int count, float *accum_out);
+int  gpu_nl_full_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn);
+int  gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_cache_mib,
+                       int *out_cache_slots, char *err, int errn);
+void gpu_nl_full_reset(Gpu *g);
+int  gpu_nl_full_step(Gpu *g, const float *embed_row, int pos, int want_logits, float *logits,
+                      gpu_nl_cold_experts_fn eval_cold, void *cold_ud, char *err, int errn);
 /* Dedicated gpu_nl_head_open_checked handle, no head setup. Cache only mapped immutable weights. */
 int gpu_fh_gemm(Gpu *g, const void *w, int half, int immutable, const float *x, float *y,
                 int rows, int in, int out, char *err, int errn);

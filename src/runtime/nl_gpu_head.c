@@ -1,6 +1,7 @@
 #include "runtime/nl_gpu_head.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 typedef struct { Gpu *gpu; } NLGpuHead;
 
@@ -42,5 +43,116 @@ int runtime_nl_gpu_head_enable(NLModel *model, const GpuCatalogDevice *device,
         destroy_head(head);
         return -1;
     }
+    return 0;
+}
+
+typedef struct {
+    Gpu *gpu;
+    NLModel *model;
+} NLGpuFullCtx;
+
+static int nl_cold_bridge(void *ud, int moe_idx, const float *x,
+                          const int *ids, const float *weights,
+                          int count, float *accum_out) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    return (!ctx || !ctx->model) ? -1 : nl_eval_experts_cpu(ctx->model, moe_idx, x, ids, weights, count, accum_out);
+}
+
+static int nl_full_step_bridge(void *ud, int id, int pos, float *logits, char *err, size_t cap) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    if (!ctx || !ctx->gpu || !ctx->model) return -1;
+    float emb[2688];
+    nl_embed_token(ctx->model, id, emb);
+    return gpu_nl_full_step(ctx->gpu, emb, pos, logits != NULL, logits, nl_cold_bridge, ctx, err, (int)cap);
+}
+
+static void nl_full_reset_bridge(void *ud) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    if (ctx && ctx->gpu) gpu_nl_full_reset(ctx->gpu);
+}
+
+static void nl_full_destroy_bridge(void *ud) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    if (!ctx) return;
+    gpu_close(ctx->gpu);
+    free(ctx);
+}
+
+int runtime_nl_gpu_full_enable(NLModel *model, const GpuCatalogDevice *device,
+                               int context, int cache_mib, char *err, size_t cap) {
+    if (!model || !device) return -1;
+    const char *env = getenv("VKLLM_NL_GPU");
+    if (env && !strcmp(env, "0")) {
+        fprintf(stderr, "Lightning: VKLLM_NL_GPU=0 set, falling back to Vulkan output head\n");
+        return runtime_nl_gpu_head_enable(model, device, err, cap);
+    }
+    NLModelView *mv = (NLModelView *)calloc(1, sizeof *mv);
+    GpuNLModelDesc *desc = (GpuNLModelDesc *)calloc(1, sizeof *desc);
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)calloc(1, sizeof *ctx);
+    if (!mv || !desc || !ctx) {
+        free(mv); free(desc); free(ctx);
+        if (err && cap) snprintf(err, cap, "out of memory preparing Lightning Vulkan descriptor");
+        return -1;
+    }
+    if (nl_model_view(model, mv) != 0) {
+        free(mv); free(desc); free(ctx);
+        return -1;
+    }
+    desc->schedule = mv->schedule;
+    desc->e4 = mv->e4;
+    desc->final_gamma = mv->final_gamma;
+    for (int i = 0; i < NL_VIEW_LAYERS; ++i) desc->gamma[i] = mv->gamma[i];
+    for (int i = 0; i < NL_VIEW_MAMBAS; ++i) {
+        desc->mamba[i].in  = (GpuNLFp8Mat){ mv->mamba[i].in.data,  mv->mamba[i].in.rows,  mv->mamba[i].in.cols,  mv->mamba[i].in.input_scale,  mv->mamba[i].in.lut };
+        desc->mamba[i].out = (GpuNLFp8Mat){ mv->mamba[i].out.data, mv->mamba[i].out.rows, mv->mamba[i].out.cols, mv->mamba[i].out.input_scale, mv->mamba[i].out.lut };
+        desc->mamba[i].taps = mv->mamba[i].taps;
+        desc->mamba[i].bias = mv->mamba[i].bias;
+        desc->mamba[i].a_log = mv->mamba[i].a_log;
+        desc->mamba[i].d = mv->mamba[i].d;
+        desc->mamba[i].dt_bias = mv->mamba[i].dt_bias;
+        desc->mamba[i].gamma = mv->mamba[i].gamma;
+    }
+    for (int i = 0; i < NL_VIEW_MOES; ++i) {
+        desc->moe[i].gate = mv->moe[i].gate;
+        desc->moe[i].correction = mv->moe[i].correction;
+        for (int e = 0; e <= NL_VIEW_EXPERTS; ++e) {
+            desc->moe[i].up[e]   = (GpuNLNvfp4Mat){ mv->moe[i].up[e].data,   mv->moe[i].up[e].blocks,   mv->moe[i].up[e].rows,   mv->moe[i].up[e].cols,   mv->moe[i].up[e].lut };
+            desc->moe[i].down[e] = (GpuNLNvfp4Mat){ mv->moe[i].down[e].data, mv->moe[i].down[e].blocks, mv->moe[i].down[e].rows, mv->moe[i].down[e].cols, mv->moe[i].down[e].lut };
+        }
+    }
+    for (int i = 0; i < NL_VIEW_ATTNS; ++i) {
+        desc->attn[i].q = (GpuNLBf16Mat){ mv->attn[i].q.data, mv->attn[i].q.rows, mv->attn[i].q.cols };
+        desc->attn[i].k = (GpuNLBf16Mat){ mv->attn[i].k.data, mv->attn[i].k.rows, mv->attn[i].k.cols };
+        desc->attn[i].v = (GpuNLBf16Mat){ mv->attn[i].v.data, mv->attn[i].v.rows, mv->attn[i].v.cols };
+        desc->attn[i].o = (GpuNLBf16Mat){ mv->attn[i].o.data, mv->attn[i].o.rows, mv->attn[i].o.cols };
+        desc->attn[i].k_scale = mv->attn[i].k_scale;
+        desc->attn[i].v_scale = mv->attn[i].v_scale;
+        desc->attn[i].k_lut = mv->attn[i].k_lut;
+        desc->attn[i].v_lut = mv->attn[i].v_lut;
+    }
+    desc->head = (GpuNLNvfp4Mat){ mv->head.data, mv->head.blocks, mv->head.rows, mv->head.cols, mv->head.lut };
+
+    ctx->model = model;
+    char lerr[256] = "";
+    int rc = gpu_nl_full_open_checked(device->raw_index, device, &ctx->gpu, lerr, sizeof lerr);
+    int cache_slots = 0;
+    if (!rc) rc = gpu_nl_full_setup(ctx->gpu, desc, context, cache_mib, &cache_slots, lerr, sizeof lerr);
+    free(mv);
+    free(desc);
+    if (rc) {
+        nl_full_destroy_bridge(ctx);
+        if (rc == GPU_PROBE_ALLOCATION || rc == GPU_PROBE_UNSUPPORTED) {
+            fprintf(stderr, "Lightning: full Vulkan unavailable (%s), falling back to Vulkan output head\n", lerr);
+            return runtime_nl_gpu_head_enable(model, device, err, cap);
+        }
+        if (err && cap) snprintf(err, cap, "%s", lerr[0] ? lerr : "Lightning Vulkan setup failed");
+        return -1;
+    }
+    if (nl_step_bind_backend(model, ctx, nl_full_step_bridge, nl_full_reset_bridge, nl_full_destroy_bridge)) {
+        nl_full_destroy_bridge(ctx);
+        return -1;
+    }
+    fprintf(stderr, "Lightning: full 52-layer Vulkan active on %s (context %d, %d hot NVFP4 expert slots)\n",
+            gpu_name(ctx->gpu), context, cache_slots);
     return 0;
 }

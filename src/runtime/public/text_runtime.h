@@ -9,6 +9,7 @@ typedef struct TextRuntime TextRuntime;
 typedef struct {
     int threads, context, verify_weights, quiet, expected_family;
     const GpuCatalogDevice *head_device;
+    int full_gpu, gpu_cache_mib;
 } TextRuntimeOptions;
 
 typedef struct {

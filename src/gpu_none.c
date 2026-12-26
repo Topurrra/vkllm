@@ -44,6 +44,23 @@ int gpu_nl_head_run(Gpu *g, const float *x, float *logits, char *err, int errn) 
     if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
     return GPU_PROBE_UNSUPPORTED;
 }
+int gpu_nl_full_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn) {
+    return gpu_nl_head_open_checked(raw_index, expected, out, err, errn);
+}
+int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_cache_mib,
+                      int *out_cache_slots, char *err, int errn) {
+    (void)g; (void)desc; (void)context; (void)want_cache_mib;
+    if (out_cache_slots) *out_cache_slots = 0;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
+    return GPU_PROBE_UNSUPPORTED;
+}
+void gpu_nl_full_reset(Gpu *g) { (void)g; }
+int gpu_nl_full_step(Gpu *g, const float *embed_row, int pos, int want_logits, float *logits,
+                     gpu_nl_cold_experts_fn eval_cold, void *cold_ud, char *err, int errn) {
+    (void)g; (void)embed_row; (void)pos; (void)want_logits; (void)logits; (void)eval_cold; (void)cold_ud;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
+    return GPU_PROBE_UNSUPPORTED;
+}
 const char *gpu_name(const Gpu *g) { (void)g; return "none"; }
 int gpu_ops_open_checked(int raw_index,const GpuCatalogDevice *expected,Gpu **out,unsigned flags,char *err,int errn) {
     (void)flags; return gpu_nl_head_open_checked(raw_index,expected,out,err,errn);

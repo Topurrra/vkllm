@@ -97,15 +97,15 @@ static int vk_load_library(void) {
 /* ------------------------------------------------------------------ types */
 #define ATT_SPLIT_T 8      /* attention over a long context is split over the positions for up to this many rows ... */
 #define ATT_SPLIT_MAX 32   /* ... in at most this many parts (256+ positions each) */
-enum { PL_ATTN, PL_CONV, PL_DELTA, PL_EW, PL_IDX, PL_MM, PL_MM4, PL_MMC, PL_NORM, PL_QKPREP, PL_ROUTE, PL_INKATTN, PL_INKCONV, PL_INKMIX, PL_INKVEC, PL_DFCONV, PL_PICK, PL_MMCW, PL_DELTAR, PL_ATTNT, PL_ATTNC, PL_DENSE_ATTN, PL_CONV3D, PL_BIAS_GELU, PL_HALF_MM, PL_NVFP4, PL_KDECODE, PL_GQADEC, PL_CHAIN, PL_KGATE, PL_KFAST, PL_RESNORM, PL_GQAFAST, PL_KPREFILL, PL_Q8ACT, PL_MMDP4A, PL_ATTNGQA, PL_COUNT };
+enum { PL_ATTN, PL_CONV, PL_DELTA, PL_EW, PL_IDX, PL_MM, PL_MM4, PL_MMC, PL_NORM, PL_QKPREP, PL_ROUTE, PL_INKATTN, PL_INKCONV, PL_INKMIX, PL_INKVEC, PL_DFCONV, PL_PICK, PL_MMCW, PL_DELTAR, PL_ATTNT, PL_ATTNC, PL_DENSE_ATTN, PL_CONV3D, PL_BIAS_GELU, PL_HALF_MM, PL_NVFP4, PL_KDECODE, PL_GQADEC, PL_CHAIN, PL_KGATE, PL_KFAST, PL_RESNORM, PL_GQAFAST, PL_KPREFILL, PL_Q8ACT, PL_MMDP4A, PL_ATTNGQA, PL_NL_GEMV, PL_NL_OPS, PL_COUNT };
 static const uint32_t *SPV[PL_COUNT] = {SPV_ATTN, SPV_CONV, SPV_DELTA, SPV_EW, SPV_IDX, SPV_MM, SPV_MM4, SPV_MM_COOP, SPV_NORM, SPV_QKPREP, SPV_ROUTE,
                                         SPV_INKATTN, SPV_INKCONV, SPV_INKMIX, SPV_INKVEC, SPV_DFCONV, SPV_PICK, SPV_MM_COOPW, SPV_DELTA_REG, SPV_ATTN_TILE, SPV_ATTN_COOP,
-                                        SPV_DENSE_ATTN, SPV_CONV3D, SPV_BIAS_GELU, SPV_HALF_MM, SPV_NVFP4, SPV_KDECODE, SPV_GQADEC, SPV_CHAIN, SPV_KGATE, SPV_KFAST, SPV_RESNORM, SPV_GQAFAST, SPV_KPREFILL, SPV_Q8ACT, SPV_MM_DP4A, SPV_ATTN_GQA};
+                                        SPV_DENSE_ATTN, SPV_CONV3D, SPV_BIAS_GELU, SPV_HALF_MM, SPV_NVFP4, SPV_KDECODE, SPV_GQADEC, SPV_CHAIN, SPV_KGATE, SPV_KFAST, SPV_RESNORM, SPV_GQAFAST, SPV_KPREFILL, SPV_Q8ACT, SPV_MM_DP4A, SPV_ATTN_GQA, SPV_NL_GEMV, SPV_NL_OPS};
 static const size_t SPV_SIZE[PL_COUNT] = {sizeof SPV_ATTN, sizeof SPV_CONV, sizeof SPV_DELTA, sizeof SPV_EW, sizeof SPV_IDX,
                                           sizeof SPV_MM, sizeof SPV_MM4, sizeof SPV_MM_COOP, sizeof SPV_NORM, sizeof SPV_QKPREP, sizeof SPV_ROUTE,
                                           sizeof SPV_INKATTN, sizeof SPV_INKCONV, sizeof SPV_INKMIX, sizeof SPV_INKVEC, sizeof SPV_DFCONV, sizeof SPV_PICK, sizeof SPV_MM_COOPW, sizeof SPV_DELTA_REG, sizeof SPV_ATTN_TILE, sizeof SPV_ATTN_COOP,
                                           sizeof SPV_DENSE_ATTN, sizeof SPV_CONV3D, sizeof SPV_BIAS_GELU, sizeof SPV_HALF_MM, sizeof SPV_NVFP4,
-                                          sizeof SPV_KDECODE, sizeof SPV_GQADEC, sizeof SPV_CHAIN, sizeof SPV_KGATE, sizeof SPV_KFAST, sizeof SPV_RESNORM, sizeof SPV_GQAFAST, sizeof SPV_KPREFILL, sizeof SPV_Q8ACT, sizeof SPV_MM_DP4A, sizeof SPV_ATTN_GQA};
+                                          sizeof SPV_KDECODE, sizeof SPV_GQADEC, sizeof SPV_CHAIN, sizeof SPV_KGATE, sizeof SPV_KFAST, sizeof SPV_RESNORM, sizeof SPV_GQAFAST, sizeof SPV_KPREFILL, sizeof SPV_Q8ACT, sizeof SPV_MM_DP4A, sizeof SPV_ATTN_GQA, sizeof SPV_NL_GEMV, sizeof SPV_NL_OPS};
 /* Optional compute kernels use the same checked identity and private queue
    as the output head. An operation request never enables text-model pipelines. */
 static unsigned op_pipeline_bit(int pl) {
@@ -293,6 +293,7 @@ struct Gpu {
     VkDeviceSize df_need; int df_force, df_fit;   /* what the draft needs, placed before the layers, it fits (gpu_df_want / gpu_plan) */
     VkDeviceSize dev_alloc;      /* device-local memory held by all buffers */
     struct GHead *hd;            /* the output head in GPU memory (see the end of this file) */
+    struct GpuNLFull *nl;        /* full 52-layer Nemotron-3.5-Lightning Vulkan engine */
     int op_private, nl_rows, nl_cols, op_failed, op_in_flight;
     VkDeviceSize nv_scales, nv_lut; /* offsets in op_weights, zero for expanded F32 */
     Buf op_weights, op_upload, op_io, op_work_buf;
@@ -1057,7 +1058,7 @@ static const char *open_failure(int rc) {
     default: return "GPU device/pipeline setup failed";
     }
 }
-enum { VK_OPEN_FULL, VK_OPEN_Q4, VK_OPEN_NL_HEAD, VK_OPEN_PROJECTION, VK_OPEN_OPS=4 };
+enum { VK_OPEN_FULL, VK_OPEN_Q4, VK_OPEN_NL_HEAD, VK_OPEN_PROJECTION, VK_OPEN_OPS=4, VK_OPEN_NL_FULL=5 };
 /* Opening and the backend function tables are serialized by the caller. */
 /* Quarantine is shared with the full decoder submission path. */
 static int vk_pipeline_cache_path(const VkPhysicalDeviceProperties *pr, char *out, size_t cap) {
@@ -1202,9 +1203,9 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
     g->inst = inst; g->phys = pd[device]; g->qfam = qfam;
     g->evidence.raw_index = device;
     g->evidence.accounting_valid = 1;
-    g->op_context = !!(mode & VK_OPEN_OPS);
+    g->op_context = (mode & 7) == VK_OPEN_OPS;
     unsigned requested_ops = g->op_context ? (unsigned)mode>>3 : 0;
-    g->op_private = mode == VK_OPEN_NL_HEAD || mode == VK_OPEN_PROJECTION || g->op_context;
+    g->op_private = mode == VK_OPEN_NL_HEAD || mode == VK_OPEN_PROJECTION || mode == VK_OPEN_NL_FULL || g->op_context;
     const char *traffic = env_get("GPU_TRAFFIC");
     g->traffic = traffic && !strcmp(traffic, "1");
     if (vkGetPhysicalDeviceProperties2) {
@@ -1408,7 +1409,7 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
     int kdecode_no_sub32 = 0;
     char pcache_path[1024] = "";
     size_t pcache_loaded = 0;
-    VkPipelineCache pcache = mode == VK_OPEN_FULL ?
+    VkPipelineCache pcache = (mode == VK_OPEN_FULL || mode == VK_OPEN_NL_FULL) ?
         vk_pipeline_cache_load(g, pcache_path, sizeof pcache_path, &pcache_loaded) : VK_NULL_HANDLE;
     for (int i = 0; i < PL_COUNT; i++) {
         unsigned optional = op_pipeline_bit(i);
@@ -1419,7 +1420,9 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
         } else if (i == PL_Q8ACT || i == PL_MMDP4A) {
             if (mode != VK_OPEN_FULL || !g->has_dp4a) continue;
             optional = 1;
-        } else if (i >= PL_KGATE) {
+        } else if (i == PL_NL_GEMV || i == PL_NL_OPS) {
+            if (mode != VK_OPEN_NL_FULL) continue;
+        } else if (i >= PL_KGATE && i <= PL_KPREFILL) {
             if (mode!=VK_OPEN_FULL || !(fuse & (1u<<(i-PL_KGATE)))) continue;
             if (i==PL_KFAST || i==PL_GQAFAST || i==PL_KPREFILL) {
                 VkPhysicalDeviceSubgroupProperties sg={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
@@ -1455,9 +1458,9 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             } else if (!v || !*v || !strcmp(v,"0")) continue;
             optional=1;
         } else if (i == PL_NVFP4) {
-            if (mode != VK_OPEN_PROJECTION) continue;
-            optional = 1; /* expanded F32 remains available if pipeline creation is unsupported */
-        } else if (optional ? !(requested_ops & optional) : (mode != VK_OPEN_FULL && i != PL_MM)) continue;
+            if (mode != VK_OPEN_PROJECTION && mode != VK_OPEN_NL_FULL) continue;
+            optional = (mode == VK_OPEN_PROJECTION) ? 1 : 0;
+        } else if (optional ? !(requested_ops & optional) : (mode != VK_OPEN_FULL && (mode == VK_OPEN_NL_FULL || i != PL_MM))) continue;
         if ((i == PL_MMC || i == PL_MMCW || i == PL_ATTNC) && !g->has_coop) continue;   /* their SPIR-V needs the tensor-core features */
         int use_mm32 = (i == PL_MM || i == PL_MM4) && g->mm_sub32;
         VkShaderModuleCreateInfo sci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -1591,6 +1594,9 @@ int gpu_nl_head_open_checked(int raw_index, const GpuCatalogDevice *expected, Gp
 int gpu_projection_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn) {
     return projection_open(raw_index, expected, out, err, errn, VK_OPEN_PROJECTION);
 }
+int gpu_nl_full_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn) {
+    return projection_open(raw_index, expected, out, err, errn, VK_OPEN_NL_FULL);
+}
 int gpu_ops_open_checked(int raw_index,const GpuCatalogDevice *expected,Gpu **out,unsigned flags,char *err,int errn) {
     if (out) *out=NULL;
     if (flags & ~GPU_OP_ALL) return GPU_PROBE_ARGUMENT;
@@ -1612,6 +1618,7 @@ int cmp_desc_u32(const void *a, const void *b) { uint32_t x = *(const uint32_t *
 static void ink_free(Gpu *g);
 static void df_free(Gpu *g);
 static void rep_clear(Gpu *g);
+static void nl_full_free(Gpu *g);
 static void snapshot_report(const Gpu *g);
 void gpu_close(Gpu *g) {
     if (g && g->m && g->m->short_conv && env_get("GPU_FUSE"))
@@ -1669,7 +1676,7 @@ void gpu_close(Gpu *g) {
                 g->phase_eligible, g->phase_samples, g->phase_dropped, g->dbg == 2 ? "unused" : g->qp ? "available" : "unavailable");
         if (g->dbg >= 3)
             fprintf(stderr, "gpu timestamp intervals can include dependencies and copies and omit work after the last dispatch.\n");
-        static const char *nm[PL_COUNT] = {"attn", "conv", "delta", "ew", "idx", "mm", "mm4", "mmcoop", "norm", "qkprep", "route", "inkattn", "inkconv", "inkmix", "inkvec", "dfconv", "pick", "mmcoopw", "deltareg", "attntile", "attncoop", "dense_attn", "conv3d", "bias_gelu", "half_mm", "nvfp4", "kdecode", "gqadec", "chain", "kgate", "kfast", "resnorm", "gqafast", "kprefill", "q8act", "mmdp4a", "attngqa"};
+        static const char *nm[PL_COUNT] = {"attn", "conv", "delta", "ew", "idx", "mm", "mm4", "mmcoop", "norm", "qkprep", "route", "inkattn", "inkconv", "inkmix", "inkvec", "dfconv", "pick", "mmcoopw", "deltareg", "attntile", "attncoop", "dense_attn", "conv3d", "bias_gelu", "half_mm", "nvfp4", "kdecode", "gqadec", "chain", "kgate", "kfast", "resnorm", "gqafast", "kprefill", "q8act", "mmdp4a", "attngqa", "nl_gemv", "nl_ops"};
         if (g->phase_forwards) {
             for (int i = 0; i < 16; i++) if (g->mmn[i]) fprintf(stderr, "gpu mm size class (4-bit proxy) ~%d KiB: %6ld intervals, %6.1f us each, %.2f ms per measured forward\n",
                     1 << i, g->mmn[i], 1e6 * g->mmt[i] / g->mmn[i], 1e3 * g->mmt[i] / g->phase_forwards);
@@ -1708,6 +1715,7 @@ void gpu_close(Gpu *g) {
             buf_free(g, &g->op_upload);
             buf_free(g, &g->op_weights);
         } /* All successful submissions have already retired at a fence. */
+        nl_full_free(g);
         ink_free(g);
         df_free(g);
         gpu_head_free(g);
@@ -6500,6 +6508,723 @@ int gpu_projection_run(Gpu *g, const float *x, float *logits, char *err, int err
 
 int gpu_nl_head_run(Gpu *g, const float *x, float *logits, char *err, int errn) {
     return gpu_projection_run(g, x, logits, err, errn);
+}
+
+/* ============================================================================
+ * Full 52-layer Vulkan Nemotron-3.5-Lightning-30B-A3B-NVFP4 Engine (M3.1)
+ * ============================================================================ */
+#define NL_ALIGN(x) (((VkDeviceSize)(x) + 255ull) & ~255ull)
+enum {
+    NLF_VOCAB = 131072, NLF_HIDDEN = 2688, NLF_LAYERS = 52, NLF_MAMBAS = 23,
+    NLF_MOES = 23, NLF_ATTNS = 6, NLF_EXPERTS = 128, NLF_TOPK = 6,
+    NLF_PROJECTED = 10304, NLF_INNER = 4096, NLF_CHANNELS = 6144,
+    NLF_HISTORY = 18432, NLF_SSM = 524288, NLF_EXPAND = 1856, NLF_SHARED = 3712,
+    NLF_QWIDTH = 4096, NLF_KVWIDTH = 256, NLF_KV_TOK_BYTES = 512,
+    NLF_OP_RMSNORM = 0, NLF_OP_FAKE_FP8 = 1, NLF_OP_QUANT_KV = 2,
+    NLF_OP_MAMBA_CONV = 3, NLF_OP_MAMBA_SSM = 4, NLF_OP_GROUP_NORM = 5,
+    NLF_OP_ATTN = 6, NLF_OP_MOE_SELECT = 7, NLF_OP_ADD_INPLACE = 8
+};
+enum {
+    NLF_EX_UP_V = NLF_EXPAND * NLF_HIDDEN / 2,    /* 2,494,464 */
+    NLF_EX_UP_S = NLF_EXPAND * NLF_HIDDEN / 16,   /* 311,808 */
+    NLF_EX_LUT  = 256 * 4,                         /* 1,024 */
+    NLF_EX_DN_V = NLF_HIDDEN * NLF_EXPAND / 2,    /* 2,494,464 */
+    NLF_EX_DN_S = NLF_HIDDEN * NLF_EXPAND / 16,   /* 311,808 */
+    NLF_EX_OFF_UP_S = NLF_EX_UP_V,
+    NLF_EX_OFF_UP_L = NLF_EX_OFF_UP_S + NLF_EX_UP_S,
+    NLF_EX_OFF_DN_V = NLF_EX_OFF_UP_L + NLF_EX_LUT,
+    NLF_EX_OFF_DN_S = NLF_EX_OFF_DN_V + NLF_EX_DN_V,
+    NLF_EX_OFF_DN_L = NLF_EX_OFF_DN_S + NLF_EX_DN_S,
+    NLF_EX_SLOT_BYTES = NLF_EX_OFF_DN_L + NLF_EX_LUT /* 5,614,592 */
+};
+
+typedef struct GpuNLFull {
+    char schedule[NLF_LAYERS + 1];
+    int context, need_reset;
+    Buf wbuf, head_buf, state_buf, kv_buf, ws_buf, io_buf, ec_buf, promo_stage;
+    Addr e4, gamma[NLF_LAYERS], final_gamma;
+    struct {
+        Addr in_w, in_lut, out_w, out_lut, taps, bias, params, gamma;
+        float in_scale, out_scale;
+        Addr hist, ssm;
+    } mamba[NLF_MAMBAS];
+    struct {
+        Addr q, k, v, o, kv_luts, kv;
+        float k_scale, v_scale;
+    } attn[NLF_ATTNS];
+    struct {
+        Addr gate, corr;
+        Addr sh_up_v, sh_up_s, sh_up_l, sh_dn_v, sh_dn_s, sh_dn_l;
+    } moe[NLF_MOES];
+    Addr head_v, head_s, head_l;
+
+    /* Workspace device addresses & byte offsets */
+    Addr ws_res, ws_x, ws_y, ws_cold, ws_proj, ws_conv, ws_inner;
+    Addr ws_q, ws_k, ws_v, ws_att, ws_gate, ws_up, ws_ids, ws_w, ws_logits;
+    VkDeviceSize off_res, off_x, off_y, off_cold, off_ids, off_w, off_logits;
+    VkDeviceSize io_off_embed, io_off_x, io_off_ids, io_off_w, io_off_cold, io_off_logits;
+
+    /* Host pointers for routed experts + Zipf hot-expert cache */
+    GpuNLNvfp4Mat ex_up[NLF_MOES][NLF_EXPERTS], ex_dn[NLF_MOES][NLF_EXPERTS];
+    int n_slots, used_slots;
+    int slot_of[NLF_MOES][NLF_EXPERTS];
+    uint32_t freq[NLF_MOES][NLF_EXPERTS];
+    int *owner_l, *owner_e;
+    uint64_t *last_use;
+    uint64_t step_clock;
+} GpuNLFull;
+
+static void nl_full_free(Gpu *g) {
+    if (!g || !g->nl) return;
+    GpuNLFull *nl = g->nl;
+    buf_free(g, &nl->promo_stage);
+    buf_free(g, &nl->ec_buf);
+    buf_free(g, &nl->io_buf);
+    buf_free(g, &nl->ws_buf);
+    buf_free(g, &nl->kv_buf);
+    buf_free(g, &nl->state_buf);
+    buf_free(g, &nl->head_buf);
+    buf_free(g, &nl->wbuf);
+    free(nl->owner_l);
+    free(nl->owner_e);
+    free(nl->last_use);
+    free(nl);
+    g->nl = NULL;
+}
+
+static uint32_t nl_f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+
+static void nl_dispatch_gemv(Gpu *g, Addr values, Addr scales, Addr lut, Addr x, Addr y,
+                             int rows, int cols, uint32_t mode, uint32_t flags,
+                             float alpha, float beta) {
+    struct {
+        Addr values, scales, lut, x, y;
+        uint32_t rows, cols, mode, flags;
+        float alpha, beta;
+    } pc = { values, scales, lut, x, y, (uint32_t)rows, (uint32_t)cols, mode, flags, alpha, beta };
+    _Static_assert(sizeof pc == 64, "nl_gemv push constant size");
+    dispatch(g, PL_NL_GEMV, &pc, sizeof pc, ((uint32_t)rows + 3u) / 4u, 1u);
+}
+
+static void nl_dispatch_op(Gpu *g, Addr a, Addr b, Addr c, Addr d, Addr e,
+                           uint32_t n, uint32_t aux0, uint32_t aux1, uint32_t op, uint32_t gx) {
+    struct {
+        Addr a, b, c, d, e;
+        uint32_t n, aux0, aux1, op;
+    } pc = { a, b, c, d, e, n, aux0, aux1, op };
+    _Static_assert(sizeof pc == 56, "nl_ops push constant size");
+    dispatch(g, PL_NL_OPS, &pc, sizeof pc, gx, 1u);
+}
+
+static int nl_upload_to(Gpu *g, Buf *dst, Buf *stage, VkDeviceSize offset,
+                        const void *src, size_t bytes, char *err, int errn) {
+    const uint8_t *p = (const uint8_t *)src;
+    while (bytes) {
+        if (ctrlc_pressed()) {
+            g->op_failed = 1;
+            return op_error(err, errn, GPU_PROBE_SETUP, "Lightning Vulkan upload cancelled");
+        }
+        size_t n = bytes < (size_t)stage->size ? bytes : (size_t)stage->size;
+        size_t padded = (n + 3u) & ~(size_t)3;
+        memcpy(stage->map, p, n);
+        if (padded > n) memset(stage->map + n, 0, padded - n);
+        VkResult vr = probe_begin(g);
+        if (vr == VK_SUCCESS) {
+            if (g->traffic) g->upload_requested += padded;
+            VkBufferCopy cp = { 0, offset, padded };
+            record_buffer_copy(g, &g->evidence.staged_recorded, stage->buf, dst->buf, 1, &cp);
+            vr = op_finish(g);
+        }
+        if (vr != VK_SUCCESS) return op_submit_error(g, "Lightning Vulkan weight upload", vr, err, errn);
+        offset += n;
+        p += n;
+        bytes -= n;
+    }
+    return GPU_PROBE_OK;
+}
+
+static int nl_begin_cmd(Gpu *g, char *err, int errn) {
+    VkResult vr = probe_begin(g);
+    return vr == VK_SUCCESS ? GPU_PROBE_OK : op_submit_error(g, "Lightning command buffer begin", vr, err, errn);
+}
+
+static int nl_submit_async(Gpu *g, char *err, int errn) {
+    VkResult vr = vkEndCommandBuffer(g->cmd);
+    if (vr == VK_SUCCESS) vr = vkResetFences(g->dev, 1, &g->fence);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &g->cmd;
+    if (vr == VK_SUCCESS) vr = submit_one(g, g->queue, &si, g->fence);
+    return vr == VK_SUCCESS ? GPU_PROBE_OK : op_submit_error(g, "Lightning async submit", vr, err, errn);
+}
+
+static int nl_wait_async(Gpu *g, char *err, int errn) {
+    VkResult vr = wait_one(g, g->fence);
+    return vr == VK_SUCCESS ? GPU_PROBE_OK : op_submit_error(g, "Lightning async wait", vr, err, errn);
+}
+
+static int nl_finish_cmd(Gpu *g, char *err, int errn) {
+    VkResult vr = op_finish(g);
+    return vr == VK_SUCCESS ? GPU_PROBE_OK : op_submit_error(g, "Lightning command finish", vr, err, errn);
+}
+
+int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_cache_mib,
+                      int *out_cache_slots, char *err, int errn) {
+    if (out_cache_slots) *out_cache_slots = 0;
+    if (err && errn > 0) err[0] = 0;
+    if (!g || !g->op_private || g->op_context || g->nl || g->op_failed || !desc || !desc->schedule ||
+        context < 1 || context > 1048576)
+        return op_error(err, errn, GPU_PROBE_ARGUMENT, "invalid Lightning Vulkan setup arguments");
+    if (!g->pipe[PL_NVFP4] || !g->pipe[PL_NL_GEMV] || !g->pipe[PL_NL_OPS])
+        return op_error(err, errn, GPU_PROBE_UNSUPPORTED, "Lightning Vulkan compute pipelines unavailable");
+    const VkPhysicalDeviceLimits *lim = &g->props.limits;
+    if (lim->maxComputeWorkGroupSize[0] < 128 || lim->maxComputeWorkGroupInvocations < 128 ||
+        lim->maxComputeSharedMemorySize < 12288u)
+        return op_error(err, errn, GPU_PROBE_UNSUPPORTED, "GPU limits insufficient for full Lightning engine");
+
+    GpuNLFull *nl = (GpuNLFull *)calloc(1, sizeof *nl);
+    if (!nl) return op_error(err, errn, GPU_PROBE_ALLOCATION, "out of memory allocating Lightning GPU state");
+    memcpy(nl->schedule, desc->schedule, NLF_LAYERS);
+    nl->schedule[NLF_LAYERS] = 0;
+    nl->context = context;
+    nl->need_reset = 1;
+    for (int l = 0; l < NLF_MOES; ++l)
+        for (int e = 0; e < NLF_EXPERTS; ++e) nl->slot_of[l][e] = -1;
+    g->nl = nl;
+
+    /* 1. Compute exact aligned byte layout of static resident weights buffer */
+    VkDeviceSize woff = 0;
+    VkDeviceSize off_e4 = woff; woff += NL_ALIGN(256 * 4);
+    VkDeviceSize off_gamma[NLF_LAYERS];
+    for (int i = 0; i < NLF_LAYERS; ++i) { off_gamma[i] = woff; woff += NL_ALIGN(NLF_HIDDEN * 4); }
+    VkDeviceSize off_fgamma = woff; woff += NL_ALIGN(NLF_HIDDEN * 4);
+
+    VkDeviceSize m_off[NLF_MAMBAS][8];
+    for (int i = 0; i < NLF_MAMBAS; ++i) {
+        m_off[i][0] = woff; woff += NL_ALIGN((VkDeviceSize)NLF_PROJECTED * NLF_HIDDEN);
+        m_off[i][1] = woff; woff += NL_ALIGN(256 * 4);
+        m_off[i][2] = woff; woff += NL_ALIGN((VkDeviceSize)NLF_HIDDEN * NLF_INNER);
+        m_off[i][3] = woff; woff += NL_ALIGN(256 * 4);
+        m_off[i][4] = woff; woff += NL_ALIGN(NLF_CHANNELS * 4 * 4);
+        m_off[i][5] = woff; woff += NL_ALIGN(NLF_CHANNELS * 4);
+        m_off[i][6] = woff; woff += NL_ALIGN(192 * 4);
+        m_off[i][7] = woff; woff += NL_ALIGN(NLF_INNER * 4);
+    }
+    VkDeviceSize a_off[NLF_ATTNS][5];
+    for (int i = 0; i < NLF_ATTNS; ++i) {
+        a_off[i][0] = woff; woff += NL_ALIGN((VkDeviceSize)NLF_QWIDTH * NLF_HIDDEN * 2);
+        a_off[i][1] = woff; woff += NL_ALIGN((VkDeviceSize)NLF_KVWIDTH * NLF_HIDDEN * 2);
+        a_off[i][2] = woff; woff += NL_ALIGN((VkDeviceSize)NLF_KVWIDTH * NLF_HIDDEN * 2);
+        a_off[i][3] = woff; woff += NL_ALIGN((VkDeviceSize)NLF_HIDDEN * NLF_QWIDTH * 2);
+        a_off[i][4] = woff; woff += NL_ALIGN(512 * 4);
+    }
+    VkDeviceSize e_off[NLF_MOES][8];
+    const VkDeviceSize sh_up_v_sz = (VkDeviceSize)NLF_SHARED * NLF_HIDDEN / 2;
+    const VkDeviceSize sh_up_s_sz = (VkDeviceSize)NLF_SHARED * NLF_HIDDEN / 16;
+    const VkDeviceSize sh_dn_v_sz = (VkDeviceSize)NLF_HIDDEN * NLF_SHARED / 2;
+    const VkDeviceSize sh_dn_s_sz = (VkDeviceSize)NLF_HIDDEN * NLF_SHARED / 16;
+    for (int i = 0; i < NLF_MOES; ++i) {
+        e_off[i][0] = woff; woff += NL_ALIGN((VkDeviceSize)NLF_EXPERTS * NLF_HIDDEN * 4);
+        e_off[i][1] = woff; woff += NL_ALIGN(NLF_EXPERTS * 4);
+        e_off[i][2] = woff; woff += NL_ALIGN(sh_up_v_sz);
+        e_off[i][3] = woff; woff += NL_ALIGN(sh_up_s_sz);
+        e_off[i][4] = woff; woff += NL_ALIGN(256 * 4);
+        e_off[i][5] = woff; woff += NL_ALIGN(sh_dn_v_sz);
+        e_off[i][6] = woff; woff += NL_ALIGN(sh_dn_s_sz);
+        e_off[i][7] = woff; woff += NL_ALIGN(256 * 4);
+    }
+
+    const VkDeviceSize hd_v_sz = (VkDeviceSize)NLF_VOCAB * NLF_HIDDEN / 2;
+    const VkDeviceSize hd_s_sz = (VkDeviceSize)NLF_VOCAB * NLF_HIDDEN / 16;
+    const VkDeviceSize hd_off_s = NL_ALIGN(hd_v_sz);
+    const VkDeviceSize hd_off_l = hd_off_s + NL_ALIGN(hd_s_sz);
+    const VkDeviceSize head_bytes = hd_off_l + NL_ALIGN(256 * 4);
+
+    const VkDeviceSize st_hist_sz = NL_ALIGN(NLF_HISTORY * 4);
+    const VkDeviceSize st_ssm_sz  = NL_ALIGN(NLF_SSM * 4);
+    const VkDeviceSize st_layer_sz = st_hist_sz + st_ssm_sz;
+    const VkDeviceSize state_bytes = st_layer_sz * NLF_MAMBAS;
+
+    const VkDeviceSize kv_layer_sz = NL_ALIGN((VkDeviceSize)context * NLF_KV_TOK_BYTES);
+    const VkDeviceSize kv_bytes = kv_layer_sz * NLF_ATTNS;
+
+    VkDeviceSize wso = 0;
+    nl->off_res    = wso; wso += NL_ALIGN(NLF_HIDDEN * 4);
+    nl->off_x      = wso; wso += NL_ALIGN(NLF_HIDDEN * 4);
+    nl->off_y      = wso; wso += NL_ALIGN(NLF_HIDDEN * 4);
+    nl->off_cold   = wso; wso += NL_ALIGN(NLF_HIDDEN * 4);
+    VkDeviceSize off_proj  = wso; wso += NL_ALIGN(NLF_PROJECTED * 4);
+    VkDeviceSize off_conv  = wso; wso += NL_ALIGN(NLF_CHANNELS * 4);
+    VkDeviceSize off_inner = wso; wso += NL_ALIGN(NLF_INNER * 4);
+    VkDeviceSize off_q     = wso; wso += NL_ALIGN(NLF_QWIDTH * 4);
+    VkDeviceSize off_k     = wso; wso += NL_ALIGN(NLF_KVWIDTH * 4);
+    VkDeviceSize off_v     = wso; wso += NL_ALIGN(NLF_KVWIDTH * 4);
+    VkDeviceSize off_att   = wso; wso += NL_ALIGN(NLF_QWIDTH * 4);
+    VkDeviceSize off_gate  = wso; wso += NL_ALIGN(NLF_EXPERTS * 4);
+    VkDeviceSize off_up    = wso; wso += NL_ALIGN(NLF_SHARED * 4);
+    nl->off_ids    = wso; wso += NL_ALIGN(NLF_TOPK * 4);
+    nl->off_w      = wso; wso += NL_ALIGN(NLF_TOPK * 4);
+    nl->off_logits = wso; wso += NL_ALIGN(NLF_VOCAB * 4);
+    const VkDeviceSize ws_bytes = wso;
+
+    VkDeviceSize ioo = 0;
+    nl->io_off_embed  = ioo; ioo += NL_ALIGN(NLF_HIDDEN * 4);
+    nl->io_off_x      = ioo; ioo += NL_ALIGN(NLF_HIDDEN * 4);
+    nl->io_off_ids    = ioo; ioo += NL_ALIGN(NLF_TOPK * 4);
+    nl->io_off_w      = ioo; ioo += NL_ALIGN(NLF_TOPK * 4);
+    nl->io_off_cold   = ioo; ioo += NL_ALIGN(NLF_HIDDEN * 4);
+    nl->io_off_logits = ioo; ioo += NL_ALIGN(NLF_VOCAB * 4);
+    const VkDeviceSize io_bytes = ioo;
+
+    /* 2. Check VRAM limits & size WDDM-safe hot-expert NVFP4 cache */
+    const VkDeviceSize base_bytes = woff + head_bytes + state_bytes + kv_bytes + ws_bytes + io_bytes;
+    uint64_t usable = gpu_usable_bytes(g);
+    uint64_t cap_bytes = usable;
+    if (!g->uma && g->vram > 0) {
+        uint64_t wddm_cap = (uint64_t)(0.60 * (double)g->vram);
+        if (wddm_cap < cap_bytes) cap_bytes = wddm_cap;
+    }
+    VkPhysicalDeviceMaintenance3Properties m3 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES };
+    VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &m3 };
+    vkGetPhysicalDeviceProperties2(g->phys, &props2);
+    if (base_bytes + (32ull << 20) > usable || woff > m3.maxMemoryAllocationSize || head_bytes > m3.maxMemoryAllocationSize) {
+        nl_full_free(g);
+        return op_error(err, errn, GPU_PROBE_ALLOCATION, "insufficient GPU VRAM for full 52-layer Lightning engine");
+    }
+
+    int slots = 0;
+    uint64_t room_for_ec = 0;
+    if (want_cache_mib > 0) {
+        uint64_t req = (uint64_t)want_cache_mib << 20;
+        uint64_t max_room = usable > base_bytes + (64ull << 20) ? (usable - base_bytes - (64ull << 20)) : 0;
+        room_for_ec = req < max_room ? req : max_room;
+    } else if (cap_bytes > base_bytes + (64ull << 20)) {
+        room_for_ec = cap_bytes - base_bytes - (64ull << 20);
+    }
+    if (room_for_ec > m3.maxMemoryAllocationSize) room_for_ec = m3.maxMemoryAllocationSize;
+    slots = (int)(room_for_ec / (uint64_t)NLF_EX_SLOT_BYTES);
+    if (slots > NLF_MOES * NLF_EXPERTS) slots = NLF_MOES * NLF_EXPERTS;
+
+    /* 3. Allocate device buffers */
+    Buf stage = { 0 };
+    if (buf_create(g, GPU_MEM_WEIGHTS, &nl->wbuf, woff, 0) ||
+        buf_create(g, GPU_MEM_HEAD, &nl->head_buf, head_bytes, 0) ||
+        buf_create(g, GPU_MEM_STATE, &nl->state_buf, state_bytes, 0) ||
+        buf_create(g, GPU_MEM_KV, &nl->kv_buf, kv_bytes, 0) ||
+        buf_create(g, GPU_MEM_WORKSPACE, &nl->ws_buf, ws_bytes, 0) ||
+        buf_create(g, GPU_MEM_IO, &nl->io_buf, io_bytes, io_host()) ||
+        buf_create(g, GPU_MEM_STAGING, &stage, 16u << 20, 1)) {
+        buf_free(g, &stage);
+        nl_full_free(g);
+        g->op_failed = 1;
+        return op_error(err, errn, GPU_PROBE_ALLOCATION, "failed allocating Lightning Vulkan device buffers");
+    }
+    if (slots > 0) {
+        if (buf_create(g, GPU_MEM_EXPERT_CACHE, &nl->ec_buf, (VkDeviceSize)slots * NLF_EX_SLOT_BYTES, 0) ||
+            buf_create(g, GPU_MEM_STAGING, &nl->promo_stage, NLF_EX_SLOT_BYTES, 1)) {
+            buf_free(g, &nl->ec_buf);
+            buf_free(g, &nl->promo_stage);
+            slots = 0;
+        } else {
+            nl->owner_l = (int *)calloc((size_t)slots, sizeof(int));
+            nl->owner_e = (int *)calloc((size_t)slots, sizeof(int));
+            nl->last_use = (uint64_t *)calloc((size_t)slots, sizeof(uint64_t));
+            if (!nl->owner_l || !nl->owner_e || !nl->last_use) {
+                buf_free(g, &nl->ec_buf);
+                buf_free(g, &nl->promo_stage);
+                free(nl->owner_l); free(nl->owner_e); free(nl->last_use);
+                nl->owner_l = nl->owner_e = NULL; nl->last_use = NULL;
+                slots = 0;
+            }
+        }
+    }
+    nl->n_slots = slots;
+
+    /* 4. Bind device addresses & upload static resident weights */
+    Addr wb = nl->wbuf.addr;
+    nl->e4 = wb + off_e4;
+    for (int i = 0; i < NLF_LAYERS; ++i) nl->gamma[i] = wb + off_gamma[i];
+    nl->final_gamma = wb + off_fgamma;
+    int rc = nl_upload_to(g, &nl->wbuf, &stage, off_e4, desc->e4, 256 * 4, err, errn);
+    for (int i = 0; i < NLF_LAYERS && !rc; ++i)
+        rc = nl_upload_to(g, &nl->wbuf, &stage, off_gamma[i], desc->gamma[i], NLF_HIDDEN * 4, err, errn);
+    if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, off_fgamma, desc->final_gamma, NLF_HIDDEN * 4, err, errn);
+
+    for (int i = 0; i < NLF_MAMBAS && !rc; ++i) {
+        const GpuNLMambaLayer *m = &desc->mamba[i];
+        nl->mamba[i].in_w = wb + m_off[i][0];
+        nl->mamba[i].in_lut = wb + m_off[i][1];
+        nl->mamba[i].out_w = wb + m_off[i][2];
+        nl->mamba[i].out_lut = wb + m_off[i][3];
+        nl->mamba[i].taps = wb + m_off[i][4];
+        nl->mamba[i].bias = wb + m_off[i][5];
+        nl->mamba[i].params = wb + m_off[i][6];
+        nl->mamba[i].gamma = wb + m_off[i][7];
+        nl->mamba[i].in_scale = m->in.input_scale;
+        nl->mamba[i].out_scale = m->out.input_scale;
+        nl->mamba[i].hist = nl->state_buf.addr + (VkDeviceSize)i * st_layer_sz;
+        nl->mamba[i].ssm  = nl->mamba[i].hist + st_hist_sz;
+        float params[192];
+        memcpy(params, m->a_log, 64 * 4);
+        memcpy(params + 64, m->d, 64 * 4);
+        memcpy(params + 128, m->dt_bias, 64 * 4);
+        rc = nl_upload_to(g, &nl->wbuf, &stage, m_off[i][0], m->in.data, (size_t)NLF_PROJECTED * NLF_HIDDEN, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, m_off[i][1], m->in.lut, 256 * 4, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, m_off[i][2], m->out.data, (size_t)NLF_HIDDEN * NLF_INNER, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, m_off[i][3], m->out.lut, 256 * 4, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, m_off[i][4], m->taps, NLF_CHANNELS * 4 * 4, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, m_off[i][5], m->bias, NLF_CHANNELS * 4, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, m_off[i][6], params, sizeof params, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, m_off[i][7], m->gamma, NLF_INNER * 4, err, errn);
+    }
+    for (int i = 0; i < NLF_ATTNS && !rc; ++i) {
+        const GpuNLAttnLayer *a = &desc->attn[i];
+        nl->attn[i].q = wb + a_off[i][0];
+        nl->attn[i].k = wb + a_off[i][1];
+        nl->attn[i].v = wb + a_off[i][2];
+        nl->attn[i].o = wb + a_off[i][3];
+        nl->attn[i].kv_luts = wb + a_off[i][4];
+        nl->attn[i].kv = nl->kv_buf.addr + (VkDeviceSize)i * kv_layer_sz;
+        nl->attn[i].k_scale = a->k_scale;
+        nl->attn[i].v_scale = a->v_scale;
+        float kv_luts[512];
+        memcpy(kv_luts, a->k_lut, 256 * 4);
+        memcpy(kv_luts + 256, a->v_lut, 256 * 4);
+        rc = nl_upload_to(g, &nl->wbuf, &stage, a_off[i][0], a->q.data, (size_t)NLF_QWIDTH * NLF_HIDDEN * 2, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, a_off[i][1], a->k.data, (size_t)NLF_KVWIDTH * NLF_HIDDEN * 2, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, a_off[i][2], a->v.data, (size_t)NLF_KVWIDTH * NLF_HIDDEN * 2, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, a_off[i][3], a->o.data, (size_t)NLF_HIDDEN * NLF_QWIDTH * 2, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, a_off[i][4], kv_luts, sizeof kv_luts, err, errn);
+    }
+    for (int i = 0; i < NLF_MOES && !rc; ++i) {
+        const GpuNLMoeLayer *me = &desc->moe[i];
+        nl->moe[i].gate = wb + e_off[i][0];
+        nl->moe[i].corr = wb + e_off[i][1];
+        nl->moe[i].sh_up_v = wb + e_off[i][2];
+        nl->moe[i].sh_up_s = wb + e_off[i][3];
+        nl->moe[i].sh_up_l = wb + e_off[i][4];
+        nl->moe[i].sh_dn_v = wb + e_off[i][5];
+        nl->moe[i].sh_dn_s = wb + e_off[i][6];
+        nl->moe[i].sh_dn_l = wb + e_off[i][7];
+        for (int e = 0; e < NLF_EXPERTS; ++e) {
+            nl->ex_up[i][e] = me->up[e];
+            nl->ex_dn[i][e] = me->down[e];
+        }
+        rc = nl_upload_to(g, &nl->wbuf, &stage, e_off[i][0], me->gate, (size_t)NLF_EXPERTS * NLF_HIDDEN * 4, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, e_off[i][1], me->correction, NLF_EXPERTS * 4, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, e_off[i][2], me->up[NLF_EXPERTS].data, (size_t)sh_up_v_sz, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, e_off[i][3], me->up[NLF_EXPERTS].blocks, (size_t)sh_up_s_sz, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, e_off[i][4], me->up[NLF_EXPERTS].lut, 256 * 4, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, e_off[i][5], me->down[NLF_EXPERTS].data, (size_t)sh_dn_v_sz, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, e_off[i][6], me->down[NLF_EXPERTS].blocks, (size_t)sh_dn_s_sz, err, errn);
+        if (!rc) rc = nl_upload_to(g, &nl->wbuf, &stage, e_off[i][7], me->down[NLF_EXPERTS].lut, 256 * 4, err, errn);
+    }
+
+    nl->head_v = nl->head_buf.addr;
+    nl->head_s = nl->head_buf.addr + hd_off_s;
+    nl->head_l = nl->head_buf.addr + hd_off_l;
+    if (!rc) rc = nl_upload_to(g, &nl->head_buf, &stage, 0, desc->head.data, (size_t)hd_v_sz, err, errn);
+    if (!rc) rc = nl_upload_to(g, &nl->head_buf, &stage, hd_off_s, desc->head.blocks, (size_t)hd_s_sz, err, errn);
+    if (!rc) rc = nl_upload_to(g, &nl->head_buf, &stage, hd_off_l, desc->head.lut, 256 * 4, err, errn);
+
+    buf_free(g, &stage);
+    if (rc) {
+        nl_full_free(g);
+        return rc;
+    }
+
+    Addr wa = nl->ws_buf.addr;
+    nl->ws_res    = wa + nl->off_res;
+    nl->ws_x      = wa + nl->off_x;
+    nl->ws_y      = wa + nl->off_y;
+    nl->ws_cold   = wa + nl->off_cold;
+    nl->ws_proj   = wa + off_proj;
+    nl->ws_conv   = wa + off_conv;
+    nl->ws_inner  = wa + off_inner;
+    nl->ws_q      = wa + off_q;
+    nl->ws_k      = wa + off_k;
+    nl->ws_v      = wa + off_v;
+    nl->ws_att    = wa + off_att;
+    nl->ws_gate   = wa + off_gate;
+    nl->ws_up     = wa + off_up;
+    nl->ws_ids    = wa + nl->off_ids;
+    nl->ws_w      = wa + nl->off_w;
+    nl->ws_logits = wa + nl->off_logits;
+
+    g->evidence.head_attempted = 1;
+    g->evidence.head_ready = 1;
+    g->evidence.layers_ready = NLF_LAYERS;
+    g->evidence.model_layers = NLF_LAYERS;
+    g->evidence.cache_slots = slots;
+    if (out_cache_slots) *out_cache_slots = slots;
+    return GPU_PROBE_OK;
+}
+
+void gpu_nl_full_reset(Gpu *g) {
+    if (g && g->nl) g->nl->need_reset = 1;
+}
+
+static void nl_stage_expert(const GpuNLFull *nl, int moe_idx, int ex_id) {
+    uint8_t *dst = nl->promo_stage.map;
+    const GpuNLNvfp4Mat *u = &nl->ex_up[moe_idx][ex_id];
+    const GpuNLNvfp4Mat *d = &nl->ex_dn[moe_idx][ex_id];
+    memcpy(dst, u->data, NLF_EX_UP_V);
+    memcpy(dst + NLF_EX_OFF_UP_S, u->blocks, NLF_EX_UP_S);
+    memcpy(dst + NLF_EX_OFF_UP_L, u->lut, NLF_EX_LUT);
+    memcpy(dst + NLF_EX_OFF_DN_V, d->data, NLF_EX_DN_V);
+    memcpy(dst + NLF_EX_OFF_DN_S, d->blocks, NLF_EX_DN_S);
+    memcpy(dst + NLF_EX_OFF_DN_L, d->lut, NLF_EX_LUT);
+}
+
+int gpu_nl_full_step(Gpu *g, const float *embed_row, int pos, int want_logits, float *logits,
+                     gpu_nl_cold_experts_fn eval_cold, void *cold_ud, char *err, int errn) {
+    if (err && errn > 0) err[0] = 0;
+    if (!g || !g->nl || g->op_failed || !embed_row || pos < 0 || pos >= g->nl->context ||
+        (want_logits && !logits))
+        return op_error(err, errn, GPU_PROBE_ARGUMENT, "invalid Lightning Vulkan step arguments");
+
+    GpuNLFull *nl = g->nl;
+    nl->step_clock++;
+    memcpy(nl->io_buf.map + nl->io_off_embed, embed_row, NLF_HIDDEN * 4);
+
+    if (nl_begin_cmd(g, err, errn) != GPU_PROBE_OK) return GPU_PROBE_SUBMISSION;
+    if (nl->need_reset || pos == 0) {
+        vkCmdFillBuffer(g->cmd, nl->state_buf.buf, 0, nl->state_buf.size, 0u);
+        nl->need_reset = 0;
+    }
+    VkBufferCopy emb_cp = { nl->io_off_embed, nl->off_res, NLF_HIDDEN * 4 };
+    record_io_copy(g, 1, nl->io_buf.buf, nl->ws_buf.buf, 1, &emb_cp);
+    barrier(g);
+
+    int nm = 0, ne = 0, na = 0;
+    int has_y = 0;
+
+    for (int i = 0; i < NLF_LAYERS; ++i) {
+        /* Fused residual += y (if previous layer produced y) + direct-gamma RMSNorm -> ws_x */
+        nl_dispatch_op(g, nl->ws_res, has_y ? nl->ws_y : 0, nl->gamma[i], nl->ws_x, 0,
+                       NLF_HIDDEN, 0, 0, NLF_OP_RMSNORM, 1u);
+        barrier(g);
+        has_y = 0;
+
+        char kind = nl->schedule[i];
+        if (kind == 'M') {
+            int m = nm++;
+            nl_dispatch_op(g, nl->ws_x, nl->e4, 0, 0, 0, NLF_HIDDEN,
+                           nl_f2u(nl->mamba[m].in_scale), 0, NLF_OP_FAKE_FP8, (NLF_HIDDEN + 127u) / 128u);
+            barrier(g);
+            nl_dispatch_gemv(g, nl->mamba[m].in_w, 0, nl->mamba[m].in_lut,
+                             nl->ws_x, nl->ws_proj, NLF_PROJECTED, NLF_HIDDEN, 1u, 0u, 1.0f, 0.0f);
+            barrier(g);
+            nl_dispatch_op(g, nl->ws_proj, nl->mamba[m].hist, nl->mamba[m].taps,
+                           nl->mamba[m].bias, nl->ws_conv, NLF_CHANNELS, 0, 0,
+                           NLF_OP_MAMBA_CONV, (NLF_CHANNELS + 127u) / 128u);
+            barrier(g);
+            nl_dispatch_op(g, nl->ws_proj, nl->ws_conv, nl->mamba[m].ssm,
+                           nl->mamba[m].params, nl->ws_inner, NLF_INNER, 0, 0,
+                           NLF_OP_MAMBA_SSM, 1024u);
+            barrier(g);
+            nl_dispatch_op(g, nl->ws_inner, nl->mamba[m].gamma, 0, 0, 0,
+                           NLF_INNER, 0, 0, NLF_OP_GROUP_NORM, 8u);
+            barrier(g);
+            nl_dispatch_op(g, nl->ws_inner, nl->e4, 0, 0, 0, NLF_INNER,
+                           nl_f2u(nl->mamba[m].out_scale), 0, NLF_OP_FAKE_FP8, (NLF_INNER + 127u) / 128u);
+            barrier(g);
+            nl_dispatch_gemv(g, nl->mamba[m].out_w, 0, nl->mamba[m].out_lut,
+                             nl->ws_inner, nl->ws_y, NLF_HIDDEN, NLF_INNER, 1u, 0u, 1.0f, 0.0f);
+            barrier(g);
+            has_y = 1;
+        } else if (kind == 'A') {
+            int a = na++;
+            nl_dispatch_gemv(g, nl->attn[a].q, 0, 0, nl->ws_x, nl->ws_q, NLF_QWIDTH, NLF_HIDDEN, 2u, 0u, 1.0f, 0.0f);
+            nl_dispatch_gemv(g, nl->attn[a].k, 0, 0, nl->ws_x, nl->ws_k, NLF_KVWIDTH, NLF_HIDDEN, 2u, 0u, 1.0f, 0.0f);
+            nl_dispatch_gemv(g, nl->attn[a].v, 0, 0, nl->ws_x, nl->ws_v, NLF_KVWIDTH, NLF_HIDDEN, 2u, 0u, 1.0f, 0.0f);
+            barrier(g);
+            uint32_t k_u32_off = (uint32_t)pos * 128u;
+            uint32_t v_u32_off = k_u32_off + 64u;
+            nl_dispatch_op(g, nl->ws_k, nl->e4, nl->attn[a].kv, 0, 0, NLF_KVWIDTH,
+                           nl_f2u(nl->attn[a].k_scale), k_u32_off, NLF_OP_QUANT_KV, 2u);
+            nl_dispatch_op(g, nl->ws_v, nl->e4, nl->attn[a].kv, 0, 0, NLF_KVWIDTH,
+                           nl_f2u(nl->attn[a].v_scale), v_u32_off, NLF_OP_QUANT_KV, 2u);
+            barrier(g);
+            nl_dispatch_op(g, nl->ws_q, nl->attn[a].kv, nl->attn[a].kv_luts, nl->ws_att, 0,
+                           (uint32_t)(pos + 1), 0, 0, NLF_OP_ATTN, 32u);
+            barrier(g);
+            nl_dispatch_gemv(g, nl->attn[a].o, 0, 0, nl->ws_att, nl->ws_y, NLF_HIDDEN, NLF_QWIDTH, 2u, 0u, 1.0f, 0.0f);
+            barrier(g);
+            has_y = 1;
+        } else {
+            int e = ne++;
+            /* Router logits -> top-6 selection -> copy x + ids + weights to host IO */
+            nl_dispatch_gemv(g, nl->moe[e].gate, 0, 0, nl->ws_x, nl->ws_gate,
+                             NLF_EXPERTS, NLF_HIDDEN, 3u, 0u, 1.0f, 0.0f);
+            barrier(g);
+            nl_dispatch_op(g, nl->ws_gate, nl->moe[e].corr, nl->ws_ids, nl->ws_w, 0,
+                           NLF_EXPERTS, 0, 0, NLF_OP_MOE_SELECT, 1u);
+            barrier(g);
+            VkBufferCopy rcp[3] = {
+                { nl->off_x, nl->io_off_x, NLF_HIDDEN * 4 },
+                { nl->off_ids, nl->io_off_ids, NLF_TOPK * 4 },
+                { nl->off_w, nl->io_off_w, NLF_TOPK * 4 }
+            };
+            record_io_copy(g, 0, nl->ws_buf.buf, nl->io_buf.buf, 3, rcp);
+            VkMemoryBarrier hmb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+            hmb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            hmb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                 0, 1, &hmb, 0, NULL, 0, NULL);
+            if (nl_finish_cmd(g, err, errn) != GPU_PROBE_OK) return GPU_PROBE_SUBMISSION;
+
+            uint32_t rids[NLF_TOPK];
+            float rws[NLF_TOPK];
+            memcpy(rids, nl->io_buf.map + nl->io_off_ids, sizeof rids);
+            memcpy(rws, nl->io_buf.map + nl->io_off_w, sizeof rws);
+
+            int hit_slots[NLF_TOPK], cold_ids[NLF_TOPK];
+            float hit_w[NLF_TOPK], cold_w[NLF_TOPK];
+            int n_hit = 0, n_cold = 0;
+            int promo_id = -1, promo_idx_in_cold = -1;
+            uint32_t promo_best_freq = 0;
+
+            for (int k = 0; k < NLF_TOPK; ++k) {
+                int id = (int)rids[k];
+                if (id < 0 || id >= NLF_EXPERTS || !isfinite(rws[k]))
+                    return op_error(err, errn, GPU_PROBE_BAD_OUTPUT, "Lightning router produced invalid expert selection");
+                nl->freq[e][id]++;
+                int sl = nl->slot_of[e][id];
+                if (sl >= 0) {
+                    nl->last_use[sl] = nl->step_clock;
+                    hit_slots[n_hit] = sl;
+                    hit_w[n_hit] = rws[k];
+                    n_hit++;
+                    g->evidence.cache_hits++;
+                } else {
+                    if (nl->freq[e][id] > promo_best_freq) {
+                        promo_best_freq = nl->freq[e][id];
+                        promo_id = id;
+                        promo_idx_in_cold = n_cold;
+                    }
+                    cold_ids[n_cold] = id;
+                    cold_w[n_cold] = rws[k];
+                    n_cold++;
+                }
+                g->evidence.cache_uses++;
+            }
+
+            /* Optional 1-expert promotion into VRAM hot-expert cache */
+            int did_promo_slot = -1;
+            if (nl->n_slots > 0 && promo_id >= 0) {
+                int victim = -1;
+                if (nl->used_slots < nl->n_slots) {
+                    victim = nl->used_slots++;
+                } else {
+                    uint32_t min_f = UINT32_MAX;
+                    uint64_t min_t = UINT64_MAX;
+                    for (int s = 0; s < nl->n_slots; ++s) {
+                        uint32_t sf = nl->freq[nl->owner_l[s]][nl->owner_e[s]];
+                        if (sf < min_f || (sf == min_f && nl->last_use[s] < min_t)) {
+                            min_f = sf; min_t = nl->last_use[s]; victim = s;
+                        }
+                    }
+                    if (victim >= 0 && promo_best_freq <= min_f &&
+                        !(promo_best_freq >= 2u && nl->step_clock - min_t > 64u))
+                        victim = -1;
+                    if (victim >= 0)
+                        nl->slot_of[nl->owner_l[victim]][nl->owner_e[victim]] = -1;
+                }
+                if (victim >= 0) {
+                    nl->owner_l[victim] = e;
+                    nl->owner_e[victim] = promo_id;
+                    nl->last_use[victim] = nl->step_clock;
+                    nl->slot_of[e][promo_id] = victim;
+                    nl_stage_expert(nl, e, promo_id);
+                    did_promo_slot = victim;
+                    hit_slots[n_hit] = victim;
+                    hit_w[n_hit] = cold_w[promo_idx_in_cold];
+                    n_hit++;
+                    for (int k = promo_idx_in_cold; k + 1 < n_cold; ++k) {
+                        cold_ids[k] = cold_ids[k + 1];
+                        cold_w[k] = cold_w[k + 1];
+                    }
+                    n_cold--;
+                    g->evidence.promotions++;
+                    g->evidence.cache_used = nl->used_slots;
+                }
+            }
+
+            /* Begin next GPU command buffer: promotion copy + shared expert + GPU cached experts */
+            if (nl_begin_cmd(g, err, errn) != GPU_PROBE_OK) return GPU_PROBE_SUBMISSION;
+            if (did_promo_slot >= 0) {
+                VkBufferCopy pcp = { 0, (VkDeviceSize)did_promo_slot * NLF_EX_SLOT_BYTES, NLF_EX_SLOT_BYTES };
+                record_buffer_copy(g, &g->evidence.staged_recorded, nl->promo_stage.buf, nl->ec_buf.buf, 1, &pcp);
+                barrier(g);
+            }
+            /* Shared expert -> ws_y (overwrites ws_y with beta=0) */
+            nl_dispatch_gemv(g, nl->moe[e].sh_up_v, nl->moe[e].sh_up_s, nl->moe[e].sh_up_l,
+                             nl->ws_x, nl->ws_up, NLF_SHARED, NLF_HIDDEN, 0u, 1u, 1.0f, 0.0f);
+            barrier(g);
+            nl_dispatch_gemv(g, nl->moe[e].sh_dn_v, nl->moe[e].sh_dn_s, nl->moe[e].sh_dn_l,
+                             nl->ws_up, nl->ws_y, NLF_HIDDEN, NLF_SHARED, 0u, 0u, 1.0f, 0.0f);
+            barrier(g);
+            /* Cached routed experts -> accumulate into ws_y (beta=1) */
+            for (int k = 0; k < n_hit; ++k) {
+                Addr base = nl->ec_buf.addr + (VkDeviceSize)hit_slots[k] * NLF_EX_SLOT_BYTES;
+                nl_dispatch_gemv(g, base, base + NLF_EX_OFF_UP_S, base + NLF_EX_OFF_UP_L,
+                                 nl->ws_x, nl->ws_up, NLF_EXPAND, NLF_HIDDEN, 0u, 1u, 1.0f, 0.0f);
+                barrier(g);
+                nl_dispatch_gemv(g, base + NLF_EX_OFF_DN_V, base + NLF_EX_OFF_DN_S, base + NLF_EX_OFF_DN_L,
+                                 nl->ws_up, nl->ws_y, NLF_HIDDEN, NLF_EXPAND, 0u, 0u, hit_w[k], 1.0f);
+                barrier(g);
+            }
+
+            if (n_cold > 0) {
+                /* Overlap GPU shared+cached execution with multi-threaded CPU cold experts */
+                if (!eval_cold)
+                    return op_error(err, errn, GPU_PROBE_ARGUMENT, "missing CPU cold-expert evaluator");
+                if (nl_submit_async(g, err, errn) != GPU_PROBE_OK) return GPU_PROBE_SUBMISSION;
+                const float *host_x = (const float *)(nl->io_buf.map + nl->io_off_x);
+                float *host_cold = (float *)(nl->io_buf.map + nl->io_off_cold);
+                int crc = eval_cold(cold_ud, e, host_x, cold_ids, cold_w, n_cold, host_cold);
+                int wrc = nl_wait_async(g, err, errn);
+                if (wrc != GPU_PROBE_OK) return wrc;
+                if (crc != 0)
+                    return op_error(err, errn, GPU_PROBE_BAD_OUTPUT, "Lightning CPU cold-expert evaluation failed");
+                if (nl_begin_cmd(g, err, errn) != GPU_PROBE_OK) return GPU_PROBE_SUBMISSION;
+                VkBufferCopy ccp = { nl->io_off_cold, nl->off_cold, NLF_HIDDEN * 4 };
+                record_io_copy(g, 1, nl->io_buf.buf, nl->ws_buf.buf, 1, &ccp);
+                barrier(g);
+                nl_dispatch_op(g, nl->ws_y, nl->ws_cold, 0, 0, 0, NLF_HIDDEN, 0, 0,
+                               NLF_OP_ADD_INPLACE, (NLF_HIDDEN + 127u) / 128u);
+                barrier(g);
+            }
+            has_y = 1;
+        }
+    }
+
+    if (want_logits) {
+        nl_dispatch_op(g, nl->ws_res, has_y ? nl->ws_y : 0, nl->final_gamma, nl->ws_x, 0,
+                       NLF_HIDDEN, 0, 0, NLF_OP_RMSNORM, 1u);
+        barrier(g);
+        nvfp4_gemv(g, nl->head_v, nl->head_s, nl->head_l, nl->ws_x, nl->ws_logits, NLF_VOCAB, NLF_HIDDEN);
+        barrier(g);
+        VkBufferCopy lcp = { nl->off_logits, nl->io_off_logits, NLF_VOCAB * 4 };
+        record_io_copy(g, 0, nl->ws_buf.buf, nl->io_buf.buf, 1, &lcp);
+        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &mb, 0, NULL, 0, NULL);
+        if (nl_finish_cmd(g, err, errn) != GPU_PROBE_OK) return GPU_PROBE_SUBMISSION;
+        memcpy(logits, nl->io_buf.map + nl->io_off_logits, NLF_VOCAB * 4);
+        g->evidence.head_served++;
+    } else {
+        if (has_y) {
+            nl_dispatch_op(g, nl->ws_res, nl->ws_y, 0, 0, 0, NLF_HIDDEN, 0, 0,
+                           NLF_OP_ADD_INPLACE, (NLF_HIDDEN + 127u) / 128u);
+        }
+        if (nl_finish_cmd(g, err, errn) != GPU_PROBE_OK) return GPU_PROBE_SUBMISSION;
+    }
+    g->evidence.layer_calls += NLF_LAYERS;
+    return GPU_PROBE_OK;
 }
 
 #include "gpu_ops.inc"

@@ -44,6 +44,7 @@
 #include "model_profile.h"
 #include "advisor.h"
 #include "pull.h"
+#include "convert.h"
 #include "forecast_model.h"
 #include <inttypes.h>
 #include <time.h>
@@ -51,6 +52,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -460,6 +462,8 @@ static void usage(void) {
         "  --forecast-prompt-tokens N / --forecast-cached-tokens N   optional workload counts\n"
         "  --pull REPO[:FILE]   download a .vklm model from Hugging Face into models/<name>/ (skipped if there) and then use it,\n"
         "                  e.g. --pull Topurrra/Qwen3.5-4B-VKLM; --pull-dir DIR, --pull-only (download, then exit), --pull-dry (show the plan)\n"
+        "  --convert DIR [OUT.vklm]  convert a local Hugging Face safetensors folder to .vklm (no Python needed);\n"
+        "                  options: --quant q4|kf4|q8|f32, --dense, --experts, --no-repack, -t N, -q\n"
         "  --bench-ram     measure how fast this computer reads RAM (the speed limit for writing)\n"
         "  --profile       after each answer, show where the time went\n"
         "  --decide FILE   JEV decision model: answer the typed questions in FILE.json (- = stdin) in one pass each and print\n"
@@ -3163,7 +3167,8 @@ static int generate_core(Model *m, const Settings *s, Toks *prompt, Images *im, 
         memset(&cs->grammar, 0, sizeof cs->grammar);
         cs->grammar.report = !g_print_ids &&
             (s->profile || (s->grammar_head && !s->quiet)) &&
-            (s->grammar_head || (cs->filter && (family == FAMILY_QWEN35 || family == FAMILY_QWEN4)));
+            (s->grammar_head || (cs->filter && (family == FAMILY_QWEN35 || family == FAMILY_QWEN4 ||
+                                                (family == FAMILY_LLAMA && (g_chat_flags & CHAT_TOOLS_QWEN)))));
         cs->grammar.first_valid = -1.0;
     }
     if (!g_hook) {
@@ -3481,8 +3486,8 @@ static int run_gpu_check(const Settings *s, const ModelOptions *mo0, ModelMeta *
                 char why[256]={0};
                 source=NULL;
                 if (model_meta_open_local(s->model,&source,why,sizeof why)!=MODEL_META_OK ||
-                    !model_meta_gguf_info(source) || !model_meta_gguf_info(source)->lfm2) {
-                    fprintf(stderr,"GPU check: LFM2 GGUF unavailable %s\n",why);
+                    !model_meta_gguf_info(source)) {
+                    fprintf(stderr,"GPU check: GGUF unavailable %s\n",why);
                     model_meta_free(source); return 1;
                 }
             }
@@ -5944,6 +5949,13 @@ static int init_chat_model_globals(Model *m, const Settings *s, Vision **vis_ptr
             g_llama3 = 1;
             SP.im_start = tok_special(tok, "<|start_header_id|>"); g_hdr_end = tok_special(tok, "<|end_header_id|>");
             SP.im_end = tok_special(tok, "<|eot_id|>"); SP.eot = tok_special(tok, "<|end_of_text|>"); g_eom = tok_special(tok, "<|eom_id|>");
+            if (model_is_gguf(m)) {
+                if (SP.im_start < 0) SP.im_start = tok_gguf_llama3_special(tok, "<|start_header_id|>");
+                if (g_hdr_end < 0) g_hdr_end = tok_gguf_llama3_special(tok, "<|end_header_id|>");
+                if (SP.im_end < 0) SP.im_end = tok_gguf_llama3_special(tok, "<|eot_id|>");
+                if (SP.eot < 0) SP.eot = tok_gguf_llama3_special(tok, "<|end_of_text|>");
+                if (g_eom < 0) g_eom = tok_gguf_llama3_special(tok, "<|eom_id|>");
+            }
             SP.think = SP.think_end = -1;
             if (SP.im_start < 0 || g_hdr_end < 0 || SP.im_end < 0) {
                 if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks the Llama-3 chat tokens");
@@ -5956,11 +5968,13 @@ static int init_chat_model_globals(Model *m, const Settings *s, Vision **vis_ptr
         g_lfm3 = session_features(m).liquid_thinking_template;
         g_llama_think = style == 0 && (g_chat_flags & CHAT_THINK) && SP.think >= 0 && SP.think_end >= 0;
         if (style == 2) { SP.im_start = SP.im_end = -1; }
-        if (model_is_gguf(m) && (tok->gg_qwen3 || session_features(m).liquid_chat)) {
-            SP.eot = tok_special(tok, "<|endoftext|>");
-            SP.im_end = tok_special(tok, "<|im_end|>");
-            if (!g_lfm3) SP.think = SP.think_end = -1;
-            g_eom = -1;
+        if (model_is_gguf(m) && (tok->gg_qwen3 || session_features(m).liquid_chat || style != 2)) {
+            if (style == 0 || style == 2) {
+                if (SP.eot < 0) SP.eot = tok_special(tok, "<|endoftext|>");
+                if (SP.im_end < 0) SP.im_end = tok_special(tok, "<|im_end|>");
+                if (!g_lfm3 && !g_llama_think) SP.think = SP.think_end = -1;
+                g_eom = -1;
+            }
         } else if (model_is_gguf(m)) {
             SP.eot = tok_gguf_llama3_special(tok, "<|end_of_text|>");
             SP.im_end = tok_gguf_llama3_special(tok, "<|eot_id|>");
@@ -6021,7 +6035,10 @@ static int init_chat_model_globals(Model *m, const Settings *s, Vision **vis_ptr
     if (out_family) *out_family = family;
     if (out_tools_ok)
         *out_tools_ok = (family == FAMILY_QWEN35 && SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0) ||
-                        (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0) || g_tools_xml || g_tools_json;
+                        (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0) ||
+                        (family == FAMILY_LLAMA && (g_chat_flags & CHAT_TOOLS_QWEN) &&
+                         SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0) ||
+                        g_tools_xml || g_tools_json;
     if (out_thinking_on) *out_thinking_on = thinking_on;
     if (out_effort_default && eff_cap)
         snprintf(out_effort_default, eff_cap, "%s", llama_auto ? "auto" : e);
@@ -6164,26 +6181,57 @@ static char *srv_json_err(int *status, int code, const char *msg) {
     return s;
 }
 
-static char *srv_list_library(void *user, int *status) {
-    Srv *S = (Srv *)user;
+static double srv_disk_free_gb(const char *dir_path) {
+#ifdef _WIN32
+    if (!dir_path || !*dir_path) return -1.0;
+    wchar_t w[1100];
+    ULARGE_INTEGER avail;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dir_path, -1, w, (int)(sizeof w / sizeof w[0])) &&
+        GetDiskFreeSpaceExW(w, &avail, NULL, NULL))
+        return (double)avail.QuadPart / 1e9;
+    if (isalpha((unsigned char)dir_path[0]) && dir_path[1] == ':') {
+        wchar_t drv[4] = { (wchar_t)toupper((unsigned char)dir_path[0]), L':', L'\\', 0 };
+        if (GetDiskFreeSpaceExW(drv, &avail, NULL, NULL))
+            return (double)avail.QuadPart / 1e9;
+    }
+    return -1.0;
+#else
+    (void)dir_path;
+    return -1.0;
+#endif
+}
+
+static void srv_default_dest_dir(const Srv *S, char *out, size_t cap, double *out_free_gb) {
     char root[1024];
     srv_resolve_root(S, root, sizeof root);
+    snprintf(out, cap, "%s", root);
+    double fg = srv_disk_free_gb(root);
+#ifdef _WIN32
+    if (!(toupper((unsigned char)root[0]) == 'C' && root[1] == ':') &&
+        fg >= 0.0 && fg < 80.0) {
+        double cfree = srv_disk_free_gb("C:\\");
+        if (cfree > 100.0) {
+            snprintf(out, cap, "C:\\Models");
+            fg = cfree;
+        }
+    }
+#endif
+    if (out_free_gb) *out_free_gb = fg;
+}
 
+static int srv_list_add_root(cJSON *arr, const Srv *S, const char *root, int full_path,
+                             char (*seen)[1024], int *nseen, int max_seen) {
     SetupModelEntry *items = NULL;
     int count = 0;
     (void)setup_list_models(root, &items, &count);
-
-    server_json_enter();
-    cJSON *res = cJSON_CreateObject();
-    if (!res) { server_json_leave(); free(items); *status = 500; return NULL; }
-    cJSON_AddStringToObject(res, "active_model", S->model_id);
-    cJSON_AddStringToObject(res, "active_path", S->base.model);
-    cJSON_AddStringToObject(res, "models_dir", root);
-    cJSON *arr = cJSON_AddArrayToObject(res, "models");
-
     if (arr && items) {
         for (int i = 0; i < count; ++i) {
             if (!srv_pkg_is_servable(items[i].path)) continue;
+            int dup = 0;
+            for (int k = 0; k < *nseen; ++k)
+                if (srv_path_equal(seen[k], items[i].path)) { dup = 1; break; }
+            if (dup) continue;
+            if (*nseen < max_seen) snprintf(seen[(*nseen)++], 1024, "%s", items[i].path);
             char stem[256];
             srv_stem(items[i].path, stem, sizeof stem);
             int active = srv_path_equal(items[i].path, S->base.model) ||
@@ -6193,16 +6241,49 @@ static char *srv_list_library(void *user, int *status) {
             if (!ent) continue;
             cJSON_AddStringToObject(ent, "id", stem);
             cJSON_AddStringToObject(ent, "name", stem);
-            cJSON_AddStringToObject(ent, "path", items[i].display[0] ? items[i].display : items[i].path);
+            cJSON_AddStringToObject(ent, "path",
+                                    full_path ? items[i].path : (items[i].display[0] ? items[i].display : items[i].path));
             cJSON_AddNumberToObject(ent, "size_gb", gb);
             cJSON_AddBoolToObject(ent, "active", active);
             cJSON_AddItemToArray(arr, ent);
         }
     }
+    free(items);
+    return count;
+}
+
+static char *srv_list_library(void *user, int *status) {
+    Srv *S = (Srv *)user;
+    char root[1024], def_dest[1024];
+    double dest_free = -1.0;
+    srv_resolve_root(S, root, sizeof root);
+    srv_default_dest_dir(S, def_dest, sizeof def_dest, &dest_free);
+
+    char (*seen)[1024] = (char (*)[1024])calloc(256, 1024);
+    int nseen = 0;
+
+    server_json_enter();
+    cJSON *res = cJSON_CreateObject();
+    if (!res) { server_json_leave(); free(seen); *status = 500; return NULL; }
+    cJSON_AddStringToObject(res, "active_model", S->model_id);
+    cJSON_AddStringToObject(res, "active_path", S->base.model);
+    cJSON_AddStringToObject(res, "models_dir", root);
+    cJSON_AddStringToObject(res, "default_dest_dir", def_dest);
+    if (dest_free >= 0.0)
+        cJSON_AddNumberToObject(res, "dest_free_gb", floor(dest_free * 10.0 + 0.5) / 10.0);
+    cJSON *arr = cJSON_AddArrayToObject(res, "models");
+
+    if (arr && seen) {
+        srv_list_add_root(arr, S, root, 0, seen, &nseen, 256);
+#ifdef _WIN32
+        if (!srv_path_equal(root, "C:\\Models"))
+            srv_list_add_root(arr, S, "C:\\Models", 1, seen, &nseen, 256);
+#endif
+    }
     char *out = cJSON_PrintUnformatted(res);
     cJSON_Delete(res);
     server_json_leave();
-    free(items);
+    free(seen);
     *status = out ? 200 : 500;
     return out;
 }
@@ -6377,18 +6458,31 @@ static char *srv_switch_model(void *user, cJSON *body, int *status,
             snprintf(resolved, sizeof resolved, "%s", cand);
         } else {
             /* Also allow matching by model id (stem) or display path from library scan. */
-            SetupModelEntry *items = NULL;
-            int count = 0;
-            if (setup_list_models(root, &items, &count) == 0 && items) {
-                for (int i = 0; i < count; ++i) {
-                    char stem[256];
-                    srv_stem(items[i].path, stem, sizeof stem);
-                    if (srv_path_equal(items[i].display, req) || !strcmp(stem, req)) {
-                        snprintf(resolved, sizeof resolved, "%s", items[i].path);
-                        break;
-                    }
+            const char *roots[2] = { root, NULL };
+            int nroots = 1;
+#ifdef _WIN32
+            if (!srv_path_equal(root, "C:\\Models")) roots[nroots++] = "C:\\Models";
+#endif
+            for (int ri = 0; ri < nroots && !resolved[0]; ++ri) {
+                const char *cand2 = req;
+                char lbuf2[1024] = "";
+                if (ri > 0 && library_file(roots[ri], &cand2, lbuf2, sizeof lbuf2) == 0 && file_exists(cand2)) {
+                    snprintf(resolved, sizeof resolved, "%s", cand2);
+                    break;
                 }
-                free(items);
+                SetupModelEntry *items = NULL;
+                int count = 0;
+                if (setup_list_models(roots[ri], &items, &count) == 0 && items) {
+                    for (int i = 0; i < count; ++i) {
+                        char stem[256];
+                        srv_stem(items[i].path, stem, sizeof stem);
+                        if (srv_path_equal(items[i].display, req) || !strcmp(stem, req)) {
+                            snprintf(resolved, sizeof resolved, "%s", items[i].path);
+                            break;
+                        }
+                    }
+                    free(items);
+                }
             }
         }
     }
@@ -7015,6 +7109,1601 @@ static char *srv_manage_sessions(void *user, const char *action, cJSON *body, in
 
     return srv_json_err(status, 400, "Unknown session action.");
 }
+
+static int convert_dir_exists(const char *path) {
+    if (!path || !*path) return 0;
+#ifdef _WIN32
+    wchar_t w[1100];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, w, (int)(sizeof w / sizeof w[0]))) return 0;
+    DWORD attr = GetFileAttributesW(w);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+static uint64_t convert_file_size(const char *path) {
+    if (!path || !*path) return 0;
+#ifdef _WIN32
+    wchar_t w[1100];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, w, (int)(sizeof w / sizeof w[0]))) return 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(w, GetFileExInfoStandard, &fad)) return 0;
+    return ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+#else
+    struct stat st;
+    return stat(path, &st) == 0 ? (uint64_t)st.st_size : 0;
+#endif
+}
+
+static int convert_parse_quant(const char *s, int *out_type, const char **out_label) {
+    if (!s || !*s) return -1;
+    char low[16];
+    size_t n = strlen(s);
+    if (n >= sizeof low) return -1;
+    for (size_t i = 0; i <= n; ++i) low[i] = (char)tolower((unsigned char)s[i]);
+    if (!strcmp(low, "q4"))  { *out_type = WT_Q4;  if (out_label) *out_label = "q4";  return 0; }
+    if (!strcmp(low, "kf4")) { *out_type = WT_KF4; if (out_label) *out_label = "kf4"; return 0; }
+    if (!strcmp(low, "q8"))  { *out_type = WT_Q8;  if (out_label) *out_label = "q8";  return 0; }
+    if (!strcmp(low, "f32")) { *out_type = WT_F32; if (out_label) *out_label = "f32"; return 0; }
+    return -1;
+}
+
+static void srv_remove_file_utf8(const char *path) {
+    if (!path || !*path) return;
+#ifdef _WIN32
+    wchar_t w[1100];
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, w, (int)(sizeof w / sizeof w[0])))
+        DeleteFileW(w);
+#else
+    remove(path);
+#endif
+}
+
+static int srv_rename_utf8(const char *src, const char *dst) {
+    if (!src || !*src || !dst || !*dst) return -1;
+#ifdef _WIN32
+    wchar_t ws[1100], wd[1100];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, -1, ws, (int)(sizeof ws / sizeof ws[0])) ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dst, -1, wd, (int)(sizeof wd / sizeof wd[0])))
+        return -1;
+    return MoveFileExW(ws, wd, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+#else
+    return rename(src, dst) == 0 ? 0 : -1;
+#endif
+}
+
+static int srv_ends_with_ci(const char *s, const char *suf) {
+    if (!s || !suf) return 0;
+    size_t n = strlen(s), m = strlen(suf);
+    if (n < m) return 0;
+    for (size_t i = 0; i < m; ++i)
+        if (tolower((unsigned char)s[n - m + i]) != tolower((unsigned char)suf[i])) return 0;
+    return 1;
+}
+
+static int srv_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    size_t nl = strlen(needle);
+    for (; *hay; ++hay) {
+        size_t i = 0;
+        while (i < nl && hay[i] && tolower((unsigned char)hay[i]) == tolower((unsigned char)needle[i])) ++i;
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+
+static void convert_folder_stem(const char *dir, char *out, size_t cap) {
+    size_t n = dir ? strlen(dir) : 0;
+    while (n > 0 && (dir[n - 1] == '/' || dir[n - 1] == '\\')) --n;
+    size_t start = n;
+    while (start > 0 && dir[start - 1] != '/' && dir[start - 1] != '\\') --start;
+    size_t len = n - start;
+    if (len > 5 && srv_ends_with_ci(dir + start, ".gguf") && start + len == n) len -= 5;
+    if (len == 0 || (len == 1 && dir[start] == '.') || (len == 2 && dir[start] == '.' && dir[start + 1] == '.')) {
+        snprintf(out, cap, "model");
+        return;
+    }
+    if (len >= cap) len = cap - 1;
+    memcpy(out, dir + start, len);
+    out[len] = 0;
+}
+
+static int convert_make_out_path(const char *src_dir, const char *dest_dir, const char *quant_label,
+                                 const char *opt_name, char *out, size_t cap) {
+    char base[256];
+    if (opt_name && *opt_name) {
+        if (strchr(opt_name, '/') || strchr(opt_name, '\\') || strstr(opt_name, "..")) return -1;
+        snprintf(base, sizeof base, "%s", opt_name);
+        size_t bl = strlen(base);
+        if (bl < 5 || strcmp(base + bl - 5, ".vklm") != 0)
+            snprintf(base + bl, sizeof base - bl, ".vklm");
+    } else {
+        char stem[220];
+        convert_folder_stem(src_dir, stem, sizeof stem);
+        snprintf(base, sizeof base, "%s-%s.vklm", stem, quant_label && *quant_label ? quant_label : "q4");
+    }
+    if (dest_dir && *dest_dir && strcmp(dest_dir, ".") != 0) {
+        (void)make_dirs(dest_dir);
+        if (convert_dir_exists(dest_dir)) {
+            size_t dl = strlen(dest_dir);
+            while (dl > 1 && (dest_dir[dl - 1] == '/' || dest_dir[dl - 1] == '\\')) --dl;
+            int k = snprintf(out, cap, "%.*s/%s", (int)dl, dest_dir, base);
+            return (k > 0 && (size_t)k < cap) ? 0 : -1;
+        }
+    }
+    int k = snprintf(out, cap, "%s", base);
+    return (k > 0 && (size_t)k < cap) ? 0 : -1;
+}
+
+static int run_convert_cli(int argc, char **argv) {
+    Settings s;
+    defaults(&s);
+    unsigned char unpin[N_OPTS] = {0};
+    char cfg_path[1024] = "";
+    {
+        char dir[1024];
+        exe_dir(dir, sizeof dir);
+        char exe_new[1100], exe_old[1100];
+        snprintf(exe_new, sizeof exe_new, "%svkllm.ini", dir);
+        snprintf(exe_old, sizeof exe_old, "%sqwen4pc.ini", dir);
+        const char *cands[] = {"vkllm.ini", exe_new, "qwen4pc.ini", exe_old};
+        for (size_t i = 0; i < sizeof cands / sizeof *cands; ++i)
+            if (file_exists(cands[i])) { snprintf(cfg_path, sizeof cfg_path, "%s", cands[i]); break; }
+    }
+    if (*cfg_path) (void)load_config(&s, cfg_path, 0, unpin);
+    if (!s.models_dir[0]) (void)library_default(s.models_dir, sizeof s.models_dir);
+
+    const char *src_dir = NULL, *out_arg = NULL;
+    const char *quant_label = "q4";
+    int expert_type = WT_Q4, dense_type = WT_Q4;
+    int dense_set = 0, experts_set = 0;
+    int repack = 1, threads = s.threads, quiet = s.quiet;
+
+    for (int i = 2; i < argc; ++i) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+            fputs("usage: vkllm --convert <hf_folder_or_gguf> [out.vklm] [--quant q4|kf4|q8|f32]\n"
+                  "             [--dense q4|kf4|q8|f32] [--experts q4|kf4|q8|f32]\n"
+                  "             [--no-repack] [-t N] [-q]\n", stdout);
+            return 0;
+        } else if (!strcmp(a, "--quant")) {
+            if (i + 1 >= argc) { fputs("error: --quant requires q4, kf4, q8, or f32\n", stderr); return 1; }
+            int wt = WT_Q4;
+            const char *lbl = "q4";
+            if (convert_parse_quant(argv[++i], &wt, &lbl) != 0) {
+                fprintf(stderr, "error: unknown --quant '%s' (use q4, kf4, q8, or f32)\n", argv[i]);
+                return 1;
+            }
+            quant_label = lbl;
+            if (!dense_set) dense_type = wt;
+            if (!experts_set) expert_type = wt;
+        } else if (!strcmp(a, "--dense")) {
+            if (i + 1 >= argc) { fputs("error: --dense requires q4, kf4, q8, or f32\n", stderr); return 1; }
+            const char *lbl = NULL;
+            if (convert_parse_quant(argv[++i], &dense_type, &lbl) != 0) {
+                fprintf(stderr, "error: unknown --dense '%s' (use q4, kf4, q8, or f32)\n", argv[i]);
+                return 1;
+            }
+            dense_set = 1;
+            if (!experts_set) quant_label = lbl;
+        } else if (!strcmp(a, "--experts")) {
+            if (i + 1 >= argc) { fputs("error: --experts requires q4, kf4, q8, or f32\n", stderr); return 1; }
+            if (convert_parse_quant(argv[++i], &expert_type, NULL) != 0) {
+                fprintf(stderr, "error: unknown --experts '%s' (use q4, kf4, q8, or f32)\n", argv[i]);
+                return 1;
+            }
+            experts_set = 1;
+        } else if (!strcmp(a, "--no-repack")) {
+            repack = 0;
+        } else if (!strcmp(a, "--repack")) {
+            repack = 1;
+        } else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) {
+            if (i + 1 >= argc) { fputs("error: -t requires a thread count\n", stderr); return 1; }
+            threads = atoi(argv[++i]);
+        } else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) {
+            quiet = 1;
+        } else if (a[0] == '-') {
+            fprintf(stderr, "error: unknown --convert option '%s' (run vkllm --convert --help)\n", a);
+            return 1;
+        } else if (!src_dir) {
+            src_dir = a;
+        } else if (!out_arg) {
+            out_arg = a;
+        } else {
+            fprintf(stderr, "error: unexpected argument '%s' (run vkllm --convert --help)\n", a);
+            return 1;
+        }
+    }
+    if (!src_dir || !*src_dir) {
+        fputs("error: missing Hugging Face folder or .gguf file path.\n"
+              "usage: vkllm --convert <hf_folder_or_gguf> [out.vklm] [--quant q4|kf4|q8|f32] [--no-repack] [-t N] [-q]\n", stderr);
+        return 1;
+    }
+    int is_gguf_in = !convert_dir_exists(src_dir) && file_exists(src_dir) &&
+                     (model_path_has_gguf_magic(src_dir) || srv_ends_with_ci(src_dir, ".gguf"));
+    if (!convert_dir_exists(src_dir) && !is_gguf_in) {
+        fprintf(stderr, "error: input not found: '%s'\n"
+                        "Pass a local Hugging Face model folder (with config.json + .safetensors) or a .gguf file.\n", src_dir);
+        return 1;
+    }
+    char dest_dir[1024];
+    snprintf(dest_dir, sizeof dest_dir, "%s", s.models_dir);
+#ifdef _WIN32
+    if (!out_arg && dest_dir[0] && !(toupper((unsigned char)dest_dir[0]) == 'C' && dest_dir[1] == ':')) {
+        double fg = srv_disk_free_gb(dest_dir);
+        if (fg >= 0.0 && fg < 40.0 && srv_disk_free_gb("C:\\") > 100.0)
+            snprintf(dest_dir, sizeof dest_dir, "C:\\Models");
+    }
+#endif
+    char out_buf[1100];
+    if (out_arg && *out_arg) {
+        snprintf(out_buf, sizeof out_buf, "%s", out_arg);
+    } else if (convert_make_out_path(src_dir, dest_dir, quant_label, NULL, out_buf, sizeof out_buf) != 0) {
+        fputs("error: output path is too long; pass an explicit [out.vklm] path\n", stderr);
+        return 1;
+    }
+    ConvertOptions copt = {
+        .src_dir = src_dir,
+        .out_path = out_buf,
+        .expert_type = expert_type,
+        .dense_type = dense_type,
+        .repack = repack,
+        .threads = threads,
+        .quiet = quiet
+    };
+    char err[512] = "";
+    console_init();
+    int conv_rc = is_gguf_in ? vkllm_convert_gguf(&copt, err, sizeof err)
+                             : vkllm_convert_safetensors(&copt, err, sizeof err);
+    if (conv_rc != 0) {
+        fprintf(stderr, "error: %s\n", err[0] ? err : "conversion failed");
+        if (!is_gguf_in)
+            fprintf(stderr, "Fix: verify '%s' has config.json, tokenizer files, and supported .safetensors weights.\n", src_dir);
+        return 1;
+    }
+    uint64_t bytes = convert_file_size(out_buf);
+    double gb = (double)bytes / 1e9;
+    printf("Converted %s -> %s (%.2f GB)\n", src_dir, out_buf, gb);
+    printf("Run with: vkllm -m \"%s\"\n", out_buf);
+    return 0;
+}
+
+typedef struct {
+    char name[256];
+    char label[256];
+    uint64_t size;
+    int size_known;
+    int rank;
+    int recommended;
+} HfVariant;
+
+typedef struct {
+    char name[256];
+    uint64_t size;
+    int size_known;
+} HfStFile;
+
+typedef struct {
+    int has_any_st, has_cfg, has_tok, has_tok_cfg, has_chat_jinja, has_chat_json;
+    int has_index, has_single;
+    int n_shards, all_sizes_known;
+    uint64_t total_bytes;
+    HfStFile *files;
+    int n_files, cap_files;
+} HfStInfo;
+
+static void hf_st_info_free(HfStInfo *st) {
+    if (!st) return;
+    free(st->files);
+    memset(st, 0, sizeof *st);
+}
+
+static int hf_is_st_token(const char *s) {
+    return s && (!strcmp(s, "__safetensors__") ||
+                 !strcmp(s, "__safetensors__:q4") ||
+                 !strcmp(s, "__safetensors__:kf4") ||
+                 !strcmp(s, "__safetensors__:q8") ||
+                 !strcmp(s, "__safetensors__:f32"));
+}
+
+static int hf_str_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static char *srv_slurp_utf8(const char *path, size_t max_bytes, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    MappedFile mf;
+    memset(&mf, 0, sizeof mf);
+    if (map_file(path, &mf) != 0) return NULL;
+    if (mf.size == 0 || mf.size > max_bytes) {
+        unmap_file(&mf);
+        return NULL;
+    }
+    char *buf = (char *)malloc((size_t)mf.size + 1);
+    if (buf) {
+        memcpy(buf, mf.base, (size_t)mf.size);
+        buf[mf.size] = 0;
+        if (out_len) *out_len = (size_t)mf.size;
+    }
+    unmap_file(&mf);
+    return buf;
+}
+
+static int srv_make_stage_dir(const char *dest_dir, const char *clean_repo, char *out, size_t cap) {
+    if (!dest_dir || !*dest_dir || !clean_repo || !*clean_repo) return -1;
+    size_t dl = strlen(dest_dir);
+    while (dl > 1 && (dest_dir[dl - 1] == '/' || dest_dir[dl - 1] == '\\')) --dl;
+    char slug[84];
+    size_t sl = 0;
+    for (const char *p = clean_repo; *p && sl < 80; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (isalnum(c) || c == '.' || c == '-' || c == '_') slug[sl++] = (char)c;
+        else slug[sl++] = '_';
+    }
+    slug[sl] = 0;
+    if (sl == 0) snprintf(slug, sizeof slug, "repo");
+    int k = snprintf(out, cap, "%.*s/.vkllm_st_%s", (int)dl, dest_dir, slug);
+    return (k > 0 && (size_t)k < cap) ? 0 : -1;
+}
+
+static void srv_cleanup_stage_dir(const char *stage_dir) {
+    if (!stage_dir || !*stage_dir || strstr(stage_dir, "..")) return;
+    if (!strstr(stage_dir, "/.vkllm_st_") && !strstr(stage_dir, "\\.vkllm_st_")) return;
+#ifdef _WIN32
+    wchar_t wdir[1200];
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, stage_dir, -1, wdir, (int)(sizeof wdir / sizeof wdir[0]));
+    if (n <= 0 || n >= 1190) return;
+    wchar_t pat[1208];
+    swprintf(pat, sizeof pat / sizeof pat[0], L"%ls\\*", wdir);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            wchar_t wp[1500];
+            if (swprintf(wp, sizeof wp / sizeof wp[0], L"%ls\\%ls", wdir, fd.cFileName) > 0) {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
+                    SetFileAttributesW(wp, FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(wp);
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(wdir);
+#else
+    DIR *d = opendir(stage_dir);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            char fp[1500];
+            if (snprintf(fp, sizeof fp, "%s/%s", stage_dir, e->d_name) < (int)sizeof fp)
+                unlink(fp);
+        }
+        closedir(d);
+    }
+    rmdir(stage_dir);
+#endif
+}
+
+static int hf_name_safe(const char *s, int allow_slash) {
+    if (!s || !*s || *s == '.' || *s == '-' || *s == '/') return 0;
+    if (strstr(s, "..") || strstr(s, "//") || strchr(s, '\\')) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        if (*p < 32 || *p == 127 || strchr(":*?\"<>|[] \t\r\n", *p)) return 0;
+        if (!allow_slash && *p == '/') return 0;
+    }
+    return 1;
+}
+
+static int hf_parse_repo_spec(const char *raw, char *repo_out, size_t rcap,
+                              char *file_out, size_t fcap) {
+    if (!raw || !*raw || strlen(raw) > 512) return -1;
+    char buf[520];
+    while (*raw && isspace((unsigned char)*raw)) ++raw;
+    size_t len = strlen(raw);
+    while (len > 0 && isspace((unsigned char)raw[len - 1])) --len;
+    if (!len || len >= sizeof buf) return -1;
+    memcpy(buf, raw, len); buf[len] = 0;
+
+    char *p = buf;
+    static const char *const pres[] = {
+        "https://huggingface.co/", "http://huggingface.co/",
+        "https://hf.co/", "http://hf.co/", "hf.co/", "hf://", NULL
+    };
+    for (int i = 0; pres[i]; ++i) {
+        size_t pl = strlen(pres[i]);
+        if (!strncmp(p, pres[i], pl)) { p += pl; break; }
+    }
+    while (*p == '/') ++p;
+    size_t plen = strlen(p);
+    while (plen > 0 && p[plen - 1] == '/') p[--plen] = 0;
+
+    file_out[0] = 0;
+    char *qmark = strchr(p, '?');
+    if (qmark) *qmark = 0;
+    char *blob = strstr(p, "/blob/");
+    char *rslv = strstr(p, "/resolve/");
+    char *tree = strstr(p, "/tree/");
+    if (blob || rslv) {
+        char *cut = blob ? blob : rslv;
+        const char *after = cut + (blob ? 6 : 9);
+        const char *slash = strchr(after, '/');
+        if (slash && slash[1]) snprintf(file_out, fcap, "%s", slash + 1);
+        *cut = 0;
+    } else if (tree) {
+        *tree = 0;
+    } else {
+        char *colon = strchr(p, ':');
+        if (colon) {
+            *colon = 0;
+            if (!colon[1]) return -1;
+            snprintf(file_out, fcap, "%s", colon + 1);
+        }
+    }
+    char *sl = strchr(p, '/');
+    if (!sl || strchr(sl + 1, '/')) return -1;
+    *sl = 0;
+    int ok = hf_name_safe(p, 0) && hf_name_safe(sl + 1, 0);
+    *sl = '/';
+    if (!ok || strlen(p) >= rcap) return -1;
+    snprintf(repo_out, rcap, "%s", p);
+    if (file_out[0] && !hf_name_safe(file_out, 1)) return -1;
+    return 0;
+}
+
+static int hf_is_multi_shard_gguf(const char *name) {
+    const char *of = strstr(name, "-of-");
+    if (!of || of - name < 6) return 0;
+    const char *tot = of + 4;
+    if (!isdigit((unsigned char)*tot)) return 0;
+    long y = strtol(tot, NULL, 10);
+    return y > 1;
+}
+
+static int hf_gguf_supported_name(const char *name) {
+    if (!srv_ends_with_ci(name, ".gguf")) return 0;
+    if (srv_contains_ci(name, "imatrix") || srv_contains_ci(name, "mmproj") || srv_contains_ci(name, "vocab")) return 0;
+    if (hf_is_multi_shard_gguf(name)) return 0;
+    if (srv_contains_ci(name, "TQ1_") || srv_contains_ci(name, "TQ2_") ||
+        srv_contains_ci(name, "IQ1_") || srv_contains_ci(name, "IQ2_") || srv_contains_ci(name, "IQ3_")) return 0;
+    return 1;
+}
+
+static int hf_variant_rank(const char *name) {
+    if (srv_ends_with_ci(name, ".vklm") || srv_ends_with_ci(name, ".q4pc")) {
+        if (srv_contains_ci(name, "q4")) return 10;
+        if (srv_contains_ci(name, "kf4")) return 12;
+        if (srv_contains_ci(name, "q8")) return 15;
+        return 18;
+    }
+    int is_ud = srv_contains_ci(name, "UD-");
+    if (srv_contains_ci(name, "Q4_K_M")) return is_ud ? 23 : 20;
+    if (srv_contains_ci(name, "Q4_K_XL")) return 22;
+    if (srv_contains_ci(name, "Q4_K_S")) return 26;
+    if (srv_contains_ci(name, "IQ4_NL")) return 28;
+    if (srv_contains_ci(name, "IQ4_XS")) return 30;
+    if (srv_contains_ci(name, "Q4_0")) return 32;
+    if (srv_contains_ci(name, "Q5_K_M")) return is_ud ? 37 : 35;
+    if (srv_contains_ci(name, "Q5_K_XL")) return 36;
+    if (srv_contains_ci(name, "Q6_K")) return is_ud ? 42 : 40;
+    if (srv_contains_ci(name, "Q8_0") || srv_contains_ci(name, "Q8_K")) return 45;
+    if (srv_contains_ci(name, "Q3_K_M") || srv_contains_ci(name, "Q3_K_XL")) return 55;
+    if (srv_contains_ci(name, "Q2_K")) return 65;
+    return 80;
+}
+
+static int hf_variant_cmp(const void *a, const void *b) {
+    const HfVariant *x = (const HfVariant *)a, *y = (const HfVariant *)b;
+    if (x->rank != y->rank) return x->rank < y->rank ? -1 : 1;
+    return strcmp(x->name, y->name);
+}
+
+static int hf_run_proc(const char *const *argv, int forward, char **out, size_t *out_len,
+                       int timeout_ms, int *exit_code) {
+    char perr[200] = "";
+    if (out) *out = NULL;
+    if (out_len) *out_len = 0;
+    if (exit_code) *exit_code = -1;
+    Proc *p = proc_start(argv, NULL, NULL, forward, NULL, 0, perr, sizeof perr);
+    if (!p) return -1;
+    char *buf = NULL, tmp[4096];
+    size_t len = 0, cap = 0;
+    const size_t max_bytes = 4u * 1024u * 1024u;
+    int rc = 0;
+    double t0 = now_sec();
+    for (;;) {
+        int n = proc_read(p, tmp, sizeof tmp, 200);
+        if (n < 0) break;
+        if (n > 0 && forward) { fwrite(tmp, 1, (size_t)n, stderr); fflush(stderr); }
+        else if (n > 0 && out) {
+            if ((size_t)n > max_bytes - len) { rc = -2; break; }
+            if (len + (size_t)n + 1 > cap) {
+                size_t nc = cap ? cap * 2 : 16384;
+                if (nc < len + (size_t)n + 1) nc = len + (size_t)n + 1;
+                if (nc > max_bytes + 1) nc = max_bytes + 1;
+                char *nb = (char *)realloc(buf, nc);
+                if (!nb) { rc = -3; break; }
+                buf = nb; cap = nc;
+            }
+            memcpy(buf + len, tmp, (size_t)n);
+            len += (size_t)n;
+            buf[len] = 0;
+        }
+        if (timeout_ms > 0 && (now_sec() - t0) * 1000.0 > timeout_ms) { rc = -4; break; }
+    }
+    if (rc != 0) proc_kill(p);
+    int code = -1;
+    if (!proc_wait(p, 15000, &code) && rc == 0) rc = -5;
+    proc_free(p);
+    if (exit_code) *exit_code = code;
+    if (rc == 0 && out) { *out = buf; if (out_len) *out_len = len; }
+    else free(buf);
+    return rc;
+}
+
+static void hf_endpoint(char out[200]) {
+    const char *ep = getenv("HF_ENDPOINT");
+    if (!ep || !*ep) ep = "https://huggingface.co";
+    snprintf(out, 200, "%s", ep);
+    size_t n = strlen(out);
+    while (n > 0 && out[n - 1] == '/') out[--n] = 0;
+}
+
+static int hf_fetch_variants(const char *repo, HfVariant **out_vars, int *out_n,
+                             HfStInfo *out_st, int *out_gated, char *err, size_t err_cap) {
+    *out_vars = NULL; *out_n = 0; *out_gated = 0;
+    if (out_st) memset(out_st, 0, sizeof *out_st);
+    char ep[200], url[640];
+    hf_endpoint(ep);
+    snprintf(url, sizeof url, "%s/api/models/%s?blobs=true", ep, repo);
+    const char *argv[] = { "curl", "-sS", "-L", "--fail", "--max-time", "30", url, NULL };
+    char *json = NULL; size_t jlen = 0; int code = -1;
+    int prc = hf_run_proc(argv, 0, &json, &jlen, 40000, &code);
+    if (prc != 0 || code != 0 || !json || !jlen) {
+        free(json);
+        snprintf(err, err_cap, "Could not fetch '%s' from HuggingFace. Check the repository name, network connection, and that curl is installed.", repo);
+        return -1;
+    }
+    server_json_enter();
+    cJSON *root = cJSON_ParseWithLength(json, jlen);
+    free(json);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root); server_json_leave();
+        snprintf(err, err_cap, "Invalid JSON returned by HuggingFace API for '%s'.", repo);
+        return -1;
+    }
+    const cJSON *jg = cJSON_GetObjectItemCaseSensitive(root, "gated");
+    if (cJSON_IsTrue(jg) || (cJSON_IsString(jg) && jg->valuestring && jg->valuestring[0])) *out_gated = 1;
+    const cJSON *sibs = cJSON_GetObjectItemCaseSensitive(root, "siblings");
+    int cap = 64, nv = 0;
+    HfVariant *vars = (HfVariant *)calloc((size_t)cap, sizeof(HfVariant));
+    if (!vars) { cJSON_Delete(root); server_json_leave(); snprintf(err, err_cap, "Out of memory listing repository files."); return -1; }
+    for (const cJSON *s = cJSON_IsArray(sibs) ? sibs->child : NULL; s; s = s->next) {
+        const cJSON *rn = cJSON_GetObjectItemCaseSensitive(s, "rfilename");
+        if (!cJSON_IsString(rn) || !rn->valuestring || !rn->valuestring[0]) continue;
+        const char *nm = rn->valuestring;
+        const cJSON *sz = cJSON_GetObjectItemCaseSensitive(s, "size");
+        uint64_t fsz = 0;
+        int fsz_ok = 0;
+        if (cJSON_IsNumber(sz) && sz->valuedouble > 0 && sz->valuedouble < 9007199254740992.0) {
+            fsz = (uint64_t)sz->valuedouble;
+            fsz_ok = 1;
+        }
+        if (out_st) {
+            if (!strcmp(nm, "config.json")) out_st->has_cfg = 1;
+            else if (!strcmp(nm, "tokenizer.json")) out_st->has_tok = 1;
+            else if (!strcmp(nm, "tokenizer_config.json")) out_st->has_tok_cfg = 1;
+            else if (!strcmp(nm, "chat_template.jinja")) out_st->has_chat_jinja = 1;
+            else if (!strcmp(nm, "chat_template.json")) out_st->has_chat_json = 1;
+            else if (!strcmp(nm, "model.safetensors.index.json")) { out_st->has_index = 1; out_st->has_any_st = 1; }
+            else if (!strcmp(nm, "model.safetensors")) { out_st->has_single = 1; out_st->has_any_st = 1; }
+            if (srv_ends_with_ci(nm, ".safetensors")) {
+                out_st->has_any_st = 1;
+                if (!strchr(nm, '/') && hf_name_safe(nm, 0) && strlen(nm) < 255) {
+                    if (out_st->n_files == out_st->cap_files) {
+                        int nc = out_st->cap_files ? out_st->cap_files * 2 : 32;
+                        HfStFile *nf = (HfStFile *)realloc(out_st->files, (size_t)nc * sizeof(HfStFile));
+                        if (nf) { out_st->files = nf; out_st->cap_files = nc; }
+                    }
+                    if (out_st->n_files < out_st->cap_files) {
+                        HfStFile *sf = &out_st->files[out_st->n_files++];
+                        memset(sf, 0, sizeof *sf);
+                        snprintf(sf->name, sizeof sf->name, "%s", nm);
+                        sf->size = fsz;
+                        sf->size_known = fsz_ok;
+                    }
+                }
+            }
+        }
+        int is_vklm = srv_ends_with_ci(nm, ".vklm") || srv_ends_with_ci(nm, ".q4pc");
+        int is_gguf = hf_gguf_supported_name(nm);
+        if (!is_vklm && !is_gguf) continue;
+        if (!hf_name_safe(nm, 1) || strlen(nm) >= 255) continue;
+        if (nv == cap) {
+            cap *= 2;
+            HfVariant *nv2 = (HfVariant *)realloc(vars, (size_t)cap * sizeof(HfVariant));
+            if (!nv2) break;
+            vars = nv2;
+        }
+        HfVariant *v = &vars[nv++];
+        memset(v, 0, sizeof *v);
+        snprintf(v->name, sizeof v->name, "%s", nm);
+        v->size = fsz;
+        v->size_known = fsz_ok;
+        v->rank = hf_variant_rank(nm);
+    }
+    cJSON_Delete(root);
+    server_json_leave();
+
+    if (out_st && (out_st->has_index || out_st->has_single)) {
+        if (out_st->has_index) {
+            int nm_pref = 0, nm_all = 0, known_pref = 1, known_all = 1;
+            uint64_t bytes_pref = 0, bytes_all = 0;
+            for (int i = 0; i < out_st->n_files; ++i) {
+                const char *fn = out_st->files[i].name;
+                if (!strncmp(fn, "consolidated", 12) || srv_contains_ci(fn, "adapter_model")) continue;
+                nm_all++;
+                if (out_st->files[i].size_known) bytes_all += out_st->files[i].size;
+                else known_all = 0;
+                if (!strncmp(fn, "model-", 6)) {
+                    nm_pref++;
+                    if (out_st->files[i].size_known) bytes_pref += out_st->files[i].size;
+                    else known_pref = 0;
+                }
+            }
+            if (nm_pref > 0) {
+                out_st->n_shards = nm_pref;
+                out_st->total_bytes = bytes_pref;
+                out_st->all_sizes_known = known_pref && bytes_pref > 0;
+            } else {
+                out_st->n_shards = nm_all;
+                out_st->total_bytes = bytes_all;
+                out_st->all_sizes_known = known_all && bytes_all > 0;
+            }
+        } else if (out_st->has_single) {
+            out_st->n_shards = 1;
+            for (int i = 0; i < out_st->n_files; ++i) {
+                if (!strcmp(out_st->files[i].name, "model.safetensors")) {
+                    out_st->total_bytes = out_st->files[i].size;
+                    out_st->all_sizes_known = out_st->files[i].size_known && out_st->files[i].size > 0;
+                    break;
+                }
+            }
+        }
+        if (out_st->has_cfg && out_st->has_tok && out_st->n_shards > 0) {
+            static const struct { const char *tok; const char *title; double ratio; int rank; } st_tiers[3] = {
+                { "__safetensors__:q4",  "Fast Q4",      0.285, 90 },
+                { "__safetensors__:kf4", "Balanced KF4", 0.285, 91 },
+                { "__safetensors__:q8",  "Exact Q8",     0.530, 92 }
+            };
+            if (nv + 3 > cap) {
+                int nc = cap + 8;
+                HfVariant *nv2 = (HfVariant *)realloc(vars, (size_t)nc * sizeof(HfVariant));
+                if (nv2) { vars = nv2; cap = nc; }
+            }
+            double dl_gb = (double)out_st->total_bytes / 1e9;
+            for (int t = 0; t < 3 && nv < cap; ++t) {
+                HfVariant *v = &vars[nv++];
+                memset(v, 0, sizeof *v);
+                snprintf(v->name, sizeof v->name, "%s", st_tiers[t].tok);
+                if (out_st->total_bytes > 0) {
+                    double est_gb = dl_gb * st_tiers[t].ratio;
+                    if (est_gb < 0.1) est_gb = 0.1;
+                    snprintf(v->label, sizeof v->label,
+                             "Safetensors -> Native .vklm \xC2\xB7 %s (~%.1f GB final \xC2\xB7 %.2f GB download)",
+                             st_tiers[t].title, est_gb, dl_gb);
+                } else {
+                    snprintf(v->label, sizeof v->label,
+                             "Safetensors -> Native .vklm \xC2\xB7 %s", st_tiers[t].title);
+                }
+                v->size = out_st->total_bytes;
+                v->size_known = out_st->all_sizes_known;
+                v->rank = st_tiers[t].rank;
+            }
+        }
+    }
+
+    if (nv > 1) qsort(vars, (size_t)nv, sizeof(HfVariant), hf_variant_cmp);
+    if (nv > 0) vars[0].recommended = 1;
+    *out_vars = vars;
+    *out_n = nv;
+    return 0;
+}
+
+static int srv_emit_progress(const ImportSink *sink, const char *stage, const char *file,
+                             double pct, double done_gb, double total_gb,
+                             double mbps, double eta_s, const char *detail) {
+    if (!sink) return 0;
+    if (sink->cancelled && sink->cancelled(sink->u)) return -1;
+    if (!sink->event) return 0;
+    server_json_enter();
+    cJSON *ev = cJSON_CreateObject();
+    if (ev) {
+        cJSON_AddStringToObject(ev, "type", "progress");
+        if (stage && *stage) cJSON_AddStringToObject(ev, "stage", stage);
+        if (file && *file) cJSON_AddStringToObject(ev, "file", file);
+        if (pct >= 0.0) {
+            double cp = pct > 100.0 ? 100.0 : pct;
+            cJSON_AddNumberToObject(ev, "pct", floor(cp * 10.0 + 0.5) / 10.0);
+        }
+        if (done_gb >= 0.0)
+            cJSON_AddNumberToObject(ev, "done_gb", floor(done_gb * 100.0 + 0.5) / 100.0);
+        if (total_gb > 0.0)
+            cJSON_AddNumberToObject(ev, "total_gb", floor(total_gb * 100.0 + 0.5) / 100.0);
+        if (mbps >= 0.0)
+            cJSON_AddNumberToObject(ev, "mbps", floor(mbps * 100.0 + 0.5) / 100.0);
+        if (eta_s >= 0.0)
+            cJSON_AddNumberToObject(ev, "eta_s", floor(eta_s + 0.5));
+        if (detail && *detail) cJSON_AddStringToObject(ev, "detail", detail);
+    }
+    char *js = ev ? cJSON_PrintUnformatted(ev) : NULL;
+    cJSON_Delete(ev);
+    server_json_leave();
+    if (!js) return 0;
+    int rc = sink->event(sink->u, js);
+    free(js);
+    return rc;
+}
+
+typedef struct {
+    const ImportSink *sink;
+    const char *file;
+} SrvConvProgCtx;
+
+static int srv_conv_progress_cb(void *user, double pct, uint64_t written_bytes,
+                                const char *detail, double eta_s) {
+    SrvConvProgCtx *ctx = (SrvConvProgCtx *)user;
+    if (!ctx || !ctx->sink) return 0;
+    double done_gb = written_bytes > 0 ? ((double)written_bytes / 1e9) : -1.0;
+    return srv_emit_progress(ctx->sink, "convert", ctx->file, pct, done_gb, -1.0, -1.0, eta_s, detail);
+}
+
+static int hf_download_with_progress(const char *url, const char *part_path, const char *label,
+                                     uint64_t file_expected_bytes, int file_size_known,
+                                     uint64_t base_done_bytes, uint64_t grand_total_bytes, int grand_size_known,
+                                     double *io_ema_bps, const ImportSink *sink, int *out_cancelled) {
+    (void)file_expected_bytes;
+    (void)file_size_known;
+    if (out_cancelled) *out_cancelled = 0;
+    const char *dl_argv[] = { "curl", "-fL", "--retry", "2", "-o", part_path, url, NULL };
+    char perr[200] = "";
+    Proc *p = proc_start(dl_argv, NULL, NULL, 1, NULL, 0, perr, sizeof perr);
+    if (!p) return -1;
+
+    double total_gb = (grand_size_known && grand_total_bytes > 0) ? ((double)grand_total_bytes / 1e9) : -1.0;
+    double ema_bps = io_ema_bps ? *io_ema_bps : 0.0;
+    double init_pct = (grand_size_known && grand_total_bytes > 0)
+        ? (100.0 * (double)base_done_bytes / (double)grand_total_bytes) : -1.0;
+    if (init_pct > 100.0) init_pct = 100.0;
+    double init_eta = (grand_size_known && grand_total_bytes > base_done_bytes && ema_bps > 1024.0)
+        ? ((double)(grand_total_bytes - base_done_bytes) / ema_bps) : -1.0;
+    (void)srv_emit_progress(sink, "download", label, init_pct,
+                            (double)base_done_bytes / 1e9, total_gb,
+                            ema_bps / 1e6, init_eta, base_done_bytes ? NULL : "Connecting...");
+
+    char tmp[4096];
+    double t_last = now_sec();
+    uint64_t last_bytes = 0;
+    int cancelled = 0;
+
+    for (;;) {
+        if (sink && sink->cancelled && sink->cancelled(sink->u)) {
+            cancelled = 1;
+            break;
+        }
+        int n = proc_read(p, tmp, sizeof tmp, 200);
+        if (n < 0) break;
+        if (n > 0) { fwrite(tmp, 1, (size_t)n, stderr); fflush(stderr); }
+
+        double now = now_sec();
+        if (now - t_last >= 0.35) {
+            uint64_t cur = convert_file_size(part_path);
+            double dt = now - t_last;
+            if (cur >= last_bytes && dt > 0.05) {
+                double inst_bps = (double)(cur - last_bytes) / dt;
+                if (ema_bps <= 0.0) ema_bps = inst_bps;
+                else ema_bps = 0.25 * inst_bps + 0.75 * ema_bps;
+            } else if (cur < last_bytes) {
+                ema_bps = 0.0;
+            }
+            last_bytes = cur;
+            t_last = now;
+
+            uint64_t agg = base_done_bytes + cur;
+            double done_gb = (double)agg / 1e9;
+            double mbps = ema_bps / 1e6;
+            double pct = -1.0, eta_s = -1.0;
+            if (grand_size_known && grand_total_bytes > 0) {
+                pct = 100.0 * (double)agg / (double)grand_total_bytes;
+                if (pct > 100.0) pct = 100.0;
+                if (ema_bps > 1024.0 && agg < grand_total_bytes)
+                    eta_s = (double)(grand_total_bytes - agg) / ema_bps;
+                else if (agg >= grand_total_bytes)
+                    eta_s = 0.0;
+            }
+            if (srv_emit_progress(sink, "download", label, pct, done_gb, total_gb, mbps, eta_s, NULL) != 0) {
+                cancelled = 1;
+                break;
+            }
+        }
+    }
+
+    if (cancelled) proc_kill(p);
+    int code = -1;
+    int waited = proc_wait(p, 15000, &code);
+    proc_free(p);
+    if (io_ema_bps) *io_ema_bps = ema_bps;
+
+    if (cancelled) {
+        if (out_cancelled) *out_cancelled = 1;
+        return -2;
+    }
+    if (!waited || code != 0) return -1;
+    uint64_t fin = convert_file_size(part_path);
+    uint64_t agg_fin = base_done_bytes + fin;
+    double fin_pct = (grand_size_known && grand_total_bytes > 0)
+        ? (100.0 * (double)agg_fin / (double)grand_total_bytes) : 100.0;
+    if (fin_pct > 100.0) fin_pct = 100.0;
+    double fin_eta = (grand_size_known && grand_total_bytes > agg_fin && ema_bps > 1024.0)
+        ? ((double)(grand_total_bytes - agg_fin) / ema_bps) : 0.0;
+    (void)srv_emit_progress(sink, "download", label, fin_pct, (double)agg_fin / 1e9,
+                            total_gb > 0.0 ? total_gb : (double)agg_fin / 1e9,
+                            ema_bps / 1e6, fin_eta, NULL);
+    return 0;
+}
+
+static int hf_download_small_file(const char *ep, const char *clean_repo, const char *rfile,
+                                  const char *stage_dir, const ImportSink *sink, int *out_cancelled) {
+    if (out_cancelled) *out_cancelled = 0;
+    if (sink && sink->cancelled && sink->cancelled(sink->u)) {
+        if (out_cancelled) *out_cancelled = 1;
+        return -2;
+    }
+    char url[1024], dst[1400], part[1420];
+    if (snprintf(url, sizeof url, "%s/%s/resolve/main/%s", ep, clean_repo, rfile) >= (int)sizeof url ||
+        snprintf(dst, sizeof dst, "%s/%s", stage_dir, rfile) >= (int)sizeof dst ||
+        snprintf(part, sizeof part, "%s.part", dst) >= (int)sizeof part)
+        return -1;
+    const char *argv[] = { "curl", "-fL", "-sS", "--retry", "2", "--max-time", "120", "-o", part, url, NULL };
+    char perr[200] = "";
+    Proc *p = proc_start(argv, NULL, NULL, 1, NULL, 0, perr, sizeof perr);
+    if (!p) return -1;
+    char tmp[1024];
+    int cancelled = 0;
+    for (;;) {
+        if (sink && sink->cancelled && sink->cancelled(sink->u)) { cancelled = 1; break; }
+        int n = proc_read(p, tmp, sizeof tmp, 200);
+        if (n < 0) break;
+    }
+    if (cancelled) proc_kill(p);
+    int code = -1;
+    int waited = proc_wait(p, 15000, &code);
+    proc_free(p);
+    if (cancelled) {
+        srv_remove_file_utf8(part);
+        if (out_cancelled) *out_cancelled = 1;
+        return -2;
+    }
+    if (!waited || code != 0 || convert_file_size(part) == 0) {
+        srv_remove_file_utf8(part);
+        return -1;
+    }
+    if (srv_rename_utf8(part, dst) != 0) {
+        srv_remove_file_utf8(part);
+        return -1;
+    }
+    return 0;
+}
+
+static char *srv_pull_hf_safetensors(Srv *S, const char *clean_repo, const char *target_remote,
+                                     const char *dest_dir, const HfStInfo *st, int gated,
+                                     const ImportSink *sink, int *status) {
+    int wt = WT_Q4;
+    const char *qlabel = "q4";
+    const char *qspec = strchr(target_remote, ':');
+    if (qspec && qspec[1]) {
+        if (convert_parse_quant(qspec + 1, &wt, &qlabel) != 0)
+            return srv_json_err(status, 400, "Invalid quantization tier: use q4, kf4, q8, or f32.");
+    }
+    const char *repo_leaf = strrchr(clean_repo, '/');
+    repo_leaf = (repo_leaf && repo_leaf[1]) ? repo_leaf + 1 : clean_repo;
+
+    char vklm_path[1100];
+    if (convert_make_out_path(repo_leaf, dest_dir, qlabel, NULL, vklm_path, sizeof vklm_path) != 0)
+        return srv_json_err(status, 400, "Invalid or overly long output filename.");
+    const char *vklm_leaf = strrchr(vklm_path, '/');
+    const char *vklm_leaf2 = strrchr(vklm_path, '\\');
+    if (vklm_leaf2 && (!vklm_leaf || vklm_leaf2 > vklm_leaf)) vklm_leaf = vklm_leaf2;
+    vklm_leaf = vklm_leaf ? vklm_leaf + 1 : vklm_path;
+
+    if (make_dirs(dest_dir) != 0)
+        return srv_json_err(status, 500, "Cannot create destination folder. Check 'Save to folder' path and permissions.");
+
+    double ratio = (wt == WT_F32) ? 2.05 : (wt == WT_Q8) ? 0.58 : 0.34;
+    double free_gb = srv_disk_free_gb(dest_dir);
+    if (free_gb >= 0.0 && st->total_bytes > 0) {
+        double dl_gb = (double)st->total_bytes / 1e9;
+        double need_gb = dl_gb * (1.0 + ratio) + 1.0;
+        if (free_gb < need_gb) {
+            char derr[384];
+            snprintf(derr, sizeof derr,
+                     "Not enough free disk space in %.160s (%.1f GB free, need ~%.1f GB to download + convert). Change 'Save to folder' to C:\\Models.",
+                     dest_dir, free_gb, need_gb);
+            return srv_json_err(status, 400, derr);
+        }
+    }
+
+    char stage_dir[1120];
+    if (srv_make_stage_dir(dest_dir, clean_repo, stage_dir, sizeof stage_dir) != 0)
+        return srv_json_err(status, 500, "Staging folder path is too long.");
+    srv_cleanup_stage_dir(stage_dir);
+    if (make_dirs(stage_dir) != 0)
+        return srv_json_err(status, 500, "Cannot create temporary staging folder inside destination directory.");
+
+    char ep[200];
+    hf_endpoint(ep);
+    double est_total_gb = st->total_bytes > 0 ? ((double)st->total_bytes / 1e9) : -1.0;
+    if (srv_emit_progress(sink, "download", repo_leaf, 0.0, 0.0, est_total_gb, 0.0, -1.0,
+                          "Fetching config.json & tokenizer...") != 0) {
+        srv_cleanup_stage_dir(stage_dir);
+        return srv_json_err(status, 499, "Cancelled.");
+    }
+
+    int cancelled = 0;
+    if (hf_download_small_file(ep, clean_repo, "config.json", stage_dir, sink, &cancelled) != 0) {
+        srv_cleanup_stage_dir(stage_dir);
+        if (cancelled) return srv_json_err(status, 499, "Cancelled.");
+        return srv_json_err(status, 502, gated ?
+            "Could not download config.json (this repository may be gated on HuggingFace)." :
+            "Could not download config.json from HuggingFace.");
+    }
+    char cfg_path[1400];
+    snprintf(cfg_path, sizeof cfg_path, "%s/config.json", stage_dir);
+    size_t cfg_len = 0;
+    char *cfg_txt = srv_slurp_utf8(cfg_path, 32u * 1024u * 1024u, &cfg_len);
+    if (!cfg_txt) {
+        srv_cleanup_stage_dir(stage_dir);
+        return srv_json_err(status, 500, "Failed to read downloaded config.json.");
+    }
+    char perr[512] = "";
+    server_json_enter();
+    int prc = vkllm_preflight_safetensors_json(cfg_txt, cfg_len, perr, sizeof perr);
+    server_json_leave();
+    free(cfg_txt);
+    if (prc != 0) {
+        srv_cleanup_stage_dir(stage_dir);
+        return srv_json_err(status, 400, perr[0] ? perr : "Unsupported HuggingFace model architecture.");
+    }
+
+    if (hf_download_small_file(ep, clean_repo, "tokenizer.json", stage_dir, sink, &cancelled) != 0) {
+        srv_cleanup_stage_dir(stage_dir);
+        if (cancelled) return srv_json_err(status, 499, "Cancelled.");
+        return srv_json_err(status, 502, "Could not download tokenizer.json from HuggingFace.");
+    }
+    if (st->has_tok_cfg) {
+        int rc_opt = hf_download_small_file(ep, clean_repo, "tokenizer_config.json", stage_dir, sink, &cancelled);
+        if (rc_opt == -2 || cancelled) { srv_cleanup_stage_dir(stage_dir); return srv_json_err(status, 499, "Cancelled."); }
+    }
+    if (st->has_chat_jinja) {
+        int rc_opt = hf_download_small_file(ep, clean_repo, "chat_template.jinja", stage_dir, sink, &cancelled);
+        if (rc_opt == -2 || cancelled) { srv_cleanup_stage_dir(stage_dir); return srv_json_err(status, 499, "Cancelled."); }
+    }
+    if (st->has_chat_json) {
+        int rc_opt = hf_download_small_file(ep, clean_repo, "chat_template.json", stage_dir, sink, &cancelled);
+        if (rc_opt == -2 || cancelled) { srv_cleanup_stage_dir(stage_dir); return srv_json_err(status, 499, "Cancelled."); }
+    }
+
+    char **shards = NULL;
+    int n_shards = 0, cap_shards = 0;
+    if (st->has_index) {
+        if (hf_download_small_file(ep, clean_repo, "model.safetensors.index.json", stage_dir, sink, &cancelled) != 0) {
+            srv_cleanup_stage_dir(stage_dir);
+            if (cancelled) return srv_json_err(status, 499, "Cancelled.");
+            return srv_json_err(status, 502, "Could not download model.safetensors.index.json from HuggingFace.");
+        }
+        char idx_path[1400];
+        snprintf(idx_path, sizeof idx_path, "%s/model.safetensors.index.json", stage_dir);
+        size_t ilen = 0;
+        char *itxt = srv_slurp_utf8(idx_path, 64u * 1024u * 1024u, &ilen);
+        if (!itxt) {
+            srv_cleanup_stage_dir(stage_dir);
+            return srv_json_err(status, 500, "Failed to read model.safetensors.index.json.");
+        }
+        int parse_ok = 1;
+        server_json_enter();
+        cJSON *iroot = cJSON_ParseWithLength(itxt, ilen);
+        free(itxt);
+        const cJSON *wm = (iroot && cJSON_IsObject(iroot)) ? cJSON_GetObjectItemCaseSensitive(iroot, "weight_map") : NULL;
+        if (!cJSON_IsObject(wm)) {
+            parse_ok = 0;
+        } else {
+            for (const cJSON *it = wm->child; it; it = it->next) {
+                if (!cJSON_IsString(it) || !it->valuestring || !it->valuestring[0]) continue;
+                const char *fn = it->valuestring;
+                if (!hf_name_safe(fn, 0)) { parse_ok = 0; break; }
+                int dup = 0;
+                for (int k = 0; k < n_shards; ++k) if (!strcmp(shards[k], fn)) { dup = 1; break; }
+                if (dup) continue;
+                if (n_shards == cap_shards) {
+                    int nc = cap_shards ? cap_shards * 2 : 16;
+                    char **ns = (char **)realloc(shards, (size_t)nc * sizeof(char *));
+                    if (!ns) { parse_ok = 0; break; }
+                    shards = ns; cap_shards = nc;
+                }
+                size_t fl = strlen(fn);
+                char *cp = (char *)malloc(fl + 1);
+                if (!cp) { parse_ok = 0; break; }
+                memcpy(cp, fn, fl + 1);
+                shards[n_shards++] = cp;
+            }
+        }
+        cJSON_Delete(iroot);
+        server_json_leave();
+        if (!parse_ok || n_shards == 0) {
+            for (int i = 0; i < n_shards; ++i) free(shards[i]);
+            free(shards);
+            srv_cleanup_stage_dir(stage_dir);
+            return srv_json_err(status, 400, "Invalid or unsupported model.safetensors.index.json weight_map.");
+        }
+        if (n_shards > 1) qsort(shards, (size_t)n_shards, sizeof(char *), hf_str_cmp);
+    } else if (st->has_single) {
+        shards = (char **)calloc(1, sizeof(char *));
+        if (shards) {
+            shards[0] = (char *)malloc(sizeof("model.safetensors"));
+            if (shards[0]) memcpy(shards[0], "model.safetensors", sizeof("model.safetensors"));
+        }
+        if (!shards || !shards[0]) {
+            if (shards) free(shards[0]);
+            free(shards);
+            srv_cleanup_stage_dir(stage_dir);
+            return srv_json_err(status, 500, "Out of memory preparing safetensors download.");
+        }
+        n_shards = 1;
+    } else {
+        srv_cleanup_stage_dir(stage_dir);
+        return srv_json_err(status, 400, "Repository has no model.safetensors or model.safetensors.index.json.");
+    }
+
+    uint64_t *shard_sizes = (uint64_t *)calloc((size_t)n_shards, sizeof(uint64_t));
+    int *shard_known = (int *)calloc((size_t)n_shards, sizeof(int));
+    if (!shard_sizes || !shard_known) {
+        free(shard_sizes); free(shard_known);
+        for (int i = 0; i < n_shards; ++i) free(shards[i]);
+        free(shards);
+        srv_cleanup_stage_dir(stage_dir);
+        return srv_json_err(status, 500, "Out of memory preparing shard table.");
+    }
+    uint64_t grand_total = 0;
+    int all_known = 1;
+    for (int i = 0; i < n_shards; ++i) {
+        int found = 0;
+        for (int j = 0; j < st->n_files; ++j) {
+            if (!strcmp(st->files[j].name, shards[i])) {
+                shard_sizes[i] = st->files[j].size;
+                shard_known[i] = st->files[j].size_known && st->files[j].size > 0;
+                found = 1;
+                break;
+            }
+        }
+        if (found && shard_known[i]) grand_total += shard_sizes[i];
+        else all_known = 0;
+    }
+
+    if (free_gb >= 0.0 && grand_total > 0) {
+        double dl_gb = (double)grand_total / 1e9;
+        double need_gb = dl_gb * (1.0 + ratio) + 1.0;
+        if (free_gb < need_gb) {
+            char derr[384];
+            snprintf(derr, sizeof derr,
+                     "Not enough free disk space in %.160s (%.1f GB free, need ~%.1f GB to download + convert). Change 'Save to folder' to C:\\Models.",
+                     dest_dir, free_gb, need_gb);
+            free(shard_sizes); free(shard_known);
+            for (int i = 0; i < n_shards; ++i) free(shards[i]);
+            free(shards);
+            srv_cleanup_stage_dir(stage_dir);
+            return srv_json_err(status, 400, derr);
+        }
+    }
+
+    uint64_t done_so_far = 0;
+    double ema_bps = 0.0;
+    for (int i = 0; i < n_shards; ++i) {
+        char s_url[1024], s_dst[1400], s_part[1420], s_lbl[320];
+        snprintf(s_url, sizeof s_url, "%s/%s/resolve/main/%s", ep, clean_repo, shards[i]);
+        snprintf(s_dst, sizeof s_dst, "%s/%s", stage_dir, shards[i]);
+        snprintf(s_part, sizeof s_part, "%s.part", s_dst);
+        if (n_shards > 1)
+            snprintf(s_lbl, sizeof s_lbl, "%.180s (shard %d/%d)", repo_leaf, i + 1, n_shards);
+        else
+            snprintf(s_lbl, sizeof s_lbl, "%.180s", repo_leaf);
+
+        fprintf(stderr, "\nimport: downloading [%d/%d] %s -> %s\n", i + 1, n_shards, s_url, s_dst);
+        fflush(stderr);
+        int dl_can = 0;
+        int dl_rc = hf_download_with_progress(s_url, s_part, s_lbl,
+                                              shard_sizes[i], shard_known[i],
+                                              done_so_far, grand_total, all_known,
+                                              &ema_bps, sink, &dl_can);
+        if (dl_rc != 0) {
+            srv_remove_file_utf8(s_part);
+            free(shard_sizes); free(shard_known);
+            for (int k = 0; k < n_shards; ++k) free(shards[k]);
+            free(shards);
+            srv_cleanup_stage_dir(stage_dir);
+            if (dl_can) return srv_json_err(status, 499, "Cancelled.");
+            return srv_json_err(status, 502, gated ?
+                "Safetensors shard download failed (this repository may be gated on HuggingFace)." :
+                "Safetensors shard download failed. Check the network connection and server console output.");
+        }
+        uint64_t got_bytes = convert_file_size(s_part);
+        if (got_bytes == 0 || (shard_known[i] && shard_sizes[i] > 0 && got_bytes != shard_sizes[i])) {
+            srv_remove_file_utf8(s_part);
+            free(shard_sizes); free(shard_known);
+            for (int k = 0; k < n_shards; ++k) free(shards[k]);
+            free(shards);
+            srv_cleanup_stage_dir(stage_dir);
+            return srv_json_err(status, 502, "Downloaded safetensors shard was incomplete or size-mismatched.");
+        }
+        if (srv_rename_utf8(s_part, s_dst) != 0) {
+            srv_remove_file_utf8(s_part);
+            free(shard_sizes); free(shard_known);
+            for (int k = 0; k < n_shards; ++k) free(shards[k]);
+            free(shards);
+            srv_cleanup_stage_dir(stage_dir);
+            return srv_json_err(status, 500, "Failed to finalize downloaded safetensors shard.");
+        }
+        done_so_far += got_bytes;
+    }
+
+    free(shard_sizes);
+    free(shard_known);
+    for (int i = 0; i < n_shards; ++i) free(shards[i]);
+    free(shards);
+
+    if (sink && sink->cancelled && sink->cancelled(sink->u)) {
+        srv_cleanup_stage_dir(stage_dir);
+        return srv_json_err(status, 499, "Cancelled.");
+    }
+
+    fprintf(stderr, "import: auto-converting %s -> %s (native pre-transposed .vklm, %s)...\n",
+            stage_dir, vklm_path, qlabel);
+    fflush(stderr);
+    if (srv_emit_progress(sink, "convert", vklm_leaf, 0.0, 0.0, -1.0, -1.0, -1.0,
+                          "Preparing native .vklm conversion...") != 0) {
+        srv_cleanup_stage_dir(stage_dir);
+        return srv_json_err(status, 499, "Cancelled.");
+    }
+    if (sink && sink->enter_compute && sink->enter_compute(sink->u) != 0) {
+        int can = sink->cancelled && sink->cancelled(sink->u);
+        srv_cleanup_stage_dir(stage_dir);
+        return srv_json_err(status, can ? 499 : 503, can ? "Cancelled." : "Server is busy; retry in a moment.");
+    }
+    int conv_threads = S->base.threads > 0 ? S->base.threads : 0;
+    SrvConvProgCtx pctx = { sink, vklm_leaf };
+    ConvertOptions copt = {
+        .src_dir = stage_dir,
+        .out_path = vklm_path,
+        .expert_type = wt,
+        .dense_type = wt,
+        .repack = 1,
+        .threads = conv_threads,
+        .quiet = 0,
+        .progress_cb = sink ? srv_conv_progress_cb : NULL,
+        .progress_user = sink ? &pctx : NULL
+    };
+    char cerr[512] = "";
+    int conv_rc = vkllm_convert_safetensors(&copt, cerr, sizeof cerr);
+    if (sink && sink->leave_compute) sink->leave_compute(sink->u);
+    srv_cleanup_stage_dir(stage_dir); /* always remove raw staging shards immediately */
+    if (conv_rc != 0) {
+        if (sink && sink->cancelled && sink->cancelled(sink->u))
+            return srv_json_err(status, 499, "Cancelled.");
+        return srv_json_err(status, 500, cerr[0] ? cerr : "Failed to convert safetensors model to .vklm.");
+    }
+
+    (void)srv_emit_progress(sink, "validate", vklm_leaf, 100.0, -1.0, -1.0, -1.0, 0.0, "Validating converted .vklm...");
+    ModelMeta *vm = NULL; char verr[256] = "";
+    if (model_meta_open(vklm_path, &vm, verr, sizeof verr) != MODEL_META_OK) {
+        srv_remove_file_utf8(vklm_path);
+        return srv_json_err(status, 500, verr[0] ? verr : "Converted .vklm failed validation.");
+    }
+    model_meta_free(vm);
+
+    char stem[256];
+    srv_stem(vklm_path, stem, sizeof stem);
+    double final_gb = floor(((double)convert_file_size(vklm_path) / 1e9) * 100.0 + 0.5) / 100.0;
+    server_json_enter();
+    cJSON *res = cJSON_CreateObject();
+    if (res) {
+        cJSON_AddBoolToObject(res, "ok", 1);
+        cJSON_AddBoolToObject(res, "converted", 1);
+        cJSON_AddStringToObject(res, "path", vklm_path);
+        cJSON_AddStringToObject(res, "model", stem);
+        cJSON_AddNumberToObject(res, "size_gb", final_gb);
+    }
+    char *out = res ? cJSON_PrintUnformatted(res) : NULL;
+    cJSON_Delete(res);
+    server_json_leave();
+    *status = out ? 200 : 500;
+    return out;
+}
+
+static char *srv_import_model(void *user, const char *action, cJSON *body, const ImportSink *sink, int *status) {
+    Srv *S = (Srv *)user;
+    if (!body || !cJSON_IsObject(body))
+        return srv_json_err(status, 400, "Expected a JSON object body.");
+
+    char dest_dir[1024] = "";
+    cJSON *jdest = cJSON_GetObjectItemCaseSensitive(body, "dest_dir");
+    if (jdest && cJSON_IsString(jdest) && jdest->valuestring && jdest->valuestring[0]) {
+        if (strstr(jdest->valuestring, ".."))
+            return srv_json_err(status, 400, "Invalid destination folder path.");
+        snprintf(dest_dir, sizeof dest_dir, "%s", jdest->valuestring);
+    } else {
+        if (sink && sink->enter_compute && sink->enter_compute(sink->u) != 0) {
+            int can = sink->cancelled && sink->cancelled(sink->u);
+            return srv_json_err(status, can ? 499 : 503, can ? "Cancelled." : "Server is busy; retry in a moment.");
+        }
+        srv_default_dest_dir(S, dest_dir, sizeof dest_dir, NULL);
+        if (sink && sink->leave_compute) sink->leave_compute(sink->u);
+    }
+
+    if (!strcmp(action, "convert")) {
+        cJSON *jdir = cJSON_GetObjectItemCaseSensitive(body, "src_dir");
+        if (!jdir || !cJSON_IsString(jdir) || !jdir->valuestring || !jdir->valuestring[0])
+            return srv_json_err(status, 400, "Please provide a local HuggingFace folder or .gguf file path.");
+        const char *src_dir = jdir->valuestring;
+        int is_gg = !convert_dir_exists(src_dir) && file_exists(src_dir) &&
+                    (model_path_has_gguf_magic(src_dir) || srv_ends_with_ci(src_dir, ".gguf"));
+        if (!convert_dir_exists(src_dir) && !is_gg)
+            return srv_json_err(status, 400, "Path not found. Enter a local HuggingFace model folder or .gguf file.");
+
+        int wt = WT_Q4;
+        const char *qlabel = "q4";
+        cJSON *jq = cJSON_GetObjectItemCaseSensitive(body, "quant");
+        if (jq && cJSON_IsString(jq) && jq->valuestring && jq->valuestring[0]) {
+            if (convert_parse_quant(jq->valuestring, &wt, &qlabel) != 0)
+                return srv_json_err(status, 400, "Invalid 'quant': use q4, kf4, q8, or f32.");
+        }
+        const char *opt_name = NULL;
+        cJSON *jname = cJSON_GetObjectItemCaseSensitive(body, "out_name");
+        if (jname && cJSON_IsString(jname) && jname->valuestring && jname->valuestring[0])
+            opt_name = jname->valuestring;
+
+        char out_path[1100];
+        if (convert_make_out_path(src_dir, dest_dir, qlabel, opt_name, out_path, sizeof out_path) != 0)
+            return srv_json_err(status, 400, "Invalid or overly long output filename.");
+
+        const char *out_leaf = strrchr(out_path, '/');
+        const char *out_leaf2 = strrchr(out_path, '\\');
+        if (out_leaf2 && (!out_leaf || out_leaf2 > out_leaf)) out_leaf = out_leaf2;
+        out_leaf = out_leaf ? out_leaf + 1 : out_path;
+
+        if (srv_emit_progress(sink, "convert", out_leaf, 0.0, 0.0, -1.0, -1.0, -1.0, "Preparing conversion...") != 0)
+            return srv_json_err(status, 499, "Cancelled.");
+
+        if (sink && sink->enter_compute && sink->enter_compute(sink->u) != 0) {
+            int can = sink->cancelled && sink->cancelled(sink->u);
+            return srv_json_err(status, can ? 499 : 503, can ? "Cancelled." : "Server is busy; retry in a moment.");
+        }
+        int conv_threads = S->base.threads > 0 ? S->base.threads : 0;
+        SrvConvProgCtx pctx = { sink, out_leaf };
+        ConvertOptions copt = {
+            .src_dir = src_dir,
+            .out_path = out_path,
+            .expert_type = wt,
+            .dense_type = wt,
+            .repack = 1,
+            .threads = conv_threads,
+            .quiet = 0,
+            .progress_cb = sink ? srv_conv_progress_cb : NULL,
+            .progress_user = sink ? &pctx : NULL
+        };
+        char err[512] = "";
+        int rc = is_gg ? vkllm_convert_gguf(&copt, err, sizeof err)
+                       : vkllm_convert_safetensors(&copt, err, sizeof err);
+        if (sink && sink->leave_compute) sink->leave_compute(sink->u);
+        if (rc != 0) {
+            if (sink && sink->cancelled && sink->cancelled(sink->u))
+                return srv_json_err(status, 499, "Cancelled.");
+            return srv_json_err(status, 500, err[0] ? err : "Conversion failed.");
+        }
+
+        char stem[256];
+        srv_stem(out_path, stem, sizeof stem);
+        double gb = floor(((double)convert_file_size(out_path) / 1e9) * 100.0 + 0.5) / 100.0;
+        server_json_enter();
+        cJSON *res = cJSON_CreateObject();
+        if (res) {
+            cJSON_AddBoolToObject(res, "ok", 1);
+            cJSON_AddStringToObject(res, "path", out_path);
+            cJSON_AddStringToObject(res, "model", stem);
+            cJSON_AddNumberToObject(res, "size_gb", gb);
+        }
+        char *out = res ? cJSON_PrintUnformatted(res) : NULL;
+        cJSON_Delete(res);
+        server_json_leave();
+        *status = out ? 200 : 500;
+        return out;
+    }
+
+    if (!strcmp(action, "browse") || !strcmp(action, "pull")) {
+        cJSON *jrepo = cJSON_GetObjectItemCaseSensitive(body, "repo");
+        if (!jrepo || !cJSON_IsString(jrepo) || !jrepo->valuestring || !jrepo->valuestring[0])
+            return srv_json_err(status, 400, "Please enter a HuggingFace repository (e.g. unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF).");
+        char clean_repo[200] = "", explicit_file[256] = "";
+        if (hf_parse_repo_spec(jrepo->valuestring, clean_repo, sizeof clean_repo,
+                               explicit_file, sizeof explicit_file) != 0)
+            return srv_json_err(status, 400, "Invalid HuggingFace repository. Use owner/repo or paste a huggingface.co URL.");
+
+        cJSON *jfile = cJSON_GetObjectItemCaseSensitive(body, "file");
+        if (jfile && cJSON_IsString(jfile) && jfile->valuestring && jfile->valuestring[0]) {
+            if (!hf_is_st_token(jfile->valuestring) && !hf_name_safe(jfile->valuestring, 1))
+                return srv_json_err(status, 400, "Invalid model filename.");
+            snprintf(explicit_file, sizeof explicit_file, "%s", jfile->valuestring);
+        }
+
+        HfVariant *vars = NULL;
+        HfStInfo st_info;
+        memset(&st_info, 0, sizeof st_info);
+        int nv = 0, gated = 0;
+        char ferr[384] = "";
+        if (hf_fetch_variants(clean_repo, &vars, &nv, &st_info, &gated, ferr, sizeof ferr) != 0) {
+            hf_st_info_free(&st_info);
+            return srv_json_err(status, 502, ferr);
+        }
+
+        if (!explicit_file[0] && !strcmp(action, "pull") &&
+            nv > 0 && !strncmp(vars[0].name, "__safetensors__:", 16)) {
+            cJSON *jq = cJSON_GetObjectItemCaseSensitive(body, "quant");
+            if (jq && cJSON_IsString(jq) && jq->valuestring && jq->valuestring[0]) {
+                int tmp_wt = WT_Q4;
+                const char *ql = "q4";
+                if (convert_parse_quant(jq->valuestring, &tmp_wt, &ql) == 0)
+                    snprintf(explicit_file, sizeof explicit_file, "__safetensors__:%s", ql);
+            }
+        }
+
+        if (nv == 0 && !explicit_file[0]) {
+            const char *msg = "No compatible .vklm, .gguf, or .safetensors model files found in this HuggingFace repository.";
+            if (st_info.has_any_st && !st_info.has_cfg)
+                msg = "This HuggingFace repository is missing config.json (it may be a LoRA adapter or raw tensor dump).";
+            else if (st_info.has_any_st && !st_info.has_tok)
+                msg = "This safetensors repository has no tokenizer.json (SentencePiece-only or non-text checkpoint); pick a -GGUF or -VKLM repository.";
+            else if (st_info.has_any_st)
+                msg = "This safetensors repository has no model.safetensors or model.safetensors.index.json.";
+            int err_code = st_info.has_any_st ? 400 : 404;
+            free(vars);
+            hf_st_info_free(&st_info);
+            return srv_json_err(status, err_code, msg);
+        }
+
+        if (!strcmp(action, "browse") || (!explicit_file[0] && nv > 1)) {
+            double fg = srv_disk_free_gb(dest_dir);
+            server_json_enter();
+            cJSON *res = cJSON_CreateObject();
+            if (res) {
+                cJSON_AddBoolToObject(res, "ok", 1);
+                cJSON_AddBoolToObject(res, "needs_selection", 1);
+                cJSON_AddStringToObject(res, "repo", clean_repo);
+                cJSON_AddStringToObject(res, "dest_dir", dest_dir);
+                if (fg >= 0.0) cJSON_AddNumberToObject(res, "dest_free_gb", floor(fg * 10.0 + 0.5) / 10.0);
+                if (nv > 0) cJSON_AddStringToObject(res, "recommended", vars[0].name);
+                cJSON *arr = cJSON_AddArrayToObject(res, "files");
+                for (int i = 0; i < nv && arr; ++i) {
+                    cJSON *it = cJSON_CreateObject();
+                    if (!it) continue;
+                    cJSON_AddStringToObject(it, "name", vars[i].name);
+                    if (vars[i].label[0])
+                        cJSON_AddStringToObject(it, "label", vars[i].label);
+                    else if (vars[i].size_known)
+                        cJSON_AddNumberToObject(it, "size_gb", floor(((double)vars[i].size / 1e9) * 100.0 + 0.5) / 100.0);
+                    cJSON_AddBoolToObject(it, "recommended", vars[i].recommended);
+                    cJSON_AddItemToArray(arr, it);
+                }
+            }
+            char *out = res ? cJSON_PrintUnformatted(res) : NULL;
+            cJSON_Delete(res);
+            server_json_leave();
+            free(vars);
+            hf_st_info_free(&st_info);
+            *status = out ? 200 : 500;
+            return out;
+        }
+
+        if (sink && sink->cancelled && sink->cancelled(sink->u)) {
+            free(vars);
+            hf_st_info_free(&st_info);
+            return srv_json_err(status, 499, "Cancelled.");
+        }
+
+        const char *target_remote = explicit_file[0] ? explicit_file : vars[0].name;
+        if (hf_is_st_token(target_remote)) {
+            char tok_copy[260];
+            snprintf(tok_copy, sizeof tok_copy, "%s", target_remote);
+            free(vars);
+            char *st_out = srv_pull_hf_safetensors(S, clean_repo, tok_copy, dest_dir, &st_info, gated, sink, status);
+            hf_st_info_free(&st_info);
+            return st_out;
+        }
+        hf_st_info_free(&st_info);
+
+        uint64_t expected_bytes = 0;
+        int size_known = 0;
+        for (int i = 0; i < nv; ++i) {
+            if (!strcmp(vars[i].name, target_remote)) {
+                expected_bytes = vars[i].size;
+                size_known = vars[i].size_known;
+                break;
+            }
+        }
+        int target_is_gguf = srv_ends_with_ci(target_remote, ".gguf");
+        int target_is_vklm = srv_ends_with_ci(target_remote, ".vklm") || srv_ends_with_ci(target_remote, ".q4pc");
+        if (!target_is_gguf && !target_is_vklm) {
+            free(vars);
+            return srv_json_err(status, 400, "Selected file must be a .vklm, .q4pc, or .gguf model file.");
+        }
+
+        if (make_dirs(dest_dir) != 0) {
+            free(vars);
+            return srv_json_err(status, 500, "Cannot create destination folder. Check 'Save to folder' path and permissions.");
+        }
+        double free_gb = srv_disk_free_gb(dest_dir);
+        if (free_gb >= 0.0 && size_known) {
+            double file_gb = (double)expected_bytes / 1e9;
+            double need_gb = target_is_gguf ? (file_gb * 2.05 + 1.0) : (file_gb * 1.05 + 0.5);
+            if (free_gb < need_gb) {
+                char derr[384];
+                snprintf(derr, sizeof derr,
+                         "Not enough free disk space in %.160s (%.1f GB free, need ~%.1f GB). Change 'Save to folder' to C:\\Models.",
+                         dest_dir, free_gb, need_gb);
+                free(vars);
+                return srv_json_err(status, 400, derr);
+            }
+        }
+
+        const char *leaf = strrchr(target_remote, '/');
+        leaf = leaf ? leaf + 1 : target_remote;
+        if (!hf_name_safe(leaf, 0)) {
+            free(vars);
+            return srv_json_err(status, 400, "Unsafe remote filename.");
+        }
+
+        char dest_path[1100], part_path[1120], ep[200], url[800], leaf_copy[260];
+        snprintf(leaf_copy, sizeof leaf_copy, "%s", leaf);
+        size_t dl = strlen(dest_dir);
+        while (dl > 1 && (dest_dir[dl - 1] == '/' || dest_dir[dl - 1] == '\\')) --dl;
+        snprintf(dest_path, sizeof dest_path, "%.*s/%s", (int)dl, dest_dir, leaf_copy);
+        snprintf(part_path, sizeof part_path, "%s.part", dest_path);
+        hf_endpoint(ep);
+        snprintf(url, sizeof url, "%s/%s/resolve/main/%s", ep, clean_repo, target_remote);
+
+        fprintf(stderr, "\nimport: downloading %s -> %s\n", url, dest_path);
+        fflush(stderr);
+        int dl_cancelled = 0;
+        double dl_ema = 0.0;
+        int dl_rc = hf_download_with_progress(url, part_path, leaf_copy, expected_bytes, size_known,
+                                              0, expected_bytes, size_known, &dl_ema, sink, &dl_cancelled);
+        if (dl_rc != 0) {
+            srv_remove_file_utf8(part_path);
+            free(vars);
+            if (dl_cancelled) return srv_json_err(status, 499, "Cancelled.");
+            return srv_json_err(status, 502, gated ?
+                "Download failed (this repository may be gated on HuggingFace)." :
+                "Download failed. Check the network connection and server console output.");
+        }
+        uint64_t got_bytes = convert_file_size(part_path);
+        if (got_bytes == 0 || (size_known && expected_bytes > 0 && got_bytes != expected_bytes)) {
+            srv_remove_file_utf8(part_path);
+            free(vars);
+            return srv_json_err(status, 502, "Downloaded file was incomplete or size-mismatched.");
+        }
+        if (srv_rename_utf8(part_path, dest_path) != 0) {
+            srv_remove_file_utf8(part_path);
+            free(vars);
+            return srv_json_err(status, 500, "Failed to finalize downloaded model file.");
+        }
+        free(vars);
+
+        char final_path[1100];
+        snprintf(final_path, sizeof final_path, "%s", dest_path);
+        int converted = 0;
+
+        if (target_is_vklm) {
+            (void)srv_emit_progress(sink, "validate", leaf_copy, 100.0, -1.0, -1.0, -1.0, 0.0, "Validating .vklm...");
+            ModelMeta *mm = NULL; char merr[256] = "";
+            if (model_meta_open(dest_path, &mm, merr, sizeof merr) != MODEL_META_OK) {
+                srv_remove_file_utf8(dest_path);
+                return srv_json_err(status, 400, merr[0] ? merr : "Downloaded .vklm file failed validation.");
+            }
+            model_meta_free(mm);
+        } else if (target_is_gguf) {
+            (void)srv_emit_progress(sink, "validate", leaf_copy, 100.0, -1.0, -1.0, -1.0, 0.0, "Checking downloaded .gguf...");
+            ModelMeta *mm = NULL; char merr[256] = "";
+            if (model_meta_open_local(dest_path, &mm, merr, sizeof merr) == MODEL_META_OK && mm) {
+                model_meta_free(mm);
+            } else {
+                model_meta_free(mm);
+                if (sink && sink->cancelled && sink->cancelled(sink->u)) {
+                    srv_remove_file_utf8(dest_path);
+                    return srv_json_err(status, 499, "Cancelled.");
+                }
+                char gstem[220], vklm_path[1100], vklm_leaf[240];
+                convert_folder_stem(dest_path, gstem, sizeof gstem);
+                snprintf(vklm_leaf, sizeof vklm_leaf, "%s.vklm", gstem);
+                snprintf(vklm_path, sizeof vklm_path, "%.*s/%s", (int)dl, dest_dir, vklm_leaf);
+                fprintf(stderr, "import: auto-converting %s -> %s (native pre-transposed .vklm)...\n",
+                        dest_path, vklm_path);
+                fflush(stderr);
+                if (srv_emit_progress(sink, "convert", vklm_leaf, 0.0, 0.0, -1.0, -1.0, -1.0, "Preparing native .vklm conversion...") != 0) {
+                    srv_remove_file_utf8(dest_path);
+                    return srv_json_err(status, 499, "Cancelled.");
+                }
+                if (sink && sink->enter_compute && sink->enter_compute(sink->u) != 0) {
+                    int can = sink->cancelled && sink->cancelled(sink->u);
+                    srv_remove_file_utf8(dest_path);
+                    return srv_json_err(status, can ? 499 : 503, can ? "Cancelled." : "Server is busy; retry in a moment.");
+                }
+                int conv_threads = S->base.threads > 0 ? S->base.threads : 0;
+                SrvConvProgCtx pctx = { sink, vklm_leaf };
+                ConvertOptions copt = {
+                    .src_dir = dest_path,
+                    .out_path = vklm_path,
+                    .expert_type = WT_Q4,
+                    .dense_type = WT_Q4,
+                    .repack = 1,
+                    .threads = conv_threads,
+                    .quiet = 0,
+                    .progress_cb = sink ? srv_conv_progress_cb : NULL,
+                    .progress_user = sink ? &pctx : NULL
+                };
+                char cerr[512] = "";
+                int conv_rc = vkllm_convert_gguf(&copt, cerr, sizeof cerr);
+                if (sink && sink->leave_compute) sink->leave_compute(sink->u);
+                if (conv_rc != 0) {
+                    srv_remove_file_utf8(dest_path);
+                    if (sink && sink->cancelled && sink->cancelled(sink->u))
+                        return srv_json_err(status, 499, "Cancelled.");
+                    return srv_json_err(status, 500, cerr[0] ? cerr : "Failed to convert downloaded .gguf model to .vklm.");
+                }
+                (void)srv_emit_progress(sink, "validate", vklm_leaf, 100.0, -1.0, -1.0, -1.0, 0.0, "Validating converted .vklm...");
+                ModelMeta *vm = NULL; char verr[256] = "";
+                if (model_meta_open(vklm_path, &vm, verr, sizeof verr) != MODEL_META_OK) {
+                    srv_remove_file_utf8(vklm_path);
+                    srv_remove_file_utf8(dest_path);
+                    return srv_json_err(status, 500, verr[0] ? verr : "Converted .vklm failed validation.");
+                }
+                model_meta_free(vm);
+                srv_remove_file_utf8(dest_path); /* keep only 1 fast native file on disk */
+                snprintf(final_path, sizeof final_path, "%s", vklm_path);
+                converted = 1;
+            }
+        }
+
+        char stem[256];
+        srv_stem(final_path, stem, sizeof stem);
+        double final_gb = floor(((double)convert_file_size(final_path) / 1e9) * 100.0 + 0.5) / 100.0;
+        server_json_enter();
+        cJSON *res = cJSON_CreateObject();
+        if (res) {
+            cJSON_AddBoolToObject(res, "ok", 1);
+            cJSON_AddBoolToObject(res, "converted", converted);
+            cJSON_AddStringToObject(res, "path", final_path);
+            cJSON_AddStringToObject(res, "model", stem);
+            cJSON_AddNumberToObject(res, "size_gb", final_gb);
+        }
+        char *out = res ? cJSON_PrintUnformatted(res) : NULL;
+        cJSON_Delete(res);
+        server_json_leave();
+        *status = out ? 200 : 500;
+        return out;
+    }
+
+    return srv_json_err(status, 400, "Unknown model import action.");
+}
 typedef struct {
     int serve, initialized_workers, logits_test, fast_always, mtp_out, calibration_threads;
     const GpuCatalogDevice *device;
@@ -7035,21 +8724,14 @@ static int gguf_local_target(Settings *s,const char *cfg_file) {
     if (n<0 || (size_t)n>=sizeof path || !model_path_has_gguf_magic(path)) return 0;
     memcpy(s->model,path,(size_t)n+1);return 1;
 }
-static int gguf_gpu_pin(const AutoGpuPins *p) {
-    return (p->layers.pinned && p->layers.value!=0) ||
-        (p->device.pinned && p->device.value!=-1) ||
-        (p->prefill_only.pinned && p->prefill_only.value!=0) ||
-        (p->draft_layers.pinned && p->draft_layers.value!=0);
-}
 static int gguf_setting_conflict(const Settings *s,int lfm2) {
-    return (!lfm2 && s->gpu_head>0 && opt_is_set(find_opt("gpu_head"))) ||
-        (s->gpu_experts!=0 && opt_is_set(find_opt("gpu_experts"))) ||
+    (void)lfm2;
+    return (s->gpu_experts!=0 && opt_is_set(find_opt("gpu_experts"))) ||
         (s->gpu_expert_cache!=0 && opt_is_set(find_opt("gpu_expert_cache"))) ||
         s->draft_model[0] || s->solospec[0] || s->kv_ssd[0] || s->kv_sparse_pages ||
         s->skip_inputs || (s->control_vector[0] && s->control_vector_scale!=0) ||
         s->quest_pages || s->spec_cost || s->copy_index || s->sustained_policy ||
-        s->grammar_head || s->tools[0] || (s->mtp && opt_is_set(find_opt("mtp"))) ||
-        (s->fast_scores && opt_is_set(find_opt("fast_scores")));
+        s->grammar_head || s->tools[0] || (s->mtp && opt_is_set(find_opt("mtp")));
 }
 
 static AutoInputs current_inputs(const Settings *s,const AutoGpuDecision *gate,const AutoRuntimeInput *run) {
@@ -7202,14 +8884,18 @@ static int resolve_auto(Settings *s, const Hardware *hw, const ModelMeta *meta,
             (s->max_tokens<4*COST_RUN+2 && !opt_is_set(find_opt("mtp")))) in.model.mtp=0;
     }
     if (model_meta_gguf_info(meta)) {
+        const VkllmHeader *gh=model_meta_header(meta);
         int lfm2=model_meta_gguf_info(meta)->lfm2;
-        if ((!lfm2 && (gguf_gpu_pin(pins) || run->serve)) || gguf_setting_conflict(s,lfm2) || decision_mode || run->fast_always) {
-            memset(p,0,sizeof *p);p->error="unsupported direct GGUF placement, draft or scoring options";
+        int gg_raw_only=gh && (gh->cfg[C_CHAT] & CHAT_STYLE_MASK)==2;
+        if ((gg_raw_only && run->serve) || (pins->draft_layers.pinned && pins->draft_layers.value!=0) ||
+            gguf_setting_conflict(s,lfm2) || decision_mode || run->fast_always) {
+            memset(p,0,sizeof *p);p->error=gg_raw_only && run->serve ?
+                "base GGUF model has no chat template and cannot be served" :
+                "unsupported direct GGUF draft, adapter, sparse KV or tools options";
             if (!run->silent_plan) fprintf(stderr,"autopilot: %s\n",p->error);
             return -1;
         }
-        in.model.mtp=0;in.model.fast_scores=0;
-        if (!lfm2) { in.model.gpu_device=-1; in.prefix=0; }
+        in.model.mtp=0;
         in.vision=0;in.calibration_threads=0;
     }
     int cap_ctx=decision_mode && max_state>0 && max_state<INT_MAX-3072 ? max_state+3072 : INT_MAX;
@@ -7676,7 +9362,7 @@ static void forecast_entry(ForecastReport *r,cJSON *list,const Settings *s,const
     fr_u(r,obj,"hidden",(uint64_t)fi->hidden,1);
     const ModelGgufInfo *gg=model_meta_gguf_info(m);
     if (gg) {
-        fr_s(r,obj,"format",gg->lfm3?"GGUF v3 direct LFM3":gg->lfm2?"GGUF v3 direct LFM2":gg->qwen3?"GGUF v3 direct CPU Qwen3 raw":"GGUF v3 direct CPU Llama raw");
+        fr_s(r,obj,"format",gg->lfm3?"GGUF v3 direct LFM3":gg->lfm2?"GGUF v3 direct LFM2":gg->qwen3?"GGUF v3 direct Qwen3":"GGUF v3 direct Llama");
         fr_u(r,obj,"context_limit",gg->context,1);
         if (!r->json)
             printf("  GGUF v3 host: mapped %" PRIu64 " B, converted %" PRIu64
@@ -8450,7 +10136,7 @@ static int native_serve(const Settings *s,const TextRuntimeOptions *opts,const c
         .user = S, .model_id = id, .max_slots = 1, .server_queue = s->server_queue,
         .chat = srv_chat, .count_tokens = srv_count, .decide = srv_decide, .decide_live = srv_decide_live,
         .list_library = srv_list_library, .switch_model = srv_switch_model, .manage_config = srv_manage_config,
-        .prefill_chat = srv_prefill_chat, .manage_sessions = srv_manage_sessions
+        .prefill_chat = srv_prefill_chat, .manage_sessions = srv_manage_sessions, .import_model = srv_import_model
     };
     int rc = server_run(host,port,&eng);
     if (S->text_rt) text_runtime_close(S->text_rt);
@@ -8705,6 +10391,7 @@ int main(int argc, char **argv) {
     if (argc==2 && !strcmp(argv[1],TUNE_HELPER_ARG)) return trial_child();
     if (argc>1 && (!strcmp(argv[1],"--doctor") || !strcmp(argv[1],"--recommend"))) return advisor_cli(argc,argv);
     if (argc>1 && !strcmp(argv[1],"--text-cpu")) return text_cli(argc,argv);
+    if (argc>1 && !strcmp(argv[1],"--convert")) return run_convert_cli(argc,argv);
     Settings s; defaults(&s);
     const char *prompt = NULL, *prompt_file = NULL, *cfg_arg = NULL;
     ModelConfig model_cfg_file={0};
@@ -9221,16 +10908,19 @@ int main(int argc, char **argv) {
             fputs("Liquid experimental kernels require CLI mode. Q8 activations require raw generation or score diagnostics.\n",stderr);
             model_meta_free(gguf_plan); return 1;
         }
-        if ((!lfm2 && (serve || gpu_check || prompt_dump || gguf_gpu_pin(&pins) ||
-             (!model_cfg_file.setup && !optimize && !auto_dry && !raw && !tokenize_file && !prompt_ids && !logits_test))) ||
-            gguf_setting_conflict(&s,lfm2) || (pins.draft_layers.pinned && pins.draft_layers.value)) {
-            fputs(lfm2 ? "Liquid GGUF: use text only, full scores, no draft, adapter, sparse KV or tools\n" :
-                  "direct GGUF: use --raw -p TEXT with CPU only and full scores\n",stderr);
+        const VkllmHeader *gg_hdr = model_meta_header(gguf_plan);
+        int gg_raw_only = gg_hdr && (gg_hdr->cfg[C_CHAT] & CHAT_STYLE_MASK) == 2;
+        if (gg_raw_only && !raw && (serve ||
+            (!model_cfg_file.setup && !optimize && !auto_dry && !gpu_check && !tokenize_file && !prompt_ids && !logits_test))) {
+            fputs("direct GGUF: base model has no chat template; use --raw -p TEXT (or use a chat-tuned model)\n", stderr);
             model_meta_free(gguf_plan); return 1;
         }
-        if (!lfm2) { s.gpu_layers=s.gpu_prefill_only=0; s.gpu_device=-1; }
+        if (gguf_setting_conflict(&s,lfm2) || (pins.draft_layers.pinned && pins.draft_layers.value)) {
+            fputs("direct GGUF: use text only, no draft, adapter, sparse KV or tools\n", stderr);
+            model_meta_free(gguf_plan); return 1;
+        }
         s.draft_gpu_layers=0;
-        s.mtp=s.fast_scores=s.vision=s.tool_cache=0;s.copy_ahead=0;
+        s.mtp=s.vision=s.tool_cache=0;s.copy_ahead=0;
         if (!opt_is_set(find_opt("context")) && (unsigned)s.context>model_meta_gguf_info(gguf_plan)->context)
             s.context=(int)model_meta_gguf_info(gguf_plan)->context;
     }
@@ -9241,10 +10931,7 @@ int main(int argc, char **argv) {
     if(calibrate){console_init();ctrlc_set_writing(1);fputs("calibration: Ctrl+C cancels; isolated GPU discovery is deadline-bounded\n",stderr);}
     if (managed) {
         int rc;
-        if (gguf_plan && !lfm2) {
-            rc=auto_forecast_host(&pins,&collection);
-            snprintf(collection.diagnostic,sizeof collection.diagnostic,"validated direct GGUF: CPU only; GPU discovery skipped");
-        } else if (preview_only) {
+        if (preview_only) {
             AutoGpuDecision requested = auto_gpu_resolve(&pins, 0, NULL);
             if (requested.conflict) { fprintf(stderr, "gpu: %s\n", requested.reason); return 1; }
             rc = auto_forecast_host(&pins, &collection);
@@ -9514,7 +11201,7 @@ int main(int argc, char **argv) {
     if (gpu_check) return run_gpu_check(&s, &mo,gguf_plan);
     if (bench_ram) return run_bench_ram(s.model[0] && file_exists(s.model) ? s.model : NULL);
     if (memory_live) pressure_sample();
-    Model *m = gguf_plan ? model_load_gguf_admitted(gguf_plan,&mo,managed && lfm2 ? &admission : NULL,require_target) : managed ? model_load_admitted(s.model, &mo, &admission,
+    Model *m = gguf_plan ? model_load_gguf_admitted(gguf_plan,&mo,managed ? &admission : NULL,require_target) : managed ? model_load_admitted(s.model, &mo, &admission,
                     require_target && (mo.gpu_layers != 0 || mo.gpu_prefill_only),
                     require_draft && mo.draft_gpu_layers != 0 && mo.draft_model && *mo.draft_model && !lm_path[0]) : model_load(s.model, &mo);
     if (tuning.key) {
@@ -9823,6 +11510,7 @@ int main(int argc, char **argv) {
         eng.manage_config = srv_manage_config;
         eng.prefill_chat = srv_prefill_chat;
         eng.manage_sessions = srv_manage_sessions;
+        eng.import_model = srv_import_model;
         int rc = server_run(serve_host, serve_port, &eng);
         /* server_run only returns on startup failure, before worker creation. */
         srv_drop_root(S);

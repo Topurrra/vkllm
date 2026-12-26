@@ -98,6 +98,7 @@ void server_json_leave(void) { pthread_mutex_unlock(&g_json); }
 #endif
 static char g_model_id[1100];
 static int g_jev;
+static int g_import_busy, g_import_cancel;
 static void model_state_get(char *id_out, size_t id_cap, int *jev_out) {
     eng_lock();
     if (id_out && id_cap) snprintf(id_out, id_cap, "%s", g_model_id);
@@ -494,9 +495,13 @@ static const char WEBUI_HTML[] =
 "button{padding:6px 12px;cursor:pointer}button:hover{border-color:#3f3f46}button:disabled,select:disabled{opacity:.45;cursor:default}"
 ".pri{background:var(--ac);color:#000;border-color:var(--ac);font-weight:600}.pri:hover{border-color:#34d399;background:#34d399}"
 ".bar{display:flex;align-items:center;gap:10px;padding:8px 16px;border-bottom:1px solid var(--bd);background:var(--card);font-size:13px}"
-".bar[hidden],#prefs[hidden],#sess[hidden]{display:none}"
+".bar[hidden],#prefs[hidden],#sess[hidden],#addm[hidden]{display:none}"
 "#key{width:220px;font-size:12px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}"
-"#prefs,#sess{border-bottom:1px solid var(--bd);background:var(--bg);padding:16px;overflow-y:auto;max-height:72vh}"
+"#prefs,#sess,#addm{border-bottom:1px solid var(--bd);background:var(--bg);padding:16px;overflow-y:auto;max-height:72vh}"
+".pills{display:flex;gap:6px;flex-wrap:wrap}"
+".pill{font:12px/1.2 ui-monospace,SFMono-Regular,Consolas,monospace;padding:5px 9px;background:#050505;border:1px solid var(--bd);border-radius:6px;color:var(--mu)}"
+".pill:hover{border-color:var(--ac);color:var(--tx)}"
+".asep{border-top:1px solid var(--bd);padding-top:14px}"
 ".srow{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.srow input{flex:1;min-width:180px}"
 ".slist{display:flex;flex-direction:column;gap:8px}.sempty{color:var(--dm);font-size:13px}"
 ".sitem{display:flex;align-items:center;gap:10px;padding:10px 12px;background:#050505;border:1px solid var(--bd);border-radius:6px;flex-wrap:wrap}"
@@ -504,7 +509,15 @@ static const char WEBUI_HTML[] =
 ".smeta small{font:12px/1.3 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--mu)}"
 ".sact{display:flex;gap:6px}"
 ".pcard{max-width:860px;margin:0 auto;background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:18px;display:flex;flex-direction:column;gap:16px}"
-".phd{display:flex;align-items:center;gap:10px}.phd strong{font-size:15px;font-weight:600}.cfgst{font:12px/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--ac)}"
+".phd{display:flex;align-items:center;gap:10px}.phd strong{font-size:15px;font-weight:600}.cfgst{font:12px/1.2 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--ac)}.cfgst.err{color:#f87171}"
+".srow select{flex:1;min-width:220px}.dfree{font:12px/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--mu)}"
+".pbox{background:#050505;border:1px solid var(--bd);border-radius:6px;padding:12px;display:flex;flex-direction:column;gap:8px}.pbox[hidden]{display:none}"
+".pghd{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px}.pghd b{font-weight:600;color:var(--tx);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
+".pgpct{font:600 13px/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--ac);flex-shrink:0}"
+".pgbar{height:8px;background:#141416;border-radius:4px;overflow:hidden;border:1px solid var(--bd)}.pgfill{height:100%;width:0%;background:var(--ac)}"
+".pgft{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}"
+".pgmeta{font:12px/1.3 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--mu)}"
+".danger{border-color:#7f1d1d;color:#f87171}.danger:hover{border-color:#f87171;background:#1a0808}"
 ".grp{display:flex;flex-direction:column;gap:8px}.glbl{font-size:13px;font-weight:600;color:var(--tx)}"
 ".seg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}"
 ".seg2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}"
@@ -540,6 +553,7 @@ static const char WEBUI_HTML[] =
 "<header>"
 "<span class='brand'><span class='dot'>*</span>vkllm</span>"
 "<select id='msel' aria-label='Model'><option value=''>Connecting...</option></select>"
+"<button id='abtn' type='button' aria-expanded='false' aria-controls='addm'>+ Add</button>"
 "<span class='badge' id='mbadge'></span>"
 "<span class='sp'></span>"
 "<div class='hmet'><span>First token <b id='mf'>-- ms</b></span><span>Decode <b id='ms'>-- tok/s</b></span><span>Tokens <b id='mt'>0</b></span></div>"
@@ -593,6 +607,40 @@ static const char WEBUI_HTML[] =
 "<div class='srow'><input id='sname' type='text' placeholder='Optional session name (auto-filled from first message)' aria-label='Session name'>"
 "<button id='ssave' class='pri' type='button'>Save Current Chat</button></div>"
 "<div id='slist' class='slist'><div class='sempty'>No saved sessions yet.</div></div>"
+"</div></section>";
+static const char WEBUI_HTML_B[] =
+"<section id='addm' hidden><div class='pcard'>"
+"<div class='phd'><strong>Add Model</strong><span class='cfgst' id='addSt'></span><span class='sp'></span><button id='aclose' type='button'>Done</button></div>"
+"<div class='pbox' id='impProg' hidden>"
+"<div class='pghd'><b id='pgTitle'>Preparing...</b><span class='pgpct' id='pgPct'>0%</span></div>"
+"<div class='pgbar'><div class='pgfill' id='pgFill'></div></div>"
+"<div class='pgft'><span class='pgmeta' id='pgMeta'>Starting...</span><button id='pgStop' class='danger' type='button'>Cancel</button></div>"
+"</div>"
+"<div class='grp'><div class='glbl'>Save to folder</div>"
+"<div class='srow'><input id='destDir' type='text' placeholder='C:\\Models' aria-label='Save to folder'><span class='dfree' id='destFree'></span></div>"
+"</div>"
+"<div class='grp asep'><div class='glbl'>Download from HuggingFace (.vklm, .gguf, or .safetensors)</div>"
+"<div class='pills' id='ppills'>"
+"<button type='button' class='pill' data-repo='Qwen/Qwen3-8B'>Qwen/Qwen3-8B</button>"
+"<button type='button' class='pill' data-repo='unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF'>unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF</button>"
+"<button type='button' class='pill' data-repo='Topurrra/Qwen3.5-4B-VKLM'>Topurrra/Qwen3.5-4B-VKLM</button>"
+"<button type='button' class='pill' data-repo='Topurrra/Qwen4-35B-A3B-VKLM'>Topurrra/Qwen4-35B-A3B-VKLM</button>"
+"<button type='button' class='pill' data-repo='Topurrra/JEV-9B-VKLM'>Topurrra/JEV-9B-VKLM</button>"
+"</div>"
+"<div class='srow'><input id='prepo' type='text' placeholder='owner/repo (e.g. Qwen/Qwen3-8B or unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF)' aria-label='HuggingFace repository'>"
+"<button id='pgo' class='pri' type='button'>Download</button></div>"
+"<div class='srow' id='pfileRow' hidden><select id='pfile' aria-label='Select model quantization'></select></div>"
+"<div class='prow'><span id='cact'></span></div>"
+"</div>"
+"<div class='grp asep'><div class='glbl'>Convert a local HuggingFace folder or .gguf file (no Python needed)</div>"
+"<div class='srow'><input id='cdir' type='text' placeholder='e.g. C:\\Downloads\\Qwen3-8B-Instruct or model.gguf' aria-label='HuggingFace folder or GGUF file path'></div>"
+"<div class='seg' id='cquant'>"
+"<button type='button' class='opt on' data-q='q4'><b>Fast Q4</b><small>Smallest size and fastest speed</small></button>"
+"<button type='button' class='opt' data-q='kf4'><b>Balanced KF4</b><small>Higher accuracy at 4-bit size</small></button>"
+"<button type='button' class='opt' data-q='q8'><b>Exact Q8</b><small>Near-lossless 8-bit weights</small></button>"
+"</div>"
+"<div class='prow'><button id='cgo' class='pri' type='button'>Convert to .vklm</button></div>"
+"</div>"
 "</div></section>"
 "<main id='log'><div id='empty'>Enter to send &middot; Shift+Enter newline &middot; Esc stop &middot; Ctrl+K new chat</div></main>"
 "<footer><div class='fin'>"
@@ -642,16 +690,17 @@ static const char WEBUI_SCRIPT_A[] =
 "return r.json();"
 "}).then(function(j){if(j)applyCfgUI(j);}).catch(function(){});"
 "}"
+"function setPanelSt(el,t,err){el.textContent=t||'';el.classList.toggle('err',!!err);}"
 "function postSettings(body){"
-"cfgSt.textContent='Applying...';"
+"setPanelSt(cfgSt,'Applying...',false);"
 "return fetch('/v1/settings',{method:'POST',headers:hdrs(true),body:JSON.stringify(body)}).then(function(r){"
 "if(r.status===401){needAuth();throw new Error('Unauthorized');}"
-"if(!r.ok)return r.text().then(function(x){var m='HTTP '+r.status;try{var ej=JSON.parse(x);if(ej.error&&ej.error.message)m=ej.error.message;}catch(e){}throw new Error(m);});"
+"if(!r.ok)return parseErr(r);"
 "return r.json();"
 "}).then(function(j){"
 "applyCfgUI(j);"
-"cfgSt.textContent=$('saveDef').checked?'Saved':'Applied';"
-"}).catch(function(e){cfgSt.textContent=e.message||'Error';});"
+"setPanelSt(cfgSt,$('saveDef').checked?'Saved':'Applied',false);"
+"}).catch(function(e){setPanelSt(cfgSt,e.message||'Error',true);});"
 "}"
 "function fillSingleModel(id){"
 "modelId=id||'unknown';activePath=modelId;msel.innerHTML='';"
@@ -680,6 +729,9 @@ static const char WEBUI_SCRIPT_A[] =
 "var mid=(j.data&&j.data[0]&&j.data[0].id)||j.id||'unknown';"
 "fillSingleModel(mid);"
 "}"
+"if(j.default_dest_dir&&!destDirDirty){destDir.value=j.default_dest_dir;}"
+"else if(j.models_dir&&!destDirDirty&&!destDir.value){destDir.value=j.models_dir;}"
+"if(typeof j.dest_free_gb==='number'&&j.dest_free_gb>=0){destFree.textContent=j.dest_free_gb.toFixed(1)+' GB free';}"
 "setSt('Idle');"
 "}).catch(function(){setSt('Cannot reach server');});"
 "}"
@@ -836,14 +888,16 @@ static const char WEBUI_SCRIPT_B[] =
 "function togglePrefs(open){"
 "var show=(typeof open==='boolean')?open:prefs.hidden;"
 "if(show&&!sess.hidden)toggleSess(false);"
+"if(show&&!addm.hidden)toggleAdd(false);"
 "prefs.hidden=!show;tbtn.setAttribute('aria-expanded',show?'true':'false');"
 "if(show)cfgSt.textContent='';"
 "}"
 "function toggleSess(open){"
 "var show=(typeof open==='boolean')?open:sess.hidden;"
 "if(show&&!prefs.hidden)togglePrefs(false);"
+"if(show&&!addm.hidden)toggleAdd(false);"
 "sess.hidden=!show;sbtn.setAttribute('aria-expanded',show?'true':'false');"
-"if(show){sessSt.textContent='';loadSessions();}"
+"if(show){setPanelSt(sessSt,'',false);loadSessions();}"
 "}"
 "function parseErr(r){return r.text().then(function(x){var m='HTTP '+r.status;try{var ej=JSON.parse(x);if(ej.error&&ej.error.message)m=ej.error.message;else if(typeof ej.error==='string')m=ej.error;}catch(e){}throw new Error(m);});}"
 "function loadSessions(){"
@@ -871,18 +925,18 @@ static const char WEBUI_SCRIPT_B[] =
 "if(ctrl||busyLoad)return;"
 "var ttl=sname.value.trim();"
 "if(!ttl){for(var i=0;i<msgs.length;i++)if(msgs[i].role==='user'&&msgs[i].content){ttl=msgs[i].content.trim().slice(0,48);break;}}"
-"sessSt.textContent='Saving...';"
+"setPanelSt(sessSt,'Saving...',false);"
 "fetch('/v1/sessions/save',{method:'POST',headers:hdrs(true),body:JSON.stringify({title:ttl||'Untitled session',messages:msgs})}).then(function(r){"
 "if(r.status===401){needAuth();throw new Error('Unauthorized');}"
 "if(!r.ok)return parseErr(r);"
 "return r.json();"
 "}).then(function(j){"
-"sname.value='';sessSt.textContent='Saved ('+(j.tokens||0)+' tokens)';setSt('Saved session ('+(j.tokens||0)+' tokens)');loadSessions();"
-"}).catch(function(e){sessSt.textContent=e.message||'Save failed';});"
+"sname.value='';setPanelSt(sessSt,'Saved ('+(j.tokens||0)+' tokens)',false);setSt('Saved session ('+(j.tokens||0)+' tokens)');loadSessions();"
+"}).catch(function(e){setPanelSt(sessSt,e.message||'Save failed',true);});"
 "}"
 "function loadSession(id){"
 "if(ctrl||busyLoad||!id)return;"
-"cancelPrefill();pfLast='';sessSt.textContent='Loading...';"
+"cancelPrefill();pfLast='';setPanelSt(sessSt,'Loading...',false);"
 "fetch('/v1/sessions/load',{method:'POST',headers:hdrs(true),body:JSON.stringify({id:id})}).then(function(r){"
 "if(r.status===401){needAuth();throw new Error('Unauthorized');}"
 "if(!r.ok)return parseErr(r);"
@@ -891,16 +945,16 @@ static const char WEBUI_SCRIPT_B[] =
 "renderLoaded(j.messages||[]);toggleSess(false);"
 "var msTxt=(typeof j.resume_ms==='number')?j.resume_ms.toFixed(1):'0';"
 "setSt('Resumed '+(j.tokens||0)+' tokens in '+msTxt+' ms');"
-"}).catch(function(e){sessSt.textContent=e.message||'Resume failed';});"
+"}).catch(function(e){setPanelSt(sessSt,e.message||'Resume failed',true);});"
 "}"
 "function deleteSession(id){"
 "if(!id)return;"
-"sessSt.textContent='Deleting...';"
+"setPanelSt(sessSt,'Deleting...',false);"
 "fetch('/v1/sessions/delete',{method:'POST',headers:hdrs(true),body:JSON.stringify({id:id})}).then(function(r){"
 "if(r.status===401){needAuth();throw new Error('Unauthorized');}"
 "if(!r.ok)return parseErr(r);"
 "return r.json();"
-"}).then(function(){sessSt.textContent='Deleted';loadSessions();}).catch(function(e){sessSt.textContent=e.message||'Delete failed';});"
+"}).then(function(){setPanelSt(sessSt,'Deleted',false);loadSessions();}).catch(function(e){setPanelSt(sessSt,e.message||'Delete failed',true);});"
 "}"
 "prefs.addEventListener('click',function(e){"
 "var b=e.target.closest('.opt');if(!b)return;"
@@ -962,9 +1016,181 @@ static const char WEBUI_SCRIPT_B[] =
 "inp.addEventListener('blur',function(){if(pfTimer){clearTimeout(pfTimer);pfTimer=null;}});"
 "inp.addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send();}});"
 "document.addEventListener('keydown',function(e){"
-"if(e.key==='Escape'){if(ctrl)ctrl.abort();else if(!sess.hidden)toggleSess(false);else if(!prefs.hidden)togglePrefs(false);}"
+"if(e.key==='Escape'){if(ctrl)ctrl.abort();else if(!addm.hidden)toggleAdd(false);else if(!sess.hidden)toggleSess(false);else if(!prefs.hidden)togglePrefs(false);}"
 "if((e.ctrlKey||e.metaKey)&&(e.key==='k'||e.key==='K')){e.preventDefault();clearChat();}"
+"});";
+static const char WEBUI_SCRIPT_C[] =
+"var addm=$('addm'),abtn=$('abtn'),addSt=$('addSt'),cdir=$('cdir'),cquant=$('cquant'),cgo=$('cgo'),cact=$('cact'),prepo=$('prepo'),pgo=$('pgo');"
+"var destDir=$('destDir'),destFree=$('destFree'),pfileRow=$('pfileRow'),pfile=$('pfile');"
+"var impProg=$('impProg'),pgTitle=$('pgTitle'),pgPct=$('pgPct'),pgFill=$('pgFill'),pgMeta=$('pgMeta'),pgStop=$('pgStop');"
+"var curQuant='q4',busyImp=false,destDirDirty=false,browsedRepo='',impCtrl=null;"
+"function resetVariants(){browsedRepo='';pfileRow.hidden=true;pfile.innerHTML='';pgo.textContent='Download';}"
+"function pad2(n){return n<10?'0'+n:String(n);}"
+"function fmtEta(s,short){"
+"if(typeof s!=='number'||!isFinite(s)||s<0)return '';"
+"var n=Math.ceil(s);"
+"if(n<60)return short?(n+'s'):(n+'s left');"
+"if(n<3600){var m=Math.floor(n/60),r=n%60;return short?(m+'m'):(m+'m '+pad2(r)+'s left');}"
+"var h=Math.floor(n/3600),m2=Math.floor((n%3600)/60);"
+"return short?(h+'h'+pad2(m2)+'m'):(h+'h '+pad2(m2)+'m left');"
+"}"
+"function showProg(title,pct,meta,btnTxt){"
+"impProg.hidden=false;"
+"if(title)pgTitle.textContent=title;"
+"if(typeof pct==='number'&&isFinite(pct)&&pct>=0){"
+"var p=Math.max(0,Math.min(100,pct));"
+"pgPct.textContent=p.toFixed(1)+'%';pgFill.style.width=p.toFixed(1)+'%';"
+"}else{pgPct.textContent='...';pgFill.style.width='0%';}"
+"if(meta!==undefined)pgMeta.textContent=meta;"
+"if(btnTxt)abtn.textContent=btnTxt;"
+"}"
+"function hideProg(){impProg.hidden=true;abtn.textContent='+ Add';}"
+"function applyProgEvent(ev){"
+"var stg=ev.stage||'';var p=(typeof ev.pct==='number'&&isFinite(ev.pct))?ev.pct:-1;"
+"var eta=fmtEta(ev.eta_s,false),etaS=fmtEta(ev.eta_s,true);"
+"if(stg==='download'){"
+"var ttl='Downloading '+(ev.file||'model');"
+"var parts=[];"
+"if(typeof ev.done_gb==='number'){"
+"if(typeof ev.total_gb==='number'&&ev.total_gb>0)parts.push(ev.done_gb.toFixed(2)+' / '+ev.total_gb.toFixed(2)+' GB');"
+"else parts.push(ev.done_gb.toFixed(2)+' GB');"
+"}"
+"if(typeof ev.mbps==='number'&&ev.mbps>0.01)parts.push(ev.mbps.toFixed(2)+' MB/s');"
+"if(eta)parts.push(eta);"
+"var bt=(p>=0?Math.round(p)+'%':'...')+(etaS?' \\u00b7 '+etaS:'');"
+"showProg(ttl,p,parts.join(' \\u00b7 ')||'Downloading...', '\\u2b07 '+bt);"
+"}else if(stg==='convert'){"
+"var ttl2='Converting to native .vklm'+(ev.file?' ('+ev.file+')':'');"
+"var p2=[];"
+"if(ev.detail)p2.push(ev.detail);"
+"if(typeof ev.done_gb==='number'&&ev.done_gb>0)p2.push(ev.done_gb.toFixed(2)+' GB written');"
+"if(eta)p2.push(eta);"
+"var bt2=(p>=0?Math.round(p)+'%':'...')+(etaS?' \\u00b7 '+etaS:'');"
+"showProg(ttl2,p,p2.join(' \\u00b7 ')||'Quantizing weights...', '\\u2699 '+bt2);"
+"}else{"
+"showProg(ev.detail||'Working...',p,ev.file||'', '\\u2699 ...');"
+"}"
+"}"
+"function toggleAdd(open){"
+"var show=(typeof open==='boolean')?open:addm.hidden;"
+"if(show&&!prefs.hidden)togglePrefs(false);"
+"if(show&&!sess.hidden)toggleSess(false);"
+"addm.hidden=!show;abtn.setAttribute('aria-expanded',show?'true':'false');"
+"if(show&&!busyImp){setPanelSt(addSt,'',false);cact.innerHTML='';}"
+"}"
+"function showSwitchBtn(path,label){"
+"cact.innerHTML='';if(!path)return;"
+"var b=document.createElement('button');b.type='button';b.className='pri';b.textContent='Switch to '+(label||'model');"
+"b.addEventListener('click',function(){toggleAdd(false);switchModel(path);});"
+"cact.appendChild(b);"
+"}"
+"function runImportStream(url,payload){"
+"impCtrl=new AbortController();"
+"return fetch(url,{method:'POST',headers:hdrs(true),body:JSON.stringify(payload),signal:impCtrl.signal}).then(function(r){"
+"if(r.status===401){needAuth();throw new Error('Unauthorized');}"
+"var ct=(r.headers.get('content-type')||'').toLowerCase();"
+"if(ct.indexOf('text/event-stream')<0){if(!r.ok)return parseErr(r);return r.json();}"
+"var rd=r.body.getReader(),dec=new TextDecoder(),buf='',finalObj=null;"
+"function pump(){"
+"return rd.read().then(function(res){"
+"if(res.value)buf+=dec.decode(res.value,{stream:!res.done});"
+"var lines=buf.split('\\n');buf=res.done?'':lines.pop();"
+"for(var i=0;i<lines.length;i++){"
+"var ln=lines[i].trim();"
+"if(!ln||ln.indexOf('data:')!==0)continue;"
+"var raw=ln.slice(5).trim();"
+"if(raw==='[DONE]')continue;"
+"var ev=null;try{ev=JSON.parse(raw);}catch(e){continue;}"
+"if(ev&&ev.type==='progress')applyProgEvent(ev);"
+"else if(ev)finalObj=ev;"
+"}"
+"if(res.done){"
+"if(!finalObj)throw new Error('Connection closed before completion');"
+"if(finalObj.error)throw new Error(typeof finalObj.error==='string'?finalObj.error:(finalObj.error.message||'Import failed'));"
+"return finalObj;"
+"}"
+"return pump();"
 "});"
+"}"
+"return pump();"
+"});"
+"}"
+"function cancelImport(){"
+"if(!busyImp)return;"
+"pgStop.disabled=true;pgMeta.textContent='Cancelling...';"
+"fetch('/v1/models/cancel',{method:'POST',headers:hdrs(true)}).catch(function(){});"
+"if(impCtrl){try{impCtrl.abort();}catch(e){}}"
+"}"
+"function doConvert(){"
+"if(busyImp||busyLoad)return;"
+"var dir=cdir.value.trim();if(!dir){setPanelSt(addSt,'Enter a local HuggingFace folder or .gguf file path',true);cdir.focus();return;}"
+"busyImp=true;cgo.disabled=true;pgo.disabled=true;pgStop.disabled=false;cact.innerHTML='';"
+"setPanelSt(addSt,'Converting...',false);showProg('Converting to native .vklm',0,'Preparing...','\\u2699 0%');"
+"runImportStream('/v1/models/convert',{src_dir:dir,quant:curQuant,dest_dir:destDir.value.trim(),stream:true}).then(function(j){"
+"var lbl=(j&&(j.model||j.path))||'model';"
+"var sz=(j&&typeof j.size_gb==='number'&&j.size_gb>0)?' ('+j.size_gb.toFixed(2)+' GB)':'';"
+"setPanelSt(addSt,'Converted '+lbl+sz,false);setSt('Converted '+lbl);loadLibrary();"
+"if(j&&j.path)showSwitchBtn(j.path,lbl);"
+"}).catch(function(e){"
+"var msg=(e&&e.name==='AbortError')?'Cancelled.':(e.message||'Conversion failed');"
+"setPanelSt(addSt,msg,true);"
+"}).finally(function(){busyImp=false;impCtrl=null;cgo.disabled=false;pgo.disabled=false;pgStop.disabled=false;hideProg();});"
+"}"
+"function doPull(){"
+"if(busyImp||busyLoad)return;"
+"var repo=prepo.value.trim();if(!repo){setPanelSt(addSt,'Enter a HuggingFace repository',true);prepo.focus();return;}"
+"var selFile=(!pfileRow.hidden&&browsedRepo===repo&&pfile.value)?pfile.value:'';"
+"busyImp=true;cgo.disabled=true;pgo.disabled=true;pgStop.disabled=false;cact.innerHTML='';"
+"var isSt=selFile.indexOf('__safetensors__:')===0;"
+"setPanelSt(addSt,selFile?'Starting download...':'Checking HuggingFace repo...',false);"
+"if(selFile)showProg('Downloading '+(isSt?repo:selFile),0,'Connecting to HuggingFace...','\\u2b07 0%');"
+"runImportStream('/v1/models/pull',{repo:repo,file:selFile,dest_dir:destDir.value.trim(),stream:true}).then(function(j){"
+"if(j&&j.needs_selection&&Array.isArray(j.files)){"
+"pfile.innerHTML='';"
+"for(var i=0;i<j.files.length;i++){"
+"var f=j.files[i],o=document.createElement('option');"
+"o.value=f.name;"
+"o.textContent=(f.label||(f.name+(typeof f.size_gb==='number'&&f.size_gb>0?' ('+f.size_gb.toFixed(2)+' GB)':'')))+(f.recommended?' \\u2605 Recommended':'');"
+"if(f.recommended||(j.recommended&&f.name===j.recommended))o.selected=true;"
+"pfile.appendChild(o);"
+"}"
+"var stPick=j.files.length>0&&String(j.files[0].name||'').indexOf('__safetensors__:')===0;"
+"browsedRepo=repo;pfileRow.hidden=false;pgo.textContent=stPick?'Download & Convert':'Download Selected';"
+"if(j.dest_dir&&!destDirDirty)destDir.value=j.dest_dir;"
+"if(typeof j.dest_free_gb==='number'&&j.dest_free_gb>=0)destFree.textContent=j.dest_free_gb.toFixed(1)+' GB free';"
+"setPanelSt(addSt,stPick?'Safetensors repo \\u2014 pick target .vklm precision and click Download & Convert':('Found '+j.files.length+' variants \\u2014 pick one and click Download Selected'),false);"
+"return;"
+"}"
+"resetVariants();"
+"var lbl=(j&&(j.model||j.path))||repo;"
+"var sz=(j&&typeof j.size_gb==='number'&&j.size_gb>0)?' ('+j.size_gb.toFixed(2)+' GB)':'';"
+"var note=(j&&j.converted)?' (converted to native .vklm)':'';"
+"setPanelSt(addSt,'Ready: '+lbl+sz+note,false);setSt('Downloaded '+lbl);loadLibrary();"
+"if(j&&j.path)showSwitchBtn(j.path,lbl);"
+"}).catch(function(e){"
+"var msg=(e&&e.name==='AbortError')?'Cancelled.':(e.message||'Download failed');"
+"setPanelSt(addSt,msg,true);"
+"}).finally(function(){busyImp=false;impCtrl=null;cgo.disabled=false;pgo.disabled=false;pgStop.disabled=false;hideProg();});"
+"}"
+"abtn.addEventListener('click',function(){toggleAdd();});"
+"$('aclose').addEventListener('click',function(){toggleAdd(false);});"
+"pgStop.addEventListener('click',cancelImport);"
+"destDir.addEventListener('input',function(){destDirDirty=true;destFree.textContent='';});"
+"prepo.addEventListener('input',function(){if(prepo.value.trim()!==browsedRepo)resetVariants();});"
+"cquant.addEventListener('click',function(e){"
+"var b=e.target.closest('.opt');if(!b)return;"
+"curQuant=b.getAttribute('data-q')||'q4';"
+"var bs=cquant.querySelectorAll('.opt');"
+"for(var i=0;i<bs.length;i++)bs[i].classList.toggle('on',bs[i]===b);"
+"});"
+"$('ppills').addEventListener('click',function(e){"
+"var b=e.target.closest('.pill');if(!b)return;"
+"prepo.value=b.getAttribute('data-repo')||'';resetVariants();prepo.focus();"
+"});"
+"cgo.addEventListener('click',doConvert);"
+"pgo.addEventListener('click',doPull);"
+"cdir.addEventListener('keydown',function(e){if(e.key==='Enter')doConvert();});"
+"prepo.addEventListener('keydown',function(e){if(e.key==='Enter')doPull();});"
 "loadAll();"
 "})();</script></body></html>";
 static int respond_webui(sock_t s) {
@@ -977,15 +1203,18 @@ static int respond_webui(sock_t s) {
         "Content-Length: %zu\r\n"
         "Connection: close\r\n\r\n";
     char hdr[512];
-    size_t blen1 = sizeof(WEBUI_HTML) - 1, blen2 = sizeof(WEBUI_SCRIPT_A) - 1, blen3 = sizeof(WEBUI_SCRIPT_B) - 1;
-    size_t blen = blen1 + blen2 + blen3;
+    size_t blen1 = sizeof(WEBUI_HTML) - 1, blen1b = sizeof(WEBUI_HTML_B) - 1;
+    size_t blen2 = sizeof(WEBUI_SCRIPT_A) - 1, blen3 = sizeof(WEBUI_SCRIPT_B) - 1, blen4 = sizeof(WEBUI_SCRIPT_C) - 1;
+    size_t blen = blen1 + blen1b + blen2 + blen3 + blen4;
     int k = snprintf(hdr, sizeof hdr, h, blen);
     if (k < 0 || (size_t)k >= sizeof hdr) return -1;
     Buf all = {0};
     buf_add(&all, hdr, (size_t)k);
     buf_add(&all, WEBUI_HTML, blen1);
+    buf_add(&all, WEBUI_HTML_B, blen1b);
     buf_add(&all, WEBUI_SCRIPT_A, blen2);
     buf_add(&all, WEBUI_SCRIPT_B, blen3);
+    buf_add(&all, WEBUI_SCRIPT_C, blen4);
     int rc = all.failed ? -1 : send_all(s, all.s, all.n);
     free(all.s);
     return rc;
@@ -1809,6 +2038,57 @@ cleanup:
     free_rq(&req); cJSON_Delete(j);
 }
 
+typedef struct {
+    Out out;
+    int stream;
+    int holding_engine;
+    int is_active_job;
+} ImportStreamCtx;
+
+static int imp_cancelled(void *u) {
+    ImportStreamCtx *c = (ImportStreamCtx *)u;
+    if (!c) return 0;
+    if (c->out.dead) return 1;
+    if (c->is_active_job) {
+        eng_lock();
+        int can = g_import_cancel;
+        eng_unlock();
+        if (can) return 1;
+    }
+    return !cb_alive(&c->out);
+}
+static int imp_event(void *u, const char *json_text) {
+    ImportStreamCtx *c = (ImportStreamCtx *)u;
+    if (!c) return 0;
+    if (imp_cancelled(u)) return -1;
+    if (!c->stream || !json_text || !*json_text) return 0;
+    stream_headers(&c->out);
+    Buf b = {0};
+    buf_str(&b, "data: ");
+    buf_str(&b, json_text);
+    buf_str(&b, "\n\n");
+    if (b.failed) c->out.dead = 1;
+    else write_raw(&c->out, b.s, b.n);
+    free(b.s);
+    return (c->out.dead || imp_cancelled(u)) ? -1 : 0;
+}
+static int imp_enter_compute(void *u) {
+    ImportStreamCtx *c = (ImportStreamCtx *)u;
+    if (!c) return 0;
+    if (c->holding_engine) return 0;
+    if (imp_cancelled(u)) return -1;
+    double q = 0;
+    if (engine_enter(c->out.s, &q) != ADMIT_OK) return -1;
+    c->holding_engine = 1;
+    return 0;
+}
+static void imp_leave_compute(void *u) {
+    ImportStreamCtx *c = (ImportStreamCtx *)u;
+    if (!c || !c->holding_engine) return;
+    engine_leave();
+    c->holding_engine = 0;
+}
+
 static void handle(sock_t s, const ServerEngine *eng, Req *rq, long n) {
     double t0 = now_sec();
     const char *p = rq->path;
@@ -1863,6 +2143,68 @@ static void handle(sock_t s, const ServerEngine *eng, Req *rq, long n) {
             else { status = status >= 400 ? status : 500; respond_error(s, status, 0, "failed to switch model"); }
             free(out);
         }
+        cJSON_Delete(j);
+        log_request(n, rq, status, NULL, now_sec() - t0);
+    } else if (!strcmp(p, "/v1/models/cancel") && is_post) {
+        eng_lock();
+        int was_busy = g_import_busy;
+        if (was_busy) g_import_cancel = 1;
+        eng_unlock();
+        cJSON *res = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res, "ok", 1);
+        cJSON_AddBoolToObject(res, "cancelling", was_busy);
+        respond_json(s, 200, res);
+        log_request(n, rq, 200, NULL, now_sec() - t0);
+    } else if ((!strcmp(p, "/v1/models/convert") || !strcmp(p, "/v1/models/pull") || !strcmp(p, "/v1/models/browse")) && is_post) {
+        if (!eng->import_model) { respond_error(s, 501, 0, "model import is not enabled on this server"); log_request(n, rq, 501, NULL, now_sec() - t0); return; }
+        const char *action = !strcmp(p, "/v1/models/convert") ? "convert"
+                           : !strcmp(p, "/v1/models/browse") ? "browse" : "pull";
+        cJSON *j = parse_request_json(rq);
+        if (!j) { respond_error(s, 400, 0, "the request body is not valid JSON"); log_request(n, rq, 400, NULL, now_sec() - t0); return; }
+        int is_job = strcmp(action, "browse") != 0;
+        int want_stream = is_job && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j, "stream"));
+        int status = 200;
+        if (is_job) {
+            eng_lock();
+            int busy = g_import_busy;
+            if (!busy) { g_import_busy = 1; g_import_cancel = 0; }
+            eng_unlock();
+            if (busy) {
+                respond_error(s, 409, 0, "Another model download or conversion is already in progress.");
+                cJSON_Delete(j);
+                log_request(n, rq, 409, NULL, now_sec() - t0);
+                return;
+            }
+        }
+        ImportStreamCtx ictx;
+        memset(&ictx, 0, sizeof ictx);
+        ictx.out.s = s;
+        ictx.out.stream = want_stream;
+        ictx.stream = want_stream;
+        ictx.is_active_job = is_job;
+        ImportSink sink = { &ictx, imp_event, imp_cancelled, imp_enter_compute, imp_leave_compute };
+        char *out = eng->import_model(eng->user, action, j, &sink, &status);
+        imp_leave_compute(&ictx);
+        if (is_job) {
+            eng_lock();
+            g_import_busy = 0;
+            g_import_cancel = 0;
+            eng_unlock();
+        }
+        if (want_stream) {
+            if (!ictx.out.dead) {
+                stream_headers(&ictx.out);
+                const char *payload = out ? out : "{\"error\":\"failed to import model\"}";
+                Buf b = {0};
+                buf_str(&b, "data: "); buf_str(&b, payload); buf_str(&b, "\n\ndata: [DONE]\n\n");
+                if (!b.failed) write_raw(&ictx.out, b.s, b.n);
+                free(b.s);
+            }
+        } else {
+            if (out) respond(s, status, "application/json", out, strlen(out));
+            else { status = status >= 400 ? status : 500; respond_error(s, status, 0, "failed to import model"); }
+        }
+        free(out);
         cJSON_Delete(j);
         log_request(n, rq, status, NULL, now_sec() - t0);
     } else if (!strcmp(p, "/v1/settings") && (is_get || is_post)) {
@@ -2023,7 +2365,7 @@ static void handle(sock_t s, const ServerEngine *eng, Req *rq, long n) {
         cJSON_Delete(j);
         log_request(n, rq, status, NULL, now_sec() - t0);
     } else {
-        respond_error(s, strcmp(rq->method, "GET") && !is_post ? 405 : 404, 0, "not found: GET /health, GET /v1/models, GET /v1/library, POST /v1/models/load, GET/POST /v1/settings, GET /v1/sessions, POST /v1/sessions/save|load|delete, POST /v1/chat/prefill, POST /v1/chat/completions, POST /v1/messages, POST /v1/decide");
+        respond_error(s, strcmp(rq->method, "GET") && !is_post ? 405 : 404, 0, "not found: GET /health, GET /v1/models, GET /v1/library, POST /v1/models/load|convert|pull, GET/POST /v1/settings, GET /v1/sessions, POST /v1/sessions/save|load|delete, POST /v1/chat/prefill, POST /v1/chat/completions, POST /v1/messages, POST /v1/decide");
         log_request(n, rq, 404, NULL, now_sec() - t0);
     }
 }

@@ -29,7 +29,8 @@ Start with the [support matrix and file routes](../SUPPORTED_MODELS.md#model-fil
 | Serve animation directly | `--animate --serve -m MODEL.vklm --persistent --port 8091` | [Native API, cancellation and comparisons](NATIVE_SERVICES.md) |
 | Recognize speech | `--transcribe -m ASR.vklm --language ka --audio speech.wav` or replace the audio option with `--serve` | [FastConformer](ASR.md), [GigaAM](GIGAAM.md) or [optional Sherpa](SHERPA.md) |
 | Synthesize speech | `--synthesize -m omni-ka.vklm --text "გამარჯობა!" --output new.wav` or replace the text and output options with `--serve` | [OmniVoice](OMNIVOICE.md) and [native HTTP](NATIVE_SERVICES.md#native-gigaam-and-omnivoice) |
-| Raw CPU text from a compatible local GGUF | `-m MODEL.gguf --raw -p "Hello"` | [Direct GGUF limits](PHASE_B.md#w23--gguf) |
+| Direct `.gguf` chat, Vulkan GPU, `--auto`, and `--serve` | `-m MODEL.gguf` (use `--raw` for base models without a chat template) | [Direct GGUF limits](PHASE_B.md#w23--gguf) |
+| Convert a local Hugging Face folder or `.gguf` file to `.vklm` (no Python needed) | `--convert PATH [OUT.vklm] [--quant q4\|kf4\|q8\|f32] [--no-repack]` | [Supported Models](../SUPPORTED_MODELS.md) |
 
 The experimental v5 video route combines Wav2Vec2, an audio-conditioned denoiser and an LTX video decoder. A [short UHD 620 render](FLASHHEAD.md#owner-baseline-on-intel-uhd-620) completed on the previous path. Compare the current reference with [optional acceleration](FLASHHEAD.md#progress-and-optional-acceleration) and [persistent operation](FLASHHEAD.md#keeping-a-model-and-portrait-loaded) before using them in an application. See the [architecture audit](UNIVERSAL_ARCHITECTURE.md) for the shared operations and family-specific requirements.
 
@@ -2211,6 +2212,9 @@ Debugging aids: `VKLLM_INK_HIDDEN=file` appends the final hidden rows of a `--lo
 | `GET /v1/models` | OpenAI model list with the currently loaded model's name |
 | `GET /v1/library` | Discovered local models (`models: [{id, name, path, size_gb, active}]`) for the Web Studio switcher |
 | `POST /v1/models/load` | Live model switch (`{"model":"path","save":true\|false}`): reloads the server onto another `.vklm` or `.gguf` model without restarting, optionally saving to `vkllm.ini` |
+| `POST /v1/models/convert` | 100% Python-free C11 conversion (`{"src_dir":"...","quant":"q4\|kf4\|q8\|f32","out_name":"...","stream":true}`) of a local Hugging Face safetensors folder or `.gguf` file into `models_dir`, with optional live SSE progress (`stream: true`), exposed in Web Studio's **+ Add** drawer |
+| `POST /v1/models/browse`, `POST /v1/models/pull` | Browse and download `.vklm`, `.gguf`, or raw Hugging Face `.safetensors` repos (`{"repo":"Qwen/Qwen3-8B","file":"__safetensors__:q4","stream":true}`) into `models_dir` (auto-converting `.gguf`/`.safetensors` to native pre-transposed `.vklm` and cleaning up staging files) without blocking active chat during network downloads |
+| `POST /v1/models/cancel` | Cancel an in-progress `/v1/models/pull` or `/v1/models/convert` job immediately and remove `.part` / temporary staging files |
 | `GET /v1/settings`, `POST /v1/settings` | Read or live-update comfort presets (`style`, `thinking`, `length`, `pc_mode`, `system`, `apply_hardware`, `save`) and advanced sampling numbers (`temperature`, `top_p`, `top_k`, `repeat_penalty`, `max_tokens`) |
 | `GET /v1/sessions`, `POST /v1/sessions/save\|load\|delete` | List, save, cold-resume (restoring KV/DeltaNet/indexer state + chat history in milliseconds), or delete persistent sessions stored strictly on `C:` (`%LOCALAPPDATA%\vkllm\sessions` or `VKLLM_SESSIONS_DIR`) |
 | `POST /v1/chat/prefill` | Non-blocking typing-time speculative prompt prefill (skips immediately when the engine is busy/queued; aborts immediately on client disconnect; `VKLLM_SPEC_PREFILL=0` to disable) |

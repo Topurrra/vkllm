@@ -14,6 +14,7 @@ Use the [Phase 1.7 validation matrix](docs/PHASE_1_VALIDATION.md) for backend sc
 | :--- | :--- | :---: | :---: | :---: | :--- | :--- | :--- |
 | **Qwen4-35B-A3B** *(MoE + DeltaNet + Engram)* | Base, Heretic, Swift | Yes | Yes *(40 dense + hot-expert cache)* | Yes *(16+ tok)* | MTP + DFlash2 | SSD Engram, Vision, Control Vectors, Q4 / KF4 / Q3 / IQ2mix | [Topurrra/Qwen4-35B-A3B-VKLM](https://huggingface.co/Topurrra/Qwen4-35B-A3B-VKLM) |
 | **Qwen3.5 / Qwen3.6** *(Dense & MoE)* | `0.8B`, `2B`, `4B`, `9B`, `27B`, `35B-A3B` (Base / Heretic) | Yes | Yes | Yes *(16+ tok)* | MTP + DFlash | Vision, MCP Tools, Control Vectors, KF4 (`--dense kf4`, CPU decode) | [Topurrra/Qwen3.5-4B-VKLM](https://huggingface.co/Topurrra/Qwen3.5-4B-VKLM) |
+| **Qwen3-MoE / Mixtral** *(`Qwen3MoeForCausalLM` / `qwen3moe`, no shared expert)* | `Qwen3-Coder-30B-A3B-Instruct` *(owner-verified RTX 4060)*, `Qwen3-30B-A3B`, Mixtral *(Implemented / unverified)* | Implemented | Implemented *(dense layers + hot-expert cache)* | Implemented *(16+ tok)* | None | Native C11 `--convert` from `.gguf` (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `Q4_0`, `IQ4_NL`, `IQ4_XS`, `Q3_K`, `Q2_K`, `BF16`/`F16`/`F32`) or `safetensors` into pre-transposed `WT_RP_*` `.vklm`; ChatML + Qwen `<tool_call>` tools; Web Studio 1-click HF `.gguf`/`.safetensors` download & auto-convert | Auto-convert from HF `.safetensors` / `-GGUF` |
 | **JEV (Decision Models)** | `autotrust/JEV-9B` (`Qwen3.5-9B` + merged LoRA + decision head) | Yes | Yes | Yes *(all decisions)* | N/A *(single-pass)* | `--decide` JSON probabilities (`noul`, `choice`, `score`) | [Topurrra/JEV-9B-VKLM](https://huggingface.co/Topurrra/JEV-9B-VKLM) |
 | **Inkling-2-Mini** *(looped MoE, 26B)* | `inkling2_loop`: `OBLITERATUS/Inkling-2-Mini-OBLITERATED` (IQ4_NL GGUF) | Yes | Yes *(all 24 layers per pass: dense part + hot-expert cache; prompt chunks stream their routed experts, grouped per expert)* | Yes *(16+ tok: dense matmuls + the prompt chunk's routed experts, streamed and grouped)* | None | GGUF import (`convert.py --gguf`, native IQ4_NL weights), per-visit KV + conv state, attention residuals, relative-position attention with sinks, SiTU MoE, Inkling chat template, `ink_passes` (loop-core depth, e.g. 4 = Inkblot-2-mini) | — |
 | **Llama-style dense** *(`LlamaForCausalLM`, `MistralForCausalLM`)* | `MiniCPM5-1B` / `-2B`, Llama 3.x (`3.2-1B-Instruct` tested), SmolLM2 (`135M`, `1.7B` tested), TinyLlama-1.1B-Chat (tested), Llama 2 / Mistral 7B (tokenizer and chat format tested, weights not run) | Yes | Yes *(all layers; long-context decode split over the positions)* | Yes *(16+ tok)* | SoloSpec *(two-pass; `--solospec-adapter` sidecar, CPU draft)* | Tied embeddings, q/k/v/o + MLP biases, `rope_scaling` default / linear / llama3 / yarn / dynamic / longrope, sliding-window attention (Mistral), SentencePiece tokenizers, ChatML / Llama-3 / Mistral / Llama-2 / Zephyr chat formats (+ default system prompt), tools (MCP) in the MiniCPM5 and Llama 3.1+ formats, `draft_model` = a small `.vklm` of the same family, `kv_type`, `--serve`; no Mistral `[TOOL_CALLS]`, no Gemma / Unigram tokenizers | — |
@@ -40,7 +41,7 @@ Use the [Phase 1.7 validation matrix](docs/PHASE_1_VALIDATION.md) for backend sc
 | Native v5 `.vklm` (`FH01`, `FH02`) | Experimental portrait animation | [Lite and Pro](docs/FLASHHEAD.md). Put `--animate` first. Video has its own `--auto`, diagnostics and separate HTTP service. Outside text setup, chat and `--pull`. No general text-to-video support. |
 | Native v5 `.vklm` (`AS01`, `AS02`, `GA01`, `OV01`) | Experimental recognition or synthesis | `--transcribe` for [FastConformer](docs/ASR.md) and [GigaAM](docs/GIGAAM.md). `--synthesize` for [OmniVoice](docs/OMNIVOICE.md). [Service limits](docs/NATIVE_SERVICES.md). |
 | Native v6 `.vklm` (`LR01`) | Experimental raw CPU, owner parity pending | [Pinned Sabi-Noema-1.5](docs/LOOPRES.md) only. One literal prompt with `--loopres -m FILE --raw -p TEXT --gpu 0`. No Auto, profile, GPU, serving, cache reuse or speculation. |
-| Local Llama-3 and dense Qwen3 `.gguf` | Experimental raw CPU, owner parity pending | [Single-file v3 subset](docs/PHASE_B.md#w23--gguf), canonical Llama-3 or Qwen3 tokenizer, at least one Q4_0, Q8_0, Q4_K or Q6_K matrix. K blocks stay mapped. F16 expands to F32. No hybrid Qwen3.5, Qwen4, MoE, split files, chat, GPU, serving or drafts on this route. |
+| Local Llama-3, Mistral, Qwen2/Qwen3, and SmolLM2 `.gguf` | CPU and Vulkan GPU, owner parity pending | [Single-file v3 subset](docs/PHASE_B.md#w23--gguf) with Q4_0, Q8_0, Q4_K or Q6_K weights. Supports Vulkan GPU offload, `fast_scores`, `prefix_cache`, `--auto`, `--serve`, and automatic chat templates (ChatML, Llama-3, Mistral); base models without a chat template require `--raw`. No hybrid Qwen3.5, Qwen4, MoE, split files, drafts, adapters or tools on this route. |
 | Inkling-2-Mini IQ4_NL `.gguf` | Conversion only | Existing `tools/convert.py --gguf`, not the direct reader. |
 | GGUF control vectors | Separate existing feature | The existing control-vector reader is not an executable-model loader. |
 
@@ -71,7 +72,13 @@ See the [Wave 14 owner guide](docs/FULL_GUIDE.md#wave-14-direct-gguf-and-archite
 
 ## Converting Any Supported Model
 
-The examples below cover selected text families. Use the [v4 text instructions](docs/FULL_GUIDE.md#nemotron-lightning-and-diffusiongemma) for Lightning or DiffusionGemma. [FlashHead conversion](docs/FLASHHEAD.md#convert-existing-weights) takes three local checkpoints. Each route validates its own inputs.
+The examples below cover selected text families. For local Hugging Face `safetensors` folders, you can also convert directly with zero Python dependencies using the built-in C11 converter:
+
+```powershell
+vkllm --convert C:\Downloads\Qwen3-8B-Instruct --quant q4
+```
+
+Use the [v4 text instructions](docs/FULL_GUIDE.md#nemotron-lightning-and-diffusiongemma) for Lightning or DiffusionGemma. [FlashHead conversion](docs/FLASHHEAD.md#convert-existing-weights) takes three local checkpoints. Each route validates its own inputs.
 
 ```powershell
 python tools\convert.py --download Qwen/Qwen3.5-4B qwen3.5-4b.vklm --dense q4

@@ -58,6 +58,14 @@ typedef struct {
 } ChatResult;
 
 typedef struct {
+    void *u;
+    int  (*event)(void *u, const char *json_text); /* send 1 SSE JSON payload; non-zero = disconnected/cancelled */
+    int  (*cancelled)(void *u);                    /* non-zero = cancelled or client disconnected */
+    int  (*enter_compute)(void *u);                /* acquire exclusive engine/pool lease before CPU conversion */
+    void (*leave_compute)(void *u);                /* release exclusive engine/pool lease */
+} ImportSink;
+
+typedef struct {
     void *user;
     const char *model_id;
     int jev;                 /* a JEV decision model: /v1/decide works, chat does not */
@@ -76,6 +84,7 @@ typedef struct {
     char *(*manage_config)(void *user, cJSON *body, int is_post, int *status);
     int (*prefill_chat)(void *user, const ChatRequest *rq, int (*alive)(void *), void *client, int *out_cached, int *out_prefilled);
     char *(*manage_sessions)(void *user, const char *action, cJSON *body, int *status);
+    char *(*import_model)(void *user, const char *action, cJSON *body, const ImportSink *sink, int *status);
 } ServerEngine;
 
 /* Bundled cJSON's parse diagnostic has shared writes. Hold this nonrecursive

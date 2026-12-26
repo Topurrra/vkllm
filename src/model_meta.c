@@ -104,6 +104,7 @@ static int valid_shape(const VkllmTensor *t) {
     }
     if (t->type != WT_F32 && t->type != WT_F16 && t->type != WT_I64 && cols % QBLOCK) return 0;
     if ((t->type == WT_Q3 || t->type == WT_Q2A) && cols % (8 * QBLOCK)) return 0;
+    if (weight_is_rp((int)t->type) && (cols < 8 * QBLOCK || cols % (8 * QBLOCK) || rows < 4 || rows % 4)) return 0;
     if (t->type == WT_Q8A64 && t->ndim != 2) return 0;
     uint64_t rb = weight_row_bytes((int)t->type, (int)cols);
     return rb && rb <= UINT64_MAX / rows && t->nbytes == rows * rb;
@@ -198,7 +199,7 @@ ModelMetaStatus model_meta_open(const char *path, ModelMeta **out, char *err, si
         affine64 |= t->type == WT_Q8A64;
         other_encoding |= t->type != WT_Q8A64 && t->type != WT_F32 && t->type != WT_I64;
         if (!valid_name(t->name)) FAIL(MODEL_META_MALFORMED, "invalid tensor name");
-        if (t->type > WT_Q8A64) FAIL(MODEL_META_UNSUPPORTED, "unknown tensor encoding");
+        if (t->type > WT_Q8A64 && !weight_is_rp((int)t->type)) FAIL(MODEL_META_UNSUPPORTED, "unknown tensor encoding");
         if (!valid_shape(t) || t->offset < sizeof h || !in_file(t->offset, t->nbytes, extent) ||
             overlaps(t->offset, t->nbytes, h.dir_offset, dbytes) ||
             overlaps(t->offset, t->nbytes, h.tok_offset, h.tok_size))

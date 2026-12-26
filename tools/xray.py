@@ -28,7 +28,8 @@ DIR_FMT = "<96sII4QQQ"
 
 # tensor types written by tools/convert.py -> (name, bytes per parameter)
 VK_TYPES = {0: ("f32", 4.0), 1: ("q8", 1.0), 2: ("q4", 0.5), 3: ("i64", 8.0), 4: ("f16", 2.0),
-            6: ("q3", 0.375), 7: ("q2", 0.25), 8: ("iq4nl", 0.5), 9: ("kf4", 0.5)}
+            6: ("q3", 0.375), 7: ("q2", 0.25), 8: ("iq4nl", 0.5), 9: ("kf4", 0.5),
+            40: ("rp_q8", 1.0), 41: ("rp_q4", 0.5), 42: ("rp_kf4", 0.5)}
 QB = 32
 KF4_VALUES = np.array((-127, -96, -75, -58, -43, -30, -18, -6, 6, 18, 30, 43, 58, 75, 96, 127), np.float32)
 
@@ -37,7 +38,8 @@ def vk_row_bytes(qtype, cols):
     nb = cols // QB
     sizes = {0: cols * 4, 1: nb * 2 + cols, 2: nb * 2 + cols // 2, 3: cols * 8, 4: cols * 2,
              6: 4 + nb * 2 + nb // 8 * 96, 7: 4 + nb * 2 + nb // 8 * 64, 8: nb * 2 + cols // 2,
-             9: nb * 2 + cols // 2}
+             9: nb * 2 + cols // 2,
+             40: nb * 2 + cols, 41: nb * 2 + cols // 2, 42: nb * 2 + cols // 2}
     return sizes[qtype]
 
 
@@ -117,10 +119,20 @@ def vk_decode_rows(path, t, r0, r1):
     cols = shape[-1] if shape else 0
     qt = t["type"]
     rb = cols * (8 if qt == 3 else 4 if qt == 0 else 2 if qt == 4 else 1) if qt in (0, 3, 4) else vk_row_bytes(qt, cols)
-    with open(path, "rb") as f:
-        f.seek(t["off"] + r0 * rb)
-        raw = f.read((r1 - r0) * rb)
-    a = np.frombuffer(raw, np.uint8).reshape(r1 - r0, rb)
+    if qt in (40, 41, 42):
+        import convert as C
+        t0 = r0 & ~3
+        t1 = (r1 + 3) & ~3
+        with open(path, "rb") as f:
+            f.seek(t["off"] + t0 * rb)
+            raw = C.unrepack_raw(f.read((t1 - t0) * rb), qt, cols)
+        a = np.frombuffer(raw, np.uint8).reshape(t1 - t0, rb)[r0 - t0:r1 - t0]
+        qt = {40: 1, 41: 2, 42: 9}[qt]
+    else:
+        with open(path, "rb") as f:
+            f.seek(t["off"] + r0 * rb)
+            raw = f.read((r1 - r0) * rb)
+        a = np.frombuffer(raw, np.uint8).reshape(r1 - r0, rb)
     if qt == 0:
         return np.frombuffer(raw, np.float32).reshape(r1 - r0, cols)
     if qt == 4:
@@ -459,7 +471,7 @@ def inspect_dense_layout(path):
         src_type = d.get("source_type")
         cols = shape[-1] if shape else 1
         rows = math.prod(shape[:-1])
-        known = (C.T_F32, C.T_Q8, C.T_Q4, C.T_I64, C.T_F16, C.T_Q3, C.T_IQ4NL, C.T_KF4)
+        known = (C.T_F32, C.T_Q8, C.T_Q4, C.T_I64, C.T_F16, C.T_Q3, C.T_IQ4NL, C.T_KF4, C.T_RP_Q8, C.T_RP_Q4, C.T_RP_KF4)
         if (type(src_type) is not int or src_type not in known or d.get("shape") != list(shape)
                 or d.get("final_type") != qt or d.get("packed_bytes") != size
                 or d.get("source_packed_bytes") != rows * C.row_bytes(src_type, cols)

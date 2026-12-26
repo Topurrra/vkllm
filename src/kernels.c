@@ -3,6 +3,7 @@
 #include "kernels.h"
 #include "platform.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -237,6 +238,23 @@ static void q8a64_row(const uint8_t *row, int cols, const float *x, int stride,
 
 void dot_rows(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
               const int8_t *xq, const float *xd, int x_cols, float *res) {
+    if (weight_is_rp(W->type)) {
+        uint8_t stack_raw[18432];
+        uint8_t *raw = W->row_bytes <= sizeof(stack_raw) ? stack_raw : (uint8_t *)malloc(W->row_bytes);
+        if (!raw) {
+            for (int t = 0; t < nt; t++) res[t] = 0.0f;
+            return;
+        }
+        const uint8_t *tile = W->data + (size_t)(r & ~(int64_t)3) * W->row_bytes;
+        weight_unrepack_row(W->type, tile, (int)(r & 3), W->cols, raw);
+        QMat tmp = *W;
+        tmp.type = weight_rp_base(W->type);
+        tmp.data = raw;
+        tmp.rows = 1;
+        dot_rows(&tmp, 0, nt, xf, xf_stride, xq, xd, x_cols, res);
+        if (raw != stack_raw) free(raw);
+        return;
+    }
     const uint8_t *row = W->data + (size_t)r * W->row_bytes;
     switch (W->type) {
     case WT_Q8A64: q8a64_row(row, W->cols, xf, xf_stride, nt, res, NULL); break;
@@ -428,6 +446,16 @@ void dequant_row_raw(int type, const uint8_t *row, int cols, float *out) {
     }
 }
 void dequant_row(const QMat *W, int64_t r, float *out) {
+    if (weight_is_rp(W->type)) {
+        uint8_t stack_raw[18432];
+        uint8_t *raw = W->row_bytes <= sizeof(stack_raw) ? stack_raw : (uint8_t *)malloc(W->row_bytes);
+        if (!raw) return;
+        const uint8_t *tile = W->data + (size_t)(r & ~(int64_t)3) * W->row_bytes;
+        weight_unrepack_row(W->type, tile, (int)(r & 3), W->cols, raw);
+        dequant_row_raw(weight_rp_base(W->type), raw, W->cols, out);
+        if (raw != stack_raw) free(raw);
+        return;
+    }
     dequant_row_raw(W->type, W->data + (size_t)r * W->row_bytes, W->cols, out);
 }
 

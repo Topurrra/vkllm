@@ -120,6 +120,7 @@ int gpu_head_served(const Gpu *g) { (void)g; return 0; }
 void gpu_head_seen(Gpu *g, int id) { (void)g; (void)id; }
 void gpu_head_free(Gpu *g) { (void)g; }
 void gpu_df_pick(Gpu *g, int *ids) { (void)g; (void)ids; }
+void gpu_df_pick_topk(Gpu *g, int K, Pick *out) { (void)g; (void)K; (void)out; }
 void gpu_set_replay(Gpu *g, int on) { (void)g; (void)on; }
 int gpu_chain_greedy(Gpu *g,GpuGraph *m,int token,int *ids,int limit) {
     (void)g;

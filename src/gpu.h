@@ -242,6 +242,7 @@ void  gpu_head_free(Gpu *g);
 void  gpu_set_replay(Gpu *g, int on);   /* record a decode step once and submit it again for the next tokens (see run_replay) */
 void  gpu_replay_stats(const Gpu *g, long *runs, long *replayed, long *recorded);
 void  gpu_df_pick(Gpu *g, int *ids);   /* the next gpu_df_run also writes the best word of each draft row to ids (the head on the GPU) */
+void  gpu_df_pick_topk(Gpu *g, int K, Pick *out);
 /* --auto's lean, one-token Q4 matvec probe; nmats is clamped to 1..64 (NOT a certificate for other GPU kernels).
    On success: checked output, positive weight GB/s (median of three passes, one on slow GPUs).
    On failure: negative code, zero GB/s, reason in err if supplied. A slow correct GPU is NOT

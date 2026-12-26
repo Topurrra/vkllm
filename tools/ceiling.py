@@ -73,7 +73,7 @@ C_INK_LOG_FLOOR = 63
 
 FAMILIES = {0: "Qwen4", 1: "Qwen3.5/3.6", 2: "MiniCPM5", 3: "Inkling-2", 4: "Llama family"}
 EMBED_NAMES = ("embed_tokens.weight", "embed.weight", "tok_embeddings.weight")
-H2_TYPES = {1, 2, 6, 8, 9}  # build_head2: Q8/Q4/Q3/IQ4NL/KF4
+H2_TYPES = {1, 2, 6, 8, 9, 40, 41, 42}  # build_head2: Q8/Q4/Q3/IQ4NL/KF4 (+ repacked RP variants)
 LAYER = re.compile(r"layers\.(\d+)\.(.+)")
 GB = 10**9
 HC_FINAL = "hyper_connection_mixer"
@@ -113,11 +113,12 @@ def hc_shape_ok(tensor, dims):
         rb = cols * (4 if kind == 0 else 2)
     else:
         nb, tail = divmod(cols, 32)
-        if tail or (kind in (6, 7) and nb % 8):
+        if tail or (kind in (6, 7, 40, 41, 42) and nb % 8) or (kind in (40, 41, 42) and rows % 4):
             return False
         rb = {1: 2 * nb + cols, 2: 2 * nb + cols // 2, 8: 2 * nb + cols // 2,
               9: 2 * nb + cols // 2, 5: 2 * nb + ((nb + 3) // 4) * 32,
-              6: 4 + 2 * nb + (nb // 8) * 96, 7: 4 + 2 * nb + (nb // 8) * 64}.get(kind)
+              6: 4 + 2 * nb + (nb // 8) * 96, 7: 4 + 2 * nb + (nb // 8) * 64,
+              40: 2 * nb + cols, 41: 2 * nb + cols // 2, 42: 2 * nb + cols // 2}.get(kind)
     return rb is not None and size == rows * rb
 
 

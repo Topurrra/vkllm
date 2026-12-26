@@ -4,6 +4,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 
 enum { WT_F32 = 0, WT_Q8 = 1, WT_Q4 = 2, WT_I64 = 3, WT_F16 = 4, WT_Q2 = 5, WT_Q3 = 6, WT_Q2A = 7, WT_IQ4NL = 8, WT_KF4 = 9, WT_Q8A64 = 10 };   /* F16: vision encoder; Q2: quick word scores; Q3, Q2A: routed experts; KF4: the 16-level non-uniform grid (Q4 layout) */
 static inline int weight_is_q8(int type) { return type == WT_Q8 || type == WT_Q8A64; }
@@ -37,6 +38,19 @@ typedef struct {
     size_t row_bytes;
 } QMat;
 
+/* Repacked 4-row tile layouts (rows % 4 == 0, cols % 256 == 0). Valid both in memory and in native .vklm files. */
+enum { WT_RP_Q8 = 40, WT_RP_Q4 = 41, WT_RP_KF4 = 42 };
+
+static inline int weight_is_rp(int type) {
+    return type == WT_RP_Q8 || type == WT_RP_Q4 || type == WT_RP_KF4;
+}
+static inline int weight_rp_base(int type) {
+    return type == WT_RP_Q8 ? WT_Q8 : type == WT_RP_Q4 ? WT_Q4 : type == WT_RP_KF4 ? WT_KF4 : type;
+}
+static inline int weight_to_rp(int type) {
+    return type == WT_Q8 ? WT_RP_Q8 : type == WT_Q4 ? WT_RP_Q4 : type == WT_KF4 ? WT_RP_KF4 : type;
+}
+
 static inline size_t weight_row_bytes(int type, int cols) {
     int nb = cols / QBLOCK;
     switch (type) {
@@ -45,8 +59,8 @@ static inline size_t weight_row_bytes(int type, int cols) {
     case WT_GG_Q6_K: return (size_t)(cols / 256) * 210;
     case WT_Q8A64: return cols > 0 && cols % Q8A64_BLOCK == 0 ?
         (size_t)cols + (size_t)(cols / Q8A64_BLOCK) * 4 : 0;
-    case WT_Q8: return (size_t)nb * 2 + cols;
-    case WT_Q4: case WT_IQ4NL: case WT_KF4: return (size_t)nb * 2 + cols / 2;
+    case WT_Q8: case WT_RP_Q8: return (size_t)nb * 2 + (size_t)cols;
+    case WT_Q4: case WT_IQ4NL: case WT_KF4: case WT_RP_Q4: case WT_RP_KF4: return (size_t)nb * 2 + (size_t)cols / 2;
     case WT_F16: return (size_t)cols * 2;
     case WT_Q2: return (size_t)nb * 2 + (size_t)(nb + 3) / 4 * 32;
     case WT_Q3: return 4 + (size_t)nb * 2 + (size_t)(nb / 8) * 96;
@@ -55,8 +69,53 @@ static inline size_t weight_row_bytes(int type, int cols) {
     }
 }
 
-/* Runtime-only layouts. These are never valid native directory types. */
-enum { WT_RP_Q8 = 40, WT_RP_Q4 = 41, WT_RP_KF4 = 42 };
+/* Pack 4 contiguous standard WT_Q8 / WT_Q4 / WT_KF4 rows (cols % 256 == 0) into one 4-row WT_RP_* tile. */
+static inline void weight_repack_tile(int base_type, const uint8_t *src4, int cols, uint8_t *dst_tile) {
+    int nb = cols / QBLOCK, ngrp = nb / 8;
+    size_t srb = weight_row_bytes(base_type, cols);
+    size_t wb = base_type == WT_Q8 ? 256 : 128, gsz = 64 + 4 * wb;
+    for (int g = 0; g < ngrp; g++) {
+        uint8_t *cell = dst_tile + (size_t)g * gsz;
+        for (int i = 0; i < 4; i++) {
+            const uint8_t *s = src4 + (size_t)i * srb;
+            memcpy(cell + (size_t)16 * i, s + (size_t)16 * g, 16);
+            const uint8_t *sq = s + (size_t)nb * 2 + (size_t)g * wb;
+            uint8_t *dq = cell + 64 + (size_t)i * wb;
+            if (base_type == WT_Q8) {
+                for (int h = 0; h < 2; h++)
+                    for (int j = 0; j < 4; j++)
+                        for (int k = 0; k < 8; k++)
+                            memcpy(dq + (size_t)(2 * j + h) * 32 + 4 * k, sq + 16 * h + 32 * k + 4 * j, 4);
+            } else {
+                for (int j = 0; j < 4; j++)
+                    for (int k = 0; k < 8; k++)
+                        memcpy(dq + (size_t)j * 32 + 4 * k, sq + 16 * k + 4 * j, 4);
+            }
+        }
+    }
+}
+
+/* Exact inverse for single row sub (0..3) of a 4-row WT_RP_* tile -> standard [scales][weights] row. */
+static inline void weight_unrepack_row(int rp_type, const uint8_t *tile_base, int sub, int cols, uint8_t *dst_row) {
+    int nb = cols / QBLOCK, ngrp = nb / 8;
+    size_t wb = rp_type == WT_RP_Q8 ? 256 : 128, gsz = 64 + 4 * wb;
+    for (int g = 0; g < ngrp; g++) {
+        const uint8_t *cell = tile_base + (size_t)g * gsz;
+        memcpy(dst_row + (size_t)16 * g, cell + (size_t)16 * sub, 16);
+        const uint8_t *sq = cell + 64 + (size_t)sub * wb;
+        uint8_t *dq = dst_row + (size_t)nb * 2 + (size_t)g * wb;
+        if (rp_type == WT_RP_Q8) {
+            for (int h = 0; h < 2; h++)
+                for (int j = 0; j < 4; j++)
+                    for (int k = 0; k < 8; k++)
+                        memcpy(dq + 16 * h + 32 * k + 4 * j, sq + (size_t)(2 * j + h) * 32 + 4 * k, 4);
+        } else {
+            for (int j = 0; j < 4; j++)
+                for (int k = 0; k < 8; k++)
+                    memcpy(dq + 16 * k + 4 * j, sq + (size_t)j * 32 + 4 * k, 4);
+        }
+    }
+}
 
 /* Key / value cache rows (one row = the hd values of one position and one kv head). kv_type: 0 = f16, 1 = q8, 2 = q4.
    q8: [hd/32 x f16 scale][hd x int8]; value = scale * q.

@@ -46,11 +46,16 @@ from package_identity import identify, require_operation
 
 QNAMES = {"q4": C.T_Q4, "q8": C.T_Q8, "q3": C.T_Q3, "q2": C.T_Q2A, "kf4": C.T_KF4}
 EXPERT_CHOICES = list(QNAMES) + ["iq2_mix"]
-TNAMES = {C.T_F32: "f32", C.T_Q8: "q8", C.T_Q4: "q4", C.T_I64: "i64", C.T_F16: "f16", C.T_Q3: "q3", C.T_Q2A: "q2", C.T_KF4: "kf4"}
+TNAMES = {C.T_F32: "f32", C.T_Q8: "q8", C.T_Q4: "q4", C.T_I64: "i64", C.T_F16: "f16", C.T_Q3: "q3", C.T_Q2A: "q2", C.T_KF4: "kf4",
+          C.T_RP_Q8: "rp_q8", C.T_RP_Q4: "rp_q4", C.T_RP_KF4: "rp_kf4"}
+RP_BASE = {C.T_RP_Q8: C.T_Q8, C.T_RP_Q4: C.T_Q4, C.T_RP_KF4: C.T_KF4}
 
 
 def dequant(raw, qtype, cols):
     """Rows of the engine's 8/4-bit format -> float32 [rows, cols]."""
+    if qtype in RP_BASE:
+        raw = C.unrepack_raw(raw, qtype, cols)
+        qtype = RP_BASE[qtype]
     nb = cols // C.QB
     rb = C.row_bytes(qtype, cols)
     a = np.frombuffer(raw, dtype=np.uint8).reshape(-1, rb)
@@ -186,11 +191,11 @@ def _dense_base_shapes(base, length):
             _, qt, nd, rows, cols, _, _, off, nb = by_name[key]
             if (nd != 2 or (rows, cols) != shape or not head.size <= off <= toff
                     or not 0 < nb <= toff - off
-                    or qt not in (C.T_F32, C.T_Q8, C.T_Q4, C.T_Q3, C.T_Q2A, C.T_IQ4NL, C.T_KF4)):
+                    or qt not in (C.T_F32, C.T_Q8, C.T_Q4, C.T_Q3, C.T_Q2A, C.T_IQ4NL, C.T_KF4, C.T_RP_Q8, C.T_RP_Q4, C.T_RP_KF4)):
                 raise ValueError("invalid base tensor shape or extent: " + key.decode("ascii"))
-            multiple = 256 if qt in (C.T_Q2A, C.T_Q3) else 1 if qt == C.T_F32 else C.QB
+            multiple = 256 if qt in (C.T_Q2A, C.T_Q3, C.T_RP_Q8, C.T_RP_Q4, C.T_RP_KF4) else 1 if qt == C.T_F32 else C.QB
             try:
-                good = cols % multiple == 0 and nb == rows * C.row_bytes(qt, cols)
+                good = cols % multiple == 0 and (qt not in RP_BASE or rows % 4 == 0) and nb == rows * C.row_bytes(qt, cols)
             except KeyError:
                 good = False
             if not good:
@@ -734,13 +739,14 @@ def main():
     has_experts = cfg[12] > 0 or any(".mlp.experts" in e[0] for e in entries)
 
     def dense_protected(name, qt, shape=None):
-        if category(name) != "dense" or qt not in (C.T_Q8, C.T_Q4, C.T_KF4, C.T_Q3):
+        bt = RP_BASE.get(qt, qt)
+        if category(name) != "dense" or bt not in (C.T_Q8, C.T_Q4, C.T_KF4, C.T_Q3):
             return False
         if args.keep_head and is_head_or_embed(name):
             return True
         if args.protect_sensitive:
             # Never double-quantize already-4-bit/3-bit weights onto another 4-bit grid
-            if qt in (C.T_Q4, C.T_KF4, C.T_Q3) and target.get("dense") in (C.T_Q4, C.T_KF4, C.T_Q3):
+            if bt in (C.T_Q4, C.T_KF4, C.T_Q3) and target.get("dense") in (C.T_Q4, C.T_KF4, C.T_Q3):
                 return True
             if is_sensitive_dense(name, has_experts, shape):
                 return True
@@ -748,14 +754,15 @@ def main():
 
     def new_type(name, qt, cols=None, shape=None):
         cat = category(name)
-        if iq2 and cat == "experts" and qt in (C.T_Q8, C.T_Q4, C.T_KF4):
+        bt = RP_BASE.get(qt, qt)
+        if iq2 and cat == "experts" and bt in (C.T_Q8, C.T_Q4, C.T_KF4):
             if not name.startswith("layers."):
                 return qt                                   # the MTP layer keeps its precision
             l = int(name.split(".")[1])
             if l < 2 or l >= NL - 2:
                 return qt                                   # first and last 2 layers keep their precision
             return C.T_Q2A if "gate_up" in name else C.T_Q3
-        nt = target[cat] if cat in target and qt in (C.T_Q8, C.T_Q4, C.T_KF4, C.T_Q3) else qt
+        nt = target[cat] if cat in target and bt in (C.T_Q8, C.T_Q4, C.T_KF4, C.T_Q3) else qt
         if nt != qt and dense_protected(name, qt, shape):
             return qt
         if nt == C.T_Q3 and cat == "dense" and cols is not None and cols % 256:   # q3 needs whole groups of 8 blocks (256 weights)
@@ -793,9 +800,12 @@ def main():
         rb_in = C.row_bytes(qt, cols) if qt != C.T_I64 else cols * 8
         rows = nb // rb_in
         step = max(1, (64 << 20) // rb_in)   # ~64 MB at a time
+        if qt in RP_BASE:
+            step = max(4, (step // 4) * 4)
         pos = start
         merged = name in lora
         if merged:   # W + alpha/r * B A on the dequantized weight, encoded at the file's (or the requested) precision
+            nt = RP_BASE.get(nt, nt)
             if nt not in (C.T_Q8, C.T_Q4, C.T_KF4, C.T_Q3, C.T_F32, C.T_F16):
                 sys.exit("error: %s: cannot merge a LoRA into a tensor of this type" % name)
             out = C.encode(read_tensor(f, (name, qt, shape, off, nb), lora), nt)

@@ -86,6 +86,7 @@ T_Q3, T_Q2A = 6, 7   # asymmetric 3 / 2-bit blocks (see src/kernels.h)
 T_IQ4NL = 8          # llama.cpp's IQ4_NL kept as it is (Inkling-2 GGUF files only): Q4 layout, nibble = index into a value table
 T_KF4 = 9            # the 16-level KF4 grid (QEngine): Q4 layout, nibble = index into the KF4 value table
 T_Q8A64 = 10         # MLX affine groups of 64, BF16 scale and bias, unsigned byte codes
+T_RP_Q8, T_RP_Q4, T_RP_KF4 = 40, 41, 42  # repacked 4-row tiles (rows % 4 == 0, cols % 256 == 0)
 QB = 32
 CFG_N = 64
 HEADER_FMT = "<8sII3Q64i2f256s"
@@ -276,7 +277,32 @@ def row_bytes(qtype, cols):
         return cols + 4 * (cols // 64)
     nb = cols // QB
     return {T_F32: cols * 4, T_Q8: nb * 2 + cols, T_Q4: nb * 2 + cols // 2, T_IQ4NL: nb * 2 + cols // 2, T_KF4: nb * 2 + cols // 2, T_I64: cols * 8, T_F16: cols * 2,
-            T_Q3: 4 + nb * 2 + nb // 8 * 96, T_Q2A: 4 + nb * 2 + nb // 8 * 64}[qtype]
+            T_Q3: 4 + nb * 2 + nb // 8 * 96, T_Q2A: 4 + nb * 2 + nb // 8 * 64,
+            T_RP_Q8: nb * 2 + cols, T_RP_Q4: nb * 2 + cols // 2, T_RP_KF4: nb * 2 + cols // 2}[qtype]
+
+
+def unrepack_raw(raw, rp_type, cols):
+    """Exact inverse of weight_repack_tile: WT_RP_* 4-row tiles -> standard WT_Q8 / WT_Q4 / WT_KF4 bytes."""
+    if rp_type not in (T_RP_Q8, T_RP_Q4, T_RP_KF4):
+        raise ValueError("unrepack_raw requires WT_RP_Q8 / WT_RP_Q4 / WT_RP_KF4")
+    if cols <= 0 or cols % 256:
+        raise ValueError("WT_RP_* requires cols % 256 == 0")
+    nb = cols // QB
+    ngrp = nb // 8
+    wb = 256 if rp_type == T_RP_Q8 else 128
+    gsz = 64 + 4 * wb
+    tile_bytes = ngrp * gsz
+    if len(raw) % tile_bytes:
+        raise ValueError("WT_RP_* buffer is not a whole number of 4-row tiles")
+    ntiles = len(raw) // tile_bytes
+    a = np.frombuffer(raw, dtype=np.uint8).reshape(ntiles, ngrp, gsz)
+    sc = a[:, :, :64].reshape(ntiles, ngrp, 4, 16).transpose(0, 2, 1, 3).reshape(ntiles * 4, nb * 2)
+    w = a[:, :, 64:].reshape(ntiles, ngrp, 4, wb)
+    if rp_type == T_RP_Q8:
+        q = w.reshape(ntiles, ngrp, 4, 4, 2, 8, 4).transpose(0, 2, 1, 5, 4, 3, 6).reshape(ntiles * 4, cols)
+    else:
+        q = w.reshape(ntiles, ngrp, 4, 4, 8, 4).transpose(0, 2, 1, 4, 3, 5).reshape(ntiles * 4, cols // 2)
+    return np.concatenate([sc, q], axis=1).tobytes()
 
 
 
@@ -290,7 +316,7 @@ DENSE_PILOT_MAX_Q2A_ERROR_RATIO = 2.0
 DENSE_PILOT_MAX_REPORT = 4 << 20
 DENSE_PILOT_DIRECTORY_MAX = 8192
 DENSE_PILOT_NAME = re.compile(r"layers\.(0|[1-9][0-9]{0,2})\.mlp\.(gate|up|down)_proj\.weight")
-DENSE_PILOT_SOURCE = (T_F32, T_Q8, T_Q4, T_Q3, T_KF4)
+DENSE_PILOT_SOURCE = (T_F32, T_Q8, T_Q4, T_Q3, T_KF4, T_RP_Q8, T_RP_Q4, T_RP_KF4)
 
 
 def dense_pilot_read_exact(file, size):
@@ -476,10 +502,11 @@ def dense_pilot_directory(f, output=False):
             raise ValueError("duplicate or invalid native tensor extent: " + name)
         shape = tuple(dims[:nd])
         cols = shape[-1] if shape else 1
-        known = (T_F32, T_Q8, T_Q4, T_I64, T_F16, T_Q3, T_Q2A, T_IQ4NL, T_KF4)
+        known = (T_F32, T_Q8, T_Q4, T_I64, T_F16, T_Q3, T_Q2A, T_IQ4NL, T_KF4, T_RP_Q8, T_RP_Q4, T_RP_KF4)
         if (qt not in known or (not output and qt == T_Q2A)
                 or (qt not in (T_F32, T_I64, T_F16) and not nd)
-                or cols % (256 if qt in (T_Q3, T_Q2A) else 1 if qt in (T_F32, T_I64, T_F16) else QB)
+                or cols % (256 if qt in (T_Q3, T_Q2A, T_RP_Q8, T_RP_Q4, T_RP_KF4) else 1 if qt in (T_F32, T_I64, T_F16) else QB)
+                or (qt in (T_RP_Q8, T_RP_Q4, T_RP_KF4) and (math.prod(shape[:-1]) < 4 or math.prod(shape[:-1]) % 4))
                 or nb != math.prod(shape[:-1]) * row_bytes(qt, cols)):
             raise ValueError("invalid or unsupported native tensor packing: " + name)
         if (".cols." in name or ".mlp.experts." in name or ".mlp.shared_expert" in name
@@ -532,7 +559,7 @@ def dense_pilot_row_overhead(qt, cols):
     nb = cols // QB
     if qt in (T_Q3, T_Q2A):
         return 4 + nb * 2
-    return nb * 2 if qt in (T_Q8, T_Q4, T_IQ4NL, T_KF4) else 0
+    return nb * 2 if qt in (T_Q8, T_Q4, T_IQ4NL, T_KF4, T_RP_Q8, T_RP_Q4, T_RP_KF4) else 0
 
 
 # ----------------------------------------------------------------------------- config

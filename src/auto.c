@@ -866,15 +866,15 @@ static AutoFit shrink_plan(const Hardware *h,const ModelMeta *meta,const ModelMe
 
 /* Price optional MoE residency only after choosing the route. Never shrink
    context, reduce dense offload or discard a host allocation to buy a cache. */
-static void plan_hot_cache(const Hardware *h,const ModelMeta *meta,const AutoInputs *in,
-                           AutoCandidate *best,AutoCosts *cost) {
+static void plan_hot_cache(const Hardware *h,const ModelMeta *meta,const ModelMeta *draft,
+                           const AutoInputs *in,AutoCandidate *best,AutoCosts *cost) {
     const ModelFileInfo *info=model_meta_info(meta);
     uint64_t vram=in->device?in->device->vram:h->gpu.vram;
     uint64_t budget=in->device?in->device->budget:h->gpu.budget;
     if (!info->experts || !info->expert_bytes || !cost->decode_gpu_layers ||
         h->fake || cost->shared_pool || !cost->available_known || !cost->capacity_known ||
         !vram || !budget || best->o.gpu_experts || auto_fixed(in->expert_cache_origin) ||
-        (best->o.draft_model && best->o.draft_model[0]) ||
+        (!draft && best->o.draft_model && best->o.draft_model[0]) ||
         (cost->bytes.unknown & (MODEL_MEM_INK|MODEL_MEM_SIDECAR))) return;
 
     /* Match Vulkan's card and driver reserves. A one-MiB probe includes
@@ -883,7 +883,7 @@ static void plan_hot_cache(const Hardware *h,const ModelMeta *meta,const AutoInp
     AutoCandidate trial=*best;
     AutoCosts priced;
     trial.o.gpu_expert_cache=1;
-    AutoFit fit=price_plan(h,meta,NULL,in,&trial,&priced);
+    AutoFit fit=price_plan(h,meta,draft,in,&trial,&priced);
     if (fit!=AUTO_FIT_FEASIBLE && fit!=AUTO_FIT_UNKNOWN) return;
     uint64_t peak=priced.bytes.device+priced.bytes.device_growth;
     if (peak<mib) return;
@@ -891,7 +891,7 @@ static void plan_hot_cache(const Hardware *h,const ModelMeta *meta,const AutoInp
     if (cap>info->expert_bytes) cap=info->expert_bytes;
     if (cap<mib || cap/mib>INT_MAX) return;
     trial.o.gpu_expert_cache=(int)(cap/mib);
-    fit=price_plan(h,meta,NULL,in,&trial,&priced);
+    fit=price_plan(h,meta,draft,in,&trial,&priced);
     if (fit!=AUTO_FIT_FEASIBLE && fit!=AUTO_FIT_UNKNOWN) return;
     priced.auto_cache_base=base;
     *best=trial;
@@ -1023,7 +1023,7 @@ static void plan_checked(const Hardware *h,const ModelMeta *meta,const char *dra
                   "no Auto plan: runtime and retained allocations exceed available host memory with these pins");
         return;
     }
-    if (!draft && (allowed&AUTO_GPU_DECODE)) plan_hot_cache(h,meta,in,&best,&c_best);
+    if (allowed&AUTO_GPU_DECODE) plan_hot_cache(h,meta,draft,in,&best,&c_best);
     model_meta_free(draft);
     p->costs=c_best;
     p->tier=best.gpu_layers?(c_best.shared_pool?"shared-memory Vulkan":"discrete Vulkan"):"CPU";

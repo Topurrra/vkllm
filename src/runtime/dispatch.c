@@ -17,6 +17,9 @@ static void capture_stage(void *u, const char *name, int rows, int width, const 
 static void capture_route(void *u, int layer, int rows, const float *state, int fixed, const float *scores) {
     moe_trace_rows(u, layer, rows, state, fixed, scores);
 }
+static void prefetch_experts_cb(void *u, int layer, int rows) {
+    model_prefetch_layer_experts((Model *)u, layer, rows);
+}
 
 GpuGraph *session_graph(Model *m) {
     GpuGraph *g = &m->dispatch;
@@ -39,6 +42,7 @@ GpuGraph *session_graph(Model *m) {
              .cap_after=d->cap_after, .cap_attn=d->cap_attn, .feat=d->feat,
              .inv_freq=d->inv_freq, .feat_w=d->feat_w},
         .user=m, .experts=host_experts, .loop_experts=loop_experts,
+        .prefetch_layer=prefetch_experts_cb,
         .moe_stages=m->moe_stages, .moe_hc=m->moe_hc, .stage=capture_stage,
         .trace=m->moe_trace ? capture_route : NULL
     };
@@ -78,7 +82,9 @@ int session_upload(Model *m) {
 
 int model_chain_greedy(Model *m, int token, int *ids, int limit) {
     GpuGraph *g = session_graph(m);
+    pool_active_begin();
     int n = gpu_chain_greedy(m->gpu, g, token, ids, limit);
+    pool_active_end();
     if (n <= 0) return n;
     /* The backend validates every returned ID before any history is visible. */
     m->slot0 = m->pos;

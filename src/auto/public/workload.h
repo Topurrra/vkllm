@@ -32,6 +32,8 @@ typedef struct {
                            into RAM pre-transposed into the 4-row kernel's group order, so dot_rows4 streams
                            contiguous groups instead of re-transposing every token (faster writing, +RAM for the
                            copy); 0 = off (bit-for-bit unchanged) */
+    int repack_experts; /* x86 only - at load time copy routed CPU expert weights into 2 MB huge pages
+                           pre-transposed into the 4-row kernel's group order (+RAM); 0 = off */
     double ram_budget;  /* GB of host RAM the preload may use (0 = auto from the physical RAM): beyond it, routed experts read from the SSD on demand */
     int mtp;            /* enable the multi-token-prediction draft head (if the file has one) */
     int gpu_layers;     /* layers to run on the GPU (-1 = as many as fit, 0 = none) */

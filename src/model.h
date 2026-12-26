@@ -301,6 +301,10 @@ int    model_cvec_layers(const Model *m);   /* layers a control vector is applie
    between runs). Not possible while layers run on the GPU. Return 0 on success. */
 int    model_state_save(const Model *m, const char *path, uint64_t key);
 int    model_state_load(Model *m, const char *path, uint64_t key);   /* key: what the state belongs to */
+/* Persistent cold sessions on disk for both CPU and Vulkan GPU layers. Return 0 on success. */
+int    model_session_disk_ok(const Model *m);
+int    model_session_save(const Model *m, const char *path, uint64_t key);
+int    model_session_load(Model *m, const char *path, uint64_t key);
 /* In-memory snapshots of the whole conversation (CPU and GPU layers), for the server's prefix cache. NULL / -1 where the
    model cannot do it (Inkling-2). model_truncatable: the state is only a KV cache per position (no recurrent layers, no
    draft layer), so model_truncate(m, pos) can drop the newest tokens without a snapshot. */

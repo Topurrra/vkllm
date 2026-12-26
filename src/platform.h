@@ -38,7 +38,7 @@ int raw_matches_map(const RawFile *f, const MappedFile *mf);
 /* A temporary spill file for paged key/value caches (kv_ssd, Task 4.6.1): writes and reads carry an
    explicit offset (Windows OVERLAPPED WriteFile/ReadFile; POSIX pwrite/pread). The file is created
    empty and is removed when it is closed. */
-typedef struct { void *h; int fd; } KVFile;
+typedef struct { void *h; int fd; int nocache; } KVFile;
 int  kv_file_open(KVFile *f, const char *path_utf8);
 int  kv_file_write(KVFile *f, const void *buf, uint64_t off, size_t len);
 int  kv_file_read(KVFile *f, void *buf, uint64_t off, size_t len);

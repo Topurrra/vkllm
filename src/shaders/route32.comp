@@ -1,0 +1,75 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+// 32-lane single-subgroup version of route.comp: parallel warp softmax + 2-op exact lowest-index top-K.
+// Writes expert ids (idx) and weights (w) for slots t*K .. t*K+K-1.
+layout(local_size_x = 32) in;
+layout(push_constant) uniform P {
+    uvec2 logits, idx, w, bias;
+    int E, K, norm, sig;
+    float scale;
+} p;
+shared float pk[1024];
+shared float sc[1024];
+void main() {
+    int t = int(gl_WorkGroupID.x), tid = int(gl_SubgroupInvocationID);
+    F32 L = F32(p.logits);
+    if (p.sig != 0) {
+        bool hb = p.bias != uvec2(0);
+        for (int e = tid; e < p.E; e += 32) {
+            float s = 1.0 / (1.0 + exp(-L.v[t * p.E + e]));
+            sc[e] = s;
+            pk[e] = s + (hb ? F32(p.bias).v[e] : 0.0);
+        }
+        subgroupMemoryBarrierShared();
+    } else {
+        float lmax = -1e30;
+        for (int e = tid; e < p.E; e += 32) {
+            float lv = L.v[t * p.E + e];
+            pk[e] = lv;
+            lmax = max(lmax, lv);
+        }
+        float mx = subgroupMax(lmax);
+        float lsum = 0.0;
+        for (int e = tid; e < p.E; e += 32) {
+            float ev = exp(pk[e] - mx);
+            pk[e] = ev;
+            lsum += ev;
+        }
+        float tot = subgroupAdd(lsum);
+        for (int e = tid; e < p.E; e += 32) {
+            float nv = pk[e] / tot;
+            pk[e] = nv;
+            sc[e] = nv;
+        }
+        subgroupMemoryBarrierShared();
+    }
+    float ksum = p.sig != 0 ? 1e-20 : 0.0;
+    for (int k = 0; k < p.K; k++) {
+        float best = -2e30;
+        int besti = 1 << 30;
+        for (int e = tid; e < p.E; e += 32) {
+            float v = pk[e];
+            if (v > best) { best = v; besti = e; }
+        }
+        float wmax = subgroupMax(best);
+        int winner = subgroupMin(best == wmax ? besti : (1 << 30));
+        float wgt = sc[winner];
+        if (tid == 0) {
+            I32(p.idx).v[t * p.K + k] = winner;
+            F32(p.w).v[t * p.K + k] = wgt;
+            pk[winner] = -1e30;
+        }
+        ksum += wgt;
+        subgroupMemoryBarrierShared();
+    }
+    if (tid == 0) {
+        for (int k = 0; k < p.K; k++) {
+            float v = F32(p.w).v[t * p.K + k];
+            if (p.norm != 0) v /= ksum;
+            F32(p.w).v[t * p.K + k] = v * p.scale;
+        }
+    }
+}

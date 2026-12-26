@@ -185,7 +185,7 @@ struct Gpu {
     size_t qx_cap;               /* capacity (in activation elements) of scratch S_QX / S_QXD */
     Addr qx_src; int qx_cols, qx_T, qx_xs;   /* activation quantization cache across a group(g, 1) */
     int coop_wide;               /* the smallest token count that uses the wide-tile tensor-core kernel (mm_coopw) */
-    int ex_mm4, hc_fuse, spin_wait, mm_sub32;   /* VKLLM_GPU_EX_MM4, VKLLM_GPU_HC_FUSE, VKLLM_GPU_SPIN (default 30000), VKLLM_GPU_MM32 */
+    int ex_mm4, hc_fuse, spin_wait, mm_sub32, norm_sub32, route_sub32, nl_sub32;   /* subgroup-32 + kernel toggles */
     uint32_t subgroup_size, subgroup_min, subgroup_max;   /* Task 4.6.3 audit: the subgroup size the shaders get, and the VK_EXT_subgroup_size_control range */
     int coop_rss;                /* has_coop enabled through required 32-lane full subgroups (VK_EXT_subgroup_size_control) */
     VkDeviceSize vram;
@@ -1337,18 +1337,24 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             }
         }
     }
-    g->mm_sub32 = 0;
-    if (mode == VK_OPEN_FULL && vkGetPhysicalDeviceProperties2) {
-        const char *mm32_env = env_get("GPU_MM32");
-        if (!(mm32_env && !strcmp(mm32_env, "0"))) {
-            VkPhysicalDeviceSubgroupProperties sg = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
-            VkPhysicalDeviceProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sg};
-            vkGetPhysicalDeviceProperties2(g->phys, &props);
-            unsigned need = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-            if ((sg.subgroupSize == 32 || g->coop_rss) &&
-                (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
-                (sg.supportedOperations & need) == need)
-                g->mm_sub32 = 1;
+    g->mm_sub32 = 0; g->norm_sub32 = 0; g->route_sub32 = 0; g->nl_sub32 = 0;
+    if ((mode == VK_OPEN_FULL || mode == VK_OPEN_NL_FULL || mode == VK_OPEN_PROJECTION) && vkGetPhysicalDeviceProperties2) {
+        VkPhysicalDeviceSubgroupProperties sg = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sg};
+        vkGetPhysicalDeviceProperties2(g->phys, &props);
+        unsigned need = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+        int ok_ops = (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (sg.supportedOperations & need) == need;
+        int ok32 = ok_ops && (sg.subgroupSize == 32 || g->coop_rss);
+        if (mode == VK_OPEN_FULL && ok32) {
+            const char *mm32_env = env_get("GPU_MM32");
+            const char *n32_env = env_get("GPU_NORM32");
+            const char *r32_env = env_get("GPU_ROUTE32");
+            if (!(mm32_env && !strcmp(mm32_env, "0"))) g->mm_sub32 = 1;
+            if (!(n32_env && !strcmp(n32_env, "0"))) g->norm_sub32 = 1;
+            if (!(r32_env && !strcmp(r32_env, "0"))) g->route_sub32 = 1;
+        } else if ((mode == VK_OPEN_NL_FULL || mode == VK_OPEN_PROJECTION) && ok_ops && sg.subgroupSize == 32) {
+            const char *nl32_env = env_get("GPU_NL32");
+            if (!(nl32_env && !strcmp(nl32_env, "0"))) g->nl_sub32 = 1;
         }
     }
     g->has_dp4a = 0;
@@ -1463,19 +1469,32 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
         } else if (optional ? !(requested_ops & optional) : (mode != VK_OPEN_FULL && (mode == VK_OPEN_NL_FULL || i != PL_MM))) continue;
         if ((i == PL_MMC || i == PL_MMCW || i == PL_ATTNC) && !g->has_coop) continue;   /* their SPIR-V needs the tensor-core features */
         int use_mm32 = (i == PL_MM || i == PL_MM4) && g->mm_sub32;
+        int use_norm32 = (i == PL_NORM) && g->norm_sub32;
+        int use_route32 = (i == PL_ROUTE) && g->route_sub32;
+        int use_nl32 = (i == PL_NVFP4 || i == PL_NL_GEMV || i == PL_NL_OPS) && g->nl_sub32;
+        int use_sub32 = use_mm32 || use_norm32 || use_route32 || use_nl32;
         VkShaderModuleCreateInfo sci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         sci.codeSize = SPV_SIZE[i]; sci.pCode = SPV[i];
         if (i==PL_KDECODE && g->subgroup_k) { sci.codeSize=sizeof SPV_KDECODE32; sci.pCode=SPV_KDECODE32; }
         if (use_mm32) {
             sci.codeSize = i == PL_MM ? sizeof SPV_MM32 : sizeof SPV_MM4_32;
             sci.pCode = i == PL_MM ? SPV_MM32 : SPV_MM4_32;
+        } else if (use_norm32) {
+            sci.codeSize = sizeof SPV_NORM32; sci.pCode = SPV_NORM32;
+        } else if (use_route32) {
+            sci.codeSize = sizeof SPV_ROUTE32; sci.pCode = SPV_ROUTE32;
+        } else if (use_nl32) {
+            sci.codeSize = i == PL_NVFP4 ? sizeof SPV_NVFP4_32 : i == PL_NL_GEMV ? sizeof SPV_NL_GEMV32 : sizeof SPV_NL_OPS32;
+            sci.pCode = i == PL_NVFP4 ? SPV_NVFP4_32 : i == PL_NL_GEMV ? SPV_NL_GEMV32 : SPV_NL_OPS32;
         }
         VkShaderModule sm;
         if ((vr = vkCreateShaderModule(g->dev, &sci, NULL, &sm)) != VK_SUCCESS) {
-            if (use_mm32 && vr != VK_ERROR_DEVICE_LOST) {
-                fprintf(stderr, "gpu: subgroup-32 matrix shader %d unavailable (%d), falling back to portable shader\n", i, vr);
-                g->mm_sub32 = 0;
-                if (!env_get("GPU_EX_MM4")) g->ex_mm4 = 0;
+            if (use_sub32 && vr != VK_ERROR_DEVICE_LOST) {
+                fprintf(stderr, "gpu: subgroup-32 shader %d unavailable (%d), falling back to portable shader\n", i, vr);
+                if (use_mm32) { g->mm_sub32 = 0; if (!env_get("GPU_EX_MM4")) g->ex_mm4 = 0; }
+                else if (use_norm32) g->norm_sub32 = 0;
+                else if (use_route32) g->route_sub32 = 0;
+                else if (use_nl32) g->nl_sub32 = 0;
                 i--;
                 continue;
             }
@@ -1497,7 +1516,7 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             rssi.requiredSubgroupSize = 32;
             pci.stage.pNext = &rssi;
             pci.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
-        } else if (use_mm32 && g->coop_rss) {
+        } else if (use_sub32 && g->coop_rss) {
             rssi.requiredSubgroupSize = 32;
             pci.stage.pNext = &rssi;
             pci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
@@ -1505,10 +1524,12 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
         pci.layout = g->layout;
         VkResult r = vkCreateComputePipelines(g->dev, pcache, 1, &pci, NULL, &g->pipe[i]);
         vkDestroyShaderModule(g->dev, sm, NULL);
-        if (r != VK_SUCCESS && use_mm32 && r != VK_ERROR_DEVICE_LOST) {
-            fprintf(stderr, "gpu: subgroup-32 matrix pipeline %d rejected (%d), falling back to portable shader\n", i, r);
-            g->mm_sub32 = 0;
-            if (!env_get("GPU_EX_MM4")) g->ex_mm4 = 0;
+        if (r != VK_SUCCESS && use_sub32 && r != VK_ERROR_DEVICE_LOST) {
+            fprintf(stderr, "gpu: subgroup-32 pipeline %d rejected (%d), falling back to portable shader\n", i, r);
+            if (use_mm32) { g->mm_sub32 = 0; if (!env_get("GPU_EX_MM4")) g->ex_mm4 = 0; }
+            else if (use_norm32) g->norm_sub32 = 0;
+            else if (use_route32) g->route_sub32 = 0;
+            else if (use_nl32) g->nl_sub32 = 0;
             i--;
             continue;
         }
@@ -3385,7 +3406,10 @@ static float route_scale(const GpuGraph *m) { return m->c[C_ROUTE_SCALE] > 0 ? (
 /* Y[t] = W X[t] (rows of W: all, or rows of one expert per slot with idx) */
 static void mm(Gpu *g, const GMat *W, Addr x, int xs, Addr y, int ys, int T, Addr idx, int rows_per_expert, int xdiv) {
     PcMM p = {W->d, W->s, x, y, idx, W->m, W->type, idx ? rows_per_expert : (int)W->rows, W->cols, T, xs, ys, xdiv, 0};
-    if (T>1 && !idx && g->pipe[PL_KPREFILL] && g->m && g->m->packed_prompt &&
+    int gguf_coop = g->has_coop && !idx && T >= g->coop_min && gguf_k_type(W->type) &&
+        !(W->cols % 256) && !(env_get("GGUF_COOP") && !strcmp(env_get("GGUF_COOP"), "0")) &&
+        (uint64_t)W->rows * W->cols / 256 * (W->type == WT_GG_Q4_K ? 144 : 210) <= UINT32_MAX;
+    if (T>1 && !idx && !gguf_coop && g->pipe[PL_KPREFILL] && g->m && g->m->packed_prompt &&
         gguf_k_type(W->type) && !(x&15) && !(xs%4) && !(W->cols%256) &&
         xdiv==1 && (uint64_t)W->rows*W->cols/256*(W->type==WT_GG_Q4_K?144:210)<=UINT32_MAX) {
         g->recorded_decode|=64;
@@ -3400,7 +3424,7 @@ static void mm(Gpu *g, const GMat *W, Addr x, int xs, Addr y, int ys, int T, Add
         dispatch(g,fast?PL_KFAST:PL_KDECODE,&p,sizeof p,(uint32_t)(p.rows+7)/8,1);
         return;
     }
-    if (g->has_coop && !idx && T >= g->coop_min && (W->type == WT_Q8 || W->type == WT_Q4 || W->type == WT_IQ4NL || W->type == WT_KF4)) {   /* prefill: tensor cores, 64 rows x 16 tokens per workgroup */
+    if (g->has_coop && !idx && T >= g->coop_min && (W->type == WT_Q8 || W->type == WT_Q4 || W->type == WT_IQ4NL || W->type == WT_KF4 || gguf_coop)) {   /* prefill: tensor cores, 64 rows x 16 tokens per workgroup */
         if (g->coop_wide > 0 && T >= g->coop_wide)   /* 32+ tokens: MMCW_ROWS rows x 64 tokens, the same sums (see mm_coopw.comp) */
             dispatch(g, PL_MMCW, &p, sizeof p, (uint32_t)((p.rows + MMCW_ROWS - 1) / MMCW_ROWS), (uint32_t)((T + 63) / 64));
         else

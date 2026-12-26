@@ -5,6 +5,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
 #include "common.glsl"
+#include "mm_gguf.glsl"
 // The wide-tile form of mm_coop.comp for long prompts: Y[t][r] = sum_c W[r][c] * X[t][c] on the tensor cores (16x16x16, fp16 in,
 // fp32 out) for Q8 / Q4 / IQ4_NL / KF4 weights. One workgroup = 4 subgroups of 32 lanes = RW rows x 64 tokens; subgroup s takes RW/4 rows
 // (NA A tiles) and all 64 tokens (4 B tiles). Each step covers KB2 blocks of 32 columns. The shared tiles are double-buffered:
@@ -51,8 +52,14 @@ void main() {
             uint kb = (st) * uint(KB2) + uint((u >> 1) % KB2); \
             q[i] = uvec4(0u); d[i] = 0.0; \
             if (r < p.rows && kb < nb) { \
-                d[i] = f16_at(S, uint(r) * nb + kb); \
-                q[i] = p.type == 1 ? W.v[uint(r) * (uint(p.cols) / 16u) + kb * 2u + uint(hf)] : W.v[uint(r) * nb + kb]; \
+                if (p.type == 50 || p.type == 51) { \
+                    bool q4 = (p.type == 50); \
+                    uint sb = uint(r) * (uint(p.cols) >> 8u) + (kb >> 3u); \
+                    q[i] = uvec4(sb * (q4 ? 144u : 210u), ((kb & 7u) << 5u) + uint(hf) * 16u, 1u, 0u); \
+                } else { \
+                    d[i] = f16_at(S, uint(r) * nb + kb); \
+                    q[i] = p.type == 1 ? W.v[uint(r) * (uint(p.cols) / 16u) + kb * 2u + uint(hf)] : W.v[uint(r) * nb + kb]; \
+                } \
             } \
         } \
         [[unroll]] for (int i = 0; i < XPT; i++) { \
@@ -75,7 +82,15 @@ void main() {
             int u = tid + i * 128, hf = u & 1; \
             int wo = (bf) * WSZ + (((u / (2 * KB2)) * LD + ((u >> 1) % KB2) * 32 + hf * 16) >> 2); \
             float dd = d[i]; \
-            if (p.type == 1) { \
+            if (p.type == 50 || p.type == 51) { \
+                if (q[i].z != 0u) { \
+                    U32 WK = U32(p.w); \
+                    bool q4 = (p.type == 50); \
+                    for (int w4 = 0; w4 < 4; w4++) Ws[wo + w4] = f16vec4(k_weights(WK, q[i].x, q[i].y + uint(w4) * 4u, q4)); \
+                } else { \
+                    for (int w4 = 0; w4 < 4; w4++) Ws[wo + w4] = f16vec4(0.0); \
+                } \
+            } else if (p.type == 1) { \
                 for (int w4 = 0; w4 < 4; w4++) { \
                     int a = int(q[i][w4]); \
                     Ws[wo + w4] = f16vec4(dd * vec4(bitfieldExtract(a, 0, 8), bitfieldExtract(a, 8, 8), bitfieldExtract(a, 16, 8), bitfieldExtract(a, 24, 8))); \

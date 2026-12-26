@@ -186,6 +186,11 @@ size_t model_copy_index_bytes(const Model *m);
 int model_copy_index_limit(const Model *m, int independent);
 int model_copy_index_probe(Model *m, int current, int cap, int periodic, int *out);
 void model_copy_index_selected(int n);
+/* Universal zero-VRAM lossless copy-ahead speculative drafter for MTP-less models. */
+void model_auto_copy_reset(Model *m);
+int  model_auto_copy_draft(Model *m, int current_tok, int max_k, int *out);
+void model_auto_copy_feedback(Model *m, int drafted, int accepted);
+void model_auto_copy_tick(Model *m);
 int model_spec_limit(const Model *m); /* safe speculative guesses; 0 means ordinary only */
 /* Before FWD_SPEC with a non-MTP proposal: align an outstanding MTP row
    to the known current token, without scoring it. Return 0 or -1. */

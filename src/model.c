@@ -5834,6 +5834,137 @@ static int indexed_block(const Model *m, int cap, int *out, int *len) {
     return n;
 }
 void model_copy_index_selected(int n) { if (n>0) mp_copy_selected(n,1); }
+
+/* Universal request-local O(1) 4-way 3-gram + syntax-indentation speculative drafter
+   for pure-attention dense and MoE models without a neural MTP/DFlash drafter. */
+#define AC_BUCKETS 4096
+typedef struct AutoCopy {
+    int32_t tri[AC_BUCKETS][4];
+    int cursor, streak, consec_zero, cooldown;
+} AutoCopy;
+
+static uint32_t ac_hash3(int a, int b, int c) {
+    uint32_t x = 2166136261u;
+    x = (x ^ (uint32_t)a) * 16777619u;
+    x = (x ^ (uint32_t)b) * 16777619u;
+    x = (x ^ (uint32_t)c) * 16777619u;
+    return (x ^ (x >> 16)) & (AC_BUCKETS - 1);
+}
+
+static int ac_bad_tok(const Model *m, int id) {
+    return id < 0 || id >= m->c[C_VOCAB] || id >= m->tok.n_vocab ||
+           (m->tok.is_special && m->tok.is_special[id]);
+}
+
+void model_auto_copy_reset(Model *m) {
+    if (!m || !m->ac) return;
+    memset(m->ac, 0, sizeof *m->ac);
+}
+
+void model_auto_copy_tick(Model *m) {
+    if (m && m->ac && m->ac->cooldown > 0) m->ac->cooldown--;
+}
+
+void model_auto_copy_feedback(Model *m, int drafted, int accepted) {
+    if (!m || !m->ac || drafted <= 0) return;
+    if (accepted >= drafted) {
+        m->ac->streak++;
+        m->ac->consec_zero = 0;
+        m->ac->cooldown = 0;
+    } else if (accepted > 0) {
+        m->ac->streak = 0;
+        m->ac->consec_zero = 0;
+        m->ac->cooldown = 0;
+    } else {
+        m->ac->streak = 0;
+        m->ac->consec_zero++;
+        if (m->c[C_EXPERTS] > 0 && m->ac->consec_zero >= 2) m->ac->cooldown = 6;
+    }
+}
+
+int model_auto_copy_draft(Model *m, int current_tok, int max_k, int *out) {
+    if (!m || !m->copy_on || m->spec_rows || !out || max_k < 1 || ac_bad_tok(m, current_tok)) return 0;
+    int n = m->pos;
+    if (n < 3) return 0;
+    if (!m->ac) {
+        m->ac = (AutoCopy *)calloc(1, sizeof *m->ac);
+        if (!m->ac) return 0;
+    }
+    AutoCopy *ac = m->ac;
+    if (ac->cursor > n - 1) memset(ac, 0, sizeof *ac);
+    const int *h = m->hist;
+    for (int e = ac->cursor; e < n - 1; e++) {
+        if (e < 2) continue;
+        if (ac_bad_tok(m, h[e - 2]) || ac_bad_tok(m, h[e - 1]) || ac_bad_tok(m, h[e])) continue;
+        uint32_t b = ac_hash3(h[e - 2], h[e - 1], h[e]);
+        ac->tri[b][3] = ac->tri[b][2];
+        ac->tri[b][2] = ac->tri[b][1];
+        ac->tri[b][1] = ac->tri[b][0];
+        ac->tri[b][0] = e + 1;
+    }
+    ac->cursor = n - 1;
+
+    int best_e = -1, best_L = 0;
+    if (!ac_bad_tok(m, h[n - 2]) && !ac_bad_tok(m, h[n - 1])) {
+        uint32_t b = ac_hash3(h[n - 2], h[n - 1], current_tok);
+        for (int s = 0; s < 4; s++) {
+            int end1 = ac->tri[b][s];
+            if (end1 <= 0) break;
+            int e = end1 - 1;
+            if (e < 2 || e >= n - 1) continue;
+            if (h[e] != current_tok || h[e - 1] != h[n - 1] || h[e - 2] != h[n - 2]) continue;
+            int w = 3;
+            while (w < 64 && e - w >= 0 && n - w >= 0 && h[e - w] == h[n - w]) w++;
+            if (w > best_L || (w == best_L && e > best_e)) {
+                best_L = w;
+                best_e = e;
+            }
+        }
+    }
+
+    int is_moe = m->c[C_EXPERTS] > 0;
+    int min_L = (is_moe && ac->cooldown > 0) ? 4 : 3;
+    if (best_L >= min_L && best_e >= 0) {
+        int want = !is_moe ? (best_L >= 4 ? 7 : 4)
+                           : ((best_L >= 7 || ac->streak >= 1) ? 7 : (best_L >= 4 ? 5 : 3));
+        if (want > max_k) want = max_k;
+        if (want > 7) want = 7;
+        int have = n - 1 - best_e, cnt = 0;
+        for (int k = 0; k < want; k++) {
+            int v = k < have ? h[best_e + 1 + k] : k == have ? current_tok : out[k - have - 1];
+            if (ac_bad_tok(m, v)) break;
+            out[cnt++] = v;
+        }
+        if (cnt > 0) return cnt;
+    }
+
+    if (ac->cooldown == 0 && m->syntax_spec) {
+        int blen = 0;
+        const uint8_t *bytes = tok_bytes(&m->tok, current_tok, &blen);
+        if (bytes && blen > 0 && bytes[blen - 1] == '\n') {
+            int stop = n - 96;
+            if (stop < 0) stop = 0;
+            for (int i = n - 1; i >= stop; i--) {
+                int hlen = 0;
+                const uint8_t *hb = tok_bytes(&m->tok, h[i], &hlen);
+                if (!hb || hlen <= 0 || hb[hlen - 1] != '\n') continue;
+                if (i + 1 >= n) continue;
+                int indent_id = h[i + 1];
+                if (ac_bad_tok(m, indent_id)) break;
+                int ilen = 0;
+                const uint8_t *ib = tok_bytes(&m->tok, indent_id, &ilen);
+                if (!ib || ilen < 1 || ilen > 32) break;
+                int all_ws = 1;
+                for (int j = 0; j < ilen; j++) {
+                    if (ib[j] != ' ' && ib[j] != '\t') { all_ws = 0; break; }
+                }
+                if (all_ws) { out[0] = indent_id; return 1; }
+                break;
+            }
+        }
+    }
+    return 0;
+}
 /* Copy-ahead guesses: when the answer repeats earlier text (code being edited, a name, a
    quote), the words that followed the last earlier occurrence of the latest 3 words are good
    guesses, and cost nothing to make. They are used only when their first word is also the
@@ -7634,6 +7765,7 @@ void model_reset(Model *m) {
     ModelStorage *observation=rm_store(m);
     observation->generation=rm_add(observation->generation,1,&observation->overflow);
     model_copy_index_end(m);
+    model_auto_copy_reset(m);
     model_draft_words_end(m);
     if (m->ss) { ss_runtime(m)->broken = ss_runtime(m)->drafting = ss_runtime(m)->verifying = 0; m->ss_on = 0; }
     m->pos = 0; m->snap_n = m->spec_rows = 0;
@@ -8292,6 +8424,7 @@ int model_history(const Model *m, int *out, int cap) {
 int model_truncate(Model *m, int pos) {
     if (!model_truncatable(m) || m->spec_rows || pos < 0 || pos > m->pos) return -1;
     model_copy_index_end(m); /* also invalidate an equal-length edit/rebind */
+    if (m->ac && pos < m->ac->cursor) model_auto_copy_reset(m);
     if (m->dseen && pos < m->pos) {
         int b = pos % (SPEC_MAX + 1), V = model_vocab(m);
         if (m->pos - pos <= SPEC_MAX + 1 && m->draft_mark[b].pos1 == pos + 1) {
@@ -10162,6 +10295,7 @@ void model_free(Model *m) {
     loopres_close(m->loopres);
     model_dense_imatrix_end(m);
     model_copy_index_end(m);
+    free(m->ac); m->ac = NULL;
     model_draft_words_end(m);
     if (m->qssd) kv_file_close(&m->kfile);   /* Task 4.6.1: also removes the temporary spill file */
     free(m->qpath);

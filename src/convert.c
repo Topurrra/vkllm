@@ -1241,6 +1241,7 @@ static int bb_u32(ByteBuf *b, uint32_t v) { return bb_append(b, &v, 4); }
 /* Open-addressed string -> uint32_t hash table for O(1) merge lookup */
 typedef struct {
     const char **keys;
+    uint32_t *lens;
     uint32_t *vals;
     uint32_t mask;
 } StrIdMap;
@@ -1258,33 +1259,48 @@ static int smap_init(StrIdMap *m, size_t count) {
     uint32_t sz = 16;
     while ((size_t)sz < count * 2 + 16) sz <<= 1;
     m->keys = (const char **)calloc(sz, sizeof(const char *));
+    m->lens = (uint32_t *)calloc(sz, sizeof(uint32_t));
     m->vals = (uint32_t *)calloc(sz, sizeof(uint32_t));
-    if (!m->keys || !m->vals) { free(m->keys); free(m->vals); m->keys = NULL; m->vals = NULL; return -1; }
+    if (!m->keys || !m->lens || !m->vals) {
+        free(m->keys); free(m->lens); free(m->vals);
+        m->keys = NULL; m->lens = NULL; m->vals = NULL;
+        return -1;
+    }
     m->mask = sz - 1;
     return 0;
 }
 
 static void smap_free(StrIdMap *m) {
     free(m->keys);
+    free(m->lens);
     free(m->vals);
     m->keys = NULL;
+    m->lens = NULL;
     m->vals = NULL;
 }
 
-static void smap_put(StrIdMap *m, const char *key, uint32_t val) {
-    uint32_t h = (uint32_t)fnv1a_str(key, strlen(key)) & m->mask;
+static void smap_put_n(StrIdMap *m, const char *key, size_t len, uint32_t val) {
+    uint32_t h = (uint32_t)fnv1a_str(key, len) & m->mask;
     while (m->keys[h]) {
-        if (!strcmp(m->keys[h], key)) { m->vals[h] = val; return; }
+        if (m->lens[h] == (uint32_t)len && (len == 0 || memcmp(m->keys[h], key, len) == 0)) {
+            m->vals[h] = val;
+            return;
+        }
         h = (h + 1) & m->mask;
     }
     m->keys[h] = key;
+    m->lens[h] = (uint32_t)len;
     m->vals[h] = val;
+}
+
+static void smap_put(StrIdMap *m, const char *key, uint32_t val) {
+    smap_put_n(m, key, strlen(key), val);
 }
 
 static int smap_get(const StrIdMap *m, const char *key, size_t len, uint32_t *out) {
     uint32_t h = (uint32_t)fnv1a_str(key, len) & m->mask;
     while (m->keys[h]) {
-        if (strlen(m->keys[h]) == len && memcmp(m->keys[h], key, len) == 0) {
+        if (m->lens[h] == (uint32_t)len && (len == 0 || memcmp(m->keys[h], key, len) == 0)) {
             *out = m->vals[h];
             return 1;
         }
@@ -3233,7 +3249,7 @@ static int gg_build_tokenizer_blob(const GgConvMeta *gm, ByteBuf *out,
             dlen = copy_n;
             memcpy(scratch, raw_tmp, dlen);
         } else {
-            smap_put(&smap, raw_tmp, i);
+            smap_put_n(&smap, s, slen, i);
             dlen = is_spm ? decode_spm_token(raw_tmp, scratch, sizeof scratch)
                           : decode_gpt2_token(raw_tmp, u2b, scratch, sizeof scratch);
         }
@@ -3275,10 +3291,8 @@ static int gg_build_tokenizer_blob(const GgConvMeta *gm, ByteBuf *out,
         StrIdMap dmap;
         if (smap_init(&dmap, nv) != 0) goto oom_tok;
         for (uint32_t i = 0; i < nv; i++) {
-            if (!is_spec[i] && tok_len[i] > 0 && tok_len[i] < sizeof(raw_tmp) - 1) {
-                memcpy(raw_tmp, tok_bytes[i], tok_len[i]);
-                raw_tmp[tok_len[i]] = '\0';
-                smap_put(&dmap, raw_tmp, i);
+            if (!is_spec[i] && tok_len[i] > 0) {
+                smap_put_n(&dmap, (const char *)tok_bytes[i], tok_len[i], i);
             }
         }
         GgConvSpmOrd *ord = (GgConvSpmOrd *)malloc((size_t)nv * sizeof(GgConvSpmOrd));
@@ -3321,13 +3335,13 @@ static int gg_build_tokenizer_blob(const GgConvMeta *gm, ByteBuf *out,
     if (is_spm) {
         flags = 128u | (gm->add_space_prefix ? (1u << 8) : 0u);
     } else if (!strcmp(gm->tok_pre, "qwen2")) {
-        flags = 0u;
+        flags = 2u;
     } else if (!strcmp(gm->tok_pre, "llama-bpe") || !strcmp(gm->tok_pre, "llama3") || !strcmp(gm->tok_pre, "tekken")) {
         flags = 64u | 1u;
     } else if (!strcmp(gm->tok_pre, "smollm")) {
         flags = 16u | 32u;
     } else if (gm->tok_pre[0] == '\0' && (starts_with(gm->arch, "qwen"))) {
-        flags = 0u;
+        flags = 2u;
     } else {
         flags = 16u;
     }

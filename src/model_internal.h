@@ -121,6 +121,7 @@ struct Model {
     int spec_rows; uint8_t spec_embed[SPEC_MAX + 1]; /* open verification; 0 rows means closed */
     int dn_tot, dn_new, d_strict;             /* words seen in the chat, how many were new rarer ones; test flag */
     struct CopyIndex *ci; int ci_active, ci_floor, ci_last, ci_full; /* request-local: not copied into slot/disk snapshots */
+    struct AutoCopy *ac;                                             /* request-local universal copy-ahead drafter */
     int copy_on, syntax_spec;                 /* copy-ahead guesses (see copy_ahead) and syntax-aware indentation continuation */
     int copy_max, copy_strong;                /* DFlash + copy-ahead: longest copy block; match length that prefers the copy */
     int copy_last, copy_full;                 /* the last DFlash step's copy block (0 = none); it was accepted whole */

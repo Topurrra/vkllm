@@ -2449,7 +2449,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     int idx_cap=0, indexed=0, idx_failed=0;
     uint64_t idx_lookups=0, idx_hits=0;
     size_t idx_bytes=0;
-    float *idx_logits=NULL;
+    float *idx_logits=NULL, *copy_logits=NULL;
     const size_t idx_budget=(size_t)32*1024*1024;
     const char *idx_reason=!s->copy_index ? "off" : s->spec_cost ? "spec-cost-priority" :
         !s->copy_ahead ? "copy-ahead-off" : use_lm || use_ss ? "unsupported-drafter" : NULL;
@@ -2512,6 +2512,13 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     const char *reference_ids=trace_scores ? getenv("VKLLM_GREEDY_PREFIX") : NULL;
     if (reference_ids && !*reference_ids) reference_ids=NULL;
     int trace_ids = trace_scores || (trace && !strcmp(trace,"ids"));
+    const char *ac_env = env_get("AUTO_COPY");
+    int copy_cap = safe_width < 7 ? safe_width : 7;
+    if (s->copy_max > 0 && s->copy_max < copy_cap) copy_cap = s->copy_max;
+    int use_copy = !(ac_env && !strcmp(ac_env, "0")) &&
+        s->copy_ahead && independent && !indexed && !s->spec_cost && !qv && !trace_ids &&
+        s->gpu_kv_max == 0 && copy_cap >= 1 && model_truncatable(m);
+    if (use_copy) model_auto_copy_reset(m);
     int queued[16], next_id=0, pending_ids=0;
     const char *chain_env = getenv("VKLLM_GPU_CHAIN");
     int chain_lim = session_features(m).chain_limit;
@@ -2754,6 +2761,27 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
             }
             if (gen_stopped()) goto cancelled;
         }
+        if (use_copy) {
+            nd = 0;
+            int max_d = room - 1 < s->max_tokens - n_gen - 1 ? room - 1 : s->max_tokens - n_gen - 1;
+            if (max_d > copy_cap) max_d = copy_cap;
+            if (max_d >= 1 && !is_stop(tok_id)) {
+                ProfileProposal pp = profile_propose(pf);
+                int hit = model_auto_copy_draft(m, tok_id, max_d, drafts);
+                if (hit > 0 && !vl) {
+                    size_t bytes = (size_t)(copy_cap + 1) * (size_t)V * sizeof *vl;
+                    copy_logits = (float *)malloc(bytes);
+                    if (!copy_logits) { hit = 0; use_copy = 0; }
+                    else {
+                        vl = copy_logits;
+                        if (pf) pf->request_scratch += bytes;
+                    }
+                }
+                nd = hit > 0 ? hit : 0;
+                proposal = profile_proposed(pf, pp, MP_COPY, nd, 1);
+            }
+            if (!nd) model_auto_copy_tick(m);
+        }
         if (use_ss) {
             /* The target draws once for each consumed output row. A deterministic
                adapter guess only decides whether the next row can be reused. */
@@ -2838,7 +2866,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
             nd = 0;
             continue;
         }
-        if ((!use_mtp && !use_df && !use_lm && !indexed) || (cost.on && (!cost.depth || !nd))) {
+        if ((!use_mtp && !use_df && !use_lm && !indexed && !(use_copy && nd > 0)) || (cost.on && (!cost.depth || !nd))) {
             int pick = !trace_scores && pick_setup(m, s, cs);
 #ifdef VKLLM_METAL
             if (!pick && !trace_scores && !qv && !use_mtp && !use_df && !use_lm && !indexed &&
@@ -3053,10 +3081,11 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                 model_draft_words_round(m, complete, words_guarded ? -1 : words_phase, left < avail ? left : avail);
                 words_mixed = 0;
             }
-            int accept_rc = model_accept_checked(m, use_df, a, next, redraft, drafts, &nd);
+            int accept_rc = model_accept_checked(m, use_df, a, next, use_copy ? 0 : redraft, drafts, &nd);
             if (pf) pp.start += pf->time[MP_VERIFY][MP_COMMIT].seconds - commit_before;
-            proposal = profile_proposed(pf, pp, producer, nd, redraft > 0);
+            proposal = profile_proposed(pf, pp, producer, nd, redraft > 0 && !use_copy);
             if (accept_rc) goto forward_failed;
+            if (use_copy) model_auto_copy_feedback(m, words_offered, a);
             profile_round_keep(pf, pr, verified_width, a);
         }
         tok_id = next;
@@ -3128,12 +3157,15 @@ gen_cleanup:
         } else fprintf(stderr,"COPY_INDEX state=%s\n",idx_reason ? idx_reason : cost_inactive);
     }
     model_copy_index_end(m); free(idx_logits);
+    model_auto_copy_reset(m); free(copy_logits);
     if (s->memory_pressure) model_runtime_set(m,MODEL_RT_COPY_LOGITS,0);
     g_gt.prefill_s = t1 - t0; g_gt.decode_s = t2 - t1; g_gt.n_gen = n_gen;
     if (!s->quiet && !g_hook && stop != GEN_KV_IO_ERROR) {
         char extra[128] = "";
         if ((use_mtp || use_df || use_lm || use_ss) && st->drafted)
             snprintf(extra, sizeof extra, " | %s: %.0f%% of guesses right", use_lm ? "draft model" : use_ss ? "solospec" : "draft layer", 100.0 * st->accepted / st->drafted);
+        else if (use_copy && st->drafted)
+            snprintf(extra, sizeof extra, " | copy draft: %ld/%ld accepted (%.0f%%)", st->accepted, st->drafted, 100.0 * st->accepted / st->drafted);
         if (mtp_adapt) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | adaptive mtp: %d", K);
         if (adapt) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | adaptive block: %d (last steps: %.0f%% right)", K + 1, 100.0 * adapt_rate);
         fprintf(stderr, GRAY "[prompt: %d tokens, %.1f tok/s | answer: %d tokens, %.1f tok/s%s | context %d/%d]" RESET "\n",
@@ -11654,9 +11686,11 @@ int main(int argc, char **argv) {
         fputs("HC precision requires supported multi-stream CPU projections and worker scratch memory\n",stderr);
         model_free(m); return 1;
     }
+    int total_layers = model_cfg(m, C_LAYERS);
+    int want_gpu_layers = (total_layers > 0 && mo.gpu_layers > total_layers) ? total_layers : mo.gpu_layers;
     if ((mo.gpu_head > 0 && opt_is_set(find_opt("gpu_head")) && !model_gpu_head(m)) ||
         (mo.gpu_prefill_only && opt_is_set(find_opt("gpu_prefill_only")) && !model_gpu_prefill_only(m)) ||
-        (mo.gpu_layers > 0 && opt_is_set(find_opt("gpu_layers")) && model_gpu_layers(m) < mo.gpu_layers)) {
+        (want_gpu_layers > 0 && opt_is_set(find_opt("gpu_layers")) && model_gpu_layers(m) < want_gpu_layers)) {
         fputs("gpu: explicit placement unavailable. Reduce the requested layers or remove the head/prefill pin.\n",stderr);
         model_gpu_evidence(m,NULL,"placement-rejected");
         model_free(m);

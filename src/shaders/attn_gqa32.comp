@@ -1,0 +1,287 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+// 32-lane warp-shuffle Shared-KV Grouped-Query FlashDecoding (mode 0 single-pass + mode 1 split-K).
+// Replaces 2*nh_act inner-loop shared-memory reduction barriers per 16-token KV tile with 3 warp
+// subgroupShuffleXor instructions across the 8 contiguous lanes of each key position kp.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 q, kc, vc, qp, ao, fl, part;
+    int nh, nkv, hd, slot0, sparse, ratio, gb, maxg;
+    int kvt, rowb;
+    int gate;
+    float smul;
+    int nsplit, chunk, mode;
+    int window;
+    uvec2 dyn;
+} p;
+int slot0() { bool d = p.dyn != uvec2(0); int v = I32(d ? p.dyn : p.q).v[0]; return d ? v : p.slot0; }
+int phys_slot(int vidx, int ret_n, int hot_start, int hot_base, int hot_cap) {
+    if (p.sparse != 2 || vidx < 64 + ret_n) return vidx;
+    int lp = hot_start + (vidx - 64 - ret_n);
+    return hot_base + (lp % hot_cap);
+}
+shared float sq[4 * 512];   // 8,192 B: query vectors for up to 4 heads of this GQA group
+shared uint skv[2112];      // 8,448 B: raw packed words of up to np cache rows (odd word stride)
+shared float s_sc[4 * 16];  //   256 B: tile scores / probabilities for 4 heads x 16 positions
+float skv_h(uint off) { vec2 v = unpackHalf2x16(skv[off >> 2]); return (off & 2u) != 0u ? v.y : v.x; }
+uint skv_b(uint off) { return bitfieldExtract(skv[off >> 2], int(off & 3u) * 8, 8); }
+float skv_val(uint ro, int hd, int d) {
+    int nb = hd / 32, b = d >> 5;
+    if (p.kvt == 0) return skv_h(ro + uint(2 * d));
+    if (p.kvt == 1) return skv_h(ro + uint(2 * b)) * float(bitfieldExtract(int(skv_b(ro + uint(nb * 2 + d))), 0, 8) << 24 >> 24);
+    vec2 dm = unpackHalf2x16(skv[(ro >> 2) + uint(b)]);
+    uint by = skv_b(ro + uint(nb * 4 + b * 16 + (d & 15)));
+    return float((d & 16) != 0 ? by >> 4 : by & 15u) * dm.x + dm.y;
+}
+void main() {
+    int tid = int(gl_LocalInvocationID.x);
+    int t = int(gl_WorkGroupID.y);
+    int rep = p.nh / p.nkv;
+    int ng = (rep + 3) / 4;
+    int wgs_per_split = p.nkv * ng;
+    int sp = (p.mode == 1) ? (int(gl_WorkGroupID.x) / wgs_per_split) : 0;
+    int wg = (p.mode == 1) ? (int(gl_WorkGroupID.x) % wgs_per_split) : int(gl_WorkGroupID.x);
+    int kvh = wg / ng;
+    int g0 = (wg % ng) * 4;
+    int nh_act = min(4, rep - g0);
+    int h0 = kvh * rep + g0;
+    int hd = p.hd;
+    int pos = slot0() + t;
+
+    int ret_n = p.ratio;
+    int hot_start = p.gb;
+    int hot_cap = p.maxg & 0xFFFF;
+    int hot_base = (p.maxg >> 16) & 0xFFFF;
+    int hot_n = max(0, pos - hot_start + 1);
+    int vtotal = (pos < 64) ? (pos + 1) : (64 + ret_n + hot_n);
+    int lo = 0, hi = (p.sparse == 2) ? (vtotal - 1) : pos;
+    if (p.sparse != 2 && p.window > 0) lo = max(0, pos - p.window + 1);
+    if (p.mode == 1) {
+        int hi_full = hi;
+        lo += sp * p.chunk;
+        hi = min(hi_full, lo + p.chunk - 1);
+    }
+
+    F32 Qf = F32(p.q);
+    for (int r = 0; r < nh_act; r++) {
+        int base_q = (t * p.nh + h0 + r) * hd;
+        for (int d = tid; d < hd; d += 128) sq[r * hd + d] = Qf.v[base_q + d];
+    }
+    barrier();
+
+    int cg = (p.sparse == 1 && p.ratio > 0) ? (pos + 1) / p.ratio : 0;
+    bool sparse = p.sparse == 1 && cg > p.gb;
+    U32 KC = U32(p.kc), VC = U32(p.vc);
+    int rw = p.rowb >> 2;
+    int st = rw | 1;
+    int np = (st * 16 <= 2112) ? 16 : 8;
+    float scale = inversesqrt(float(hd)) * p.smul;
+
+    float m[4] = float[4](-1e30, -1e30, -1e30, -1e30);
+    float l[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    float acc[4][4];
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) acc[r][c] = 0.0;
+
+    int kp = tid >> 3;
+    int lane = tid & 7;
+    int nb = hd / 32;
+
+    for (int j0 = lo; j0 <= hi; j0 += np) {
+        int cnt = min(np, hi + 1 - j0);
+        if (sparse) {
+            bool any_active = false;
+            for (int k = 0; k < cnt; k++) {
+                int j = j0 + k;
+                if (j >= cg * p.ratio || I32(p.fl).v[t * p.maxg + j / p.ratio] != 0) {
+                    any_active = true;
+                    break;
+                }
+            }
+            if (!any_active) continue;
+        }
+
+        // Cooperatively load cnt Key rows for kvh into skv once for all nh_act heads
+        int nwords = cnt * rw;
+        for (int i = tid; i < nwords; i += 128) {
+            int r = i / rw;
+            int w = i - r * rw;
+            int pslot = phys_slot(j0 + r, ret_n, hot_start, hot_base, hot_cap);
+            skv[r * st + w] = KC.v[(uint(pslot) * uint(p.nkv) + uint(kvh)) * uint(rw) + uint(w)];
+        }
+        barrier();
+
+        // 128-thread parallel 4-head score computation (16 positions x 8 lanes)
+        bool ok = (kp < cnt);
+        if (ok && sparse) {
+            int j = j0 + kp;
+            if (j < cg * p.ratio) ok = I32(p.fl).v[t * p.maxg + j / p.ratio] != 0;
+        }
+        float p0 = 0.0, p1 = 0.0, p2 = 0.0, p3 = 0.0;
+        if (ok) {
+            uint ro_w = uint(kp * st);
+            uint ro_b = ro_w << 2;
+            if (p.kvt == 0) {
+                for (int i = lane; i < hd / 2; i += 8) {
+                    vec2 k = unpackHalf2x16(skv[ro_w + uint(i)]);
+                    int d0 = 2 * i;
+                    p0 += sq[d0] * k.x + sq[d0 + 1] * k.y;
+                    if (nh_act > 1) p1 += sq[hd + d0] * k.x + sq[hd + d0 + 1] * k.y;
+                    if (nh_act > 2) p2 += sq[2 * hd + d0] * k.x + sq[2 * hd + d0 + 1] * k.y;
+                    if (nh_act > 3) p3 += sq[3 * hd + d0] * k.x + sq[3 * hd + d0 + 1] * k.y;
+                }
+            } else if (p.kvt == 1) {
+                uint wd = (ro_b + uint(nb * 2)) >> 2;
+                for (int b = 0; b < nb; b++) {
+                    float sc = skv_h(ro_b + uint(b * 2));
+                    int u = int(skv[wd + uint(b * 8 + lane)]);
+                    float k0 = float(bitfieldExtract(u, 0, 8)) * sc;
+                    float k1 = float(bitfieldExtract(u, 8, 8)) * sc;
+                    float k2 = float(bitfieldExtract(u, 16, 8)) * sc;
+                    float k3 = float(bitfieldExtract(u, 24, 8)) * sc;
+                    int o = b * 32 + lane * 4;
+                    p0 += sq[o] * k0 + sq[o + 1] * k1 + sq[o + 2] * k2 + sq[o + 3] * k3;
+                    if (nh_act > 1) { int o1 = hd + o; p1 += sq[o1] * k0 + sq[o1 + 1] * k1 + sq[o1 + 2] * k2 + sq[o1 + 3] * k3; }
+                    if (nh_act > 2) { int o2 = 2 * hd + o; p2 += sq[o2] * k0 + sq[o2 + 1] * k1 + sq[o2 + 2] * k2 + sq[o2 + 3] * k3; }
+                    if (nh_act > 3) { int o3 = 3 * hd + o; p3 += sq[o3] * k0 + sq[o3 + 1] * k1 + sq[o3 + 2] * k2 + sq[o3 + 3] * k3; }
+                }
+            } else {
+                uint wd = ro_w + uint(nb);
+                for (int idx = lane; idx < nb * 4; idx += 8) {
+                    int b = idx >> 2;
+                    int w = idx & 3;
+                    vec2 dm = unpackHalf2x16(skv[ro_w + uint(b)]);
+                    uint u = skv[wd + uint(idx)];
+                    float sq0 = 0.0, sx0 = 0.0, sq1 = 0.0, sx1 = 0.0;
+                    float sq2 = 0.0, sx2 = 0.0, sq3 = 0.0, sx3 = 0.0;
+                    for (int k = 0; k < 4; k++) {
+                        uint by = (u >> (8 * k)) & 255u;
+                        float lo_v = float(by & 15u), hi_v = float(by >> 4);
+                        int o = b * 32 + w * 4 + k;
+                        float ql0 = sq[o], qh0 = sq[o + 16];
+                        sq0 += ql0 * lo_v + qh0 * hi_v; sx0 += ql0 + qh0;
+                        if (nh_act > 1) { float ql1 = sq[hd + o], qh1 = sq[hd + o + 16]; sq1 += ql1 * lo_v + qh1 * hi_v; sx1 += ql1 + qh1; }
+                        if (nh_act > 2) { float ql2 = sq[2 * hd + o], qh2 = sq[2 * hd + o + 16]; sq2 += ql2 * lo_v + qh2 * hi_v; sx2 += ql2 + qh2; }
+                        if (nh_act > 3) { float ql3 = sq[3 * hd + o], qh3 = sq[3 * hd + o + 16]; sq3 += ql3 * lo_v + qh3 * hi_v; sx3 += ql3 + qh3; }
+                    }
+                    p0 += dm.x * sq0 + dm.y * sx0;
+                    if (nh_act > 1) p1 += dm.x * sq1 + dm.y * sx1;
+                    if (nh_act > 2) p2 += dm.x * sq2 + dm.y * sx2;
+                    if (nh_act > 3) p3 += dm.x * sq3 + dm.y * sx3;
+                }
+            }
+        }
+
+        // Reduce 8 contiguous lanes per position via 3 warp-local subgroupShuffleXor ops
+        vec4 sum4 = vec4(p0, p1, p2, p3);
+        sum4 += subgroupShuffleXor(sum4, 1u);
+        sum4 += subgroupShuffleXor(sum4, 2u);
+        sum4 += subgroupShuffleXor(sum4, 4u);
+        if (lane == 0) {
+            s_sc[kp] = ok ? sum4.x * scale : -1e30;
+            if (nh_act > 1) s_sc[16 + kp] = ok ? sum4.y * scale : -1e30;
+            if (nh_act > 2) s_sc[32 + kp] = ok ? sum4.z * scale : -1e30;
+            if (nh_act > 3) s_sc[48 + kp] = ok ? sum4.w * scale : -1e30;
+        }
+        barrier();
+
+        // Online softmax max update (uniform across all threads)
+        float corr[4] = float[4](1.0, 1.0, 1.0, 1.0);
+        bool head_act[4] = bool[4](false, false, false, false);
+        bool any_valid = false;
+        for (int r = 0; r < nh_act; r++) {
+            float mt = -1e30;
+            for (int k = 0; k < cnt; k++) mt = max(mt, s_sc[r * 16 + k]);
+            if (mt > -1e29) {
+                any_valid = true;
+                head_act[r] = true;
+                float mn = max(m[r], mt);
+                corr[r] = exp(m[r] - mn);
+                m[r] = mn;
+            }
+        }
+        if (!any_valid) continue;
+        barrier();
+
+        // Convert scores to unnormalized probs in s_sc, rescale acc, and load cnt Value rows into skv
+        if (tid < nh_act * 16) {
+            int r = tid >> 4;
+            int k = tid & 15;
+            float sc = s_sc[tid];
+            s_sc[tid] = (k < cnt && head_act[r] && sc > -1e29) ? exp(sc - m[r]) : 0.0;
+        }
+        for (int i = tid; i < nwords; i += 128) {
+            int r = i / rw;
+            int w = i - r * rw;
+            int pslot = phys_slot(j0 + r, ret_n, hot_start, hot_base, hot_cap);
+            skv[r * st + w] = VC.v[(uint(pslot) * uint(p.nkv) + uint(kvh)) * uint(rw) + uint(w)];
+        }
+        for (int r = 0; r < nh_act; r++) {
+            if (head_act[r]) {
+                for (int c = 0; c < 4; c++) acc[r][c] *= corr[r];
+            }
+        }
+        barrier();
+
+        for (int r = 0; r < nh_act; r++) {
+            if (head_act[r]) {
+                float ps = 0.0;
+                for (int k = 0; k < cnt; k++) ps += s_sc[r * 16 + k];
+                l[r] = l[r] * corr[r] + ps;
+            }
+        }
+
+        // Accumulate Values (decode each V element once and broadcast to all nh_act heads)
+        for (int k = 0; k < cnt; k++) {
+            float p0v = s_sc[k];
+            float p1v = nh_act > 1 ? s_sc[16 + k] : 0.0;
+            float p2v = nh_act > 2 ? s_sc[32 + k] : 0.0;
+            float p3v = nh_act > 3 ? s_sc[48 + k] : 0.0;
+            if (p0v == 0.0 && p1v == 0.0 && p2v == 0.0 && p3v == 0.0) continue;
+            uint ro = uint(k * st) << 2;
+            for (int c = 0; c < 4; c++) {
+                int d = tid + c * 128;
+                if (d >= hd) break;
+                float v = skv_val(ro, hd, d);
+                acc[0][c] += p0v * v;
+                if (nh_act > 1) acc[1][c] += p1v * v;
+                if (nh_act > 2) acc[2][c] += p2v * v;
+                if (nh_act > 3) acc[3][c] += p3v * v;
+            }
+        }
+        barrier();
+    }
+
+    if (p.mode == 1) {
+        F32 PT = F32(p.part);
+        for (int r = 0; r < nh_act; r++) {
+            int base = ((t * p.nh + h0 + r) * p.nsplit + sp) * (hd + 2);
+            for (int c = 0; c < 4; c++) {
+                int d = tid + c * 128;
+                if (d >= hd) break;
+                PT.v[base + d] = acc[r][c];
+            }
+            if (tid == 0) {
+                PT.v[base + hd] = m[r];
+                PT.v[base + hd + 1] = l[r];
+            }
+        }
+        return;
+    }
+
+    F32 QP = F32(p.qp), AO = F32(p.ao);
+    for (int r = 0; r < nh_act; r++) {
+        int h = h0 + r;
+        for (int c = 0; c < 4; c++) {
+            int d = tid + c * 128;
+            if (d >= hd) break;
+            float o = l[r] > 0.0 ? acc[r][c] / l[r] : 0.0;
+            if (p.gate != 0) o *= sigmoid(QP.v[(t * p.nh + h) * hd * 2 + hd + d]);
+            AO.v[(t * p.nh + h) * hd + d] = o;
+        }
+    }
+}

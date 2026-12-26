@@ -9,6 +9,7 @@
 // one_plus = 4: Gemma 4's post norm joining the residual stream: y = (y + x / rms(x) * (1 + w)) * mul.
 // one_plus = 5: post norm and residual with direct gamma: y = (y + x / rms(x) * w) * mul.
 // one_plus = 6: fused HC mix_out + RMSNorm: x += (inj ? inj[t*hc_n+g] : 1) * dy[t*n+i]; y = x / rms(x) * (1 + w).
+// one_plus = 7: fused residual add + direct-gamma RMSNorm: x += (inj ? inj[t*hc_n+g] : 1) * dy[t*n+i]; y = x / rms(x) * w.
 layout(local_size_x = 32) in;
 layout(push_constant) uniform P {
     uvec2 x, y, w;
@@ -30,7 +31,7 @@ void main() {
     if (proj) {
         F32 Wd = F32(p.w);
         for (int i = tid; i < p.n; i += 32) ss += X.v[xo + i] * Wd.v[g * p.wg + i];
-    } else if (p.one_plus == 6) {
+    } else if (p.one_plus == 6 || p.one_plus == 7) {
         float winj = p.inj != uvec2(0) ? F32(p.inj).v[t * p.hc_n + g] : 1.0;
         F32 DY = F32(p.dy);
         for (int i = tid; i < p.n; i += 32) {

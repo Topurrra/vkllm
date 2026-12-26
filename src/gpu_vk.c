@@ -185,7 +185,7 @@ struct Gpu {
     size_t qx_cap;               /* capacity (in activation elements) of scratch S_QX / S_QXD */
     Addr qx_src; int qx_cols, qx_T, qx_xs;   /* activation quantization cache across a group(g, 1) */
     int coop_wide;               /* the smallest token count that uses the wide-tile tensor-core kernel (mm_coopw) */
-    int ex_mm4, hc_fuse, spin_wait, mm_sub32, norm_sub32, route_sub32, nl_sub32;   /* subgroup-32 + kernel toggles */
+    int ex_mm4, hc_fuse, res_fuse, spin_wait, mm_sub32, norm_sub32, route_sub32, nl_sub32, qkprep_sub32, delta_sub32, attngqa_sub32;   /* subgroup-32 + kernel toggles */
     uint32_t subgroup_size, subgroup_min, subgroup_max;   /* Task 4.6.3 audit: the subgroup size the shaders get, and the VK_EXT_subgroup_size_control range */
     int coop_rss;                /* has_coop enabled through required 32-lane full subgroups (VK_EXT_subgroup_size_control) */
     VkDeviceSize vram;
@@ -1337,7 +1337,12 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             }
         }
     }
+    {
+        const char *rf_env = env_get("GPU_RESFUSE");
+        g->res_fuse = !(rf_env && !strcmp(rf_env, "0"));
+    }
     g->mm_sub32 = 0; g->norm_sub32 = 0; g->route_sub32 = 0; g->nl_sub32 = 0;
+    g->qkprep_sub32 = 0; g->delta_sub32 = 0; g->attngqa_sub32 = 0;
     if ((mode == VK_OPEN_FULL || mode == VK_OPEN_NL_FULL || mode == VK_OPEN_PROJECTION) && vkGetPhysicalDeviceProperties2) {
         VkPhysicalDeviceSubgroupProperties sg = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
         VkPhysicalDeviceProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sg};
@@ -1349,9 +1354,16 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             const char *mm32_env = env_get("GPU_MM32");
             const char *n32_env = env_get("GPU_NORM32");
             const char *r32_env = env_get("GPU_ROUTE32");
+            const char *qk32_env = env_get("GPU_QKPREP32");
+            const char *dl32_env = env_get("GPU_DELTA32");
+            const char *ag32_env = env_get("GPU_ATTNGQA32");
             if (!(mm32_env && !strcmp(mm32_env, "0"))) g->mm_sub32 = 1;
             if (!(n32_env && !strcmp(n32_env, "0"))) g->norm_sub32 = 1;
             if (!(r32_env && !strcmp(r32_env, "0"))) g->route_sub32 = 1;
+            if (!(qk32_env && !strcmp(qk32_env, "0"))) g->qkprep_sub32 = 1;
+            if (!(dl32_env && !strcmp(dl32_env, "0"))) g->delta_sub32 = 1;
+            if ((sg.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) &&
+                !(ag32_env && !strcmp(ag32_env, "0"))) g->attngqa_sub32 = 1;
         } else if ((mode == VK_OPEN_NL_FULL || mode == VK_OPEN_PROJECTION) && ok_ops && sg.subgroupSize == 32) {
             const char *nl32_env = env_get("GPU_NL32");
             if (!(nl32_env && !strcmp(nl32_env, "0"))) g->nl_sub32 = 1;
@@ -1472,7 +1484,10 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
         int use_norm32 = (i == PL_NORM) && g->norm_sub32;
         int use_route32 = (i == PL_ROUTE) && g->route_sub32;
         int use_nl32 = (i == PL_NVFP4 || i == PL_NL_GEMV || i == PL_NL_OPS) && g->nl_sub32;
-        int use_sub32 = use_mm32 || use_norm32 || use_route32 || use_nl32;
+        int use_qkprep32 = (i == PL_QKPREP) && g->qkprep_sub32;
+        int use_delta32 = (i == PL_DELTA || i == PL_DELTAR) && g->delta_sub32;
+        int use_attngqa32 = (i == PL_ATTNGQA) && g->attngqa_sub32;
+        int use_sub32 = use_mm32 || use_norm32 || use_route32 || use_nl32 || use_qkprep32 || use_delta32 || use_attngqa32;
         VkShaderModuleCreateInfo sci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         sci.codeSize = SPV_SIZE[i]; sci.pCode = SPV[i];
         if (i==PL_KDECODE && g->subgroup_k) { sci.codeSize=sizeof SPV_KDECODE32; sci.pCode=SPV_KDECODE32; }
@@ -1486,6 +1501,13 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
         } else if (use_nl32) {
             sci.codeSize = i == PL_NVFP4 ? sizeof SPV_NVFP4_32 : i == PL_NL_GEMV ? sizeof SPV_NL_GEMV32 : sizeof SPV_NL_OPS32;
             sci.pCode = i == PL_NVFP4 ? SPV_NVFP4_32 : i == PL_NL_GEMV ? SPV_NL_GEMV32 : SPV_NL_OPS32;
+        } else if (use_qkprep32) {
+            sci.codeSize = sizeof SPV_QKPREP32; sci.pCode = SPV_QKPREP32;
+        } else if (use_delta32) {
+            sci.codeSize = i == PL_DELTA ? sizeof SPV_DELTA32 : sizeof SPV_DELTA_REG32;
+            sci.pCode = i == PL_DELTA ? SPV_DELTA32 : SPV_DELTA_REG32;
+        } else if (use_attngqa32) {
+            sci.codeSize = sizeof SPV_ATTN_GQA32; sci.pCode = SPV_ATTN_GQA32;
         }
         VkShaderModule sm;
         if ((vr = vkCreateShaderModule(g->dev, &sci, NULL, &sm)) != VK_SUCCESS) {
@@ -1495,6 +1517,9 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
                 else if (use_norm32) g->norm_sub32 = 0;
                 else if (use_route32) g->route_sub32 = 0;
                 else if (use_nl32) g->nl_sub32 = 0;
+                else if (use_qkprep32) g->qkprep_sub32 = 0;
+                else if (use_delta32) g->delta_sub32 = 0;
+                else if (use_attngqa32) g->attngqa_sub32 = 0;
                 i--;
                 continue;
             }
@@ -1530,6 +1555,9 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             else if (use_norm32) g->norm_sub32 = 0;
             else if (use_route32) g->route_sub32 = 0;
             else if (use_nl32) g->nl_sub32 = 0;
+            else if (use_qkprep32) g->qkprep_sub32 = 0;
+            else if (use_delta32) g->delta_sub32 = 0;
+            else if (use_attngqa32) g->attngqa_sub32 = 0;
             i--;
             continue;
         }
@@ -3582,6 +3610,12 @@ static void mix_out_in_hc(Gpu *g, GpuGraph *m, const GHc *hc, int T) {
     mix_out_norm_hc(g, m, hc, T);
     mix_in_rest(g, m, hc, T);
 }
+static void mix_out_in_plain(Gpu *g, GpuGraph *m, Addr plain_norm, int T) {
+    int D = m->c[C_HIDDEN];
+    PcNorm p = {g->s[S_H], g->s[S_X], plain_norm, D, D, D, 0, 0, 0,
+                m->direct_gamma ? 7 : 6, 1, m->eps, 0.0f, g->s[S_Y], 0};
+    dispatch(g, PL_NORM, &p, sizeof p, 1u, (uint32_t)T);
+}
 static void mix_out(Gpu *g, GpuGraph *m, int T) {
     int D = m->c[C_HIDDEN], HC = m->HCn;
     PcEw e = {0}; e.op = 1; e.a = g->s[S_H]; e.b = g->s[S_Y]; e.c = HC > 1 ? g->s[S_INJ] : 0;
@@ -4629,8 +4663,9 @@ static void run_body(Gpu *g, GpuGraph *m, int first, int last, int T, int verify
     int fuse=T==1 && g->pipe[PL_RESNORM] && m->residual_norm &&
              m->HCn==1 && W==D && D>0 && !(D%4) &&
              !df->on && !m->moe_stages;
+    int plain_fuse = g->res_fuse && g->hc_fuse && m->HCn == 1 && W == D && D > 0 && !m->ink && !m->moe_stages;
     int hc_fuse = g->hc_fuse && m->HCn > 1 && !m->direct_gamma && !m->moe_stages;
-    int input_ready=0, hc_normed=0;
+    int input_ready=0, hc_normed=0, plain_normed=0;
     for (int l = first; l < last; l++) {
         const Layer *L = &m->layers[l];
         GLayer *G = &g->L[l];
@@ -4641,6 +4676,7 @@ static void run_body(Gpu *g, GpuGraph *m, int first, int last, int T, int verify
             stage_copy(g,"input",g->s[S_H],T,W);
         }
         if (hc_normed) { mix_in_rest(g, m, &G->ahc, T); hc_normed = 0; }
+        else if (plain_normed) { plain_normed = 0; }
         else if (!input_ready) mix_in(g, m, &G->ahc, G->in_norm, T);
         if (tap) {
             stage_copy(g,"mixed",g->s[S_X],T,D);
@@ -4660,6 +4696,8 @@ static void run_body(Gpu *g, GpuGraph *m, int first, int last, int T, int verify
         if (gpu_failed(g)) return;
         if (fuse && G->post_norm && (!G->pa_norm || m->post_norm))
             residual_input(g,m,G->post_norm,G->pa_norm);
+        else if (plain_fuse && !G->pa_norm && G->post_norm)
+            mix_out_in_plain(g, m, G->post_norm, T);
         else if (hc_fuse && !G->pa_norm)
             mix_out_in_hc(g, m, &G->mhc, T);
         else {
@@ -4676,9 +4714,13 @@ static void run_body(Gpu *g, GpuGraph *m, int first, int last, int T, int verify
         int scalar_done = 0;   /* the layer scalar is folded into the last residual step */
         input_ready=fuse && l+1<last && (!G->pf_norm || m->post_norm) && !G->ple_gate.rows && !L->scalar &&
                     !G->cvec && g->L[l+1].in_norm;
+        plain_normed = !input_ready && plain_fuse && l + 1 < last && !G->pf_norm &&
+                       !G->ple_gate.rows && L->scalar == 0.0f && !G->cvec &&
+                       !(df->on && df->cap_after[l] >= 0) && g->L[l + 1].in_norm;
         hc_normed = hc_fuse && l + 1 < last && !G->pf_norm && !G->ple_gate.rows && L->scalar == 0.0f &&
                     !G->cvec && !(df->on && df->cap_after[l] >= 0);
         if (input_ready) residual_input(g,m,g->L[l+1].in_norm,G->pf_norm);
+        else if (plain_normed) mix_out_in_plain(g, m, g->L[l + 1].in_norm, T);
         else if (hc_normed) mix_out_norm_hc(g, m, &g->L[l+1].ahc, T);
         else if (G->pf_norm && m->HCn == 1) { scalar_done = !G->ple_gate.rows && L->scalar != 0.0f; norm_add(g, g->s[S_Y], D, g->s[S_H], m->W, G->pf_norm, D, T, m->eps, scalar_done ? L->scalar : 1.0f); }
         else mix_out(g, m, T);

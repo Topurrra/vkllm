@@ -1,0 +1,103 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+// High-occupancy 32-lane subgroup version of delta_reg.comp: replaces shared rb[16][128] (-8 KB
+// shared memory, fitting 3 workgroups/SM on Ada instead of 2) and eliminates both 6-barrier tree()
+// loops via warp subgroupAdd. Needs dk == dv == 128.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 qkv, ba, z, core, S, snap, alog, dtb, gnorm;
+    int nk, nv, dk, dv, T, snap_n, sig;
+    float eps;
+} p;
+#define DK 128
+#define TB 16
+shared vec4 qs[TB][DK / 4], ks[TB][DK / 4];
+shared float vs[TB][128], ra[TB][128];
+shared float s_ra[TB][4], s_rb[TB][4];
+shared float nq[TB], nkk[TB], dec[TB], bet[TB], inv[TB];
+void main() {
+    int h = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
+    uint sg_id = gl_SubgroupID, sg_lane = gl_SubgroupInvocationID;
+    int dk = DK, dv = 128, KD = p.nk * dk, VD = p.nv * dv, CD = 2 * KD + VD, kh = h / (p.nv / p.nk);
+    F32 Q = F32(p.qkv), BA = F32(p.ba), Z = F32(p.z), O = F32(p.core), S = F32(p.S);
+    uint ssz = uint(dk * dv), sbase = uint(h) * ssz;
+    float A = exp(F32(p.alog).v[h]), dtb = F32(p.dtb).v[h];
+    float st[DK];
+    [[unroll]] for (int i = 0; i < DK; i++) st[i] = S.v[sbase + uint(i * dv + tid)];
+    for (int t0 = 0; t0 < p.T; t0 += TB) {
+        int nb = min(TB, p.T - t0);
+        // (A) load q, k, v and reduce q/k squared norms via warp subgroupAdd
+        for (int t = 0; t < nb; t++) {
+            int r = (t0 + t) * CD;
+            float a = Q.v[r + kh * dk + tid], b = Q.v[r + KD + kh * dk + tid];
+            qs[t][tid >> 2][tid & 3] = a;
+            ks[t][tid >> 2][tid & 3] = b;
+            vs[t][tid] = Q.v[r + 2 * KD + h * dv + tid];
+            float sga = subgroupAdd(a * a);
+            float sgb = subgroupAdd(b * b);
+            if (sg_lane == 0u) { s_ra[t][sg_id] = sga; s_rb[t][sg_id] = sgb; }
+        }
+        barrier();
+        if (tid < nb) {
+            int t = t0 + tid;
+            float tot_a = (s_ra[tid][0] + s_ra[tid][1]) + (s_ra[tid][2] + s_ra[tid][3]);
+            float tot_b = (s_rb[tid][0] + s_rb[tid][1]) + (s_rb[tid][2] + s_rb[tid][3]);
+            nq[tid] = inversesqrt(tot_a + 1e-6) * inversesqrt(float(p.dk));
+            nkk[tid] = inversesqrt(tot_b + 1e-6);
+            dec[tid] = exp(-A * softplus(BA.v[t * 2 * p.nv + p.nv + h] + dtb));
+            bet[tid] = sigmoid(BA.v[t * 2 * p.nv + h]);
+        }
+        barrier();
+        for (int x = tid; x < nb * 128; x += 128) {
+            int t = x >> 7, i = x & 127;
+            qs[t][i >> 2][i & 3] *= nq[t];
+            ks[t][i >> 2][i & 3] *= nkk[t];
+        }
+        barrier();
+        // (B) column tid through the block's tokens
+        for (int t = 0; t < nb; t++) {
+            float decay = dec[t], beta = bet[t];
+            float kv = 0.0;
+            [[unroll]] for (int i4 = 0; i4 < DK / 4; i4++) {
+                vec4 k4 = ks[t][i4];
+                kv += st[4 * i4] * k4.x; kv += st[4 * i4 + 1] * k4.y; kv += st[4 * i4 + 2] * k4.z; kv += st[4 * i4 + 3] * k4.w;
+            }
+            float delta = beta * (vs[t][tid] - decay * kv);
+            float acc = 0.0;
+            [[unroll]] for (int i4 = 0; i4 < DK / 4; i4++) {
+                vec4 k4 = ks[t][i4], q4 = qs[t][i4];
+                [[unroll]] for (int c = 0; c < 4; c++) {
+                    float s = decay * st[4 * i4 + c] + k4[c] * delta;
+                    st[4 * i4 + c] = s;
+                    acc += q4[c] * s;
+                }
+            }
+            if (t0 + t < p.snap_n) {
+                uint sb = uint((t0 + t) * p.nv) * ssz + sbase + uint(tid);
+                [[unroll]] for (int i = 0; i < DK; i++) F32(p.snap).v[sb + uint(i * dv)] = st[i];
+            }
+            ra[t][tid] = acc;
+            float sgo = subgroupAdd(acc * acc);
+            if (sg_lane == 0u) s_rb[t][sg_id] = sgo;
+        }
+        barrier();
+        // (C) output RMS norm over dv, gate, store
+        if (tid < nb) {
+            float tot_o = (s_rb[tid][0] + s_rb[tid][1]) + (s_rb[tid][2] + s_rb[tid][3]);
+            inv[tid] = inversesqrt(tot_o / float(p.dv) + p.eps);
+        }
+        barrier();
+        for (int t = 0; t < nb; t++) {
+            int j = tid, r = (t0 + t) * VD + h * dv + j;
+            float zv = Z.v[r];
+            float gate = p.sig != 0 ? sigmoid(zv) : silu(zv);
+            O.v[r] = ra[t][j] * inv[t] * F32(p.gnorm).v[j] * gate;
+        }
+        barrier();
+    }
+    [[unroll]] for (int i = 0; i < DK; i++) S.v[sbase + uint(i * dv + tid)] = st[i];
+}

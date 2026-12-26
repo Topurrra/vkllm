@@ -164,17 +164,29 @@ KF4_VALUES = (-127, -96, -75, -58, -43, -30, -18, -6, 6, 18, 30, 43, 58, 75, 96,
 
 
 def quant_kf4(x):
-    """16-level KF4 blocks of 32 with one fp16 scale: the block's largest magnitude / 127, each
-    value snapped to the nearest KF4 level (same 0.5 bytes per weight as q4, and same
+    """16-level KF4 blocks of 32 with one fp16 scale: searches candidate scales around amax / 127
+    to minimize block squared error (same 0.5 bytes per weight as q4, and same
     value = scale * table[idx] convention as src/kernels.c)."""
     rows, cols = x.shape
     b = x.reshape(rows, cols // QB, QB)
-    d = (np.abs(b).max(-1, keepdims=True) / 127.0).astype(np.float16).astype(np.float32)
-    nz = np.divide(b, d, out=np.zeros_like(b), where=d != 0)
+    amax = np.abs(b).max(-1, keepdims=True)
     L = np.array(KF4_VALUES, np.float32)
-    idx = np.abs(nz[:, :, :, None] - L[None, None, None, :]).argmin(-1).astype(np.uint8)
-    packed = (idx[..., :16] | (idx[..., 16:] << 4)).reshape(rows, cols // 2)
-    return np.concatenate([d[..., 0].astype(np.float16).view(np.uint8).reshape(rows, -1), packed], axis=1)
+    best_idx, best_d, best_e = None, None, None
+    for div in (127.0, 121.0, 115.0, 109.0):
+        d = (amax / div).astype(np.float16).astype(np.float32)
+        nz = np.divide(b, d, out=np.zeros_like(b), where=d != 0)
+        idx = np.abs(nz[:, :, :, None] - L[None, None, None, :]).argmin(-1).astype(np.uint8)
+        rec = L[idx] * d
+        e = ((rec - b) ** 2).sum(-1, keepdims=True)
+        if best_idx is None:
+            best_idx, best_d, best_e = idx, d, e
+        else:
+            better = e < best_e
+            best_idx = np.where(better[..., 0][..., None], idx, best_idx)
+            best_d = np.where(better, d, best_d)
+            best_e = np.minimum(e, best_e)
+    packed = (best_idx[..., :16] | (best_idx[..., 16:] << 4)).reshape(rows, cols // 2)
+    return np.concatenate([best_d[..., 0].astype(np.float16).view(np.uint8).reshape(rows, -1), packed], axis=1)
 
 
 def quant_asym(x, bits, imp=None):

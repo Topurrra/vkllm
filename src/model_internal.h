@@ -35,6 +35,9 @@ typedef struct {
     int *rp;
     float *logits;
     int best;                                 /* the guess from the last row (its best word) */
+    float best_margin;                        /* top-1 minus top-2 score margin of the last draft row */
+    int hc_chain;                             /* allow multi-step 4-stream HC MTP chaining (VKLLM_MTP_HC_CHAIN) */
+    float hc_margin, moe_margin;              /* minimum score margin to chain further drafts */
 } Mtp;
 
 typedef struct {
@@ -61,6 +64,7 @@ typedef struct {
 /* Hybrid GPU path: the routed experts of the T rows of `X` (topi / topw: T x top-k expert ids and
    weights) whose `cpu` flag is set (NULL = all), computed on the CPU. out = T x D weighted sum. */
 void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *topi, const float *topw, const uint8_t *cpu, float *out);
+void model_prefetch_layer_experts(Model *m, int layer, int rows);
 
 struct Solospec {
     int rank, nmods, ln, has_head;   /* has_head: a litetree/ learned head is stored in the file (unused by this build) */
@@ -117,7 +121,7 @@ struct Model {
     int spec_rows; uint8_t spec_embed[SPEC_MAX + 1]; /* open verification; 0 rows means closed */
     int dn_tot, dn_new, d_strict;             /* words seen in the chat, how many were new rarer ones; test flag */
     struct CopyIndex *ci; int ci_active, ci_floor, ci_last, ci_full; /* request-local: not copied into slot/disk snapshots */
-    int copy_on;                              /* copy-ahead guesses (see copy_ahead) */
+    int copy_on, syntax_spec;                 /* copy-ahead guesses (see copy_ahead) and syntax-aware indentation continuation */
     int copy_max, copy_strong;                /* DFlash + copy-ahead: longest copy block; match length that prefers the copy */
     int copy_last, copy_full;                 /* the last DFlash step's copy block (0 = none); it was accepted whole */
     int copy_cap;                             /* DFlash + copy-ahead: longest copy now (doubles after a copy accepted whole, halves after one that was not) */
@@ -161,6 +165,9 @@ struct Model {
     int *hist, *rp, *nrp;                     /* token ids, RoPE positions and next text position, per slot */
     int snap_n, spec_base;
     int df_replay, q8_min_context;  /* opt-in CPU experiments, fixed for this load */
+    uint16_t last_cpu_ex[MAX_LAYERS][8];
+    uint8_t last_cpu_ex_n[MAX_LAYERS];
+    int ex_prefetch;
     float *mtp_dump;                          /* test hook: logits of every MTP row */
     float *lastx; int nlastx;                 /* final hidden rows behind the last logits (for model_rescore) */
     GpuGraph dispatch;

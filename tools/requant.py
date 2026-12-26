@@ -5,7 +5,12 @@ was converted with the default 8-bit settings.
     python tools\\requant.py qwen3.5-4b.vklm qwen3.5-4b-q4.vklm --dense q4
 
 Options (only the parts you name are changed; everything else is copied as it is):
-  --dense   q4|q8|q3   dense weights (in a dense model like Qwen3.5-4B: nearly all of them); q3 = the asymmetric 3-bit blocks of --experts q3, used only where the width is a multiple of 256 (else q4)
+  --dense   q4|kf4|q8|q3   dense weights (in a dense model like Qwen3.5-4B: nearly all of them); kf4 = 16-level
+                    normal/k-means 4-bit grid (supported on both CPU AVX-VNNI repack and Vulkan Tensor Cores);
+                    q3 = the asymmetric 3-bit blocks of --experts q3, used only where the width is a multiple of 256 (else q4)
+  --protect-sensitive   keep sensitive MoE routing/gating, HyperConnection mixers, conv/recurrent/PLE projections,
+                    norms, MTP input fusion projections and small (<512K element) 2D dense tensors at their original precision
+  --keep-head       keep lm_head and token embedding tensors at their original precision
   --experts q4|q8|q3|q2|iq2_mix   the experts of a MoE model (Qwen3.5-35B-A3B, Qwen4). q3 / q2 are asymmetric 3- / 2-bit
                     blocks (3.5 / 2.5 bits per weight with 8-bit block scales, see src/kernels.h); iq2_mix = q2 for
                     gate_up, q3 for down, and the first and last 2 layers stay as they are (Q4)
@@ -396,6 +401,31 @@ def category(name):
     return "dense"
 
 
+EXPERT_GATE_KEYS = (".mlp.gate.weight", ".router.", "shared_expert_gate")
+SENSITIVE_DENSE_KEYS = (
+    "hyper_connection", "hc_norm", "input_mix_weight", "block_inject_weight",
+    "conv1d", "a_log", "dt_bias", "in_proj_b", "in_proj_a", "norm", ".ple.key.", ".ple.value.", "indexer.",
+    "mtp.e_proj", "mtp.h_proj", "mtp.fc",
+)
+HEAD_EMBED_NAMES = ("lm_head.weight", "embed_tokens.weight", "embed.weight", "tok_embeddings.weight")
+
+
+def is_sensitive_dense(name, has_experts, shape=None):
+    """True for control, routing, mixer, recurrent/conv/PLE, norm, MTP fusion or small 2D tensors."""
+    low = name.lower()
+    if has_experts and any(k in low for k in EXPERT_GATE_KEYS):
+        return True
+    if any(k in low for k in SENSITIVE_DENSE_KEYS):
+        return True
+    if shape is not None and len(shape) == 2 and shape[0] * shape[1] < 512 * 1024:
+        return True
+    return False
+
+
+def is_head_or_embed(name):
+    return name in HEAD_EMBED_NAMES
+
+
 def dense_pilot_destination(path):
     """Fresh sibling publication; reject NT device/alternate data-stream names."""
     dst = os.path.abspath(path)
@@ -610,7 +640,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("src", help="existing .vklm file")
     ap.add_argument("dst", nargs="?", help="new .vklm file (omit for inspection)")
-    ap.add_argument("--dense", choices=("q4", "q8", "q3"))
+    ap.add_argument("--dense", choices=("q4", "kf4", "q8", "q3"))
+    ap.add_argument("--protect-sensitive", action="store_true",
+                    help="keep sensitive routing, HyperConnection, conv/recurrent/PLE, norm, MTP fusion and small (<512K element) 2D dense tensors at their original precision")
+    ap.add_argument("--keep-head", action="store_true",
+                    help="keep lm_head and embedding tensors at their original precision")
     ap.add_argument("--experts", choices=EXPERT_CHOICES)
     ap.add_argument("--imatrix", help="expert input importance file (vkllm --imatrix-out)")
     ap.add_argument("--inspect-dense-imatrix", metavar="FILE", help="validate dense importance against src without writing a model")
@@ -630,7 +664,8 @@ def main():
     except ValueError as e:
         ap.error(str(e))
     other_writes = (args.dense or args.experts or args.imatrix or args.engram or args.columns or args.lora
-                    or args.lora_alpha is not None or args.lora_allow_unmatched)
+                    or args.lora_alpha is not None or args.lora_allow_unmatched
+                    or args.protect_sensitive or args.keep_head)
     if args.dense_pilot:
         if not args.dst or not args.dense_imatrix or other_writes or args.inspect_dense_imatrix:
             ap.error("--dense-pilot requires src, fresh dst and --dense-imatrix, without other modes")
@@ -696,7 +731,22 @@ def main():
         lora = {n: v for n, v in lora.items() if n in by}
         print("LoRA: %d adapter modules match tensors of %s; they are merged, all other tensors are copied" % (len(lora), os.path.basename(args.src)), flush=True)
 
-    def new_type(name, qt, cols=None):
+    has_experts = cfg[12] > 0 or any(".mlp.experts" in e[0] for e in entries)
+
+    def dense_protected(name, qt, shape=None):
+        if category(name) != "dense" or qt not in (C.T_Q8, C.T_Q4, C.T_KF4, C.T_Q3):
+            return False
+        if args.keep_head and is_head_or_embed(name):
+            return True
+        if args.protect_sensitive:
+            # Never double-quantize already-4-bit/3-bit weights onto another 4-bit grid
+            if qt in (C.T_Q4, C.T_KF4, C.T_Q3) and target.get("dense") in (C.T_Q4, C.T_KF4, C.T_Q3):
+                return True
+            if is_sensitive_dense(name, has_experts, shape):
+                return True
+        return False
+
+    def new_type(name, qt, cols=None, shape=None):
         cat = category(name)
         if iq2 and cat == "experts" and qt in (C.T_Q8, C.T_Q4, C.T_KF4):
             if not name.startswith("layers."):
@@ -706,6 +756,8 @@ def main():
                 return qt                                   # first and last 2 layers keep their precision
             return C.T_Q2A if "gate_up" in name else C.T_Q3
         nt = target[cat] if cat in target and qt in (C.T_Q8, C.T_Q4, C.T_KF4, C.T_Q3) else qt
+        if nt != qt and dense_protected(name, qt, shape):
+            return qt
         if nt == C.T_Q3 and cat == "dense" and cols is not None and cols % 256:   # q3 needs whole groups of 8 blocks (256 weights)
             print("note: %s is %d wide (not a multiple of 256), stored as q4 instead of q3" % (name, cols), flush=True)
             nt = C.T_Q4
@@ -713,7 +765,7 @@ def main():
 
     def new_size(name, qt, shape, nb):
         cols = shape[-1]
-        nt = new_type(name, qt, cols)
+        nt = new_type(name, qt, cols, shape)
         if nt == qt:
             return nb
         return nb // C.row_bytes(qt, cols) * C.row_bytes(nt, cols)
@@ -722,10 +774,16 @@ def main():
     w = C.Writer(args.dst, new_size(*eng[0][:3], eng[0][4]) if eng else 0)
     total = sum(e[4] for e in entries)
     done = 0
+    protected_count = 0
+    dense_bytes_saved = 0
     for name, qt, shape, off, nb in entries:
         cols = shape[-1]
-        nt = new_type(name, qt, cols)
-        is_eng = category(name) == "engram"
+        cat = category(name)
+        nt = new_type(name, qt, cols, shape)
+        is_prot = (cat == "dense" and target.get("dense") not in (None, qt) and dense_protected(name, qt, shape))
+        if is_prot:
+            protected_count += 1
+        is_eng = cat == "engram"
         if not is_eng:   # tensors are written one after another, 64-byte aligned
             w.end = (w.end + 63) // 64 * 64
             start = w.end
@@ -738,12 +796,12 @@ def main():
         pos = start
         merged = name in lora
         if merged:   # W + alpha/r * B A on the dequantized weight, encoded at the file's (or the requested) precision
-            if nt not in (C.T_Q8, C.T_Q4, C.T_Q3, C.T_F32, C.T_F16):
+            if nt not in (C.T_Q8, C.T_Q4, C.T_KF4, C.T_Q3, C.T_F32, C.T_F16):
                 sys.exit("error: %s: cannot merge a LoRA into a tensor of this type" % name)
             out = C.encode(read_tensor(f, (name, qt, shape, off, nb), lora), nt)
             w.f.seek(pos); w.f.write(out); pos += len(out)
             step = rows + 1
-        expert_asym = nt in (C.T_Q3, C.T_Q2A) and category(name) == "experts"
+        expert_asym = nt in (C.T_Q3, C.T_Q2A) and cat == "experts"
         if expert_asym:
             if cols % 256:
                 sys.exit("%s: Q3/Q2 need experts with a width that is a multiple of 256" % name)
@@ -762,8 +820,12 @@ def main():
             w.end = pos
         w.dir.append((name, nt, shape, start, size))
         done += nb
+        if cat == "dense":
+            dense_bytes_saved += nb - size
         if nt != qt:
             print("  %-60s %s -> %s%s" % (name[:60], TNAMES[qt], TNAMES[nt], " + LoRA" if merged else ""), flush=True)
+        elif is_prot:
+            print("  %-60s kept %s (protected)" % (name[:60], TNAMES[qt]), flush=True)
         elif nb > (256 << 20):
             print("  %-60s copied" % name[:60], flush=True)
     if args.columns:
@@ -772,6 +834,19 @@ def main():
     w.finish(cfg, lt, eps, theta, tok)
     if lora:
         print("LoRA: %d tensors merged" % len(lora))
+    if (args.protect_sensitive or args.dense) and cfg[12] > 0:
+        expert_layer0_bytes = sum(
+            dsize for dname, _, _, _, dsize in w.dir
+            if dname.startswith("layers.0.mlp.experts.") and ("gate_up_proj" in dname or "down_proj" in dname)
+        )
+        if expert_layer0_bytes > 0:
+            per_expert = expert_layer0_bytes / cfg[12]
+            slots = int(dense_bytes_saved / per_expert)
+            print("MoE dense summary: %d tensors protected, %.2f MB dense saved (~%d extra GPU expert slots at %.2f MB/expert)"
+                  % (protected_count, dense_bytes_saved / 1e6, slots, per_expert / 1e6))
+        else:
+            print("MoE dense summary: %d tensors protected, %.2f MB dense saved"
+                  % (protected_count, dense_bytes_saved / 1e6))
     print("done: %s (%.2f GB, was %.2f GB) in %.0f s" % (args.dst, os.path.getsize(args.dst) / 1e9,
                                                        os.path.getsize(args.src) / 1e9, time.time() - t0))
 

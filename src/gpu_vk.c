@@ -30,6 +30,12 @@
 #else
 #include <dlfcn.h>
 #endif
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+static inline void vk_cpu_pause(void) { _mm_pause(); }
+#else
+static inline void vk_cpu_pause(void) {}
+#endif
 
 /* ------------------------------------------------------------------ Vulkan entry points */
 #define VK_GLOBAL(X) X(vkCreateInstance) X(vkEnumerateInstanceVersion)
@@ -44,7 +50,7 @@
     X(vkDestroyPipelineLayout) X(vkCreateComputePipelines) X(vkDestroyPipeline) X(vkCreateCommandPool) \
     X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
     X(vkResetCommandBuffer) X(vkCmdBindPipeline) X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) \
-    X(vkCmdCopyBuffer) X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) X(vkQueueSubmit) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) \
+    X(vkCmdCopyBuffer) X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) X(vkQueueSubmit) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkGetFenceStatus) \
     X(vkResetFences) X(vkDeviceWaitIdle) X(vkCreateSemaphore) X(vkDestroySemaphore) \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults)
 #define DECL(f) static PFN_##f f;
@@ -160,6 +166,7 @@ struct Gpu {
     int has_budget;              /* VK_EXT_memory_budget is enabled */
     int has_coop, coop_min;      /* VK_KHR_cooperative_matrix (tensor cores) is enabled; the smallest token count that uses it */
     int coop_wide;               /* the smallest token count that uses the wide-tile tensor-core kernel (mm_coopw) */
+    int ex_mm4, hc_fuse, spin_wait, mm_sub32;   /* VKLLM_GPU_EX_MM4, VKLLM_GPU_HC_FUSE, VKLLM_GPU_SPIN (default 30000), VKLLM_GPU_MM32 */
     uint32_t subgroup_size, subgroup_min, subgroup_max;   /* Task 4.6.3 audit: the subgroup size the shaders get, and the VK_EXT_subgroup_size_control range */
     int coop_rss;                /* has_coop enabled through required 32-lane full subgroups (VK_EXT_subgroup_size_control) */
     VkDeviceSize vram;
@@ -191,7 +198,7 @@ struct Gpu {
        by then) and the experts are usable from the step after: which expert is where, when, depends only on the
        router's choices, never on timings. pq_sub: queue entries (from pq_head) whose copies were handed to tq;
        pq_xs / pq_tc: xstage slots / tcmd buffers used in this step; tsem_wait: the next compute submit waits on tsem. */
-    int ec_async, ec_pl, *pq_key, *pq_slot, pq_n, pq_head, pq_cap, pq_sub, pq_xs, pq_tc; long pq_done;   /* ec_pl: VKLLM_EC_PL */
+    int ec_async, ec_nb, ec_pl, *pq_key, *pq_slot, pq_n, pq_head, pq_cap, pq_sub, pq_xs, pq_tc, pq_fenced; long pq_done;   /* ec_pl: VKLLM_EC_PL */
     int tqfam, tsem_wait, buf_conc;   /* buf_conc: buf_create makes buffers both queues use (cache, xstage) */
     VkQueue tq; VkCommandPool tpool; VkCommandBuffer tcmd[TQ_N]; VkFence tfence; VkSemaphore tsem;
     int xp_async, xt_cur, xt_used;    /* grouped prefill: its xstage->cache copies run on the copy queue too (VKLLM_XP_ASYNC) */
@@ -447,7 +454,15 @@ static inline VkResult submit_one(Gpu *g, VkQueue q, const VkSubmitInfo *si, VkF
 }
 static inline VkResult wait_one(Gpu *g, VkFence fence) {
     double t = g->traffic ? now_sec() : 0;
-    VkResult r = vkWaitForFences(g->dev, 1, &fence, VK_TRUE, GPU_WAIT_NS);
+    VkResult r = VK_NOT_READY;
+    if (g->spin_wait > 0 && vkGetFenceStatus) {
+        for (int i = 0; i < g->spin_wait; i++) {
+            r = vkGetFenceStatus(g->dev, fence);
+            if (r != VK_NOT_READY) break;
+            vk_cpu_pause();
+        }
+    }
+    if (r == VK_NOT_READY) r = vkWaitForFences(g->dev, 1, &fence, VK_TRUE, GPU_WAIT_NS);
     if (g->traffic) { g->fence_s += now_sec() - t; ++g->waits; }
     if (r != VK_SUCCESS) { ++g->wait_fail; gpu_fault(g,r,r == VK_TIMEOUT ? "30 s fence timeout" : "fence wait"); }
     else if (fence == g->fence) {
@@ -1155,8 +1170,29 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             }
         }
     }
+    g->mm_sub32 = 0;
+    if (mode == VK_OPEN_FULL && vkGetPhysicalDeviceProperties2) {
+        const char *mm32_env = env_get("GPU_MM32");
+        if (!(mm32_env && !strcmp(mm32_env, "0"))) {
+            VkPhysicalDeviceSubgroupProperties sg = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+            VkPhysicalDeviceProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sg};
+            vkGetPhysicalDeviceProperties2(g->phys, &props);
+            unsigned need = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+            if ((sg.subgroupSize == 32 || g->coop_rss) &&
+                (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                (sg.supportedOperations & need) == need)
+                g->mm_sub32 = 1;
+        }
+    }
     g->coop_min = env_get("COOP_MIN") ? atoi(env_get("COOP_MIN")) : 16;
     g->coop_wide = env_get("COOP_WIDE") ? atoi(env_get("COOP_WIDE")) : 32;   /* VKLLM_COOP_WIDE; 0 or less = never. RTX 4060: even at 16-31 tokens, 2.8x faster at 32-63 */
+    g->ex_mm4 = env_get("GPU_EX_MM4") ? atoi(env_get("GPU_EX_MM4")) != 0 : g->mm_sub32;
+    g->hc_fuse = env_get("GPU_HC_FUSE") ? atoi(env_get("GPU_HC_FUSE")) != 0 : 1;
+    {
+        const char *spin_env = env_get("GPU_SPIN");
+        g->spin_wait = spin_env ? atoi(spin_env) : 30000;
+        if (g->spin_wait < 0) g->spin_wait = 0;
+    }
     if (g->has_budget) exts[nexts++] = budget_ext;
     if (g->has_coop) exts[nexts++] = coop_ext;
     if (g->coop_rss) exts[nexts++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;   /* Task 4.6.3: the coop pipelines require 32-lane full subgroups */
@@ -1209,11 +1245,23 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             optional = 1; /* expanded F32 remains available if pipeline creation is unsupported */
         } else if (optional ? !(requested_ops & optional) : (mode != VK_OPEN_FULL && i != PL_MM)) continue;
         if ((i == PL_MMC || i == PL_MMCW || i == PL_ATTNC) && !g->has_coop) continue;   /* their SPIR-V needs the tensor-core features */
+        int use_mm32 = (i == PL_MM || i == PL_MM4) && g->mm_sub32;
         VkShaderModuleCreateInfo sci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         sci.codeSize = SPV_SIZE[i]; sci.pCode = SPV[i];
         if (i==PL_KDECODE && g->subgroup_k) { sci.codeSize=sizeof SPV_KDECODE32; sci.pCode=SPV_KDECODE32; }
+        if (use_mm32) {
+            sci.codeSize = i == PL_MM ? sizeof SPV_MM32 : sizeof SPV_MM4_32;
+            sci.pCode = i == PL_MM ? SPV_MM32 : SPV_MM4_32;
+        }
         VkShaderModule sm;
         if ((vr = vkCreateShaderModule(g->dev, &sci, NULL, &sm)) != VK_SUCCESS) {
+            if (use_mm32 && vr != VK_ERROR_DEVICE_LOST) {
+                fprintf(stderr, "gpu: subgroup-32 matrix shader %d unavailable (%d), falling back to portable shader\n", i, vr);
+                g->mm_sub32 = 0;
+                if (!env_get("GPU_EX_MM4")) g->ex_mm4 = 0;
+                i--;
+                continue;
+            }
             if (optional && vr!=VK_ERROR_DEVICE_LOST) continue;
             goto setup_failed;
         }
@@ -1225,10 +1273,21 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             rssi.requiredSubgroupSize = 32;
             pci.stage.pNext = &rssi;
             pci.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
+        } else if (use_mm32 && g->coop_rss) {
+            rssi.requiredSubgroupSize = 32;
+            pci.stage.pNext = &rssi;
+            pci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
         }
         pci.layout = g->layout;
         VkResult r = vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &pci, NULL, &g->pipe[i]);
         vkDestroyShaderModule(g->dev, sm, NULL);
+        if (r != VK_SUCCESS && use_mm32 && r != VK_ERROR_DEVICE_LOST) {
+            fprintf(stderr, "gpu: subgroup-32 matrix pipeline %d rejected (%d), falling back to portable shader\n", i, r);
+            g->mm_sub32 = 0;
+            if (!env_get("GPU_EX_MM4")) g->ex_mm4 = 0;
+            i--;
+            continue;
+        }
         if (r != VK_SUCCESS && optional && r!=VK_ERROR_DEVICE_LOST) {
             fprintf(stderr,"gpu: optional shader %d unavailable (%d), keeping reference path\n",i,r);
             continue;
@@ -1414,6 +1473,7 @@ void gpu_close(Gpu *g) {
                 g->m && g->m->short_conv ? "short convolution" : "DeltaNet",
                 1e3 * g->pt[0] / g->pn, 1e3 * g->pt[1] / g->pn, 1e3 * g->pt[2] / g->pn, 1e3 * g->pt[3] / g->pn);
     if (g->dev) {
+        if (g->pq_fenced && g->tfence && !gpu_failed(g)) { wait_one(g, g->tfence); g->pq_fenced = 0; }
         if (g->op_private) {
             buf_free(g, &g->op_work_buf);
             buf_free(g, &g->op_io);
@@ -1688,7 +1748,7 @@ int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint
             if (c > best) { best = c; LM = &m->layers[l]; }
         }
     }
-#define CACHE_TYPE(t) ((t) == WT_Q4 || (t) == WT_Q8 || (t) == WT_Q3 || (t) == WT_Q2A || (t) == WT_IQ4NL)   /* (WT_KF4 stays CPU until gpu_shaders.h carries its grid: no glslangValidator here) */
+#define CACHE_TYPE(t) ((t) == WT_Q4 || (t) == WT_Q8 || (t) == WT_Q3 || (t) == WT_Q2A || (t) == WT_IQ4NL || (t) == WT_KF4)
     int cache_ok = LM && E > 0 && CACHE_TYPE(LM->ex_gate_up.type) && CACHE_TYPE(LM->ex_down.type) && want_cache_mb != 0;
     /* the hot-expert cache takes the memory that whole layers of experts would (unless gpu_experts asks for some) */
     if (want_ex < 0 && cache_ok) want_ex = 0;
@@ -1717,7 +1777,7 @@ int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint
     g->optional_pool_bytes = 0;
     if (cache_ok) {
         VkDeviceSize slot = (mat_bytes(&LM->ex_gate_up) + mat_bytes(&LM->ex_down)) / E;
-        VkDeviceSize cap = (VkDeviceSize)(g->vram * 0.60);   /* automatic: the same 60% of the card as above */
+        VkDeviceSize cap = (VkDeviceSize)(g->vram * 0.60);   /* automatic: 60% avoids WDDM PCIe eviction when desktop apps hold VRAM */
         cap = cap > used ? cap - used : 0;
         if (want_cache_mb > 0) cap = (VkDeviceSize)want_cache_mb << 20;
         if (used + cap > budget) cap = budget > used ? budget - used : 0;
@@ -1975,9 +2035,14 @@ static void ec_setup(Gpu *g, GpuGraph *m) {
     g->pq_cap = 128;
     if (g->ec_async && !(g->pq_key = (int *)malloc(sizeof(int) * 2 * (size_t)g->pq_cap))) g->ec_async = 0;
     if (g->ec_async) g->pq_slot = g->pq_key + g->pq_cap;
-    g->ec_pol = (e = env_get("EC_POLICY")) ? atoi(e) != 0 : g->ec_async;
-    g->ec_hmul = g->ec_pol ? 1 : 2; g->ec_hadd = g->ec_pol ? 1 : 2; g->ec_bud = g->ec_pol ? 16 : 4;
-    g->ec_halve = g->ec_pol ? 64 : 256; g->ec_rw = g->ec_pol ? 16.0 : 128.0;
+    g->ec_nb = g->ec_async && (e = env_get("EC_NONBLOCK")) && atoi(e) != 0;
+    g->ec_pol = (e = env_get("EC_POLICY")) ? atoi(e) : (g->ec_async ? 2 : 0);
+    if (g->ec_pol == 2) {
+        g->ec_hmul = 3; g->ec_hadd = 6; g->ec_bud = 2; g->ec_halve = 512; g->ec_rw = 64.0;
+    } else {
+        g->ec_hmul = g->ec_pol ? 1 : 2; g->ec_hadd = g->ec_pol ? 1 : 2; g->ec_bud = g->ec_pol ? 16 : 4;
+        g->ec_halve = g->ec_pol ? 64 : 256; g->ec_rw = g->ec_pol ? 16.0 : 128.0;
+    }
     if ((e = env_get("EC_HMUL")) && atoi(e) >= 1) g->ec_hmul = atoi(e);
     if ((e = env_get("EC_HADD")) && atoi(e) >= 0) g->ec_hadd = atoi(e);
     if ((e = env_get("EC_BUD")) && atoi(e) >= 1) g->ec_bud = atoi(e);
@@ -2027,7 +2092,8 @@ static void pool_promote(Gpu *g, GpuGraph *m, int async) {
     for (int c = 0; c < g->ncand; c++) {
         int key = g->cand[c];
         g->pool_seen[key] = 0;
-        if (done >= budget || g->pool_where[key] != -1 || g->pool_heat[key] < 3) continue;
+        uint32_t min_heat = (g->ec_pol == 2 && g->pool_used < pool_lim(g)) ? 2u : 3u;
+        if (done >= budget || g->pool_where[key] != -1 || g->pool_heat[key] < min_heat) continue;
         int slot;
         if (g->pool_used < pool_lim(g)) slot = g->pool_used++;
         else {
@@ -2135,23 +2201,35 @@ static int pool_fill(Gpu *g, GpuGraph *m, const int *keys, const int *slots, int
 }
 /* Side queue (see ec_async). The copies handed to the copy queue are finished (the host waits; they were long done):
    their experts are usable from now on - called at a step's end, so from the next step on. The GPU is idle. */
-static void pq_settle(Gpu *g) {
+static void pq_settle_mode(Gpu *g, int must_wait) {
     if (!g->pq_tc) return;
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};   /* no work: signals tsem and the fence after all that went before */
-    si.signalSemaphoreCount = 1; si.pSignalSemaphores = &g->tsem;
-    if (gpu_fault(g, vkResetFences(g->dev, 1, &g->tfence), "vkResetFences")) return;
-    VkResult r = submit_one(g, g->tq, &si, g->tfence);
-    if (r == VK_SUCCESS) r = wait_one(g, g->tfence);
-    if (r != VK_SUCCESS) return;
-    g->tsem_wait = 1;
+    if (!g->pq_fenced) {
+        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};   /* no work: signals tsem and the fence after all that went before */
+        si.signalSemaphoreCount = 1; si.pSignalSemaphores = &g->tsem;
+        if (gpu_fault(g, vkResetFences(g->dev, 1, &g->tfence), "vkResetFences")) return;
+        VkResult r = submit_one(g, g->tq, &si, g->tfence);
+        if (r != VK_SUCCESS) return;
+        g->pq_fenced = 1;
+        g->tsem_wait = 1;
+    }
+    if (must_wait) {
+        if (wait_one(g, g->tfence) != VK_SUCCESS) return;
+    } else {
+        VkResult r = vkGetFenceStatus(g->dev, g->tfence);
+        if (r == VK_NOT_READY) return;
+        if (r != VK_SUCCESS) { gpu_fault(g, r, "fence status"); return; }
+        g->transfer_pending = 0;
+    }
     for (int j = g->pq_head; j < g->pq_head + g->pq_sub; j++) g->pool_where[g->pq_key[j]] = (int16_t)g->pq_slot[j];
     g->pq_head += g->pq_sub; g->pq_n -= g->pq_sub; g->pq_done += g->pq_sub;
-    g->pq_sub = g->pq_xs = g->pq_tc = 0;
+    g->pq_sub = g->pq_xs = g->pq_tc = g->pq_fenced = 0;
     if (!g->pq_n) g->pq_head = 0;
 }
+static void pq_settle(Gpu *g) { pq_settle_mode(g, 1); }
 /* While the GPU runs a decoding step's layer up to its router: the next ec_pl queued experts into xstage (slots not yet
    used in this step) and their copies to the copy queue */
 static void pq_stage(Gpu *g, GpuGraph *m) {
+    if (g->pq_fenced) return;
     int n = g->pq_n - g->pq_sub;
     if (n > g->ec_pl) n = g->ec_pl;
     if (n > g->xcap - g->pq_xs) n = g->xcap - g->pq_xs;
@@ -2684,7 +2762,8 @@ void gpu_po_set(Gpu *g, int on) { if (g) { g->po = on; g->po_sync = 0; } }
 
 /* ------------------------------------------------------------------ recording a step */
 typedef struct { Addr w, sc, x, y, idx, m; int32_t type, rows, cols, T, xs, ys, xdiv, pad; } PcMM;
-typedef struct { Addr x, y, w; int32_t n, xs, ys, xg, yg, wg, one_plus, pad; float eps, mul; } PcNorm;
+typedef struct { Addr x, y, w; int32_t n, xs, ys, xg, yg, wg, one_plus, hc_n; float eps, mul; Addr dy, inj; } PcNorm;
+_Static_assert(sizeof(PcNorm) == 80, "PcNorm layout must match norm.comp");
 typedef struct { Addr a, b, c, d, e; int32_t op, count, n, as, bs, hc, es, k; float f, f2; } PcEw;
 typedef struct { Addr logits, idx, w, bias; int32_t E, K, norm, sig; float scale; } PcRoute;   /* see route.comp */
 typedef struct { Addr qkv, ring, w; int32_t CD, K, NS, T, slot0; Addr dyn, out; int32_t retain_only; } PcConv;
@@ -2717,14 +2796,15 @@ static void mm(Gpu *g, const GMat *W, Addr x, int xs, Addr y, int ys, int T, Add
         dispatch(g,fast?PL_KFAST:PL_KDECODE,&p,sizeof p,(uint32_t)(p.rows+7)/8,1);
         return;
     }
-    if (g->has_coop && !idx && T >= g->coop_min && (W->type == WT_Q8 || W->type == WT_Q4 || W->type == WT_IQ4NL)) {   /* prefill: tensor cores, 64 rows x 16 tokens per workgroup */
+    if (g->has_coop && !idx && T >= g->coop_min && (W->type == WT_Q8 || W->type == WT_Q4 || W->type == WT_IQ4NL || W->type == WT_KF4)) {   /* prefill: tensor cores, 64 rows x 16 tokens per workgroup */
         if (g->coop_wide > 0 && T >= g->coop_wide)   /* 32+ tokens: MMCW_ROWS rows x 64 tokens, the same sums (see mm_coopw.comp) */
             dispatch(g, PL_MMCW, &p, sizeof p, (uint32_t)((p.rows + MMCW_ROWS - 1) / MMCW_ROWS), (uint32_t)((T + 63) / 64));
         else
             dispatch(g, PL_MMC, &p, sizeof p, (uint32_t)((p.rows + 63) / 64), (uint32_t)((T + 15) / 16));
         return;
     }
-    int four = !idx && T > 2, nr = four ? 4 : 2;   /* more than 2 tokens: 4 rows per lane group, so each activation read serves 4 rows */
+    int four = (!idx && (T > 2 || (g->mm_sub32 && ((T >= 2 && p.rows >= 1024) || p.rows >= 3072) && !(p.rows & 15)))) ||
+               (idx && g->ex_mm4 && p.rows >= 512 && !(p.rows & 15)), nr = four ? 4 : 2;   /* 4 rows per lane group, so each activation read serves 4 rows */
     p.pad = !idx && p.rows < 512;   /* few rows: split the columns over the workgroup's lane groups (see mm.comp) */
     uint32_t gy = idx ? (uint32_t)T : (uint32_t)((T + 7) / 8);
     dispatch(g, four ? PL_MM4 : PL_MM, &p, sizeof p, (uint32_t)(p.pad ? (p.rows + nr - 1) / nr : (p.rows + 4 * nr - 1) / (4 * nr)), gy);
@@ -2803,11 +2883,9 @@ static void debug_latency(Gpu *g) {   /* fixed cost of one GPU round trip, and o
 }
 
 static void stage_copy(Gpu *g,const char *name,Addr src,int rows,int width);
-static void mix_in(Gpu *g, GpuGraph *m, const GHc *hc, Addr plain_norm, int T) {
+static void mix_in_rest(Gpu *g, GpuGraph *m, const GHc *hc, int T) {
     int D = m->c[C_HIDDEN], HC = m->HCn, W = m->W, R = m->c[C_HC_RANK];
     Addr *s = g->s;
-    if (HC == 1) { norm(g, s[S_H], D, 0, s[S_X], D, 0, plain_norm, 0, D, 1, T, m->eps); return; }
-    norm(g, s[S_H], W, D, s[S_NRM], W, D, hc->norm, D, D, HC, T, m->eps);
     group(g, 1);
     mm(g, &hc->down, s[S_NRM], W, s[S_MID], R, T, 0, 0, 1);
     mm(g, &hc->inj, s[S_NRM], W, s[S_INJR], HC, T, 0, 0, 1);
@@ -2818,10 +2896,15 @@ static void mix_in(Gpu *g, GpuGraph *m, const GHc *hc, Addr plain_norm, int T) {
         stage_copy(g,"hc_down",s[S_MID],T,R);
         stage_copy(g,"hc_injraw",s[S_INJR],T,HC);
     }
-    group(g, 1);
-    PcEw e = {0}; e.op = 3; e.a = s[S_MID]; e.count = T * R; e.n = R; e.f = 1.0f / HC; ew(g, e);
-    PcEw j = {0}; j.op = 4; j.a = s[S_INJ]; j.b = s[S_INJR]; j.count = T * HC; j.n = HC; j.f = 1.0f / HC; ew(g, j);
-    group(g, 0);
+    if (g->hc_fuse) {
+        PcEw e = {0}; e.op = 15; e.a = s[S_MID]; e.b = s[S_INJR]; e.c = s[S_INJ];
+        e.count = T * (R + HC); e.n = R + HC; e.as = T * R; e.f = 1.0f / HC; ew(g, e);
+    } else {
+        group(g, 1);
+        PcEw e = {0}; e.op = 3; e.a = s[S_MID]; e.count = T * R; e.n = R; e.f = 1.0f / HC; ew(g, e);
+        PcEw j = {0}; j.op = 4; j.a = s[S_INJ]; j.b = s[S_INJR]; j.count = T * HC; j.n = HC; j.f = 1.0f / HC; ew(g, j);
+        group(g, 0);
+    }
     mm(g, &hc->up, s[S_MID], R, s[S_UPB], W, T, 0, 0, 1);
     if (tap) {
         stage_copy(g,"hc_mid",s[S_MID],T,R);
@@ -2829,6 +2912,22 @@ static void mix_in(Gpu *g, GpuGraph *m, const GHc *hc, Addr plain_norm, int T) {
     }
     PcEw x = {0}; x.op = 2; x.a = s[S_X]; x.b = s[S_UPB]; x.c = s[S_NRM]; x.count = T * D; x.n = D; x.as = D; x.bs = W; x.hc = HC;
     ew(g, x);
+}
+static void mix_in(Gpu *g, GpuGraph *m, const GHc *hc, Addr plain_norm, int T) {
+    int D = m->c[C_HIDDEN], HC = m->HCn, W = m->W;
+    Addr *s = g->s;
+    if (HC == 1) { norm(g, s[S_H], D, 0, s[S_X], D, 0, plain_norm, 0, D, 1, T, m->eps); return; }
+    norm(g, s[S_H], W, D, s[S_NRM], W, D, hc->norm, D, D, HC, T, m->eps);
+    mix_in_rest(g, m, hc, T);
+}
+static void mix_out_norm_hc(Gpu *g, GpuGraph *m, const GHc *hc, int T) {
+    int D = m->c[C_HIDDEN], HC = m->HCn, W = m->W;
+    PcNorm p = {g->s[S_H], g->s[S_NRM], hc->norm, D, W, W, D, D, D, 6, HC, m->eps, 0.0f, g->s[S_Y], g->s[S_INJ]};
+    dispatch(g, PL_NORM, &p, sizeof p, (uint32_t)HC, (uint32_t)T);
+}
+static void mix_out_in_hc(Gpu *g, GpuGraph *m, const GHc *hc, int T) {
+    mix_out_norm_hc(g, m, hc, T);
+    mix_in_rest(g, m, hc, T);
 }
 static void mix_out(Gpu *g, GpuGraph *m, int T) {
     int D = m->c[C_HIDDEN], HC = m->HCn;
@@ -3370,15 +3469,19 @@ static void mlp_hybrid(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T) {
         pq_stage(g, m);
         if (gpu_failed(g)) return;
         npq = g->pq_sub - sub0;
+        if (m->prefetch_layer && T <= 8) m->prefetch_layer(m->user, layer, T);
         double tb = now_sec();
         if (cmd_wait(g)) return;
         g->t_wait += now_sec() - tb; g->nsync++;
         if (g->ec_prof && T <= 8) { g->ec_tw1 += now_sec() - tb; g->ec_tpro += tb - ta; }
     } else {
-        double tw = g->t_wait;
-        wait_gpu(g, 1);
-        if (gpu_failed(g)) return;
-        if (g->ec_prof && T <= 8) g->ec_tw1 += g->t_wait - tw;
+        if (cmd_submit(g)) return;
+        if (m->prefetch_layer && T <= 8) m->prefetch_layer(m->user, layer, T);
+        double tb = now_sec();
+        if (cmd_wait(g)) return;
+        double dw = now_sec() - tb;
+        g->t_wait += dw; g->nsync++;
+        if (g->ec_prof && T <= 8) g->ec_tw1 += dw;
     }
     double t0 = now_sec();
     memcpy(m->X, g->io.map + g->io_x_off, sizeof(float) * (size_t)T * D);
@@ -3528,7 +3631,8 @@ static void run_body(Gpu *g, GpuGraph *m, int first, int last, int T, int verify
     int fuse=T==1 && g->pipe[PL_RESNORM] && m->residual_norm &&
              m->HCn==1 && W==D && D>0 && !(D%4) &&
              !df->on && !m->moe_stages;
-    int input_ready=0;
+    int hc_fuse = g->hc_fuse && m->HCn > 1 && !m->direct_gamma && !m->moe_stages;
+    int input_ready=0, hc_normed=0;
     for (int l = first; l < last; l++) {
         const Layer *L = &m->layers[l];
         GLayer *G = &g->L[l];
@@ -3538,7 +3642,8 @@ static void run_body(Gpu *g, GpuGraph *m, int first, int last, int T, int verify
             g->stage_end=(size_t)T*((size_t)m->W+m->c[C_EXPERTS])*sizeof(float);
             stage_copy(g,"input",g->s[S_H],T,W);
         }
-        if (!input_ready) mix_in(g, m, &G->ahc, G->in_norm, T);
+        if (hc_normed) { mix_in_rest(g, m, &G->ahc, T); hc_normed = 0; }
+        else if (!input_ready) mix_in(g, m, &G->ahc, G->in_norm, T);
         if (tap) {
             stage_copy(g,"mixed",g->s[S_X],T,D);
             if (m->HCn>1) stage_copy(g,"injection",g->s[S_INJ],T,m->HCn);
@@ -3557,6 +3662,8 @@ static void run_body(Gpu *g, GpuGraph *m, int first, int last, int T, int verify
         if (gpu_failed(g)) return;
         if (fuse && G->post_norm && (!G->pa_norm || m->post_norm))
             residual_input(g,m,G->post_norm,G->pa_norm);
+        else if (hc_fuse && !G->pa_norm)
+            mix_out_in_hc(g, m, &G->mhc, T);
         else {
             if (G->pa_norm && m->HCn == 1) norm_add(g, g->s[S_Y], D, g->s[S_H], m->W, G->pa_norm, D, T, m->eps, 1.0f);
             else mix_out(g, m, T);
@@ -3571,7 +3678,10 @@ static void run_body(Gpu *g, GpuGraph *m, int first, int last, int T, int verify
         int scalar_done = 0;   /* the layer scalar is folded into the last residual step */
         input_ready=fuse && l+1<last && (!G->pf_norm || m->post_norm) && !G->ple_gate.rows && !L->scalar &&
                     !G->cvec && g->L[l+1].in_norm;
+        hc_normed = hc_fuse && l + 1 < last && !G->pf_norm && !G->ple_gate.rows && L->scalar == 0.0f &&
+                    !G->cvec && !(df->on && df->cap_after[l] >= 0);
         if (input_ready) residual_input(g,m,g->L[l+1].in_norm,G->pf_norm);
+        else if (hc_normed) mix_out_norm_hc(g, m, &g->L[l+1].ahc, T);
         else if (G->pf_norm && m->HCn == 1) { scalar_done = !G->ple_gate.rows && L->scalar != 0.0f; norm_add(g, g->s[S_Y], D, g->s[S_H], m->W, G->pf_norm, D, T, m->eps, scalar_done ? L->scalar : 1.0f); }
         else mix_out(g, m, T);
         if (G->ple_gate.rows) {   /* Gemma 4 E-models: gate the per-layer input with the hidden state, project it back, norm, add */
@@ -3605,7 +3715,7 @@ static void run_post(Gpu *g, GpuGraph *m, int first, int last, int T) {
     memcpy(m->H, g->io.map, sizeof(float) * (size_t)T * W);
     if (g->hd && last == m->c[C_LAYERS]) head_collect(g, m);
     double tp = now_sec();
-    pq_settle(g);   /* the experts copied in during this step: usable from the next one */
+    pq_settle_mode(g, !g->ec_nb);   /* the experts copied in during this step: usable from the next one */
     if (gpu_failed(g)) return;
     pool_promote(g, m, 1);
     if (g->ec_prof) g->ec_tpro += now_sec() - tp;
@@ -4220,7 +4330,7 @@ static void df_free(Gpu *g) {
 static int df_type_ok(const QMat *q) {
     if (!q->data) return 0;
     int t = q->type;
-    return q->cols % 4 == 0 && (t == WT_F32 || t == WT_Q8 || t == WT_Q4 || t == WT_IQ4NL || t == WT_Q3 || t == WT_Q2A);   /* (WT_KF4: CPU-only until the shaders carry the grid) */
+    return q->cols % 4 == 0 && (t == WT_F32 || t == WT_Q8 || t == WT_Q4 || t == WT_IQ4NL || t == WT_KF4 || t == WT_Q3 || t == WT_Q2A);
 }
 static int df_dw(const DraftGraph *df) { return df->v2 ? 2 * df->conv_k * (df->H / df->conv_group) : 1; }
 /* every draft matrix in upload order (layer l: q k v o gate up down [ac mc]) */

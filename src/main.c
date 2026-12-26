@@ -60,7 +60,7 @@ typedef struct {
     char model[1024], system[4096], effort[16], prompt_file[1024], tools[1024], tool_approval[16], tool_log[1024], draft_model[1024], solospec[1024];
     char models_dir[1024];
     char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16], kv_ssd[1024];
-    int threads, context, batch, max_tokens, top_k, preload, repack, engram_cache, quiet, profile, fast_scores;
+    int threads, context, batch, max_tokens, top_k, preload, repack, repack_experts, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache, latency_history, sustained_policy, grammar_head, shared_prefix_pages, server_queue;
     int metal_compute, metal_q8, metal_head;
     int quest_pages, quest_recent;  /* raw CLI only, zero off */
@@ -94,6 +94,7 @@ static const Opt OPTS[] = {
     {"preload", S_BOOL(preload), "load all weights into RAM at start"},
     {"ram_budget", S_DBL(ram_budget), "host RAM the weights may preload into, GB (0 = auto: the physical RAM minus OS/desktop headroom); with preload on, dense weights and as many routed experts as this holds are preloaded, the rest stay disk-backed and are read on demand"},
     {"repack", S_BOOL(repack), "at load time copy the dense weights into RAM pre-transposed into the 4-row CPU kernel's order (faster writing, +RAM; x86 only)"},
+    {"repack_experts", S_BOOL(repack_experts), "at load time copy routed CPU expert weights into 2 MB huge pages pre-transposed into the 4-row kernel's order (+RAM; x86 only)"},
     {"engram_cache", S_BOOL(engram_cache), "read the Engram table through the OS file cache"},
     {"kv_type", S_STR(kv_type), "key/value cache of the attention layers: auto (the most precise that fits: f16, then q8, then q4), f16, q8 (half the size), q4 (a third)"},
     {"kv_sparse_pages", S_INT(kv_sparse_pages), "Quest sparse attention while writing: decode attends to the first 64 tokens, the last 64 and the top kv_sparse_pages 16-token pages between them (0 = full attention, unchanged)"},
@@ -2398,7 +2399,9 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         cost.previous=model_spec_meter_bind(&cost.meter);
         adapt=mtp_adapt=0;
     } else if (!cost_inactive) {
-        if (use_mtp && session_features(m).mtp_hc && !s->copy_ahead) K = 1; /* native HC cannot chain guesses */
+        const char *hc_env = getenv("VKLLM_MTP_HC_CHAIN");
+        int hc_chain = !hc_env || !*hc_env || strcmp(hc_env, "0") != 0;
+        if (use_mtp && session_features(m).mtp_hc && !hc_chain && !s->copy_ahead) K = 1; /* native HC chaining disabled */
         if (use_df && K > model_dflash_block(m)-1) K = model_dflash_block(m)-1;
         if (K > safe_width) K = safe_width;
         if (K < 1) cost_inactive = "no-loaded-depth";
@@ -5554,7 +5557,7 @@ static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
     mo.gpu_replay=s->gpu_replay; mo.gpu_prefill_only=s->gpu_prefill_only;
     mo.moe_prefill_gpu=s->moe_prefill_gpu; mo.moe_prefill_min=s->moe_prefill_min;
     mo.prompt_refill=s->prompt_refill; mo.kv_initial=s->kv_initial; mo.ink_passes=s->ink_passes;
-    mo.kv_sparse_pages=s->kv_sparse_pages; mo.kv_ssd=s->kv_ssd; mo.repack=s->repack;
+    mo.kv_sparse_pages=s->kv_sparse_pages; mo.kv_ssd=s->kv_ssd; mo.repack=s->repack; mo.repack_experts=s->repack_experts;
     /* Server defaults do not describe later requests; target permission is per request. */
     mo.fast_scores=s->fast_scores && !logits_test &&
          (serve || s->temperature<=0 || (s->top_k>=1 && s->top_k<=40));

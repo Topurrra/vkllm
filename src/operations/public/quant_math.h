@@ -19,6 +19,15 @@ uint16_t f32_to_f16(float f);
 void quantize_row_q8(const float *x, int8_t *q, float *d, int n);
 #define XD_ROW(nb) (2 * (size_t)(nb))
 
+/* Fused SwiGLU + optional Q8 activation quantization over rows:
+   For r in [0, rows): g = gu + r * gu_stride, u = g + inter,
+   h[i] = (g[i] / (1 + expf(-g[i]))) * u[i] for i in [0, inter).
+   If hs != NULL, writes h to hs + r * hs_stride.
+   If q != NULL && d != NULL (and inter % QBLOCK == 0), quantizes h into
+   q + r * inter and d + r * XD_ROW(inter / QBLOCK) matching quantize_row_q8. */
+void swiglu_quant_q8_rows(const float *gu, int rows, int inter, int gu_stride,
+                          float *hs, int hs_stride, int8_t *q, float *d);
+
 /* Independent, default-off Wave 9 candidates; no packed format changes. */
 #if (defined(__x86_64__) || defined(_M_X64)) && (VKLLM_EXPERIMENT_Q8_PACK_GROUP || VKLLM_EXPERIMENT_Q8_PACK_DECODE)
 #define KERNEL_Q8_PACK_GROUP 1

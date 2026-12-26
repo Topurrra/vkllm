@@ -489,6 +489,26 @@ static RpMat *rp_find(const uint8_t *data, int type, int cols) {
         if (g_rp[i].src == data && g_rp[i].type == type && g_rp[i].cols == cols) return &g_rp[i];
     return NULL;
 }
+static int rp_find_slice(const QMat *W, QMat *out) {
+    for (int i = 0; i < g_rp_n; i++) {
+        const RpMat *e = &g_rp[i];
+        if (e->type != W->type || e->cols != W->cols) continue;
+        if (W->data == e->src && W->rows == e->rp.rows) { *out = e->rp; return 1; }
+        if (W->data >= e->src && (size_t)(W->data - e->src) < e->nbytes) {
+            size_t off = (size_t)(W->data - e->src), rb = e->rp.row_bytes;
+            if (rb > 0 && (off % (4 * rb)) == 0) {
+                int64_t r0 = (int64_t)(off / rb);
+                if (W->rows >= 4 && (W->rows & 3) == 0 && r0 + W->rows <= e->rows4) {
+                    *out = e->rp;
+                    out->data = e->rp.data + off;
+                    out->rows = W->rows;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
 static double rp_bytes(const Model *m) {
     uint64_t b = 0;
     for (int i = 0; i < g_rp_n; i++) if (g_rp[i].m == m) b += g_rp[i].nbytes;
@@ -564,7 +584,7 @@ static void rp_mat(Model *m, const QMat *w) {
     e.rp.data = NULL;
     e.rows4 = w->rows & ~(int64_t)3;
     e.nbytes = (size_t)e.rows4 * e.rp.row_bytes;
-    e.buf = (uint8_t *)alloc_huge(e.nbytes);   /* Task 4.7.4: 2 MB pages preferred for the biggest blocks */
+    e.buf = (uint8_t *)alloc_huge_try(e.nbytes);   /* Task 4.7.4: 2 MB pages preferred; rp_task overwrites every byte */
     if (!e.buf) { fprintf(stderr, "note: repack: out of memory for a %.2f GB matrix; keeping the untransposed one\n", (double)e.nbytes / 1e9); return; }
     e.rp.data = e.buf;
     g_rp[g_rp_n++] = e;
@@ -807,6 +827,19 @@ static unsigned weight_env_uint(const char *name, unsigned max) {
         n=n*10+d;
     }
     return n;
+}
+static int env_bool_default(const char *name, int def) {
+    const char *p = getenv(name);
+    if (!p || !*p) return def;
+    return strcmp(p, "0") != 0;
+}
+static float env_float_default(const char *name, float def) {
+    const char *p = getenv(name);
+    if (!p || !*p) return def;
+    char *end = NULL;
+    float v = strtof(p, &end);
+    if (end == p || !isfinite(v) || v < 0.0f) return def;
+    return v;
 }
 static int mapped_extent(const Model *m, const QMat *w, uint64_t *off) {
     if (!m->mf.base || !w->data || w->rows<=0 || w->cols<=0 || !w->row_bytes ||
@@ -1427,8 +1460,7 @@ static MMJob job(const QMat *W, int T, const float *xf, int xf_stride, const int
     MMJob j; j.dispatch_chunk = 0; j.dispatch_first = 0; j.W = *W; j.W0 = *W; j.T = T; j.xf = xf; j.xf_stride = xf_stride; j.xq = xq; j.xd = xd;
     j.out = out; j.out_stride = out_stride;
 #if defined(__x86_64__) || defined(_M_X64)
-    const RpMat *e = rp_find(W->data, W->type, W->cols);   /* Task 4.6.3: switch the 4-row path to the pre-transposed copy */
-    if (e) j.W = e->rp;
+    rp_find_slice(W, &j.W);   /* Task 4.6.3: switch the 4-row path to the pre-transposed copy */
 #endif
     return j;
 }
@@ -3806,6 +3838,53 @@ bad:
     p->failed=1;
 }
 
+typedef struct {
+    const float *gu;
+    float *hs;
+    int8_t *q;
+    float *d;
+    int rows, inter, gu_stride, hs_stride, chunk;
+} SwiGluQuantCtx;
+
+static void moe_swiglu_quant_task(void *vctx, int task, int thread) {
+    (void)thread;
+    const SwiGluQuantCtx *c = (const SwiGluQuantCtx *)vctx;
+    int r0 = task * c->chunk;
+    int r1 = r0 + c->chunk;
+    if (r1 > c->rows) r1 = c->rows;
+    int nr = r1 - r0;
+    if (nr <= 0) return;
+    int nb = c->inter / QBLOCK;
+    swiglu_quant_q8_rows(c->gu + (size_t)r0 * c->gu_stride, nr, c->inter, c->gu_stride,
+                         c->hs ? c->hs + (size_t)r0 * c->hs_stride : NULL, c->hs_stride,
+                         c->q ? c->q + (size_t)r0 * c->inter : NULL,
+                         c->d ? c->d + (size_t)r0 * XD_ROW(nb) : NULL);
+}
+
+static int fused_swiglu_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) cached = env_bool_default("VKLLM_FUSED_SWIGLU", 1);
+    return cached;
+}
+
+static void moe_swiglu_quant(const float *gu, int rows, int inter, int gu_stride,
+                             float *hs, int hs_stride, int8_t *q, float *d) {
+    if (rows <= 0 || inter <= 0) return;
+    if ((int64_t)rows * inter >= 4096 && pool_size() > 1) {
+        int nt = pool_size();
+        int chunk = (rows + nt * 2 - 1) / (nt * 2);
+        if (chunk < 2) chunk = 2;
+        if (chunk > 4) chunk = 4;
+        int ntasks = (rows + chunk - 1) / chunk;
+        if (ntasks > 1) {
+            SwiGluQuantCtx ctx = { gu, hs, q, d, rows, inter, gu_stride, hs_stride, chunk };
+            pool_run(moe_swiglu_quant_task, &ctx, ntasks);
+            return;
+        }
+    }
+    swiglu_quant_q8_rows(gu, rows, inter, gu_stride, hs, hs_stride, q, d);
+}
+
 static void moe(Model *m, Layer *L, int T) {
     int D = m->c[C_HIDDEN], E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER];
     int IM = MI > SI ? MI : SI, nb = D / QBLOCK;
@@ -3904,17 +3983,29 @@ static void moe(Model *m, Layer *L, int T) {
     jobs[nj++] = job(&L->sh_up, T, m->Xs + (size_t)NA * D, D, qsh, dsh, m->GU + (size_t)NA * 2 * IM + SI, 2 * IM);
     mm_run_ex(m, jobs, nj, nrouted);
     /* SwiGLU */
-    for (int s = 0; s < NA + T; s++) {
-        int I = s < NA ? MI : SI;
-        const float *g = m->GU + (size_t)s * 2 * IM;
-        float *h = m->Hs + (size_t)s * IM;
-        for (int i = 0; i < I; i++) h[i] = siluf(g[i]) * g[I + i];
-    }
-    if (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32) imatrix_add(m, L, NA, IM);
     int8_t *qe = m->qb, *qs = m->qb + (size_t)NA * MI;
     float *de = m->qbd, *ds = m->qbd + NA * XD_ROW(MI / QBLOCK);
-    quant_rows(m->Hs, NA, MI, IM, qe, de);
-    quant_rows(m->Hs + (size_t)NA * IM, T, SI, IM, qs, ds);
+    if (fused_swiglu_enabled()) {
+        int need_hs_ex = (L->ex_down.type == WT_F32 || (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32));
+        int need_q_ex = (L->ex_down.type != WT_F32);
+        moe_swiglu_quant(m->GU, NA, MI, 2 * IM, need_hs_ex ? m->Hs : NULL, IM,
+                         need_q_ex ? qe : NULL, need_q_ex ? de : NULL);
+        moe_swiglu_quant(m->GU + (size_t)NA * 2 * IM, T, SI, 2 * IM,
+                         L->sh_down.type == WT_F32 ? m->Hs + (size_t)NA * IM : NULL, IM,
+                         L->sh_down.type != WT_F32 ? qs : NULL,
+                         L->sh_down.type != WT_F32 ? ds : NULL);
+        if (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32) imatrix_add(m, L, NA, IM);
+    } else {
+        for (int s = 0; s < NA + T; s++) {
+            int I = s < NA ? MI : SI;
+            const float *g = m->GU + (size_t)s * 2 * IM;
+            float *h = m->Hs + (size_t)s * IM;
+            for (int i = 0; i < I; i++) h[i] = siluf(g[i]) * g[I + i];
+        }
+        if (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32) imatrix_add(m, L, NA, IM);
+        quant_rows(m->Hs, NA, MI, IM, qe, de);
+        quant_rows(m->Hs + (size_t)NA * IM, T, SI, IM, qs, ds);
+    }
     /* phase 2: down projections */
     nj = 0;
     for (int e = 0; e < E; e++) {
@@ -3971,15 +4062,30 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
         jobs[nj++] = job(&w, n, m->Xs + (size_t)s0 * D, D, m->qa + (size_t)s0 * D, m->qad + s0 * XD_ROW(nb),
                          m->GU + (size_t)s0 * 2 * MI, 2 * MI);
     }
+    int layer = (int)(L - m->layers);
+    if (layer >= 0 && layer < MAX_LAYERS && T <= 8) {
+        int cn = 0;
+        for (int e = 0; e < E && cn < 8; e++) {
+            if (m->ex_count[e] > 0) m->last_cpu_ex[layer][cn++] = (uint16_t)e;
+        }
+        m->last_cpu_ex_n[layer] = (uint8_t)cn;
+    }
     if (spec_meter) spec_meter->cpu_expert_sets += (unsigned)nj;
     mm_run_ex(m, jobs, nj, nj);
-    for (int s = 0; s < NA; s++) {
-        const float *g = m->GU + (size_t)s * 2 * MI;
-        float *h = m->Hs + (size_t)s * MI;
-        for (int i = 0; i < MI; i++) h[i] = siluf(g[i]) * g[MI + i];
-    }
     int8_t *qe = m->qb; float *de = m->qbd;
-    quant_rows(m->Hs, NA, MI, MI, qe, de);
+    if (fused_swiglu_enabled()) {
+        int need_hs = (L->ex_down.type == WT_F32);
+        int need_q = (L->ex_down.type != WT_F32);
+        moe_swiglu_quant(m->GU, NA, MI, 2 * MI, need_hs ? m->Hs : NULL, MI,
+                         need_q ? qe : NULL, need_q ? de : NULL);
+    } else {
+        for (int s = 0; s < NA; s++) {
+            const float *g = m->GU + (size_t)s * 2 * MI;
+            float *h = m->Hs + (size_t)s * MI;
+            for (int i = 0; i < MI; i++) h[i] = siluf(g[i]) * g[MI + i];
+        }
+        quant_rows(m->Hs, NA, MI, MI, qe, de);
+    }
     nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
@@ -3991,6 +4097,35 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
     mm_run_ex(m, jobs, nj, nj);
     for (int s = 0; s < NA; s++) axpy_f32(out + (size_t)m->slot_tok[s] * D, m->slot_w[s], m->DS + (size_t)s * D, D);
     expert_prepare(m,L);
+}
+
+void model_prefetch_layer_experts(Model *m, int layer, int rows) {
+    if (!m || !m->ex_prefetch || rows > 8 || layer < 0 || layer >= m->c[C_LAYERS] || layer >= MAX_LAYERS) return;
+    const Layer *L = &m->layers[layer];
+    if (!L->moe) return;
+    int n = m->last_cpu_ex_n[layer];
+    if (n <= 0) return;
+    if (n > 4) n = 4;
+    int D = m->c[C_HIDDEN], MI = m->c[C_MOE_INTER];
+    for (int i = 0; i < n; i++) {
+        int e = m->last_cpu_ex[layer][i];
+        if (e < 0 || e >= m->c[C_EXPERTS]) continue;
+        QMat gu = expert_rows(m, L, e, 0, (int64_t)2 * MI);
+        QMat dn = expert_rows(m, L, e, 1, D);
+#if defined(__x86_64__) || defined(_M_X64)
+        QMat rp;
+        if (rp_find_slice(&gu, &rp)) gu = rp;
+        if (rp_find_slice(&dn, &rp)) dn = rp;
+#endif
+        if (gu.data) {
+            size_t bytes = (size_t)gu.rows * gu.row_bytes;
+            prefetch_lines(gu.data, bytes < 65536 ? bytes : 65536);
+        }
+        if (dn.data) {
+            size_t bytes = (size_t)dn.rows * dn.row_bytes;
+            prefetch_lines(dn.data, bytes < 65536 ? bytes : 65536);
+        }
+    }
 }
 
 /* one decoder layer on the T rows in m->H (cache slots m->slot0 ...) */
@@ -4426,10 +4561,11 @@ static void words_boundary(Model *m, int committed, int next_depth) {
     }
     int bucket = m->pos / DW_CONTEXT, a = w->active, choice = a;
     int same = next_depth == w->depth && w->next_phase == w->phase && bucket == w->bucket;
-    /* HC MTP has one native proposal even when copy-ahead is allowed a
-       requested width >1. Still partition by requested K for copy admission. */
-    int width = m->mtp.hc ? 1 : w->depth, next_width = m->mtp.hc ? 1 : next_depth;
-    int valid = w->complete && w->native && w->offered == width && same &&
+    /* HC MTP without chaining has one native proposal; with confidence-gated
+       chaining, offered width varies cleanly in 1..max_w. */
+    int max_w = (m->mtp.hc && !m->mtp.hc_chain) ? 1 : w->depth;
+    int next_width = (m->mtp.hc && !m->mtp.hc_chain) ? 1 : next_depth;
+    int valid = w->complete && w->native && w->offered >= 1 && w->offered <= max_w && same &&
                 w->start > 0 && isfinite(cost) && cost > 0;
     if (!valid) {
         if (profile) ++profile->words_skipped;
@@ -4500,13 +4636,41 @@ static int draft_best(Model *m, const float *x, float *logits) {
             ++profile->draft_widen[!m->head2.data ? MP_WIDE_INDEX : m->draft_c <= 0 ? MP_WIDE_DISABLED :
                                     cutoff >= V ? MP_WIDE_LIMIT : MP_WIDE_RARE];
         }
-        head_scores(m, x, 1, logits, m->draft_c);
-        return argmax(logits, V);
+        int k = head_scores_part(m, x, 1, logits, m->draft_c, V, NULL, 0);
+        int best = 0;
+        float b1 = -INFINITY, b2 = -INFINITY;
+        if (k > 0) {
+            best = m->hsel[0];
+            b1 = logits[best];
+            for (int i = 1; i < k; i++) {
+                int id = m->hsel[i];
+                float v = logits[id];
+                if (v > b1) { b2 = b1; b1 = v; best = id; }
+                else if (v > b2) b2 = v;
+            }
+        } else {
+            best = 0;
+            b1 = logits[0];
+            for (int i = 1; i < V; i++) {
+                float v = logits[i];
+                if (v > b1) { b2 = b1; b1 = v; best = i; }
+                else if (v > b2) b2 = v;
+            }
+        }
+        m->mtp.best_margin = (isfinite(b1) && isfinite(b2) && b1 > b2) ? (b1 - b2) : 0.0f;
+        return best;
     }
     if (profile) ++profile->draft_restricted;
     int k = head_scores_part(m, x, 1, logits, m->draft_c, cutoff, alt ? w->dx : m->dx, alt ? w->ndx : m->ndx);
     int best = m->hsel[0];
-    for (int i = 1; i < k; i++) if (logits[m->hsel[i]] > logits[best]) best = m->hsel[i];
+    float b1 = logits[best], b2 = -INFINITY;
+    for (int i = 1; i < k; i++) {
+        int id = m->hsel[i];
+        float v = logits[id];
+        if (v > b1) { b2 = b1; b1 = v; best = id; }
+        else if (v > b2) b2 = v;
+    }
+    m->mtp.best_margin = (isfinite(b1) && isfinite(b2) && b1 > b2) ? (b1 - b2) : 0.0f;
     return best;
 }
 /* remember the rarer words (ids >= draft_v) that come up, so the draft layer can guess them */
@@ -4588,12 +4752,14 @@ static void mtp_rows(Model *m, const float *hid, const int *next, int slot0, int
     }
     /* output: norm (Qwen3.5) or hyper-connection mixer (Qwen4) of the last row */
     float *out = m->X;
-    if (!P->hc) rmsnorm(out, m->H + (size_t)(R - 1) * D, P->norm, D, m->eps, 1);
-    else {
+    if (!P->hc) {
+        rmsnorm(out, m->H + (size_t)(R - 1) * D, P->norm, D, m->eps, 1);
+        memcpy(P->chain, out, sizeof(float) * D);
+    } else {
         if (R > 1) memmove(m->H, m->H + (size_t)(R - 1) * W, sizeof(float) * W);
+        memcpy(P->chain, m->H, sizeof(float) * W);
         hyper_in(m, &P->mixer, 1, out, NULL);
     }
-    memcpy(P->chain, out, sizeof(float) * D);
     if (want_logits) { MP_BEGIN; P->best = draft_best(m, out, P->logits); MP_END(MP_DRAFT_HEAD); }
 }
 /* draft k tokens starting from MTP slot `slot` whose row was just computed into logits */
@@ -4601,12 +4767,14 @@ static int mtp_chain(Model *m, int slot, int k, int *drafts) {
     Mtp *P = &m->mtp;
     int n = 0;
     drafts[n++] = P->best;
-    /* further drafts reuse the MTP layer on its own output (Qwen3.5 only: Qwen4's layer needs all 4 streams) */
-    while (n < k && !P->hc && slot + n < m->ctx - 1) {
-        memcpy(P->spec_hid, P->chain, sizeof(float) * m->c[C_HIDDEN]);
+    int allow_chain = !P->hc || P->hc_chain;
+    float min_margin = P->hc ? P->hc_margin : P->moe_margin;
+    /* further drafts reuse the MTP layer on its own output (confidence-gated when min_margin > 0) */
+    while (n < k && allow_chain && slot + n < m->ctx - 1) {
+        if (min_margin > 0.0f && P->best_margin < min_margin) break;
+        memcpy(P->spec_hid, P->chain, sizeof(float) * (size_t)P->HW);
         mtp_rows(m, P->spec_hid, &drafts[n - 1], slot + n, 1, 1);
-        drafts[n] = P->best;
-        n++;
+        drafts[n++] = P->best;
     }
     return n;
 }
@@ -4746,6 +4914,31 @@ static int copy_match(const Model *m, int next_tok, int kmax, int *out, int *len
     *len = bl;
     return kmax;
 }
+static int syntax_extend_drafts(Model *m, int n, int k, int *drafts) {
+    if (!m->copy_on || !m->syntax_spec || n < 1 || n >= k || n >= m->spec_cap) return n;
+    int blen = 0;
+    const uint8_t *bytes = tok_bytes(&m->tok, drafts[n - 1], &blen);
+    if (!bytes || blen <= 0 || bytes[blen - 1] != '\n') return n;
+    int lim = m->pos - 1;
+    int stop = lim - 96;
+    if (stop < 0) stop = 0;
+    for (int i = lim - 1; i >= stop; i--) {
+        int hlen = 0;
+        const uint8_t *hb = tok_bytes(&m->tok, m->hist[i], &hlen);
+        if (!hb || hlen <= 0 || hb[hlen - 1] != '\n') continue;
+        int indent_id = m->hist[i + 1];
+        int ilen = 0;
+        const uint8_t *ib = tok_bytes(&m->tok, indent_id, &ilen);
+        if (!ib || ilen < 1 || ilen > 32) break;
+        int all_ws = 1;
+        for (int j = 0; j < ilen; j++) {
+            if (ib[j] != ' ' && ib[j] != '\t') { all_ws = 0; break; }
+        }
+        if (all_ws) drafts[n++] = indent_id;
+        break;
+    }
+    return n;
+}
 static int copy_or_chain(Model *m, int slot, int next_tok, int k, int *drafts) {
     int c[SPEC_MAX];
     if (profile && m->copy_on && !m->ci_active) ++profile->copy_attempts;
@@ -4757,7 +4950,15 @@ static int copy_or_chain(Model *m, int slot, int next_tok, int k, int *drafts) {
         return nc;
     }
     int n = mtp_chain(m, slot, k, drafts);
-    if (m->words_pilot) { m->words_pilot->native = 1; m->words_pilot->offered = n; }
+    if (nc > n && memcmp(c, drafts, sizeof(int) * (size_t)n) == 0) {
+        memcpy(drafts, c, sizeof(int) * (size_t)nc);
+        if (m->words_pilot) { m->words_pilot->native = 0; m->words_pilot->offered = nc; }
+        mp_copy_selected(nc, 0);
+        return nc;
+    }
+    int n_before = n;
+    n = syntax_extend_drafts(m, n, k, drafts);
+    if (m->words_pilot) { m->words_pilot->native = (n == n_before); m->words_pilot->offered = n; }
     return n;
 }
 int model_mtp_available(const Model *m) { return m->mtp.on; }
@@ -6051,7 +6252,7 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
 #undef PROF_END
 #undef PROF_START
 
-static int forward_mm_impl(Model *m, const int *tokens, int n, const float *embeds, const uint8_t *is_embed,
+static int forward_mm_body(Model *m, const int *tokens, int n, const float *embeds, const uint8_t *is_embed,
                            const int *pos3, float *logits, int flags, ModelStopFn stop, void *user,
                            const int *score_ids, int score_n) {
     if (m->ss && ss_runtime(m)->broken) return -5;
@@ -6129,6 +6330,14 @@ static int forward_mm_impl(Model *m, const int *tokens, int n, const float *embe
 cancelled:
     model_reset(m);   /* includes full-input draft_note, pending rows and recurrent state */
     return MODEL_PREFILL_CANCELLED;
+}
+static int forward_mm_impl(Model *m, const int *tokens, int n, const float *embeds, const uint8_t *is_embed,
+                           const int *pos3, float *logits, int flags, ModelStopFn stop, void *user,
+                           const int *score_ids, int score_n) {
+    pool_active_begin();
+    int rc = forward_mm_body(m, tokens, n, embeds, is_embed, pos3, logits, flags, stop, user, score_ids, score_n);
+    pool_active_end();
+    return rc;
 }
 int model_forward_mm(Model *m, const int *tokens, int n, const float *embeds, const uint8_t *is_embed,
                      const int *pos3, float *logits, int flags) {
@@ -6444,6 +6653,7 @@ void model_reset(Model *m) {
     }
     m->mtp.pos = 0; m->mtp.have_pend = 0;
     m->df.pos = 0; m->copy_last = m->copy_full = 0; m->copy_cap = m->copy_max;
+    memset(m->last_cpu_ex_n, 0, sizeof m->last_cpu_ex_n);
     if (m->dseen) { memset(m->dseen, 0, (size_t)m->c[C_VOCAB] / 8 + 1); m->ndx = m->dn_tot = m->dn_new = 0; }
     if (m->ink) ink_reset(m);
     if (m->gpu) gpu_reset(m->gpu);
@@ -7154,7 +7364,7 @@ int model_memory_plain_draft(const ModelMeta *meta) {
 static int mem_head_type(const VkllmTensor *t) {
     return t && t->ndim==2 && !(t->shape[1]%4) &&
         (t->type==WT_F32 || t->type==WT_Q8 || t->type==WT_Q4 ||
-         t->type==WT_IQ4NL || t->type==WT_Q3 || t->type==WT_Q2A ||
+         t->type==WT_IQ4NL || t->type==WT_KF4 || t->type==WT_Q3 || t->type==WT_Q2A ||
          ((t->type==WT_GG_Q4_K || t->type==WT_GG_Q6_K) && !(t->shape[1]%256)));
 }
 static int mem_head_matrix(uint64_t *dst,const VkllmTensor *t,uint64_t rows) {
@@ -7436,7 +7646,7 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     if (mtp) {
         MADD(m->scratch,ctx+1,12,1);
         MADD(m->scratch,W,SPEC_MAX+2,4);
-        MADD(m->scratch,V+D,4,1);
+        MADD(m->scratch,V+W,4,1);
         MADD(snap,ctx+1,12,1); MADD(snap,W,4,1);
     }
     uint64_t engram = 0;
@@ -7517,17 +7727,24 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
             MADD(m->device,mem_align(t->nbytes,256),1,1);
         }
 #if defined(__x86_64__) || defined(_M_X64)
-        if (!m->kernel_repack || t->ndim != 2 ||
+        int rp_dense = m->kernel_repack && !((l >= 0 && (l >= cpu_last || l >= nl)) || (l == -1 && !mtp));
+        int rp_ex = o->repack_experts && !ink &&
+                    (!strcmp(tail,"mlp.experts.gate_up_proj.weight") || !strcmp(tail,"mlp.experts.down_proj.weight")) &&
+                    ((l >= 0 && l < nl &&
+                      !(gpu_layers && l >= first_gpu && o->gpu_experts != 0 && (o->gpu_experts < 0 || l >= nl-o->gpu_experts))) ||
+                     (l == -1 && mtp));
+        if ((!rp_dense && !rp_ex) || t->ndim != 2 ||
             (t->type != WT_Q8 && t->type != WT_Q4 && t->type != WT_KF4) ||
             t->shape[1] < 256 || t->shape[1] % 256 || t->shape[0] < 4) continue;
-        if ((l >= 0 && (l >= cpu_last || l >= nl)) || (l == -1 && !mtp)) continue;
-        if (l >= -1) {
-            if (!mem_repack_match(tail) ||
-                (gemma && l >= first_share && (!strcmp(tail,"self_attn.k_proj.weight") ||
-                                               !strcmp(tail,"self_attn.v_proj.weight")))) continue;
-        } else if (!(HC > 1 && (!strcmp(tail,"hyper_connection_mixer.input_mix_weight_down.weight") ||
-                  !strcmp(tail,"hyper_connection_mixer.input_mix_weight_up.weight"))) &&
-                  !(gemma && !strcmp(tail,"per_layer_model_projection.weight"))) continue;
+        if (!rp_ex) {
+            if (l >= -1) {
+                if (!mem_repack_match(tail) ||
+                    (gemma && l >= first_share && (!strcmp(tail,"self_attn.k_proj.weight") ||
+                                                   !strcmp(tail,"self_attn.v_proj.weight")))) continue;
+            } else if (!(HC > 1 && (!strcmp(tail,"hyper_connection_mixer.input_mix_weight_down.weight") ||
+                      !strcmp(tail,"hyper_connection_mixer.input_mix_weight_up.weight"))) &&
+                      !(gemma && !strcmp(tail,"per_layer_model_projection.weight"))) continue;
+        }
         size_t j = (size_t)((t->offset>>6) ^ t->shape[1] ^ t->type) & 8191;
         unsigned steps=0;
         while (packed[j] && (packed[j]->offset != t->offset || packed[j]->type != t->type ||
@@ -8507,12 +8724,15 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     if (m->df.present && opt->copy_ahead && m->spec_cap < m->copy_max) m->spec_cap = m->copy_max;   /* room for a copy block */
     int cpu_only = !opt->gpu_layers && !opt->draft_gpu_layers && !opt->gpu_prefill_only &&
                    !m->ink && !m->qsp && !m->qssd;
-    if (weight_env_uint("VKLLM_DFLASH_REPLAY", 1)) {
-        m->df_replay = cpu_only && m->df.on && !m->df.v2 && m->spec_cap >= 2 &&
-            !(opt->solospec && *opt->solospec) && m->c[C_FAMILY] == FAMILY_QWEN35 &&
-            m->c[C_LIN_DK] == REPLAY_DIM && m->c[C_LIN_DV] == REPLAY_DIM && m->c[C_LIN_NV] > 0;
-        fprintf(stderr, "DFLASH_REPLAY active=%d depth=%d undo_bytes_per_linear_layer=%zu\n",
-                m->df_replay, m->spec_cap, sizeof(float) * undo_elements(m, m->spec_cap));
+    if (env_bool_default("VKLLM_DFLASH_REPLAY", 1)) {
+        m->df_replay = !m->lfm2 && !m->ink && !m->qsp && !m->qssd && (P->on || m->df.on) &&
+            m->spec_cap >= 2 && !(opt->solospec && *opt->solospec) &&
+            (m->c[C_FAMILY] == FAMILY_QWEN35 || m->c[C_FAMILY] == FAMILY_QWEN4) &&
+            m->c[C_LIN_DK] == REPLAY_DIM && m->c[C_LIN_DV] == REPLAY_DIM && m->c[C_LIN_NV] > 0 &&
+            !rm_store(m)->evidence_role;
+        if ((m->df.on && !m->df.v2) || profile)
+            fprintf(stderr, "DFLASH_REPLAY active=%d depth=%d undo_bytes_per_linear_layer=%zu\n",
+                    m->df_replay, m->spec_cap, sizeof(float) * undo_elements(m, m->spec_cap));
     }
 #ifdef GROUPED_Q8_ATTENTION
     if (getenv("VKLLM_Q8_MIN_CONTEXT")) {
@@ -8589,7 +8809,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     for (int l = 0; l < NL; l++) {
         m->layers[l].rp = m->rp;
         if (!m->ink) alloc_layer_state(m, &m->layers[l], P->on || m->df.on);
-        if (m->df_replay && !m->layers[l].full && !m->layers[l].S_snap) {
+        if (m->df_replay && !m->layers[l].gpu && !m->layers[l].full && !m->layers[l].short_conv && !m->layers[l].S_snap) {
             fputs("error: could not allocate DFlash replay storage\n", stderr);
             model_free(m);
             return NULL;
@@ -8633,6 +8853,10 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             Layer *L = &m->layers[l]; int need_cpu = L->gpu;
             L->gpu = L->gpu_experts = 0;
             if (need_cpu) alloc_layer_state(m, L, P->on || m->df.on);  /* prefill-only already owns CPU state */
+            if (m->df_replay && !L->full && !L->short_conv && !L->S_snap) {
+                fputs("error: could not allocate DFlash replay storage\n", stderr);
+                model_free(m); return NULL;
+            }
         }
         m->gpu_first = m->gpu_last = 0;
         gpo = 0; if (m->gpu) gpu_po_set(m->gpu, 0);
@@ -8655,8 +8879,11 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         P->rp = (int *)rm_aligned(m,RM_SCRATCH,sizeof(int) * 3 * (ctx + 1));
         P->L.rp = P->rp;
         alloc_layer_state(m, &P->L, 0);
-        P->pend = AF(W); P->spec_hid = AF((size_t)(SPEC_MAX + 1) * W); P->chain = AF(D);
+        P->pend = AF(W); P->spec_hid = AF((size_t)(SPEC_MAX + 1) * W); P->chain = AF(W);
         P->logits = AF(m->c[C_VOCAB]);
+        P->hc_chain = env_bool_default("VKLLM_MTP_HC_CHAIN", 0);
+        P->hc_margin = env_float_default("VKLLM_MTP_HC_MARGIN", 5.5f);
+        P->moe_margin = env_float_default("VKLLM_MTP_MOE_MARGIN", m->c[C_EXPERTS] > 0 ? 2.0f : 0.0f);
     }
     if (opt->solospec && opt->solospec[0]) {
         /* Restoring a completed sparse prefix does not validate speculative rollback.
@@ -8669,6 +8896,8 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     m->draft_v = opt->draft_words > 0 && opt->draft_words < m->c[C_VOCAB] ? opt->draft_words : m->c[C_VOCAB];
     m->d_strict = opt->draft_strict;
     m->copy_on = opt->copy_ahead;
+    m->syntax_spec = env_bool_default("VKLLM_SYNTAX_SPEC", 1);
+    m->ex_prefetch = env_bool_default("VKLLM_CPU_EX_PREFETCH", 1);
     if (opt->fast_scores) build_head2(m, opt->fast_scores == 2);
     weight_io_init(m,opt->preload?opt->ram_budget:0.0);
     if (opt->preload) {   /* host RAM pressure guard (ram_budget): preload dense weights and as many routed
@@ -8734,13 +8963,50 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             if (P->on) rp_layer(m, &P->L);
             if (m->HCn > 1) { rp_mat(m, &m->final_hc.down); rp_mat(m, &m->final_hc.up); rp_mat(m, &m->final_hc.inj); }
             rp_mat(m, &m->gple_proj);
+            if (!rm_store(m)->evidence_role) { rp_mat(m, &m->ple.key); rp_mat(m, &m->ple.value); }
         }
         fprintf(stderr, "repack: %d dense matrices pre-transposed at load time (+%.2f GB RAM; the 4-row kernel streams groups instead of transposing per token)%s\n",
                 g_rp_n - n0, rp_bytes(m) / 1e9,
                 g_rp_n - n0 ? "" : "  [note: nothing matched - the weights run on the GPU or are not Q8/Q4/KF4]" );
     }
+    if (opt->repack_experts && !m->ink) {
+        int n0 = g_rp_n;
+        double b0 = rp_bytes(m);
+        if (P->on && P->L.moe && !P->L.gpu_experts) {
+            SysMemorySnapshot ms;
+            sys_memory_snapshot(&ms);
+            uint64_t need = (uint64_t)P->L.ex_gate_up.rows * P->L.ex_gate_up.row_bytes +
+                            (uint64_t)P->L.ex_down.rows * P->L.ex_down.row_bytes;
+            uint64_t floor_bytes = need + (4096ull << 20);
+            if (((ms.valid & SYS_MEM_HOST_AVAILABLE) && ms.host_available_bytes < floor_bytes) ||
+                ((ms.valid & SYS_MEM_COMMIT_ROOM) && ms.commit_room_bytes < floor_bytes)) {
+                fprintf(stderr, "note: repack_experts: skipping MTP draft layer to preserve >= 4.0 GiB host RAM/commit headroom\n");
+            } else {
+                rp_mat(m, &P->L.ex_gate_up);
+                rp_mat(m, &P->L.ex_down);
+            }
+        }
+        for (int l = 0; l < NL; l++) {
+            if (!m->layers[l].moe || m->layers[l].gpu_experts) continue;
+            SysMemorySnapshot ms;
+            sys_memory_snapshot(&ms);
+            uint64_t need = (uint64_t)m->layers[l].ex_gate_up.rows * m->layers[l].ex_gate_up.row_bytes +
+                            (uint64_t)m->layers[l].ex_down.rows * m->layers[l].ex_down.row_bytes;
+            uint64_t floor_bytes = need + (4096ull << 20);
+            if (((ms.valid & SYS_MEM_HOST_AVAILABLE) && ms.host_available_bytes < floor_bytes) ||
+                ((ms.valid & SYS_MEM_COMMIT_ROOM) && ms.commit_room_bytes < floor_bytes)) {
+                fprintf(stderr, "note: repack_experts: stopping before layer %d to preserve >= 4.0 GiB host RAM/commit headroom\n", l);
+                break;
+            }
+            rp_mat(m, &m->layers[l].ex_gate_up);
+            rp_mat(m, &m->layers[l].ex_down);
+        }
+        fprintf(stderr, "repack_experts: %d routed expert tensors pre-transposed into 2 MB huge pages (+%.2f GB RAM)\n",
+                g_rp_n - n0, (rp_bytes(m) - b0) / 1e9);
+    }
 #else
     if (opt->repack) fprintf(stderr, "note: repack is x86-only (the AVX2 4-row kernel); loading untransposed\n");
+    if (opt->repack_experts) fprintf(stderr, "note: repack_experts is x86-only (the AVX2 4-row kernel); loading untransposed\n");
 #endif
     /* Freeze the real undo capacity only after GPU upload/fallback and SoloSpec
        setup. A direct FWD_SPEC caller must not access absent CPU or GPU snapshots.

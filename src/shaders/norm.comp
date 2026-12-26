@@ -5,12 +5,14 @@
 // one_plus = 2: control vector, remove direction w: y = x - eps * (x.w) w; one_plus = 3: y = x + eps * w;
 // one_plus = 4: Gemma 4's post norm joining the residual stream: y = (y + x / rms(x) * (1 + w)) * mul.
 // one_plus = 5: post norm and residual with direct gamma: y = (y + x / rms(x) * w) * mul.
+// one_plus = 6: fused HC mix_out + RMSNorm: x += (inj ? inj[t*hc_n+g] : 1) * dy[t*n+i]; y = x / rms(x) * (1 + w).
 layout(local_size_x = 64) in;
 layout(push_constant) uniform P {
     uvec2 x, y, w;
-    int n, xs, ys, xg, yg, wg, one_plus, pad;
+    int n, xs, ys, xg, yg, wg, one_plus, hc_n;
     float eps;
     float mul;
+    uvec2 dy, inj;
 } p;
 shared float red[64];
 void main() {
@@ -24,6 +26,15 @@ void main() {
     bool proj = p.one_plus == 2;
     float ss = 0.0;
     if (proj) { F32 Wd = F32(p.w); for (int i = tid; i < p.n; i += 64) ss += X.v[xo + i] * Wd.v[g * p.wg + i]; }
+    else if (p.one_plus == 6) {
+        float winj = p.inj != uvec2(0) ? F32(p.inj).v[t * p.hc_n + g] : 1.0;
+        F32 DY = F32(p.dy);
+        for (int i = tid; i < p.n; i += 64) {
+            float v = X.v[xo + i] + winj * DY.v[t * p.n + i];
+            X.v[xo + i] = v;
+            ss += v * v;
+        }
+    }
     else for (int i = tid; i < p.n; i += 64) { float v = X.v[xo + i]; ss += v * v; }
     red[tid] = ss;
     barrier();
@@ -35,10 +46,10 @@ void main() {
     }
     float inv = inversesqrt(red[0] / float(p.n) + p.eps);
     bool hw = p.w != uvec2(0);
-    bool add_one = p.one_plus == 1 || p.one_plus == 4;
+    bool add_one = p.one_plus == 1 || p.one_plus == 4 || p.one_plus == 6;
     for (int i = tid; i < p.n; i += 64) {
         float wv = hw ? F32(p.w).v[g * p.wg + i] : (add_one ? 0.0 : 1.0);
         float val = X.v[xo + i] * inv * (add_one ? 1.0 + wv : wv);
-        Y.v[yo + i] = p.one_plus >= 4 ? (Y.v[yo + i] + val) * p.mul : val;
+        Y.v[yo + i] = (p.one_plus == 4 || p.one_plus == 5) ? (Y.v[yo + i] + val) * p.mul : val;
     }
 }

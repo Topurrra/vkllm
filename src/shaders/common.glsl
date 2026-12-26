@@ -23,6 +23,12 @@ float iq4nl(uint n) { return float(bitfieldExtract(int(IQ4W[n >> 2]), int(n & 3u
 vec4 iq4_lo(uint wd) { return vec4(iq4nl(wd & 15u), iq4nl((wd >> 8) & 15u), iq4nl((wd >> 16) & 15u), iq4nl((wd >> 24) & 15u)); }
 vec4 iq4_hi(uint wd) { return vec4(iq4nl((wd >> 4) & 15u), iq4nl((wd >> 12) & 15u), iq4nl((wd >> 20) & 15u), iq4nl((wd >> 28) & 15u)); }
 
+// KF4 (type 9, laid out like q4): 16 signed int8 levels {-127,-96,-75,-58,-43,-30,-18,-6,6,18,30,43,58,75,96,127}
+const uint KF4W[4] = uint[4](0xC6B5A081u, 0xFAEEE2D5u, 0x2B1E1206u, 0x7F604B3Au);
+float kf4(uint n) { return float(bitfieldExtract(int(KF4W[n >> 2]), int(n & 3u) * 8, 8)); }
+vec4 kf4_lo(uint wd) { return vec4(kf4(wd & 15u), kf4((wd >> 8) & 15u), kf4((wd >> 16) & 15u), kf4((wd >> 24) & 15u)); }
+vec4 kf4_hi(uint wd) { return vec4(kf4((wd >> 4) & 15u), kf4((wd >> 12) & 15u), kf4((wd >> 20) & 15u), kf4((wd >> 28) & 15u)); }
+
 // RoPE angle for frequency i at multimodal position p3 (interleaved sections)
 int rope_pos(ivec3 p3, int i, int sh, int sw) {
     if (i % 3 == 1 && i < 3 * sh) return p3.y;

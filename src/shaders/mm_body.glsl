@@ -86,6 +86,7 @@ void main() {
                 for (int j = 0; j < 4; j++) {
                     uint wd = q[j];
                     if (p.type == 8) { lo[r][j] = iq4_lo(wd); hi[r][j] = iq4_hi(wd); continue; }
+                    if (p.type == 9) { lo[r][j] = kf4_lo(wd); hi[r][j] = kf4_hi(wd); continue; }
                     lo[r][j] = vec4(float(wd & 15u), float((wd >> 8) & 15u), float((wd >> 16) & 15u), float((wd >> 24) & 15u)) - 8.0;
                     hi[r][j] = vec4(float((wd >> 4) & 15u), float((wd >> 12) & 15u), float((wd >> 20) & 15u), float((wd >> 28) & 15u)) - 8.0;
                 }

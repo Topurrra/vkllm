@@ -6,7 +6,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #include "common.glsl"
 // The wide-tile form of mm_coop.comp for long prompts: Y[t][r] = sum_c W[r][c] * X[t][c] on the tensor cores (16x16x16, fp16 in,
-// fp32 out) for Q8 / Q4 / IQ4_NL weights. One workgroup = 4 subgroups of 32 lanes = RW rows x 64 tokens; subgroup s takes RW/4 rows
+// fp32 out) for Q8 / Q4 / IQ4_NL / KF4 weights. One workgroup = 4 subgroups of 32 lanes = RW rows x 64 tokens; subgroup s takes RW/4 rows
 // (NA A tiles) and all 64 tokens (4 B tiles). Each step covers KB2 blocks of 32 columns. The shared tiles are double-buffered:
 // while the tensor cores multiply step st, the threads convert step st+1 (loaded into registers one step earlier) into the other
 // buffer and issue the global loads of step st+2, with one barrier per step. Every output is summed exactly as in mm_coop (same
@@ -83,7 +83,7 @@ void main() {
             } else { \
                 for (int w4 = 0; w4 < 4; w4++) { \
                     uvec4 n = (uvec4(q[i][w4]) >> uvec4(4 * hf, 8 + 4 * hf, 16 + 4 * hf, 24 + 4 * hf)) & 15u; \
-                    vec4 v = p.type == 8 ? vec4(iq4nl(n.x), iq4nl(n.y), iq4nl(n.z), iq4nl(n.w)) : vec4(n) - 8.0; \
+                    vec4 v = p.type == 8 ? vec4(iq4nl(n.x), iq4nl(n.y), iq4nl(n.z), iq4nl(n.w)) : (p.type == 9 ? vec4(kf4(n.x), kf4(n.y), kf4(n.z), kf4(n.w)) : vec4(n) - 8.0); \
                     Ws[wo + w4] = f16vec4(dd * v); \
                 } \
             } \

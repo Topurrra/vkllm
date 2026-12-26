@@ -1,0 +1,316 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+#include "mm_gguf.glsl"
+// Native 32-lane subgroup version of mm.comp (NR = 2): zero-barrier, zero-shared-memory when ks == 0,
+// scalar/vec2 register accumulators for nt == 1 and nt == 2, and on-the-fly 4-bit nibble unpacking.
+// Dispatch: x = ceil(rows / (ks ? 2 : 8)), y = ceil(T / 8) (expert mode: T slots).
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 w, sc, x, y, idx, m;
+    int type, rows, cols, T, xs, ys, xdiv, ks;
+} p;
+shared vec2 ks_red[4][8];   // 256 bytes, only touched when ks != 0
+
+vec4 i8x4(uint u) {
+    int a = int(u);
+    return vec4(bitfieldExtract(a, 0, 8), bitfieldExtract(a, 8, 8), bitfieldExtract(a, 16, 8), bitfieldExtract(a, 24, 8));
+}
+vec4 q4_lo(uint w) {
+    return vec4(float(w & 15u), float((w >> 8) & 15u), float((w >> 16) & 15u), float((w >> 24) & 15u)) - 8.0;
+}
+vec4 q4_hi(uint w) {
+    return vec4(float((w >> 4) & 15u), float((w >> 12) & 15u), float((w >> 20) & 15u), float((w >> 28) & 15u)) - 8.0;
+}
+vec4 unpack_lo(uint w, int type) {
+    if (type == 8) return iq4_lo(w);
+    if (type == 9) return kf4_lo(w);
+    return q4_lo(w);
+}
+vec4 unpack_hi(uint w, int type) {
+    if (type == 8) return iq4_hi(w);
+    if (type == 9) return kf4_hi(w);
+    return q4_hi(w);
+}
+
+void main() {
+    bool ex = p.idx != uvec2(0);
+    int lane = int(gl_SubgroupInvocationID);
+    int rg = int(gl_SubgroupID);
+    int ks = p.ks;
+    int r0 = ks != 0 ? int(gl_WorkGroupID.x) * 2 : int(gl_WorkGroupID.x) * 8 + rg * 2;
+    int t0 = int(gl_WorkGroupID.y) * (ex ? 1 : 8);
+    int nt = min(ex ? 1 : 8, p.T - t0);
+    if (nt <= 0) return;
+    bool v0 = r0 < p.rows, v1 = r0 + 1 < p.rows;
+    bool go = v0 && !(ex && I32(p.idx).v[t0] < 0);   // negative expert = cache miss -> zeros out
+    F32 X = F32(p.x);
+    V4 XV = V4(p.x);
+    uint wr0 = 0u, wr1 = 0u;
+    if (go) {
+        uint base = ex ? uint(I32(p.idx).v[t0] * p.rows) : 0u;
+        wr0 = base + uint(r0);
+        wr1 = v1 ? wr0 + 1u : wr0;
+    }
+    int xrow0 = ex ? t0 / p.xdiv : t0;
+    uint nb = uint(p.cols) / 32u;
+    int g0 = ks != 0 ? rg : 0, gs = ks != 0 ? 4 : 1;
+
+    if (nt == 1) {
+        float s0 = 0.0, s1 = 0.0;
+        if (go && p.type == 0) {
+            F32 W = F32(p.w);
+            uint xbase = uint(xrow0 * p.xs);
+            for (int c = (lane + 32 * g0) * 4; c < p.cols; c += 128 * gs) {
+                uint o0 = wr0 * uint(p.cols) + uint(c), o1 = wr1 * uint(p.cols) + uint(c);
+                vec4 wa = vec4(W.v[o0], W.v[o0 + 1u], W.v[o0 + 2u], W.v[o0 + 3u]);
+                vec4 wb = vec4(W.v[o1], W.v[o1 + 1u], W.v[o1 + 2u], W.v[o1 + 3u]);
+                uint xo = xbase + uint(c);
+                vec4 xv = vec4(X.v[xo], X.v[xo + 1u], X.v[xo + 2u], X.v[xo + 3u]);
+                s0 += dot(wa, xv);
+                s1 += dot(wb, xv);
+            }
+        } else if (go && p.type == 1) {
+            UV4 W = UV4(p.w); U32 S = U32(p.sc);
+            uint rv0 = wr0 * uint(p.cols) / 16u, rv1 = wr1 * uint(p.cols) / 16u;
+            uint xbase = uint(xrow0 * p.xs) >> 2;
+            for (int i = lane + 32 * g0; i * 16 < p.cols; i += 32 * gs) {
+                uint xo = xbase + uint(i) * 4u;
+                vec4 x0 = XV.v[xo], x1 = XV.v[xo + 1u], x2 = XV.v[xo + 2u], x3 = XV.v[xo + 3u];
+                uvec4 qa = W.v[rv0 + uint(i)], qb = W.v[rv1 + uint(i)];
+                float da = f16_at(S, wr0 * nb + uint(i) / 2u), db = f16_at(S, wr1 * nb + uint(i) / 2u);
+                s0 += da * (dot(i8x4(qa.x), x0) + dot(i8x4(qa.y), x1) + dot(i8x4(qa.z), x2) + dot(i8x4(qa.w), x3));
+                s1 += db * (dot(i8x4(qb.x), x0) + dot(i8x4(qb.y), x1) + dot(i8x4(qb.z), x2) + dot(i8x4(qb.w), x3));
+            }
+        } else if (go && (p.type == 6 || p.type == 7)) {
+#define NR 2
+#define ADDACC(r, k, v) { if ((r) == 0) s0 += (v); else s1 += (v); }
+            uint wr[2] = uint[2](wr0, wr1);
+#include "mm_asym.glsl"
+#undef ADDACC
+#undef NR
+        } else if (go && (p.type == 50 || p.type == 51)) {
+#define NR 2
+#define ADDACC(r, k, v) { if ((r) == 0) s0 += (v); else s1 += (v); }
+            uint wr[2] = uint[2](wr0, wr1);
+#include "mm_gguf_body.glsl"
+#undef ADDACC
+#undef NR
+        } else if (go) {
+            UV4 W = UV4(p.w); U32 S = U32(p.sc);
+            uint xbase = uint(xrow0 * p.xs) >> 2;
+            for (int b = lane + 32 * g0; b < int(nb); b += 32 * gs) {
+                uvec4 qa = W.v[wr0 * nb + uint(b)], qb = W.v[wr1 * nb + uint(b)];
+                float da = f16_at(S, wr0 * nb + uint(b)), db = f16_at(S, wr1 * nb + uint(b));
+                uint xo = xbase + uint(b) * 8u;
+                float sa = 0.0, sb = 0.0;
+                for (int j = 0; j < 4; j++) {
+                    vec4 xl = XV.v[xo + uint(j)], xh = XV.v[xo + 4u + uint(j)];
+                    uint wa = qa[j], wb = qb[j];
+                    sa += dot(unpack_lo(wa, p.type), xl) + dot(unpack_hi(wa, p.type), xh);
+                    sb += dot(unpack_lo(wb, p.type), xl) + dot(unpack_hi(wb, p.type), xh);
+                }
+                s0 += da * sa;
+                s1 += db * sb;
+            }
+        }
+        vec2 sum = subgroupAdd(vec2(s0, s1));
+        if (ks != 0) {
+            if (lane == 0) ks_red[rg][0] = sum;
+            barrier();
+            if (rg == 0 && lane == 0) {
+                sum = ks_red[0][0] + ks_red[1][0] + ks_red[2][0] + ks_red[3][0];
+                if (v0) F32(p.y).v[t0 * p.ys + r0] = sum.x;
+                if (v1) F32(p.y).v[t0 * p.ys + r0 + 1] = sum.y;
+            }
+        } else {
+            if (lane == 0) {
+                if (v0) F32(p.y).v[t0 * p.ys + r0] = sum.x;
+                if (v1) F32(p.y).v[t0 * p.ys + r0 + 1] = sum.y;
+            }
+        }
+        return;
+    }
+
+    if (nt == 2) {
+        vec2 s0 = vec2(0.0), s1 = vec2(0.0);
+        if (go && p.type == 0) {
+            F32 W = F32(p.w);
+            uint xbase0 = uint(xrow0 * p.xs);
+            uint xbase1 = uint((xrow0 + 1) * p.xs);
+            for (int c = (lane + 32 * g0) * 4; c < p.cols; c += 128 * gs) {
+                uint o0 = wr0 * uint(p.cols) + uint(c), o1 = wr1 * uint(p.cols) + uint(c);
+                vec4 wa = vec4(W.v[o0], W.v[o0 + 1u], W.v[o0 + 2u], W.v[o0 + 3u]);
+                vec4 wb = vec4(W.v[o1], W.v[o1 + 1u], W.v[o1 + 2u], W.v[o1 + 3u]);
+                uint xo0 = xbase0 + uint(c), xo1 = xbase1 + uint(c);
+                vec4 xv0 = vec4(X.v[xo0], X.v[xo0 + 1u], X.v[xo0 + 2u], X.v[xo0 + 3u]);
+                vec4 xv1 = vec4(X.v[xo1], X.v[xo1 + 1u], X.v[xo1 + 2u], X.v[xo1 + 3u]);
+                s0.x += dot(wa, xv0); s1.x += dot(wb, xv0);
+                s0.y += dot(wa, xv1); s1.y += dot(wb, xv1);
+            }
+        } else if (go && p.type == 1) {
+            UV4 W = UV4(p.w); U32 S = U32(p.sc);
+            uint rv0 = wr0 * uint(p.cols) / 16u, rv1 = wr1 * uint(p.cols) / 16u;
+            uint xbase0 = uint(xrow0 * p.xs) >> 2;
+            uint xbase1 = uint((xrow0 + 1) * p.xs) >> 2;
+            for (int i = lane + 32 * g0; i * 16 < p.cols; i += 32 * gs) {
+                uvec4 qa = W.v[rv0 + uint(i)], qb = W.v[rv1 + uint(i)];
+                float da = f16_at(S, wr0 * nb + uint(i) / 2u), db = f16_at(S, wr1 * nb + uint(i) / 2u);
+                vec4 a0 = i8x4(qa.x), a1 = i8x4(qa.y), a2 = i8x4(qa.z), a3 = i8x4(qa.w);
+                vec4 b0 = i8x4(qb.x), b1 = i8x4(qb.y), b2 = i8x4(qb.z), b3 = i8x4(qb.w);
+                uint xo0 = xbase0 + uint(i) * 4u, xo1 = xbase1 + uint(i) * 4u;
+                vec4 x0 = XV.v[xo0], x1 = XV.v[xo0 + 1u], x2 = XV.v[xo0 + 2u], x3 = XV.v[xo0 + 3u];
+                s0.x += da * (dot(a0, x0) + dot(a1, x1) + dot(a2, x2) + dot(a3, x3));
+                s1.x += db * (dot(b0, x0) + dot(b1, x1) + dot(b2, x2) + dot(b3, x3));
+                x0 = XV.v[xo1]; x1 = XV.v[xo1 + 1u]; x2 = XV.v[xo1 + 2u]; x3 = XV.v[xo1 + 3u];
+                s0.y += da * (dot(a0, x0) + dot(a1, x1) + dot(a2, x2) + dot(a3, x3));
+                s1.y += db * (dot(b0, x0) + dot(b1, x1) + dot(b2, x2) + dot(b3, x3));
+            }
+        } else if (go && (p.type == 6 || p.type == 7)) {
+#define NR 2
+#define ADDACC(r, k, v) { if ((r) == 0) { if ((k) == 0) s0.x += (v); else s0.y += (v); } else { if ((k) == 0) s1.x += (v); else s1.y += (v); } }
+            uint wr[2] = uint[2](wr0, wr1);
+#include "mm_asym.glsl"
+#undef ADDACC
+#undef NR
+        } else if (go && (p.type == 50 || p.type == 51)) {
+#define NR 2
+#define ADDACC(r, k, v) { if ((r) == 0) { if ((k) == 0) s0.x += (v); else s0.y += (v); } else { if ((k) == 0) s1.x += (v); else s1.y += (v); } }
+            uint wr[2] = uint[2](wr0, wr1);
+#include "mm_gguf_body.glsl"
+#undef ADDACC
+#undef NR
+        } else if (go) {
+            UV4 W = UV4(p.w); U32 S = U32(p.sc);
+            uint xbase0 = uint(xrow0 * p.xs) >> 2;
+            uint xbase1 = uint((xrow0 + 1) * p.xs) >> 2;
+            for (int b = lane + 32 * g0; b < int(nb); b += 32 * gs) {
+                uvec4 qa = W.v[wr0 * nb + uint(b)], qb = W.v[wr1 * nb + uint(b)];
+                float da = f16_at(S, wr0 * nb + uint(b)), db = f16_at(S, wr1 * nb + uint(b));
+                uint xo0 = xbase0 + uint(b) * 8u, xo1 = xbase1 + uint(b) * 8u;
+                vec2 sa = vec2(0.0), sb = vec2(0.0);
+                for (int j = 0; j < 4; j++) {
+                    uint wa = qa[j], wb = qb[j];
+                    vec4 la = unpack_lo(wa, p.type), ha = unpack_hi(wa, p.type);
+                    vec4 lb = unpack_lo(wb, p.type), hb = unpack_hi(wb, p.type);
+                    vec4 xl0 = XV.v[xo0 + uint(j)], xh0 = XV.v[xo0 + 4u + uint(j)];
+                    vec4 xl1 = XV.v[xo1 + uint(j)], xh1 = XV.v[xo1 + 4u + uint(j)];
+                    sa.x += dot(la, xl0) + dot(ha, xh0);
+                    sb.x += dot(lb, xl0) + dot(hb, xh0);
+                    sa.y += dot(la, xl1) + dot(ha, xh1);
+                    sb.y += dot(lb, xl1) + dot(hb, xh1);
+                }
+                s0 += da * sa;
+                s1 += db * sb;
+            }
+        }
+        s0 = subgroupAdd(s0);
+        s1 = subgroupAdd(s1);
+        if (ks != 0) {
+            if (lane == 0) {
+                ks_red[rg][0] = vec2(s0.x, s1.x);
+                ks_red[rg][1] = vec2(s0.y, s1.y);
+            }
+            barrier();
+            if (rg == 0 && lane < 2) {
+                vec2 sum = ks_red[0][lane] + ks_red[1][lane] + ks_red[2][lane] + ks_red[3][lane];
+                if (v0) F32(p.y).v[(t0 + lane) * p.ys + r0] = sum.x;
+                if (v1) F32(p.y).v[(t0 + lane) * p.ys + r0 + 1] = sum.y;
+            }
+        } else {
+            if (lane < 2) {
+                float y0 = lane == 0 ? s0.x : s0.y;
+                float y1 = lane == 0 ? s1.x : s1.y;
+                if (v0) F32(p.y).v[(t0 + lane) * p.ys + r0] = y0;
+                if (v1) F32(p.y).v[(t0 + lane) * p.ys + r0 + 1] = y1;
+            }
+        }
+        return;
+    }
+
+    // General path: nt = 3..8
+    float acc0[8] = float[8](0, 0, 0, 0, 0, 0, 0, 0);
+    float acc1[8] = float[8](0, 0, 0, 0, 0, 0, 0, 0);
+    if (go && p.type == 0) {
+        F32 W = F32(p.w);
+        for (int c = (lane + 32 * g0) * 4; c < p.cols; c += 128 * gs) {
+            uint o0 = wr0 * uint(p.cols) + uint(c), o1 = wr1 * uint(p.cols) + uint(c);
+            vec4 wa = vec4(W.v[o0], W.v[o0 + 1u], W.v[o0 + 2u], W.v[o0 + 3u]);
+            vec4 wb = vec4(W.v[o1], W.v[o1 + 1u], W.v[o1 + 2u], W.v[o1 + 3u]);
+            for (int i = 0; i < nt; i++) {
+                uint xo = uint((xrow0 + i) * p.xs + c);
+                vec4 xv = vec4(X.v[xo], X.v[xo + 1u], X.v[xo + 2u], X.v[xo + 3u]);
+                acc0[i] += dot(wa, xv);
+                acc1[i] += dot(wb, xv);
+            }
+        }
+    } else if (go && p.type == 1) {
+        UV4 W = UV4(p.w); U32 S = U32(p.sc);
+        uint rv0 = wr0 * uint(p.cols) / 16u, rv1 = wr1 * uint(p.cols) / 16u;
+        for (int i = lane + 32 * g0; i * 16 < p.cols; i += 32 * gs) {
+            uvec4 qa = W.v[rv0 + uint(i)], qb = W.v[rv1 + uint(i)];
+            float da = f16_at(S, wr0 * nb + uint(i) / 2u), db = f16_at(S, wr1 * nb + uint(i) / 2u);
+            vec4 a0 = i8x4(qa.x), a1 = i8x4(qa.y), a2 = i8x4(qa.z), a3 = i8x4(qa.w);
+            vec4 b0 = i8x4(qb.x), b1 = i8x4(qb.y), b2 = i8x4(qb.z), b3 = i8x4(qb.w);
+            for (int k = 0; k < nt; k++) {
+                uint xo = (uint((xrow0 + k) * p.xs) >> 2) + uint(i) * 4u;
+                vec4 x0 = XV.v[xo], x1 = XV.v[xo + 1u], x2 = XV.v[xo + 2u], x3 = XV.v[xo + 3u];
+                acc0[k] += da * (dot(a0, x0) + dot(a1, x1) + dot(a2, x2) + dot(a3, x3));
+                acc1[k] += db * (dot(b0, x0) + dot(b1, x1) + dot(b2, x2) + dot(b3, x3));
+            }
+        }
+    } else if (go && (p.type == 6 || p.type == 7)) {
+#define NR 2
+#define ADDACC(r, k, v) { if ((r) == 0) acc0[k] += (v); else acc1[k] += (v); }
+        uint wr[2] = uint[2](wr0, wr1);
+#include "mm_asym.glsl"
+#undef ADDACC
+#undef NR
+    } else if (go && (p.type == 50 || p.type == 51)) {
+#define NR 2
+#define ADDACC(r, k, v) { if ((r) == 0) acc0[k] += (v); else acc1[k] += (v); }
+        uint wr[2] = uint[2](wr0, wr1);
+#include "mm_gguf_body.glsl"
+#undef ADDACC
+#undef NR
+    } else if (go) {
+        UV4 W = UV4(p.w); U32 S = U32(p.sc);
+        for (int b = lane + 32 * g0; b < int(nb); b += 32 * gs) {
+            uvec4 qa = W.v[wr0 * nb + uint(b)], qb = W.v[wr1 * nb + uint(b)];
+            float da = f16_at(S, wr0 * nb + uint(b)), db = f16_at(S, wr1 * nb + uint(b));
+            for (int j = 0; j < 4; j++) {
+                uint wa = qa[j], wb = qb[j];
+                vec4 la = unpack_lo(wa, p.type), ha = unpack_hi(wa, p.type);
+                vec4 lb = unpack_lo(wb, p.type), hb = unpack_hi(wb, p.type);
+                for (int k = 0; k < nt; k++) {
+                    uint xo = (uint((xrow0 + k) * p.xs) >> 2) + uint(b) * 8u;
+                    vec4 xl = XV.v[xo + uint(j)], xh = XV.v[xo + 4u + uint(j)];
+                    acc0[k] += da * (dot(la, xl) + dot(ha, xh));
+                    acc1[k] += db * (dot(lb, xl) + dot(hb, xh));
+                }
+            }
+        }
+    }
+    if (ks != 0) {
+        for (int i = 0; i < nt; i++) {
+            vec2 sum = subgroupAdd(vec2(acc0[i], acc1[i]));
+            if (lane == 0) ks_red[rg][i] = sum;
+        }
+        barrier();
+        if (rg == 0 && lane < nt) {
+            vec2 sum = ks_red[0][lane] + ks_red[1][lane] + ks_red[2][lane] + ks_red[3][lane];
+            if (v0) F32(p.y).v[(t0 + lane) * p.ys + r0] = sum.x;
+            if (v1) F32(p.y).v[(t0 + lane) * p.ys + r0 + 1] = sum.y;
+        }
+    } else {
+        for (int i = 0; i < nt; i++) {
+            vec2 sum = subgroupAdd(vec2(acc0[i], acc1[i]));
+            if (lane == 0) {
+                if (v0) F32(p.y).v[(t0 + i) * p.ys + r0] = sum.x;
+                if (v1) F32(p.y).v[(t0 + i) * p.ys + r0 + 1] = sum.y;
+            }
+        }
+    }
+}

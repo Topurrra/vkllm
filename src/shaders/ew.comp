@@ -17,6 +17,7 @@
 // 12 scale:       a[t*as + i] *= f                                       (Gemma 4 layer scalar)
 // 13 PLE gate:    a[t*as + i] = gelu_tanh(b[t*bs + i]) * e[t*es + i]      (Gemma 4 per-layer input)
 // 14 head gate:   a[t*as + i] *= sigmoid(b[t*bs + i/k])                 (k = head width)
+// 15 hc mid+inj:  gi < as_: a[gi] = silu(a[gi] * f); else c[gi - as_] = 2 * sigmoid(b[gi - as_] * f)
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uvec2 a, b, c, d, e;
@@ -73,5 +74,8 @@ void main() {
         A.v[t * p.as_ + i] = gelu_tanh(B.v[t * p.bs + i]) * F32(p.e).v[t * p.es + i];
     } else if (p.op == 14) {
         A.v[t * p.as_ + i] *= sigmoid(B.v[t * p.bs + i / p.k]);
+    } else if (p.op == 15) {
+        if (gi < p.as_) A.v[gi] = silu(A.v[gi] * p.f);
+        else F32(p.c).v[gi - p.as_] = 2.0 * sigmoid(B.v[gi - p.as_] * p.f);
     }
 }

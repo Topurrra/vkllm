@@ -4,7 +4,7 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #include "common.glsl"
-// Y[t][r] = sum_c W[r][c] * X[t][c] on the tensor cores (VK_KHR_cooperative_matrix, 16x16x16, fp16 in, fp32 out), for Q8 / Q4 / IQ4_NL
+// Y[t][r] = sum_c W[r][c] * X[t][c] on the tensor cores (VK_KHR_cooperative_matrix, 16x16x16, fp16 in, fp32 out), for Q8 / Q4 / IQ4_NL / KF4
 // weights and many token rows (prefill). One workgroup = 4 subgroups of 32 lanes; subgroup s takes 16 output rows, all of them
 // the same 16 tokens: 64 rows x 16 tokens. For each block of 32 columns the 128 threads convert 16 x 32 activations to fp16,
 // each subgroup dequantizes its 16 x 32 weights to fp16 in shared memory, and two coopMatMulAdd calls do the k = 32.
@@ -47,7 +47,7 @@ void main() {
                     uint a = q[w4];
                     for (int b = 0; b < 4; b++) {
                         uint nib = (a >> uint(8 * b + 4 * hf)) & 15u;
-                        Ws[wo + w4 * 4 + b] = float16_t(d * (p.type == 8 ? iq4nl(nib) : float(nib) - 8.0));
+                        Ws[wo + w4 * 4 + b] = float16_t(d * (p.type == 8 ? iq4nl(nib) : (p.type == 9 ? kf4(nib) : float(nib) - 8.0)));
                     }
                 }
             }

@@ -31,6 +31,7 @@ typedef struct GpuGraph {
     void *user;
     void (*experts)(void *, const Layer *, int, const float *, const int *, const float *, const uint8_t *, float *);
     void (*loop_experts)(void *, int, int, const float *, const int *, const float *, const uint8_t *, float *);
+    void (*prefetch_layer)(void *, int layer, int rows);
     int moe_stages, moe_hc;
     void (*stage)(void *, const char *, int, int, const float *);
     void (*trace)(void *, int, int, const float *, int, const float *);

@@ -274,3 +274,46 @@ done:
     release(&s);
     return rc;
 }
+
+int setup_list_models(const char *root, SetupModelEntry **out_items, int *out_count) {
+    if (!out_items || !out_count) return -1;
+    *out_items = NULL;
+    *out_count = 0;
+    Scan s = {0};
+    if (collect(&s, root)) {
+        release(&s);
+        return -1;
+    }
+    if (s.count > 1) qsort(s.items, s.count, sizeof *s.items, entry_cmp);
+    if (!s.count) {
+        release(&s);
+        return 0;
+    }
+    SetupModelEntry *arr = (SetupModelEntry *)calloc(s.count, sizeof *arr);
+    if (!arr) {
+        release(&s);
+        return -1;
+    }
+    int n = 0;
+    for (size_t i = 0; i < s.count; ++i) {
+        if (!to_utf8(arr[n].path, sizeof arr[n].path, s.items[i].path)) continue;
+        if (!to_utf8(arr[n].display, sizeof arr[n].display, s.items[i].path + s.prefix)) {
+            const char *b = arr[n].path;
+            for (const char *p = arr[n].path; *p; ++p)
+                if (*p == '/' || *p == '\\') b = p + 1;
+            snprintf(arr[n].display, sizeof arr[n].display, "%s", b);
+        }
+        for (char *p = arr[n].display; *p; ++p)
+            if (*p == '\\') *p = '/';
+        arr[n].size_bytes = s.items[i].size;
+        ++n;
+    }
+    release(&s);
+    if (!n) {
+        free(arr);
+        return 0;
+    }
+    *out_items = arr;
+    *out_count = n;
+    return 0;
+}

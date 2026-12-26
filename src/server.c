@@ -96,6 +96,20 @@ static void eng_unlock(void) { pthread_mutex_unlock(&g_eng); }
 void server_json_enter(void) { pthread_mutex_lock(&g_json); }
 void server_json_leave(void) { pthread_mutex_unlock(&g_json); }
 #endif
+static char g_model_id[1100];
+static int g_jev;
+static void model_state_get(char *id_out, size_t id_cap, int *jev_out) {
+    eng_lock();
+    if (id_out && id_cap) snprintf(id_out, id_cap, "%s", g_model_id);
+    if (jev_out) *jev_out = g_jev;
+    eng_unlock();
+}
+static void model_state_set(const char *id, int jev) {
+    eng_lock();
+    snprintf(g_model_id, sizeof g_model_id, "%s", id ? id : "");
+    g_jev = jev;
+    eng_unlock();
+}
 cJSON *server_json_parse(const char *text) {
     server_json_enter();
     cJSON *j = cJSON_Parse(text);
@@ -457,6 +471,523 @@ static int respond_json(sock_t s, int status, cJSON *j) {
     char *p = cJSON_PrintUnformatted(j);
     int rc = p ? respond(s, status, "application/json", p, strlen(p)) : -1;
     free(p); cJSON_Delete(j);
+    return rc;
+}
+/* Zero-dependency real-black Web Studio for GET / (disabled via VKLLM_WEBUI=0).
+   Contains no model data, secrets, external assets, polling timers, or idle animations. */
+static const char WEBUI_HTML[] =
+"<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+"<title>vkllm Studio</title><style>"
+":root{color-scheme:dark;--bg:#000;--card:#0a0a0a;--bd:#1f1f22;--tx:#e4e4e7;--mu:#a1a1aa;--dm:#71717a;--ac:#10b981}"
+"*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--tx);font:14px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}"
+"body{display:flex;flex-direction:column}"
+"header{display:flex;align-items:center;gap:10px;padding:10px 16px;border-bottom:1px solid var(--bd);background:var(--bg);flex-wrap:wrap}"
+".brand{font-weight:600;letter-spacing:.01em}.dot{color:var(--ac);margin-right:4px}"
+"select,input,textarea,button{font:inherit;color:var(--tx);background:var(--card);border:1px solid var(--bd);border-radius:6px}"
+"select,input,textarea{padding:6px 10px;outline:none}select:focus,input:focus,textarea:focus{border-color:var(--ac)}"
+"#msel{font:13px/1.2 ui-monospace,SFMono-Regular,Consolas,monospace;max-width:360px;min-width:180px;cursor:pointer}"
+".badge{font:12px/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--ac);border:1px solid var(--bd);background:var(--card);border-radius:6px;padding:5px 8px}"
+".badge:empty{display:none}"
+".sp{flex:1}"
+".hmet{display:flex;gap:12px;font:12px/1.2 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--dm);flex-wrap:wrap}.hmet b{color:var(--mu);font-weight:500}"
+"button{padding:6px 12px;cursor:pointer}button:hover{border-color:#3f3f46}button:disabled,select:disabled{opacity:.45;cursor:default}"
+".pri{background:var(--ac);color:#000;border-color:var(--ac);font-weight:600}.pri:hover{border-color:#34d399;background:#34d399}"
+".bar{display:flex;align-items:center;gap:10px;padding:8px 16px;border-bottom:1px solid var(--bd);background:var(--card);font-size:13px}"
+".bar[hidden],#prefs[hidden],#sess[hidden]{display:none}"
+"#key{width:220px;font-size:12px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}"
+"#prefs,#sess{border-bottom:1px solid var(--bd);background:var(--bg);padding:16px;overflow-y:auto;max-height:72vh}"
+".srow{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.srow input{flex:1;min-width:180px}"
+".slist{display:flex;flex-direction:column;gap:8px}.sempty{color:var(--dm);font-size:13px}"
+".sitem{display:flex;align-items:center;gap:10px;padding:10px 12px;background:#050505;border:1px solid var(--bd);border-radius:6px;flex-wrap:wrap}"
+".smeta{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}.smeta b{font-size:13px;font-weight:600;color:var(--tx);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
+".smeta small{font:12px/1.3 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--mu)}"
+".sact{display:flex;gap:6px}"
+".pcard{max-width:860px;margin:0 auto;background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:18px;display:flex;flex-direction:column;gap:16px}"
+".phd{display:flex;align-items:center;gap:10px}.phd strong{font-size:15px;font-weight:600}.cfgst{font:12px/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--ac)}"
+".grp{display:flex;flex-direction:column;gap:8px}.glbl{font-size:13px;font-weight:600;color:var(--tx)}"
+".seg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}"
+".seg2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}"
+"@media(max-width:640px){.seg,.seg2{grid-template-columns:1fr}}"
+".opt{text-align:left;padding:10px 12px;display:flex;flex-direction:column;gap:3px;background:#050505;border:1px solid var(--bd);border-radius:6px}"
+".opt b{font-size:13px;font-weight:600;color:var(--tx)}.opt small{font-size:12px;color:var(--mu);line-height:1.35}"
+".opt.on{border-color:var(--ac);background:#071510}.opt.on b{color:var(--ac)}"
+".prow{display:flex;align-items:center;gap:12px;flex-wrap:wrap}"
+".chk{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--mu);cursor:pointer;user-select:none}.chk input{width:15px;height:15px;accent-color:var(--ac)}"
+"details.adv{border-top:1px solid var(--bd);padding-top:12px}"
+"details.adv summary{cursor:pointer;font-size:12px;color:var(--dm);user-select:none}"
+".advg{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-top:10px}"
+".advg label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--mu)}"
+"main{flex:1;overflow-y:auto;padding:20px 16px;display:flex;flex-direction:column;gap:14px;width:100%;max-width:860px;margin:0 auto}"
+"#empty{margin:auto;text-align:center;color:var(--dm);font-size:13px}"
+".msg{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:12px 14px;max-width:100%}"
+".msg.u{border-color:#27272a;align-self:flex-end;max-width:82%}.role{font:11px/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--dm);margin-bottom:6px;text-transform:uppercase;letter-spacing:.04em}"
+".msg.a .role{color:var(--ac)}"
+".body{white-space:pre-wrap;word-wrap:break-word;overflow-wrap:anywhere}"
+".body code{font:13px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;background:#141416;border:1px solid var(--bd);border-radius:4px;padding:1px 4px}"
+".cb{margin:10px 0;border:1px solid var(--bd);border-radius:6px;background:#050505;overflow:hidden}"
+".ch{display:flex;justify-content:space-between;align-items:center;padding:5px 10px;border-bottom:1px solid var(--bd);font:12px/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--mu)}"
+".ch button{padding:3px 8px;font-size:11px}.cb pre{margin:0;padding:10px 12px;overflow-x:auto;font:13px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre}"
+"details.rk{margin:0 0 10px;border:1px solid var(--bd);border-radius:6px;background:#050505}"
+"details.rk summary{cursor:pointer;padding:6px 10px;font:12px/1 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--mu);user-select:none}"
+"details.rk pre{margin:0;padding:8px 10px;border-top:1px solid var(--bd);font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--mu);white-space:pre-wrap;overflow-wrap:anywhere}"
+".err{color:#f87171;font-size:13px;margin-top:6px}"
+"footer{border-top:1px solid var(--bd);background:var(--bg);padding:10px 16px}"
+".fin{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:8px}"
+".met{display:flex;gap:12px;font:12px/1.2 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--dm);align-items:center}.met .st{margin-left:auto;color:var(--ac)}"
+".comp{display:flex;gap:8px;align-items:flex-end}.comp textarea{flex:1;resize:vertical;min-height:44px;max-height:220px}"
+"</style></head><body>"
+"<header>"
+"<span class='brand'><span class='dot'>*</span>vkllm</span>"
+"<select id='msel' aria-label='Model'><option value=''>Connecting...</option></select>"
+"<span class='badge' id='mbadge'></span>"
+"<span class='sp'></span>"
+"<div class='hmet'><span>First token <b id='mf'>-- ms</b></span><span>Decode <b id='ms'>-- tok/s</b></span><span>Tokens <b id='mt'>0</b></span></div>"
+"<button id='sbtn' type='button' aria-expanded='false' aria-controls='sess'>Sessions</button>"
+"<button id='tbtn' type='button' aria-expanded='false' aria-controls='prefs'>Tune</button>"
+"<button id='clr' type='button' title='Ctrl+K'>New Chat</button>"
+"</header>"
+"<div id='authbar' class='bar' hidden>"
+"<span>API key required</span>"
+"<input id='key' type='password' placeholder='Enter API key' autocomplete='off' spellcheck='false' aria-label='API key'>"
+"<button id='kbtn' class='pri' type='button'>Connect</button>"
+"</div>"
+"<section id='prefs' hidden><div class='pcard'>"
+"<div class='phd'><strong>Preferences</strong><span class='cfgst' id='cfgSt'></span><span class='sp'></span><button id='pclose' type='button'>Done</button></div>"
+"<div class='grp'><div class='glbl'>How should it answer?</div><div class='seg' data-grp='style'>"
+"<button type='button' class='opt on' data-val='balanced'><b>Balanced</b><small>Natural, helpful everyday conversation</small></button>"
+"<button type='button' class='opt' data-val='coding'><b>Coding &amp; Exact</b><small>Strict, accurate code and facts with no guesswork</small></button>"
+"<button type='button' class='opt' data-val='creative'><b>Creative</b><small>Expressive writing, stories, and brainstorming</small></button>"
+"</div></div>"
+"<div class='grp'><div class='glbl'>Thinking before answering</div><div class='seg' data-grp='thinking'>"
+"<button type='button' class='opt' data-val='instant'><b>Instant</b><small>Replies right away with no thinking pause</small></button>"
+"<button type='button' class='opt on' data-val='smart'><b>Smart Auto</b><small>Quick 2-4s thought on simple questions, deeper on hard ones</small></button>"
+"<button type='button' class='opt' data-val='deep'><b>Deep Think</b><small>Step-by-step reasoning for complex bugs and math</small></button>"
+"</div></div>"
+"<div class='grp'><div class='glbl'>Reply length</div><div class='seg' data-grp='length'>"
+"<button type='button' class='opt' data-val='short'><b>Short</b></button>"
+"<button type='button' class='opt on' data-val='normal'><b>Normal</b></button>"
+"<button type='button' class='opt' data-val='long'><b>Long (full files)</b></button>"
+"</div></div>"
+"<div class='grp'><div class='glbl'>Computer usage</div><div class='seg2' data-grp='pc_mode'>"
+"<button type='button' class='opt on' data-val='max_speed'><b>Maximum Speed</b><small>Uses full safe GPU + CPU speed</small></button>"
+"<button type='button' class='opt' data-val='multitask'><b>Multitasking Friendly</b><small>Leaves extra GPU &amp; CPU headroom for browsers, editors, or games</small></button>"
+"</div></div>"
+"<div class='grp'><label class='glbl' for='sys'>Custom instructions</label>"
+"<textarea id='sys' rows='2' placeholder='Optional: tell the assistant how you like answers, e.g. Be brief and show examples'></textarea></div>"
+"<div class='prow'>"
+"<label class='chk'><input id='saveDef' type='checkbox' checked><span>Remember as my default (save to vkllm.ini)</span></label>"
+"<span class='sp'></span>"
+"<button id='applyCfg' class='pri' type='button'>Apply</button>"
+"</div>"
+"<details id='advBox' class='adv'><summary>Advanced parameters (optional)</summary><div class='advg'>"
+"<label>Temperature<input id='temp' type='number' min='0' max='2' step='0.05' value='0.6'></label>"
+"<label>Top-P<input id='topp' type='number' min='0.05' max='1' step='0.05' value='0.95'></label>"
+"<label>Top-K<input id='topk' type='number' min='0' max='1000' step='1' value='20'></label>"
+"<label>Presence Penalty<input id='repp' type='number' min='-2' max='2' step='0.05' value='0.0'></label>"
+"<label>Max Tokens<input id='maxt' type='number' min='64' max='65536' step='64' value='4096'></label>"
+"</div></details>"
+"</div></section>"
+"<section id='sess' hidden><div class='pcard'>"
+"<div class='phd'><strong>Sessions</strong><span class='cfgst' id='sessSt'></span><span class='sp'></span><button id='sclose' type='button'>Done</button></div>"
+"<div class='srow'><input id='sname' type='text' placeholder='Optional session name (auto-filled from first message)' aria-label='Session name'>"
+"<button id='ssave' class='pri' type='button'>Save Current Chat</button></div>"
+"<div id='slist' class='slist'><div class='sempty'>No saved sessions yet.</div></div>"
+"</div></section>"
+"<main id='log'><div id='empty'>Enter to send &middot; Shift+Enter newline &middot; Esc stop &middot; Ctrl+K new chat</div></main>"
+"<footer><div class='fin'>"
+"<div class='met'><span id='hint'>Local private session</span><span class='st' id='st'>Idle</span></div>"
+"<div class='comp'><textarea id='in' rows='2' placeholder='Message...' aria-label='Message'></textarea>"
+"<button id='go' class='pri' type='button'>Send</button></div>"
+"</div></footer>";
+static const char WEBUI_SCRIPT_A[] =
+"<script>(function(){"
+"var $=function(id){return document.getElementById(id)};"
+"var log=$('log'),inp=$('in'),go=$('go'),msel=$('msel'),mbadge=$('mbadge'),keyEl=$('key'),authbar=$('authbar');"
+"var prefs=$('prefs'),tbtn=$('tbtn'),cfgSt=$('cfgSt'),sess=$('sess'),sbtn=$('sbtn'),sessSt=$('sessSt'),sname=$('sname'),slist=$('slist');"
+"var st=$('st'),ms=$('ms'),mf=$('mf'),mt=$('mt');"
+"var apiKey='',modelId='',activePath='',isJev=false,busyLoad=false,msgs=[],ctrl=null,pfTimer=null,pfCtrl=null,pfLast='';"
+"var curCfg={style:'balanced',thinking:'smart',length:'normal',pc_mode:'max_speed'},lastPcMode='max_speed';"
+"function cancelPrefill(){if(pfTimer){clearTimeout(pfTimer);pfTimer=null;}if(pfCtrl){pfCtrl.abort();pfCtrl=null;}}"
+"function hdrs(json){var h={};if(json)h['Content-Type']='application/json';if(apiKey)h['Authorization']='Bearer '+apiKey;return h;}"
+"function esc(s){return s.split('&').join('&amp;').split('<').join('&lt;').split('>').join('&gt;');}"
+"function setSt(t){st.textContent=t;}"
+"function needAuth(){authbar.hidden=false;setSt('401: enter API key and click Connect');keyEl.focus();}"
+"function emptyHint(){return isJev?'Decision model loaded (POST /v1/decide). Pick a chat model above to start chatting.':'Enter to send &middot; Shift+Enter newline &middot; Esc stop &middot; Ctrl+K new chat';}"
+"function setSeg(grp,val){"
+"if(!val)return;"
+"curCfg[grp]=val;"
+"var box=prefs.querySelector(\"[data-grp='\"+grp+\"']\");if(!box)return;"
+"var bs=box.querySelectorAll('.opt');"
+"for(var i=0;i<bs.length;i++)bs[i].classList.toggle('on',bs[i].getAttribute('data-val')===val);"
+"}"
+"function applyCfgUI(s){"
+"if(!s)return;"
+"if(s.style)setSeg('style',s.style);"
+"if(s.thinking)setSeg('thinking',s.thinking);"
+"if(s.length)setSeg('length',s.length);"
+"if(s.pc_mode){setSeg('pc_mode',s.pc_mode);lastPcMode=s.pc_mode;}"
+"if(typeof s.system==='string')$('sys').value=s.system;"
+"var a=s.advanced||s;"
+"if(typeof a.temperature==='number')$('temp').value=String(a.temperature);"
+"if(typeof a.top_p==='number')$('topp').value=String(a.top_p);"
+"if(typeof a.top_k==='number')$('topk').value=String(a.top_k);"
+"if(typeof a.presence_penalty==='number')$('repp').value=String(a.presence_penalty);"
+"if(typeof a.max_tokens==='number'&&a.max_tokens>0)$('maxt').value=String(a.max_tokens);"
+"}"
+"function loadSettings(){"
+"return fetch('/v1/settings',{headers:hdrs(false)}).then(function(r){"
+"if(r.status===401){needAuth();return null;}"
+"if(!r.ok)return null;"
+"return r.json();"
+"}).then(function(j){if(j)applyCfgUI(j);}).catch(function(){});"
+"}"
+"function postSettings(body){"
+"cfgSt.textContent='Applying...';"
+"return fetch('/v1/settings',{method:'POST',headers:hdrs(true),body:JSON.stringify(body)}).then(function(r){"
+"if(r.status===401){needAuth();throw new Error('Unauthorized');}"
+"if(!r.ok)return r.text().then(function(x){var m='HTTP '+r.status;try{var ej=JSON.parse(x);if(ej.error&&ej.error.message)m=ej.error.message;}catch(e){}throw new Error(m);});"
+"return r.json();"
+"}).then(function(j){"
+"applyCfgUI(j);"
+"cfgSt.textContent=$('saveDef').checked?'Saved':'Applied';"
+"}).catch(function(e){cfgSt.textContent=e.message||'Error';});"
+"}"
+"function fillSingleModel(id){"
+"modelId=id||'unknown';activePath=modelId;msel.innerHTML='';"
+"var o=document.createElement('option');o.value=activePath;o.textContent=modelId;o.selected=true;msel.appendChild(o);"
+"}"
+"function loadLibrary(){"
+"return fetch('/v1/library',{headers:hdrs(false)}).then(function(r){"
+"if(r.status===401){needAuth();return null;}"
+"if(!r.ok)return fetch('/v1/models',{headers:hdrs(false)}).then(function(r2){return r2.ok?r2.json():null;});"
+"return r.json();"
+"}).then(function(j){"
+"if(!j)return;"
+"authbar.hidden=true;"
+"if(Array.isArray(j.models)&&j.models.length){"
+"msel.innerHTML='';var found=false;"
+"for(var i=0;i<j.models.length;i++){"
+"var m=j.models[i],o=document.createElement('option');"
+"var val=m.path||m.id||m.name||'';"
+"var lbl=(m.name||m.id||val)+(typeof m.size_gb==='number'&&m.size_gb>0?' ('+m.size_gb.toFixed(1)+' GB)':'');"
+"o.value=val;o.textContent=lbl;"
+"if(m.active){o.selected=true;activePath=val;modelId=m.id||m.name||val;found=true;}"
+"msel.appendChild(o);"
+"}"
+"if(!found&&j.models[0]){activePath=msel.options[0].value;modelId=j.models[0].id||j.models[0].name||activePath;}"
+"}else{"
+"var mid=(j.data&&j.data[0]&&j.data[0].id)||j.id||'unknown';"
+"fillSingleModel(mid);"
+"}"
+"setSt('Idle');"
+"}).catch(function(){setSt('Cannot reach server');});"
+"}"
+"function loadHealth(){"
+"return fetch('/health').then(function(r){return r.ok?r.json():null;}).then(function(j){"
+"if(!j)return;"
+"isJev=(j.mode==='decide');"
+"mbadge.textContent=isJev?'Decision model':'';"
+"var em=$('empty');if(em)em.innerHTML=emptyHint();"
+"}).catch(function(){});"
+"}"
+"function loadAll(){loadHealth();loadLibrary();loadSettings();}"
+"function switchModel(path){"
+"if(busyLoad||!path||path===activePath)return;"
+"cancelPrefill();pfLast='';"
+"if(ctrl){ctrl.abort();ctrl=null;}"
+"busyLoad=true;msel.disabled=true;go.disabled=true;mbadge.textContent='Loading model...';setSt('Loading model...');"
+"fetch('/v1/models/load',{method:'POST',headers:hdrs(true),body:JSON.stringify({model:path,save:$('saveDef').checked})}).then(function(r){"
+"if(r.status===401){needAuth();throw new Error('401 Unauthorized');}"
+"if(!r.ok)return r.text().then(function(x){var m='HTTP '+r.status;try{var ej=JSON.parse(x);if(ej.error&&ej.error.message)m=ej.error.message;}catch(e){}throw new Error(m);});"
+"return r.json();"
+"}).then(function(j){"
+"activePath=path;modelId=(j&&(j.model||j.id))||modelId;isJev=!!(j&&j.jev);"
+"mbadge.textContent=isJev?'Decision model':'';"
+"clearChat();loadLibrary();loadSettings();setSt('Idle');"
+"}).catch(function(e){"
+"msel.value=activePath;mbadge.textContent=isJev?'Decision model':'';setSt(e.message||'Switch failed');"
+"}).finally(function(){busyLoad=false;msel.disabled=false;go.disabled=false;});"
+"}"
+"function renderInline(t){"
+"var p=t.split('`'),o='';"
+"for(var i=0;i<p.length;i++)o+=(i%2)?'<code>'+esc(p[i])+'</code>':esc(p[i]);"
+"return o;"
+"}"
+"function renderText(el,raw){"
+"var parts=raw.split('```'),h='';"
+"for(var i=0;i<parts.length;i++){"
+"if(i%2===0){if(parts[i])h+=renderInline(parts[i]);}"
+"else{var b=parts[i],nl=b.indexOf('\\n'),lg='',code=b;"
+"if(nl!==-1){lg=b.slice(0,nl).trim();code=b.slice(nl+1);}"
+"h+=\"<div class='cb'><div class='ch'><span>\"+esc(lg||'code')+\"</span><button type='button' class='cp'>Copy</button></div><pre><code>\"+esc(code)+'</code></pre></div>';"
+"}}"
+"el.innerHTML=h;"
+"}"
+"function splitThink(txt){"
+"var think='',ans='',i=0;"
+"while(i<txt.length){"
+"var a=txt.indexOf('<think>',i);"
+"if(a===-1){ans+=txt.slice(i);break;}"
+"ans+=txt.slice(i,a);"
+"var b=txt.indexOf('</think>',a+7);"
+"if(b===-1){think+=txt.slice(a+7);break;}"
+"think+=txt.slice(a+7,b);i=b+8;"
+"}"
+"return {t:think,a:ans};"
+"}"
+"function addMsg(role,text){"
+"var em=$('empty');if(em)em.remove();"
+"var d=document.createElement('div');d.className='msg '+(role==='user'?'u':'a');"
+"var rl=document.createElement('div');rl.className='role';rl.textContent=role==='user'?'You':'Assistant';d.appendChild(rl);"
+"if(role==='user'){var b=document.createElement('div');b.className='body';b.textContent=text;d.appendChild(b);}"
+"log.appendChild(d);log.scrollTop=log.scrollHeight;return d;"
+"}"
+"function clearChat(){"
+"cancelPrefill();pfLast='';"
+"if(ctrl){ctrl.abort();ctrl=null;}"
+"msgs=[];log.innerHTML=\"<div id='empty'>\"+emptyHint()+'</div>';"
+"ms.textContent='-- tok/s';mf.textContent='-- ms';mt.textContent='0';setSt('Idle');go.textContent='Send';"
+"}"
+"function renderLoaded(arr){"
+"log.innerHTML='';msgs=[];"
+"if(!Array.isArray(arr)||!arr.length){log.innerHTML=\"<div id='empty'>\"+emptyHint()+'</div>';return;}"
+"for(var i=0;i<arr.length;i++){"
+"var m=arr[i];if(!m||typeof m.content!=='string')continue;"
+"var r=m.role==='assistant'?'assistant':'user';"
+"msgs.push({role:r,content:m.content});"
+"if(r==='user'){addMsg('user',m.content);}"
+"else{var card=addMsg('assistant',''),sp2=splitThink(m.content);"
+"if(sp2.t.trim()){var rk=document.createElement('details');rk.className='rk';var rks=document.createElement('summary');rks.textContent='Thinking';var rkp=document.createElement('pre');rkp.textContent=sp2.t.trim();rk.appendChild(rks);rk.appendChild(rkp);card.appendChild(rk);}"
+"var bd=document.createElement('div');bd.className='body';renderText(bd,sp2.a);card.appendChild(bd);}"
+"}"
+"log.scrollTop=log.scrollHeight;"
+"}";
+static const char WEBUI_SCRIPT_B[] =
+"function send(){"
+"if(busyLoad)return;"
+"if(ctrl){ctrl.abort();return;}"
+"if(isJev){setSt('Select a chat model above to chat');return;}"
+"cancelPrefill();pfLast='';"
+"var txt=inp.value.trim();if(!txt)return;"
+"inp.value='';msgs.push({role:'user',content:txt});addMsg('user',txt);"
+"var card=addMsg('assistant','');"
+"var rk=document.createElement('details');rk.className='rk';rk.style.display='none';"
+"var rks=document.createElement('summary');rks.textContent='Thinking';var rkp=document.createElement('pre');rk.appendChild(rks);rk.appendChild(rkp);card.appendChild(rk);"
+"var bd=document.createElement('div');bd.className='body';card.appendChild(bd);"
+"var payload={messages:[],stream:true};"
+"var sp=$('sys').value.trim();if(sp)payload.messages.push({role:'system',content:sp});"
+"for(var i=0;i<msgs.length;i++)payload.messages.push(msgs[i]);"
+"var tv=parseFloat($('temp').value);if(!isNaN(tv))payload.temperature=tv;"
+"var mv=parseInt($('maxt').value,10);if(!isNaN(mv)&&mv>0)payload.max_tokens=mv;"
+"if(modelId&&modelId!=='unknown')payload.model=modelId;"
+"ctrl=new AbortController();go.textContent='Stop';setSt('Waiting...');"
+"ms.textContent='-- tok/s';mf.textContent='-- ms';mt.textContent='0';"
+"var t0=performance.now(),tf=-1,tok=0,rawR='',rawC='',buf='',tim=null;"
+"function updMet(){"
+"var now=performance.now();"
+"if(tf>=0){mf.textContent=Math.round(tf)+' ms';var dt=(now-(t0+tf))/1000;if(dt>0.02&&tok>0)ms.textContent=(tok/dt).toFixed(1)+' tok/s';}"
+"mt.textContent=String(tok);"
+"}"
+"function paint(){"
+"var sp2=splitThink(rawC),rt=(rawR+(sp2.t?(rawR?'\\n':'')+sp2.t:'')).trim();"
+"if(rt){rk.style.display='block';rkp.textContent=rt;}"
+"renderText(bd,sp2.a);log.scrollTop=log.scrollHeight;"
+"}"
+"fetch('/v1/chat/completions',{method:'POST',headers:hdrs(true),body:JSON.stringify(payload),signal:ctrl.signal})"
+".then(function(r){"
+"if(r.status===401){needAuth();throw new Error('401 Unauthorized: enter API key and click Connect');}"
+"if(!r.ok)return r.text().then(function(x){var m='HTTP '+r.status;try{var ej=JSON.parse(x);if(ej.error&&ej.error.message)m=ej.error.message;}catch(e){}throw new Error(m);});"
+"var rd=r.body.getReader(),dec=new TextDecoder();"
+"function pump(){"
+"return rd.read().then(function(res){"
+"if(res.done)return;"
+"buf+=dec.decode(res.value,{stream:true});"
+"var lines=buf.split('\\n');buf=lines.pop();"
+"for(var i=0;i<lines.length;i++){"
+"var ln=lines[i].trim();if(ln.indexOf('data:')!==0)continue;"
+"var data=ln.slice(5).trim();if(!data||data==='[DONE]')continue;"
+"try{var j=JSON.parse(data);"
+"if(j.timings)tim=j.timings;"
+"var ch=j.choices&&j.choices[0],dl=ch&&ch.delta;"
+"if(dl){"
+"if(dl.reasoning_content){if(tf<0)tf=performance.now()-t0;rawR+=dl.reasoning_content;tok++;setSt('Thinking...');}"
+"if(dl.content){if(tf<0)tf=performance.now()-t0;rawC+=dl.content;tok++;setSt('Generating...');}"
+"}"
+"}catch(e){}"
+"}"
+"paint();updMet();return pump();"
+"});"
+"}"
+"return pump();"
+"}).then(function(){"
+"var sp2=splitThink(rawC);"
+"if(tim){"
+"if(typeof tim.completion_tokens==='number')tok=tim.completion_tokens;"
+"if(typeof tim.decode_tok_per_s==='number'&&tim.decode_tok_per_s>0)ms.textContent=tim.decode_tok_per_s.toFixed(1)+' tok/s';"
+"if(typeof tim.first_answer_s==='number'&&tim.first_answer_s>=0)mf.textContent=Math.round(tim.first_answer_s*1000)+' ms';"
+"}"
+"updMet();if(sp2.a)msgs.push({role:'assistant',content:sp2.a});setSt('Idle');"
+"}).catch(function(e){"
+"if(e&&e.name==='AbortError'){setSt('Stopped');var sp2=splitThink(rawC);if(sp2.a)msgs.push({role:'assistant',content:sp2.a});}"
+"else{var er=document.createElement('div');er.className='err';er.textContent=e.message||String(e);card.appendChild(er);setSt('Error');}"
+"}).finally(function(){ctrl=null;go.textContent='Send';});"
+"}"
+"function togglePrefs(open){"
+"var show=(typeof open==='boolean')?open:prefs.hidden;"
+"if(show&&!sess.hidden)toggleSess(false);"
+"prefs.hidden=!show;tbtn.setAttribute('aria-expanded',show?'true':'false');"
+"if(show)cfgSt.textContent='';"
+"}"
+"function toggleSess(open){"
+"var show=(typeof open==='boolean')?open:sess.hidden;"
+"if(show&&!prefs.hidden)togglePrefs(false);"
+"sess.hidden=!show;sbtn.setAttribute('aria-expanded',show?'true':'false');"
+"if(show){sessSt.textContent='';loadSessions();}"
+"}"
+"function parseErr(r){return r.text().then(function(x){var m='HTTP '+r.status;try{var ej=JSON.parse(x);if(ej.error&&ej.error.message)m=ej.error.message;else if(typeof ej.error==='string')m=ej.error;}catch(e){}throw new Error(m);});}"
+"function loadSessions(){"
+"return fetch('/v1/sessions',{headers:hdrs(false)}).then(function(r){"
+"if(r.status===401){needAuth();return null;}"
+"if(!r.ok)return null;"
+"return r.json();"
+"}).then(function(j){"
+"if(!j||!Array.isArray(j.sessions)||!j.sessions.length){slist.innerHTML=\"<div class='sempty'>No saved sessions yet.</div>\";return;}"
+"slist.innerHTML='';"
+"for(var i=0;i<j.sessions.length;i++){"
+"var it=j.sessions[i],row=document.createElement('div');row.className='sitem';"
+"var meta=document.createElement('div');meta.className='smeta';"
+"var b=document.createElement('b');b.textContent=it.title||it.id;"
+"var sm=document.createElement('small');sm.textContent=(it.model||'unknown')+' \\u00b7 '+(it.tokens||0)+' tokens';"
+"meta.appendChild(b);meta.appendChild(sm);row.appendChild(meta);"
+"var act=document.createElement('div');act.className='sact';"
+"var rb=document.createElement('button');rb.type='button';rb.className='pri';rb.textContent='Resume';rb.setAttribute('data-load',it.id);"
+"var db=document.createElement('button');db.type='button';db.textContent='Delete';db.setAttribute('data-del',it.id);"
+"act.appendChild(rb);act.appendChild(db);row.appendChild(act);slist.appendChild(row);"
+"}"
+"}).catch(function(){});"
+"}"
+"function saveSession(){"
+"if(ctrl||busyLoad)return;"
+"var ttl=sname.value.trim();"
+"if(!ttl){for(var i=0;i<msgs.length;i++)if(msgs[i].role==='user'&&msgs[i].content){ttl=msgs[i].content.trim().slice(0,48);break;}}"
+"sessSt.textContent='Saving...';"
+"fetch('/v1/sessions/save',{method:'POST',headers:hdrs(true),body:JSON.stringify({title:ttl||'Untitled session',messages:msgs})}).then(function(r){"
+"if(r.status===401){needAuth();throw new Error('Unauthorized');}"
+"if(!r.ok)return parseErr(r);"
+"return r.json();"
+"}).then(function(j){"
+"sname.value='';sessSt.textContent='Saved ('+(j.tokens||0)+' tokens)';setSt('Saved session ('+(j.tokens||0)+' tokens)');loadSessions();"
+"}).catch(function(e){sessSt.textContent=e.message||'Save failed';});"
+"}"
+"function loadSession(id){"
+"if(ctrl||busyLoad||!id)return;"
+"cancelPrefill();pfLast='';sessSt.textContent='Loading...';"
+"fetch('/v1/sessions/load',{method:'POST',headers:hdrs(true),body:JSON.stringify({id:id})}).then(function(r){"
+"if(r.status===401){needAuth();throw new Error('Unauthorized');}"
+"if(!r.ok)return parseErr(r);"
+"return r.json();"
+"}).then(function(j){"
+"renderLoaded(j.messages||[]);toggleSess(false);"
+"var msTxt=(typeof j.resume_ms==='number')?j.resume_ms.toFixed(1):'0';"
+"setSt('Resumed '+(j.tokens||0)+' tokens in '+msTxt+' ms');"
+"}).catch(function(e){sessSt.textContent=e.message||'Resume failed';});"
+"}"
+"function deleteSession(id){"
+"if(!id)return;"
+"sessSt.textContent='Deleting...';"
+"fetch('/v1/sessions/delete',{method:'POST',headers:hdrs(true),body:JSON.stringify({id:id})}).then(function(r){"
+"if(r.status===401){needAuth();throw new Error('Unauthorized');}"
+"if(!r.ok)return parseErr(r);"
+"return r.json();"
+"}).then(function(){sessSt.textContent='Deleted';loadSessions();}).catch(function(e){sessSt.textContent=e.message||'Delete failed';});"
+"}"
+"prefs.addEventListener('click',function(e){"
+"var b=e.target.closest('.opt');if(!b)return;"
+"var box=b.closest('[data-grp]');if(!box)return;"
+"var grp=box.getAttribute('data-grp'),val=b.getAttribute('data-val');"
+"setSeg(grp,val);"
+"var body={save:$('saveDef').checked};body[grp]=val;"
+"if(grp==='pc_mode')body.apply_hardware=true;"
+"postSettings(body);"
+"});"
+"$('applyCfg').addEventListener('click',function(){"
+"var body={style:curCfg.style,thinking:curCfg.thinking,length:curCfg.length,pc_mode:curCfg.pc_mode,system:$('sys').value,save:$('saveDef').checked,apply_hardware:(curCfg.pc_mode!==lastPcMode)};"
+"if($('advBox').open){"
+"var adv={};"
+"var tv=parseFloat($('temp').value);if(!isNaN(tv))adv.temperature=tv;"
+"var pv=parseFloat($('topp').value);if(!isNaN(pv))adv.top_p=pv;"
+"var kv=parseInt($('topk').value,10);if(!isNaN(kv))adv.top_k=kv;"
+"var rv=parseFloat($('repp').value);if(!isNaN(rv))adv.presence_penalty=rv;"
+"var mv=parseInt($('maxt').value,10);if(!isNaN(mv)&&mv>0)adv.max_tokens=mv;"
+"body.advanced=adv;"
+"}"
+"postSettings(body);"
+"});"
+"tbtn.addEventListener('click',function(){togglePrefs();});"
+"$('pclose').addEventListener('click',function(){togglePrefs(false);});"
+"sbtn.addEventListener('click',function(){toggleSess();});"
+"$('sclose').addEventListener('click',function(){toggleSess(false);});"
+"$('ssave').addEventListener('click',saveSession);"
+"slist.addEventListener('click',function(e){"
+"var b=e.target.closest('button');if(!b)return;"
+"var lid=b.getAttribute('data-load');if(lid){loadSession(lid);return;}"
+"var did=b.getAttribute('data-del');if(did){deleteSession(did);}"
+"});"
+"msel.addEventListener('change',function(){switchModel(msel.value);});"
+"log.addEventListener('click',function(e){"
+"var b=e.target;if(!b||!b.classList||!b.classList.contains('cp'))return;"
+"var pre=b.closest('.cb')&&b.closest('.cb').querySelector('code');"
+"if(pre&&navigator.clipboard)navigator.clipboard.writeText(pre.textContent).then(function(){b.textContent='Copied';});"
+"});"
+"go.addEventListener('click',send);"
+"$('clr').addEventListener('click',clearChat);"
+"$('kbtn').addEventListener('click',function(){apiKey=keyEl.value.trim();loadAll();});"
+"keyEl.addEventListener('keydown',function(e){if(e.key==='Enter'){apiKey=keyEl.value.trim();loadAll();}});"
+"inp.addEventListener('input',function(){"
+"cancelPrefill();"
+"var v=inp.value.trim();"
+"if(!ctrl&&!busyLoad&&!isJev&&v.length>=48&&v!==pfLast){"
+"pfTimer=setTimeout(function(){"
+"pfTimer=null;if(ctrl||busyLoad||isJev)return;"
+"var cur=inp.value.trim();if(cur.length<48||cur===pfLast)return;"
+"pfLast=cur;var pm=[];var sp=$('sys').value.trim();if(sp)pm.push({role:'system',content:sp});"
+"for(var i=0;i<msgs.length;i++)pm.push(msgs[i]);"
+"pm.push({role:'user',content:cur});"
+"pfCtrl=new AbortController();"
+"fetch('/v1/chat/prefill',{method:'POST',headers:hdrs(true),body:JSON.stringify({messages:pm}),signal:pfCtrl.signal}).catch(function(){}).finally(function(){pfCtrl=null;});"
+"},450);"
+"}"
+"});"
+"inp.addEventListener('blur',function(){if(pfTimer){clearTimeout(pfTimer);pfTimer=null;}});"
+"inp.addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send();}});"
+"document.addEventListener('keydown',function(e){"
+"if(e.key==='Escape'){if(ctrl)ctrl.abort();else if(!sess.hidden)toggleSess(false);else if(!prefs.hidden)togglePrefs(false);}"
+"if((e.ctrlKey||e.metaKey)&&(e.key==='k'||e.key==='K')){e.preventDefault();clearChat();}"
+"});"
+"loadAll();"
+"})();</script></body></html>";
+static int respond_webui(sock_t s) {
+    static const char h[] =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n"
+        "Cache-Control: no-store\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'\r\n"
+        "Content-Length: %zu\r\n"
+        "Connection: close\r\n\r\n";
+    char hdr[512];
+    size_t blen1 = sizeof(WEBUI_HTML) - 1, blen2 = sizeof(WEBUI_SCRIPT_A) - 1, blen3 = sizeof(WEBUI_SCRIPT_B) - 1;
+    size_t blen = blen1 + blen2 + blen3;
+    int k = snprintf(hdr, sizeof hdr, h, blen);
+    if (k < 0 || (size_t)k >= sizeof hdr) return -1;
+    Buf all = {0};
+    buf_add(&all, hdr, (size_t)k);
+    buf_add(&all, WEBUI_HTML, blen1);
+    buf_add(&all, WEBUI_SCRIPT_A, blen2);
+    buf_add(&all, WEBUI_SCRIPT_B, blen3);
+    int rc = all.failed ? -1 : send_all(s, all.s, all.n);
+    free(all.s);
     return rc;
 }
 static void respond_error(sock_t s, int status, int anthropic, const char *msg) {
@@ -955,6 +1486,15 @@ static void engine_leave(void) {
     eng_lock(); g_busy = 0;
     eng_unlock();
 }
+static int engine_try_enter(void) {
+    eng_lock();
+    if (!g_busy && !g_head) { g_busy = 1; eng_unlock(); return 1; }
+    eng_unlock();
+    return 0;
+}
+static int peer_alive_cb(void *u) {
+    return !peer_failed(*(const sock_t *)u);
+}
 static Admission engine_enter(sock_t s, double *seconds) {
     double start = now_sec();
     if (peer_failed(s)) return ADMIT_GONE;
@@ -1157,7 +1697,9 @@ static int scope_text_chat(const cJSON *j, int anthropic) {
 }
 static void do_chat(sock_t s, const ServerEngine *eng, Req *rq, int anthropic, int scope_auth, long n) {
     double t0 = now_sec();
-    if (eng->jev) { respond_error(s, 400, anthropic, "this server runs a JEV decision model: use POST /v1/decide"); log_request(n, rq, 400, NULL, now_sec() - t0); return; }
+    char cur_model[1100]; int cur_jev = 0;
+    model_state_get(cur_model, sizeof cur_model, &cur_jev);
+    if (cur_jev) { respond_error(s, 400, anthropic, "this server runs a JEV decision model: use POST /v1/decide"); log_request(n, rq, 400, NULL, now_sec() - t0); return; }
     cJSON *j = parse_request_json(rq);
     char err[256] = "";
     ChatRequest req;
@@ -1180,7 +1722,7 @@ static void do_chat(sock_t s, const ServerEngine *eng, Req *rq, int anthropic, i
     Out o; memset(&o, 0, sizeof o);
     o.request_start = t0;
     o.first_answer_s = o.first_tool_s = -1.0;
-    o.s = s; o.anthropic = anthropic; o.stream = req.stream; o.model = eng->model_id; o.created = (long)time(NULL);
+    o.s = s; o.anthropic = anthropic; o.stream = req.stream; o.model = cur_model; o.created = (long)time(NULL);
     o.include_usage = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(j, "stream_options"), "include_usage"));
     o.want_reasoning = req.want_reasoning;
     /* Wire ID suffix only, never the model's separate seeded RNG. */
@@ -1198,6 +1740,13 @@ static void do_chat(sock_t s, const ServerEngine *eng, Req *rq, int anthropic, i
     if (a != ADMIT_OK) {
         int status = admission_error(s, a, anthropic);
         log_request(n, rq, status, NULL, now_sec() - t0);
+        goto cleanup;
+    }
+    model_state_get(cur_model, sizeof cur_model, &cur_jev);
+    if (cur_jev) {
+        engine_leave();
+        respond_error(s, 400, anthropic, "this server runs a JEV decision model: use POST /v1/decide");
+        log_request(n, rq, 400, NULL, now_sec() - t0);
         goto cleanup;
     }
     double engine_start = now_sec();
@@ -1264,7 +1813,15 @@ static void handle(sock_t s, const ServerEngine *eng, Req *rq, long n) {
     double t0 = now_sec();
     const char *p = rq->path;
     int is_post = !strcmp(rq->method, "POST");
+    int is_get = !strcmp(rq->method, "GET");
     if (!strcmp(rq->method, "OPTIONS")) { respond(s, 204, "text/plain", "", 0); return; }
+    const char *wui = getenv("VKLLM_WEBUI");
+    int webui_on = !(wui && !strcmp(wui, "0"));
+    if (webui_on && is_get && (!strcmp(p, "/") || !strcmp(p, "/index.html"))) {
+        respond_webui(s);
+        log_request(n, rq, 200, NULL, now_sec() - t0);
+        return;
+    }
     const char *key = getenv("VKLLM_API_KEY");
     if (key && key[0] && strcmp(p, "/health")) {
         const char *a = rq->auth; if (ci_prefix(a, "bearer ")) a += 7;
@@ -1272,23 +1829,146 @@ static void handle(sock_t s, const ServerEngine *eng, Req *rq, long n) {
     }
     int scope_auth = eng->scoped_cache && key && key[0]; /* auth check above succeeded for both chat routes */
     if (!strcmp(p, "/health") || !strcmp(p, "/")) {
+        char cur_model[1100]; int cur_jev = 0;
+        model_state_get(cur_model, sizeof cur_model, &cur_jev);
         cJSON *j = cJSON_CreateObject();
-        cJSON_AddStringToObject(j, "status", "ok"); cJSON_AddStringToObject(j, "model", eng->model_id); cJSON_AddStringToObject(j, "mode", eng->jev ? "decide" : "chat");
+        cJSON_AddStringToObject(j, "status", "ok"); cJSON_AddStringToObject(j, "model", cur_model); cJSON_AddStringToObject(j, "mode", cur_jev ? "decide" : "chat");
         respond_json(s, 200, j);
-    } else if (!strcmp(p, "/v1/models") || !strncmp(p, "/v1/models/", 11)) {
+    } else if (!strcmp(p, "/v1/library") && is_get) {
+        if (!eng->list_library) { respond_error(s, 501, 0, "model library listing is not enabled on this server"); log_request(n, rq, 501, NULL, now_sec() - t0); return; }
+        int status = 200; double queue_s = 0;
+        Admission a = engine_enter(s, &queue_s);
+        if (a != ADMIT_OK) status = admission_error(s, a, 0);
+        else {
+            char *out = eng->list_library(eng->user, &status);
+            engine_leave();
+            if (out) respond(s, status, "application/json", out, strlen(out));
+            else { status = status >= 400 ? status : 500; respond_error(s, status, 0, "failed to list model library"); }
+            free(out);
+        }
+        log_request(n, rq, status, NULL, now_sec() - t0);
+    } else if (!strcmp(p, "/v1/models/load") && is_post) {
+        if (!eng->switch_model) { respond_error(s, 501, 0, "live model switching is not enabled on this server"); log_request(n, rq, 501, NULL, now_sec() - t0); return; }
+        cJSON *j = parse_request_json(rq);
+        if (!j) { respond_error(s, 400, 0, "the request body is not valid JSON"); log_request(n, rq, 400, NULL, now_sec() - t0); return; }
+        int status = 200; double queue_s = 0;
+        Admission a = engine_enter(s, &queue_s);
+        if (a != ADMIT_OK) status = admission_error(s, a, 0);
+        else {
+            char new_id[1100] = ""; int new_jev = 0;
+            char *out = eng->switch_model(eng->user, j, &status, new_id, sizeof new_id, &new_jev);
+            if (status == 200 && new_id[0]) model_state_set(new_id, new_jev);
+            engine_leave();
+            if (out) respond(s, status, "application/json", out, strlen(out));
+            else { status = status >= 400 ? status : 500; respond_error(s, status, 0, "failed to switch model"); }
+            free(out);
+        }
+        cJSON_Delete(j);
+        log_request(n, rq, status, NULL, now_sec() - t0);
+    } else if (!strcmp(p, "/v1/settings") && (is_get || is_post)) {
+        if (!eng->manage_config) { respond_error(s, 501, 0, "live settings are not enabled on this server"); log_request(n, rq, 501, NULL, now_sec() - t0); return; }
+        cJSON *j = NULL;
+        if (is_post) {
+            j = parse_request_json(rq);
+            if (!j) { respond_error(s, 400, 0, "the request body is not valid JSON"); log_request(n, rq, 400, NULL, now_sec() - t0); return; }
+        }
+        int status = 200; double queue_s = 0;
+        Admission a = engine_enter(s, &queue_s);
+        if (a != ADMIT_OK) status = admission_error(s, a, 0);
+        else {
+            char *out = eng->manage_config(eng->user, j, is_post, &status);
+            engine_leave();
+            if (out) respond(s, status, "application/json", out, strlen(out));
+            else { status = status >= 400 ? status : 500; respond_error(s, status, 0, "failed to manage settings"); }
+            free(out);
+        }
+        cJSON_Delete(j);
+        log_request(n, rq, status, NULL, now_sec() - t0);
+    } else if ((!strcmp(p, "/v1/models") || !strncmp(p, "/v1/models/", 11)) && is_get) {
+        char cur_model[1100]; int cur_jev = 0;
+        model_state_get(cur_model, sizeof cur_model, &cur_jev);
+        (void)cur_jev;
         cJSON *m = cJSON_CreateObject();
-        cJSON_AddStringToObject(m, "id", eng->model_id); cJSON_AddStringToObject(m, "object", "model");
+        cJSON_AddStringToObject(m, "id", cur_model); cJSON_AddStringToObject(m, "object", "model");
         cJSON_AddNumberToObject(m, "created", (double)time(NULL)); cJSON_AddStringToObject(m, "owned_by", "vkllm");
         if (!strcmp(p, "/v1/models")) {
             cJSON *j = cJSON_CreateObject(), *d = cJSON_CreateArray();
             cJSON_AddStringToObject(j, "object", "list"); cJSON_AddItemToArray(d, m); cJSON_AddItemToObject(j, "data", d);
             respond_json(s, 200, j);
         } else respond_json(s, 200, m);
+    } else if (!strcmp(p, "/v1/chat/prefill") && is_post) {
+        const char *sp_env = getenv("VKLLM_SPEC_PREFILL");
+        int cur_jev = 0; model_state_get(NULL, 0, &cur_jev);
+        if (cur_jev || !eng->prefill_chat || (sp_env && !strcmp(sp_env, "0"))) {
+            cJSON *r = cJSON_CreateObject();
+            cJSON_AddBoolToObject(r, "ok", 1); cJSON_AddBoolToObject(r, "skipped", 1);
+            respond_json(s, 200, r);
+            log_request(n, rq, 200, NULL, now_sec() - t0);
+            return;
+        }
+        cJSON *j = parse_request_json(rq); char err[256] = ""; ChatRequest req; int status = 200;
+        if (!j) { status = 400; respond_error(s, status, 0, "the request body is not valid JSON"); }
+        else if (parse_openai(j, &req, err, sizeof err)) {
+            status = 400; respond_error(s, status, 0, err); free_rq(&req);
+        } else {
+            if (!engine_try_enter()) {
+                cJSON *r = cJSON_CreateObject();
+                cJSON_AddBoolToObject(r, "ok", 1); cJSON_AddBoolToObject(r, "skipped", 1);
+                respond_json(s, 200, r);
+            } else {
+                model_state_get(NULL, 0, &cur_jev);
+                if (cur_jev) {
+                    engine_leave();
+                    cJSON *r = cJSON_CreateObject();
+                    cJSON_AddBoolToObject(r, "ok", 1); cJSON_AddBoolToObject(r, "skipped", 1);
+                    respond_json(s, 200, r);
+                } else {
+                    int cached = 0, prefilled = 0;
+                    eng->prefill_chat(eng->user, &req, peer_alive_cb, &s, &cached, &prefilled);
+                    engine_leave();
+                    if (peer_failed(s)) status = 499;
+                    else {
+                        cJSON *r = cJSON_CreateObject();
+                        cJSON_AddBoolToObject(r, "ok", 1);
+                        cJSON_AddNumberToObject(r, "cached_tokens", cached);
+                        cJSON_AddNumberToObject(r, "prefilled_tokens", prefilled);
+                        respond_json(s, 200, r);
+                    }
+                }
+            }
+            free_rq(&req);
+        }
+        cJSON_Delete(j);
+        log_request(n, rq, status, NULL, now_sec() - t0);
+    } else if ((!strcmp(p, "/v1/sessions") && is_get) ||
+               ((!strcmp(p, "/v1/sessions/save") || !strcmp(p, "/v1/sessions/load") || !strcmp(p, "/v1/sessions/delete")) && is_post)) {
+        if (!eng->manage_sessions) { respond_error(s, 501, 0, "persistent sessions are not enabled on this server"); log_request(n, rq, 501, NULL, now_sec() - t0); return; }
+        const char *action = is_get ? "list" :
+            !strcmp(p, "/v1/sessions/save") ? "save" :
+            !strcmp(p, "/v1/sessions/load") ? "load" : "delete";
+        cJSON *j = NULL;
+        if (is_post) {
+            j = parse_request_json(rq);
+            if (!j) { respond_error(s, 400, 0, "the request body is not valid JSON"); log_request(n, rq, 400, NULL, now_sec() - t0); return; }
+        }
+        int status = 200; double queue_s = 0;
+        Admission a = engine_enter(s, &queue_s);
+        if (a != ADMIT_OK) status = admission_error(s, a, 0);
+        else {
+            char *out = eng->manage_sessions(eng->user, action, j, &status);
+            engine_leave();
+            if (out) respond(s, status, "application/json", out, strlen(out));
+            else { status = status >= 400 ? status : 500; respond_error(s, status, 0, "failed to manage sessions"); }
+            free(out);
+        }
+        cJSON_Delete(j);
+        log_request(n, rq, status, NULL, now_sec() - t0);
     } else if (!strcmp(p, "/v1/chat/completions") && is_post) do_chat(s, eng, rq, 0, scope_auth, n);
     else if (!strcmp(p, "/v1/messages") && is_post) do_chat(s, eng, rq, 1, scope_auth, n);
     else if (!strcmp(p, "/v1/messages/count_tokens") && is_post) {
         cJSON *j = parse_request_json(rq); char err[256] = ""; ChatRequest req; int cnt = -1, status = 200;
-        if (eng->jev) { status = 400; respond_error(s, status, 1, "this server runs a JEV decision model: use POST /v1/decide"); }
+        int cur_jev = 0; model_state_get(NULL, 0, &cur_jev);
+        if (cur_jev) { status = 400; respond_error(s, status, 1, "this server runs a JEV decision model: use POST /v1/decide"); }
         else if (!j) { status = 400; respond_error(s, status, 1, "the request body is not valid JSON"); }
         else if (parse_anthropic(j, &req, err, sizeof err)) {
             status = 400; respond_error(s, status, 1, err); free_rq(&req);
@@ -1297,40 +1977,53 @@ static void handle(sock_t s, const ServerEngine *eng, Req *rq, long n) {
             Admission a = engine_enter(s, NULL);
             if (a != ADMIT_OK) status = admission_error(s, a, 1);
             else {
-                int bad = eng->count_tokens(eng->user, &req, &cnt) || cnt < 0;
-                engine_leave();
-                if (peer_failed(s)) status = 499;
-                else if (bad) { status = 400; respond_error(s, status, 1, "the conversation cannot be rendered for this model"); }
-                else { cJSON *r = cJSON_CreateObject(); cJSON_AddNumberToObject(r, "input_tokens", cnt); respond_json(s, 200, r); }
+                model_state_get(NULL, 0, &cur_jev);
+                if (cur_jev) {
+                    engine_leave();
+                    status = 400; respond_error(s, status, 1, "this server runs a JEV decision model: use POST /v1/decide");
+                } else {
+                    int bad = eng->count_tokens(eng->user, &req, &cnt) || cnt < 0;
+                    engine_leave();
+                    if (peer_failed(s)) status = 499;
+                    else if (bad) { status = 400; respond_error(s, status, 1, "the conversation cannot be rendered for this model"); }
+                    else { cJSON *r = cJSON_CreateObject(); cJSON_AddNumberToObject(r, "input_tokens", cnt); respond_json(s, 200, r); }
+                }
             }
             free_rq(&req);
         }
         cJSON_Delete(j);
         log_request(n, rq, status, NULL, now_sec() - t0);
     } else if (!strcmp(p, "/v1/decide") && is_post) {
-        if (!eng->jev) { respond_error(s, 400, 0, "this model has no JEV decision head: load a JEV model (e.g. jev-9b-q4.vklm) to use /v1/decide"); log_request(n, rq, 400, NULL, now_sec() - t0); return; }
+        int cur_jev = 0; model_state_get(NULL, 0, &cur_jev);
+        if (!cur_jev) { respond_error(s, 400, 0, "this model has no JEV decision head: load a JEV model (e.g. jev-9b-q4.vklm) to use /v1/decide"); log_request(n, rq, 400, NULL, now_sec() - t0); return; }
         cJSON *j = parse_request_json(rq);
         if (!j) { respond_error(s, 400, 0, "the request body is not valid JSON"); log_request(n, rq, 400, NULL, now_sec() - t0); return; }
         int status = 200;
         Admission a = engine_enter(s, NULL);
         if (a != ADMIT_OK) status = admission_error(s, a, 0);
         else {
-            Out probe = {0};
-            probe.s = s;
-            char *out = eng->decide_live ?
-                eng->decide_live(eng->user, j, &status, cb_alive, &probe) :
-                eng->decide(eng->user, j, &status);
-            engine_leave();
-            if (status != 499) {
-                if (out) respond(s, status, "application/json", out, strlen(out));
-                else { status = 500; respond_error(s, status, 0, "the decision response could not be produced"); }
+            model_state_get(NULL, 0, &cur_jev);
+            if (!cur_jev) {
+                engine_leave();
+                status = 400; respond_error(s, status, 0, "this model has no JEV decision head: load a JEV model (e.g. jev-9b-q4.vklm) to use /v1/decide");
+            } else {
+                Out probe = {0};
+                probe.s = s;
+                char *out = eng->decide_live ?
+                    eng->decide_live(eng->user, j, &status, cb_alive, &probe) :
+                    eng->decide(eng->user, j, &status);
+                engine_leave();
+                if (status != 499) {
+                    if (out) respond(s, status, "application/json", out, strlen(out));
+                    else { status = 500; respond_error(s, status, 0, "the decision response could not be produced"); }
+                }
+                free(out);
             }
-            free(out);
         }
         cJSON_Delete(j);
         log_request(n, rq, status, NULL, now_sec() - t0);
     } else {
-        respond_error(s, strcmp(rq->method, "GET") && !is_post ? 405 : 404, 0, "not found: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/messages, POST /v1/decide");
+        respond_error(s, strcmp(rq->method, "GET") && !is_post ? 405 : 404, 0, "not found: GET /health, GET /v1/models, GET /v1/library, POST /v1/models/load, GET/POST /v1/settings, GET /v1/sessions, POST /v1/sessions/save|load|delete, POST /v1/chat/prefill, POST /v1/chat/completions, POST /v1/messages, POST /v1/decide");
         log_request(n, rq, 404, NULL, now_sec() - t0);
     }
 }
@@ -1407,12 +2100,19 @@ int server_run(const char *host, int port, const ServerEngine *eng) {
     fprintf(stderr, "\nvkllm server: http://%s:%d  (model %s, mode %s)\n", strchr(host, ':') ? "[::1]" : host, port, eng->model_id, eng->jev ? "decide" : "chat");
     if (strcmp(host, "127.0.0.1") && strcmp(host, "localhost") && strcmp(host, "::1"))
         fprintf(stderr, "warning: reachable from other machines%s\n", getenv("VKLLM_API_KEY") ? " (API key required)" : " and without authentication (set VKLLM_API_KEY)");
-    fprintf(stderr, eng->jev ? "  POST /v1/decide | GET /health\n" : "  POST /v1/chat/completions (OpenAI) | POST /v1/messages (Anthropic) | GET /v1/models | GET /health\n");
+    const char *wui = getenv("VKLLM_WEBUI");
+    int webui_on = !(wui && !strcmp(wui, "0"));
+    fprintf(stderr, eng->jev
+        ? (webui_on ? "  GET / (Web Studio) | POST /v1/decide | GET /health\n"
+                    : "  POST /v1/decide | GET /health\n")
+        : (webui_on ? "  GET / (Web Studio) | POST /v1/chat/completions (OpenAI) | POST /v1/messages (Anthropic) | GET /v1/models | GET /health\n"
+                    : "  POST /v1/chat/completions (OpenAI) | POST /v1/messages (Anthropic) | GET /v1/models | GET /health\n"));
     if (eng->max_slots > 1) fprintf(stderr, "  %d conversation slots (the least recently used one is reused)\n", eng->max_slots);
     }
     g_queue_limit = eng->server_queue;
     (void)now_sec(); /* initialize the platform clock before worker publication */
     eng_lock_init();
+    model_state_set(eng->model_id ? eng->model_id : "", eng->jev);
     if (g_queue_limit && !service)
         fprintf(stderr, "server FIFO: %d waiting, one engine job, %d live handlers (no concurrent decode)\n",
                 g_queue_limit, g_queue_limit + 1 + FIFO_EXTRA_HANDLERS);

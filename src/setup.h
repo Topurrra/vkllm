@@ -2,6 +2,14 @@
 #define VKLLM_SETUP_H
 
 #include <stddef.h>
+#include <stdint.h>
+
+typedef struct {
+    char path[1024];      /* full UTF-8 path */
+    char display[1024];   /* path relative to root (with forward slashes), or basename */
+    uint64_t size_bytes;
+} SetupModelEntry;
+int setup_list_models(const char *root, SetupModelEntry **out_items, int *out_count);
 
 /* Standalone CLI modes use the library without importing generation settings.
    On success *file either retains the caller's path or points into buf. */

@@ -1413,9 +1413,22 @@ chosen; name another with `REPO:FILE`. Gated or private repos need `hf auth logi
 ### Local server (`--serve`)
 
 `bin\vkllm.exe -m qwen3.5-4b.vklm --serve` starts an HTTP server on `127.0.0.1:8080` (`--serve 0.0.0.0:9000`, `--port N`,
-`--host ADDR`) that speaks the **OpenAI** (`/v1/chat/completions`, `/v1/models`) and **Anthropic** (`/v1/messages`) APIs,
-and the JEV decision API (`/v1/decide`) for decision models. It is part of the same executable (plain sockets, no
-libraries) and the model stays loaded between requests. It serves one request at a time. The server remembers the
+`--host ADDR`) that serves the built-in zero-dependency Web Studio at `GET /` (real-black dark theme, 1-click live model
+switcher dropdown via `GET /v1/library` and `POST /v1/models/load`, beginner-friendly live Preferences via `GET/POST /v1/settings`
+with plain-English presets for answer style, thinking depth, reply length, computer usage, custom instructions, optional
+`vkllm.ini` persistence and collapsed advanced parameters, 1-click persistent cold **Sessions** save/resume/delete via
+`GET /v1/sessions` and `POST /v1/sessions/save|load|delete` stored strictly on `C:` in `%LOCALAPPDATA%\vkllm\sessions`,
+idle-safe typing-time speculative prompt prefill via `POST /v1/chat/prefill` (`VKLLM_SPEC_PREFILL=0` to disable),
+collapsible `<think>` / `reasoning_content` blocks, code-block
+copy, live decode/TTFT/token metrics, keyboard shortcuts: `Enter` send, `Shift+Enter` newline, `Esc` abort, `Ctrl+K` new
+chat; available even if the server booted on a JEV model so you can switch models in the browser; set `VKLLM_WEBUI=0` to
+disable it for headless deployments) and speaks the **OpenAI** (`/v1/chat/completions`, `/v1/models`) and **Anthropic**
+(`/v1/messages`) APIs, and the JEV decision API (`/v1/decide`) for decision models. When `VKLLM_API_KEY` is set, `GET /`
+serves only the static HTML shell with no model data or secrets; enter the key in the prompt bar (kept in memory only) to
+call `/v1/*`.
+It is part of the same executable (plain sockets, no libraries) and the model stays loaded between requests.
+It also supports `thinking_budget` (`-1` auto, `0` off, `N > 0` cap before forcing `</think>`) and the optional
+`VKLLM_GPU_DP4A` INT8 dot-product kernel toggle. It serves one request at a time. The server remembers the
 conversation it just processed (on the CPU and on the GPU, in whatever `kv_type` is in use), so a follow-up that starts
 with the same text only processes the new part (`usage.prompt_tokens_details.cached_tokens`,
 `usage.cache_read_input_tokens`). With `kv_type = auto` a long `context` makes that memory cheaper as well. Examples:
@@ -2188,7 +2201,12 @@ Debugging aids: `VKLLM_INK_HIDDEN=file` appends the final hidden rows of a `--lo
 | endpoint | |
 |---|---|
 | `GET /health` | `{"status":"ok","model":"…","mode":"chat"\|"decide"}` |
-| `GET /v1/models` | OpenAI model list with the loaded file's name |
+| `GET /v1/models` | OpenAI model list with the currently loaded model's name |
+| `GET /v1/library` | Discovered local models (`models: [{id, name, path, size_gb, active}]`) for the Web Studio switcher |
+| `POST /v1/models/load` | Live model switch (`{"model":"path","save":true\|false}`): reloads the server onto another `.vklm` or `.gguf` model without restarting, optionally saving to `vkllm.ini` |
+| `GET /v1/settings`, `POST /v1/settings` | Read or live-update comfort presets (`style`, `thinking`, `length`, `pc_mode`, `system`, `apply_hardware`, `save`) and advanced sampling numbers (`temperature`, `top_p`, `top_k`, `repeat_penalty`, `max_tokens`) |
+| `GET /v1/sessions`, `POST /v1/sessions/save\|load\|delete` | List, save, cold-resume (restoring KV/DeltaNet/indexer state + chat history in milliseconds), or delete persistent sessions stored strictly on `C:` (`%LOCALAPPDATA%\vkllm\sessions` or `VKLLM_SESSIONS_DIR`) |
+| `POST /v1/chat/prefill` | Non-blocking typing-time speculative prompt prefill (skips immediately when the engine is busy/queued; aborts immediately on client disconnect; `VKLLM_SPEC_PREFILL=0` to disable) |
 | `POST /v1/chat/completions` | OpenAI chat: `messages`, `stream` (SSE), `temperature`, `top_p`, `top_k`, `max_tokens` / `max_completion_tokens`, `presence_penalty`, `stop`, `seed`, `reasoning_effort` (`none`/`off`/`low`/`medium`/`high`/`xhigh`; the thinking comes as `reasoning_content`), `tools` / `tool_calls`, `stream_options.include_usage`; `usage` has `prompt_tokens_details.cached_tokens` |
 | `POST /v1/messages` | Anthropic messages: `system`, `messages`, `max_tokens`, `stream` (the full event sequence), `temperature`, `top_p`, `top_k`, `stop_sequences`, `tools` / `tool_use` / `tool_result`, `thinking`; `usage.cache_read_input_tokens`. `POST /v1/messages/count_tokens` too |
 | `POST /v1/decide` | JEV models: the same JSON as `--decide FILE`, the same answer (byte for byte the same results), without starting the program each time |
@@ -2398,5 +2416,5 @@ docs/SETTINGS.md        every setting, command-line option and environment varia
 - **Theoretical ceilings (`tools/ceiling.py`):** Reads a `.vklm` header without loading weights and prints single-stream decode, MoE-offload, and prefill ceilings with their formulas:
   `python tools\ceiling.py model.vklm --bw 32 --tflops 15 --ctx 4096 16384`
 - **Zero-GPU X-Ray (`tools/xray.py`) & 16-format GGUF (`tools/gguf_read.py`):** Inspect `.vklm` or `.gguf` tensor shapes/types/footprint, or diff quantization drift against a BF16/Q8 reference without a GPU.
-- **CPU `repack` & huge pages:** `repack = on` pre-interleaves dense `Q4`/`KF4`/`Q8` weights into contiguous 4-row cells at load time (using huge pages when available) so `dot_rows4` streams one sequential pointer per core.
+- **CPU `repack`, in-place `.vklm` native `WT_RP_*` upgrade & huge pages:** `repack = on` pre-interleaves dense `Q4`/`KF4`/`Q8` weights into contiguous 4-row cells (`dot_rows4` streams one sequential pointer per core). With `repack_cache = on`, writable `.vklm` files upgrade in place to native `WT_RP_*` tensors with zero extra files created on the model drive; crash-recovery journals and read-only fallback caches stay strictly on `C:` (`%LOCALAPPDATA%\vkllm\cache` or `VKLLM_CACHE_DIR`).
 - **PocketKV (`kv_sparse_pages`, `kv_ssd`):** `kv_sparse_pages = N` attends to sink + recent window + top-N Quest pages at decode; `kv_ssd = DIR` spills cold KV pages to a temp SSD file via async `OVERLAPPED` / `pread`.

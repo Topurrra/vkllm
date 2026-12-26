@@ -71,6 +71,11 @@ typedef struct {
     /* Optional FIFO decision callback. Check alive at independent question boundaries.
        499 + NULL means known peer failure, no partial results or outgoing message. */
     char *(*decide_live)(void *user, cJSON *body, int *status, int (*alive)(void *), void *client);
+    char *(*list_library)(void *user, int *status);
+    char *(*switch_model)(void *user, cJSON *body, int *status, char *out_model_id, size_t out_cap, int *out_jev);
+    char *(*manage_config)(void *user, cJSON *body, int is_post, int *status);
+    int (*prefill_chat)(void *user, const ChatRequest *rq, int (*alive)(void *), void *client, int *out_cached, int *out_prefilled);
+    char *(*manage_sessions)(void *user, const char *action, cJSON *body, int *status);
 } ServerEngine;
 
 /* Bundled cJSON's parse diagnostic has shared writes. Hold this nonrecursive

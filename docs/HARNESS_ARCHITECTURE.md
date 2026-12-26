@@ -1,5 +1,7 @@
 # Local agent harness
 
+**Active Stage 1 baseline:** The read-only local agent pilot (`tools/local_agent.py`, documented in [docs/LOCAL_AGENT.md](LOCAL_AGENT.md)) is now shipped as the Stage 1 baseline. Stage 1–3 orchestration connects to the planned [Shared Reasoning Controller](UNIVERSAL_ARCHITECTURE.md#shared-reasoning-controller).
+
 **Wave 15 · Task 6.1 · Static design, not an implementation**
 
 ## Deferred integration plan
@@ -28,7 +30,7 @@ Current behavior below describes the Wave 15 local working tree on `main` at `bb
 
 ## Coding edits and formatting
 
-**Deferred until after the read-only pilot.** The host can save generation time by asking for the changed lines. For example, when adding a check to a 500-line file, request a small patch and reuse the rest of the file unchanged. This works independently of [Phase 2 syntax-aware speculative decoding](ENGINEERING_PLAN.md#phase-2--syntax-aware-speculative-decoding).
+**Deferred until after the read-only pilot.** The host can save generation time by asking for the changed lines. For example, when adding a check to a 500-line file, request a small patch and reuse the rest of the file unchanged. This works independently of [Phase 2 syntax-aware speculative decoding](ENGINEERING_PLAN.md#phase-2--syntax-aware-speculative-decoding). In the native runtime (`7216737`), lossless newline indentation continuation (`syntax_extend_drafts`, `VKLLM_SYNTAX_SPEC`) and short `copy_ahead` match recovery are now active.
 
 ### Small-model delegation
 

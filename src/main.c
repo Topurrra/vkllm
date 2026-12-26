@@ -60,13 +60,13 @@ typedef struct {
     char model[1024], system[4096], effort[16], prompt_file[1024], tools[1024], tool_approval[16], tool_log[1024], draft_model[1024], solospec[1024];
     char models_dir[1024];
     char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16], kv_ssd[1024];
-    int threads, context, batch, max_tokens, top_k, preload, repack, repack_experts, engram_cache, quiet, profile, fast_scores;
+    int threads, context, batch, max_tokens, top_k, preload, repack, repack_experts, repack_cache, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache, latency_history, sustained_policy, grammar_head, shared_prefix_pages, server_queue;
     int metal_compute, metal_q8, metal_head;
     int quest_pages, quest_recent;  /* raw CLI only, zero off */
     int auto_df_pilot;  /* one CLI request, never an INI key or learned preference */
     int auto_draft;     /* CLI workload hint, resolved once before loading */
-    int mtp, mtp_adapt, spec_cost, copy_index, memory_pressure, draft_tokens, draft_words, draft_words_strict, draft_words_adapt, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, gpu_prefill_only, moe_prefill_gpu, moe_prefill_min, prompt_refill, kv_initial, kv_sparse_pages, vision, image_max_pixels, dflash_block, dflash_adapt, loop_guard, ink_passes, max_slots, prefix_cache;
+    int mtp, mtp_adapt, spec_cost, copy_index, memory_pressure, draft_tokens, draft_words, draft_words_strict, draft_words_adapt, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, gpu_prefill_only, moe_prefill_gpu, moe_prefill_min, prompt_refill, kv_initial, kv_sparse_pages, vision, image_max_pixels, dflash_block, dflash_adapt, loop_guard, thinking_budget, ink_passes, max_slots, prefix_cache;
     double temperature, top_p, presence_penalty, skip_inputs, control_vector_scale, ram_budget;
     long long seed;
 } Settings;
@@ -95,10 +95,11 @@ static const Opt OPTS[] = {
     {"ram_budget", S_DBL(ram_budget), "host RAM the weights may preload into, GB (0 = auto: the physical RAM minus OS/desktop headroom); with preload on, dense weights and as many routed experts as this holds are preloaded, the rest stay disk-backed and are read on demand"},
     {"repack", S_BOOL(repack), "at load time copy the dense weights into RAM pre-transposed into the 4-row CPU kernel's order (faster writing, +RAM; x86 only)"},
     {"repack_experts", S_BOOL(repack_experts), "at load time copy routed CPU expert weights into 2 MB huge pages pre-transposed into the 4-row kernel's order (+RAM; x86 only)"},
+    {"repack_cache", S_BOOL(repack_cache), "cache pre-transposed 4-row repack tables on disk (<model>.rp4) for instant zero-RAM mapping (x86 only)"},
     {"engram_cache", S_BOOL(engram_cache), "read the Engram table through the OS file cache"},
     {"kv_type", S_STR(kv_type), "key/value cache of the attention layers: auto (the most precise that fits: f16, then q8, then q4), f16, q8 (half the size), q4 (a third)"},
     {"kv_sparse_pages", S_INT(kv_sparse_pages), "Quest sparse attention while writing: decode attends to the first 64 tokens, the last 64 and the top kv_sparse_pages 16-token pages between them (0 = full attention, unchanged)"},
-    {"kv_ssd", S_STR(kv_ssd), "temporary file the coldest 16-token key/value pages spill to (empty = the whole cache in RAM); pages the attention touches are read back on demand"},
+    {"kv_ssd", S_STR(kv_ssd), "temporary file the coldest 16-token key/value pages spill to ('auto'/'on' = C:-only local cache; empty = whole cache in RAM); pages attention touches are read back on demand"},
     {"mtp", S_BOOL(mtp), "faster writing with the built-in draft layer (MTP)"},
     {"draft_tokens", S_INT(draft_tokens), "tokens the draft layer guesses ahead (1-4)"},
     {"memory_pressure", S_BOOL(memory_pressure), "opt in to safe-boundary host pressure observations and optional cold checkpoint shedding (default off)"},
@@ -117,6 +118,7 @@ static const Opt OPTS[] = {
     {"dflash_block", S_INT(dflash_block), "tokens a DFlash block checks at once (2-16; 0 = 4, a good CPU default)"},
     {"dflash_adapt", S_BOOL(dflash_adapt), "with a DFlash draft: grow/shrink the tried block with the recent acceptance rate (2..dflash_block; off = keep the block fixed)"},
     {"loop_guard", S_BOOL(loop_guard), "while the model thinks: when it repeats the same short n-gram many times, end the thinking and force the answer (models with a thinking block in their chat format)"},
+    {"thinking_budget", S_INT(thinking_budget), "maximum thinking tokens before forcing the visible answer (0 = unlimited, -1 = smart auto by prompt complexity & effort, >0 = token cap)"},
     {"ink_passes", S_INT(ink_passes), "Inkling-2: run the loop core this many times (0 = the model file's own value; Inkblot-2-mini style models run 4)"},
     {"max_slots", S_INT(max_slots), "server: independent conversations kept as snapshots, restored per request (1 = one conversation, the old behavior; larger: least recently used reused)"},
     {"server_queue", S_INT(server_queue), "server: 0 caps handlers at 16, 1..64 limits waiting engine requests plus one running"},
@@ -170,7 +172,7 @@ static void defaults(Settings *s) {
     s->temperature = 1.0; s->top_p = 0.95; s->presence_penalty = 1.5;
     s->mtp = 1; s->mtp_adapt = 0; s->draft_tokens = 2; s->draft_words = 98304; s->draft_words_strict = 0; s->copy_ahead = 1; s->copy_max = 16; s->copy_strong = 8; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
     s->gpu_device = -1; s->gpu_layers = -1;   /* the GPU by default (5-9x faster prompts on an RTX 4060); no usable GPU: the CPU, with one line saying so */ s->gpu_experts = -1; s->gpu_expert_cache = -1; s->gpu_head = -1; s->gpu_sample = 1; s->gpu_replay = 1; s->gpu_prefill_only = 0;
-    s->moe_prefill_gpu = 1; s->moe_prefill_min = 32; s->prompt_refill = 1; s->kv_initial = 8192; s->loop_guard = 1; s->max_slots = 1; s->prefix_cache = 1;
+    s->moe_prefill_gpu = 1; s->moe_prefill_min = 32; s->prompt_refill = 1; s->kv_initial = 8192; s->loop_guard = 1; s->thinking_budget = 0; s->max_slots = 1; s->prefix_cache = 1; s->repack_cache = 1;
     s->control_vector_scale = 1.0; strcpy(s->control_vector_mode, "project");
     strcpy(s->tool_approval, "ask");
     s->tool_max_calls = 10; s->tool_result_max = 6000; s->tool_timeout = 120; s->tool_filter = 1; s->tool_cache = 1;
@@ -1340,7 +1342,7 @@ static uint64_t latency_request_scope(const Model *m, const Settings *s, int sur
         session_features(m).weight_io || !latency_runtime.scope || latency_file_stamp(m) != latency_runtime.file_stamp || stop_count ||
         !isfinite(s->temperature) || !isfinite(s->top_p) || !isfinite(s->presence_penalty)) return 0;
     const int i[] = {surface, stream, reasoning, thinking, tools, filter, json, prefix_cache, slots,
-                     s->loop_guard, s->fast_scores, s->temperature <= 0 ? 1 : s->top_k,
+                     s->loop_guard, s->thinking_budget, s->fast_scores, s->temperature <= 0 ? 1 : s->top_k,
                      s->mtp && model_mtp_available(m), s->draft_tokens, s->mtp_adapt, s->copy_ahead,
                      s->copy_max, s->copy_strong, s->draft_words_strict, s->draft_words_adapt,
                      opt_is_set(find_opt("draft_words")),
@@ -1551,8 +1553,77 @@ static int think_loop(const Tokenizer *tok, const Toks *prompt, const ThinkGuard
 /* mirrors what the emitted tags do to the thinking state (the console's show_token and the
    server's stream switching track the same SP.think / SP.think_end tokens) */
 static void think_tag(ThinkGuard *g, int *td, int id) {
-    if (id == SP.think) { if (g_think_unset && !*td) { *td = 1; g->n = 0; } return; }
+    if (id == SP.think) { if ((g_think_unset || g_gemma_think) && !*td) { *td = 1; g->n = 0; } return; }
     if (id == SP.think_end && *td) { *td = 0; g->n = 0; }
+}
+
+/* ---- shared reasoning budget & smart auto-effort controller (thinking_budget) ---- */
+static const char *g_turn_user_text = NULL;
+static const char *g_turn_effort = NULL;
+
+static int ci_contains(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    for (const char *p = hay; *p; p++) {
+        const char *a = p, *b = needle;
+        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { a++; b++; }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+
+static int resolve_thinking_budget(const Settings *s, const char *effort_str,
+                                   const char *user_text, int prompt_tokens, int max_tokens) {
+    if (!s || SP.think_end < 0) return 0;
+    int reserve = max_tokens >= 512 ? 256 : max_tokens / 2;
+    int hard_cap = max_tokens > reserve + 16 ? max_tokens - reserve : 0;
+    if (hard_cap <= 0) return 0;
+    if (s->thinking_budget > 0) return s->thinking_budget < hard_cap ? s->thinking_budget : hard_cap;
+    if (s->thinking_budget == 0) return 0;
+    const char *e = (effort_str && effort_str[0]) ? effort_str : (s->effort[0] ? s->effort : "auto");
+    if (!strcmp(e, "off") || !strcmp(e, "none")) return 0;
+    int cap;
+    if (!strcmp(e, "minimal")) cap = 128;
+    else if (!strcmp(e, "low")) cap = 320;
+    else if (!strcmp(e, "medium")) cap = 896;
+    else if (!strcmp(e, "high")) cap = 2048;
+    else if (!strcmp(e, "xhigh")) cap = 4096;
+    else {
+        if (user_text && *user_text) {
+            const char *st = user_text;
+            while (*st && (*st == ' ' || *st == '\t' || *st == '\r' || *st == '\n')) st++;
+            size_t ulen = strlen(st);
+            while (ulen > 0 && (st[ulen - 1] == ' ' || st[ulen - 1] == '\t' || st[ulen - 1] == '\r' || st[ulen - 1] == '\n')) ulen--;
+            int has_code_or_deep = 0, has_digit = 0, has_op = 0;
+            for (size_t i = 0; i < ulen; i++) {
+                unsigned char c = (unsigned char)st[i];
+                if (c == '{' || c == '}' || c == ';' || c == '=' || c == '<' || c == '>' || c == '`' || c == '\n') {
+                    has_code_or_deep = 1;
+                    break;
+                }
+                if (c >= '0' && c <= '9') has_digit = 1;
+                else if (c == '+' || c == '-' || c == '*' || c == '/' || c == '^' || c == '%') has_op = 1;
+            }
+            if (!has_code_or_deep && has_digit && has_op) has_code_or_deep = 1;
+            if (!has_code_or_deep && ulen > 0) {
+                static const char *const kw[] = {
+                    "code", "implement", "prove", "debug", "analyze", "explain",
+                    "design", "algorithm", "bug", "refactor", "sql", "rust", "python", "c++"
+                };
+                for (size_t k = 0; k < sizeof kw / sizeof *kw; k++) {
+                    if (ci_contains(st, kw[k])) { has_code_or_deep = 1; break; }
+                }
+            }
+            if (ulen > 0 && ulen < 40 && !has_code_or_deep) cap = 192;
+            else if (ulen > 0 && ulen < 180 && !has_code_or_deep) cap = 640;
+            else cap = 2048;
+        } else {
+            if (prompt_tokens > 0 && prompt_tokens < 48) cap = 192;
+            else if (prompt_tokens > 0 && prompt_tokens < 160) cap = 640;
+            else cap = 2048;
+        }
+    }
+    if (cap > hard_cap) cap = hard_cap;
+    return cap;
 }
 
 /* ---- adaptive DFlash draft length (dflash_adapt) ---- */
@@ -1809,10 +1880,12 @@ static float gpu_top_p(const Settings *s) {   /* the GPU compares a float sum wi
    no per-token CPU legality mask can change between verification rows. */
 static int pick_setup(Model *m, const Settings *s, CallState *cs) {
     if (!model_gpu_head(m) || (cs && (cs->filter || cs->no_calls))) return 0;
-    if (s->temperature > 0 &&
-        (s->top_k < 1 || s->top_k > PICK_MAX || (float)s->temperature == 0.0f || s->temperature > FLT_MAX)) return 0;
-    model_pick_config(m, s->temperature <= 0 ? 1 : s->top_k, (float)s->presence_penalty, NULL, 0);
-    model_sample_config(m, !s->gpu_sample ? 0.0f : s->temperature <= 0 ? -1.0f : (float)s->temperature, gpu_top_p(s), NULL, 0);
+    int full_vocab_gpu = s->temperature > 0 && s->top_k == 0 && s->top_p >= 0.9999 && s->gpu_sample;
+    if (s->temperature > 0 && ((float)s->temperature == 0.0f || s->temperature > FLT_MAX)) return 0;
+    if (s->temperature > 0 && !full_vocab_gpu && (s->top_k < 1 || s->top_k > PICK_MAX)) return 0;
+    model_pick_config(m, s->temperature <= 0 ? 1 : full_vocab_gpu ? 0 : s->top_k, (float)s->presence_penalty, NULL, 0);
+    model_sample_config(m, !s->gpu_sample ? 0.0f : s->temperature <= 0 ? -1.0f : (float)s->temperature,
+                        full_vocab_gpu ? 1.0f : gpu_top_p(s), NULL, 0);
     return 1;
 }
 /* the random numbers the draws of the next n rows will use, without taking them from the stream yet (gpu_take does) */
@@ -1822,7 +1895,7 @@ static void gpu_rand(Model *m, const Settings *s, int n) {
     uint64_t keep = rng_state;
     for (int i = 0; i < n; i++) u[i] = rng_float();
     rng_state = keep;
-    model_sample_config(m, (float)s->temperature, gpu_top_p(s), u, n);
+    model_sample_config(m, (float)s->temperature, (s->top_k == 0 && s->top_p >= 0.9999) ? 1.0f : gpu_top_p(s), u, n);
 }
 static void gpu_take(int k) { while (k-- > 0) rng_float(); }
 static int in_filtered_call(const CallState *cs) { return cs && cs->filter && cs->in_call; }
@@ -2324,13 +2397,15 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     if (s->mtp_adapt && use_mtp) {   /* adapt the MTP depth within 1..draft_tokens (K is already clamped to SPEC_MAX) */
         if (K > 1) { mtp_adapt = 1; adapt_kmin = 1; adapt_kmax = K; }
     }
+    int think_cap = resolve_thinking_budget(s, g_turn_effort, g_turn_user_text, prompt->n, s->max_tokens);
+    int think_tokens = 0;
     int words_phase = thinking != 0, words_mixed = 0, words_guarded = 0;
     if (s->draft_words_adapt || pf) {
         const char *inactive = !s->draft_words_adapt ? "off" :
             opt_is_set(find_opt("draft_words")) ? "manual-size" : !use_mtp ? "not-native-mtp" :
             s->temperature > 0 ? "sampled-policy" : cs ? "tool-policy" :
             im->n ? "mixed-history" : !fresh_words ? "cached-or-continuation" :
-            (thinking && s->loop_guard) ? "guarded-thinking" :
+            (thinking && (s->loop_guard || think_cap > 0)) ? "guarded-thinking" :
             s->max_tokens < 2 * 8 * (K + 1) + 2 ? "short-request" : NULL;
         model_draft_words_begin(m, inactive, K, words_phase);
     }
@@ -2384,7 +2459,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     const char *cost_inactive = !s->spec_cost && idx_reason ? idx_reason : producer == MP_NONE && idx_reason ? "no-loaded-producer" :
         safe_width < 1 ? "no-safe-verify-width" : s->temperature > 0 ? "sampled-policy" :
         (model_gpu_head(m) && s->gpu_sample) ? "device-draw-policy" : cs ? "tool-policy" :
-        im->n || prompt->has_mm ? "multimodal" : (thinking && s->loop_guard) ? "guarded-thinking" :
+        im->n || prompt->has_mm ? "multimodal" : (thinking && (s->loop_guard || think_cap > 0)) ? "guarded-thinking" :
         (s->draft_words_adapt && use_mtp && !opt_is_set(find_opt("draft_words"))) ? "vocabulary-pilot" :
         s->max_tokens < 4*COST_RUN+2 || model_ctx(m)-model_pos(m) < 4*COST_RUN+2 ? "short-request" : NULL;
     if (!cost_inactive && !idx_reason) {
@@ -2462,36 +2537,46 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         if (cost.on && use_lm && model_pos(m) >= model_ctx(g_dlm)-4) {
             cost.mixed = 1; cost.depth = 0; cost.reason = "external-context-exhausted";
         }
-        if (cost.on && ((thinking && s->loop_guard) || tok_id == SP.think || tok_id == SP.think_end)) {
+        if (cost.on && ((thinking && (s->loop_guard || think_cap > 0)) || tok_id == SP.think || tok_id == SP.think_end)) {
             cost.mixed = 1; cost.depth = 0; /* stay ordinary across guarded transitions */
         }
-        if (s->loop_guard && SP.think_end >= 0) {   /* a short cycle in the thinking: end it and force the answer */
+        if ((s->loop_guard || think_cap > 0) && SP.think_end >= 0) {   /* loop guard or thinking budget: end thinking and force the answer */
             int tag = tok_id == SP.think || tok_id == SP.think_end;
             think_tag(&tgd, &td, tok_id);
-            if (!tag && td) {
-                think_feed(&tgd, tok_id);
-                if (think_loop(tok, prompt, &tgd, &td_copies)) {
-                    fprintf(stderr, GRAY "[loop guard: the model repeated the same phrase %d times in a row while thinking; ending it]" RESET "\n", td_copies);
-                    td = 0; tgd.n = 0;
-                    /* The loop guard replaces the current ID before it is
+            if (tag) think_tokens = 0;
+            else if (td) {
+                int force_end = 0;
+                if (s->loop_guard) {
+                    think_feed(&tgd, tok_id);
+                    if (think_loop(tok, prompt, &tgd, &td_copies)) force_end = 1;
+                }
+                if (!force_end && think_cap > 0 && think_tokens >= think_cap) force_end = 2;
+                if (force_end) {
+                    if (force_end == 1)
+                        fprintf(stderr, GRAY "[loop guard: the model repeated the same phrase %d times in a row while thinking; ending it]" RESET "\n", td_copies);
+                    else if (!s->quiet)
+                        fprintf(stderr, GRAY "[thinking budget: reached %d tokens; ending thinking]" RESET "\n", think_cap);
+                    td = 0; tgd.n = 0; think_tokens = 0;
+                    /* The guard replaces the current ID before it is
                        delivered. Undo that input and all later queued inputs.
                        The last predicted ID was never consumed. */
                     if (next_id<pending_ids && session_chain_trim(m,pending_ids-next_id)) goto forward_failed;
                     next_id=pending_ids=0;
-                    tok_id = SP.think_end;   /* the model reads the think-end marker instead of the looping word */
+                    tok_id = SP.think_end;   /* the model reads the think-end marker instead of the replaced word */
                     grammar_forced = 0;
-                    nd = 0;                  /* the drafts pending for the looping word no longer apply */
+                    nd = 0;                  /* the drafts pending for the replaced word no longer apply */
                     proposal = producer;
                     if (pf) pf->pending_producer_s = 0.0;
                     cost_finish(&cost, m, n_gen, 0, 0, 0);
                     if (cost.on) cost_clear_pair(&cost);
                     continue;
                 }
+                think_tokens++;
             }
         }
         if (s->draft_words_adapt && (tok_id == SP.think || tok_id == SP.think_end)) {
             words_mixed = 1; words_phase = tok_id == SP.think;
-            words_guarded |= words_phase && s->loop_guard;
+            words_guarded |= words_phase && (s->loop_guard || think_cap > 0);
         }
         double sink_start=0;
         if (sustain && sustain->measure) {
@@ -2674,15 +2759,25 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                         if (pr && a < nd && next != drafts[a] && !is_stop(next)) ++pr->policy_reject;
                         break;
                     }
-                    if (s->loop_guard && SP.think_end >= 0) {
+                    if ((s->loop_guard || think_cap > 0) && SP.think_end >= 0) {
                         int tag = next == SP.think || next == SP.think_end;
                         think_tag(&tgd, &td, next);
-                        if (!tag && td) {
-                            think_feed(&tgd, next);
-                            if (think_loop(tok, prompt, &tgd, &td_copies)) {
-                                fprintf(stderr, GRAY "[loop guard: ending repeated thinking]" RESET "\n");
-                                td = 0; tgd.n = 0; next = SP.think_end; break;
+                        if (tag) think_tokens = 0;
+                        else if (td) {
+                            int force_end = 0;
+                            if (s->loop_guard) {
+                                think_feed(&tgd, next);
+                                if (think_loop(tok, prompt, &tgd, &td_copies)) force_end = 1;
                             }
+                            if (!force_end && think_cap > 0 && think_tokens >= think_cap) force_end = 2;
+                            if (force_end) {
+                                if (force_end == 1)
+                                    fprintf(stderr, GRAY "[loop guard: ending repeated thinking]" RESET "\n");
+                                else if (!s->quiet)
+                                    fprintf(stderr, GRAY "[thinking budget: reached %d tokens; ending thinking]" RESET "\n", think_cap);
+                                td = 0; tgd.n = 0; think_tokens = 0; next = SP.think_end; break;
+                            }
+                            think_tokens++;
                         }
                     }
                     if (gen_stopped()) goto cancelled;
@@ -2811,19 +2906,24 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                 if (!ok) { if (pr) ++pr->policy_reject; next = d->greedy ? d->c[0].id : profile_dist_sample(pf, d, g); break; }
             }
             if (is_stop(g)) { next = g; break; }   /* the answer ends here */
-            if (!t_end && s->loop_guard && SP.think_end >= 0) {
+            if (!t_end && (s->loop_guard || think_cap > 0) && SP.think_end >= 0) {
                 int tag = g == SP.think || g == SP.think_end;
                 think_tag(&tgd,&td,g);
-                if (!tag && td) {
-                    think_feed(&tgd,g);
-                    if (think_loop(tok,prompt,&tgd,&td_copies)) t_end = 1;
+                if (tag) think_tokens = 0;
+                else if (td) {
+                    if (s->loop_guard) {
+                        think_feed(&tgd,g);
+                        if (think_loop(tok,prompt,&tgd,&td_copies)) t_end = 1;
+                    }
+                    if (!t_end && think_cap > 0 && think_tokens >= think_cap) t_end = 2;
+                    if (!t_end) think_tokens++;
                 }
             }
-            if (cost.on && t_end) { next = SP.think_end; break; }
+            if ((cost.on && t_end) || t_end == 2) { next = SP.think_end; break; }
             if (gen_stopped()) goto cancelled;
             if (s->draft_words_adapt && (g == SP.think || g == SP.think_end)) {
                 words_mixed = 1; words_phase = g == SP.think;
-                words_guarded |= words_phase && s->loop_guard;
+                words_guarded |= words_phase && (s->loop_guard || think_cap > 0);
             }
             if (cost.on && (g == SP.think || g == SP.think_end)) cost.mixed = 1;
             emit_token(tok,g,&thinking,cs);
@@ -2877,8 +2977,11 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
             }
         }
         if (t_end) {   /* keep the accepted prefix; close the thinking instead of continuing it */
-            fprintf(stderr, GRAY "[loop guard: the model repeated the same phrase %d times in a row while thinking; ending it]" RESET "\n", td_copies);
-            td = 0; tgd.n = 0;
+            if (t_end == 1)
+                fprintf(stderr, GRAY "[loop guard: the model repeated the same phrase %d times in a row while thinking; ending it]" RESET "\n", td_copies);
+            else if (!s->quiet)
+                fprintf(stderr, GRAY "[thinking budget: reached %d tokens; ending thinking]" RESET "\n", think_cap);
+            td = 0; tgd.n = 0; think_tokens = 0;
             next = SP.think_end;
         }
         if (gen_stopped()) goto cancelled;
@@ -4075,7 +4178,7 @@ typedef struct { const unsigned char *key; int route; } SrvScope;
 typedef struct { unsigned char key[CHAT_CACHE_SCOPE_BYTES]; int route; } SrvScopeKey;
 typedef struct { int *tok; int n; uint64_t last; ModelSnap *snap; uint64_t pfx; int pfx_n; SrvScopeKey scope; } SrvSlot;
 typedef struct {
-    Model *m; Settings base; int family, tools_ok, ink, decide_max_state;
+    Model *m; TextRuntime *text_rt; Settings base; int family, tools_ok, ink, decide_max_state;
     char effort_default[16];
     float *logits; SpecStats st;
     int *live; int nlive, caplive;                       /* the tokens the model has read (its state is exactly these) */
@@ -4085,7 +4188,13 @@ typedef struct {
     SrvSlot *slots;
     Span spans[SRV_SPANS]; int span_next;                /* what the model wrote for earlier answers (see srv_key) */
     long served;
+    char model_id[1100];
+    char ini_path[1100];
 } Srv;
+
+typedef struct { TextRuntime *rt; const Settings *base; } NativeServer;
+static int native_count(void *user, const ChatRequest *rq, int *n);
+static int native_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatResult *res);
 
 /* Snapshot headers, buffers and token lists are exclusive. The model
    accounts physical reference-counted pages once, even with a candidate. */
@@ -4500,6 +4609,10 @@ static int srv_prepare(Srv *S, const Toks *P, LatencyCache *h) {
                 int L = srv_lcp(S->slots[i].tok, S->slots[i].n, P->v, P->n);
                 if (L > bl) { bl = L; best = i; }
             }
+        if (S->nlive > 0 && model_pos(m) == S->nlive && S->nlive < P->n &&
+            srv_lcp(S->live, S->nlive, P->v, P->n) == S->nlive && S->nlive > bl) {
+            return S->nlive;
+        }
         if (best >= 0 && bl > 0) {
             if (S->cur_slot != best || model_pos(m) != S->slots[best].n) {   /* bring this conversation's state back */
                 if (srv_restore(S,best,h)<0) return -1;
@@ -4670,6 +4783,11 @@ static int srv_tools_ok(Srv *S, const ChatRequest *rq, ChatResult *res) {
 
 static int srv_count(void *user, const ChatRequest *rq, int *n) {
     Srv *S = (Srv *)user;
+    if (S->text_rt) {
+        NativeServer ns = { S->text_rt, &S->base };
+        return native_count(&ns, rq, n);
+    }
+    if (!S->m) { *n = -1; return -1; }
     ChatResult tmp; memset(&tmp, 0, sizeof tmp);
     if (!srv_tools_ok(S, rq, &tmp)) { *n = -1; return -1; }
     Tools *tl = rq->tools && cJSON_GetArraySize(rq->tools) ? tools_from_defs(rq->tools) : NULL;
@@ -4680,6 +4798,59 @@ static int srv_count(void *user, const ChatRequest *rq, int *n) {
     *n = r ? -1 : P.n;
     free(P.v); tools_free(tl);
     return r;
+}
+
+typedef struct { int (*alive)(void *); void *client; } SrvPrefillStop;
+static int srv_prefill_stop(void *u) {
+    const SrvPrefillStop *c = (const SrvPrefillStop *)u;
+    return c && c->alive && !c->alive(c->client);
+}
+
+static int srv_prefill_chat(void *user, const ChatRequest *rq, int (*alive)(void *), void *client,
+                            int *out_cached, int *out_prefilled) {
+    if (out_cached) *out_cached = 0;
+    if (out_prefilled) *out_prefilled = 0;
+    Srv *S = (Srv *)user;
+    if (!S || S->text_rt || !S->m || S->base.shared_prefix_pages || !S->prefix_cache) return 0;
+    if (alive && !alive(client)) return 0;
+    ChatResult tmp; memset(&tmp, 0, sizeof tmp);
+    if (!srv_tools_ok(S, rq, &tmp)) return 0;
+    Tools *tl = rq->tools && cJSON_GetArraySize(rq->tools) ? tools_from_defs(rq->tools) : NULL;
+    if (tl && !tools_count(tl)) { tools_free(tl); tl = NULL; }
+    int thinking_on = 0; char emsg[64], err[200] = "";
+    srv_effort(S, rq, &thinking_on, emsg, sizeof emsg);
+    Toks P = {0}; int se = 0, be = 0;
+    if (srv_render(S, rq, tl, thinking_on, emsg, &P, &se, &be, err, sizeof err) != 0) {
+        free(P.v); tools_free(tl); return 0;
+    }
+    int target_n = be > 12 ? be - 4 : 0;
+    int max_ctx = model_ctx(S->m) - 64;
+    if (target_n > max_ctx) target_n = max_ctx;
+    if (target_n >= 16 && target_n < P.n) {
+        Toks P_sub = {0};
+        P_sub.v = P.v;
+        P_sub.n = target_n + 1;
+        P_sub.cap = P.cap;
+        int from = srv_prepare(S, &P_sub, NULL);
+        if (from >= 0 && target_n > from) {
+            SrvPrefillStop sc = { alive, client };
+            int rc = model_prefill_mm(S->m, P.v + from, target_n - from,
+                                      NULL, NULL, NULL, NULL, srv_prefill_stop, &sc);
+            if (rc == 0) {
+                if (srv_set_live(S, P.v, target_n) == 0) {
+                    if (out_cached) *out_cached = from;
+                    if (out_prefilled) *out_prefilled = target_n - from;
+                }
+            } else {
+                srv_discard_live(S);
+            }
+        } else if (from >= 0) {
+            if (out_cached) *out_cached = from;
+        }
+    }
+    free(P.v);
+    tools_free(tl);
+    return 0;
 }
 
 static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, ChatResult *res, ModelProfile *pf) {
@@ -4836,9 +5007,26 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
         turn_sustain.reason="server-observation-only";
         srv_sustained=&turn_sustain;
     }
+    const char *last_user_text = NULL;
+    if (cJSON_IsArray(rq->messages)) {
+        int nmsg = cJSON_GetArraySize(rq->messages);
+        for (int i = nmsg - 1; i >= 0; i--) {
+            const cJSON *msg = cJSON_GetArrayItem(rq->messages, i);
+            const cJSON *mr = cJSON_GetObjectItemCaseSensitive(msg, "role");
+            const cJSON *mc = cJSON_GetObjectItemCaseSensitive(msg, "content");
+            if (cJSON_IsString(mr) && !strcmp(mr->valuestring, "user") && cJSON_IsString(mc)) {
+                last_user_text = mc->valuestring;
+                break;
+            }
+        }
+    }
+    g_turn_user_text = last_user_text;
+    g_turn_effort = rq->effort[0] ? rq->effort : S->effort_default;
     g_hook = &hook;
     int stop = generate(m, &ss, &suffix, &noimg, S->logits, thinking_on, &S->st, tl ? &cs : NULL);
     g_hook = NULL;
+    g_turn_user_text = NULL;
+    g_turn_effort = NULL;
     srv_sustained=NULL;
     if (stop >= 0 && !srv_stop(&x)) st_end(&x);   /* never flush held answer text after a hard failure */
     else utf_boundary(&x.utf, x.mode);
@@ -5086,6 +5274,16 @@ static int srv_chat_observe(void *user, const ChatRequest *rq, const ChatSink *s
 }
 static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatResult *res) {
     Srv *s = (Srv *)user;
+    if (s->text_rt) {
+        NativeServer ns = { s->text_rt, &s->base };
+        return native_chat(&ns, rq, sk, res);
+    }
+    if (!s->m) {
+        memset(res, 0, sizeof *res);
+        res->status = 500;
+        snprintf(res->error, sizeof res->error, "no active model is loaded");
+        return -1;
+    }
     if (!s->base.profile) return srv_chat_observe(user, rq, sk, res, NULL);
     ModelProfile p;
     profile_init(&p, s->m, 0, "http_generation");
@@ -5103,6 +5301,7 @@ static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatR
 
 static char *srv_decide_live(void *user, cJSON *body, int *status, int (*alive)(void *), void *client) {
     Srv *S = (Srv *)user;
+    if (!S->m) { *status = 400; return NULL; }
     *status = 200;
     char *result=decide_json(S->m, &S->base, body, S->decide_max_state, 0, alive, client, status);
     sys_memory_report("decision-http","turn-end");
@@ -5546,6 +5745,40 @@ static int loader_kv(const char *s) {
     return !strcmp(s,"auto") ? -1 : !strcmp(s,"f16") ? 0 :
            !strcmp(s,"q8") ? 1 : !strcmp(s,"q4") ? 2 : -2;
 }
+static const char *resolve_kv_ssd_path(const char *cfg) {
+    if (!cfg || !cfg[0]) return cfg;
+    if (strcmp(cfg, "auto") && strcmp(cfg, "on") && strcmp(cfg, "1")) return cfg;
+    static char buf[1024];
+    char dir[960] = "";
+    const char *base = getenv("VKLLM_CACHE_DIR");
+    if (base && base[0]) {
+        snprintf(dir, sizeof dir, "%s", base);
+    } else {
+#ifdef _WIN32
+        const char *la = getenv("LOCALAPPDATA");
+        if (la && la[0]) snprintf(dir, sizeof dir, "%s\\vkllm\\cache", la);
+        else {
+            const char *tmp = getenv("TEMP");
+            snprintf(dir, sizeof dir, "%s\\vkllm-cache", (tmp && tmp[0]) ? tmp : "C:\\Temp");
+        }
+#else
+        const char *xdg = getenv("XDG_CACHE_HOME");
+        if (xdg && xdg[0]) snprintf(dir, sizeof dir, "%s/vkllm", xdg);
+        else {
+            const char *home = getenv("HOME");
+            if (home && home[0]) snprintf(dir, sizeof dir, "%s/.cache/vkllm", home);
+            else snprintf(dir, sizeof dir, "/tmp/vkllm-cache");
+        }
+#endif
+    }
+    make_dirs(dir);
+#ifdef _WIN32
+    snprintf(buf, sizeof buf, "%s\\kv_spill.bin", dir);
+#else
+    snprintf(buf, sizeof buf, "%s/kv_spill.bin", dir);
+#endif
+    return buf;
+}
 static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
                                    int fast_always,int mtp_out) {
     ModelOptions mo={0};
@@ -5557,7 +5790,7 @@ static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
     mo.gpu_replay=s->gpu_replay; mo.gpu_prefill_only=s->gpu_prefill_only;
     mo.moe_prefill_gpu=s->moe_prefill_gpu; mo.moe_prefill_min=s->moe_prefill_min;
     mo.prompt_refill=s->prompt_refill; mo.kv_initial=s->kv_initial; mo.ink_passes=s->ink_passes;
-    mo.kv_sparse_pages=s->kv_sparse_pages; mo.kv_ssd=s->kv_ssd; mo.repack=s->repack; mo.repack_experts=s->repack_experts;
+    mo.kv_sparse_pages=s->kv_sparse_pages; mo.kv_ssd=resolve_kv_ssd_path(s->kv_ssd); mo.repack=s->repack; mo.repack_experts=s->repack_experts; mo.repack_cache=s->repack_cache;
     /* Server defaults do not describe later requests; target permission is per request. */
     mo.fast_scores=s->fast_scores && !logits_test &&
          (serve || s->temperature<=0 || (s->top_k>=1 && s->top_k<=40));
@@ -5571,6 +5804,1115 @@ static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
     mo.spec_max=sm<1?1:sm>SPEC_MAX?SPEC_MAX:(int)sm;
     if (s->control_vector[0] && s->control_vector_scale!=0) mo.control_vector=s->control_vector;
     return mo;
+}
+
+/* Re-initializes all chat-template and special-token globals for a newly loaded model.
+   Must be called both at startup and whenever --serve switches models live. */
+static int init_chat_model_globals(Model *m, const Settings *s, Vision **vis_ptr,
+                                   int *out_family, int *out_tools_ok,
+                                   int *out_thinking_on, char *out_effort_default, size_t eff_cap,
+                                   char *err_buf, size_t err_cap) {
+    const Tokenizer *tok = model_tokenizer(m);
+    int family = model_cfg(m, C_FAMILY);
+    memset(&SP, 0, sizeof SP);
+    g_ink = 0;
+    g_llama3 = 0; g_lfm3 = 0; g_chat_flags = 0; g_chat_bos = -1; g_hdr_end = -1; g_eom = -1;
+    g_tools_json = 0; g_tools_xml = 0;
+    g_llama_think = 0; g_default_system = NULL; g_low_special = 0; g_think_unset = 0;
+    g_kind = 0; g_bos_id = -1; g_eos_id = -1; g_inst = -1; g_inst_end = -1;
+    g_sys_hold = NULL; g_role = ""; g_gemma_think = 0; g_keep_lead = 0;
+    g_joint = 0; g_accum = 0;
+    g_nadded = 0;
+
+    SP.im_start = tok_special(tok, "<|im_start|>"); SP.im_end = tok_special(tok, "<|im_end|>");
+    SP.eot = tok_special(tok, "<|endoftext|>"); SP.think = tok_special(tok, "<think>"); SP.think_end = tok_special(tok, "</think>");
+    SP.img = tok_special(tok, "<|image_pad|>"); SP.vstart = tok_special(tok, "<|vision_start|>");
+    SP.vend = tok_special(tok, "<|vision_end|>");
+    if (family == FAMILY_INKLING2) {
+        g_ink = 1;
+        SP.im_start = tok_special(tok, "<|message_user|>"); SP.im_end = tok_special(tok, "<|end_message|>");
+        SP.eot = tok_special(tok, "<|content_model_end_sampling|>"); SP.think = SP.think_end = -1;
+        if (SP.im_start < 0 || SP.im_end < 0 || SP.eot < 0) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks the Inkling-2 chat tokens");
+            return -1;
+        }
+    } else if (family == FAMILY_LLAMA) {
+        g_chat_flags = model_cfg(m, C_CHAT); g_chat_bos = model_cfg(m, C_BOS); g_default_system = model_chat_system(m); g_joint = 1;
+        int style = g_chat_flags & CHAT_STYLE_MASK;
+        if (style == 3 && ((g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK) == CHAT_KIND_GEMMA4) {
+            g_kind = CHAT_KIND_GEMMA4;
+            g_bos_id = g_chat_bos >= 0 ? g_chat_bos : tok_special(tok, "<bos>");
+            g_inst = tok_special(tok, "<|turn>"); g_inst_end = tok_special(tok, "<turn|>"); g_eos_id = g_inst_end;
+            if (g_bos_id < 0 || g_inst < 0 || g_inst_end < 0) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks the Gemma 4 chat tokens (<bos>, <|turn>, <turn|>)");
+                return -1;
+            }
+            SP.im_start = -1; SP.im_end = g_inst_end; SP.eot = tok_special(tok, "<eos>");
+            SP.think = tok_special(tok, "<|channel>"); SP.think_end = tok_special(tok, "<channel|>");
+            g_accum = 1; g_low_special = 1;
+        } else if (style == 3) {
+            g_kind = (g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK;
+            g_bos_id = g_chat_bos >= 0 ? g_chat_bos : tok_special(tok, "<s>"); g_eos_id = tok_special(tok, "</s>");
+            g_inst = tok_special(tok, "[INST]"); g_inst_end = tok_special(tok, "[/INST]");
+            if (g_eos_id < 0 || g_bos_id < 0 || (g_kind == CHAT_KIND_MISTRAL3 && (g_inst < 0 || g_inst_end < 0))) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks the chat tokens (<s>, </s>, [INST], [/INST])");
+                return -1;
+            }
+            SP.im_start = -1; SP.im_end = g_eos_id; SP.think = SP.think_end = -1; g_accum = 1;
+        } else if (style == 1) {
+            g_llama3 = 1;
+            SP.im_start = tok_special(tok, "<|start_header_id|>"); g_hdr_end = tok_special(tok, "<|end_header_id|>");
+            SP.im_end = tok_special(tok, "<|eot_id|>"); SP.eot = tok_special(tok, "<|end_of_text|>"); g_eom = tok_special(tok, "<|eom_id|>");
+            SP.think = SP.think_end = -1;
+            if (SP.im_start < 0 || g_hdr_end < 0 || SP.im_end < 0) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks the Llama-3 chat tokens");
+                return -1;
+            }
+        } else if (style == 0 && (SP.im_start < 0 || SP.im_end < 0)) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks chat tokens");
+            return -1;
+        }
+        g_lfm3 = session_features(m).liquid_thinking_template;
+        g_llama_think = style == 0 && (g_chat_flags & CHAT_THINK) && SP.think >= 0 && SP.think_end >= 0;
+        if (style == 2) { SP.im_start = SP.im_end = -1; }
+        if (model_is_gguf(m) && (tok->gg_qwen3 || session_features(m).liquid_chat)) {
+            SP.eot = tok_special(tok, "<|endoftext|>");
+            SP.im_end = tok_special(tok, "<|im_end|>");
+            if (!g_lfm3) SP.think = SP.think_end = -1;
+            g_eom = -1;
+        } else if (model_is_gguf(m)) {
+            SP.eot = tok_gguf_llama3_special(tok, "<|end_of_text|>");
+            SP.im_end = tok_gguf_llama3_special(tok, "<|eot_id|>");
+            g_eom = tok_gguf_llama3_special(tok, "<|eom_id|>");
+            SP.think = SP.think_end = -1;
+        }
+    } else if (SP.im_start < 0 || SP.im_end < 0 || SP.think < 0 || SP.think_end < 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks chat tokens");
+        return -1;
+    }
+    if (vis_ptr && *vis_ptr && (SP.img < 0 || SP.vstart < 0 || SP.vend < 0)) {
+        vision_free(*vis_ptr);
+        *vis_ptr = NULL;
+    }
+    SP.tc = tok_special(tok, "<tool_call>"); SP.tc_end = tok_special(tok, "</tool_call>");
+    SP.tr = tok_special(tok, "<tool_response>"); SP.tr_end = tok_special(tok, "</tool_response>");
+    g_tools_json = family == FAMILY_LLAMA && g_llama3 && (g_chat_flags & CHAT_TOOLS_JSON) && (g_chat_flags & CHAT_PREAMBLE);
+    g_tools_xml = family == FAMILY_LLAMA && (g_chat_flags & CHAT_TOOLS_XML) && SP.tr >= 0 && SP.tr_end >= 0;
+    SP.added0 = model_is_gguf(m) ? g_chat_bos : SP.im_start >= 0 ? SP.im_start : tok->n_vocab;
+    if (session_features(m).liquid_thinking_template) SP.added0 = tok_special(tok, "<|pad|>");
+    if (SP.eot >= 0 && SP.eot < SP.added0) SP.added0 = SP.eot;
+    if (SP.im_end >= 0 && SP.im_end < SP.added0) SP.added0 = SP.im_end;
+    if (g_ink) SP.added0 = tok->n_vocab - 60;
+    if (g_kind) SP.added0 = tok->n_vocab;
+    if (family == FAMILY_LLAMA && !g_llama3 && !g_kind && SP.added0 < 256) { SP.added0 = tok->n_vocab; g_low_special = 1; }
+    if (g_kind == CHAT_KIND_GEMMA4) SP.added0 = tok->n_vocab;
+    if (family == FAMILY_MINICPM5 || (family == FAMILY_LLAMA && !g_llama3)) added_init(tok, 0, 12);
+    added_init(tok, SP.added0, tok->n_vocab);
+    if (g_tools_xml) {
+        for (int id = 0; id < tok->n_vocab && id < 2048 && g_nadded < 1024; id++) {
+            int len; const uint8_t *b = tok_bytes(tok, id, &len);
+            if (tok->is_special[id] && len > 1 && b[0] == '<') {
+                g_added[g_nadded].s = (const char *)b; g_added[g_nadded].len = len; g_added[g_nadded].id = id; g_nadded++;
+            }
+        }
+    }
+
+    const char *e = s->effort[0] ? s->effort : "auto";
+    int llama_auto = 0;
+    if (!strcmp(e, "auto") && family == FAMILY_LLAMA && !g_lfm3) {
+        llama_auto = g_llama_think; e = "off";
+        if (!s->quiet && g_llama_think) fprintf(stderr, "thinking: the model's own choice (effort = on writes <think>, effort = off skips it)\n");
+    }
+    if (!strcmp(e, "auto")) {
+        int def = model_cfg(m, C_THINK_DEFAULT);
+        if (!def)
+            def = model_cfg(m, C_FAMILY) == FAMILY_QWEN35 && !model_cfg(m, C_EXPERTS) && model_cfg(m, C_HIDDEN) <= 2048 ? 2 : 1;
+        e = model_cfg(m, C_FAMILY) == FAMILY_QWEN4 ? "high" : def == 2 ? "off" : "on";
+        if (!s->quiet && !g_ink) fprintf(stderr, "thinking: %s (the model's default; set effort = on/off to change)\n", e);
+    }
+    int thinking_on = strcmp(e, "off") != 0 && !g_ink;
+    if (family == FAMILY_LLAMA && !g_llama_think) thinking_on = 0;
+    g_think_unset = llama_auto;
+    if (g_kind == CHAT_KIND_GEMMA4) {
+        g_gemma_think = strcmp(e, "off") && strcmp(e, "auto") && strcmp(e, "none");
+        thinking_on = 0; g_think_unset = 1;
+    }
+    if (out_family) *out_family = family;
+    if (out_tools_ok)
+        *out_tools_ok = (family == FAMILY_QWEN35 && SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0) ||
+                        (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0) || g_tools_xml || g_tools_json;
+    if (out_thinking_on) *out_thinking_on = thinking_on;
+    if (out_effort_default && eff_cap)
+        snprintf(out_effort_default, eff_cap, "%s", llama_auto ? "auto" : e);
+    return 0;
+}
+
+static void srv_stem(const char *path, char *out, size_t cap) {
+    if (!out || !cap) return;
+    const char *b = path ? path : "";
+    for (const char *q = b; *q; ++q)
+        if (*q == '/' || *q == '\\') b = q + 1;
+    snprintf(out, cap, "%.*s", (int)(cap - 1), b);
+    char *dot = strrchr(out, '.');
+    if (dot && dot != out) *dot = 0;
+}
+
+static int srv_path_equal(const char *a, const char *b) {
+    if (!a || !b || !*a || !*b) return 0;
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a, cb = (unsigned char)*b;
+        if (ca == '\\') ca = '/';
+        if (cb == '\\') cb = '/';
+#ifdef _WIN32
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+#endif
+        if (ca != cb) return 0;
+        ++a; ++b;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static int srv_pkg_is_servable(const char *path) {
+    PackageIdentity id = package_identify(path);
+    return id.status == PKG_RECOGNIZED &&
+           (id.kind == PKG_CLASSIC || id.kind == PKG_TEXT ||
+            id.kind == PKG_GGUF || id.kind == PKG_DENSE_PILOT);
+}
+
+/* Updates selected keys in an INI file while preserving all user comments,
+   blank lines, line endings, and untouched settings. */
+static int srv_save_ini_keys(const char *path, const Settings *s, const int *keys, int nkeys) {
+    if (!path || !*path || !s || !keys || nkeys <= 0) return -1;
+    enum { INI_CAP = 16 * 1024 * 1024 };
+    IniBuf old = {0}, out = {0};
+    int rc = -1;
+    int updated[64] = {0};
+    if (nkeys > 64) nkeys = 64;
+
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f && errno != ENOENT) goto done;
+    if (f) {
+        char buf[8192]; size_t n; int ok = 1;
+        while ((n = fread(buf, 1, sizeof buf, f)) != 0)
+            if (memchr(buf, 0, n) || n > INI_CAP - old.n || ini_put(&old, buf, n)) { ok = 0; break; }
+        if (ferror(f)) ok = 0;
+        if (fclose(f)) ok = 0;
+        if (!ok) goto done;
+    }
+
+    const char *eol = old.p && strstr(old.p, "\r\n") ? "\r\n" : "\n";
+    const char *p = old.p ? old.p : "";
+    if (!strncmp(p, "\xEF\xBB\xBF", 3)) {
+        if (ini_put(&out, p, 3)) goto done;
+        p += 3;
+    }
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t raw = nl ? (size_t)(nl + 1 - p) : strlen(p), len = raw;
+        while (len && (p[len - 1] == '\n' || p[len - 1] == '\r')) --len;
+        char ln[8192];
+        if (len >= sizeof ln) {
+            if (ini_put(&out, p, raw)) goto done;
+            p += raw;
+            continue;
+        }
+        memcpy(ln, p, len);
+        ln[len] = 0;
+        int k = -1; char *v = NULL;
+        int kind = ini_parse(ln, &k, &v);
+        int match = -1;
+        if (kind > 0) {
+            for (int i = 0; i < nkeys; ++i)
+                if (keys[i] == k) { match = i; break; }
+        }
+        if (match >= 0) {
+            char want[4096], line[4400];
+            if (format_opt(s, k, want, sizeof want) || ini_assignment(line, sizeof line, k, want)) goto done;
+            if (!updated[match]) {
+                if (ini_string(&out, line) || ini_string(&out, eol)) goto done;
+                updated[match] = 1;
+            }
+        } else {
+            if (ini_put(&out, p, raw)) goto done;
+        }
+        p += raw;
+    }
+    for (int i = 0; i < nkeys; ++i) {
+        if (updated[i] || keys[i] < 0) continue;
+        char want[4096], line[4400];
+        if (format_opt(s, keys[i], want, sizeof want) || ini_assignment(line, sizeof line, keys[i], want)) goto done;
+        if (out.n && out.p[out.n - 1] != '\n' && !(out.n == 3 && !memcmp(out.p, "\xEF\xBB\xBF", 3)) &&
+            ini_string(&out, eol)) goto done;
+        if (ini_string(&out, line) || ini_string(&out, eol)) goto done;
+    }
+    rc = atomic_write_utf8(path, out.p, out.n);
+done:
+    free(old.p);
+    free(out.p);
+    return rc;
+}
+
+static void srv_resolve_root(const Srv *S, char *buf, size_t cap) {
+    if (S->base.models_dir[0]) {
+        snprintf(buf, cap, "%s", S->base.models_dir);
+        return;
+    }
+    if (library_default(buf, cap) == 0 && buf[0]) return;
+    snprintf(buf, cap, ".");
+}
+
+static char *srv_json_err(int *status, int code, const char *msg) {
+    *status = code;
+    server_json_enter();
+    cJSON *o = cJSON_CreateObject();
+    if (o) cJSON_AddStringToObject(o, "error", msg ? msg : "internal error");
+    char *s = o ? cJSON_PrintUnformatted(o) : NULL;
+    cJSON_Delete(o);
+    server_json_leave();
+    return s;
+}
+
+static char *srv_list_library(void *user, int *status) {
+    Srv *S = (Srv *)user;
+    char root[1024];
+    srv_resolve_root(S, root, sizeof root);
+
+    SetupModelEntry *items = NULL;
+    int count = 0;
+    (void)setup_list_models(root, &items, &count);
+
+    server_json_enter();
+    cJSON *res = cJSON_CreateObject();
+    if (!res) { server_json_leave(); free(items); *status = 500; return NULL; }
+    cJSON_AddStringToObject(res, "active_model", S->model_id);
+    cJSON_AddStringToObject(res, "active_path", S->base.model);
+    cJSON_AddStringToObject(res, "models_dir", root);
+    cJSON *arr = cJSON_AddArrayToObject(res, "models");
+
+    if (arr && items) {
+        for (int i = 0; i < count; ++i) {
+            if (!srv_pkg_is_servable(items[i].path)) continue;
+            char stem[256];
+            srv_stem(items[i].path, stem, sizeof stem);
+            int active = srv_path_equal(items[i].path, S->base.model) ||
+                         (S->model_id[0] && !strcmp(stem, S->model_id));
+            double gb = floor(((double)items[i].size_bytes / 1e9) * 100.0 + 0.5) / 100.0;
+            cJSON *ent = cJSON_CreateObject();
+            if (!ent) continue;
+            cJSON_AddStringToObject(ent, "id", stem);
+            cJSON_AddStringToObject(ent, "name", stem);
+            cJSON_AddStringToObject(ent, "path", items[i].display[0] ? items[i].display : items[i].path);
+            cJSON_AddNumberToObject(ent, "size_gb", gb);
+            cJSON_AddBoolToObject(ent, "active", active);
+            cJSON_AddItemToArray(arr, ent);
+        }
+    }
+    char *out = cJSON_PrintUnformatted(res);
+    cJSON_Delete(res);
+    server_json_leave();
+    free(items);
+    *status = out ? 200 : 500;
+    return out;
+}
+
+static TextRuntime *srv_open_text_model(const char *path, const Settings *s, int family, char *err, size_t err_cap) {
+    int cores = cpu_count();
+    if (cores < 1) cores = 1;
+    if (cores > 256) cores = 256;
+    int thr = s->threads > 0 ? (s->threads > 256 ? 256 : s->threads) : cores;
+    int ctx = s->context > 0 ? s->context : (family == TP_LIGHTNING ? 16384 : 8192);
+    if (family == TP_DIFFUSION_GEMMA && ctx > 8192) ctx = 8192;
+    if (family == TP_DIFFUSION_GEMMA && ctx <= 512) ctx = 2048;
+    TextRuntimeOptions opts = {
+        .threads = thr,
+        .context = ctx,
+        .quiet = s->quiet,
+        .expected_family = family
+    };
+    static AutoGpuCollection gpu_col;
+    if (family == TP_LIGHTNING && s->gpu_layers != 0 && s->gpu_head != 0) {
+        memset(&gpu_col, 0, sizeof gpu_col);
+        AutoGpuPins gate = {{1, 1}, {s->gpu_device, s->gpu_device >= 0}, {0, 1}, {0, 1}};
+        int rc = auto_gpu_collect(&gate, 0, now_sec() + 10, NULL, &gpu_col);
+        int idx = gpu_col.result.selected;
+        if (!rc && !gpu_col.decision.conflict && (gpu_col.decision.allowed & AUTO_GPU_DECODE) &&
+            gpu_col.evidence.transport == AUTO_GPU_REPLY && gpu_col.payload == AUTO_PAYLOAD_VALID &&
+            gpu_col.result.kind == GPU_RESULT_Q4_OK && idx >= 0 && idx < gpu_col.result.devices.count) {
+            opts.head_device = &gpu_col.result.devices.dev[idx];
+        }
+    }
+    return text_runtime_open(path, &opts, err, err_cap);
+}
+
+static Model *srv_load_one_model(const char *path, const ModelOptions *mo) {
+    PackageIdentity id = package_identify(path);
+    if (id.status == PKG_RECOGNIZED && id.kind == PKG_GGUF) {
+        ModelMeta *meta = NULL;
+        char why[256] = "";
+        if (model_meta_open_local(path, &meta, why, sizeof why) != MODEL_META_OK || !model_meta_gguf_info(meta)) {
+            model_meta_free(meta);
+            return NULL;
+        }
+        return model_load_gguf(meta, mo);
+    }
+    return model_load(path, mo);
+}
+
+static int srv_activate_path(Srv *S, const char *target_path, char *err, size_t err_cap) {
+    PackageIdentity id = package_identify(target_path);
+    if (id.status == PKG_RECOGNIZED && id.kind == PKG_TEXT) {
+        char terr[256] = "";
+        TextRuntime *nrt = srv_open_text_model(target_path, &S->base, id.text_family, terr, sizeof terr);
+        if (!nrt) {
+            if (err && err_cap) snprintf(err, err_cap, "Failed to load '%s': %s", target_path, terr[0] ? terr : "unsupported text package");
+            return -1;
+        }
+        S->text_rt = nrt;
+        S->m = NULL;
+        S->family = 0;
+        S->ink = 0;
+        S->tools_ok = 0;
+        snprintf(S->effort_default, sizeof S->effort_default, "%s", "off");
+        srv_stem(target_path, S->model_id, sizeof S->model_id);
+        if (!S->base.quiet)
+            fprintf(stderr, "loaded %s (%s)\n", S->model_id,
+                    id.text_family == TP_LIGHTNING ? "Nemotron Lightning" : "DiffusionGemma");
+        return 0;
+    }
+
+    ModelOptions mo = loader_options(&S->base, 1, 0, 0, 0);
+    Model *nm = srv_load_one_model(target_path, &mo);
+    int family = 0, tools_ok = 0, thinking_on = 0;
+    char gerr[256] = "";
+    if (!nm) {
+        if (err && err_cap) snprintf(err, err_cap, "Failed to load model '%s'.", target_path);
+        return -1;
+    }
+    if (!model_jev_available(nm)) {
+        if (init_chat_model_globals(nm, &S->base, NULL, &family, &tools_ok, &thinking_on,
+                                    S->effort_default, sizeof S->effort_default, gerr, sizeof gerr) != 0) {
+            if (err && err_cap) snprintf(err, err_cap, "Model cannot be served: %s", gerr[0] ? gerr : "unsupported chat template");
+            model_free(nm);
+            return -1;
+        }
+        if (family == FAMILY_LLAMA && (g_chat_flags & CHAT_STYLE_MASK) == 2) {
+            if (err && err_cap) snprintf(err, err_cap, "Base model has no chat template and cannot be served.");
+            model_free(nm);
+            return -1;
+        }
+    } else {
+        family = model_cfg(nm, C_FAMILY);
+    }
+    float *nlogits = (float *)malloc(sizeof(float) * (size_t)model_vocab(nm));
+    if (!nlogits) {
+        if (err && err_cap) snprintf(err, err_cap, "Out of memory allocating logits buffer.");
+        model_free(nm);
+        return -1;
+    }
+    S->m = nm;
+    S->text_rt = NULL;
+    S->logits = nlogits;
+    S->family = family;
+    S->ink = g_ink;
+    S->tools_ok = tools_ok;
+    srv_stem(target_path, S->model_id, sizeof S->model_id);
+    if (!S->base.quiet) model_print_info(S->m);
+    return 0;
+}
+
+static int srv_reload_model(Srv *S, const char *new_path, char *err, size_t err_cap) {
+    char prev_path[1024];
+    snprintf(prev_path, sizeof prev_path, "%s", S->base.model);
+    int different = !srv_path_equal(new_path, prev_path);
+
+    /* Tear down current model state cleanly before loading the next model. */
+    srv_drop_root(S);
+    if (S->slots) for (int k = 0; k < S->max_slots; ++k) srv_drop_slot(&S->slots[k]);
+    free(S->live); S->live = NULL; S->nlive = 0; S->caplive = 0;
+    for (int k = 0; k < SRV_SPANS; ++k) {
+        free(S->spans[k].key); S->spans[k].key = NULL;
+        free(S->spans[k].tok); S->spans[k].tok = NULL;
+        S->spans[k].n = 0; S->spans[k].prefix = 0; S->spans[k].route = 0; S->spans[k].bytes = 0;
+    }
+    S->span_next = 0;
+    S->cur_slot = -1;
+    free(S->logits); S->logits = NULL;
+    if (g_dlm) { model_free(g_dlm); g_dlm = NULL; g_dhn = 0; free(g_dlogits); g_dlogits = NULL; }
+    if (S->m) { model_free(S->m); S->m = NULL; }
+    if (S->text_rt) { text_runtime_close(S->text_rt); S->text_rt = NULL; }
+
+    if (different) {
+        S->base.draft_model[0] = 0;
+        S->base.solospec[0] = 0;
+    }
+    snprintf(S->base.model, sizeof S->base.model, "%s", new_path);
+
+    if (srv_activate_path(S, new_path, err, err_cap) == 0)
+        return 0;
+
+    if (different && prev_path[0] && file_exists(prev_path)) {
+        snprintf(S->base.model, sizeof S->base.model, "%s", prev_path);
+        (void)srv_activate_path(S, prev_path, NULL, 0);
+    }
+    return -1;
+}
+
+static char *srv_switch_model(void *user, cJSON *body, int *status,
+                              char *out_model_id, size_t out_cap, int *out_jev) {
+    Srv *S = (Srv *)user;
+    if (!body || !cJSON_IsObject(body))
+        return srv_json_err(status, 400, "Expected JSON object with a 'model' field.");
+    cJSON *jm = cJSON_GetObjectItemCaseSensitive(body, "model");
+    if (!jm || !cJSON_IsString(jm) || !jm->valuestring || !jm->valuestring[0])
+        return srv_json_err(status, 400, "Please provide a non-empty 'model' name or path.");
+    cJSON *jsave = cJSON_GetObjectItemCaseSensitive(body, "save");
+    int want_save = jsave && cJSON_IsTrue(jsave);
+
+    char root[1024];
+    srv_resolve_root(S, root, sizeof root);
+    char resolved[1024] = "";
+    const char *req = jm->valuestring;
+
+    if (file_exists(req)) {
+        snprintf(resolved, sizeof resolved, "%s", req);
+    } else {
+        const char *cand = req;
+        char lbuf[1024] = "";
+        if (library_file(root, &cand, lbuf, sizeof lbuf) == 0 && file_exists(cand)) {
+            snprintf(resolved, sizeof resolved, "%s", cand);
+        } else {
+            /* Also allow matching by model id (stem) or display path from library scan. */
+            SetupModelEntry *items = NULL;
+            int count = 0;
+            if (setup_list_models(root, &items, &count) == 0 && items) {
+                for (int i = 0; i < count; ++i) {
+                    char stem[256];
+                    srv_stem(items[i].path, stem, sizeof stem);
+                    if (srv_path_equal(items[i].display, req) || !strcmp(stem, req)) {
+                        snprintf(resolved, sizeof resolved, "%s", items[i].path);
+                        break;
+                    }
+                }
+                free(items);
+            }
+        }
+    }
+
+    if (!resolved[0] || !file_exists(resolved))
+        return srv_json_err(status, 404, "Model file not found in the configured model library.");
+    if (!srv_pkg_is_servable(resolved))
+        return srv_json_err(status, 400, "Selected file is not a supported text or decision model.");
+
+    char err[256] = "";
+    if (srv_reload_model(S, resolved, err, sizeof err) != 0)
+        return srv_json_err(status, 500, err[0] ? err : "Failed to switch model.");
+
+    int is_jev = S->m ? model_jev_available(S->m) : 0;
+    if (out_model_id && out_cap) snprintf(out_model_id, out_cap, "%s", S->model_id);
+    if (out_jev) *out_jev = is_jev;
+
+    int saved = 0;
+    if (want_save && S->ini_path[0]) {
+        int mk = find_opt("model");
+        if (mk >= 0 && srv_save_ini_keys(S->ini_path, &S->base, &mk, 1) == 0) saved = 1;
+    }
+
+    server_json_enter();
+    cJSON *res = cJSON_CreateObject();
+    if (res) {
+        cJSON_AddBoolToObject(res, "ok", 1);
+        cJSON_AddStringToObject(res, "model", S->model_id);
+        cJSON_AddStringToObject(res, "path", S->base.model);
+        cJSON_AddBoolToObject(res, "jev", is_jev);
+        cJSON_AddBoolToObject(res, "saved", saved);
+    }
+    char *out = res ? cJSON_PrintUnformatted(res) : NULL;
+    cJSON_Delete(res);
+    server_json_leave();
+    *status = out ? 200 : 500;
+    return out;
+}
+
+static void srv_add_changed(int *keys, int *nkeys, int cap, const char *name) {
+    int k = find_opt(name);
+    if (k < 0) return;
+    for (int i = 0; i < *nkeys; ++i) if (keys[i] == k) return;
+    if (*nkeys < cap) keys[(*nkeys)++] = k;
+}
+
+static char *srv_build_config_json(const Srv *S, int is_post, int saved, int reloaded) {
+    const char *style = S->base.temperature <= 0.15 ? "coding" :
+                        S->base.temperature >= 0.95 ? "creative" : "balanced";
+    const char *thinking = (!strcmp(S->base.effort, "off") || !strcmp(S->base.effort, "none")) ? "instant" :
+                           (S->base.thinking_budget == 0 &&
+                            (!strcmp(S->base.effort, "high") || !strcmp(S->base.effort, "xhigh") || !strcmp(S->base.effort, "on"))) ? "deep" : "smart";
+    const char *length = S->base.max_tokens <= 1536 ? "short" :
+                         S->base.max_tokens >= 6144 ? "long" : "normal";
+    const char *pc_mode = (S->base.gpu_expert_cache > 0 && S->base.gpu_expert_cache <= 2048) ? "multitask" : "max_speed";
+
+    server_json_enter();
+    cJSON *res = cJSON_CreateObject();
+    if (res) {
+        if (is_post) {
+            cJSON_AddBoolToObject(res, "ok", 1);
+            cJSON_AddBoolToObject(res, "saved", saved);
+            cJSON_AddBoolToObject(res, "reloaded", reloaded);
+        }
+        cJSON_AddStringToObject(res, "style", style);
+        cJSON_AddStringToObject(res, "thinking", thinking);
+        cJSON_AddStringToObject(res, "length", length);
+        cJSON_AddStringToObject(res, "pc_mode", pc_mode);
+        cJSON_AddStringToObject(res, "system", S->base.system);
+        cJSON_AddStringToObject(res, "ini_path", S->ini_path);
+        cJSON *adv = cJSON_AddObjectToObject(res, "advanced");
+        if (adv) {
+            cJSON_AddNumberToObject(adv, "temperature", S->base.temperature);
+            cJSON_AddNumberToObject(adv, "top_p", S->base.top_p);
+            cJSON_AddNumberToObject(adv, "top_k", S->base.top_k);
+            cJSON_AddNumberToObject(adv, "presence_penalty", S->base.presence_penalty);
+            cJSON_AddNumberToObject(adv, "max_tokens", S->base.max_tokens);
+            cJSON_AddStringToObject(adv, "effort", S->base.effort);
+            cJSON_AddNumberToObject(adv, "thinking_budget", S->base.thinking_budget);
+            cJSON_AddNumberToObject(adv, "gpu_expert_cache", S->base.gpu_expert_cache);
+            cJSON_AddNumberToObject(adv, "threads", S->base.threads);
+        }
+    }
+    char *out = res ? cJSON_PrintUnformatted(res) : NULL;
+    cJSON_Delete(res);
+    server_json_leave();
+    return out;
+}
+
+static char *srv_manage_config(void *user, cJSON *body, int is_post, int *status) {
+    Srv *S = (Srv *)user;
+    if (!is_post) {
+        char *out = srv_build_config_json(S, 0, 0, 0);
+        *status = out ? 200 : 500;
+        return out;
+    }
+    if (!body || !cJSON_IsObject(body))
+        return srv_json_err(status, 400, "Expected JSON object with configuration settings.");
+
+    int changed[32], nchanged = 0;
+    int hw_changed = 0;
+    int old_gpu_cache = S->base.gpu_expert_cache;
+    int old_threads = S->base.threads;
+
+    cJSON *jstyle = cJSON_GetObjectItemCaseSensitive(body, "style");
+    if (jstyle && cJSON_IsString(jstyle) && jstyle->valuestring) {
+        if (!strcmp(jstyle->valuestring, "coding")) {
+            S->base.temperature = 0.1; S->base.top_p = 0.9; S->base.top_k = 20;
+        } else if (!strcmp(jstyle->valuestring, "creative")) {
+            S->base.temperature = 1.0; S->base.top_p = 0.98; S->base.top_k = 64;
+        } else {
+            S->base.temperature = 0.6; S->base.top_p = 0.95; S->base.top_k = 40;
+        }
+        srv_add_changed(changed, &nchanged, 32, "temperature");
+        srv_add_changed(changed, &nchanged, 32, "top_p");
+        srv_add_changed(changed, &nchanged, 32, "top_k");
+    }
+
+    cJSON *jthink = cJSON_GetObjectItemCaseSensitive(body, "thinking");
+    if (jthink && cJSON_IsString(jthink) && jthink->valuestring) {
+        if (!strcmp(jthink->valuestring, "instant")) {
+            snprintf(S->base.effort, sizeof S->base.effort, "%s", "off");
+            snprintf(S->effort_default, sizeof S->effort_default, "%s", "off");
+            srv_add_changed(changed, &nchanged, 32, "effort");
+        } else if (!strcmp(jthink->valuestring, "deep")) {
+            snprintf(S->base.effort, sizeof S->base.effort, "%s", "high");
+            snprintf(S->effort_default, sizeof S->effort_default, "%s", "high");
+            S->base.thinking_budget = 0;
+            srv_add_changed(changed, &nchanged, 32, "effort");
+            srv_add_changed(changed, &nchanged, 32, "thinking_budget");
+        } else {
+            snprintf(S->base.effort, sizeof S->base.effort, "%s", "auto");
+            snprintf(S->effort_default, sizeof S->effort_default, "%s", "auto");
+            S->base.thinking_budget = -1;
+            srv_add_changed(changed, &nchanged, 32, "effort");
+            srv_add_changed(changed, &nchanged, 32, "thinking_budget");
+        }
+    }
+
+    cJSON *jlen = cJSON_GetObjectItemCaseSensitive(body, "length");
+    if (jlen && cJSON_IsString(jlen) && jlen->valuestring) {
+        if (!strcmp(jlen->valuestring, "short")) S->base.max_tokens = 1024;
+        else if (!strcmp(jlen->valuestring, "long")) S->base.max_tokens = 8192;
+        else S->base.max_tokens = 4096;
+        srv_add_changed(changed, &nchanged, 32, "max_tokens");
+    }
+
+    cJSON *jpc = cJSON_GetObjectItemCaseSensitive(body, "pc_mode");
+    if (jpc && cJSON_IsString(jpc) && jpc->valuestring) {
+        S->base.gpu_expert_cache = !strcmp(jpc->valuestring, "multitask") ? 1536 : -1;
+        srv_add_changed(changed, &nchanged, 32, "gpu_expert_cache");
+    }
+
+    cJSON *jsys = cJSON_GetObjectItemCaseSensitive(body, "system");
+    if (jsys && cJSON_IsString(jsys) && jsys->valuestring) {
+        snprintf(S->base.system, sizeof S->base.system, "%s", jsys->valuestring);
+        srv_add_changed(changed, &nchanged, 32, "system");
+    }
+
+    cJSON *adv = cJSON_GetObjectItemCaseSensitive(body, "advanced");
+    if (adv && cJSON_IsObject(adv)) {
+        cJSON *v;
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "temperature")) && cJSON_IsNumber(v) && isfinite(v->valuedouble)) {
+            double d = v->valuedouble;
+            S->base.temperature = d < 0.0 ? 0.0 : d > 2.0 ? 2.0 : d;
+            srv_add_changed(changed, &nchanged, 32, "temperature");
+        }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "top_p")) && cJSON_IsNumber(v) && isfinite(v->valuedouble)) {
+            double d = v->valuedouble;
+            S->base.top_p = d < 0.05 ? 0.05 : d > 1.0 ? 1.0 : d;
+            srv_add_changed(changed, &nchanged, 32, "top_p");
+        }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "top_k")) && cJSON_IsNumber(v)) {
+            int n = (int)v->valuedouble;
+            S->base.top_k = n < 0 ? 0 : n > 1000 ? 1000 : n;
+            srv_add_changed(changed, &nchanged, 32, "top_k");
+        }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "presence_penalty")) && cJSON_IsNumber(v) && isfinite(v->valuedouble)) {
+            double d = v->valuedouble;
+            S->base.presence_penalty = d < -2.0 ? -2.0 : d > 2.0 ? 2.0 : d;
+            srv_add_changed(changed, &nchanged, 32, "presence_penalty");
+        }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "max_tokens")) && cJSON_IsNumber(v)) {
+            int n = (int)v->valuedouble;
+            S->base.max_tokens = n < 64 ? 64 : n > 65536 ? 65536 : n;
+            srv_add_changed(changed, &nchanged, 32, "max_tokens");
+        }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "effort")) && cJSON_IsString(v) && v->valuestring) {
+            const char *ev = v->valuestring;
+            if (!strcmp(ev, "auto") || !strcmp(ev, "off") || !strcmp(ev, "none") ||
+                !strcmp(ev, "on") || !strcmp(ev, "low") || !strcmp(ev, "medium") ||
+                !strcmp(ev, "high") || !strcmp(ev, "xhigh")) {
+                snprintf(S->base.effort, sizeof S->base.effort, "%s", ev);
+                snprintf(S->effort_default, sizeof S->effort_default, "%s", ev);
+                srv_add_changed(changed, &nchanged, 32, "effort");
+            }
+        }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "thinking_budget")) && cJSON_IsNumber(v)) {
+            int n = (int)v->valuedouble;
+            S->base.thinking_budget = n < -1 ? -1 : n > 65536 ? 65536 : n;
+            srv_add_changed(changed, &nchanged, 32, "thinking_budget");
+        }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "gpu_expert_cache")) && cJSON_IsNumber(v)) {
+            int n = (int)v->valuedouble;
+            S->base.gpu_expert_cache = n < -1 ? -1 : n > 65536 ? 65536 : n;
+            srv_add_changed(changed, &nchanged, 32, "gpu_expert_cache");
+        }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "threads")) && cJSON_IsNumber(v)) {
+            int n = (int)v->valuedouble;
+            S->base.threads = n < 0 ? 0 : n > 256 ? 256 : n;
+            srv_add_changed(changed, &nchanged, 32, "threads");
+        }
+    }
+
+    if (S->base.gpu_expert_cache != old_gpu_cache || S->base.threads != old_threads)
+        hw_changed = 1;
+
+    cJSON *japply = cJSON_GetObjectItemCaseSensitive(body, "apply_hardware");
+    int reloaded = 0;
+    if (hw_changed && japply && cJSON_IsTrue(japply) && S->base.model[0]) {
+        char err[256] = "";
+        if (srv_reload_model(S, S->base.model, err, sizeof err) != 0)
+            return srv_json_err(status, 500, err[0] ? err : "Failed to reload model with new hardware settings.");
+        reloaded = 1;
+    }
+
+    cJSON *jsave = cJSON_GetObjectItemCaseSensitive(body, "save");
+    int saved = 0;
+    if (jsave && cJSON_IsTrue(jsave) && nchanged > 0 && S->ini_path[0]) {
+        if (srv_save_ini_keys(S->ini_path, &S->base, changed, nchanged) == 0) saved = 1;
+    }
+
+    char *out = srv_build_config_json(S, 1, saved, reloaded);
+    *status = out ? 200 : 500;
+    return out;
+}
+
+static int srv_sessions_dir(char *out, size_t cap) {
+    if (!out || cap < 32) return -1;
+    const char *env = getenv("VKLLM_SESSIONS_DIR");
+    if (env && env[0]) {
+        snprintf(out, cap, "%s", env);
+    } else {
+#ifdef _WIN32
+        const char *la = getenv("LOCALAPPDATA");
+        if (la && la[0]) snprintf(out, cap, "%s\\vkllm\\sessions", la);
+        else {
+            const char *tmp = getenv("TEMP");
+            snprintf(out, cap, "%s\\vkllm-sessions", (tmp && tmp[0]) ? tmp : "C:\\Temp");
+        }
+#else
+        const char *xdg = getenv("XDG_CACHE_HOME");
+        if (xdg && xdg[0]) snprintf(out, cap, "%s/vkllm/sessions", xdg);
+        else {
+            const char *home = getenv("HOME");
+            if (home && home[0]) snprintf(out, cap, "%s/.cache/vkllm/sessions", home);
+            else snprintf(out, cap, "/tmp/vkllm-sessions");
+        }
+#endif
+    }
+    return make_dirs(out);
+}
+
+static int srv_session_id_valid(const char *id) {
+    if (!id || !id[0]) return 0;
+    size_t n = 0;
+    for (; id[n]; n++) {
+        unsigned char c = (unsigned char)id[n];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-')) return 0;
+    }
+    return n >= 1 && n <= 64;
+}
+
+static void srv_session_make_id(const char *title, char *out, size_t cap) {
+    time_t now = time(NULL);
+    struct tm *tmv = localtime(&now);
+    char ts[32] = "session";
+    if (tmv) strftime(ts, sizeof ts, "%Y%m%d-%H%M%S", tmv);
+    char slug[28] = "";
+    size_t si = 0;
+    if (title) {
+        for (size_t i = 0; title[i] && si + 1 < sizeof slug; i++) {
+            unsigned char c = (unsigned char)title[i];
+            if (isalnum(c)) slug[si++] = (char)tolower(c);
+            else if ((c == ' ' || c == '-' || c == '_') && si > 0 && slug[si - 1] != '-') slug[si++] = '-';
+        }
+        while (si > 0 && slug[si - 1] == '-') si--;
+        slug[si] = '\0';
+    }
+    if (slug[0]) snprintf(out, cap, "%s-%s", ts, slug);
+    else snprintf(out, cap, "%s", ts);
+}
+
+static uint64_t srv_session_model_key(const char *model_id) {
+    uint64_t h = 1469598103934665603ULL;
+    if (model_id) {
+        for (const unsigned char *p = (const unsigned char *)model_id; *p; p++)
+            h = (h ^ (uint64_t)(*p)) * 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+static void srv_session_paths(const char *dir, const char *id,
+                              char *state_path, size_t scap,
+                              char *json_path, size_t jcap) {
+#ifdef _WIN32
+    const char *sep = "\\";
+#else
+    const char *sep = "/";
+#endif
+    if (state_path && scap) snprintf(state_path, scap, "%s%s%s.state", dir, sep, id);
+    if (json_path && jcap) snprintf(json_path, jcap, "%s%s%s.json", dir, sep, id);
+}
+
+static cJSON *srv_session_index_read(const char *dir) {
+    char idx_path[1100];
+#ifdef _WIN32
+    snprintf(idx_path, sizeof idx_path, "%s\\index.json", dir);
+#else
+    snprintf(idx_path, sizeof idx_path, "%s/index.json", dir);
+#endif
+    char *txt = NULL; size_t len = 0;
+    if (read_file(idx_path, &txt, &len) != 0) return cJSON_CreateArray();
+    cJSON *root = server_json_parse(txt);
+    free(txt);
+    cJSON *arr = NULL;
+    if (root && cJSON_IsObject(root)) {
+        cJSON *s = cJSON_GetObjectItemCaseSensitive(root, "sessions");
+        if (s && cJSON_IsArray(s)) arr = cJSON_Duplicate(s, 1);
+    }
+    cJSON_Delete(root);
+    return arr ? arr : cJSON_CreateArray();
+}
+
+static int srv_session_index_write(const char *dir, cJSON *arr) {
+    char idx_path[1100];
+#ifdef _WIN32
+    snprintf(idx_path, sizeof idx_path, "%s\\index.json", dir);
+#else
+    snprintf(idx_path, sizeof idx_path, "%s/index.json", dir);
+#endif
+    server_json_enter();
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddItemToObject(root, "sessions", cJSON_Duplicate(arr, 1));
+    char *txt = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    server_json_leave();
+    if (!txt) return -1;
+    int rc = atomic_write_utf8(idx_path, txt, strlen(txt));
+    free(txt);
+    return rc;
+}
+
+static char *srv_manage_sessions(void *user, const char *action, cJSON *body, int *status) {
+    Srv *S = (Srv *)user;
+    if (!S || !action) return srv_json_err(status, 400, "Invalid session request.");
+    char dir[960] = "";
+    if (srv_sessions_dir(dir, sizeof dir) != 0)
+        return srv_json_err(status, 500, "Cannot create local sessions directory.");
+    uint64_t mkey = srv_session_model_key(S->model_id);
+
+    if (!strcmp(action, "list")) {
+        cJSON *arr = srv_session_index_read(dir);
+        cJSON *live_arr = cJSON_CreateArray();
+        cJSON *it = NULL;
+        cJSON_ArrayForEach(it, arr) {
+            cJSON *jid = cJSON_GetObjectItemCaseSensitive(it, "id");
+            if (!jid || !cJSON_IsString(jid) || !srv_session_id_valid(jid->valuestring)) continue;
+            char sp[1100], jp[1100];
+            srv_session_paths(dir, jid->valuestring, sp, sizeof sp, jp, sizeof jp);
+            if (file_exists(sp) && file_exists(jp))
+                cJSON_AddItemToArray(live_arr, cJSON_Duplicate(it, 1));
+        }
+        cJSON_Delete(arr);
+        server_json_enter();
+        cJSON *out = cJSON_CreateObject();
+        cJSON_AddItemToObject(out, "sessions", live_arr);
+        char *txt = cJSON_PrintUnformatted(out);
+        cJSON_Delete(out);
+        server_json_leave();
+        *status = txt ? 200 : 500;
+        return txt;
+    }
+
+    if (!body || !cJSON_IsObject(body))
+        return srv_json_err(status, 400, "Expected JSON object.");
+
+    if (!strcmp(action, "save")) {
+        if (S->text_rt || !S->m || !model_session_disk_ok(S->m))
+            return srv_json_err(status, 400, "Current model mode does not support persistent disk sessions.");
+        if (S->nlive <= 0 || model_pos(S->m) != S->nlive)
+            return srv_json_err(status, 400, "Send at least one message before saving a session.");
+        const char *title = "Untitled session";
+        cJSON *jtitle = cJSON_GetObjectItemCaseSensitive(body, "title");
+        if (jtitle && cJSON_IsString(jtitle) && jtitle->valuestring[0]) title = jtitle->valuestring;
+        char id[80] = "";
+        cJSON *jid = cJSON_GetObjectItemCaseSensitive(body, "id");
+        if (jid && cJSON_IsString(jid) && jid->valuestring[0]) {
+            if (!srv_session_id_valid(jid->valuestring))
+                return srv_json_err(status, 400, "Invalid session id (use 1-64 ASCII letters, digits, '-' or '_').");
+            snprintf(id, sizeof id, "%s", jid->valuestring);
+        } else {
+            srv_session_make_id(title, id, sizeof id);
+        }
+        cJSON *jmsgs = cJSON_GetObjectItemCaseSensitive(body, "messages");
+        if (jmsgs && !cJSON_IsArray(jmsgs))
+            return srv_json_err(status, 400, "'messages' must be a JSON array.");
+
+        char sp[1100], jp[1100];
+        srv_session_paths(dir, id, sp, sizeof sp, jp, sizeof jp);
+        if (model_session_save(S->m, sp, mkey) != 0)
+            return srv_json_err(status, 500, "Failed to save session state to disk.");
+
+        double updated = (double)time(NULL);
+        server_json_enter();
+        cJSON *meta = cJSON_CreateObject();
+        cJSON_AddStringToObject(meta, "id", id);
+        cJSON_AddStringToObject(meta, "title", title);
+        cJSON_AddStringToObject(meta, "model", S->model_id);
+        cJSON_AddNumberToObject(meta, "tokens", S->nlive);
+        cJSON_AddNumberToObject(meta, "updated", updated);
+        cJSON_AddItemToObject(meta, "messages", jmsgs ? cJSON_Duplicate(jmsgs, 1) : cJSON_CreateArray());
+        cJSON *jspans = cJSON_AddArrayToObject(meta, "spans");
+        if (jspans && S->live && S->nlive > 0) {
+            for (int i = 0; i < SRV_SPANS; i++) {
+                const Span *sp_it = &S->spans[i];
+                if (!sp_it->key || !sp_it->tok || sp_it->prefix <= 0 ||
+                    sp_it->n <= sp_it->prefix || sp_it->n > S->nlive)
+                    continue;
+                if (memcmp(sp_it->tok, S->live, (size_t)sp_it->n * sizeof(int)) != 0)
+                    continue;
+                cJSON *so = cJSON_CreateObject();
+                if (!so) continue;
+                cJSON_AddStringToObject(so, "key", sp_it->key);
+                cJSON_AddNumberToObject(so, "prefix", sp_it->prefix);
+                cJSON_AddNumberToObject(so, "n", sp_it->n);
+                cJSON_AddNumberToObject(so, "route", sp_it->route);
+                cJSON_AddItemToArray(jspans, so);
+            }
+        }
+        char *mtxt = cJSON_PrintUnformatted(meta);
+        cJSON_Delete(meta);
+        server_json_leave();
+        if (!mtxt || atomic_write_utf8(jp, mtxt, strlen(mtxt)) != 0) {
+            free(mtxt);
+            history_unlink(sp);
+            return srv_json_err(status, 500, "Failed to save session metadata.");
+        }
+        free(mtxt);
+
+        cJSON *old_arr = srv_session_index_read(dir);
+        cJSON *new_arr = cJSON_CreateArray();
+        cJSON *entry = cJSON_CreateObject();
+        cJSON_AddStringToObject(entry, "id", id);
+        cJSON_AddStringToObject(entry, "title", title);
+        cJSON_AddStringToObject(entry, "model", S->model_id);
+        cJSON_AddNumberToObject(entry, "tokens", S->nlive);
+        cJSON_AddNumberToObject(entry, "updated", updated);
+        cJSON_AddItemToArray(new_arr, entry);
+        cJSON *it = NULL;
+        cJSON_ArrayForEach(it, old_arr) {
+            cJSON *eid = cJSON_GetObjectItemCaseSensitive(it, "id");
+            if (eid && cJSON_IsString(eid) && strcmp(eid->valuestring, id))
+                cJSON_AddItemToArray(new_arr, cJSON_Duplicate(it, 1));
+        }
+        cJSON_Delete(old_arr);
+        (void)srv_session_index_write(dir, new_arr);
+        cJSON_Delete(new_arr);
+
+        server_json_enter();
+        cJSON *res = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res, "ok", 1);
+        cJSON_AddStringToObject(res, "id", id);
+        cJSON_AddStringToObject(res, "title", title);
+        cJSON_AddStringToObject(res, "model", S->model_id);
+        cJSON_AddNumberToObject(res, "tokens", S->nlive);
+        cJSON_AddNumberToObject(res, "updated", updated);
+        char *out = cJSON_PrintUnformatted(res);
+        cJSON_Delete(res);
+        server_json_leave();
+        *status = out ? 200 : 500;
+        return out;
+    }
+
+    if (!strcmp(action, "load")) {
+        cJSON *jid = cJSON_GetObjectItemCaseSensitive(body, "id");
+        if (!jid || !cJSON_IsString(jid) || !srv_session_id_valid(jid->valuestring))
+            return srv_json_err(status, 400, "Valid session 'id' is required.");
+        if (S->text_rt || !S->m || !model_session_disk_ok(S->m))
+            return srv_json_err(status, 400, "Current model mode does not support persistent disk sessions.");
+        char sp[1100], jp[1100];
+        srv_session_paths(dir, jid->valuestring, sp, sizeof sp, jp, sizeof jp);
+        if (!file_exists(sp) || !file_exists(jp))
+            return srv_json_err(status, 404, "Saved session not found.");
+        char *mtxt = NULL; size_t mlen = 0;
+        if (read_file(jp, &mtxt, &mlen) != 0)
+            return srv_json_err(status, 500, "Failed to read session metadata.");
+        cJSON *meta = server_json_parse(mtxt);
+        free(mtxt);
+        if (!meta || !cJSON_IsObject(meta)) {
+            cJSON_Delete(meta);
+            return srv_json_err(status, 500, "Session metadata is corrupt.");
+        }
+        cJSON *jmod = cJSON_GetObjectItemCaseSensitive(meta, "model");
+        const char *saved_model = (jmod && cJSON_IsString(jmod)) ? jmod->valuestring : "";
+        if (strcmp(saved_model, S->model_id) != 0) {
+            char msg[384];
+            snprintf(msg, sizeof msg,
+                     "This session belongs to model '%s'. Switch to '%s' in the top bar first.",
+                     saved_model, saved_model);
+            cJSON_Delete(meta);
+            return srv_json_err(status, 400, msg);
+        }
+        double t0 = now_sec();
+        if (model_session_load(S->m, sp, mkey) != 0) {
+            cJSON_Delete(meta);
+            srv_discard_live(S);
+            return srv_json_err(status, 500, "Failed to load session state from disk (incompatible or corrupt state).");
+        }
+        int pos = model_pos(S->m);
+        if (pos > 0) {
+            int *hist = (int *)malloc((size_t)pos * sizeof *hist);
+            if (!hist || model_history(S->m, hist, pos) < pos || srv_set_live(S, hist, pos) != 0) {
+                free(hist);
+                cJSON_Delete(meta);
+                srv_discard_live(S);
+                return srv_json_err(status, 500, "Failed to restore session token history.");
+            }
+            free(hist);
+        } else {
+            S->nlive = 0;
+        }
+        S->cur_slot = -1;
+        cJSON *jspans = cJSON_GetObjectItemCaseSensitive(meta, "spans");
+        if (jspans && cJSON_IsArray(jspans) && S->live && S->nlive > 0) {
+            cJSON *sit = NULL;
+            cJSON_ArrayForEach(sit, jspans) {
+                cJSON *jk = cJSON_GetObjectItemCaseSensitive(sit, "key");
+                cJSON *jpfx = cJSON_GetObjectItemCaseSensitive(sit, "prefix");
+                cJSON *jn = cJSON_GetObjectItemCaseSensitive(sit, "n");
+                cJSON *jrt = cJSON_GetObjectItemCaseSensitive(sit, "route");
+                if (!jk || !cJSON_IsString(jk) || !jk->valuestring[0] ||
+                    !jpfx || !cJSON_IsNumber(jpfx) || !jn || !cJSON_IsNumber(jn))
+                    continue;
+                int pfx = (int)jpfx->valuedouble;
+                int sn = (int)jn->valuedouble;
+                int rt = (jrt && cJSON_IsNumber(jrt)) ? (int)jrt->valuedouble : 0;
+                size_t klen = strlen(jk->valuestring) + 1;
+                if (pfx <= 0 || sn <= pfx || sn > S->nlive || klen > SRV_SPAN_BYTES ||
+                    (size_t)sn > (SRV_SPAN_BYTES - klen) / sizeof(int))
+                    continue;
+                char *kcopy = (char *)malloc(klen);
+                int *tcopy = (int *)malloc((size_t)sn * sizeof(int));
+                if (!kcopy || !tcopy) { free(kcopy); free(tcopy); continue; }
+                memcpy(kcopy, jk->valuestring, klen);
+                memcpy(tcopy, S->live, (size_t)sn * sizeof(int));
+                Span *dst = srv_find_span(S, kcopy, tcopy, pfx, rt);
+                if (!dst) { dst = &S->spans[S->span_next]; S->span_next = (S->span_next + 1) % SRV_SPANS; }
+                free(dst->key); free(dst->tok);
+                *dst = (Span){ kcopy, tcopy, sn, pfx, rt, klen + (size_t)sn * sizeof(int) };
+            }
+            pressure_parked(S);
+        }
+        double resume_ms = (now_sec() - t0) * 1000.0;
+
+        cJSON *jtitle = cJSON_GetObjectItemCaseSensitive(meta, "title");
+        cJSON *jmsgs = cJSON_GetObjectItemCaseSensitive(meta, "messages");
+        server_json_enter();
+        cJSON *res = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res, "ok", 1);
+        cJSON_AddStringToObject(res, "id", jid->valuestring);
+        cJSON_AddStringToObject(res, "title", (jtitle && cJSON_IsString(jtitle)) ? jtitle->valuestring : "Untitled session");
+        cJSON_AddStringToObject(res, "model", S->model_id);
+        cJSON_AddNumberToObject(res, "tokens", pos);
+        cJSON_AddNumberToObject(res, "resume_ms", resume_ms);
+        cJSON_AddItemToObject(res, "messages", (jmsgs && cJSON_IsArray(jmsgs)) ? cJSON_Duplicate(jmsgs, 1) : cJSON_CreateArray());
+        char *out = cJSON_PrintUnformatted(res);
+        cJSON_Delete(res);
+        server_json_leave();
+        cJSON_Delete(meta);
+        *status = out ? 200 : 500;
+        return out;
+    }
+
+    if (!strcmp(action, "delete")) {
+        cJSON *jid = cJSON_GetObjectItemCaseSensitive(body, "id");
+        if (!jid || !cJSON_IsString(jid) || !srv_session_id_valid(jid->valuestring))
+            return srv_json_err(status, 400, "Valid session 'id' is required.");
+        char sp[1100], jp[1100];
+        srv_session_paths(dir, jid->valuestring, sp, sizeof sp, jp, sizeof jp);
+        (void)history_unlink(sp);
+        (void)history_unlink(jp);
+
+        cJSON *old_arr = srv_session_index_read(dir);
+        cJSON *new_arr = cJSON_CreateArray();
+        cJSON *it = NULL;
+        cJSON_ArrayForEach(it, old_arr) {
+            cJSON *eid = cJSON_GetObjectItemCaseSensitive(it, "id");
+            if (eid && cJSON_IsString(eid) && strcmp(eid->valuestring, jid->valuestring))
+                cJSON_AddItemToArray(new_arr, cJSON_Duplicate(it, 1));
+        }
+        cJSON_Delete(old_arr);
+        (void)srv_session_index_write(dir, new_arr);
+        cJSON_Delete(new_arr);
+
+        server_json_enter();
+        cJSON *res = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res, "ok", 1);
+        cJSON_AddStringToObject(res, "id", jid->valuestring);
+        char *out = cJSON_PrintUnformatted(res);
+        cJSON_Delete(res);
+        server_json_leave();
+        *status = out ? 200 : 500;
+        return out;
+    }
+
+    return srv_json_err(status, 400, "Unknown session action.");
 }
 typedef struct {
     int serve, initialized_workers, logits_test, fast_always, mtp_out, calibration_threads;
@@ -6871,7 +8213,6 @@ static void native_sampling_free(NativeSampler *a) {
     free(a->dist.c); free(a->seen);
 }
 
-typedef struct { TextRuntime *rt; const Settings *base; } NativeServer;
 static int native_messages(NativeServer *server,const ChatRequest *rq,TextRequest *q,
                            const char **messages,int max) {
     if (!cJSON_IsArray(rq->messages) || cJSON_GetArraySize(rq->tools) ||
@@ -6989,19 +8330,32 @@ static int native_chat(void *user,const ChatRequest *rq,const ChatSink *sk,ChatR
     return rc ? -1 : 0;
 }
 
-static int native_serve(const Settings *s,const TextRuntimeOptions *opts,const char *host,int port) {
+static int native_serve(const Settings *s,const TextRuntimeOptions *opts,const char *host,int port,const char *ini_path) {
     char err[256]="",id[sizeof s->model];
     console_init();
-    NativeServer server={text_runtime_open(s->model,opts,err,sizeof err),s};
-    if (!server.rt) { fprintf(stderr,"model: %s\n",err); return 1; }
-    const char *b=s->model;
-    for (const char *p=b;*p;++p) if (*p=='/' || *p=='\\') b=p+1;
-    snprintf(id,sizeof id,"%s",b);
-    char *dot=strrchr(id,'.'); if (dot && dot!=id) *dot=0;
-    ServerEngine eng={.user=&server,.model_id=id,.max_slots=1,.server_queue=s->server_queue,
-                      .chat=native_chat,.count_tokens=native_count};
-    int rc=server_run(host,port,&eng);
-    text_runtime_close(server.rt);
+    TextRuntime *rt = text_runtime_open(s->model,opts,err,sizeof err);
+    if (!rt) { fprintf(stderr,"model: %s\n",err); return 1; }
+    Srv *S = (Srv *)calloc(1, sizeof *S);
+    if (!S) { text_runtime_close(rt); fputs("server: cannot allocate session state\n",stderr); return 1; }
+    S->cur_slot = -1;
+    S->text_rt = rt;
+    S->base = *s;
+    S->max_slots = 1;
+    snprintf(S->effort_default, sizeof S->effort_default, "%s", "off");
+    srv_stem(s->model, id, sizeof id);
+    snprintf(S->model_id, sizeof S->model_id, "%s", id);
+    snprintf(S->ini_path, sizeof S->ini_path, "%s", (ini_path && ini_path[0]) ? ini_path : "vkllm.ini");
+    ServerEngine eng = {
+        .user = S, .model_id = id, .max_slots = 1, .server_queue = s->server_queue,
+        .chat = srv_chat, .count_tokens = srv_count, .decide = srv_decide, .decide_live = srv_decide_live,
+        .list_library = srv_list_library, .switch_model = srv_switch_model, .manage_config = srv_manage_config,
+        .prefill_chat = srv_prefill_chat, .manage_sessions = srv_manage_sessions
+    };
+    int rc = server_run(host,port,&eng);
+    if (S->text_rt) text_runtime_close(S->text_rt);
+    if (S->m) model_free(S->m);
+    free(S->logits);
+    free(S);
     return rc;
 }
 
@@ -7050,7 +8404,7 @@ static int manual_raw_settings(Settings *s) {
     strcpy(s->effort,"off");
     s->gpu_experts=s->gpu_expert_cache=s->gpu_head=s->gpu_sample=s->gpu_replay=0;
     s->moe_prefill_gpu=s->prompt_refill=s->prefix_cache=s->tool_cache=0;
-    s->vision=s->mtp=s->copy_ahead=s->fast_scores=s->loop_guard=0;
+    s->vision=s->mtp=s->copy_ahead=s->fast_scores=s->loop_guard=s->thinking_budget=0;
     return 0;
 }
 static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *plan) {
@@ -7107,7 +8461,7 @@ static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *pla
     s->gpu_layers=0; s->gpu_head=head; s->gpu_sample=s->gpu_replay=s->moe_prefill_gpu=s->prompt_refill=0;
     s->gpu_experts=s->gpu_expert_cache=0;
     s->mtp=s->mtp_adapt=s->copy_ahead=s->fast_scores=s->preload=s->repack=s->engram_cache=0;
-    s->prefix_cache=s->vision=s->loop_guard=0; s->max_slots=1; s->batch=1;
+    s->prefix_cache=s->vision=s->loop_guard=s->thinking_budget=0; s->max_slots=1; s->batch=1;
     TextPlanInfo info; char err[256]="";
     if (text_plan_info(s->model,s->context,&info,err,sizeof err) || info.family!=family) {
         fprintf(stderr,"model: %s\n",*err?err:"model changed during planning"); return 1;
@@ -7187,7 +8541,7 @@ static int native_run(Settings *s,int family,const NativeRun *run) {
         opts.head_device=&gpu.result.devices.dev[i];
     }
     rng_state ^= s->seed ? (uint64_t)s->seed : (uint64_t)(now_sec()*1e6);
-    if (run->serve) return native_serve(s,&opts,run->host,run->port);
+    if (run->serve) return native_serve(s,&opts,run->host,run->port,run->config);
     TextRequest q={.prompt=run->prompt,.prompt_ids=run->ids,.limit=s->max_tokens,.raw=run->raw,.ids=!!run->ids};
     if (family==TP_LIGHTNING && !run->raw && !run->ids) q.system=s->system;
     char *text=NULL;
@@ -8304,77 +9658,12 @@ int main(int argc, char **argv) {
     if (!s.quiet) fprintf(stderr, "loaded in %.1f s%s%s\n", now_sec() - tl, vis ? " | pictures: yes" : "",
                           model_dflash_available(m) ? " | fast writing (DFlash): on" :
                           s.mtp && model_mtp_available(m) ? " | fast writing (MTP): on" : "");
-    SP.im_start = tok_special(tok, "<|im_start|>"); SP.im_end = tok_special(tok, "<|im_end|>");
-    SP.eot = tok_special(tok, "<|endoftext|>"); SP.think = tok_special(tok, "<think>"); SP.think_end = tok_special(tok, "</think>");
-    SP.img = tok_special(tok, "<|image_pad|>"); SP.vstart = tok_special(tok, "<|vision_start|>");
-    SP.vend = tok_special(tok, "<|vision_end|>");
-    if (family == FAMILY_INKLING2) {
-        g_ink = 1;
-        SP.im_start = tok_special(tok, "<|message_user|>"); SP.im_end = tok_special(tok, "<|end_message|>");
-        SP.eot = tok_special(tok, "<|content_model_end_sampling|>"); SP.think = SP.think_end = -1;
-        if (SP.im_start < 0 || SP.im_end < 0 || SP.eot < 0) { fprintf(stderr, "error: tokenizer lacks the Inkling-2 chat tokens\n"); return 1; }
-    } else if (family == FAMILY_LLAMA) {
-        g_chat_flags = model_cfg(m, C_CHAT); g_chat_bos = model_cfg(m, C_BOS); g_default_system = model_chat_system(m); g_joint = 1;
-        int style = g_chat_flags & CHAT_STYLE_MASK;
-        if (style == 3 && ((g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK) == CHAT_KIND_GEMMA4) {   /* Gemma 4: <|turn>role\n ... <turn|> */
-            g_kind = CHAT_KIND_GEMMA4;
-            g_bos_id = g_chat_bos >= 0 ? g_chat_bos : tok_special(tok, "<bos>");
-            g_inst = tok_special(tok, "<|turn>"); g_inst_end = tok_special(tok, "<turn|>"); g_eos_id = g_inst_end;
-            if (g_bos_id < 0 || g_inst < 0 || g_inst_end < 0) { fprintf(stderr, "error: the tokenizer lacks the Gemma 4 chat tokens (<bos>, <|turn>, <turn|>)\n"); return 1; }
-            SP.im_start = -1; SP.im_end = g_inst_end; SP.eot = tok_special(tok, "<eos>");
-            SP.think = tok_special(tok, "<|channel>"); SP.think_end = tok_special(tok, "<channel|>");   /* <|channel>thought\n ... <channel|> */
-            g_accum = 1; g_low_special = 1;
-        } else if (style == 3) {   /* the [INST] / Zephyr family */
-            g_kind = (g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK;
-            g_bos_id = g_chat_bos >= 0 ? g_chat_bos : tok_special(tok, "<s>"); g_eos_id = tok_special(tok, "</s>");
-            g_inst = tok_special(tok, "[INST]"); g_inst_end = tok_special(tok, "[/INST]");
-            if (g_eos_id < 0 || g_bos_id < 0 || (g_kind == CHAT_KIND_MISTRAL3 && (g_inst < 0 || g_inst_end < 0))) { fprintf(stderr, "error: the tokenizer lacks the chat tokens (<s>, </s>, [INST], [/INST])\n"); return 1; }
-            SP.im_start = -1; SP.im_end = g_eos_id; SP.think = SP.think_end = -1; g_accum = 1;
-        } else if (style == 1) {   /* Llama-3 headers */
-            g_llama3 = 1;
-            SP.im_start = tok_special(tok, "<|start_header_id|>"); g_hdr_end = tok_special(tok, "<|end_header_id|>");
-            SP.im_end = tok_special(tok, "<|eot_id|>"); SP.eot = tok_special(tok, "<|end_of_text|>"); g_eom = tok_special(tok, "<|eom_id|>");
-            SP.think = SP.think_end = -1;
-            if (SP.im_start < 0 || g_hdr_end < 0 || SP.im_end < 0) { fprintf(stderr, "error: tokenizer lacks the Llama-3 chat tokens\n"); return 1; }
-        } else if (style == 0 && (SP.im_start < 0 || SP.im_end < 0)) { fprintf(stderr, "error: tokenizer lacks chat tokens\n"); return 1; }
-        g_lfm3=session_features(m).liquid_thinking_template;
-        g_llama_think = style == 0 && (g_chat_flags & CHAT_THINK) && SP.think >= 0 && SP.think_end >= 0;
-        if (style == 2) { SP.im_start = SP.im_end = -1; }
-        if (model_is_gguf(m) && (tok->gg_qwen3 || session_features(m).liquid_chat)) {
-            SP.eot=tok_special(tok,"<|endoftext|>");
-            SP.im_end=tok_special(tok,"<|im_end|>");
-            if (!g_lfm3) SP.think=SP.think_end=-1;
-            g_eom=-1;
-        } else if (model_is_gguf(m)) {
-            /* Validated canonical Llama-3 EOG ids, not ChatML fallbacks.
-               The retained descriptor checked metadata EOS against this set. */
-            SP.eot=tok_gguf_llama3_special(tok,"<|end_of_text|>");
-            SP.im_end=tok_gguf_llama3_special(tok,"<|eot_id|>");
-            g_eom=tok_gguf_llama3_special(tok,"<|eom_id|>");
-            SP.think=SP.think_end=-1;
-        }
-    } else
-    if (SP.im_start < 0 || SP.im_end < 0 || SP.think < 0 || SP.think_end < 0) { fprintf(stderr, "error: tokenizer lacks chat tokens\n"); return 1; }
-    if (vis && (SP.img < 0 || SP.vstart < 0 || SP.vend < 0)) { vision_free(vis); vis = NULL; }
-    SP.tc = tok_special(tok, "<tool_call>"); SP.tc_end = tok_special(tok, "</tool_call>");
-    SP.tr = tok_special(tok, "<tool_response>"); SP.tr_end = tok_special(tok, "</tool_response>");
-    g_tools_json = family == FAMILY_LLAMA && g_llama3 && (g_chat_flags & CHAT_TOOLS_JSON) && (g_chat_flags & CHAT_PREAMBLE);   /* Llama 3.1+'s tool format */
-    g_tools_xml = family == FAMILY_LLAMA && (g_chat_flags & CHAT_TOOLS_XML) && SP.tr >= 0 && SP.tr_end >= 0;   /* MiniCPM5's tool format */
-    SP.added0 = model_is_gguf(m) ? g_chat_bos : SP.im_start >= 0 ? SP.im_start : tok->n_vocab;   /* the template's words are at the end of the vocabulary */
-    if (session_features(m).liquid_thinking_template) SP.added0=tok_special(tok,"<|pad|>");
-    if (SP.eot >= 0 && SP.eot < SP.added0) SP.added0 = SP.eot;
-    if (SP.im_end >= 0 && SP.im_end < SP.added0) SP.added0 = SP.im_end;
-    if (g_ink) SP.added0 = tok->n_vocab - 60;   /* the control tokens */
-    if (g_kind) SP.added0 = tok->n_vocab;       /* [INST] ... are not template words to hide */
-    if (family == FAMILY_LLAMA && !g_llama3 && !g_kind && SP.added0 < 256) { SP.added0 = tok->n_vocab; g_low_special = 1; }
-    if (g_kind == CHAT_KIND_GEMMA4) SP.added0 = tok->n_vocab;   /* ChatML words at the start (SmolLM2) */
-    if (family == FAMILY_MINICPM5 || (family == FAMILY_LLAMA && !g_llama3)) added_init(tok, 0, 12);   /* <s> ... <think> </think> <tool_response> sit at the start */
-    added_init(tok, SP.added0, tok->n_vocab);
-    if (g_tools_xml) {   /* MiniCPM5's tool text uses more of its special tokens (<tools>, <function, </function>, <param ...): all of them are template words */
-        for (int id = 0; id < tok->n_vocab && id < 2048 && g_nadded < 1024; id++) {
-            int len; const uint8_t *b = tok_bytes(tok, id, &len);
-            if (tok->is_special[id] && len > 1 && b[0] == '<') { g_added[g_nadded].s = (const char *)b; g_added[g_nadded].len = len; g_added[g_nadded].id = id; g_nadded++; }
-        }
+    int tools_ok = 0, thinking_on = 0;
+    char effort_default[16] = "", chat_err[256] = "";
+    if (init_chat_model_globals(m, &s, &vis, &family, &tools_ok, &thinking_on,
+                                effort_default, sizeof effort_default, chat_err, sizeof chat_err) != 0) {
+        fprintf(stderr, "error: %s\n", chat_err[0] ? chat_err : "tokenizer lacks chat tokens");
+        return 1;
     }
 
     /* tools */
@@ -8382,9 +9671,7 @@ int main(int argc, char **argv) {
     CallState cs; memset(&cs, 0, sizeof cs);
     char state_path[1200] = "";
     if (s.tools[0] && !raw && !prompt_ids) {
-        int fmt_ok = (family == FAMILY_QWEN35 && SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0)
-                  || (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0) || g_tools_xml || g_tools_json;
-        if (!fmt_ok)
+        if (!tools_ok)
             fprintf(stderr, "[tools: this model does not use the Qwen3.5 / Qwen4 tool format, so tools are off]\n");
         else {
             ToolsOptions to = {s.tools, s.tool_timeout, s.tool_result_max, s.tool_log, s.quiet};
@@ -8405,25 +9692,7 @@ int main(int argc, char **argv) {
     Toks p = {0};
     Images im = {0};
     SpecStats st = {0};
-    int llama_auto = 0;
-    if (!strcmp(e, "auto") && family == FAMILY_LLAMA && !g_lfm3) {
-        llama_auto = g_llama_think; e = "off";
-        if (!s.quiet && g_llama_think) fprintf(stderr, "thinking: the model's own choice (effort = on writes <think>, effort = off skips it)\n");
-    }
-    if (!strcmp(e, "auto")) {   /* what the model does by default */
-        int def = model_cfg(m, C_THINK_DEFAULT);
-        if (!def)   /* older model files: Qwen3.5-0.8B and -2B only think when asked */
-            def = model_cfg(m, C_FAMILY) == FAMILY_QWEN35 && !model_cfg(m, C_EXPERTS) && model_cfg(m, C_HIDDEN) <= 2048 ? 2 : 1;
-        e = model_cfg(m, C_FAMILY) == FAMILY_QWEN4 ? "high" : def == 2 ? "off" : "on";
-        if (!s.quiet && !g_ink) fprintf(stderr, "thinking: %s (the model's default; set effort = on/off to change)\n", e);
-    }
-    int thinking_on = strcmp(e, "off") != 0 && !g_ink;   /* Inkling-2 (abliterated): no thinking mode */
-    if (family == FAMILY_LLAMA && !g_llama_think) thinking_on = 0;   /* no <think> switch in this template */
-    g_think_unset = llama_auto;
-    if (g_kind == CHAT_KIND_GEMMA4) {   /* Gemma 4: effort on -> <|think|> in the system turn; the thought is the model's own <|channel> block */
-        g_gemma_think = strcmp(e, "off") && strcmp(e, "auto") && strcmp(e, "none");
-        thinking_on = 0; g_think_unset = 1;
-    }
+    e = effort_default;
     char effort_msg[64];
     snprintf(effort_msg, sizeof effort_msg, "Reasoning effort is set to %s.", !strcmp(e, "on") ? "high" : e);
     if (serve) {   /* the HTTP server (see "server engine" above) */
@@ -8432,21 +9701,27 @@ int main(int argc, char **argv) {
         if (!S) { fputs("server: cannot allocate session state\n",stderr); return 1; }
         S->cur_slot=-1;
         S->m = m; S->base = s; S->family = family; S->ink = g_ink; S->logits = logits; S->decide_max_state = decide_max_state;
-        S->tools_ok = (family == FAMILY_QWEN35 && SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0) || (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0) || g_tools_xml || g_tools_json;
+        S->tools_ok = tools_ok;
         S->max_slots = s.max_slots >= 1 ? (s.max_slots > 16 ? 16 : s.max_slots) : 1;
         S->prefix_cache = s.prefix_cache;
         if (S->max_slots > 1 || s.shared_prefix_pages) S->slots = (SrvSlot *)calloc((size_t)S->max_slots, sizeof *S->slots);
         if (!S->slots) S->max_slots = 1;
-        snprintf(S->effort_default, sizeof S->effort_default, "%s", llama_auto ? "auto" : e);
+        snprintf(S->effort_default, sizeof S->effort_default, "%s", effort_default);
         static char model_id[1100];
-        { const char *b = s.model, *q; for (q = s.model; *q; q++) if (*q == '/' || *q == '\\') b = q + 1;
-          snprintf(model_id, sizeof model_id, "%s", b); char *dot = strrchr(model_id, '.'); if (dot) *dot = 0; }
+        srv_stem(s.model, model_id, sizeof model_id);
+        snprintf(S->model_id, sizeof S->model_id, "%s", model_id);
+        snprintf(S->ini_path, sizeof S->ini_path, "%s", cfg_path[0] ? cfg_path : "vkllm.ini");
         ServerEngine eng; memset(&eng, 0, sizeof eng);
         eng.user = S; eng.model_id = model_id; eng.jev = model_jev_available(m); eng.max_slots = S->max_slots;
         eng.chat = srv_chat; eng.count_tokens = srv_count; eng.decide = srv_decide;
         eng.scoped_cache = s.shared_prefix_pages && !strcmp(serve_host,"127.0.0.1");
         eng.server_queue = s.server_queue; eng.decide_live = srv_decide_live;
         eng.latency_history = s.latency_history && !s.shared_prefix_pages && latency_runtime.scope != 0;
+        eng.list_library = srv_list_library;
+        eng.switch_model = srv_switch_model;
+        eng.manage_config = srv_manage_config;
+        eng.prefill_chat = srv_prefill_chat;
+        eng.manage_sessions = srv_manage_sessions;
         int rc = server_run(serve_host, serve_port, &eng);
         /* server_run only returns on startup failure, before worker creation. */
         srv_drop_root(S);
@@ -8626,7 +9901,11 @@ int main(int argc, char **argv) {
         }
         out_write("\n", 1);
         cs.no_calls = 0;
+        g_turn_user_text = user;
+        g_turn_effort = s.effort;
         int stop = generate(m, &s, &p, &im, logits, thinking_on, &st, csp);
+        g_turn_user_text = NULL;
+        g_turn_effort = NULL;
         if (hc_precision>=0) {
             fprintf(stderr,"HC_EXECUTION policy=%s full_projections=%llu\n",hc_precision?"full":"default",
                     (unsigned long long)session_hc_projections(m));
@@ -8651,7 +9930,11 @@ int main(int argc, char **argv) {
             cs.no_calls = used >= s.tool_max_calls;   /* the model has to answer with what it has */
             assistant_start(&p, tok, family, thinking_on);
             out_write("\n", 1);
+            g_turn_user_text = user;
+            g_turn_effort = s.effort;
             stop = generate(m, &s, &p, &im, logits, thinking_on, &st, csp);
+            g_turn_user_text = NULL;
+            g_turn_effort = NULL;
         }
         if (gen_stopped() && stop != GEN_KV_IO_ERROR) stop = GEN_CANCELLED;
         cli_delivery_report(m, &s, csp, stop);

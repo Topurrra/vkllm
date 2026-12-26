@@ -2724,7 +2724,8 @@ static void pq_stage(Gpu *g, GpuGraph *m) {
     if (n <= 0 || g->pq_tc >= TQ_N) return;
     int j0 = g->pq_head + g->pq_sub, busy = g->xs_busy;
     FillJob f = {g, m, g->pq_key + j0, g->pq_slot + j0, g->pq_xs, NULL};
-    for (int j = 0; j < n; j++) fill_task(&f, j, 0);
+    if (n > 1) pool_run(fill_task, &f, n);
+    else fill_task(&f, 0, 0);
     VkCommandBuffer save = g->cmd, tc = g->tcmd[g->pq_tc++];
     g->cmd = tc;
     if (gpu_fault(g, vkResetCommandBuffer(g->cmd, 0), "vkResetCommandBuffer")) return;

@@ -4822,7 +4822,7 @@ static int fused_swiglu_enabled(void) {
 static void moe_swiglu_quant(const float *gu, int rows, int inter, int gu_stride,
                              float *hs, int hs_stride, int8_t *q, float *d) {
     if (rows <= 0 || inter <= 0) return;
-    if ((int64_t)rows * inter >= 4096 && pool_size() > 1) {
+    if ((int64_t)rows * inter >= 65536 && pool_size() > 1) {
         int nt = pool_size();
         int chunk = (rows + nt * 2 - 1) / (nt * 2);
         if (chunk < 2) chunk = 2;
@@ -5007,20 +5007,32 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
             int e = topi[t * K + k], s = m->ex_start[e] + m->ex_count[e]++;
             m->slot_tok[s] = t; m->slot_w[s] = topw[t * K + k];
         }
-    for (int s = 0; s < NA; s++) {
-        int t = m->slot_tok[s];
-        memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
-        memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
-        if (L->ex_gate_up.type == WT_F32) memcpy(m->Xs + (size_t)s * D, X + (size_t)t * D, sizeof(float) * D);
-    }
     MMJob *jobs = m->moe_jobs;
     int nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
         if (!n) continue;
+        const float *xf_e;
+        const int8_t *xq_e;
+        const float *xd_e;
+        if (n == 1) {
+            int t = m->slot_tok[s0];
+            xf_e = X + (size_t)t * D;
+            xq_e = m->qb + (size_t)t * D;
+            xd_e = m->qbd + t * XD_ROW(nb);
+        } else {
+            for (int s = s0; s < s0 + n; s++) {
+                int t = m->slot_tok[s];
+                memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
+                memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
+                if (L->ex_gate_up.type == WT_F32) memcpy(m->Xs + (size_t)s * D, X + (size_t)t * D, sizeof(float) * D);
+            }
+            xf_e = m->Xs + (size_t)s0 * D;
+            xq_e = m->qa + (size_t)s0 * D;
+            xd_e = m->qad + s0 * XD_ROW(nb);
+        }
         QMat w = expert_rows(m,L,e,0,(int64_t)2*MI);
-        jobs[nj++] = job(&w, n, m->Xs + (size_t)s0 * D, D, m->qa + (size_t)s0 * D, m->qad + s0 * XD_ROW(nb),
-                         m->GU + (size_t)s0 * 2 * MI, 2 * MI);
+        jobs[nj++] = job(&w, n, xf_e, D, xq_e, xd_e, m->GU + (size_t)s0 * 2 * MI, 2 * MI);
     }
     int layer = (int)(L - m->layers);
     if (layer >= 0 && layer < MAX_LAYERS && T <= 8) {

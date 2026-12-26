@@ -12,6 +12,8 @@ enum { HEADER=128, ENTRY=256 };
 typedef struct { TextTensor t; int claimed; } Index;
 struct TextPack {
     MappedFile map;
+    MappedHints *hints;
+    size_t hints_bytes;
     Index *index;
     size_t tok_size, n, used;
     unsigned family;
@@ -62,6 +64,7 @@ static int zeroes(const uint8_t *s,size_t n) {
 
 void tp_close(TextPack *p) {
     if (!p) return;
+    mapped_hints_close(p->hints);
     free(p->index);
     if (p->map.base) unmap_file(&p->map);
     free(p);
@@ -145,12 +148,34 @@ TextPack *tp_open(const char *path,int verify,char *err,size_t cap) {
     qsort(p->index,p->n,sizeof *p->index,cmp);
     for(size_t i=1;i<p->n;i++)
         if (!cmp(&p->index[i-1],&p->index[i])) FAIL("duplicate tensor name");
+    {
+        const char *pf_env = getenv("VKLLM_TP_PREFETCH");
+        if (!(pf_env && !strcmp(pf_env, "0"))) {
+            uint64_t avail = sys_ram_avail();
+            if (avail >= extent + (8ull << 30)) {
+                p->hints = mapped_hints_open(&p->hints_bytes);
+                if (p->hints) {
+                    MappedSpan spans[MAPPED_HINT_MAX];
+                    uint64_t chunk = (extent + MAPPED_HINT_MAX - 1) / MAPPED_HINT_MAX;
+                    chunk = (chunk + 4095ull) & ~4095ull;
+                    int nsp = 0;
+                    for (uint64_t off = 0; off < extent && nsp < MAPPED_HINT_MAX; off += chunk) {
+                        uint64_t rem = extent - off;
+                        spans[nsp].data = p->map.base + off;
+                        spans[nsp].bytes = (size_t)(rem < chunk ? rem : chunk);
+                        nsp++;
+                    }
+                    if (nsp > 0) mapped_hints_try(p->hints, spans, nsp);
+                }
+            }
+        }
+    }
     return p;
 #undef FAIL
 }
 
 int tp_family(const TextPack *p) { return (int)p->family; }
-uint64_t tp_heap(const TextPack *p) { return sizeof *p+p->n*sizeof *p->index; }
+uint64_t tp_heap(const TextPack *p) { return sizeof *p+p->n*sizeof *p->index+p->hints_bytes; }
 uint64_t tp_mapped(const TextPack *p) { return p->map.size; }
 const uint8_t *tp_tokenizer(const TextPack *p,size_t *n) {
     *n=p->tok_size;

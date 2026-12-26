@@ -502,6 +502,54 @@ static float row_dot(const Matrix *w, int row, const float *x)
     v = _mm_add_ps(v, _mm_movehl_ps(v, v));
     return _mm_cvtss_f32(_mm_add_ss(v, _mm_shuffle_ps(v, v, 0x55)));
 }
+
+static inline float hsum256_pair(__m256 a, __m256 b)
+{
+    __m256 sum = _mm256_add_ps(a, b);
+    __m128 v = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+    v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+    return _mm_cvtss_f32(_mm_add_ss(v, _mm_shuffle_ps(v, v, 0x55)));
+}
+
+static void row_dot4_nvfp4(const Matrix *w, int row0, const float *x, float out4[4])
+{
+    int n = w->cols;
+    size_t half_n = (size_t)(n / 2), blk_n = (size_t)(n / 16);
+    const uint8_t *p0 = w->data + (size_t)row0 * half_n;
+    const uint8_t *p1 = p0 + half_n, *p2 = p1 + half_n, *p3 = p2 + half_n;
+    const uint8_t *s0 = w->blocks + (size_t)row0 * blk_n;
+    const uint8_t *s1 = s0 + blk_n, *s2 = s1 + blk_n, *s3 = s2 + blk_n;
+    const __m128i twice = _mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
+    const __m128i mask = _mm_set1_epi8(15);
+    __m256 a0 = _mm256_setzero_ps(), b0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), b2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
+    for (int i = 0; i < n; i += 16) {
+        __m256 x0 = _mm256_loadu_ps(x + i);
+        __m256 x1 = _mm256_loadu_ps(x + i + 8);
+        int bi = i >> 4, pi = i >> 1;
+#define NL_ACC_ROW(px, sx, ax, bx) do { \
+            __m128i pairs = _mm_loadl_epi64((const __m128i *)((px) + pi)); \
+            __m128i codes = _mm_unpacklo_epi8(pairs, _mm_srli_epi16(pairs, 4)); \
+            __m128i vals = _mm_shuffle_epi8(twice, _mm_and_si128(codes, mask)); \
+            __m256 hsc = _mm256_set1_ps(w->value[(sx)[bi]] * 0.5f); \
+            __m256 lo = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vals)), hsc); \
+            __m256 hi = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vals, 8))), hsc); \
+            (ax) = _mm256_add_ps((ax), _mm256_mul_ps(lo, x0)); \
+            (bx) = _mm256_add_ps((bx), _mm256_mul_ps(hi, x1)); \
+        } while (0)
+        NL_ACC_ROW(p0, s0, a0, b0);
+        NL_ACC_ROW(p1, s1, a1, b1);
+        NL_ACC_ROW(p2, s2, a2, b2);
+        NL_ACC_ROW(p3, s3, a3, b3);
+#undef NL_ACC_ROW
+    }
+    out4[0] = hsum256_pair(a0, b0);
+    out4[1] = hsum256_pair(a1, b1);
+    out4[2] = hsum256_pair(a2, b2);
+    out4[3] = hsum256_pair(a3, b3);
+}
 #else
 static float row_dot(const Matrix *w, int row, const float *x)
 {
@@ -523,6 +571,11 @@ static float row_dot(const Matrix *w, int row, const float *x)
     }
     return dot_f32(values, x, n);
 }
+
+static void row_dot4_nvfp4(const Matrix *w, int row0, const float *x, float out4[4])
+{
+    for (int j = 0; j < 4; ++j) out4[j] = row_dot(w, row0 + j, x);
+}
 #endif
 
 typedef struct {
@@ -543,6 +596,10 @@ static void project_rows(void *ctx, int task, int thread)
         const float *weights = (const float *)job->w->data;
         for (int i = first; i < end; ++i)
             job->out[i] = dot_f32(weights + i * job->w->cols, job->x, job->w->cols);
+    } else if (job->w->type == TP_U8) {
+        int i = first;
+        for (; i + 4 <= end; i += 4) row_dot4_nvfp4(job->w, i, job->x, job->out + i);
+        for (; i < end; ++i) job->out[i] = row_dot(job->w, i, job->x);
     } else {
         for (int i = first; i < end; ++i) job->out[i] = row_dot(job->w, i, job->x);
     }
@@ -691,7 +748,18 @@ static void cold_expert_worker(void *ctx, int task, int thread) {
         int end = first + 32;
         if (end > EXPAND) end = EXPAND;
         float *dst = j->up_buf + (size_t)k * EXPAND;
-        for (int r = first; r < end; ++r) {
+        int r = first;
+        if (ex->up.type == TP_U8) {
+            for (; r + 4 <= end; r += 4) {
+                float tmp4[4];
+                row_dot4_nvfp4(&ex->up, r, j->x, tmp4);
+                for (int q = 0; q < 4; ++q) {
+                    float v = tmp4[q] < 0.0f ? 0.0f : tmp4[q];
+                    dst[r + q] = v * v;
+                }
+            }
+        }
+        for (; r < end; ++r) {
             float v = row_dot(&ex->up, r, j->x);
             if (v < 0.0f) v = 0.0f;
             dst[r] = v * v;
@@ -701,7 +769,11 @@ static void cold_expert_worker(void *ctx, int task, int thread) {
         if (end > NL_HIDDEN) end = NL_HIDDEN;
         const float *src = j->up_buf + (size_t)k * EXPAND;
         float *dst = j->down_buf + (size_t)k * NL_HIDDEN;
-        for (int r = first; r < end; ++r)
+        int r = first;
+        if (ex->down.type == TP_U8) {
+            for (; r + 4 <= end; r += 4) row_dot4_nvfp4(&ex->down, r, src, dst + r);
+        }
+        for (; r < end; ++r)
             dst[r] = row_dot(&ex->down, r, src);
     }
 }

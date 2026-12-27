@@ -48,6 +48,9 @@ typedef struct {
     int qwen3; /* dense Qwen3 uses split-half rotation and Q/K RMS */
     int lfm2;  /* dense Liquid short-convolution/attention stack */
     int lfm3;
+    int chat_ok;   /* 1 when a built-in chat template was detected from GGUF metadata/tokens */
+    int rope_neox; /* 1 for split-half RoPE (qwen2/qwen3/lfm2/lfm3); 0 for interleaved (llama/mistral) */
+    char arch[16]; /* normalized general.architecture */
     float swa_theta;
 } ModelGgufInfo;
 typedef struct {

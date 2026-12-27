@@ -80,6 +80,10 @@ struct NLModel {
     void *head_ctx;
     NLHeadProjectFn head_project;
     NLHeadDestroyFn head_destroy;
+    void *step_ctx;
+    NLStepBackendFn step_backend;
+    NLResetBackendFn step_reset;
+    NLHeadDestroyFn step_destroy;
     const TextPack *pack;
     NLSoloSpec *ss;
     int head_checked, head_failed;
@@ -97,7 +101,7 @@ struct NLModel {
     Recurrence bank[2][MAMBAS];
     float residual[NL_HIDDEN], x[NL_HIDDEN], y[NL_HIDDEN], logits[VOCAB];
     float projected[NL_PROJECTED], inner[NL_INNER], scratch[NL_MAMBA_SCRATCH];
-    float gate[NL_EXPERTS], choice[NL_EXPERTS], up[SHARED];
+    float gate[NL_EXPERTS], choice[NL_EXPERTS], up[SHARED], cold_up[NL_TOP_K * EXPAND];
     float routed[NL_TOP_K * NL_HIDDEN], shared[NL_HIDDEN], merge[NL_HIDDEN];
     float q[Q_WIDTH], k[KV_WIDTH], v[KV_WIDTH], attended[Q_WIDTH];
 };
@@ -380,6 +384,7 @@ void nl_close(NLModel *m)
             free(m->ss);
         }
         free(m->kv);
+        if (m->step_destroy) m->step_destroy(m->step_ctx);
         if (m->head_destroy) m->head_destroy(m->head_ctx);
         free(m->scores);
         free(m);
@@ -425,6 +430,7 @@ void nl_reset(NLModel *m)
     for (int i = 0; i < ATTNS; ++i)
         memset(m->kv + (size_t)i * (size_t)m->context * 2 * KV_WIDTH, 0, used * 2 * KV_WIDTH);
     m->pos = 0;
+    if (m->step_reset) m->step_reset(m->step_ctx);
     if (m->ss) {
         m->ss->verify_count = 0;
         m->ss->failed = 0;
@@ -496,6 +502,54 @@ static float row_dot(const Matrix *w, int row, const float *x)
     v = _mm_add_ps(v, _mm_movehl_ps(v, v));
     return _mm_cvtss_f32(_mm_add_ss(v, _mm_shuffle_ps(v, v, 0x55)));
 }
+
+static inline float hsum256_pair(__m256 a, __m256 b)
+{
+    __m256 sum = _mm256_add_ps(a, b);
+    __m128 v = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+    v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+    return _mm_cvtss_f32(_mm_add_ss(v, _mm_shuffle_ps(v, v, 0x55)));
+}
+
+static void row_dot4_nvfp4(const Matrix *w, int row0, const float *x, float out4[4])
+{
+    int n = w->cols;
+    size_t half_n = (size_t)(n / 2), blk_n = (size_t)(n / 16);
+    const uint8_t *p0 = w->data + (size_t)row0 * half_n;
+    const uint8_t *p1 = p0 + half_n, *p2 = p1 + half_n, *p3 = p2 + half_n;
+    const uint8_t *s0 = w->blocks + (size_t)row0 * blk_n;
+    const uint8_t *s1 = s0 + blk_n, *s2 = s1 + blk_n, *s3 = s2 + blk_n;
+    const __m128i twice = _mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
+    const __m128i mask = _mm_set1_epi8(15);
+    __m256 a0 = _mm256_setzero_ps(), b0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), b2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
+    for (int i = 0; i < n; i += 16) {
+        __m256 x0 = _mm256_loadu_ps(x + i);
+        __m256 x1 = _mm256_loadu_ps(x + i + 8);
+        int bi = i >> 4, pi = i >> 1;
+#define NL_ACC_ROW(px, sx, ax, bx) do { \
+            __m128i pairs = _mm_loadl_epi64((const __m128i *)((px) + pi)); \
+            __m128i codes = _mm_unpacklo_epi8(pairs, _mm_srli_epi16(pairs, 4)); \
+            __m128i vals = _mm_shuffle_epi8(twice, _mm_and_si128(codes, mask)); \
+            __m256 hsc = _mm256_set1_ps(w->value[(sx)[bi]] * 0.5f); \
+            __m256 lo = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vals)), hsc); \
+            __m256 hi = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vals, 8))), hsc); \
+            (ax) = _mm256_add_ps((ax), _mm256_mul_ps(lo, x0)); \
+            (bx) = _mm256_add_ps((bx), _mm256_mul_ps(hi, x1)); \
+        } while (0)
+        NL_ACC_ROW(p0, s0, a0, b0);
+        NL_ACC_ROW(p1, s1, a1, b1);
+        NL_ACC_ROW(p2, s2, a2, b2);
+        NL_ACC_ROW(p3, s3, a3, b3);
+#undef NL_ACC_ROW
+    }
+    out4[0] = hsum256_pair(a0, b0);
+    out4[1] = hsum256_pair(a1, b1);
+    out4[2] = hsum256_pair(a2, b2);
+    out4[3] = hsum256_pair(a3, b3);
+}
 #else
 static float row_dot(const Matrix *w, int row, const float *x)
 {
@@ -517,6 +571,11 @@ static float row_dot(const Matrix *w, int row, const float *x)
     }
     return dot_f32(values, x, n);
 }
+
+static void row_dot4_nvfp4(const Matrix *w, int row0, const float *x, float out4[4])
+{
+    for (int j = 0; j < 4; ++j) out4[j] = row_dot(w, row0 + j, x);
+}
 #endif
 
 typedef struct {
@@ -537,6 +596,10 @@ static void project_rows(void *ctx, int task, int thread)
         const float *weights = (const float *)job->w->data;
         for (int i = first; i < end; ++i)
             job->out[i] = dot_f32(weights + i * job->w->cols, job->x, job->w->cols);
+    } else if (job->w->type == TP_U8) {
+        int i = first;
+        for (; i + 4 <= end; i += 4) row_dot4_nvfp4(job->w, i, job->x, job->out + i);
+        for (; i < end; ++i) job->out[i] = row_dot(job->w, i, job->x);
     } else {
         for (int i = first; i < end; ++i) job->out[i] = row_dot(job->w, i, job->x);
     }
@@ -607,10 +670,146 @@ int nl_head_view(const NLModel *m, NLHeadView *out) {
 
 int nl_head_bind_backend(NLModel *m, void *ctx, NLHeadProjectFn project_head,
                          NLHeadDestroyFn destroy) {
-    if (!m || !ctx || !project_head || m->head_project || m->pos || m->ss) return -1;
+    if (!m || !ctx || !project_head || m->head_project || m->step_backend || m->pos || m->ss) return -1;
     m->head_ctx = ctx;
     m->head_project = project_head;
     m->head_destroy = destroy;
+    return 0;
+}
+
+int nl_model_view(const NLModel *m, NLModelView *out) {
+    if (!m || !out) return -1;
+    memset(out, 0, sizeof *out);
+    out->schedule = schedule;
+    out->e4 = m->e4;
+    out->final_gamma = m->final_gamma;
+    for (int i = 0; i < LAYERS; ++i) out->gamma[i] = m->gamma[i];
+    for (int i = 0; i < MAMBAS; ++i) {
+        const Mamba *mb = &m->mamba[i];
+        out->mamba[i].in  = (NLFp8View){mb->in.data,  mb->in.rows,  mb->in.cols,  mb->in.input_scale,  mb->in.value};
+        out->mamba[i].out = (NLFp8View){mb->out.data, mb->out.rows, mb->out.cols, mb->out.input_scale, mb->out.value};
+        out->mamba[i].taps = mb->taps;
+        out->mamba[i].bias = mb->bias;
+        out->mamba[i].a_log = mb->a_log;
+        out->mamba[i].d = mb->d;
+        out->mamba[i].dt_bias = mb->dt_bias;
+        out->mamba[i].gamma = mb->gamma;
+    }
+    for (int i = 0; i < MOES; ++i) {
+        const Moe *me = &m->moe[i];
+        out->moe[i].gate = me->gate;
+        out->moe[i].correction = me->correction;
+        for (int e = 0; e <= NL_EXPERTS; ++e) {
+            out->moe[i].up[e]   = (NLNvfp4View){me->expert[e].up.data,   me->expert[e].up.blocks,   me->expert[e].up.rows,   me->expert[e].up.cols,   me->expert[e].up.value};
+            out->moe[i].down[e] = (NLNvfp4View){me->expert[e].down.data, me->expert[e].down.blocks, me->expert[e].down.rows, me->expert[e].down.cols, me->expert[e].down.value};
+        }
+    }
+    for (int i = 0; i < ATTNS; ++i) {
+        const Attention *at = &m->attention[i];
+        out->attn[i].q = (NLBf16View){at->q.data, at->q.rows, at->q.cols};
+        out->attn[i].k = (NLBf16View){at->k.data, at->k.rows, at->k.cols};
+        out->attn[i].v = (NLBf16View){at->v.data, at->v.rows, at->v.cols};
+        out->attn[i].o = (NLBf16View){at->o.data, at->o.rows, at->o.cols};
+        out->attn[i].k_scale = at->k_scale;
+        out->attn[i].v_scale = at->v_scale;
+        out->attn[i].k_lut = at->key;
+        out->attn[i].v_lut = at->value;
+    }
+    out->head = (NLNvfp4View){m->head.data, m->head.blocks, m->head.rows, m->head.cols, m->head.value};
+    return 0;
+}
+
+void nl_embed_token(const NLModel *m, int id, float *out_hidden) {
+    if (!m || !out_hidden || id < 0 || id >= VOCAB) return;
+    const uint8_t *row = m->embedding + (size_t)2 * (size_t)id * NL_HIDDEN;
+    for (int i = 0; i < NL_HIDDEN; ++i) out_hidden[i] = bf16(row + 2 * i);
+}
+
+typedef struct {
+    const Moe *w;
+    const float *x;
+    const int *ids;
+    float *up_buf;
+    float *down_buf;
+    int count;
+    int chunks;
+    int stage;
+} NLColdJob;
+
+static void cold_expert_worker(void *ctx, int task, int thread) {
+    const NLColdJob *j = (const NLColdJob *)ctx;
+    (void)thread;
+    if (ctrlc_pressed()) return;
+    int k = task / j->chunks;
+    int c = task % j->chunks;
+    int first = c * 32;
+    const Expert *ex = &j->w->expert[j->ids[k]];
+    if (j->stage == 0) {
+        int end = first + 32;
+        if (end > EXPAND) end = EXPAND;
+        float *dst = j->up_buf + (size_t)k * EXPAND;
+        int r = first;
+        if (ex->up.type == TP_U8) {
+            for (; r + 4 <= end; r += 4) {
+                float tmp4[4];
+                row_dot4_nvfp4(&ex->up, r, j->x, tmp4);
+                for (int q = 0; q < 4; ++q) {
+                    float v = tmp4[q] < 0.0f ? 0.0f : tmp4[q];
+                    dst[r + q] = v * v;
+                }
+            }
+        }
+        for (; r < end; ++r) {
+            float v = row_dot(&ex->up, r, j->x);
+            if (v < 0.0f) v = 0.0f;
+            dst[r] = v * v;
+        }
+    } else {
+        int end = first + 32;
+        if (end > NL_HIDDEN) end = NL_HIDDEN;
+        const float *src = j->up_buf + (size_t)k * EXPAND;
+        float *dst = j->down_buf + (size_t)k * NL_HIDDEN;
+        int r = first;
+        if (ex->down.type == TP_U8) {
+            for (; r + 4 <= end; r += 4) row_dot4_nvfp4(&ex->down, r, src, dst + r);
+        }
+        for (; r < end; ++r)
+            dst[r] = row_dot(&ex->down, r, src);
+    }
+}
+
+int nl_eval_experts_cpu(NLModel *m, int moe_idx, const float *x,
+                        const int *ids, const float *weights, int count,
+                        float *accum_out) {
+    if (!m || moe_idx < 0 || moe_idx >= MOES || !x || !ids || !weights || !accum_out ||
+        count < 1 || count > NL_TOP_K) return -1;
+    const Moe *w = &m->moe[moe_idx];
+    for (int k = 0; k < count; ++k)
+        if (ids[k] < 0 || ids[k] >= NL_EXPERTS || !isfinite(weights[k])) return -1;
+    int up_chunks = (EXPAND + 31) / 32;
+    NLColdJob j0 = {w, x, ids, m->cold_up, m->routed, count, up_chunks, 0};
+    pool_run(cold_expert_worker, &j0, count * up_chunks);
+    if (ctrlc_pressed()) return -1;
+    int dn_chunks = (NL_HIDDEN + 31) / 32;
+    NLColdJob j1 = {w, x, ids, m->cold_up, m->routed, count, dn_chunks, 1};
+    pool_run(cold_expert_worker, &j1, count * dn_chunks);
+    if (ctrlc_pressed()) return -1;
+    for (int i = 0; i < NL_HIDDEN; ++i) {
+        float sum = 0.0f;
+        for (int k = 0; k < count; ++k)
+            sum += weights[k] * m->routed[(size_t)k * NL_HIDDEN + i];
+        accum_out[i] = sum;
+    }
+    return finite_vector(accum_out, NL_HIDDEN) ? 0 : -1;
+}
+
+int nl_step_bind_backend(NLModel *m, void *ctx, NLStepBackendFn step_fn,
+                         NLResetBackendFn reset_fn, NLHeadDestroyFn destroy_fn) {
+    if (!m || !ctx || !step_fn || m->step_backend || m->head_project || m->pos || m->ss) return -1;
+    m->step_ctx = ctx;
+    m->step_backend = step_fn;
+    m->step_reset = reset_fn;
+    m->step_destroy = destroy_fn;
     return 0;
 }
 static int output_head(NLModel *m)
@@ -844,6 +1043,20 @@ static int step(NLModel *m, int id, float *logits)
 int nl_step(NLModel *m, int id, float *logits)
 {
     if (m && m->ss && (m->ss->verify_count || m->ss->failed)) return -1;
+    if (m && m->step_backend && !m->ss) {
+        if (id < 0 || id >= VOCAB || m->pos >= m->context || ctrlc_pressed()) return -1;
+        char err[192] = "";
+        if (m->step_backend(m->step_ctx, id, m->pos, logits, err, sizeof err) != 0) {
+            fprintf(stderr, "Lightning Vulkan step failed: %s\n", *err ? err : "runtime error");
+            return -1;
+        }
+        if (logits && projection_f32_result(logits, 1, VOCAB, NULL) != PROJECTION_OK) {
+            fprintf(stderr, "Lightning Vulkan step returned nonfinite logits\n");
+            return -1;
+        }
+        ++m->pos;
+        return 0;
+    }
     return step(m, id, logits);
 }
 

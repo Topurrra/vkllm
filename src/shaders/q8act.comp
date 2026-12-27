@@ -1,0 +1,46 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+// Quantizes T activation rows (cols floats per row, cols % 32 == 0, stride xs floats) into
+// 32-element int8 blocks (8 uint32 words = 32 bytes in qx) + vec2(scale, sum_q) (8 bytes in dx).
+// One 32-lane subgroup per (block b, token t): zero shared memory, zero barriers.
+// Dispatch: x = cols / 32, y = T.
+layout(local_size_x = 32) in;
+layout(push_constant) uniform P {
+    uvec2 x, qx, dx;
+    int cols, T, xs, pad;
+} p;
+
+void main() {
+    uint b = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint nb = uint(p.cols) >> 5;
+    if (b >= nb || t >= uint(p.T)) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    float v = F32(p.x).v[t * uint(p.xs) + b * 32u + lane];
+    float amax = subgroupMax(abs(v));
+    float d = amax / 127.0;
+    int q = d > 0.0 ? clamp(int(roundEven(v / d)), -127, 127) : 0;
+    int sum_q = subgroupAdd(q);
+
+    // All 32 lanes participate in subgroupShuffle before lanes (lane & 3) == 0 store packed words.
+    int q1 = subgroupShuffle(q, (lane + 1u) & 31u);
+    int q2 = subgroupShuffle(q, (lane + 2u) & 31u);
+    int q3 = subgroupShuffle(q, (lane + 3u) & 31u);
+    uint blk = t * nb + b;
+    if ((lane & 3u) == 0u) {
+        uint packed = (uint(q) & 0xFFu)
+                    | ((uint(q1) & 0xFFu) << 8)
+                    | ((uint(q2) & 0xFFu) << 16)
+                    | ((uint(q3) & 0xFFu) << 24);
+        U32(p.qx).v[blk * 8u + (lane >> 2)] = packed;
+    }
+    if (lane == 0u) {
+        F32(p.dx).v[blk * 2u] = d;
+        F32(p.dx).v[blk * 2u + 1u] = float(sum_q);
+    }
+}

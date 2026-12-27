@@ -1,5 +1,8 @@
 # Phase A CPU kernels
 
+> **Status update (PR #19 `7216737` + Phase 2.2) — Implemented / owner-sampled, full cross-model validation open.**
+> The Windows CPU + Vulkan hybrid MoE acceleration baseline is merged in PR #19 (`7216737`): AVX2 fused `swiglu_quant_q8_rows`, Windows P-core worker ordering + active-pass pool spin, `repack_experts`, 32-lane subgroup `mm32`/`mm4_32` Vulkan shaders, fused `HC=4` mixers, `WT_KF4` GPU + 4-scale MSE role-protected `tools/requant.py`, Zipf hot-expert cache hysteresis, and 1-layer-ahead CPU cold-expert prefetch. Phase 2.2 adds the disk-backed `<model>.rp4` zero-RAM repack cache and GPU-head `DFlash2` top-`K` scoring (`VKLLM_GPU_DF_HEAD`). Open next steps: `INT8 dp4a` Vulkan kernels, mid-pass GPU PLE/expert deduplication, and full cross-model validation.
+
 ## W19 · NT4 reaches the right workload
 
 The pinned 307-token survey reported 33.6 prompt tok/s for the reference and 33.4 for the split implementation. Lines 60 and 107 of `vkllm-phase-a-20261218-201451-e6171236.txt` show identical ordinary prompt `rp_q4` counts of `0/0/1130496/85917696/0` at widths 1/2/3/4/8. Width four covers 76 of 77 reported repacked Q4 tiles by weight-row count. The ordinary decode counters at lines 62 and 109 are all width one. A change to NT4 therefore targets prefill and eligible verification work. It cannot accelerate those singleton calls directly.

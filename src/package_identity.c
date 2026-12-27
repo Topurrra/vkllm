@@ -57,13 +57,18 @@ PackageDecision package_decide(PackageIdentity id, PackageIntent intent) {
             else { d.disposition=PKG_DECISION_ALLOW; d.reason=PKG_REASON_NONE; d.allowed_modes=PKG_MODE_CPU|PKG_MODE_TEXT; }
         } else { d.reason=PKG_REASON_CAPABILITY; d.route="unsupported native text family"; }
         if (id.text_family==TP_LIGHTNING && d.disposition!=PKG_DECISION_REJECT)
-            d.allowed_modes|=PKG_MODE_VOCAB_HEAD;
+            d.allowed_modes|=PKG_MODE_VULKAN|PKG_MODE_VOCAB_HEAD;
         break;
     case PKG_GGUF:
-        d.route="GGUF: execution modes require architecture validation";
-        if (intent == PKG_INTENT_PULL) d.reason=PKG_REASON_CAPABILITY;
-        else if (intent == PKG_INTENT_EXECUTE) { d.disposition=PKG_DECISION_ROUTE; d.reason=PKG_REASON_MANUAL_ONLY; d.allowed_modes=PKG_MODE_CPU|PKG_MODE_RAW; }
-        else { d.disposition=PKG_DECISION_ALLOW; d.reason=PKG_REASON_NONE; d.allowed_modes=PKG_MODE_CPU|PKG_MODE_RAW; }
+        d.route="GGUF: validate architecture and tokenizer before execution";
+        if (intent == PKG_INTENT_PULL || intent == PKG_INTENT_PROFILE) d.reason=PKG_REASON_CAPABILITY;
+        else if (intent == PKG_INTENT_EXECUTE) {
+            d.disposition=PKG_DECISION_ROUTE; d.reason=PKG_REASON_VALIDATION_REQUIRED;
+            d.allowed_modes=PKG_MODE_CPU|PKG_MODE_VULKAN|PKG_MODE_RAW|PKG_MODE_TEXT;
+        } else {
+            d.disposition=PKG_DECISION_ALLOW; d.reason=PKG_REASON_NONE;
+            d.allowed_modes=PKG_MODE_CPU|PKG_MODE_VULKAN|PKG_MODE_RAW|PKG_MODE_TEXT;
+        }
         break;
     case PKG_ANIMATION: case PKG_TRANSCRIPTION: case PKG_SYNTHESIS:
         d.reason=PKG_REASON_CAPABILITY;

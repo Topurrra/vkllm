@@ -61,9 +61,15 @@ typedef struct {
     ModelMeta *gguf_meta;
     void *gguf_allocation;
     uint8_t *gguf_weights;
+    MappedFile rp_mf;
     unsigned overflow, watch;
     int evidence_role;
     const char *route_reason;
+    float *qscore_mid;
+    int qcache_age[MAX_LAYERS];
+    int qcache_hi[MAX_LAYERS];
+    int qcache_n[MAX_LAYERS];
+    int *qcache_pages;
 } ModelStorage;
 
 static ModelStorage *rm_store(Model *m) { return (ModelStorage *)m; }
@@ -478,9 +484,38 @@ static void df_capture(Model *m, int slot, int T, const float *src);
    single-row path still read it). Excluded by design: the routed experts (too big to duplicate),
    the lm_head (scored row by row), the c_* column copies of input skipping, matrices of layers
    fully on the GPU, and the Inkling-2 / vision / DFlash paths. */
+static int rp_local_cache_dir(char *out, size_t cap) {
+    if (!out || cap < 16) return -1;
+    const char *env = getenv("VKLLM_CACHE_DIR");
+    int n = -1;
+    if (env && env[0]) {
+        n = snprintf(out, cap, "%s", env);
+    } else {
+#ifdef _WIN32
+        const char *la = getenv("LOCALAPPDATA");
+        const char *tmp = getenv("TEMP");
+        if (la && la[0]) n = snprintf(out, cap, "%s\\vkllm\\cache", la);
+        else if (tmp && tmp[0]) n = snprintf(out, cap, "%s\\vkllm-cache", tmp);
+        else return -1;
+#else
+        const char *xdg = getenv("XDG_CACHE_HOME");
+        const char *home = getenv("HOME");
+        if (xdg && xdg[0]) n = snprintf(out, cap, "%s/vkllm", xdg);
+        else if (home && home[0]) n = snprintf(out, cap, "%s/.cache/vkllm", home);
+        else n = snprintf(out, cap, "/tmp/vkllm-cache");
+#endif
+    }
+    if (n <= 0 || (size_t)n >= cap) return -1;
+    if (make_dirs(out) != 0) return -1;
+    return 0;
+}
+
+static int g_gpu_kv_max = 0;
+void model_set_gpu_kv_max(int max_tokens) { g_gpu_kv_max = max_tokens; }
+
 #if defined(__x86_64__) || defined(_M_X64)
 extern const int8_t KF4_VALUES[16];   /* in kernels.c */
-typedef struct { Model *m; const uint8_t *src; int type, cols; int64_t rows4; QMat rp; size_t nbytes; uint8_t *buf; } RpMat;
+typedef struct { Model *m; const uint8_t *src; int type, cols; int64_t rows4; QMat rp; size_t nbytes; uint8_t *buf; int mapped; } RpMat;
 static RpMat *g_rp; static int g_rp_n, g_rp_cap;
 #define RP_ROWS 512   /* rows one repack task handles */
 
@@ -490,6 +525,7 @@ static RpMat *rp_find(const uint8_t *data, int type, int cols) {
     return NULL;
 }
 static int rp_find_slice(const QMat *W, QMat *out) {
+    if (weight_is_rp(W->type)) return 0;
     for (int i = 0; i < g_rp_n; i++) {
         const RpMat *e = &g_rp[i];
         if (e->type != W->type || e->cols != W->cols) continue;
@@ -511,12 +547,16 @@ static int rp_find_slice(const QMat *W, QMat *out) {
 }
 static double rp_bytes(const Model *m) {
     uint64_t b = 0;
-    for (int i = 0; i < g_rp_n; i++) if (g_rp[i].m == m) b += g_rp[i].nbytes;
+    for (int i = 0; i < g_rp_n; i++) if (g_rp[i].m == m && !g_rp[i].mapped) b += g_rp[i].nbytes;
     return (double)b;
 }
 static void rp_free_model(const Model *m) {
     for (int i = 0; i < g_rp_n; i++)
-        if (g_rp[i].m == m) { free_huge((void *)g_rp[i].buf, g_rp[i].nbytes); g_rp[i] = g_rp[--g_rp_n]; i--; }
+        if (g_rp[i].m == m) {
+            if (!g_rp[i].mapped) free_huge((void *)g_rp[i].buf, g_rp[i].nbytes);
+            g_rp[i] = g_rp[--g_rp_n];
+            i--;
+        }
 }
 static void rp_task(void *vctx, int task, int thread) {
     (void)thread;
@@ -599,6 +639,714 @@ static void rp_layer(Model *m, const Layer *L) {   /* the dense matrices mm_run 
     rp_mat(m, &L->attn_hc.down); rp_mat(m, &L->attn_hc.up); rp_mat(m, &L->attn_hc.inj);
     rp_mat(m, &L->mlp_hc.down); rp_mat(m, &L->mlp_hc.up); rp_mat(m, &L->mlp_hc.inj);
 }
+
+/* Disk-backed .rp4 zero-copy repack cache (<model>.rp4): stores pre-transposed 4-row
+   tensors on disk so subsequent launches mmap them directly with 0 private RAM. */
+#define RP_CACHE_MAGIC "VKRPK001"
+#define RP_CACHE_VERSION 1u
+typedef struct {
+    char magic[8];          /* "VKRPK001" */
+    uint32_t version;       /* 1 */
+    uint32_t n_entries;
+    uint64_t src_size;      /* m->mf.size */
+    uint64_t src_fp;        /* 64-bit FNV-1a over m->mf.size, first 4096 B, and m->dir[0..ndir) */
+    uint64_t dir_offset;    /* byte offset of RpCacheEnt[n_entries] */
+    uint64_t total_size;    /* exact file byte length */
+    uint64_t reserved[2];
+} RpCacheHdr;
+typedef struct {
+    uint64_t src_off;       /* (uint64_t)(w->data - m->mf.base) */
+    uint64_t rp_off;        /* 64-byte aligned offset in .rp4 */
+    uint64_t nbytes;        /* rows4 * rp.row_bytes */
+    int64_t rows;           /* w->rows */
+    int64_t rows4;          /* w->rows & ~3 */
+    int32_t type;           /* w->type */
+    int32_t cols;           /* w->cols */
+} RpCacheEnt;
+
+static void rp_fnv_bytes(uint64_t *h, const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    uint64_t v = *h;
+    for (size_t i = 0; i < n; i++) v = (v ^ b[i]) * UINT64_C(1099511628211);
+    *h = v;
+}
+static void rp_fnv_u64(uint64_t *h, uint64_t x) {
+    uint64_t v = *h;
+    for (int s = 0; s < 64; s += 8) v = (v ^ ((x >> s) & 255u)) * UINT64_C(1099511628211);
+    *h = v;
+}
+static uint64_t rp_src_fingerprint(const Model *m) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    rp_fnv_u64(&h, m->mf.size);
+    size_t head = m->mf.size < 4096u ? (size_t)m->mf.size : 4096u;
+    if (m->mf.base && head) rp_fnv_bytes(&h, m->mf.base, head);
+    rp_fnv_u64(&h, (uint64_t)(m->ndir > 0 ? m->ndir : 0));
+    if (m->dir) {
+        for (int i = 0; i < m->ndir; i++) {
+            const VkllmTensor *t = &m->dir[i];
+            rp_fnv_bytes(&h, t->name, sizeof t->name);
+            rp_fnv_u64(&h, (uint64_t)t->type);
+            rp_fnv_u64(&h, (uint64_t)t->ndim);
+            for (int d = 0; d < 4; d++) rp_fnv_u64(&h, t->shape[d]);
+            rp_fnv_u64(&h, t->offset);
+            rp_fnv_u64(&h, t->nbytes);
+        }
+    }
+    return h;
+}
+static int rp_mat_eligible(const Model *m, const QMat *w, uint64_t *out_src_off,
+                           int64_t *out_rows4, size_t *out_row_bytes, uint64_t *out_nbytes) {
+    if (!m || !m->mf.base || !w || !w->data || w->rows < 4) return 0;
+    if (w->type != WT_Q8 && w->type != WT_Q4 && w->type != WT_KF4) return 0;
+    if (w->cols < 256 || w->cols % 256 != 0) return 0;
+    uintptr_t base = (uintptr_t)m->mf.base, a = (uintptr_t)w->data;
+    if (a < base || (uint64_t)(a - base) >= m->mf.size) return 0;
+    uint64_t src_off = (uint64_t)(a - base);
+    int nb = w->cols / QBLOCK, ngrp = nb / 8;
+    size_t wb = w->type == WT_Q8 ? 256 : 128, gsz = 64 + 4 * wb;
+    size_t rb = (size_t)ngrp * (gsz / 4);
+    int64_t rows4 = w->rows & ~(int64_t)3;
+    if (rb == 0 || (uint64_t)rows4 > UINT64_MAX / (uint64_t)rb) return 0;
+    uint64_t nbytes = (uint64_t)rows4 * (uint64_t)rb;
+    if (nbytes > m->mf.size - src_off) return 0;
+    if (out_src_off) *out_src_off = src_off;
+    if (out_rows4) *out_rows4 = rows4;
+    if (out_row_bytes) *out_row_bytes = rb;
+    if (out_nbytes) *out_nbytes = nbytes;
+    return 1;
+}
+
+typedef struct { const QMat **items; int n, cap; } RpMatList;
+static int rp_list_push(RpMatList *list, const Model *m, const QMat *w) {
+    if (!rp_mat_eligible(m, w, NULL, NULL, NULL, NULL)) return 0;
+    for (int i = 0; i < list->n; i++) {
+        const QMat *p = list->items[i];
+        if (p->data == w->data && p->type == w->type && p->cols == w->cols) return 0;
+    }
+    if (list->n == list->cap) {
+        int cap = list->cap ? 2 * list->cap : 64;
+        const QMat **n = (const QMat **)realloc(list->items, sizeof(*n) * (size_t)cap);
+        if (!n) return -1;
+        list->items = n; list->cap = cap;
+    }
+    list->items[list->n++] = w;
+    return 0;
+}
+static int rp_collect_layer_dense(RpMatList *list, const Model *m, const Layer *L) {
+    const QMat *mats[] = {
+        &L->qkv, &L->z, &L->b, &L->a, &L->out,
+        &L->q, &L->k, &L->v, &L->o, &L->idx_qk,
+        &L->router, &L->shared_gate, &L->sh_gate, &L->sh_up, &L->sh_down,
+        &L->mlp_gate, &L->mlp_up, &L->mlp_down,
+        &L->ple_gate, &L->ple_proj,
+        &L->attn_hc.down, &L->attn_hc.up, &L->attn_hc.inj,
+        &L->mlp_hc.down, &L->mlp_hc.up, &L->mlp_hc.inj
+    };
+    for (size_t i = 0; i < sizeof(mats) / sizeof(mats[0]); i++)
+        if (rp_list_push(list, m, mats[i]) != 0) return -1;
+    return 0;
+}
+static int rp_collect_model(RpMatList *list, const Model *m, int do_dense, int do_experts, int all_layers) {
+    int NL = m->c[C_LAYERS];
+    const Mtp *P = &m->mtp;
+    if (do_dense) {
+        for (int l = 0; l < NL; l++)
+            if (all_layers || !m->layers[l].gpu)
+                if (rp_collect_layer_dense(list, m, &m->layers[l]) != 0) return -1;
+        if (P->on)
+            if (rp_collect_layer_dense(list, m, &P->L) != 0) return -1;
+        if (m->HCn > 1) {
+            if (rp_list_push(list, m, &m->final_hc.down) != 0 ||
+                rp_list_push(list, m, &m->final_hc.up) != 0 ||
+                rp_list_push(list, m, &m->final_hc.inj) != 0) return -1;
+        }
+        if (rp_list_push(list, m, &m->gple_proj) != 0) return -1;
+        if (!rm_view(m)->evidence_role) {
+            if (rp_list_push(list, m, &m->ple.key) != 0 ||
+                rp_list_push(list, m, &m->ple.value) != 0) return -1;
+        }
+    }
+    if (do_experts) {
+        if (P->on && P->L.moe && (all_layers || !P->L.gpu_experts)) {
+            if (rp_list_push(list, m, &P->L.ex_gate_up) != 0 ||
+                rp_list_push(list, m, &P->L.ex_down) != 0) return -1;
+        }
+        for (int l = 0; l < NL; l++) {
+            if (!m->layers[l].moe) continue;
+            if (!all_layers && m->layers[l].gpu_experts) continue;
+            if (rp_list_push(list, m, &m->layers[l].ex_gate_up) != 0 ||
+                rp_list_push(list, m, &m->layers[l].ex_down) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
+static int rp_cache_validate(const MappedFile *rp_mf, const Model *m, uint64_t src_fp) {
+    if (!rp_mf || !rp_mf->base || rp_mf->size < sizeof(RpCacheHdr)) return 0;
+    RpCacheHdr hdr;
+    memcpy(&hdr, rp_mf->base, sizeof hdr);
+    if (memcmp(hdr.magic, RP_CACHE_MAGIC, 8) != 0 || hdr.version != RP_CACHE_VERSION) return 0;
+    if (hdr.src_size != m->mf.size || hdr.src_fp != src_fp) return 0;
+    if (hdr.total_size != rp_mf->size || hdr.n_entries == 0) return 0;
+    if (hdr.dir_offset < sizeof(RpCacheHdr) || hdr.dir_offset > hdr.total_size || (hdr.dir_offset & 7u) != 0) return 0;
+    uint64_t dir_avail = hdr.total_size - hdr.dir_offset;
+    if ((uint64_t)hdr.n_entries > dir_avail / sizeof(RpCacheEnt)) return 0;
+    if ((uint64_t)hdr.n_entries * sizeof(RpCacheEnt) != dir_avail) return 0;
+    for (uint32_t i = 0; i < hdr.n_entries; i++) {
+        RpCacheEnt ent;
+        memcpy(&ent, rp_mf->base + hdr.dir_offset + (uint64_t)i * sizeof(RpCacheEnt), sizeof ent);
+        if ((ent.rp_off & 63u) != 0 || ent.rp_off < sizeof(RpCacheHdr) || ent.rp_off > hdr.dir_offset) return 0;
+        if (ent.nbytes > hdr.dir_offset - ent.rp_off) return 0;
+        if (ent.type != WT_Q8 && ent.type != WT_Q4 && ent.type != WT_KF4) return 0;
+        if (ent.cols < 256 || ent.cols % 256 != 0) return 0;
+        if (ent.rows < 4 || ent.rows4 != (ent.rows & ~(int64_t)3)) return 0;
+        int nb = ent.cols / QBLOCK, ngrp = nb / 8;
+        size_t wb = ent.type == WT_Q8 ? 256 : 128, gsz = 64 + 4 * wb;
+        size_t rb = (size_t)ngrp * (gsz / 4);
+        if (rb == 0 || (uint64_t)ent.rows4 > UINT64_MAX / (uint64_t)rb) return 0;
+        if (ent.nbytes != (uint64_t)ent.rows4 * (uint64_t)rb) return 0;
+        if (ent.src_off >= m->mf.size || ent.nbytes > m->mf.size - ent.src_off) return 0;
+    }
+    return 1;
+}
+static int rp_cache_find_ent(const MappedFile *rp_mf, const Model *m, const QMat *w, RpCacheEnt *out) {
+    uint64_t src_off = 0, nbytes = 0;
+    int64_t rows4 = 0;
+    if (!rp_mat_eligible(m, w, &src_off, &rows4, NULL, &nbytes)) return 0;
+    RpCacheHdr hdr;
+    memcpy(&hdr, rp_mf->base, sizeof hdr);
+    for (uint32_t i = 0; i < hdr.n_entries; i++) {
+        RpCacheEnt ent;
+        memcpy(&ent, rp_mf->base + hdr.dir_offset + (uint64_t)i * sizeof(RpCacheEnt), sizeof ent);
+        if (ent.src_off == src_off && ent.type == w->type && ent.cols == w->cols &&
+            ent.rows == w->rows && ent.rows4 == rows4 && ent.nbytes == nbytes) {
+            if (out) *out = ent;
+            return 1;
+        }
+    }
+    return 0;
+}
+static int rp_cache_covers(const MappedFile *rp_mf, const Model *m, const RpMatList *need) {
+    for (int i = 0; i < need->n; i++)
+        if (!rp_cache_find_ent(rp_mf, m, need->items[i], NULL)) return 0;
+    return 1;
+}
+static int rp_bind_mapped(Model *m, const QMat *w, const MappedFile *rp_mf, const RpCacheEnt *ent) {
+    if (rp_find(w->data, w->type, w->cols)) return 0;
+    if (g_rp_n == g_rp_cap) {
+        int cap = g_rp_cap ? 2 * g_rp_cap : 64;
+        RpMat *n = (RpMat *)realloc(g_rp, sizeof(RpMat) * (size_t)cap);
+        if (!n) return -1;
+        g_rp = n; g_rp_cap = cap;
+    }
+    RpMat e; memset(&e, 0, sizeof e);
+    e.m = m; e.src = w->data; e.type = w->type; e.cols = w->cols;
+    int nb = w->cols / QBLOCK, ngrp = nb / 8;
+    size_t wb = w->type == WT_Q8 ? 256 : 128, gsz = 64 + 4 * wb;
+    e.rp = *w;
+    e.rp.type = w->type == WT_Q8 ? WT_RP_Q8 : w->type == WT_Q4 ? WT_RP_Q4 : WT_RP_KF4;
+    e.rp.row_bytes = (size_t)ngrp * (gsz / 4);
+    e.rp.data = rp_mf->base + ent->rp_off;
+    e.rows4 = ent->rows4;
+    e.nbytes = (size_t)ent->nbytes;
+    e.buf = NULL;
+    e.mapped = 1;
+    g_rp[g_rp_n++] = e;
+    return 0;
+}
+
+typedef struct {
+    const Model *m;
+    const RpMatList *build;
+    uint64_t src_fp;
+    RpCacheEnt *ents;
+    uint64_t dir_offset;
+    uint64_t total_size;
+    size_t max_nbytes;
+} RpCacheWriteCtx;
+
+static int rp_cache_write_cb(FILE *f, void *vctx) {
+    const RpCacheWriteCtx *ctx = (const RpCacheWriteCtx *)vctx;
+    uint8_t *scratch = (uint8_t *)alloc_huge_try(ctx->max_nbytes);
+    if (!scratch) return -1;
+    RpCacheHdr hdr;
+    memset(&hdr, 0, sizeof hdr);
+    memcpy(hdr.magic, RP_CACHE_MAGIC, 8);
+    hdr.version = RP_CACHE_VERSION;
+    hdr.n_entries = (uint32_t)ctx->build->n;
+    hdr.src_size = ctx->m->mf.size;
+    hdr.src_fp = ctx->src_fp;
+    hdr.dir_offset = ctx->dir_offset;
+    hdr.total_size = ctx->total_size;
+    if (fwrite(&hdr, sizeof hdr, 1, f) != 1) { free_huge(scratch, ctx->max_nbytes); return -1; }
+    static const uint8_t zpad[64] = {0};
+    for (int i = 0; i < ctx->build->n; i++) {
+        const QMat *w = ctx->build->items[i];
+        const RpCacheEnt *ent = &ctx->ents[i];
+        RpMat tmp;
+        memset(&tmp, 0, sizeof tmp);
+        tmp.src = w->data;
+        tmp.type = w->type;
+        tmp.cols = w->cols;
+        tmp.rows4 = ent->rows4;
+        tmp.nbytes = (size_t)ent->nbytes;
+        tmp.buf = scratch;
+        pool_run(rp_task, &tmp, (int)((tmp.rows4 + RP_ROWS - 1) / RP_ROWS));
+        size_t pos = 0;
+        while (pos < tmp.nbytes) {
+            size_t chunk = tmp.nbytes - pos;
+            if (chunk > (64u << 20)) chunk = (64u << 20);
+            if (fwrite(scratch + pos, 1, chunk, f) != chunk) { free_huge(scratch, ctx->max_nbytes); return -1; }
+            pos += chunk;
+        }
+        size_t pad = (size_t)((64u - (ent->nbytes & 63u)) & 63u);
+        if (pad && fwrite(zpad, 1, pad, f) != pad) { free_huge(scratch, ctx->max_nbytes); return -1; }
+    }
+    if (fwrite(ctx->ents, sizeof(RpCacheEnt), (size_t)ctx->build->n, f) != (size_t)ctx->build->n) {
+        free_huge(scratch, ctx->max_nbytes);
+        return -1;
+    }
+    free_huge(scratch, ctx->max_nbytes);
+    return 0;
+}
+
+static int rp_journal_path(char *out, size_t cap) {
+    char dir[1024];
+    if (rp_local_cache_dir(dir, sizeof dir) != 0) return -1;
+#ifdef _WIN32
+    int n = snprintf(out, cap, "%s\\repack_journal.bin", dir);
+#else
+    int n = snprintf(out, cap, "%s/repack_journal.bin", dir);
+#endif
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+#define RP_JRN_MAGIC "VKRJRN01"
+#define RP_JRN_END   "VKRJEND1"
+typedef struct {
+    char magic[8];
+    uint64_t path_len;
+    uint64_t t_off;
+    uint64_t nbytes;
+    uint64_t dir_entry_off;
+    VkllmTensor orig_dir;
+} RpJrnHdr;
+
+static int rp_write_chunks(FILE *f, const uint8_t *buf, uint64_t nbytes) {
+    uint64_t pos = 0;
+    while (pos < nbytes) {
+        size_t chunk = (nbytes - pos) > (64u << 20) ? (64u << 20) : (size_t)(nbytes - pos);
+        if (fwrite(buf + pos, 1, chunk, f) != chunk) return -1;
+        pos += chunk;
+    }
+    return 0;
+}
+
+static int rp_read_chunks(FILE *f, uint8_t *buf, uint64_t nbytes) {
+    uint64_t pos = 0;
+    while (pos < nbytes) {
+        size_t chunk = (nbytes - pos) > (64u << 20) ? (64u << 20) : (size_t)(nbytes - pos);
+        if (fread(buf + pos, 1, chunk, f) != chunk) return -1;
+        pos += chunk;
+    }
+    return 0;
+}
+
+static int rp_journal_replay(const char *path) {
+    if (!path || !path[0] || path[0] == '<') return 0;
+    char jpath[1200];
+    if (rp_journal_path(jpath, sizeof jpath) != 0) return 0;
+    FILE *jf = fopen_utf8(jpath, "rb");
+    if (!jf) return 0;
+    RpJrnHdr jh;
+    if (fread(&jh, sizeof jh, 1, jf) != 1 || memcmp(jh.magic, RP_JRN_MAGIC, 8) != 0) {
+        fclose(jf);
+        history_unlink(jpath);
+        return 0;
+    }
+    size_t plen = strlen(path);
+    if (jh.path_len == 0 || jh.path_len > 4096 || jh.nbytes == 0 || jh.nbytes > (UINT64_C(2) << 30)) {
+        fclose(jf);
+        history_unlink(jpath);
+        return 0;
+    }
+    char *stored_path = (char *)malloc((size_t)jh.path_len + 1);
+    if (!stored_path) { fclose(jf); return -1; }
+    if (fread(stored_path, 1, (size_t)jh.path_len, jf) != (size_t)jh.path_len) {
+        free(stored_path);
+        fclose(jf);
+        history_unlink(jpath);
+        return 0;
+    }
+    stored_path[jh.path_len] = 0;
+    if (jh.path_len != (uint64_t)plen || memcmp(stored_path, path, plen) != 0) {
+        free(stored_path);
+        fclose(jf);
+        return 0; /* journal belongs to another model */
+    }
+    free(stored_path);
+    char footer[8];
+    uint64_t footer_off = (uint64_t)sizeof(RpJrnHdr) + jh.path_len + jh.nbytes;
+    if (fseek64(jf, (long long)footer_off, SEEK_SET) != 0 ||
+        fread(footer, 1, 8, jf) != 8 || memcmp(footer, RP_JRN_END, 8) != 0) {
+        /* Journal itself was incomplete: target file was not touched yet. */
+        fclose(jf);
+        history_unlink(jpath);
+        return 0;
+    }
+    FILE *tf = fopen_utf8(path, "r+b");
+    if (!tf) {
+        fprintf(stderr, "error: repack journal recovery could not open '%s' for writing\n", path);
+        fclose(jf);
+        return -1;
+    }
+    uint8_t *buf = (uint8_t *)malloc(4u << 20);
+    if (!buf) { fclose(tf); fclose(jf); return -1; }
+    int ok = fseek64(jf, (long long)((uint64_t)sizeof(RpJrnHdr) + jh.path_len), SEEK_SET) == 0 &&
+             fseek64(tf, (long long)jh.t_off, SEEK_SET) == 0;
+    uint64_t rem = jh.nbytes;
+    while (ok && rem > 0) {
+        size_t chunk = rem > (4u << 20) ? (4u << 20) : (size_t)rem;
+        if (fread(buf, 1, chunk, jf) != chunk || fwrite(buf, 1, chunk, tf) != chunk) { ok = 0; break; }
+        rem -= chunk;
+    }
+    if (ok) {
+        if (fseek64(tf, (long long)jh.dir_entry_off, SEEK_SET) != 0 ||
+            fwrite(&jh.orig_dir, sizeof(VkllmTensor), 1, tf) != 1 ||
+            fflush(tf) != 0)
+            ok = 0;
+    }
+    free(buf);
+    fclose(tf);
+    fclose(jf);
+    if (!ok) {
+        fprintf(stderr, "error: repack journal recovery failed while restoring '%s'\n", path);
+        return -1;
+    }
+    history_unlink(jpath);
+    fprintf(stderr, "repack: recovered interrupted in-place upgrade for %s from local journal\n", path);
+    return 1;
+}
+
+static int mem_repack_match(const char *s);
+static int mem_layer_name(const char *s, const char **tail);
+
+static int rp_inplace_tensor_eligible(const VkllmTensor *t, uint64_t mf_size, int do_dense, int do_experts) {
+    if (!t || (t->type != WT_Q8 && t->type != WT_Q4 && t->type != WT_KF4)) return 0;
+    if (t->ndim < 2 || t->ndim > 4) return 0;
+    uint64_t cols_u = t->shape[t->ndim - 1];
+    if (cols_u < 256 || cols_u > INT_MAX || (cols_u % 256) != 0) return 0;
+    int cols = (int)cols_u;
+    size_t rb = qmat_row_bytes((int)t->type, cols);
+    if (rb == 0 || t->nbytes == 0 || (t->nbytes % rb) != 0) return 0;
+    uint64_t rows = t->nbytes / rb;
+    if (rows < 4 || (rows % 4) != 0) return 0;
+    if (t->offset >= mf_size || t->nbytes > mf_size - t->offset) return 0;
+    char nm[97];
+    memcpy(nm, t->name, 96);
+    nm[96] = 0;
+    const char *tail = nm;
+    int l = mem_layer_name(nm, &tail);
+    if (l >= -1) {
+        if (!strcmp(tail, "mlp.experts.gate_up_proj.weight") ||
+            !strcmp(tail, "mlp.experts.down_proj.weight"))
+            return do_experts != 0;
+        if (mem_repack_match(tail) ||
+            !strcmp(tail, "ple.key_proj.weight") ||
+            !strcmp(tail, "ple.value_proj.weight"))
+            return do_dense != 0;
+        return 0;
+    }
+    if (!strcmp(nm, "hyper_connection_mixer.input_mix_weight_down.weight") ||
+        !strcmp(nm, "hyper_connection_mixer.input_mix_weight_up.weight") ||
+        !strcmp(nm, "hyper_connection_mixer.block_inject_weight.weight") ||
+        !strcmp(nm, "per_layer_model_projection.weight"))
+        return do_dense != 0;
+    return 0;
+}
+
+typedef struct {
+    const uint8_t *src;
+    uint8_t *dst;
+    int base_type, cols;
+    int64_t rows;
+    size_t rb;
+} RpInplaceTaskCtx;
+
+static void rp_inplace_task(void *vctx, int task, int thread) {
+    (void)thread;
+    const RpInplaceTaskCtx *c = (const RpInplaceTaskCtx *)vctx;
+    int64_t r0 = (int64_t)task * RP_ROWS;
+    int64_t r1 = r0 + RP_ROWS;
+    if (r1 > c->rows) r1 = c->rows;
+    for (int64_t r = r0; r < r1; r += 4) {
+        weight_repack_tile(c->base_type,
+                           c->src + (size_t)r * c->rb,
+                           c->cols,
+                           c->dst + (size_t)r * c->rb);
+    }
+}
+
+typedef struct {
+    uint64_t offset;
+    uint64_t nbytes;
+    uint64_t dir_entry_off;
+    int64_t rows;
+    int cols;
+    int old_type;
+    int new_type;
+    size_t rb;
+    VkllmTensor orig_dir;
+} RpInplaceItem;
+
+/* Returns 1 if native WT_RP_* tensors are active in-place, 0 to fall back, -1 on fatal remap error. */
+static int rp_inplace_upgrade(Model *m, const char *path, int do_dense, int do_experts) {
+    const VkllmHeader *hdr = (const VkllmHeader *)m->mf.base;
+    const VkllmTensor *dir = (const VkllmTensor *)(m->mf.base + hdr->dir_offset);
+    uint32_t nt = hdr->n_tensors;
+    int n_need = 0, n_already_rp = 0;
+    for (uint32_t i = 0; i < nt; i++) {
+        if (weight_is_rp((int)dir[i].type)) n_already_rp++;
+        else if (rp_inplace_tensor_eligible(&dir[i], m->mf.size, do_dense, do_experts)) n_need++;
+    }
+    if (n_need == 0) {
+        if (n_already_rp > 0) {
+            fprintf(stderr, "repack: native pre-transposed tensors active in model file (+0.00 GB RAM, 0 extra disk bytes)\n");
+            return 1;
+        }
+        return 0;
+    }
+    char jpath[1200];
+    if (rp_journal_path(jpath, sizeof jpath) != 0) return 0;
+
+    RpInplaceItem *items = (RpInplaceItem *)calloc((size_t)n_need, sizeof *items);
+    if (!items) return 0;
+    int idx = 0;
+    size_t max_nbytes = 0;
+    for (uint32_t i = 0; i < nt && idx < n_need; i++) {
+        if (!rp_inplace_tensor_eligible(&dir[i], m->mf.size, do_dense, do_experts)) continue;
+        RpInplaceItem *it = &items[idx++];
+        it->offset = dir[i].offset;
+        it->nbytes = dir[i].nbytes;
+        it->dir_entry_off = hdr->dir_offset + (uint64_t)i * sizeof(VkllmTensor);
+        it->cols = (int)dir[i].shape[dir[i].ndim - 1];
+        it->old_type = (int)dir[i].type;
+        it->new_type = weight_to_rp(it->old_type);
+        it->rb = qmat_row_bytes(it->old_type, it->cols);
+        it->rows = (int64_t)(it->nbytes / it->rb);
+        it->orig_dir = dir[i];
+        if (it->nbytes > (uint64_t)SIZE_MAX) { free(items); return 0; }
+        if ((size_t)it->nbytes > max_nbytes) max_nbytes = (size_t)it->nbytes;
+    }
+
+    /* Windows forbids opening a file r+b while a read-only mapping is open. */
+    unmap_file(&m->mf);
+    FILE *fp = fopen_utf8(path, "r+b");
+    if (!fp) {
+        free(items);
+        if (map_file(path, &m->mf) != 0) {
+            fprintf(stderr, "error: failed to re-map model file '%s'\n", path);
+            return -1;
+        }
+        return 0; /* read-only model file: fall back to C: .rp4 cache */
+    }
+
+    uint8_t *orig_buf = (uint8_t *)alloc_huge_try(max_nbytes);
+    uint8_t *rp_buf = orig_buf ? (uint8_t *)alloc_huge_try(max_nbytes) : NULL;
+    if (!orig_buf || !rp_buf) {
+        if (orig_buf) free_huge(orig_buf, max_nbytes);
+        if (rp_buf) free_huge(rp_buf, max_nbytes);
+        fclose(fp);
+        free(items);
+        if (map_file(path, &m->mf) != 0) return -1;
+        return 0;
+    }
+
+    fprintf(stderr, "repack: upgrading %d tensors in-place inside %s (one-time; journal on C:, 0 extra disk bytes)...\n",
+            idx, path);
+    size_t plen = strlen(path);
+    int upgraded = 0, failed = 0;
+    for (int i = 0; i < idx; i++) {
+        const RpInplaceItem *it = &items[i];
+        if (fseek64(fp, (long long)it->offset, SEEK_SET) != 0 ||
+            rp_read_chunks(fp, orig_buf, it->nbytes) != 0) {
+            failed = 1;
+            break;
+        }
+        /* Write crash-safe undo journal on local C: cache drive before modifying model file. */
+        FILE *jf = fopen_utf8(jpath, "wb");
+        if (!jf) { failed = 1; break; }
+        RpJrnHdr jh;
+        memset(&jh, 0, sizeof jh);
+        memcpy(jh.magic, RP_JRN_MAGIC, 8);
+        jh.path_len = (uint64_t)plen;
+        jh.t_off = it->offset;
+        jh.nbytes = it->nbytes;
+        jh.dir_entry_off = it->dir_entry_off;
+        jh.orig_dir = it->orig_dir;
+        int jok = fwrite(&jh, sizeof jh, 1, jf) == 1 &&
+                  fwrite(path, 1, plen, jf) == plen &&
+                  rp_write_chunks(jf, orig_buf, it->nbytes) == 0 &&
+                  fwrite(RP_JRN_END, 1, 8, jf) == 8 &&
+                  fflush(jf) == 0;
+        if (fclose(jf) != 0) jok = 0;
+        if (!jok) {
+            history_unlink(jpath);
+            failed = 1;
+            break;
+        }
+
+        RpInplaceTaskCtx tctx = { orig_buf, rp_buf, it->old_type, it->cols, it->rows, it->rb };
+        pool_run(rp_inplace_task, &tctx, (int)((it->rows + RP_ROWS - 1) / RP_ROWS));
+
+        uint32_t new_type_u32 = (uint32_t)it->new_type;
+        if (fseek64(fp, (long long)it->offset, SEEK_SET) != 0 ||
+            rp_write_chunks(fp, rp_buf, it->nbytes) != 0 ||
+            fseek64(fp, (long long)(it->dir_entry_off + offsetof(VkllmTensor, type)), SEEK_SET) != 0 ||
+            fwrite(&new_type_u32, sizeof new_type_u32, 1, fp) != 1 ||
+            fflush(fp) != 0) {
+            /* Leave journal intact so next launch replays and restores this tensor cleanly. */
+            failed = 1;
+            break;
+        }
+
+        /* Clear journal magic so completed tensor will not replay. */
+        jf = fopen_utf8(jpath, "r+b");
+        if (jf) {
+            static const uint8_t z8[8] = {0};
+            if (fwrite(z8, 1, 8, jf) == 8) fflush(jf);
+            fclose(jf);
+        }
+        upgraded++;
+    }
+
+    free_huge(rp_buf, max_nbytes);
+    free_huge(orig_buf, max_nbytes);
+    fclose(fp);
+    free(items);
+    if (!failed) history_unlink(jpath);
+
+    if (map_file(path, &m->mf) != 0) {
+        fprintf(stderr, "error: failed to re-map model file '%s' after in-place upgrade\n", path);
+        return -1;
+    }
+    if (!failed && upgraded > 0) {
+        fprintf(stderr, "repack: native pre-transposed tensors active in model file (+0.00 GB RAM, 0 extra disk bytes)\n");
+        return 1;
+    }
+    if (failed) {
+        fprintf(stderr, "note: repack: in-place upgrade stopped after %d/%d tensors; remaining tensors use fallback\n",
+                upgraded, idx);
+    }
+    return 0;
+}
+
+static int rp_cache_setup(Model *m, const char *path, int do_dense, int do_experts) {
+    RpMatList need = {0};
+    if (rp_collect_model(&need, m, do_dense, do_experts, 0) != 0 || need.n == 0) {
+        free(need.items);
+        return 0;
+    }
+    char cache_dir[1024];
+    if (rp_local_cache_dir(cache_dir, sizeof cache_dir) != 0) {
+        free(need.items);
+        return 0;
+    }
+
+    ModelStorage *st = rm_store(m);
+    uint64_t src_fp = rp_src_fingerprint(m);
+    uint64_t name_h = UINT64_C(14695981039346656037);
+    rp_fnv_bytes(&name_h, path, strlen(path));
+    rp_fnv_u64(&name_h, src_fp);
+
+    size_t rp_cap = strlen(cache_dir) + 32;
+    char *rp_path = (char *)malloc(rp_cap);
+    if (!rp_path) { free(need.items); return 0; }
+#ifdef _WIN32
+    snprintf(rp_path, rp_cap, "%s\\%016" PRIx64 ".rp4", cache_dir, name_h);
+#else
+    snprintf(rp_path, rp_cap, "%s/%016" PRIx64 ".rp4", cache_dir, name_h);
+#endif
+    int ready = 0;
+    if (map_file(rp_path, &st->rp_mf) == 0) {
+        if (rp_cache_validate(&st->rp_mf, m, src_fp) && rp_cache_covers(&st->rp_mf, m, &need))
+            ready = 1;
+        else
+            unmap_file(&st->rp_mf);
+    }
+
+    if (!ready) {
+        RpMatList build = {0};
+        if (rp_collect_model(&build, m, do_dense, do_experts, 1) == 0 && build.n > 0) {
+            RpCacheEnt *ents = (RpCacheEnt *)calloc((size_t)build.n, sizeof(RpCacheEnt));
+            int ok = ents != NULL;
+            uint64_t off = sizeof(RpCacheHdr);
+            size_t max_nbytes = 0;
+            for (int i = 0; ok && i < build.n; i++) {
+                const QMat *w = build.items[i];
+                uint64_t src_off = 0, nbytes = 0;
+                int64_t rows4 = 0;
+                if (!rp_mat_eligible(m, w, &src_off, &rows4, NULL, &nbytes) || nbytes > (uint64_t)SIZE_MAX) { ok = 0; break; }
+                if (nbytes > UINT64_MAX - off) { ok = 0; break; }
+                ents[i].src_off = src_off;
+                ents[i].rp_off = off;
+                ents[i].nbytes = nbytes;
+                ents[i].rows = w->rows;
+                ents[i].rows4 = rows4;
+                ents[i].type = w->type;
+                ents[i].cols = w->cols;
+                if ((size_t)nbytes > max_nbytes) max_nbytes = (size_t)nbytes;
+                off += nbytes;
+                if (off > UINT64_MAX - 63u) { ok = 0; break; }
+                off = (off + 63u) & ~(uint64_t)63u;
+            }
+            uint64_t dir_bytes = (uint64_t)build.n * sizeof(RpCacheEnt);
+            if (ok && dir_bytes > UINT64_MAX - off) ok = 0;
+            if (ok && max_nbytes > 0) {
+                RpCacheWriteCtx wctx = { m, &build, src_fp, ents, off, off + dir_bytes, max_nbytes };
+                fprintf(stderr, "repack_cache: building one-time disk cache %s (%.2f GB; next launches will map instantly in <1 s)...\n",
+                        rp_path, (double)wctx.total_size / 1e9);
+                if (atomic_stream_utf8(rp_path, rp_cache_write_cb, &wctx) == 0) {
+                    if (map_file(rp_path, &st->rp_mf) == 0) {
+                        if (rp_cache_validate(&st->rp_mf, m, src_fp) && rp_cache_covers(&st->rp_mf, m, &need))
+                            ready = 1;
+                        else
+                            unmap_file(&st->rp_mf);
+                    }
+                } else {
+                    fprintf(stderr, "note: repack_cache: could not write %s; falling back to in-RAM repack\n", rp_path);
+                }
+            }
+            free(ents);
+        }
+        free(build.items);
+    }
+
+    int active = 0;
+    if (ready) {
+        int n0 = g_rp_n, ok = 1;
+        for (int i = 0; i < need.n; i++) {
+            RpCacheEnt ent;
+            if (!rp_cache_find_ent(&st->rp_mf, m, need.items[i], &ent) ||
+                rp_bind_mapped(m, need.items[i], &st->rp_mf, &ent) != 0) {
+                ok = 0;
+                break;
+            }
+        }
+        if (ok) {
+            fprintf(stderr, "repack_cache: mapped %d pre-transposed tensors from disk (%.2f GB mapped, +0.00 GB private RAM)\n",
+                    g_rp_n - n0, (double)st->rp_mf.size / 1e9);
+            active = 1;
+        } else {
+            rp_free_model(m);
+            unmap_file(&st->rp_mf);
+        }
+    }
+
+    free(rp_path);
+    free(need.items);
+    return active;
+}
 #endif /* x86 */
 
 /* Internal latency-history accessor. Call with the already-loaded model under
@@ -676,9 +1424,24 @@ static int gg_partial_rope(const ModelGgufInfo *gg, const float *f, uint64_t n) 
     return 1;
 }
 
+static int gg_ends_with(const char *s, const char *suf) {
+    size_t n=strlen(s), m=strlen(suf);
+    return n>=m && !memcmp(s+n-m,suf,m);
+}
+static int gg_is_qk_name(const char *name) {
+    return gg_ends_with(name,".self_attn.q_proj.weight") || gg_ends_with(name,".self_attn.k_proj.weight") ||
+           gg_ends_with(name,".self_attn.q_proj.bias") || gg_ends_with(name,".self_attn.k_proj.bias");
+}
+static uint64_t gg_unperm_index(uint64_t dst_r, int hd, int rot) {
+    int h=(int)(dst_r/(uint64_t)hd), j=(int)(dst_r%(uint64_t)hd), half=rot/2;
+    int src_j=j<half ? 2*j : j<rot ? 2*(j-half)+1 : j;
+    return (uint64_t)h*(uint64_t)hd+(uint64_t)src_j;
+}
 /* GGML packs each block as fp16 scale plus payload, while native rows
    collect all scales first. Q4_0 nibbles are j/j+16 exactly like WT_Q4,
    with the same biased codes and signed scale. Q8_0 bytes stay signed.
+   For interleaved-RoPE GGUF (llama/mistral), Q/K rows are un-permuted to
+   split-half order once here so CPU and Vulkan share exact split-half RoPE.
    This rearrangement does not dequantize or reround any low-bit weights. */
 static int gg_load_weights(Model *m) {
     ModelStorage *r=rm_store(m);
@@ -697,6 +1460,7 @@ static int gg_load_weights(Model *m) {
         r->gguf_weights=(uint8_t *)(((uintptr_t)r->gguf_allocation+63u)&~(uintptr_t)63u);
     }
     rm_count(m,RM_GGUF,gguf_arena_bytes(gg)+gg->tokenizer_bytes+gg->metadata_bytes);
+    int hd=m->c[C_HEAD_DIM], rot=m->c[C_ROT_DIM];
     for (int i=0;i<m->ndir;++i) {
         const VkllmTensor *a=&m->dir[i];
         const ModelGgufTensor *g=model_meta_gguf_tensor(meta,(uint32_t)i);
@@ -706,10 +1470,11 @@ static int gg_load_weights(Model *m) {
         }
         const uint8_t *src=m->mf.base+a->offset;
         const uint64_t cols=a->shape[a->ndim-1],rows=a->ndim==1?1:a->shape[0];
+        int unperm=!gg->rope_neox && gg_is_qk_name(a->name);
         if (a->type==WT_GG_Q4_K || a->type==WT_GG_Q6_K) {
             int four=a->type==WT_GG_Q4_K;
             size_t step=four?144:210;
-            if (!rows || !cols || cols%256 || g->converted_offset!=UINT64_MAX ||
+            if (!rows || !cols || cols%256 || (!unperm && g->converted_offset!=UINT64_MAX) ||
                 g->ggml_type!=(four?12u:14u) || g->source_bytes!=rows*(cols/256)*step) {
                 fprintf(stderr,"error: invalid GGUF K-block layout in %s\n",a->name);
                 return -1;
@@ -723,6 +1488,14 @@ static int gg_load_weights(Model *m) {
                     return -1;
                 }
             }
+            if (g->converted_offset!=UINT64_MAX) {
+                size_t rb=(size_t)(cols/256)*step;
+                uint8_t *dst=r->gguf_weights+g->converted_offset;
+                for (uint64_t row=0;row<rows;++row) {
+                    uint64_t srow=unperm?gg_unperm_index(row,hd,rot):row;
+                    memcpy(dst+(size_t)row*rb,src+(size_t)srow*rb,rb);
+                }
+            }
             continue;
         }
         if (g->converted_offset==UINT64_MAX) {
@@ -734,14 +1507,35 @@ static int gg_load_weights(Model *m) {
             continue;
         }
         uint8_t *dst=r->gguf_weights+g->converted_offset;
-        if (g->ggml_type==1) {
+        if (g->ggml_type==0) {
             for (uint64_t row=0;row<rows;++row) {
-                const uint8_t *x=src+(size_t)row*(size_t)cols*2u;
+                uint64_t srow=(unperm && a->ndim==2)?gg_unperm_index(row,hd,rot):row;
+                const uint8_t *x=src+(size_t)srow*(size_t)cols*4u;
                 uint8_t *y=dst+(size_t)row*(size_t)cols*4u;
                 for (uint64_t j=0;j<cols;++j) {
+                    uint64_t sj=(unperm && a->ndim==1)?gg_unperm_index(j,hd,rot):j;
+                    float v;
+                    memcpy(&v,x+4*sj,4);
+                    if (!isfinite(v)) {
+                        fprintf(stderr,"error: nonfinite GGUF value in %s row %zu column %zu\n",a->name,(size_t)row,(size_t)j);
+                        return -1;
+                    }
+                    memcpy(y+4*j,&v,4);
+                }
+            }
+        } else if (g->ggml_type==1 || g->ggml_type==30) {
+            int is_bf16=g->ggml_type==30;
+            for (uint64_t row=0;row<rows;++row) {
+                uint64_t srow=(unperm && a->ndim==2)?gg_unperm_index(row,hd,rot):row;
+                const uint8_t *x=src+(size_t)srow*(size_t)cols*2u;
+                uint8_t *y=dst+(size_t)row*(size_t)cols*4u;
+                for (uint64_t j=0;j<cols;++j) {
+                    uint64_t sj=(unperm && a->ndim==1)?gg_unperm_index(j,hd,rot):j;
                     uint16_t raw;
-                    memcpy(&raw,x+2*j,2);
-                    float v=f16_to_f32(raw);
+                    memcpy(&raw,x+2*sj,2);
+                    float v;
+                    if (is_bf16) { uint32_t u=(uint32_t)raw<<16; memcpy(&v,&u,4); }
+                    else v=f16_to_f32(raw);
                     if (!isfinite(v)) {
                         fprintf(stderr,"error: nonfinite GGUF value in %s row %zu column %zu\n",a->name,(size_t)row,(size_t)j);
                         return -1;
@@ -753,7 +1547,8 @@ static int gg_load_weights(Model *m) {
             size_t nb=(size_t)cols/QBLOCK, payload=g->ggml_type==2?16u:32u;
             size_t rb=nb*(payload+2u);
             for (uint64_t row=0;row<rows;++row) {
-                const uint8_t *x=src+(size_t)row*rb;
+                uint64_t srow=unperm?gg_unperm_index(row,hd,rot):row;
+                const uint8_t *x=src+(size_t)srow*rb;
                 uint8_t *y=dst+(size_t)row*rb;
                 for (size_t j=0;j<nb;++j) {
                     const uint8_t *b=x+j*(payload+2u);
@@ -851,7 +1646,7 @@ static int mapped_extent(const Model *m, const QMat *w, uint64_t *off) {
     return 1;
 }
 static int expert_format(const QMat *a) {
-    switch (a->type) {
+    switch (weight_rp_base(a->type)) {
     case WT_F32: return 1;
     case WT_Q8: case WT_Q4: case WT_Q2: case WT_IQ4NL: case WT_KF4:
         return a->cols%QBLOCK==0;
@@ -1695,10 +2490,11 @@ static int hc_precision_pair(const HyperConn *a,int w,int r) {
     const QMat *pair[]={&a->down,&a->up};
     for (int i=0;i<2;i++) {
         const QMat *v=pair[i];
+        int bt=weight_rp_base(v->type);
         if (!v->data || v->cols!=(i?r:w) || v->rows!=(i?w:r)) return 0;
-        if (v->type==WT_F32) continue;
-        if (v->cols%QBLOCK || (v->type!=WT_Q4 && v->type!=WT_Q8 &&
-            v->type!=WT_IQ4NL && v->type!=WT_KF4)) return 0;
+        if (bt==WT_F32) continue;
+        if (v->cols%QBLOCK || (bt!=WT_Q4 && bt!=WT_Q8 &&
+            bt!=WT_IQ4NL && bt!=WT_KF4)) return 0;
     }
     return 1;
 }
@@ -1753,16 +2549,6 @@ static void rope3(const Model *m, float *x, const int *p3) {
 static void rope_l(const Model *m, const Layer *L, float *x, const int *p3) {
     int half = L->rot / 2, sh = m->c[C_MROPE_H], sw = m->c[C_MROPE_W];
     const float *inv = L->inv ? L->inv : m->inv_freq;
-    if (model_is_gguf(m) && !m->tok.gg_qwen3 && !m->lfm2) {
-        /* Llama GGUF stores Q/K projection rows in interleaved rotary
-           order. Pair adjacent channels; V and output stay untouched. */
-        for (int i=0;i<half;++i) {
-            float f=(float)p3[0]*inv[i],c=cosf(f),s=sinf(f);
-            float a=x[2*i],b=x[2*i+1];
-            x[2*i]=a*c-b*s;x[2*i+1]=b*c+a*s;
-        }
-        return;
-    }
     for (int i = 0; i < half; i++) {
         int p = p3[0];
         if (i % 3 == 1 && i < 3 * sh) p = p3[1];
@@ -2582,16 +3368,28 @@ static int ssd_page_load(Model *m, Layer *L, int pg) {
     int layer = (int)(L - m->layers);
     uint64_t off = m->qoff[layer] + (uint64_t)pg * (uint64_t)L->qpb;
     uint32_t half = (uint32_t)(L->qpb / 2);
-    const char *part = "K";
+    const char *part = "KV";
     ModelStorage *obs=rm_store(m);
     if (obs->watch && (uint64_t)L->qpb>obs->io_peak) obs->io_peak=L->qpb;
-    /* Read directly into the unpublished owner page. No attention jobs run until
+    /* Read the full [K_pg][V_pg] page in one syscall when it fits on the stack,
+       cutting NVMe pread/ReadFile syscalls by 2x. No attention jobs run until
        both halves are complete, including short-read checks in kv_file_read. */
-    if (kv_file_read(&m->kfile, kv_page_k(L, pg), off, half) == 0) {
-        part = "V";
-        if (kv_file_read(&m->kfile, kv_page_v(L, pg), off + half, half) == 0) {
+    uint8_t stack_pg[65536];
+    if ((size_t)L->qpb <= sizeof stack_pg) {
+        if (kv_file_read(&m->kfile, stack_pg, off, (size_t)L->qpb) == 0) {
+            memcpy(kv_page_k(L, pg), stack_pg, half);
+            memcpy(kv_page_v(L, pg), stack_pg + half, half);
             L->res[pg] = 2; /* both halves published; clean disk image, still resident */
             return 0;
+        }
+    } else {
+        part = "K";
+        if (kv_file_read(&m->kfile, kv_page_k(L, pg), off, half) == 0) {
+            part = "V";
+            if (kv_file_read(&m->kfile, kv_page_v(L, pg), off + half, half) == 0) {
+                L->res[pg] = 2; /* both halves published; clean disk image, still resident */
+                return 0;
+            }
         }
     }
     fprintf(stderr, "kv_ssd: layer %d page %d %s read failed; discarding turn\n", layer, pg, part);
@@ -2658,23 +3456,55 @@ static void quest_score_task(void *v, int i, int th) {
     (void)th;
     QSCtx *c = (QSCtx *)v; Model *m = c->m; Layer *L = c->L;
     Layer *O = kv_owner(m, L);
+    float *qscore_mid = rm_store(m)->qscore_mid;
     int nh = m->c[C_HEADS], nkv = L->nkv, hd = L->hd, rep = nh / nkv;
     const float *q = m->QH;   /* row 0: quest selection only runs for T == 1 */
     int c0 = c->lo + i * 64, c1 = c->hi < c->lo + (i + 1) * 64 ? c->hi : c->lo + (i + 1) * 64;
     for (int b = c0; b < c1; b++) {
-        float best = -1e30f;
+        float best_ub = -1e30f, best_mid = -1e30f;
         for (int g = 0; g < nkv; g++) {
             const float *mn = O->kmin + ((size_t)g * m->qnbl + b) * hd;
             const float *mx = O->kmax + ((size_t)g * m->qnbl + b) * hd;
             for (int h = 0; h < rep; h++) {
                 const float *qh = q + (size_t)(g * rep + h) * hd;
-                float s = 0;
-                for (int d = 0; d < hd; d++) s += qh[d] > 0 ? qh[d] * mx[d] : qh[d] * mn[d];
-                if (s > best) best = s;
+                float s_ub = 0.0f, s_mid = 0.0f;
+                for (int d = 0; d < hd; d++) {
+                    float qv = qh[d];
+                    s_ub += qv > 0.0f ? qv * mx[d] : qv * mn[d];
+                    s_mid += qv * (mn[d] + mx[d]);
+                }
+                s_mid *= 0.5f;
+                if (s_ub > best_ub) best_ub = s_ub;
+                if (s_mid > best_mid) best_mid = s_mid;
             }
         }
-        m->qscore[b] = best;
+        m->qscore[b] = best_ub;
+        if (qscore_mid) qscore_mid[b] = best_mid;
     }
+}
+static int env_int_default(const char *name, int def, int maxv) {
+    const char *p = getenv(name);
+    if (!p || !*p) return def;
+    int n = 0;
+    for (; *p; ++p) {
+        unsigned d = (unsigned)(*p - '0');
+        if (d > 9 || n > (maxv - (int)d) / 10) return def;
+        n = n * 10 + (int)d;
+    }
+    return n;
+}
+static int hid_has_sorted(const int *a, int n, int x) {
+    int l = 0, r = n - 1;
+    while (l <= r) {
+        int mid = l + ((r - l) >> 1);
+        if (a[mid] == x) return 1;
+        if (a[mid] < x) l = mid + 1; else r = mid - 1;
+    }
+    return 0;
+}
+static int hid_has_linear(const int *a, int n, int x) {
+    for (int i = 0; i < n; i++) if (a[i] == x) return 1;
+    return 0;
 }
 /* the decode selection of a layer: an ascending list of token positions in m->qsel. Returns the
    list length, or -1 when every candidate page is attended anyway (the dense path has identical
@@ -2683,31 +3513,139 @@ static int quest_select(Model *m, Layer *L) {
     int n = m->slot0 + 1, nb = n / KV_PAGE_TOKENS;
     int lo = KV_PAGE_SINK, hi = nb - KV_PAGE_LOCAL, k = m->qsp;
     if (hi <= lo || hi - lo <= k) return -1;
-    static int hid[256]; static float hs[256];   /* a min-heap of the k best ids (ties keep the lowest); attention runs serialized */
+    static int hid[260]; static float hs[260];   /* a min-heap of the k best ids (ties keep the lowest); attention runs serialized */
+    ModelStorage *st = rm_store(m);
+    int layer = (int)(L - m->layers);
+    int ref_int = m->qssd ? env_int_default("VKLLM_KV_REFRESH", 8, 1024) : 0;
+    int nk = 0;
+    if (ref_int > 1 && st->qcache_pages && layer >= 0 && layer < MAX_LAYERS &&
+        st->qcache_n[layer] > 0 && st->qcache_age[layer] < ref_int &&
+        hi >= st->qcache_hi[layer] && hi - st->qcache_hi[layer] < 2) {
+        const int *cp = st->qcache_pages + (size_t)layer * (size_t)m->qsp;
+        nk = st->qcache_n[layer];
+        if (nk > k) nk = k;
+        for (int i = 0; i < nk; i++) hid[i] = cp[i];
+        if (hi > st->qcache_hi[layer]) {
+            int pg_new = st->qcache_hi[layer];
+            if (!hid_has_linear(hid, nk, pg_new)) hid[nk++] = pg_new;
+        }
+        st->qcache_age[layer]++;
+        goto emit_sel;
+    }
     QSCtx c = {m, L, lo, hi};
     pool_run(quest_score_task, &c, (hi - lo + 63) / 64);
-    int nk = 0;
-    for (int b = lo; b < hi; b++) {
-        float s = m->qscore[b];
-        if (nk < k) {
-            int i = nk++; hid[i] = b; hs[i] = s;
-            while (i > 0 && hs[i] < hs[(i - 1) / 2]) {
-                int t = hid[i]; hid[i] = hid[(i - 1) / 2]; hid[(i - 1) / 2] = t;
-                float u = hs[i]; hs[i] = hs[(i - 1) / 2]; hs[(i - 1) / 2] = u; i = (i - 1) / 2;
+    int dcbox = env_bool_default("VKLLM_KV_DCBOX", 1);
+    if (!dcbox || !st->qscore_mid) {
+        for (int b = lo; b < hi; b++) {
+            float s = m->qscore[b];
+            if (nk < k) {
+                int i = nk++; hid[i] = b; hs[i] = s;
+                while (i > 0 && hs[i] < hs[(i - 1) / 2]) {
+                    int t = hid[i]; hid[i] = hid[(i - 1) / 2]; hid[(i - 1) / 2] = t;
+                    float u = hs[i]; hs[i] = hs[(i - 1) / 2]; hs[(i - 1) / 2] = u; i = (i - 1) / 2;
+                }
+            } else if (s > hs[0]) {
+                int i = 0; hid[0] = b; hs[0] = s;
+                for (;;) {
+                    int ch = i * 2 + 1, rr = ch + 1;
+                    if (rr < nk && hs[rr] < hs[ch]) ch = rr;
+                    if (ch >= nk || hs[i] <= hs[ch]) break;
+                    int t = hid[i]; hid[i] = hid[ch]; hid[ch] = t;
+                    float u = hs[i]; hs[i] = hs[ch]; hs[ch] = u; i = ch;
+                }
             }
-        } else if (s > hs[0]) {
-            int i = 0; hid[0] = b; hs[0] = s;
-            for (;;) {
-                int ch = i * 2 + 1, rr = ch + 1;
-                if (rr < nk && hs[rr] < hs[ch]) ch = rr;
-                if (ch >= nk || hs[i] <= hs[ch]) break;
-                int t = hid[i]; hid[i] = hid[ch]; hid[ch] = t;
-                float u = hs[i]; hs[i] = hs[ch]; hs[ch] = u; i = ch;
+        }
+    } else {
+        /* HorizonKV DC-Box: Channel A (UB) + Channel B (Midpoint) + right-neighbor span completion. */
+        int k_ub = (k + 1) / 2;
+        int k_exp = k >= 8 ? (k / 8 > 4 ? 4 : k / 8) : 0;
+        int k_mid_first = k - k_ub - k_exp;
+        for (int b = lo; b < hi; b++) {
+            float s = m->qscore[b];
+            if (nk < k_ub) {
+                int i = nk++; hid[i] = b; hs[i] = s;
+                while (i > 0 && hs[i] < hs[(i - 1) / 2]) {
+                    int t = hid[i]; hid[i] = hid[(i - 1) / 2]; hid[(i - 1) / 2] = t;
+                    float u = hs[i]; hs[i] = hs[(i - 1) / 2]; hs[(i - 1) / 2] = u; i = (i - 1) / 2;
+                }
+            } else if (s > hs[0]) {
+                int i = 0; hid[0] = b; hs[0] = s;
+                for (;;) {
+                    int ch = i * 2 + 1, rr = ch + 1;
+                    if (rr < nk && hs[rr] < hs[ch]) ch = rr;
+                    if (ch >= nk || hs[i] <= hs[ch]) break;
+                    int t = hid[i]; hid[i] = hid[ch]; hid[ch] = t;
+                    float u = hs[i]; hs[i] = hs[ch]; hs[ch] = u; i = ch;
+                }
             }
+        }
+        int top_ub[4], n_top_ub = 0;
+        if (k_exp > 0) {
+            uint8_t used_ub[256];
+            memset(used_ub, 0, (size_t)nk);
+            for (int e = 0; e < k_exp && e < nk; e++) {
+                int best_j = -1;
+                float best_s = -1e30f;
+                for (int j = 0; j < nk; j++) {
+                    if (!used_ub[j] && (best_j < 0 || hs[j] > best_s || (hs[j] == best_s && hid[j] < hid[best_j]))) {
+                        best_j = j; best_s = hs[j];
+                    }
+                }
+                if (best_j >= 0) { used_ub[best_j] = 1; top_ub[n_top_ub++] = hid[best_j]; }
+            }
+        }
+        for (int i = 1; i < nk; i++)
+            for (int j = i; j > 0 && hid[j] < hid[j - 1]; j--) { int t = hid[j]; hid[j] = hid[j - 1]; hid[j - 1] = t; }
+        int k_mid_need = k - nk;
+        if (k_mid_need > 0) {
+            int mid_id[256]; float mid_s[256];
+            int nm = 0;
+            const float *qmid = st->qscore_mid;
+            for (int b = lo; b < hi; b++) {
+                if (hid_has_sorted(hid, nk, b)) continue;
+                float s = qmid[b];
+                if (nm < k_mid_need) {
+                    int i = nm++; mid_id[i] = b; mid_s[i] = s;
+                    while (i > 0 && mid_s[i] < mid_s[(i - 1) / 2]) {
+                        int t = mid_id[i]; mid_id[i] = mid_id[(i - 1) / 2]; mid_id[(i - 1) / 2] = t;
+                        float u = mid_s[i]; mid_s[i] = mid_s[(i - 1) / 2]; mid_s[(i - 1) / 2] = u; i = (i - 1) / 2;
+                    }
+                } else if (s > mid_s[0]) {
+                    int i = 0; mid_id[0] = b; mid_s[0] = s;
+                    for (;;) {
+                        int ch = i * 2 + 1, rr = ch + 1;
+                        if (rr < nm && mid_s[rr] < mid_s[ch]) ch = rr;
+                        if (ch >= nm || mid_s[i] <= mid_s[ch]) break;
+                        int t = mid_id[i]; mid_id[i] = mid_id[ch]; mid_id[ch] = t;
+                        float u = mid_s[i]; mid_s[i] = mid_s[ch]; mid_s[ch] = u; i = ch;
+                    }
+                }
+            }
+            for (int i = 1; i < nm; i++)
+                for (int j = i; j > 0 && (mid_s[j] > mid_s[j - 1] || (mid_s[j] == mid_s[j - 1] && mid_id[j] < mid_id[j - 1])); j--) {
+                    int t = mid_id[j]; mid_id[j] = mid_id[j - 1]; mid_id[j - 1] = t;
+                    float u = mid_s[j]; mid_s[j] = mid_s[j - 1]; mid_s[j - 1] = u;
+                }
+            int take = k_mid_first < nm ? k_mid_first : nm;
+            for (int i = 0; i < take && nk < k; i++) hid[nk++] = mid_id[i];
+            for (int e = 0; e < n_top_ub && nk < k; e++) {
+                int nb_pg = top_ub[e] + 1;
+                if (nb_pg < hi && !hid_has_linear(hid, nk, nb_pg)) hid[nk++] = nb_pg;
+            }
+            for (int i = take; i < nm && nk < k; i++)
+                if (!hid_has_linear(hid, nk, mid_id[i])) hid[nk++] = mid_id[i];
         }
     }
     for (int i = 1; i < nk; i++)   /* ascending block order (the reference token order) */
         for (int j = i; j > 0 && hid[j] < hid[j - 1]; j--) { int t = hid[j]; hid[j] = hid[j - 1]; hid[j - 1] = t; }
+    if (ref_int > 1 && st->qcache_pages && layer >= 0 && layer < MAX_LAYERS) {
+        int *cp = st->qcache_pages + (size_t)layer * (size_t)m->qsp;
+        for (int i = 0; i < nk && i < m->qsp; i++) cp[i] = hid[i];
+        st->qcache_n[layer] = nk < m->qsp ? nk : m->qsp;
+        st->qcache_hi[layer] = hi;
+        st->qcache_age[layer] = 1;
+    }
+emit_sel:;
     int sink_end = lo * KV_PAGE_TOKENS < n ? lo * KV_PAGE_TOKENS : n;
     int local_start = hi * KV_PAGE_TOKENS;
     if (local_start < sink_end) local_start = sink_end;
@@ -2754,6 +3692,7 @@ static void qv_score_pages(void *user, int task, int th) {
     const Layer *l=s->l;
     int nh=s->m->c[C_HEADS], hd=l->hd, rep=nh/l->nkv;
     int first=KV_PAGE_SINK+task*32, last=s->hi-first<32?s->hi:first+32;
+    int qv_dcbox = env_bool_default("VKLLM_QV_DCBOX", 0);
     for (int b=first;b<last;++b) {
         const uint16_t *mn=qv_env(q,l->idx,b), *mx=mn+q->channels;
         float best=-INFINITY;
@@ -2761,8 +3700,18 @@ static void qv_score_pages(void *user, int task, int th) {
             size_t k=(size_t)(h/rep)*hd;
             const float *x=s->m->QH+(size_t)h*hd;
             float sum=0;
-            for (int d=0;d<hd;++d)
-                sum+=x[d]*f16_to_f32(x[d]>0 ? mx[k+d] : mn[k+d]);
+            if (!qv_dcbox) {
+                for (int d=0;d<hd;++d)
+                    sum+=x[d]*f16_to_f32(x[d]>0 ? mx[k+d] : mn[k+d]);
+            } else {
+                float smid=0;
+                for (int d=0;d<hd;++d) {
+                    float vlo=f16_to_f32(mn[k+d]), vhi=f16_to_f32(mx[k+d]);
+                    sum+=x[d]*(x[d]>0 ? vhi : vlo);
+                    smid+=x[d]*(vlo+vhi);
+                }
+                sum=0.5f*(sum+0.5f*smid);
+            }
             if (isfinite(sum) && sum>best) best=sum;
         }
         q->rank[b-KV_PAGE_SINK]=(QVRank){best,b};
@@ -2827,7 +3776,8 @@ static void ss_apply(Model *m, int mod, const float *x, int xs, float *y, int ys
 /* Direct GGUF K blocks multiply the original activation. A shared group
    still needs packing if any one of its matrices consumes Q8 inputs. */
 static int needs_packed_input(const QMat *w) {
-    return w->type!=WT_F32 && w->type!=WT_GG_Q4_K && w->type!=WT_GG_Q6_K;
+    int bt = weight_rp_base(w->type);
+    return bt!=WT_F32 && bt!=WT_GG_Q4_K && bt!=WT_GG_Q6_K;
 }
 
 /* LFM2 projects [B,C,X], filters B*X causally, then gates by C.
@@ -2951,6 +3901,14 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
     if (L->q_b) bias_rows(m->QP, nh * hd * qm, L->q_b, nh * hd * qm, T);
     if (own && L->k_b) bias_rows(m->KP, nkv * hd, L->k_b, nkv * hd, T);
     if (own && L->v_b) bias_rows(m->VP, nkv * hd, L->v_b, nkv * hd, T);
+    if (m->vres && own && L->v.data) {
+        size_t nv0 = (size_t)T * nkv * hd;
+        if (L->idx == 0) memcpy(m->V0, m->VP, sizeof(float) * nv0);
+        else if (L->has_vres) {
+            float lam = L->vres_lam, c0 = 1.0f - lam;
+            for (size_t i = 0; i < nv0; i++) m->VP[i] = c0 * m->VP[i] + lam * m->V0[i];
+        }
+    }
     float *tmp = m->tmp;
     for (int t = 0; t < T; t++) {
         int p = m->slot0 + t;
@@ -3221,7 +4179,7 @@ static const VkllmTensor *dim_find(const Model *m, int layer, const char *suffix
         !q->row_bytes || found->nbytes/q->row_bytes!=(uint64_t)rows ||
         found->nbytes%q->row_bytes || found->offset>m->mf.size ||
         found->nbytes>m->mf.size-found->offset || q->data!=m->mf.base+found->offset) return NULL;
-    switch (q->type) {
+    switch (weight_rp_base(q->type)) {
     case WT_F32: break;
     case WT_Q3: case WT_Q2A: if (cols%256) return NULL; break;
     case WT_Q4: case WT_Q8: case WT_IQ4NL: case WT_KF4: if (cols%QBLOCK) return NULL; break;
@@ -3520,7 +4478,7 @@ static void imatrix_add(Model *m, const Layer *L, int NA, int IM) {
 }
 #if VKLLM_EXPERIMENT_MOE_INPUT_REUSE
 static int mm_uses_quantized_input(int type) {
-    switch (type) {
+    switch (weight_rp_base(type)) {
     case WT_Q8: case WT_Q4: case WT_Q2: case WT_Q3: case WT_Q2A: case WT_IQ4NL: case WT_KF4:
         return 1;
     default: return 0;
@@ -3623,9 +4581,10 @@ static void trace_pairs(const char *name,const int *ids,const float *w,int k) {
 /* Evaluate the entire first mixer without feeding backend intermediates back
    into the reference. Weights are decoded from the loaded model. */
 static int hc_ref_mm(const QMat *a,int n,int rows,const double *x,double *y,float *w) {
+    int bt = weight_rp_base(a->type);
     if (!a->data || a->cols!=n || a->rows!=rows ||
-        (a->type!=WT_F32 && a->type!=WT_F16 && a->type!=WT_Q4 &&
-         a->type!=WT_Q8 && a->type!=WT_IQ4NL && a->type!=WT_KF4)) return -1;
+        (bt!=WT_F32 && bt!=WT_F16 && bt!=WT_Q4 &&
+         bt!=WT_Q8 && bt!=WT_IQ4NL && bt!=WT_KF4)) return -1;
     for (int j=0;j<rows;j++) {
         dequant_row(a,j,w);
         double sum=0;
@@ -3695,8 +4654,9 @@ static void projection_probe(Model *m,const char *name,const float *out,int widt
         !strcmp(name,"qkv") ? &l->qkv : !strcmp(name,"q") ? &l->q :
         !strcmp(name,"z") ? &l->z : !strcmp(name,"output") && !l->o_b ? (l->full ? &l->o : &l->out) : NULL;
     int n=p->input_width;
+    int bt = a ? weight_rp_base(a->type) : -1;
     if (!a || !a->data || !n || n%QBLOCK || a->cols!=n || a->rows!=width ||
-        (a->type!=WT_Q4 && a->type!=WT_Q8 && a->type!=WT_F32)) return;
+        (bt!=WT_Q4 && bt!=WT_Q8 && bt!=WT_F32)) return;
     float *w=malloc((size_t)n*sizeof(float)), *d=malloc(XD_ROW(n/QBLOCK)*sizeof(float));
     int8_t *q=malloc((size_t)n);
     if (!w || !d || !q) { p->failed=1; goto done; }
@@ -3870,7 +4830,7 @@ static int fused_swiglu_enabled(void) {
 static void moe_swiglu_quant(const float *gu, int rows, int inter, int gu_stride,
                              float *hs, int hs_stride, int8_t *q, float *d) {
     if (rows <= 0 || inter <= 0) return;
-    if ((int64_t)rows * inter >= 4096 && pool_size() > 1) {
+    if ((int64_t)rows * inter >= 65536 && pool_size() > 1) {
         int nt = pool_size();
         int chunk = (rows + nt * 2 - 1) / (nt * 2);
         if (chunk < 2) chunk = 2;
@@ -3887,11 +4847,12 @@ static void moe_swiglu_quant(const float *gu, int rows, int inter, int gu_stride
 
 static void moe(Model *m, Layer *L, int T) {
     int D = m->c[C_HIDDEN], E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER];
+    int has_sh = SI > 0 && L->sh_gate.data && L->sh_up.data && L->sh_down.data;
     int IM = MI > SI ? MI : SI, nb = D / QBLOCK;
     MMJob j[2];
     int nj0 = 0, sig = m->c[C_ROUTER] == 1;
     j[nj0++] = job(&L->router, T, m->X, D, NULL, NULL, m->RL, E);
-    if (L->shared_gate.data) j[nj0++] = job(&L->shared_gate, T, m->X, D, NULL, NULL, m->SG, 1);
+    if (has_sh && L->shared_gate.data) j[nj0++] = job(&L->shared_gate, T, m->X, D, NULL, NULL, m->SG, 1);
     mm_run(m, j, nj0);
     if (m->moe_stages && !m->slot0 && L==m->layers) moe_stage(m,"router",T,E,m->RL);
     /* routing. Qwen: softmax over experts, keep top-K. MiniCPM5: sigmoid scores; the top-K are
@@ -3944,14 +4905,14 @@ static void moe(Model *m, Layer *L, int T) {
             int e = m->topi[t * K + k], s = m->ex_start[e] + m->ex_count[e]++;
             m->slot_tok[s] = t; m->slot_w[s] = m->topw[t * K + k];
         }
-    int copy_slots = NA + T;
+    int copy_slots = has_sh ? NA + T : NA;
     const int8_t *qsh = m->qa + (size_t)NA * D;
     const float *dsh = m->qad + (size_t)NA * XD_ROW(nb);
 #if VKLLM_EXPERIMENT_MOE_INPUT_REUSE
     /* Shared gate/up see every current token once, in original order. Reuse
        the still-live read-only quantized input, with routed gathers retained.
        Keep the legacy copy path for F32, missing or unsupported weights. */
-    if (L->sh_gate.data && L->sh_up.data &&
+    if (has_sh &&
         mm_uses_quantized_input(L->sh_gate.type) && mm_uses_quantized_input(L->sh_up.type)) {
         qsh = m->qb;
         dsh = m->qbd;
@@ -3964,7 +4925,7 @@ static void moe(Model *m, Layer *L, int T) {
         int t = s < NA ? m->slot_tok[s] : s - NA;
         memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
         memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
-        if (L->ex_gate_up.type == WT_F32 || L->sh_gate.type == WT_F32)
+        if (L->ex_gate_up.type == WT_F32 || (has_sh && L->sh_gate.type == WT_F32))
             memcpy(m->Xs + (size_t)s * D, m->X + (size_t)t * D, sizeof(float) * D);
     }
     /* phase 1: gate+up projections of every active expert */
@@ -3979,8 +4940,10 @@ static void moe(Model *m, Layer *L, int T) {
     }
     int nrouted = nj;
     if (spec_meter) spec_meter->cpu_expert_sets += (unsigned)nj;
-    jobs[nj++] = job(&L->sh_gate, T, m->Xs + (size_t)NA * D, D, qsh, dsh, m->GU + (size_t)NA * 2 * IM, 2 * IM);
-    jobs[nj++] = job(&L->sh_up, T, m->Xs + (size_t)NA * D, D, qsh, dsh, m->GU + (size_t)NA * 2 * IM + SI, 2 * IM);
+    if (has_sh) {
+        jobs[nj++] = job(&L->sh_gate, T, m->Xs + (size_t)NA * D, D, qsh, dsh, m->GU + (size_t)NA * 2 * IM, 2 * IM);
+        jobs[nj++] = job(&L->sh_up, T, m->Xs + (size_t)NA * D, D, qsh, dsh, m->GU + (size_t)NA * 2 * IM + SI, 2 * IM);
+    }
     mm_run_ex(m, jobs, nj, nrouted);
     /* SwiGLU */
     int8_t *qe = m->qb, *qs = m->qb + (size_t)NA * MI;
@@ -3990,13 +4953,16 @@ static void moe(Model *m, Layer *L, int T) {
         int need_q_ex = (L->ex_down.type != WT_F32);
         moe_swiglu_quant(m->GU, NA, MI, 2 * IM, need_hs_ex ? m->Hs : NULL, IM,
                          need_q_ex ? qe : NULL, need_q_ex ? de : NULL);
-        moe_swiglu_quant(m->GU + (size_t)NA * 2 * IM, T, SI, 2 * IM,
-                         L->sh_down.type == WT_F32 ? m->Hs + (size_t)NA * IM : NULL, IM,
-                         L->sh_down.type != WT_F32 ? qs : NULL,
-                         L->sh_down.type != WT_F32 ? ds : NULL);
+        if (has_sh) {
+            moe_swiglu_quant(m->GU + (size_t)NA * 2 * IM, T, SI, 2 * IM,
+                             L->sh_down.type == WT_F32 ? m->Hs + (size_t)NA * IM : NULL, IM,
+                             L->sh_down.type != WT_F32 ? qs : NULL,
+                             L->sh_down.type != WT_F32 ? ds : NULL);
+        }
         if (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32) imatrix_add(m, L, NA, IM);
     } else {
-        for (int s = 0; s < NA + T; s++) {
+        int total_sw = has_sh ? NA + T : NA;
+        for (int s = 0; s < total_sw; s++) {
             int I = s < NA ? MI : SI;
             const float *g = m->GU + (size_t)s * 2 * IM;
             float *h = m->Hs + (size_t)s * IM;
@@ -4004,7 +4970,7 @@ static void moe(Model *m, Layer *L, int T) {
         }
         if (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32) imatrix_add(m, L, NA, IM);
         quant_rows(m->Hs, NA, MI, IM, qe, de);
-        quant_rows(m->Hs + (size_t)NA * IM, T, SI, IM, qs, ds);
+        if (has_sh) quant_rows(m->Hs + (size_t)NA * IM, T, SI, IM, qs, ds);
     }
     /* phase 2: down projections */
     nj = 0;
@@ -4016,13 +4982,15 @@ static void moe(Model *m, Layer *L, int T) {
                          m->DS + (size_t)s0 * D, D);
     }
     nrouted = nj;
-    jobs[nj++] = job(&L->sh_down, T, m->Hs + (size_t)NA * IM, IM, qs, ds, m->DS + (size_t)NA * D, D);
+    if (has_sh) jobs[nj++] = job(&L->sh_down, T, m->Hs + (size_t)NA * IM, IM, qs, ds, m->DS + (size_t)NA * D, D);
     mm_run_ex(m, jobs, nj, nrouted);
     /* combine */
     memset(m->Y, 0, sizeof(float) * T * D);
     for (int s = 0; s < NA; s++) axpy_f32(m->Y + (size_t)m->slot_tok[s] * D, m->slot_w[s], m->DS + (size_t)s * D, D);
-    for (int t = 0; t < T; t++)   /* shared expert: gated (Qwen) or always fully on (MiniCPM5) */
-        axpy_f32(m->Y + (size_t)t * D, L->shared_gate.data ? sigmoidf(m->SG[t]) : 1.0f, m->DS + (size_t)(NA + t) * D, D);
+    if (has_sh) {
+        for (int t = 0; t < T; t++)   /* shared expert: gated (Qwen) or always fully on (MiniCPM5) */
+            axpy_f32(m->Y + (size_t)t * D, L->shared_gate.data ? sigmoidf(m->SG[t]) : 1.0f, m->DS + (size_t)(NA + t) * D, D);
+    }
     expert_prepare(m,L);
 }
 
@@ -4047,20 +5015,32 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
             int e = topi[t * K + k], s = m->ex_start[e] + m->ex_count[e]++;
             m->slot_tok[s] = t; m->slot_w[s] = topw[t * K + k];
         }
-    for (int s = 0; s < NA; s++) {
-        int t = m->slot_tok[s];
-        memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
-        memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
-        if (L->ex_gate_up.type == WT_F32) memcpy(m->Xs + (size_t)s * D, X + (size_t)t * D, sizeof(float) * D);
-    }
     MMJob *jobs = m->moe_jobs;
     int nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
         if (!n) continue;
+        const float *xf_e;
+        const int8_t *xq_e;
+        const float *xd_e;
+        if (n == 1) {
+            int t = m->slot_tok[s0];
+            xf_e = X + (size_t)t * D;
+            xq_e = m->qb + (size_t)t * D;
+            xd_e = m->qbd + t * XD_ROW(nb);
+        } else {
+            for (int s = s0; s < s0 + n; s++) {
+                int t = m->slot_tok[s];
+                memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
+                memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
+                if (L->ex_gate_up.type == WT_F32) memcpy(m->Xs + (size_t)s * D, X + (size_t)t * D, sizeof(float) * D);
+            }
+            xf_e = m->Xs + (size_t)s0 * D;
+            xq_e = m->qa + (size_t)s0 * D;
+            xd_e = m->qad + s0 * XD_ROW(nb);
+        }
         QMat w = expert_rows(m,L,e,0,(int64_t)2*MI);
-        jobs[nj++] = job(&w, n, m->Xs + (size_t)s0 * D, D, m->qa + (size_t)s0 * D, m->qad + s0 * XD_ROW(nb),
-                         m->GU + (size_t)s0 * 2 * MI, 2 * MI);
+        jobs[nj++] = job(&w, n, xf_e, D, xq_e, xd_e, m->GU + (size_t)s0 * 2 * MI, 2 * MI);
     }
     int layer = (int)(L - m->layers);
     if (layer >= 0 && layer < MAX_LAYERS && T <= 8) {
@@ -4288,7 +5268,8 @@ static void head2_task(void *v, int task, int th) {
 }
 static void build_head2(Model *m, int force) {
     int V = m->c[C_VOCAB], D = m->c[C_HIDDEN];
-    if ((V < 32768 && !force) || (m->lm_head.type != WT_Q8 && m->lm_head.type != WT_Q4 && m->lm_head.type != WT_Q3 && m->lm_head.type != WT_IQ4NL && m->lm_head.type != WT_KF4) || m->lm_head.rows < V) return;
+    int bt = weight_rp_base(m->lm_head.type);
+    if ((V < 32768 && !force) || (bt != WT_Q8 && bt != WT_Q4 && bt != WT_Q3 && bt != WT_IQ4NL && bt != WT_KF4 && bt != WT_GG_Q4_K && bt != WT_GG_Q6_K) || m->lm_head.rows < V) return;
     QMat *h = &m->head2;
     h->type = WT_Q2; h->rows = V; h->cols = D; h->row_bytes = qmat_row_bytes(WT_Q2, D);
     int ntask = (V + H2_ROWS - 1) / H2_ROWS;
@@ -4873,6 +5854,137 @@ static int indexed_block(const Model *m, int cap, int *out, int *len) {
     return n;
 }
 void model_copy_index_selected(int n) { if (n>0) mp_copy_selected(n,1); }
+
+/* Universal request-local O(1) 4-way 3-gram + syntax-indentation speculative drafter
+   for pure-attention dense and MoE models without a neural MTP/DFlash drafter. */
+#define AC_BUCKETS 4096
+typedef struct AutoCopy {
+    int32_t tri[AC_BUCKETS][4];
+    int cursor, streak, consec_zero, cooldown;
+} AutoCopy;
+
+static uint32_t ac_hash3(int a, int b, int c) {
+    uint32_t x = 2166136261u;
+    x = (x ^ (uint32_t)a) * 16777619u;
+    x = (x ^ (uint32_t)b) * 16777619u;
+    x = (x ^ (uint32_t)c) * 16777619u;
+    return (x ^ (x >> 16)) & (AC_BUCKETS - 1);
+}
+
+static int ac_bad_tok(const Model *m, int id) {
+    return id < 0 || id >= m->c[C_VOCAB] || id >= m->tok.n_vocab ||
+           (m->tok.is_special && m->tok.is_special[id]);
+}
+
+void model_auto_copy_reset(Model *m) {
+    if (!m || !m->ac) return;
+    memset(m->ac, 0, sizeof *m->ac);
+}
+
+void model_auto_copy_tick(Model *m) {
+    if (m && m->ac && m->ac->cooldown > 0) m->ac->cooldown--;
+}
+
+void model_auto_copy_feedback(Model *m, int drafted, int accepted) {
+    if (!m || !m->ac || drafted <= 0) return;
+    if (accepted >= drafted) {
+        m->ac->streak++;
+        m->ac->consec_zero = 0;
+        m->ac->cooldown = 0;
+    } else if (accepted > 0) {
+        m->ac->streak = 0;
+        m->ac->consec_zero = 0;
+        m->ac->cooldown = 0;
+    } else {
+        m->ac->streak = 0;
+        m->ac->consec_zero++;
+        if (m->c[C_EXPERTS] > 0 && m->ac->consec_zero >= 2) m->ac->cooldown = 6;
+    }
+}
+
+int model_auto_copy_draft(Model *m, int current_tok, int max_k, int *out) {
+    if (!m || !m->copy_on || m->spec_rows || !out || max_k < 1 || ac_bad_tok(m, current_tok)) return 0;
+    int n = m->pos;
+    if (n < 3) return 0;
+    if (!m->ac) {
+        m->ac = (AutoCopy *)calloc(1, sizeof *m->ac);
+        if (!m->ac) return 0;
+    }
+    AutoCopy *ac = m->ac;
+    if (ac->cursor > n - 1) memset(ac, 0, sizeof *ac);
+    const int *h = m->hist;
+    for (int e = ac->cursor; e < n - 1; e++) {
+        if (e < 2) continue;
+        if (ac_bad_tok(m, h[e - 2]) || ac_bad_tok(m, h[e - 1]) || ac_bad_tok(m, h[e])) continue;
+        uint32_t b = ac_hash3(h[e - 2], h[e - 1], h[e]);
+        ac->tri[b][3] = ac->tri[b][2];
+        ac->tri[b][2] = ac->tri[b][1];
+        ac->tri[b][1] = ac->tri[b][0];
+        ac->tri[b][0] = e + 1;
+    }
+    ac->cursor = n - 1;
+
+    int best_e = -1, best_L = 0;
+    if (!ac_bad_tok(m, h[n - 2]) && !ac_bad_tok(m, h[n - 1])) {
+        uint32_t b = ac_hash3(h[n - 2], h[n - 1], current_tok);
+        for (int s = 0; s < 4; s++) {
+            int end1 = ac->tri[b][s];
+            if (end1 <= 0) break;
+            int e = end1 - 1;
+            if (e < 2 || e >= n - 1) continue;
+            if (h[e] != current_tok || h[e - 1] != h[n - 1] || h[e - 2] != h[n - 2]) continue;
+            int w = 3;
+            while (w < 64 && e - w >= 0 && n - w >= 0 && h[e - w] == h[n - w]) w++;
+            if (w > best_L || (w == best_L && e > best_e)) {
+                best_L = w;
+                best_e = e;
+            }
+        }
+    }
+
+    int is_moe = m->c[C_EXPERTS] > 0;
+    int min_L = (is_moe && ac->cooldown > 0) ? 4 : 3;
+    if (best_L >= min_L && best_e >= 0) {
+        int want = !is_moe ? (best_L >= 4 ? 7 : 4)
+                           : ((best_L >= 7 || ac->streak >= 1) ? 7 : (best_L >= 4 ? 5 : 3));
+        if (want > max_k) want = max_k;
+        if (want > 7) want = 7;
+        int have = n - 1 - best_e, cnt = 0;
+        for (int k = 0; k < want; k++) {
+            int v = k < have ? h[best_e + 1 + k] : k == have ? current_tok : out[k - have - 1];
+            if (ac_bad_tok(m, v)) break;
+            out[cnt++] = v;
+        }
+        if (cnt > 0) return cnt;
+    }
+
+    if (ac->cooldown == 0 && m->syntax_spec) {
+        int blen = 0;
+        const uint8_t *bytes = tok_bytes(&m->tok, current_tok, &blen);
+        if (bytes && blen > 0 && bytes[blen - 1] == '\n') {
+            int stop = n - 96;
+            if (stop < 0) stop = 0;
+            for (int i = n - 1; i >= stop; i--) {
+                int hlen = 0;
+                const uint8_t *hb = tok_bytes(&m->tok, h[i], &hlen);
+                if (!hb || hlen <= 0 || hb[hlen - 1] != '\n') continue;
+                if (i + 1 >= n) continue;
+                int indent_id = h[i + 1];
+                if (ac_bad_tok(m, indent_id)) break;
+                int ilen = 0;
+                const uint8_t *ib = tok_bytes(&m->tok, indent_id, &ilen);
+                if (!ib || ilen < 1 || ilen > 32) break;
+                int all_ws = 1;
+                for (int j = 0; j < ilen; j++) {
+                    if (ib[j] != ' ' && ib[j] != '\t') { all_ws = 0; break; }
+                }
+                if (all_ws) { out[0] = indent_id; return 1; }
+                break;
+            }
+        }
+    }
+    return 0;
+}
 /* Copy-ahead guesses: when the answer repeats earlier text (code being edited, a name, a
    quote), the words that followed the last earlier occurrence of the latest 3 words are good
    guesses, and cost nothing to make. They are used only when their first word is also the
@@ -5651,6 +6763,42 @@ static void df_selector(Model *m, int anchor, int k, int *drafts) {
     }
 }
 
+static void df_selector_picks(Model *m, int anchor, int k, const Pick *picks, int *drafts) {
+    DFlash *df = &m->df;
+    int rank = df->sel_rank, K = df->sel_topk;
+    if (K > PICK_MAX) K = PICK_MAX;
+    if (df->sel_proj.type != WT_F32) quant_rows(df->xn + df->H, k, df->H, df->H, df->qa, df->qad);
+    MMJob j = job(&df->sel_proj, k, df->xn + df->H, df->H, df->qa, df->qad, df->hproj, rank);
+    mm_run(m, &j, 1);
+    int prev = anchor;
+    for (int i = 0; i < k; i++) {
+        int nc = picks[i].n;
+        if (nc > K) nc = K;
+        if (nc <= 0) {
+            prev = 0;
+            drafts[i] = 0;
+            continue;
+        }
+        int cid[PICK_MAX];
+        float cv[PICK_MAX];
+        for (int u = 0; u < nc; u++) {
+            cid[u] = picks[i].id[u];
+            cv[u] = picks[i].v[u];
+        }
+        dequant_row(&df->pred_cb, prev, df->cb_a);
+        const float *hp = df->hproj + (size_t)i * rank;
+        for (int r = 0; r < rank; r++) df->cb_a[r] *= hp[r];
+        int best = 0; float bs = -INFINITY;
+        for (int u = 0; u < nc; u++) {
+            dequant_row(&df->succ_cb, cid[u], df->cb_b);
+            float sc = cv[u] + dot_f32(df->cb_a, df->cb_b, rank);
+            if (sc > bs) { bs = sc; best = u; }
+        }
+        prev = cid[best];
+        drafts[i] = prev;
+    }
+}
+
 /* Draft up to k guesses after the known next token: one forward of the whole noise block [next_tok, MASK x k]. First the
    draft cache gets the cT context rows of target positions cs0.. (what the last verification kept). Returns the number of
    guesses written.
@@ -5693,9 +6841,12 @@ static int df_draft(Model *m, int next_tok, int k, int *drafts, int cs0, int cT)
     for (int t = 1; t < R; t++) dequant_row(&m->embed, df->mask, df->x + (size_t)t * H);
     MP_BEGIN;
     int gpick = m->df_gpu && m->head_gpu && !df->v2 && !m->df_dump;   /* v1 drafts: the best word per row, picked on the GPU */
+    int gpick2 = m->df_gpu && m->head_gpu && df->v2 && df->sel_topk >= 1 && df->sel_topk <= PICK_MAX && !m->df_dump && env_bool_default("VKLLM_GPU_DF_HEAD", 1);
+    Pick df_picks[SPEC_MAX];
     if (m->df_gpu) {
         if (gpick) gpu_df_pick(m->gpu, drafts);
-        gpu_df_run(m->gpu, session_graph(m), df->pos, cs0, cT, df->pos + cT, R, p0, df->x, df->xn + H);
+        else if (gpick2) gpu_df_pick_topk(m->gpu, df->sel_topk, df_picks);
+        gpu_df_run(m->gpu, session_graph(m), df->pos, cs0, cT, df->pos + cT, R, p0, df->x, gpick ? NULL : df->xn + H);
         if (gpu_failed(m->gpu)) { MP_END(MP_GPU_HOST); return 0; }
         df->pos += cT;
     } else {
@@ -5763,7 +6914,9 @@ static int df_draft(Model *m, int next_tok, int k, int *drafts, int cs0, int cT)
     }
     MP_END(MP_DRAFT_LAYER);
     { MP_BEGIN;
-    if (!gpick) {
+    if (gpick2) {
+        df_selector_picks(m, next_tok, k, df_picks, drafts);
+    } else if (!gpick) {
         head_scores(m, df->xn + H, k, df->logits, m->head_capacity);   /* rows 1..k: the MASK slots */
         if (df->v2) df_selector(m, next_tok, k, drafts);
         else for (int i = 0; i < k; i++) drafts[i] = argmax(df->logits + (size_t)i * V, V);
@@ -6558,7 +7711,7 @@ void model_quest_end(QuestVerify *q, QuestVerifyStats *stats) {
 
 int model_gpu_head(const Model *m) { return m->head_gpu; }
 void model_pick_config(Model *m, int K, float pen, const int *ban, int nban) {
-    m->pick_K = K < 1 ? 1 : K > PICK_MAX ? PICK_MAX : K;
+    m->pick_K = K <= 0 ? 0 : (K > PICK_MAX ? PICK_MAX : K);
     m->pick_pen = pen;
     m->pick_nban = nban < 0 ? 0 : nban > 4 ? 4 : nban;
     for (int i = 0; i < 4; i++) m->pick_ban[i] = i < m->pick_nban ? ban[i] : -1;
@@ -6632,6 +7785,7 @@ void model_reset(Model *m) {
     ModelStorage *observation=rm_store(m);
     observation->generation=rm_add(observation->generation,1,&observation->overflow);
     model_copy_index_end(m);
+    model_auto_copy_reset(m);
     model_draft_words_end(m);
     if (m->ss) { ss_runtime(m)->broken = ss_runtime(m)->drafting = ss_runtime(m)->verifying = 0; m->ss_on = 0; }
     m->pos = 0; m->snap_n = m->spec_rows = 0;
@@ -6649,6 +7803,9 @@ void model_reset(Model *m) {
             Layer *L = &m->layers[l];
             if (L->qpb) { memset(L->pfill, 0, (size_t)m->qnbl); memset(L->res, 0, (size_t)m->qnbl); }
         }
+        memset(observation->qcache_age, 0, sizeof observation->qcache_age);
+        memset(observation->qcache_hi, 0, sizeof observation->qcache_hi);
+        memset(observation->qcache_n, 0, sizeof observation->qcache_n);
         if (m->qssd) kv_file_reset(&m->kfile);
     }
     m->mtp.pos = 0; m->mtp.have_pend = 0;
@@ -6929,6 +8086,51 @@ int model_state_load(Model *m, const char *path, uint64_t key) {
     fclose(f);
     return ok ? 0 : -1;
 }
+int model_session_disk_ok(const Model *m) {
+    return m && !gpu_failed(m->gpu) && !m->loopres && !m->ink && !m->qssd &&
+           !m->df.ring_layers && !model_is_gguf(m) && !model_is_dense_pilot(m);
+}
+int model_session_save(const Model *m, const char *path, uint64_t key) {
+    if (!model_session_disk_ok(m) || !path || !path[0]) return -1;
+    if (m->spec_rows || (m->ss && ss_runtime(m)->broken) || m->snap_n) return -1;
+    if (m->pos <= 0 || m->pos >= m->ctx) return -1;
+    StateHdr h; state_hdr(m, &h, key);
+    if (!state_compatible(m, &h, key)) return -1;
+    ModelStateWrite ctx = {.model=m, .header=h};
+    return atomic_stream_utf8(path, model_state_write_stream, &ctx);
+}
+int model_session_load(Model *m, const char *path, uint64_t key) {
+    if (!model_session_disk_ok(m) || !path || !path[0]) return -1;
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f) return -1;
+    StateHdr h;
+    int ok = fread(&h, sizeof h, 1, f) == 1;
+    ok = ok && state_compatible(m, &h, key);
+    if (ok) {
+        model_reset(m);
+        SIO io = {.f=f};
+        ok = !state_io(m, &io, 0, &h) && fgetc(f) == EOF && !ferror(f);
+        if (ok) {
+            publish_state(m, &h);
+            if (m->head_gpu) {
+                gpu_head_seen(m->gpu, -1);
+                for (int i = 0; i < h.pos; i++)
+                    if (m->hist[i] >= 0 && m->hist[i] < m->c[C_VOCAB])
+                        gpu_head_seen(m->gpu, m->hist[i]);
+            }
+#ifdef VKLLM_METAL
+            if (m->apple) {
+                apple_compute_seen(m->apple, -1, m->c[C_VOCAB]);
+                for (int i = 0; i < h.pos; i++)
+                    if (m->hist[i] >= 0 && m->hist[i] < m->c[C_VOCAB])
+                        apple_compute_seen(m->apple, m->hist[i], m->c[C_VOCAB]);
+            }
+#endif
+        } else model_reset(m);
+    }
+    fclose(f);
+    return ok ? 0 : -1;
+}
 
 /* ---- snapshots in memory (the server's prefix cache) */
 struct ModelSnap {
@@ -7152,10 +8354,10 @@ void model_runtime_memory(const Model *m, ModelRuntimeMemory *o) {
     const ModelStorage *r=rm_view(m);
     unsigned *bad=&o->overflow;
     *bad=r->overflow;
-    o->mapped=m->mf.size; o->dflash_mapped=m->df.mf.size;
+    o->mapped=rm_add(m->mf.size,r->rp_mf.size,bad); o->dflash_mapped=m->df.mf.size;
     o->prefetched_requests=r->prefetch;
 #if defined(__x86_64__) || defined(_M_X64)
-    for (int i=0;i<g_rp_n;i++) if (g_rp[i].m==m)
+    for (int i=0;i<g_rp_n;i++) if (g_rp[i].m==m && !g_rp[i].mapped)
         o->repack=rm_add(o->repack,g_rp[i].nbytes,bad);
 #endif
     o->score_index=r->load[RM_HEAD];
@@ -7242,6 +8444,7 @@ int model_history(const Model *m, int *out, int cap) {
 int model_truncate(Model *m, int pos) {
     if (!model_truncatable(m) || m->spec_rows || pos < 0 || pos > m->pos) return -1;
     model_copy_index_end(m); /* also invalidate an equal-length edit/rebind */
+    if (m->ac && pos < m->ac->cursor) model_auto_copy_reset(m);
     if (m->dseen && pos < m->pos) {
         int b = pos % (SPEC_MAX + 1), V = model_vocab(m);
         if (m->pos - pos <= SPEC_MAX + 1 && m->draft_mark[b].pos1 == pos + 1) {
@@ -7266,6 +8469,9 @@ int model_truncate(Model *m, int pos) {
         memset(m->draft_mark, 0, sizeof m->draft_mark);   /* discard bookmarks from the abandoned branch */
     }
     if (pos!=m->pos && rm_store(m)->quest_rewind_epoch!=UINT64_MAX) ++rm_store(m)->quest_rewind_epoch;
+    memset(rm_store(m)->qcache_age, 0, sizeof rm_store(m)->qcache_age);
+    memset(rm_store(m)->qcache_hi, 0, sizeof rm_store(m)->qcache_hi);
+    memset(rm_store(m)->qcache_n, 0, sizeof rm_store(m)->qcache_n);
     m->pos = pos; m->snap_n = 0;
     if (m->gpu && gpu_po(m->gpu)) gpu_po_set(m->gpu, 1);   /* invalidate GPU watermark so next prefill re-syncs from CPU */
     return 0;
@@ -7362,24 +8568,26 @@ int model_memory_plain_draft(const ModelMeta *meta) {
 }
 #define MADD(dst,a,b,c) do { if (mem_add(&(dst),(a),(b),(c))) return -1; } while (0)
 static int mem_head_type(const VkllmTensor *t) {
-    return t && t->ndim==2 && !(t->shape[1]%4) &&
-        (t->type==WT_F32 || t->type==WT_Q8 || t->type==WT_Q4 ||
-         t->type==WT_IQ4NL || t->type==WT_KF4 || t->type==WT_Q3 || t->type==WT_Q2A ||
-         ((t->type==WT_GG_Q4_K || t->type==WT_GG_Q6_K) && !(t->shape[1]%256)));
+    if (!t || t->ndim!=2 || (t->shape[1]%4)) return 0;
+    int bt = weight_rp_base((int)t->type);
+    return bt==WT_F32 || bt==WT_Q8 || bt==WT_Q4 ||
+           bt==WT_IQ4NL || bt==WT_KF4 || bt==WT_Q3 || bt==WT_Q2A ||
+           ((bt==WT_GG_Q4_K || bt==WT_GG_Q6_K) && !(t->shape[1]%256));
 }
 static int mem_head_matrix(uint64_t *dst,const VkllmTensor *t,uint64_t rows) {
     uint64_t cols=t->shape[1], blocks=cols/QBLOCK, n=0;
-    if (t->type==WT_F32) {
+    int bt = weight_rp_base((int)t->type);
+    if (bt==WT_F32) {
         MADD(n,rows,cols,4); MADD(*dst,mem_align(n,256),1,1);
-    } else if (t->type==WT_GG_Q4_K || t->type==WT_GG_Q6_K) {
-        MADD(n,rows,qmat_row_bytes(t->type,(int)cols),1);
+    } else if (bt==WT_GG_Q4_K || bt==WT_GG_Q6_K) {
+        MADD(n,rows,qmat_row_bytes(bt,(int)cols),1);
         MADD(*dst,mem_align(n,256),1,1);
-    } else if (t->type==WT_Q3 || t->type==WT_Q2A) {
-        MADD(n,rows,blocks/8,t->type==WT_Q3?96:64); MADD(*dst,mem_align(n,256),1,1);
+    } else if (bt==WT_Q3 || bt==WT_Q2A) {
+        MADD(n,rows,blocks/8,bt==WT_Q3?96:64); MADD(*dst,mem_align(n,256),1,1);
         n=0; MADD(n,rows,4+blocks,1); MADD(*dst,mem_align(n,256),1,1);
         n=0; MADD(n,rows,blocks,1); MADD(*dst,mem_align(n,256),1,1);
     } else {
-        MADD(n,rows,t->type==WT_Q8?cols:cols/2,1); MADD(*dst,mem_align(n,256),1,1);
+        MADD(n,rows,bt==WT_Q8?cols:cols/2,1); MADD(*dst,mem_align(n,256),1,1);
         n=2; MADD(n,rows,blocks,2); MADD(*dst,mem_align(n,256),1,1);
     }
     return 0;
@@ -7404,7 +8612,7 @@ static int mem_device_head(const ModelMeta *meta, const VkllmTensor *head,
                   mem_head_matrix(device,up,up->shape[0])))) return -1;
     uint64_t sz[]={mem_align(n*V*4,256),mem_align(n*nc*PICK_MAX*8,256),
                    mem_align((V/32+1)*4,256),mem_align(n*4,256),
-                   mem_align(n*(2*PICK_MAX+1)*4,256),mem_align((32+4*n)*4,256)};
+                   mem_align(n*(2*PICK_MAX+1)*4,256),mem_align((64+4*n)*4,256)};
     MADD(*device,mem_align(W*4,256),1,1);
     for (size_t j=0;j<sizeof sz/sizeof *sz;++j) MADD(*device,sz[j],1,1);
     MADD(*io,mem_align(n*D*4,256),1,1);
@@ -7424,14 +8632,14 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     const int nl = c[C_LAYERS];
     if (gpu_layers < 0 || gpu_layers > nl) return -1;
     const ModelGgufInfo *gg=model_meta_gguf_info(meta);
-    if (gg && ((!gg->lfm2 && (gpu_layers || o->gpu_layers || o->gpu_prefill_only || o->gpu_device>=0)) ||
-        o->draft_gpu_layers || o->batch>1024 || (unsigned)o->ctx_len>gg->context ||
-        o->skip_inputs || o->skip_all || o->fast_scores || o->kv_sparse_pages ||
+    if (gg && (o->draft_gpu_layers || o->batch>1024 || (unsigned)o->ctx_len>gg->context ||
+        o->skip_inputs || o->skip_all || o->kv_sparse_pages ||
         (o->kv_ssd && o->kv_ssd[0]) || (o->draft_model && o->draft_model[0]) ||
         (o->control_vector && o->control_vector[0]) || (o->solospec && o->solospec[0]) ||
-        (prefix && !gg->lfm2) || !isfinite(o->ram_budget) || o->ram_budget<0)) return -1;
+        !isfinite(o->ram_budget) || o->ram_budget<0)) return -1;
     const int ink = c[C_FAMILY] == FAMILY_INKLING2;
     int gemma = c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 2);
+    if (c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 8) && gpu_layers > 0 && gpu_layers < nl) return -1;
     int first_share = gemma && c[C_G_KVSHARE] > 0 ? nl - c[C_G_KVSHARE] : nl;
     if (first_share < 1) return -1;
     const int mtp = o->mtp && c[C_MTP_LAYERS] > 0 &&
@@ -7685,9 +8893,11 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     const VkllmTensor *head_t = model_meta_find(meta,"lm_head.weight");
     if (!head_t) head_t = model_meta_find(meta,"embed_tokens.weight");
     if (!head_t) return -1;
+    int head_bt = weight_rp_base((int)head_t->type);
     if (o->fast_scores && (V >= 32768 || o->fast_scores == 2) && head_t->shape[0] >= V &&
-        (head_t->type == WT_Q8 || head_t->type == WT_Q4 || head_t->type == WT_Q3 ||
-         head_t->type == WT_IQ4NL || head_t->type == WT_KF4)) {
+        (head_bt == WT_Q8 || head_bt == WT_Q4 || head_bt == WT_Q3 ||
+         head_bt == WT_IQ4NL || head_bt == WT_KF4 ||
+         head_bt == WT_GG_Q4_K || head_bt == WT_GG_Q6_K)) {
         uint64_t nt = (V+H2_ROWS-1)/H2_ROWS+1, C = V>=4096 ? 1024 : V/8;
         MADD(m->head_index,V,qmat_row_bytes(WT_Q2,(int)D),1);
         m->head_index = mem_align(m->head_index,2u<<20);
@@ -8100,7 +9310,7 @@ static const char *dense_text_preflight(Model *m, const VkllmHeader *h, int affi
         nt<12 || nt>64u*1024u*1024u || nt>dir-tok || dir%8 || ds!=size-dir)
         return "invalid bounded tokenizer/directory extent";
     if ((family!=FAMILY_QWEN35 && family!=FAMILY_LLAMA) ||
-        (family==FAMILY_LLAMA && (c[C_G_FLAGS]&2)) || c[C_EXPERTS] || c[C_TOPK] ||
+        (family==FAMILY_LLAMA && (c[C_G_FLAGS]&(2|8))) || c[C_EXPERTS] || c[C_TOPK] ||
         c[C_PLE_LAYER]!=-1 || c[C_IDX_HEADS] || c[C_JEV_SLOTS] || c[C_V_DEPTH] ||
         c[C_MROPE_T]<0 || c[C_MROPE_T]>rd/2 || c[C_MROPE_H]<0 || c[C_MROPE_H]>rd/2 ||
         c[C_MROPE_W]<0 || c[C_MROPE_W]>rd/2 ||
@@ -8303,8 +9513,14 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
            reopen the path, even if an unrelated file replaced that name. */
         rm_store(m)->gguf_meta=gg_meta;
         m->mf=*model_meta_gguf_mapping(gg_meta);
-    } else if (map_file(path, &m->mf)) {
-        fprintf(stderr, "error: cannot open model file '%s'\n", path); free(m); return NULL;
+    } else {
+#if defined(__x86_64__) || defined(_M_X64)
+        if (!opt->loopres && path && path[0] && path[0] != '<')
+            rp_journal_replay(path);
+#endif
+        if (map_file(path, &m->mf)) {
+            fprintf(stderr, "error: cannot open model file '%s'\n", path); free(m); return NULL;
+        }
     }
     const VkllmHeader *hdr = gg ? model_meta_header(gg_meta) : (const VkllmHeader *)m->mf.base;
     VkllmHeader graph_header;
@@ -8320,11 +9536,11 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     int dense_pilot=model_is_dense_pilot(m);
     if (!gg && (m->mf.size < sizeof(VkllmHeader) || (memcmp(hdr->magic, VKLLM_MAGIC, 8) != 0 && memcmp(hdr->magic, Q4PC_MAGIC, 8) != 0) ||
         hdr->version < 1 || (hdr->version > VKLLM_VERSION && !dense_pilot && !opt->loopres))) {
-        if (m->mf.size>=8 && !memcmp(hdr->magic,"VKTXT001",8)) {
+        if (m->mf.size>=8 && !memcmp(hdr->magic,"VKTXT001",8))
             fputs("error: use vkllm -m FILE for this text model, which cannot serve as a sidecar\n",stderr);
-            exit(1);
-        }
-        fprintf(stderr, "error: '%s' is not a vkllm model file (run tools/convert.py first)\n", path); exit(1);
+        else
+            fprintf(stderr, "error: '%s' is not a classic vkllm model file\n", path);
+        unmap_file(&m->mf); free(m); return NULL;
     }
     int affine64=0;
     if (!gg && !opt->loopres) {
@@ -8366,6 +9582,20 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         }
         if (dense_pilot) fputs("dense layout pilot: native v3, manual CPU only (quality/throughput unverified)\n",stderr);
     }
+#if defined(__x86_64__) || defined(_M_X64)
+    int rp_inplace_active = 0;
+    if ((opt->repack || opt->repack_experts) && opt->repack_cache &&
+        env_bool_default("VKLLM_REPACK_CACHE", 1) &&
+        env_bool_default("VKLLM_REPACK_INPLACE", 1) &&
+        !gg && !opt->loopres && !dense_pilot && !affine64 &&
+        hdr->cfg[C_FAMILY] != FAMILY_INKLING2 &&
+        !rm_store(m)->evidence_role && path && path[0] && path[0] != '<') {
+        int urc = rp_inplace_upgrade(m, path, opt->repack, opt->repack_experts);
+        if (urc < 0) { free(m); return NULL; }
+        hdr = (const VkllmHeader *)m->mf.base;
+        if (urc > 0) rp_inplace_active = 1;
+    }
+#endif
     memcpy(m->c, hdr->cfg, sizeof(int) * C_COUNT);
     /* Preflight before loading the tokenizer, layers or any other owned buffers. */
     const int is_ink = m->c[C_FAMILY] == FAMILY_INKLING2;
@@ -8402,6 +9632,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     }
     m->eps = hdr->rms_eps; m->theta = hdr->rope_theta;
     m->gemma = m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 2) != 0;   /* Gemma 4 (text) */
+    m->si = m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 8) != 0;      /* Superintelligence / reasoning_lm */
     m->ndir = (int)hdr->n_tensors;
     if (gg) {
         m->dir=model_meta_tensor(gg_meta,0);
@@ -8409,9 +9640,11 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         if (gg_load_weights(m)) {
             free(rm_store(m)->gguf_allocation);model_meta_free(gg_meta);free(m);return NULL;
         }
-        fprintf(stderr,"direct GGUF v3 %s: %u Q4_0 + %u Q8_0 tensors, %u Q4_K + %u Q6_K in place; mapped %" PRIu64
+        fprintf(stderr,"direct GGUF v3 %s (%s): %u Q4_0 + %u Q8_0 tensors, %u Q4_K + %u Q6_K in place; mapped %" PRIu64
                 " B, converted arena + alignment %" PRIu64 " B, tokenizer %" PRIu64 " B\n",
-                gg->lfm3?"LFM3":gg->lfm2?"LFM2":gg->qwen3?"Qwen3 raw CPU":"Llama raw CPU",gg->q4_tensors,gg->q8_tensors,gg->q4_k_tensors,gg->q6_k_tensors,m->mf.size,gguf_arena_bytes(gg),gg->tokenizer_bytes);
+                gg->arch[0]?gg->arch:(gg->lfm3?"lfm3":gg->lfm2?"lfm2":gg->qwen3?"qwen3":"llama"),
+                gg->chat_ok?"chat":"raw",
+                gg->q4_tensors,gg->q8_tensors,gg->q4_k_tensors,gg->q6_k_tensors,m->mf.size,gguf_arena_bytes(gg),gg->tokenizer_bytes);
     } else {
         m->dir = (const VkllmTensor *)(m->mf.base + hdr->dir_offset);
         if (tok_load(&m->tok, m->mf.base + hdr->tok_offset, hdr->tok_size)) { fprintf(stderr, "error: bad tokenizer\n"); exit(1); }
@@ -8425,7 +9658,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     m->embed = get_mat(m, "embed_tokens.weight", 1);
     m->lm_head = get_mat(m, "lm_head.weight", 0);
     if (!m->lm_head.data) m->lm_head = m->embed;   /* tied embeddings (small models) */
-    DecoderWeights weights = {m, m->c, HC, m->gemma, m->lfm2, m->lfm3, layer_matrix, layer_vector, layer_has};
+    DecoderWeights weights = {m, m->c, HC, m->gemma, m->lfm2, m->lfm3 || m->si, layer_matrix, layer_vector, layer_has};
     if (HC > 1) decoder_hc(&weights, &m->final_hc, "hyper_connection_mixer", 0);
     else m->final_norm = get_f32(m, "norm.weight");
     char n[200];
@@ -8493,12 +9726,15 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             m->gple_norm = get_f32(m, "per_layer_projection_norm.weight");
             if (m->gple_embed.cols != (int64_t)NL * m->gple_dim || m->gple_proj.rows != (int64_t)NL * m->gple_dim) { fprintf(stderr, "error: bad per-layer embeddings in the model file\n"); exit(1); }
         }
+    } else if (m->si) {
+        m->softcap = m->c[C_G_SOFTCAP] / 1000.0f;
     }
     for (int l = 0; l < NL && !m->ink; l++) {
         const Layer *L = &m->layers[l];
         if (L->full && L->hd > m->hdm) m->hdm = L->hd;
         if (L->full && L->nkv > m->nkvm) m->nkvm = L->nkv;
         if (!L->moe && L->inter > m->imax) m->imax = L->inter;
+        if (L->has_vres) m->vres = 1;
     }
     if (!m->ink && !m->gemma)   /* is there an output gate in q_proj? (Qwen3.5 / Qwen4 / MiniCPM5-MoE yes; Llama no) */
         for (int l = 0; l < NL; l++) {
@@ -8612,6 +9848,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     m->qb = (int8_t *)rm_aligned(m,RM_SCRATCH,(size_t)B * qmax); m->qbd = AF(XD_ROW(B * qmax / QBLOCK) + 64);
     m->QKV = AF(B * CD); m->Z = AF(B * VD); m->BA = AF(B * 2 * nv); m->CORE = AF(B * VD);
     m->QP = AF(B * nh * hd * 2); m->KP = AF(B * nkv * hd); m->VP = AF(B * nkv * hd);
+    if (m->vres) m->V0 = AF((size_t)B * nkv * hd);
     m->IDX = AF(B * (ih + 1) * (id > 0 ? id : 1)); m->QH = AF(B * nh * hd); m->IQ = AF(B * (ih > 0 ? ih : 1) * (id > 0 ? id : 1)); m->AO = AF(B * nh * hd);
     m->sel = (int *)rm_aligned(m,RM_SCRATCH,sizeof(int) * (size_t)B * (budget + ratio + 1)); m->nsel = (int *)rm_aligned(m,RM_SCRATCH,sizeof(int) * B);
     m->tscore = AF((size_t)m->nthreads * ctx * 2);
@@ -8706,6 +9943,16 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             if (!L->window && rg->nbytes != sizeof(float) * (size_t)(L->hd / 2)) { fprintf(stderr, "error: bad rope.inv_freq_g in the model file\n"); exit(1); }
             L->inv = L->window ? NULL : m->inv_freq_g;
         }
+    } else if (m->si) {
+        const VkllmTensor *rg = find_tensor(m, "rope.inv_freq_g");
+        if (rg) {
+            if (rg->nbytes != sizeof(float) * (size_t)(m->c[C_ROT_DIM] / 2)) {
+                fprintf(stderr, "error: bad rope.inv_freq_g in the model file\n"); exit(1);
+            }
+            m->inv_freq_g = get_f32(m, "rope.inv_freq_g");
+            for (int l = 0; l < NL; l++)
+                if (m->layers[l].full && !m->layers[l].window) m->layers[l].inv = m->inv_freq_g;
+        }
     }
     /* GPU offload */
     m->gpu_first = m->gpu_last = 0;
@@ -8782,6 +10029,12 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         if (m->gpu && (opt->gpu_layers != 0 || gpo)) {
             gpu_moe_options(m->gpu, opt->moe_prefill_gpu, opt->prompt_refill, opt->kv_initial);
             gpu_moe_min(m->gpu, opt->moe_prefill_min);
+            {
+                char vkv_dir[1024] = "";
+                if (rp_local_cache_dir(vkv_dir, sizeof vkv_dir) != 0) vkv_dir[0] = 0;
+                int vkv_tok = g_gpu_kv_max < 0 ? (m->ctx > 8192 ? 4096 : 0) : g_gpu_kv_max;
+                gpu_kv_virtual(m->gpu, vkv_tok, vkv_dir);
+            }
             kv_pick(m, opt, m->gpu);   /* before the plan: the caches of the full-attention layers are part of what it fits into VRAM */
             if (gpo && m->kvt != KV_F16) {   /* both sides share the cache bytes, so both must store them the same: exact f16 only */
                 if (opt->kv_type > 0) fprintf(stderr, "note: gpu_prefill_only keeps the key/value cache in f16 (kv_type %s would not round-trip)\n",
@@ -8819,10 +10072,12 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     /* Task 4.6.1: the Quest selection buffers and the kv_ssd spill file layout (one record per
        page = the K rows then the V rows, layer by layer in layer order) */
     if (m->qsp > 0) {
-        m->qsel_w = (KV_PAGE_SINK + KV_PAGE_LOCAL) * KV_PAGE_TOKENS + m->qsp * KV_PAGE_TOKENS + KV_PAGE_TOKENS;
+        m->qsel_w = (KV_PAGE_SINK + KV_PAGE_LOCAL) * KV_PAGE_TOKENS + (m->qsp + 2) * KV_PAGE_TOKENS;
         m->qsel = (int *)rm_aligned(m,RM_SCRATCH,sizeof(int) * (size_t)m->qsel_w);   /* one decode row: quest only runs for T == 1 */
         m->qnsel = (int *)rm_aligned(m,RM_SCRATCH,sizeof(int));
         m->qscore = AF((size_t)m->qnbl);
+        rm_store(m)->qscore_mid = AF((size_t)m->qnbl);
+        rm_store(m)->qcache_pages = (int *)calloc((size_t)NL * (size_t)m->qsp, sizeof(int));
     }
     if (m->qssd) {
         uint64_t off = 0; int any = 0;
@@ -8900,6 +10155,15 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     m->ex_prefetch = env_bool_default("VKLLM_CPU_EX_PREFETCH", 1);
     if (opt->fast_scores) build_head2(m, opt->fast_scores == 2);
     weight_io_init(m,opt->preload?opt->ram_budget:0.0);
+#if defined(__x86_64__) || defined(_M_X64)
+    int rp_cache_active = rp_inplace_active;
+    if (!rp_cache_active && (opt->repack || opt->repack_experts) && opt->repack_cache &&
+        env_bool_default("VKLLM_REPACK_CACHE", 1) &&
+        !gg && !m->ink && !opt->loopres && !dense_pilot &&
+        !rm_store(m)->evidence_role && path && path[0] && path[0] != '<') {
+        rp_cache_active = rp_cache_setup(m, path, opt->repack, opt->repack_experts);
+    }
+#endif
     if (opt->preload) {   /* host RAM pressure guard (ram_budget): preload dense weights and as many routed
                              experts as the budget holds; the rest of the experts stay disk-backed (NVMe reads per miss) */
         uint64_t eoff = m->ple.table.data ? m->ple.table_file_off : 0, esz = m->ple.table.data ? m->ple.table.row_bytes * m->ple.table.rows : 0;
@@ -8920,7 +10184,8 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             uint64_t owned=m->weight_io->owned;
             cap=cap>owned ? cap-owned : 0;
         }
-        if (!ex_policy && (cap >= m->mf.size - esz || m->ndir < 1)) {   /* unchanged directory control */
+        int has_rp_cache = rm_store(m)->rp_mf.base != NULL;
+        if (!ex_policy && !has_rp_cache && (cap >= m->mf.size - esz || m->ndir < 1)) {   /* unchanged directory control */
             if (esz) { rm_prefetch(m,m->mf.base, eoff); rm_prefetch(m,m->mf.base + eoff + esz, m->mf.size - eoff - esz); }
             else rm_prefetch(m,m->mf.base, m->mf.size);
         } else {
@@ -8933,11 +10198,19 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
                     if (is_x != pass) continue;
                     if (esz && t->offset >= eoff && t->offset < eoff + esz) continue;   /* the Engram table has its own plan */
                     if (is_x && ex_policy) { disk+=extent;disk_x++;continue; }
-                    if (!is_x) dense_all += extent;
-                    if (extent > cap - tier) { if (is_x) { disk += extent; disk_x++; } continue; }
-                    rm_prefetch(m,m->mf.base + t->offset, extent);
-                    tier += extent;
-                    if (is_x) ram_x++; else dense_in += extent;
+                    const void *p_addr = m->mf.base + t->offset;
+                    uint64_t p_ext = extent;
+#if defined(__x86_64__) || defined(_M_X64)
+                    if (has_rp_cache && t->ndim >= 2 && t->ndim <= 4) {
+                        const RpMat *e = rp_find(m->mf.base + t->offset, (int)t->type, (int)t->shape[t->ndim - 1]);
+                        if (e && e->mapped) { p_addr = e->rp.data; p_ext = (uint64_t)e->nbytes; }
+                    }
+#endif
+                    if (!is_x) dense_all += p_ext;
+                    if (p_ext > cap - tier) { if (is_x) { disk += p_ext; disk_x++; } continue; }
+                    rm_prefetch(m, p_addr, (size_t)p_ext);
+                    tier += p_ext;
+                    if (is_x) ram_x++; else dense_in += p_ext;
                 }
             if (dense_in < dense_all)
                 fprintf(stderr, "host RAM pressure guard: the dense weights (%.1f GB) also do not fit the %.2f GB ram_budget behind the OS/desktop headroom (%.1f preloaded); raise ram_budget if you have the memory\n",
@@ -8955,7 +10228,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
        weights live on the GPU are not duplicated (their CPU path is never taken); with
        gpu_prefill_only the decode rows run on the CPU, so every layer is repacked there. */
 #if defined(__x86_64__) || defined(_M_X64)
-    if (opt->repack) {
+    if (opt->repack && !rp_cache_active) {
         int n0 = g_rp_n;
         if (!m->ink) {
             for (int l = 0; l < NL; l++)
@@ -8969,7 +10242,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
                 g_rp_n - n0, rp_bytes(m) / 1e9,
                 g_rp_n - n0 ? "" : "  [note: nothing matched - the weights run on the GPU or are not Q8/Q4/KF4]" );
     }
-    if (opt->repack_experts && !m->ink) {
+    if (opt->repack_experts && !m->ink && !rp_cache_active) {
         int n0 = g_rp_n;
         double b0 = rp_bytes(m);
         if (P->on && P->L.moe && !P->L.gpu_experts) {
@@ -9058,9 +10331,12 @@ void model_free(Model *m) {
     loopres_close(m->loopres);
     model_dense_imatrix_end(m);
     model_copy_index_end(m);
+    free(m->ac); m->ac = NULL;
     model_draft_words_end(m);
     if (m->qssd) kv_file_close(&m->kfile);   /* Task 4.6.1: also removes the temporary spill file */
     free(m->qpath);
+    aligned_free(rm_store(m)->qscore_mid);
+    free(rm_store(m)->qcache_pages);
     free(m->moe_jobs);
     weight_io_free(m);
     snap_pool_release(rm_store(m)->snap_pool);
@@ -9079,6 +10355,7 @@ void model_free(Model *m) {
 #if defined(__x86_64__) || defined(_M_X64)
     rp_free_model(m);   /* Task 4.6.3: the pre-transposed weight copies of this model */
 #endif
+    unmap_file(&rm_store(m)->rp_mf);
     ss_free(m->ss);
     if (model_is_gguf(m)) {
         ModelStorage *r=rm_store(m);
@@ -9100,7 +10377,7 @@ int model_cfg(const Model *m, int key) { return key >= 0 && key < C_COUNT ? m->c
 const Tokenizer *model_tokenizer(const Model *m) { return &m->tok; }
 const uint8_t *model_file_base(const Model *m) { return m->mf.base; }
 
-static const char *tname(int t) { return t == WT_GG_Q4_K ? "q4_k" : t == WT_GG_Q6_K ? "q6_k" : t == WT_F32 ? "f32" : t == WT_Q8 ? "q8" : t == WT_Q8A64 ? "q8a64" : t == WT_Q4 ? "q4" : t == WT_IQ4NL ? "iq4_nl" : t == WT_KF4 ? "kf4" : t == WT_Q3 ? "q3" : t == WT_Q2A ? "q2" : "?"; }
+static const char *tname(int t) { t = weight_rp_base(t); return t == WT_GG_Q4_K ? "q4_k" : t == WT_GG_Q6_K ? "q6_k" : t == WT_F32 ? "f32" : t == WT_Q8 ? "q8" : t == WT_Q8A64 ? "q8a64" : t == WT_Q4 ? "q4" : t == WT_IQ4NL ? "iq4_nl" : t == WT_KF4 ? "kf4" : t == WT_Q3 ? "q3" : t == WT_Q2A ? "q2" : "?"; }
 void model_print_info(const Model *m) {
     int nfull = 0;
     for (int l = 0; l < m->c[C_LAYERS]; l++) nfull += m->layers[l].full;
@@ -9137,7 +10414,16 @@ void model_print_info(const Model *m) {
     if (m->df.on) fprintf(stderr, ", DFlash draft (block %d)", m->df.block);
     if (m->head2.data) fprintf(stderr, ", two-step word scoring on (+%.0f MB)", m->head2.row_bytes * (double)m->head2.rows / 1e6);
 #if defined(__x86_64__) || defined(_M_X64)
-    if (rp_bytes(m) > 0) fprintf(stderr, ", repack on (+%.2f GB RAM)", rp_bytes(m) / 1e9);
+    if (rm_view(m)->rp_mf.size > 0)
+        fprintf(stderr, ", repack cache mapped (%.2f GB)", (double)rm_view(m)->rp_mf.size / 1e9);
+    else if (rp_bytes(m) > 0)
+        fprintf(stderr, ", repack on (+%.2f GB RAM)", rp_bytes(m) / 1e9);
+    else {
+        int native_rp = 0;
+        for (int i = 0; i < m->ndir; i++)
+            if (weight_is_rp((int)m->dir[i].type)) { native_rp = 1; break; }
+        if (native_rp) fprintf(stderr, ", native repack active");
+    }
 #endif
     if (m->skip > 0) fprintf(stderr, ", input skipping %.2f", m->skip);
     if (m->cvec_n) fprintf(stderr, ", control vector on %d layers (%s, %.2f)", m->cvec_n, m->cvec_mode == CVEC_ADD ? "add" : "project", m->cvec_scale);

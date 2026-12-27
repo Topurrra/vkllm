@@ -147,6 +147,43 @@ typedef int (*gpu_nl_head_rows_fn)(void *ud, size_t first, size_t count, float *
 int gpu_nl_head_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn);
 int gpu_nl_head_setup(Gpu *g, int rows, int cols, gpu_nl_head_rows_fn fill, void *ud, char *err, int errn);
 int gpu_nl_head_run(Gpu *g, const float *x, float *logits, char *err, int errn);
+/* Full 52-layer Vulkan Nemotron-3.5-Lightning engine (FP8 Mamba-2 + BF16/FP8 Attention +
+   NVFP4 shared & hot-cached routed MoE experts + packed NVFP4 lm_head). */
+typedef struct { const uint8_t *data; int rows, cols; float input_scale; const float *lut; } GpuNLFp8Mat;
+typedef struct { const uint8_t *data, *blocks; int rows, cols; const float *lut; } GpuNLNvfp4Mat;
+typedef struct { const uint8_t *data; int rows, cols; } GpuNLBf16Mat;
+typedef struct {
+    GpuNLFp8Mat in, out;
+    const float *taps, *bias, *a_log, *d, *dt_bias, *gamma;
+} GpuNLMambaLayer;
+typedef struct {
+    const float *gate, *correction;
+    GpuNLNvfp4Mat up[129], down[129]; /* shared expert at [128] */
+} GpuNLMoeLayer;
+typedef struct {
+    GpuNLBf16Mat q, k, v, o;
+    float k_scale, v_scale;
+    const float *k_lut, *v_lut;
+} GpuNLAttnLayer;
+typedef struct {
+    const char *schedule;
+    const float *e4;
+    const float *gamma[52];
+    const float *final_gamma;
+    GpuNLMambaLayer mamba[23];
+    GpuNLMoeLayer moe[23];
+    GpuNLAttnLayer attn[6];
+    GpuNLNvfp4Mat head;
+} GpuNLModelDesc;
+typedef int (*gpu_nl_cold_experts_fn)(void *ud, int moe_idx, const float *x,
+                                      const int *ids, const float *weights,
+                                      int count, float *accum_out);
+int  gpu_nl_full_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn);
+int  gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_cache_mib,
+                       int *out_cache_slots, char *err, int errn);
+void gpu_nl_full_reset(Gpu *g);
+int  gpu_nl_full_step(Gpu *g, const float *embed_row, int pos, int want_logits, float *logits,
+                      gpu_nl_cold_experts_fn eval_cold, void *cold_ud, char *err, int errn);
 /* Dedicated gpu_nl_head_open_checked handle, no head setup. Cache only mapped immutable weights. */
 int gpu_fh_gemm(Gpu *g, const void *w, int half, int immutable, const float *x, float *y,
                 int rows, int in, int out, char *err, int errn);
@@ -183,6 +220,9 @@ int gpu_expert_slots(const Gpu *g); /* actual allocated hot slots, excluding sen
    refill = fill the hot-expert cache with the prompt's experts before decoding, kv_initial = positions the key/value
    cache starts with (it grows; 0 = the whole context at once) */
 void  gpu_moe_options(Gpu *g, int prefill, int refill, int kv_initial);
+/* Virtual / NVMe-paged O(1) 3-zone GPU KV cache (before gpu_plan): caps GPU KV to max_tokens
+   (rounded up to multiple of 64, min 512; 0 = off) and spills cold pages to cache_dir. */
+void  gpu_kv_virtual(Gpu *g, int max_tokens, const char *cache_dir);
 /* Grouped prefill, before gpu_plan: an expert the cache lacks is streamed to the GPU when at least min_rows rows of a
    chunk chose it (0 = the built-in default). -1 = tune the cutoff from measured times, as v1.6.0 did: it can be faster,
    but the same prompt can then give a different answer on each run (the GPU and the CPU round differently). */
@@ -242,6 +282,7 @@ void  gpu_head_free(Gpu *g);
 void  gpu_set_replay(Gpu *g, int on);   /* record a decode step once and submit it again for the next tokens (see run_replay) */
 void  gpu_replay_stats(const Gpu *g, long *runs, long *replayed, long *recorded);
 void  gpu_df_pick(Gpu *g, int *ids);   /* the next gpu_df_run also writes the best word of each draft row to ids (the head on the GPU) */
+void  gpu_df_pick_topk(Gpu *g, int K, Pick *out);
 /* --auto's lean, one-token Q4 matvec probe; nmats is clamped to 1..64 (NOT a certificate for other GPU kernels).
    On success: checked output, positive weight GB/s (median of three passes, one on slow GPUs).
    On failure: negative code, zero GB/s, reason in err if supplied. A slow correct GPU is NOT

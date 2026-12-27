@@ -1,0 +1,236 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+
+// 32-lane subgroup Nemotron-3.5-Lightning ops: zero-barrier Mamba-2 SSM reduction,
+// 1-barrier RMSNorm / GroupNorm, FP8 KV FlashAttention, and MoE top-6 routing.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 a, b, c, d, e;
+    uint n, aux0, aux1, op;
+} p;
+
+shared float sbuf[128];
+shared uint sc[128];
+shared float sq[128];
+shared float st[16][132];
+shared float ss[16];
+
+float nl_sig(float x) {
+    float ev = exp(-abs(x));
+    return x < 0.0 ? ev / (1.0 + ev) : 1.0 / (1.0 + ev);
+}
+
+float nl_sp(float x) {
+    return max(x, 0.0) + log(1.0 + exp(-abs(x)));
+}
+
+uint nl_quant_e4m3_code(float x, float scale, uvec2 e4_addr) {
+    float ax = min(abs(x) / scale, 448.0);
+    uint lo = 0u, hi = 126u;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1;
+        float border = (F32(e4_addr).v[mid] + F32(e4_addr).v[mid + 1u]) * 0.5;
+        if (ax > border || (ax == border && (mid & 1u) != 0u)) lo = mid + 1u;
+        else hi = mid;
+    }
+    uint sign_bit = (floatBitsToUint(x) >> 31) != 0u ? 128u : 0u;
+    return lo + sign_bit;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+
+    if (p.op == 0u) {
+        // NL_OP_RMSNORM: optional residual += b (if b != 0), then d = rmsnorm(a) * c
+        if (p.b.x != 0u || p.b.y != 0u) {
+            for (uint i = tid; i < p.n; i += 128u) {
+                F32(p.a).v[i] += F32(p.b).v[i];
+            }
+            barrier();
+        }
+        float sum = 0.0;
+        for (uint i = tid; i < p.n; i += 128u) {
+            float v = F32(p.a).v[i];
+            sum += v * v;
+        }
+        float sg_sum = subgroupAdd(sum);
+        if (gl_SubgroupInvocationID == 0u) sbuf[gl_SubgroupID] = sg_sum;
+        barrier();
+        float tot = (sbuf[0] + sbuf[1]) + (sbuf[2] + sbuf[3]);
+        float inv = inversesqrt(tot / float(p.n) + 1e-5);
+        for (uint i = tid; i < p.n; i += 128u) {
+            F32(p.d).v[i] = (F32(p.a).v[i] * inv) * F32(p.c).v[i];
+        }
+    } else if (p.op == 1u) {
+        // NL_OP_FAKE_FP8_INPLACE: a[idx] = e4[code] * scale
+        uint idx = wg * 128u + tid;
+        if (idx < p.n) {
+            float scale = uintBitsToFloat(p.aux0);
+            uint code = nl_quant_e4m3_code(F32(p.a).v[idx], scale, p.b);
+            F32(p.a).v[idx] = F32(p.b).v[code] * scale;
+        }
+    } else if (p.op == 2u) {
+        // NL_OP_QUANT_KV_FP8: quantize 256 floats in a -> 64 uint32 words at c[aux1..]
+        uint idx = wg * 128u + tid;
+        uint code = 0u;
+        if (idx < p.n) {
+            float scale = uintBitsToFloat(p.aux0);
+            code = nl_quant_e4m3_code(F32(p.a).v[idx], scale, p.b);
+        }
+        sc[tid] = code;
+        barrier();
+        if (tid < 32u) {
+            uint k = tid * 4u;
+            uint packed = sc[k] | (sc[k + 1u] << 8) | (sc[k + 2u] << 16) | (sc[k + 3u] << 24);
+            U32(p.c).v[p.aux1 + wg * 32u + tid] = packed;
+        }
+    } else if (p.op == 3u) {
+        // NL_OP_MAMBA_CONV: 48 workgroups covering 6144 channels
+        uint ci = wg * 128u + tid;
+        if (ci < 6144u) {
+            float xbc = F32(p.a).v[4096u + ci];
+            uint hb = ci * 3u;
+            uint tb = ci * 4u;
+            float h0 = F32(p.b).v[hb];
+            float h1 = F32(p.b).v[hb + 1u];
+            float h2 = F32(p.b).v[hb + 2u];
+            float s = h0 * F32(p.c).v[tb] + h1 * F32(p.c).v[tb + 1u] +
+                      h2 * F32(p.c).v[tb + 2u] + xbc * F32(p.c).v[tb + 3u] +
+                      F32(p.d).v[ci];
+            F32(p.e).v[ci] = s * nl_sig(s);
+            F32(p.b).v[hb] = h1;
+            F32(p.b).v[hb + 1u] = h2;
+            F32(p.b).v[hb + 2u] = xbc;
+        }
+    } else if (p.op == 4u) {
+        // NL_OP_MAMBA_SSM: 1024 workgroups (4 rows/wg, 32 lanes/row over 128 state width), zero barriers
+        uint row_i = wg * 4u + gl_SubgroupID;
+        uint lane = gl_SubgroupInvocationID;
+        float part = 0.0;
+        float cx = 0.0;
+        uint h = 0u;
+        if (row_i < 4096u) {
+            h = row_i >> 6;
+            uint grp_off = (h >> 3) * 128u;
+            float raw = F32(p.a).v[10240u + h] + F32(p.d).v[128u + h];
+            float rate = exp(F32(p.d).v[h]);
+            float step = max(0.001, nl_sp(raw));
+            float decay = exp(-rate * step);
+            cx = F32(p.b).v[row_i];
+            uint sbase = row_i * 128u;
+            for (uint j = lane; j < 128u; j += 32u) {
+                float upd = F32(p.c).v[sbase + j] * decay +
+                            (step * F32(p.b).v[4096u + grp_off + j]) * cx;
+                F32(p.c).v[sbase + j] = upd;
+                part += upd * F32(p.b).v[5120u + grp_off + j];
+            }
+        }
+        float y = subgroupAdd(part);
+        if (lane == 0u && row_i < 4096u) {
+            float g = F32(p.a).v[row_i];
+            F32(p.e).v[row_i] = (y + F32(p.d).v[64u + h] * cx) * (g * nl_sig(g));
+        }
+    } else if (p.op == 5u) {
+        // NL_OP_GROUP_NORM: 8 workgroups covering 8 x 512 groups of a[4096]
+        uint start = wg * 512u;
+        float sum = 0.0;
+        for (uint k = tid; k < 512u; k += 128u) {
+            float v = F32(p.a).v[start + k];
+            sum += v * v;
+        }
+        float sg_sum = subgroupAdd(sum);
+        if (gl_SubgroupInvocationID == 0u) sbuf[gl_SubgroupID] = sg_sum;
+        barrier();
+        float tot = (sbuf[0] + sbuf[1]) + (sbuf[2] + sbuf[3]);
+        float inv = inversesqrt(tot / 512.0 + 1e-5);
+        for (uint k = tid; k < 512u; k += 128u) {
+            F32(p.a).v[start + k] = (F32(p.a).v[start + k] * inv) * F32(p.b).v[start + k];
+        }
+    } else if (p.op == 6u) {
+        // NL_OP_ATTN: 32 workgroups (1 per Q head, 128 threads = HD lanes), FP8 KV
+        uint qh = wg;
+        uint kvh = qh >> 4;
+        sq[tid] = F32(p.a).v[qh * 128u + tid];
+        barrier();
+        float m = -1e38;
+        float l = 0.0;
+        float acc = 0.0;
+        float scale = inversesqrt(128.0);
+        uint gk = tid >> 3;
+        uint gl = tid & 7u;
+        for (uint t0 = 0u; t0 < p.n; t0 += 16u) {
+            uint cnt = min(16u, p.n - t0);
+            for (uint k = 0u; k < cnt; ++k) {
+                uint w = U32(p.b).v[(t0 + k) * 128u + kvh * 32u + (tid >> 2)];
+                uint code = (w >> ((tid & 3u) * 8u)) & 255u;
+                st[k][tid] = F32(p.c).v[code];
+            }
+            barrier();
+            float dp = 0.0;
+            if (gk < cnt) {
+                for (uint i = gl; i < 128u; i += 8u) dp += sq[i] * st[gk][i];
+            }
+            sbuf[tid] = dp;
+            barrier();
+            if (gl == 0u && gk < cnt) {
+                uint b0 = gk * 8u;
+                float dv = ((sbuf[b0] + sbuf[b0 + 1u]) + (sbuf[b0 + 2u] + sbuf[b0 + 3u])) +
+                           ((sbuf[b0 + 4u] + sbuf[b0 + 5u]) + (sbuf[b0 + 6u] + sbuf[b0 + 7u]));
+                ss[gk] = dv * scale;
+            }
+            barrier();
+            for (uint k = 0u; k < cnt; ++k) {
+                uint w = U32(p.b).v[(t0 + k) * 128u + 64u + kvh * 32u + (tid >> 2)];
+                uint code = (w >> ((tid & 3u) * 8u)) & 255u;
+                st[k][tid] = F32(p.c).v[256u + code];
+            }
+            barrier();
+            for (uint k = 0u; k < cnt; ++k) {
+                float s = ss[k];
+                float nm = max(m, s);
+                float alpha = exp(m - nm);
+                float beta = exp(s - nm);
+                acc = acc * alpha + beta * st[k][tid];
+                l = l * alpha + beta;
+                m = nm;
+            }
+            barrier();
+        }
+        F32(p.d).v[qh * 128u + tid] = l > 0.0 ? (acc / l) : 0.0;
+    } else if (p.op == 7u) {
+        // NL_OP_MOE_SELECT: 1 workgroup of 128 threads -> top-6 ids (c) & weights (d)
+        float lg = F32(p.a).v[tid];
+        float sig = nl_sig(lg);
+        sq[tid] = sig;
+        sbuf[tid] = sig + F32(p.b).v[tid];
+        barrier();
+        if (tid == 0u) {
+            uint ids[6];
+            float ws[6];
+            float sum = 0.0;
+            for (uint k = 0u; k < 6u; ++k) {
+                uint best = 0u;
+                for (uint i = 1u; i < 128u; ++i) {
+                    if (sbuf[i] > sbuf[best]) best = i;
+                }
+                sbuf[best] = -1e38;
+                ids[k] = best;
+                ws[k] = sq[best];
+                sum += ws[k];
+            }
+            float inv = 2.5 / (sum + 1e-20);
+            for (uint k = 0u; k < 6u; ++k) {
+                U32(p.c).v[k] = ids[k];
+                F32(p.d).v[k] = ws[k] * inv;
+            }
+        }
+    } else if (p.op == 8u) {
+        // NL_OP_ADD_INPLACE: a[idx] += b[idx]
+        uint idx = wg * 128u + tid;
+        if (idx < p.n) F32(p.a).v[idx] += F32(p.b).v[idx];
+    }
+}

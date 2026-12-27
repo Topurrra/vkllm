@@ -1,5 +1,8 @@
 # Phase A experiments
 
+> **Status update (PR #19 `7216737` + Phase 2.2) — Implemented / owner-sampled, full cross-model validation open.**
+> The Windows CPU + Vulkan hybrid MoE acceleration baseline is merged in PR #19 (`7216737`): AVX2 fused `swiglu_quant_q8_rows`, Windows P-core worker ordering + active-pass pool spin, `repack_experts`, 32-lane subgroup `mm32`/`mm4_32` Vulkan shaders, fused `HC=4` mixers, `WT_KF4` GPU + 4-scale MSE role-protected `tools/requant.py`, Zipf hot-expert cache hysteresis, and 1-layer-ahead CPU cold-expert prefetch. Phase 2.2 adds the disk-backed `<model>.rp4` zero-RAM repack cache and GPU-head `DFlash2` top-`K` scoring (`VKLLM_GPU_DF_HEAD`). Open next steps: `INT8 dp4a` Vulkan kernels, mid-pass GPU PLE/expert deduplication, and full cross-model validation.
+
 This page records the earlier experiments. [Phase B](PHASE_B.md) covers the newer CPU, Auto, advisor, MoE and GGUF changes and lists what remains deferred and why.
 
 These are independent candidates for local inference. Keep a matched reference, use the same prompt, model, memory budget and thread count, and compare the first answer separately from total request time. Record load time and peak memory. Keep the current defaults until repeated unprofiled results and output checks support a change. Use one process at a time on the benchmark machine.

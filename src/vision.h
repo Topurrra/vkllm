@@ -2,6 +2,8 @@
    vision encoder (a ViT), producing one vector per 2x2 group of patches. Those vectors are
    put into the conversation in place of <|image_pad|> tokens. */
 #pragma once
+#include <stddef.h>
+#include <stdint.h>
 #include "models/public/tensor_source.h"
 #include "operations/public/matrix.h"
 
@@ -11,6 +13,10 @@ typedef struct Vision Vision;
    (bigger pictures are scaled down; each 32x32-pixel block becomes one token). */
 Vision *vision_load(Model *m, int max_pixels);
 void    vision_free(Vision *v);
+/* Encodes an image from in-memory bytes (JPEG, PNG, BMP, GIF, ...). On success returns the
+   number of tokens and sets *emb (malloc'ed, tokens x hidden floats) and (rows, cols).
+   Returns -1 (with a message in err) on failure. */
+int     vision_encode_memory(Vision *v, const uint8_t *data, size_t size, float **emb, int *rows, int *cols, char *err, int errcap);
 /* Encodes an image file (JPEG, PNG, BMP, GIF, ...). On success returns the number of tokens
    and sets *emb (malloc'ed, tokens x hidden floats) and the token grid size (rows, cols).
    Returns -1 (with a message in err) on failure. */

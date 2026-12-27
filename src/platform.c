@@ -231,7 +231,7 @@ int kv_file_open(KVFile *f, const char *path) {   /* the spill file: CREATE_ALWA
     memset(f, 0, sizeof *f);
     wchar_t *w = widen(path);
     HANDLE h = CreateFileW(w, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OVERLAPPED, NULL);
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, NULL);
     free(w);
     if (h == INVALID_HANDLE_VALUE) return -1;
     f->h = h;
@@ -316,16 +316,29 @@ int kv_file_open(KVFile *f, const char *path) {   /* unlinked right away: the fi
     int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return -1;
     unlink(path);
+    const char *nc = getenv("VKLLM_KV_NOCACHE");
+    int nocache = !(nc && !strcmp(nc, "0"));
+#if defined(__APPLE__) && defined(F_NOCACHE)
+    if (nocache) (void)fcntl(fd, F_NOCACHE, 1);
+#endif
     f->fd = fd;
+    f->nocache = nocache;
     return 0;
 }
 static int kv_file_io(KVFile *f, void *buf, uint64_t off, size_t len, int write) {
     uint8_t *p = (uint8_t *)buf;
+    uint64_t start_off = off;
+    size_t total = len;
     while (len) {
         ssize_t n = write ? pwrite(f->fd, p, len, (off_t)off) : pread(f->fd, p, len, (off_t)off);
         if (n <= 0) return -1;
         p += n; off += (uint64_t)n; len -= (size_t)n;
     }
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+    if (f->nocache && total > 0) (void)posix_fadvise(f->fd, (off_t)start_off, (off_t)total, POSIX_FADV_DONTNEED);
+#else
+    (void)start_off; (void)total;
+#endif
     return 0;
 }
 int kv_file_write(KVFile *f, const void *buf, uint64_t off, size_t len) { return kv_file_io(f, (void *)buf, off, len, 1); }

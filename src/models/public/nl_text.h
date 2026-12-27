@@ -32,3 +32,60 @@ typedef int (*NLHeadProjectFn)(void *ctx, const float *input, float *output,
 typedef void (*NLHeadDestroyFn)(void *ctx);
 int nl_head_bind_backend(NLModel *model, void *ctx, NLHeadProjectFn project,
                          NLHeadDestroyFn destroy);
+
+/* Full-model read-only descriptor and step backend hooks for Vulkan acceleration. */
+enum {
+    NL_VIEW_LAYERS = 52, NL_VIEW_MAMBAS = 23, NL_VIEW_MOES = 23,
+    NL_VIEW_ATTNS = 6, NL_VIEW_EXPERTS = 128
+};
+typedef struct {
+    const uint8_t *data;
+    int rows, cols;
+    float input_scale;
+    const float *lut; /* 256 floats */
+} NLFp8View;
+typedef struct {
+    const uint8_t *data, *blocks;
+    int rows, cols;
+    const float *lut; /* 256 floats */
+} NLNvfp4View;
+typedef struct {
+    const uint8_t *data;
+    int rows, cols;
+} NLBf16View;
+typedef struct {
+    NLFp8View in, out;
+    const float *taps, *bias, *a_log, *d, *dt_bias, *gamma;
+} NLMambaView;
+typedef struct {
+    const float *gate, *correction;
+    NLNvfp4View up[NL_VIEW_EXPERTS + 1];   /* shared expert at [128] */
+    NLNvfp4View down[NL_VIEW_EXPERTS + 1]; /* shared expert at [128] */
+} NLMoeView;
+typedef struct {
+    NLBf16View q, k, v, o;
+    float k_scale, v_scale;
+    const float *k_lut, *v_lut; /* 256 floats each */
+} NLAttnView;
+typedef struct {
+    const char *schedule; /* 52 chars: 'M', 'E', 'A' */
+    const float *e4;      /* 256 floats unit E4M3FN table */
+    const float *gamma[NL_VIEW_LAYERS];
+    const float *final_gamma;
+    NLMambaView mamba[NL_VIEW_MAMBAS];
+    NLMoeView moe[NL_VIEW_MOES];
+    NLAttnView attn[NL_VIEW_ATTNS];
+    NLNvfp4View head;
+} NLModelView;
+
+int nl_model_view(const NLModel *model, NLModelView *out);
+void nl_embed_token(const NLModel *model, int id, float *out_hidden);
+int nl_eval_experts_cpu(NLModel *model, int moe_idx, const float *x,
+                        const int *ids, const float *weights, int count,
+                        float *accum_out);
+
+typedef int (*NLStepBackendFn)(void *ctx, int id, int pos, float *logits,
+                               char *err, size_t cap);
+typedef void (*NLResetBackendFn)(void *ctx);
+int nl_step_bind_backend(NLModel *model, void *ctx, NLStepBackendFn step_fn,
+                         NLResetBackendFn reset_fn, NLHeadDestroyFn destroy_fn);

@@ -1,5 +1,7 @@
 # Knowledge cartridges
 
+**Active Stage 1 baseline:** The read-only local agent pilot (`tools/local_agent.py`, documented in [docs/LOCAL_AGENT.md](LOCAL_AGENT.md)) is now shipped as the Stage 1 baseline for bounded local retrieval and verified citations.
+
 **Wave 15 · Task 6.2 · Static feasibility study, not an implementation**
 
 **Decision:** Start with bounded, exact Raikiri retrieval for one explicitly selected, revisioned manual or library. Treat ordinary exact parked-prefix reuse as an optional baseline optimization on an already eligible route. Hold learned-KV training, conversion and loading. A learned prefix might compress a long, heavily reused and rarely revised corpus, but there is no evidence that it reduces active cost or improves cost per delivered, cited answer versus scoped retrieval on this machine. No new runtime, route or task is authorized.

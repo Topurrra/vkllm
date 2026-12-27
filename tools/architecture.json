@@ -33,7 +33,7 @@
     "auto": ["auto","auto_candidates","auto_rank","auto_tune","forecast","forecast_model","text_plan"],
     "diagnostics": ["expert_profile","gpu_evidence"],
     "server": ["http_service","media_request","media_server","media_worker","server"],
-    "cli": ["advisor","gpu_helper","main","model_profile","pull","setup","text_cli","tools"]
+    "cli": ["advisor","convert","gpu_helper","main","model_profile","pull","setup","text_cli","tools"]
   },
   "legacy_includes": {}
 }

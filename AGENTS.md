@@ -12,7 +12,7 @@ The goal is local AI for everyone, from constrained laptops and integrated GPUs 
 
 ## Phase 0 working decisions
 
-- Use a C11-first hybrid architecture. Keep the portable runtime in C11. Isolate justified vendor languages, C++ or Rust behind narrow C interfaces with explicit ownership and errors. Keep extra toolchains optional for the portable build. Native end-user conversion is approved for later. Python remains available for development and existing conversion while native parity is pending.
+- Use a C23-first hybrid architecture. Keep the portable runtime in C23 (Clang 19+ primary with ThinLTO + LLD, GCC 14+ compatible). Isolate justified vendor languages, C++ or Rust behind narrow C interfaces with explicit ownership and errors. Keep extra toolchains optional for the portable build. Native end-user conversion is approved for later. Python remains available for development and existing conversion while native parity is pending.
 - Follow the [module map](docs/MODULES.md). Use public interfaces across modules. Never add a migration exception or weaken a check without explicit human approval. The existing include inventory records debt only. Review model-specific dispatch and non-include dependencies manually.
 
 - Preserve proven code. Refactor behind strict public module interfaces and replace conflicting internals incrementally. Do not start a whole-engine rewrite. Use the [owner decisions](docs/ENGINEERING_PLAN.md#phase-0--architecture-review) for sequence and scope.

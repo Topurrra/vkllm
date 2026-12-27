@@ -1,0 +1,42 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+
+// 32-lane subgroup NVFP4 GEMV: zero shared memory, zero workgroup barriers.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 values, scales, lut, x, y;
+    uint rows, blocks;
+} p;
+
+vec4 decode4(uint word) {
+    uvec4 n = (uvec4(word) >> uvec4(0, 4, 8, 12)) & 15u;
+    uvec4 mag = (uvec4(0xc8643210u) >> ((n & 7u) * 4u)) & 15u;
+    return vec4(mag) * mix(vec4(0.5), vec4(-0.5), greaterThanEqual(n, uvec4(8u)));
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    float sum = 0.0;
+    if (row < p.rows) {
+        for (uint b = lane; b < p.blocks; b += 32u) {
+            uint block = row * p.blocks + b;
+            uint sc = U32(p.scales).v[block >> 2];
+            float scale = F32(p.lut).v[(sc >> ((block & 3u) * 8u)) & 255u];
+            uint lo = U32(p.values).v[2u * block];
+            uint hi = U32(p.values).v[2u * block + 1u];
+            uint i = b * 4u;
+            sum += dot(decode4(lo) * scale, V4(p.x).v[i]);
+            sum += dot(decode4(lo >> 16) * scale, V4(p.x).v[i + 1u]);
+            sum += dot(decode4(hi) * scale, V4(p.x).v[i + 2u]);
+            sum += dot(decode4(hi >> 16) * scale, V4(p.x).v[i + 3u]);
+        }
+    }
+    float val = subgroupAdd(sum);
+    if (lane == 0u && row < p.rows) {
+        F32(p.y).v[row] = val;
+    }
+}

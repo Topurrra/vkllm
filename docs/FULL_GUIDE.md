@@ -29,7 +29,8 @@ Start with the [support matrix and file routes](../SUPPORTED_MODELS.md#model-fil
 | Serve animation directly | `--animate --serve -m MODEL.vklm --persistent --port 8091` | [Native API, cancellation and comparisons](NATIVE_SERVICES.md) |
 | Recognize speech | `--transcribe -m ASR.vklm --language ka --audio speech.wav` or replace the audio option with `--serve` | [FastConformer](ASR.md), [GigaAM](GIGAAM.md) or [optional Sherpa](SHERPA.md) |
 | Synthesize speech | `--synthesize -m omni-ka.vklm --text "გამარჯობა!" --output new.wav` or replace the text and output options with `--serve` | [OmniVoice](OMNIVOICE.md) and [native HTTP](NATIVE_SERVICES.md#native-gigaam-and-omnivoice) |
-| Raw CPU text from a compatible local GGUF | `-m MODEL.gguf --raw -p "Hello"` | [Direct GGUF limits](PHASE_B.md#w23--gguf) |
+| Direct `.gguf` chat, Vulkan GPU, `--auto`, and `--serve` | `-m MODEL.gguf` (use `--raw` for base models without a chat template) | [Direct GGUF limits](PHASE_B.md#w23--gguf) |
+| Convert a local Hugging Face folder or `.gguf` file to `.vklm` (no Python needed) | `--convert PATH [OUT.vklm] [--quant q4\|kf4\|q8\|f32] [--no-repack]` | [Supported Models](../SUPPORTED_MODELS.md) |
 
 The experimental v5 video route combines Wav2Vec2, an audio-conditioned denoiser and an LTX video decoder. A [short UHD 620 render](FLASHHEAD.md#owner-baseline-on-intel-uhd-620) completed on the previous path. Compare the current reference with [optional acceleration](FLASHHEAD.md#progress-and-optional-acceleration) and [persistent operation](FLASHHEAD.md#keeping-a-model-and-portrait-loaded) before using them in an application. See the [architecture audit](UNIVERSAL_ARCHITECTURE.md) for the shared operations and family-specific requirements.
 
@@ -1148,6 +1149,13 @@ not use yet goes to the hot-expert cache. When the key/value cache grows into it
 keeping its hottest experts. `kv_initial = 0` reserves the whole context at the start, as before. The prefix-cache
 snapshots of the server, MTP / DFlash rollback and `--gpu-check` work with a cache of any size.
 
+**Milestone M1 Vulkan & serving optimizations (`gpu_kv_max`, `PL_ATTNGQA`, workspace lending, resident GPU chaining, adaptive prefix crossover):**
+- *`O(1)` GPU Virtual KV (`gpu_kv_max` / `--gpu-kv-max`, `VKLLM_GPU_VIRTUAL_KV`, `VKLLM_GPU_KV_MAX`):* caps physical VRAM per full-attention layer at `gpu_kv_max` tokens (`0` = off, `-1` = auto `4096` when `context > 8192`, `>= 512` = fixed cap) using a 3-zone layout (pinned sink blocks + resident ring + 16-token cold blocks paged to the `C:` local cache under `%LOCALAPPDATA%\vkllm\cache` or `VKLLM_CACHE_DIR`).
+- *Grouped-Query FlashDecoding (`PL_ATTNGQA`, `attn_gqa.comp`, `VKLLM_GPU_ATTN_GQA`):* shares loaded KV heads across query heads in a GQA group for `T = 1..8` decode and verify batches.
+- *Idle workspace lending & persistent state staging (`VKLLM_GPU_WS_LEND`):* lends idle prefill `VkDeviceMemory` workspace to the hot-expert cache during decode and keeps persistent host-visible staging buffers for GPU state snapshots.
+- *Universal resident GPU greedy chaining (`chain.comp`, `VKLLM_GPU_CHAIN`):* chains up to 16 greedy GPU decode steps without per-token CPU round trips across eligible `.vklm` and GGUF models (`temperature <= 0`, no active speculative drafter), preserving stop-token, `<think>` / `</think>`, `thinking_budget`, and truncation/trim checks.
+- *Adaptive prefix-cache crossover (`VKLLM_PREFIX_ADAPT`):* in `--serve`, estimates fixed GPU recurrent state transfer cost from model geometry and online EMAs (`ema_prefill_tps`, `ema_restore_mbps`) so short prefixes skip net-negative snapshot capture/restore while live in-place prefixes still reuse in `0 ms` (`VKLLM_PREFIX_ADAPT=0` keeps the fixed 16-token threshold).
+
 **Measured on an RTX 4060 8 GB** (`--profile`; before = `--moe-prefill-gpu 0 --prompt-refill 0 --kv-initial 0`):
 
 | model, prompt | prompt tok/s before / after | answer tok/s before / after | expert cache hits in the first 64 answer words, before / after | cache slots before / after |
@@ -1413,9 +1421,24 @@ chosen; name another with `REPO:FILE`. Gated or private repos need `hf auth logi
 ### Local server (`--serve`)
 
 `bin\vkllm.exe -m qwen3.5-4b.vklm --serve` starts an HTTP server on `127.0.0.1:8080` (`--serve 0.0.0.0:9000`, `--port N`,
-`--host ADDR`) that speaks the **OpenAI** (`/v1/chat/completions`, `/v1/models`) and **Anthropic** (`/v1/messages`) APIs,
-and the JEV decision API (`/v1/decide`) for decision models. It is part of the same executable (plain sockets, no
-libraries) and the model stays loaded between requests. It serves one request at a time. The server remembers the
+`--host ADDR`) that serves the built-in zero-dependency Web Studio at `GET /` (real-black dark theme, 1-click live model
+switcher dropdown via `GET /v1/library` and `POST /v1/models/load`, beginner-friendly live Preferences via `GET/POST /v1/settings`
+with plain-English presets for answer style, thinking depth, reply length, computer usage, custom instructions, optional
+`vkllm.ini` persistence and collapsed advanced parameters, 1-click persistent cold **Sessions** save/resume/delete via
+`GET /v1/sessions` and `POST /v1/sessions/save|load|delete` stored strictly on `C:` in `%LOCALAPPDATA%\vkllm\sessions`,
+idle-safe typing-time speculative prompt prefill via `POST /v1/chat/prefill` (`VKLLM_SPEC_PREFILL=0` to disable),
+multimodal base64 image input (file picker, drag-and-drop, and `Ctrl+V` paste with client-side `<= 1280px` downscaling for vision models),
+local-only voice controls (`Mic` push-to-talk via `POST /v1/audio/transcriptions` and `Speak` via `POST /v1/audio/speech` or offline `localService` OS voices),
+collapsible `<think>` / `reasoning_content` blocks, code-block
+copy, live decode/TTFT/token metrics, keyboard shortcuts: `Enter` send, `Shift+Enter` newline, `Esc` abort, `Ctrl+K` new
+chat; available even if the server booted on a JEV model so you can switch models in the browser; set `VKLLM_WEBUI=0` to
+disable it for headless deployments) and speaks the **OpenAI** (`/v1/chat/completions`, `/v1/models`, `/v1/audio/transcriptions`, `/v1/audio/speech`) and **Anthropic**
+(`/v1/messages`) APIs, and the JEV decision API (`/v1/decide`) for decision models. When `VKLLM_API_KEY` is set, `GET /`
+serves only the static HTML shell with no model data or secrets; enter the key in the prompt bar (kept in memory only) to
+call `/v1/*`.
+It is part of the same executable (plain sockets, no libraries) and the model stays loaded between requests.
+It also supports `thinking_budget` (`-1` auto, `0` off, `N > 0` cap before forcing `</think>`) and the optional
+`VKLLM_GPU_DP4A` INT8 dot-product kernel toggle. It serves one request at a time. The server remembers the
 conversation it just processed (on the CPU and on the GPU, in whatever `kv_type` is in use), so a follow-up that starts
 with the same text only processes the new part (`usage.prompt_tokens_details.cached_tokens`,
 `usage.cache_read_input_tokens`). With `kv_type = auto` a long `context` makes that memory cheaper as well. Examples:
@@ -1952,7 +1975,7 @@ python tools/convert.py --download google/diffusiongemma-26B-A4B-it diffusion.vk
 .\vkllm.exe -m diffusion.vklm -t 4 -c 4096 -n 256 --seed 1 -p "Why is the sky blue?"
 ```
 
-The same `-m MODEL.vklm` command accepts the INI, CLI overrides, `--auto --dry-run` and `--serve` with both chat APIs. Use [per-model setup](SETTINGS.md#per-model-setup) to generate the configuration. `-p TEXT` and `-f FILE` submit one prompt. `--raw` bypasses formatting. Lightning accepts `-s TEXT` for a system message, alternating text turns, and the usual sampling controls. Its optional Vulkan head requires explicit selection. DiffusionGemma uses the checkpoint's fixed sampler and block schedule with one user message per request. Neither family uses tools, MTP or cached HTTP slots.
+The same `-m MODEL.vklm` command accepts the INI, CLI overrides, `--auto --dry-run` and `--serve` with both chat APIs. Use [per-model setup](SETTINGS.md#per-model-setup) to generate the configuration. `-p TEXT` and `-f FILE` submit one prompt. `--raw` bypasses formatting. Lightning accepts `-s TEXT` for a system message, alternating text turns, and the usual sampling controls; by default (`--gpu -1` / `--gpu 99`) it uses full 52-layer Vulkan acceleration with dynamic NVFP4 expert caching, overlapped 4-row AVX2 CPU cold experts, and asynchronous background OS prefetch on spacious-RAM hosts (`VKLLM_TP_PREFETCH=0` to disable) *(owner-verified RTX 4060: 25.6 tok/s warm decode; use `--gpu 0 --gpu-head 1` or `VKLLM_NL_GPU=0` for head-only, `--gpu 0` for pure CPU)*. DiffusionGemma uses the checkpoint's fixed sampler and block schedule with one user message per request. Neither family uses tools, MTP or cached HTTP slots.
 
 `--text-cpu` remains available for existing `.vktxt` packages. That compatibility path bypasses INI, Auto, GPU, serving and persistent sessions. See [Lightning](NEMOTRON_LIGHTNING.md) and [DiffusionGemma](DIFFUSIONGEMMA.md) for model-specific limits. Runtime validation is pending.
 
@@ -1978,7 +2001,7 @@ run-to-run noise is about ±1 tok/s, prompt speed varies more (50–59 tok/s) wi
 | MiniCPM5-15B-A2.5B (Q4 experts, 8-bit dense) | 9.2 GB | none (the model has no draft layer): **36–42 tok/s** (CPU alone 34–36) | – | 5.0 GB (1.5 dense + 3.5 cache) | expert cache hit rate 58% after the first answer, 67–71% later; prompt 180–212 tok/s (CPU 140–163) |
 
 **Prompt processing** uses the GPU's tensor cores (`VK_KHR_cooperative_matrix`, fp16 x fp16 -> fp32) for 16 or more tokens at a time on GPUs that
-have them (NVIDIA RTX; AMD RDNA 3/4 and Intel Arc should work but are untested), and the older shader otherwise. Measured on the RTX 4060: Qwen3.5-4B,
+have them (NVIDIA RTX; AMD RDNA 3/4 and Intel Arc should work but are untested) across Q8, Q4, IQ4_NL, KF4, and direct GGUF `Q4_K`/`Q6_K` weights (`VKLLM_GGUF_COOP=0` to disable GGUF tensor-core prefill), and the older shader otherwise. On 32-lane subgroup GPUs, `norm32` (including universal fused `Residual + RMSNorm` across all `HCn == 1` `.vklm`/`.gguf` models and all `T >= 1`, `VKLLM_GPU_RESFUSE=0` to disable), `route32`, `attn_gqa32` (warp-shuffle Shared-KV GQA FlashDecoding), `qkprep32`, `delta_reg32`/`delta32`, `nvfp4_32`, `nl_gemv32`, and `nl_ops32` eliminate shared-memory workgroup barriers via warp `subgroupAdd`/`subgroupShuffleXor` (`VKLLM_GPU_NORM32=0`, `VKLLM_GPU_ROUTE32=0`, `VKLLM_GPU_ATTNGQA32=0`, `VKLLM_GPU_QKPREP32=0`, `VKLLM_GPU_DELTA32=0`, `VKLLM_GPU_NL32=0` to fall back). Pure-attention dense and MoE models without a neural MTP/DFlash drafter (`Qwen3-Coder`, `Llama`, `Gemma 4`, `Mistral`, `Mixtral`, `MiniCPM5-15B`, direct `.gguf`) also run zero-VRAM lossless `AutoCopy` speculative drafting (`O(1)` 4-way 3-gram suffix match + syntax-indentation continuation verified in one batched pass, `VKLLM_AUTO_COPY=0` to disable; *RTX 4060 verified on Qwen3-Coder-30B-A3B: 34.9 → 40.9 tok/s cold, +17.2%*). Hybrid MoE cold-expert CPU fallback (`model_moe_cpu`) borrows single-row quantized inputs zero-copy and keeps decode SwiGLU inline in L1 (`rows * inter < 65536`). Measured on the RTX 4060: Qwen3.5-4B,
 260-token prompt **181 -> 505 tok/s** (31-token prompt 147 -> 398); Qwen4-35B-A3B Q4, 260-token prompt 86 -> 96–99 tok/s (the GPU part of prefill
 dropped from 1,045 to 684 ms, but the experts running on the CPU still take ~1,450 ms). Decoding is unchanged (it uses 1–8 tokens at a time).
 v1.7.0 reads prompts 2.4–5.4x faster than v1.6.0 (new prompt kernels and a faster MoE readback): see the v1.7.0 table in [MoE prompts](#moe-prompts-and-gpu-memory-moe_prefill_gpu-prompt_refill-kv_initial).
@@ -2188,9 +2211,19 @@ Debugging aids: `VKLLM_INK_HIDDEN=file` appends the final hidden rows of a `--lo
 | endpoint | |
 |---|---|
 | `GET /health` | `{"status":"ok","model":"…","mode":"chat"\|"decide"}` |
-| `GET /v1/models` | OpenAI model list with the loaded file's name |
-| `POST /v1/chat/completions` | OpenAI chat: `messages`, `stream` (SSE), `temperature`, `top_p`, `top_k`, `max_tokens` / `max_completion_tokens`, `presence_penalty`, `stop`, `seed`, `reasoning_effort` (`none`/`off`/`low`/`medium`/`high`/`xhigh`; the thinking comes as `reasoning_content`), `tools` / `tool_calls`, `stream_options.include_usage`; `usage` has `prompt_tokens_details.cached_tokens` |
-| `POST /v1/messages` | Anthropic messages: `system`, `messages`, `max_tokens`, `stream` (the full event sequence), `temperature`, `top_p`, `top_k`, `stop_sequences`, `tools` / `tool_use` / `tool_result`, `thinking`; `usage.cache_read_input_tokens`. `POST /v1/messages/count_tokens` too |
+| `GET /v1/models` | OpenAI model list with the currently loaded model's name |
+| `GET /v1/library` | Discovered local models (`models: [{id, name, path, size_gb, active}]`) plus `capabilities: {vision, asr, tts}` for the Web Studio switcher |
+| `POST /v1/models/load` | Live model switch (`{"model":"path","save":true\|false}`): reloads the server onto another `.vklm` or `.gguf` model without restarting, returning updated `capabilities` and optionally saving to `vkllm.ini` |
+| `POST /v1/models/convert` | 100% Python-free C11 conversion (`{"src_dir":"...","quant":"q4\|kf4\|q8\|f32","out_name":"...","stream":true}`) of a local Hugging Face safetensors folder or `.gguf` file into `models_dir`, with optional live SSE progress (`stream: true`), exposed in Web Studio's **+ Add** drawer |
+| `POST /v1/models/browse`, `POST /v1/models/pull` | Browse and download `.vklm`, `.gguf`, or raw Hugging Face `.safetensors` repos (`{"repo":"Qwen/Qwen3-8B","file":"__safetensors__:q4","stream":true}`) into `models_dir` (auto-converting `.gguf`/`.safetensors` to native pre-transposed `.vklm` and cleaning up staging files) without blocking active chat during network downloads |
+| `POST /v1/models/cancel` | Cancel an in-progress `/v1/models/pull` or `/v1/models/convert` job immediately and remove `.part` / temporary staging files |
+| `GET /v1/settings`, `POST /v1/settings` | Read or live-update comfort presets (`style`, `thinking`, `length`, `pc_mode`, `system`, `apply_hardware`, `save`) and advanced sampling numbers (`temperature`, `top_p`, `top_k`, `repeat_penalty`, `max_tokens`) |
+| `GET /v1/sessions`, `POST /v1/sessions/save\|load\|delete` | List, save, cold-resume (restoring KV/DeltaNet/indexer state + chat history in milliseconds), or delete persistent sessions stored strictly on `C:` (`%LOCALAPPDATA%\vkllm\sessions` or `VKLLM_SESSIONS_DIR`) |
+| `POST /v1/chat/prefill` | Non-blocking typing-time speculative prompt prefill (skips immediately when the engine is busy/queued or images are attached; aborts immediately on client disconnect; `VKLLM_SPEC_PREFILL=0` to disable) |
+| `POST /v1/chat/completions` | OpenAI chat: `messages` (including base64 `image_url`/`input_image` `data:image/...;base64,...` parts for vision models; remote `http(s)://` URLs are rejected offline), `stream` (SSE), `temperature`, `top_p`, `top_k`, `max_tokens` / `max_completion_tokens`, `presence_penalty`, `stop`, `seed`, `reasoning_effort` (`none`/`off`/`low`/`medium`/`high`/`xhigh`; the thinking comes as `reasoning_content`), `tools` / `tool_calls`, `stream_options.include_usage`; `usage` has `prompt_tokens_details.cached_tokens` |
+| `POST /v1/messages` | Anthropic messages: `system`, `messages` (including `type: "image"` with `source.type: "base64"` for vision models; remote `source.type: "url"` is rejected offline), `max_tokens`, `stream` (the full event sequence), `temperature`, `top_p`, `top_k`, `stop_sequences`, `tools` / `tool_use` / `tool_result`, `thinking`; `usage.cache_read_input_tokens`. `POST /v1/messages/count_tokens` too |
+| `POST /v1/audio/transcriptions` | Local speech-to-text (`audio/wav`, `audio/pcm`, or OpenAI `multipart/form-data` `file` + optional `language` query/field), lazily opening an auto-discovered CPU `GigaAM` / `FastConformer` `.vklm` (or `VKLLM_ASR_MODEL`) without touching active LLM VRAM *(Implemented / unverified)* |
+| `POST /v1/audio/speech` | Local text-to-speech (`{"input":"..."}` or `{"text":"..."}` -> `audio/wav`), lazily opening an auto-discovered CPU `OmniVoice` `.vklm` (or `VKLLM_TTS_MODEL`) without touching active LLM VRAM *(Implemented / unverified)* |
 | `POST /v1/decide` | JEV models: the same JSON as `--decide FILE`, the same answer (byte for byte the same results), without starting the program each time |
 
 The server is part of the same ~1.3 MB executable: plain sockets (Winsock2 on Windows, POSIX elsewhere), no libraries, no extra process, and the model stays loaded between requests.
@@ -2398,5 +2431,5 @@ docs/SETTINGS.md        every setting, command-line option and environment varia
 - **Theoretical ceilings (`tools/ceiling.py`):** Reads a `.vklm` header without loading weights and prints single-stream decode, MoE-offload, and prefill ceilings with their formulas:
   `python tools\ceiling.py model.vklm --bw 32 --tflops 15 --ctx 4096 16384`
 - **Zero-GPU X-Ray (`tools/xray.py`) & 16-format GGUF (`tools/gguf_read.py`):** Inspect `.vklm` or `.gguf` tensor shapes/types/footprint, or diff quantization drift against a BF16/Q8 reference without a GPU.
-- **CPU `repack` & huge pages:** `repack = on` pre-interleaves dense `Q4`/`KF4`/`Q8` weights into contiguous 4-row cells at load time (using huge pages when available) so `dot_rows4` streams one sequential pointer per core.
+- **CPU `repack`, in-place `.vklm` native `WT_RP_*` upgrade & huge pages:** `repack = on` pre-interleaves dense `Q4`/`KF4`/`Q8` weights into contiguous 4-row cells (`dot_rows4` streams one sequential pointer per core). With `repack_cache = on`, writable `.vklm` files upgrade in place to native `WT_RP_*` tensors with zero extra files created on the model drive; crash-recovery journals and read-only fallback caches stay strictly on `C:` (`%LOCALAPPDATA%\vkllm\cache` or `VKLLM_CACHE_DIR`).
 - **PocketKV (`kv_sparse_pages`, `kv_ssd`):** `kv_sparse_pages = N` attends to sink + recent window + top-N Quest pages at decode; `kv_ssd = DIR` spills cold KV pages to a temp SSD file via async `OVERLAPPED` / `pread`.

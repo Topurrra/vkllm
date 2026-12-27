@@ -1,5 +1,8 @@
 # Phase B implementation and deferred work
 
+> **Status update (PR #19 `7216737` + Phase 2.2) — Implemented / owner-sampled, full cross-model validation open.**
+> The Windows CPU + Vulkan hybrid MoE acceleration baseline is merged in PR #19 (`7216737`): AVX2 fused `swiglu_quant_q8_rows`, Windows P-core worker ordering + active-pass pool spin, `repack_experts`, 32-lane subgroup `mm32`/`mm4_32` Vulkan shaders, fused `HC=4` mixers, `WT_KF4` GPU + 4-scale MSE role-protected `tools/requant.py`, Zipf hot-expert cache hysteresis, and 1-layer-ahead CPU cold-expert prefetch. Phase 2.2 adds the disk-backed `<model>.rp4` zero-RAM repack cache and GPU-head `DFlash2` top-`K` scoring (`VKLLM_GPU_DF_HEAD`). Open next steps: `INT8 dp4a` Vulkan kernels, mid-pass GPU PLE/expert deduplication, and full cross-model validation.
+
 Nemotron Lightning and DiffusionGemma now use unified native version 4 `.vklm` containers with the regular model CLI. Existing `.vktxt` packages retain their legacy `--text-cpu` reader. These experimental paths support standard settings, host planning with `--auto --dry-run`, and serving with both API dialects. Lightning supports chat while DiffusionGemma accepts one user turn. Runtime validation remains pending.
 
 The changes below are opt-in. Ordinary Auto and generation defaults stay in place. The [Phase A measurements](PHASE_A.md) describe older builds. No throughput or parity results are available for these changes.
@@ -78,6 +81,14 @@ python tools/gguf_inspect.py .\models\example-00001-of-00002.gguf
 ```
 
 The optional standard-library inspector lists GGUF v2/v3 directories, tensor types, Qwen group names and tokenizer counts. It follows numbered siblings in the same directory, checks split numbering, conflicting fields and duplicate tensors, and skips weight payloads. Limits include 64 shards, 50,000 total tensors and 256 MiB of directory data across the set. Inspection cannot certify weight extents, tokenizer parity or execution. Native Qwen files continue to use the existing native path.
+
+## Milestone M1 · Vulkan Virtual KV, GQA FlashDecoding, Workspace Lending, Resident Chaining & Adaptive Prefix Crossover
+
+- **`O(1)` Vulkan Virtual KV (`gpu_kv_max` / `--gpu-kv-max`, `VKLLM_GPU_VIRTUAL_KV`, `VKLLM_GPU_KV_MAX`):** opt-in (`0` default) 3-zone physical KV cap per full-attention layer (`-1` = auto `4096` tokens when `context > 8192`, `>= 512` = fixed cap) that pages cold 16-token KV blocks to the local `C:` cache (`%LOCALAPPDATA%\vkllm\cache` / `$XDG_CACHE_HOME/vkllm` / `VKLLM_CACHE_DIR`). Exposed in CLI, `vkllm.ini`, and `--serve` `/v1/settings` `advanced.gpu_kv_max` (with hardware reload).
+- **Shared-KV GQA FlashDecoding (`PL_ATTNGQA`, `attn_gqa.comp`, `VKLLM_GPU_ATTN_GQA`):** reuses KV reads across grouped query heads for `T = 1..8` decode and speculative verify steps; `VKLLM_GPU_ATTN_GQA=0` falls back to per-query attention.
+- **Idle prefill workspace lending & persistent state staging (`VKLLM_GPU_WS_LEND`):** lends idle prefill `VkDeviceMemory` to the hot-expert cache during decode and avoids per-snapshot staging churn when capturing/restoring GPU state.
+- **Universal resident GPU greedy chaining (`chain.comp`, `VKLLM_GPU_CHAIN`):** extends bounded greedy GPU decode chaining beyond LFM2 to eligible native `.vklm` models (`temperature <= 0`, no active drafter, `gpu_sample` + `gpu_replay` on), bounding chained steps against `thinking_budget - think_tokens` and preserving stop-token, `<think>`/`</think>`, and trim/truncate invariants.
+- **Phase 2.6 adaptive prefix-cache crossover (`VKLLM_PREFIX_ADAPT`):** in `--serve`, computes `srv_snap_min_tokens` from fixed GPU DeltaNet/recurrent state bytes and online EMAs (`ema_prefill_tps`, `ema_restore_mbps`) so short system prompts skip net-negative GPU snapshot capture/restore while pure-attention models (`min_toks = 16`), scoped cache, and live in-place prefix hits stay unchanged (`VKLLM_PREFIX_ADAPT=0` forces `16`).
 
 ## Deferred work and reopening criteria
 

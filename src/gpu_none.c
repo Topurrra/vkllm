@@ -44,6 +44,23 @@ int gpu_nl_head_run(Gpu *g, const float *x, float *logits, char *err, int errn) 
     if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
     return GPU_PROBE_UNSUPPORTED;
 }
+int gpu_nl_full_open_checked(int raw_index, const GpuCatalogDevice *expected, Gpu **out, char *err, int errn) {
+    return gpu_nl_head_open_checked(raw_index, expected, out, err, errn);
+}
+int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_cache_mib,
+                      int *out_cache_slots, char *err, int errn) {
+    (void)g; (void)desc; (void)context; (void)want_cache_mib;
+    if (out_cache_slots) *out_cache_slots = 0;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
+    return GPU_PROBE_UNSUPPORTED;
+}
+void gpu_nl_full_reset(Gpu *g) { (void)g; }
+int gpu_nl_full_step(Gpu *g, const float *embed_row, int pos, int want_logits, float *logits,
+                     gpu_nl_cold_experts_fn eval_cold, void *cold_ud, char *err, int errn) {
+    (void)g; (void)embed_row; (void)pos; (void)want_logits; (void)logits; (void)eval_cold; (void)cold_ud;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
+    return GPU_PROBE_UNSUPPORTED;
+}
 const char *gpu_name(const Gpu *g) { (void)g; return "none"; }
 int gpu_ops_open_checked(int raw_index,const GpuCatalogDevice *expected,Gpu **out,unsigned flags,char *err,int errn) {
     (void)flags; return gpu_nl_head_open_checked(raw_index,expected,out,err,errn);
@@ -84,6 +101,7 @@ int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_experts, int want_cache_mb,
 void gpu_stats(Gpu *g, double *wait_ms, double *cpu_ms, long *syncs, double *cache_hit_pct, long *promotions) { (void)g; *wait_ms = *cpu_ms = *cache_hit_pct = 0; *syncs = *promotions = 0; }
 void gpu_moe_stats(Gpu *g, long *xp_layers, long *streamed, long *gpu_uses, long *cpu_uses, long *refilled, int *kv_cap) { (void)g; *xp_layers = *streamed = *gpu_uses = *cpu_uses = *refilled = 0; *kv_cap = 0; }
 void gpu_moe_options(Gpu *g, int prefill, int refill, int kv_initial) { (void)g; (void)prefill; (void)refill; (void)kv_initial; }
+void gpu_kv_virtual(Gpu *g, int max_tokens, const char *cache_dir) { (void)g; (void)max_tokens; (void)cache_dir; }
 void gpu_moe_min(Gpu *g, int min_rows) { (void)g; (void)min_rows; }
 int gpu_upload(Gpu *g, GpuGraph *m, int first, int last) { (void)g; (void)m; (void)first; (void)last; return -1; }
 void gpu_run_layers(Gpu *g, GpuGraph *m, int first, int last, int T, int verify) { (void)g; (void)m; (void)first; (void)last; (void)T; (void)verify; }
@@ -120,6 +138,7 @@ int gpu_head_served(const Gpu *g) { (void)g; return 0; }
 void gpu_head_seen(Gpu *g, int id) { (void)g; (void)id; }
 void gpu_head_free(Gpu *g) { (void)g; }
 void gpu_df_pick(Gpu *g, int *ids) { (void)g; (void)ids; }
+void gpu_df_pick_topk(Gpu *g, int K, Pick *out) { (void)g; (void)K; (void)out; }
 void gpu_set_replay(Gpu *g, int on) { (void)g; (void)on; }
 int gpu_chain_greedy(Gpu *g,GpuGraph *m,int token,int *ids,int limit) {
     (void)g;

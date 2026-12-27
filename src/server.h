@@ -58,6 +58,14 @@ typedef struct {
 } ChatResult;
 
 typedef struct {
+    void *u;
+    int  (*event)(void *u, const char *json_text); /* send 1 SSE JSON payload; non-zero = disconnected/cancelled */
+    int  (*cancelled)(void *u);                    /* non-zero = cancelled or client disconnected */
+    int  (*enter_compute)(void *u);                /* acquire exclusive engine/pool lease before CPU conversion */
+    void (*leave_compute)(void *u);                /* release exclusive engine/pool lease */
+} ImportSink;
+
+typedef struct {
     void *user;
     const char *model_id;
     int jev;                 /* a JEV decision model: /v1/decide works, chat does not */
@@ -71,6 +79,16 @@ typedef struct {
     /* Optional FIFO decision callback. Check alive at independent question boundaries.
        499 + NULL means known peer failure, no partial results or outgoing message. */
     char *(*decide_live)(void *user, cJSON *body, int *status, int (*alive)(void *), void *client);
+    char *(*list_library)(void *user, int *status);
+    char *(*switch_model)(void *user, cJSON *body, int *status, char *out_model_id, size_t out_cap, int *out_jev);
+    char *(*manage_config)(void *user, cJSON *body, int is_post, int *status);
+    int (*prefill_chat)(void *user, const ChatRequest *rq, int (*alive)(void *), void *client, int *out_cached, int *out_prefilled);
+    char *(*manage_sessions)(void *user, const char *action, cJSON *body, int *status);
+    char *(*import_model)(void *user, const char *action, cJSON *body, const ImportSink *sink, int *status);
+    char *(*transcribe_audio)(void *user, const unsigned char *data, size_t len, const char *content_type,
+                              const char *language, int partial, int (*alive)(void *), void *client, int *status);
+    int   (*synthesize_speech)(void *user, cJSON *body, int (*alive)(void *), void *client,
+                               unsigned char **out_wav, size_t *out_len, char *err, size_t err_cap, int *status);
 } ServerEngine;
 
 /* Bundled cJSON's parse diagnostic has shared writes. Hold this nonrecursive

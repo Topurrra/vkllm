@@ -1,0 +1,91 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+
+// 32-lane subgroup Nemotron-3.5-Lightning GEMV (NVFP4/FP8/BF16/F32 + fused ReLU^2):
+// zero shared memory, zero workgroup barriers.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 values, scales, lut, x, y;
+    uint rows, cols, mode, flags;
+    float alpha, beta;
+} p;
+
+vec4 decode_nvfp4(uint word) {
+    uvec4 n = (uvec4(word) >> uvec4(0, 4, 8, 12)) & 15u;
+    uvec4 mag = (uvec4(0xc8643210u) >> ((n & 7u) * 4u)) & 15u;
+    return vec4(mag) * mix(vec4(0.5), vec4(-0.5), greaterThanEqual(n, uvec4(8u)));
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    float sum = 0.0;
+
+    if (row < p.rows) {
+        if (p.mode == 0u) {
+            uint blocks = p.cols >> 4;
+            for (uint b = lane; b < blocks; b += 32u) {
+                uint block = row * blocks + b;
+                uint sc = U32(p.scales).v[block >> 2];
+                float scale = F32(p.lut).v[(sc >> ((block & 3u) * 8u)) & 255u];
+                uint lo = U32(p.values).v[2u * block];
+                uint hi = U32(p.values).v[2u * block + 1u];
+                uint i = b * 4u;
+                sum += dot(decode_nvfp4(lo) * scale, V4(p.x).v[i]);
+                sum += dot(decode_nvfp4(lo >> 16) * scale, V4(p.x).v[i + 1u]);
+                sum += dot(decode_nvfp4(hi) * scale, V4(p.x).v[i + 2u]);
+                sum += dot(decode_nvfp4(hi >> 16) * scale, V4(p.x).v[i + 3u]);
+            }
+        } else if (p.mode == 1u) {
+            uint segs = p.cols >> 2;
+            uint base = row * segs;
+            for (uint s = lane; s < segs; s += 32u) {
+                uint w4 = U32(p.values).v[base + s];
+                vec4 wv = vec4(
+                    F32(p.lut).v[w4 & 255u],
+                    F32(p.lut).v[(w4 >> 8) & 255u],
+                    F32(p.lut).v[(w4 >> 16) & 255u],
+                    F32(p.lut).v[w4 >> 24]
+                );
+                sum += dot(wv, V4(p.x).v[s]);
+            }
+        } else if (p.mode == 2u) {
+            uint segs = p.cols >> 2;
+            uint base = row * segs;
+            for (uint s = lane; s < segs; s += 32u) {
+                uint idx = (base + s) * 2u;
+                uint lo = U32(p.values).v[idx];
+                uint hi = U32(p.values).v[idx + 1u];
+                vec4 wv = vec4(
+                    uintBitsToFloat((lo & 0xFFFFu) << 16),
+                    uintBitsToFloat(lo & 0xFFFF0000u),
+                    uintBitsToFloat((hi & 0xFFFFu) << 16),
+                    uintBitsToFloat(hi & 0xFFFF0000u)
+                );
+                sum += dot(wv, V4(p.x).v[s]);
+            }
+        } else {
+            uint segs = p.cols >> 2;
+            uint base = row * segs;
+            for (uint s = lane; s < segs; s += 32u) {
+                sum += dot(V4(p.values).v[base + s], V4(p.x).v[s]);
+            }
+        }
+    }
+
+    float val = subgroupAdd(sum);
+    if (lane == 0u && row < p.rows) {
+        if ((p.flags & 1u) != 0u) {
+            float r = max(val, 0.0);
+            val = r * r;
+        }
+        if (p.beta == 0.0) {
+            F32(p.y).v[row] = p.alpha * val;
+        } else {
+            F32(p.y).v[row] = p.alpha * val + p.beta * F32(p.y).v[row];
+        }
+    }
+}

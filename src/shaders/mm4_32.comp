@@ -313,35 +313,26 @@ void main() {
             }
         } else if (go && p.type == 1) {
             UV4 W = UV4(p.w); U32 S = U32(p.sc);
-            uint rv0 = wr[0] * uint(p.cols) / 16u;
-            uint rv1 = wr[1] * uint(p.cols) / 16u;
-            uint rv2 = wr[2] * uint(p.cols) / 16u;
-            uint rv3 = wr[3] * uint(p.cols) / 16u;
+            uint rv[4];
+            rv[0] = wr[0] * uint(p.cols) / 16u;
+            rv[1] = wr[1] * uint(p.cols) / 16u;
+            rv[2] = wr[2] * uint(p.cols) / 16u;
+            rv[3] = wr[3] * uint(p.cols) / 16u;
             for (int i = lane + 32 * g0; i * 16 < p.cols; i += 32 * gs) {
-                uvec4 q0 = W.v[rv0 + uint(i)];
-                uvec4 q1 = W.v[rv1 + uint(i)];
-                uvec4 q2 = W.v[rv2 + uint(i)];
-                uvec4 q3 = W.v[rv3 + uint(i)];
-                uint si = uint(i) / 2u;
-                vec4 d = vec4(
-                    f16_at(S, wr[0] * nb + si),
-                    f16_at(S, wr[1] * nb + si),
-                    f16_at(S, wr[2] * nb + si),
-                    f16_at(S, wr[3] * nb + si)
-                );
-                for (int k = 0; k < nt; k++) {
-                    uint xo = (uint((xrow0 + k) * p.xs) >> 2) + uint(i) * 4u;
-                    vec4 x0 = XV.v[xo], x1 = XV.v[xo + 1u], x2 = XV.v[xo + 2u], x3 = XV.v[xo + 3u];
-                    vec4 v = d * vec4(
-                        dot(i8x4(q0.x), x0) + dot(i8x4(q0.y), x1) + dot(i8x4(q0.z), x2) + dot(i8x4(q0.w), x3),
-                        dot(i8x4(q1.x), x0) + dot(i8x4(q1.y), x1) + dot(i8x4(q1.z), x2) + dot(i8x4(q1.w), x3),
-                        dot(i8x4(q2.x), x0) + dot(i8x4(q2.y), x1) + dot(i8x4(q2.z), x2) + dot(i8x4(q2.w), x3),
-                        dot(i8x4(q3.x), x0) + dot(i8x4(q3.y), x1) + dot(i8x4(q3.z), x2) + dot(i8x4(q3.w), x3)
-                    );
-                    if (k == 0) a0 += v;
-                    else if (k == 1) a1 += v;
-                    else if (k == 2) a2 += v;
-                    else a3 += v;
+                uint ui = uint(i);
+                uint si = ui / 2u;
+                for (int r = 0; r < 4; r++) {
+                    uvec4 q = W.v[rv[r] + ui];
+                    float dr = f16_at(S, wr[r] * nb + si);
+                    vec4 w0 = i8x4(q.x), w1 = i8x4(q.y), w2 = i8x4(q.z), w3 = i8x4(q.w);
+                    for (int k = 0; k < nt; k++) {
+                        uint xo = (uint((xrow0 + k) * p.xs) >> 2) + ui * 4u;
+                        float v = dr * (dot(w0, XV.v[xo]) + dot(w1, XV.v[xo + 1u]) + dot(w2, XV.v[xo + 2u]) + dot(w3, XV.v[xo + 3u]));
+                        if (k == 0) { if (r == 0) a0.x += v; else if (r == 1) a0.y += v; else if (r == 2) a0.z += v; else a0.w += v; }
+                        else if (k == 1) { if (r == 0) a1.x += v; else if (r == 1) a1.y += v; else if (r == 2) a1.z += v; else a1.w += v; }
+                        else if (k == 2) { if (r == 0) a2.x += v; else if (r == 1) a2.y += v; else if (r == 2) a2.z += v; else a2.w += v; }
+                        else { if (r == 0) a3.x += v; else if (r == 1) a3.y += v; else if (r == 2) a3.z += v; else a3.w += v; }
+                    }
                 }
             }
         } else if (go && (p.type == 6 || p.type == 7)) {
@@ -457,31 +448,26 @@ void main() {
         }
     } else if (go && p.type == 1) {
         UV4 W = UV4(p.w); U32 S = U32(p.sc);
-        uint rv0 = wr[0] * uint(p.cols) / 16u;
-        uint rv1 = wr[1] * uint(p.cols) / 16u;
-        uint rv2 = wr[2] * uint(p.cols) / 16u;
-        uint rv3 = wr[3] * uint(p.cols) / 16u;
+        uint rv[4];
+        rv[0] = wr[0] * uint(p.cols) / 16u;
+        rv[1] = wr[1] * uint(p.cols) / 16u;
+        rv[2] = wr[2] * uint(p.cols) / 16u;
+        rv[3] = wr[3] * uint(p.cols) / 16u;
         for (int i = lane + 32 * g0; i * 16 < p.cols; i += 32 * gs) {
-            uvec4 q0 = W.v[rv0 + uint(i)];
-            uvec4 q1 = W.v[rv1 + uint(i)];
-            uvec4 q2 = W.v[rv2 + uint(i)];
-            uvec4 q3 = W.v[rv3 + uint(i)];
-            uint si = uint(i) / 2u;
-            vec4 d = vec4(
-                f16_at(S, wr[0] * nb + si),
-                f16_at(S, wr[1] * nb + si),
-                f16_at(S, wr[2] * nb + si),
-                f16_at(S, wr[3] * nb + si)
-            );
-            for (int k = 0; k < nt; k++) {
-                uint xo = (uint((xrow0 + k) * p.xs) >> 2) + uint(i) * 4u;
-                vec4 x0 = XV.v[xo], x1 = XV.v[xo + 1u], x2 = XV.v[xo + 2u], x3 = XV.v[xo + 3u];
-                acc[k] += d * vec4(
-                    dot(i8x4(q0.x), x0) + dot(i8x4(q0.y), x1) + dot(i8x4(q0.z), x2) + dot(i8x4(q0.w), x3),
-                    dot(i8x4(q1.x), x0) + dot(i8x4(q1.y), x1) + dot(i8x4(q1.z), x2) + dot(i8x4(q1.w), x3),
-                    dot(i8x4(q2.x), x0) + dot(i8x4(q2.y), x1) + dot(i8x4(q2.z), x2) + dot(i8x4(q2.w), x3),
-                    dot(i8x4(q3.x), x0) + dot(i8x4(q3.y), x1) + dot(i8x4(q3.z), x2) + dot(i8x4(q3.w), x3)
-                );
+            uint ui = uint(i);
+            uint si = ui / 2u;
+            for (int r = 0; r < 4; r++) {
+                uvec4 q = W.v[rv[r] + ui];
+                float dr = f16_at(S, wr[r] * nb + si);
+                vec4 w0 = i8x4(q.x), w1 = i8x4(q.y), w2 = i8x4(q.z), w3 = i8x4(q.w);
+                for (int k = 0; k < nt; k++) {
+                    uint xo = (uint((xrow0 + k) * p.xs) >> 2) + ui * 4u;
+                    float v = dr * (dot(w0, XV.v[xo]) + dot(w1, XV.v[xo + 1u]) + dot(w2, XV.v[xo + 2u]) + dot(w3, XV.v[xo + 3u]));
+                    if (r == 0) acc[k].x += v;
+                    else if (r == 1) acc[k].y += v;
+                    else if (r == 2) acc[k].z += v;
+                    else acc[k].w += v;
+                }
             }
         }
     } else if (go && (p.type == 6 || p.type == 7)) {

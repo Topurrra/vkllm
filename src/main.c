@@ -36,6 +36,7 @@
 #include "text_cli.h"
 #include "cli/public/video.h"
 #include "cli/public/speech_cli.h"
+#include "runtime/public/speech.h"
 #include "text_pack.h"
 #include "package_identity.h"
 #include "text_plan.h"
@@ -44,6 +45,7 @@
 #include "model_profile.h"
 #include "advisor.h"
 #include "pull.h"
+#include "convert.h"
 #include "forecast_model.h"
 #include <inttypes.h>
 #include <time.h>
@@ -51,6 +53,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -60,13 +63,13 @@ typedef struct {
     char model[1024], system[4096], effort[16], prompt_file[1024], tools[1024], tool_approval[16], tool_log[1024], draft_model[1024], solospec[1024];
     char models_dir[1024];
     char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16], kv_ssd[1024];
-    int threads, context, batch, max_tokens, top_k, preload, repack, repack_experts, engram_cache, quiet, profile, fast_scores;
+    int threads, context, batch, max_tokens, top_k, preload, repack, repack_experts, repack_cache, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache, latency_history, sustained_policy, grammar_head, shared_prefix_pages, server_queue;
     int metal_compute, metal_q8, metal_head;
     int quest_pages, quest_recent;  /* raw CLI only, zero off */
     int auto_df_pilot;  /* one CLI request, never an INI key or learned preference */
     int auto_draft;     /* CLI workload hint, resolved once before loading */
-    int mtp, mtp_adapt, spec_cost, copy_index, memory_pressure, draft_tokens, draft_words, draft_words_strict, draft_words_adapt, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, gpu_prefill_only, moe_prefill_gpu, moe_prefill_min, prompt_refill, kv_initial, kv_sparse_pages, vision, image_max_pixels, dflash_block, dflash_adapt, loop_guard, ink_passes, max_slots, prefix_cache;
+    int mtp, mtp_adapt, spec_cost, copy_index, memory_pressure, draft_tokens, draft_words, draft_words_strict, draft_words_adapt, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, gpu_prefill_only, moe_prefill_gpu, moe_prefill_min, prompt_refill, kv_initial, gpu_kv_max, kv_sparse_pages, vision, image_max_pixels, dflash_block, dflash_adapt, loop_guard, thinking_budget, ink_passes, max_slots, prefix_cache;
     double temperature, top_p, presence_penalty, skip_inputs, control_vector_scale, ram_budget;
     long long seed;
 } Settings;
@@ -95,10 +98,11 @@ static const Opt OPTS[] = {
     {"ram_budget", S_DBL(ram_budget), "host RAM the weights may preload into, GB (0 = auto: the physical RAM minus OS/desktop headroom); with preload on, dense weights and as many routed experts as this holds are preloaded, the rest stay disk-backed and are read on demand"},
     {"repack", S_BOOL(repack), "at load time copy the dense weights into RAM pre-transposed into the 4-row CPU kernel's order (faster writing, +RAM; x86 only)"},
     {"repack_experts", S_BOOL(repack_experts), "at load time copy routed CPU expert weights into 2 MB huge pages pre-transposed into the 4-row kernel's order (+RAM; x86 only)"},
+    {"repack_cache", S_BOOL(repack_cache), "cache pre-transposed 4-row repack tables on disk (<model>.rp4) for instant zero-RAM mapping (x86 only)"},
     {"engram_cache", S_BOOL(engram_cache), "read the Engram table through the OS file cache"},
     {"kv_type", S_STR(kv_type), "key/value cache of the attention layers: auto (the most precise that fits: f16, then q8, then q4), f16, q8 (half the size), q4 (a third)"},
     {"kv_sparse_pages", S_INT(kv_sparse_pages), "Quest sparse attention while writing: decode attends to the first 64 tokens, the last 64 and the top kv_sparse_pages 16-token pages between them (0 = full attention, unchanged)"},
-    {"kv_ssd", S_STR(kv_ssd), "temporary file the coldest 16-token key/value pages spill to (empty = the whole cache in RAM); pages the attention touches are read back on demand"},
+    {"kv_ssd", S_STR(kv_ssd), "temporary file the coldest 16-token key/value pages spill to ('auto'/'on' = C:-only local cache; empty = whole cache in RAM); pages attention touches are read back on demand"},
     {"mtp", S_BOOL(mtp), "faster writing with the built-in draft layer (MTP)"},
     {"draft_tokens", S_INT(draft_tokens), "tokens the draft layer guesses ahead (1-4)"},
     {"memory_pressure", S_BOOL(memory_pressure), "opt in to safe-boundary host pressure observations and optional cold checkpoint shedding (default off)"},
@@ -117,6 +121,7 @@ static const Opt OPTS[] = {
     {"dflash_block", S_INT(dflash_block), "tokens a DFlash block checks at once (2-16; 0 = 4, a good CPU default)"},
     {"dflash_adapt", S_BOOL(dflash_adapt), "with a DFlash draft: grow/shrink the tried block with the recent acceptance rate (2..dflash_block; off = keep the block fixed)"},
     {"loop_guard", S_BOOL(loop_guard), "while the model thinks: when it repeats the same short n-gram many times, end the thinking and force the answer (models with a thinking block in their chat format)"},
+    {"thinking_budget", S_INT(thinking_budget), "maximum thinking tokens before forcing the visible answer (0 = unlimited, -1 = smart auto by prompt complexity & effort, >0 = token cap)"},
     {"ink_passes", S_INT(ink_passes), "Inkling-2: run the loop core this many times (0 = the model file's own value; Inkblot-2-mini style models run 4)"},
     {"max_slots", S_INT(max_slots), "server: independent conversations kept as snapshots, restored per request (1 = one conversation, the old behavior; larger: least recently used reused)"},
     {"server_queue", S_INT(server_queue), "server: 0 caps handlers at 16, 1..64 limits waiting engine requests plus one running"},
@@ -136,6 +141,7 @@ static const Opt OPTS[] = {
     {"moe_prefill_min", S_INT(moe_prefill_min), "MoE grouped prefill: an expert the hot-expert cache lacks is copied to the GPU when at least this many tokens of a prompt chunk chose it, otherwise the CPU runs it (-1 = tune it from timings: can be faster, but the same prompt can then give a different answer each run)"},
     {"prompt_refill", S_INT(prompt_refill), "MoE models on the GPU: before answering, fill the hot-expert cache with the experts the prompt used most (0 = off)"},
     {"kv_initial", S_INT(kv_initial), "GPU: the key/value cache starts with this many positions and grows with the conversation; until then the memory serves the hot-expert cache (0 = the whole context from the start)"},
+    {"gpu_kv_max", S_INT(gpu_kv_max), "GPU long-context O(1) virtual KV cap in tokens (0 = off, -1 = auto 4096 for >8K context, >=512 = fixed cap paged to C: cache)"},
     {"vision", S_BOOL(vision), "load the image encoder (if the model has one)"},
     {"image_max_pixels", S_INT(image_max_pixels), "bigger pictures are scaled down to this"},
     {"control_vector", S_STR(control_vector), "control vector file (.gguf) that steers the model, e.g. one that removes refusals; empty = none"},
@@ -170,7 +176,7 @@ static void defaults(Settings *s) {
     s->temperature = 1.0; s->top_p = 0.95; s->presence_penalty = 1.5;
     s->mtp = 1; s->mtp_adapt = 0; s->draft_tokens = 2; s->draft_words = 98304; s->draft_words_strict = 0; s->copy_ahead = 1; s->copy_max = 16; s->copy_strong = 8; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
     s->gpu_device = -1; s->gpu_layers = -1;   /* the GPU by default (5-9x faster prompts on an RTX 4060); no usable GPU: the CPU, with one line saying so */ s->gpu_experts = -1; s->gpu_expert_cache = -1; s->gpu_head = -1; s->gpu_sample = 1; s->gpu_replay = 1; s->gpu_prefill_only = 0;
-    s->moe_prefill_gpu = 1; s->moe_prefill_min = 32; s->prompt_refill = 1; s->kv_initial = 8192; s->loop_guard = 1; s->max_slots = 1; s->prefix_cache = 1;
+    s->moe_prefill_gpu = 1; s->moe_prefill_min = 32; s->prompt_refill = 1; s->kv_initial = 8192; s->loop_guard = 1; s->thinking_budget = 0; s->max_slots = 1; s->prefix_cache = 1; s->repack_cache = 1;
     s->control_vector_scale = 1.0; strcpy(s->control_vector_mode, "project");
     strcpy(s->tool_approval, "ask");
     s->tool_max_calls = 10; s->tool_result_max = 6000; s->tool_timeout = 120; s->tool_filter = 1; s->tool_cache = 1;
@@ -457,6 +463,8 @@ static void usage(void) {
         "  --forecast-prompt-tokens N / --forecast-cached-tokens N   optional workload counts\n"
         "  --pull REPO[:FILE]   download a .vklm model from Hugging Face into models/<name>/ (skipped if there) and then use it,\n"
         "                  e.g. --pull Topurrra/Qwen3.5-4B-VKLM; --pull-dir DIR, --pull-only (download, then exit), --pull-dry (show the plan)\n"
+        "  --convert DIR [OUT.vklm]  convert a local Hugging Face safetensors folder to .vklm (no Python needed);\n"
+        "                  options: --quant q4|kf4|q8|f32, --dense, --experts, --no-repack, -t N, -q\n"
         "  --bench-ram     measure how fast this computer reads RAM (the speed limit for writing)\n"
         "  --profile       after each answer, show where the time went\n"
         "  --decide FILE   JEV decision model: answer the typed questions in FILE.json (- = stdin) in one pass each and print\n"
@@ -707,6 +715,13 @@ static int g_think_unset;   /* ... and effort = auto: write no <think> tag at al
 /* The [INST] / Zephyr templates (Mistral, Llama 2, TinyLlama). g_sys_hold: the system prompt that goes into a user turn (the first one; Mistral v0.3's template
    puts it into the last one, the server arranges that). */
 static int g_kind, g_bos_id = -1, g_eos_id = -1, g_inst = -1, g_inst_end = -1;
+static int g_phi_sys = -1, g_phi_user = -1, g_phi_asst = -1, g_si_effort = 0;
+static const char *si_effort_level(const char *e) {
+    if (!e || !e[0] || !strcmp(e, "auto") || !strcmp(e, "on") || !strcmp(e, "medium")) return "medium";
+    if (!strcmp(e, "off") || !strcmp(e, "none") || !strcmp(e, "minimal")) return "none";
+    if (!strcmp(e, "low")) return "low";
+    return "high";
+}
 static const char *g_sys_hold, *g_role = "";
 static int g_gemma_think;   /* Gemma 4 (CHAT_KIND_GEMMA4): the system turn starts with <|think|> (enable_thinking) */
 static int g_keep_lead;   /* Llama 2: the template strips (system block + question) as a whole, so a question after a system block keeps its leading spaces */
@@ -730,6 +745,10 @@ static void kind_turn_start(Toks *t, const Tokenizer *tok, const char *role) {
     case CHAT_KIND_GEMMA4:     /* <|turn>user\nquestion<turn|>\n<|turn>model\nanswer<turn|>\n */
         tk_push(t, g_inst); tk_text(t, tok, asst ? "model" : g_role); tk_text(t, tok, "\n");
         break;
+    case CHAT_KIND_PHI3:       /* <|system|>system<|end|><|user|>question<|end|><|assistant|>answer<|end|> */
+        tk_push(t, user ? g_phi_user : asst ? g_phi_asst : g_phi_sys);
+        t->spm_started = 0;    /* HF Prepend('▁') applies to each segment after <|role|> */
+        break;
     case CHAT_KIND_ZEPHYR: {   /* <|user|>\nquestion</s><|assistant|>\nanswer</s> */
         char h[32]; snprintf(h, sizeof h, "<|%s|>\n", g_role); tk_text(t, tok, h);
         break;
@@ -743,6 +762,7 @@ static void kind_turn_end(Toks *t, const Tokenizer *tok) {
     case CHAT_KIND_MISTRAL1: if (user) tk_text(t, tok, " [/INST]"); else tk_push(t, g_eos_id); break;
     case CHAT_KIND_LLAMA2:   if (user) tk_text(t, tok, " [/INST]"); else { tk_text(t, tok, " "); tk_push(t, g_eos_id); } break;
     case CHAT_KIND_GEMMA4:   tk_push(t, g_inst_end); tk_text(t, tok, "\n"); break;
+    case CHAT_KIND_PHI3:     tk_push(t, g_eos_id); break;
     default:                 tk_push(t, g_eos_id); tk_text(t, tok, "\n"); break;   /* Zephyr: <|user|>\nquestion</s>\n */
     }
 }
@@ -770,6 +790,11 @@ static void turn_end(Toks *t, const Tokenizer *tok) {
 /* the text of a message: the Llama-3 template strips it (content | trim) */
 static void tk_content(Toks *t, const Tokenizer *tok, const char *s) {
     if (g_tools_hold && !strcmp(g_role, "user")) { tk_text(t, tok, g_tools_hold); free(g_tools_hold); g_tools_hold = NULL; }   /* Llama 3.1+: the tools go in front of the first question */
+    if (g_kind == CHAT_KIND_PHI3) {
+        while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
+        tk_text(t, tok, s);
+        return;
+    }
     if (!g_llama3 && g_kind != CHAT_KIND_LLAMA2 && g_kind != CHAT_KIND_GEMMA4) { tk_text(t, tok, s); return; }   /* (the Llama-2 and Gemma 4 templates strip it as well) */
     if (!(g_kind == CHAT_KIND_LLAMA2 && g_keep_lead)) while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
     g_keep_lead = 0;
@@ -1340,7 +1365,7 @@ static uint64_t latency_request_scope(const Model *m, const Settings *s, int sur
         session_features(m).weight_io || !latency_runtime.scope || latency_file_stamp(m) != latency_runtime.file_stamp || stop_count ||
         !isfinite(s->temperature) || !isfinite(s->top_p) || !isfinite(s->presence_penalty)) return 0;
     const int i[] = {surface, stream, reasoning, thinking, tools, filter, json, prefix_cache, slots,
-                     s->loop_guard, s->fast_scores, s->temperature <= 0 ? 1 : s->top_k,
+                     s->loop_guard, s->thinking_budget, s->fast_scores, s->temperature <= 0 ? 1 : s->top_k,
                      s->mtp && model_mtp_available(m), s->draft_tokens, s->mtp_adapt, s->copy_ahead,
                      s->copy_max, s->copy_strong, s->draft_words_strict, s->draft_words_adapt,
                      opt_is_set(find_opt("draft_words")),
@@ -1551,8 +1576,77 @@ static int think_loop(const Tokenizer *tok, const Toks *prompt, const ThinkGuard
 /* mirrors what the emitted tags do to the thinking state (the console's show_token and the
    server's stream switching track the same SP.think / SP.think_end tokens) */
 static void think_tag(ThinkGuard *g, int *td, int id) {
-    if (id == SP.think) { if (g_think_unset && !*td) { *td = 1; g->n = 0; } return; }
+    if (id == SP.think) { if ((g_think_unset || g_gemma_think) && !*td) { *td = 1; g->n = 0; } return; }
     if (id == SP.think_end && *td) { *td = 0; g->n = 0; }
+}
+
+/* ---- shared reasoning budget & smart auto-effort controller (thinking_budget) ---- */
+static const char *g_turn_user_text = NULL;
+static const char *g_turn_effort = NULL;
+
+static int ci_contains(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    for (const char *p = hay; *p; p++) {
+        const char *a = p, *b = needle;
+        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { a++; b++; }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+
+static int resolve_thinking_budget(const Settings *s, const char *effort_str,
+                                   const char *user_text, int prompt_tokens, int max_tokens) {
+    if (!s || SP.think_end < 0) return 0;
+    int reserve = max_tokens >= 512 ? 256 : max_tokens / 2;
+    int hard_cap = max_tokens > reserve + 16 ? max_tokens - reserve : 0;
+    if (hard_cap <= 0) return 0;
+    if (s->thinking_budget > 0) return s->thinking_budget < hard_cap ? s->thinking_budget : hard_cap;
+    if (s->thinking_budget == 0) return 0;
+    const char *e = (effort_str && effort_str[0]) ? effort_str : (s->effort[0] ? s->effort : "auto");
+    if (!strcmp(e, "off") || !strcmp(e, "none")) return 0;
+    int cap;
+    if (!strcmp(e, "minimal")) cap = 128;
+    else if (!strcmp(e, "low")) cap = 320;
+    else if (!strcmp(e, "medium")) cap = 896;
+    else if (!strcmp(e, "high")) cap = 2048;
+    else if (!strcmp(e, "xhigh")) cap = 4096;
+    else {
+        if (user_text && *user_text) {
+            const char *st = user_text;
+            while (*st && (*st == ' ' || *st == '\t' || *st == '\r' || *st == '\n')) st++;
+            size_t ulen = strlen(st);
+            while (ulen > 0 && (st[ulen - 1] == ' ' || st[ulen - 1] == '\t' || st[ulen - 1] == '\r' || st[ulen - 1] == '\n')) ulen--;
+            int has_code_or_deep = 0, has_digit = 0, has_op = 0;
+            for (size_t i = 0; i < ulen; i++) {
+                unsigned char c = (unsigned char)st[i];
+                if (c == '{' || c == '}' || c == ';' || c == '=' || c == '<' || c == '>' || c == '`' || c == '\n') {
+                    has_code_or_deep = 1;
+                    break;
+                }
+                if (c >= '0' && c <= '9') has_digit = 1;
+                else if (c == '+' || c == '-' || c == '*' || c == '/' || c == '^' || c == '%') has_op = 1;
+            }
+            if (!has_code_or_deep && has_digit && has_op) has_code_or_deep = 1;
+            if (!has_code_or_deep && ulen > 0) {
+                static const char *const kw[] = {
+                    "code", "implement", "prove", "debug", "analyze", "explain",
+                    "design", "algorithm", "bug", "refactor", "sql", "rust", "python", "c++"
+                };
+                for (size_t k = 0; k < sizeof kw / sizeof *kw; k++) {
+                    if (ci_contains(st, kw[k])) { has_code_or_deep = 1; break; }
+                }
+            }
+            if (ulen > 0 && ulen < 40 && !has_code_or_deep) cap = 192;
+            else if (ulen > 0 && ulen < 180 && !has_code_or_deep) cap = 640;
+            else cap = 2048;
+        } else {
+            if (prompt_tokens > 0 && prompt_tokens < 48) cap = 192;
+            else if (prompt_tokens > 0 && prompt_tokens < 160) cap = 640;
+            else cap = 2048;
+        }
+    }
+    if (cap > hard_cap) cap = hard_cap;
+    return cap;
 }
 
 /* ---- adaptive DFlash draft length (dflash_adapt) ---- */
@@ -1764,6 +1858,94 @@ static int dlm_cut(int keep) {
     if (model_truncate(g_dlm, keep)) { model_reset(g_dlm); keep = 0; }
     g_dhn = keep; return keep;
 }
+static void dlm_close_global(void) {
+    if (g_dlm) { model_free(g_dlm); g_dlm = NULL; }
+    g_dhn = 0;
+    free(g_dlogits); g_dlogits = NULL;
+}
+/* Same-family padded-vocab compatibility: allow identical vocabs or tail Tensor Core [PAD] differences <= 1024
+   when anchor tokenizer pieces match across the shared vocabulary range. */
+static int dlm_models_compatible(const Model *dm, const Model *tm) {
+    if (!dm || !tm || !model_truncatable(dm) || !model_truncatable(tm)) return 0;
+    int dv = model_vocab(dm), tv = model_vocab(tm);
+    if (dv == tv) return dv > 0;
+    int vmin = dv < tv ? dv : tv, vmax = dv > tv ? dv : tv;
+    if (vmin <= 256 || vmax - vmin > 1024) return 0;
+    if (model_cfg(dm, C_FAMILY) != model_cfg(tm, C_FAMILY)) return 0;
+    const Tokenizer *td = model_tokenizer(dm), *tt = model_tokenizer(tm);
+    if (!td || !tt) return 0;
+    int anchors[6] = { 0, 64, 256, 1024, vmin / 2, vmin - 256 };
+    for (int i = 0; i < 6; i++) {
+        int id = anchors[i];
+        if (id < 0 || id >= vmin || id >= td->n_vocab || id >= tt->n_vocab) continue;
+        int l1 = 0, l2 = 0;
+        const uint8_t *b1 = tok_bytes(td, id, &l1);
+        const uint8_t *b2 = tok_bytes(tt, id, &l2);
+        if (l1 != l2 || (l1 > 0 && (!b1 || !b2 || memcmp(b1, b2, (size_t)l1) != 0))) return 0;
+    }
+    return 1;
+}
+static int dlm_open_unmanaged(const char *lm_path, const Settings *s, const ModelOptions *base_mo,
+                              const Model *target_m, int draft_gpu_pinned, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!lm_path || !lm_path[0] || !s || !base_mo || !target_m) return -1;
+    ModelOptions dopt = *base_mo;
+    int want_dgpu = s->draft_gpu_layers;
+    const char *dg_env = env_get("DRAFT_GPU");
+    if (!draft_gpu_pinned && base_mo->gpu_layers != 0 && !(dg_env && !strcmp(dg_env, "0")))
+        want_dgpu = -1;
+    dopt.gpu_layers = want_dgpu;
+    dopt.gpu_head = (want_dgpu != 0) ? -1 : 0;
+    dopt.mtp = 0;
+    dopt.gpu_prefill_only = 0;
+    dopt.draft_model = NULL;
+    dopt.dflash_block = 0;
+    dopt.solospec = NULL;
+    dopt.control_vector = NULL;
+    dopt.kv_sparse_pages = 0;
+    dopt.kv_ssd = NULL;
+    dopt.auto_cache_base = 0;
+    dopt.auto_gpu_limit = 0;
+    if (want_dgpu != 0) {
+        const char *dc_env = env_get("DRAFT_CTX");
+        int dctx = (dc_env && atoi(dc_env) > 0) ? atoi(dc_env) : 4096;
+        if (dctx < 256) dctx = 256;
+        if (dopt.ctx_len > dctx) dopt.ctx_len = dctx;
+        if (dopt.kv_initial <= 0 || dopt.kv_initial > 2048)
+            dopt.kv_initial = dopt.ctx_len < 2048 ? dopt.ctx_len : 2048;
+    }
+    Model *dm = model_load(lm_path, &dopt);
+    if (!dm) {
+        if (err && err_cap) snprintf(err, err_cap, "Failed to load draft model '%s'.", lm_path);
+        return -1;
+    }
+    if (model_is_dense_pilot(dm)) {
+        model_free(dm);
+        if (err && err_cap) snprintf(err, err_cap, "Native v3 dense layout pilots cannot serve as external draft models.");
+        return -2;
+    }
+    if (!dlm_models_compatible(dm, target_m)) {
+        model_free(dm);
+        if (err && err_cap) snprintf(err, err_cap, "%s cannot be paired with the active model (requires matching family/tokenizer and plain attention in both).", lm_path);
+        return -1;
+    }
+    int v = model_vocab(dm);
+    float *dl = (v > 0 && (size_t)v <= SIZE_MAX / sizeof *dl) ? (float *)malloc((size_t)v * sizeof *dl) : NULL;
+    if (!dl) {
+        model_free(dm);
+        if (err && err_cap) snprintf(err, err_cap, "Out of memory allocating draft score row.");
+        return -1;
+    }
+    dlm_close_global();
+    g_dlm = dm;
+    g_dlogits = dl;
+    g_dhn = 0;
+    if (!s->quiet)
+        fprintf(stderr, "draft model: %s (%d layers, %s%s), vocab %d\n", lm_path, model_cfg(g_dlm, C_LAYERS),
+                model_gpu_layers(g_dlm) > 0 ? "GPU" : "CPU",
+                model_gpu_head(g_dlm) ? " + GPU head" : "", v);
+    return 0;
+}
 static int dlm_sync(const Model *tm) {   /* the draft model reads what the main model has read */
     int n = model_pos(tm);
     if (n < 0 || n >= model_ctx(g_dlm) - 4 || dlm_reserve(n)) return -1;
@@ -1775,6 +1957,10 @@ static int dlm_sync(const Model *tm) {   /* the draft model reads what the main 
     while (l < n && l < g_dhn && g_dh[l] == th[l]) l++;
     if (g_dhn > l) l = dlm_cut(l);
     if (l < n) {
+        int dv = model_vocab(g_dlm);
+        for (int i = l; i < n; i++) {
+            if ((unsigned)th[i] >= (unsigned)dv) { free(th); return -1; }
+        }
         if (model_prefill_mm(g_dlm, th+l, n-l, NULL, NULL, NULL, NULL, request_stop, NULL)) {
             model_reset(g_dlm); g_dhn = 0; free(th); return -1;
         }
@@ -1785,15 +1971,63 @@ static int dlm_sync(const Model *tm) {   /* the draft model reads what the main 
     return 0;
 }
 static int dlm_draft(const Model *tm, int tok_id, int K, int *drafts) {   /* tok_id: the next word, which the main model has not read yet */
+    int V = model_vocab(g_dlm), Vt = model_vocab(tm), Vc = V < Vt ? V : Vt;
+    if (K < 1 || (unsigned)tok_id >= (unsigned)Vc) return 0;
     if (dlm_sync(tm)) return 0;
-    int V = model_vocab(g_dlm), t = tok_id, nd = 0;
-    for (int i = 0; i < K; i++) {
+    const char *dc_env = env_get("DRAFT_CHAIN");
+    int allow_chain = !(dc_env && !strcmp(dc_env, "0"));
+    int t = tok_id, nd = 0;
+    while (nd < K) {
         if (gen_stopped() || model_pos(g_dlm) + 2 >= model_ctx(g_dlm)) break;
+        if (allow_chain && K - nd >= 2 && model_gpu_layers(g_dlm) > 0 && model_gpu_head(g_dlm)) {
+            int rem = K - nd;
+            int c = model_chain_greedy(g_dlm, t, drafts + nd, rem);
+            if (c < 0) { model_reset(g_dlm); g_dhn = 0; break; }
+            if (c > 0) {
+                if (g_dhn > INT_MAX - c || dlm_reserve(g_dhn + c)) { model_reset(g_dlm); g_dhn = 0; break; }
+                for (int j = 0; j < c; j++) g_dh[g_dhn++] = j ? drafts[nd + j - 1] : t;
+                int stopped = 0;
+                for (int j = 0; j < c; j++) {
+                    int id = drafts[nd + j];
+                    if ((unsigned)id >= (unsigned)Vc) {
+                        dlm_cut(g_dhn - (c - j));
+                        nd += j;
+                        stopped = 1;
+                        break;
+                    }
+                    if (is_stop(id)) {
+                        if (j + 1 < c) dlm_cut(g_dhn - (c - j - 1));
+                        nd += j + 1;
+                        stopped = 1;
+                        break;
+                    }
+                }
+                if (stopped) break;
+                nd += c;
+                t = drafts[nd - 1];
+                continue;
+            }
+        }
         if (g_dhn == INT_MAX || dlm_reserve(g_dhn+1)) break;
-        if (model_forward(g_dlm, &t, 1, g_dlogits, 0)) { model_reset(g_dlm); g_dhn = 0; break; }
-        g_dh[g_dhn++] = t;
-        int best = 0;
-        for (int j = 1; j < V; j++) if (g_dlogits[j] > g_dlogits[best]) best = j;
+        int best = -1;
+        if (model_gpu_head(g_dlm)) {
+            model_pick_config(g_dlm, 1, 0.0f, NULL, 0);
+            model_sample_config(g_dlm, 0.0f, 1.0f, NULL, 0);
+            if (model_forward(g_dlm, &t, 1, g_dlogits, FWD_PICK)) { model_reset(g_dlm); g_dhn = 0; break; }
+            g_dh[g_dhn++] = t;
+            const Pick *dpk = model_picks(g_dlm);
+            if (dpk && dpk[0].n >= 1 && (unsigned)dpk[0].id[0] < (unsigned)Vc) best = dpk[0].id[0];
+            else {
+                model_row_logits(g_dlm, 0, g_dlogits);
+                best = 0;
+                for (int j = 1; j < Vc; j++) if (g_dlogits[j] > g_dlogits[best]) best = j;
+            }
+        } else {
+            if (model_forward(g_dlm, &t, 1, g_dlogits, 0)) { model_reset(g_dlm); g_dhn = 0; break; }
+            g_dh[g_dhn++] = t;
+            best = 0;
+            for (int j = 1; j < Vc; j++) if (g_dlogits[j] > g_dlogits[best]) best = j;
+        }
         drafts[nd++] = best; t = best;
         if (is_stop(best)) break;
     }
@@ -1809,10 +2043,12 @@ static float gpu_top_p(const Settings *s) {   /* the GPU compares a float sum wi
    no per-token CPU legality mask can change between verification rows. */
 static int pick_setup(Model *m, const Settings *s, CallState *cs) {
     if (!model_gpu_head(m) || (cs && (cs->filter || cs->no_calls))) return 0;
-    if (s->temperature > 0 &&
-        (s->top_k < 1 || s->top_k > PICK_MAX || (float)s->temperature == 0.0f || s->temperature > FLT_MAX)) return 0;
-    model_pick_config(m, s->temperature <= 0 ? 1 : s->top_k, (float)s->presence_penalty, NULL, 0);
-    model_sample_config(m, !s->gpu_sample ? 0.0f : s->temperature <= 0 ? -1.0f : (float)s->temperature, gpu_top_p(s), NULL, 0);
+    int full_vocab_gpu = s->temperature > 0 && s->top_k == 0 && s->top_p >= 0.9999 && s->gpu_sample;
+    if (s->temperature > 0 && ((float)s->temperature == 0.0f || s->temperature > FLT_MAX)) return 0;
+    if (s->temperature > 0 && !full_vocab_gpu && (s->top_k < 1 || s->top_k > PICK_MAX)) return 0;
+    model_pick_config(m, s->temperature <= 0 ? 1 : full_vocab_gpu ? 0 : s->top_k, (float)s->presence_penalty, NULL, 0);
+    model_sample_config(m, !s->gpu_sample ? 0.0f : s->temperature <= 0 ? -1.0f : (float)s->temperature,
+                        full_vocab_gpu ? 1.0f : gpu_top_p(s), NULL, 0);
     return 1;
 }
 /* the random numbers the draws of the next n rows will use, without taking them from the stream yet (gpu_take does) */
@@ -1822,7 +2058,7 @@ static void gpu_rand(Model *m, const Settings *s, int n) {
     uint64_t keep = rng_state;
     for (int i = 0; i < n; i++) u[i] = rng_float();
     rng_state = keep;
-    model_sample_config(m, (float)s->temperature, gpu_top_p(s), u, n);
+    model_sample_config(m, (float)s->temperature, (s->top_k == 0 && s->top_p >= 0.9999) ? 1.0f : gpu_top_p(s), u, n);
 }
 static void gpu_take(int k) { while (k-- > 0) rng_float(); }
 static int in_filtered_call(const CallState *cs) { return cs && cs->filter && cs->in_call; }
@@ -2307,6 +2543,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     double adapt_rate = 0;   /* EMA of the acceptance rate, for the report */
     int mtp_adapt = 0, mtp_adapt_good = 0, mtp_adapt_bad = 0;
     double mtp_adapt_rate = 0;   /* EMA of the MTP acceptance rate, for the report */
+    int lm_adapt = 0, lm_adapt_good = 0, lm_adapt_bad = 0;
     if (use_df) {
         /* default 4: measured fastest on a 4-core CPU; the full block (8/16) needs fast
            verification and high acceptance to pay off */
@@ -2324,13 +2561,15 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     if (s->mtp_adapt && use_mtp) {   /* adapt the MTP depth within 1..draft_tokens (K is already clamped to SPEC_MAX) */
         if (K > 1) { mtp_adapt = 1; adapt_kmin = 1; adapt_kmax = K; }
     }
+    int think_cap = resolve_thinking_budget(s, g_turn_effort, g_turn_user_text, prompt->n, s->max_tokens);
+    int think_tokens = 0;
     int words_phase = thinking != 0, words_mixed = 0, words_guarded = 0;
     if (s->draft_words_adapt || pf) {
         const char *inactive = !s->draft_words_adapt ? "off" :
             opt_is_set(find_opt("draft_words")) ? "manual-size" : !use_mtp ? "not-native-mtp" :
             s->temperature > 0 ? "sampled-policy" : cs ? "tool-policy" :
             im->n ? "mixed-history" : !fresh_words ? "cached-or-continuation" :
-            (thinking && s->loop_guard) ? "guarded-thinking" :
+            (thinking && (s->loop_guard || think_cap > 0)) ? "guarded-thinking" :
             s->max_tokens < 2 * 8 * (K + 1) + 2 ? "short-request" : NULL;
         model_draft_words_begin(m, inactive, K, words_phase);
     }
@@ -2342,6 +2581,13 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     SpecCost cost = {0};
     cost.producer = producer;
     int safe_width = model_spec_limit(m);
+    if (use_lm && !opt_is_set(find_opt("draft_tokens")) &&
+        !(env_get("LM_ADAPT") && !strcmp(env_get("LM_ADAPT"), "0")) && safe_width >= 2) {
+        lm_adapt = 1;
+        adapt_kmin = 2;
+        adapt_kmax = safe_width < 5 ? safe_width : 5;
+        K = adapt_kmax < 4 ? adapt_kmax : 4;
+    }
     SoloSpecRound ss_round=request_draft_begin(m,seq,safe_width);
     /* Request-local experiment. Never change a fixed depth or combine
        controllers. Copy blocks can exceed neural depth, so exclude them. */
@@ -2368,7 +2614,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     int idx_cap=0, indexed=0, idx_failed=0;
     uint64_t idx_lookups=0, idx_hits=0;
     size_t idx_bytes=0;
-    float *idx_logits=NULL;
+    float *idx_logits=NULL, *copy_logits=NULL;
     const size_t idx_budget=(size_t)32*1024*1024;
     const char *idx_reason=!s->copy_index ? "off" : s->spec_cost ? "spec-cost-priority" :
         !s->copy_ahead ? "copy-ahead-off" : use_lm || use_ss ? "unsupported-drafter" : NULL;
@@ -2384,7 +2630,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     const char *cost_inactive = !s->spec_cost && idx_reason ? idx_reason : producer == MP_NONE && idx_reason ? "no-loaded-producer" :
         safe_width < 1 ? "no-safe-verify-width" : s->temperature > 0 ? "sampled-policy" :
         (model_gpu_head(m) && s->gpu_sample) ? "device-draw-policy" : cs ? "tool-policy" :
-        im->n || prompt->has_mm ? "multimodal" : (thinking && s->loop_guard) ? "guarded-thinking" :
+        im->n || prompt->has_mm ? "multimodal" : (thinking && (s->loop_guard || think_cap > 0)) ? "guarded-thinking" :
         (s->draft_words_adapt && use_mtp && !opt_is_set(find_opt("draft_words"))) ? "vocabulary-pilot" :
         s->max_tokens < 4*COST_RUN+2 || model_ctx(m)-model_pos(m) < 4*COST_RUN+2 ? "short-request" : NULL;
     if (!cost_inactive && !idx_reason) {
@@ -2397,7 +2643,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         cost.pair=cost.limit=idx_cap; cost.incumbent=0; cost.min_depth=independent ? 1 : 2;
         cost.challenger=idx_cap<3 ? idx_cap : 3; /* plain wins ties and has no lookup cost */
         cost.previous=model_spec_meter_bind(&cost.meter);
-        adapt=mtp_adapt=0;
+        adapt=mtp_adapt=lm_adapt=0;
     } else if (!cost_inactive) {
         const char *hc_env = getenv("VKLLM_MTP_HC_CHAIN");
         int hc_chain = !hc_env || !*hc_env || strcmp(hc_env, "0") != 0;
@@ -2415,7 +2661,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
             cost.pin = !depth_adapt && (opt_is_set(find_opt(depth)) ||
                        ((use_mtp || use_df) && opt_is_set(find_opt(ad))));
             cost.previous = model_spec_meter_bind(&cost.meter);
-            adapt = mtp_adapt = 0; /* one depth controller, cap/fixed semantics retained */
+            adapt = mtp_adapt = lm_adapt = 0; /* one depth controller, cap/fixed semantics retained */
         }
     }
     /* On explicit opt-in only, an impossible verified width is never launched. */
@@ -2431,11 +2677,37 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     const char *reference_ids=trace_scores ? getenv("VKLLM_GREEDY_PREFIX") : NULL;
     if (reference_ids && !*reference_ids) reference_ids=NULL;
     int trace_ids = trace_scores || (trace && !strcmp(trace,"ids"));
+    const char *ac_env = env_get("AUTO_COPY");
+    int copy_cap = safe_width < 7 ? safe_width : 7;
+    if (s->copy_max > 0 && s->copy_max < copy_cap) copy_cap = s->copy_max;
+    int use_copy = !(ac_env && !strcmp(ac_env, "0")) &&
+        s->copy_ahead && independent && !indexed && !s->spec_cost && !qv && !trace_ids &&
+        s->gpu_kv_max == 0 && copy_cap >= 1 && model_truncatable(m);
+    const char *hc_copy_env = env_get("HYBRID_COPY");
+    int hybrid_copy = !(ac_env && !strcmp(ac_env, "0")) && !(hc_copy_env && !strcmp(hc_copy_env, "0")) &&
+        use_lm && s->copy_ahead && !indexed && !cost.on && !s->spec_cost && !qv && !trace_ids &&
+        s->gpu_kv_max == 0 && copy_cap >= 2 && model_truncatable(m);
+    if (use_copy || hybrid_copy) model_auto_copy_reset(m);
+    int round_from_copy = 0;
+    long hyb_copy_drafted = 0, hyb_copy_accepted = 0, hyb_lm_drafted = 0, hyb_lm_accepted = 0;
     int queued[16], next_id=0, pending_ids=0;
-    int chain=session_features(m).chain_limit && !g_hook && !cs && (!thinking || session_features(m).thinking_chain) && !im->n && !prompt->has_mm &&
+    const char *chain_env = getenv("VKLLM_GPU_CHAIN");
+    int chain_lim = session_features(m).chain_limit;
+    if (chain_env && *chain_env) {
+        int v = atoi(chain_env);
+        if (v <= 0) chain_lim = 0;
+        else if (v == 1) { if (chain_lim <= 0) chain_lim = 8; }
+        else chain_lim = v;
+    } else if (chain_lim <= 0 && model_gpu_layers(m) > 0) {
+        chain_lim = 8;
+    }
+    if (chain_lim > 16) chain_lim = 16;
+    int chain = chain_lim > 1 && !g_hook && !cs &&
+        (!thinking || session_features(m).thinking_chain || model_truncatable(m)) &&
+        !im->n && !prompt->has_mm &&
         !use_df && !use_ss && !use_mtp && !use_lm && !indexed && !qv && !cost.on &&
-        !trace_scores && !pf && !sustain && s->temperature==0 && s->presence_penalty==0 &&
-        s->gpu_sample && s->gpu_replay && !s->gpu_prefill_only ? session_features(m).chain_limit : 0;
+        !trace_scores && !pf && !sustain && s->temperature <= 0 && s->presence_penalty == 0 &&
+        s->gpu_sample && s->gpu_replay && !s->gpu_prefill_only ? chain_lim : 0;
     while (n_gen < s->max_tokens) {
         if (gen_stopped()) goto cancelled;
         if (trace_ids) {
@@ -2462,36 +2734,51 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         if (cost.on && use_lm && model_pos(m) >= model_ctx(g_dlm)-4) {
             cost.mixed = 1; cost.depth = 0; cost.reason = "external-context-exhausted";
         }
-        if (cost.on && ((thinking && s->loop_guard) || tok_id == SP.think || tok_id == SP.think_end)) {
+        if (cost.on && ((thinking && (s->loop_guard || think_cap > 0)) || tok_id == SP.think || tok_id == SP.think_end)) {
             cost.mixed = 1; cost.depth = 0; /* stay ordinary across guarded transitions */
         }
-        if (s->loop_guard && SP.think_end >= 0) {   /* a short cycle in the thinking: end it and force the answer */
+        if ((s->loop_guard || think_cap > 0) && SP.think_end >= 0) {   /* loop guard or thinking budget: end thinking and force the answer */
             int tag = tok_id == SP.think || tok_id == SP.think_end;
             think_tag(&tgd, &td, tok_id);
-            if (!tag && td) {
-                think_feed(&tgd, tok_id);
-                if (think_loop(tok, prompt, &tgd, &td_copies)) {
-                    fprintf(stderr, GRAY "[loop guard: the model repeated the same phrase %d times in a row while thinking; ending it]" RESET "\n", td_copies);
-                    td = 0; tgd.n = 0;
-                    /* The loop guard replaces the current ID before it is
+            if (tag) think_tokens = 0;
+            else if (td) {
+                int force_end = 0;
+                if (s->loop_guard) {
+                    think_feed(&tgd, tok_id);
+                    if (think_loop(tok, prompt, &tgd, &td_copies)) force_end = 1;
+                }
+                if (!force_end && think_cap > 0 && think_tokens >= think_cap) force_end = 2;
+                if (force_end) {
+                    if (force_end == 1)
+                        fprintf(stderr, GRAY "[loop guard: the model repeated the same phrase %d times in a row while thinking; ending it]" RESET "\n", td_copies);
+                    else if (!s->quiet)
+                        fprintf(stderr, GRAY "[thinking budget: reached %d tokens; ending thinking]" RESET "\n", think_cap);
+                    td = 0; tgd.n = 0; think_tokens = 0;
+                    /* The guard replaces the current ID before it is
                        delivered. Undo that input and all later queued inputs.
                        The last predicted ID was never consumed. */
-                    if (next_id<pending_ids && session_chain_trim(m,pending_ids-next_id)) goto forward_failed;
+                    if (next_id<pending_ids) {
+                        int trim = pending_ids - next_id;
+                        if (session_chain_trim(m, trim) != 0 &&
+                            !(model_truncatable(m) && model_truncate(m, model_pos(m) - trim) == 0))
+                            goto forward_failed;
+                    }
                     next_id=pending_ids=0;
-                    tok_id = SP.think_end;   /* the model reads the think-end marker instead of the looping word */
+                    tok_id = SP.think_end;   /* the model reads the think-end marker instead of the replaced word */
                     grammar_forced = 0;
-                    nd = 0;                  /* the drafts pending for the looping word no longer apply */
+                    nd = 0;                  /* the drafts pending for the replaced word no longer apply */
                     proposal = producer;
                     if (pf) pf->pending_producer_s = 0.0;
                     cost_finish(&cost, m, n_gen, 0, 0, 0);
                     if (cost.on) cost_clear_pair(&cost);
                     continue;
                 }
+                think_tokens++;
             }
         }
         if (s->draft_words_adapt && (tok_id == SP.think || tok_id == SP.think_end)) {
             words_mixed = 1; words_phase = tok_id == SP.think;
-            words_guarded |= words_phase && s->loop_guard;
+            words_guarded |= words_phase && (s->loop_guard || think_cap > 0);
         }
         double sink_start=0;
         if (sustain && sustain->measure) {
@@ -2627,13 +2914,24 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                     nd = k ? model_dflash_draft(m, tok_id, k, drafts) : 0;
                 }
                 else if (use_mtp) nd = model_mtp_draft(m, tok_id, k, drafts);
-                else if (use_lm) nd = dlm_draft(m, tok_id, k, drafts);
+                else if (use_lm) {
+                    if (hybrid_copy) {
+                        int max_cd = room - 1 < s->max_tokens - n_gen - 1 ? room - 1 : s->max_tokens - n_gen - 1;
+                        if (max_cd > copy_cap) max_cd = copy_cap;
+                        int chit = (max_cd >= 2 && !is_stop(tok_id)) ? model_auto_copy_draft(m, tok_id, max_cd, drafts) : 0;
+                        if (chit >= 2) { nd = chit; round_from_copy = 1; }
+                        else { model_auto_copy_tick(m); round_from_copy = 0; nd = dlm_draft(m, tok_id, k, drafts); }
+                    } else {
+                        round_from_copy = 0;
+                        nd = dlm_draft(m, tok_id, k, drafts);
+                    }
+                }
                 else if (use_ss && vl && !is_stop(tok_id) && !gen_stopped()) {
                     ss_rc=ss_round_propose(&ss_round,tok_id,k,s->max_tokens-n_gen,&nd);
                     if (nd) memcpy(drafts,seq+1,(size_t)nd*sizeof *drafts);
                 }
                 if (session_failed(m) || (use_lm && session_failed(g_dlm))) goto forward_failed;
-                enum ModelProfSource charged=indexed && (!idx_try || independent ||
+                enum ModelProfSource charged = round_from_copy ? MP_COPY : indexed && (!idx_try || independent ||
                     (pf && pf->copy_without_forward!=no_forward_before)) ? MP_COPY : producer;
                 proposal = profile_proposed(pf, pp, charged, nd, attempt);
                 if (cost.on) {
@@ -2644,6 +2942,27 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                 if (ss_rc) goto ss_failed;
             }
             if (gen_stopped()) goto cancelled;
+        }
+        if (use_copy) {
+            nd = 0;
+            int max_d = room - 1 < s->max_tokens - n_gen - 1 ? room - 1 : s->max_tokens - n_gen - 1;
+            if (max_d > copy_cap) max_d = copy_cap;
+            if (max_d >= 1 && !is_stop(tok_id)) {
+                ProfileProposal pp = profile_propose(pf);
+                int hit = model_auto_copy_draft(m, tok_id, max_d, drafts);
+                if (hit > 0 && !vl) {
+                    size_t bytes = (size_t)(copy_cap + 1) * (size_t)V * sizeof *vl;
+                    copy_logits = (float *)malloc(bytes);
+                    if (!copy_logits) { hit = 0; use_copy = 0; }
+                    else {
+                        vl = copy_logits;
+                        if (pf) pf->request_scratch += bytes;
+                    }
+                }
+                nd = hit > 0 ? hit : 0;
+                proposal = profile_proposed(pf, pp, MP_COPY, nd, 1);
+            }
+            if (!nd) model_auto_copy_tick(m);
         }
         if (use_ss) {
             /* The target draws once for each consumed output row. A deterministic
@@ -2674,15 +2993,25 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                         if (pr && a < nd && next != drafts[a] && !is_stop(next)) ++pr->policy_reject;
                         break;
                     }
-                    if (s->loop_guard && SP.think_end >= 0) {
+                    if ((s->loop_guard || think_cap > 0) && SP.think_end >= 0) {
                         int tag = next == SP.think || next == SP.think_end;
                         think_tag(&tgd, &td, next);
-                        if (!tag && td) {
-                            think_feed(&tgd, next);
-                            if (think_loop(tok, prompt, &tgd, &td_copies)) {
-                                fprintf(stderr, GRAY "[loop guard: ending repeated thinking]" RESET "\n");
-                                td = 0; tgd.n = 0; next = SP.think_end; break;
+                        if (tag) think_tokens = 0;
+                        else if (td) {
+                            int force_end = 0;
+                            if (s->loop_guard) {
+                                think_feed(&tgd, next);
+                                if (think_loop(tok, prompt, &tgd, &td_copies)) force_end = 1;
                             }
+                            if (!force_end && think_cap > 0 && think_tokens >= think_cap) force_end = 2;
+                            if (force_end) {
+                                if (force_end == 1)
+                                    fprintf(stderr, GRAY "[loop guard: ending repeated thinking]" RESET "\n");
+                                else if (!s->quiet)
+                                    fprintf(stderr, GRAY "[thinking budget: reached %d tokens; ending thinking]" RESET "\n", think_cap);
+                                td = 0; tgd.n = 0; think_tokens = 0; next = SP.think_end; break;
+                            }
+                            think_tokens++;
                         }
                     }
                     if (gen_stopped()) goto cancelled;
@@ -2719,7 +3048,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
             nd = 0;
             continue;
         }
-        if ((!use_mtp && !use_df && !use_lm && !indexed) || (cost.on && (!cost.depth || !nd))) {
+        if ((!use_mtp && !use_df && !use_lm && !indexed && !(use_copy && nd > 0)) || (cost.on && (!cost.depth || !nd))) {
             int pick = !trace_scores && pick_setup(m, s, cs);
 #ifdef VKLLM_METAL
             if (!pick && !trace_scores && !qv && !use_mtp && !use_df && !use_lm && !indexed &&
@@ -2727,22 +3056,32 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                 !(cs && (cs->filter || cs->no_calls || cs->in_call)))
                 pick=model_apple_greedy(m,(float)s->presence_penalty);
 #endif
-            if (chain && pick && (!td || session_features(m).thinking_chain)) {
+            if (chain && pick && (!td || session_features(m).thinking_chain || model_truncatable(m))) {
                 int count=s->max_tokens-n_gen;
                 if (count>chain) count=chain;
                 if (count>room) count=room;
-                pending_ids=model_chain_greedy(m,tok_id,queued,count);
-                if (pending_ids<0) { forward_rc=-1; goto forward_failed; }
-                /* Output i was predicted by input i. Commit through that
-                   input only. Later KV rows are masked by position and the
-                   bounded chain preserves the live short-convolution ring. */
-                for (int i=0;i<pending_ids;++i) {
-                    if (!is_stop(queued[i]) && queued[i]!=SP.think && queued[i]!=SP.think_end) continue;
-                    if (session_chain_trim(m,pending_ids-i-1)) goto forward_failed;
-                    pending_ids=i+1;
-                    break;
+                if (td && think_cap > 0) {
+                    int rem = think_cap - think_tokens;
+                    if (rem < 2) count = 0;
+                    else if (count > rem) count = rem;
                 }
-                if (pending_ids) { tok_id=queued[0]; next_id=1; continue; }
+                if (count >= 2) {
+                    pending_ids=model_chain_greedy(m,tok_id,queued,count);
+                    if (pending_ids<0) { forward_rc=-1; goto forward_failed; }
+                    /* Output i was predicted by input i. Commit through that
+                       input only. Later KV rows are masked by position and the
+                       bounded chain preserves the live short-convolution ring. */
+                    for (int i=0;i<pending_ids;++i) {
+                        if (!is_stop(queued[i]) && queued[i]!=SP.think && queued[i]!=SP.think_end) continue;
+                        int trim = pending_ids - i - 1;
+                        if (trim > 0 && session_chain_trim(m, trim) != 0 &&
+                            !(model_truncatable(m) && model_truncate(m, model_pos(m) - trim) == 0))
+                            goto forward_failed;
+                        pending_ids=i+1;
+                        break;
+                    }
+                    if (pending_ids) { tok_id=queued[0]; next_id=1; continue; }
+                }
             }
             if (pick) gpu_rand(m, s, 1);
             int ids[MODEL_GRAMMAR_HEAD_MAX], nids = 0, sparse = 0, reason = GH_MODEL;
@@ -2811,19 +3150,24 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                 if (!ok) { if (pr) ++pr->policy_reject; next = d->greedy ? d->c[0].id : profile_dist_sample(pf, d, g); break; }
             }
             if (is_stop(g)) { next = g; break; }   /* the answer ends here */
-            if (!t_end && s->loop_guard && SP.think_end >= 0) {
+            if (!t_end && (s->loop_guard || think_cap > 0) && SP.think_end >= 0) {
                 int tag = g == SP.think || g == SP.think_end;
                 think_tag(&tgd,&td,g);
-                if (!tag && td) {
-                    think_feed(&tgd,g);
-                    if (think_loop(tok,prompt,&tgd,&td_copies)) t_end = 1;
+                if (tag) think_tokens = 0;
+                else if (td) {
+                    if (s->loop_guard) {
+                        think_feed(&tgd,g);
+                        if (think_loop(tok,prompt,&tgd,&td_copies)) t_end = 1;
+                    }
+                    if (!t_end && think_cap > 0 && think_tokens >= think_cap) t_end = 2;
+                    if (!t_end) think_tokens++;
                 }
             }
-            if (cost.on && t_end) { next = SP.think_end; break; }
+            if ((cost.on && t_end) || t_end == 2) { next = SP.think_end; break; }
             if (gen_stopped()) goto cancelled;
             if (s->draft_words_adapt && (g == SP.think || g == SP.think_end)) {
                 words_mixed = 1; words_phase = g == SP.think;
-                words_guarded |= words_phase && s->loop_guard;
+                words_guarded |= words_phase && (s->loop_guard || think_cap > 0);
             }
             if (cost.on && (g == SP.think || g == SP.think_end)) cost.mixed = 1;
             emit_token(tok,g,&thinking,cs);
@@ -2877,8 +3221,11 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
             }
         }
         if (t_end) {   /* keep the accepted prefix; close the thinking instead of continuing it */
-            fprintf(stderr, GRAY "[loop guard: the model repeated the same phrase %d times in a row while thinking; ending it]" RESET "\n", td_copies);
-            td = 0; tgd.n = 0;
+            if (t_end == 1)
+                fprintf(stderr, GRAY "[loop guard: the model repeated the same phrase %d times in a row while thinking; ending it]" RESET "\n", td_copies);
+            else if (!s->quiet)
+                fprintf(stderr, GRAY "[thinking budget: reached %d tokens; ending thinking]" RESET "\n", think_cap);
+            td = 0; tgd.n = 0; think_tokens = 0;
             next = SP.think_end;
         }
         if (gen_stopped()) goto cancelled;
@@ -2896,15 +3243,50 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
             nd = 0; tok_id = next;
             continue;
         }
-        if (use_lm) {   /* undo what the main model should not have read, then the draft model guesses again from the new word */
+        if (use_lm) {   /* undo what the main model should not have read, then hybrid AutoCopy or draft model guesses again */
+            if (round_from_copy) {
+                hyb_copy_drafted += words_offered;
+                hyb_copy_accepted += a;
+                model_auto_copy_feedback(m, words_offered, a);
+            } else if (words_offered > 0) {
+                hyb_lm_drafted += words_offered;
+                hyb_lm_accepted += a;
+                if (lm_adapt) {
+                    if (a == words_offered && words_offered == K && !t_end && !is_stop(next)) {
+                        lm_adapt_bad = 0;
+                        if (++lm_adapt_good >= 2 && K < adapt_kmax) { K++; lm_adapt_good = 0; }
+                    } else if ((double)a / words_offered <= 0.34) {
+                        lm_adapt_good = 0;
+                        if (++lm_adapt_bad >= 2 && K > adapt_kmin) { K--; lm_adapt_bad = 0; }
+                    } else {
+                        lm_adapt_good = lm_adapt_bad = 0;
+                    }
+                }
+            }
+            round_from_copy = 0;
+            redraft = (is_stop(next) || s->max_tokens - n_gen <= 1) ? 0 : K;
             if (model_accept_checked(m, 0, a, next, 0, drafts, &nd)) goto forward_failed;
             profile_round_keep(pf, pr, verified_width, a);
             ProfileProposal pp = profile_propose(pf);
             if (g_dhn > model_pos(m)) dlm_cut(model_pos(m));
             int attempt = redraft && !gen_stopped();
-            nd = attempt ? dlm_draft(m, next, redraft, drafts) : 0;
+            enum ModelProfSource next_src = producer;
+            nd = 0;
+            if (attempt) {
+                if (hybrid_copy) {
+                    int rem_room = model_ctx(m) - model_pos(m) - 2;
+                    int rem_bud = s->max_tokens - n_gen - 2;
+                    int max_cd = rem_room < rem_bud ? rem_room : rem_bud;
+                    if (max_cd > copy_cap) max_cd = copy_cap;
+                    int chit = max_cd >= 2 ? model_auto_copy_draft(m, next, max_cd, drafts) : 0;
+                    if (chit >= 2) { nd = chit; round_from_copy = 1; next_src = MP_COPY; }
+                    else { model_auto_copy_tick(m); nd = dlm_draft(m, next, redraft, drafts); }
+                } else {
+                    nd = dlm_draft(m, next, redraft, drafts);
+                }
+            }
             if (session_failed(g_dlm)) goto forward_failed;
-            proposal = profile_proposed(pf, pp, producer, nd, attempt);
+            proposal = profile_proposed(pf, pp, next_src, nd, attempt);
         } else {
             ProfileProposal pp = profile_propose(pf);
             double commit_before = pf ? pf->time[MP_VERIFY][MP_COMMIT].seconds : 0.0;
@@ -2916,10 +3298,11 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                 model_draft_words_round(m, complete, words_guarded ? -1 : words_phase, left < avail ? left : avail);
                 words_mixed = 0;
             }
-            int accept_rc = model_accept_checked(m, use_df, a, next, redraft, drafts, &nd);
+            int accept_rc = model_accept_checked(m, use_df, a, next, use_copy ? 0 : redraft, drafts, &nd);
             if (pf) pp.start += pf->time[MP_VERIFY][MP_COMMIT].seconds - commit_before;
-            proposal = profile_proposed(pf, pp, producer, nd, redraft > 0);
+            proposal = profile_proposed(pf, pp, producer, nd, redraft > 0 && !use_copy);
             if (accept_rc) goto forward_failed;
+            if (use_copy) model_auto_copy_feedback(m, words_offered, a);
             profile_round_keep(pf, pr, verified_width, a);
         }
         tok_id = next;
@@ -2991,13 +3374,25 @@ gen_cleanup:
         } else fprintf(stderr,"COPY_INDEX state=%s\n",idx_reason ? idx_reason : cost_inactive);
     }
     model_copy_index_end(m); free(idx_logits);
+    model_auto_copy_reset(m); free(copy_logits);
     if (s->memory_pressure) model_runtime_set(m,MODEL_RT_COPY_LOGITS,0);
     g_gt.prefill_s = t1 - t0; g_gt.decode_s = t2 - t1; g_gt.n_gen = n_gen;
     if (!s->quiet && !g_hook && stop != GEN_KV_IO_ERROR) {
-        char extra[128] = "";
-        if ((use_mtp || use_df || use_lm || use_ss) && st->drafted)
+        char extra[160] = "";
+        if (use_lm && hyb_copy_drafted > 0) {
+            if (hyb_lm_drafted > 0)
+                snprintf(extra, sizeof extra, " | draft model: %.0f%% (%ld/%ld) + copy: %.0f%% (%ld/%ld)",
+                         100.0 * hyb_lm_accepted / hyb_lm_drafted, hyb_lm_accepted, hyb_lm_drafted,
+                         100.0 * hyb_copy_accepted / hyb_copy_drafted, hyb_copy_accepted, hyb_copy_drafted);
+            else
+                snprintf(extra, sizeof extra, " | copy draft: %ld/%ld accepted (%.0f%%)",
+                         hyb_copy_accepted, hyb_copy_drafted, 100.0 * hyb_copy_accepted / hyb_copy_drafted);
+        } else if ((use_mtp || use_df || use_lm || use_ss) && st->drafted)
             snprintf(extra, sizeof extra, " | %s: %.0f%% of guesses right", use_lm ? "draft model" : use_ss ? "solospec" : "draft layer", 100.0 * st->accepted / st->drafted);
+        else if (use_copy && st->drafted)
+            snprintf(extra, sizeof extra, " | copy draft: %ld/%ld accepted (%.0f%%)", st->accepted, st->drafted, 100.0 * st->accepted / st->drafted);
         if (mtp_adapt) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | adaptive mtp: %d", K);
+        if (lm_adapt && hyb_lm_drafted > 0) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | adaptive draft: %d", K);
         if (adapt) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | adaptive block: %d (last steps: %.0f%% right)", K + 1, 100.0 * adapt_rate);
         fprintf(stderr, GRAY "[prompt: %d tokens, %.1f tok/s | answer: %d tokens, %.1f tok/s%s | context %d/%d]" RESET "\n",
                 prompt->n, prompt->n / (t1 - t0 + 1e-9), n_gen, n_gen / (t2 - t1 + 1e-9), extra, model_pos(m), model_ctx(m));
@@ -3031,7 +3426,8 @@ static int generate_core(Model *m, const Settings *s, Toks *prompt, Images *im, 
         memset(&cs->grammar, 0, sizeof cs->grammar);
         cs->grammar.report = !g_print_ids &&
             (s->profile || (s->grammar_head && !s->quiet)) &&
-            (s->grammar_head || (cs->filter && (family == FAMILY_QWEN35 || family == FAMILY_QWEN4)));
+            (s->grammar_head || (cs->filter && (family == FAMILY_QWEN35 || family == FAMILY_QWEN4 ||
+                                                (family == FAMILY_LLAMA && (g_chat_flags & CHAT_TOOLS_QWEN)))));
         cs->grammar.first_valid = -1.0;
     }
     if (!g_hook) {
@@ -3349,8 +3745,8 @@ static int run_gpu_check(const Settings *s, const ModelOptions *mo0, ModelMeta *
                 char why[256]={0};
                 source=NULL;
                 if (model_meta_open_local(s->model,&source,why,sizeof why)!=MODEL_META_OK ||
-                    !model_meta_gguf_info(source) || !model_meta_gguf_info(source)->lfm2) {
-                    fprintf(stderr,"GPU check: LFM2 GGUF unavailable %s\n",why);
+                    !model_meta_gguf_info(source)) {
+                    fprintf(stderr,"GPU check: GGUF unavailable %s\n",why);
                     model_meta_free(source); return 1;
                 }
             }
@@ -3740,7 +4136,7 @@ static void assistant_start_(Toks *p, const Tokenizer *tok, int family, int thin
     if (g_kind) {   /* the answer follows [/INST]; Zephyr asks for it with <|assistant|> */
         g_role = "assistant";
         if (g_kind == CHAT_KIND_ZEPHYR) tk_text(p, tok, "<|assistant|>\n");
-        if (g_kind == CHAT_KIND_GEMMA4) turn_start(p, tok, "assistant");
+        if (g_kind == CHAT_KIND_GEMMA4 || g_kind == CHAT_KIND_PHI3) turn_start(p, tok, "assistant");
         return;
     }
     turn_start(p, tok, "assistant");
@@ -3881,6 +4277,27 @@ static void chat_start(Toks *p, const Tokenizer *tok, int family, const char *sy
     if (family == FAMILY_LLAMA && g_kind) {
         g_sys_hold = system[0] ? system : NULL;
         if (g_kind == CHAT_KIND_MISTRAL3 || g_kind == CHAT_KIND_MISTRAL1) tk_push(p, g_bos_id);   /* once; Llama 2 starts every question with it */
+        if (g_kind == CHAT_KIND_PHI3) {
+            g_sys_hold = NULL;
+            if (g_si_effort && g_phi_sys >= 0) {
+                const char *eff = (effort_msg && strncmp(effort_msg, "Reasoning effort:", 17) == 0)
+                                  ? effort_msg : "Reasoning effort: medium";
+                turn_start(p, tok, "system");
+                if (!system[0]) {
+                    tk_content(p, tok, eff);
+                } else if (strstr(system, "Reasoning effort:") || strstr(system, "reasoning effort:")) {
+                    tk_content(p, tok, system);
+                } else {
+                    tk_content(p, tok, eff);
+                    tk_text(p, tok, "\n");
+                    tk_content(p, tok, system);
+                }
+                turn_end(p, tok);
+            } else if (system[0] && g_phi_sys >= 0) {
+                turn_start(p, tok, "system"); tk_content(p, tok, system); turn_end(p, tok);
+            }
+            return;
+        }
         if (g_kind == CHAT_KIND_ZEPHYR && system[0]) { g_sys_hold = NULL; turn_start(p, tok, "system"); tk_text(p, tok, system); turn_end(p, tok); }
         return;
     }
@@ -4070,22 +4487,156 @@ static void cli_delivery_report(const Model *m, const Settings *s, const CallSta
    server.c turns HTTP requests into a ChatRequest; this part renders the conversation into tokens with the model's chat template,
    reuses what the model has already read (prefix cache), generates, and splits the words into thinking, answer and tool calls. */
 #define SRV_SHARED_CAP (UINT64_C(256) * 1024 * 1024)
+#define SRV_IMG_CACHE 4
 typedef struct { char *key; int *tok; int n, prefix, route; size_t bytes; } Span;
 typedef struct { const unsigned char *key; int route; } SrvScope;
 typedef struct { unsigned char key[CHAT_CACHE_SCOPE_BYTES]; int route; } SrvScopeKey;
-typedef struct { int *tok; int n; uint64_t last; ModelSnap *snap; uint64_t pfx; int pfx_n; SrvScopeKey scope; } SrvSlot;
+typedef struct { uint64_t hash; int rows, cols, n; float *emb; uint64_t last; } SrvImgCache;
+typedef struct { int at; uint64_t hash; } SrvImgTag;
+typedef struct { int *tok; int n; uint64_t last; ModelSnap *snap; uint64_t pfx; int pfx_n; SrvScopeKey scope; SrvImgTag imgs[16]; int nimgs; } SrvSlot;
 typedef struct {
-    Model *m; Settings base; int family, tools_ok, ink, decide_max_state;
+    Model *m; TextRuntime *text_rt; Vision *vis; Settings base; int family, tools_ok, ink, decide_max_state;
     char effort_default[16];
     float *logits; SpecStats st;
     int *live; int nlive, caplive;                       /* the tokens the model has read (its state is exactly these) */
+    SrvImgTag live_img[16]; int nlive_img;               /* (at, hash) tags for images resident in live KV */
+    SrvImgCache img_cache[SRV_IMG_CACHE]; uint64_t img_clock;
     ModelSnap *ckpt; int *ckpt_tok; int ckpt_n;          /* a snapshot after the system prompt / tool descriptions */
     int max_slots, cur_slot, prefix_cache; uint64_t srv_clock;
     SrvScopeKey ckpt_scope;
     SrvSlot *slots;
     Span spans[SRV_SPANS]; int span_next;                /* what the model wrote for earlier answers (see srv_key) */
     long served;
+    double ema_prefill_tps;
+    double ema_restore_mbps;
+    char model_id[1100];
+    char ini_path[1100];
+    SpeechSession *asr_sess, *tts_sess;
+    char asr_path[1024], asr_lang[32], tts_path[1024];
 } Srv;
+
+static void srv_img_free(Images *im) {
+    if (!im) return;
+    for (int i = 0; i < im->n; i++) { free(im->s[i].emb); im->s[i].emb = NULL; }
+    im->n = 0;
+}
+static void srv_clear_img_cache(Srv *S) {
+    if (!S) return;
+    for (int i = 0; i < SRV_IMG_CACHE; i++) {
+        free(S->img_cache[i].emb);
+        memset(&S->img_cache[i], 0, sizeof S->img_cache[i]);
+    }
+}
+static void srv_close_speech(Srv *S) {
+    if (!S) return;
+    if (S->asr_sess) { speech_session_close(S->asr_sess); S->asr_sess = NULL; }
+    if (S->tts_sess) { speech_session_close(S->tts_sess); S->tts_sess = NULL; }
+    S->asr_path[0] = 0; S->asr_lang[0] = 0; S->tts_path[0] = 0;
+}
+static int srv_has_images(const ChatRequest *rq) {
+    if (!rq || !cJSON_IsArray(rq->messages)) return 0;
+    for (const cJSON *m = rq->messages->child; m; m = m->next) {
+        const cJSON *parts = cJSON_GetObjectItemCaseSensitive(m, "parts");
+        if (!cJSON_IsArray(parts)) continue;
+        for (const cJSON *p = parts->child; p; p = p->next) {
+            const cJSON *t = cJSON_GetObjectItemCaseSensitive(p, "type");
+            if (cJSON_IsString(t) && !strcmp(t->valuestring, "image")) return 1;
+        }
+    }
+    return 0;
+}
+static uint64_t srv_hash_bytes(const uint8_t *p, size_t n) {
+    uint64_t h = UINT64_C(1469598103934665603);
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * UINT64_C(1099511628211);
+    return h ? h : 1;
+}
+static int srv_b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+static int srv_b64_decode(const char *s, uint8_t **out, size_t *out_len) {
+    *out = NULL; *out_len = 0;
+    if (!s || !s[0]) return -1;
+    size_t slen = strlen(s);
+    if (slen > (size_t)32u * 1024u * 1024u) return -1;
+    size_t cap = (slen / 4) * 3 + 4;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) return -1;
+    size_t n = 0;
+    uint32_t acc = 0;
+    int bits = 0, pad = 0;
+    for (size_t i = 0; i < slen; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == '=') { pad++; continue; }
+        if (pad) { free(buf); return -1; }
+        int v = srv_b64_val(c);
+        if (v < 0) { free(buf); return -1; }
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (n >= cap) { free(buf); return -1; }
+            buf[n++] = (uint8_t)((acc >> bits) & 0xFFu);
+        }
+    }
+    if (!n) { free(buf); return -1; }
+    *out = buf; *out_len = n;
+    return 0;
+}
+static int srv_encode_b64_image(Srv *S, const char *b64, float **out_emb, int *out_rows, int *out_cols,
+                                uint64_t *out_hash, char *err, size_t errn) {
+    *out_emb = NULL; *out_rows = 0; *out_cols = 0;
+    if (!S->vis || SP.vstart < 0 || SP.img < 0 || SP.vend < 0) {
+        snprintf(err, errn, "this model does not support image input (load a vision model such as Qwen3.5 / Qwen4)");
+        return -1;
+    }
+    uint8_t *raw = NULL; size_t raw_len = 0;
+    if (srv_b64_decode(b64, &raw, &raw_len) != 0) {
+        snprintf(err, errn, "invalid base64 image data");
+        return -1;
+    }
+    uint64_t h = srv_hash_bytes(raw, raw_len);
+    int D = model_cfg(S->m, C_HIDDEN);
+    for (int i = 0; i < SRV_IMG_CACHE; i++) {
+        if (S->img_cache[i].hash == h && S->img_cache[i].emb && S->img_cache[i].n > 0) {
+            size_t bytes = (size_t)S->img_cache[i].n * (size_t)D * sizeof(float);
+            float *copy = (float *)malloc(bytes);
+            free(raw);
+            if (!copy) { snprintf(err, errn, "out of memory copying cached image embedding"); return -1; }
+            memcpy(copy, S->img_cache[i].emb, bytes);
+            S->img_cache[i].last = ++S->img_clock;
+            *out_emb = copy; *out_rows = S->img_cache[i].rows; *out_cols = S->img_cache[i].cols;
+            if (out_hash) *out_hash = h;
+            return S->img_cache[i].n;
+        }
+    }
+    float *emb = NULL; int rows = 0, cols = 0;
+    int n = vision_encode_memory(S->vis, raw, raw_len, &emb, &rows, &cols, err, (int)errn);
+    free(raw);
+    if (n < 0 || !emb) return -1;
+    int lru = 0;
+    for (int i = 1; i < SRV_IMG_CACHE; i++)
+        if (!S->img_cache[i].emb || S->img_cache[i].last < S->img_cache[lru].last) lru = i;
+    size_t bytes = (size_t)n * (size_t)D * sizeof(float);
+    float *cached = (float *)malloc(bytes);
+    if (cached) {
+        memcpy(cached, emb, bytes);
+        free(S->img_cache[lru].emb);
+        S->img_cache[lru] = (SrvImgCache){ h, rows, cols, n, cached, ++S->img_clock };
+    }
+    *out_emb = emb; *out_rows = rows; *out_cols = cols;
+    if (out_hash) *out_hash = h;
+    return n;
+}
+
+typedef struct { TextRuntime *rt; const Settings *base; } NativeServer;
+static int native_count(void *user, const ChatRequest *rq, int *n);
+static int native_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatResult *res);
 
 /* Snapshot headers, buffers and token lists are exclusive. The model
    accounts physical reference-counted pages once, even with a candidate. */
@@ -4132,7 +4683,7 @@ static uint64_t srv_drop_root(Srv *s) {
 static uint64_t srv_drop_slot(SrvSlot *slot) {
     uint64_t bytes = pressure_snapshot_reclaim(slot->snap,slot->tok,slot->n);
     model_snap_free(slot->snap); slot->snap = NULL;
-    free(slot->tok); slot->tok = NULL; slot->n = 0; slot->last = 0;
+    free(slot->tok); slot->tok = NULL; slot->n = 0; slot->last = 0; slot->nimgs = 0;
     srv_scope_clear(&slot->scope);
     return bytes;
 }
@@ -4221,7 +4772,7 @@ static void srv_remember(Srv *S,char *key,int prefix,int route) {
 /* The conversation as the model's chat template writes it. sys_end: the end of the system prompt (and tool descriptions), base_end: the end
    of the last message (the answer starts after it). 0 on success. */
 static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinking_on, const char *effort_msg, Toks *P, int *sys_end, int *base_end,
-                      char *err, size_t errn) {
+                      Images *im, uint64_t *img_hashes, char *err, size_t errn) {
     const Tokenizer *tok = model_tokenizer(S->m);
     int nmsg = cJSON_GetArraySize(rq->messages), nuser = 0;
     Sb sys = {0};
@@ -4249,7 +4800,37 @@ static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinkin
         if (!strcmp(role, "system")) continue;
         if (!strcmp(role, "user")) {
             if (g_kind == CHAT_KIND_MISTRAL3 && i == last_user && system[0]) g_sys_hold = system;
-            turn_start(P, tok, "user"); tk_content(P, tok, content); turn_end(P, tok); nuser++;
+            turn_start(P, tok, "user");
+            const cJSON *parts = cJSON_GetObjectItemCaseSensitive(msg, "parts");
+            if (cJSON_IsArray(parts) && cJSON_GetArraySize(parts) > 0) {
+                for (const cJSON *pt = parts->child; pt; pt = pt->next) {
+                    const cJSON *jpt = cJSON_GetObjectItemCaseSensitive(pt, "type");
+                    const char *ty = cJSON_IsString(jpt) ? jpt->valuestring : "";
+                    if (!strcmp(ty, "text")) {
+                        const cJSON *jtx = cJSON_GetObjectItemCaseSensitive(pt, "text");
+                        if (cJSON_IsString(jtx) && jtx->valuestring[0]) tk_content(P, tok, jtx->valuestring);
+                    } else if (!strcmp(ty, "image")) {
+                        if (!im) { snprintf(err, errn, "image input is not supported here"); free(sys.s); return -1; }
+                        if (im->n >= 16) { snprintf(err, errn, "at most 16 images per request"); free(sys.s); return -1; }
+                        const cJSON *jb = cJSON_GetObjectItemCaseSensitive(pt, "b64");
+                        const char *b64 = cJSON_IsString(jb) ? jb->valuestring : NULL;
+                        float *emb = NULL; int rows = 0, cols = 0; uint64_t h = 0;
+                        tk_flush(P);
+                        int nt = srv_encode_b64_image(S, b64, &emb, &rows, &cols, &h, err, errn);
+                        if (nt < 0) { free(sys.s); return -1; }
+                        tk_push(P, SP.vstart);
+                        ImgSpan *sp = &im->s[im->n];
+                        sp->at = P->n; sp->rows = rows; sp->cols = cols; sp->emb = emb;
+                        if (img_hashes) img_hashes[im->n] = h;
+                        im->n++;
+                        for (int k = 0; k < nt; k++) tk_push(P, SP.img);
+                        tk_push(P, SP.vend);
+                    }
+                }
+            } else {
+                tk_content(P, tok, content);
+            }
+            turn_end(P, tok); nuser++;
         } else if (!strcmp(role, "assistant")) {
             const cJSON *calls = cJSON_GetObjectItemCaseSensitive(msg, "tool_calls");
             int nc = cJSON_IsArray(calls) ? cJSON_GetArraySize(calls) : 0;
@@ -4271,9 +4852,10 @@ static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinkin
                 if (S->family == FAMILY_LLAMA && !g_lfm3) turn_start(P, tok, "assistant"); else assistant_start(P, tok, S->family, 0);
                 const char *a = content; size_t n = strlen(a);
                 if (g_tools_json && nc) { a = ""; n = 0; }   /* Llama 3.1+: a message with a tool call is just the call */
-                if (g_lfm3) {
+                if (g_lfm3 || g_kind == CHAT_KIND_PHI3) {
                     const char *end;
                     while ((end=strstr(a,"</think>"))!=NULL) a=end+8;
+                    if (g_kind == CHAT_KIND_PHI3) while (*a == ' ' || *a == '\t' || *a == '\n' || *a == '\r') a++;
                     n=strlen(a);
                 }
                 if (S->family != FAMILY_LLAMA || g_llama3 || g_lfm3 || g_kind == CHAT_KIND_MISTRAL3 || g_kind == CHAT_KIND_LLAMA2 || g_kind == CHAT_KIND_GEMMA4) {
@@ -4346,10 +4928,10 @@ static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinkin
 /* Both count and generation use the serialized template engine. No pending
    header or borrowed system prompt may survive a malformed request. */
 static int srv_render(Srv *s,const ChatRequest *rq,Tools *tl,int thinking,const char *effort,
-                      Toks *p,int *sys_end,int *base_end,char *err,size_t cap) {
+                      Toks *p,int *sys_end,int *base_end,Images *im,uint64_t *img_hashes,char *err,size_t cap) {
     int accum=g_accum;
     g_pend_n=0; g_sys_hold=NULL; g_role=""; g_keep_lead=0;
-    int rc=srv_render_core(s,rq,tl,thinking,effort,p,sys_end,base_end,err,cap);
+    int rc=srv_render_core(s,rq,tl,thinking,effort,p,sys_end,base_end,im,img_hashes,err,cap);
     g_pend_n=0; g_pend_tok=NULL; g_sys_hold=NULL; g_role=""; g_keep_lead=0;
     g_accum=accum;
     free(g_tools_hold); g_tools_hold=NULL;
@@ -4375,6 +4957,7 @@ static int srv_set_live(Srv *S, const int *a, int n) {
 static void srv_discard_live(Srv *s) {
     discard_turn(s->m);
     s->nlive=0;
+    s->nlive_img=0;
     s->cur_slot=-1;
 }
 /* How much of the prompt P the model has already read, after undoing whatever of its state does not belong to P.
@@ -4403,14 +4986,54 @@ static int srv_restore_mode(Model *m, const ModelSnap *snap, int rows, LatencyCa
     }
     return rc;
 }
+static double srv_fixed_state_mib(const Model *m) {
+    if (!m || model_gpu_layers(m) <= 0) return 0.0;
+    int nl = model_cfg(m, C_LAYERS);
+    int nv = model_cfg(m, C_LIN_NV);
+    int dk = model_cfg(m, C_LIN_DK);
+    int dv = model_cfg(m, C_LIN_DV);
+    if (nl <= 0 || nv <= 0 || dk <= 0 || dv <= 0) return 0.0;
+    uint64_t ssm_per_layer = (uint64_t)nv * (uint64_t)dk * (uint64_t)dv * 4ULL;
+    int rec_layers = (nl * 3) / 4;
+    if (rec_layers < 1) rec_layers = 1;
+    return (double)((uint64_t)rec_layers * ssm_per_layer) / (1024.0 * 1024.0);
+}
+static int srv_snap_min_tokens(const Srv *S) {
+    const char *env = getenv("VKLLM_PREFIX_ADAPT");
+    if (env && !strcmp(env, "0")) return 16;
+    if (!S || !S->m) return 16;
+    double fixed_mib = srv_fixed_state_mib(S->m);
+    if (fixed_mib <= 0.0) return 16;
+    double prefill_tps = S->ema_prefill_tps > 0.0 ? S->ema_prefill_tps :
+                         (model_gpu_layers(S->m) > 0 ? 200.0 : 40.0);
+    double restore_mbps = S->ema_restore_mbps > 0.0 ? S->ema_restore_mbps : 750.0;
+    double t_snap = fixed_mib / restore_mbps;
+    int min_toks = (int)ceil(t_snap * prefill_tps * 1.15);
+    if (min_toks < 16) min_toks = 16;
+    if (min_toks > 512) min_toks = 512;
+    return min_toks;
+}
 static int srv_restore(Srv *s,int slot,LatencyCache *h) {
     SrvSlot *q=slot>=0?&s->slots[slot]:NULL;
     int n=q?q->n:s->ckpt_n;
+    double t0 = now_sec();
     if (srv_restore_mode(s->m,q?q->snap:s->ckpt,n,h,NULL)) {
         if (q) srv_drop_slot(q); else srv_drop_root(s);
         return -1;
     }
+    double dt = (h && h->restore_s > 0.0) ? h->restore_s : (now_sec() - t0);
+    if (dt > 1e-4) {
+        double fixed_mib = srv_fixed_state_mib(s->m);
+        if (fixed_mib > 0.0) {
+            double mbps = fixed_mib / dt;
+            if (mbps > 10.0 && mbps < 50000.0)
+                s->ema_restore_mbps = s->ema_restore_mbps > 0.0 ?
+                    (0.75 * s->ema_restore_mbps + 0.25 * mbps) : mbps;
+        }
+    }
     if (srv_set_live(s,q?q->tok:s->ckpt_tok,n)) return -1;
+    s->nlive_img = q ? q->nimgs : 0;
+    if (q && q->nimgs > 0) memcpy(s->live_img, q->imgs, sizeof(SrvImgTag) * (size_t)q->nimgs);
     s->cur_slot=slot;
     return n;
 }
@@ -4492,6 +5115,7 @@ static int srv_prepare(Srv *S, const Toks *P, LatencyCache *h) {
         model_reset(m); S->nlive = 0; S->cur_slot = -1;
         return 0;
     }
+    int min_toks = srv_snap_min_tokens(S);
     if (S->max_slots > 1) {
         int best = -1, bl = -1;
         for (int i = 0; i < S->max_slots; i++)
@@ -4500,26 +5124,33 @@ static int srv_prepare(Srv *S, const Toks *P, LatencyCache *h) {
                 int L = srv_lcp(S->slots[i].tok, S->slots[i].n, P->v, P->n);
                 if (L > bl) { bl = L; best = i; }
             }
+        if (S->nlive > 0 && model_pos(m) == S->nlive && S->nlive < P->n &&
+            srv_lcp(S->live, S->nlive, P->v, P->n) == S->nlive && S->nlive > bl) {
+            return S->nlive;
+        }
         if (best >= 0 && bl > 0) {
-            if (S->cur_slot != best || model_pos(m) != S->slots[best].n) {   /* bring this conversation's state back */
-                if (srv_restore(S,best,h)<0) return -1;
-            }
-            if (S->cur_slot == best) {
-                int L = srv_lcp(S->live, S->nlive, P->v, P->n);
-                if (L > P->n - 1) L = P->n - 1;
-                if (L < 0) L = 0;
-                S->slots[best].last = ++S->srv_clock;
-                if (L == S->nlive) return L;
-                if (L > 0 && model_truncatable(m) && !model_truncate(m, L)) {
-                    if (h) h->kind = h->attempts ? LH_RESTORED_TRUNCATED : LH_TRUNCATED;
-                    S->nlive=L;
-                    return L;
+            int need_restore = (S->cur_slot != best || model_pos(m) != S->slots[best].n);
+            if (!need_restore || bl >= min_toks) {
+                if (need_restore) {   /* bring this conversation's state back */
+                    if (srv_restore(S,best,h)<0) return -1;
                 }
-                /* the conversation was edited mid-way: rebuild from the shared checkpoint below */
+                if (S->cur_slot == best) {
+                    int L = srv_lcp(S->live, S->nlive, P->v, P->n);
+                    if (L > P->n - 1) L = P->n - 1;
+                    if (L < 0) L = 0;
+                    S->slots[best].last = ++S->srv_clock;
+                    if (L == S->nlive) return L;
+                    if (L > 0 && model_truncatable(m) && !model_truncate(m, L)) {
+                        if (h) h->kind = h->attempts ? LH_RESTORED_TRUNCATED : LH_TRUNCATED;
+                        S->nlive=L;
+                        return L;
+                    }
+                    /* the conversation was edited mid-way: rebuild from the shared checkpoint below */
+                }
             }
         }
         model_reset(m); S->nlive = 0; S->cur_slot = -1;
-        if (S->ckpt && S->ckpt_n < P->n && srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n)
+        if (S->ckpt && S->ckpt_n >= min_toks && S->ckpt_n < P->n && srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n)
             return srv_restore(S,-1,h);
         return 0;
     }
@@ -4533,7 +5164,7 @@ static int srv_prepare(Srv *S, const Toks *P, LatencyCache *h) {
         S->nlive = L;
         return L;
     }   /* a plain KV cache: cut it */
-    if (S->ckpt && S->ckpt_n <= L && srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n)
+    if (S->ckpt && S->ckpt_n >= min_toks && S->ckpt_n <= L && srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n)
         return srv_restore(S,-1,h);
     model_reset(m); S->nlive = 0;
     return 0;
@@ -4659,7 +5290,8 @@ static void srv_effort(Srv *S, const ChatRequest *rq, int *thinking_on, char *ms
     if (!strcmp(e, "auto")) off = !g_lfm3;
     *thinking_on = !off && !g_ink && (S->family != FAMILY_LLAMA || g_llama_think);
     if (g_kind == CHAT_KIND_GEMMA4) { g_gemma_think = !off; *thinking_on = 0; }   /* Gemma 4: <|think|> in the system turn; the answer itself starts outside the thought (it opens <|channel>thought itself) */
-    snprintf(msg, n, "Reasoning effort is set to %s.", !strcmp(e, "on") || !strcmp(e, "medium") ? "high" : off ? "off" : e);
+    if (g_si_effort) snprintf(msg, n, "Reasoning effort: %s", si_effort_level(e));
+    else snprintf(msg, n, "Reasoning effort is set to %s.", !strcmp(e, "on") || !strcmp(e, "medium") ? "high" : off ? "off" : e);
 }
 static int srv_tools_ok(Srv *S, const ChatRequest *rq, ChatResult *res) {
     if (!rq->tools || !cJSON_GetArraySize(rq->tools)) return 1;
@@ -4670,16 +5302,113 @@ static int srv_tools_ok(Srv *S, const ChatRequest *rq, ChatResult *res) {
 
 static int srv_count(void *user, const ChatRequest *rq, int *n) {
     Srv *S = (Srv *)user;
+    if (S->text_rt) {
+        NativeServer ns = { S->text_rt, &S->base };
+        return native_count(&ns, rq, n);
+    }
+    if (!S->m) { *n = -1; return -1; }
     ChatResult tmp; memset(&tmp, 0, sizeof tmp);
     if (!srv_tools_ok(S, rq, &tmp)) { *n = -1; return -1; }
     Tools *tl = rq->tools && cJSON_GetArraySize(rq->tools) ? tools_from_defs(rq->tools) : NULL;
     int thinking_on; char emsg[64], err[200];
     srv_effort(S, rq, &thinking_on, emsg, sizeof emsg);
-    Toks P = {0}; int se, be;
-    int r = srv_render(S, rq, tl, thinking_on, emsg, &P, &se, &be, err, sizeof err);
+    Toks P = {0}; Images im = {0}; int se, be;
+    int r = srv_render(S, rq, tl, thinking_on, emsg, &P, &se, &be, &im, NULL, err, sizeof err);
     *n = r ? -1 : P.n;
+    srv_img_free(&im);
     free(P.v); tools_free(tl);
     return r;
+}
+
+typedef struct { int (*alive)(void *); void *client; } SrvPrefillStop;
+static int srv_prefill_stop(void *u) {
+    const SrvPrefillStop *c = (const SrvPrefillStop *)u;
+    return c && c->alive && !c->alive(c->client);
+}
+
+static int srv_prefill_chat(void *user, const ChatRequest *rq, int (*alive)(void *), void *client,
+                            int *out_cached, int *out_prefilled) {
+    if (out_cached) *out_cached = 0;
+    if (out_prefilled) *out_prefilled = 0;
+    Srv *S = (Srv *)user;
+    if (!S || S->text_rt || !S->m || S->base.shared_prefix_pages || !S->prefix_cache || srv_has_images(rq)) return 0;
+    if (alive && !alive(client)) return 0;
+    ChatResult tmp; memset(&tmp, 0, sizeof tmp);
+    if (!srv_tools_ok(S, rq, &tmp)) return 0;
+    Tools *tl = rq->tools && cJSON_GetArraySize(rq->tools) ? tools_from_defs(rq->tools) : NULL;
+    if (tl && !tools_count(tl)) { tools_free(tl); tl = NULL; }
+    int thinking_on = 0; char emsg[64], err[200] = "";
+    srv_effort(S, rq, &thinking_on, emsg, sizeof emsg);
+    Toks P = {0}; int se = 0, be = 0;
+    if (srv_render(S, rq, tl, thinking_on, emsg, &P, &se, &be, NULL, NULL, err, sizeof err) != 0) {
+        free(P.v); tools_free(tl); return 0;
+    }
+    int target_n = be > 12 ? be - 4 : 0;
+    int max_ctx = model_ctx(S->m) - 64;
+    if (target_n > max_ctx) target_n = max_ctx;
+    if (target_n >= 16 && target_n < P.n) {
+        Toks P_sub = {0};
+        P_sub.v = P.v;
+        P_sub.n = target_n + 1;
+        P_sub.cap = P.cap;
+        int from = srv_prepare(S, &P_sub, NULL);
+        if (from >= 0 && target_n > from) {
+            SrvPrefillStop sc = { alive, client };
+            int rc = model_prefill_mm(S->m, P.v + from, target_n - from,
+                                      NULL, NULL, NULL, NULL, srv_prefill_stop, &sc);
+            if (rc == 0) {
+                if (srv_set_live(S, P.v, target_n) == 0) {
+                    if (out_cached) *out_cached = from;
+                    if (out_prefilled) *out_prefilled = target_n - from;
+                }
+            } else {
+                srv_discard_live(S);
+            }
+        } else if (from >= 0) {
+            if (out_cached) *out_cached = from;
+        }
+    }
+    free(P.v);
+    tools_free(tl);
+    return 0;
+}
+
+/* Clamp KV reuse position `from` whenever resident live images differ in (at, hash)
+   from the current request's images, or whenever `from` lands inside an image span. */
+static int srv_img_clamp_from(Srv *S, int from, const Images *im, const uint64_t *hashes) {
+    if (from <= 0) return 0;
+    if (!im->n && !S->nlive_img) return from;
+    int limit = from;
+    int ni = 0, nl = 0;
+    while (ni < im->n && im->s[ni].at < limit) {
+        if (nl < S->nlive_img && S->live_img[nl].at == im->s[ni].at && S->live_img[nl].hash == hashes[ni]) {
+            int span_end = im->s[ni].at + im->s[ni].rows * im->s[ni].cols;
+            if (span_end > limit) {
+                if (im->s[ni].at < limit) limit = im->s[ni].at;
+                break;
+            }
+            ni++; nl++;
+        } else {
+            int cut = im->s[ni].at;
+            if (nl < S->nlive_img && S->live_img[nl].at < cut) cut = S->live_img[nl].at;
+            if (cut < limit) limit = cut;
+            break;
+        }
+    }
+    if (nl < S->nlive_img && S->live_img[nl].at < limit) limit = S->live_img[nl].at;
+    if (limit >= from) return from;
+    if (limit > 0 && model_truncatable(S->m) && !model_truncate(S->m, limit)) {
+        S->nlive = limit;
+        int keep = 0;
+        while (keep < S->nlive_img && S->live_img[keep].at < limit) keep++;
+        S->nlive_img = keep;
+        return limit;
+    }
+    model_reset(S->m);
+    S->nlive = 0;
+    S->nlive_img = 0;
+    S->cur_slot = -1;
+    return 0;
 }
 
 static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, ChatResult *res, ModelProfile *pf) {
@@ -4694,13 +5423,14 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     if (tl && !tools_count(tl)) { tools_free(tl); tl = NULL; }
     int thinking_on; char emsg[64], err[200] = "";
     srv_effort(S, rq, &thinking_on, emsg, sizeof emsg);
-    Toks P = {0}; int sys_end = 0, base_end = 0;
-    if (srv_render(S, rq, tl, thinking_on, emsg, &P, &sys_end, &base_end, err, sizeof err)) {
-        res->status = 400; snprintf(res->error, sizeof res->error, "%s", err); free(P.v); tools_free(tl); return -1;
+    Toks P = {0}; Images im = {0}; uint64_t img_hashes[16] = {0}; int sys_end = 0, base_end = 0;
+    if (srv_render(S, rq, tl, thinking_on, emsg, &P, &sys_end, &base_end, &im, img_hashes, err, sizeof err)) {
+        res->status = 400; snprintf(res->error, sizeof res->error, "%s", err);
+        srv_img_free(&im); free(P.v); tools_free(tl); return -1;
     }
     if (pf) pf->prompt_tokens = P.n;
     SrvScope scope = {NULL, rq->latency_anthropic ? 2 : 1};
-    int scoped = S->base.shared_prefix_pages;
+    int scoped = S->base.shared_prefix_pages && !im.n;
     if (scoped && S->prefix_cache && !tl && rq->cache_scope && !g_dlm &&
         !P.has_mm && !P.is_emb && !P.pos3 && model_snap_scoped_supported(m)) scope.key = rq->cache_scope;
     if (!scoped) { const char *dump = env_get("SERVER_DUMP");   /* test hook: VKLLM_SERVER_DUMP=file keeps the ids of the last rendered prompt */
@@ -4717,7 +5447,7 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
         res->delivery.json = rq->observe_json ? CHAT_JSON_MISSING : CHAT_JSON_NOT_REQUESTED;
         delivery_finish(&res->delivery);
         res->status = 400; snprintf(res->error, sizeof res->error, "the prompt is %d tokens but the context is %d (start the server with --context N)", P.n, model_ctx(m));
-        free(P.v); tools_free(tl); return -1;
+        srv_img_free(&im); free(P.v); tools_free(tl); return -1;
     }
     int requested_cap = rq->max_tokens > 0 ? rq->max_tokens : ss.max_tokens;
     int context_cap = requested_cap <= 0 || requested_cap > room;
@@ -4757,16 +5487,18 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
         srv_discard_live(S);
         res->status=500;
         snprintf(res->error,sizeof res->error,"conversation restore failed, retry with a fresh prompt");
-        free(P.v); tools_free(tl);
+        srv_img_free(&im); free(P.v); tools_free(tl);
         return -1;
     }
+    if (!scoped && (im.n || S->nlive_img)) from = srv_img_clamp_from(S, from, &im, img_hashes);
     double restored = now_sec();
     int cached = from;
+    int snap_min = scoped ? 16 : srv_snap_min_tokens(S);
     if (hkey) {
         double begin = now_sec();
         if (hcache.unknown || (hcache.attempts && !cached)) res->latency.lookup = OBS_UNKNOWN_SCOPE;
         else {
-            int split = S->prefix_cache && from < sys_end && sys_end >= 16 && sys_end < P.n && !S->ink;
+            int split = S->prefix_cache && from < sys_end && sys_end >= snap_min && sys_end < P.n && !S->ink;
             int take = split && !(S->ckpt && S->ckpt_n == sys_end &&
                                    !memcmp(S->ckpt_tok, P.v, sizeof(int) * (size_t)sys_end));
             const int mode[] = {latency_bucket(hcache.restored_rows), split ? latency_bucket(sys_end - from) : 0, take};
@@ -4783,9 +5515,10 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     ModelSnap *candidate = NULL;  /* unpublished until this request succeeds */
     if (sink_gone((void *)sk)) {
         srv_discard_live(S);
-        res->status = 499; free(P.v); tools_free(tl); return -1;
+        res->status = 499; srv_img_free(&im); free(P.v); tools_free(tl); return -1;
     }
-    if (S->prefix_cache && (!scoped || scope.key) && from < sys_end && sys_end >= 16 && sys_end < P.n && !S->ink) {
+    int img_before_sys = (im.n > 0 && im.s[0].at < sys_end);
+    if (S->prefix_cache && (!scoped || scope.key) && !img_before_sys && from < sys_end && sys_end >= snap_min && sys_end < P.n && !S->ink) {
         /* Read and capture the legal root checkpoint before decoding.
            No split or cache metadata is touched on ineligible scoped turns. */
         /* The generation hook does not yet exist: poll this request's own sink. */
@@ -4798,7 +5531,7 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
             res->status = pref == MODEL_PREFILL_CANCELLED || sink_gone((void *)sk) ? 499 : 500;
             snprintf(res->error, sizeof res->error, "%s",
                      pref == MODEL_KV_IO_ERROR ? kv_io_error : "prefix prefill interrupted or failed");
-            srv_discard_live(S); free(P.v); tools_free(tl); return -1;
+            srv_discard_live(S); srv_img_free(&im); free(P.v); tools_free(tl); return -1;
         }
         from = sys_end;
         if (!(S->ckpt && (!scoped || srv_scope_equal(&S->ckpt_scope,scope)) &&
@@ -4823,7 +5556,14 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     x.xml = g_tools_xml && tl != NULL; x.jsonf = g_tools_json && tl != NULL;
     x.profile = pf; x.profile_start = t_start;
     GenHook hook = {srv_tok, srv_stop, &x};
-    Images noimg; memset(&noimg, 0, sizeof noimg);
+    Images suffix_im; memset(&suffix_im, 0, sizeof suffix_im);
+    for (int k = 0; k < im.n; k++) {
+        if (im.s[k].at >= from) {
+            ImgSpan sp = im.s[k];
+            sp.at -= from;
+            suffix_im.s[suffix_im.n++] = sp;
+        }
+    }
     SustainTurn turn_sustain;
     if (ss.sustained_policy) {
         memset(&turn_sustain,0,sizeof turn_sustain);
@@ -4836,9 +5576,26 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
         turn_sustain.reason="server-observation-only";
         srv_sustained=&turn_sustain;
     }
+    const char *last_user_text = NULL;
+    if (cJSON_IsArray(rq->messages)) {
+        int nmsg = cJSON_GetArraySize(rq->messages);
+        for (int i = nmsg - 1; i >= 0; i--) {
+            const cJSON *msg = cJSON_GetArrayItem(rq->messages, i);
+            const cJSON *mr = cJSON_GetObjectItemCaseSensitive(msg, "role");
+            const cJSON *mc = cJSON_GetObjectItemCaseSensitive(msg, "content");
+            if (cJSON_IsString(mr) && !strcmp(mr->valuestring, "user") && cJSON_IsString(mc)) {
+                last_user_text = mc->valuestring;
+                break;
+            }
+        }
+    }
+    g_turn_user_text = last_user_text;
+    g_turn_effort = rq->effort[0] ? rq->effort : S->effort_default;
     g_hook = &hook;
-    int stop = generate(m, &ss, &suffix, &noimg, S->logits, thinking_on, &S->st, tl ? &cs : NULL);
+    int stop = generate(m, &ss, &suffix, &suffix_im, S->logits, thinking_on, &S->st, tl ? &cs : NULL);
     g_hook = NULL;
+    g_turn_user_text = NULL;
+    g_turn_effort = NULL;
     srv_sustained=NULL;
     if (stop >= 0 && !srv_stop(&x)) st_end(&x);   /* never flush held answer text after a hard failure */
     else utf_boundary(&x.utf, x.mode);
@@ -4865,6 +5622,12 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     res->prefill_s = pre_s + g_gt.prefill_s; res->decode_s = g_gt.decode_s;
     res->restore_s = restored - tp0;
     res->fresh_prefill_s = fresh_prefix_s + g_gt.prefill_s;   /* excludes prefix snapshot creation */
+    if (P.n - cached >= 32 && res->fresh_prefill_s > 1e-4) {
+        double tps = (double)(P.n - cached) / res->fresh_prefill_s;
+        if (tps > 1.0 && tps < 100000.0)
+            S->ema_prefill_tps = S->ema_prefill_tps > 0.0 ?
+                (0.75 * S->ema_prefill_tps + 0.25 * tps) : tps;
+    }
     res->first_internal_s = g_gt.first_internal >= 0 ? g_gt.first_internal - t_start : -1;
     res->ttft_s = (x.t_first >= 0 ? x.t_first : now_sec()) - t_start;
     free(suffix.v);
@@ -4902,8 +5665,10 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
             memcpy(S->live,P.v,sizeof(int)*(size_t)P.n);
             if (pos > P.n) memcpy(S->live+P.n,x.gen,sizeof(int)*(size_t)(pos-P.n));
             S->nlive = pos;
-        } else { model_reset(m); S->nlive=0; }
-    } else { model_reset(m); S->nlive = 0; }
+            S->nlive_img = im.n;
+            for (int k = 0; k < im.n; k++) S->live_img[k] = (SrvImgTag){ im.s[k].at, img_hashes[k] };
+        } else { model_reset(m); S->nlive=0; S->nlive_img=0; }
+    } else { model_reset(m); S->nlive = 0; S->nlive_img = 0; }
     /* tool calls */
     cJSON *calls = cJSON_CreateArray();
     for (int i = 0; i < cs.ncalls; i++) {
@@ -4981,6 +5746,8 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
                 memcpy(next.tok,S->live,sizeof(int)*(size_t)next.n);
                 next.pfx_n=next.n<64?next.n:64;
                 next.pfx=srv_pfx_hash(next.tok,next.n,next.pfx_n);
+                next.nimgs=S->nlive_img;
+                if (next.nimgs>0) memcpy(next.imgs,S->live_img,sizeof(SrvImgTag)*(size_t)next.nimgs);
             }
         }
         int *ids = candidate ? (int *)malloc(sizeof *ids * (size_t)sys_end) : NULL;
@@ -5037,6 +5804,7 @@ done:
                 scope.key ? "scoped" : "fresh",model_snap_page_bytes(m),model_snap_page_savings(m),
                 srv_shared_used(S),budget_reclaimed,cached,hcache.restore_s < 0 ? -1.0 : 1000*hcache.restore_s);
     }
+    srv_img_free(&im);
     free(P.v); free(x.gen); free(x.hold); free(x.text.s);
     for (int i = 0; i < cs.ncalls; i++) free(cs.calls[i]);
     free(cs.buf);
@@ -5086,6 +5854,22 @@ static int srv_chat_observe(void *user, const ChatRequest *rq, const ChatSink *s
 }
 static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatResult *res) {
     Srv *s = (Srv *)user;
+    if (s->text_rt) {
+        if (srv_has_images(rq)) {
+            memset(res, 0, sizeof *res);
+            res->status = 400;
+            snprintf(res->error, sizeof res->error, "this model does not support image input (switch to a vision model such as Qwen3.5 / Qwen4)");
+            return -1;
+        }
+        NativeServer ns = { s->text_rt, &s->base };
+        return native_chat(&ns, rq, sk, res);
+    }
+    if (!s->m) {
+        memset(res, 0, sizeof *res);
+        res->status = 500;
+        snprintf(res->error, sizeof res->error, "no active model is loaded");
+        return -1;
+    }
     if (!s->base.profile) return srv_chat_observe(user, rq, sk, res, NULL);
     ModelProfile p;
     profile_init(&p, s->m, 0, "http_generation");
@@ -5103,6 +5887,7 @@ static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatR
 
 static char *srv_decide_live(void *user, cJSON *body, int *status, int (*alive)(void *), void *client) {
     Srv *S = (Srv *)user;
+    if (!S->m) { *status = 400; return NULL; }
     *status = 200;
     char *result=decide_json(S->m, &S->base, body, S->decide_max_state, 0, alive, client, status);
     sys_memory_report("decision-http","turn-end");
@@ -5546,6 +6331,40 @@ static int loader_kv(const char *s) {
     return !strcmp(s,"auto") ? -1 : !strcmp(s,"f16") ? 0 :
            !strcmp(s,"q8") ? 1 : !strcmp(s,"q4") ? 2 : -2;
 }
+static const char *resolve_kv_ssd_path(const char *cfg) {
+    if (!cfg || !cfg[0]) return cfg;
+    if (strcmp(cfg, "auto") && strcmp(cfg, "on") && strcmp(cfg, "1")) return cfg;
+    static char buf[1024];
+    char dir[960] = "";
+    const char *base = getenv("VKLLM_CACHE_DIR");
+    if (base && base[0]) {
+        snprintf(dir, sizeof dir, "%s", base);
+    } else {
+#ifdef _WIN32
+        const char *la = getenv("LOCALAPPDATA");
+        if (la && la[0]) snprintf(dir, sizeof dir, "%s\\vkllm\\cache", la);
+        else {
+            const char *tmp = getenv("TEMP");
+            snprintf(dir, sizeof dir, "%s\\vkllm-cache", (tmp && tmp[0]) ? tmp : "C:\\Temp");
+        }
+#else
+        const char *xdg = getenv("XDG_CACHE_HOME");
+        if (xdg && xdg[0]) snprintf(dir, sizeof dir, "%s/vkllm", xdg);
+        else {
+            const char *home = getenv("HOME");
+            if (home && home[0]) snprintf(dir, sizeof dir, "%s/.cache/vkllm", home);
+            else snprintf(dir, sizeof dir, "/tmp/vkllm-cache");
+        }
+#endif
+    }
+    make_dirs(dir);
+#ifdef _WIN32
+    snprintf(buf, sizeof buf, "%s\\kv_spill.bin", dir);
+#else
+    snprintf(buf, sizeof buf, "%s/kv_spill.bin", dir);
+#endif
+    return buf;
+}
 static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
                                    int fast_always,int mtp_out) {
     ModelOptions mo={0};
@@ -5557,7 +6376,8 @@ static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
     mo.gpu_replay=s->gpu_replay; mo.gpu_prefill_only=s->gpu_prefill_only;
     mo.moe_prefill_gpu=s->moe_prefill_gpu; mo.moe_prefill_min=s->moe_prefill_min;
     mo.prompt_refill=s->prompt_refill; mo.kv_initial=s->kv_initial; mo.ink_passes=s->ink_passes;
-    mo.kv_sparse_pages=s->kv_sparse_pages; mo.kv_ssd=s->kv_ssd; mo.repack=s->repack; mo.repack_experts=s->repack_experts;
+    model_set_gpu_kv_max(s->gpu_kv_max);
+    mo.kv_sparse_pages=s->kv_sparse_pages; mo.kv_ssd=resolve_kv_ssd_path(s->kv_ssd); mo.repack=s->repack; mo.repack_experts=s->repack_experts; mo.repack_cache=s->repack_cache;
     /* Server defaults do not describe later requests; target permission is per request. */
     mo.fast_scores=s->fast_scores && !logits_test &&
          (serve || s->temperature<=0 || (s->top_k>=1 && s->top_k<=40));
@@ -5571,6 +6391,3071 @@ static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
     mo.spec_max=sm<1?1:sm>SPEC_MAX?SPEC_MAX:(int)sm;
     if (s->control_vector[0] && s->control_vector_scale!=0) mo.control_vector=s->control_vector;
     return mo;
+}
+
+/* Re-initializes all chat-template and special-token globals for a newly loaded model.
+   Must be called both at startup and whenever --serve switches models live. */
+static int init_chat_model_globals(Model *m, const Settings *s, Vision **vis_ptr,
+                                   int *out_family, int *out_tools_ok,
+                                   int *out_thinking_on, char *out_effort_default, size_t eff_cap,
+                                   char *err_buf, size_t err_cap) {
+    const Tokenizer *tok = model_tokenizer(m);
+    int family = model_cfg(m, C_FAMILY);
+    memset(&SP, 0, sizeof SP);
+    g_ink = 0;
+    g_llama3 = 0; g_lfm3 = 0; g_chat_flags = 0; g_chat_bos = -1; g_hdr_end = -1; g_eom = -1;
+    g_tools_json = 0; g_tools_xml = 0;
+    g_llama_think = 0; g_default_system = NULL; g_low_special = 0; g_think_unset = 0;
+    g_kind = 0; g_bos_id = -1; g_eos_id = -1; g_inst = -1; g_inst_end = -1;
+    g_phi_sys = -1; g_phi_user = -1; g_phi_asst = -1; g_si_effort = 0;
+    g_sys_hold = NULL; g_role = ""; g_gemma_think = 0; g_keep_lead = 0;
+    g_joint = 0; g_accum = 0;
+    g_nadded = 0;
+
+    SP.im_start = tok_special(tok, "<|im_start|>"); SP.im_end = tok_special(tok, "<|im_end|>");
+    SP.eot = tok_special(tok, "<|endoftext|>"); SP.think = tok_special(tok, "<think>"); SP.think_end = tok_special(tok, "</think>");
+    SP.img = tok_special(tok, "<|image_pad|>"); SP.vstart = tok_special(tok, "<|vision_start|>");
+    SP.vend = tok_special(tok, "<|vision_end|>");
+    if (family == FAMILY_INKLING2) {
+        g_ink = 1;
+        SP.im_start = tok_special(tok, "<|message_user|>"); SP.im_end = tok_special(tok, "<|end_message|>");
+        SP.eot = tok_special(tok, "<|content_model_end_sampling|>"); SP.think = SP.think_end = -1;
+        if (SP.im_start < 0 || SP.im_end < 0 || SP.eot < 0) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks the Inkling-2 chat tokens");
+            return -1;
+        }
+    } else if (family == FAMILY_LLAMA) {
+        g_chat_flags = model_cfg(m, C_CHAT); g_chat_bos = model_cfg(m, C_BOS); g_default_system = model_chat_system(m); g_joint = 1;
+        int style = g_chat_flags & CHAT_STYLE_MASK;
+        if (style == 3 && ((g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK) == CHAT_KIND_GEMMA4) {
+            g_kind = CHAT_KIND_GEMMA4;
+            g_bos_id = g_chat_bos >= 0 ? g_chat_bos : tok_special(tok, "<bos>");
+            g_inst = tok_special(tok, "<|turn>"); g_inst_end = tok_special(tok, "<turn|>"); g_eos_id = g_inst_end;
+            if (g_bos_id < 0 || g_inst < 0 || g_inst_end < 0) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks the Gemma 4 chat tokens (<bos>, <|turn>, <turn|>)");
+                return -1;
+            }
+            SP.im_start = -1; SP.im_end = g_inst_end; SP.eot = tok_special(tok, "<eos>");
+            SP.think = tok_special(tok, "<|channel>"); SP.think_end = tok_special(tok, "<channel|>");
+            g_accum = 1; g_low_special = 1;
+        } else if (style == 3 && ((g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK) == CHAT_KIND_PHI3) {
+            g_kind = CHAT_KIND_PHI3;
+            g_phi_sys = tok_special(tok, "<|system|>");
+            g_phi_user = tok_special(tok, "<|user|>");
+            g_phi_asst = tok_special(tok, "<|assistant|>");
+            g_eos_id = tok_special(tok, "<|end|>");
+            if (g_phi_user < 0 || g_phi_asst < 0 || g_eos_id < 0) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks the chat tokens (<|user|>, <|assistant|>, <|end|>)");
+                return -1;
+            }
+            SP.im_start = -1; SP.im_end = g_eos_id;
+            if (SP.eot < 0) SP.eot = tok_special(tok, "<|endoftext|>");
+            SP.think = SP.think_end = -1;
+            g_accum = 1; g_low_special = 1;
+            g_si_effort = (model_cfg(m, C_G_FLAGS) & 8) != 0;
+        } else if (style == 3) {
+            g_kind = (g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK;
+            g_bos_id = g_chat_bos >= 0 ? g_chat_bos : tok_special(tok, "<s>"); g_eos_id = tok_special(tok, "</s>");
+            g_inst = tok_special(tok, "[INST]"); g_inst_end = tok_special(tok, "[/INST]");
+            if (g_eos_id < 0 || g_bos_id < 0 || (g_kind == CHAT_KIND_MISTRAL3 && (g_inst < 0 || g_inst_end < 0))) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks the chat tokens (<s>, </s>, [INST], [/INST])");
+                return -1;
+            }
+            SP.im_start = -1; SP.im_end = g_eos_id; SP.think = SP.think_end = -1; g_accum = 1;
+        } else if (style == 1) {
+            g_llama3 = 1;
+            SP.im_start = tok_special(tok, "<|start_header_id|>"); g_hdr_end = tok_special(tok, "<|end_header_id|>");
+            SP.im_end = tok_special(tok, "<|eot_id|>"); SP.eot = tok_special(tok, "<|end_of_text|>"); g_eom = tok_special(tok, "<|eom_id|>");
+            if (model_is_gguf(m)) {
+                if (SP.im_start < 0) SP.im_start = tok_gguf_llama3_special(tok, "<|start_header_id|>");
+                if (g_hdr_end < 0) g_hdr_end = tok_gguf_llama3_special(tok, "<|end_header_id|>");
+                if (SP.im_end < 0) SP.im_end = tok_gguf_llama3_special(tok, "<|eot_id|>");
+                if (SP.eot < 0) SP.eot = tok_gguf_llama3_special(tok, "<|end_of_text|>");
+                if (g_eom < 0) g_eom = tok_gguf_llama3_special(tok, "<|eom_id|>");
+            }
+            SP.think = SP.think_end = -1;
+            if (SP.im_start < 0 || g_hdr_end < 0 || SP.im_end < 0) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks the Llama-3 chat tokens");
+                return -1;
+            }
+        } else if (style == 0 && (SP.im_start < 0 || SP.im_end < 0)) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks chat tokens");
+            return -1;
+        }
+        g_lfm3 = session_features(m).liquid_thinking_template;
+        g_llama_think = style == 0 && (g_chat_flags & CHAT_THINK) && SP.think >= 0 && SP.think_end >= 0;
+        if (style == 2) { SP.im_start = SP.im_end = -1; }
+        if (model_is_gguf(m) && (tok->gg_qwen3 || session_features(m).liquid_chat || style != 2)) {
+            if (style == 0 || style == 2) {
+                if (SP.eot < 0) SP.eot = tok_special(tok, "<|endoftext|>");
+                if (SP.im_end < 0) SP.im_end = tok_special(tok, "<|im_end|>");
+                if (!g_lfm3 && !g_llama_think) SP.think = SP.think_end = -1;
+                g_eom = -1;
+            }
+        } else if (model_is_gguf(m)) {
+            SP.eot = tok_gguf_llama3_special(tok, "<|end_of_text|>");
+            SP.im_end = tok_gguf_llama3_special(tok, "<|eot_id|>");
+            g_eom = tok_gguf_llama3_special(tok, "<|eom_id|>");
+            SP.think = SP.think_end = -1;
+        }
+    } else if (SP.im_start < 0 || SP.im_end < 0 || SP.think < 0 || SP.think_end < 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks chat tokens");
+        return -1;
+    }
+    if (vis_ptr && *vis_ptr && (SP.img < 0 || SP.vstart < 0 || SP.vend < 0)) {
+        vision_free(*vis_ptr);
+        *vis_ptr = NULL;
+    }
+    SP.tc = tok_special(tok, "<tool_call>"); SP.tc_end = tok_special(tok, "</tool_call>");
+    SP.tr = tok_special(tok, "<tool_response>"); SP.tr_end = tok_special(tok, "</tool_response>");
+    g_tools_json = family == FAMILY_LLAMA && g_llama3 && (g_chat_flags & CHAT_TOOLS_JSON) && (g_chat_flags & CHAT_PREAMBLE);
+    g_tools_xml = family == FAMILY_LLAMA && (g_chat_flags & CHAT_TOOLS_XML) && SP.tr >= 0 && SP.tr_end >= 0;
+    SP.added0 = model_is_gguf(m) ? g_chat_bos : SP.im_start >= 0 ? SP.im_start : tok->n_vocab;
+    if (session_features(m).liquid_thinking_template) SP.added0 = tok_special(tok, "<|pad|>");
+    if (SP.eot >= 0 && SP.eot < SP.added0) SP.added0 = SP.eot;
+    if (SP.im_end >= 0 && SP.im_end < SP.added0) SP.added0 = SP.im_end;
+    if (g_ink) SP.added0 = tok->n_vocab - 60;
+    if (g_kind) SP.added0 = tok->n_vocab;
+    if (family == FAMILY_LLAMA && !g_llama3 && !g_kind && SP.added0 < 256) { SP.added0 = tok->n_vocab; g_low_special = 1; }
+    if (g_kind == CHAT_KIND_GEMMA4) SP.added0 = tok->n_vocab;
+    if (family == FAMILY_MINICPM5 || (family == FAMILY_LLAMA && !g_llama3)) added_init(tok, 0, 12);
+    added_init(tok, SP.added0, tok->n_vocab);
+    if (g_tools_xml) {
+        for (int id = 0; id < tok->n_vocab && id < 2048 && g_nadded < 1024; id++) {
+            int len; const uint8_t *b = tok_bytes(tok, id, &len);
+            if (tok->is_special[id] && len > 1 && b[0] == '<') {
+                g_added[g_nadded].s = (const char *)b; g_added[g_nadded].len = len; g_added[g_nadded].id = id; g_nadded++;
+            }
+        }
+    }
+
+    const char *e = s->effort[0] ? s->effort : "auto";
+    int llama_auto = 0;
+    if (g_si_effort) {
+        if (!strcmp(e, "auto")) {
+            e = "medium";
+            if (!s->quiet) fprintf(stderr, "thinking: medium (Superintelligence-1 default; set effort = none/low/medium/high to change)\n");
+        }
+    } else if (!strcmp(e, "auto") && family == FAMILY_LLAMA && !g_lfm3) {
+        llama_auto = g_llama_think; e = "off";
+        if (!s->quiet && g_llama_think) fprintf(stderr, "thinking: the model's own choice (effort = on writes <think>, effort = off skips it)\n");
+    }
+    if (!strcmp(e, "auto")) {
+        int def = model_cfg(m, C_THINK_DEFAULT);
+        if (!def)
+            def = model_cfg(m, C_FAMILY) == FAMILY_QWEN35 && !model_cfg(m, C_EXPERTS) && model_cfg(m, C_HIDDEN) <= 2048 ? 2 : 1;
+        e = model_cfg(m, C_FAMILY) == FAMILY_QWEN4 ? "high" : def == 2 ? "off" : "on";
+        if (!s->quiet && !g_ink) fprintf(stderr, "thinking: %s (the model's default; set effort = on/off to change)\n", e);
+    }
+    int thinking_on = strcmp(e, "off") != 0 && !g_ink;
+    if (family == FAMILY_LLAMA && !g_llama_think) thinking_on = 0;
+    g_think_unset = llama_auto;
+    if (g_kind == CHAT_KIND_GEMMA4) {
+        g_gemma_think = strcmp(e, "off") && strcmp(e, "auto") && strcmp(e, "none");
+        thinking_on = 0; g_think_unset = 1;
+    }
+    if (out_family) *out_family = family;
+    if (out_tools_ok)
+        *out_tools_ok = (family == FAMILY_QWEN35 && SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0) ||
+                        (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0) ||
+                        (family == FAMILY_LLAMA && (g_chat_flags & CHAT_TOOLS_QWEN) &&
+                         SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0) ||
+                        g_tools_xml || g_tools_json;
+    if (out_thinking_on) *out_thinking_on = thinking_on;
+    if (out_effort_default && eff_cap)
+        snprintf(out_effort_default, eff_cap, "%s", llama_auto ? "auto" : e);
+    return 0;
+}
+
+static void srv_stem(const char *path, char *out, size_t cap) {
+    if (!out || !cap) return;
+    const char *b = path ? path : "";
+    for (const char *q = b; *q; ++q)
+        if (*q == '/' || *q == '\\') b = q + 1;
+    snprintf(out, cap, "%.*s", (int)(cap - 1), b);
+    char *dot = strrchr(out, '.');
+    if (dot && dot != out) *dot = 0;
+}
+
+static int srv_path_equal(const char *a, const char *b) {
+    if (!a || !b || !*a || !*b) return 0;
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a, cb = (unsigned char)*b;
+        if (ca == '\\') ca = '/';
+        if (cb == '\\') cb = '/';
+#ifdef _WIN32
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+#endif
+        if (ca != cb) return 0;
+        ++a; ++b;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static int srv_pkg_is_servable(const char *path) {
+    PackageIdentity id = package_identify(path);
+    return id.status == PKG_RECOGNIZED &&
+           (id.kind == PKG_CLASSIC || id.kind == PKG_TEXT ||
+            id.kind == PKG_GGUF || id.kind == PKG_DENSE_PILOT);
+}
+
+static int srv_format_opt(const Settings *s, int k, char *dst, size_t n) {
+    if (k >= 0 && k < N_OPTS && OPTS[k].type == T_DBL) {
+        double v;
+        memcpy(&v, (const char *)s + OPTS[k].off, sizeof v);
+        int len = snprintf(dst, n, "%.6g", v);
+        return (len > 0 && (size_t)len < n) ? 0 : -1;
+    }
+    return format_opt(s, k, dst, n);
+}
+
+/* Updates selected keys in an INI file while preserving all user comments,
+   blank lines, line endings, and untouched settings. */
+static int srv_save_ini_keys(const char *path, const Settings *s, const int *keys, int nkeys) {
+    if (!path || !*path || !s || !keys || nkeys <= 0) return -1;
+    enum { INI_CAP = 16 * 1024 * 1024 };
+    IniBuf old = {0}, out = {0};
+    int rc = -1;
+    int updated[64] = {0};
+    if (nkeys > 64) nkeys = 64;
+
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f && errno != ENOENT) goto done;
+    if (f) {
+        char buf[8192]; size_t n; int ok = 1;
+        while ((n = fread(buf, 1, sizeof buf, f)) != 0)
+            if (memchr(buf, 0, n) || n > INI_CAP - old.n || ini_put(&old, buf, n)) { ok = 0; break; }
+        if (ferror(f)) ok = 0;
+        if (fclose(f)) ok = 0;
+        if (!ok) goto done;
+    }
+
+    const char *eol = old.p && strstr(old.p, "\r\n") ? "\r\n" : "\n";
+    const char *p = old.p ? old.p : "";
+    if (!strncmp(p, "\xEF\xBB\xBF", 3)) {
+        if (ini_put(&out, p, 3)) goto done;
+        p += 3;
+    }
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t raw = nl ? (size_t)(nl + 1 - p) : strlen(p), len = raw;
+        while (len && (p[len - 1] == '\n' || p[len - 1] == '\r')) --len;
+        char ln[8192];
+        if (len >= sizeof ln) {
+            if (ini_put(&out, p, raw)) goto done;
+            p += raw;
+            continue;
+        }
+        memcpy(ln, p, len);
+        ln[len] = 0;
+        int k = -1; char *v = NULL;
+        int kind = ini_parse(ln, &k, &v);
+        int match = -1;
+        if (kind > 0) {
+            for (int i = 0; i < nkeys; ++i)
+                if (keys[i] == k) { match = i; break; }
+        }
+        if (match >= 0) {
+            char want[4096], line[4400];
+            if (srv_format_opt(s, k, want, sizeof want) || ini_assignment(line, sizeof line, k, want)) goto done;
+            if (!updated[match]) {
+                if (ini_string(&out, line) || ini_string(&out, eol)) goto done;
+                updated[match] = 1;
+            }
+        } else {
+            if (ini_put(&out, p, raw)) goto done;
+        }
+        p += raw;
+    }
+    for (int i = 0; i < nkeys; ++i) {
+        if (updated[i] || keys[i] < 0) continue;
+        char want[4096], line[4400];
+        if (srv_format_opt(s, keys[i], want, sizeof want) || ini_assignment(line, sizeof line, keys[i], want)) goto done;
+        if (out.n && out.p[out.n - 1] != '\n' && !(out.n == 3 && !memcmp(out.p, "\xEF\xBB\xBF", 3)) &&
+            ini_string(&out, eol)) goto done;
+        if (ini_string(&out, line) || ini_string(&out, eol)) goto done;
+    }
+    rc = atomic_write_utf8(path, out.p, out.n);
+done:
+    free(old.p);
+    free(out.p);
+    return rc;
+}
+
+static void srv_resolve_root(const Srv *S, char *buf, size_t cap) {
+    if (S->base.models_dir[0]) {
+        snprintf(buf, cap, "%s", S->base.models_dir);
+        return;
+    }
+    if (library_default(buf, cap) == 0 && buf[0]) return;
+    snprintf(buf, cap, ".");
+}
+
+static char *srv_json_err(int *status, int code, const char *msg) {
+    *status = code;
+    server_json_enter();
+    cJSON *o = cJSON_CreateObject();
+    if (o) cJSON_AddStringToObject(o, "error", msg ? msg : "internal error");
+    char *s = o ? cJSON_PrintUnformatted(o) : NULL;
+    cJSON_Delete(o);
+    server_json_leave();
+    return s;
+}
+
+static double srv_disk_free_gb(const char *dir_path) {
+#ifdef _WIN32
+    if (!dir_path || !*dir_path) return -1.0;
+    wchar_t w[1100];
+    ULARGE_INTEGER avail;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dir_path, -1, w, (int)(sizeof w / sizeof w[0])) &&
+        GetDiskFreeSpaceExW(w, &avail, NULL, NULL))
+        return (double)avail.QuadPart / 1e9;
+    if (isalpha((unsigned char)dir_path[0]) && dir_path[1] == ':') {
+        wchar_t drv[4] = { (wchar_t)toupper((unsigned char)dir_path[0]), L':', L'\\', 0 };
+        if (GetDiskFreeSpaceExW(drv, &avail, NULL, NULL))
+            return (double)avail.QuadPart / 1e9;
+    }
+    return -1.0;
+#else
+    (void)dir_path;
+    return -1.0;
+#endif
+}
+
+static void srv_default_dest_dir(const Srv *S, char *out, size_t cap, double *out_free_gb) {
+    char root[1024];
+    srv_resolve_root(S, root, sizeof root);
+    snprintf(out, cap, "%s", root);
+    double fg = srv_disk_free_gb(root);
+#ifdef _WIN32
+    if (!(toupper((unsigned char)root[0]) == 'C' && root[1] == ':') &&
+        fg >= 0.0 && fg < 80.0) {
+        double cfree = srv_disk_free_gb("C:\\");
+        if (cfree > 100.0) {
+            snprintf(out, cap, "C:\\Models");
+            fg = cfree;
+        }
+    }
+#endif
+    if (out_free_gb) *out_free_gb = fg;
+}
+
+static int srv_list_add_root(cJSON *arr, const Srv *S, const char *root, int full_path,
+                             char (*seen)[1024], int *nseen, int max_seen) {
+    SetupModelEntry *items = NULL;
+    int count = 0;
+    (void)setup_list_models(root, &items, &count);
+    if (arr && items) {
+        for (int i = 0; i < count; ++i) {
+            if (!srv_pkg_is_servable(items[i].path)) continue;
+            int dup = 0;
+            for (int k = 0; k < *nseen; ++k)
+                if (srv_path_equal(seen[k], items[i].path)) { dup = 1; break; }
+            if (dup) continue;
+            if (*nseen < max_seen) snprintf(seen[(*nseen)++], 1024, "%s", items[i].path);
+            char stem[256];
+            srv_stem(items[i].path, stem, sizeof stem);
+            int active = srv_path_equal(items[i].path, S->base.model) ||
+                         (S->model_id[0] && !strcmp(stem, S->model_id));
+            double gb = floor(((double)items[i].size_bytes / 1e9) * 100.0 + 0.5) / 100.0;
+            cJSON *ent = cJSON_CreateObject();
+            if (!ent) continue;
+            cJSON_AddStringToObject(ent, "id", stem);
+            cJSON_AddStringToObject(ent, "name", stem);
+            cJSON_AddStringToObject(ent, "path",
+                                    full_path ? items[i].path : (items[i].display[0] ? items[i].display : items[i].path));
+            cJSON_AddNumberToObject(ent, "size_gb", gb);
+            cJSON_AddBoolToObject(ent, "active", active);
+            cJSON_AddItemToArray(arr, ent);
+        }
+    }
+    free(items);
+    return count;
+}
+
+static void srv_discover_speech(const Srv *S, char *asr_out, size_t asr_cap, char *tts_out, size_t tts_cap) {
+    if (asr_out && asr_cap) asr_out[0] = 0;
+    if (tts_out && tts_cap) tts_out[0] = 0;
+    const char *e_asr = env_get("ASR_MODEL");
+    if (asr_out && asr_cap && e_asr && e_asr[0] && file_exists(e_asr))
+        snprintf(asr_out, asr_cap, "%s", e_asr);
+    const char *e_tts = env_get("TTS_MODEL");
+    if (tts_out && tts_cap && e_tts && e_tts[0] && file_exists(e_tts))
+        snprintf(tts_out, tts_cap, "%s", e_tts);
+    if ((!asr_out || asr_out[0]) && (!tts_out || tts_out[0])) return;
+
+    char root[1024];
+    srv_resolve_root(S, root, sizeof root);
+    const char *roots[2] = { root, NULL };
+    int nroots = 1;
+#ifdef _WIN32
+    if (!srv_path_equal(root, "C:\\Models")) roots[nroots++] = "C:\\Models";
+#endif
+    for (int ri = 0; ri < nroots; ++ri) {
+        if ((!asr_out || asr_out[0]) && (!tts_out || tts_out[0])) break;
+        SetupModelEntry *items = NULL;
+        int count = 0;
+        if (setup_list_models(roots[ri], &items, &count) == 0 && items) {
+            for (int i = 0; i < count; ++i) {
+                PackageIdentity id = package_identify(items[i].path);
+                if (id.status != PKG_RECOGNIZED) continue;
+                if (asr_out && asr_cap && !asr_out[0] && id.kind == PKG_TRANSCRIPTION)
+                    snprintf(asr_out, asr_cap, "%s", items[i].path);
+                if (tts_out && tts_cap && !tts_out[0] && id.kind == PKG_SYNTHESIS)
+                    snprintf(tts_out, tts_cap, "%s", items[i].path);
+            }
+            free(items);
+        }
+    }
+}
+
+static void srv_add_capabilities(cJSON *res, const Srv *S) {
+    if (!res || !S) return;
+    char asr_p[1024] = "", tts_p[1024] = "";
+    srv_discover_speech(S, asr_p, sizeof asr_p, tts_p, sizeof tts_p);
+    cJSON *cap = cJSON_AddObjectToObject(res, "capabilities");
+    if (!cap) return;
+    cJSON_AddBoolToObject(cap, "vision", S->vis != NULL);
+    cJSON_AddBoolToObject(cap, "asr", asr_p[0] != 0);
+    cJSON_AddBoolToObject(cap, "tts", tts_p[0] != 0);
+}
+
+static char *srv_transcribe_audio(void *user, const unsigned char *data, size_t len, const char *content_type,
+                                  const char *language, int partial, int (*alive)(void *), void *client, int *status) {
+    Srv *S = (Srv *)user;
+    if (!S || !data || !len) return srv_json_err(status, 400, "Empty audio payload.");
+    char asr_p[1024] = "";
+    srv_discover_speech(S, asr_p, sizeof asr_p, NULL, 0);
+    if (!asr_p[0])
+        return srv_json_err(status, 503, "No local speech-to-text model (.vklm) found. Place a GigaAM or FastConformer .vklm in your models folder or set VKLLM_ASR_MODEL.");
+    const char *lang = (language && language[0]) ? language : "";
+    if (!S->asr_sess || !srv_path_equal(S->asr_path, asr_p) || strcmp(S->asr_lang, lang)) {
+        if (S->asr_sess) { speech_session_close(S->asr_sess); S->asr_sess = NULL; }
+        S->asr_path[0] = 0; S->asr_lang[0] = 0;
+        SpeechOptions so; memset(&so, 0, sizeof so);
+        so.model = asr_p;
+        so.language = lang[0] ? lang : NULL;
+        so.synthesis = 0;
+        so.gpu = 0; /* CPU-only so active LLM VRAM is never disturbed */
+        so.device = -1;
+        so.threads = S->base.threads > 0 ? S->base.threads : 0;
+        char serr[256] = "";
+        S->asr_sess = speech_session_open(&so, serr, (int)sizeof serr);
+        if (!S->asr_sess)
+            return srv_json_err(status, 500, serr[0] ? serr : "Failed to open local speech-to-text model.");
+        snprintf(S->asr_path, sizeof S->asr_path, "%s", asr_p);
+        snprintf(S->asr_lang, sizeof S->asr_lang, "%s", lang);
+    }
+    int is_wav = !(content_type && strstr(content_type, "audio/pcm"));
+    if (len >= 4 && !memcmp(data, "RIFF", 4)) is_wav = 1;
+    SrvPrefillStop sc = { alive, client };
+    char *json = NULL;
+    char serr[256] = "";
+    SpeechResult sr = speech_session_transcribe(S->asr_sess, data, len, partial, is_wav, &json, serr, (int)sizeof serr,
+                                                alive ? srv_prefill_stop : NULL, &sc);
+    if (sr == SPEECH_OK && json) {
+        size_t jn = strlen(json);
+        char *copy = (char *)malloc(jn + 1);
+        if (copy) memcpy(copy, json, jn + 1);
+        speech_transcript_free(json);
+        *status = copy ? 200 : 500;
+        return copy;
+    }
+    if (json) speech_transcript_free(json);
+    if (sr == SPEECH_CANCELLED) { *status = 499; return NULL; }
+    if (sr == SPEECH_INVALID_AUDIO)
+        return srv_json_err(status, 400, serr[0] ? serr : "Invalid audio payload (expected 16 kHz mono WAV or PCM).");
+    return srv_json_err(status, 500, serr[0] ? serr : "Speech transcription failed.");
+}
+
+static int srv_synthesize_speech(void *user, cJSON *body, int (*alive)(void *), void *client,
+                                 unsigned char **out_wav, size_t *out_len, char *err, size_t err_cap, int *status) {
+    Srv *S = (Srv *)user;
+    if (out_wav) *out_wav = NULL;
+    if (out_len) *out_len = 0;
+    if (!S || !body || !cJSON_IsObject(body)) {
+        *status = 400;
+        if (err && err_cap) snprintf(err, err_cap, "Expected JSON object with 'input' or 'text'.");
+        return -1;
+    }
+    const cJSON *ji = cJSON_GetObjectItemCaseSensitive(body, "input");
+    if (!cJSON_IsString(ji)) ji = cJSON_GetObjectItemCaseSensitive(body, "text");
+    const char *text = cJSON_IsString(ji) ? ji->valuestring : NULL;
+    if (!text || !text[0] || !speech_synthesis_input_valid(text)) {
+        *status = 400;
+        if (err && err_cap) snprintf(err, err_cap, "Provide a non-empty valid 'input' or 'text' string for speech synthesis.");
+        return -1;
+    }
+    char tts_p[1024] = "";
+    srv_discover_speech(S, NULL, 0, tts_p, sizeof tts_p);
+    if (!tts_p[0]) {
+        *status = 503;
+        if (err && err_cap) snprintf(err, err_cap, "No local text-to-speech model (.vklm) found. Place an OmniVoice .vklm in your models folder or set VKLLM_TTS_MODEL.");
+        return -1;
+    }
+    if (!S->tts_sess || !srv_path_equal(S->tts_path, tts_p)) {
+        if (S->tts_sess) { speech_session_close(S->tts_sess); S->tts_sess = NULL; }
+        S->tts_path[0] = 0;
+        SpeechOptions so; memset(&so, 0, sizeof so);
+        so.model = tts_p;
+        so.synthesis = 1;
+        so.gpu = 0; /* CPU-only so active LLM VRAM is never disturbed */
+        so.device = -1;
+        so.threads = S->base.threads > 0 ? S->base.threads : 0;
+        char serr[256] = "";
+        S->tts_sess = speech_session_open(&so, serr, (int)sizeof serr);
+        if (!S->tts_sess) {
+            *status = 500;
+            if (err && err_cap) snprintf(err, err_cap, "%s", serr[0] ? serr : "Failed to open local text-to-speech model.");
+            return -1;
+        }
+        snprintf(S->tts_path, sizeof S->tts_path, "%s", tts_p);
+    }
+    SrvPrefillStop sc = { alive, client };
+    char serr[256] = "";
+    SpeechResult sr = speech_session_synthesize(S->tts_sess, text, out_wav, out_len, serr, (int)sizeof serr,
+                                                alive ? srv_prefill_stop : NULL, &sc);
+    if (sr == SPEECH_OK && out_wav && *out_wav && out_len && *out_len) {
+        *status = 200;
+        return 0;
+    }
+    if (out_wav && *out_wav) { free(*out_wav); *out_wav = NULL; }
+    if (out_len) *out_len = 0;
+    if (sr == SPEECH_CANCELLED) { *status = 499; return -1; }
+    *status = (sr == SPEECH_INVALID_TEXT) ? 400 : 500;
+    if (err && err_cap) snprintf(err, err_cap, "%s", serr[0] ? serr : "Speech synthesis failed.");
+    return -1;
+}
+
+static char *srv_list_library(void *user, int *status) {
+    Srv *S = (Srv *)user;
+    char root[1024], def_dest[1024];
+    double dest_free = -1.0;
+    srv_resolve_root(S, root, sizeof root);
+    srv_default_dest_dir(S, def_dest, sizeof def_dest, &dest_free);
+
+    char (*seen)[1024] = (char (*)[1024])calloc(256, 1024);
+    int nseen = 0;
+
+    server_json_enter();
+    cJSON *res = cJSON_CreateObject();
+    if (!res) { server_json_leave(); free(seen); *status = 500; return NULL; }
+    cJSON_AddStringToObject(res, "active_model", S->model_id);
+    cJSON_AddStringToObject(res, "active_path", S->base.model);
+    cJSON_AddStringToObject(res, "models_dir", root);
+    cJSON_AddStringToObject(res, "default_dest_dir", def_dest);
+    if (dest_free >= 0.0)
+        cJSON_AddNumberToObject(res, "dest_free_gb", floor(dest_free * 10.0 + 0.5) / 10.0);
+    srv_add_capabilities(res, S);
+    cJSON *arr = cJSON_AddArrayToObject(res, "models");
+
+    if (arr && seen) {
+        srv_list_add_root(arr, S, root, 0, seen, &nseen, 256);
+#ifdef _WIN32
+        if (!srv_path_equal(root, "C:\\Models"))
+            srv_list_add_root(arr, S, "C:\\Models", 1, seen, &nseen, 256);
+#endif
+    }
+    char *out = cJSON_PrintUnformatted(res);
+    cJSON_Delete(res);
+    server_json_leave();
+    free(seen);
+    *status = out ? 200 : 500;
+    return out;
+}
+
+static TextRuntime *srv_open_text_model(const char *path, const Settings *s, int family, char *err, size_t err_cap) {
+    int cores = cpu_count();
+    if (cores < 1) cores = 1;
+    if (cores > 256) cores = 256;
+    int thr = s->threads > 0 ? (s->threads > 256 ? 256 : s->threads) : cores;
+    int ctx = s->context > 0 ? s->context : (family == TP_LIGHTNING ? 16384 : 8192);
+    if (family == TP_DIFFUSION_GEMMA && ctx > 8192) ctx = 8192;
+    if (family == TP_DIFFUSION_GEMMA && ctx <= 512) ctx = 2048;
+    TextRuntimeOptions opts = {
+        .threads = thr,
+        .context = ctx,
+        .quiet = s->quiet,
+        .expected_family = family
+    };
+    static AutoGpuCollection gpu_col;
+    if (family == TP_LIGHTNING && (s->gpu_layers != 0 || s->gpu_head == 1)) {
+        memset(&gpu_col, 0, sizeof gpu_col);
+        AutoGpuPins gate = {{1, 1}, {s->gpu_device, s->gpu_device >= 0}, {0, 1}, {0, 1}};
+        int rc = auto_gpu_collect(&gate, 0, now_sec() + 10, NULL, &gpu_col);
+        int idx = gpu_col.result.selected;
+        if (!rc && !gpu_col.decision.conflict && (gpu_col.decision.allowed & AUTO_GPU_DECODE) &&
+            gpu_col.evidence.transport == AUTO_GPU_REPLY && gpu_col.payload == AUTO_PAYLOAD_VALID &&
+            gpu_col.result.kind == GPU_RESULT_Q4_OK && idx >= 0 && idx < gpu_col.result.devices.count) {
+            opts.head_device = &gpu_col.result.devices.dev[idx];
+            if (s->gpu_layers != 0) {
+                opts.full_gpu = 1;
+                opts.gpu_cache_mib = s->gpu_expert_cache > 0 ? s->gpu_expert_cache : 0;
+            }
+        }
+    }
+    return text_runtime_open(path, &opts, err, err_cap);
+}
+
+static Model *srv_load_one_model(const char *path, const ModelOptions *mo) {
+    PackageIdentity id = package_identify(path);
+    if (id.status == PKG_RECOGNIZED && id.kind == PKG_GGUF) {
+        ModelMeta *meta = NULL;
+        char why[256] = "";
+        if (model_meta_open_local(path, &meta, why, sizeof why) != MODEL_META_OK || !model_meta_gguf_info(meta)) {
+            model_meta_free(meta);
+            return NULL;
+        }
+        return model_load_gguf(meta, mo);
+    }
+    return model_load(path, mo);
+}
+
+static int srv_activate_path(Srv *S, const char *target_path, char *err, size_t err_cap) {
+    PackageIdentity id = package_identify(target_path);
+    if (id.status == PKG_RECOGNIZED && id.kind == PKG_TEXT) {
+        char terr[256] = "";
+        TextRuntime *nrt = srv_open_text_model(target_path, &S->base, id.text_family, terr, sizeof terr);
+        if (!nrt) {
+            if (err && err_cap) snprintf(err, err_cap, "Failed to load '%s': %s", target_path, terr[0] ? terr : "unsupported text package");
+            return -1;
+        }
+        S->text_rt = nrt;
+        S->m = NULL;
+        S->vis = NULL;
+        S->family = 0;
+        S->ink = 0;
+        S->tools_ok = 0;
+        snprintf(S->effort_default, sizeof S->effort_default, "%s", "off");
+        srv_stem(target_path, S->model_id, sizeof S->model_id);
+        if (!S->base.quiet)
+            fprintf(stderr, "loaded %s (%s)\n", S->model_id,
+                    id.text_family == TP_LIGHTNING ? "Nemotron Lightning" : "DiffusionGemma");
+        return 0;
+    }
+
+    ModelOptions mo = loader_options(&S->base, 1, 0, 0, 0);
+    Model *nm = srv_load_one_model(target_path, &mo);
+    Vision *nvis = NULL;
+    int family = 0, tools_ok = 0, thinking_on = 0;
+    char gerr[256] = "";
+    if (!nm) {
+        if (err && err_cap) snprintf(err, err_cap, "Failed to load model '%s'.", target_path);
+        return -1;
+    }
+    if (!model_jev_available(nm)) {
+        nvis = S->base.vision ? vision_load(nm, S->base.image_max_pixels) : NULL;
+        if (init_chat_model_globals(nm, &S->base, &nvis, &family, &tools_ok, &thinking_on,
+                                    S->effort_default, sizeof S->effort_default, gerr, sizeof gerr) != 0) {
+            if (err && err_cap) snprintf(err, err_cap, "Model cannot be served: %s", gerr[0] ? gerr : "unsupported chat template");
+            vision_free(nvis);
+            model_free(nm);
+            return -1;
+        }
+        if (family == FAMILY_LLAMA && (g_chat_flags & CHAT_STYLE_MASK) == 2) {
+            if (err && err_cap) snprintf(err, err_cap, "Base model has no chat template and cannot be served.");
+            vision_free(nvis);
+            model_free(nm);
+            return -1;
+        }
+    } else {
+        family = model_cfg(nm, C_FAMILY);
+    }
+    float *nlogits = (float *)malloc(sizeof(float) * (size_t)model_vocab(nm));
+    if (!nlogits) {
+        if (err && err_cap) snprintf(err, err_cap, "Out of memory allocating logits buffer.");
+        vision_free(nvis);
+        model_free(nm);
+        return -1;
+    }
+    S->m = nm;
+    S->vis = nvis;
+    S->text_rt = NULL;
+    S->logits = nlogits;
+    S->family = family;
+    S->ink = g_ink;
+    S->tools_ok = tools_ok;
+    srv_stem(target_path, S->model_id, sizeof S->model_id);
+    if (!model_jev_available(nm) && S->base.draft_model[0] && draft_file_is_model(S->base.draft_model) &&
+        !srv_path_equal(S->base.draft_model, target_path)) {
+        char derr[256] = "";
+        if (dlm_open_unmanaged(S->base.draft_model, &S->base, &mo, nm, 0, derr, sizeof derr) != 0) {
+            if (!S->base.quiet && derr[0]) fprintf(stderr, "note: %s\n", derr);
+            S->base.draft_model[0] = 0;
+        }
+    }
+    if (!S->base.quiet) {
+        model_print_info(S->m);
+        if (S->vis) fprintf(stderr, "vision: enabled for %s\n", S->model_id);
+    }
+    return 0;
+}
+
+static void srv_resolve_model_locator(const Srv *S, const char *req, char *resolved, size_t cap) {
+    if (!resolved || !cap) return;
+    resolved[0] = 0;
+    if (!S || !req || !req[0]) return;
+    char root[1024];
+    srv_resolve_root(S, root, sizeof root);
+    if (file_exists(req)) {
+        snprintf(resolved, cap, "%s", req);
+        return;
+    }
+    const char *cand = req;
+    char lbuf[1024] = "";
+    if (library_file(root, &cand, lbuf, sizeof lbuf) == 0 && file_exists(cand)) {
+        snprintf(resolved, cap, "%s", cand);
+        return;
+    }
+    /* Also allow matching by model id (stem) or display path from library scan. */
+    const char *roots[2] = { root, NULL };
+    int nroots = 1;
+#ifdef _WIN32
+    if (!srv_path_equal(root, "C:\\Models")) roots[nroots++] = "C:\\Models";
+#endif
+    for (int ri = 0; ri < nroots && !resolved[0]; ++ri) {
+        const char *cand2 = req;
+        char lbuf2[1024] = "";
+        if (ri > 0 && library_file(roots[ri], &cand2, lbuf2, sizeof lbuf2) == 0 && file_exists(cand2)) {
+            snprintf(resolved, cap, "%s", cand2);
+            break;
+        }
+        SetupModelEntry *items = NULL;
+        int count = 0;
+        if (setup_list_models(roots[ri], &items, &count) == 0 && items) {
+            for (int i = 0; i < count; ++i) {
+                char stem[256];
+                srv_stem(items[i].path, stem, sizeof stem);
+                if (srv_path_equal(items[i].display, req) || !strcmp(stem, req)) {
+                    snprintf(resolved, cap, "%s", items[i].path);
+                    break;
+                }
+            }
+            free(items);
+        }
+    }
+}
+
+static int srv_reload_model(Srv *S, const char *new_path, char *err, size_t err_cap) {
+    char prev_path[1024];
+    snprintf(prev_path, sizeof prev_path, "%s", S->base.model);
+    int different = !srv_path_equal(new_path, prev_path);
+
+    /* Tear down current model state cleanly before loading the next model. */
+    srv_drop_root(S);
+    if (S->slots) for (int k = 0; k < S->max_slots; ++k) srv_drop_slot(&S->slots[k]);
+    free(S->live); S->live = NULL; S->nlive = 0; S->caplive = 0; S->nlive_img = 0;
+    srv_clear_img_cache(S);
+    for (int k = 0; k < SRV_SPANS; ++k) {
+        free(S->spans[k].key); S->spans[k].key = NULL;
+        free(S->spans[k].tok); S->spans[k].tok = NULL;
+        S->spans[k].n = 0; S->spans[k].prefix = 0; S->spans[k].route = 0; S->spans[k].bytes = 0;
+    }
+    S->span_next = 0;
+    S->cur_slot = -1;
+    free(S->logits); S->logits = NULL;
+    dlm_close_global();
+    if (S->vis) { vision_free(S->vis); S->vis = NULL; }
+    if (S->m) { model_free(S->m); S->m = NULL; }
+    if (S->text_rt) { text_runtime_close(S->text_rt); S->text_rt = NULL; }
+
+    if (different) {
+        S->base.draft_model[0] = 0;
+        S->base.solospec[0] = 0;
+    }
+    snprintf(S->base.model, sizeof S->base.model, "%s", new_path);
+
+    if (srv_activate_path(S, new_path, err, err_cap) == 0) {
+        S->ema_prefill_tps = 0.0;
+        S->ema_restore_mbps = 0.0;
+        return 0;
+    }
+
+    if (different && prev_path[0] && file_exists(prev_path)) {
+        snprintf(S->base.model, sizeof S->base.model, "%s", prev_path);
+        (void)srv_activate_path(S, prev_path, NULL, 0);
+    }
+    return -1;
+}
+
+static char *srv_switch_model(void *user, cJSON *body, int *status,
+                              char *out_model_id, size_t out_cap, int *out_jev) {
+    Srv *S = (Srv *)user;
+    if (!body || !cJSON_IsObject(body))
+        return srv_json_err(status, 400, "Expected JSON object with a 'model' field.");
+    cJSON *jm = cJSON_GetObjectItemCaseSensitive(body, "model");
+    if (!jm || !cJSON_IsString(jm) || !jm->valuestring || !jm->valuestring[0])
+        return srv_json_err(status, 400, "Please provide a non-empty 'model' name or path.");
+    cJSON *jsave = cJSON_GetObjectItemCaseSensitive(body, "save");
+    int want_save = jsave && cJSON_IsTrue(jsave);
+
+    char resolved[1024] = "";
+    srv_resolve_model_locator(S, jm->valuestring, resolved, sizeof resolved);
+
+    if (!resolved[0] || !file_exists(resolved))
+        return srv_json_err(status, 404, "Model file not found in the configured model library.");
+    if (!srv_pkg_is_servable(resolved))
+        return srv_json_err(status, 400, "Selected file is not a supported text or decision model.");
+
+    char err[256] = "";
+    if (srv_reload_model(S, resolved, err, sizeof err) != 0)
+        return srv_json_err(status, 500, err[0] ? err : "Failed to switch model.");
+
+    int is_jev = S->m ? model_jev_available(S->m) : 0;
+    if (out_model_id && out_cap) snprintf(out_model_id, out_cap, "%s", S->model_id);
+    if (out_jev) *out_jev = is_jev;
+
+    int saved = 0;
+    if (want_save && S->ini_path[0]) {
+        int mk = find_opt("model");
+        if (mk >= 0 && srv_save_ini_keys(S->ini_path, &S->base, &mk, 1) == 0) saved = 1;
+    }
+
+    server_json_enter();
+    cJSON *res = cJSON_CreateObject();
+    if (res) {
+        cJSON_AddBoolToObject(res, "ok", 1);
+        cJSON_AddStringToObject(res, "model", S->model_id);
+        cJSON_AddStringToObject(res, "path", S->base.model);
+        cJSON_AddBoolToObject(res, "jev", is_jev);
+        cJSON_AddBoolToObject(res, "saved", saved);
+        srv_add_capabilities(res, S);
+    }
+    char *out = res ? cJSON_PrintUnformatted(res) : NULL;
+    cJSON_Delete(res);
+    server_json_leave();
+    *status = out ? 200 : 500;
+    return out;
+}
+
+static void srv_add_changed(int *keys, int *nkeys, int cap, const char *name) {
+    int k = find_opt(name);
+    if (k < 0) return;
+    for (int i = 0; i < *nkeys; ++i) if (keys[i] == k) return;
+    if (*nkeys < cap) keys[(*nkeys)++] = k;
+}
+
+static char *srv_build_config_json(const Srv *S, int is_post, int saved, int reloaded) {
+    const char *style = S->base.temperature <= 0.15 ? "coding" :
+                        S->base.temperature >= 0.95 ? "creative" : "balanced";
+    const char *thinking = (!strcmp(S->base.effort, "off") || !strcmp(S->base.effort, "none")) ? "instant" :
+                           (S->base.thinking_budget == 0 &&
+                            (!strcmp(S->base.effort, "high") || !strcmp(S->base.effort, "xhigh") || !strcmp(S->base.effort, "on"))) ? "deep" : "smart";
+    const char *length = S->base.max_tokens <= 1536 ? "short" :
+                         S->base.max_tokens >= 6144 ? "long" : "normal";
+    const char *pc_mode = (S->base.gpu_expert_cache > 0 && S->base.gpu_expert_cache <= 2048) ? "multitask" : "max_speed";
+
+    server_json_enter();
+    cJSON *res = cJSON_CreateObject();
+    if (res) {
+        if (is_post) {
+            cJSON_AddBoolToObject(res, "ok", 1);
+            cJSON_AddBoolToObject(res, "saved", saved);
+            cJSON_AddBoolToObject(res, "reloaded", reloaded);
+        }
+        cJSON_AddStringToObject(res, "style", style);
+        cJSON_AddStringToObject(res, "thinking", thinking);
+        cJSON_AddStringToObject(res, "length", length);
+        cJSON_AddStringToObject(res, "pc_mode", pc_mode);
+        cJSON_AddStringToObject(res, "draft_model", (g_dlm && S->base.draft_model[0]) ? S->base.draft_model : "");
+        cJSON_AddBoolToObject(res, "draft_active", g_dlm != NULL);
+        cJSON_AddStringToObject(res, "system", S->base.system);
+        cJSON_AddStringToObject(res, "ini_path", S->ini_path);
+        cJSON *adv = cJSON_AddObjectToObject(res, "advanced");
+        if (adv) {
+            cJSON_AddNumberToObject(adv, "temperature", S->base.temperature);
+            cJSON_AddNumberToObject(adv, "top_p", S->base.top_p);
+            cJSON_AddNumberToObject(adv, "top_k", S->base.top_k);
+            cJSON_AddNumberToObject(adv, "presence_penalty", S->base.presence_penalty);
+            cJSON_AddNumberToObject(adv, "max_tokens", S->base.max_tokens);
+            cJSON_AddStringToObject(adv, "effort", S->base.effort);
+            cJSON_AddNumberToObject(adv, "thinking_budget", S->base.thinking_budget);
+            cJSON_AddNumberToObject(adv, "gpu_expert_cache", S->base.gpu_expert_cache);
+            cJSON_AddNumberToObject(adv, "gpu_kv_max", S->base.gpu_kv_max);
+            cJSON_AddNumberToObject(adv, "threads", S->base.threads);
+        }
+    }
+    char *out = res ? cJSON_PrintUnformatted(res) : NULL;
+    cJSON_Delete(res);
+    server_json_leave();
+    return out;
+}
+
+static char *srv_manage_config(void *user, cJSON *body, int is_post, int *status) {
+    Srv *S = (Srv *)user;
+    if (!is_post) {
+        char *out = srv_build_config_json(S, 0, 0, 0);
+        *status = out ? 200 : 500;
+        return out;
+    }
+    if (!body || !cJSON_IsObject(body))
+        return srv_json_err(status, 400, "Expected JSON object with configuration settings.");
+
+    int changed[32], nchanged = 0;
+    int hw_changed = 0;
+    int old_gpu_cache = S->base.gpu_expert_cache;
+    int old_gpu_kv_max = S->base.gpu_kv_max;
+    int old_threads = S->base.threads;
+
+    cJSON *jstyle = cJSON_GetObjectItemCaseSensitive(body, "style");
+    if (jstyle && cJSON_IsString(jstyle) && jstyle->valuestring) {
+        if (!strcmp(jstyle->valuestring, "coding")) {
+            S->base.temperature = 0.1; S->base.top_p = 0.9; S->base.top_k = 20;
+        } else if (!strcmp(jstyle->valuestring, "creative")) {
+            S->base.temperature = 1.0; S->base.top_p = 0.98; S->base.top_k = 64;
+        } else {
+            S->base.temperature = 0.6; S->base.top_p = 0.95; S->base.top_k = 40;
+        }
+        srv_add_changed(changed, &nchanged, 32, "temperature");
+        srv_add_changed(changed, &nchanged, 32, "top_p");
+        srv_add_changed(changed, &nchanged, 32, "top_k");
+    }
+
+    cJSON *jthink = cJSON_GetObjectItemCaseSensitive(body, "thinking");
+    if (jthink && cJSON_IsString(jthink) && jthink->valuestring) {
+        if (!strcmp(jthink->valuestring, "instant")) {
+            snprintf(S->base.effort, sizeof S->base.effort, "%s", "off");
+            snprintf(S->effort_default, sizeof S->effort_default, "%s", "off");
+            srv_add_changed(changed, &nchanged, 32, "effort");
+        } else if (!strcmp(jthink->valuestring, "deep")) {
+            snprintf(S->base.effort, sizeof S->base.effort, "%s", "high");
+            snprintf(S->effort_default, sizeof S->effort_default, "%s", "high");
+            S->base.thinking_budget = 0;
+            srv_add_changed(changed, &nchanged, 32, "effort");
+            srv_add_changed(changed, &nchanged, 32, "thinking_budget");
+        } else {
+            snprintf(S->base.effort, sizeof S->base.effort, "%s", "auto");
+            snprintf(S->effort_default, sizeof S->effort_default, "%s", "auto");
+            S->base.thinking_budget = -1;
+            srv_add_changed(changed, &nchanged, 32, "effort");
+            srv_add_changed(changed, &nchanged, 32, "thinking_budget");
+        }
+    }
+
+    cJSON *jlen = cJSON_GetObjectItemCaseSensitive(body, "length");
+    if (jlen && cJSON_IsString(jlen) && jlen->valuestring) {
+        if (!strcmp(jlen->valuestring, "short")) S->base.max_tokens = 1024;
+        else if (!strcmp(jlen->valuestring, "long")) S->base.max_tokens = 8192;
+        else S->base.max_tokens = 4096;
+        srv_add_changed(changed, &nchanged, 32, "max_tokens");
+    }
+
+    cJSON *jpc = cJSON_GetObjectItemCaseSensitive(body, "pc_mode");
+    if (jpc && cJSON_IsString(jpc) && jpc->valuestring) {
+        S->base.gpu_expert_cache = !strcmp(jpc->valuestring, "multitask") ? 1536 : -1;
+        srv_add_changed(changed, &nchanged, 32, "gpu_expert_cache");
+    }
+
+    cJSON *jsys = cJSON_GetObjectItemCaseSensitive(body, "system");
+    if (jsys && cJSON_IsString(jsys) && jsys->valuestring) {
+        snprintf(S->base.system, sizeof S->base.system, "%s", jsys->valuestring);
+        srv_add_changed(changed, &nchanged, 32, "system");
+    }
+
+    cJSON *jdraft = cJSON_GetObjectItemCaseSensitive(body, "draft_model");
+    if (jdraft && cJSON_IsString(jdraft) && jdraft->valuestring) {
+        const char *req_d = jdraft->valuestring;
+        if (!req_d[0] || !strcmp(req_d, "none")) {
+            dlm_close_global();
+            S->base.draft_model[0] = 0;
+            srv_add_changed(changed, &nchanged, 32, "draft_model");
+        } else {
+            if (!S->m || model_jev_available(S->m) || !model_truncatable(S->m))
+                return srv_json_err(status, 400, "Active model uses recurrent layers or built-in runtime and cannot pair with an external plain-attention draft model.");
+            char resolved_d[1024] = "";
+            srv_resolve_model_locator(S, req_d, resolved_d, sizeof resolved_d);
+            if (!resolved_d[0] || !file_exists(resolved_d))
+                return srv_json_err(status, 404, "Selected draft model file was not found.");
+            if (!draft_file_is_model(resolved_d))
+                return srv_json_err(status, 400, "Selected draft file must be a compatible classic .vklm text model.");
+            if (srv_path_equal(resolved_d, S->base.model))
+                return srv_json_err(status, 400, "Draft model must be different from the active target model.");
+            if (!g_dlm || !srv_path_equal(resolved_d, S->base.draft_model)) {
+                ModelOptions dbase = loader_options(&S->base, 1, 0, 0, 0);
+                char derr[256] = "";
+                if (dlm_open_unmanaged(resolved_d, &S->base, &dbase, S->m, 0, derr, sizeof derr) != 0)
+                    return srv_json_err(status, 400, derr[0] ? derr : "Failed to load compatible draft model.");
+                snprintf(S->base.draft_model, sizeof S->base.draft_model, "%s", resolved_d);
+                srv_add_changed(changed, &nchanged, 32, "draft_model");
+            }
+        }
+    }
+
+    cJSON *adv = cJSON_GetObjectItemCaseSensitive(body, "advanced");
+    if (adv && cJSON_IsObject(adv)) {
+        cJSON *v;
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "temperature")) && cJSON_IsNumber(v) && isfinite(v->valuedouble)) {
+            double d = v->valuedouble;
+            S->base.temperature = d < 0.0 ? 0.0 : d > 2.0 ? 2.0 : d;
+            srv_add_changed(changed, &nchanged, 32, "temperature");
+        }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "top_p")) && cJSON_IsNumber(v) && isfinite(v->valuedouble)) {
+            double d = v->valuedouble;
+            S->base.top_p = d < 0.05 ? 0.05 : d > 1.0 ? 1.0 : d;
+            srv_add_changed(changed, &nchanged, 32, "top_p");
+        }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "top_k")) && cJSON_IsNumber(v)) {
+            int n = (int)v->valuedouble;
+            S->base.top_k = n < 0 ? 0 : n > 1000 ? 1000 : n;
+            srv_add_changed(changed, &nchanged, 32, "top_k");
+        }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "presence_penalty")) && cJSON_IsNumber(v) && isfinite(v->valuedouble)) {
+            double d = v->valuedouble;
+            S->base.presence_penalty = d < -2.0 ? -2.0 : d > 2.0 ? 2.0 : d;
+            srv_add_changed(changed, &nchanged, 32, "presence_penalty");
+        }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "max_tokens")) && cJSON_IsNumber(v)) {
+            int n = (int)v->valuedouble;
+            S->base.max_tokens = n < 64 ? 64 : n > 65536 ? 65536 : n;
+            srv_add_changed(changed, &nchanged, 32, "max_tokens");
+        }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "effort")) && cJSON_IsString(v) && v->valuestring) {
+            const char *ev = v->valuestring;
+            if (!strcmp(ev, "auto") || !strcmp(ev, "off") || !strcmp(ev, "none") ||
+                !strcmp(ev, "on") || !strcmp(ev, "low") || !strcmp(ev, "medium") ||
+                !strcmp(ev, "high") || !strcmp(ev, "xhigh")) {
+                snprintf(S->base.effort, sizeof S->base.effort, "%s", ev);
+                snprintf(S->effort_default, sizeof S->effort_default, "%s", ev);
+                srv_add_changed(changed, &nchanged, 32, "effort");
+            }
+        }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "thinking_budget")) && cJSON_IsNumber(v)) {
+            int n = (int)v->valuedouble;
+            S->base.thinking_budget = n < -1 ? -1 : n > 65536 ? 65536 : n;
+            srv_add_changed(changed, &nchanged, 32, "thinking_budget");
+        }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "gpu_expert_cache")) && cJSON_IsNumber(v)) {
+            int n = (int)v->valuedouble;
+            S->base.gpu_expert_cache = n < -1 ? -1 : n > 65536 ? 65536 : n;
+            srv_add_changed(changed, &nchanged, 32, "gpu_expert_cache");
+        }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "gpu_kv_max")) && cJSON_IsNumber(v)) {
+            int n = (int)v->valuedouble;
+            S->base.gpu_kv_max = n < -1 ? -1 : n > 65536 ? 65536 : n;
+            srv_add_changed(changed, &nchanged, 32, "gpu_kv_max");
+        }
+        if ((v = cJSON_GetObjectItemCaseSensitive(adv, "threads")) && cJSON_IsNumber(v)) {
+            int n = (int)v->valuedouble;
+            S->base.threads = n < 0 ? 0 : n > 256 ? 256 : n;
+            srv_add_changed(changed, &nchanged, 32, "threads");
+        }
+    }
+
+    if (S->base.gpu_expert_cache != old_gpu_cache || S->base.gpu_kv_max != old_gpu_kv_max || S->base.threads != old_threads)
+        hw_changed = 1;
+
+    cJSON *japply = cJSON_GetObjectItemCaseSensitive(body, "apply_hardware");
+    int reloaded = 0;
+    if (hw_changed && japply && cJSON_IsTrue(japply) && S->base.model[0]) {
+        char err[256] = "";
+        if (srv_reload_model(S, S->base.model, err, sizeof err) != 0)
+            return srv_json_err(status, 500, err[0] ? err : "Failed to reload model with new hardware settings.");
+        reloaded = 1;
+    }
+
+    cJSON *jsave = cJSON_GetObjectItemCaseSensitive(body, "save");
+    int saved = 0;
+    if (jsave && cJSON_IsTrue(jsave) && nchanged > 0 && S->ini_path[0]) {
+        if (srv_save_ini_keys(S->ini_path, &S->base, changed, nchanged) == 0) saved = 1;
+    }
+
+    char *out = srv_build_config_json(S, 1, saved, reloaded);
+    *status = out ? 200 : 500;
+    return out;
+}
+
+static int srv_sessions_dir(char *out, size_t cap) {
+    if (!out || cap < 32) return -1;
+    const char *env = getenv("VKLLM_SESSIONS_DIR");
+    if (env && env[0]) {
+        snprintf(out, cap, "%s", env);
+    } else {
+#ifdef _WIN32
+        const char *la = getenv("LOCALAPPDATA");
+        if (la && la[0]) snprintf(out, cap, "%s\\vkllm\\sessions", la);
+        else {
+            const char *tmp = getenv("TEMP");
+            snprintf(out, cap, "%s\\vkllm-sessions", (tmp && tmp[0]) ? tmp : "C:\\Temp");
+        }
+#else
+        const char *xdg = getenv("XDG_CACHE_HOME");
+        if (xdg && xdg[0]) snprintf(out, cap, "%s/vkllm/sessions", xdg);
+        else {
+            const char *home = getenv("HOME");
+            if (home && home[0]) snprintf(out, cap, "%s/.cache/vkllm/sessions", home);
+            else snprintf(out, cap, "/tmp/vkllm-sessions");
+        }
+#endif
+    }
+    return make_dirs(out);
+}
+
+static int srv_session_id_valid(const char *id) {
+    if (!id || !id[0]) return 0;
+    size_t n = 0;
+    for (; id[n]; n++) {
+        unsigned char c = (unsigned char)id[n];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-')) return 0;
+    }
+    return n >= 1 && n <= 64;
+}
+
+static void srv_session_make_id(const char *title, char *out, size_t cap) {
+    time_t now = time(NULL);
+    struct tm *tmv = localtime(&now);
+    char ts[32] = "session";
+    if (tmv) strftime(ts, sizeof ts, "%Y%m%d-%H%M%S", tmv);
+    char slug[28] = "";
+    size_t si = 0;
+    if (title) {
+        for (size_t i = 0; title[i] && si + 1 < sizeof slug; i++) {
+            unsigned char c = (unsigned char)title[i];
+            if (isalnum(c)) slug[si++] = (char)tolower(c);
+            else if ((c == ' ' || c == '-' || c == '_') && si > 0 && slug[si - 1] != '-') slug[si++] = '-';
+        }
+        while (si > 0 && slug[si - 1] == '-') si--;
+        slug[si] = '\0';
+    }
+    if (slug[0]) snprintf(out, cap, "%s-%s", ts, slug);
+    else snprintf(out, cap, "%s", ts);
+}
+
+static uint64_t srv_session_model_key(const char *model_id) {
+    uint64_t h = 1469598103934665603ULL;
+    if (model_id) {
+        for (const unsigned char *p = (const unsigned char *)model_id; *p; p++)
+            h = (h ^ (uint64_t)(*p)) * 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+static void srv_session_paths(const char *dir, const char *id,
+                              char *state_path, size_t scap,
+                              char *json_path, size_t jcap) {
+#ifdef _WIN32
+    const char *sep = "\\";
+#else
+    const char *sep = "/";
+#endif
+    if (state_path && scap) snprintf(state_path, scap, "%s%s%s.state", dir, sep, id);
+    if (json_path && jcap) snprintf(json_path, jcap, "%s%s%s.json", dir, sep, id);
+}
+
+static cJSON *srv_session_index_read(const char *dir) {
+    char idx_path[1100];
+#ifdef _WIN32
+    snprintf(idx_path, sizeof idx_path, "%s\\index.json", dir);
+#else
+    snprintf(idx_path, sizeof idx_path, "%s/index.json", dir);
+#endif
+    char *txt = NULL; size_t len = 0;
+    if (read_file(idx_path, &txt, &len) != 0) return cJSON_CreateArray();
+    cJSON *root = server_json_parse(txt);
+    free(txt);
+    cJSON *arr = NULL;
+    if (root && cJSON_IsObject(root)) {
+        cJSON *s = cJSON_GetObjectItemCaseSensitive(root, "sessions");
+        if (s && cJSON_IsArray(s)) arr = cJSON_Duplicate(s, 1);
+    }
+    cJSON_Delete(root);
+    return arr ? arr : cJSON_CreateArray();
+}
+
+static int srv_session_index_write(const char *dir, cJSON *arr) {
+    char idx_path[1100];
+#ifdef _WIN32
+    snprintf(idx_path, sizeof idx_path, "%s\\index.json", dir);
+#else
+    snprintf(idx_path, sizeof idx_path, "%s/index.json", dir);
+#endif
+    server_json_enter();
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddItemToObject(root, "sessions", cJSON_Duplicate(arr, 1));
+    char *txt = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    server_json_leave();
+    if (!txt) return -1;
+    int rc = atomic_write_utf8(idx_path, txt, strlen(txt));
+    free(txt);
+    return rc;
+}
+
+static char *srv_manage_sessions(void *user, const char *action, cJSON *body, int *status) {
+    Srv *S = (Srv *)user;
+    if (!S || !action) return srv_json_err(status, 400, "Invalid session request.");
+    char dir[960] = "";
+    if (srv_sessions_dir(dir, sizeof dir) != 0)
+        return srv_json_err(status, 500, "Cannot create local sessions directory.");
+    uint64_t mkey = srv_session_model_key(S->model_id);
+
+    if (!strcmp(action, "list")) {
+        cJSON *arr = srv_session_index_read(dir);
+        cJSON *live_arr = cJSON_CreateArray();
+        cJSON *it = NULL;
+        cJSON_ArrayForEach(it, arr) {
+            cJSON *jid = cJSON_GetObjectItemCaseSensitive(it, "id");
+            if (!jid || !cJSON_IsString(jid) || !srv_session_id_valid(jid->valuestring)) continue;
+            char sp[1100], jp[1100];
+            srv_session_paths(dir, jid->valuestring, sp, sizeof sp, jp, sizeof jp);
+            if (file_exists(sp) && file_exists(jp))
+                cJSON_AddItemToArray(live_arr, cJSON_Duplicate(it, 1));
+        }
+        cJSON_Delete(arr);
+        server_json_enter();
+        cJSON *out = cJSON_CreateObject();
+        cJSON_AddItemToObject(out, "sessions", live_arr);
+        char *txt = cJSON_PrintUnformatted(out);
+        cJSON_Delete(out);
+        server_json_leave();
+        *status = txt ? 200 : 500;
+        return txt;
+    }
+
+    if (!body || !cJSON_IsObject(body))
+        return srv_json_err(status, 400, "Expected JSON object.");
+
+    if (!strcmp(action, "save")) {
+        if (S->text_rt || !S->m || !model_session_disk_ok(S->m))
+            return srv_json_err(status, 400, "Current model mode does not support persistent disk sessions.");
+        if (S->nlive <= 0 || model_pos(S->m) != S->nlive)
+            return srv_json_err(status, 400, "Send at least one message before saving a session.");
+        const char *title = "Untitled session";
+        cJSON *jtitle = cJSON_GetObjectItemCaseSensitive(body, "title");
+        if (jtitle && cJSON_IsString(jtitle) && jtitle->valuestring[0]) title = jtitle->valuestring;
+        char id[80] = "";
+        cJSON *jid = cJSON_GetObjectItemCaseSensitive(body, "id");
+        if (jid && cJSON_IsString(jid) && jid->valuestring[0]) {
+            if (!srv_session_id_valid(jid->valuestring))
+                return srv_json_err(status, 400, "Invalid session id (use 1-64 ASCII letters, digits, '-' or '_').");
+            snprintf(id, sizeof id, "%s", jid->valuestring);
+        } else {
+            srv_session_make_id(title, id, sizeof id);
+        }
+        cJSON *jmsgs = cJSON_GetObjectItemCaseSensitive(body, "messages");
+        if (jmsgs && !cJSON_IsArray(jmsgs))
+            return srv_json_err(status, 400, "'messages' must be a JSON array.");
+
+        char sp[1100], jp[1100];
+        srv_session_paths(dir, id, sp, sizeof sp, jp, sizeof jp);
+        if (model_session_save(S->m, sp, mkey) != 0)
+            return srv_json_err(status, 500, "Failed to save session state to disk.");
+
+        double updated = (double)time(NULL);
+        server_json_enter();
+        cJSON *meta = cJSON_CreateObject();
+        cJSON_AddStringToObject(meta, "id", id);
+        cJSON_AddStringToObject(meta, "title", title);
+        cJSON_AddStringToObject(meta, "model", S->model_id);
+        cJSON_AddNumberToObject(meta, "tokens", S->nlive);
+        cJSON_AddNumberToObject(meta, "updated", updated);
+        cJSON_AddItemToObject(meta, "messages", jmsgs ? cJSON_Duplicate(jmsgs, 1) : cJSON_CreateArray());
+        cJSON *jspans = cJSON_AddArrayToObject(meta, "spans");
+        if (jspans && S->live && S->nlive > 0) {
+            for (int i = 0; i < SRV_SPANS; i++) {
+                const Span *sp_it = &S->spans[i];
+                if (!sp_it->key || !sp_it->tok || sp_it->prefix <= 0 ||
+                    sp_it->n <= sp_it->prefix || sp_it->n > S->nlive)
+                    continue;
+                if (memcmp(sp_it->tok, S->live, (size_t)sp_it->n * sizeof(int)) != 0)
+                    continue;
+                cJSON *so = cJSON_CreateObject();
+                if (!so) continue;
+                cJSON_AddStringToObject(so, "key", sp_it->key);
+                cJSON_AddNumberToObject(so, "prefix", sp_it->prefix);
+                cJSON_AddNumberToObject(so, "n", sp_it->n);
+                cJSON_AddNumberToObject(so, "route", sp_it->route);
+                cJSON_AddItemToArray(jspans, so);
+            }
+        }
+        char *mtxt = cJSON_PrintUnformatted(meta);
+        cJSON_Delete(meta);
+        server_json_leave();
+        if (!mtxt || atomic_write_utf8(jp, mtxt, strlen(mtxt)) != 0) {
+            free(mtxt);
+            history_unlink(sp);
+            return srv_json_err(status, 500, "Failed to save session metadata.");
+        }
+        free(mtxt);
+
+        cJSON *old_arr = srv_session_index_read(dir);
+        cJSON *new_arr = cJSON_CreateArray();
+        cJSON *entry = cJSON_CreateObject();
+        cJSON_AddStringToObject(entry, "id", id);
+        cJSON_AddStringToObject(entry, "title", title);
+        cJSON_AddStringToObject(entry, "model", S->model_id);
+        cJSON_AddNumberToObject(entry, "tokens", S->nlive);
+        cJSON_AddNumberToObject(entry, "updated", updated);
+        cJSON_AddItemToArray(new_arr, entry);
+        cJSON *it = NULL;
+        cJSON_ArrayForEach(it, old_arr) {
+            cJSON *eid = cJSON_GetObjectItemCaseSensitive(it, "id");
+            if (eid && cJSON_IsString(eid) && strcmp(eid->valuestring, id))
+                cJSON_AddItemToArray(new_arr, cJSON_Duplicate(it, 1));
+        }
+        cJSON_Delete(old_arr);
+        (void)srv_session_index_write(dir, new_arr);
+        cJSON_Delete(new_arr);
+
+        server_json_enter();
+        cJSON *res = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res, "ok", 1);
+        cJSON_AddStringToObject(res, "id", id);
+        cJSON_AddStringToObject(res, "title", title);
+        cJSON_AddStringToObject(res, "model", S->model_id);
+        cJSON_AddNumberToObject(res, "tokens", S->nlive);
+        cJSON_AddNumberToObject(res, "updated", updated);
+        char *out = cJSON_PrintUnformatted(res);
+        cJSON_Delete(res);
+        server_json_leave();
+        *status = out ? 200 : 500;
+        return out;
+    }
+
+    if (!strcmp(action, "load")) {
+        cJSON *jid = cJSON_GetObjectItemCaseSensitive(body, "id");
+        if (!jid || !cJSON_IsString(jid) || !srv_session_id_valid(jid->valuestring))
+            return srv_json_err(status, 400, "Valid session 'id' is required.");
+        if (S->text_rt || !S->m || !model_session_disk_ok(S->m))
+            return srv_json_err(status, 400, "Current model mode does not support persistent disk sessions.");
+        char sp[1100], jp[1100];
+        srv_session_paths(dir, jid->valuestring, sp, sizeof sp, jp, sizeof jp);
+        if (!file_exists(sp) || !file_exists(jp))
+            return srv_json_err(status, 404, "Saved session not found.");
+        char *mtxt = NULL; size_t mlen = 0;
+        if (read_file(jp, &mtxt, &mlen) != 0)
+            return srv_json_err(status, 500, "Failed to read session metadata.");
+        cJSON *meta = server_json_parse(mtxt);
+        free(mtxt);
+        if (!meta || !cJSON_IsObject(meta)) {
+            cJSON_Delete(meta);
+            return srv_json_err(status, 500, "Session metadata is corrupt.");
+        }
+        cJSON *jmod = cJSON_GetObjectItemCaseSensitive(meta, "model");
+        const char *saved_model = (jmod && cJSON_IsString(jmod)) ? jmod->valuestring : "";
+        if (strcmp(saved_model, S->model_id) != 0) {
+            char msg[384];
+            snprintf(msg, sizeof msg,
+                     "This session belongs to model '%s'. Switch to '%s' in the top bar first.",
+                     saved_model, saved_model);
+            cJSON_Delete(meta);
+            return srv_json_err(status, 400, msg);
+        }
+        double t0 = now_sec();
+        if (model_session_load(S->m, sp, mkey) != 0) {
+            cJSON_Delete(meta);
+            srv_discard_live(S);
+            return srv_json_err(status, 500, "Failed to load session state from disk (incompatible or corrupt state).");
+        }
+        int pos = model_pos(S->m);
+        if (pos > 0) {
+            int *hist = (int *)malloc((size_t)pos * sizeof *hist);
+            if (!hist || model_history(S->m, hist, pos) < pos || srv_set_live(S, hist, pos) != 0) {
+                free(hist);
+                cJSON_Delete(meta);
+                srv_discard_live(S);
+                return srv_json_err(status, 500, "Failed to restore session token history.");
+            }
+            free(hist);
+        } else {
+            S->nlive = 0;
+        }
+        S->cur_slot = -1;
+        cJSON *jspans = cJSON_GetObjectItemCaseSensitive(meta, "spans");
+        if (jspans && cJSON_IsArray(jspans) && S->live && S->nlive > 0) {
+            cJSON *sit = NULL;
+            cJSON_ArrayForEach(sit, jspans) {
+                cJSON *jk = cJSON_GetObjectItemCaseSensitive(sit, "key");
+                cJSON *jpfx = cJSON_GetObjectItemCaseSensitive(sit, "prefix");
+                cJSON *jn = cJSON_GetObjectItemCaseSensitive(sit, "n");
+                cJSON *jrt = cJSON_GetObjectItemCaseSensitive(sit, "route");
+                if (!jk || !cJSON_IsString(jk) || !jk->valuestring[0] ||
+                    !jpfx || !cJSON_IsNumber(jpfx) || !jn || !cJSON_IsNumber(jn))
+                    continue;
+                int pfx = (int)jpfx->valuedouble;
+                int sn = (int)jn->valuedouble;
+                int rt = (jrt && cJSON_IsNumber(jrt)) ? (int)jrt->valuedouble : 0;
+                size_t klen = strlen(jk->valuestring) + 1;
+                if (pfx <= 0 || sn <= pfx || sn > S->nlive || klen > SRV_SPAN_BYTES ||
+                    (size_t)sn > (SRV_SPAN_BYTES - klen) / sizeof(int))
+                    continue;
+                char *kcopy = (char *)malloc(klen);
+                int *tcopy = (int *)malloc((size_t)sn * sizeof(int));
+                if (!kcopy || !tcopy) { free(kcopy); free(tcopy); continue; }
+                memcpy(kcopy, jk->valuestring, klen);
+                memcpy(tcopy, S->live, (size_t)sn * sizeof(int));
+                Span *dst = srv_find_span(S, kcopy, tcopy, pfx, rt);
+                if (!dst) { dst = &S->spans[S->span_next]; S->span_next = (S->span_next + 1) % SRV_SPANS; }
+                free(dst->key); free(dst->tok);
+                *dst = (Span){ kcopy, tcopy, sn, pfx, rt, klen + (size_t)sn * sizeof(int) };
+            }
+            pressure_parked(S);
+        }
+        double resume_ms = (now_sec() - t0) * 1000.0;
+
+        cJSON *jtitle = cJSON_GetObjectItemCaseSensitive(meta, "title");
+        cJSON *jmsgs = cJSON_GetObjectItemCaseSensitive(meta, "messages");
+        server_json_enter();
+        cJSON *res = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res, "ok", 1);
+        cJSON_AddStringToObject(res, "id", jid->valuestring);
+        cJSON_AddStringToObject(res, "title", (jtitle && cJSON_IsString(jtitle)) ? jtitle->valuestring : "Untitled session");
+        cJSON_AddStringToObject(res, "model", S->model_id);
+        cJSON_AddNumberToObject(res, "tokens", pos);
+        cJSON_AddNumberToObject(res, "resume_ms", resume_ms);
+        cJSON_AddItemToObject(res, "messages", (jmsgs && cJSON_IsArray(jmsgs)) ? cJSON_Duplicate(jmsgs, 1) : cJSON_CreateArray());
+        char *out = cJSON_PrintUnformatted(res);
+        cJSON_Delete(res);
+        server_json_leave();
+        cJSON_Delete(meta);
+        *status = out ? 200 : 500;
+        return out;
+    }
+
+    if (!strcmp(action, "delete")) {
+        cJSON *jid = cJSON_GetObjectItemCaseSensitive(body, "id");
+        if (!jid || !cJSON_IsString(jid) || !srv_session_id_valid(jid->valuestring))
+            return srv_json_err(status, 400, "Valid session 'id' is required.");
+        char sp[1100], jp[1100];
+        srv_session_paths(dir, jid->valuestring, sp, sizeof sp, jp, sizeof jp);
+        (void)history_unlink(sp);
+        (void)history_unlink(jp);
+
+        cJSON *old_arr = srv_session_index_read(dir);
+        cJSON *new_arr = cJSON_CreateArray();
+        cJSON *it = NULL;
+        cJSON_ArrayForEach(it, old_arr) {
+            cJSON *eid = cJSON_GetObjectItemCaseSensitive(it, "id");
+            if (eid && cJSON_IsString(eid) && strcmp(eid->valuestring, jid->valuestring))
+                cJSON_AddItemToArray(new_arr, cJSON_Duplicate(it, 1));
+        }
+        cJSON_Delete(old_arr);
+        (void)srv_session_index_write(dir, new_arr);
+        cJSON_Delete(new_arr);
+
+        server_json_enter();
+        cJSON *res = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res, "ok", 1);
+        cJSON_AddStringToObject(res, "id", jid->valuestring);
+        char *out = cJSON_PrintUnformatted(res);
+        cJSON_Delete(res);
+        server_json_leave();
+        *status = out ? 200 : 500;
+        return out;
+    }
+
+    return srv_json_err(status, 400, "Unknown session action.");
+}
+
+static int convert_dir_exists(const char *path) {
+    if (!path || !*path) return 0;
+#ifdef _WIN32
+    wchar_t w[1100];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, w, (int)(sizeof w / sizeof w[0]))) return 0;
+    DWORD attr = GetFileAttributesW(w);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+static uint64_t convert_file_size(const char *path) {
+    if (!path || !*path) return 0;
+#ifdef _WIN32
+    wchar_t w[1100];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, w, (int)(sizeof w / sizeof w[0]))) return 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW(w, GetFileExInfoStandard, &fad)) return 0;
+    return ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+#else
+    struct stat st;
+    return stat(path, &st) == 0 ? (uint64_t)st.st_size : 0;
+#endif
+}
+
+static int convert_parse_quant(const char *s, int *out_type, const char **out_label) {
+    if (!s || !*s) return -1;
+    char low[16];
+    size_t n = strlen(s);
+    if (n >= sizeof low) return -1;
+    for (size_t i = 0; i <= n; ++i) low[i] = (char)tolower((unsigned char)s[i]);
+    if (!strcmp(low, "q4"))  { *out_type = WT_Q4;  if (out_label) *out_label = "q4";  return 0; }
+    if (!strcmp(low, "kf4")) { *out_type = WT_KF4; if (out_label) *out_label = "kf4"; return 0; }
+    if (!strcmp(low, "q8"))  { *out_type = WT_Q8;  if (out_label) *out_label = "q8";  return 0; }
+    if (!strcmp(low, "f32")) { *out_type = WT_F32; if (out_label) *out_label = "f32"; return 0; }
+    return -1;
+}
+
+static void srv_remove_file_utf8(const char *path) {
+    if (!path || !*path) return;
+#ifdef _WIN32
+    wchar_t w[1100];
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, w, (int)(sizeof w / sizeof w[0])))
+        DeleteFileW(w);
+#else
+    remove(path);
+#endif
+}
+
+static int srv_rename_utf8(const char *src, const char *dst) {
+    if (!src || !*src || !dst || !*dst) return -1;
+#ifdef _WIN32
+    wchar_t ws[1100], wd[1100];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, -1, ws, (int)(sizeof ws / sizeof ws[0])) ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dst, -1, wd, (int)(sizeof wd / sizeof wd[0])))
+        return -1;
+    return MoveFileExW(ws, wd, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
+#else
+    return rename(src, dst) == 0 ? 0 : -1;
+#endif
+}
+
+static int srv_ends_with_ci(const char *s, const char *suf) {
+    if (!s || !suf) return 0;
+    size_t n = strlen(s), m = strlen(suf);
+    if (n < m) return 0;
+    for (size_t i = 0; i < m; ++i)
+        if (tolower((unsigned char)s[n - m + i]) != tolower((unsigned char)suf[i])) return 0;
+    return 1;
+}
+
+static int srv_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    size_t nl = strlen(needle);
+    for (; *hay; ++hay) {
+        size_t i = 0;
+        while (i < nl && hay[i] && tolower((unsigned char)hay[i]) == tolower((unsigned char)needle[i])) ++i;
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+
+static void convert_folder_stem(const char *dir, char *out, size_t cap) {
+    size_t n = dir ? strlen(dir) : 0;
+    while (n > 0 && (dir[n - 1] == '/' || dir[n - 1] == '\\')) --n;
+    size_t start = n;
+    while (start > 0 && dir[start - 1] != '/' && dir[start - 1] != '\\') --start;
+    size_t len = n - start;
+    if (len > 5 && srv_ends_with_ci(dir + start, ".gguf") && start + len == n) len -= 5;
+    if (len == 0 || (len == 1 && dir[start] == '.') || (len == 2 && dir[start] == '.' && dir[start + 1] == '.')) {
+        snprintf(out, cap, "model");
+        return;
+    }
+    if (len >= cap) len = cap - 1;
+    memcpy(out, dir + start, len);
+    out[len] = 0;
+}
+
+static int convert_make_out_path(const char *src_dir, const char *dest_dir, const char *quant_label,
+                                 const char *opt_name, char *out, size_t cap) {
+    char base[256];
+    if (opt_name && *opt_name) {
+        if (strchr(opt_name, '/') || strchr(opt_name, '\\') || strstr(opt_name, "..")) return -1;
+        snprintf(base, sizeof base, "%s", opt_name);
+        size_t bl = strlen(base);
+        if (bl < 5 || strcmp(base + bl - 5, ".vklm") != 0)
+            snprintf(base + bl, sizeof base - bl, ".vklm");
+    } else {
+        char stem[220];
+        convert_folder_stem(src_dir, stem, sizeof stem);
+        snprintf(base, sizeof base, "%s-%s.vklm", stem, quant_label && *quant_label ? quant_label : "q4");
+    }
+    if (dest_dir && *dest_dir && strcmp(dest_dir, ".") != 0) {
+        (void)make_dirs(dest_dir);
+        if (convert_dir_exists(dest_dir)) {
+            size_t dl = strlen(dest_dir);
+            while (dl > 1 && (dest_dir[dl - 1] == '/' || dest_dir[dl - 1] == '\\')) --dl;
+            int k = snprintf(out, cap, "%.*s/%s", (int)dl, dest_dir, base);
+            return (k > 0 && (size_t)k < cap) ? 0 : -1;
+        }
+    }
+    int k = snprintf(out, cap, "%s", base);
+    return (k > 0 && (size_t)k < cap) ? 0 : -1;
+}
+
+static int run_convert_cli(int argc, char **argv) {
+    Settings s;
+    defaults(&s);
+    unsigned char unpin[N_OPTS] = {0};
+    char cfg_path[1024] = "";
+    {
+        char dir[1024];
+        exe_dir(dir, sizeof dir);
+        char exe_new[1100], exe_old[1100];
+        snprintf(exe_new, sizeof exe_new, "%svkllm.ini", dir);
+        snprintf(exe_old, sizeof exe_old, "%sqwen4pc.ini", dir);
+        const char *cands[] = {"vkllm.ini", exe_new, "qwen4pc.ini", exe_old};
+        for (size_t i = 0; i < sizeof cands / sizeof *cands; ++i)
+            if (file_exists(cands[i])) { snprintf(cfg_path, sizeof cfg_path, "%s", cands[i]); break; }
+    }
+    if (*cfg_path) (void)load_config(&s, cfg_path, 0, unpin);
+    if (!s.models_dir[0]) (void)library_default(s.models_dir, sizeof s.models_dir);
+
+    const char *src_dir = NULL, *out_arg = NULL;
+    const char *quant_label = "q4";
+    int expert_type = WT_Q4, dense_type = WT_Q4;
+    int dense_set = 0, experts_set = 0;
+    int repack = 1, threads = s.threads, quiet = s.quiet;
+
+    for (int i = 2; i < argc; ++i) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+            fputs("usage: vkllm --convert <hf_folder_or_gguf> [out.vklm] [--quant q4|kf4|q8|f32]\n"
+                  "             [--dense q4|kf4|q8|f32] [--experts q4|kf4|q8|f32]\n"
+                  "             [--no-repack] [-t N] [-q]\n", stdout);
+            return 0;
+        } else if (!strcmp(a, "--quant")) {
+            if (i + 1 >= argc) { fputs("error: --quant requires q4, kf4, q8, or f32\n", stderr); return 1; }
+            int wt = WT_Q4;
+            const char *lbl = "q4";
+            if (convert_parse_quant(argv[++i], &wt, &lbl) != 0) {
+                fprintf(stderr, "error: unknown --quant '%s' (use q4, kf4, q8, or f32)\n", argv[i]);
+                return 1;
+            }
+            quant_label = lbl;
+            if (!dense_set) dense_type = wt;
+            if (!experts_set) expert_type = wt;
+        } else if (!strcmp(a, "--dense")) {
+            if (i + 1 >= argc) { fputs("error: --dense requires q4, kf4, q8, or f32\n", stderr); return 1; }
+            const char *lbl = NULL;
+            if (convert_parse_quant(argv[++i], &dense_type, &lbl) != 0) {
+                fprintf(stderr, "error: unknown --dense '%s' (use q4, kf4, q8, or f32)\n", argv[i]);
+                return 1;
+            }
+            dense_set = 1;
+            if (!experts_set) quant_label = lbl;
+        } else if (!strcmp(a, "--experts")) {
+            if (i + 1 >= argc) { fputs("error: --experts requires q4, kf4, q8, or f32\n", stderr); return 1; }
+            if (convert_parse_quant(argv[++i], &expert_type, NULL) != 0) {
+                fprintf(stderr, "error: unknown --experts '%s' (use q4, kf4, q8, or f32)\n", argv[i]);
+                return 1;
+            }
+            experts_set = 1;
+        } else if (!strcmp(a, "--no-repack")) {
+            repack = 0;
+        } else if (!strcmp(a, "--repack")) {
+            repack = 1;
+        } else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) {
+            if (i + 1 >= argc) { fputs("error: -t requires a thread count\n", stderr); return 1; }
+            threads = atoi(argv[++i]);
+        } else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) {
+            quiet = 1;
+        } else if (a[0] == '-') {
+            fprintf(stderr, "error: unknown --convert option '%s' (run vkllm --convert --help)\n", a);
+            return 1;
+        } else if (!src_dir) {
+            src_dir = a;
+        } else if (!out_arg) {
+            out_arg = a;
+        } else {
+            fprintf(stderr, "error: unexpected argument '%s' (run vkllm --convert --help)\n", a);
+            return 1;
+        }
+    }
+    if (!src_dir || !*src_dir) {
+        fputs("error: missing Hugging Face folder or .gguf file path.\n"
+              "usage: vkllm --convert <hf_folder_or_gguf> [out.vklm] [--quant q4|kf4|q8|f32] [--no-repack] [-t N] [-q]\n", stderr);
+        return 1;
+    }
+    int is_gguf_in = !convert_dir_exists(src_dir) && file_exists(src_dir) &&
+                     (model_path_has_gguf_magic(src_dir) || srv_ends_with_ci(src_dir, ".gguf"));
+    if (!convert_dir_exists(src_dir) && !is_gguf_in) {
+        fprintf(stderr, "error: input not found: '%s'\n"
+                        "Pass a local Hugging Face model folder (with config.json + .safetensors) or a .gguf file.\n", src_dir);
+        return 1;
+    }
+    char dest_dir[1024];
+    snprintf(dest_dir, sizeof dest_dir, "%s", s.models_dir);
+#ifdef _WIN32
+    if (!out_arg && dest_dir[0] && !(toupper((unsigned char)dest_dir[0]) == 'C' && dest_dir[1] == ':')) {
+        double fg = srv_disk_free_gb(dest_dir);
+        if (fg >= 0.0 && fg < 40.0 && srv_disk_free_gb("C:\\") > 100.0)
+            snprintf(dest_dir, sizeof dest_dir, "C:\\Models");
+    }
+#endif
+    char out_buf[1100];
+    if (out_arg && *out_arg) {
+        snprintf(out_buf, sizeof out_buf, "%s", out_arg);
+    } else if (convert_make_out_path(src_dir, dest_dir, quant_label, NULL, out_buf, sizeof out_buf) != 0) {
+        fputs("error: output path is too long; pass an explicit [out.vklm] path\n", stderr);
+        return 1;
+    }
+    ConvertOptions copt = {
+        .src_dir = src_dir,
+        .out_path = out_buf,
+        .expert_type = expert_type,
+        .dense_type = dense_type,
+        .repack = repack,
+        .threads = threads,
+        .quiet = quiet
+    };
+    char err[512] = "";
+    console_init();
+    int conv_rc = is_gguf_in ? vkllm_convert_gguf(&copt, err, sizeof err)
+                             : vkllm_convert_safetensors(&copt, err, sizeof err);
+    if (conv_rc != 0) {
+        fprintf(stderr, "error: %s\n", err[0] ? err : "conversion failed");
+        if (!is_gguf_in)
+            fprintf(stderr, "Fix: verify '%s' has config.json, tokenizer files, and supported .safetensors weights.\n", src_dir);
+        return 1;
+    }
+    uint64_t bytes = convert_file_size(out_buf);
+    double gb = (double)bytes / 1e9;
+    printf("Converted %s -> %s (%.2f GB)\n", src_dir, out_buf, gb);
+    printf("Run with: vkllm -m \"%s\"\n", out_buf);
+    return 0;
+}
+
+typedef struct {
+    char name[256];
+    char label[256];
+    uint64_t size;
+    int size_known;
+    int rank;
+    int recommended;
+} HfVariant;
+
+typedef struct {
+    char name[256];
+    uint64_t size;
+    int size_known;
+} HfStFile;
+
+typedef struct {
+    int has_any_st, has_cfg, has_tok, has_tok_cfg, has_chat_jinja, has_chat_json;
+    int has_index, has_single;
+    int n_shards, all_sizes_known;
+    uint64_t total_bytes;
+    HfStFile *files;
+    int n_files, cap_files;
+} HfStInfo;
+
+static void hf_st_info_free(HfStInfo *st) {
+    if (!st) return;
+    free(st->files);
+    memset(st, 0, sizeof *st);
+}
+
+static int hf_is_st_token(const char *s) {
+    return s && (!strcmp(s, "__safetensors__") ||
+                 !strcmp(s, "__safetensors__:q4") ||
+                 !strcmp(s, "__safetensors__:kf4") ||
+                 !strcmp(s, "__safetensors__:q8") ||
+                 !strcmp(s, "__safetensors__:f32"));
+}
+
+static int hf_str_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static char *srv_slurp_utf8(const char *path, size_t max_bytes, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    MappedFile mf;
+    memset(&mf, 0, sizeof mf);
+    if (map_file(path, &mf) != 0) return NULL;
+    if (mf.size == 0 || mf.size > max_bytes) {
+        unmap_file(&mf);
+        return NULL;
+    }
+    char *buf = (char *)malloc((size_t)mf.size + 1);
+    if (buf) {
+        memcpy(buf, mf.base, (size_t)mf.size);
+        buf[mf.size] = 0;
+        if (out_len) *out_len = (size_t)mf.size;
+    }
+    unmap_file(&mf);
+    return buf;
+}
+
+static int srv_make_stage_dir(const char *dest_dir, const char *clean_repo, char *out, size_t cap) {
+    if (!dest_dir || !*dest_dir || !clean_repo || !*clean_repo) return -1;
+    size_t dl = strlen(dest_dir);
+    while (dl > 1 && (dest_dir[dl - 1] == '/' || dest_dir[dl - 1] == '\\')) --dl;
+    char slug[84];
+    size_t sl = 0;
+    for (const char *p = clean_repo; *p && sl < 80; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (isalnum(c) || c == '.' || c == '-' || c == '_') slug[sl++] = (char)c;
+        else slug[sl++] = '_';
+    }
+    slug[sl] = 0;
+    if (sl == 0) snprintf(slug, sizeof slug, "repo");
+    int k = snprintf(out, cap, "%.*s/.vkllm_st_%s", (int)dl, dest_dir, slug);
+    return (k > 0 && (size_t)k < cap) ? 0 : -1;
+}
+
+static void srv_cleanup_stage_dir(const char *stage_dir) {
+    if (!stage_dir || !*stage_dir || strstr(stage_dir, "..")) return;
+    if (!strstr(stage_dir, "/.vkllm_st_") && !strstr(stage_dir, "\\.vkllm_st_")) return;
+#ifdef _WIN32
+    wchar_t wdir[1200];
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, stage_dir, -1, wdir, (int)(sizeof wdir / sizeof wdir[0]));
+    if (n <= 0 || n >= 1190) return;
+    wchar_t pat[1208];
+    swprintf(pat, sizeof pat / sizeof pat[0], L"%ls\\*", wdir);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            wchar_t wp[1500];
+            if (swprintf(wp, sizeof wp / sizeof wp[0], L"%ls\\%ls", wdir, fd.cFileName) > 0) {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
+                    SetFileAttributesW(wp, FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(wp);
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(wdir);
+#else
+    DIR *d = opendir(stage_dir);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            char fp[1500];
+            if (snprintf(fp, sizeof fp, "%s/%s", stage_dir, e->d_name) < (int)sizeof fp)
+                unlink(fp);
+        }
+        closedir(d);
+    }
+    rmdir(stage_dir);
+#endif
+}
+
+static int hf_name_safe(const char *s, int allow_slash) {
+    if (!s || !*s || *s == '.' || *s == '-' || *s == '/') return 0;
+    if (strstr(s, "..") || strstr(s, "//") || strchr(s, '\\')) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        if (*p < 32 || *p == 127 || strchr(":*?\"<>|[] \t\r\n", *p)) return 0;
+        if (!allow_slash && *p == '/') return 0;
+    }
+    return 1;
+}
+
+static int hf_parse_repo_spec(const char *raw, char *repo_out, size_t rcap,
+                              char *file_out, size_t fcap) {
+    if (!raw || !*raw || strlen(raw) > 512) return -1;
+    char buf[520];
+    while (*raw && isspace((unsigned char)*raw)) ++raw;
+    size_t len = strlen(raw);
+    while (len > 0 && isspace((unsigned char)raw[len - 1])) --len;
+    if (!len || len >= sizeof buf) return -1;
+    memcpy(buf, raw, len); buf[len] = 0;
+
+    char *p = buf;
+    static const char *const pres[] = {
+        "https://huggingface.co/", "http://huggingface.co/",
+        "https://hf.co/", "http://hf.co/", "hf.co/", "hf://", NULL
+    };
+    for (int i = 0; pres[i]; ++i) {
+        size_t pl = strlen(pres[i]);
+        if (!strncmp(p, pres[i], pl)) { p += pl; break; }
+    }
+    while (*p == '/') ++p;
+    size_t plen = strlen(p);
+    while (plen > 0 && p[plen - 1] == '/') p[--plen] = 0;
+
+    file_out[0] = 0;
+    char *qmark = strchr(p, '?');
+    if (qmark) *qmark = 0;
+    char *blob = strstr(p, "/blob/");
+    char *rslv = strstr(p, "/resolve/");
+    char *tree = strstr(p, "/tree/");
+    if (blob || rslv) {
+        char *cut = blob ? blob : rslv;
+        const char *after = cut + (blob ? 6 : 9);
+        const char *slash = strchr(after, '/');
+        if (slash && slash[1]) snprintf(file_out, fcap, "%s", slash + 1);
+        *cut = 0;
+    } else if (tree) {
+        *tree = 0;
+    } else {
+        char *colon = strchr(p, ':');
+        if (colon) {
+            *colon = 0;
+            if (!colon[1]) return -1;
+            snprintf(file_out, fcap, "%s", colon + 1);
+        }
+    }
+    char *sl = strchr(p, '/');
+    if (!sl || strchr(sl + 1, '/')) return -1;
+    *sl = 0;
+    int ok = hf_name_safe(p, 0) && hf_name_safe(sl + 1, 0);
+    *sl = '/';
+    if (!ok || strlen(p) >= rcap) return -1;
+    snprintf(repo_out, rcap, "%s", p);
+    if (file_out[0] && !hf_name_safe(file_out, 1)) return -1;
+    return 0;
+}
+
+static int hf_is_multi_shard_gguf(const char *name) {
+    const char *of = strstr(name, "-of-");
+    if (!of || of - name < 6) return 0;
+    const char *tot = of + 4;
+    if (!isdigit((unsigned char)*tot)) return 0;
+    long y = strtol(tot, NULL, 10);
+    return y > 1;
+}
+
+static int hf_gguf_supported_name(const char *name) {
+    if (!srv_ends_with_ci(name, ".gguf")) return 0;
+    if (srv_contains_ci(name, "imatrix") || srv_contains_ci(name, "mmproj") || srv_contains_ci(name, "vocab")) return 0;
+    if (hf_is_multi_shard_gguf(name)) return 0;
+    if (srv_contains_ci(name, "TQ1_") || srv_contains_ci(name, "TQ2_") ||
+        srv_contains_ci(name, "IQ1_") || srv_contains_ci(name, "IQ2_") || srv_contains_ci(name, "IQ3_")) return 0;
+    return 1;
+}
+
+static int hf_variant_rank(const char *name) {
+    if (srv_ends_with_ci(name, ".vklm") || srv_ends_with_ci(name, ".q4pc")) {
+        if (srv_contains_ci(name, "q4")) return 10;
+        if (srv_contains_ci(name, "kf4")) return 12;
+        if (srv_contains_ci(name, "q8")) return 15;
+        return 18;
+    }
+    int is_ud = srv_contains_ci(name, "UD-");
+    if (srv_contains_ci(name, "Q4_K_M")) return is_ud ? 23 : 20;
+    if (srv_contains_ci(name, "Q4_K_XL")) return 22;
+    if (srv_contains_ci(name, "Q4_K_S")) return 26;
+    if (srv_contains_ci(name, "IQ4_NL")) return 28;
+    if (srv_contains_ci(name, "IQ4_XS")) return 30;
+    if (srv_contains_ci(name, "Q4_0")) return 32;
+    if (srv_contains_ci(name, "Q5_K_M")) return is_ud ? 37 : 35;
+    if (srv_contains_ci(name, "Q5_K_XL")) return 36;
+    if (srv_contains_ci(name, "Q6_K")) return is_ud ? 42 : 40;
+    if (srv_contains_ci(name, "Q8_0") || srv_contains_ci(name, "Q8_K")) return 45;
+    if (srv_contains_ci(name, "Q3_K_M") || srv_contains_ci(name, "Q3_K_XL")) return 55;
+    if (srv_contains_ci(name, "Q2_K")) return 65;
+    return 80;
+}
+
+static int hf_variant_cmp(const void *a, const void *b) {
+    const HfVariant *x = (const HfVariant *)a, *y = (const HfVariant *)b;
+    if (x->rank != y->rank) return x->rank < y->rank ? -1 : 1;
+    return strcmp(x->name, y->name);
+}
+
+static int hf_run_proc(const char *const *argv, int forward, char **out, size_t *out_len,
+                       int timeout_ms, int *exit_code) {
+    char perr[200] = "";
+    if (out) *out = NULL;
+    if (out_len) *out_len = 0;
+    if (exit_code) *exit_code = -1;
+    Proc *p = proc_start(argv, NULL, NULL, forward, NULL, 0, perr, sizeof perr);
+    if (!p) return -1;
+    char *buf = NULL, tmp[4096];
+    size_t len = 0, cap = 0;
+    const size_t max_bytes = 4u * 1024u * 1024u;
+    int rc = 0;
+    double t0 = now_sec();
+    for (;;) {
+        int n = proc_read(p, tmp, sizeof tmp, 200);
+        if (n < 0) break;
+        if (n > 0 && forward) { fwrite(tmp, 1, (size_t)n, stderr); fflush(stderr); }
+        else if (n > 0 && out) {
+            if ((size_t)n > max_bytes - len) { rc = -2; break; }
+            if (len + (size_t)n + 1 > cap) {
+                size_t nc = cap ? cap * 2 : 16384;
+                if (nc < len + (size_t)n + 1) nc = len + (size_t)n + 1;
+                if (nc > max_bytes + 1) nc = max_bytes + 1;
+                char *nb = (char *)realloc(buf, nc);
+                if (!nb) { rc = -3; break; }
+                buf = nb; cap = nc;
+            }
+            memcpy(buf + len, tmp, (size_t)n);
+            len += (size_t)n;
+            buf[len] = 0;
+        }
+        if (timeout_ms > 0 && (now_sec() - t0) * 1000.0 > timeout_ms) { rc = -4; break; }
+    }
+    if (rc != 0) proc_kill(p);
+    int code = -1;
+    if (!proc_wait(p, 15000, &code) && rc == 0) rc = -5;
+    proc_free(p);
+    if (exit_code) *exit_code = code;
+    if (rc == 0 && out) { *out = buf; if (out_len) *out_len = len; }
+    else free(buf);
+    return rc;
+}
+
+static void hf_endpoint(char out[200]) {
+    const char *ep = getenv("HF_ENDPOINT");
+    if (!ep || !*ep) ep = "https://huggingface.co";
+    snprintf(out, 200, "%s", ep);
+    size_t n = strlen(out);
+    while (n > 0 && out[n - 1] == '/') out[--n] = 0;
+}
+
+static int hf_fetch_variants(const char *repo, HfVariant **out_vars, int *out_n,
+                             HfStInfo *out_st, int *out_gated, char *err, size_t err_cap) {
+    *out_vars = NULL; *out_n = 0; *out_gated = 0;
+    if (out_st) memset(out_st, 0, sizeof *out_st);
+    char ep[200], url[640];
+    hf_endpoint(ep);
+    snprintf(url, sizeof url, "%s/api/models/%s?blobs=true", ep, repo);
+    const char *argv[] = { "curl", "-sS", "-L", "--fail", "--max-time", "30", url, NULL };
+    char *json = NULL; size_t jlen = 0; int code = -1;
+    int prc = hf_run_proc(argv, 0, &json, &jlen, 40000, &code);
+    if (prc != 0 || code != 0 || !json || !jlen) {
+        free(json);
+        snprintf(err, err_cap, "Could not fetch '%s' from HuggingFace. Check the repository name, network connection, and that curl is installed.", repo);
+        return -1;
+    }
+    server_json_enter();
+    cJSON *root = cJSON_ParseWithLength(json, jlen);
+    free(json);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root); server_json_leave();
+        snprintf(err, err_cap, "Invalid JSON returned by HuggingFace API for '%s'.", repo);
+        return -1;
+    }
+    const cJSON *jg = cJSON_GetObjectItemCaseSensitive(root, "gated");
+    if (cJSON_IsTrue(jg) || (cJSON_IsString(jg) && jg->valuestring && jg->valuestring[0])) *out_gated = 1;
+    const cJSON *sibs = cJSON_GetObjectItemCaseSensitive(root, "siblings");
+    int cap = 64, nv = 0;
+    HfVariant *vars = (HfVariant *)calloc((size_t)cap, sizeof(HfVariant));
+    if (!vars) { cJSON_Delete(root); server_json_leave(); snprintf(err, err_cap, "Out of memory listing repository files."); return -1; }
+    for (const cJSON *s = cJSON_IsArray(sibs) ? sibs->child : NULL; s; s = s->next) {
+        const cJSON *rn = cJSON_GetObjectItemCaseSensitive(s, "rfilename");
+        if (!cJSON_IsString(rn) || !rn->valuestring || !rn->valuestring[0]) continue;
+        const char *nm = rn->valuestring;
+        const cJSON *sz = cJSON_GetObjectItemCaseSensitive(s, "size");
+        uint64_t fsz = 0;
+        int fsz_ok = 0;
+        if (cJSON_IsNumber(sz) && sz->valuedouble > 0 && sz->valuedouble < 9007199254740992.0) {
+            fsz = (uint64_t)sz->valuedouble;
+            fsz_ok = 1;
+        }
+        if (out_st) {
+            if (!strcmp(nm, "config.json")) out_st->has_cfg = 1;
+            else if (!strcmp(nm, "tokenizer.json")) out_st->has_tok = 1;
+            else if (!strcmp(nm, "tokenizer_config.json")) out_st->has_tok_cfg = 1;
+            else if (!strcmp(nm, "chat_template.jinja")) out_st->has_chat_jinja = 1;
+            else if (!strcmp(nm, "chat_template.json")) out_st->has_chat_json = 1;
+            else if (!strcmp(nm, "model.safetensors.index.json")) { out_st->has_index = 1; out_st->has_any_st = 1; }
+            else if (!strcmp(nm, "model.safetensors")) { out_st->has_single = 1; out_st->has_any_st = 1; }
+            if (srv_ends_with_ci(nm, ".safetensors")) {
+                out_st->has_any_st = 1;
+                if (!strchr(nm, '/') && hf_name_safe(nm, 0) && strlen(nm) < 255) {
+                    if (out_st->n_files == out_st->cap_files) {
+                        int nc = out_st->cap_files ? out_st->cap_files * 2 : 32;
+                        HfStFile *nf = (HfStFile *)realloc(out_st->files, (size_t)nc * sizeof(HfStFile));
+                        if (nf) { out_st->files = nf; out_st->cap_files = nc; }
+                    }
+                    if (out_st->n_files < out_st->cap_files) {
+                        HfStFile *sf = &out_st->files[out_st->n_files++];
+                        memset(sf, 0, sizeof *sf);
+                        snprintf(sf->name, sizeof sf->name, "%s", nm);
+                        sf->size = fsz;
+                        sf->size_known = fsz_ok;
+                    }
+                }
+            }
+        }
+        int is_vklm = srv_ends_with_ci(nm, ".vklm") || srv_ends_with_ci(nm, ".q4pc");
+        int is_gguf = hf_gguf_supported_name(nm);
+        if (!is_vklm && !is_gguf) continue;
+        if (!hf_name_safe(nm, 1) || strlen(nm) >= 255) continue;
+        if (nv == cap) {
+            cap *= 2;
+            HfVariant *nv2 = (HfVariant *)realloc(vars, (size_t)cap * sizeof(HfVariant));
+            if (!nv2) break;
+            vars = nv2;
+        }
+        HfVariant *v = &vars[nv++];
+        memset(v, 0, sizeof *v);
+        snprintf(v->name, sizeof v->name, "%s", nm);
+        v->size = fsz;
+        v->size_known = fsz_ok;
+        v->rank = hf_variant_rank(nm);
+    }
+    cJSON_Delete(root);
+    server_json_leave();
+
+    if (out_st && (out_st->has_index || out_st->has_single)) {
+        if (out_st->has_index) {
+            int nm_pref = 0, nm_all = 0, known_pref = 1, known_all = 1;
+            uint64_t bytes_pref = 0, bytes_all = 0;
+            for (int i = 0; i < out_st->n_files; ++i) {
+                const char *fn = out_st->files[i].name;
+                if (!strncmp(fn, "consolidated", 12) || srv_contains_ci(fn, "adapter_model")) continue;
+                nm_all++;
+                if (out_st->files[i].size_known) bytes_all += out_st->files[i].size;
+                else known_all = 0;
+                if (!strncmp(fn, "model-", 6)) {
+                    nm_pref++;
+                    if (out_st->files[i].size_known) bytes_pref += out_st->files[i].size;
+                    else known_pref = 0;
+                }
+            }
+            if (nm_pref > 0) {
+                out_st->n_shards = nm_pref;
+                out_st->total_bytes = bytes_pref;
+                out_st->all_sizes_known = known_pref && bytes_pref > 0;
+            } else {
+                out_st->n_shards = nm_all;
+                out_st->total_bytes = bytes_all;
+                out_st->all_sizes_known = known_all && bytes_all > 0;
+            }
+        } else if (out_st->has_single) {
+            out_st->n_shards = 1;
+            for (int i = 0; i < out_st->n_files; ++i) {
+                if (!strcmp(out_st->files[i].name, "model.safetensors")) {
+                    out_st->total_bytes = out_st->files[i].size;
+                    out_st->all_sizes_known = out_st->files[i].size_known && out_st->files[i].size > 0;
+                    break;
+                }
+            }
+        }
+        if (out_st->has_cfg && out_st->has_tok && out_st->n_shards > 0) {
+            static const struct { const char *tok; const char *title; double ratio; int rank; } st_tiers[3] = {
+                { "__safetensors__:q4",  "Fast Q4",      0.285, 90 },
+                { "__safetensors__:kf4", "Balanced KF4", 0.285, 91 },
+                { "__safetensors__:q8",  "Exact Q8",     0.530, 92 }
+            };
+            if (nv + 3 > cap) {
+                int nc = cap + 8;
+                HfVariant *nv2 = (HfVariant *)realloc(vars, (size_t)nc * sizeof(HfVariant));
+                if (nv2) { vars = nv2; cap = nc; }
+            }
+            double dl_gb = (double)out_st->total_bytes / 1e9;
+            for (int t = 0; t < 3 && nv < cap; ++t) {
+                HfVariant *v = &vars[nv++];
+                memset(v, 0, sizeof *v);
+                snprintf(v->name, sizeof v->name, "%s", st_tiers[t].tok);
+                if (out_st->total_bytes > 0) {
+                    double est_gb = dl_gb * st_tiers[t].ratio;
+                    if (est_gb < 0.1) est_gb = 0.1;
+                    snprintf(v->label, sizeof v->label,
+                             "Safetensors -> Native .vklm \xC2\xB7 %s (~%.1f GB final \xC2\xB7 %.2f GB download)",
+                             st_tiers[t].title, est_gb, dl_gb);
+                } else {
+                    snprintf(v->label, sizeof v->label,
+                             "Safetensors -> Native .vklm \xC2\xB7 %s", st_tiers[t].title);
+                }
+                v->size = out_st->total_bytes;
+                v->size_known = out_st->all_sizes_known;
+                v->rank = st_tiers[t].rank;
+            }
+        }
+    }
+
+    if (nv > 1) qsort(vars, (size_t)nv, sizeof(HfVariant), hf_variant_cmp);
+    if (nv > 0) vars[0].recommended = 1;
+    *out_vars = vars;
+    *out_n = nv;
+    return 0;
+}
+
+static int srv_emit_progress(const ImportSink *sink, const char *stage, const char *file,
+                             double pct, double done_gb, double total_gb,
+                             double mbps, double eta_s, const char *detail) {
+    if (!sink) return 0;
+    if (sink->cancelled && sink->cancelled(sink->u)) return -1;
+    if (!sink->event) return 0;
+    server_json_enter();
+    cJSON *ev = cJSON_CreateObject();
+    if (ev) {
+        cJSON_AddStringToObject(ev, "type", "progress");
+        if (stage && *stage) cJSON_AddStringToObject(ev, "stage", stage);
+        if (file && *file) cJSON_AddStringToObject(ev, "file", file);
+        if (pct >= 0.0) {
+            double cp = pct > 100.0 ? 100.0 : pct;
+            cJSON_AddNumberToObject(ev, "pct", floor(cp * 10.0 + 0.5) / 10.0);
+        }
+        if (done_gb >= 0.0)
+            cJSON_AddNumberToObject(ev, "done_gb", floor(done_gb * 100.0 + 0.5) / 100.0);
+        if (total_gb > 0.0)
+            cJSON_AddNumberToObject(ev, "total_gb", floor(total_gb * 100.0 + 0.5) / 100.0);
+        if (mbps >= 0.0)
+            cJSON_AddNumberToObject(ev, "mbps", floor(mbps * 100.0 + 0.5) / 100.0);
+        if (eta_s >= 0.0)
+            cJSON_AddNumberToObject(ev, "eta_s", floor(eta_s + 0.5));
+        if (detail && *detail) cJSON_AddStringToObject(ev, "detail", detail);
+    }
+    char *js = ev ? cJSON_PrintUnformatted(ev) : NULL;
+    cJSON_Delete(ev);
+    server_json_leave();
+    if (!js) return 0;
+    int rc = sink->event(sink->u, js);
+    free(js);
+    return rc;
+}
+
+typedef struct {
+    const ImportSink *sink;
+    const char *file;
+} SrvConvProgCtx;
+
+static int srv_conv_progress_cb(void *user, double pct, uint64_t written_bytes,
+                                const char *detail, double eta_s) {
+    SrvConvProgCtx *ctx = (SrvConvProgCtx *)user;
+    if (!ctx || !ctx->sink) return 0;
+    double done_gb = written_bytes > 0 ? ((double)written_bytes / 1e9) : -1.0;
+    return srv_emit_progress(ctx->sink, "convert", ctx->file, pct, done_gb, -1.0, -1.0, eta_s, detail);
+}
+
+static int hf_download_with_progress(const char *url, const char *part_path, const char *label,
+                                     uint64_t file_expected_bytes, int file_size_known,
+                                     uint64_t base_done_bytes, uint64_t grand_total_bytes, int grand_size_known,
+                                     double *io_ema_bps, const ImportSink *sink, int *out_cancelled) {
+    (void)file_expected_bytes;
+    (void)file_size_known;
+    if (out_cancelled) *out_cancelled = 0;
+    const char *dl_argv[] = { "curl", "-fL", "--retry", "2", "-o", part_path, url, NULL };
+    char perr[200] = "";
+    Proc *p = proc_start(dl_argv, NULL, NULL, 1, NULL, 0, perr, sizeof perr);
+    if (!p) return -1;
+
+    double total_gb = (grand_size_known && grand_total_bytes > 0) ? ((double)grand_total_bytes / 1e9) : -1.0;
+    double ema_bps = io_ema_bps ? *io_ema_bps : 0.0;
+    double init_pct = (grand_size_known && grand_total_bytes > 0)
+        ? (100.0 * (double)base_done_bytes / (double)grand_total_bytes) : -1.0;
+    if (init_pct > 100.0) init_pct = 100.0;
+    double init_eta = (grand_size_known && grand_total_bytes > base_done_bytes && ema_bps > 1024.0)
+        ? ((double)(grand_total_bytes - base_done_bytes) / ema_bps) : -1.0;
+    (void)srv_emit_progress(sink, "download", label, init_pct,
+                            (double)base_done_bytes / 1e9, total_gb,
+                            ema_bps / 1e6, init_eta, base_done_bytes ? NULL : "Connecting...");
+
+    char tmp[4096];
+    double t_last = now_sec();
+    uint64_t last_bytes = 0;
+    int cancelled = 0;
+
+    for (;;) {
+        if (sink && sink->cancelled && sink->cancelled(sink->u)) {
+            cancelled = 1;
+            break;
+        }
+        int n = proc_read(p, tmp, sizeof tmp, 200);
+        if (n < 0) break;
+        if (n > 0) { fwrite(tmp, 1, (size_t)n, stderr); fflush(stderr); }
+
+        double now = now_sec();
+        if (now - t_last >= 0.35) {
+            uint64_t cur = convert_file_size(part_path);
+            double dt = now - t_last;
+            if (cur >= last_bytes && dt > 0.05) {
+                double inst_bps = (double)(cur - last_bytes) / dt;
+                if (ema_bps <= 0.0) ema_bps = inst_bps;
+                else ema_bps = 0.25 * inst_bps + 0.75 * ema_bps;
+            } else if (cur < last_bytes) {
+                ema_bps = 0.0;
+            }
+            last_bytes = cur;
+            t_last = now;
+
+            uint64_t agg = base_done_bytes + cur;
+            double done_gb = (double)agg / 1e9;
+            double mbps = ema_bps / 1e6;
+            double pct = -1.0, eta_s = -1.0;
+            if (grand_size_known && grand_total_bytes > 0) {
+                pct = 100.0 * (double)agg / (double)grand_total_bytes;
+                if (pct > 100.0) pct = 100.0;
+                if (ema_bps > 1024.0 && agg < grand_total_bytes)
+                    eta_s = (double)(grand_total_bytes - agg) / ema_bps;
+                else if (agg >= grand_total_bytes)
+                    eta_s = 0.0;
+            }
+            if (srv_emit_progress(sink, "download", label, pct, done_gb, total_gb, mbps, eta_s, NULL) != 0) {
+                cancelled = 1;
+                break;
+            }
+        }
+    }
+
+    if (cancelled) proc_kill(p);
+    int code = -1;
+    int waited = proc_wait(p, 15000, &code);
+    proc_free(p);
+    if (io_ema_bps) *io_ema_bps = ema_bps;
+
+    if (cancelled) {
+        if (out_cancelled) *out_cancelled = 1;
+        return -2;
+    }
+    if (!waited || code != 0) return -1;
+    uint64_t fin = convert_file_size(part_path);
+    uint64_t agg_fin = base_done_bytes + fin;
+    double fin_pct = (grand_size_known && grand_total_bytes > 0)
+        ? (100.0 * (double)agg_fin / (double)grand_total_bytes) : 100.0;
+    if (fin_pct > 100.0) fin_pct = 100.0;
+    double fin_eta = (grand_size_known && grand_total_bytes > agg_fin && ema_bps > 1024.0)
+        ? ((double)(grand_total_bytes - agg_fin) / ema_bps) : 0.0;
+    (void)srv_emit_progress(sink, "download", label, fin_pct, (double)agg_fin / 1e9,
+                            total_gb > 0.0 ? total_gb : (double)agg_fin / 1e9,
+                            ema_bps / 1e6, fin_eta, NULL);
+    return 0;
+}
+
+static int hf_download_small_file(const char *ep, const char *clean_repo, const char *rfile,
+                                  const char *stage_dir, const ImportSink *sink, int *out_cancelled) {
+    if (out_cancelled) *out_cancelled = 0;
+    if (sink && sink->cancelled && sink->cancelled(sink->u)) {
+        if (out_cancelled) *out_cancelled = 1;
+        return -2;
+    }
+    char url[1024], dst[1400], part[1420];
+    if (snprintf(url, sizeof url, "%s/%s/resolve/main/%s", ep, clean_repo, rfile) >= (int)sizeof url ||
+        snprintf(dst, sizeof dst, "%s/%s", stage_dir, rfile) >= (int)sizeof dst ||
+        snprintf(part, sizeof part, "%s.part", dst) >= (int)sizeof part)
+        return -1;
+    const char *argv[] = { "curl", "-fL", "-sS", "--retry", "2", "--max-time", "120", "-o", part, url, NULL };
+    char perr[200] = "";
+    Proc *p = proc_start(argv, NULL, NULL, 1, NULL, 0, perr, sizeof perr);
+    if (!p) return -1;
+    char tmp[1024];
+    int cancelled = 0;
+    for (;;) {
+        if (sink && sink->cancelled && sink->cancelled(sink->u)) { cancelled = 1; break; }
+        int n = proc_read(p, tmp, sizeof tmp, 200);
+        if (n < 0) break;
+    }
+    if (cancelled) proc_kill(p);
+    int code = -1;
+    int waited = proc_wait(p, 15000, &code);
+    proc_free(p);
+    if (cancelled) {
+        srv_remove_file_utf8(part);
+        if (out_cancelled) *out_cancelled = 1;
+        return -2;
+    }
+    if (!waited || code != 0 || convert_file_size(part) == 0) {
+        srv_remove_file_utf8(part);
+        return -1;
+    }
+    if (srv_rename_utf8(part, dst) != 0) {
+        srv_remove_file_utf8(part);
+        return -1;
+    }
+    return 0;
+}
+
+static char *srv_pull_hf_safetensors(Srv *S, const char *clean_repo, const char *target_remote,
+                                     const char *dest_dir, const HfStInfo *st, int gated,
+                                     const ImportSink *sink, int *status) {
+    int wt = WT_Q4;
+    const char *qlabel = "q4";
+    const char *qspec = strchr(target_remote, ':');
+    if (qspec && qspec[1]) {
+        if (convert_parse_quant(qspec + 1, &wt, &qlabel) != 0)
+            return srv_json_err(status, 400, "Invalid quantization tier: use q4, kf4, q8, or f32.");
+    }
+    const char *repo_leaf = strrchr(clean_repo, '/');
+    repo_leaf = (repo_leaf && repo_leaf[1]) ? repo_leaf + 1 : clean_repo;
+
+    char vklm_path[1100];
+    if (convert_make_out_path(repo_leaf, dest_dir, qlabel, NULL, vklm_path, sizeof vklm_path) != 0)
+        return srv_json_err(status, 400, "Invalid or overly long output filename.");
+    const char *vklm_leaf = strrchr(vklm_path, '/');
+    const char *vklm_leaf2 = strrchr(vklm_path, '\\');
+    if (vklm_leaf2 && (!vklm_leaf || vklm_leaf2 > vklm_leaf)) vklm_leaf = vklm_leaf2;
+    vklm_leaf = vklm_leaf ? vklm_leaf + 1 : vklm_path;
+
+    if (make_dirs(dest_dir) != 0)
+        return srv_json_err(status, 500, "Cannot create destination folder. Check 'Save to folder' path and permissions.");
+
+    double ratio = (wt == WT_F32) ? 2.05 : (wt == WT_Q8) ? 0.58 : 0.34;
+    double free_gb = srv_disk_free_gb(dest_dir);
+    if (free_gb >= 0.0 && st->total_bytes > 0) {
+        double dl_gb = (double)st->total_bytes / 1e9;
+        double need_gb = dl_gb * (1.0 + ratio) + 1.0;
+        if (free_gb < need_gb) {
+            char derr[384];
+            snprintf(derr, sizeof derr,
+                     "Not enough free disk space in %.160s (%.1f GB free, need ~%.1f GB to download + convert). Change 'Save to folder' to C:\\Models.",
+                     dest_dir, free_gb, need_gb);
+            return srv_json_err(status, 400, derr);
+        }
+    }
+
+    char stage_dir[1120];
+    if (srv_make_stage_dir(dest_dir, clean_repo, stage_dir, sizeof stage_dir) != 0)
+        return srv_json_err(status, 500, "Staging folder path is too long.");
+    srv_cleanup_stage_dir(stage_dir);
+    if (make_dirs(stage_dir) != 0)
+        return srv_json_err(status, 500, "Cannot create temporary staging folder inside destination directory.");
+
+    char ep[200];
+    hf_endpoint(ep);
+    double est_total_gb = st->total_bytes > 0 ? ((double)st->total_bytes / 1e9) : -1.0;
+    if (srv_emit_progress(sink, "download", repo_leaf, 0.0, 0.0, est_total_gb, 0.0, -1.0,
+                          "Fetching config.json & tokenizer...") != 0) {
+        srv_cleanup_stage_dir(stage_dir);
+        return srv_json_err(status, 499, "Cancelled.");
+    }
+
+    int cancelled = 0;
+    if (hf_download_small_file(ep, clean_repo, "config.json", stage_dir, sink, &cancelled) != 0) {
+        srv_cleanup_stage_dir(stage_dir);
+        if (cancelled) return srv_json_err(status, 499, "Cancelled.");
+        return srv_json_err(status, 502, gated ?
+            "Could not download config.json (this repository may be gated on HuggingFace)." :
+            "Could not download config.json from HuggingFace.");
+    }
+    char cfg_path[1400];
+    snprintf(cfg_path, sizeof cfg_path, "%s/config.json", stage_dir);
+    size_t cfg_len = 0;
+    char *cfg_txt = srv_slurp_utf8(cfg_path, 32u * 1024u * 1024u, &cfg_len);
+    if (!cfg_txt) {
+        srv_cleanup_stage_dir(stage_dir);
+        return srv_json_err(status, 500, "Failed to read downloaded config.json.");
+    }
+    char perr[512] = "";
+    server_json_enter();
+    int prc = vkllm_preflight_safetensors_json(cfg_txt, cfg_len, perr, sizeof perr);
+    server_json_leave();
+    free(cfg_txt);
+    if (prc != 0) {
+        srv_cleanup_stage_dir(stage_dir);
+        return srv_json_err(status, 400, perr[0] ? perr : "Unsupported HuggingFace model architecture.");
+    }
+
+    if (hf_download_small_file(ep, clean_repo, "tokenizer.json", stage_dir, sink, &cancelled) != 0) {
+        srv_cleanup_stage_dir(stage_dir);
+        if (cancelled) return srv_json_err(status, 499, "Cancelled.");
+        return srv_json_err(status, 502, "Could not download tokenizer.json from HuggingFace.");
+    }
+    if (st->has_tok_cfg) {
+        int rc_opt = hf_download_small_file(ep, clean_repo, "tokenizer_config.json", stage_dir, sink, &cancelled);
+        if (rc_opt == -2 || cancelled) { srv_cleanup_stage_dir(stage_dir); return srv_json_err(status, 499, "Cancelled."); }
+    }
+    if (st->has_chat_jinja) {
+        int rc_opt = hf_download_small_file(ep, clean_repo, "chat_template.jinja", stage_dir, sink, &cancelled);
+        if (rc_opt == -2 || cancelled) { srv_cleanup_stage_dir(stage_dir); return srv_json_err(status, 499, "Cancelled."); }
+    }
+    if (st->has_chat_json) {
+        int rc_opt = hf_download_small_file(ep, clean_repo, "chat_template.json", stage_dir, sink, &cancelled);
+        if (rc_opt == -2 || cancelled) { srv_cleanup_stage_dir(stage_dir); return srv_json_err(status, 499, "Cancelled."); }
+    }
+
+    char **shards = NULL;
+    int n_shards = 0, cap_shards = 0;
+    if (st->has_index) {
+        if (hf_download_small_file(ep, clean_repo, "model.safetensors.index.json", stage_dir, sink, &cancelled) != 0) {
+            srv_cleanup_stage_dir(stage_dir);
+            if (cancelled) return srv_json_err(status, 499, "Cancelled.");
+            return srv_json_err(status, 502, "Could not download model.safetensors.index.json from HuggingFace.");
+        }
+        char idx_path[1400];
+        snprintf(idx_path, sizeof idx_path, "%s/model.safetensors.index.json", stage_dir);
+        size_t ilen = 0;
+        char *itxt = srv_slurp_utf8(idx_path, 64u * 1024u * 1024u, &ilen);
+        if (!itxt) {
+            srv_cleanup_stage_dir(stage_dir);
+            return srv_json_err(status, 500, "Failed to read model.safetensors.index.json.");
+        }
+        int parse_ok = 1;
+        server_json_enter();
+        cJSON *iroot = cJSON_ParseWithLength(itxt, ilen);
+        free(itxt);
+        const cJSON *wm = (iroot && cJSON_IsObject(iroot)) ? cJSON_GetObjectItemCaseSensitive(iroot, "weight_map") : NULL;
+        if (!cJSON_IsObject(wm)) {
+            parse_ok = 0;
+        } else {
+            for (const cJSON *it = wm->child; it; it = it->next) {
+                if (!cJSON_IsString(it) || !it->valuestring || !it->valuestring[0]) continue;
+                const char *fn = it->valuestring;
+                if (!hf_name_safe(fn, 0)) { parse_ok = 0; break; }
+                int dup = 0;
+                for (int k = 0; k < n_shards; ++k) if (!strcmp(shards[k], fn)) { dup = 1; break; }
+                if (dup) continue;
+                if (n_shards == cap_shards) {
+                    int nc = cap_shards ? cap_shards * 2 : 16;
+                    char **ns = (char **)realloc(shards, (size_t)nc * sizeof(char *));
+                    if (!ns) { parse_ok = 0; break; }
+                    shards = ns; cap_shards = nc;
+                }
+                size_t fl = strlen(fn);
+                char *cp = (char *)malloc(fl + 1);
+                if (!cp) { parse_ok = 0; break; }
+                memcpy(cp, fn, fl + 1);
+                shards[n_shards++] = cp;
+            }
+        }
+        cJSON_Delete(iroot);
+        server_json_leave();
+        if (!parse_ok || n_shards == 0) {
+            for (int i = 0; i < n_shards; ++i) free(shards[i]);
+            free(shards);
+            srv_cleanup_stage_dir(stage_dir);
+            return srv_json_err(status, 400, "Invalid or unsupported model.safetensors.index.json weight_map.");
+        }
+        if (n_shards > 1) qsort(shards, (size_t)n_shards, sizeof(char *), hf_str_cmp);
+    } else if (st->has_single) {
+        shards = (char **)calloc(1, sizeof(char *));
+        if (shards) {
+            shards[0] = (char *)malloc(sizeof("model.safetensors"));
+            if (shards[0]) memcpy(shards[0], "model.safetensors", sizeof("model.safetensors"));
+        }
+        if (!shards || !shards[0]) {
+            if (shards) free(shards[0]);
+            free(shards);
+            srv_cleanup_stage_dir(stage_dir);
+            return srv_json_err(status, 500, "Out of memory preparing safetensors download.");
+        }
+        n_shards = 1;
+    } else {
+        srv_cleanup_stage_dir(stage_dir);
+        return srv_json_err(status, 400, "Repository has no model.safetensors or model.safetensors.index.json.");
+    }
+
+    uint64_t *shard_sizes = (uint64_t *)calloc((size_t)n_shards, sizeof(uint64_t));
+    int *shard_known = (int *)calloc((size_t)n_shards, sizeof(int));
+    if (!shard_sizes || !shard_known) {
+        free(shard_sizes); free(shard_known);
+        for (int i = 0; i < n_shards; ++i) free(shards[i]);
+        free(shards);
+        srv_cleanup_stage_dir(stage_dir);
+        return srv_json_err(status, 500, "Out of memory preparing shard table.");
+    }
+    uint64_t grand_total = 0;
+    int all_known = 1;
+    for (int i = 0; i < n_shards; ++i) {
+        int found = 0;
+        for (int j = 0; j < st->n_files; ++j) {
+            if (!strcmp(st->files[j].name, shards[i])) {
+                shard_sizes[i] = st->files[j].size;
+                shard_known[i] = st->files[j].size_known && st->files[j].size > 0;
+                found = 1;
+                break;
+            }
+        }
+        if (found && shard_known[i]) grand_total += shard_sizes[i];
+        else all_known = 0;
+    }
+
+    if (free_gb >= 0.0 && grand_total > 0) {
+        double dl_gb = (double)grand_total / 1e9;
+        double need_gb = dl_gb * (1.0 + ratio) + 1.0;
+        if (free_gb < need_gb) {
+            char derr[384];
+            snprintf(derr, sizeof derr,
+                     "Not enough free disk space in %.160s (%.1f GB free, need ~%.1f GB to download + convert). Change 'Save to folder' to C:\\Models.",
+                     dest_dir, free_gb, need_gb);
+            free(shard_sizes); free(shard_known);
+            for (int i = 0; i < n_shards; ++i) free(shards[i]);
+            free(shards);
+            srv_cleanup_stage_dir(stage_dir);
+            return srv_json_err(status, 400, derr);
+        }
+    }
+
+    uint64_t done_so_far = 0;
+    double ema_bps = 0.0;
+    for (int i = 0; i < n_shards; ++i) {
+        char s_url[1024], s_dst[1400], s_part[1420], s_lbl[320];
+        snprintf(s_url, sizeof s_url, "%s/%s/resolve/main/%s", ep, clean_repo, shards[i]);
+        snprintf(s_dst, sizeof s_dst, "%s/%s", stage_dir, shards[i]);
+        snprintf(s_part, sizeof s_part, "%s.part", s_dst);
+        if (n_shards > 1)
+            snprintf(s_lbl, sizeof s_lbl, "%.180s (shard %d/%d)", repo_leaf, i + 1, n_shards);
+        else
+            snprintf(s_lbl, sizeof s_lbl, "%.180s", repo_leaf);
+
+        fprintf(stderr, "\nimport: downloading [%d/%d] %s -> %s\n", i + 1, n_shards, s_url, s_dst);
+        fflush(stderr);
+        int dl_can = 0;
+        int dl_rc = hf_download_with_progress(s_url, s_part, s_lbl,
+                                              shard_sizes[i], shard_known[i],
+                                              done_so_far, grand_total, all_known,
+                                              &ema_bps, sink, &dl_can);
+        if (dl_rc != 0) {
+            srv_remove_file_utf8(s_part);
+            free(shard_sizes); free(shard_known);
+            for (int k = 0; k < n_shards; ++k) free(shards[k]);
+            free(shards);
+            srv_cleanup_stage_dir(stage_dir);
+            if (dl_can) return srv_json_err(status, 499, "Cancelled.");
+            return srv_json_err(status, 502, gated ?
+                "Safetensors shard download failed (this repository may be gated on HuggingFace)." :
+                "Safetensors shard download failed. Check the network connection and server console output.");
+        }
+        uint64_t got_bytes = convert_file_size(s_part);
+        if (got_bytes == 0 || (shard_known[i] && shard_sizes[i] > 0 && got_bytes != shard_sizes[i])) {
+            srv_remove_file_utf8(s_part);
+            free(shard_sizes); free(shard_known);
+            for (int k = 0; k < n_shards; ++k) free(shards[k]);
+            free(shards);
+            srv_cleanup_stage_dir(stage_dir);
+            return srv_json_err(status, 502, "Downloaded safetensors shard was incomplete or size-mismatched.");
+        }
+        if (srv_rename_utf8(s_part, s_dst) != 0) {
+            srv_remove_file_utf8(s_part);
+            free(shard_sizes); free(shard_known);
+            for (int k = 0; k < n_shards; ++k) free(shards[k]);
+            free(shards);
+            srv_cleanup_stage_dir(stage_dir);
+            return srv_json_err(status, 500, "Failed to finalize downloaded safetensors shard.");
+        }
+        done_so_far += got_bytes;
+    }
+
+    free(shard_sizes);
+    free(shard_known);
+    for (int i = 0; i < n_shards; ++i) free(shards[i]);
+    free(shards);
+
+    if (sink && sink->cancelled && sink->cancelled(sink->u)) {
+        srv_cleanup_stage_dir(stage_dir);
+        return srv_json_err(status, 499, "Cancelled.");
+    }
+
+    fprintf(stderr, "import: auto-converting %s -> %s (native pre-transposed .vklm, %s)...\n",
+            stage_dir, vklm_path, qlabel);
+    fflush(stderr);
+    if (srv_emit_progress(sink, "convert", vklm_leaf, 0.0, 0.0, -1.0, -1.0, -1.0,
+                          "Preparing native .vklm conversion...") != 0) {
+        srv_cleanup_stage_dir(stage_dir);
+        return srv_json_err(status, 499, "Cancelled.");
+    }
+    if (sink && sink->enter_compute && sink->enter_compute(sink->u) != 0) {
+        int can = sink->cancelled && sink->cancelled(sink->u);
+        srv_cleanup_stage_dir(stage_dir);
+        return srv_json_err(status, can ? 499 : 503, can ? "Cancelled." : "Server is busy; retry in a moment.");
+    }
+    int conv_threads = S->base.threads > 0 ? S->base.threads : 0;
+    SrvConvProgCtx pctx = { sink, vklm_leaf };
+    ConvertOptions copt = {
+        .src_dir = stage_dir,
+        .out_path = vklm_path,
+        .expert_type = wt,
+        .dense_type = wt,
+        .repack = 1,
+        .threads = conv_threads,
+        .quiet = 0,
+        .progress_cb = sink ? srv_conv_progress_cb : NULL,
+        .progress_user = sink ? &pctx : NULL
+    };
+    char cerr[512] = "";
+    int conv_rc = vkllm_convert_safetensors(&copt, cerr, sizeof cerr);
+    if (sink && sink->leave_compute) sink->leave_compute(sink->u);
+    srv_cleanup_stage_dir(stage_dir); /* always remove raw staging shards immediately */
+    if (conv_rc != 0) {
+        if (sink && sink->cancelled && sink->cancelled(sink->u))
+            return srv_json_err(status, 499, "Cancelled.");
+        return srv_json_err(status, 500, cerr[0] ? cerr : "Failed to convert safetensors model to .vklm.");
+    }
+
+    (void)srv_emit_progress(sink, "validate", vklm_leaf, 100.0, -1.0, -1.0, -1.0, 0.0, "Validating converted .vklm...");
+    ModelMeta *vm = NULL; char verr[256] = "";
+    if (model_meta_open(vklm_path, &vm, verr, sizeof verr) != MODEL_META_OK) {
+        srv_remove_file_utf8(vklm_path);
+        return srv_json_err(status, 500, verr[0] ? verr : "Converted .vklm failed validation.");
+    }
+    model_meta_free(vm);
+
+    char stem[256];
+    srv_stem(vklm_path, stem, sizeof stem);
+    double final_gb = floor(((double)convert_file_size(vklm_path) / 1e9) * 100.0 + 0.5) / 100.0;
+    server_json_enter();
+    cJSON *res = cJSON_CreateObject();
+    if (res) {
+        cJSON_AddBoolToObject(res, "ok", 1);
+        cJSON_AddBoolToObject(res, "converted", 1);
+        cJSON_AddStringToObject(res, "path", vklm_path);
+        cJSON_AddStringToObject(res, "model", stem);
+        cJSON_AddNumberToObject(res, "size_gb", final_gb);
+    }
+    char *out = res ? cJSON_PrintUnformatted(res) : NULL;
+    cJSON_Delete(res);
+    server_json_leave();
+    *status = out ? 200 : 500;
+    return out;
+}
+
+static int gguf_pull_qtype(const char *path) {
+    const char *leaf = strrchr(path, '/'), *b = strrchr(path, '\\');
+    if (b && (!leaf || b > leaf)) leaf = b;
+    leaf = leaf ? leaf + 1 : path;
+    char lo[256];
+    size_t i = 0;
+    for (; leaf[i] && i + 1 < sizeof lo; i++) lo[i] = (char)tolower((unsigned char)leaf[i]);
+    lo[i] = '\0';
+    if (strstr(lo, "f32") || strstr(lo, "f16") || strstr(lo, "bf16") ||
+        strstr(lo, "q8")  || strstr(lo, "q6"))
+        return WT_Q8;
+    return WT_Q4;
+}
+
+static char *srv_import_model(void *user, const char *action, cJSON *body, const ImportSink *sink, int *status) {
+    Srv *S = (Srv *)user;
+    if (!body || !cJSON_IsObject(body))
+        return srv_json_err(status, 400, "Expected a JSON object body.");
+
+    char dest_dir[1024] = "";
+    cJSON *jdest = cJSON_GetObjectItemCaseSensitive(body, "dest_dir");
+    if (jdest && cJSON_IsString(jdest) && jdest->valuestring && jdest->valuestring[0]) {
+        if (strstr(jdest->valuestring, ".."))
+            return srv_json_err(status, 400, "Invalid destination folder path.");
+        snprintf(dest_dir, sizeof dest_dir, "%s", jdest->valuestring);
+    } else {
+        if (sink && sink->enter_compute && sink->enter_compute(sink->u) != 0) {
+            int can = sink->cancelled && sink->cancelled(sink->u);
+            return srv_json_err(status, can ? 499 : 503, can ? "Cancelled." : "Server is busy; retry in a moment.");
+        }
+        srv_default_dest_dir(S, dest_dir, sizeof dest_dir, NULL);
+        if (sink && sink->leave_compute) sink->leave_compute(sink->u);
+    }
+
+    if (!strcmp(action, "convert")) {
+        cJSON *jdir = cJSON_GetObjectItemCaseSensitive(body, "src_dir");
+        if (!jdir || !cJSON_IsString(jdir) || !jdir->valuestring || !jdir->valuestring[0])
+            return srv_json_err(status, 400, "Please provide a local HuggingFace folder or .gguf file path.");
+        const char *src_dir = jdir->valuestring;
+        int is_gg = !convert_dir_exists(src_dir) && file_exists(src_dir) &&
+                    (model_path_has_gguf_magic(src_dir) || srv_ends_with_ci(src_dir, ".gguf"));
+        if (!convert_dir_exists(src_dir) && !is_gg)
+            return srv_json_err(status, 400, "Path not found. Enter a local HuggingFace model folder or .gguf file.");
+
+        int wt = WT_Q4;
+        const char *qlabel = "q4";
+        cJSON *jq = cJSON_GetObjectItemCaseSensitive(body, "quant");
+        if (jq && cJSON_IsString(jq) && jq->valuestring && jq->valuestring[0]) {
+            if (convert_parse_quant(jq->valuestring, &wt, &qlabel) != 0)
+                return srv_json_err(status, 400, "Invalid 'quant': use q4, kf4, q8, or f32.");
+        }
+        const char *opt_name = NULL;
+        cJSON *jname = cJSON_GetObjectItemCaseSensitive(body, "out_name");
+        if (jname && cJSON_IsString(jname) && jname->valuestring && jname->valuestring[0])
+            opt_name = jname->valuestring;
+
+        char out_path[1100];
+        if (convert_make_out_path(src_dir, dest_dir, qlabel, opt_name, out_path, sizeof out_path) != 0)
+            return srv_json_err(status, 400, "Invalid or overly long output filename.");
+
+        const char *out_leaf = strrchr(out_path, '/');
+        const char *out_leaf2 = strrchr(out_path, '\\');
+        if (out_leaf2 && (!out_leaf || out_leaf2 > out_leaf)) out_leaf = out_leaf2;
+        out_leaf = out_leaf ? out_leaf + 1 : out_path;
+
+        if (srv_emit_progress(sink, "convert", out_leaf, 0.0, 0.0, -1.0, -1.0, -1.0, "Preparing conversion...") != 0)
+            return srv_json_err(status, 499, "Cancelled.");
+
+        if (sink && sink->enter_compute && sink->enter_compute(sink->u) != 0) {
+            int can = sink->cancelled && sink->cancelled(sink->u);
+            return srv_json_err(status, can ? 499 : 503, can ? "Cancelled." : "Server is busy; retry in a moment.");
+        }
+        int conv_threads = S->base.threads > 0 ? S->base.threads : 0;
+        SrvConvProgCtx pctx = { sink, out_leaf };
+        ConvertOptions copt = {
+            .src_dir = src_dir,
+            .out_path = out_path,
+            .expert_type = wt,
+            .dense_type = wt,
+            .repack = 1,
+            .threads = conv_threads,
+            .quiet = 0,
+            .progress_cb = sink ? srv_conv_progress_cb : NULL,
+            .progress_user = sink ? &pctx : NULL
+        };
+        char err[512] = "";
+        int rc = is_gg ? vkllm_convert_gguf(&copt, err, sizeof err)
+                       : vkllm_convert_safetensors(&copt, err, sizeof err);
+        if (sink && sink->leave_compute) sink->leave_compute(sink->u);
+        if (rc != 0) {
+            if (sink && sink->cancelled && sink->cancelled(sink->u))
+                return srv_json_err(status, 499, "Cancelled.");
+            return srv_json_err(status, 500, err[0] ? err : "Conversion failed.");
+        }
+
+        char stem[256];
+        srv_stem(out_path, stem, sizeof stem);
+        double gb = floor(((double)convert_file_size(out_path) / 1e9) * 100.0 + 0.5) / 100.0;
+        server_json_enter();
+        cJSON *res = cJSON_CreateObject();
+        if (res) {
+            cJSON_AddBoolToObject(res, "ok", 1);
+            cJSON_AddStringToObject(res, "path", out_path);
+            cJSON_AddStringToObject(res, "model", stem);
+            cJSON_AddNumberToObject(res, "size_gb", gb);
+        }
+        char *out = res ? cJSON_PrintUnformatted(res) : NULL;
+        cJSON_Delete(res);
+        server_json_leave();
+        *status = out ? 200 : 500;
+        return out;
+    }
+
+    if (!strcmp(action, "browse") || !strcmp(action, "pull")) {
+        cJSON *jrepo = cJSON_GetObjectItemCaseSensitive(body, "repo");
+        if (!jrepo || !cJSON_IsString(jrepo) || !jrepo->valuestring || !jrepo->valuestring[0])
+            return srv_json_err(status, 400, "Please enter a HuggingFace repository (e.g. unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF).");
+        char clean_repo[200] = "", explicit_file[256] = "";
+        if (hf_parse_repo_spec(jrepo->valuestring, clean_repo, sizeof clean_repo,
+                               explicit_file, sizeof explicit_file) != 0)
+            return srv_json_err(status, 400, "Invalid HuggingFace repository. Use owner/repo or paste a huggingface.co URL.");
+
+        cJSON *jfile = cJSON_GetObjectItemCaseSensitive(body, "file");
+        if (jfile && cJSON_IsString(jfile) && jfile->valuestring && jfile->valuestring[0]) {
+            if (!hf_is_st_token(jfile->valuestring) && !hf_name_safe(jfile->valuestring, 1))
+                return srv_json_err(status, 400, "Invalid model filename.");
+            snprintf(explicit_file, sizeof explicit_file, "%s", jfile->valuestring);
+        }
+
+        HfVariant *vars = NULL;
+        HfStInfo st_info;
+        memset(&st_info, 0, sizeof st_info);
+        int nv = 0, gated = 0;
+        char ferr[384] = "";
+        if (hf_fetch_variants(clean_repo, &vars, &nv, &st_info, &gated, ferr, sizeof ferr) != 0) {
+            hf_st_info_free(&st_info);
+            return srv_json_err(status, 502, ferr);
+        }
+
+        if (!explicit_file[0] && !strcmp(action, "pull") &&
+            nv > 0 && !strncmp(vars[0].name, "__safetensors__:", 16)) {
+            cJSON *jq = cJSON_GetObjectItemCaseSensitive(body, "quant");
+            if (jq && cJSON_IsString(jq) && jq->valuestring && jq->valuestring[0]) {
+                int tmp_wt = WT_Q4;
+                const char *ql = "q4";
+                if (convert_parse_quant(jq->valuestring, &tmp_wt, &ql) == 0)
+                    snprintf(explicit_file, sizeof explicit_file, "__safetensors__:%s", ql);
+            }
+        }
+
+        if (nv == 0 && !explicit_file[0]) {
+            const char *msg = "No compatible .vklm, .gguf, or .safetensors model files found in this HuggingFace repository.";
+            if (st_info.has_any_st && !st_info.has_cfg)
+                msg = "This HuggingFace repository is missing config.json (it may be a LoRA adapter or raw tensor dump).";
+            else if (st_info.has_any_st && !st_info.has_tok)
+                msg = "This safetensors repository has no tokenizer.json (SentencePiece-only or non-text checkpoint); pick a -GGUF or -VKLM repository.";
+            else if (st_info.has_any_st)
+                msg = "This safetensors repository has no model.safetensors or model.safetensors.index.json.";
+            int err_code = st_info.has_any_st ? 400 : 404;
+            free(vars);
+            hf_st_info_free(&st_info);
+            return srv_json_err(status, err_code, msg);
+        }
+
+        if (!strcmp(action, "browse") || (!explicit_file[0] && nv > 1)) {
+            double fg = srv_disk_free_gb(dest_dir);
+            server_json_enter();
+            cJSON *res = cJSON_CreateObject();
+            if (res) {
+                cJSON_AddBoolToObject(res, "ok", 1);
+                cJSON_AddBoolToObject(res, "needs_selection", 1);
+                cJSON_AddStringToObject(res, "repo", clean_repo);
+                cJSON_AddStringToObject(res, "dest_dir", dest_dir);
+                if (fg >= 0.0) cJSON_AddNumberToObject(res, "dest_free_gb", floor(fg * 10.0 + 0.5) / 10.0);
+                if (nv > 0) cJSON_AddStringToObject(res, "recommended", vars[0].name);
+                cJSON *arr = cJSON_AddArrayToObject(res, "files");
+                for (int i = 0; i < nv && arr; ++i) {
+                    cJSON *it = cJSON_CreateObject();
+                    if (!it) continue;
+                    cJSON_AddStringToObject(it, "name", vars[i].name);
+                    if (vars[i].label[0])
+                        cJSON_AddStringToObject(it, "label", vars[i].label);
+                    else if (vars[i].size_known)
+                        cJSON_AddNumberToObject(it, "size_gb", floor(((double)vars[i].size / 1e9) * 100.0 + 0.5) / 100.0);
+                    cJSON_AddBoolToObject(it, "recommended", vars[i].recommended);
+                    cJSON_AddItemToArray(arr, it);
+                }
+            }
+            char *out = res ? cJSON_PrintUnformatted(res) : NULL;
+            cJSON_Delete(res);
+            server_json_leave();
+            free(vars);
+            hf_st_info_free(&st_info);
+            *status = out ? 200 : 500;
+            return out;
+        }
+
+        if (sink && sink->cancelled && sink->cancelled(sink->u)) {
+            free(vars);
+            hf_st_info_free(&st_info);
+            return srv_json_err(status, 499, "Cancelled.");
+        }
+
+        const char *target_remote = explicit_file[0] ? explicit_file : vars[0].name;
+        if (hf_is_st_token(target_remote)) {
+            char tok_copy[260];
+            snprintf(tok_copy, sizeof tok_copy, "%s", target_remote);
+            free(vars);
+            char *st_out = srv_pull_hf_safetensors(S, clean_repo, tok_copy, dest_dir, &st_info, gated, sink, status);
+            hf_st_info_free(&st_info);
+            return st_out;
+        }
+        hf_st_info_free(&st_info);
+
+        uint64_t expected_bytes = 0;
+        int size_known = 0;
+        for (int i = 0; i < nv; ++i) {
+            if (!strcmp(vars[i].name, target_remote)) {
+                expected_bytes = vars[i].size;
+                size_known = vars[i].size_known;
+                break;
+            }
+        }
+        int target_is_gguf = srv_ends_with_ci(target_remote, ".gguf");
+        int target_is_vklm = srv_ends_with_ci(target_remote, ".vklm") || srv_ends_with_ci(target_remote, ".q4pc");
+        if (!target_is_gguf && !target_is_vklm) {
+            free(vars);
+            return srv_json_err(status, 400, "Selected file must be a .vklm, .q4pc, or .gguf model file.");
+        }
+
+        if (make_dirs(dest_dir) != 0) {
+            free(vars);
+            return srv_json_err(status, 500, "Cannot create destination folder. Check 'Save to folder' path and permissions.");
+        }
+        double free_gb = srv_disk_free_gb(dest_dir);
+        if (free_gb >= 0.0 && size_known) {
+            double file_gb = (double)expected_bytes / 1e9;
+            double need_gb = target_is_gguf ? (file_gb * 2.05 + 1.0) : (file_gb * 1.05 + 0.5);
+            if (free_gb < need_gb) {
+                char derr[384];
+                snprintf(derr, sizeof derr,
+                         "Not enough free disk space in %.160s (%.1f GB free, need ~%.1f GB). Change 'Save to folder' to C:\\Models.",
+                         dest_dir, free_gb, need_gb);
+                free(vars);
+                return srv_json_err(status, 400, derr);
+            }
+        }
+
+        const char *leaf = strrchr(target_remote, '/');
+        leaf = leaf ? leaf + 1 : target_remote;
+        if (!hf_name_safe(leaf, 0)) {
+            free(vars);
+            return srv_json_err(status, 400, "Unsafe remote filename.");
+        }
+
+        char dest_path[1100], part_path[1120], ep[200], url[800], leaf_copy[260];
+        snprintf(leaf_copy, sizeof leaf_copy, "%s", leaf);
+        size_t dl = strlen(dest_dir);
+        while (dl > 1 && (dest_dir[dl - 1] == '/' || dest_dir[dl - 1] == '\\')) --dl;
+        snprintf(dest_path, sizeof dest_path, "%.*s/%s", (int)dl, dest_dir, leaf_copy);
+        snprintf(part_path, sizeof part_path, "%s.part", dest_path);
+        hf_endpoint(ep);
+        snprintf(url, sizeof url, "%s/%s/resolve/main/%s", ep, clean_repo, target_remote);
+
+        fprintf(stderr, "\nimport: downloading %s -> %s\n", url, dest_path);
+        fflush(stderr);
+        int dl_cancelled = 0;
+        double dl_ema = 0.0;
+        int dl_rc = hf_download_with_progress(url, part_path, leaf_copy, expected_bytes, size_known,
+                                              0, expected_bytes, size_known, &dl_ema, sink, &dl_cancelled);
+        if (dl_rc != 0) {
+            srv_remove_file_utf8(part_path);
+            free(vars);
+            if (dl_cancelled) return srv_json_err(status, 499, "Cancelled.");
+            return srv_json_err(status, 502, gated ?
+                "Download failed (this repository may be gated on HuggingFace)." :
+                "Download failed. Check the network connection and server console output.");
+        }
+        uint64_t got_bytes = convert_file_size(part_path);
+        if (got_bytes == 0 || (size_known && expected_bytes > 0 && got_bytes != expected_bytes)) {
+            srv_remove_file_utf8(part_path);
+            free(vars);
+            return srv_json_err(status, 502, "Downloaded file was incomplete or size-mismatched.");
+        }
+        if (srv_rename_utf8(part_path, dest_path) != 0) {
+            srv_remove_file_utf8(part_path);
+            free(vars);
+            return srv_json_err(status, 500, "Failed to finalize downloaded model file.");
+        }
+        free(vars);
+
+        char final_path[1100];
+        snprintf(final_path, sizeof final_path, "%s", dest_path);
+        int converted = 0;
+
+        if (target_is_vklm) {
+            (void)srv_emit_progress(sink, "validate", leaf_copy, 100.0, -1.0, -1.0, -1.0, 0.0, "Validating .vklm...");
+            ModelMeta *mm = NULL; char merr[256] = "";
+            if (model_meta_open(dest_path, &mm, merr, sizeof merr) != MODEL_META_OK) {
+                srv_remove_file_utf8(dest_path);
+                return srv_json_err(status, 400, merr[0] ? merr : "Downloaded .vklm file failed validation.");
+            }
+            model_meta_free(mm);
+        } else if (target_is_gguf) {
+            (void)srv_emit_progress(sink, "validate", leaf_copy, 100.0, -1.0, -1.0, -1.0, 0.0, "Checking downloaded .gguf...");
+            ModelMeta *mm = NULL; char merr[256] = "";
+            if (model_meta_open_local(dest_path, &mm, merr, sizeof merr) == MODEL_META_OK && mm) {
+                model_meta_free(mm);
+            } else {
+                model_meta_free(mm);
+                if (sink && sink->cancelled && sink->cancelled(sink->u)) {
+                    srv_remove_file_utf8(dest_path);
+                    return srv_json_err(status, 499, "Cancelled.");
+                }
+                char gstem[220], vklm_path[1100], vklm_leaf[240];
+                convert_folder_stem(dest_path, gstem, sizeof gstem);
+                snprintf(vklm_leaf, sizeof vklm_leaf, "%s.vklm", gstem);
+                snprintf(vklm_path, sizeof vklm_path, "%.*s/%s", (int)dl, dest_dir, vklm_leaf);
+                int gg_wt = gguf_pull_qtype(dest_path);
+                fprintf(stderr, "import: auto-converting %s -> %s (native pre-transposed .vklm, %s)...\n",
+                        dest_path, vklm_path, gg_wt == WT_Q8 ? "Q8" : "Q4");
+                fflush(stderr);
+                if (srv_emit_progress(sink, "convert", vklm_leaf, 0.0, 0.0, -1.0, -1.0, -1.0, "Preparing native .vklm conversion...") != 0) {
+                    srv_remove_file_utf8(dest_path);
+                    return srv_json_err(status, 499, "Cancelled.");
+                }
+                if (sink && sink->enter_compute && sink->enter_compute(sink->u) != 0) {
+                    int can = sink->cancelled && sink->cancelled(sink->u);
+                    srv_remove_file_utf8(dest_path);
+                    return srv_json_err(status, can ? 499 : 503, can ? "Cancelled." : "Server is busy; retry in a moment.");
+                }
+                int conv_threads = S->base.threads > 0 ? S->base.threads : 0;
+                SrvConvProgCtx pctx = { sink, vklm_leaf };
+                ConvertOptions copt = {
+                    .src_dir = dest_path,
+                    .out_path = vklm_path,
+                    .expert_type = gg_wt,
+                    .dense_type = gg_wt,
+                    .repack = 1,
+                    .threads = conv_threads,
+                    .quiet = 0,
+                    .progress_cb = sink ? srv_conv_progress_cb : NULL,
+                    .progress_user = sink ? &pctx : NULL
+                };
+                char cerr[512] = "";
+                int conv_rc = vkllm_convert_gguf(&copt, cerr, sizeof cerr);
+                if (sink && sink->leave_compute) sink->leave_compute(sink->u);
+                if (conv_rc != 0) {
+                    srv_remove_file_utf8(dest_path);
+                    if (sink && sink->cancelled && sink->cancelled(sink->u))
+                        return srv_json_err(status, 499, "Cancelled.");
+                    return srv_json_err(status, 500, cerr[0] ? cerr : "Failed to convert downloaded .gguf model to .vklm.");
+                }
+                (void)srv_emit_progress(sink, "validate", vklm_leaf, 100.0, -1.0, -1.0, -1.0, 0.0, "Validating converted .vklm...");
+                ModelMeta *vm = NULL; char verr[256] = "";
+                if (model_meta_open(vklm_path, &vm, verr, sizeof verr) != MODEL_META_OK) {
+                    srv_remove_file_utf8(vklm_path);
+                    srv_remove_file_utf8(dest_path);
+                    return srv_json_err(status, 500, verr[0] ? verr : "Converted .vklm failed validation.");
+                }
+                model_meta_free(vm);
+                srv_remove_file_utf8(dest_path); /* keep only 1 fast native file on disk */
+                snprintf(final_path, sizeof final_path, "%s", vklm_path);
+                converted = 1;
+            }
+        }
+
+        char stem[256];
+        srv_stem(final_path, stem, sizeof stem);
+        double final_gb = floor(((double)convert_file_size(final_path) / 1e9) * 100.0 + 0.5) / 100.0;
+        server_json_enter();
+        cJSON *res = cJSON_CreateObject();
+        if (res) {
+            cJSON_AddBoolToObject(res, "ok", 1);
+            cJSON_AddBoolToObject(res, "converted", converted);
+            cJSON_AddStringToObject(res, "path", final_path);
+            cJSON_AddStringToObject(res, "model", stem);
+            cJSON_AddNumberToObject(res, "size_gb", final_gb);
+        }
+        char *out = res ? cJSON_PrintUnformatted(res) : NULL;
+        cJSON_Delete(res);
+        server_json_leave();
+        *status = out ? 200 : 500;
+        return out;
+    }
+
+    return srv_json_err(status, 400, "Unknown model import action.");
 }
 typedef struct {
     int serve, initialized_workers, logits_test, fast_always, mtp_out, calibration_threads;
@@ -5592,21 +9477,14 @@ static int gguf_local_target(Settings *s,const char *cfg_file) {
     if (n<0 || (size_t)n>=sizeof path || !model_path_has_gguf_magic(path)) return 0;
     memcpy(s->model,path,(size_t)n+1);return 1;
 }
-static int gguf_gpu_pin(const AutoGpuPins *p) {
-    return (p->layers.pinned && p->layers.value!=0) ||
-        (p->device.pinned && p->device.value!=-1) ||
-        (p->prefill_only.pinned && p->prefill_only.value!=0) ||
-        (p->draft_layers.pinned && p->draft_layers.value!=0);
-}
 static int gguf_setting_conflict(const Settings *s,int lfm2) {
-    return (!lfm2 && s->gpu_head>0 && opt_is_set(find_opt("gpu_head"))) ||
-        (s->gpu_experts!=0 && opt_is_set(find_opt("gpu_experts"))) ||
+    (void)lfm2;
+    return (s->gpu_experts!=0 && opt_is_set(find_opt("gpu_experts"))) ||
         (s->gpu_expert_cache!=0 && opt_is_set(find_opt("gpu_expert_cache"))) ||
         s->draft_model[0] || s->solospec[0] || s->kv_ssd[0] || s->kv_sparse_pages ||
         s->skip_inputs || (s->control_vector[0] && s->control_vector_scale!=0) ||
         s->quest_pages || s->spec_cost || s->copy_index || s->sustained_policy ||
-        s->grammar_head || s->tools[0] || (s->mtp && opt_is_set(find_opt("mtp"))) ||
-        (s->fast_scores && opt_is_set(find_opt("fast_scores")));
+        s->grammar_head || s->tools[0] || (s->mtp && opt_is_set(find_opt("mtp")));
 }
 
 static AutoInputs current_inputs(const Settings *s,const AutoGpuDecision *gate,const AutoRuntimeInput *run) {
@@ -5759,14 +9637,18 @@ static int resolve_auto(Settings *s, const Hardware *hw, const ModelMeta *meta,
             (s->max_tokens<4*COST_RUN+2 && !opt_is_set(find_opt("mtp")))) in.model.mtp=0;
     }
     if (model_meta_gguf_info(meta)) {
+        const VkllmHeader *gh=model_meta_header(meta);
         int lfm2=model_meta_gguf_info(meta)->lfm2;
-        if ((!lfm2 && (gguf_gpu_pin(pins) || run->serve)) || gguf_setting_conflict(s,lfm2) || decision_mode || run->fast_always) {
-            memset(p,0,sizeof *p);p->error="unsupported direct GGUF placement, draft or scoring options";
+        int gg_raw_only=gh && (gh->cfg[C_CHAT] & CHAT_STYLE_MASK)==2;
+        if ((gg_raw_only && run->serve) || (pins->draft_layers.pinned && pins->draft_layers.value!=0) ||
+            gguf_setting_conflict(s,lfm2) || decision_mode || run->fast_always) {
+            memset(p,0,sizeof *p);p->error=gg_raw_only && run->serve ?
+                "base GGUF model has no chat template and cannot be served" :
+                "unsupported direct GGUF draft, adapter, sparse KV or tools options";
             if (!run->silent_plan) fprintf(stderr,"autopilot: %s\n",p->error);
             return -1;
         }
-        in.model.mtp=0;in.model.fast_scores=0;
-        if (!lfm2) { in.model.gpu_device=-1; in.prefix=0; }
+        in.model.mtp=0;
         in.vision=0;in.calibration_threads=0;
     }
     int cap_ctx=decision_mode && max_state>0 && max_state<INT_MAX-3072 ? max_state+3072 : INT_MAX;
@@ -6233,7 +10115,7 @@ static void forecast_entry(ForecastReport *r,cJSON *list,const Settings *s,const
     fr_u(r,obj,"hidden",(uint64_t)fi->hidden,1);
     const ModelGgufInfo *gg=model_meta_gguf_info(m);
     if (gg) {
-        fr_s(r,obj,"format",gg->lfm3?"GGUF v3 direct LFM3":gg->lfm2?"GGUF v3 direct LFM2":gg->qwen3?"GGUF v3 direct CPU Qwen3 raw":"GGUF v3 direct CPU Llama raw");
+        fr_s(r,obj,"format",gg->lfm3?"GGUF v3 direct LFM3":gg->lfm2?"GGUF v3 direct LFM2":gg->qwen3?"GGUF v3 direct Qwen3":"GGUF v3 direct Llama");
         fr_u(r,obj,"context_limit",gg->context,1);
         if (!r->json)
             printf("  GGUF v3 host: mapped %" PRIu64 " B, converted %" PRIu64
@@ -6542,7 +10424,8 @@ static int trial_prepare(TrialRequest *r,const ModelMeta *meta,const Settings *s
         }
         r->thinking=strcmp(e,"off")!=0;
         char msg[64];
-        snprintf(msg,sizeof msg,"Reasoning effort is set to %s.",!strcmp(e,"on")?"high":e);
+        if (g_si_effort) snprintf(msg, sizeof msg, "Reasoning effort: %s", si_effort_level(e));
+        else snprintf(msg,sizeof msg,"Reasoning effort is set to %s.",!strcmp(e,"on")?"high":e);
         Toks p={0};
         chat_start(&p,&t,family,s->system,msg);
         turn_start(&p,&t,"user"); tk_content(&p,&t,text); turn_end(&p,&t);
@@ -6871,7 +10754,6 @@ static void native_sampling_free(NativeSampler *a) {
     free(a->dist.c); free(a->seen);
 }
 
-typedef struct { TextRuntime *rt; const Settings *base; } NativeServer;
 static int native_messages(NativeServer *server,const ChatRequest *rq,TextRequest *q,
                            const char **messages,int max) {
     if (!cJSON_IsArray(rq->messages) || cJSON_GetArraySize(rq->tools) ||
@@ -6989,19 +10871,42 @@ static int native_chat(void *user,const ChatRequest *rq,const ChatSink *sk,ChatR
     return rc ? -1 : 0;
 }
 
-static int native_serve(const Settings *s,const TextRuntimeOptions *opts,const char *host,int port) {
+static int native_serve(const Settings *s,const TextRuntimeOptions *opts,const char *host,int port,const char *ini_path) {
     char err[256]="",id[sizeof s->model];
     console_init();
-    NativeServer server={text_runtime_open(s->model,opts,err,sizeof err),s};
-    if (!server.rt) { fprintf(stderr,"model: %s\n",err); return 1; }
-    const char *b=s->model;
-    for (const char *p=b;*p;++p) if (*p=='/' || *p=='\\') b=p+1;
-    snprintf(id,sizeof id,"%s",b);
-    char *dot=strrchr(id,'.'); if (dot && dot!=id) *dot=0;
-    ServerEngine eng={.user=&server,.model_id=id,.max_slots=1,.server_queue=s->server_queue,
-                      .chat=native_chat,.count_tokens=native_count};
-    int rc=server_run(host,port,&eng);
-    text_runtime_close(server.rt);
+    TextRuntime *rt = text_runtime_open(s->model,opts,err,sizeof err);
+    if (!rt) { fprintf(stderr,"model: %s\n",err); return 1; }
+    Srv *S = (Srv *)calloc(1, sizeof *S);
+    if (!S) { text_runtime_close(rt); fputs("server: cannot allocate session state\n",stderr); return 1; }
+    S->cur_slot = -1;
+    S->text_rt = rt;
+    S->base = *s;
+    S->prefix_cache = s->prefix_cache;
+    S->max_slots = s->max_slots >= 1 ? (s->max_slots > 16 ? 16 : s->max_slots) : 1;
+    if (S->max_slots > 1 || s->shared_prefix_pages) S->slots = (SrvSlot *)calloc((size_t)S->max_slots, sizeof *S->slots);
+    if (!S->slots) S->max_slots = 1;
+    snprintf(S->effort_default, sizeof S->effort_default, "%s", "off");
+    srv_stem(s->model, id, sizeof id);
+    snprintf(S->model_id, sizeof S->model_id, "%s", id);
+    snprintf(S->ini_path, sizeof S->ini_path, "%s", (ini_path && ini_path[0]) ? ini_path : "vkllm.ini");
+    ServerEngine eng = {
+        .user = S, .model_id = id, .max_slots = S->max_slots, .server_queue = s->server_queue,
+        .chat = srv_chat, .count_tokens = srv_count, .decide = srv_decide, .decide_live = srv_decide_live,
+        .list_library = srv_list_library, .switch_model = srv_switch_model, .manage_config = srv_manage_config,
+        .prefill_chat = srv_prefill_chat, .manage_sessions = srv_manage_sessions, .import_model = srv_import_model,
+        .transcribe_audio = srv_transcribe_audio, .synthesize_speech = srv_synthesize_speech
+    };
+    int rc = server_run(host,port,&eng);
+    srv_clear_img_cache(S);
+    srv_close_speech(S);
+    if (S->vis) vision_free(S->vis);
+    srv_drop_root(S);
+    if (S->slots) for (int k = 0; k < S->max_slots; k++) srv_drop_slot(&S->slots[k]);
+    free(S->slots);
+    if (S->text_rt) text_runtime_close(S->text_rt);
+    if (S->m) model_free(S->m);
+    free(S->logits);
+    free(S);
     return rc;
 }
 
@@ -7050,17 +10955,23 @@ static int manual_raw_settings(Settings *s) {
     strcpy(s->effort,"off");
     s->gpu_experts=s->gpu_expert_cache=s->gpu_head=s->gpu_sample=s->gpu_replay=0;
     s->moe_prefill_gpu=s->prompt_refill=s->prefix_cache=s->tool_cache=0;
-    s->vision=s->mtp=s->copy_ahead=s->fast_scores=s->loop_guard=0;
+    s->vision=s->mtp=s->copy_ahead=s->fast_scores=s->loop_guard=s->thinking_budget=0;
     return 0;
 }
 static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *plan) {
     int nl=family==TP_LIGHTNING;
     const char *name=nl?"Nemotron Lightning":"DiffusionGemma";
     int head=s->gpu_head==1 && opt_is_set(find_opt("gpu_head"));
+    int nl_gpu_allowed=nl && (run->allowed_modes&PKG_MODE_VULKAN);
+    int full_gpu=nl_gpu_allowed && s->gpu_layers!=0;
     if (s->gpu_head>1 || s->gpu_head<-1 || s->gpu_device<-1 ||
-        (head && !(run->allowed_modes&PKG_MODE_VOCAB_HEAD)) || (s->gpu_layers!=0 && opt_is_set(find_opt("gpu_layers"))) ||
-        s->gpu_prefill_only || s->draft_gpu_layers || (!head && s->gpu_device>=0 && native_pinned("gpu_device"))) {
-        fputs("No transformer layer offload for this model. Use --gpu 0. Lightning supports --gpu-head 1 for its output only.\n",stderr);
+        (head && !(run->allowed_modes&PKG_MODE_VOCAB_HEAD)) ||
+        (!nl_gpu_allowed && s->gpu_layers!=0 && opt_is_set(find_opt("gpu_layers"))) ||
+        s->gpu_prefill_only || s->draft_gpu_layers ||
+        (!head && !full_gpu && s->gpu_device>=0 && native_pinned("gpu_device")) ||
+        (!full_gpu && s->gpu_expert_cache>0 && native_pinned("gpu_expert_cache"))) {
+        fputs(nl ? "Invalid GPU options for Nemotron Lightning. Use --gpu 0 for CPU, --gpu 0 --gpu-head 1 for Vulkan head only, or --gpu 99 (default) for full 52-layer Vulkan.\n"
+                 : "No transformer layer offload for DiffusionGemma. Use --gpu 0.\n",stderr);
         return 1;
     }
     if (s->tools[0] || s->solospec[0] || s->draft_model[0] || s->control_vector[0] ||
@@ -7104,10 +11015,13 @@ static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *pla
         (*run->config || run->explain))
         fprintf(stderr,"%s uses mapped weights and its own KV layout. Generic preload, repack, fast scores and MTP are inactive.\n",name);
     strcpy(s->effort,"off"); strcpy(s->kv_type,"auto");
-    s->gpu_layers=0; s->gpu_head=head; s->gpu_sample=s->gpu_replay=s->moe_prefill_gpu=s->prompt_refill=0;
-    s->gpu_experts=s->gpu_expert_cache=0;
+    s->gpu_layers=full_gpu ? (s->gpu_layers<0 || s->gpu_layers>52 ? 52 : s->gpu_layers) : 0;
+    s->gpu_head=full_gpu ? 1 : head;
+    s->gpu_sample=s->gpu_replay=s->moe_prefill_gpu=s->prompt_refill=0;
+    s->gpu_experts=0;
+    s->gpu_expert_cache=full_gpu ? (s->gpu_expert_cache>0 ? s->gpu_expert_cache : 0) : 0;
     s->mtp=s->mtp_adapt=s->copy_ahead=s->fast_scores=s->preload=s->repack=s->engram_cache=0;
-    s->prefix_cache=s->vision=s->loop_guard=0; s->max_slots=1; s->batch=1;
+    s->prefix_cache=s->vision=s->loop_guard=s->thinking_budget=0; s->max_slots=1; s->batch=1;
     TextPlanInfo info; char err[256]="";
     if (text_plan_info(s->model,s->context,&info,err,sizeof err) || info.family!=family) {
         fprintf(stderr,"model: %s\n",*err?err:"model changed during planning"); return 1;
@@ -7133,7 +11047,8 @@ static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *pla
     }
     if (!s->quiet || run->dry || run->explain || run->write || run->show) {
         fprintf(stderr,"%s | %s | %d threads | %d context | %d output | %s\n",
-                name,head?"CPU + requested Vulkan output head":"CPU",s->threads,s->context,s->max_tokens,
+                name,full_gpu?"Vulkan 52-layer + AVX2 cold experts":head?"CPU + requested Vulkan output head":"CPU",
+                s->threads,s->context,s->max_tokens,
                 nl?(s->temperature>0?"sampled":"greedy"):"diffusion");
         if (run->auto_flag || run->show || run->write) {
             fprintf(stderr,"Mapped %.2f GiB, workspace lower bound %.3f GiB. ",
@@ -7141,7 +11056,8 @@ static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *pla
             if (known) fprintf(stderr,"Host available %.2f GiB. ",avail/1073741824.);
             else fputs("Host availability unknown. ",stderr);
             fputs("Residency and peak fit unverified.\n",stderr);
-            if (head) fputs("Vulkan head matrix estimate 189 MiB packed or 1344 MiB expanded, plus buffers, staging and driver memory. Preview does not probe devices.\n",stderr);
+            if (full_gpu) fputs("Vulkan 52-layer resident backbone ~1.64 GiB + dynamic NVFP4 expert cache (capped <= 60% VRAM).\n",stderr);
+            else if (head) fputs("Vulkan head matrix estimate 189 MiB packed or 1344 MiB expanded, plus buffers, staging and driver memory. Preview does not probe devices.\n",stderr);
             if (known && info.mapped>avail-info.workspace)
                 fputs("The full mapping exceeds available headroom. Paging may slow generation.\n",stderr);
         }
@@ -7156,6 +11072,7 @@ static int native_run(Settings *s,int family,const NativeRun *run) {
         fputs("Select one prompt source or --serve. Raw text and token IDs bypass system prompts.\n",stderr);
         return 1;
     }
+    Settings srv_base = *s;
     AutoPlan plan={0};
     if (native_plan(s,family,run,&plan)) return 1;
     if (run->compare) return print_auto_advice(run->compare,s,&plan,0,run->dry);
@@ -7172,22 +11089,36 @@ static int native_run(Settings *s,int family,const NativeRun *run) {
     if (run->temporary && activate_session_ini(s,&plan)) return 1;
     AutoGpuCollection gpu={0};
     TextRuntimeOptions opts={.threads=s->threads,.context=s->context,.quiet=s->quiet,.expected_family=family};
-    if (s->gpu_head) {
-        /* Only the explicit projection uses Vulkan. No ordinary decoder layers
-           are advertised. Q4 evidence gates device access, not head accuracy. */
+    int want_full = (family == TP_LIGHTNING && s->gpu_layers != 0);
+    int want_gpu = want_full || s->gpu_head == 1;
+    if (want_gpu) {
+        /* Q4 evidence gates Vulkan device access for Lightning full-52 or head-only offload. */
         AutoGpuPins gate={{1,1},{s->gpu_device,s->gpu_device>=0},{0,1},{0,1}};
         int rc=auto_gpu_collect(&gate,0,now_sec()+10,NULL,&gpu);
         int i=gpu.result.selected;
-        if (rc || gpu.decision.conflict || !(gpu.decision.allowed&AUTO_GPU_DECODE) ||
-            gpu.evidence.transport!=AUTO_GPU_REPLY || gpu.payload!=AUTO_PAYLOAD_VALID ||
-            gpu.result.kind!=GPU_RESULT_Q4_OK || i<0 || i>=gpu.result.devices.count ||
-            !session_identity_valid(i,&gpu.result.devices.dev[i])) {
-            fprintf(stderr,"Vulkan head unavailable: %s\n",gpu.diagnostic); return 1;
+        int ok=!rc && !gpu.decision.conflict && (gpu.decision.allowed&AUTO_GPU_DECODE) &&
+            gpu.evidence.transport==AUTO_GPU_REPLY && gpu.payload==AUTO_PAYLOAD_VALID &&
+            gpu.result.kind==GPU_RESULT_Q4_OK && i>=0 && i<gpu.result.devices.count &&
+            session_identity_valid(i,&gpu.result.devices.dev[i]);
+        if (!ok) {
+            int explicit_gpu=(want_full && native_pinned("gpu_layers")) || (!want_full && s->gpu_head==1);
+            if (explicit_gpu) {
+                fprintf(stderr,"Vulkan %s unavailable: %s\n",want_full?"acceleration":"head",gpu.diagnostic);
+                return 1;
+            }
+            if (!s->quiet)
+                fprintf(stderr,"gpu: unavailable (%s); running Nemotron Lightning on CPU\n",gpu.diagnostic);
+        } else {
+            opts.head_device=&gpu.result.devices.dev[i];
+            opts.full_gpu=want_full;
+            opts.gpu_cache_mib=want_full && s->gpu_expert_cache>0 ? s->gpu_expert_cache : 0;
         }
-        opts.head_device=&gpu.result.devices.dev[i];
     }
     rng_state ^= s->seed ? (uint64_t)s->seed : (uint64_t)(now_sec()*1e6);
-    if (run->serve) return native_serve(s,&opts,run->host,run->port);
+    if (run->serve) {
+        if (!srv_base.threads) srv_base.threads = s->threads;
+        return native_serve(&srv_base,&opts,run->host,run->port,run->config);
+    }
     TextRequest q={.prompt=run->prompt,.prompt_ids=run->ids,.limit=s->max_tokens,.raw=run->raw,.ids=!!run->ids};
     if (family==TP_LIGHTNING && !run->raw && !run->ids) q.system=s->system;
     char *text=NULL;
@@ -7250,6 +11181,7 @@ int main(int argc, char **argv) {
     if (argc==2 && !strcmp(argv[1],TUNE_HELPER_ARG)) return trial_child();
     if (argc>1 && (!strcmp(argv[1],"--doctor") || !strcmp(argv[1],"--recommend"))) return advisor_cli(argc,argv);
     if (argc>1 && !strcmp(argv[1],"--text-cpu")) return text_cli(argc,argv);
+    if (argc>1 && !strcmp(argv[1],"--convert")) return run_convert_cli(argc,argv);
     Settings s; defaults(&s);
     const char *prompt = NULL, *prompt_file = NULL, *cfg_arg = NULL;
     ModelConfig model_cfg_file={0};
@@ -7766,16 +11698,19 @@ int main(int argc, char **argv) {
             fputs("Liquid experimental kernels require CLI mode. Q8 activations require raw generation or score diagnostics.\n",stderr);
             model_meta_free(gguf_plan); return 1;
         }
-        if ((!lfm2 && (serve || gpu_check || prompt_dump || gguf_gpu_pin(&pins) ||
-             (!model_cfg_file.setup && !optimize && !auto_dry && !raw && !tokenize_file && !prompt_ids && !logits_test))) ||
-            gguf_setting_conflict(&s,lfm2) || (pins.draft_layers.pinned && pins.draft_layers.value)) {
-            fputs(lfm2 ? "Liquid GGUF: use text only, full scores, no draft, adapter, sparse KV or tools\n" :
-                  "direct GGUF: use --raw -p TEXT with CPU only and full scores\n",stderr);
+        const VkllmHeader *gg_hdr = model_meta_header(gguf_plan);
+        int gg_raw_only = gg_hdr && (gg_hdr->cfg[C_CHAT] & CHAT_STYLE_MASK) == 2;
+        if (gg_raw_only && !raw && (serve ||
+            (!model_cfg_file.setup && !optimize && !auto_dry && !gpu_check && !tokenize_file && !prompt_ids && !logits_test))) {
+            fputs("direct GGUF: base model has no chat template; use --raw -p TEXT (or use a chat-tuned model)\n", stderr);
             model_meta_free(gguf_plan); return 1;
         }
-        if (!lfm2) { s.gpu_layers=s.gpu_prefill_only=0; s.gpu_device=-1; }
+        if (gguf_setting_conflict(&s,lfm2) || (pins.draft_layers.pinned && pins.draft_layers.value)) {
+            fputs("direct GGUF: use text only, no draft, adapter, sparse KV or tools\n", stderr);
+            model_meta_free(gguf_plan); return 1;
+        }
         s.draft_gpu_layers=0;
-        s.mtp=s.fast_scores=s.vision=s.tool_cache=0;s.copy_ahead=0;
+        s.mtp=s.vision=s.tool_cache=0;s.copy_ahead=0;
         if (!opt_is_set(find_opt("context")) && (unsigned)s.context>model_meta_gguf_info(gguf_plan)->context)
             s.context=(int)model_meta_gguf_info(gguf_plan)->context;
     }
@@ -7786,10 +11721,7 @@ int main(int argc, char **argv) {
     if(calibrate){console_init();ctrlc_set_writing(1);fputs("calibration: Ctrl+C cancels; isolated GPU discovery is deadline-bounded\n",stderr);}
     if (managed) {
         int rc;
-        if (gguf_plan && !lfm2) {
-            rc=auto_forecast_host(&pins,&collection);
-            snprintf(collection.diagnostic,sizeof collection.diagnostic,"validated direct GGUF: CPU only; GPU discovery skipped");
-        } else if (preview_only) {
+        if (preview_only) {
             AutoGpuDecision requested = auto_gpu_resolve(&pins, 0, NULL);
             if (requested.conflict) { fprintf(stderr, "gpu: %s\n", requested.reason); return 1; }
             rc = auto_forecast_host(&pins, &collection);
@@ -8059,7 +11991,7 @@ int main(int argc, char **argv) {
     if (gpu_check) return run_gpu_check(&s, &mo,gguf_plan);
     if (bench_ram) return run_bench_ram(s.model[0] && file_exists(s.model) ? s.model : NULL);
     if (memory_live) pressure_sample();
-    Model *m = gguf_plan ? model_load_gguf_admitted(gguf_plan,&mo,managed && lfm2 ? &admission : NULL,require_target) : managed ? model_load_admitted(s.model, &mo, &admission,
+    Model *m = gguf_plan ? model_load_gguf_admitted(gguf_plan,&mo,managed ? &admission : NULL,require_target) : managed ? model_load_admitted(s.model, &mo, &admission,
                     require_target && (mo.gpu_layers != 0 || mo.gpu_prefill_only),
                     require_draft && mo.draft_gpu_layers != 0 && mo.draft_model && *mo.draft_model && !lm_path[0]) : model_load(s.model, &mo);
     if (tuning.key) {
@@ -8084,9 +12016,11 @@ int main(int argc, char **argv) {
         fputs("HC precision requires supported multi-stream CPU projections and worker scratch memory\n",stderr);
         model_free(m); return 1;
     }
+    int total_layers = model_cfg(m, C_LAYERS);
+    int want_gpu_layers = (total_layers > 0 && mo.gpu_layers > total_layers) ? total_layers : mo.gpu_layers;
     if ((mo.gpu_head > 0 && opt_is_set(find_opt("gpu_head")) && !model_gpu_head(m)) ||
         (mo.gpu_prefill_only && opt_is_set(find_opt("gpu_prefill_only")) && !model_gpu_prefill_only(m)) ||
-        (mo.gpu_layers > 0 && opt_is_set(find_opt("gpu_layers")) && model_gpu_layers(m) < mo.gpu_layers)) {
+        (want_gpu_layers > 0 && opt_is_set(find_opt("gpu_layers")) && model_gpu_layers(m) < want_gpu_layers)) {
         fputs("gpu: explicit placement unavailable. Reduce the requested layers or remove the head/prefill pin.\n",stderr);
         model_gpu_evidence(m,NULL,"placement-rejected");
         model_free(m);
@@ -8155,37 +12089,43 @@ int main(int argc, char **argv) {
         tl = now_sec() - load_s;
     }
     if (lm_path[0] && !decide_file && !jev_serve) {
-        ModelOptions dopt = mo;
-        if (dopt.evidence_role) dopt.evidence_role=2;
-        dopt.auto_gpu_limit=auto_draft_limit;
-        dopt.gpu_layers = s.draft_gpu_layers; dopt.mtp = 0; dopt.gpu_head = 0; dopt.draft_model = NULL; dopt.dflash_block = 0; dopt.control_vector = NULL;
-        dopt.kv_sparse_pages = 0; dopt.kv_ssd = NULL;   /* the draft model must stay truncatable: undoing by cutting cannot reload spilled pages */
         if (managed) {
+            ModelOptions dopt = mo;
+            if (dopt.evidence_role) dopt.evidence_role=2;
+            dopt.auto_gpu_limit=auto_draft_limit;
+            dopt.gpu_layers = mo.draft_gpu_layers; dopt.mtp = 0; dopt.gpu_head = 0; dopt.draft_model = NULL; dopt.dflash_block = 0; dopt.control_vector = NULL;
+            dopt.kv_sparse_pages = 0; dopt.kv_ssd = NULL;   /* the draft model must stay truncatable: undoing by cutting cannot reload spilled pages */
             dopt.gpu_prefill_only = 0; dopt.draft_gpu_layers = 0;
-            /* Metadata-only and CPU-only diagnostic modes may also have narrowed mo. */
-            dopt.gpu_layers = mo.draft_gpu_layers;
             g_dlm = model_load_admitted(lm_path, &dopt, &admission, require_draft && dopt.gpu_layers != 0, 0);
             if (!g_dlm && (require_draft || (admission.failed && admission.explicit_device))) { model_free(m); return 1; }
-        } else g_dlm = model_load(lm_path, &dopt);
-        if (g_dlm && model_is_dense_pilot(g_dlm)) {
-            fputs("error: native v3 dense layout pilots cannot serve as external draft models\n",stderr);
-            model_free(g_dlm); g_dlm=NULL; model_free(m); return 1;
+            if (g_dlm && model_is_dense_pilot(g_dlm)) {
+                fputs("error: native v3 dense layout pilots cannot serve as external draft models\n",stderr);
+                dlm_close_global(); model_free(m); return 1;
+            }
+            if (g_dlm && !dlm_models_compatible(g_dlm, m)) {
+                fprintf(stderr, "note: %s cannot be a draft model for this one (it needs a matching tokenizer and plain attention in both); not used\n", lm_path);
+                dlm_close_global();
+                if (require_draft) { model_free(m); return 1; }
+            }
+            if (g_dlm) {
+                int v=model_vocab(g_dlm);
+                if (v>0 && (size_t)v<=SIZE_MAX/sizeof *g_dlogits)
+                    g_dlogits=malloc((size_t)v*sizeof *g_dlogits);
+                if (!g_dlogits) {
+                    fprintf(stderr,"note: cannot allocate draft score row; external draft not used\n");
+                    dlm_close_global();
+                    if (require_draft) { model_free(m); return 1; }
+                } else if (!s.quiet)
+                    fprintf(stderr, "draft model: %s (%d layers, %s), vocab %d\n", lm_path, model_cfg(g_dlm, C_LAYERS),
+                            model_gpu_layers(g_dlm) > 0 ? "GPU" : "CPU", v);
+            }
+        } else {
+            char derr[256] = "";
+            int drc = dlm_open_unmanaged(lm_path, &s, &mo, m, opt_is_set(find_opt("draft_gpu_layers")), derr, sizeof derr);
+            if (drc == -2) { fprintf(stderr, "error: %s\n", derr); model_free(m); return 1; }
+            if (drc != 0 && derr[0]) fprintf(stderr, "note: %s; not used\n", derr);
         }
-        if (g_dlm && (model_vocab(g_dlm) != model_vocab(m) || !model_truncatable(g_dlm) || !model_truncatable(m))) {
-            fprintf(stderr, "note: %s cannot be a draft model for this one (it needs the same vocabulary and plain attention in both); not used\n", lm_path);
-            model_free(g_dlm); g_dlm = NULL;
-            if (managed && require_draft) { model_free(m); return 1; }
-        }
-        if (g_dlm) {
-            int v=model_vocab(g_dlm);
-            if (v>0 && (size_t)v<=SIZE_MAX/sizeof *g_dlogits)
-                g_dlogits=malloc((size_t)v*sizeof *g_dlogits);
-            if (!g_dlogits) {
-                fprintf(stderr,"note: cannot allocate draft score row; external draft not used\n");
-                model_free(g_dlm); g_dlm=NULL;
-                if (managed && require_draft) { model_free(m); return 1; }
-            } else if (!s.quiet) fprintf(stderr, "draft model: %s (%d layers), it guesses %d words ahead\n", lm_path, model_cfg(g_dlm, C_LAYERS), s.draft_tokens);
-        }
+        if (g_dlm && serve) snprintf(s.draft_model, sizeof s.draft_model, "%s", lm_path);
     }
     if (sys_memory_reporting() || (auto_explain && explain_costs.context>0 && regular_load))
         explain_memory_loaded(explain_costs.context>0 ? &explain_costs : NULL,m);
@@ -8304,77 +12244,12 @@ int main(int argc, char **argv) {
     if (!s.quiet) fprintf(stderr, "loaded in %.1f s%s%s\n", now_sec() - tl, vis ? " | pictures: yes" : "",
                           model_dflash_available(m) ? " | fast writing (DFlash): on" :
                           s.mtp && model_mtp_available(m) ? " | fast writing (MTP): on" : "");
-    SP.im_start = tok_special(tok, "<|im_start|>"); SP.im_end = tok_special(tok, "<|im_end|>");
-    SP.eot = tok_special(tok, "<|endoftext|>"); SP.think = tok_special(tok, "<think>"); SP.think_end = tok_special(tok, "</think>");
-    SP.img = tok_special(tok, "<|image_pad|>"); SP.vstart = tok_special(tok, "<|vision_start|>");
-    SP.vend = tok_special(tok, "<|vision_end|>");
-    if (family == FAMILY_INKLING2) {
-        g_ink = 1;
-        SP.im_start = tok_special(tok, "<|message_user|>"); SP.im_end = tok_special(tok, "<|end_message|>");
-        SP.eot = tok_special(tok, "<|content_model_end_sampling|>"); SP.think = SP.think_end = -1;
-        if (SP.im_start < 0 || SP.im_end < 0 || SP.eot < 0) { fprintf(stderr, "error: tokenizer lacks the Inkling-2 chat tokens\n"); return 1; }
-    } else if (family == FAMILY_LLAMA) {
-        g_chat_flags = model_cfg(m, C_CHAT); g_chat_bos = model_cfg(m, C_BOS); g_default_system = model_chat_system(m); g_joint = 1;
-        int style = g_chat_flags & CHAT_STYLE_MASK;
-        if (style == 3 && ((g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK) == CHAT_KIND_GEMMA4) {   /* Gemma 4: <|turn>role\n ... <turn|> */
-            g_kind = CHAT_KIND_GEMMA4;
-            g_bos_id = g_chat_bos >= 0 ? g_chat_bos : tok_special(tok, "<bos>");
-            g_inst = tok_special(tok, "<|turn>"); g_inst_end = tok_special(tok, "<turn|>"); g_eos_id = g_inst_end;
-            if (g_bos_id < 0 || g_inst < 0 || g_inst_end < 0) { fprintf(stderr, "error: the tokenizer lacks the Gemma 4 chat tokens (<bos>, <|turn>, <turn|>)\n"); return 1; }
-            SP.im_start = -1; SP.im_end = g_inst_end; SP.eot = tok_special(tok, "<eos>");
-            SP.think = tok_special(tok, "<|channel>"); SP.think_end = tok_special(tok, "<channel|>");   /* <|channel>thought\n ... <channel|> */
-            g_accum = 1; g_low_special = 1;
-        } else if (style == 3) {   /* the [INST] / Zephyr family */
-            g_kind = (g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK;
-            g_bos_id = g_chat_bos >= 0 ? g_chat_bos : tok_special(tok, "<s>"); g_eos_id = tok_special(tok, "</s>");
-            g_inst = tok_special(tok, "[INST]"); g_inst_end = tok_special(tok, "[/INST]");
-            if (g_eos_id < 0 || g_bos_id < 0 || (g_kind == CHAT_KIND_MISTRAL3 && (g_inst < 0 || g_inst_end < 0))) { fprintf(stderr, "error: the tokenizer lacks the chat tokens (<s>, </s>, [INST], [/INST])\n"); return 1; }
-            SP.im_start = -1; SP.im_end = g_eos_id; SP.think = SP.think_end = -1; g_accum = 1;
-        } else if (style == 1) {   /* Llama-3 headers */
-            g_llama3 = 1;
-            SP.im_start = tok_special(tok, "<|start_header_id|>"); g_hdr_end = tok_special(tok, "<|end_header_id|>");
-            SP.im_end = tok_special(tok, "<|eot_id|>"); SP.eot = tok_special(tok, "<|end_of_text|>"); g_eom = tok_special(tok, "<|eom_id|>");
-            SP.think = SP.think_end = -1;
-            if (SP.im_start < 0 || g_hdr_end < 0 || SP.im_end < 0) { fprintf(stderr, "error: tokenizer lacks the Llama-3 chat tokens\n"); return 1; }
-        } else if (style == 0 && (SP.im_start < 0 || SP.im_end < 0)) { fprintf(stderr, "error: tokenizer lacks chat tokens\n"); return 1; }
-        g_lfm3=session_features(m).liquid_thinking_template;
-        g_llama_think = style == 0 && (g_chat_flags & CHAT_THINK) && SP.think >= 0 && SP.think_end >= 0;
-        if (style == 2) { SP.im_start = SP.im_end = -1; }
-        if (model_is_gguf(m) && (tok->gg_qwen3 || session_features(m).liquid_chat)) {
-            SP.eot=tok_special(tok,"<|endoftext|>");
-            SP.im_end=tok_special(tok,"<|im_end|>");
-            if (!g_lfm3) SP.think=SP.think_end=-1;
-            g_eom=-1;
-        } else if (model_is_gguf(m)) {
-            /* Validated canonical Llama-3 EOG ids, not ChatML fallbacks.
-               The retained descriptor checked metadata EOS against this set. */
-            SP.eot=tok_gguf_llama3_special(tok,"<|end_of_text|>");
-            SP.im_end=tok_gguf_llama3_special(tok,"<|eot_id|>");
-            g_eom=tok_gguf_llama3_special(tok,"<|eom_id|>");
-            SP.think=SP.think_end=-1;
-        }
-    } else
-    if (SP.im_start < 0 || SP.im_end < 0 || SP.think < 0 || SP.think_end < 0) { fprintf(stderr, "error: tokenizer lacks chat tokens\n"); return 1; }
-    if (vis && (SP.img < 0 || SP.vstart < 0 || SP.vend < 0)) { vision_free(vis); vis = NULL; }
-    SP.tc = tok_special(tok, "<tool_call>"); SP.tc_end = tok_special(tok, "</tool_call>");
-    SP.tr = tok_special(tok, "<tool_response>"); SP.tr_end = tok_special(tok, "</tool_response>");
-    g_tools_json = family == FAMILY_LLAMA && g_llama3 && (g_chat_flags & CHAT_TOOLS_JSON) && (g_chat_flags & CHAT_PREAMBLE);   /* Llama 3.1+'s tool format */
-    g_tools_xml = family == FAMILY_LLAMA && (g_chat_flags & CHAT_TOOLS_XML) && SP.tr >= 0 && SP.tr_end >= 0;   /* MiniCPM5's tool format */
-    SP.added0 = model_is_gguf(m) ? g_chat_bos : SP.im_start >= 0 ? SP.im_start : tok->n_vocab;   /* the template's words are at the end of the vocabulary */
-    if (session_features(m).liquid_thinking_template) SP.added0=tok_special(tok,"<|pad|>");
-    if (SP.eot >= 0 && SP.eot < SP.added0) SP.added0 = SP.eot;
-    if (SP.im_end >= 0 && SP.im_end < SP.added0) SP.added0 = SP.im_end;
-    if (g_ink) SP.added0 = tok->n_vocab - 60;   /* the control tokens */
-    if (g_kind) SP.added0 = tok->n_vocab;       /* [INST] ... are not template words to hide */
-    if (family == FAMILY_LLAMA && !g_llama3 && !g_kind && SP.added0 < 256) { SP.added0 = tok->n_vocab; g_low_special = 1; }
-    if (g_kind == CHAT_KIND_GEMMA4) SP.added0 = tok->n_vocab;   /* ChatML words at the start (SmolLM2) */
-    if (family == FAMILY_MINICPM5 || (family == FAMILY_LLAMA && !g_llama3)) added_init(tok, 0, 12);   /* <s> ... <think> </think> <tool_response> sit at the start */
-    added_init(tok, SP.added0, tok->n_vocab);
-    if (g_tools_xml) {   /* MiniCPM5's tool text uses more of its special tokens (<tools>, <function, </function>, <param ...): all of them are template words */
-        for (int id = 0; id < tok->n_vocab && id < 2048 && g_nadded < 1024; id++) {
-            int len; const uint8_t *b = tok_bytes(tok, id, &len);
-            if (tok->is_special[id] && len > 1 && b[0] == '<') { g_added[g_nadded].s = (const char *)b; g_added[g_nadded].len = len; g_added[g_nadded].id = id; g_nadded++; }
-        }
+    int tools_ok = 0, thinking_on = 0;
+    char effort_default[16] = "", chat_err[256] = "";
+    if (init_chat_model_globals(m, &s, &vis, &family, &tools_ok, &thinking_on,
+                                effort_default, sizeof effort_default, chat_err, sizeof chat_err) != 0) {
+        fprintf(stderr, "error: %s\n", chat_err[0] ? chat_err : "tokenizer lacks chat tokens");
+        return 1;
     }
 
     /* tools */
@@ -8382,9 +12257,7 @@ int main(int argc, char **argv) {
     CallState cs; memset(&cs, 0, sizeof cs);
     char state_path[1200] = "";
     if (s.tools[0] && !raw && !prompt_ids) {
-        int fmt_ok = (family == FAMILY_QWEN35 && SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0)
-                  || (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0) || g_tools_xml || g_tools_json;
-        if (!fmt_ok)
+        if (!tools_ok)
             fprintf(stderr, "[tools: this model does not use the Qwen3.5 / Qwen4 tool format, so tools are off]\n");
         else {
             ToolsOptions to = {s.tools, s.tool_timeout, s.tool_result_max, s.tool_log, s.quiet};
@@ -8405,50 +12278,45 @@ int main(int argc, char **argv) {
     Toks p = {0};
     Images im = {0};
     SpecStats st = {0};
-    int llama_auto = 0;
-    if (!strcmp(e, "auto") && family == FAMILY_LLAMA && !g_lfm3) {
-        llama_auto = g_llama_think; e = "off";
-        if (!s.quiet && g_llama_think) fprintf(stderr, "thinking: the model's own choice (effort = on writes <think>, effort = off skips it)\n");
-    }
-    if (!strcmp(e, "auto")) {   /* what the model does by default */
-        int def = model_cfg(m, C_THINK_DEFAULT);
-        if (!def)   /* older model files: Qwen3.5-0.8B and -2B only think when asked */
-            def = model_cfg(m, C_FAMILY) == FAMILY_QWEN35 && !model_cfg(m, C_EXPERTS) && model_cfg(m, C_HIDDEN) <= 2048 ? 2 : 1;
-        e = model_cfg(m, C_FAMILY) == FAMILY_QWEN4 ? "high" : def == 2 ? "off" : "on";
-        if (!s.quiet && !g_ink) fprintf(stderr, "thinking: %s (the model's default; set effort = on/off to change)\n", e);
-    }
-    int thinking_on = strcmp(e, "off") != 0 && !g_ink;   /* Inkling-2 (abliterated): no thinking mode */
-    if (family == FAMILY_LLAMA && !g_llama_think) thinking_on = 0;   /* no <think> switch in this template */
-    g_think_unset = llama_auto;
-    if (g_kind == CHAT_KIND_GEMMA4) {   /* Gemma 4: effort on -> <|think|> in the system turn; the thought is the model's own <|channel> block */
-        g_gemma_think = strcmp(e, "off") && strcmp(e, "auto") && strcmp(e, "none");
-        thinking_on = 0; g_think_unset = 1;
-    }
+    e = effort_default;
     char effort_msg[64];
-    snprintf(effort_msg, sizeof effort_msg, "Reasoning effort is set to %s.", !strcmp(e, "on") ? "high" : e);
+    if (g_si_effort) snprintf(effort_msg, sizeof effort_msg, "Reasoning effort: %s", si_effort_level(e));
+    else snprintf(effort_msg, sizeof effort_msg, "Reasoning effort is set to %s.", !strcmp(e, "on") ? "high" : e);
     if (serve) {   /* the HTTP server (see "server engine" above) */
         if (family == FAMILY_LLAMA && (g_chat_flags & CHAT_STYLE_MASK) == 2) { fprintf(stderr, "error: this model has no chat template that vkllm can write (a base model?), so it cannot be served\n"); return 1; }
         Srv *S = (Srv *)calloc(1, sizeof *S);
         if (!S) { fputs("server: cannot allocate session state\n",stderr); return 1; }
         S->cur_slot=-1;
-        S->m = m; S->base = s; S->family = family; S->ink = g_ink; S->logits = logits; S->decide_max_state = decide_max_state;
-        S->tools_ok = (family == FAMILY_QWEN35 && SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0) || (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0) || g_tools_xml || g_tools_json;
+        S->m = m; S->vis = vis; S->base = s; S->family = family; S->ink = g_ink; S->logits = logits; S->decide_max_state = decide_max_state;
+        S->tools_ok = tools_ok;
         S->max_slots = s.max_slots >= 1 ? (s.max_slots > 16 ? 16 : s.max_slots) : 1;
         S->prefix_cache = s.prefix_cache;
         if (S->max_slots > 1 || s.shared_prefix_pages) S->slots = (SrvSlot *)calloc((size_t)S->max_slots, sizeof *S->slots);
         if (!S->slots) S->max_slots = 1;
-        snprintf(S->effort_default, sizeof S->effort_default, "%s", llama_auto ? "auto" : e);
+        snprintf(S->effort_default, sizeof S->effort_default, "%s", effort_default);
         static char model_id[1100];
-        { const char *b = s.model, *q; for (q = s.model; *q; q++) if (*q == '/' || *q == '\\') b = q + 1;
-          snprintf(model_id, sizeof model_id, "%s", b); char *dot = strrchr(model_id, '.'); if (dot) *dot = 0; }
+        srv_stem(s.model, model_id, sizeof model_id);
+        snprintf(S->model_id, sizeof S->model_id, "%s", model_id);
+        snprintf(S->ini_path, sizeof S->ini_path, "%s", cfg_path[0] ? cfg_path : "vkllm.ini");
         ServerEngine eng; memset(&eng, 0, sizeof eng);
         eng.user = S; eng.model_id = model_id; eng.jev = model_jev_available(m); eng.max_slots = S->max_slots;
         eng.chat = srv_chat; eng.count_tokens = srv_count; eng.decide = srv_decide;
         eng.scoped_cache = s.shared_prefix_pages && !strcmp(serve_host,"127.0.0.1");
         eng.server_queue = s.server_queue; eng.decide_live = srv_decide_live;
         eng.latency_history = s.latency_history && !s.shared_prefix_pages && latency_runtime.scope != 0;
+        eng.list_library = srv_list_library;
+        eng.switch_model = srv_switch_model;
+        eng.manage_config = srv_manage_config;
+        eng.prefill_chat = srv_prefill_chat;
+        eng.manage_sessions = srv_manage_sessions;
+        eng.import_model = srv_import_model;
+        eng.transcribe_audio = srv_transcribe_audio;
+        eng.synthesize_speech = srv_synthesize_speech;
         int rc = server_run(serve_host, serve_port, &eng);
         /* server_run only returns on startup failure, before worker creation. */
+        srv_clear_img_cache(S);
+        srv_close_speech(S);
+        if (S->vis) vision_free(S->vis);
         srv_drop_root(S);
         if (S->slots) for (int k = 0; k < S->max_slots; k++) srv_drop_slot(&S->slots[k]);
         free(S->slots); free(S);
@@ -8626,7 +12494,11 @@ int main(int argc, char **argv) {
         }
         out_write("\n", 1);
         cs.no_calls = 0;
+        g_turn_user_text = user;
+        g_turn_effort = s.effort;
         int stop = generate(m, &s, &p, &im, logits, thinking_on, &st, csp);
+        g_turn_user_text = NULL;
+        g_turn_effort = NULL;
         if (hc_precision>=0) {
             fprintf(stderr,"HC_EXECUTION policy=%s full_projections=%llu\n",hc_precision?"full":"default",
                     (unsigned long long)session_hc_projections(m));
@@ -8651,7 +12523,11 @@ int main(int argc, char **argv) {
             cs.no_calls = used >= s.tool_max_calls;   /* the model has to answer with what it has */
             assistant_start(&p, tok, family, thinking_on);
             out_write("\n", 1);
+            g_turn_user_text = user;
+            g_turn_effort = s.effort;
             stop = generate(m, &s, &p, &im, logits, thinking_on, &st, csp);
+            g_turn_user_text = NULL;
+            g_turn_effort = NULL;
         }
         if (gen_stopped() && stop != GEN_KV_IO_ERROR) stop = GEN_CANCELLED;
         cli_delivery_report(m, &s, csp, stop);

@@ -59,6 +59,10 @@ Model *model_load_gguf_admitted(struct ModelMeta *meta,const ModelOptions *opt,
                                 ModelGpuAdmission *gate,int require_target);
 Model *model_load_admitted(const char *path, const ModelOptions *opt, ModelGpuAdmission *gate,
                            int require_target, int require_draft);
+/* O(1) Vulkan Virtual KV cap for the next model load (0 = off / classic linear kv_grow;
+   > 0 = cap GPU physical KV cache per full-attention layer at max_tokens and page older
+   16-token blocks to local cache; -1 = automatic 4096 tokens when ctx > 8192). */
+void   model_set_gpu_kv_max(int max_tokens);
 void   model_free(Model *m);
 void   model_reset(Model *m);
 unsigned model_session_caps(const Model *m);
@@ -182,6 +186,11 @@ size_t model_copy_index_bytes(const Model *m);
 int model_copy_index_limit(const Model *m, int independent);
 int model_copy_index_probe(Model *m, int current, int cap, int periodic, int *out);
 void model_copy_index_selected(int n);
+/* Universal zero-VRAM lossless copy-ahead speculative drafter for MTP-less models. */
+void model_auto_copy_reset(Model *m);
+int  model_auto_copy_draft(Model *m, int current_tok, int max_k, int *out);
+void model_auto_copy_feedback(Model *m, int drafted, int accepted);
+void model_auto_copy_tick(Model *m);
 int model_spec_limit(const Model *m); /* safe speculative guesses; 0 means ordinary only */
 /* Before FWD_SPEC with a non-MTP proposal: align an outstanding MTP row
    to the known current token, without scoring it. Return 0 or -1. */
@@ -301,6 +310,10 @@ int    model_cvec_layers(const Model *m);   /* layers a control vector is applie
    between runs). Not possible while layers run on the GPU. Return 0 on success. */
 int    model_state_save(const Model *m, const char *path, uint64_t key);
 int    model_state_load(Model *m, const char *path, uint64_t key);   /* key: what the state belongs to */
+/* Persistent cold sessions on disk for both CPU and Vulkan GPU layers. Return 0 on success. */
+int    model_session_disk_ok(const Model *m);
+int    model_session_save(const Model *m, const char *path, uint64_t key);
+int    model_session_load(Model *m, const char *path, uint64_t key);
 /* In-memory snapshots of the whole conversation (CPU and GPU layers), for the server's prefix cache. NULL / -1 where the
    model cannot do it (Inkling-2). model_truncatable: the state is only a KV cache per position (no recurrent layers, no
    draft layer), so model_truncate(m, pos) can drop the newest tokens without a snapshot. */

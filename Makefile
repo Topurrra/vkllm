@@ -1,16 +1,35 @@
-# Linux / macOS / MinGW build (on Windows with Visual Studio, use build.bat instead)
+# Linux / macOS / Windows build (on Windows, build.bat also works directly from cmd.exe)
 #   make            CPU + Vulkan GPU support (the Vulkan driver is loaded at run time;
 #                   without one the program simply runs on the CPU)
+#   make CC=gcc     override compiler (Clang 19+ with C23 + ThinLTO is default when available)
+#   make LTO=0      disable ThinLTO for faster incremental builds
 #   make GPU=0      CPU only
 #   make GPU=metal  Apple Silicon partial Metal backend (vkllm-metal)
 #   make GPU=1      optional macOS Vulkan portability build (vkllm-vulkan)
 #   make shaders    rebuild src/gpu_shaders.h after editing src/shaders (needs glslangValidator)
-ifeq ($(OS)-$(origin CC),Windows_NT-default)
-  CC = gcc
+ifeq ($(origin CC),default)
+  ifeq ($(OS),Windows_NT)
+    ifneq (,$(shell where clang 2>nul))
+      CC = clang
+    else ifneq (,$(wildcard C:/Program?Files/LLVM/bin/clang.exe))
+      CC = "C:/Program Files/LLVM/bin/clang.exe"
+    else
+      CC = gcc
+    endif
+  else
+    ifneq (,$(shell command -v clang 2>/dev/null))
+      CC = clang
+    else
+      CC = gcc
+    endif
+  endif
 endif
-CC ?= gcc
+CC ?= clang
+CSTD ?= -std=c23
+LTO ?= 1
 GPU ?= 1
 ARCH := $(shell $(CC) -dumpmachine)
+IS_CLANG := $(findstring clang,$(shell $(CC) --version 2>&1))
 
 ifneq (,$(filter aarch64% arm64%,$(ARCH)))
   CPUFLAGS ?= -march=armv8.2-a+dotprod
@@ -18,13 +37,15 @@ else
   CPUFLAGS ?= -mavx2 -mfma -mf16c
   # Win64 guarantees only 16-byte stack alignment. MinGW GCC can emit
   # aligned YMM stores to those slots. Keep explicit AVX2 kernels enabled.
-  ifneq (,$(findstring mingw,$(ARCH)))
-    ifneq (,$(findstring -mmove-max=,$(shell $(CC) -Q --help=target)))
-      override CPUFLAGS += -mprefer-vector-width=128 -mmove-max=128
+  ifeq (,$(IS_CLANG))
+    ifneq (,$(findstring mingw,$(ARCH)))
+      ifneq (,$(findstring -mmove-max=,$(shell $(CC) -Q --help=target)))
+        override CPUFLAGS += -mprefer-vector-width=128 -mmove-max=128
+      endif
     endif
   endif
 endif
-CFLAGS ?= -O3 $(CPUFLAGS) -std=c11 -Wall -Wno-unused-function
+CFLAGS ?= -O3 $(CPUFLAGS) $(CSTD) -Wall -Wno-unused-function
 CFLAGS += -Isrc -Isrc/third_party
 ifneq ($(OS),Windows_NT)
 HOST_OS := $(shell uname -s)
@@ -33,6 +54,29 @@ ifeq ($(HOST_OS),Darwin)
   CFLAGS += -D_DARWIN_C_SOURCE
   GPU = 0
 endif
+endif
+ifneq (,$(IS_CLANG))
+  ifneq (,$(findstring msvc,$(ARCH)))
+    CFLAGS += -fms-runtime-lib=static -D_CRT_SECURE_NO_WARNINGS
+    ifeq ($(LTO),1)
+      CFLAGS += -flto=thin -fuse-ld=lld
+    endif
+  else ifneq (,$(findstring mingw,$(ARCH)))
+    LDFLAGS += -static
+    ifeq ($(LTO),1)
+      CFLAGS += -flto=thin -fuse-ld=lld
+    endif
+  else ifeq ($(HOST_OS),Darwin)
+    ifeq ($(LTO),1)
+      CFLAGS += -flto=thin
+    endif
+  else
+    ifeq ($(LTO),1)
+      ifneq (,$(shell command -v ld.lld 2>/dev/null))
+        CFLAGS += -flto=thin -fuse-ld=lld
+      endif
+    endif
+  endif
 endif
 
 SRC = src/main.c src/advisor.c src/vk_alloc.c src/model.c src/model_meta.c src/package_identity.c src/loopres.c src/forecast.c src/forecast_model.c src/kernels.c src/kernels_x86.c src/kernels_arm.c src/tokenizer.c \

@@ -55,7 +55,14 @@ static inline void vk_cpu_pause(void) {}
     X(vkResetFences) X(vkDeviceWaitIdle) X(vkCreateSemaphore) X(vkDestroySemaphore) \
     X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults)
-#define DECL(f) static PFN_##f f;
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+#define VKLLM_MAYBE_UNUSED [[maybe_unused]]
+#elif defined(__GNUC__) || defined(__clang__)
+#define VKLLM_MAYBE_UNUSED __attribute__((unused))
+#else
+#define VKLLM_MAYBE_UNUSED
+#endif
+#define DECL(f) VKLLM_MAYBE_UNUSED static PFN_##f f;
 VK_GLOBAL(DECL) VK_INSTANCE(DECL) VK_DEVICE(DECL)
 static PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr_;
 
@@ -1911,6 +1918,8 @@ void gpu_close(Gpu *g) {
         buf_free(g, &g->pool_gu); buf_free(g, &g->pool_dn);
         for (int i = 0; i < PL_COUNT; i++) if (g->pipe[i]) vkDestroyPipeline(g->dev, g->pipe[i], NULL);
         if (g->layout) vkDestroyPipelineLayout(g->dev, g->layout, NULL);
+        if (g->qp) vkDestroyQueryPool(g->dev, g->qp, NULL);
+        if (g->xqp) vkDestroyQueryPool(g->dev, g->xqp, NULL);
         if (g->fence) vkDestroyFence(g->dev, g->fence, NULL);
         if (g->tfence) vkDestroyFence(g->dev, g->tfence, NULL);
         if (g->tsem) vkDestroySemaphore(g->dev, g->tsem, NULL);

@@ -22,6 +22,8 @@ typedef struct {
     /* Lightning only. Return the selected ID or -1 on failure. */
     int (*sample)(void *ctx, float *scores, int vocab, int generated_count);
     void *sample_ctx;
+    /* Lightning greedy on-GPU argmax hint: 0 = off, 1 = raw, 2 = chat-masked. */
+    int greedy_pick;
 } TextRequest;
 
 typedef struct {

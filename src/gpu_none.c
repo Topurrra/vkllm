@@ -61,6 +61,12 @@ int gpu_nl_full_step(Gpu *g, const float *embed_row, int pos, int want_logits, f
     if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
     return GPU_PROBE_UNSUPPORTED;
 }
+int gpu_nl_full_step_pick(Gpu *g, const float *embed_row, int pos, int mask_chat, int *out_id,
+                          gpu_nl_cold_experts_fn eval_cold, void *cold_ud, char *err, int errn) {
+    (void)g; (void)embed_row; (void)pos; (void)mask_chat; (void)out_id; (void)eval_cold; (void)cold_ud;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
+    return GPU_PROBE_UNSUPPORTED;
+}
 int gpu_nl_full_prefill(Gpu *g, const float *embed_rows, int pos0, int count,
                         int want_logits, float *logits,
                         gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
@@ -70,11 +76,29 @@ int gpu_nl_full_prefill(Gpu *g, const float *embed_rows, int pos0, int count,
     if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
     return GPU_PROBE_UNSUPPORTED;
 }
+int gpu_nl_full_prefill_pick(Gpu *g, const float *embed_rows, int pos0, int count,
+                             int mask_chat, int *out_id,
+                             gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
+                             char *err, int errn) {
+    (void)g; (void)embed_rows; (void)pos0; (void)count; (void)mask_chat; (void)out_id;
+    (void)eval_cold_batch; (void)cold_ud;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
+    return GPU_PROBE_UNSUPPORTED;
+}
 int gpu_nl_full_spec_cap(const Gpu *g) { (void)g; return 0; }
 int gpu_nl_full_verify(Gpu *g, const float *embed_rows, int pos0, int count,
                        float *logits, gpu_nl_cold_experts_batch_fn eval_cold_batch,
                        void *cold_ud, char *err, int errn) {
     (void)g; (void)embed_rows; (void)pos0; (void)count; (void)logits;
+    (void)eval_cold_batch; (void)cold_ud;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
+    return GPU_PROBE_UNSUPPORTED;
+}
+int gpu_nl_full_verify_pick(Gpu *g, const float *embed_rows, int pos0, int count,
+                            int mask_chat, int *out_ids,
+                            gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
+                            char *err, int errn) {
+    (void)g; (void)embed_rows; (void)pos0; (void)count; (void)mask_chat; (void)out_ids;
     (void)eval_cold_batch; (void)cold_ud;
     if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
     return GPU_PROBE_UNSUPPORTED;

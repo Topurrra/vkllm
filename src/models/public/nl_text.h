@@ -14,8 +14,12 @@ uint64_t nl_memory(const NLModel *model);
 uint64_t nl_memory_for_context(int context);
 int nl_step(NLModel *model, int id, float *logits);
 int nl_prefill(NLModel *model, const int *ids, int count, float *logits);
+int nl_has_gpu_pick(const NLModel *model);
+int nl_step_pick(NLModel *model, int id, int mask_chat, int *out_id);
+int nl_prefill_pick(NLModel *model, const int *ids, int count, int mask_chat, int *out_id);
 int nl_verify_limit(const NLModel *model);
 int nl_verify(NLModel *model, const int *ids, int count, float *logits);
+int nl_verify_pick(NLModel *model, const int *ids, int count, int mask_chat, int *out_ids);
 int nl_verify_commit(NLModel *model, int accepted);
 void nl_verify_abort(NLModel *model);
 
@@ -102,9 +106,18 @@ typedef int (*NLVerifyBackendFn)(void *ctx, const int *ids, int pos0, int count,
                                  float *logits, char *err, size_t cap);
 typedef int (*NLCommitBackendFn)(void *ctx, int accepted, char *err, size_t cap);
 typedef void (*NLResetBackendFn)(void *ctx);
+typedef int (*NLStepPickBackendFn)(void *ctx, int id, int pos, int mask_chat, int *out_id,
+                                   char *err, size_t cap);
+typedef int (*NLPrefillPickBackendFn)(void *ctx, const int *ids, int pos0, int count,
+                                      int mask_chat, int *out_id, char *err, size_t cap);
+typedef int (*NLVerifyPickBackendFn)(void *ctx, const int *ids, int pos0, int count,
+                                     int mask_chat, int *out_ids, char *err, size_t cap);
 int nl_step_bind_backend(NLModel *model, void *ctx, NLStepBackendFn step_fn,
                          NLResetBackendFn reset_fn, NLHeadDestroyFn destroy_fn);
 int nl_prefill_bind_backend(NLModel *model, NLPrefillBackendFn prefill_fn);
 int nl_verify_bind_backend(NLModel *model, NLSpecCapBackendFn cap_fn,
                            NLVerifyBackendFn verify_fn, NLCommitBackendFn commit_fn);
+int nl_pick_bind_backend(NLModel *model, NLStepPickBackendFn step_pick,
+                         NLPrefillPickBackendFn prefill_pick,
+                         NLVerifyPickBackendFn verify_pick);
 void *nl_backend_handle(const NLModel *model, int *out_is_full);

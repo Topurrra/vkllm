@@ -283,5 +283,86 @@ void main() {
         // NL_OP_ADD_INPLACE: a[idx] += b[idx]
         uint idx = wg * 128u + tid;
         if (idx < p.n) F32(p.a).v[idx] += F32(p.b).v[idx];
+    } else if (p.op == 9u) {
+        // NL_OP_ARGMAX: gx = 64 chunks, gy = T rows; a = logits[T * n], d = partial[T * 64 * 3] uints
+        // aux0 = chat-mask limit (0 = raw, 1000 = mask j < aux0 except EOS=2 and IM_END=11)
+        uint row = gl_WorkGroupID.y;
+        uint chunk = (p.n + 63u) >> 6;
+        uint lo = wg * chunk;
+        uint hi = min(p.n, lo + chunk);
+        uint rbase = row * p.n;
+        uint bad = 0u;
+        uint best_id = 0xffffffffu;
+        float best_v = -3.402823466e38;
+        for (uint j = lo + tid; j < hi; j += 128u) {
+            float v = F32(p.a).v[rbase + j];
+            if ((floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u) {
+                bad = 1u;
+                continue;
+            }
+            if (p.aux0 != 0u && j < p.aux0 && j != 2u && j != 11u) continue;
+            if (best_id == 0xffffffffu || v > best_v || (v == best_v && j < best_id)) {
+                best_v = v;
+                best_id = j;
+            }
+        }
+        sbuf[tid] = best_v;
+        sc[tid] = best_id;
+        sq[tid] = float(bad);
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                if (sq[tid + s] != 0.0) sq[tid] = 1.0;
+                uint oid = sc[tid + s];
+                float ov = sbuf[tid + s];
+                uint cid = sc[tid];
+                float cv = sbuf[tid];
+                if (oid != 0xffffffffu &&
+                    (cid == 0xffffffffu || ov > cv || (ov == cv && oid < cid))) {
+                    sbuf[tid] = ov;
+                    sc[tid] = oid;
+                }
+            }
+            barrier();
+        }
+        if (tid == 0u) {
+            uint ob = (row * 64u + wg) * 3u;
+            U32(p.d).v[ob] = floatBitsToUint(sbuf[0]);
+            U32(p.d).v[ob + 1u] = sc[0];
+            U32(p.d).v[ob + 2u] = sq[0] != 0.0 ? 1u : 0u;
+        }
+    } else if (p.op == 10u) {
+        // NL_OP_ARGMAX_MERGE: gx = T rows; a = partial[T * 64 * 3] uints, d = out_ids[T] uints
+        uint ib = (wg * 64u + tid) * 3u;
+        uint bad = 0u;
+        uint cid = 0xffffffffu;
+        float cv = -3.402823466e38;
+        if (tid < 64u) {
+            cv = uintBitsToFloat(U32(p.a).v[ib]);
+            cid = U32(p.a).v[ib + 1u];
+            bad = U32(p.a).v[ib + 2u];
+        }
+        sbuf[tid] = cv;
+        sc[tid] = cid;
+        sq[tid] = float(bad);
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                if (sq[tid + s] != 0.0) sq[tid] = 1.0;
+                uint oid = sc[tid + s];
+                float ov = sbuf[tid + s];
+                uint mid = sc[tid];
+                float mv = sbuf[tid];
+                if (oid != 0xffffffffu &&
+                    (mid == 0xffffffffu || ov > mv || (ov == mv && oid < mid))) {
+                    sbuf[tid] = ov;
+                    sc[tid] = oid;
+                }
+            }
+            barrier();
+        }
+        if (tid == 0u) {
+            U32(p.d).v[wg] = sq[0] != 0.0 ? 0xfffffffeu : sc[0];
+        }
     }
 }

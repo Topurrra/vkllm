@@ -10,6 +10,7 @@
 
 #include <float.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -92,6 +93,9 @@ struct NLModel {
     NLSpecCapBackendFn spec_cap_backend;
     NLVerifyBackendFn verify_backend;
     NLCommitBackendFn commit_backend;
+    NLStepPickBackendFn step_pick_backend;
+    NLPrefillPickBackendFn prefill_pick_backend;
+    NLVerifyPickBackendFn verify_pick_backend;
     NLResetBackendFn step_reset;
     NLHeadDestroyFn step_destroy;
     int verify_active, verify_start, verify_count;
@@ -755,8 +759,10 @@ typedef struct {
     const Moe *w;
     const float *x;
     const int *ids;
+    const float *weights;
     float *up_buf;
-    float *down_buf;
+    float *accum_out;
+    _Atomic int *bad;
     int count;
     int chunks;
     int stage;
@@ -766,13 +772,13 @@ static void cold_expert_worker(void *ctx, int task, int thread) {
     const NLColdJob *j = (const NLColdJob *)ctx;
     (void)thread;
     if (ctrlc_pressed()) return;
-    int k = task / j->chunks;
-    int c = task % j->chunks;
-    int first = c * 32;
-    const Expert *ex = &j->w->expert[j->ids[k]];
     if (j->stage == 0) {
+        int k = task / j->chunks;
+        int c = task % j->chunks;
+        int first = c * 32;
         int end = first + 32;
         if (end > EXPAND) end = EXPAND;
+        const Expert *ex = &j->w->expert[j->ids[k]];
         float *dst = j->up_buf + (size_t)k * EXPAND;
         int r = first;
         if (ex->up.type == TP_U8) {
@@ -791,16 +797,38 @@ static void cold_expert_worker(void *ctx, int task, int thread) {
             dst[r] = v * v;
         }
     } else {
+        int first = task * 32;
         int end = first + 32;
         if (end > NL_HIDDEN) end = NL_HIDDEN;
-        const float *src = j->up_buf + (size_t)k * EXPAND;
-        float *dst = j->down_buf + (size_t)k * NL_HIDDEN;
+        int nb = 0;
         int r = first;
-        if (ex->down.type == TP_U8) {
-            for (; r + 4 <= end; r += 4) row_dot4_nvfp4(&ex->down, r, src, dst + r);
+        for (; r + 4 <= end; r += 4) {
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int k = 0; k < j->count; ++k) {
+                const Expert *ex = &j->w->expert[j->ids[k]];
+                const float *src = j->up_buf + (size_t)k * EXPAND;
+                float tmp4[4];
+                if (ex->down.type == TP_U8) row_dot4_nvfp4(&ex->down, r, src, tmp4);
+                else for (int q = 0; q < 4; ++q) tmp4[q] = row_dot(&ex->down, r + q, src);
+                float wk = j->weights[k];
+                for (int q = 0; q < 4; ++q) acc[q] += wk * tmp4[q];
+            }
+            for (int q = 0; q < 4; ++q) {
+                j->accum_out[r + q] = acc[q];
+                if (!isfinite(acc[q])) nb = 1;
+            }
         }
-        for (; r < end; ++r)
-            dst[r] = row_dot(&ex->down, r, src);
+        for (; r < end; ++r) {
+            float sum = 0.0f;
+            for (int k = 0; k < j->count; ++k) {
+                const Expert *ex = &j->w->expert[j->ids[k]];
+                const float *src = j->up_buf + (size_t)k * EXPAND;
+                sum += j->weights[k] * row_dot(&ex->down, r, src);
+            }
+            j->accum_out[r] = sum;
+            if (!isfinite(sum)) nb = 1;
+        }
+        if (nb) atomic_store_explicit(j->bad, 1, memory_order_relaxed);
     }
 }
 
@@ -812,21 +840,16 @@ int nl_eval_experts_cpu(NLModel *m, int moe_idx, const float *x,
     const Moe *w = &m->moe[moe_idx];
     for (int k = 0; k < count; ++k)
         if (ids[k] < 0 || ids[k] >= NL_EXPERTS || !isfinite(weights[k])) return -1;
+    _Atomic int bad = 0;
     int up_chunks = (EXPAND + 31) / 32;
-    NLColdJob j0 = {w, x, ids, m->cold_up, m->routed, count, up_chunks, 0};
+    NLColdJob j0 = {w, x, ids, weights, m->cold_up, accum_out, &bad, count, up_chunks, 0};
     pool_run(cold_expert_worker, &j0, count * up_chunks);
     if (ctrlc_pressed()) return -1;
     int dn_chunks = (NL_HIDDEN + 31) / 32;
-    NLColdJob j1 = {w, x, ids, m->cold_up, m->routed, count, dn_chunks, 1};
-    pool_run(cold_expert_worker, &j1, count * dn_chunks);
+    NLColdJob j1 = {w, x, ids, weights, m->cold_up, accum_out, &bad, count, dn_chunks, 1};
+    pool_run(cold_expert_worker, &j1, dn_chunks);
     if (ctrlc_pressed()) return -1;
-    for (int i = 0; i < NL_HIDDEN; ++i) {
-        float sum = 0.0f;
-        for (int k = 0; k < count; ++k)
-            sum += weights[k] * m->routed[(size_t)k * NL_HIDDEN + i];
-        accum_out[i] = sum;
-    }
-    return finite_vector(accum_out, NL_HIDDEN) ? 0 : -1;
+    return atomic_load_explicit(&bad, memory_order_relaxed) ? -1 : 0;
 }
 
 typedef struct {
@@ -980,6 +1003,20 @@ int nl_verify_bind_backend(NLModel *m, NLSpecCapBackendFn cap_fn,
     m->verify_backend = verify_fn;
     m->commit_backend = commit_fn;
     return 0;
+}
+
+int nl_pick_bind_backend(NLModel *m, NLStepPickBackendFn step_pick,
+                         NLPrefillPickBackendFn prefill_pick,
+                         NLVerifyPickBackendFn verify_pick) {
+    if (!m || !m->step_backend || !step_pick || m->pos || m->ss) return -1;
+    m->step_pick_backend = step_pick;
+    m->prefill_pick_backend = prefill_pick;
+    m->verify_pick_backend = verify_pick;
+    return 0;
+}
+
+int nl_has_gpu_pick(const NLModel *m) {
+    return m && m->step_pick_backend && !m->ss;
 }
 
 void *nl_backend_handle(const NLModel *m, int *out_is_full) {
@@ -1304,6 +1341,67 @@ int nl_verify(NLModel *m, const int *ids, int count, float *logits) {
     }
     if (projection_f32_result(logits, (size_t)count, VOCAB, NULL) != PROJECTION_OK) {
         fprintf(stderr, "Lightning Vulkan verify returned nonfinite logits\n");
+        nl_reset(m);
+        return -1;
+    }
+    m->verify_active = 1;
+    m->verify_start = m->pos;
+    m->verify_count = count;
+    return 0;
+}
+
+int nl_step_pick(NLModel *m, int id, int mask_chat, int *out_id)
+{
+    if (!m || !out_id || !m->step_pick_backend || m->ss || m->verify_active ||
+        id < 0 || id >= VOCAB || m->pos >= m->context || ctrlc_pressed())
+        return -1;
+    char err[192] = "";
+    int picked = -1;
+    if (m->step_pick_backend(m->step_ctx, id, m->pos, mask_chat, &picked, err, sizeof err) != 0) {
+        fprintf(stderr, "Lightning Vulkan step pick failed: %s\n", *err ? err : "runtime error");
+        return -1;
+    }
+    *out_id = picked;
+    if (picked >= 0 && picked < VOCAB) ++m->pos;
+    return 0;
+}
+
+int nl_prefill_pick(NLModel *m, const int *ids, int count, int mask_chat, int *out_id) {
+    if (!m || !ids || !out_id || !m->step_pick_backend || m->ss || count < 1 ||
+        m->pos + count > m->context || ctrlc_pressed())
+        return -1;
+    if (m->verify_active) return -1;
+    for (int i = 0; i < count; ++i)
+        if (ids[i] < 0 || ids[i] >= VOCAB) return -1;
+    if (count > 1 && m->prefill_pick_backend && nl_prefill_enabled()) {
+        char err[192] = "";
+        int picked = -1;
+        if (m->prefill_pick_backend(m->step_ctx, ids, m->pos, count, mask_chat,
+                                    &picked, err, sizeof err) != 0) {
+            fprintf(stderr, "Lightning Vulkan prefill pick failed: %s\n", *err ? err : "runtime error");
+            return -1;
+        }
+        *out_id = picked;
+        if (picked >= 0 && picked < VOCAB) m->pos += count;
+        return 0;
+    }
+    for (int i = 0; i + 1 < count; ++i) {
+        if (nl_step(m, ids[i], NULL) != 0) return -1;
+    }
+    return nl_step_pick(m, ids[count - 1], mask_chat, out_id);
+}
+
+int nl_verify_pick(NLModel *m, const int *ids, int count, int mask_chat, int *out_ids) {
+    int cap = nl_verify_limit(m);
+    if (!m || !ids || !out_ids || !m->verify_pick_backend || m->ss || cap < 1 ||
+        count < 2 || count > cap + 1 || m->pos + count > m->context || ctrlc_pressed())
+        return -1;
+    for (int i = 0; i < count; ++i)
+        if (ids[i] < 0 || ids[i] >= VOCAB) return -1;
+    char err[192] = "";
+    if (m->verify_pick_backend(m->step_ctx, ids, m->pos, count, mask_chat,
+                               out_ids, err, sizeof err) != 0) {
+        fprintf(stderr, "Lightning Vulkan verify pick failed: %s\n", *err ? err : "runtime error");
         nl_reset(m);
         return -1;
     }

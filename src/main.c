@@ -9772,7 +9772,7 @@ static AutoInputs current_inputs(const Settings *s,const AutoGpuDecision *gate,c
     in.calibration_threads=run->calibration_threads;
     in.prefix=s->prefix_cache; in.vision=s->vision;
 #define ORIGIN(out,key) in.out=g_set[find_opt(key)]
-    ORIGIN(repack_origin,"repack"); ORIGIN(fast_origin,"fast_scores");
+    ORIGIN(repack_origin,"repack"); ORIGIN(repack_experts_origin,"repack_experts"); ORIGIN(fast_origin,"fast_scores");
     ORIGIN(prefix_origin,"prefix_cache"); ORIGIN(mtp_origin,"mtp");
     ORIGIN(experts_origin,"gpu_experts"); ORIGIN(expert_cache_origin,"gpu_expert_cache");
     ORIGIN(draft_gpu_origin,"draft_gpu_layers"); ORIGIN(draft_origin,"draft_model");
@@ -9799,6 +9799,7 @@ static void advice_baseline(const Settings *s,const ModelMeta *meta,const Hardwa
         in.preload.origin=in.engram.origin=in.kv.origin=in.budget_origin=AUTO_SRC_INI;
     in.threads_origin=in.mtp_origin=in.fast_origin=in.repack_origin=in.prefix_origin=
         in.experts_origin=in.expert_cache_origin=in.draft_gpu_origin=AUTO_SRC_INI;
+    in.repack_experts_origin=AUTO_SRC_CLI;
     AutoPlan current;
     auto_plan_effective(hw,meta,s->model,"",&in,&current);
     if (current.error) {
@@ -10947,8 +10948,8 @@ static int trial_manage(int learn,Settings *s,const char *prompt,const ModelMeta
     /* No experts exist in a dense model. The stock CPU path also has no
        implicit device cache. Normalize automatic sentinels before pricing. */
     if (!in.layers.value || !model_meta_info(meta)->experts) {
-        if (in.experts_origin<AUTO_SRC_PROFILE) in.model.gpu_experts=0;
-        if (in.expert_cache_origin<AUTO_SRC_PROFILE) in.model.gpu_expert_cache=0;
+        if (in.experts_origin<AUTO_SRC_PROFILE || in.model.gpu_experts<0) in.model.gpu_experts=0;
+        if (in.expert_cache_origin<AUTO_SRC_PROFILE || in.model.gpu_expert_cache<0) in.model.gpu_expert_cache=0;
     }
     TuneSet set;
     auto_candidates(&g->hw,meta,&in,&set,stderr);
@@ -11015,6 +11016,7 @@ static int native_sampling(NativeSampler *a,TextRequest *q,const Settings *s) {
     a->seen=malloc(request_lightning_vocab());
     if (!a->dist.c || !a->seen) { free(a->dist.c); free(a->seen); return -1; }
     q->sample=native_draw; q->sample_ctx=a;
+    q->greedy_pick = (s->temperature<=0 && s->presence_penalty==0.0) ? ((q->raw || q->prompt_ids) ? 1 : 2) : 0;
     return 0;
 }
 static void native_sampling_free(NativeSampler *a) {
@@ -12064,7 +12066,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "cannot apply model path returned by --pull\n"); return 1;
         }
     }
-    int auto_layer_limit=0, auto_draft_limit=0;
+    int auto_layer_limit=0, auto_draft_limit=0, auto_drop_repack_experts=0;
     AutoCosts explain_costs={0};
     uint64_t auto_cache_base=0;
     AutoRuntimeInput auto_run={serve,pool_ready?pool_size():0,logits_test!=NULL,
@@ -12149,6 +12151,7 @@ int main(int argc, char **argv) {
         auto_layer_limit=pl.costs.decode_gpu_layers;
         auto_cache_base=pl.costs.auto_cache_base;
         auto_draft_limit=pl.costs.bytes.draft_gpu_layers;
+        auto_drop_repack_experts=pl.costs.drop_repack_experts;
         if (auto_explain || sys_memory_reporting()) {
             explain_costs=pl.costs;
             explain_memory_plan(&explain_costs);
@@ -12202,6 +12205,7 @@ int main(int argc, char **argv) {
     mo.gpu_device=managed&&admission.expected?collection.result.selected:s.gpu_device;
     mo.auto_gpu_limit=auto_layer_limit;
     mo.auto_cache_base=auto_cache_base;
+    if (auto_drop_repack_experts) mo.repack_experts=0;
     mo.skip_all=skip_all;
     if (!dense_imat_out && strcmp(s.control_vector_mode, "project") && strcmp(s.control_vector_mode, "add")) {
         fprintf(stderr, "control_vector_mode must be project or add\n"); return 1;

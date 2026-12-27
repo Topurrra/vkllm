@@ -188,14 +188,24 @@ int  gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want
 void gpu_nl_full_reset(Gpu *g);
 int  gpu_nl_full_step(Gpu *g, const float *embed_row, int pos, int want_logits, float *logits,
                       gpu_nl_cold_experts_fn eval_cold, void *cold_ud, char *err, int errn);
+int  gpu_nl_full_step_pick(Gpu *g, const float *embed_row, int pos, int mask_chat, int *out_id,
+                           gpu_nl_cold_experts_fn eval_cold, void *cold_ud, char *err, int errn);
 int  gpu_nl_full_prefill(Gpu *g, const float *embed_rows, int pos0, int count,
                          int want_logits, float *logits,
                          gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
                          char *err, int errn);
+int  gpu_nl_full_prefill_pick(Gpu *g, const float *embed_rows, int pos0, int count,
+                              int mask_chat, int *out_id,
+                              gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
+                              char *err, int errn);
 int  gpu_nl_full_spec_cap(const Gpu *g);
 int  gpu_nl_full_verify(Gpu *g, const float *embed_rows, int pos0, int count,
                         float *logits, gpu_nl_cold_experts_batch_fn eval_cold_batch,
                         void *cold_ud, char *err, int errn);
+int  gpu_nl_full_verify_pick(Gpu *g, const float *embed_rows, int pos0, int count,
+                             int mask_chat, int *out_ids,
+                             gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
+                             char *err, int errn);
 int  gpu_nl_full_commit(Gpu *g, int accepted, char *err, int errn);
 /* Dedicated gpu_nl_head_open_checked handle, no head setup. Cache only mapped immutable weights. */
 int gpu_fh_gemm(Gpu *g, const void *w, int half, int immutable, const float *x, float *y,

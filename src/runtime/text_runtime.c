@@ -470,16 +470,29 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
         rt->hist_len=0;
         token_draft_reset(rt->draft);
     }
+    int pick_mode = q->sample ? q->greedy_pick : (close_ids ? 2 : 1);
+    int gpu_pick = pick_mode != 0 && nl_env_on("VKLLM_NL_GPU_PICK") && nl_has_gpu_pick(rt->nl);
+    int mask_chat = (pick_mode == 2);
+    int prefill_pick = -1;
     double begin=now_sec();
     for (int i=0;i<n;) {
         if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
         int chunk=n-i;
         if (chunk>64) chunk=64;
-        float *scores=i+chunk==n?rt->logits:NULL;
-        if (nl_prefill(rt->nl,rt->ids+i,chunk,scores)) {
-            if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
-            snprintf(r->err,r->cap,"prefill failed at token %d",i);
-            return TEXT_RUN_ERROR;
+        int is_last=(i+chunk==n);
+        if (is_last && gpu_pick) {
+            if (nl_prefill_pick(rt->nl,rt->ids+i,chunk,mask_chat,&prefill_pick)) {
+                if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
+                snprintf(r->err,r->cap,"prefill failed at token %d",i);
+                return TEXT_RUN_ERROR;
+            }
+        } else {
+            float *scores=is_last?rt->logits:NULL;
+            if (nl_prefill(rt->nl,rt->ids+i,chunk,scores)) {
+                if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
+                snprintf(r->err,r->cap,"prefill failed at token %d",i);
+                return TEXT_RUN_ERROR;
+            }
         }
         i+=chunk;
     }
@@ -493,8 +506,15 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
     int cur=-1, need_feed_last=0;
     if (r->result.output_tokens<q->limit) {
         if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
-        int s_rc=lightning_select(r,rt->logits,close_ids,r->result.output_tokens,&cur);
-        if (s_rc) return s_rc;
+        if (gpu_pick) {
+            if (prefill_pick==-2) return run_error(r,"nonfinite output scores");
+            if (prefill_pick<0 || prefill_pick>=NL_TOKEN_VOCAB)
+                return run_error(r,"sampler returned an invalid ID");
+            cur=prefill_pick;
+        } else {
+            int s_rc=lightning_select(r,rt->logits,close_ids,r->result.output_tokens,&cur);
+            if (s_rc) return s_rc;
+        }
         if (cur==NL_TOKEN_EOS || cur==NL_TOKEN_IM_END) {
             r->result.stop_token=cur;
             cur=-1;
@@ -531,13 +551,22 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
         }
 
         if (nd<=0) {
-            if (nl_step(rt->nl,cur,rt->logits))
-                return run_error(r,"could not advance text generation");
-            if (rt->hist && rt->hist_len<rt->context) rt->hist[rt->hist_len++]=cur;
-            need_feed_last=0;
             int nxt=-1;
-            int s_rc=lightning_select(r,rt->logits,close_ids,r->result.output_tokens,&nxt);
-            if (s_rc) return s_rc;
+            if (gpu_pick) {
+                if (nl_step_pick(rt->nl,cur,mask_chat,&nxt))
+                    return run_error(r,"could not advance text generation");
+                if (nxt==-2) return run_error(r,"nonfinite output scores");
+                if (nxt<0 || nxt>=NL_TOKEN_VOCAB) return run_error(r,"sampler returned an invalid ID");
+                if (rt->hist && rt->hist_len<rt->context) rt->hist[rt->hist_len++]=cur;
+                need_feed_last=0;
+            } else {
+                if (nl_step(rt->nl,cur,rt->logits))
+                    return run_error(r,"could not advance text generation");
+                if (rt->hist && rt->hist_len<rt->context) rt->hist[rt->hist_len++]=cur;
+                need_feed_last=0;
+                int s_rc=lightning_select(r,rt->logits,close_ids,r->result.output_tokens,&nxt);
+                if (s_rc) return s_rc;
+            }
             if (nxt==NL_TOKEN_EOS || nxt==NL_TOKEN_IM_END) {
                 r->result.stop_token=nxt;
                 cur=-1;
@@ -549,20 +578,39 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
             cur=nxt;
             need_feed_last=1;
         } else {
-            int v_ids[NL_VERIFY_MAX];
+            int v_ids[NL_VERIFY_MAX], v_picks[NL_VERIFY_MAX];
             v_ids[0]=cur;
             for (int k=0;k<nd;++k) v_ids[1+k]=drafts[k];
-            if (nl_verify(rt->nl,v_ids,1+nd,rt->logits))
-                return run_error(r,"could not advance speculative text generation");
+            if (gpu_pick) {
+                if (nl_verify_pick(rt->nl,v_ids,1+nd,mask_chat,v_picks))
+                    return run_error(r,"could not advance speculative text generation");
+                for (int k=0;k<1+nd;++k) {
+                    if (v_picks[k]==-2) {
+                        nl_verify_abort(rt->nl);
+                        return run_error(r,"nonfinite output scores");
+                    }
+                    if (v_picks[k]<0 || v_picks[k]>=NL_TOKEN_VOCAB) {
+                        nl_verify_abort(rt->nl);
+                        return run_error(r,"sampler returned an invalid ID");
+                    }
+                }
+            } else {
+                if (nl_verify(rt->nl,v_ids,1+nd,rt->logits))
+                    return run_error(r,"could not advance speculative text generation");
+            }
             if (rt->hist && rt->hist_len<rt->context) rt->hist[rt->hist_len++]=cur;
             need_feed_last=0;
 
             int accepted=0, next_cur=-1, stop_tok=0;
             for (int a=0;a<nd;++a) {
                 int cand=-1;
-                int s_rc=lightning_select(r,rt->logits+(size_t)a*NL_TOKEN_VOCAB,
-                                          close_ids,r->result.output_tokens,&cand);
-                if (s_rc) { nl_verify_abort(rt->nl); return s_rc; }
+                if (gpu_pick) {
+                    cand=v_picks[a];
+                } else {
+                    int s_rc=lightning_select(r,rt->logits+(size_t)a*NL_TOKEN_VOCAB,
+                                              close_ids,r->result.output_tokens,&cand);
+                    if (s_rc) { nl_verify_abort(rt->nl); return s_rc; }
+                }
                 if (cand==drafts[a]) {
                     r->result.output_tokens++;
                     int status=emit_token(r,cand);
@@ -588,9 +636,13 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
             }
             if (accepted==nd) {
                 int bonus=-1;
-                int s_rc=lightning_select(r,rt->logits+(size_t)nd*NL_TOKEN_VOCAB,
-                                          close_ids,r->result.output_tokens,&bonus);
-                if (s_rc) return s_rc;
+                if (gpu_pick) {
+                    bonus=v_picks[nd];
+                } else {
+                    int s_rc=lightning_select(r,rt->logits+(size_t)nd*NL_TOKEN_VOCAB,
+                                              close_ids,r->result.output_tokens,&bonus);
+                    if (s_rc) return s_rc;
+                }
                 if (bonus==NL_TOKEN_EOS || bonus==NL_TOKEN_IM_END) {
                     r->result.stop_token=bonus;
                     cur=-1;

@@ -706,6 +706,7 @@ static AutoFit price_plan(const Hardware *h, const ModelMeta *meta, const ModelM
     c->context = v->o.ctx_len;
     c->measured_threads = in->calibration_threads>0 && v->threads==in->calibration_threads &&
         !v->gpu_layers && !v->o.draft_gpu_layers;
+    c->drop_repack_experts = in->model.repack_experts && !v->o.repack_experts;
     c->prompt_gpu_layers = v->gpu_layers;
     c->decode_gpu_layers = v->o.gpu_prefill_only ? 0 : v->gpu_layers;
     c->requested_gpu = v->gpu_layers > 0 || v->o.draft_gpu_layers != 0;
@@ -825,6 +826,12 @@ static AutoFit price_plan(const Hardware *h, const ModelMeta *meta, const ModelM
         (m->unknown & ~(unsigned)MODEL_MEM_DISK)) return c->fit=AUTO_FIT_UNKNOWN;
     return c->fit=AUTO_FIT_FEASIBLE;
 }
+static int experts_explicit(const AutoInputs *in) {
+    return auto_fixed(in->experts_origin) && in->model.gpu_experts >= 0;
+}
+static int expert_cache_explicit(const AutoInputs *in) {
+    return auto_fixed(in->expert_cache_origin) && in->model.gpu_expert_cache >= 0;
+}
 static AutoFit shrink_plan(const Hardware *h,const ModelMeta *meta,const ModelMeta *draft,
                            const AutoInputs *in, AutoCandidate *v, AutoCosts *cost) {
     /* Required capacity and explicit quality choices survive until a concrete
@@ -837,8 +844,9 @@ static AutoFit shrink_plan(const Hardware *h,const ModelMeta *meta,const ModelMe
         if (!pressure && !missing) return f;  /* e.g. independently admitted device, unknown incremental heap */
         if (v->o.preload && !auto_fixed(in->preload.origin)) v->o.preload=0;
         else if (!v->o.engram_direct && !auto_fixed(in->engram.origin)) v->o.engram_direct=1;
-        else if (v->o.gpu_expert_cache && !auto_fixed(in->expert_cache_origin)) v->o.gpu_expert_cache=0;
-        else if (v->o.gpu_experts && !auto_fixed(in->experts_origin)) v->o.gpu_experts=0;
+        else if (v->o.repack_experts && in->repack_experts_origin < AUTO_SRC_CLI) v->o.repack_experts=0;
+        else if (v->o.gpu_expert_cache && !expert_cache_explicit(in)) v->o.gpu_expert_cache=0;
+        else if (v->o.gpu_experts && !experts_explicit(in)) v->o.gpu_experts=0;
         else if (v->o.repack && !auto_fixed(in->repack_origin)) v->o.repack=0;
         else if (v->o.fast_scores && !auto_fixed(in->fast_origin)) v->o.fast_scores=0;
         else if (v->slots>1 && !auto_fixed(in->slots.origin)) v->slots=1;
@@ -874,7 +882,7 @@ static void plan_hot_cache(const Hardware *h,const ModelMeta *meta,const ModelMe
     uint64_t budget=in->device?in->device->budget:h->gpu.budget;
     if (!info->experts || !info->expert_bytes || !cost->decode_gpu_layers ||
         h->fake || cost->shared_pool || !cost->available_known || !cost->capacity_known ||
-        !vram || !budget || best->o.gpu_experts || auto_fixed(in->expert_cache_origin) ||
+        !vram || !budget || best->o.gpu_experts || expert_cache_explicit(in) ||
         (!draft && best->o.draft_model && best->o.draft_model[0]) ||
         (cost->bytes.unknown & (MODEL_MEM_INK|MODEL_MEM_SIDECAR))) return;
 
@@ -1000,8 +1008,8 @@ static void plan_checked(const Hardware *h,const ModelMeta *meta,const char *dra
             AutoCandidate gpu=initial; AutoCosts cost;
             gpu.gpu_layers=n; gpu.o.gpu_layers=n; gpu.o.gpu_prefill_only=prompt_only;
             /* Price explicit residency here. Optional cache is priced last. */
-            if (!auto_fixed(in->experts_origin)) gpu.o.gpu_experts=0;
-            if (!auto_fixed(in->expert_cache_origin)) gpu.o.gpu_expert_cache=0;
+            if (!experts_explicit(in)) gpu.o.gpu_experts=0;
+            if (!expert_cache_explicit(in)) gpu.o.gpu_expert_cache=0;
             AutoFit f=shrink_plan(h,meta,draft,in,&gpu,&cost);
             int acceptable=f==AUTO_FIT_FEASIBLE || f==AUTO_FIT_UNKNOWN;
             if (acceptable && (explicit_gpu || !(cost.bytes.unknown&(MODEL_MEM_INK|MODEL_MEM_SIDECAR))) &&
@@ -1097,6 +1105,8 @@ static void plan_checked(const Hardware *h,const ModelMeta *meta,const char *dra
     else if (gate && gate->action==AUTO_GPU_SKIP && auto_fixed(in->layers.origin) && !in->layers.value)
         note(p,"GPU: CPU-only configuration selected. GPU probe skipped.");
     else note(p,"GPU not selected: %s",gate&&gate->reason?gate->reason:"no admitted GPU route");
+    if (c_best.drop_repack_experts && p->nnotes + 3 <= AUTO_MAX_NOTES)
+        note(p,"Opportunistic repack_experts skipped for this session to fit current available host RAM.");
 }
 typedef struct { double W, E, copy, kv_pos, batch_min, kv_copies; int preload, eng, gpu_on, q8, ctx, kv_in_ram; } MemPlan;
 static double kv_gb(const MemPlan *m) { return m->kv_in_ram ? m->kv_pos * m->ctx * m->kv_copies * (m->q8 == 2 ? 0.32 : m->q8 == 1 ? Q8_KV_RATIO : 1.0) / GIB : 0; }
@@ -1443,6 +1453,7 @@ void auto_print_pressure(const AutoPlan *p, const AutoInputs *in,
         auto_fixed(in->preload.origin) && in->preload.value && m->cache>engram ? "preload":NULL,
         auto_fixed(in->engram.origin) && engram ? "engram_cache":NULL,
         auto_fixed(in->repack_origin) && m->repack ? "repack":NULL,
+        in->repack_experts_origin==AUTO_SRC_CLI && m->repack ? "repack_experts":NULL,
         auto_fixed(in->context.origin) && in->context.value>4096 ? "context":NULL,
         auto_fixed(in->batch.origin) && in->batch.value>SPEC_MAX+1 ? "batch":NULL
     };
@@ -1591,8 +1602,8 @@ AutoFit auto_tune_price(const Hardware *hw,const ModelMeta *meta,const AutoInput
         (p.threads!=in->threads && (in->pool_fixed || auto_fixed(in->threads_origin))) ||
         (p.batch!=o.batch && auto_fixed(in->batch.origin)) ||
         (p.layers!=in->layers.value && auto_fixed(in->layers.origin)) ||
-        (p.experts!=o.gpu_experts && auto_fixed(in->experts_origin)) ||
-        (p.cache_mb!=o.gpu_expert_cache && auto_fixed(in->expert_cache_origin)) ||
+        (p.experts!=o.gpu_experts && experts_explicit(in)) ||
+        (p.cache_mb!=o.gpu_expert_cache && expert_cache_explicit(in)) ||
         (p.repack!=o.repack && auto_fixed(in->repack_origin))) return cost->fit;
     o.gpu_layers=p.layers; o.gpu_experts=p.experts; o.gpu_expert_cache=p.cache_mb;
     o.batch=p.batch; o.repack=p.repack;

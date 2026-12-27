@@ -84,7 +84,7 @@ static const Opt OPTS[] = {
     {"model", S_STR(model), "model file made by tools/convert.py"},
     {"models_dir", S_STR(models_dir), "local model library (search subfolders by unique filename)"},
     {"system", S_STR(system), "system prompt (instructions for the assistant)"},
-    {"effort", S_STR(effort), "thinking: auto (the model's default), off, on; Qwen4 also low, high, xhigh"},
+    {"effort", S_STR(effort), "thinking: auto (the model's default), off, none, on, low, medium, high, xhigh"},
     {"max_tokens", S_INT(max_tokens), "maximum tokens per answer"},
     {"context", S_INT(context), "conversation length limit in tokens"},
     {"temperature", S_DBL(temperature), "randomness (0 = always the most likely token)"},
@@ -6547,7 +6547,7 @@ static int init_chat_model_globals(Model *m, const Settings *s, Vision **vis_ptr
         e = model_cfg(m, C_FAMILY) == FAMILY_QWEN4 ? "high" : def == 2 ? "off" : "on";
         if (!s->quiet && !g_ink) fprintf(stderr, "thinking: %s (the model's default; set effort = on/off to change)\n", e);
     }
-    int thinking_on = strcmp(e, "off") != 0 && !g_ink;
+    int thinking_on = strcmp(e, "off") != 0 && strcmp(e, "none") != 0 && !g_ink;
     if (family == FAMILY_LLAMA && !g_llama_think) thinking_on = 0;
     g_think_unset = llama_auto;
     if (g_kind == CHAT_KIND_GEMMA4) {
@@ -10422,10 +10422,10 @@ static int trial_prepare(TrialRequest *r,const ModelMeta *meta,const Settings *s
             if (!def) def=family==FAMILY_QWEN35 && !h->cfg[C_EXPERTS] && h->cfg[C_HIDDEN]<=2048?2:1;
             e=family==FAMILY_QWEN4?"high":def==2?"off":"on";
         }
-        r->thinking=strcmp(e,"off")!=0;
+        r->thinking=strcmp(e,"off")!=0 && strcmp(e,"none")!=0;
         char msg[64];
         if (g_si_effort) snprintf(msg, sizeof msg, "Reasoning effort: %s", si_effort_level(e));
-        else snprintf(msg,sizeof msg,"Reasoning effort is set to %s.",!strcmp(e,"on")?"high":e);
+        else snprintf(msg,sizeof msg,"Reasoning effort is set to %s.",!strcmp(e,"on")||!strcmp(e,"medium")?"high":(!strcmp(e,"off")||!strcmp(e,"none"))?"off":e);
         Toks p={0};
         chat_start(&p,&t,family,s->system,msg);
         turn_start(&p,&t,"user"); tk_content(&p,&t,text); turn_end(&p,&t);
@@ -11842,8 +11842,8 @@ int main(int argc, char **argv) {
     }
     if (strcmp(s.tool_approval, "ask") && strcmp(s.tool_approval, "allow")) { fprintf(stderr, "tool_approval must be ask or allow\n"); return 1; }
     const char *e = s.effort;
-    if (strcmp(e, "auto") && strcmp(e, "off") && strcmp(e, "on") && strcmp(e, "low") && strcmp(e, "high") && strcmp(e, "xhigh")) {
-        fprintf(stderr, "effort must be auto, off, on, low, high or xhigh\n"); return 1;
+    if (strcmp(e, "auto") && strcmp(e, "off") && strcmp(e, "none") && strcmp(e, "on") && strcmp(e, "low") && strcmp(e, "medium") && strcmp(e, "high") && strcmp(e, "xhigh")) {
+        fprintf(stderr, "effort must be auto, off, none, on, low, medium, high or xhigh\n"); return 1;
     }
     if (auto_flag || auto_write) {   /* the model is known: tune the settings to this PC and this file */
         ModelMeta *meta = gguf_plan; char detail[256] = "";
@@ -12281,7 +12281,7 @@ int main(int argc, char **argv) {
     e = effort_default;
     char effort_msg[64];
     if (g_si_effort) snprintf(effort_msg, sizeof effort_msg, "Reasoning effort: %s", si_effort_level(e));
-    else snprintf(effort_msg, sizeof effort_msg, "Reasoning effort is set to %s.", !strcmp(e, "on") ? "high" : e);
+    else snprintf(effort_msg, sizeof effort_msg, "Reasoning effort is set to %s.", !strcmp(e, "on") || !strcmp(e, "medium") ? "high" : (!strcmp(e, "off") || !strcmp(e, "none")) ? "off" : e);
     if (serve) {   /* the HTTP server (see "server engine" above) */
         if (family == FAMILY_LLAMA && (g_chat_flags & CHAT_STYLE_MASK) == 2) { fprintf(stderr, "error: this model has no chat template that vkllm can write (a base model?), so it cannot be served\n"); return 1; }
         Srv *S = (Srv *)calloc(1, sizeof *S);

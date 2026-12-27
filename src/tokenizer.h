@@ -14,3 +14,5 @@ int tok_encode(const Tokenizer *t, const char *text, size_t len, int *out, int c
 int tok_encode_spm(const Tokenizer *t, const char *text, size_t len, int *out, int cap, int prefix);
 /* Bytes of a token. */
 const uint8_t *tok_bytes(const Tokenizer *t, int id, int *len);
+/* Exact regular token id for raw bytes[0..len), or -1 if absent or special. */
+int tok_piece_id(const Tokenizer *t, const uint8_t *bytes, int len);

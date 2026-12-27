@@ -5860,6 +5860,8 @@ void model_copy_index_selected(int n) { if (n>0) mp_copy_selected(n,1); }
 #define AC_BUCKETS 4096
 typedef struct AutoCopy {
     int32_t tri[AC_BUCKETS][4];
+    int32_t bi[AC_BUCKETS][4];
+    int32_t stem[AC_BUCKETS][2];
     int cursor, streak, consec_zero, cooldown;
 } AutoCopy;
 
@@ -5871,9 +5873,261 @@ static uint32_t ac_hash3(int a, int b, int c) {
     return (x ^ (x >> 16)) & (AC_BUCKETS - 1);
 }
 
+static uint32_t ac_hash2(int a, int b) {
+    uint32_t x = 2166136261u;
+    x = (x ^ (uint32_t)a) * 16777619u;
+    x = (x ^ (uint32_t)b) * 16777619u;
+    return (x ^ (x >> 16)) & (AC_BUCKETS - 1);
+}
+
+static uint32_t ac_hash_bytes(const uint8_t *p, int n) {
+    uint32_t x = 2166136261u;
+    for (int i = 0; i < n; i++) x = (x ^ (uint32_t)p[i]) * 16777619u;
+    return (x ^ (x >> 16)) & (AC_BUCKETS - 1);
+}
+
 static int ac_bad_tok(const Model *m, int id) {
     return id < 0 || id >= m->c[C_VOCAB] || id >= m->tok.n_vocab ||
            (m->tok.is_special && m->tok.is_special[id]);
+}
+
+static int ac_ident_start(uint8_t c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int ac_ident_char(uint8_t c) {
+    return ac_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+/* Optional leading space + [A-Za-z_][A-Za-z0-9_]{2,} identifier stem (bridges BPE leading-space/backtick splits). */
+static int ac_ident_stem(const Tokenizer *tok, int id, const uint8_t **out_p, int *out_n) {
+    int len = 0;
+    const uint8_t *b = tok_bytes(tok, id, &len);
+    if (!b || len <= 0) return 0;
+    if (b[0] == ' ') { b++; len--; }
+    if (len < 3 || len > 32 || !ac_ident_start(b[0])) return 0;
+    for (int i = 1; i < len; i++) if (!ac_ident_char(b[i])) return 0;
+    *out_p = b;
+    *out_n = len;
+    return 1;
+}
+
+/* Pure in-word BPE sub-token continuation (no leading whitespace, strictly identifier chars). */
+static int ac_is_subword_cont(const Tokenizer *tok, int id) {
+    int len = 0;
+    const uint8_t *b = tok_bytes(tok, id, &len);
+    if (!b || len < 1 || len > 24) return 0;
+    for (int i = 0; i < len; i++) if (!ac_ident_char(b[i])) return 0;
+    return 1;
+}
+
+/* True for code operators/delimiters, numbers, uppercase/underscore symbols, or long identifiers (>= 5 chars). */
+static int ac_is_code_anchor(const Tokenizer *tok, int id) {
+    int len = 0;
+    const uint8_t *b = tok_bytes(tok, id, &len);
+    if (!b || len <= 0) return 0;
+    while (len > 0 && (b[0] == ' ' || b[0] == '\t')) { b++; len--; }
+    if (len <= 0) return 0;
+    int all_id = 1;
+    for (int i = 0; i < len; i++) {
+        uint8_t c = b[i];
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || c == '_' ||
+            c == '{' || c == '}' || c == '(' || c == ')' || c == '[' || c == ']' ||
+            c == ';' || c == '=' || c == '<' || c == '>' || c == '/' || c == '*' ||
+            c == '&' || c == '|' || c == '+' || c == '!' || c == '~' || c == '^' ||
+            c == '%' || c == '#' || c == '@' || c == '$' || c == '\\' || c == ':')
+            return 1;
+        if (!ac_ident_char(c)) all_id = 0;
+    }
+    return all_id && len >= 5;
+}
+
+static int ac_starts_with_kw(const uint8_t *s, int n, const char *kw) {
+    int klen = (int)strlen(kw);
+    return n >= klen && memcmp(s, kw, (size_t)klen) == 0;
+}
+
+static int ac_is_py_block_start(const uint8_t *s, int n) {
+    return ac_starts_with_kw(s, n, "def ") || ac_starts_with_kw(s, n, "class ") ||
+           ac_starts_with_kw(s, n, "if ") || ac_starts_with_kw(s, n, "elif ") ||
+           ac_starts_with_kw(s, n, "else:") || ac_starts_with_kw(s, n, "for ") ||
+           ac_starts_with_kw(s, n, "while ") || ac_starts_with_kw(s, n, "try:") ||
+           ac_starts_with_kw(s, n, "except") || ac_starts_with_kw(s, n, "finally:") ||
+           ac_starts_with_kw(s, n, "with ") || ac_starts_with_kw(s, n, "async ") ||
+           ac_starts_with_kw(s, n, "match ") || ac_starts_with_kw(s, n, "case ");
+}
+
+static int ac_is_block_exit_stmt(const uint8_t *s, int n) {
+    return ac_starts_with_kw(s, n, "return;") || ac_starts_with_kw(s, n, "return ") ||
+           ac_starts_with_kw(s, n, "break;") || ac_starts_with_kw(s, n, "continue;") ||
+           ac_starts_with_kw(s, n, "goto ");
+}
+
+static int ac_seq_at(const int *hist, int nhist, const int *tail, int i) {
+    return i < nhist ? hist[i] : tail[i - nhist];
+}
+
+/* Tokenizer-exact (\s+(?!\S) aware) block-delta indentation predictor for a token stream ending in '\n'. */
+static int ac_predict_indent(const Model *m, const int *hist, int nhist, const int *tail, int ntail) {
+    int total = nhist + ntail;
+    if (total < 1) return -1;
+    int last_id = ac_seq_at(hist, nhist, tail, total - 1);
+    if (ac_bad_tok(m, last_id)) return -1;
+    int llen = 0;
+    const uint8_t *lb = tok_bytes(&m->tok, last_id, &llen);
+    if (!lb || llen <= 0 || lb[llen - 1] != '\n') return -1;
+
+    /* Strip trailing CR/LF from last_id (handles merged tokens like " }\n\n" or " {\n"). */
+    int end_len = llen;
+    while (end_len > 0 && (lb[end_len - 1] == '\n' || lb[end_len - 1] == '\r')) end_len--;
+    int nl_count = llen - end_len;
+
+    /* Reconstruct the just-finished line's bytes (up to 256 bytes) walking backward up to 32 tokens. */
+    uint8_t rev[256];
+    int rlen = 0, first_tok_idx = total - 1, found_prev_nl = 0;
+    int scan_idx = total - 1;
+    if (end_len == 0) {
+        /* Pure newline token ("\n" or "\n\n"): step back to preceding token; blank line ("\n\n") keeps indent only if indented. */
+        scan_idx = total - 2;
+        if (scan_idx < 0) return -1;
+    } else {
+        for (int p = end_len - 1; p >= 0; p--) {
+            if (lb[p] == '\n') { found_prev_nl = 1; break; }
+            if (rlen < (int)sizeof rev) rev[rlen++] = lb[p];
+        }
+        scan_idx = total - 2;
+    }
+    int min_idx = scan_idx - 31;
+    if (min_idx < 0) min_idx = 0;
+    for (int i = scan_idx; !found_prev_nl && i >= min_idx; i--) {
+        int id = ac_seq_at(hist, nhist, tail, i);
+        if (ac_bad_tok(m, id)) break;
+        int bl = 0;
+        const uint8_t *bb = tok_bytes(&m->tok, id, &bl);
+        if (!bb || bl <= 0) continue;
+        int hit = -1;
+        for (int p = bl - 1; p >= 0; p--) {
+            if (bb[p] == '\n') { hit = p; break; }
+        }
+        int start_p = hit >= 0 ? hit + 1 : 0;
+        for (int p = bl - 1; p >= start_p; p--) {
+            if (rlen < (int)sizeof rev) rev[rlen++] = bb[p];
+        }
+        if (start_p < bl) first_tok_idx = i;
+        if (hit >= 0) { found_prev_nl = 1; break; }
+    }
+    if (rlen <= 0) return -1;
+
+    uint8_t line[256];
+    for (int i = 0; i < rlen; i++) line[i] = rev[rlen - 1 - i];
+    int cur_spaces = 0, cur_tabs = 0;
+    while (cur_spaces < rlen && line[cur_spaces] == ' ') cur_spaces++;
+    if (cur_spaces == 0) {
+        while (cur_tabs < rlen && line[cur_tabs] == '\t') cur_tabs++;
+    }
+    if (nl_count >= 2 && end_len == 0 && cur_spaces == 0 && cur_tabs == 0) return -1;
+
+    /* Strip trailing // single-line comments (outside quotes) to inspect effective code start & end. */
+    int code_start = cur_spaces > 0 ? cur_spaces : cur_tabs;
+    int code_end = rlen;
+    {
+        int in_sq = 0, in_dq = 0;
+        for (int i = code_start; i < rlen; i++) {
+            uint8_t c = line[i];
+            if (c == '\\' && (in_sq || in_dq) && i + 1 < rlen) { i++; continue; }
+            if (c == '\'' && !in_dq) in_sq = !in_sq;
+            else if (c == '"' && !in_sq) in_dq = !in_dq;
+            else if (!in_sq && !in_dq && c == '/' && i + 1 < rlen && line[i + 1] == '/') { code_end = i; break; }
+        }
+    }
+    while (code_end > code_start && (line[code_end - 1] == ' ' || line[code_end - 1] == '\t' || line[code_end - 1] == '\r'))
+        code_end--;
+    int code_len = code_end - code_start;
+    uint8_t last_ch = code_len > 0 ? line[code_end - 1] : 0;
+
+    int block_open = (last_ch == '{') ||
+        (last_ch == ':' && ((cur_spaces > 0 || cur_tabs > 0) || ac_is_py_block_start(line + code_start, code_len)));
+    int block_exit = (last_ch == ';') && ac_is_block_exit_stmt(line + code_start, code_len);
+
+    if (cur_tabs > 0) {
+        int target_tabs = cur_tabs;
+        if (block_open) target_tabs = cur_tabs + 1;
+        else if (block_exit && cur_tabs >= 2) target_tabs = cur_tabs - 1;
+        if (target_tabs < 1 || target_tabs > 16) return -1;
+        static const uint8_t TABS[17] = "\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t";
+        int tid = tok_piece_id(&m->tok, TABS, target_tabs);
+        return (tid >= 0 && !ac_bad_tok(m, tid)) ? tid : -1;
+    }
+
+    /* Measure whether this tokenizer uses \s+(?!\S) (leaves 1 leading space for the next word/punct). */
+    int first_ws_len = 0;
+    if (cur_spaces > 0 && first_tok_idx >= 0 && first_tok_idx < total) {
+        int fid = ac_seq_at(hist, nhist, tail, first_tok_idx);
+        int flen = 0;
+        const uint8_t *fb = tok_bytes(&m->tok, fid, &flen);
+        if (fb && flen >= 1 && flen <= 32) {
+            int all_sp = 1;
+            for (int j = 0; j < flen; j++) if (fb[j] != ' ') { all_sp = 0; break; }
+            if (all_sp) first_ws_len = flen;
+        }
+    }
+    int leave_one = (cur_spaces > 0 && first_ws_len > 0 && cur_spaces > first_ws_len) ? 1
+                  : (cur_spaces > 0 && first_ws_len == cur_spaces) ? 0
+                  : (m->tok.spm ? 0 : 1);
+
+    /* Detect 2-space vs 4-space indentation unit from recent lines (default 4). */
+    int unit = 4;
+    {
+        int lim = total - 1, stop = lim - 96;
+        if (stop < 0) stop = 0;
+        for (int i = lim - 1; i >= stop; i--) {
+            int id = ac_seq_at(hist, nhist, tail, i);
+            if (ac_bad_tok(m, id)) continue;
+            int bl = 0;
+            const uint8_t *bb = tok_bytes(&m->tok, id, &bl);
+            if (!bb || bl <= 0 || bb[bl - 1] != '\n' || i + 1 >= total) continue;
+            int nid = ac_seq_at(hist, nhist, tail, i + 1);
+            if (ac_bad_tok(m, nid)) continue;
+            int nl = 0;
+            const uint8_t *nb = tok_bytes(&m->tok, nid, &nl);
+            if (!nb || nl < 1 || nl > 8) continue;
+            int all_sp = 1;
+            for (int j = 0; j < nl; j++) if (nb[j] != ' ') { all_sp = 0; break; }
+            if (!all_sp) continue;
+            int col = nl + leave_one;
+            if (col == 2) { unit = 2; break; }
+            if (col == 4) { unit = 4; break; }
+        }
+    }
+
+    int target_col = cur_spaces;
+    if (block_open) target_col = cur_spaces + unit;
+    else if (block_exit && cur_spaces >= 2 * unit) target_col = cur_spaces - unit;
+    if (target_col <= 0) return -1;
+
+    int want_ws = target_col - leave_one;
+    if (want_ws < 1 || want_ws > 32) return -1;
+    static const uint8_t SPACES[33] = "                                ";
+    int id = tok_piece_id(&m->tok, SPACES, want_ws);
+    return (id >= 0 && !ac_bad_tok(m, id)) ? id : -1;
+}
+
+/* Markdown code-fence header: "```" followed by language tag ("c", "python", "json", ...) -> "\n". */
+static int ac_code_fence_nl(const Model *m, int prev_tok, int current_tok) {
+    if (ac_bad_tok(m, prev_tok) || ac_bad_tok(m, current_tok)) return -1;
+    int plen = 0, clen = 0;
+    const uint8_t *pb = tok_bytes(&m->tok, prev_tok, &plen);
+    const uint8_t *cb = tok_bytes(&m->tok, current_tok, &clen);
+    if (!pb || plen < 3 || memcmp(pb + plen - 3, "```", 3) != 0) return -1;
+    if (!cb || clen < 1 || clen > 12) return -1;
+    for (int i = 0; i < clen; i++) {
+        uint8_t c = cb[i];
+        int ok = ac_ident_char(c) || c == '+' || c == '#' || c == '-';
+        if (!ok) return -1;
+    }
+    static const uint8_t NL[1] = { '\n' };
+    int id = tok_piece_id(&m->tok, NL, 1);
+    return (id >= 0 && !ac_bad_tok(m, id)) ? id : -1;
 }
 
 void model_auto_copy_reset(Model *m) {
@@ -5914,13 +6168,31 @@ int model_auto_copy_draft(Model *m, int current_tok, int max_k, int *out) {
     if (ac->cursor > n - 1) memset(ac, 0, sizeof *ac);
     const int *h = m->hist;
     for (int e = ac->cursor; e < n - 1; e++) {
-        if (e < 2) continue;
-        if (ac_bad_tok(m, h[e - 2]) || ac_bad_tok(m, h[e - 1]) || ac_bad_tok(m, h[e])) continue;
-        uint32_t b = ac_hash3(h[e - 2], h[e - 1], h[e]);
-        ac->tri[b][3] = ac->tri[b][2];
-        ac->tri[b][2] = ac->tri[b][1];
-        ac->tri[b][1] = ac->tri[b][0];
-        ac->tri[b][0] = e + 1;
+        if (e >= 2 && !ac_bad_tok(m, h[e - 2]) && !ac_bad_tok(m, h[e - 1]) && !ac_bad_tok(m, h[e])) {
+            uint32_t b = ac_hash3(h[e - 2], h[e - 1], h[e]);
+            ac->tri[b][3] = ac->tri[b][2];
+            ac->tri[b][2] = ac->tri[b][1];
+            ac->tri[b][1] = ac->tri[b][0];
+            ac->tri[b][0] = e + 1;
+        }
+        if (m->syntax_spec) {
+            if (e >= 1 && !ac_bad_tok(m, h[e - 1]) && !ac_bad_tok(m, h[e])) {
+                uint32_t b2 = ac_hash2(h[e - 1], h[e]);
+                ac->bi[b2][3] = ac->bi[b2][2];
+                ac->bi[b2][2] = ac->bi[b2][1];
+                ac->bi[b2][1] = ac->bi[b2][0];
+                ac->bi[b2][0] = e + 1;
+            }
+            if (!ac_bad_tok(m, h[e]) && !ac_bad_tok(m, h[e + 1])) {
+                const uint8_t *st = NULL;
+                int slen = 0;
+                if (ac_ident_stem(&m->tok, h[e], &st, &slen) && ac_is_subword_cont(&m->tok, h[e + 1])) {
+                    uint32_t bs = ac_hash_bytes(st, slen);
+                    ac->stem[bs][1] = ac->stem[bs][0];
+                    ac->stem[bs][0] = e + 1;
+                }
+            }
+        }
     }
     ac->cursor = n - 1;
 
@@ -5955,33 +6227,103 @@ int model_auto_copy_draft(Model *m, int current_tok, int max_k, int *out) {
             if (ac_bad_tok(m, v)) break;
             out[cnt++] = v;
         }
-        if (cnt > 0) return cnt;
+        if (cnt > 0) {
+            if (m->syntax_spec && cnt < max_k && cnt < 7) {
+                int ext[8];
+                ext[0] = current_tok;
+                for (int k = 0; k < cnt; k++) ext[1 + k] = out[k];
+                int ind = ac_predict_indent(m, h, n, ext, 1 + cnt);
+                if (ind >= 0) out[cnt++] = ind;
+            }
+            return cnt;
+        }
     }
 
-    if (ac->cooldown == 0 && m->syntax_spec) {
-        int blen = 0;
-        const uint8_t *bytes = tok_bytes(&m->tok, current_tok, &blen);
-        if (bytes && blen > 0 && bytes[blen - 1] == '\n') {
-            int stop = n - 96;
-            if (stop < 0) stop = 0;
-            for (int i = n - 1; i >= stop; i--) {
-                int hlen = 0;
-                const uint8_t *hb = tok_bytes(&m->tok, h[i], &hlen);
-                if (!hb || hlen <= 0 || hb[hlen - 1] != '\n') continue;
-                if (i + 1 >= n) continue;
-                int indent_id = h[i + 1];
-                if (ac_bad_tok(m, indent_id)) break;
-                int ilen = 0;
-                const uint8_t *ib = tok_bytes(&m->tok, indent_id, &ilen);
-                if (!ib || ilen < 1 || ilen > 32) break;
-                int all_ws = 1;
-                for (int j = 0; j < ilen; j++) {
-                    if (ib[j] != ' ' && ib[j] != '\t') { all_ws = 0; break; }
+    /* M6.1 Priority 2: Unanimous code/technical 2-gram lookahead. */
+    if (m->syntax_spec && ac->cooldown == 0 && !ac_bad_tok(m, h[n - 1]) &&
+        (ac_is_code_anchor(&m->tok, h[n - 1]) || ac_is_code_anchor(&m->tok, current_tok))) {
+        uint32_t b2 = ac_hash2(h[n - 1], current_tok);
+        int match_e = -1, first_next = -1, second_next = -1, conflict = 0, agree2 = 1, nmatch = 0;
+        for (int s = 0; s < 4; s++) {
+            int end1 = ac->bi[b2][s];
+            if (end1 <= 0) break;
+            int e = end1 - 1;
+            if (e < 1 || e >= n - 1) continue;
+            if (h[e] != current_tok || h[e - 1] != h[n - 1]) continue;
+            int nxt = h[e + 1];
+            if (ac_bad_tok(m, nxt)) { conflict = 1; break; }
+            if (nmatch == 0) {
+                match_e = e;
+                first_next = nxt;
+                second_next = (e + 2 < n && !ac_bad_tok(m, h[e + 2])) ? h[e + 2] : -1;
+            } else {
+                if (nxt != first_next) { conflict = 1; break; }
+                int nxt2 = (e + 2 < n && !ac_bad_tok(m, h[e + 2])) ? h[e + 2] : -1;
+                if (nxt2 != second_next) agree2 = 0;
+            }
+            nmatch++;
+        }
+        if (nmatch > 0 && !conflict && match_e >= 0) {
+            int want = (agree2 && second_next >= 0) ? (is_moe ? 3 : 4) : 2;
+            if (want > max_k) want = max_k;
+            int have = n - 1 - match_e, cnt = 0;
+            for (int k = 0; k < want; k++) {
+                int v = k < have ? h[match_e + 1 + k] : k == have ? current_tok : out[k - have - 1];
+                if (ac_bad_tok(m, v)) break;
+                out[cnt++] = v;
+            }
+            if (cnt > 0) {
+                if (cnt < max_k && cnt < 7) {
+                    int ext[8];
+                    ext[0] = current_tok;
+                    for (int k = 0; k < cnt; k++) ext[1 + k] = out[k];
+                    int ind = ac_predict_indent(m, h, n, ext, 1 + cnt);
+                    if (ind >= 0) out[cnt++] = ind;
                 }
-                if (all_ws) { out[0] = indent_id; return 1; }
-                break;
+                return cnt;
             }
         }
+    }
+
+    /* M6.1 Priority 3: BPE token-boundary identifier stem completion (" copy" + "_vals" -> "`copy" + "_vals"). */
+    if (m->syntax_spec && ac->cooldown == 0) {
+        const uint8_t *st = NULL;
+        int slen = 0;
+        if (ac_ident_stem(&m->tok, current_tok, &st, &slen)) {
+            uint32_t bs = ac_hash_bytes(st, slen);
+            int match_e = -1, first_next = -1, conflict = 0;
+            for (int s = 0; s < 2; s++) {
+                int end1 = ac->stem[bs][s];
+                if (end1 <= 0) break;
+                int e = end1 - 1;
+                if (e < 0 || e >= n - 1) continue;
+                const uint8_t *est = NULL;
+                int eslen = 0;
+                if (!ac_ident_stem(&m->tok, h[e], &est, &eslen) || eslen != slen || memcmp(est, st, (size_t)slen) != 0)
+                    continue;
+                int nxt = h[e + 1];
+                if (ac_bad_tok(m, nxt) || !ac_is_subword_cont(&m->tok, nxt)) continue;
+                if (match_e < 0) { match_e = e; first_next = nxt; }
+                else if (nxt != first_next) { conflict = 1; break; }
+            }
+            if (match_e >= 0 && !conflict) {
+                int want = max_k < 3 ? max_k : 3, cnt = 0;
+                for (int k = 0; k < want && match_e + 1 + k < n; k++) {
+                    int v = h[match_e + 1 + k];
+                    if (ac_bad_tok(m, v) || !ac_is_subword_cont(&m->tok, v)) break;
+                    out[cnt++] = v;
+                }
+                if (cnt > 0) return cnt;
+            }
+        }
+    }
+
+    /* M6.1 Priority 4: Code-fence language header newline & block-delta indentation. */
+    if (ac->cooldown == 0 && m->syntax_spec) {
+        int fnl = ac_code_fence_nl(m, h[n - 1], current_tok);
+        if (fnl >= 0) { out[0] = fnl; return 1; }
+        int ind = ac_predict_indent(m, h, n, &current_tok, 1);
+        if (ind >= 0) { out[0] = ind; return 1; }
     }
     return 0;
 }
@@ -6026,29 +6368,13 @@ static int copy_match(const Model *m, int next_tok, int kmax, int *out, int *len
     *len = bl;
     return kmax;
 }
-static int syntax_extend_drafts(Model *m, int n, int k, int *drafts) {
+static int syntax_extend_drafts(Model *m, int next_tok, int n, int k, int *drafts) {
     if (!m->copy_on || !m->syntax_spec || n < 1 || n >= k || n >= m->spec_cap) return n;
-    int blen = 0;
-    const uint8_t *bytes = tok_bytes(&m->tok, drafts[n - 1], &blen);
-    if (!bytes || blen <= 0 || bytes[blen - 1] != '\n') return n;
-    int lim = m->pos - 1;
-    int stop = lim - 96;
-    if (stop < 0) stop = 0;
-    for (int i = lim - 1; i >= stop; i--) {
-        int hlen = 0;
-        const uint8_t *hb = tok_bytes(&m->tok, m->hist[i], &hlen);
-        if (!hb || hlen <= 0 || hb[hlen - 1] != '\n') continue;
-        int indent_id = m->hist[i + 1];
-        int ilen = 0;
-        const uint8_t *ib = tok_bytes(&m->tok, indent_id, &ilen);
-        if (!ib || ilen < 1 || ilen > 32) break;
-        int all_ws = 1;
-        for (int j = 0; j < ilen; j++) {
-            if (ib[j] != ' ' && ib[j] != '\t') { all_ws = 0; break; }
-        }
-        if (all_ws) drafts[n++] = indent_id;
-        break;
-    }
+    int ext[SPEC_MAX + 1];
+    ext[0] = next_tok;
+    for (int i = 0; i < n; i++) ext[1 + i] = drafts[i];
+    int ind = ac_predict_indent(m, m->hist, m->pos, ext, 1 + n);
+    if (ind >= 0) drafts[n++] = ind;
     return n;
 }
 static int copy_or_chain(Model *m, int slot, int next_tok, int k, int *drafts) {
@@ -6069,7 +6395,7 @@ static int copy_or_chain(Model *m, int slot, int next_tok, int k, int *drafts) {
         return nc;
     }
     int n_before = n;
-    n = syntax_extend_drafts(m, n, k, drafts);
+    n = syntax_extend_drafts(m, next_tok, n, k, drafts);
     if (m->words_pilot) { m->words_pilot->native = (n == n_before); m->words_pilot->offered = n; }
     return n;
 }

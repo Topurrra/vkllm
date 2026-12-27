@@ -1048,7 +1048,9 @@ static int rp_inplace_tensor_eligible(const VkllmTensor *t, uint64_t mf_size, in
     const char *tail = nm;
     int l = mem_layer_name(nm, &tail);
     if (l >= -1) {
-        if (!strcmp(tail, "mlp.experts.gate_up_proj.weight") ||
+        if (!strcmp(tail, "mlp.experts.gate_up_proj") ||
+            !strcmp(tail, "mlp.experts.down_proj") ||
+            !strcmp(tail, "mlp.experts.gate_up_proj.weight") ||
             !strcmp(tail, "mlp.experts.down_proj.weight"))
             return do_experts != 0;
         if (mem_repack_match(tail) ||
@@ -9264,14 +9266,24 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
         }
 #if defined(__x86_64__) || defined(_M_X64)
         int rp_dense = m->kernel_repack && !((l >= 0 && (l >= cpu_last || l >= nl)) || (l == -1 && !mtp));
-        int rp_ex = o->repack_experts && !ink &&
-                    (!strcmp(tail,"mlp.experts.gate_up_proj.weight") || !strcmp(tail,"mlp.experts.down_proj.weight")) &&
-                    ((l >= 0 && l < nl &&
-                      !(gpu_layers && l >= first_gpu && o->gpu_experts != 0 && (o->gpu_experts < 0 || l >= nl-o->gpu_experts))) ||
-                     (l == -1 && mtp));
-        if ((!rp_dense && !rp_ex) || t->ndim != 2 ||
-            (t->type != WT_Q8 && t->type != WT_Q4 && t->type != WT_KF4) ||
-            t->shape[1] < 256 || t->shape[1] % 256 || t->shape[0] < 4) continue;
+        int ex_tail = !strcmp(tail,"mlp.experts.gate_up_proj") ||
+                      !strcmp(tail,"mlp.experts.down_proj") ||
+                      !strcmp(tail,"mlp.experts.gate_up_proj.weight") ||
+                      !strcmp(tail,"mlp.experts.down_proj.weight");
+        int ex_whole_gpu = gpu_layers && l >= first_gpu && o->gpu_experts != 0 &&
+                           (o->gpu_experts > 0 ? l >= nl-o->gpu_experts : o->gpu_expert_cache == 0);
+        int rp_ex = o->repack_experts && !ink && ex_tail &&
+                    ((l >= 0 && l < nl && !ex_whole_gpu) || (l == -1 && mtp));
+        if ((!rp_dense && !rp_ex) ||
+            (rp_ex ? (t->ndim < 2 || t->ndim > 4) : (t->ndim != 2)) ||
+            (t->type != WT_Q8 && t->type != WT_Q4 && t->type != WT_KF4)) continue;
+        uint64_t cols = t->shape[t->ndim - 1];
+        uint64_t rows = 1;
+        for (uint32_t d = 0; d + 1 < t->ndim; d++) {
+            if (!t->shape[d] || rows > UINT64_MAX / t->shape[d]) { rows = 0; break; }
+            rows *= t->shape[d];
+        }
+        if (cols < 256 || cols > INT_MAX || (cols % 256) != 0 || rows < 4) continue;
         if (!rp_ex) {
             if (l >= -1) {
                 if (!mem_repack_match(tail) ||
@@ -9281,17 +9293,17 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
                       !strcmp(tail,"hyper_connection_mixer.input_mix_weight_up.weight"))) &&
                       !(gemma && !strcmp(tail,"per_layer_model_projection.weight"))) continue;
         }
-        size_t j = (size_t)((t->offset>>6) ^ t->shape[1] ^ t->type) & 8191;
+        size_t j = (size_t)((t->offset>>6) ^ cols ^ t->type) & 8191;
         unsigned steps=0;
         while (packed[j] && (packed[j]->offset != t->offset || packed[j]->type != t->type ||
-                             packed[j]->shape[1] != t->shape[1])) {
+                             packed[j]->shape[packed[j]->ndim - 1] != cols)) {
             if (++steps>=8192) return -1;
             j=(j+1)&8191;
         }
         if (packed[j]) continue;
         packed[j] = t;
         uint64_t bytes=0;
-        MADD(bytes,t->shape[0]&~UINT64_C(3),qmat_row_bytes(t->type,(int)t->shape[1]),1);
+        MADD(bytes,rows&~UINT64_C(3),qmat_row_bytes(t->type,(int)cols),1);
         MADD(m->repack_payload,bytes,1,1);
         MADD(m->repack,bytes >= (2u<<20) ? mem_align(bytes,2u<<20) : bytes,1,1);
 #endif

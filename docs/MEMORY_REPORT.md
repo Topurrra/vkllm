@@ -8,7 +8,7 @@ Place `--memory-report` first to collect measurements without enabling Auto, cal
 
 - `MEMORY_PROCESS` reports process ID, route and boundary. RSS and its OS high-water mark include resident mapped pages. Mapped views count successful vkllm file mappings by extent, including simultaneous views of the same file. Their peak is process lifetime. They exclude external library mappings. Neither peak is a request delta. Never add these fields to one another.
 - `MEMORY_SESSION` separates parked state and replay storage from shared pages and live token capacity. The Auto upper bound allows 32 optional replay entries and one replacement of up to 512 KiB each. Scoped mode skips replay. Snapshots and span buffers need independent lifetimes.
-- `MEMORY_NATIVE` labels Lightning's retained host subtotal and DiffusionGemma's workspace estimate. `MEMORY_VIDEO` separates budgeted workspace from tracked tensor bytes. Video HTTP forwards the flag to the rendering child. Read each PID separately. Speech reports process-level measurements. Internal library allocations, tokenizer overhead and transient buffers may lack detailed counters.
+- `MEMORY_NATIVE` labels Lightning's retained host subtotal and DiffusionGemma's workspace estimate alongside the planner's `planned=<bytes>` figure and exact `match=0|1` check. `MEMORY_VIDEO` separates budgeted workspace from tracked tensor bytes. Video HTTP forwards the flag to the rendering child. Read each PID separately. Speech reports process-level measurements. Internal library allocations, tokenizer overhead and transient buffers may lack detailed counters.
 - The operator sees start, successful load, completed inference attempts and normal exit as applicable. A forced exit or invalid request may omit later records. The OS peak can include other requests. A dry run reports no model load. No telemetry changes a placement decision. Use `--auto-explain` separately when comparing with a compatible Auto plan.
 
 ## Apple Silicon memory readings
@@ -59,7 +59,7 @@ The CPU forecast JSON adds `host_pool_required_bytes`, `repack_payload_bytes`, `
 
 ### Limits and next step
 
-Classic text with `--memory-report`, `--auto-explain` or `--memory-pressure on` emits `GPU_ROUTE` at load and serialized generation boundaries. Read the role and reason alongside actual placement. An abandoned setup may also appear before fallback. With a live context, `GPU_EVIDENCE` reports the [Vulkan snapshot](VULKAN_ACCOUNTING.md) once per distinct handle at that boundary. CPU-only runs need no device record.
+Classic text with `--memory-report`, `--auto-explain` or `--memory-pressure on` emits `GPU_ROUTE` at load and serialized generation boundaries. Read the role and reason alongside actual placement. An abandoned setup may also appear before fallback. With a live context, `GPU_EVIDENCE` reports the [Vulkan snapshot](VULKAN_ACCOUNTING.md) once per distinct handle at that boundary. Full 52-layer Vulkan Lightning and head-only Vulkan Lightning also emit `GPU_EVIDENCE` (`role=target` or `role=projection`) at `load-complete`, `turn-end`, and `close` when `--memory-report` is active. CPU-only runs need no device record.
 
 Compare vkllm reservations, their peaks, driver heap use and traffic separately. Two handles on one UUID can observe the same heap. Never sum their driver readings or assume their peaks coincide. Counters may span earlier turns. Missing values in the separate pressure summary remain unknown. Pressure mode can evict optional cached state, so leave it unchanged for matched comparisons.
 

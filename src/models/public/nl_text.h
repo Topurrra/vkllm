@@ -107,3 +107,4 @@ int nl_step_bind_backend(NLModel *model, void *ctx, NLStepBackendFn step_fn,
 int nl_prefill_bind_backend(NLModel *model, NLPrefillBackendFn prefill_fn);
 int nl_verify_bind_backend(NLModel *model, NLSpecCapBackendFn cap_fn,
                            NLVerifyBackendFn verify_fn, NLCommitBackendFn commit_fn);
+void *nl_backend_handle(const NLModel *model, int *out_is_full);

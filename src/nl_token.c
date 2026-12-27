@@ -68,6 +68,7 @@ bad:
 
 void nl_token_close(NLToken *t) { free(t); }
 uint64_t nl_token_memory(const NLToken *t) { return t ? sizeof(*t) : 0; }
+uint64_t nl_token_struct_bytes(void) { return sizeof(NLToken); }
 
 static int bpe(const NLToken *t, const uint8_t *s, int n, int *out, int cap) {
     if (!cap) return -1;

@@ -1,6 +1,7 @@
 /* Shared text inference runtime. */
 #include "runtime/public/text_runtime.h"
 #include "text_pack.h"
+#include "text_plan.h"
 #include "models/public/nl_text.h"
 #include "runtime/nl_gpu_head.h"
 #include "nl_token.h"
@@ -379,9 +380,26 @@ static int text_runtime_bind(TextRuntime *rt,const TextRuntimeOptions *opts,char
         if (grc) return 0;
     }
     if (sys_memory_reporting()) {
+        TextPlanInfo planned = {0};
+        uint64_t graph_bytes = rt->nl ? nl_memory_for_context(rt->context) : dg_memory(rt->context);
+        uint64_t token_bytes = rt->nl
+            ? (2ull * (uint64_t)rt->context * sizeof(int) +
+               (uint64_t)NL_VERIFY_MAX * NL_TOKEN_VOCAB * sizeof(float) +
+               sizeof(TokenDraft) + nl_token_struct_bytes())
+            : (dg_canvas_workspace_bytes() + dg_math_workspace_bytes() +
+               (uint64_t)rt->context * (sizeof *rt->ids + sizeof *rt->dg_input));
+        TextPlanInputs pin = {
+            rt->family, tp_mapped(rt->pack), tp_heap(rt->pack), graph_bytes, token_bytes
+        };
+        int have_plan = text_plan_compute(&pin, &planned) == 0;
         fprintf(stderr,"MEMORY_NATIVE family=%s mapped=%" PRIu64 " workspace=%" PRIu64
-                " basis=%s units=bytes\n",rt->nl?"lightning":"diffusiongemma",
-                tp_mapped(rt->pack),rt->workspace,rt->nl?"retained-subtotal":"workspace-estimate");
+                " planned=%" PRIu64 " match=%d basis=%s units=bytes\n",
+                rt->nl?"lightning":"diffusiongemma",
+                tp_mapped(rt->pack),rt->workspace,
+                have_plan?planned.workspace:0ull,
+                have_plan && planned.workspace==rt->workspace ? 1 : 0,
+                rt->nl?"retained-subtotal":"workspace-estimate");
+        if (rt->nl) runtime_nl_gpu_evidence(rt->nl,"load-complete");
         sys_memory_report("native-text","load");
     }
     return 1;
@@ -737,6 +755,7 @@ int text_runtime_run(TextRuntime *rt,const TextRequest *request,TextOutputFn out
     /* A failed or cancelled run may have committed earlier prompt/output
        tokens. Discard that partial prefix before this runtime is reused. */
     if (rt && status!=TEXT_RUN_OK) text_runtime_reset(rt);
+    if (rt && rt->nl && sys_memory_reporting()) runtime_nl_gpu_evidence(rt->nl,"turn-end");
     sys_memory_report("native-http","turn-end");
     if (result) *result=run.result;
     return status;
@@ -840,6 +859,7 @@ int text_session_execute(TextRuntime *rt,const TextRequest *q,TextOutputFn outpu
     int n=rt->prepared_rows;
     rt->prepared_rows=0;
     int status=prepared_turn(&run,n,rt->interactive && rt->nl ? rt->close_ids : NULL);
+    if (rt->nl && sys_memory_reporting()) runtime_nl_gpu_evidence(rt->nl,"turn-end");
     sys_memory_report("native-text","turn-end");
     if (status) text_runtime_reset(rt);
     *result=run.result;

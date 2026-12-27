@@ -1,4 +1,5 @@
 #include "runtime/nl_gpu_head.h"
+#include "gpu_evidence.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -220,4 +221,13 @@ int runtime_nl_gpu_full_enable(NLModel *model, const GpuCatalogDevice *device,
     fprintf(stderr, "Lightning: full 52-layer Vulkan active on %s (context %d, %d hot NVFP4 expert slots%s)\n",
             gpu_name(ctx->gpu), context, cache_slots, scap > 0 ? ", spec verify T<=4" : "");
     return 0;
+}
+
+void runtime_nl_gpu_evidence(const NLModel *model, const char *boundary) {
+    int is_full = 0;
+    void *ctx = nl_backend_handle(model, &is_full);
+    if (!ctx) return;
+    const Gpu *gpu = is_full ? ((const NLGpuFullCtx *)ctx)->gpu
+                             : ((const NLGpuHead *)ctx)->gpu;
+    if (gpu) gpu_evidence_print(stderr, is_full ? "target" : "projection", boundary, gpu);
 }

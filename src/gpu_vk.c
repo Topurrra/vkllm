@@ -1817,7 +1817,7 @@ void gpu_close(Gpu *g) {
         else if (g->op_private && !g->op_context && sys_memory_reporting()) {
             GpuSnapshot sample;
             if (gpu_snapshot(g,&sample)==GPU_SNAPSHOT_OK)
-                gpu_evidence_sample(stderr,"projection","close",&sample);
+                gpu_evidence_sample(stderr, g->nl ? "target" : "projection", "close", &sample);
         }
     }
     if (g && g->traffic && (g->m || g->op_private || g->dfg)) {
@@ -7171,6 +7171,7 @@ typedef struct GpuNLFull {
     uint64_t step_clock;
     uint64_t ec_hash;
     int ec_restored, ec_active;
+    uint64_t layer_matrix_bytes, head_matrix_bytes;
 } GpuNLFull;
 
 static void ecache_save_nl(const Gpu *g, const GpuNLFull *nl);
@@ -7232,8 +7233,24 @@ static void nl_dispatch_op(Gpu *g, Addr a, Addr b, Addr c, Addr d, Addr e,
     nl_dispatch_op2d(g, a, b, c, d, e, n, aux0, aux1, op, gx, 1u);
 }
 
+static int nl_buf_coherent(const Gpu *g, const Buf *b) {
+    return b && b->map &&
+           (g->mp.memoryTypes[b->type_index].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+}
+
 static int nl_upload_to(Gpu *g, Buf *dst, Buf *stage, VkDeviceSize offset,
                         const void *src, size_t bytes, char *err, int errn) {
+    if (g->uma && nl_buf_coherent(g, dst)) {
+        if (ctrlc_pressed()) {
+            g->op_failed = 1;
+            return op_error(err, errn, GPU_PROBE_SETUP, "Lightning Vulkan upload cancelled");
+        }
+        memcpy(dst->map + offset, src, bytes);
+        if (g->traffic) g->upload_requested += bytes;
+        return GPU_PROBE_OK;
+    }
+    if (!stage || !stage->map || !stage->size)
+        return op_error(err, errn, GPU_PROBE_SETUP, "Lightning Vulkan staging buffer unavailable");
     const uint8_t *p = (const uint8_t *)src;
     while (bytes) {
         if (ctrlc_pressed()) {
@@ -7319,17 +7336,20 @@ typedef struct {
     const GpuNLFull *nl;
     const int *l_ids;
     const int *e_ids;
+    const int *slots;
 } NLPackJob;
 
 static void nl_pack_task(void *ctx, int j, int thread) {
     NLPackJob *job = (NLPackJob *)ctx;
     (void)thread;
-    nl_pack_expert_to(job->dst + (size_t)j * NLF_EX_SLOT_BYTES, job->nl, job->l_ids[j], job->e_ids[j]);
+    size_t sl = job->slots ? (size_t)job->slots[j] : (size_t)j;
+    nl_pack_expert_to(job->dst + sl * NLF_EX_SLOT_BYTES, job->nl, job->l_ids[j], job->e_ids[j]);
 }
 
 static int ecache_load_nl(Gpu *g, GpuNLFull *nl, const GpuNLModelDesc *desc,
                           Buf *stage, char *err, int errn) {
-    if (!g || !nl || !desc || !stage || !stage->map || !ecache_enabled() || nl->n_slots < 32)
+    int direct_uma = g && nl && g->uma && nl_buf_coherent(g, &nl->ec_buf);
+    if (!g || !nl || !desc || (!direct_uma && (!stage || !stage->map)) || !ecache_enabled() || nl->n_slots < 32)
         return GPU_PROBE_OK;
     nl->ec_hash = ecache_hash_nl(desc);
     nl->ec_active = 1;
@@ -7368,29 +7388,44 @@ static int ecache_load_nl(Gpu *g, GpuNLFull *nl, const GpuNLModelDesc *desc,
         }
     }
 
-    int bcap = (int)(stage->size / (VkDeviceSize)NLF_EX_SLOT_BYTES);
-    if (bcap < 1) bcap = 1;
     int rc = GPU_PROBE_OK;
-    for (int j0 = 0; j0 < n_fill && rc == GPU_PROBE_OK; j0 += bcap) {
-        if (ctrlc_pressed()) {
-            g->op_failed = 1;
-            rc = op_error(err, errn, GPU_PROBE_SETUP, "Lightning Vulkan upload cancelled");
-            break;
+    if (direct_uma) {
+        for (int j0 = 0; j0 < n_fill && rc == GPU_PROBE_OK; j0 += 64) {
+            if (ctrlc_pressed()) {
+                g->op_failed = 1;
+                rc = op_error(err, errn, GPU_PROBE_SETUP, "Lightning Vulkan upload cancelled");
+                break;
+            }
+            int k = n_fill - j0 < 64 ? n_fill - j0 : 64;
+            NLPackJob job = { nl->ec_buf.map + (size_t)j0 * NLF_EX_SLOT_BYTES, nl, fill_l + j0, fill_e + j0, NULL };
+            if (k > 1) pool_run(nl_pack_task, &job, k);
+            else nl_pack_task(&job, 0, 0);
+            if (g->traffic) g->upload_requested += (VkDeviceSize)k * (VkDeviceSize)NLF_EX_SLOT_BYTES;
         }
-        int k = n_fill - j0 < bcap ? n_fill - j0 : bcap;
-        NLPackJob job = { stage->map, nl, fill_l + j0, fill_e + j0 };
-        if (k > 1) pool_run(nl_pack_task, &job, k);
-        else nl_pack_task(&job, 0, 0);
-        VkDeviceSize bytes = (VkDeviceSize)k * (VkDeviceSize)NLF_EX_SLOT_BYTES;
-        VkResult vr = probe_begin(g);
-        if (vr == VK_SUCCESS) {
-            if (g->traffic) g->upload_requested += bytes;
-            VkBufferCopy cp = { 0, (VkDeviceSize)j0 * (VkDeviceSize)NLF_EX_SLOT_BYTES, bytes };
-            record_buffer_copy(g, &g->evidence.staged_recorded, stage->buf, nl->ec_buf.buf, 1, &cp);
-            vr = op_finish(g);
+    } else {
+        int bcap = (int)(stage->size / (VkDeviceSize)NLF_EX_SLOT_BYTES);
+        if (bcap < 1) bcap = 1;
+        for (int j0 = 0; j0 < n_fill && rc == GPU_PROBE_OK; j0 += bcap) {
+            if (ctrlc_pressed()) {
+                g->op_failed = 1;
+                rc = op_error(err, errn, GPU_PROBE_SETUP, "Lightning Vulkan upload cancelled");
+                break;
+            }
+            int k = n_fill - j0 < bcap ? n_fill - j0 : bcap;
+            NLPackJob job = { stage->map, nl, fill_l + j0, fill_e + j0, NULL };
+            if (k > 1) pool_run(nl_pack_task, &job, k);
+            else nl_pack_task(&job, 0, 0);
+            VkDeviceSize bytes = (VkDeviceSize)k * (VkDeviceSize)NLF_EX_SLOT_BYTES;
+            VkResult vr = probe_begin(g);
+            if (vr == VK_SUCCESS) {
+                if (g->traffic) g->upload_requested += bytes;
+                VkBufferCopy cp = { 0, (VkDeviceSize)j0 * (VkDeviceSize)NLF_EX_SLOT_BYTES, bytes };
+                record_buffer_copy(g, &g->evidence.staged_recorded, stage->buf, nl->ec_buf.buf, 1, &cp);
+                vr = op_finish(g);
+            }
+            if (vr != VK_SUCCESS)
+                rc = op_submit_error(g, "Lightning Vulkan warm cache upload", vr, err, errn);
         }
-        if (vr != VK_SUCCESS)
-            rc = op_submit_error(g, "Lightning Vulkan warm cache upload", vr, err, errn);
     }
 
     if (rc == GPU_PROBE_OK && n_fill > 0) {
@@ -7539,11 +7574,23 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     nl->st_layer_sz = st_layer_sz;
     nl->state_bytes = state_bytes;
 
-    /* 2. Check VRAM limits & size WDDM-safe hot-expert NVFP4 cache */
+    /* 2. Check VRAM / shared UMA limits & size WDDM/UMA-safe hot-expert NVFP4 cache */
     const VkDeviceSize base_bytes = woff + head_bytes + state_bytes + kv_bytes + ws_bytes + io_bytes;
     uint64_t usable = gpu_usable_bytes(g);
     uint64_t cap_bytes = usable;
-    if (!g->uma && g->vram > 0) {
+    uint64_t host_avail = g->uma ? sys_ram_avail() : 0;
+    const uint64_t uma_reserve = 4096ull << 20;
+    if (g->uma) {
+        if (host_avail > 0 && (uint64_t)base_bytes + uma_reserve > host_avail) {
+            nl_full_free(g);
+            return op_error(err, errn, GPU_PROBE_ALLOCATION,
+                            "insufficient shared UMA host RAM for full 52-layer Lightning engine");
+        }
+        if (host_avail > uma_reserve) {
+            uint64_t uma_cap = (host_avail - uma_reserve) / 2;
+            if (uma_cap < cap_bytes) cap_bytes = uma_cap;
+        }
+    } else if (g->vram > 0) {
         uint64_t wddm_cap = (uint64_t)(0.60 * (double)g->vram);
         if (wddm_cap < cap_bytes) cap_bytes = wddm_cap;
     }
@@ -7560,6 +7607,10 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     if (want_cache_mib > 0) {
         uint64_t req = (uint64_t)want_cache_mib << 20;
         uint64_t max_room = usable > base_bytes + (64ull << 20) ? (usable - base_bytes - (64ull << 20)) : 0;
+        if (g->uma && host_avail > 0) {
+            uint64_t host_room = host_avail > base_bytes + uma_reserve ? (host_avail - base_bytes - uma_reserve) : 0;
+            if (host_room < max_room) max_room = host_room;
+        }
         room_for_ec = req < max_room ? req : max_room;
     } else if (cap_bytes > base_bytes + (64ull << 20)) {
         room_for_ec = cap_bytes - base_bytes - (64ull << 20);
@@ -7568,25 +7619,26 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     slots = (int)(room_for_ec / (uint64_t)NLF_EX_SLOT_BYTES);
     if (slots > NLF_MOES * NLF_EXPERTS) slots = NLF_MOES * NLF_EXPERTS;
 
-    /* 3. Allocate device buffers */
+    /* 3. Allocate device buffers (coherent UMA avoids redundant upload/promotion staging) */
     Buf stage = { 0 };
-    if (buf_create(g, GPU_MEM_WEIGHTS, &nl->wbuf, woff, 0) ||
-        buf_create(g, GPU_MEM_HEAD, &nl->head_buf, head_bytes, 0) ||
+    if (buf_create(g, GPU_MEM_WEIGHTS, &nl->wbuf, woff, g->uma) ||
+        buf_create(g, GPU_MEM_HEAD, &nl->head_buf, head_bytes, g->uma) ||
         buf_create(g, GPU_MEM_STATE, &nl->state_buf, state_bytes, 0) ||
         buf_create(g, GPU_MEM_KV, &nl->kv_buf, kv_bytes, 0) ||
         buf_create(g, GPU_MEM_WORKSPACE, &nl->ws_buf, ws_bytes, 0) ||
-        buf_create(g, GPU_MEM_IO, &nl->io_buf, io_bytes, io_host()) ||
-        (buf_create(g, GPU_MEM_STAGING, &stage, 32u << 20, 1) &&
-         buf_create(g, GPU_MEM_STAGING, &stage, 16u << 20, 1))) {
-        buf_free(g, &stage);
+        buf_create(g, GPU_MEM_IO, &nl->io_buf, io_bytes, io_host())) {
         nl_full_free(g);
         g->op_failed = 1;
         return op_error(err, errn, GPU_PROBE_ALLOCATION, "failed allocating Lightning Vulkan device buffers");
     }
+    int need_stage = !(g->uma && nl_buf_coherent(g, &nl->wbuf) && nl_buf_coherent(g, &nl->head_buf));
     if (slots > 0) {
         nl->promo_cap = NLF_PROMO_CAP;
-        int ec_err = buf_create(g, GPU_MEM_EXPERT_CACHE, &nl->ec_buf, (VkDeviceSize)slots * NLF_EX_SLOT_BYTES, 0);
-        int ps_err = ec_err ? 1 : buf_create(g, GPU_MEM_STAGING, &nl->promo_stage, (VkDeviceSize)NLF_PROMO_CAP * NLF_EX_SLOT_BYTES, 1);
+        int ec_err = buf_create(g, GPU_MEM_EXPERT_CACHE, &nl->ec_buf, (VkDeviceSize)slots * NLF_EX_SLOT_BYTES, g->uma);
+        int ec_direct_uma = !ec_err && g->uma && nl_buf_coherent(g, &nl->ec_buf);
+        if (!ec_err && !ec_direct_uma) need_stage = 1;
+        int ps_err = ec_err ? 1 : (ec_direct_uma ? 0 :
+            buf_create(g, GPU_MEM_STAGING, &nl->promo_stage, (VkDeviceSize)NLF_PROMO_CAP * NLF_EX_SLOT_BYTES, 1));
         if (!ec_err && ps_err) {
             nl->promo_cap = 1;
             ps_err = buf_create(g, GPU_MEM_STAGING, &nl->promo_stage, NLF_EX_SLOT_BYTES, 1);
@@ -7609,6 +7661,14 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
             }
         }
     }
+    if (need_stage &&
+        buf_create(g, GPU_MEM_STAGING, &stage, 32u << 20, 1) &&
+        buf_create(g, GPU_MEM_STAGING, &stage, 16u << 20, 1)) {
+        buf_free(g, &stage);
+        nl_full_free(g);
+        g->op_failed = 1;
+        return op_error(err, errn, GPU_PROBE_ALLOCATION, "failed allocating Lightning Vulkan staging buffer");
+    }
     nl->n_slots = slots;
 
     /* Optional device-local Mamba state checkpoints for zero-replay speculative verify (M6.3).
@@ -7624,6 +7684,7 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
                 VkDeviceSize need = (VkDeviceSize)k * state_bytes;
                 if (need > m3.maxMemoryAllocationSize) continue;
                 if (used_so_far + (uint64_t)need + (64ull << 20) > usable) continue;
+                if (g->uma && host_avail > 0 && used_so_far + (uint64_t)need + (6144ull << 20) > host_avail) continue;
                 if (buf_create(g, GPU_MEM_STATE, &nl->snap_buf, need, 0) == 0) {
                     nl->spec_cap = k;
                     break;
@@ -7632,6 +7693,16 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
             }
         }
     }
+
+    nl->layer_matrix_bytes =
+        (uint64_t)NLF_MAMBAS * ((uint64_t)NLF_PROJECTED * NLF_HIDDEN + (uint64_t)NLF_HIDDEN * NLF_INNER) +
+        (uint64_t)NLF_ATTNS * ((uint64_t)NLF_QWIDTH * NLF_HIDDEN * 2 +
+                               2ull * (uint64_t)NLF_KVWIDTH * NLF_HIDDEN * 2 +
+                               (uint64_t)NLF_HIDDEN * NLF_QWIDTH * 2) +
+        (uint64_t)NLF_MOES * ((uint64_t)NLF_EXPERTS * NLF_HIDDEN * 4 +
+                              (uint64_t)sh_up_v_sz + (uint64_t)sh_up_s_sz +
+                              (uint64_t)sh_dn_v_sz + (uint64_t)sh_dn_s_sz);
+    nl->head_matrix_bytes = (uint64_t)hd_v_sz + (uint64_t)hd_s_sz;
 
     /* 4. Bind device addresses & upload static resident weights */
     Addr wb = nl->wbuf.addr;
@@ -7746,11 +7817,18 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     nl->ws_meta   = wa + nl->off_meta;
     nl->ws_logits = wa + nl->off_logits;
 
+    g->evidence.plan_known = 1;
+    g->evidence.requested_layers = NLF_LAYERS;
+    g->evidence.planned_layers = NLF_LAYERS;
+    g->evidence.planned_slots = slots;
+    g->evidence.planned_bytes = (uint64_t)base_bytes + (uint64_t)slots * (uint64_t)NLF_EX_SLOT_BYTES;
+    g->evidence.plan_limit = cap_bytes;
     g->evidence.head_attempted = 1;
     g->evidence.head_ready = 1;
-    g->evidence.layers_ready = NLF_LAYERS;
+    g->evidence.layers_ready = 1;
     g->evidence.model_layers = NLF_LAYERS;
     g->evidence.cache_slots = slots;
+    g->evidence.cache_used = nl->used_slots;
     if (out_cache_slots) *out_cache_slots = slots;
     if (nl->ec_restored > 0)
         fprintf(stderr, "Lightning: restored %d/%d hot NVFP4 expert slots from warm cache\n", nl->ec_restored, slots);
@@ -7932,8 +8010,13 @@ int gpu_nl_full_step(Gpu *g, const float *embed_row, int pos, int want_logits, f
                     nl->owner_e[victim] = promo_id;
                     nl->last_use[victim] = nl->step_clock;
                     nl->slot_of[e][promo_id] = victim;
-                    nl_stage_expert(nl, e, promo_id);
-                    did_promo_slot = victim;
+                    if (g->uma && nl_buf_coherent(g, &nl->ec_buf)) {
+                        nl_pack_expert_to(nl->ec_buf.map + (size_t)victim * NLF_EX_SLOT_BYTES, nl, e, promo_id);
+                        if (g->traffic) g->upload_requested += NLF_EX_SLOT_BYTES;
+                    } else {
+                        nl_stage_expert(nl, e, promo_id);
+                        did_promo_slot = victim;
+                    }
                     hit_slots[n_hit] = victim;
                     hit_w[n_hit] = cold_w[promo_idx_in_cold];
                     n_hit++;
@@ -8227,9 +8310,17 @@ static int nl_full_batch_run(Gpu *g, const float *embed_rows, int pos0, int T,
                     g->evidence.cache_used = nl->used_slots;
                 }
                 if (n_promo > 0) {
-                    NLPackJob pjob = { nl->promo_stage.map, nl, promo_l, promo_e };
-                    if (n_promo > 1) pool_run(nl_pack_task, &pjob, n_promo);
-                    else nl_pack_task(&pjob, 0, 0);
+                    if (g->uma && nl_buf_coherent(g, &nl->ec_buf)) {
+                        NLPackJob pjob = { nl->ec_buf.map, nl, promo_l, promo_e, promo_sl };
+                        if (n_promo > 1) pool_run(nl_pack_task, &pjob, n_promo);
+                        else nl_pack_task(&pjob, 0, 0);
+                        if (g->traffic) g->upload_requested += (VkDeviceSize)n_promo * (VkDeviceSize)NLF_EX_SLOT_BYTES;
+                        n_promo = 0;
+                    } else {
+                        NLPackJob pjob = { nl->promo_stage.map, nl, promo_l, promo_e, NULL };
+                        if (n_promo > 1) pool_run(nl_pack_task, &pjob, n_promo);
+                        else nl_pack_task(&pjob, 0, 0);
+                    }
                 }
             }
 
@@ -8472,61 +8563,101 @@ int gpu_snapshot(const Gpu *g, GpuSnapshot *out) {
         out->types[i].flags = g->mp.memoryTypes[i].propertyFlags;
     }
     out->gate_format = out->down_format = -1;
-    if (out->layers_ready) {
-        out->first_layer = g->first;
-        out->end_layer = g->last;
-        out->prefill_only = g->po;
-        for (int l = g->first; l < g->last; l++) {
-            const Buf *w = &g->L[l].wbuf;
-            out->layer_formats |= w->formats;
-            if (UINT64_MAX - out->layer_matrix_bytes < w->matrix_bytes) out->accounting_valid = 0;
-            else out->layer_matrix_bytes += w->matrix_bytes;
-        }
-        if (g->pool_n > 0 && g->pool_gu.mem && g->pool_dn.mem) {
-            out->cache_slots = g->pool_n;
-            out->cache_used = g->pool_used;
-            out->cache_pending = g->pq_n;
-            out->cache_submitted = g->pq_sub;
-            /* Validate both directions. A pending promotion owns the slot
-               already, but its inverse map is -2 until published. */
-            for (int sl = 0; sl < g->pool_used; sl++) {
-                int key = g->pool_key[sl];
-                if (key >= 0 && (size_t)key < g->pool_keys && g->pool_where[key] == sl)
-                    out->cache_mapped++;
-            }
-            out->cache_lent = g->xp_lent ? g->pool_n - g->xp_lent_lo : 0;
-            out->gate_format = g->pool_tg;
-            out->down_format = g->pool_td;
-        }
-    }
-    if (out->layers_ready && out->role[GPU_MEM_KV].count) out->kv_positions = g->kv_cap;
-    else out->kv_format = -1;
-    out->draft_ready = g->dfg != NULL;
-    if (g->dfg) {
-        out->draft_formats = g->dfg->w.formats;
-        out->draft_matrix_bytes = g->dfg->w.matrix_bytes;
-    }
-    out->head_ready = g->hd != NULL || (g->nl_rows > 0 && !g->op_failed);
-    out->head_served = gpu_head_served(g);
-    out->head_format = g->hd ? g->hd->mat.type : g->nv_scales ? GPU_FORMAT_NVFP4 : g->nl_rows > 0 ? WT_F32 : -1;
-    out->head_compute_format = g->nl_rows > 0 ? WT_F32 : -1;
-    if (g->hd) out->head_matrix_bytes = g->hd->wb.matrix_bytes + g->hd->emb_buf.matrix_bytes;
-    else if (g->nl_rows > 0) out->head_matrix_bytes = g->nv_scales ?
-        g->nv_scales + g->nv_scales / 8 : g->op_weights.requested;
     out->op_storage_format = -1;
-    if (g->op_weight_key && g->op_weights.mem && !g->op_failed) {
-        out->op_storage_format = g->op_weight_format == 2 ? WT_F16 : WT_F32;
-        out->op_weight_payload = (uint64_t)g->op_weight_count * (g->op_weight_format == 2 ? 2 : 4);
+    if (g->nl) {
+        const GpuNLFull *nl = g->nl;
+        out->layers_ready = g->evidence.layers_ready ? 1 : 0;
+        out->model_layers = NLF_LAYERS;
+        out->first_layer = 0;
+        out->end_layer = out->layers_ready ? NLF_LAYERS : 0;
+        out->prefill_only = 0;
+        out->layer_formats = (1ull << WT_F32);
+        out->layer_matrix_bytes = nl->layer_matrix_bytes;
+        out->kv_positions = nl->context;
+        out->kv_format = -1;
+        out->cache_slots = nl->n_slots;
+        out->cache_used = nl->used_slots;
+        out->cache_mapped = 0;
+        for (int sl = 0; sl < nl->used_slots; sl++) {
+            int ol = nl->owner_l ? nl->owner_l[sl] : -1;
+            int oe = nl->owner_e ? nl->owner_e[sl] : -1;
+            if (ol >= 0 && ol < NLF_MOES && oe >= 0 && oe < NLF_EXPERTS && nl->slot_of[ol][oe] == sl)
+                out->cache_mapped++;
+        }
+        out->gate_format = GPU_FORMAT_NVFP4;
+        out->down_format = GPU_FORMAT_NVFP4;
+        out->draft_ready = 0;
+        out->head_attempted = 1;
+        out->head_ready = !g->op_failed;
+        out->head_served = g->evidence.head_served;
+        out->head_format = GPU_FORMAT_NVFP4;
+        out->head_compute_format = WT_F32;
+        out->head_matrix_bytes = nl->head_matrix_bytes;
+        out->layer_calls = g->evidence.layer_calls;
+        out->replay_calls = 0;
+        out->cache_hits = g->evidence.cache_hits;
+        out->cache_uses = g->evidence.cache_uses;
+        out->promotions = g->evidence.promotions;
+        out->grouped_gpu_uses = 0;
+        out->grouped_cpu_uses = 0;
+        out->streamed = 0;
+        out->queue_completed = 0;
+    } else {
+        if (out->layers_ready) {
+            out->first_layer = g->first;
+            out->end_layer = g->last;
+            out->prefill_only = g->po;
+            for (int l = g->first; l < g->last; l++) {
+                const Buf *w = &g->L[l].wbuf;
+                out->layer_formats |= w->formats;
+                if (UINT64_MAX - out->layer_matrix_bytes < w->matrix_bytes) out->accounting_valid = 0;
+                else out->layer_matrix_bytes += w->matrix_bytes;
+            }
+            if (g->pool_n > 0 && g->pool_gu.mem && g->pool_dn.mem) {
+                out->cache_slots = g->pool_n;
+                out->cache_used = g->pool_used;
+                out->cache_pending = g->pq_n;
+                out->cache_submitted = g->pq_sub;
+                /* Validate both directions. A pending promotion owns the slot
+                   already, but its inverse map is -2 until published. */
+                for (int sl = 0; sl < g->pool_used; sl++) {
+                    int key = g->pool_key[sl];
+                    if (key >= 0 && (size_t)key < g->pool_keys && g->pool_where[key] == sl)
+                        out->cache_mapped++;
+                }
+                out->cache_lent = g->xp_lent ? g->pool_n - g->xp_lent_lo : 0;
+                out->gate_format = g->pool_tg;
+                out->down_format = g->pool_td;
+            }
+        }
+        if (out->layers_ready && out->role[GPU_MEM_KV].count) out->kv_positions = g->kv_cap;
+        else out->kv_format = -1;
+        out->draft_ready = g->dfg != NULL;
+        if (g->dfg) {
+            out->draft_formats = g->dfg->w.formats;
+            out->draft_matrix_bytes = g->dfg->w.matrix_bytes;
+        }
+        out->head_ready = g->hd != NULL || (g->nl_rows > 0 && !g->op_failed);
+        out->head_served = gpu_head_served(g);
+        out->head_format = g->hd ? g->hd->mat.type : g->nv_scales ? GPU_FORMAT_NVFP4 : g->nl_rows > 0 ? WT_F32 : -1;
+        out->head_compute_format = g->nl_rows > 0 ? WT_F32 : -1;
+        if (g->hd) out->head_matrix_bytes = g->hd->wb.matrix_bytes + g->hd->emb_buf.matrix_bytes;
+        else if (g->nl_rows > 0) out->head_matrix_bytes = g->nv_scales ?
+            g->nv_scales + g->nv_scales / 8 : g->op_weights.requested;
+        if (g->op_weight_key && g->op_weights.mem && !g->op_failed) {
+            out->op_storage_format = g->op_weight_format == 2 ? WT_F16 : WT_F32;
+            out->op_weight_payload = (uint64_t)g->op_weight_count * (g->op_weight_format == 2 ? 2 : 4);
+        }
+        out->layer_calls = g->pn;
+        out->replay_calls = g->rep_steps;
+        out->cache_hits = g->hits;
+        out->cache_uses = g->uses;
+        out->promotions = g->promos;
+        out->grouped_gpu_uses = g->xp_gpu_uses;
+        out->grouped_cpu_uses = g->xp_cpu_uses;
+        out->streamed = g->xp_streamed;
+        out->queue_completed = g->pq_done;
     }
-    out->layer_calls = g->pn;
-    out->replay_calls = g->rep_steps;
-    out->cache_hits = g->hits;
-    out->cache_uses = g->uses;
-    out->promotions = g->promos;
-    out->grouped_gpu_uses = g->xp_gpu_uses;
-    out->grouped_cpu_uses = g->xp_cpu_uses;
-    out->streamed = g->xp_streamed;
-    out->queue_completed = g->pq_done;
     out->traffic_known = g->traffic;
     if (out->traffic_known) {
         out->upload_requested = g->upload_requested;
@@ -8549,7 +8680,7 @@ static void snapshot_report(const Gpu *g) {
     GpuSnapshot s;
     if (gpu_snapshot(g, &s) != GPU_SNAPSHOT_OK) return;
     if (g->op_private && !g->op_context && sys_memory_reporting())
-        gpu_evidence_sample(stderr,"projection","close",&s);
+        gpu_evidence_sample(stderr, g->nl ? "target" : "projection", "close", &s);
     fprintf(stderr, "GPU_MEMORY device=%d valid=%d requested=%llu buffer=%llu reserved=%llu peak=%llu failures=%llu"
             " ready=%d layers=[%d,%d) total_layers=%d prefill_only=%d calls=%lld head=%d draft=%d"
             " slots=%d used=%d pending=%d budget_known=%d\n",

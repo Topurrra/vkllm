@@ -18,6 +18,7 @@ enum {
 NLToken *nl_token_open(const uint8_t *blob, size_t size, char *err, size_t cap);
 void nl_token_close(NLToken *tok);
 uint64_t nl_token_memory(const NLToken *tok);
+uint64_t nl_token_struct_bytes(void);
 
 /* UTF-8 with no automatic BOS/EOS. raw=1 encodes the supplied text,
  * raw=0 renders one user message, no tools, thinking disabled.

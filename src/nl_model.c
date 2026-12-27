@@ -981,6 +981,16 @@ int nl_verify_bind_backend(NLModel *m, NLSpecCapBackendFn cap_fn,
     m->commit_backend = commit_fn;
     return 0;
 }
+
+void *nl_backend_handle(const NLModel *m, int *out_is_full) {
+    if (out_is_full) *out_is_full = 0;
+    if (!m) return NULL;
+    if (m->step_backend && m->step_ctx) {
+        if (out_is_full) *out_is_full = 1;
+        return m->step_ctx;
+    }
+    return m->head_project ? m->head_ctx : NULL;
+}
 static int output_head(NLModel *m)
 {
     if (!m->head_project) return project(&m->head, m->x, m->logits);

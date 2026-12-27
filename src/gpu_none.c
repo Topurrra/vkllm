@@ -108,6 +108,38 @@ int gpu_nl_full_commit(Gpu *g, int accepted, char *err, int errn) {
     if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
     return GPU_PROBE_UNSUPPORTED;
 }
+int gpu_nl_full_solospec_setup(Gpu *g, const GpuNLSoloSpecDesc *desc, char *err, int errn) {
+    (void)g; (void)desc;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
+    return GPU_PROBE_UNSUPPORTED;
+}
+int gpu_nl_full_solospec_draft(Gpu *g, const float *embed_rows8, int pos0,
+                               float *out_hidden7, int *out_top20_ids, float *out_top20_lp,
+                               gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
+                               char *err, int errn) {
+    (void)g; (void)embed_rows8; (void)pos0; (void)out_hidden7; (void)out_top20_ids;
+    (void)out_top20_lp; (void)eval_cold_batch; (void)cold_ud;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
+    return GPU_PROBE_UNSUPPORTED;
+}
+int gpu_nl_full_solospec_verify_tree(Gpu *g, const float *embed_rows, int pos0,
+                                     int n_nodes, const int *parents, int mask_chat,
+                                     int *out_best_ids, int *out_top8_ids,
+                                     float *out_top8_vals,
+                                     gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
+                                     char *err, int errn) {
+    (void)g; (void)embed_rows; (void)pos0; (void)n_nodes; (void)parents; (void)mask_chat;
+    (void)out_best_ids; (void)out_top8_ids; (void)out_top8_vals;
+    (void)eval_cold_batch; (void)cold_ud;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
+    return GPU_PROBE_UNSUPPORTED;
+}
+int gpu_nl_full_solospec_commit_tree(Gpu *g, int pos0, const int *accepted_nodes, int n_keep,
+                                     char *err, int errn) {
+    (void)g; (void)pos0; (void)accepted_nodes; (void)n_keep;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
+    return GPU_PROBE_UNSUPPORTED;
+}
 const char *gpu_name(const Gpu *g) { (void)g; return "none"; }
 int gpu_ops_open_checked(int raw_index,const GpuCatalogDevice *expected,Gpu **out,unsigned flags,char *err,int errn) {
     (void)flags; return gpu_nl_head_open_checked(raw_index,expected,out,err,errn);

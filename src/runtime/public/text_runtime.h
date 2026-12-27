@@ -10,6 +10,7 @@ typedef struct {
     int threads, context, verify_weights, quiet, expected_family;
     const GpuCatalogDevice *head_device;
     int full_gpu, gpu_cache_mib;
+    const char *solospec;
 } TextRuntimeOptions;
 
 typedef struct {
@@ -28,7 +29,7 @@ typedef struct {
 
 typedef struct {
     int prompt_tokens, output_tokens, stop_token, passes;
-    int spec_drafted, spec_accepted;
+    int spec_drafted, spec_accepted, spec_rounds, spec_solospec;
     double prefill_s, first_token_s, generation_s;
 } TextResult;
 

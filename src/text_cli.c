@@ -161,7 +161,13 @@ static int cli_turn(TextRuntime *rt,const TextRequest *q,const char *label,char 
         if (!continuation) fprintf(stderr,"%d passes, ",r->passes);
         fprintf(stderr,"%.3fs after prefill, stop=%d (0 budget)\n",r->generation_s,r->stop_token);
         if (strcmp(label,"text-cpu") && r->prefill_s>0 && r->generation_s>0) {
-            if (r->spec_drafted>0)
+            if (r->spec_solospec && r->spec_rounds>0)
+                fprintf(stderr,"[prompt: %d tokens, %.1f tok/s | answer: %d tokens, %.1f tok/s | solospec: %d/%d accepted (%d rounds, %.2f tok/round)]\n",
+                        r->prompt_tokens,r->prompt_tokens/r->prefill_s,
+                        r->output_tokens,r->output_tokens/r->generation_s,
+                        r->spec_accepted,r->spec_drafted,r->spec_rounds,
+                        (double)(r->spec_accepted+r->spec_rounds)/(double)r->spec_rounds);
+            else if (r->spec_drafted>0)
                 fprintf(stderr,"[prompt: %d tokens, %.1f tok/s | answer: %d tokens, %.1f tok/s | copy draft: %d/%d accepted (%.0f%%)]\n",
                         r->prompt_tokens,r->prompt_tokens/r->prefill_s,
                         r->output_tokens,r->output_tokens/r->generation_s,

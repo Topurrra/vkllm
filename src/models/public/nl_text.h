@@ -121,3 +121,41 @@ int nl_pick_bind_backend(NLModel *model, NLStepPickBackendFn step_pick,
                          NLPrefillPickBackendFn prefill_pick,
                          NLVerifyPickBackendFn verify_pick);
 void *nl_backend_handle(const NLModel *model, int *out_is_full);
+
+/* SoloSpec LoRA + 19-tensor LiteTree speculative decoding interface. */
+typedef struct {
+    const float *a, *b;
+    int rows, cols;
+} NLLoraView;
+typedef struct {
+    uint8_t skip[NL_VIEW_LAYERS];
+    NLLoraView mamba[NL_VIEW_MAMBAS][2];
+    NLLoraView attn[NL_VIEW_ATTNS][4];
+} NLSoloSpecView;
+
+typedef int (*NLSoloSpecDraftBackendFn)(void *ctx, const float *embed_rows8, int pos0,
+                                        float *out_hidden7, int *out_top20_ids,
+                                        float *out_top20_lp, char *err, size_t cap);
+typedef int (*NLSoloSpecVerifyTreeBackendFn)(void *ctx, const float *embed_rows, int pos0,
+                                             int n_nodes, const int *parents, int mask_chat,
+                                             int *out_best_ids, int *out_top8_ids,
+                                             float *out_top8_vals, char *err, size_t cap);
+typedef int (*NLSoloSpecCommitTreeBackendFn)(void *ctx, int pos0,
+                                             const int *accepted_nodes, int n_keep,
+                                             char *err, size_t cap);
+
+int nl_solospec_enable(NLModel *model, const char *dir, int full_hash,
+                       char *err, size_t cap);
+int nl_has_solospec(const NLModel *model);
+int nl_solospec_ready(const NLModel *model);
+uint64_t nl_solospec_mapped_bytes(const NLModel *model);
+uint64_t nl_solospec_workspace_bytes(const NLModel *model);
+int nl_solospec_view(const NLModel *model, NLSoloSpecView *out);
+int nl_solospec_bind_backend(NLModel *model,
+                             NLSoloSpecDraftBackendFn draft_fn,
+                             NLSoloSpecVerifyTreeBackendFn verify_tree_fn,
+                             NLSoloSpecCommitTreeBackendFn commit_tree_fn);
+void nl_solospec_reset_carry(NLModel *model);
+int nl_solospec_step_round(NLModel *model, int cur, int max_accept, int mask_chat,
+                           int out_accepted_ids[7], int *out_accepted_count,
+                           int *out_next_id);

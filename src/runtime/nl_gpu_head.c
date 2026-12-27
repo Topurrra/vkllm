@@ -178,6 +178,34 @@ static int nl_full_commit_bridge(void *ud, int accepted, char *err, size_t cap) 
     return gpu_nl_full_commit(ctx->gpu, accepted, err, (int)cap);
 }
 
+static int nl_full_ss_draft_bridge(void *ud, const float *embed_rows8, int pos0,
+                                   float *out_hidden7, int *out_top20_ids, float *out_top20_lp,
+                                   char *err, size_t cap) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    if (!ctx || !ctx->gpu) return -1;
+    return gpu_nl_full_solospec_draft(ctx->gpu, embed_rows8, pos0, out_hidden7,
+                                      out_top20_ids, out_top20_lp,
+                                      nl_cold_batch_bridge, ctx, err, (int)cap);
+}
+
+static int nl_full_ss_verify_tree_bridge(void *ud, const float *embed_rows, int pos0,
+                                         int n_nodes, const int *parents, int mask_chat,
+                                         int *out_best_ids, int *out_top8_ids,
+                                         float *out_top8_vals, char *err, size_t cap) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    if (!ctx || !ctx->gpu) return -1;
+    return gpu_nl_full_solospec_verify_tree(ctx->gpu, embed_rows, pos0, n_nodes, parents, mask_chat,
+                                            out_best_ids, out_top8_ids, out_top8_vals,
+                                            nl_cold_batch_bridge, ctx, err, (int)cap);
+}
+
+static int nl_full_ss_commit_tree_bridge(void *ud, int pos0, const int *accepted_nodes, int n_keep,
+                                         char *err, size_t cap) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    if (!ctx || !ctx->gpu) return -1;
+    return gpu_nl_full_solospec_commit_tree(ctx->gpu, pos0, accepted_nodes, n_keep, err, (int)cap);
+}
+
 static void nl_full_reset_bridge(void *ud) {
     NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
     if (ctx && ctx->gpu) gpu_nl_full_reset(ctx->gpu);
@@ -274,9 +302,43 @@ int runtime_nl_gpu_full_enable(NLModel *model, const GpuCatalogDevice *device,
         nl_full_destroy_bridge(ctx);
         return -1;
     }
+    int ss_gpu_active = 0;
+    if (nl_has_solospec(model)) {
+        NLSoloSpecView sv;
+        if (nl_solospec_view(model, &sv) == 0) {
+            GpuNLSoloSpecDesc sdesc;
+            memset(&sdesc, 0, sizeof(sdesc));
+            memcpy(sdesc.skip, sv.skip, sizeof(sdesc.skip));
+            for (int i = 0; i < NL_VIEW_MAMBAS; ++i) {
+                for (int j = 0; j < 2; ++j)
+                    sdesc.mamba[i][j] = (GpuNLLoraPair){ sv.mamba[i][j].a, sv.mamba[i][j].b, sv.mamba[i][j].rows, sv.mamba[i][j].cols };
+            }
+            for (int i = 0; i < NL_VIEW_ATTNS; ++i) {
+                for (int j = 0; j < 4; ++j)
+                    sdesc.attn[i][j] = (GpuNLLoraPair){ sv.attn[i][j].a, sv.attn[i][j].b, sv.attn[i][j].rows, sv.attn[i][j].cols };
+            }
+            char serr[256] = "";
+            int src = gpu_nl_full_solospec_setup(ctx->gpu, &sdesc, serr, sizeof(serr));
+            if (src == GPU_PROBE_OK) {
+                if (nl_solospec_bind_backend(model, nl_full_ss_draft_bridge,
+                                             nl_full_ss_verify_tree_bridge,
+                                             nl_full_ss_commit_tree_bridge) == 0) {
+                    ss_gpu_active = 1;
+                }
+            } else if (src == GPU_PROBE_ALLOCATION || src == GPU_PROBE_UNSUPPORTED) {
+                fprintf(stderr, "Lightning: Vulkan SoloSpec unavailable (%s), continuing with standard Vulkan decode\n",
+                        serr[0] ? serr : "insufficient VRAM");
+            } else {
+                if (err && cap) snprintf(err, cap, "%s", serr[0] ? serr : "Lightning Vulkan SoloSpec setup failed");
+                return -1;
+            }
+        }
+    }
     int scap = gpu_nl_full_spec_cap(ctx->gpu);
-    fprintf(stderr, "Lightning: full 52-layer Vulkan active on %s (context %d, %d hot NVFP4 expert slots%s)\n",
-            gpu_name(ctx->gpu), context, cache_slots, scap > 0 ? ", spec verify T<=4" : "");
+    fprintf(stderr, "Lightning: full 52-layer Vulkan active on %s (context %d, %d hot NVFP4 expert slots%s%s)\n",
+            gpu_name(ctx->gpu), context, cache_slots,
+            scap > 0 ? ", spec verify T<=4" : "",
+            ss_gpu_active ? ", SoloSpec 8-node tree active" : "");
     return 0;
 }
 

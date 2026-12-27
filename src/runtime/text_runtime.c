@@ -314,7 +314,8 @@ static TextRuntime *text_runtime_prepare(const char *path,const TextRuntimeOptio
     if (rt->family==TP_LIGHTNING) {
         buffers+=(uint64_t)NL_VERIFY_MAX*NL_TOKEN_VOCAB*sizeof *rt->logits +
                  (uint64_t)rt->context*sizeof *rt->hist + sizeof *rt->draft;
-        if (!admit(rt,(128ull<<20)+3200ull*(uint64_t)rt->context+buffers,err,cap)) goto fail;
+        uint64_t ss_extra = (opts->solospec && *opts->solospec) ? (72ull << 20) : 0ull;
+        if (!admit(rt,(128ull<<20)+ss_extra+3200ull*(uint64_t)rt->context+buffers,err,cap)) goto fail;
         rt->nl_token=nl_token_open(blob,size,err,cap);
         if (!rt->nl_token) goto fail;
         rt->logits=malloc((size_t)NL_VERIFY_MAX*NL_TOKEN_VOCAB*sizeof *rt->logits);
@@ -364,6 +365,16 @@ static int text_runtime_bind(TextRuntime *rt,const TextRuntimeOptions *opts,char
     if (rt->family==TP_LIGHTNING) {
         rt->nl=nl_open(rt->pack,rt->context,err,cap);
         if (!rt->nl) return 0;
+        if (opts->solospec && *opts->solospec) {
+            if (opts->head_device && !opts->full_gpu) {
+                snprintf(err,cap,"SoloSpec requires full Vulkan (--gpu 99) or CPU (--gpu 0); --gpu-head 1 is unsupported");
+                return 0;
+            }
+            const char *h_env = getenv("VKLLM_SOLOSPEC_HASH");
+            int full_hash = h_env && strcmp(h_env, "1") == 0;
+            if (nl_solospec_enable(rt->nl, opts->solospec, full_hash, err, cap) != 0)
+                return 0;
+        }
         rt->workspace+=nl_memory(rt->nl);
     } else {
         rt->dg=dg_open(rt->pack,rt->context,err,cap);
@@ -381,7 +392,10 @@ static int text_runtime_bind(TextRuntime *rt,const TextRuntimeOptions *opts,char
     }
     if (sys_memory_reporting()) {
         TextPlanInfo planned = {0};
-        uint64_t graph_bytes = rt->nl ? nl_memory_for_context(rt->context) : dg_memory(rt->context);
+        uint64_t mapped_bytes = tp_mapped(rt->pack) + (rt->nl ? nl_solospec_mapped_bytes(rt->nl) : 0ull);
+        uint64_t graph_bytes = rt->nl
+            ? (nl_memory_for_context(rt->context) + nl_solospec_workspace_bytes(rt->nl))
+            : dg_memory(rt->context);
         uint64_t token_bytes = rt->nl
             ? (2ull * (uint64_t)rt->context * sizeof(int) +
                (uint64_t)NL_VERIFY_MAX * NL_TOKEN_VOCAB * sizeof(float) +
@@ -389,13 +403,13 @@ static int text_runtime_bind(TextRuntime *rt,const TextRuntimeOptions *opts,char
             : (dg_canvas_workspace_bytes() + dg_math_workspace_bytes() +
                (uint64_t)rt->context * (sizeof *rt->ids + sizeof *rt->dg_input));
         TextPlanInputs pin = {
-            rt->family, tp_mapped(rt->pack), tp_heap(rt->pack), graph_bytes, token_bytes
+            rt->family, mapped_bytes, tp_heap(rt->pack), graph_bytes, token_bytes
         };
         int have_plan = text_plan_compute(&pin, &planned) == 0;
         fprintf(stderr,"MEMORY_NATIVE family=%s mapped=%" PRIu64 " workspace=%" PRIu64
                 " planned=%" PRIu64 " match=%d basis=%s units=bytes\n",
                 rt->nl?"lightning":"diffusiongemma",
-                tp_mapped(rt->pack),rt->workspace,
+                mapped_bytes,rt->workspace,
                 have_plan?planned.workspace:0ull,
                 have_plan && planned.workspace==rt->workspace ? 1 : 0,
                 rt->nl?"retained-subtotal":"workspace-estimate");
@@ -531,12 +545,50 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
 
     int copy_on=nl_env_on("VKLLM_AUTO_COPY");
     int syntax_on=nl_env_on("VKLLM_SYNTAX_SPEC");
+    int ss_on = pick_mode != 0 && nl_solospec_ready(rt->nl) && nl_env_on("VKLLM_NL_SOLOSPEC");
+    nl_solospec_reset_carry(rt->nl);
     while (cur>=0 && r->result.output_tokens<q->limit) {
         if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
         int rem=q->limit-r->result.output_tokens;
+        int room_avail=rt->context-nl_position(rt->nl)-(close_ids?LIGHTNING_CLOSE_TOKENS:0);
+        if (ss_on && rem>=2 && room_avail>=8) {
+            int max_acc = rem - 1;
+            if (max_acc > 7) max_acc = 7;
+            int ss_acc[7], n_acc = 0, next_tok = -1;
+            if (nl_solospec_step_round(rt->nl, cur, max_acc, mask_chat, ss_acc, &n_acc, &next_tok) != 0)
+                return run_error(r, "could not advance SoloSpec text generation");
+            if (rt->hist && rt->hist_len<rt->context) rt->hist[rt->hist_len++]=cur;
+            need_feed_last=0;
+            r->result.spec_solospec=1;
+            r->result.spec_rounds++;
+            r->result.spec_drafted+=7;
+            r->result.spec_accepted+=n_acc;
+            for (int a=0;a<n_acc;++a) {
+                r->result.output_tokens++;
+                int status=emit_token(r,ss_acc[a]);
+                if (status) return status;
+                if (rt->hist && rt->hist_len<rt->context) rt->hist[rt->hist_len++]=ss_acc[a];
+            }
+            if (next_tok==NL_TOKEN_EOS || next_tok==NL_TOKEN_IM_END) {
+                r->result.stop_token=next_tok;
+                cur=-1;
+                break;
+            }
+            if (r->result.output_tokens<q->limit) {
+                r->result.output_tokens++;
+                int status=emit_token(r,next_tok);
+                if (status) return status;
+                cur=next_tok;
+                need_feed_last=1;
+            } else {
+                cur=-1;
+            }
+            continue;
+        }
+        if (ss_on) nl_solospec_reset_carry(rt->nl);
         int k_cap=copy_on ? nl_verify_limit(rt->nl) : 0;
         int max_k=rem-1;
-        int room_left=rt->context-nl_position(rt->nl)-(close_ids?LIGHTNING_CLOSE_TOKENS:0)-1;
+        int room_left=room_avail-1;
         if (max_k>room_left) max_k=room_left;
         if (max_k>k_cap) max_k=k_cap;
         if (max_k>NL_VERIFY_MAX-1) max_k=NL_VERIFY_MAX-1;
@@ -815,8 +867,9 @@ int text_runtime_run(TextRuntime *rt,const TextRequest *request,TextOutputFn out
 
 int text_runtime_info(const TextRuntime *rt, TextRuntimeInfo *info) {
     if (!rt || !info) return -1;
+    uint64_t mapped = tp_mapped(rt->pack) + (rt->nl ? nl_solospec_mapped_bytes(rt->nl) : 0ull);
     *info = (TextRuntimeInfo){rt->family, rt->quiet, pool_size(), rt->ram_unknown,
-                              tp_mapped(rt->pack), rt->workspace,
+                              mapped, rt->workspace,
                               rt->nl ? "Nemotron Lightning" : "DiffusionGemma"};
     return 0;
 }

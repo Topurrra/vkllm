@@ -11244,7 +11244,11 @@ static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *pla
                  : "No transformer layer offload for DiffusionGemma. Use --gpu 0.\n",stderr);
         return 1;
     }
-    if (s->tools[0] || s->solospec[0] || s->draft_model[0] || s->control_vector[0] ||
+    if (nl && s->solospec[0] && head && !full_gpu) {
+        fputs("Nemotron Lightning SoloSpec requires --gpu 99 (full Vulkan) or --gpu 0 (CPU); --gpu-head 1 is unsupported with --solospec.\n",stderr);
+        return 1;
+    }
+    if (s->tools[0] || (!nl && s->solospec[0]) || s->draft_model[0] || s->control_vector[0] ||
         s->kv_ssd[0] || s->kv_sparse_pages || s->shared_prefix_pages || s->skip_inputs ||
         s->spec_cost || s->copy_index || s->memory_pressure || s->sustained_policy || s->grammar_head ||
         (native_pinned("mtp") && s->mtp) || (native_pinned("repack") && s->repack) ||
@@ -11316,10 +11320,11 @@ static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *pla
                  i==2?"per-answer budget":i>=16?"sampler setting":"family capability");
     }
     if (!s->quiet || run->dry || run->explain || run->write || run->show) {
-        fprintf(stderr,"%s | %s | %d threads | %d context | %d output | %s\n",
+        fprintf(stderr,"%s | %s | %d threads | %d context | %d output | %s%s\n",
                 name,full_gpu?"Vulkan 52-layer + AVX2 cold experts":head?"CPU + requested Vulkan output head":"CPU",
                 s->threads,s->context,s->max_tokens,
-                nl?(s->temperature>0?"sampled":"greedy"):"diffusion");
+                nl?(s->temperature>0?"sampled":"greedy"):"diffusion",
+                (nl && s->solospec[0])?" | SoloSpec":"");
         if (run->auto_flag || run->show || run->write) {
             fprintf(stderr,"Mapped %.2f GiB, workspace lower bound %.3f GiB. ",
                     info.mapped/1073741824.,info.workspace/1073741824.);
@@ -11358,7 +11363,8 @@ static int native_run(Settings *s,int family,const NativeRun *run) {
     }
     if (run->temporary && activate_session_ini(s,&plan)) return 1;
     AutoGpuCollection gpu={0};
-    TextRuntimeOptions opts={.threads=s->threads,.context=s->context,.quiet=s->quiet,.expected_family=family};
+    TextRuntimeOptions opts={.threads=s->threads,.context=s->context,.quiet=s->quiet,.expected_family=family,
+                             .solospec=(family==TP_LIGHTNING && s->solospec[0])?s->solospec:NULL};
     int want_full = (family == TP_LIGHTNING && s->gpu_layers != 0);
     int want_gpu = want_full || s->gpu_head == 1;
     if (want_gpu) {

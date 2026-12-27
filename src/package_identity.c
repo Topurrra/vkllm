@@ -56,8 +56,10 @@ PackageDecision package_decide(PackageIdentity id, PackageIntent intent) {
             else if (intent == PKG_INTENT_EXECUTE) { d.disposition=PKG_DECISION_ROUTE; d.reason=PKG_REASON_VALIDATION_REQUIRED; d.allowed_modes=PKG_MODE_CPU|PKG_MODE_TEXT; }
             else { d.disposition=PKG_DECISION_ALLOW; d.reason=PKG_REASON_NONE; d.allowed_modes=PKG_MODE_CPU|PKG_MODE_TEXT; }
         } else { d.reason=PKG_REASON_CAPABILITY; d.route="unsupported native text family"; }
-        if (id.text_family==TP_LIGHTNING && d.disposition!=PKG_DECISION_REJECT)
+        if (id.text_family==TP_LIGHTNING && d.disposition!=PKG_DECISION_REJECT) {
             d.allowed_modes|=PKG_MODE_VULKAN|PKG_MODE_VOCAB_HEAD;
+            if (!id.legacy) d.allowed_modes|=PKG_MODE_SOLOSPEC;
+        }
         break;
     case PKG_GGUF:
         d.route="GGUF: validate architecture and tokenizer before execution";

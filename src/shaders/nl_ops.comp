@@ -364,5 +364,303 @@ void main() {
         if (tid == 0u) {
             U32(p.d).v[wg] = sq[0] != 0.0 ? 0xfffffffeu : sc[0];
         }
+    } else if (p.op == 11u) {
+        // NL_OP_ATTN_MASK: gx = 32 (Q heads), gy = T <= 8 query tokens;
+        // p.n = pos0 + T, p.aux0 = pos0, p.aux1 = mask8[0..3], p.e.x = mask8[4..7]
+        uint qh = wg;
+        uint tok = gl_WorkGroupID.y;
+        uint kvh = qh >> 4;
+        uint qbase = (tok * 32u + qh) * 128u;
+        uint mask8 = tok < 4u ? ((p.aux1 >> (tok * 8u)) & 0xffu) : ((p.e.x >> ((tok - 4u) * 8u)) & 0xffu);
+        sq[tid] = F32(p.a).v[qbase + tid];
+        barrier();
+        float m = -1e38;
+        float l = 0.0;
+        float acc = 0.0;
+        float scale = inversesqrt(128.0);
+        uint gk = tid >> 3;
+        uint gl = tid & 7u;
+        for (uint t0 = 0u; t0 < p.n; t0 += 16u) {
+            uint cnt = min(16u, p.n - t0);
+            for (uint k = 0u; k < cnt; ++k) {
+                uint w = U32(p.b).v[(t0 + k) * 128u + kvh * 32u + (tid >> 2)];
+                uint code = (w >> ((tid & 3u) * 8u)) & 255u;
+                st[k][tid] = F32(p.c).v[code];
+            }
+            barrier();
+            float dp = 0.0;
+            if (gk < cnt) {
+                for (uint i = gl; i < 128u; i += 8u) dp += sq[i] * st[gk][i];
+            }
+            sbuf[tid] = dp;
+            barrier();
+            if (gl == 0u && gk < cnt) {
+                uint b0 = gk * 8u;
+                float dv = ((sbuf[b0] + sbuf[b0 + 1u]) + (sbuf[b0 + 2u] + sbuf[b0 + 3u])) +
+                           ((sbuf[b0 + 4u] + sbuf[b0 + 5u]) + (sbuf[b0 + 6u] + sbuf[b0 + 7u]));
+                ss[gk] = dv * scale;
+            }
+            barrier();
+            for (uint k = 0u; k < cnt; ++k) {
+                uint w = U32(p.b).v[(t0 + k) * 128u + 64u + kvh * 32u + (tid >> 2)];
+                uint code = (w >> ((tid & 3u) * 8u)) & 255u;
+                st[k][tid] = F32(p.c).v[256u + code];
+            }
+            barrier();
+            for (uint k = 0u; k < cnt; ++k) {
+                uint pk = t0 + k;
+                if (pk >= p.aux0 && ((mask8 >> (pk - p.aux0)) & 1u) == 0u) continue;
+                float s = ss[k];
+                float nm = max(m, s);
+                float alpha = exp(m - nm);
+                float beta = exp(s - nm);
+                acc = acc * alpha + beta * st[k][tid];
+                l = l * alpha + beta;
+                m = nm;
+            }
+            barrier();
+        }
+        F32(p.d).v[qbase + tid] = l > 0.0 ? (acc / l) : 0.0;
+    } else if (p.op == 12u) {
+        // NL_OP_MOE_SHARED_SELECT: gx = 1, 128 threads = 128 experts; 8-row pooled + reserved top-6.
+        // aux0 == 0: exact global top-6 -> c[0..5]=expert_id, d=meta, e=weights[48].
+        // aux0 == 1: all-GPU resident draft top-6 -> e=int32 slot_tab[128] (read-only), c[0..5]=slot_id, d=meta.
+        const float rw[8] = float[8](0.0, 10.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0);
+        int eslot = (p.aux0 != 0u) ? int(U32(p.e).v[tid]) : 0;
+        bool allow = (p.aux0 == 0u) || (eslot >= 0);
+        float pooled = 0.0;
+        for (uint r = 0u; r < 8u; ++r) {
+            float lg = F32(p.a).v[r * 128u + tid];
+            pooled += (rw[r] / 43.0) * nl_sig(lg);
+        }
+        float corr = F32(p.b).v[tid];
+        sq[tid] = pooled + corr;
+        sc[tid] = 0u;
+        barrier();
+        for (uint pi = 0u; pi < 4u; ++pi) {
+            uint p_rev = 3u - pi;
+            uint r_row = (p_rev == 0u) ? 1u : (p_rev == 1u ? 0u : (p_rev == 2u ? 2u : 3u));
+            uint r_cnt = (p_rev < 2u) ? 2u : 1u;
+            sbuf[tid] = allow ? (nl_sig(F32(p.a).v[r_row * 128u + tid]) + corr) : -1e38;
+            barrier();
+            if (tid == 0u) {
+                for (uint c = 0u; c < r_cnt; ++c) {
+                    uint best = 0u;
+                    for (uint i = 1u; i < 128u; ++i) {
+                        if (sbuf[i] > sbuf[best]) best = i;
+                    }
+                    sbuf[best] = -1e38;
+                    sc[best] = 4u - p_rev;
+                }
+            }
+            barrier();
+        }
+        sbuf[tid] = allow ? (sq[tid] + 100.0 * float(sc[tid])) : -1e38;
+        barrier();
+        if (tid == 0u) {
+            for (uint k = 0u; k < 6u; ++k) {
+                uint best = 0u;
+                for (uint i = 1u; i < 128u; ++i) {
+                    if (sbuf[i] > sbuf[best]) best = i;
+                }
+                sbuf[best] = -1e38;
+                sc[k] = best;
+                U32(p.c).v[k] = (p.aux0 != 0u) ? U32(p.e).v[best] : best;
+            }
+        }
+        barrier();
+        if (tid < 8u) {
+            float wk[6];
+            float peak = -1e38;
+            for (uint k = 0u; k < 6u; ++k) {
+                float lg = F32(p.a).v[tid * 128u + sc[k]];
+                float lp = min(lg, 0.0) - log(1.0 + exp(-abs(lg)));
+                wk[k] = 0.8 * lp;
+                if (wk[k] > peak) peak = wk[k];
+            }
+            float sum = 0.0;
+            for (uint k = 0u; k < 6u; ++k) {
+                wk[k] = exp(wk[k] - peak);
+                sum += wk[k];
+            }
+            float inv = 2.5 / sum;
+            for (uint k = 0u; k < 6u; ++k) {
+                float wv = wk[k] * inv;
+                uint slot = k * 8u + tid;
+                U32(p.d).v[2u * slot] = tid;
+                U32(p.d).v[2u * slot + 1u] = floatBitsToUint(wv);
+                if (p.aux0 == 0u) F32(p.e).v[slot] = wv;
+            }
+        }
+    } else if (p.op == 13u) {
+        // NL_OP_TOPK_LSE_PART: gx = 64 chunks, gy = R <= 8 rows; p.n = 131072, p.aux0 = mask_id, p.aux1 = K <= 20
+        uint row = gl_WorkGroupID.y;
+        uint chunk = (p.n + 63u) >> 6;
+        uint lo = wg * chunk;
+        uint hi = min(p.n, lo + chunk);
+        uint rbase = row * p.n;
+        float rv[16];
+        uint valid_mask = 0u;
+        uint bad = 0u;
+        float lmax = -3.402823466e38;
+        bool has_v = false;
+        for (uint m = 0u; m < 16u; ++m) {
+            uint j = lo + m * 128u + tid;
+            rv[m] = -3.402823466e38;
+            if (j < hi) {
+                float v = F32(p.a).v[rbase + j];
+                if ((floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u) {
+                    bad = 1u;
+                } else if (j != p.aux0) {
+                    rv[m] = v;
+                    valid_mask |= (1u << m);
+                    if (!has_v || v > lmax) { lmax = v; has_v = true; }
+                }
+            }
+        }
+        sbuf[tid] = has_v ? lmax : -3.402823466e38;
+        sc[tid] = bad;
+        sq[tid] = has_v ? 1.0 : 0.0;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                sc[tid] |= sc[tid + s];
+                if (sq[tid + s] != 0.0) {
+                    if (sq[tid] == 0.0 || sbuf[tid + s] > sbuf[tid]) sbuf[tid] = sbuf[tid + s];
+                    sq[tid] = 1.0;
+                }
+            }
+            barrier();
+        }
+        float cmax = sbuf[0];
+        uint cbad = sc[0];
+        bool chas = (sq[0] != 0.0);
+        float lsum = 0.0;
+        if (chas) {
+            for (uint m = 0u; m < 16u; ++m) {
+                if ((valid_mask & (1u << m)) != 0u) lsum += exp(rv[m] - cmax);
+            }
+        }
+        sq[tid] = lsum;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1) {
+            if (tid < s) sq[tid] += sq[tid + s];
+            barrier();
+        }
+        uint pbase = (row * 64u + wg) * 43u;
+        if (tid == 0u) {
+            U32(p.d).v[pbase] = floatBitsToUint(chas ? cmax : -3.402823466e38);
+            U32(p.d).v[pbase + 1u] = floatBitsToUint(sq[0]);
+            U32(p.d).v[pbase + 2u] = cbad;
+        }
+        barrier();
+        for (uint k = 0u; k < p.aux1; ++k) {
+            uint bid = 0xffffffffu;
+            uint bm = 16u;
+            float bv = -3.402823466e38;
+            for (uint m = 0u; m < 16u; ++m) {
+                if ((valid_mask & (1u << m)) != 0u) {
+                    if (bid == 0xffffffffu || rv[m] > bv) {
+                        bv = rv[m];
+                        bid = lo + m * 128u + tid;
+                        bm = m;
+                    }
+                }
+            }
+            sbuf[tid] = bv;
+            sc[tid] = bid;
+            barrier();
+            for (uint s = 64u; s > 0u; s >>= 1) {
+                if (tid < s) {
+                    uint oid = sc[tid + s];
+                    float ov = sbuf[tid + s];
+                    uint cid = sc[tid];
+                    float cv = sbuf[tid];
+                    if (oid != 0xffffffffu && (cid == 0xffffffffu || ov > cv || (ov == cv && oid < cid))) {
+                        sbuf[tid] = ov;
+                        sc[tid] = oid;
+                    }
+                }
+                barrier();
+            }
+            uint wid = sc[0];
+            float wv = sbuf[0];
+            if (bm < 16u && bid == wid) valid_mask &= ~(1u << bm);
+            if (tid == 0u) {
+                U32(p.d).v[pbase + 3u + 2u * k] = floatBitsToUint(wv);
+                U32(p.d).v[pbase + 3u + 2u * k + 1u] = wid;
+            }
+            barrier();
+        }
+    } else if (p.op == 14u) {
+        // NL_OP_TOPK_LSE_MERGE: gx = R <= 8 rows; p.aux0 = sub_lse, p.aux1 = K <= 20
+        uint pbase = (wg * 64u + tid) * 43u;
+        float cmax = -3.402823466e38;
+        float csum = 0.0;
+        uint cbad = 0u;
+        bool chas = false;
+        if (tid < 64u) {
+            cmax = uintBitsToFloat(U32(p.a).v[pbase]);
+            csum = uintBitsToFloat(U32(p.a).v[pbase + 1u]);
+            cbad = U32(p.a).v[pbase + 2u];
+            chas = (csum > 0.0);
+        }
+        sbuf[tid] = cmax;
+        sc[tid] = cbad;
+        sq[tid] = chas ? 1.0 : 0.0;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1) {
+            if (tid < s) {
+                sc[tid] |= sc[tid + s];
+                if (sq[tid + s] != 0.0) {
+                    if (sq[tid] == 0.0 || sbuf[tid + s] > sbuf[tid]) sbuf[tid] = sbuf[tid + s];
+                    sq[tid] = 1.0;
+                }
+            }
+            barrier();
+        }
+        float rmax = sbuf[0];
+        uint rbad = sc[0];
+        sq[tid] = (tid < 64u && chas) ? (csum * exp(cmax - rmax)) : 0.0;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1) {
+            if (tid < s) sq[tid] += sq[tid + s];
+            barrier();
+        }
+        float rlse = rmax + log(max(sq[0], 1e-30));
+        uint cur = 0u;
+        for (uint k = 0u; k < p.aux1; ++k) {
+            uint oid = 0xffffffffu;
+            float ov = -3.402823466e38;
+            if (tid < 64u && cur < p.aux1) {
+                ov = uintBitsToFloat(U32(p.a).v[pbase + 3u + 2u * cur]);
+                oid = U32(p.a).v[pbase + 3u + 2u * cur + 1u];
+            }
+            sbuf[tid] = ov;
+            sc[tid] = oid;
+            barrier();
+            for (uint s = 32u; s > 0u; s >>= 1) {
+                if (tid < s) {
+                    uint nid = sc[tid + s];
+                    float nv = sbuf[tid + s];
+                    uint cid = sc[tid];
+                    float cv = sbuf[tid];
+                    if (nid != 0xffffffffu && (cid == 0xffffffffu || nv > cv || (nv == cv && nid < cid))) {
+                        sbuf[tid] = nv;
+                        sc[tid] = nid;
+                    }
+                }
+                barrier();
+            }
+            uint wid = sc[0];
+            float wv = sbuf[0];
+            if (tid < 64u && wid != 0xffffffffu && oid == wid) cur++;
+            if (tid == 0u) {
+                uint ob = wg * 40u + 2u * k;
+                U32(p.d).v[ob] = (rbad != 0u) ? 0xfffffffeu : wid;
+                U32(p.d).v[ob + 1u] = floatBitsToUint(p.aux0 != 0u ? (wv - rlse) : wv);
+            }
+            barrier();
+        }
     }
 }

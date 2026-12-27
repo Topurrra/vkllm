@@ -6,7 +6,7 @@ Start with your task. The support matrix distinguishes implemented features from
 |---|---|---|
 | Use an Apple Silicon Mac | [CPU, Metal and Vulkan](MACOS_WORKFLOWS.md) | [Memory](MEMORY_REPORT.md#apple-silicon-memory-readings) · [Packaging](MACOS_DISTRIBUTION.md) |
 | Run a model | [Quick start](../README.md) | [Supported models](../SUPPORTED_MODELS.md) · [Settings](SETTINGS.md) · [Full guide](FULL_GUIDE.md) |
-| Track v1.9.0 & next milestones | [v1.9.0 release notes](releases/v1.9.0.md) | [M0–M6 inference roadmap](INFERENCE_ROADMAP_M0_M6.md) · [Decisions and priorities](ENGINEERING_PLAN.md) |
+| Track v1.10.0 & roadmap | [v1.10.0 release notes](releases/v1.10.0.md) | [M0–M6 inference roadmap](INFERENCE_ROADMAP_M0_M6.md) · [v1.9.0 notes](releases/v1.9.0.md) · [Decisions and priorities](ENGINEERING_PLAN.md) |
 | Review the architecture | [Phase 0 diagrams](PHASE_0.html) · [Migration results](PHASE_0_RESULTS.md) | [Decisions and priorities](ENGINEERING_PLAN.md) · [Source audit](UNIVERSAL_ARCHITECTURE.md) |
 | Change the code | [Agent rules](../AGENTS.md) · [Module map](MODULES.md) | [Projections](PROJECTION_CONTRACT.md) · [Sessions](SESSION_LIFECYCLE.md) · [Recovery](SERVICE_RECOVERY.md) |
 | Merge a change | [Hybrid GitHub workflow](GITHUB_FLOW.md) | [Required checks](../.github/workflows/architecture.yml) · [Owner review](../.github/workflows/owner-review.yml) |

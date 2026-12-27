@@ -15,7 +15,7 @@ vkllm -m lightning.vklm --serve
 
 Serving supports both API dialects and alternating text-only turns. `-f FILE` supplies prompt text from a file and `--raw` bypasses chat formatting. Existing `.vktxt` packages remain available through the legacy `--text-cpu` path. Runtime validation is pending.
 
-## Full 52-layer Vulkan acceleration (M3.1–M5.1 + C23 Clang ThinLTO, owner-verified on RTX 4060)
+## Full 52-layer Vulkan acceleration (M3.1–M6.4 + C23 Clang ThinLTO, owner-verified on RTX 4060)
 
 By default (or with `--gpu -1` / `--gpu 99`), Lightning offloads all 52 layers onto Vulkan (`nl_gemv32.comp` / `nl_ops32.comp` 32-lane warp subgroup shaders with portable `nl_gemv` / `nl_ops` fallback) while decoding the single BF16 input embedding row on CPU (saving 672 MiB VRAM):
 
@@ -29,7 +29,7 @@ By default (or with `--gpu -1` / `--gpu 99`), Lightning offloads all 52 layers o
 - **Owner-verified RTX 4060 8 GB + i9-14900KF (16 threads, greedy 47-token answer, exact token parity across all modes):**
   - `--gpu 0` (CPU): prefill 2.6 tok/s, decode 4.7 tok/s, total 29.67 s.
   - `--gpu 0 --gpu-head 1` (head-only): prefill 8.3 tok/s, decode 10.7 tok/s, total 9.88 s.
-  - `--gpu -1` (full 52-layer Vulkan + M5.1 warm cache + M5.3b batched prefill + M6.3 `spec verify T<=4` + Clang 23 C23 ThinLTO): DNS 23-tok prefill **25.0 tok/s** / decode **25.7 tok/s** (exact 47-tok parity); 144-tok batched prefill **63.7 tok/s** (`2.00×`); 256-tok C refactor decode **42.1 tok/s** (**9.0×** over CPU, `50%` copy draft accepted, `562/562` warm NVFP4 slots preserved); native `--solospec-check` verified on `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-SoloSpec` (140 LoRA + 19 `tree_head` tensors + 18.9 GB base).
+  - `--gpu -1` (full 52-layer Vulkan + M5.1 warm cache + M5.3b batched prefill + M6.3 `spec verify T<=4` + M6.4 memory accounting & UMA coherent uploads + Clang 23 C23 ThinLTO): DNS 23-tok prefill **24.7–25.0 tok/s** / decode **24.8–25.7 tok/s** (exact 47-tok parity); 144-tok batched prefill **63.7 tok/s** (`2.00×`); 256-tok C refactor decode **42.8 tok/s** (**9.1×** over CPU, `49%` copy draft accepted, `562/562` warm NVFP4 slots preserved); `MEMORY_NATIVE match=1` (`168,782,248` B) & `GPU_MEMORY valid=1` (`5,108,350,208` B reserved, 0-byte role/heap delta); native `--solospec-check` verified on `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-SoloSpec` (140 LoRA + 19 `tree_head` tensors + 18.9 GB base). On integrated UMA GPUs, Lightning enforces a 4 GiB shared-RAM reserve, half-free expert cache cap, and direct host-coherent mapped uploads without staging copies.
 
 ## Optional Vulkan output layer
 

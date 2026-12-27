@@ -30,6 +30,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #include <unistd.h>
 #endif
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -181,6 +182,7 @@ struct Gpu {
     VkInstance inst; VkPhysicalDevice phys; VkDevice dev; VkQueue queue; uint32_t qfam;
     VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties mp;
     VkPipelineLayout layout; VkPipeline pipe[PL_COUNT];
+    VkPipeline delta_wy;
     int kdecode, subgroup_k, chain_n;
     long chain_batches, chain_steps;
     unsigned recorded_decode;
@@ -264,7 +266,7 @@ struct Gpu {
     Buf xstage, xg; int xcap;                    /* host-visible staging for xcap whole experts (non-UMA); xg: rows in expert order */
     VkDeviceSize xs_off[2][3];                   /* in xstage: data / scales / minimums parts of gate_up and down */
     int *xcnt, *xstart, *xfill, *xperm, *xslot, *xlist, *xkeys, *xslots; VkBufferCopy *xreg;
-    long xp_layers, xp_streamed, xp_gpu_uses, xp_cpu_uses; double xp_tsplit, xp_tuse;   /* seconds to stage one expert / to run one use on the CPU */
+    long xp_layers, xp_streamed, xp_gpu_uses, xp_cpu_uses, xp_wave_layers; double xp_tsplit, xp_tuse;   /* seconds to stage one expert / to run one use on the CPU */
     /* xp_ahead: while the GPU runs a layer up to its router, the CPU lays out into xstage the experts the previous
        chunk streamed for that layer (xpred: per layer, by rows; xs_key: what staging slot p holds, xs_npre slots);
        xs_busy: copies out of xstage are recorded but not yet finished, so it must not be written */
@@ -1713,6 +1715,33 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
         }
     }
     if (pcache) { vk_pipeline_cache_save_close(g, pcache, pcache_path, pcache_loaded); pcache = VK_NULL_HANDLE; }
+    if (mode == VK_OPEN_FULL) {
+        const char *wy = env_get("DELTA_WY");
+        /* 36,352 B: ks[64][32] vec4 + norms/gates + 4-lane reductions + kd[64]. */
+        if (wy && atoi(wy) != 0 && g->delta_sub32 &&
+            g->props.limits.maxComputeSharedMemorySize >= 36864u) {
+            VkShaderModuleCreateInfo sci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            sci.codeSize = sizeof SPV_DELTA_WY; sci.pCode = SPV_DELTA_WY;
+            VkShaderModule sm = VK_NULL_HANDLE;
+            if (vkCreateShaderModule(g->dev, &sci, NULL, &sm) == VK_SUCCESS) {
+                VkComputePipelineCreateInfo pci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+                pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; pci.stage.module = sm; pci.stage.pName = "main";
+                VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT rssi = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT};
+                if (g->coop_rss) {
+                    rssi.requiredSubgroupSize = 32;
+                    pci.stage.pNext = &rssi;
+                    pci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
+                }
+                pci.layout = g->layout;
+                if (vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &pci, NULL, &g->delta_wy) != VK_SUCCESS) {
+                    g->delta_wy = VK_NULL_HANDLE;
+                    fprintf(stderr, "gpu: delta_wy pipeline unavailable, keeping delta_reg32\n");
+                } else fprintf(stderr, "gpu: delta_wy on\n");
+                vkDestroyShaderModule(g->dev, sm, NULL);
+            }
+        }
+    }
     VkCommandPoolCreateInfo cpi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; cpi.queueFamilyIndex = qfam;
     if ((vr = vkCreateCommandPool(g->dev, &cpi, NULL, &g->pool)) != VK_SUCCESS) goto setup_failed;
@@ -1887,6 +1916,8 @@ void gpu_close(Gpu *g) {
                 "GPU shared + grouped experts %.0f; min %d rows, %ld experts kept in free cache slots\n",
                 1e3 * g->xt_ahead, 1e3 * g->xt_w1, 1e3 * g->xt_lay, 1e3 * g->xt_cpu, 1e3 * g->xt_w2, 1e3 * g->xt_gcopy, 1e3 * g->xt_gexp,
                 g->xp_min, g->xp_kept_n);
+    if (g->xp_wave_layers)
+        fprintf(stderr, "gpu wave: overlapped CPU experts with GPU record on %ld layers\n", g->xp_wave_layers);
     if (g->dbg > 0 && g->dbg < 4 && g->pn)
         fprintf(stderr, "gpu phases (host submit+wait ms per forward, %ld forwards): %s %.2f, attention %.2f, MLP %.2f, mixing %.2f\n", g->pn,
                 g->m && g->m->short_conv ? "short convolution" : "DeltaNet",
@@ -1922,6 +1953,7 @@ void gpu_close(Gpu *g) {
         buf_free(g, &g->io); buf_free(g, &g->stage); buf_free(g, &g->xstage); buf_free(g, &g->xg);
         buf_free(g, &g->pool_gu); buf_free(g, &g->pool_dn);
         for (int i = 0; i < PL_COUNT; i++) if (g->pipe[i]) vkDestroyPipeline(g->dev, g->pipe[i], NULL);
+        if (g->delta_wy) vkDestroyPipeline(g->dev, g->delta_wy, NULL);
         if (g->layout) vkDestroyPipelineLayout(g->dev, g->layout, NULL);
         if (g->qp) vkDestroyQueryPool(g->dev, g->qp, NULL);
         if (g->xqp) vkDestroyQueryPool(g->dev, g->xqp, NULL);
@@ -2947,6 +2979,19 @@ static int xp_adapt_enabled(void) {
     if (v < 0) { const char *e = env_get("XP_ADAPT"); v = (!e || atoi(e) != 0); }
     return v;
 }
+static int delta_wy_enabled(void) {
+    static int v = -1;
+    /* Opt-in. The first chunkwise kernel over-decayed intra-chunk corrections, so
+       Qwen3.6 routed more expert rows to the CPU and prefill slowed. Unset stays
+       on delta_reg32 until an owner A/B shows the corrected kernel matches. */
+    if (v < 0) { const char *e = env_get("DELTA_WY"); v = e && atoi(e) != 0; }
+    return v;
+}
+static int xp_wave_enabled(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = env_get("XP_WAVE"); v = !e || atoi(e) != 0; }
+    return v;
+}
 /* Prefill lends the top xp_n cache slots to the experts it streams in (xp_layer). Their experts leave the cache;
    pool_refill gives the slots back before the first decoding step. */
 static void xp_lend(Gpu *g) {
@@ -2977,6 +3022,9 @@ static void xp_prep_prompt(Gpu *g) {
 }
 /* M5.3a: deterministic medium-prompt cutoff scaling (16..511 rows) when moe_prefill_min is at its default. */
 static int xp_eff_min(const Gpu *g, int layer, int T) {
+    /* GPU and CPU expert products round differently, so the grouped-prefill cutoff
+       must stay the same for VKLLM_XP_WAVE=0 and 1. Lowering it to 8 rows changed
+       Qwen3-Coder greedy text on the RTX 4060. */
     if (!xp_adapt_enabled() || !g->xp_fixed || g->xp_bal || g->xp_min != XP_MIN_DEFAULT || T >= 512)
         return g->xp_min;
     if (g->xp_kept && g->xp_kept[layer] < g->xp_kq && g->pool_used < g->xp_lo) {
@@ -4067,7 +4115,12 @@ static void deltanet(Gpu *g, GpuGraph *m, GLayer *G, int T) {
     static int reg_min = -1000;
     if (reg_min == -1000) { const char *e = env_get("DELTA_REG"); reg_min = e ? atoi(e) : 1; }
     int reg = reg_min > 0 && T >= reg_min && dk == 128 && dv == 128;
-    dispatch(g, reg ? PL_DELTAR : PL_DELTA, &d, sizeof d, (uint32_t)nv, 1);
+    if (delta_wy_enabled() && g->delta_wy && T >= 64 && dk == 128 && dv == 128 && m->snap_n == 0) {
+        if (g->bound != -2) { vkCmdBindPipeline(g->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g->delta_wy); g->bound = -2; }
+        vkCmdPushConstants(g->cmd, g->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof d, &d);
+        vkCmdDispatch(g->cmd, (uint32_t)nv, 1, 1);
+        if (!g->defer) barrier(g);
+    } else dispatch(g, reg ? PL_DELTAR : PL_DELTA, &d, sizeof d, (uint32_t)nv, 1);
     if (tap) stage_copy(g,"core",s[S_CORE],T,VD);
     mm(g, &G->out, s[S_CORE], VD, s[S_Y], D, T, 0, 0, 1);
 }
@@ -4393,6 +4446,65 @@ static void xp_ahead_fill(Gpu *g, GpuGraph *m, int layer) {
     pool_run(fill_task, &f, n);
     g->xs_npre = n; g->xp_pre += n;
 }
+/* Same CPU expert rows as the serial path, started before the GPU record so the
+   host product overlaps command recording. The expert set is unchanged. */
+typedef struct {
+    GpuGraph *m;
+    const Layer *L;
+    int T;
+    const uint8_t *cpu;
+    double sec;
+} XpCpuJob;
+typedef struct {
+    XpCpuJob *job;
+#ifdef _WIN32
+    HANDLE th;
+#else
+    pthread_t th;
+#endif
+    int on;
+} XpCpuRun;
+#ifdef _WIN32
+static DWORD WINAPI xp_cpu_thread(LPVOID v) {
+    XpCpuJob *j = (XpCpuJob *)v;
+    double t = now_sec();
+    j->m->experts(j->m->user, j->L, j->T, j->m->X, j->m->topi, j->m->topw, j->cpu, j->m->Y);
+    j->sec = now_sec() - t;
+    return 0;
+}
+#else
+static void *xp_cpu_thread(void *v) {
+    XpCpuJob *j = (XpCpuJob *)v;
+    double t = now_sec();
+    j->m->experts(j->m->user, j->L, j->T, j->m->X, j->m->topi, j->m->topw, j->cpu, j->m->Y);
+    j->sec = now_sec() - t;
+    return NULL;
+}
+#endif
+static void xp_cpu_launch(XpCpuRun *r) {
+    r->on = 0;
+#ifdef _WIN32
+    r->th = CreateThread(NULL, 0, xp_cpu_thread, r->job, 0, NULL);
+    r->on = r->th != NULL;
+#else
+    r->on = pthread_create(&r->th, NULL, xp_cpu_thread, r->job) == 0;
+#endif
+}
+static void xp_cpu_join(XpCpuRun *r, Gpu *g, int ncpu) {
+    if (!r || !r->on) return;
+#ifdef _WIN32
+    WaitForSingleObject(r->th, INFINITE);
+    CloseHandle(r->th);
+#else
+    pthread_join(r->th, NULL);
+#endif
+    r->on = 0;
+    if (g && r->job) {
+        g->t_cpu += r->job->sec;
+        g->xt_cpu += r->job->sec;
+        if (ncpu) g->xp_tuse = r->job->sec / ncpu;
+    }
+}
 /* Grouped expert prefill: a prompt chunk's rows sorted by expert, one matrix product per expert over all of its rows
    (weights read once, tensor cores where the GPU has them) - cached experts, and the most used of the others streamed
    into the slots the cache lends (xp_lend). The rest, chosen by few rows, run on the CPU meanwhile, as in mlp_hybrid.
@@ -4492,7 +4604,17 @@ static void xp_layer(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T, doub
     g->uses += NA; g->hits += nhit;
     g->xp_layers++; g->xp_streamed += nl; g->xp_gpu_uses += ngpu; g->xp_cpu_uses += ncpu;
     g->t_cpu += now_sec() - t0;
-    if (cmd_begin(g)) return;
+    XpCpuJob cpu_job;
+    XpCpuRun cpu_run;
+    memset(&cpu_job, 0, sizeof cpu_job);
+    memset(&cpu_run, 0, sizeof cpu_run);
+    if (xp_wave_enabled() && ncpu && m->experts) {
+        cpu_job.m = m; cpu_job.L = L; cpu_job.T = T; cpu_job.cpu = ngpu ? cpu : NULL;
+        cpu_run.job = &cpu_job;
+        xp_cpu_launch(&cpu_run);
+        if (cpu_run.on) g->xp_wave_layers++;
+    }
+    if (cmd_begin(g)) { xp_cpu_join(&cpu_run, g, ncpu); return; }
     int xtq = g->xp_async && nl > 0 && g->tqfam >= 0 && layer < TQ_N;   /* the streamed experts' copies run on the copy queue, handed over by one semaphore per layer */
     int xq = g->xqp && ncpu && !xtq;   /* VKLLM_XP_PROF: GPU timestamps before the copies, after them, after the expert products */
     if (xq) { vkCmdResetQueryPool(g->cmd, g->xqp, 0, 4); vkCmdWriteTimestamp(g->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g->xqp, 0); }
@@ -4500,21 +4622,21 @@ static void xp_layer(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T, doub
         int ci = g->xt_cur; g->xt_cur ^= 1;
         VkCommandBuffer save = g->cmd, tc = g->xtcmd[ci];
         if (g->xt_used & (1 << ci)) {   /* its previous copies were consumed long before their semaphore was waited on */
-            if (wait_one(g, g->xfence[ci]) != VK_SUCCESS) return;
+            if (wait_one(g, g->xfence[ci]) != VK_SUCCESS) { xp_cpu_join(&cpu_run, g, ncpu); return; }
         } else g->xt_used |= 1 << ci;
         g->cmd = tc;
-        if (gpu_fault(g, vkResetCommandBuffer(tc, 0), "vkResetCommandBuffer")) return;
+        if (gpu_fault(g, vkResetCommandBuffer(tc, 0), "vkResetCommandBuffer")) { xp_cpu_join(&cpu_run, g, ncpu); return; }
         VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        if (gpu_fault(g, vkBeginCommandBuffer(tc, &bi), "vkBeginCommandBuffer")) return;
+        if (gpu_fault(g, vkBeginCommandBuffer(tc, &bi), "vkBeginCommandBuffer")) { xp_cpu_join(&cpu_run, g, ncpu); return; }
         fill_copies(g, m, g->xslots, nl, 0, src);
-        if (gpu_fault(g, vkEndCommandBuffer(tc), "vkEndCommandBuffer")) return;
+        if (gpu_fault(g, vkEndCommandBuffer(tc), "vkEndCommandBuffer")) { xp_cpu_join(&cpu_run, g, ncpu); return; }
         g->cmd = save;
         VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1; si.pCommandBuffers = &tc;
         si.signalSemaphoreCount = 1; si.pSignalSemaphores = &g->xs[layer];
-        if (gpu_fault(g, vkResetFences(g->dev, 1, &g->xfence[ci]), "vkResetFences")) return;
-        if (submit_one(g, g->tq, &si, g->xfence[ci]) != VK_SUCCESS) return;
+        if (gpu_fault(g, vkResetFences(g->dev, 1, &g->xfence[ci]), "vkResetFences")) { xp_cpu_join(&cpu_run, g, ncpu); return; }
+        if (submit_one(g, g->tq, &si, g->xfence[ci]) != VK_SUCCESS) { xp_cpu_join(&cpu_run, g, ncpu); return; }
     } else fill_copies(g, m, g->xslots, nl, 0, src);
     VkDeviceSize sb = g->scratch.addr;
     if (ngpu) {
@@ -4592,14 +4714,18 @@ static void xp_layer(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T, doub
     PcEw cb = {0}; cb.op = 5; cb.a = s[S_Y]; cb.b = s[S_DS]; cb.c = ngpu ? s[S_W2] : s[S_TOPW]; cb.d = (has_sh && G->shared_gate.rows) ? s[S_SG] : 0; cb.e = has_sh ? s[S_DSS] : 0;
     cb.count = T * D; cb.n = D; cb.as = D; cb.bs = D; cb.es = D; cb.k = ngpu ? K : 0;
     ew(g, cb);
-    if (!ncpu) return;
-    if (cmd_submit(g)) return;
+    if (!ncpu) { xp_cpu_join(&cpu_run, g, ncpu); return; }
+    if (cmd_submit(g)) { xp_cpu_join(&cpu_run, g, ncpu); return; }
     double tc = now_sec();
-    m->experts(m->user, L, T, m->X, m->topi, m->topw, ngpu ? cpu : NULL, m->Y);
+    int overlapped = cpu_run.on;
+    if (overlapped) xp_cpu_join(&cpu_run, g, ncpu);
+    else m->experts(m->user, L, T, m->X, m->topi, m->topw, ngpu ? cpu : NULL, m->Y);
     memcpy(g->io.map + g->io_cp_off, m->Y, sizeof(float) * (size_t)T * D);
     double t1 = now_sec();
-    g->t_cpu += t1 - tc; g->xt_cpu += t1 - tc;
-    g->xp_tuse = (t1 - tc) / ncpu;
+    if (!overlapped) {
+        g->t_cpu += t1 - tc; g->xt_cpu += t1 - tc;
+        g->xp_tuse = (t1 - tc) / ncpu;
+    }
     if (!g->xp_fixed && g->xp_tsplit > 0 && g->xp_tuse > 0) {   /* stream an expert when that costs less than running its rows on the CPU */
         int want = (int)ceil(g->xp_tsplit / g->xp_tuse);
         want = want < 2 ? 2 : want > 64 ? 64 : want;

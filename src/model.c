@@ -9941,7 +9941,23 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     m->B = opt->batch > 0 ? opt->batch : 1;
     if (m->B < SPEC_MAX + 1) m->B = SPEC_MAX + 1;
     if (is_ink && opt->gpu_layers != 0 && m->B < 512) m->B = 512;   /* Inkling-2 on the GPU: the experts of a chunk run on the CPU in one pass per expert, so bigger chunks are faster (128: 43 tok/s, 512: 54, 1024: 62) */
-    if (!is_ink && m->c[C_EXPERTS] > 0 && opt->gpu_layers != 0 && opt->moe_prefill_gpu && m->B < 512) m->B = 512;   /* grouped expert prefill: more rows per expert per chunk */
+    if (!is_ink && m->c[C_EXPERTS] > 0 && opt->gpu_layers != 0 && opt->moe_prefill_gpu) {
+        /* 512 is the old floor. VKLLM_XP_WAVE uses a larger chunk so each expert
+           is chosen by more rows and the prompt pays fewer layer syncs. The
+           8-row cutoff stays off: those small GPU products were slower and
+           changed greedy text. VKLLM_XP_WAVE_CHUNK overrides the wave size. */
+        int floor = 512;
+        const char *wave = getenv("VKLLM_XP_WAVE");
+        if (!wave || atoi(wave) != 0) {
+            const char *chunk = getenv("VKLLM_XP_WAVE_CHUNK");
+            int want = chunk && atoi(chunk) > 0 ? atoi(chunk) : 1024;
+            if (want < 512) want = 512;
+            if (want > 2048) want = 2048;
+            floor = want;
+        }
+        if (m->B < floor) m->B = floor;
+        fprintf(stderr, "prefill chunk: %d\n", m->B);
+    }
     /* The largest nested MTP pass can prepend a pending row: T <= B+1.
        One job per touched expert plus at most two shared projections. Inkling
        has independent job constructors; no unused retained workspace for it. */

@@ -16,20 +16,27 @@ Moving to another machine? [Start from a clean checkout and regenerate the profi
 
 On a build from this checkout, run `vkllm --identify FILE` to see the package version and intended mode. This reads at most 16 bytes, skips profiles and device discovery, and leaves the file untouched. A recognized header still needs its normal loader checks. See [package routes](docs/UNIVERSAL_ARCHITECTURE.md#package-identification) for the offline tools and limits.
 
-This checkout also includes experimental [LoopRes raw CPU inference](docs/LOOPRES.md) for a freshly converted v6 LR01 package and the [native Lightning SoloSpec checker](docs/SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) to validate a matched adapter directory offline. See the [M0–M6 inference roadmap](docs/INFERENCE_ROADMAP_M0_M6.md) for the verified milestones shipped through v1.10.0.
+This checkout also includes experimental [LoopRes raw CPU inference](docs/LOOPRES.md) for a freshly converted v6 LR01 package and end-to-end [native Lightning SoloSpec + LiteTree inference](docs/SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) (`--solospec DIR` and `--solospec-check`). See the [M0–M7 inference roadmap](docs/INFERENCE_ROADMAP_M0_M6.md) for the verified milestones shipped through v1.11.0.
 
 Keep models anywhere. Set `models_dir = D:\Models` in `vkllm.ini` or use `vkllm --list-models --models-dir D:\Models` for a one-time listing. A configured [model library](docs/SETTINGS.md#local-model-library) includes subfolders. Use `vkllm --setup` to choose a supported model and create a device profile, then `vkllm -m model.vklm` to chat. Portrait animation uses the separate command below.
 
-## What's new in v1.10.0
+## What's new in v1.11.0
 
-[Read the full v1.10.0 release notes](docs/releases/v1.10.0.md) and the [M0–M6 inference roadmap](docs/INFERENCE_ROADMAP_M0_M6.md).
+[Read the full v1.11.0 release notes](docs/releases/v1.11.0.md) and the [M0–M7 inference roadmap](docs/INFERENCE_ROADMAP_M0_M6.md).
+
+- **Native Nemotron Lightning `SoloSpec` + 19-tensor `LiteTree` (`M7.2`):** Live `--solospec DIR` greedy speculative decoding with `< 0.5 s` fast attach, 8-token register-tiled `nl_gemv32`/`nl_gemv`, 40-layer BF16 LoRA Vulkan masked draft + single-unpack multi-token AVX2 cold experts (`row_dot2_nvfp4_multi`), parallel 19-tensor `litetree-v2` `TreeHead` (`4..8`-node confidence-pruned tree), depth-grouped 52-layer Vulkan tree verification, and non-aliasing KV compaction — reaching **`45.8 tok/s`** warm decode (**`5.80 tok/round`**, `68.5%` acceptance, `561/561` warm NVFP4 slots preserved, `MEMORY_NATIVE match=1`, `GPU_MEMORY valid=1`).
+- **Zero-thrash pipelined Vulkan Lightning & Smart Auto 40-layer MoE fix (`M7.1`):** Zipf warm-cache hysteresis (`12.0×` less promotion churn), ping-pong `aux_cmd`/`aux_fence` CPU/GPU cold-expert pipelining (`-52.6%` waits), on-GPU 131K greedy argmax (`4 B` D2H, `-59.6%` D2H), fused parallel CPU cold experts (`28.2–28.3 tok/s` DNS, `45.3 tok/s` AutoCopy coding), and Smart Auto `< 0` sentinel + opportunistic `repack_experts` shedding restoring `40/40` GPU layers + `1,637` hot slots on `Qwen3.6-35B-A3B`.
+
+For Windows, Linux and macOS select the matching asset from [v1.11.0](https://github.com/Topurrra/vkllm/releases/tag/v1.11.0) and verify against `SHA256SUMS.txt`.
+
+## Previous changes in v1.10.0
+
+[Read the full v1.10.0 release notes](docs/releases/v1.10.0.md).
 
 - **Default Vulkan INT8 `dp4a` & adaptive MoE prefill (`M5.3a`, `M5.4`):** 4-lane quarter-block coalesced signed INT8 `dp4a` + 4-slot sub-slice `qx_tab` promoted to default (`Qwen3-Coder-30B` `34.8 → 46.8 tok/s` `+34.5%`, `Qwen3.6-35B` `65.2 → 70.4 tok/s`, prefill up to `202.7 tok/s`), paired with lazy top-down warm-cache slot lending.
 - **Zero-weight syntax drafting & Nemotron Lightning batched prefill / `T<=4` verify (`M5.3b`, `M6.1`, `M6.3`):** Code 2-gram, BPE identifier stem, and block-delta indentation drafting (`Qwen3-Coder-30B` `48.4 tok/s`, `Qwen3.6-35B` `78.2 tok/s` warm decode); Nemotron 3.5 Lightning batched Vulkan prefill (`31.8 → 63.7 tok/s` `2.00×`) + single-tile `T <= 4` speculative verify & on-device Mamba rollback (`42.8 tok/s` coding decode, `9.1×` over CPU), plus native 19-tensor `--solospec-check` and LoopRes `LR01` validation.
 - **Multi-branch `SrvRadix` prefix tree & LPM serving (`M6.2`):** 16-node multi-branch KV/DeltaNet prefix tree cache active even with `--max-slots 1` (automatic interior branch-split materialization), condvar LPM request scheduling, and zero-malloc stack SSE (`Qwen3.6-35B` `--serve`: `557/579` prefix hit, **13.2× faster TTFT** `1.45 s → 0.11 s`, `69.6 tok/s` HTTP decode).
 - **Cross-device memory reconciliation, UMA protection & Metal `V18` parity (`M6.4`):** Exact 0-byte `MEMORY_NATIVE` & 3D MoE `repack_experts` planned-vs-loaded matching, full 52-layer Vulkan Lightning `GPU_EVIDENCE` / `gpu_snapshot`, UMA 4 GiB shared-RAM reserve + zero-staging host-coherent uploads, and Apple Silicon Metal `V18` split-head Q8 score parity fix.
-
-For Windows, Linux and macOS select the matching asset from [v1.10.0](https://github.com/Topurrra/vkllm/releases/tag/v1.10.0) and verify against `SHA256SUMS.txt`.
 
 ## Previous changes in v1.9.0
 

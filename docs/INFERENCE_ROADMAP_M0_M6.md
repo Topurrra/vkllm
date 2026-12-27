@@ -25,6 +25,18 @@ Authoritative tracker for the Windows CPU + Vulkan universal inference milestone
 
 ---
 
+## Wave M7 — Post-`v1.10.0` Milestones
+
+| Milestone | Status | Scope & Key Capabilities | Kill-Switches / Controls |
+| :--- | :--- | :--- | :--- |
+| **M7.1** | **Verified** | **Zero-Thrash & Pipelined Vulkan Nemotron Lightning + Smart Auto 40-Layer MoE Fix:** Zipf-stable warm-cache hysteresis (`1..8` resident seeds, 512-step frequency decay, `min_f + 3` admission, 1/4 full-cache eviction cap) + 8-slice parallel staging; ping-pong `aux_cmd`/`aux_fence` CPU/GPU cold-expert pipelining; `g->defer = 1` barrier deduplication + concurrent `ws_up` slices; coalesced 32 MiB setup uploads; on-GPU 131K greedy argmax (`NLF_OP_ARGMAX`/`MERGE`, 4 B D2H); fused parallel CPU cold-expert down+accumulate; Smart Auto `< 0` sentinel fix + opportunistic `repack_experts` shedding. **RTX 4060 verified:** Nemotron 256-tok C refactor **`45.3 tok/s`** decode (+5.8%, 9.64× CPU, 50% copy), DNS **`28.2–28.3 tok/s`** decode (+10–14%, `273 MiB` vs `3.44 GB` cache churn = 12.0× drop, `-59.6%` D2H, `-52.6%` waits, `163` load submits); `Qwen3.6-35B` Smart Auto **`40/40`** GPU layers + `1,637` slots + `169.4 / 60.2 tok/s` + `repack_payload_match=1`. | `VKLLM_NL_EC_POL=0`, `VKLLM_NL_ASYNC_CMD=0`, `VKLLM_NL_GPU_PICK=0` |
+| **M7.2** | **Verified** *(v1.11.0)* | **Nemotron Lightning Native `SoloSpec` + `LiteTree` End-to-End Inference:** Native 19-tensor `litetree-v2` `TreeHead` (`Wh`/`Wu`/`Wv`/`w` BF16-rounded + MLP + bilinear query + confidence-pruned `4..8`-node min-heap tree growth), 40-layer BF16 LoRA Vulkan draft (8-token register-tiled `nl_gemv32`, opt-in zero-sync indirect `ec_buf` resident routing, `NLF_OP_ATTN_MASK`, `NLF_OP_MOE_SHARED_SELECT`, `NLF_OP_TOPK_LSE_PART/MERGE`, ~481 MiB `GPU_MEM_DRAFT_WEIGHTS`), 52-layer Vulkan tree verification (depth-grouped Mamba snapshots, ancestor attention masks, single-unpack multi-token AVX2 cold experts `row_dot2_nvfp4_multi`, zero-aliasing KV compaction), `first_child` top-8 carry extraction, CPU reference fallback, and exact `MEMORY_NATIVE` / `GPU_MEMORY` accounting (`--solospec DIR`). **RTX 4060 verified:** **`45.8 tok/s`** warm C refactor decode (**9.74×** CPU, up to **`5.80 tok/round` / `211/308 = 68.5%`** in 44 rounds), exact 47-tok DNS parity (`4.70 tok/round`), `561/561` warm NVFP4 slots preserved, `MEMORY_NATIVE match=1`, `GPU_MEMORY valid=1`. | `--solospec DIR`, `VKLLM_NL_SOLOSPEC=0`, `VKLLM_NL_SS_GPU_DRAFT=1`, `VKLLM_NL_SS_NODES`, `VKLLM_NL_SS_MIN_LP`, `VKLLM_SOLOSPEC_HASH=1` |
+| **M7.3** | *Planned* | **General MoE Dual-Queue Async Promotion & Coalesced Router/Head Pipelining:** Background transfer-queue staging & deeper `dp4a`/subgroup optimizations across Qwen3.6, Qwen4, and Qwen3-Coder MoE models. | `VKLLM_EC_NONBLOCK=0`, `VKLLM_GPU_DP4A=0` |
+| **M7.4** | *Planned* | **Multi-Modal & Speech Polish + Extended Model Families:** Deeper architecture coverage, streaming voice latency, and Web Studio UX refinements. | `--serve`, `VKLLM_WEBUI=0` |
+| **M7.5** | *Planned* | **Cross-Platform Apple Silicon Metal & Constrained-UMA Parity Audit:** Full Metal `V18` benchmark/parity sweep and 16 GB UMA laptop validation. | `--memory-report`, `VKLLM_GPU_TRAFFIC=1` |
+
+---
+
 ## Status
 
-All **`M0–M6.4`** milestones are complete and verified on the reference RTX 4060 desktop. Device-specific constrained UMA laptop and Apple Silicon Metal `V18` checks remain tracked in the local `testgaps.md` queue.
+All **`M0–M7.2`** milestones are complete and owner-verified on the reference RTX 4060 desktop through **`v1.11.0`**. Next up: **`M7.3`** (1,000+ tok/s large-prompt MoE Chunkwise WY DeltaNet + Tensor-Core Streaming Wave prefill & Dual-Queue Async Vulkan Promotion), **`M7.4`** (Multi-Modal/Web Studio polish), and **`M7.5`** (Constrained-UMA laptop & Apple Silicon Metal `V18` parity sweep tracked in `testgaps.md`).

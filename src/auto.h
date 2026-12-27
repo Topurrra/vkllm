@@ -163,7 +163,7 @@ typedef struct {
     /* Managed path: the concrete loader options, plus provenance for knobs
        the planner may change. Paths/views are borrowed during construction. */
     ModelOptions model;
-    AutoOrigin repack_origin, fast_origin, prefix_origin, mtp_origin;
+    AutoOrigin repack_origin, repack_experts_origin, fast_origin, prefix_origin, mtp_origin;
     AutoOrigin experts_origin, expert_cache_origin, draft_gpu_origin, draft_origin;
     AutoOrigin threads_origin, gpu_head_origin;
     int typed, threads, pool_fixed, prefix, vision, decision_min_batch, calibration_threads;
@@ -180,7 +180,7 @@ typedef struct {
     uint64_t primary_pool, fallback_pool, device_peak;
     uint64_t auto_cache_base; /* device peak excluding optional cache, zero if inactive */
     int available_known, capacity_known, shared_pool, threads;
-    int prompt_gpu_layers, decode_gpu_layers, requested_gpu, measured_threads;
+    int prompt_gpu_layers, decode_gpu_layers, requested_gpu, measured_threads, drop_repack_experts;
     int context;  /* priced capacity; can be present when a CPU candidate is infeasible */
     AutoFit fit;
 } AutoCosts;

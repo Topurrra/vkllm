@@ -4,7 +4,7 @@
 
 **Implemented.** [Conversion](../tools/convert.py) writes a legacy `.solospec` sidecar. On eligible CPU-owned targets, [model.c](../src/model.c) loads matching low-rank weights, takes a snapshot, drafts sequentially with the adapter enabled, restores the base and verifies with the adapter off. [main.c](../src/main.c) checks the proposal and commit status before it emits a correction or starts the next round. Preserve this path as the reference. An external DFlash draft has a different format and execution path.
 
-**Lightning generation still rejects SoloSpec.** The native v4 graph has an [internal CPU reference binding](#ss3-native-lightning-cpu-reference), including masked drafts and clean causal prefix commit. Generation remains gated on owner-run parity and the paired LiteTree scorer.
+**Lightning `M7.2` native `litetree-v2` generation wired behind `--solospec DIR` (owner parity pending).** The native v4 Lightning runtime now implements both the [internal CPU reference binding](#ss3-native-lightning-cpu-reference) and the full 19-tensor `litetree-v2` `TreeHead`, `first_child` carry extraction, and full 52-layer Vulkan 8-node tree draft/verify/commit path for the pinned `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-SoloSpec` release in greedy mode (stochastic `--temp > 0` modes stay on ordinary target decode). Owner RTX 4060 parity and throughput validation is pending.
 
 ### Delivery order
 

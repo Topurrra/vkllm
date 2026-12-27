@@ -10,6 +10,7 @@ typedef struct {
     int threads, context, verify_weights, quiet, expected_family;
     const GpuCatalogDevice *head_device;
     int full_gpu, gpu_cache_mib;
+    const char *solospec;
 } TextRuntimeOptions;
 
 typedef struct {
@@ -22,11 +23,13 @@ typedef struct {
     /* Lightning only. Return the selected ID or -1 on failure. */
     int (*sample)(void *ctx, float *scores, int vocab, int generated_count);
     void *sample_ctx;
+    /* Lightning greedy on-GPU argmax hint: 0 = off, 1 = raw, 2 = chat-masked. */
+    int greedy_pick;
 } TextRequest;
 
 typedef struct {
     int prompt_tokens, output_tokens, stop_token, passes;
-    int spec_drafted, spec_accepted;
+    int spec_drafted, spec_accepted, spec_rounds, spec_solospec;
     double prefill_s, first_token_s, generation_s;
 } TextResult;
 

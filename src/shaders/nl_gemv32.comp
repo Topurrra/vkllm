@@ -5,8 +5,9 @@
 #include "common.glsl"
 
 // 32-lane subgroup Nemotron-3.5-Lightning GEMV/GEMM (NVFP4/FP8/BF16/F32 + fused ReLU^2):
-// zero shared memory, zero workgroup barriers. Supports 1-token decode fast path and
-// 4-token register-tiled batched prefill with optional indirect MoE gather/scatter.
+// zero shared memory, zero workgroup barriers. Supports 1-token decode fast path,
+// 8-token register-tiled batched prefill/verify, optional indirect MoE gather/scatter
+// (flags & 2 / flags & 4), and indirect ec_buf slot addressing (flags & 8).
 layout(local_size_x = 128) in;
 layout(push_constant) uniform P {
     uvec2 values, scales, lut, x, y, meta;
@@ -14,6 +15,14 @@ layout(push_constant) uniform P {
     float alpha, beta;
     uint batch, pad0;
 } p;
+
+uvec2 addr_add(uvec2 base, uint slot, uint stride, uint extra) {
+    uint hi, lo, c1, c2;
+    umulExtended(slot, stride, hi, lo);
+    lo = uaddCarry(lo, extra, c1);
+    uint x = uaddCarry(base.x, lo, c2);
+    return uvec2(x, base.y + hi + c1 + c2);
+}
 
 vec4 decode_nvfp4(uint word) {
     uvec4 n = (uvec4(word) >> uvec4(0, 4, 8, 12)) & 15u;
@@ -44,10 +53,22 @@ void write_val(uint row, uint bidx, float val) {
 void main() {
     uint lane = gl_SubgroupInvocationID;
     uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
-    uint b0 = gl_WorkGroupID.y * 4u;
+    uint b0 = gl_WorkGroupID.y * 8u;
     if (b0 >= p.batch) return;
-    uint nb = min(4u, p.batch - b0);
+    uint nb = min(8u, p.batch - b0);
     uint segs = p.cols >> 2;
+
+    uvec2 val_addr = p.values;
+    uvec2 scl_addr = p.scales;
+    uvec2 lut_addr = p.lut;
+    if ((p.flags & 8u) != 0u) {
+        uint k_idx = p.pad0 & 7u;
+        bool is_dn = (p.pad0 & 8u) != 0u;
+        uint slot = U32(p.scales).v[k_idx];
+        val_addr = addr_add(p.values, slot, 5614592u, is_dn ? 2807296u : 0u);
+        scl_addr = addr_add(p.values, slot, 5614592u, is_dn ? 5301760u : 2494464u);
+        lut_addr = addr_add(p.values, slot, 5614592u, is_dn ? 5613568u : 2806272u);
+    }
 
     if (nb == 1u && (p.flags & 6u) == 0u) {
         float sum = 0.0;
@@ -57,10 +78,10 @@ void main() {
                 uint blocks = p.cols >> 4;
                 for (uint b = lane; b < blocks; b += 32u) {
                     uint block = row * blocks + b;
-                    uint sc = U32(p.scales).v[block >> 2];
-                    float scale = F32(p.lut).v[(sc >> ((block & 3u) * 8u)) & 255u];
-                    uint lo = U32(p.values).v[2u * block];
-                    uint hi = U32(p.values).v[2u * block + 1u];
+                    uint sc = U32(scl_addr).v[block >> 2];
+                    float scale = F32(lut_addr).v[(sc >> ((block & 3u) * 8u)) & 255u];
+                    uint lo = U32(val_addr).v[2u * block];
+                    uint hi = U32(val_addr).v[2u * block + 1u];
                     uint i = xoff + b * 4u;
                     sum += dot(decode_nvfp4(lo) * scale, V4(p.x).v[i]);
                     sum += dot(decode_nvfp4(lo >> 16) * scale, V4(p.x).v[i + 1u]);
@@ -70,12 +91,12 @@ void main() {
             } else if (p.mode == 1u) {
                 uint base = row * segs;
                 for (uint s = lane; s < segs; s += 32u) {
-                    uint w4 = U32(p.values).v[base + s];
+                    uint w4 = U32(val_addr).v[base + s];
                     vec4 wv = vec4(
-                        F32(p.lut).v[w4 & 255u],
-                        F32(p.lut).v[(w4 >> 8) & 255u],
-                        F32(p.lut).v[(w4 >> 16) & 255u],
-                        F32(p.lut).v[w4 >> 24]
+                        F32(lut_addr).v[w4 & 255u],
+                        F32(lut_addr).v[(w4 >> 8) & 255u],
+                        F32(lut_addr).v[(w4 >> 16) & 255u],
+                        F32(lut_addr).v[w4 >> 24]
                     );
                     sum += dot(wv, V4(p.x).v[xoff + s]);
                 }
@@ -83,8 +104,8 @@ void main() {
                 uint base = row * segs;
                 for (uint s = lane; s < segs; s += 32u) {
                     uint idx = (base + s) * 2u;
-                    uint lo = U32(p.values).v[idx];
-                    uint hi = U32(p.values).v[idx + 1u];
+                    uint lo = U32(val_addr).v[idx];
+                    uint hi = U32(val_addr).v[idx + 1u];
                     vec4 wv = vec4(
                         uintBitsToFloat((lo & 0xFFFFu) << 16),
                         uintBitsToFloat(lo & 0xFFFF0000u),
@@ -96,7 +117,7 @@ void main() {
             } else {
                 uint base = row * segs;
                 for (uint s = lane; s < segs; s += 32u) {
-                    sum += dot(V4(p.values).v[base + s], V4(p.x).v[xoff + s]);
+                    sum += dot(V4(val_addr).v[base + s], V4(p.x).v[xoff + s]);
                 }
             }
         }
@@ -110,67 +131,71 @@ void main() {
     uint r1 = nb > 1u ? (gather ? U32(p.meta).v[2u * (b0 + 1u)] : (b0 + 1u)) : r0;
     uint r2 = nb > 2u ? (gather ? U32(p.meta).v[2u * (b0 + 2u)] : (b0 + 2u)) : r0;
     uint r3 = nb > 3u ? (gather ? U32(p.meta).v[2u * (b0 + 3u)] : (b0 + 3u)) : r0;
+    uint r4 = nb > 4u ? (gather ? U32(p.meta).v[2u * (b0 + 4u)] : (b0 + 4u)) : r0;
+    uint r5 = nb > 5u ? (gather ? U32(p.meta).v[2u * (b0 + 5u)] : (b0 + 5u)) : r0;
+    uint r6 = nb > 6u ? (gather ? U32(p.meta).v[2u * (b0 + 6u)] : (b0 + 6u)) : r0;
+    uint r7 = nb > 7u ? (gather ? U32(p.meta).v[2u * (b0 + 7u)] : (b0 + 7u)) : r0;
     uint xo0 = r0 * segs, xo1 = r1 * segs, xo2 = r2 * segs, xo3 = r3 * segs;
+    uint xo4 = r4 * segs, xo5 = r5 * segs, xo6 = r6 * segs, xo7 = r7 * segs;
 
     float sum0 = 0.0, sum1 = 0.0, sum2 = 0.0, sum3 = 0.0;
+    float sum4 = 0.0, sum5 = 0.0, sum6 = 0.0, sum7 = 0.0;
     if (row < p.rows) {
         if (p.mode == 0u) {
             uint blocks = p.cols >> 4;
             for (uint b = lane; b < blocks; b += 32u) {
                 uint block = row * blocks + b;
-                uint sc = U32(p.scales).v[block >> 2];
-                float scale = F32(p.lut).v[(sc >> ((block & 3u) * 8u)) & 255u];
-                uint lo = U32(p.values).v[2u * block];
-                uint hi = U32(p.values).v[2u * block + 1u];
+                uint sc = U32(scl_addr).v[block >> 2];
+                float scale = F32(lut_addr).v[(sc >> ((block & 3u) * 8u)) & 255u];
+                uint lo = U32(val_addr).v[2u * block];
+                uint hi = U32(val_addr).v[2u * block + 1u];
                 vec4 w0 = decode_nvfp4(lo) * scale;
                 vec4 w1 = decode_nvfp4(lo >> 16) * scale;
                 vec4 w2 = decode_nvfp4(hi) * scale;
                 vec4 w3 = decode_nvfp4(hi >> 16) * scale;
                 uint off = b * 4u;
-                sum0 += dot(w0, V4(p.x).v[xo0 + off]);
-                sum0 += dot(w1, V4(p.x).v[xo0 + off + 1u]);
-                sum0 += dot(w2, V4(p.x).v[xo0 + off + 2u]);
-                sum0 += dot(w3, V4(p.x).v[xo0 + off + 3u]);
-                if (nb > 1u) {
-                    sum1 += dot(w0, V4(p.x).v[xo1 + off]);
-                    sum1 += dot(w1, V4(p.x).v[xo1 + off + 1u]);
-                    sum1 += dot(w2, V4(p.x).v[xo1 + off + 2u]);
-                    sum1 += dot(w3, V4(p.x).v[xo1 + off + 3u]);
-                }
-                if (nb > 2u) {
-                    sum2 += dot(w0, V4(p.x).v[xo2 + off]);
-                    sum2 += dot(w1, V4(p.x).v[xo2 + off + 1u]);
-                    sum2 += dot(w2, V4(p.x).v[xo2 + off + 2u]);
-                    sum2 += dot(w3, V4(p.x).v[xo2 + off + 3u]);
-                }
-                if (nb > 3u) {
-                    sum3 += dot(w0, V4(p.x).v[xo3 + off]);
-                    sum3 += dot(w1, V4(p.x).v[xo3 + off + 1u]);
-                    sum3 += dot(w2, V4(p.x).v[xo3 + off + 2u]);
-                    sum3 += dot(w3, V4(p.x).v[xo3 + off + 3u]);
-                }
+                sum0 += dot(w0, V4(p.x).v[xo0 + off]) + dot(w1, V4(p.x).v[xo0 + off + 1u]) +
+                        dot(w2, V4(p.x).v[xo0 + off + 2u]) + dot(w3, V4(p.x).v[xo0 + off + 3u]);
+                if (nb > 1u) sum1 += dot(w0, V4(p.x).v[xo1 + off]) + dot(w1, V4(p.x).v[xo1 + off + 1u]) +
+                                     dot(w2, V4(p.x).v[xo1 + off + 2u]) + dot(w3, V4(p.x).v[xo1 + off + 3u]);
+                if (nb > 2u) sum2 += dot(w0, V4(p.x).v[xo2 + off]) + dot(w1, V4(p.x).v[xo2 + off + 1u]) +
+                                     dot(w2, V4(p.x).v[xo2 + off + 2u]) + dot(w3, V4(p.x).v[xo2 + off + 3u]);
+                if (nb > 3u) sum3 += dot(w0, V4(p.x).v[xo3 + off]) + dot(w1, V4(p.x).v[xo3 + off + 1u]) +
+                                     dot(w2, V4(p.x).v[xo3 + off + 2u]) + dot(w3, V4(p.x).v[xo3 + off + 3u]);
+                if (nb > 4u) sum4 += dot(w0, V4(p.x).v[xo4 + off]) + dot(w1, V4(p.x).v[xo4 + off + 1u]) +
+                                     dot(w2, V4(p.x).v[xo4 + off + 2u]) + dot(w3, V4(p.x).v[xo4 + off + 3u]);
+                if (nb > 5u) sum5 += dot(w0, V4(p.x).v[xo5 + off]) + dot(w1, V4(p.x).v[xo5 + off + 1u]) +
+                                     dot(w2, V4(p.x).v[xo5 + off + 2u]) + dot(w3, V4(p.x).v[xo5 + off + 3u]);
+                if (nb > 6u) sum6 += dot(w0, V4(p.x).v[xo6 + off]) + dot(w1, V4(p.x).v[xo6 + off + 1u]) +
+                                     dot(w2, V4(p.x).v[xo6 + off + 2u]) + dot(w3, V4(p.x).v[xo6 + off + 3u]);
+                if (nb > 7u) sum7 += dot(w0, V4(p.x).v[xo7 + off]) + dot(w1, V4(p.x).v[xo7 + off + 1u]) +
+                                     dot(w2, V4(p.x).v[xo7 + off + 2u]) + dot(w3, V4(p.x).v[xo7 + off + 3u]);
             }
         } else if (p.mode == 1u) {
             uint base = row * segs;
             for (uint s = lane; s < segs; s += 32u) {
-                uint w4 = U32(p.values).v[base + s];
+                uint w4 = U32(val_addr).v[base + s];
                 vec4 wv = vec4(
-                    F32(p.lut).v[w4 & 255u],
-                    F32(p.lut).v[(w4 >> 8) & 255u],
-                    F32(p.lut).v[(w4 >> 16) & 255u],
-                    F32(p.lut).v[w4 >> 24]
+                    F32(lut_addr).v[w4 & 255u],
+                    F32(lut_addr).v[(w4 >> 8) & 255u],
+                    F32(lut_addr).v[(w4 >> 16) & 255u],
+                    F32(lut_addr).v[w4 >> 24]
                 );
                 sum0 += dot(wv, V4(p.x).v[xo0 + s]);
                 if (nb > 1u) sum1 += dot(wv, V4(p.x).v[xo1 + s]);
                 if (nb > 2u) sum2 += dot(wv, V4(p.x).v[xo2 + s]);
                 if (nb > 3u) sum3 += dot(wv, V4(p.x).v[xo3 + s]);
+                if (nb > 4u) sum4 += dot(wv, V4(p.x).v[xo4 + s]);
+                if (nb > 5u) sum5 += dot(wv, V4(p.x).v[xo5 + s]);
+                if (nb > 6u) sum6 += dot(wv, V4(p.x).v[xo6 + s]);
+                if (nb > 7u) sum7 += dot(wv, V4(p.x).v[xo7 + s]);
             }
         } else if (p.mode == 2u) {
             uint base = row * segs;
             for (uint s = lane; s < segs; s += 32u) {
                 uint idx = (base + s) * 2u;
-                uint lo = U32(p.values).v[idx];
-                uint hi = U32(p.values).v[idx + 1u];
+                uint lo = U32(val_addr).v[idx];
+                uint hi = U32(val_addr).v[idx + 1u];
                 vec4 wv = vec4(
                     uintBitsToFloat((lo & 0xFFFFu) << 16),
                     uintBitsToFloat(lo & 0xFFFF0000u),
@@ -181,15 +206,23 @@ void main() {
                 if (nb > 1u) sum1 += dot(wv, V4(p.x).v[xo1 + s]);
                 if (nb > 2u) sum2 += dot(wv, V4(p.x).v[xo2 + s]);
                 if (nb > 3u) sum3 += dot(wv, V4(p.x).v[xo3 + s]);
+                if (nb > 4u) sum4 += dot(wv, V4(p.x).v[xo4 + s]);
+                if (nb > 5u) sum5 += dot(wv, V4(p.x).v[xo5 + s]);
+                if (nb > 6u) sum6 += dot(wv, V4(p.x).v[xo6 + s]);
+                if (nb > 7u) sum7 += dot(wv, V4(p.x).v[xo7 + s]);
             }
         } else {
             uint base = row * segs;
             for (uint s = lane; s < segs; s += 32u) {
-                vec4 wv = V4(p.values).v[base + s];
+                vec4 wv = V4(val_addr).v[base + s];
                 sum0 += dot(wv, V4(p.x).v[xo0 + s]);
                 if (nb > 1u) sum1 += dot(wv, V4(p.x).v[xo1 + s]);
                 if (nb > 2u) sum2 += dot(wv, V4(p.x).v[xo2 + s]);
                 if (nb > 3u) sum3 += dot(wv, V4(p.x).v[xo3 + s]);
+                if (nb > 4u) sum4 += dot(wv, V4(p.x).v[xo4 + s]);
+                if (nb > 5u) sum5 += dot(wv, V4(p.x).v[xo5 + s]);
+                if (nb > 6u) sum6 += dot(wv, V4(p.x).v[xo6 + s]);
+                if (nb > 7u) sum7 += dot(wv, V4(p.x).v[xo7 + s]);
             }
         }
     }
@@ -198,10 +231,18 @@ void main() {
     float v1 = nb > 1u ? subgroupAdd(sum1) : 0.0;
     float v2 = nb > 2u ? subgroupAdd(sum2) : 0.0;
     float v3 = nb > 3u ? subgroupAdd(sum3) : 0.0;
+    float v4 = nb > 4u ? subgroupAdd(sum4) : 0.0;
+    float v5 = nb > 5u ? subgroupAdd(sum5) : 0.0;
+    float v6 = nb > 6u ? subgroupAdd(sum6) : 0.0;
+    float v7 = nb > 7u ? subgroupAdd(sum7) : 0.0;
     if (lane == 0u && row < p.rows) {
         write_val(row, b0, v0);
         if (nb > 1u) write_val(row, b0 + 1u, v1);
         if (nb > 2u) write_val(row, b0 + 2u, v2);
         if (nb > 3u) write_val(row, b0 + 3u, v3);
+        if (nb > 4u) write_val(row, b0 + 4u, v4);
+        if (nb > 5u) write_val(row, b0 + 5u, v5);
+        if (nb > 6u) write_val(row, b0 + 6u, v6);
+        if (nb > 7u) write_val(row, b0 + 7u, v7);
     }
 }

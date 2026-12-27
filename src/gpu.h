@@ -188,15 +188,48 @@ int  gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want
 void gpu_nl_full_reset(Gpu *g);
 int  gpu_nl_full_step(Gpu *g, const float *embed_row, int pos, int want_logits, float *logits,
                       gpu_nl_cold_experts_fn eval_cold, void *cold_ud, char *err, int errn);
+int  gpu_nl_full_step_pick(Gpu *g, const float *embed_row, int pos, int mask_chat, int *out_id,
+                           gpu_nl_cold_experts_fn eval_cold, void *cold_ud, char *err, int errn);
 int  gpu_nl_full_prefill(Gpu *g, const float *embed_rows, int pos0, int count,
                          int want_logits, float *logits,
                          gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
                          char *err, int errn);
+int  gpu_nl_full_prefill_pick(Gpu *g, const float *embed_rows, int pos0, int count,
+                              int mask_chat, int *out_id,
+                              gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
+                              char *err, int errn);
 int  gpu_nl_full_spec_cap(const Gpu *g);
 int  gpu_nl_full_verify(Gpu *g, const float *embed_rows, int pos0, int count,
                         float *logits, gpu_nl_cold_experts_batch_fn eval_cold_batch,
                         void *cold_ud, char *err, int errn);
+int  gpu_nl_full_verify_pick(Gpu *g, const float *embed_rows, int pos0, int count,
+                             int mask_chat, int *out_ids,
+                             gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
+                             char *err, int errn);
 int  gpu_nl_full_commit(Gpu *g, int accepted, char *err, int errn);
+/* Full 52-layer Vulkan SoloSpec LoRA draft + 8-node tree verification (M7.2). */
+typedef struct {
+    const float *a, *b;
+    int rows, cols;
+} GpuNLLoraPair;
+typedef struct {
+    uint8_t skip[52];
+    GpuNLLoraPair mamba[23][2];
+    GpuNLLoraPair attn[6][4];
+} GpuNLSoloSpecDesc;
+int  gpu_nl_full_solospec_setup(Gpu *g, const GpuNLSoloSpecDesc *desc, char *err, int errn);
+int  gpu_nl_full_solospec_draft(Gpu *g, const float *embed_rows8, int pos0,
+                                float *out_hidden7, int *out_top20_ids, float *out_top20_lp,
+                                gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
+                                char *err, int errn);
+int  gpu_nl_full_solospec_verify_tree(Gpu *g, const float *embed_rows, int pos0,
+                                      int n_nodes, const int *parents, int mask_chat,
+                                      int *out_best_ids, int *out_top8_ids,
+                                      float *out_top8_vals,
+                                      gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
+                                      char *err, int errn);
+int  gpu_nl_full_solospec_commit_tree(Gpu *g, int pos0, const int *accepted_nodes, int n_keep,
+                                      char *err, int errn);
 /* Dedicated gpu_nl_head_open_checked handle, no head setup. Cache only mapped immutable weights. */
 int gpu_fh_gemm(Gpu *g, const void *w, int half, int immutable, const float *x, float *y,
                 int rows, int in, int out, char *err, int errn);

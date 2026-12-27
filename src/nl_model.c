@@ -10,6 +10,7 @@
 
 #include <float.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,6 +81,19 @@ typedef struct NLSoloSpec {
     float normalized[NL_SOLOSPEC_WIDTH][NL_HIDDEN];
     float draft_q[NL_SOLOSPEC_WIDTH][Q_WIDTH];
     uint8_t draft_kv[NL_SOLOSPEC_WIDTH * 2 * KV_WIDTH];
+    /* Pre-rounded BF16-in-FP32 scorer weights and reusable LiteTree scratch. */
+    float wh_bf16[512 * NL_HIDDEN];
+    float wu_bf16[512 * NL_HIDDEN];
+    float wv_bf16[512 * NL_HIDDEN];
+    float w_bf16[NL_HIDDEN];
+    NLSoloSpecCarry carry[NL_SOLOSPEC_WIDTH - 1];
+    int ncarry;
+    float draft_hidden[NL_SOLOSPEC_WIDTH - 1][NL_HIDDEN];
+    float tree_u_uniq[141][512];
+    float tree_v_uniq[141][512];
+    float tree_w_uniq[141];
+    float tree_h[NL_SOLOSPEC_WIDTH - 1][512];
+    float tree_scores[NL_SOLOSPEC_WIDTH - 1][21][20];
 } NLSoloSpec;
 
 struct NLModel {
@@ -92,6 +106,12 @@ struct NLModel {
     NLSpecCapBackendFn spec_cap_backend;
     NLVerifyBackendFn verify_backend;
     NLCommitBackendFn commit_backend;
+    NLStepPickBackendFn step_pick_backend;
+    NLPrefillPickBackendFn prefill_pick_backend;
+    NLVerifyPickBackendFn verify_pick_backend;
+    NLSoloSpecDraftBackendFn ss_draft_backend;
+    NLSoloSpecVerifyTreeBackendFn ss_verify_tree_backend;
+    NLSoloSpecCommitTreeBackendFn ss_commit_tree_backend;
     NLResetBackendFn step_reset;
     NLHeadDestroyFn step_destroy;
     int verify_active, verify_start, verify_count;
@@ -453,6 +473,7 @@ void nl_reset(NLModel *m)
     if (m->ss) {
         m->ss->verify_count = 0;
         m->ss->failed = 0;
+        m->ss->ncarry = 0;
     }
 }
 
@@ -523,12 +544,79 @@ static float row_dot(const Matrix *w, int row, const float *x)
     return _mm_cvtss_f32(_mm_add_ss(v, _mm_shuffle_ps(v, v, 0x55)));
 }
 
-static inline float hsum256_pair(__m256 a, __m256 b)
+static inline float hsum256_one(__m256 sum)
 {
-    __m256 sum = _mm256_add_ps(a, b);
     __m128 v = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
     v = _mm_add_ps(v, _mm_movehl_ps(v, v));
     return _mm_cvtss_f32(_mm_add_ss(v, _mm_shuffle_ps(v, v, 0x55)));
+}
+
+static inline float hsum256_pair(__m256 a, __m256 b)
+{
+    return hsum256_one(_mm256_add_ps(a, b));
+}
+
+static void row_dot2_nvfp4_multi(const Matrix *w, int row0,
+                                 const float *const *xs, int m,
+                                 float out_m[4][2])
+{
+    int n = w->cols;
+    size_t half_n = (size_t)(n / 2), blk_n = (size_t)(n / 16);
+    const uint8_t *p0 = w->data + (size_t)row0 * half_n;
+    const uint8_t *p1 = p0 + half_n;
+    const uint8_t *s0 = w->blocks + (size_t)row0 * blk_n;
+    const uint8_t *s1 = s0 + blk_n;
+    const __m128i twice = _mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
+    const __m128i mask = _mm_set1_epi8(15);
+    __m256 r0_0 = _mm256_setzero_ps(), r0_1 = _mm256_setzero_ps();
+    __m256 r0_2 = _mm256_setzero_ps(), r0_3 = _mm256_setzero_ps();
+    __m256 r1_0 = _mm256_setzero_ps(), r1_1 = _mm256_setzero_ps();
+    __m256 r1_2 = _mm256_setzero_ps(), r1_3 = _mm256_setzero_ps();
+    for (int i = 0; i < n; i += 16) {
+        int bi = i >> 4, pi = i >> 1;
+        __m128i pairs0 = _mm_loadl_epi64((const __m128i *)(p0 + pi));
+        __m128i codes0 = _mm_unpacklo_epi8(pairs0, _mm_srli_epi16(pairs0, 4));
+        __m128i vals0 = _mm_shuffle_epi8(twice, _mm_and_si128(codes0, mask));
+        __m256 hsc0 = _mm256_set1_ps(w->value[s0[bi]] * 0.5f);
+        __m256 lo0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vals0)), hsc0);
+        __m256 hi0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vals0, 8))), hsc0);
+
+        __m128i pairs1 = _mm_loadl_epi64((const __m128i *)(p1 + pi));
+        __m128i codes1 = _mm_unpacklo_epi8(pairs1, _mm_srli_epi16(pairs1, 4));
+        __m128i vals1 = _mm_shuffle_epi8(twice, _mm_and_si128(codes1, mask));
+        __m256 hsc1 = _mm256_set1_ps(w->value[s1[bi]] * 0.5f);
+        __m256 lo1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vals1)), hsc1);
+        __m256 hi1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vals1, 8))), hsc1);
+
+#if defined(__FMA__)
+#define NL_FMA256(a, b, c) _mm256_fmadd_ps((a), (b), (c))
+#else
+#define NL_FMA256(a, b, c) _mm256_add_ps((c), _mm256_mul_ps((a), (b)))
+#endif
+        __m256 x0l = _mm256_loadu_ps(xs[0] + i), x0h = _mm256_loadu_ps(xs[0] + i + 8);
+        r0_0 = NL_FMA256(hi0, x0h, NL_FMA256(lo0, x0l, r0_0));
+        r1_0 = NL_FMA256(hi1, x0h, NL_FMA256(lo1, x0l, r1_0));
+
+        __m256 x1l = _mm256_loadu_ps(xs[1] + i), x1h = _mm256_loadu_ps(xs[1] + i + 8);
+        r0_1 = NL_FMA256(hi0, x1h, NL_FMA256(lo0, x1l, r0_1));
+        r1_1 = NL_FMA256(hi1, x1h, NL_FMA256(lo1, x1l, r1_1));
+
+        if (m > 2) {
+            __m256 x2l = _mm256_loadu_ps(xs[2] + i), x2h = _mm256_loadu_ps(xs[2] + i + 8);
+            r0_2 = NL_FMA256(hi0, x2h, NL_FMA256(lo0, x2l, r0_2));
+            r1_2 = NL_FMA256(hi1, x2h, NL_FMA256(lo1, x2l, r1_2));
+        }
+        if (m > 3) {
+            __m256 x3l = _mm256_loadu_ps(xs[3] + i), x3h = _mm256_loadu_ps(xs[3] + i + 8);
+            r0_3 = NL_FMA256(hi0, x3h, NL_FMA256(lo0, x3l, r0_3));
+            r1_3 = NL_FMA256(hi1, x3h, NL_FMA256(lo1, x3l, r1_3));
+        }
+#undef NL_FMA256
+    }
+    out_m[0][0] = hsum256_one(r0_0); out_m[0][1] = hsum256_one(r1_0);
+    out_m[1][0] = hsum256_one(r0_1); out_m[1][1] = hsum256_one(r1_1);
+    if (m > 2) { out_m[2][0] = hsum256_one(r0_2); out_m[2][1] = hsum256_one(r1_2); }
+    if (m > 3) { out_m[3][0] = hsum256_one(r0_3); out_m[3][1] = hsum256_one(r1_3); }
 }
 
 static void row_dot4_nvfp4(const Matrix *w, int row0, const float *x, float out4[4])
@@ -595,6 +683,16 @@ static float row_dot(const Matrix *w, int row, const float *x)
 static void row_dot4_nvfp4(const Matrix *w, int row0, const float *x, float out4[4])
 {
     for (int j = 0; j < 4; ++j) out4[j] = row_dot(w, row0 + j, x);
+}
+
+static void row_dot2_nvfp4_multi(const Matrix *w, int row0,
+                                 const float *const *xs, int m,
+                                 float out_m[4][2])
+{
+    for (int t = 0; t < m; ++t) {
+        out_m[t][0] = row_dot(w, row0, xs[t]);
+        out_m[t][1] = row_dot(w, row0 + 1, xs[t]);
+    }
 }
 #endif
 
@@ -755,8 +853,10 @@ typedef struct {
     const Moe *w;
     const float *x;
     const int *ids;
+    const float *weights;
     float *up_buf;
-    float *down_buf;
+    float *accum_out;
+    _Atomic int *bad;
     int count;
     int chunks;
     int stage;
@@ -766,13 +866,13 @@ static void cold_expert_worker(void *ctx, int task, int thread) {
     const NLColdJob *j = (const NLColdJob *)ctx;
     (void)thread;
     if (ctrlc_pressed()) return;
-    int k = task / j->chunks;
-    int c = task % j->chunks;
-    int first = c * 32;
-    const Expert *ex = &j->w->expert[j->ids[k]];
     if (j->stage == 0) {
+        int k = task / j->chunks;
+        int c = task % j->chunks;
+        int first = c * 32;
         int end = first + 32;
         if (end > EXPAND) end = EXPAND;
+        const Expert *ex = &j->w->expert[j->ids[k]];
         float *dst = j->up_buf + (size_t)k * EXPAND;
         int r = first;
         if (ex->up.type == TP_U8) {
@@ -791,16 +891,38 @@ static void cold_expert_worker(void *ctx, int task, int thread) {
             dst[r] = v * v;
         }
     } else {
+        int first = task * 32;
         int end = first + 32;
         if (end > NL_HIDDEN) end = NL_HIDDEN;
-        const float *src = j->up_buf + (size_t)k * EXPAND;
-        float *dst = j->down_buf + (size_t)k * NL_HIDDEN;
+        int nb = 0;
         int r = first;
-        if (ex->down.type == TP_U8) {
-            for (; r + 4 <= end; r += 4) row_dot4_nvfp4(&ex->down, r, src, dst + r);
+        for (; r + 4 <= end; r += 4) {
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int k = 0; k < j->count; ++k) {
+                const Expert *ex = &j->w->expert[j->ids[k]];
+                const float *src = j->up_buf + (size_t)k * EXPAND;
+                float tmp4[4];
+                if (ex->down.type == TP_U8) row_dot4_nvfp4(&ex->down, r, src, tmp4);
+                else for (int q = 0; q < 4; ++q) tmp4[q] = row_dot(&ex->down, r + q, src);
+                float wk = j->weights[k];
+                for (int q = 0; q < 4; ++q) acc[q] += wk * tmp4[q];
+            }
+            for (int q = 0; q < 4; ++q) {
+                j->accum_out[r + q] = acc[q];
+                if (!isfinite(acc[q])) nb = 1;
+            }
         }
-        for (; r < end; ++r)
-            dst[r] = row_dot(&ex->down, r, src);
+        for (; r < end; ++r) {
+            float sum = 0.0f;
+            for (int k = 0; k < j->count; ++k) {
+                const Expert *ex = &j->w->expert[j->ids[k]];
+                const float *src = j->up_buf + (size_t)k * EXPAND;
+                sum += j->weights[k] * row_dot(&ex->down, r, src);
+            }
+            j->accum_out[r] = sum;
+            if (!isfinite(sum)) nb = 1;
+        }
+        if (nb) atomic_store_explicit(j->bad, 1, memory_order_relaxed);
     }
 }
 
@@ -812,21 +934,16 @@ int nl_eval_experts_cpu(NLModel *m, int moe_idx, const float *x,
     const Moe *w = &m->moe[moe_idx];
     for (int k = 0; k < count; ++k)
         if (ids[k] < 0 || ids[k] >= NL_EXPERTS || !isfinite(weights[k])) return -1;
+    _Atomic int bad = 0;
     int up_chunks = (EXPAND + 31) / 32;
-    NLColdJob j0 = {w, x, ids, m->cold_up, m->routed, count, up_chunks, 0};
+    NLColdJob j0 = {w, x, ids, weights, m->cold_up, accum_out, &bad, count, up_chunks, 0};
     pool_run(cold_expert_worker, &j0, count * up_chunks);
     if (ctrlc_pressed()) return -1;
     int dn_chunks = (NL_HIDDEN + 31) / 32;
-    NLColdJob j1 = {w, x, ids, m->cold_up, m->routed, count, dn_chunks, 1};
-    pool_run(cold_expert_worker, &j1, count * dn_chunks);
+    NLColdJob j1 = {w, x, ids, weights, m->cold_up, accum_out, &bad, count, dn_chunks, 1};
+    pool_run(cold_expert_worker, &j1, dn_chunks);
     if (ctrlc_pressed()) return -1;
-    for (int i = 0; i < NL_HIDDEN; ++i) {
-        float sum = 0.0f;
-        for (int k = 0; k < count; ++k)
-            sum += weights[k] * m->routed[(size_t)k * NL_HIDDEN + i];
-        accum_out[i] = sum;
-    }
-    return finite_vector(accum_out, NL_HIDDEN) ? 0 : -1;
+    return atomic_load_explicit(&bad, memory_order_relaxed) ? -1 : 0;
 }
 
 typedef struct {
@@ -857,15 +974,47 @@ static void cold_expert_batch_worker(void *ctx, int task, int thread) {
         if (end > EXPAND) end = EXPAND;
         int r = first;
         if (ex->up.type == TP_U8) {
-            for (; r + 4 <= end; r += 4) {
-                for (int s = s0; s < s1; ++s) {
-                    const float *xt = j->x + (size_t)j->tok_ids[j->perm[s]] * NL_HIDDEN;
-                    float *dst = j->up_buf + (size_t)s * EXPAND + r;
+            if (s1 - s0 == 1) {
+                const float *xt = j->x + (size_t)j->tok_ids[j->perm[s0]] * NL_HIDDEN;
+                float *dst = j->up_buf + (size_t)s0 * EXPAND;
+                for (; r + 4 <= end; r += 4) {
                     float tmp4[4];
                     row_dot4_nvfp4(&ex->up, r, xt, tmp4);
                     for (int q = 0; q < 4; ++q) {
                         float v = tmp4[q] < 0.0f ? 0.0f : tmp4[q];
-                        dst[q] = v * v;
+                        dst[r + q] = v * v;
+                    }
+                }
+            } else {
+                for (; r + 2 <= end; r += 2) {
+                    for (int s = s0; s < s1; ) {
+                        int sm = s1 - s;
+                        if (sm > 4) sm = 4;
+                        if (sm >= 2) {
+                            const float *xs[4];
+                            for (int t = 0; t < sm; ++t)
+                                xs[t] = j->x + (size_t)j->tok_ids[j->perm[s + t]] * NL_HIDDEN;
+                            float out_m[4][2];
+                            row_dot2_nvfp4_multi(&ex->up, r, xs, sm, out_m);
+                            for (int t = 0; t < sm; ++t) {
+                                float v0 = out_m[t][0] < 0.0f ? 0.0f : out_m[t][0];
+                                float v1 = out_m[t][1] < 0.0f ? 0.0f : out_m[t][1];
+                                float *dst = j->up_buf + (size_t)(s + t) * EXPAND + r;
+                                dst[0] = v0 * v0;
+                                dst[1] = v1 * v1;
+                            }
+                            s += sm;
+                        } else {
+                            const float *xt = j->x + (size_t)j->tok_ids[j->perm[s]] * NL_HIDDEN;
+                            float v0 = row_dot(&ex->up, r, xt);
+                            float v1 = row_dot(&ex->up, r + 1, xt);
+                            if (v0 < 0.0f) v0 = 0.0f;
+                            if (v1 < 0.0f) v1 = 0.0f;
+                            float *dst = j->up_buf + (size_t)s * EXPAND + r;
+                            dst[0] = v0 * v0;
+                            dst[1] = v1 * v1;
+                            s++;
+                        }
                     }
                 }
             }
@@ -883,11 +1032,36 @@ static void cold_expert_batch_worker(void *ctx, int task, int thread) {
         if (end > NL_HIDDEN) end = NL_HIDDEN;
         int r = first;
         if (ex->down.type == TP_U8) {
-            for (; r + 4 <= end; r += 4) {
-                for (int s = s0; s < s1; ++s) {
-                    const float *src = j->up_buf + (size_t)s * EXPAND;
-                    float *dst = j->down_buf + (size_t)s * NL_HIDDEN + r;
-                    row_dot4_nvfp4(&ex->down, r, src, dst);
+            if (s1 - s0 == 1) {
+                const float *src = j->up_buf + (size_t)s0 * EXPAND;
+                float *dst = j->down_buf + (size_t)s0 * NL_HIDDEN;
+                for (; r + 4 <= end; r += 4)
+                    row_dot4_nvfp4(&ex->down, r, src, dst + r);
+            } else {
+                for (; r + 2 <= end; r += 2) {
+                    for (int s = s0; s < s1; ) {
+                        int sm = s1 - s;
+                        if (sm > 4) sm = 4;
+                        if (sm >= 2) {
+                            const float *xs[4];
+                            for (int t = 0; t < sm; ++t)
+                                xs[t] = j->up_buf + (size_t)(s + t) * EXPAND;
+                            float out_m[4][2];
+                            row_dot2_nvfp4_multi(&ex->down, r, xs, sm, out_m);
+                            for (int t = 0; t < sm; ++t) {
+                                float *dst = j->down_buf + (size_t)(s + t) * NL_HIDDEN + r;
+                                dst[0] = out_m[t][0];
+                                dst[1] = out_m[t][1];
+                            }
+                            s += sm;
+                        } else {
+                            const float *src = j->up_buf + (size_t)s * EXPAND;
+                            float *dst = j->down_buf + (size_t)s * NL_HIDDEN + r;
+                            dst[0] = row_dot(&ex->down, r, src);
+                            dst[1] = row_dot(&ex->down, r + 1, src);
+                            s++;
+                        }
+                    }
                 }
             }
         }
@@ -898,6 +1072,41 @@ static void cold_expert_batch_worker(void *ctx, int task, int thread) {
             }
         }
     }
+}
+
+typedef struct {
+    const float *down_buf;
+    const int *tok_ids;
+    const int *inv_perm;
+    const float *weights;
+    float *accum_out;
+    _Atomic int *bad;
+    int n_tokens;
+    int count;
+} NLColdBatchAccumJob;
+
+static void cold_expert_batch_accum_worker(void *ctx, int task, int thread) {
+    const NLColdBatchAccumJob *j = (const NLColdBatchAccumJob *)ctx;
+    (void)thread;
+    int first = task * 32;
+    int end = first + 32;
+    if (end > NL_HIDDEN) end = NL_HIDDEN;
+    int len = end - first;
+    for (int t = 0; t < j->n_tokens; ++t)
+        memset(j->accum_out + (size_t)t * NL_HIDDEN + first, 0, (size_t)len * sizeof(float));
+    for (int u = 0; u < j->count; ++u) {
+        float w = j->weights[u];
+        const float *src = j->down_buf + (size_t)j->inv_perm[u] * NL_HIDDEN + first;
+        float *dst = j->accum_out + (size_t)j->tok_ids[u] * NL_HIDDEN + first;
+        for (int i = 0; i < len; ++i) dst[i] += w * src[i];
+    }
+    int nb = 0;
+    for (int t = 0; t < j->n_tokens && !nb; ++t) {
+        const float *dst = j->accum_out + (size_t)t * NL_HIDDEN + first;
+        for (int i = 0; i < len; ++i)
+            if (!isfinite(dst[i])) { nb = 1; break; }
+    }
+    if (nb) atomic_store_explicit(j->bad, 1, memory_order_relaxed);
 }
 
 int nl_eval_experts_cpu_batch(NLModel *m, int moe_idx, const float *x,
@@ -949,17 +1158,15 @@ int nl_eval_experts_cpu_batch(NLModel *m, int moe_idx, const float *x,
     NLColdBatchJob j1 = {w, x, tok_ids, u_ex, u_start, u_cnt, perm, m->batch_up, m->batch_down, dn_chunks, 1};
     pool_run(cold_expert_batch_worker, &j1, n_uniq * dn_chunks);
     if (ctrlc_pressed()) return -1;
-    memset(accum_out, 0, sizeof(float) * (size_t)n_tokens * NL_HIDDEN);
-    for (int u = 0; u < count; ++u) {
-        axpy_f32(accum_out + (size_t)tok_ids[u] * NL_HIDDEN, weights[u],
-                 m->batch_down + (size_t)inv_perm[u] * NL_HIDDEN, NL_HIDDEN);
-    }
-    return finite_vector(accum_out, n_tokens * NL_HIDDEN) ? 0 : -1;
+    _Atomic int bad = 0;
+    NLColdBatchAccumJob aj = {m->batch_down, tok_ids, inv_perm, weights, accum_out, &bad, n_tokens, count};
+    pool_run(cold_expert_batch_accum_worker, &aj, dn_chunks);
+    return (!ctrlc_pressed() && !atomic_load_explicit(&bad, memory_order_relaxed)) ? 0 : -1;
 }
 
 int nl_step_bind_backend(NLModel *m, void *ctx, NLStepBackendFn step_fn,
                          NLResetBackendFn reset_fn, NLHeadDestroyFn destroy_fn) {
-    if (!m || !ctx || !step_fn || m->step_backend || m->head_project || m->pos || m->ss) return -1;
+    if (!m || !ctx || !step_fn || m->step_backend || m->head_project || m->pos) return -1;
     m->step_ctx = ctx;
     m->step_backend = step_fn;
     m->step_reset = reset_fn;
@@ -968,18 +1175,32 @@ int nl_step_bind_backend(NLModel *m, void *ctx, NLStepBackendFn step_fn,
 }
 
 int nl_prefill_bind_backend(NLModel *m, NLPrefillBackendFn prefill_fn) {
-    if (!m || !m->step_backend || !prefill_fn || m->pos || m->ss) return -1;
+    if (!m || !m->step_backend || !prefill_fn || m->pos) return -1;
     m->prefill_backend = prefill_fn;
     return 0;
 }
 
 int nl_verify_bind_backend(NLModel *m, NLSpecCapBackendFn cap_fn,
                            NLVerifyBackendFn verify_fn, NLCommitBackendFn commit_fn) {
-    if (!m || !m->step_backend || !cap_fn || !verify_fn || !commit_fn || m->pos || m->ss) return -1;
+    if (!m || !m->step_backend || !cap_fn || !verify_fn || !commit_fn || m->pos) return -1;
     m->spec_cap_backend = cap_fn;
     m->verify_backend = verify_fn;
     m->commit_backend = commit_fn;
     return 0;
+}
+
+int nl_pick_bind_backend(NLModel *m, NLStepPickBackendFn step_pick,
+                         NLPrefillPickBackendFn prefill_pick,
+                         NLVerifyPickBackendFn verify_pick) {
+    if (!m || !m->step_backend || !step_pick || m->pos) return -1;
+    m->step_pick_backend = step_pick;
+    m->prefill_pick_backend = prefill_pick;
+    m->verify_pick_backend = verify_pick;
+    return 0;
+}
+
+int nl_has_gpu_pick(const NLModel *m) {
+    return m && m->step_pick_backend;
 }
 
 void *nl_backend_handle(const NLModel *m, int *out_is_full) {
@@ -1222,7 +1443,7 @@ static int step(NLModel *m, int id, float *logits)
 int nl_step(NLModel *m, int id, float *logits)
 {
     if (m && (m->verify_active || (m->ss && (m->ss->verify_count || m->ss->failed)))) return -1;
-    if (m && m->step_backend && !m->ss) {
+    if (m && m->step_backend) {
         if (id < 0 || id >= VOCAB || m->pos >= m->context || ctrlc_pressed()) return -1;
         char err[192] = "";
         if (m->step_backend(m->step_ctx, id, m->pos, logits, err, sizeof err) != 0) {
@@ -1262,7 +1483,7 @@ int nl_prefill(NLModel *m, const int *ids, int count, float *logits) {
     if (m->verify_active || (m->ss && (m->ss->verify_count || m->ss->failed))) return -1;
     for (int i = 0; i < count; ++i)
         if (ids[i] < 0 || ids[i] >= VOCAB) return -1;
-    if (count > 1 && m->prefill_backend && !m->ss && nl_prefill_enabled()) {
+    if (count > 1 && m->prefill_backend && nl_prefill_enabled()) {
         char err[192] = "";
         if (m->prefill_backend(m->step_ctx, ids, m->pos, count, logits, err, sizeof err) != 0) {
             fprintf(stderr, "Lightning Vulkan prefill failed: %s\n", *err ? err : "runtime error");
@@ -1282,7 +1503,7 @@ int nl_prefill(NLModel *m, const int *ids, int count, float *logits) {
 }
 
 int nl_verify_limit(const NLModel *m) {
-    if (!m || m->ss || m->verify_active || !m->verify_backend || !m->spec_cap_backend ||
+    if (!m || m->verify_active || !m->verify_backend || !m->spec_cap_backend ||
         !nl_spec_enabled())
         return 0;
     int cap = m->spec_cap_backend(m->step_ctx);
@@ -1304,6 +1525,68 @@ int nl_verify(NLModel *m, const int *ids, int count, float *logits) {
     }
     if (projection_f32_result(logits, (size_t)count, VOCAB, NULL) != PROJECTION_OK) {
         fprintf(stderr, "Lightning Vulkan verify returned nonfinite logits\n");
+        nl_reset(m);
+        return -1;
+    }
+    m->verify_active = 1;
+    m->verify_start = m->pos;
+    m->verify_count = count;
+    return 0;
+}
+
+int nl_step_pick(NLModel *m, int id, int mask_chat, int *out_id)
+{
+    if (!m || !out_id || !m->step_pick_backend || m->verify_active ||
+        (m->ss && (m->ss->verify_count || m->ss->failed)) ||
+        id < 0 || id >= VOCAB || m->pos >= m->context || ctrlc_pressed())
+        return -1;
+    char err[192] = "";
+    int picked = -1;
+    if (m->step_pick_backend(m->step_ctx, id, m->pos, mask_chat, &picked, err, sizeof err) != 0) {
+        fprintf(stderr, "Lightning Vulkan step pick failed: %s\n", *err ? err : "runtime error");
+        return -1;
+    }
+    *out_id = picked;
+    if (picked >= 0 && picked < VOCAB) ++m->pos;
+    return 0;
+}
+
+int nl_prefill_pick(NLModel *m, const int *ids, int count, int mask_chat, int *out_id) {
+    if (!m || !ids || !out_id || !m->step_pick_backend || count < 1 ||
+        m->pos + count > m->context || ctrlc_pressed())
+        return -1;
+    if (m->verify_active || (m->ss && (m->ss->verify_count || m->ss->failed))) return -1;
+    for (int i = 0; i < count; ++i)
+        if (ids[i] < 0 || ids[i] >= VOCAB) return -1;
+    if (count > 1 && m->prefill_pick_backend && nl_prefill_enabled()) {
+        char err[192] = "";
+        int picked = -1;
+        if (m->prefill_pick_backend(m->step_ctx, ids, m->pos, count, mask_chat,
+                                    &picked, err, sizeof err) != 0) {
+            fprintf(stderr, "Lightning Vulkan prefill pick failed: %s\n", *err ? err : "runtime error");
+            return -1;
+        }
+        *out_id = picked;
+        if (picked >= 0 && picked < VOCAB) m->pos += count;
+        return 0;
+    }
+    for (int i = 0; i + 1 < count; ++i) {
+        if (nl_step(m, ids[i], NULL) != 0) return -1;
+    }
+    return nl_step_pick(m, ids[count - 1], mask_chat, out_id);
+}
+
+int nl_verify_pick(NLModel *m, const int *ids, int count, int mask_chat, int *out_ids) {
+    int cap = nl_verify_limit(m);
+    if (!m || !ids || !out_ids || !m->verify_pick_backend || cap < 1 ||
+        count < 2 || count > cap + 1 || m->pos + count > m->context || ctrlc_pressed())
+        return -1;
+    for (int i = 0; i < count; ++i)
+        if (ids[i] < 0 || ids[i] >= VOCAB) return -1;
+    char err[192] = "";
+    if (m->verify_pick_backend(m->step_ctx, ids, m->pos, count, mask_chat,
+                               out_ids, err, sizeof err) != 0) {
+        fprintf(stderr, "Lightning Vulkan verify pick failed: %s\n", *err ? err : "runtime error");
         nl_reset(m);
         return -1;
     }

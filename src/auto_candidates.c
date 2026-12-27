@@ -68,8 +68,8 @@ void auto_candidates(const Hardware *hw,const ModelMeta *meta,const AutoInputs *
     if ((in->admission->allowed&AUTO_GPU_DECODE) && in->layers.origin<AUTO_SRC_PROFILE &&
         hw->has_gpu && hw->gpu.budget && in->device) {
         TunePlan q=base;
-        if (in->experts_origin<AUTO_SRC_PROFILE) q.experts=0;
-        if (in->expert_cache_origin<AUTO_SRC_PROFILE) q.cache_mb=0;
+        if (in->experts_origin<AUTO_SRC_PROFILE || in->model.gpu_experts<0) q.experts=0;
+        if (in->expert_cache_origin<AUTO_SRC_PROFILE || in->model.gpu_expert_cache<0) q.cache_mb=0;
         int lo=q.experts>0?q.experts-1:0,hi=fi->layers;
         /* Locate a useful boundary, not an assumption of optimality. */
         for (int k=0;k<12 && lo<hi;k++) {
@@ -91,8 +91,8 @@ void auto_candidates(const Hardware *hw,const ModelMeta *meta,const AutoInputs *
     }
     /* Compare placement at the same layer split and budget. The price delta
        of a complete final expert layer bounds the hot-cache alternative. */
-    if (gpu>=0 && fi->experts && in->experts_origin<AUTO_SRC_PROFILE &&
-        in->expert_cache_origin<AUTO_SRC_PROFILE) {
+    if (gpu>=0 && fi->experts && (in->experts_origin<AUTO_SRC_PROFILE || in->model.gpu_experts<0) &&
+        (in->expert_cache_origin<AUTO_SRC_PROFILE || in->model.gpu_expert_cache<0)) {
         TunePlan none=set->items[gpu].plan;
         none.experts=none.cache_mb=0;
         int z=offer(&s,none);

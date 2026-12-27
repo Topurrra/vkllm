@@ -213,6 +213,7 @@ struct Gpu {
     Buf pool_gu, pool_dn; GMat pgu, pdn; int pool_tg, pool_td;   /* the types of the cached gate_up and down matrices */
     int16_t *pool_where; int32_t *pool_key; uint32_t *pool_heat; uint8_t *pool_seen;   /* (layer*E+e) -> slot; slot -> key; uses; seen */
     int *cand, ncand; long steps, hits, uses, promos; uint8_t *ptmp; uint8_t *cpuflag;
+    uint64_t ec_hash; int ec_nl, ec_ne, ec_restored, ec_active;
     /* replacement policy of the decoding steps (VKLLM_EC_POLICY=0: the old one, ec_pol 0): a missed expert takes the
        coldest slot when its heat > ec_hmul x the coldest one's + ec_hadd (new 1x + 1, old 2x + 2), at most ec_bud per step
        when the cache is full (new 16, old 4), heats halve every ec_halve steps (new 64, old 256); the prompt refill adds
@@ -1061,27 +1062,33 @@ static const char *open_failure(int rc) {
 enum { VK_OPEN_FULL, VK_OPEN_Q4, VK_OPEN_NL_HEAD, VK_OPEN_PROJECTION, VK_OPEN_OPS=4, VK_OPEN_NL_FULL=5 };
 /* Opening and the backend function tables are serialized by the caller. */
 /* Quarantine is shared with the full decoder submission path. */
-static int vk_pipeline_cache_path(const VkPhysicalDeviceProperties *pr, char *out, size_t cap) {
-    if (!pr || !out || cap < 64) return -1;
+static int vk_cache_dir_path(char *dir, size_t cap) {
+    if (!dir || cap < 32) return -1;
     const char *env = getenv("VKLLM_CACHE_DIR");
-    char dir[960] = "";
     int n = -1;
-    if (env && env[0]) n = snprintf(dir, sizeof dir, "%s", env);
+    if (env && env[0]) n = snprintf(dir, cap, "%s", env);
     else {
 #ifdef _WIN32
         const char *la = getenv("LOCALAPPDATA");
         const char *tmp = getenv("TEMP");
-        if (la && la[0]) n = snprintf(dir, sizeof dir, "%s\\vkllm\\cache", la);
-        else if (tmp && tmp[0]) n = snprintf(dir, sizeof dir, "%s\\vkllm-cache", tmp);
+        if (la && la[0]) n = snprintf(dir, cap, "%s\\vkllm\\cache", la);
+        else if (tmp && tmp[0]) n = snprintf(dir, cap, "%s\\vkllm-cache", tmp);
 #else
         const char *xdg = getenv("XDG_CACHE_HOME");
         const char *home = getenv("HOME");
-        if (xdg && xdg[0]) n = snprintf(dir, sizeof dir, "%s/vkllm", xdg);
-        else if (home && home[0]) n = snprintf(dir, sizeof dir, "%s/.cache/vkllm", home);
-        else n = snprintf(dir, sizeof dir, "/tmp/vkllm-cache");
+        if (xdg && xdg[0]) n = snprintf(dir, cap, "%s/vkllm", xdg);
+        else if (home && home[0]) n = snprintf(dir, cap, "%s/.cache/vkllm", home);
+        else n = snprintf(dir, cap, "/tmp/vkllm-cache");
 #endif
     }
-    if (n <= 0 || (size_t)n >= sizeof dir || make_dirs(dir) != 0) return -1;
+    if (n <= 0 || (size_t)n >= cap || make_dirs(dir) != 0) return -1;
+    return 0;
+}
+
+static int vk_pipeline_cache_path(const VkPhysicalDeviceProperties *pr, char *out, size_t cap) {
+    if (!pr || !out || cap < 64) return -1;
+    char dir[960] = "";
+    if (vk_cache_dir_path(dir, sizeof dir) != 0) return -1;
 #ifdef _WIN32
     int k = snprintf(out, cap, "%s\\vk_pipe_%04x_%04x_%08x.bin",
                      dir, (unsigned)pr->vendorID, (unsigned)pr->deviceID, (unsigned)pr->driverVersion);
@@ -1149,6 +1156,121 @@ static void vk_pipeline_cache_save_close(Gpu *g, VkPipelineCache pc, const char 
         }
     }
     if (vkDestroyPipelineCache) vkDestroyPipelineCache(g->dev, pc, NULL);
+}
+
+/* M5.1: Persistent warm hot-expert cache sidecar (.ecache) stored in the local vkllm cache dir. */
+#define ECACHE_MAGIC 0x31434556u /* "VEC1" */
+#define ECACHE_VERSION 1u
+#define ECACHE_MAX_ENTRIES 4096
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t fingerprint;
+    uint32_t n_layers;
+    uint32_t n_experts;
+    uint32_t count;
+    uint32_t reserved;
+} EcFileHdr;
+
+typedef struct {
+    uint16_t layer;
+    uint16_t expert;
+    uint32_t heat;
+} EcEntry;
+_Static_assert(sizeof(EcFileHdr) == 32 && sizeof(EcEntry) == 8, "ecache binary layout");
+
+static int ecache_enabled(void) {
+    const char *e = env_get("GPU_ECACHE");
+    return !(e && !strcmp(e, "0"));
+}
+
+static uint64_t ec_fnv1a_bytes(uint64_t h, const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)b[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static uint64_t ec_fnv1a_u64(uint64_t h, uint64_t v) {
+    return ec_fnv1a_bytes(h, &v, sizeof v);
+}
+
+static int cmp_ec_entry_desc(const void *a, const void *b) {
+    const EcEntry *x = (const EcEntry *)a, *y = (const EcEntry *)b;
+    if (x->heat != y->heat) return x->heat < y->heat ? 1 : -1;
+    if (x->layer != y->layer) return x->layer < y->layer ? -1 : 1;
+    if (x->expert != y->expert) return x->expert < y->expert ? -1 : 1;
+    return 0;
+}
+
+static int ecache_file_path(const char *kind, uint64_t fp, char *out, size_t cap) {
+    if (!kind || !out || cap < 64) return -1;
+    char dir[960] = "";
+    if (vk_cache_dir_path(dir, sizeof dir) != 0) return -1;
+#ifdef _WIN32
+    int k = snprintf(out, cap, "%s\\ec_%s_%016llx.bin", dir, kind, (unsigned long long)fp);
+#else
+    int k = snprintf(out, cap, "%s/ec_%s_%016llx.bin", dir, kind, (unsigned long long)fp);
+#endif
+    return (k > 0 && (size_t)k < cap) ? 0 : -1;
+}
+
+static int ecache_read_entries(const char *kind, uint64_t fp, int nl, int ne,
+                               EcEntry **out_entries, int *out_count) {
+    if (out_entries) *out_entries = NULL;
+    if (out_count) *out_count = 0;
+    if (!out_entries || !out_count || nl <= 0 || ne <= 0) return -1;
+    char path[1024] = "";
+    if (ecache_file_path(kind, fp, path, sizeof path) != 0) return -1;
+    uint64_t fsz = file_size_utf8(path);
+    if (fsz < sizeof(EcFileHdr) + sizeof(EcEntry) ||
+        fsz > sizeof(EcFileHdr) + (uint64_t)ECACHE_MAX_ENTRIES * sizeof(EcEntry))
+        return -1;
+    FILE *fp_in = fopen_utf8(path, "rb");
+    if (!fp_in) return -1;
+    EcFileHdr hdr;
+    if (fread(&hdr, 1, sizeof hdr, fp_in) != sizeof hdr ||
+        hdr.magic != ECACHE_MAGIC || hdr.version != ECACHE_VERSION ||
+        hdr.fingerprint != fp || hdr.n_layers != (uint32_t)nl || hdr.n_experts != (uint32_t)ne ||
+        hdr.count < 1u || hdr.count > (uint32_t)ECACHE_MAX_ENTRIES ||
+        fsz != sizeof(EcFileHdr) + (uint64_t)hdr.count * sizeof(EcEntry)) {
+        fclose(fp_in);
+        return -1;
+    }
+    EcEntry *arr = (EcEntry *)malloc((size_t)hdr.count * sizeof(EcEntry));
+    if (!arr) { fclose(fp_in); return -1; }
+    size_t want = (size_t)hdr.count * sizeof(EcEntry);
+    if (fread(arr, 1, want, fp_in) != want) {
+        free(arr);
+        fclose(fp_in);
+        return -1;
+    }
+    fclose(fp_in);
+    *out_entries = arr;
+    *out_count = (int)hdr.count;
+    return 0;
+}
+
+static void ecache_write_entries(const char *kind, uint64_t fp, int nl, int ne,
+                                 const EcEntry *entries, int count) {
+    if (!entries || count <= 0 || nl <= 0 || ne <= 0) return;
+    if (count > ECACHE_MAX_ENTRIES) count = ECACHE_MAX_ENTRIES;
+    char path[1024] = "";
+    if (ecache_file_path(kind, fp, path, sizeof path) != 0) return;
+    size_t total = sizeof(EcFileHdr) + (size_t)count * sizeof(EcEntry);
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (!buf) return;
+    EcFileHdr hdr = {
+        ECACHE_MAGIC, ECACHE_VERSION, fp,
+        (uint32_t)nl, (uint32_t)ne, (uint32_t)count, 0u
+    };
+    memcpy(buf, &hdr, sizeof hdr);
+    memcpy(buf + sizeof hdr, entries, (size_t)count * sizeof(EcEntry));
+    (void)atomic_write_utf8(path, buf, total);
+    free(buf);
 }
 
 static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected, int *rc) {
@@ -1668,6 +1790,7 @@ static void ink_free(Gpu *g);
 static void df_free(Gpu *g);
 static void rep_clear(Gpu *g);
 static void nl_full_free(Gpu *g);
+static void ecache_save_moe(const Gpu *g);
 static void snapshot_report(const Gpu *g);
 void gpu_close(Gpu *g) {
     if (g && g->m && g->m->short_conv && env_get("GPU_FUSE"))
@@ -1758,6 +1881,7 @@ void gpu_close(Gpu *g) {
                 1e3 * g->pt[0] / g->pn, 1e3 * g->pt[1] / g->pn, 1e3 * g->pt[2] / g->pn, 1e3 * g->pt[3] / g->pn);
     if (g->dev) {
         if (g->pq_fenced && g->tfence && !gpu_failed(g)) { wait_one(g, g->tfence); g->pq_fenced = 0; }
+        ecache_save_moe(g);
         if (g->op_private) {
             buf_free(g, &g->op_work_buf);
             buf_free(g, &g->op_io);
@@ -1796,6 +1920,10 @@ void gpu_close(Gpu *g) {
         free(g->pq_key); g->pq_key = NULL;
         if (g->pool) vkDestroyCommandPool(g->dev, g->pool, NULL);
         vkDestroyDevice(g->dev, NULL);
+        free(g->pool_where); free(g->pool_key); free(g->pool_heat); free(g->pool_seen);
+        free(g->cand); free(g->cpuflag); free(g->ptmp); free(g->pc);
+        free(g->xcnt); free(g->xperm); free(g->xkeys); free(g->xreg); free(g->xp_kept);
+        free(g->heat); free(g->ec_lhit);
     }
     if (g->inst) vkDestroyInstance(g->inst, NULL);
     free(g);
@@ -2825,9 +2953,10 @@ static void pool_refill(Gpu *g, GpuGraph *m) {
     if (gpu_failed(g)) return;
     ws_select(g, m, 1);
     if (gpu_failed(g)) return;
+    int had_lent = g->xp_lent;
     g->xp_lent = 0;
     g->pc_pending = 0;
-    if (!g->pool_n || !g->pc || g->pc_tok <= 0) return;
+    if (!g->pool_n || !g->pc || (g->pc_tok <= 0 && !(had_lent && g->ec_restored && g->pool_used < g->pool_n))) return;
     int NL = m->c[C_LAYERS], E = m->c[C_EXPERTS];
     size_t nk = (size_t)NL * E;
     int nc = 0, cap = g->refill_max > 0 ? g->refill_max : g->pool_n;
@@ -2840,9 +2969,10 @@ static void pool_refill(Gpu *g, GpuGraph *m) {
     }
     int *ssl = sel + g->pool_n;
     for (size_t k = 0; k < nk; k++) {
-        if (g->pc[k] < 2) continue;
-        g->pool_heat[k] += (uint32_t)(g->ec_rw * g->pc[k] / g->pc_tok + 0.5);   /* old policy: a guess at its uses in the next 256 steps, at half weight */
-        if (g->pool_where[k] < 0) cl[nc++] = (int)k;
+        if (g->pc_tok > 0 && g->pc[k] >= 2)
+            g->pool_heat[k] += (uint32_t)(g->ec_rw * g->pc[k] / g->pc_tok + 0.5);   /* old policy: a guess at its uses in the next 256 steps, at half weight */
+        if (g->pool_where[k] < 0 && ((g->pc_tok > 0 && g->pc[k] >= 2) || (g->ec_restored && g->pool_used < g->pool_n && g->pool_heat[k] >= 2)))
+            cl[nc++] = (int)k;
     }
     if (nc > 1) { cmp_heat = g->pool_heat; qsort(cl, (size_t)nc, sizeof(int), cmp_cand); }
     int budget = (g->pool_n - g->pool_used) + g->pool_n / 4;
@@ -2924,6 +3054,133 @@ static int pool_resize(Gpu *g, GpuGraph *m, int new_n) {
     fprintf(stderr, "gpu: hot-expert cache shrunk to %d slots to make room for the conversation\n", g->pool_n);
     free(keys); free(slots);
     return r;
+}
+
+static uint64_t ecache_hash_graph(const GpuGraph *m) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    int NL = m->c[C_LAYERS], E = m->c[C_EXPERTS];
+    h = ec_fnv1a_u64(h, (uint64_t)NL);
+    h = ec_fnv1a_u64(h, (uint64_t)E);
+    h = ec_fnv1a_u64(h, (uint64_t)m->c[C_TOPK]);
+    h = ec_fnv1a_u64(h, (uint64_t)m->c[C_HIDDEN]);
+    h = ec_fnv1a_u64(h, (uint64_t)m->c[C_MOE_INTER]);
+    h = ec_fnv1a_u64(h, (uint64_t)m->HCn);
+    h = ec_fnv1a_u64(h, (uint64_t)(m->ink != NULL));
+    for (int l = 0; l < NL; l++) {
+        const Layer *L = &m->layers[l];
+        h = ec_fnv1a_u64(h, (uint64_t)l);
+        h = ec_fnv1a_u64(h, (uint64_t)L->moe);
+        h = ec_fnv1a_u64(h, (uint64_t)L->ex_gate_up.type);
+        h = ec_fnv1a_u64(h, (uint64_t)L->ex_gate_up.rows);
+        h = ec_fnv1a_u64(h, (uint64_t)L->ex_gate_up.cols);
+        h = ec_fnv1a_u64(h, (uint64_t)L->ex_down.type);
+        h = ec_fnv1a_u64(h, (uint64_t)L->ex_down.rows);
+        h = ec_fnv1a_u64(h, (uint64_t)L->ex_down.cols);
+        if (L->ex_gate_up.data) {
+            VkDeviceSize mb = mat_bytes(&L->ex_gate_up);
+            size_t nb = mb >= 64 ? 64u : (size_t)mb;
+            if (nb) h = ec_fnv1a_bytes(h, L->ex_gate_up.data, nb);
+        }
+        if (L->ex_down.data) {
+            VkDeviceSize mb = mat_bytes(&L->ex_down);
+            size_t nb = mb >= 64 ? 64u : (size_t)mb;
+            if (nb) h = ec_fnv1a_bytes(h, L->ex_down.data, nb);
+        }
+        if (L->router.data) {
+            VkDeviceSize mb = mat_bytes(&L->router);
+            size_t nb = mb >= 64 ? 64u : (size_t)mb;
+            if (nb) h = ec_fnv1a_bytes(h, L->router.data, nb);
+        }
+    }
+    return h;
+}
+
+static void ecache_load_moe(Gpu *g, GpuGraph *m) {
+    if (!g || !m || !ecache_enabled() || g->po || g->pool_n < 32 ||
+        env_get("CACHE_PRELOAD") || env_get("KV_SQUEEZE"))
+        return;
+    int NL = m->c[C_LAYERS], E = m->c[C_EXPERTS];
+    size_t nk = (size_t)NL * (size_t)E;
+    if (NL <= 0 || E <= 0 || nk < 64 || !g->pool_heat || !g->pool_where || !g->pool_key) return;
+    g->ec_hash = ecache_hash_graph(m);
+    g->ec_nl = NL;
+    g->ec_ne = E;
+    g->ec_active = 1;
+    g->ec_restored = 0;
+
+    EcEntry *entries = NULL;
+    int cnt = 0;
+    if (ecache_read_entries("moe", g->ec_hash, NL, E, &entries, &cnt) != 0 || cnt <= 0)
+        return;
+
+    uint32_t max_heat = 1u;
+    for (int i = 0; i < cnt; i++)
+        if (entries[i].heat > max_heat) max_heat = entries[i].heat;
+
+    uint8_t *seen = (uint8_t *)calloc(nk, 1);
+    int *keys = (int *)malloc(sizeof(int) * (size_t)g->pool_n);
+    int *slots = (int *)malloc(sizeof(int) * (size_t)g->pool_n);
+    if (!seen || !keys || !slots) {
+        free(seen); free(keys); free(slots); free(entries);
+        return;
+    }
+
+    int n_fill = 0;
+    for (int i = 0; i < cnt; i++) {
+        if (entries[i].layer >= (uint32_t)NL || entries[i].expert >= (uint32_t)E || !entries[i].heat)
+            continue;
+        int l = (int)entries[i].layer, e = (int)entries[i].expert;
+        int key = l * E + e;
+        if (seen[key]) continue;
+        seen[key] = 1;
+        if (!m->ink && (l < g->first || l >= g->last)) continue;
+        if (!g->L[l].cacheable) continue;
+        g->pool_heat[key] = 2u + (uint32_t)((uint64_t)entries[i].heat * 22u / max_heat);
+        if (n_fill < g->pool_n) {
+            keys[n_fill] = key;
+            slots[n_fill] = n_fill;
+            n_fill++;
+        }
+    }
+
+    if (n_fill > 0) {
+        if (pool_fill(g, m, keys, slots, n_fill) == 0) {
+            for (int j = 0; j < n_fill; j++) {
+                g->pool_key[j] = keys[j];
+                g->pool_where[keys[j]] = (int16_t)j;
+            }
+            g->pool_used = n_fill;
+            g->ec_restored = n_fill;
+        } else {
+            memset(g->pool_heat, 0, nk * sizeof(uint32_t));
+            gpu_fault(g, VK_ERROR_OUT_OF_DEVICE_MEMORY, "expert cache warm load");
+        }
+    }
+    free(seen); free(keys); free(slots); free(entries);
+}
+
+static void ecache_save_moe(const Gpu *g) {
+    if (!g || !g->ec_active || !ecache_enabled() || gpu_failed(g) || !g->pool_heat || !g->pool_where)
+        return;
+    if (g->uses <= 0 && g->xp_gpu_uses + g->xp_cpu_uses <= 0 && g->pc_tok <= 0)
+        return;
+    size_t nk = (size_t)g->ec_nl * (size_t)g->ec_ne;
+    EcEntry *arr = (EcEntry *)malloc(nk * sizeof(EcEntry));
+    if (!arr) return;
+    int n = 0;
+    for (size_t k = 0; k < nk; k++) {
+        uint32_t h = g->pool_heat[k];
+        if (g->pc && g->pc_tok > 0 && g->pc[k] >= 2)
+            h += (uint32_t)(g->ec_rw * g->pc[k] / g->pc_tok + 0.5);
+        if (!h && (g->pool_where[k] >= 0 || g->pool_where[k] == -2)) h = 1u;
+        if (!h) continue;
+        arr[n++] = (EcEntry){ (uint16_t)(k / (size_t)g->ec_ne), (uint16_t)(k % (size_t)g->ec_ne), h };
+    }
+    if (n > 1) qsort(arr, (size_t)n, sizeof(EcEntry), cmp_ec_entry_desc);
+    if (n > 0)
+        ecache_write_entries("moe", g->ec_hash, g->ec_nl, g->ec_ne, arr,
+                             n < ECACHE_MAX_ENTRIES ? n : ECACHE_MAX_ENTRIES);
+    free(arr);
 }
 
 /* Staging and bookkeeping of the prompt-informed refill and the grouped expert prefill (xp_layer) */
@@ -3172,6 +3429,7 @@ int gpu_upload(Gpu *g, GpuGraph *m, int first, int last) {
     if (g->pool_n && !pool_done && pool_create(g, m)) return -1;
     if (g->pool_n && xp_setup(g, m)) return -1;
     if (g->pool_n) ec_setup(g, m);
+    if (g->pool_n) ecache_load_moe(g, m);
     if (g->pool_n && env_get("CACHE_PRELOAD")) {   /* test hook: fill the cache with experts 0, 1, 2... of every layer, so short runs use it */
         int E = m->c[C_EXPERTS], MI = m->c[C_MOE_INTER], D = m->c[C_HIDDEN];
         for (int e = 0; e < E && g->pool_used < g->pool_n; e++)
@@ -3210,9 +3468,12 @@ int gpu_upload(Gpu *g, GpuGraph *m, int first, int last) {
         if (gpu_layer_experts(g,l)) g->evidence.whole_expert_mask[l / 64] |= UINT64_C(1) << (l % 64);
     if (g->has_coop) fprintf(stderr, "; coop-matrix on (tensor cores for %d or more tokens)", g->coop_min);
     if (g->has_dp4a && g->pipe[PL_Q8ACT] && g->pipe[PL_MMDP4A]) fprintf(stderr, "; dp4a on");
-    if (g->pool_n) fprintf(stderr, "; hot-expert cache: %d slots (%.2f GB)%s", g->pool_n,
-                           ((g->pool_gu_bytes ? g->pool_gu_bytes : g->pool_gu.size) + g->pool_dn.size) / 1e9,
-                           g->ws_lend ? " [ws-lend]" : "");
+    if (g->pool_n) {
+        fprintf(stderr, "; hot-expert cache: %d slots (%.2f GB)%s", g->pool_n,
+                ((g->pool_gu_bytes ? g->pool_gu_bytes : g->pool_gu.size) + g->pool_dn.size) / 1e9,
+                g->ws_lend ? " [ws-lend]" : "");
+        if (g->ec_restored > 0) fprintf(stderr, ", %d warm", g->ec_restored);
+    }
     if (g->vkv_on) fprintf(stderr, "; virtual-kv: %d slots (64 sink + %d cold + %d hot)", g->vkv_max, g->vkv_ret_cap, g->vkv_hot_cap);
     fprintf(stderr, "\n");
     return 0;
@@ -4974,6 +5235,7 @@ int gpu_ink_setup(Gpu *g, GpuGraph *m, int want_cache_mb) {
         ec_setup(g, m);   /* (the old policy, no side queue) */
         if (xp_setup(g, m)) return -1;   /* grouped prompt experts: staging, per-expert ordering, lent slots */
         g->xp_ahead = 0;   /* Inkling submits between visits: staged experts are copied in before the next visit starts */
+        ecache_load_moe(g, m);
     }
     if (g->pool_n && env_get("CACHE_PRELOAD")) {   /* test hook: fill the cache with experts 0, 1, 2... of every layer */
         for (int e = 0; e < E && g->pool_used < g->pool_n; e++)
@@ -4993,7 +5255,10 @@ int gpu_ink_setup(Gpu *g, GpuGraph *m, int want_cache_mb) {
     fprintf(stderr, "gpu: %s, Inkling-2 %d layers (%.2f GB dense weights, %.2f GB caches) uploaded in %.1f s", g->props.deviceName, NL, dense / 1e9, states / 1e9, now_sec() - t0);
     if (g->has_coop) fprintf(stderr, "; coop-matrix on (tensor cores for %d or more tokens)", g->coop_min);
     if (g->has_dp4a && g->pipe[PL_Q8ACT] && g->pipe[PL_MMDP4A]) fprintf(stderr, "; dp4a on");
-    if (g->pool_n) fprintf(stderr, "; hot-expert cache: %d of %d experts (%.2f GB), the rest run on the CPU", g->pool_n, NL * E, (g->pool_gu.size + g->pool_dn.size) / 1e9);
+    if (g->pool_n) {
+        fprintf(stderr, "; hot-expert cache: %d of %d experts (%.2f GB), the rest run on the CPU", g->pool_n, NL * E, (g->pool_gu.size + g->pool_dn.size) / 1e9);
+        if (g->ec_restored > 0) fprintf(stderr, ", %d warm", g->ec_restored);
+    }
     fprintf(stderr, "\n");
     return 0;
 }
@@ -6639,11 +6904,16 @@ typedef struct GpuNLFull {
     int *owner_l, *owner_e;
     uint64_t *last_use;
     uint64_t step_clock;
+    uint64_t ec_hash;
+    int ec_restored, ec_active;
 } GpuNLFull;
+
+static void ecache_save_nl(const Gpu *g, const GpuNLFull *nl);
 
 static void nl_full_free(Gpu *g) {
     if (!g || !g->nl) return;
     GpuNLFull *nl = g->nl;
+    ecache_save_nl(g, nl);
     buf_free(g, &nl->promo_stage);
     buf_free(g, &nl->ec_buf);
     buf_free(g, &nl->io_buf);
@@ -6733,6 +7003,149 @@ static int nl_wait_async(Gpu *g, char *err, int errn) {
 static int nl_finish_cmd(Gpu *g, char *err, int errn) {
     VkResult vr = op_finish(g);
     return vr == VK_SUCCESS ? GPU_PROBE_OK : op_submit_error(g, "Lightning command finish", vr, err, errn);
+}
+
+static void nl_pack_expert_to(uint8_t *dst, const GpuNLFull *nl, int moe_idx, int ex_id) {
+    const GpuNLNvfp4Mat *u = &nl->ex_up[moe_idx][ex_id];
+    const GpuNLNvfp4Mat *d = &nl->ex_dn[moe_idx][ex_id];
+    memcpy(dst, u->data, NLF_EX_UP_V);
+    memcpy(dst + NLF_EX_OFF_UP_S, u->blocks, NLF_EX_UP_S);
+    memcpy(dst + NLF_EX_OFF_UP_L, u->lut, NLF_EX_LUT);
+    memcpy(dst + NLF_EX_OFF_DN_V, d->data, NLF_EX_DN_V);
+    memcpy(dst + NLF_EX_OFF_DN_S, d->blocks, NLF_EX_DN_S);
+    memcpy(dst + NLF_EX_OFF_DN_L, d->lut, NLF_EX_LUT);
+}
+
+static uint64_t ecache_hash_nl(const GpuNLModelDesc *desc) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    h = ec_fnv1a_u64(h, (uint64_t)NLF_LAYERS);
+    h = ec_fnv1a_u64(h, (uint64_t)NLF_MOES);
+    h = ec_fnv1a_u64(h, (uint64_t)NLF_EXPERTS);
+    h = ec_fnv1a_u64(h, (uint64_t)NLF_HIDDEN);
+    h = ec_fnv1a_u64(h, (uint64_t)NLF_EXPAND);
+    if (desc->schedule) h = ec_fnv1a_bytes(h, desc->schedule, NLF_LAYERS);
+    if (desc->e4) h = ec_fnv1a_bytes(h, desc->e4, 64);
+    if (desc->final_gamma) h = ec_fnv1a_bytes(h, desc->final_gamma, 64);
+    for (int i = 0; i < NLF_MOES; i++) {
+        if (desc->moe[i].gate) h = ec_fnv1a_bytes(h, desc->moe[i].gate, 64);
+        if (desc->moe[i].up[0].data) h = ec_fnv1a_bytes(h, desc->moe[i].up[0].data, 64);
+        if (desc->moe[i].down[NLF_EXPERTS - 1].data)
+            h = ec_fnv1a_bytes(h, desc->moe[i].down[NLF_EXPERTS - 1].data, 64);
+    }
+    return h;
+}
+
+typedef struct {
+    uint8_t *dst;
+    const GpuNLFull *nl;
+    const int *l_ids;
+    const int *e_ids;
+} NLPackJob;
+
+static void nl_pack_task(void *ctx, int j, int thread) {
+    NLPackJob *job = (NLPackJob *)ctx;
+    (void)thread;
+    nl_pack_expert_to(job->dst + (size_t)j * NLF_EX_SLOT_BYTES, job->nl, job->l_ids[j], job->e_ids[j]);
+}
+
+static int ecache_load_nl(Gpu *g, GpuNLFull *nl, const GpuNLModelDesc *desc,
+                          Buf *stage, char *err, int errn) {
+    if (!g || !nl || !desc || !stage || !stage->map || !ecache_enabled() || nl->n_slots < 32)
+        return GPU_PROBE_OK;
+    nl->ec_hash = ecache_hash_nl(desc);
+    nl->ec_active = 1;
+    nl->ec_restored = 0;
+
+    EcEntry *entries = NULL;
+    int cnt = 0;
+    if (ecache_read_entries("nl", nl->ec_hash, NLF_MOES, NLF_EXPERTS, &entries, &cnt) != 0 || cnt <= 0)
+        return GPU_PROBE_OK;
+
+    uint32_t max_heat = 1u;
+    for (int i = 0; i < cnt; i++)
+        if (entries[i].heat > max_heat) max_heat = entries[i].heat;
+
+    uint8_t seen[NLF_MOES][NLF_EXPERTS];
+    memset(seen, 0, sizeof seen);
+    int *fill_l = (int *)malloc(sizeof(int) * (size_t)nl->n_slots);
+    int *fill_e = (int *)malloc(sizeof(int) * (size_t)nl->n_slots);
+    if (!fill_l || !fill_e) {
+        free(fill_l); free(fill_e); free(entries);
+        return GPU_PROBE_OK;
+    }
+
+    int n_fill = 0;
+    for (int i = 0; i < cnt; i++) {
+        if (entries[i].layer >= (uint32_t)NLF_MOES || entries[i].expert >= (uint32_t)NLF_EXPERTS || !entries[i].heat)
+            continue;
+        int l = (int)entries[i].layer, e = (int)entries[i].expert;
+        if (seen[l][e]) continue;
+        seen[l][e] = 1;
+        nl->freq[l][e] = 1u + (uint32_t)((uint64_t)entries[i].heat * 15u / max_heat);
+        if (n_fill < nl->n_slots) {
+            fill_l[n_fill] = l;
+            fill_e[n_fill] = e;
+            n_fill++;
+        }
+    }
+
+    int bcap = (int)(stage->size / (VkDeviceSize)NLF_EX_SLOT_BYTES);
+    if (bcap < 1) bcap = 1;
+    int rc = GPU_PROBE_OK;
+    for (int j0 = 0; j0 < n_fill && rc == GPU_PROBE_OK; j0 += bcap) {
+        if (ctrlc_pressed()) {
+            g->op_failed = 1;
+            rc = op_error(err, errn, GPU_PROBE_SETUP, "Lightning Vulkan upload cancelled");
+            break;
+        }
+        int k = n_fill - j0 < bcap ? n_fill - j0 : bcap;
+        NLPackJob job = { stage->map, nl, fill_l + j0, fill_e + j0 };
+        if (k > 1) pool_run(nl_pack_task, &job, k);
+        else nl_pack_task(&job, 0, 0);
+        VkDeviceSize bytes = (VkDeviceSize)k * (VkDeviceSize)NLF_EX_SLOT_BYTES;
+        VkResult vr = probe_begin(g);
+        if (vr == VK_SUCCESS) {
+            if (g->traffic) g->upload_requested += bytes;
+            VkBufferCopy cp = { 0, (VkDeviceSize)j0 * (VkDeviceSize)NLF_EX_SLOT_BYTES, bytes };
+            record_buffer_copy(g, &g->evidence.staged_recorded, stage->buf, nl->ec_buf.buf, 1, &cp);
+            vr = op_finish(g);
+        }
+        if (vr != VK_SUCCESS)
+            rc = op_submit_error(g, "Lightning Vulkan warm cache upload", vr, err, errn);
+    }
+
+    if (rc == GPU_PROBE_OK && n_fill > 0) {
+        for (int s = 0; s < n_fill; s++) {
+            nl->owner_l[s] = fill_l[s];
+            nl->owner_e[s] = fill_e[s];
+            nl->last_use[s] = 0;
+            nl->slot_of[fill_l[s]][fill_e[s]] = s;
+        }
+        nl->used_slots = n_fill;
+        nl->ec_restored = n_fill;
+    }
+    free(fill_l); free(fill_e); free(entries);
+    return rc;
+}
+
+static void ecache_save_nl(const Gpu *g, const GpuNLFull *nl) {
+    if (!g || !nl || !nl->ec_active || !ecache_enabled() ||
+        g->op_failed || g->evidence.device_lost || nl->step_clock == 0)
+        return;
+    EcEntry arr[NLF_MOES * NLF_EXPERTS];
+    int n = 0;
+    for (int l = 0; l < NLF_MOES; l++) {
+        for (int e = 0; e < NLF_EXPERTS; e++) {
+            uint32_t h = nl->freq[l][e];
+            if (!h && nl->slot_of[l][e] >= 0) h = 1u;
+            if (!h) continue;
+            arr[n++] = (EcEntry){ (uint16_t)l, (uint16_t)e, h };
+        }
+    }
+    if (n > 1) qsort(arr, (size_t)n, sizeof(EcEntry), cmp_ec_entry_desc);
+    if (n > 0)
+        ecache_write_entries("nl", nl->ec_hash, NLF_MOES, NLF_EXPERTS, arr,
+                             n < ECACHE_MAX_ENTRIES ? n : ECACHE_MAX_ENTRIES);
 }
 
 int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_cache_mib,
@@ -6880,7 +7293,8 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
         buf_create(g, GPU_MEM_KV, &nl->kv_buf, kv_bytes, 0) ||
         buf_create(g, GPU_MEM_WORKSPACE, &nl->ws_buf, ws_bytes, 0) ||
         buf_create(g, GPU_MEM_IO, &nl->io_buf, io_bytes, io_host()) ||
-        buf_create(g, GPU_MEM_STAGING, &stage, 16u << 20, 1)) {
+        (buf_create(g, GPU_MEM_STAGING, &stage, 32u << 20, 1) &&
+         buf_create(g, GPU_MEM_STAGING, &stage, 16u << 20, 1))) {
         buf_free(g, &stage);
         nl_full_free(g);
         g->op_failed = 1;
@@ -6993,6 +7407,7 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     if (!rc) rc = nl_upload_to(g, &nl->head_buf, &stage, 0, desc->head.data, (size_t)hd_v_sz, err, errn);
     if (!rc) rc = nl_upload_to(g, &nl->head_buf, &stage, hd_off_s, desc->head.blocks, (size_t)hd_s_sz, err, errn);
     if (!rc) rc = nl_upload_to(g, &nl->head_buf, &stage, hd_off_l, desc->head.lut, 256 * 4, err, errn);
+    if (!rc) rc = ecache_load_nl(g, nl, desc, &stage, err, errn);
 
     buf_free(g, &stage);
     if (rc) {
@@ -7024,6 +7439,8 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     g->evidence.model_layers = NLF_LAYERS;
     g->evidence.cache_slots = slots;
     if (out_cache_slots) *out_cache_slots = slots;
+    if (nl->ec_restored > 0)
+        fprintf(stderr, "Lightning: restored %d/%d hot NVFP4 expert slots from warm cache\n", nl->ec_restored, slots);
     return GPU_PROBE_OK;
 }
 
@@ -7032,15 +7449,7 @@ void gpu_nl_full_reset(Gpu *g) {
 }
 
 static void nl_stage_expert(const GpuNLFull *nl, int moe_idx, int ex_id) {
-    uint8_t *dst = nl->promo_stage.map;
-    const GpuNLNvfp4Mat *u = &nl->ex_up[moe_idx][ex_id];
-    const GpuNLNvfp4Mat *d = &nl->ex_dn[moe_idx][ex_id];
-    memcpy(dst, u->data, NLF_EX_UP_V);
-    memcpy(dst + NLF_EX_OFF_UP_S, u->blocks, NLF_EX_UP_S);
-    memcpy(dst + NLF_EX_OFF_UP_L, u->lut, NLF_EX_LUT);
-    memcpy(dst + NLF_EX_OFF_DN_V, d->data, NLF_EX_DN_V);
-    memcpy(dst + NLF_EX_OFF_DN_S, d->blocks, NLF_EX_DN_S);
-    memcpy(dst + NLF_EX_OFF_DN_L, d->lut, NLF_EX_LUT);
+    nl_pack_expert_to(nl->promo_stage.map, nl, moe_idx, ex_id);
 }
 
 int gpu_nl_full_step(Gpu *g, const float *embed_row, int pos, int want_logits, float *logits,

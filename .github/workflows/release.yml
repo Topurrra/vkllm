@@ -65,9 +65,9 @@ jobs:
         include:
           - arch: x64
             runner: windows-latest
-            msystem: UCRT64
-            compiler: gcc
-            package: mingw-w64-ucrt-x86_64-gcc
+            msystem: CLANG64
+            compiler: clang
+            package: mingw-w64-clang-x86_64-toolchain
             target: x86_64
           - arch: arm64
             runner: windows-11-arm

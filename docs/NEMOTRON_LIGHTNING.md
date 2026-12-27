@@ -15,20 +15,20 @@ vkllm -m lightning.vklm --serve
 
 Serving supports both API dialects and alternating text-only turns. `-f FILE` supplies prompt text from a file and `--raw` bypasses chat formatting. Existing `.vktxt` packages remain available through the legacy `--text-cpu` path. Runtime validation is pending.
 
-## Full 52-layer Vulkan acceleration (M3.1, owner-verified on RTX 4060)
+## Full 52-layer Vulkan acceleration (M3.1–M5.1 + C23 Clang ThinLTO, owner-verified on RTX 4060)
 
-By default (or with `--gpu 99`), Lightning offloads all 52 layers onto Vulkan (`nl_gemv.comp` and `nl_ops.comp`) while decoding the single BF16 input embedding row on CPU (saving 672 MiB VRAM):
+By default (or with `--gpu -1` / `--gpu 99`), Lightning offloads all 52 layers onto Vulkan (`nl_gemv32.comp` / `nl_ops32.comp` 32-lane warp subgroup shaders with portable `nl_gemv` / `nl_ops` fallback) while decoding the single BF16 input embedding row on CPU (saving 672 MiB VRAM):
 
 - **Resident GPU backbone (~1.64 GiB):** 23 FP8 Mamba-2 layers (852 MiB) + 6 BF16/FP8-KV GQA Attention layers (268 MiB) + 23 NVFP4 MoE routers & shared experts (277 MiB) + packed NVFP4 131K `lm_head` (189 MiB) + recurrent SSM/conv state (~48 MiB) + FP8 KV cache (~48 MiB at 16K ctx).
-- **Dynamic NVFP4 expert cache + overlapped CPU cold experts:** Remaining VRAM up to the WDDM-safe `60%` device ceiling (or `--gpu-expert-cache MiB`) holds hot NVFP4 routed experts (~5.35 MiB/slot, **565 slots** measured on an 8 GB RTX 4060). On each MoE layer, the GPU runs the shared expert and cached routed experts asynchronously while multi-threaded AVX2 CPU workers (`nl_eval_experts_cpu`) evaluate cold routed experts in parallel, followed by a 1-expert/layer Zipf promotion.
+- **Persistent warm NVFP4 expert cache + overlapped 4-row AVX2 cold experts:** Remaining VRAM up to the WDDM-safe `60%` device ceiling (or `--gpu-expert-cache MiB`) holds hot NVFP4 routed experts (~5.35 MiB/slot, **565 slots** measured on an 8 GB RTX 4060). `M5.1` persists hot expert heat tables (`ec_nl_<fp>.bin`) and bulk-restores `565/565` slots on startup (`VKLLM_GPU_ECACHE=0` to disable). On each MoE layer, the GPU runs the shared expert and cached routed experts asynchronously while 4-row register-blocked AVX2 CPU workers (`row_dot4_nvfp4`) evaluate cold routed experts in parallel, followed by a 1-expert/layer Zipf promotion. Async `PrefetchVirtualMemory` in `tp_open` cuts cold start 3× (`25.6 s → 8.4 s`, `VKLLM_TP_PREFETCH=0` to disable).
 - **Mode controls:**
-  - Default / `--gpu 99`: full 52-layer Vulkan (automatically falls back to head-only or CPU if allocation fails or no Vulkan GPU is available when unpinned).
+  - Default / `--gpu -1` / `--gpu 99`: full 52-layer Vulkan (automatically falls back to head-only or CPU if allocation fails or no Vulkan GPU is available when unpinned).
   - `--gpu 0 --gpu-head 1` or `VKLLM_NL_GPU=0`: output-head-only Vulkan offload.
   - `--gpu 0`: pure CPU execution.
-- **Owner-verified RTX 4060 8 GB + i9-14900KF (16 threads, greedy 47-token answer, exact token parity across all 3 modes):**
+- **Owner-verified RTX 4060 8 GB + i9-14900KF (16 threads, greedy 47-token answer, exact token parity across all modes):**
   - `--gpu 0` (CPU): prefill 2.6 tok/s, decode 4.7 tok/s, total 29.67 s.
   - `--gpu 0 --gpu-head 1` (head-only): prefill 8.3 tok/s, decode 10.7 tok/s, total 9.88 s.
-  - `--gpu 99` (full 52-layer Vulkan, 565 NVFP4 expert slots): prefill **12.5 tok/s (4.8×)**, cold decode **24.9 tok/s (5.3×)**, total **7.08 s (4.2×)**.
+  - `--gpu -1` (full 52-layer Vulkan + M4.3b/M5.1 warm cache + Clang 23 C23 ThinLTO): prefill **18.1–19.9 tok/s (7×)**, warm decode **27.0–28.9 tok/s (6×)**, total **6.5–6.8 s**. Next optimization: **M5.3** batched multi-token GPU prefill projections ([roadmap](INFERENCE_ROADMAP_M0_M6.md)).
 
 ## Optional Vulkan output layer
 

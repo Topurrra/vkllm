@@ -25,6 +25,11 @@ ifeq ($(origin CC),default)
   endif
 endif
 CC ?= clang
+ifneq ($(OS),Windows_NT)
+  ifeq ($(origin CSTD),undefined)
+    CSTD := $(shell printf 'int x;\n' | $(CC) -std=c23 -x c -fsyntax-only - >/dev/null 2>&1 && echo -std=c23 || echo -std=c2x)
+  endif
+endif
 CSTD ?= -std=c23
 LTO ?= 1
 GPU ?= 1
@@ -61,7 +66,7 @@ ifneq (,$(IS_CLANG))
     ifeq ($(LTO),1)
       CFLAGS += -flto=thin -fuse-ld=lld
     endif
-  else ifneq (,$(findstring mingw,$(ARCH)))
+  else ifneq (,$(or $(findstring mingw,$(ARCH)),$(findstring windows-gnu,$(ARCH))))
     LDFLAGS += -static
     ifeq ($(LTO),1)
       CFLAGS += -flto=thin -fuse-ld=lld

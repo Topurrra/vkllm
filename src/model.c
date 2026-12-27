@@ -7738,7 +7738,7 @@ static int forward_mm_body(Model *m, const int *tokens, int n, const float *embe
     if (gpu_failed(m->gpu)) return -1;
     if (n <= 0) return 0;
     if (m->spec_rows) return -3;   /* accept the outstanding verification (or abandon via reset/restore) */
-    if (m->loopres && ((flags & FWD_SPEC) || embeds || is_embed || pos3)) return -4;
+    if (m->loopres && (((flags & FWD_SPEC) && m->verify_cap <= 0) || embeds || is_embed || pos3)) return -4;
     if (m->ci_active && (embeds || is_embed || pos3)) model_copy_index_end(m);
     /* Persisted history knows token IDs, not embedding provenance. A mixed
        append inside an active scope is untrusted even at equal token IDs. */
@@ -8743,7 +8743,7 @@ unsigned model_session_caps(const Model *m) {
     if (!m) return 0;
     unsigned caps=SESSION_RESET;
     if (gpu_failed(m->gpu)) return caps;
-    if (m->loopres) return caps;
+    if (m->loopres) return m->verify_cap > 0 ? (caps | SESSION_COMMIT) : caps;
     caps|=SESSION_CONTINUE;
     if (model_spec_limit(m)>0 && !m->ink) caps|=SESSION_COMMIT;
     if (m->ink || m->qssd) return caps;
@@ -9882,6 +9882,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             affine64 |= type==WT_Q8A64;
         }
     }
+    int lr_spec = opt->loopres && env_bool_default("VKLLM_LOOPRES_SPEC", 0);
     if (dense_pilot || opt->loopres || affine64) {
         const char *err=NULL;
         if (memcmp(hdr->magic,VKLLM_MAGIC,8)) err="legacy magic is not legal for native v3";
@@ -9897,7 +9898,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
                  (opt->solospec && opt->solospec[0])) err="input skipping and external draft/adapter paths are not supported";
         else if (opt->ctx_len<1 || opt->ctx_len>262144 || opt->batch>1024) err="pilot needs context 1..262144 and batch <=1024";
         else if (opt->loopres && (opt->ctx_len>8192 || opt->batch<1 || opt->batch>128 ||
-                 opt->repack || opt->mtp || opt->copy_ahead || opt->fast_scores || opt->kv_type ||
+                 opt->repack || opt->mtp || (!lr_spec && opt->copy_ahead) || opt->fast_scores || opt->kv_type ||
                  opt->kv_sparse_pages || (opt->kv_ssd && *opt->kv_ssd) ||
                  (opt->control_vector && *opt->control_vector)))
             err="LR01 requires raw CPU text, full scores, f16 KV, context <=8192, batch 1..128, no extras";
@@ -10387,7 +10388,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     if (opt->control_vector && opt->control_vector[0]) cvec_load(m, opt);
     for (int l = 0; l < NL; l++) {
         m->layers[l].rp = m->rp;
-        if (!m->ink) alloc_layer_state(m, &m->layers[l], P->on || m->df.on);
+        if (!m->ink) alloc_layer_state(m, &m->layers[l], P->on || m->df.on || lr_spec);
         if (m->df_replay && !m->layers[l].gpu && !m->layers[l].full && !m->layers[l].short_conv && !m->layers[l].S_snap) {
             fputs("error: could not allocate DFlash replay storage\n", stderr);
             model_free(m);
@@ -10476,7 +10477,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     }
     m->draft_v = opt->draft_words > 0 && opt->draft_words < m->c[C_VOCAB] ? opt->draft_words : m->c[C_VOCAB];
     m->d_strict = opt->draft_strict;
-    m->copy_on = opt->copy_ahead;
+    m->copy_on = opt->copy_ahead || (lr_spec && env_bool_default("VKLLM_AUTO_COPY", 1));
     m->syntax_spec = env_bool_default("VKLLM_SYNTAX_SPEC", 1);
     m->ex_prefetch = env_bool_default("VKLLM_CPU_EX_PREFETCH", 1);
     if (opt->fast_scores) build_head2(m, opt->fast_scores == 2);
@@ -10611,7 +10612,8 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
        setup. A direct FWD_SPEC caller must not access absent CPU or GPU snapshots.
        Plain attention undoes by position alone. GPU recurrent state_bytes() reserves
        SPEC_MAX copies only when MTP or DFlash tensors were present at upload. */
-    m->verify_cap = (m->ink || m->loopres) ? -1 : (m->mtp.on || m->df.on || m->ss ? m->spec_cap : SPEC_MAX);
+    m->verify_cap = (m->ink || (m->loopres && !lr_spec)) ? -1
+                  : (m->mtp.on || m->df.on || m->ss || lr_spec ? m->spec_cap : SPEC_MAX);
     for (int l = 0; l < NL; ++l) if (!m->layers[l].full) {
         const Layer *L = &m->layers[l];
         int cap = L->gpu ? (m->mtp.present || m->df.present ? SPEC_MAX : 0) : (L->S_snap ? m->spec_cap : 0);

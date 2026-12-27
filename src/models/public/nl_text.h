@@ -14,6 +14,10 @@ uint64_t nl_memory(const NLModel *model);
 uint64_t nl_memory_for_context(int context);
 int nl_step(NLModel *model, int id, float *logits);
 int nl_prefill(NLModel *model, const int *ids, int count, float *logits);
+int nl_verify_limit(const NLModel *model);
+int nl_verify(NLModel *model, const int *ids, int count, float *logits);
+int nl_verify_commit(NLModel *model, int accepted);
+void nl_verify_abort(NLModel *model);
 
 /* Read-only weight access and CPU row projection for an external head backend.
    Rows are contiguous FP32 values. The callback follows the GPU head fill
@@ -93,7 +97,13 @@ typedef int (*NLStepBackendFn)(void *ctx, int id, int pos, float *logits,
                                char *err, size_t cap);
 typedef int (*NLPrefillBackendFn)(void *ctx, const int *ids, int pos0, int count,
                                   float *logits, char *err, size_t cap);
+typedef int (*NLSpecCapBackendFn)(void *ctx);
+typedef int (*NLVerifyBackendFn)(void *ctx, const int *ids, int pos0, int count,
+                                 float *logits, char *err, size_t cap);
+typedef int (*NLCommitBackendFn)(void *ctx, int accepted, char *err, size_t cap);
 typedef void (*NLResetBackendFn)(void *ctx);
 int nl_step_bind_backend(NLModel *model, void *ctx, NLStepBackendFn step_fn,
                          NLResetBackendFn reset_fn, NLHeadDestroyFn destroy_fn);
 int nl_prefill_bind_backend(NLModel *model, NLPrefillBackendFn prefill_fn);
+int nl_verify_bind_backend(NLModel *model, NLSpecCapBackendFn cap_fn,
+                           NLVerifyBackendFn verify_fn, NLCommitBackendFn commit_fn);

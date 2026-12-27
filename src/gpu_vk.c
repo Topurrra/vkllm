@@ -7113,7 +7113,7 @@ enum {
     NLF_PROJECTED = 10304, NLF_INNER = 4096, NLF_CHANNELS = 6144,
     NLF_HISTORY = 18432, NLF_SSM = 524288, NLF_EXPAND = 1856, NLF_SHARED = 3712,
     NLF_QWIDTH = 4096, NLF_KVWIDTH = 256, NLF_KV_TOK_BYTES = 512,
-    NLF_MAX_BATCH = 64, NLF_PROMO_CAP = 4,
+    NLF_MAX_BATCH = 64, NLF_PROMO_CAP = 4, NLF_SPEC_MAX = 3, NLF_VERIFY_MAX = 4,
     NLF_OP_RMSNORM = 0, NLF_OP_FAKE_FP8 = 1, NLF_OP_QUANT_KV = 2,
     NLF_OP_MAMBA_CONV = 3, NLF_OP_MAMBA_SSM = 4, NLF_OP_GROUP_NORM = 5,
     NLF_OP_ATTN = 6, NLF_OP_MOE_SELECT = 7, NLF_OP_ADD_INPLACE = 8
@@ -7135,7 +7135,9 @@ enum {
 typedef struct GpuNLFull {
     char schedule[NLF_LAYERS + 1];
     int context, need_reset;
-    Buf wbuf, head_buf, state_buf, kv_buf, ws_buf, io_buf, ec_buf, promo_stage;
+    Buf wbuf, head_buf, state_buf, snap_buf, kv_buf, ws_buf, io_buf, ec_buf, promo_stage;
+    VkDeviceSize st_layer_sz, state_bytes;
+    int spec_cap, verify_T;
     Addr e4, gamma[NLF_LAYERS], final_gamma;
     struct {
         Addr in_w, in_lut, out_w, out_lut, taps, bias, params, gamma;
@@ -7182,6 +7184,7 @@ static void nl_full_free(Gpu *g) {
     buf_free(g, &nl->io_buf);
     buf_free(g, &nl->ws_buf);
     buf_free(g, &nl->kv_buf);
+    buf_free(g, &nl->snap_buf);
     buf_free(g, &nl->state_buf);
     buf_free(g, &nl->head_buf);
     buf_free(g, &nl->wbuf);
@@ -7521,7 +7524,7 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     nl->off_ids    = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_TOPK * 4);
     nl->off_w      = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_TOPK * 4);
     nl->off_meta   = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_TOPK * 8);
-    nl->off_logits = wso; wso += NL_ALIGN(NLF_VOCAB * 4);
+    nl->off_logits = wso; wso += NL_ALIGN((VkDeviceSize)NLF_VERIFY_MAX * NLF_VOCAB * 4);
     const VkDeviceSize ws_bytes = wso;
 
     VkDeviceSize ioo = 0;
@@ -7531,8 +7534,10 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     nl->io_off_w      = ioo; ioo += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_TOPK * 4);
     nl->io_off_meta   = ioo; ioo += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_TOPK * 8);
     nl->io_off_cold   = ioo; ioo += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_HIDDEN * 4);
-    nl->io_off_logits = ioo; ioo += NL_ALIGN(NLF_VOCAB * 4);
+    nl->io_off_logits = ioo; ioo += NL_ALIGN((VkDeviceSize)NLF_VERIFY_MAX * NLF_VOCAB * 4);
     const VkDeviceSize io_bytes = ioo;
+    nl->st_layer_sz = st_layer_sz;
+    nl->state_bytes = state_bytes;
 
     /* 2. Check VRAM limits & size WDDM-safe hot-expert NVFP4 cache */
     const VkDeviceSize base_bytes = woff + head_bytes + state_bytes + kv_bytes + ws_bytes + io_bytes;
@@ -7605,6 +7610,28 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
         }
     }
     nl->n_slots = slots;
+
+    /* Optional device-local Mamba state checkpoints for zero-replay speculative verify (M6.3).
+       Allocated after the WDDM-capped hot-expert cache so it costs 0 expert slots. */
+    {
+        const char *sp_env = env_get("VKLLM_NL_SPEC");
+        int want_spec = (!sp_env || strcmp(sp_env, "0") != 0);
+        uint64_t used_so_far = (uint64_t)base_bytes +
+                               (uint64_t)slots * (uint64_t)NLF_EX_SLOT_BYTES +
+                               (uint64_t)nl->promo_stage.size;
+        if (want_spec) {
+            for (int k = NLF_SPEC_MAX; k >= 1; --k) {
+                VkDeviceSize need = (VkDeviceSize)k * state_bytes;
+                if (need > m3.maxMemoryAllocationSize) continue;
+                if (used_so_far + (uint64_t)need + (64ull << 20) > usable) continue;
+                if (buf_create(g, GPU_MEM_STATE, &nl->snap_buf, need, 0) == 0) {
+                    nl->spec_cap = k;
+                    break;
+                }
+                buf_free(g, &nl->snap_buf);
+            }
+        }
+    }
 
     /* 4. Bind device addresses & upload static resident weights */
     Addr wb = nl->wbuf.addr;
@@ -7731,7 +7758,14 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
 }
 
 void gpu_nl_full_reset(Gpu *g) {
-    if (g && g->nl) g->nl->need_reset = 1;
+    if (g && g->nl) {
+        g->nl->need_reset = 1;
+        g->nl->verify_T = 0;
+    }
+}
+
+int gpu_nl_full_spec_cap(const Gpu *g) {
+    return (g && g->nl && !g->op_failed) ? g->nl->spec_cap : 0;
 }
 
 static void nl_stage_expert(const GpuNLFull *nl, int moe_idx, int ex_id) {
@@ -7741,7 +7775,7 @@ static void nl_stage_expert(const GpuNLFull *nl, int moe_idx, int ex_id) {
 int gpu_nl_full_step(Gpu *g, const float *embed_row, int pos, int want_logits, float *logits,
                      gpu_nl_cold_experts_fn eval_cold, void *cold_ud, char *err, int errn) {
     if (err && errn > 0) err[0] = 0;
-    if (!g || !g->nl || g->op_failed || !embed_row || pos < 0 || pos >= g->nl->context ||
+    if (!g || !g->nl || g->op_failed || g->nl->verify_T || !embed_row || pos < 0 || pos >= g->nl->context ||
         (want_logits && !logits))
         return op_error(err, errn, GPU_PROBE_ARGUMENT, "invalid Lightning Vulkan step arguments");
 
@@ -7989,14 +8023,17 @@ int gpu_nl_full_step(Gpu *g, const float *embed_row, int pos, int want_logits, f
     return GPU_PROBE_OK;
 }
 
-int gpu_nl_full_prefill(Gpu *g, const float *embed_rows, int pos0, int T,
-                        int want_logits, float *logits,
-                        gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
-                        char *err, int errn) {
+static int nl_full_batch_run(Gpu *g, const float *embed_rows, int pos0, int T,
+                             int want_logits, int verify_mode, float *logits,
+                             gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
+                             char *err, int errn) {
     if (err && errn > 0) err[0] = 0;
-    if (!g || !g->nl || g->op_failed || !embed_rows || T < 1 || T > NLF_MAX_BATCH ||
-        pos0 < 0 || pos0 + T > g->nl->context || (want_logits && !logits))
-        return op_error(err, errn, GPU_PROBE_ARGUMENT, "invalid Lightning Vulkan prefill arguments");
+    if (!g || !g->nl || g->op_failed || g->nl->verify_T || !embed_rows ||
+        T < 1 || T > NLF_MAX_BATCH || pos0 < 0 || pos0 + T > g->nl->context ||
+        (want_logits && !logits))
+        return op_error(err, errn, GPU_PROBE_ARGUMENT, "invalid Lightning Vulkan batch arguments");
+    if (verify_mode && (T < 2 || T > 1 + g->nl->spec_cap || !want_logits || !g->nl->snap_buf.buf))
+        return op_error(err, errn, GPU_PROBE_ARGUMENT, "invalid Lightning Vulkan speculative verify arguments");
 
     GpuNLFull *nl = g->nl;
     VkDeviceSize row_bytes = (VkDeviceSize)NLF_HIDDEN * 4;
@@ -8033,14 +8070,40 @@ int gpu_nl_full_prefill(Gpu *g, const float *embed_rows, int pos0, int T,
             nl_dispatch_gemm(g, nl->mamba[m].in_w, 0, nl->mamba[m].in_lut,
                              nl->ws_x, nl->ws_proj, 0, NLF_PROJECTED, NLF_HIDDEN, 1u, 0u, 1.0f, 0.0f, uT);
             barrier(g);
-            nl_dispatch_op(g, nl->ws_proj, nl->mamba[m].hist, nl->mamba[m].taps,
-                           nl->mamba[m].bias, nl->ws_conv, NLF_CHANNELS, uT, 0,
-                           NLF_OP_MAMBA_CONV, (NLF_CHANNELS + 127u) / 128u);
-            barrier(g);
-            nl_dispatch_op(g, nl->ws_proj, nl->ws_conv, nl->mamba[m].ssm,
-                           nl->mamba[m].params, nl->ws_inner, NLF_INNER, uT, 0,
-                           NLF_OP_MAMBA_SSM, 1024u);
-            barrier(g);
+            if (verify_mode) {
+                for (int t = 0; t < T; ++t) {
+                    Addr proj_t = nl->ws_proj + (VkDeviceSize)t * NLF_PROJECTED * 4;
+                    Addr conv_t = nl->ws_conv + (VkDeviceSize)t * NLF_CHANNELS * 4;
+                    Addr inn_t  = nl->ws_inner + (VkDeviceSize)t * NLF_INNER * 4;
+                    nl_dispatch_op(g, proj_t, nl->mamba[m].hist, nl->mamba[m].taps,
+                                   nl->mamba[m].bias, conv_t, NLF_CHANNELS, 1u, 0,
+                                   NLF_OP_MAMBA_CONV, (NLF_CHANNELS + 127u) / 128u);
+                    barrier(g);
+                    nl_dispatch_op(g, proj_t, conv_t, nl->mamba[m].ssm,
+                                   nl->mamba[m].params, inn_t, NLF_INNER, 1u, 0,
+                                   NLF_OP_MAMBA_SSM, 1024u);
+                    barrier(g);
+                    if (t < T - 1) {
+                        VkBufferCopy scp = {
+                            (VkDeviceSize)m * nl->st_layer_sz,
+                            (VkDeviceSize)t * nl->state_bytes + (VkDeviceSize)m * nl->st_layer_sz,
+                            nl->st_layer_sz
+                        };
+                        record_buffer_copy(g, &g->evidence.local_recorded,
+                                           nl->state_buf.buf, nl->snap_buf.buf, 1, &scp);
+                        barrier(g);
+                    }
+                }
+            } else {
+                nl_dispatch_op(g, nl->ws_proj, nl->mamba[m].hist, nl->mamba[m].taps,
+                               nl->mamba[m].bias, nl->ws_conv, NLF_CHANNELS, uT, 0,
+                               NLF_OP_MAMBA_CONV, (NLF_CHANNELS + 127u) / 128u);
+                barrier(g);
+                nl_dispatch_op(g, nl->ws_proj, nl->ws_conv, nl->mamba[m].ssm,
+                               nl->mamba[m].params, nl->ws_inner, NLF_INNER, uT, 0,
+                               NLF_OP_MAMBA_SSM, 1024u);
+                barrier(g);
+            }
             nl_dispatch_op(g, nl->ws_inner, nl->mamba[m].gamma, 0, 0, 0,
                            NLF_INNER, 0, 0, NLF_OP_GROUP_NORM, 8u * uT);
             barrier(g);
@@ -8113,12 +8176,12 @@ int gpu_nl_full_prefill(Gpu *g, const float *embed_rows, int pos0, int T,
             }
             uint64_t end_clk = nl->step_clock + (uint64_t)T;
 
-            /* Promote up to nl->promo_cap hottest missing experts in this chunk into ec_buf */
             int promo_l[NLF_PROMO_CAP], promo_e[NLF_PROMO_CAP], promo_sl[NLF_PROMO_CAP];
             int n_promo = 0;
             if (nl->n_slots > 0 && nl->promo_cap > 0) {
                 uint8_t picked[NLF_EXPERTS] = {0};
-                for (int p = 0; p < nl->promo_cap; ++p) {
+                int promo_lim = verify_mode ? 1 : nl->promo_cap;
+                for (int p = 0; p < promo_lim; ++p) {
                     int best_id = -1, best_c = 0;
                     uint32_t best_f = 0;
                     for (int id = 0; id < NLF_EXPERTS; ++id) {
@@ -8139,7 +8202,7 @@ int gpu_nl_full_prefill(Gpu *g, const float *embed_rows, int pos0, int T,
                         uint64_t min_t = UINT64_MAX;
                         for (int s = 0; s < nl->n_slots; ++s) {
                             int ol = nl->owner_l[s], oe = nl->owner_e[s];
-                            if (ol == e && ex_cnt[oe] > 0) continue; /* never evict an expert needed in this chunk */
+                            if (ol == e && ex_cnt[oe] > 0) continue;
                             uint32_t sf = nl->freq[ol][oe];
                             if (sf < min_f || (sf == min_f && nl->last_use[s] < min_t)) {
                                 min_f = sf; min_t = nl->last_use[s]; victim = s;
@@ -8170,7 +8233,6 @@ int gpu_nl_full_prefill(Gpu *g, const float *embed_rows, int pos0, int T,
                 }
             }
 
-            /* Partition T * NLF_TOPK expert selections into grouped GPU hits and CPU cold misses */
             int hit_start[NLF_EXPERTS], hit_fill[NLF_EXPERTS], hit_cnt[NLF_EXPERTS] = {0};
             int active_ex[NLF_EXPERTS], active_sl[NLF_EXPERTS], n_active = 0;
             int n_hit_uses = 0;
@@ -8211,7 +8273,6 @@ int gpu_nl_full_prefill(Gpu *g, const float *embed_rows, int pos0, int T,
                 }
             }
 
-            /* Record GPU promotion uploads + grouped meta upload + shared expert + cached routed experts */
             if (nl_begin_cmd(g, err, errn) != GPU_PROBE_OK) return GPU_PROBE_SUBMISSION;
             int need_bar = 0;
             if (n_promo > 0) {
@@ -8233,7 +8294,6 @@ int gpu_nl_full_prefill(Gpu *g, const float *embed_rows, int pos0, int T,
             }
             if (need_bar) barrier(g);
 
-            /* Batched shared expert -> ws_y[0..T-1] */
             nl_dispatch_gemm(g, nl->moe[e].sh_up_v, nl->moe[e].sh_up_s, nl->moe[e].sh_up_l,
                              nl->ws_x, nl->ws_up, 0, NLF_SHARED, NLF_HIDDEN, 0u, 1u, 1.0f, 0.0f, uT);
             barrier(g);
@@ -8241,7 +8301,6 @@ int gpu_nl_full_prefill(Gpu *g, const float *embed_rows, int pos0, int T,
                              nl->ws_up, nl->ws_y, 0, NLF_HIDDEN, NLF_SHARED, 0u, 0u, 1.0f, 0.0f, uT);
             barrier(g);
 
-            /* Grouped cached routed experts -> indirect gather up_proj + weighted scatter-accumulate down_proj */
             for (int a = 0; a < n_active; ++a) {
                 int id = active_ex[a];
                 int sl = active_sl[a];
@@ -8281,7 +8340,26 @@ int gpu_nl_full_prefill(Gpu *g, const float *embed_rows, int pos0, int T,
     }
 
     nl->step_clock += (uint64_t)T;
-    if (want_logits) {
+    if (verify_mode) {
+        VkDeviceSize out_bytes = (VkDeviceSize)T * NLF_VOCAB * 4;
+        nl_dispatch_op(g, nl->ws_res, has_y ? nl->ws_y : 0,
+                       nl->final_gamma, nl->ws_x, 0, NLF_HIDDEN, 0, 0, NLF_OP_RMSNORM, uT);
+        barrier(g);
+        nl_dispatch_gemm(g, nl->head_v, nl->head_s, nl->head_l,
+                         nl->ws_x, nl->ws_logits, 0, NLF_VOCAB, NLF_HIDDEN, 0u, 0u, 1.0f, 0.0f, uT);
+        barrier(g);
+        VkBufferCopy lcp = { nl->off_logits, nl->io_off_logits, out_bytes };
+        record_io_copy(g, 0, nl->ws_buf.buf, nl->io_buf.buf, 1, &lcp);
+        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &mb, 0, NULL, 0, NULL);
+        if (nl_finish_cmd(g, err, errn) != GPU_PROBE_OK) return GPU_PROBE_SUBMISSION;
+        memcpy(logits, nl->io_buf.map + nl->io_off_logits, (size_t)out_bytes);
+        g->evidence.head_served += (uint64_t)T;
+        nl->verify_T = T;
+    } else if (want_logits) {
         VkDeviceSize last_off = (VkDeviceSize)(T - 1) * row_bytes;
         nl_dispatch_op(g, nl->ws_res + last_off, has_y ? (nl->ws_y + last_off) : 0,
                        nl->final_gamma, nl->ws_x, 0, NLF_HIDDEN, 0, 0, NLF_OP_RMSNORM, 1u);
@@ -8307,6 +8385,39 @@ int gpu_nl_full_prefill(Gpu *g, const float *embed_rows, int pos0, int T,
         if (nl_finish_cmd(g, err, errn) != GPU_PROBE_OK) return GPU_PROBE_SUBMISSION;
     }
     g->evidence.layer_calls += (uint64_t)NLF_LAYERS * (uint64_t)T;
+    return GPU_PROBE_OK;
+}
+
+int gpu_nl_full_prefill(Gpu *g, const float *embed_rows, int pos0, int T,
+                        int want_logits, float *logits,
+                        gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
+                        char *err, int errn) {
+    return nl_full_batch_run(g, embed_rows, pos0, T, want_logits, 0, logits,
+                             eval_cold_batch, cold_ud, err, errn);
+}
+
+int gpu_nl_full_verify(Gpu *g, const float *embed_rows, int pos0, int T,
+                       float *logits, gpu_nl_cold_experts_batch_fn eval_cold_batch,
+                       void *cold_ud, char *err, int errn) {
+    return nl_full_batch_run(g, embed_rows, pos0, T, 1, 1, logits,
+                             eval_cold_batch, cold_ud, err, errn);
+}
+
+int gpu_nl_full_commit(Gpu *g, int accepted, char *err, int errn) {
+    if (err && errn > 0) err[0] = 0;
+    if (!g || !g->nl || g->op_failed || g->nl->verify_T < 2 ||
+        accepted < 0 || accepted >= g->nl->verify_T)
+        return op_error(err, errn, GPU_PROBE_ARGUMENT, "invalid Lightning Vulkan speculative commit arguments");
+    GpuNLFull *nl = g->nl;
+    int keep = accepted + 1;
+    if (keep < nl->verify_T) {
+        if (nl_begin_cmd(g, err, errn) != GPU_PROBE_OK) return GPU_PROBE_SUBMISSION;
+        VkBufferCopy rcp = { (VkDeviceSize)accepted * nl->state_bytes, 0, nl->state_bytes };
+        record_buffer_copy(g, &g->evidence.local_recorded, nl->snap_buf.buf, nl->state_buf.buf, 1, &rcp);
+        barrier(g);
+        if (nl_finish_cmd(g, err, errn) != GPU_PROBE_OK) return GPU_PROBE_SUBMISSION;
+    }
+    nl->verify_T = 0;
     return GPU_PROBE_OK;
 }
 

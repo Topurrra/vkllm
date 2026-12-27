@@ -72,17 +72,28 @@ void main() {
                 vec4 w2 = decode_nvfp4(hi) * scale;
                 vec4 w3 = decode_nvfp4(hi >> 16) * scale;
                 uint off = b * 4u;
-                sum0 += dot(w0, V4(p.x).v[xo0 + off]) + dot(w1, V4(p.x).v[xo0 + off + 1u]) +
-                        dot(w2, V4(p.x).v[xo0 + off + 2u]) + dot(w3, V4(p.x).v[xo0 + off + 3u]);
-                if (nb > 1u)
-                    sum1 += dot(w0, V4(p.x).v[xo1 + off]) + dot(w1, V4(p.x).v[xo1 + off + 1u]) +
-                            dot(w2, V4(p.x).v[xo1 + off + 2u]) + dot(w3, V4(p.x).v[xo1 + off + 3u]);
-                if (nb > 2u)
-                    sum2 += dot(w0, V4(p.x).v[xo2 + off]) + dot(w1, V4(p.x).v[xo2 + off + 1u]) +
-                            dot(w2, V4(p.x).v[xo2 + off + 2u]) + dot(w3, V4(p.x).v[xo2 + off + 3u]);
-                if (nb > 3u)
-                    sum3 += dot(w0, V4(p.x).v[xo3 + off]) + dot(w1, V4(p.x).v[xo3 + off + 1u]) +
-                            dot(w2, V4(p.x).v[xo3 + off + 2u]) + dot(w3, V4(p.x).v[xo3 + off + 3u]);
+                sum0 += dot(w0, V4(p.x).v[xo0 + off]);
+                sum0 += dot(w1, V4(p.x).v[xo0 + off + 1u]);
+                sum0 += dot(w2, V4(p.x).v[xo0 + off + 2u]);
+                sum0 += dot(w3, V4(p.x).v[xo0 + off + 3u]);
+                if (nb > 1u) {
+                    sum1 += dot(w0, V4(p.x).v[xo1 + off]);
+                    sum1 += dot(w1, V4(p.x).v[xo1 + off + 1u]);
+                    sum1 += dot(w2, V4(p.x).v[xo1 + off + 2u]);
+                    sum1 += dot(w3, V4(p.x).v[xo1 + off + 3u]);
+                }
+                if (nb > 2u) {
+                    sum2 += dot(w0, V4(p.x).v[xo2 + off]);
+                    sum2 += dot(w1, V4(p.x).v[xo2 + off + 1u]);
+                    sum2 += dot(w2, V4(p.x).v[xo2 + off + 2u]);
+                    sum2 += dot(w3, V4(p.x).v[xo2 + off + 3u]);
+                }
+                if (nb > 3u) {
+                    sum3 += dot(w0, V4(p.x).v[xo3 + off]);
+                    sum3 += dot(w1, V4(p.x).v[xo3 + off + 1u]);
+                    sum3 += dot(w2, V4(p.x).v[xo3 + off + 2u]);
+                    sum3 += dot(w3, V4(p.x).v[xo3 + off + 3u]);
+                }
             }
         } else if (p.mode == 1u) {
             uint base = row * segs;

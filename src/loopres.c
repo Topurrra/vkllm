@@ -91,7 +91,8 @@ LoopRes *loopres_open(const VkllmHeader *h,const MappedFile *f,int rows) {
     if (rows<1 || rows>128) return NULL;
     LoopRes *g=calloc(1,sizeof *g);
     if (!g) return NULL;
-    if (schedule(g,h->cfg[C_LAYERS],16,48,2,4)) goto fail;
+    if (schedule(g,h->cfg[C_LAYERS],16,48,2,4) ||
+        loopres_validate(g,h->cfg[C_LAYERS])) goto fail;
     g->kn=router_weight(f,h,"loopres.norm_key.weight",WIDTH,0,0);
     g->qn=router_weight(f,h,"loopres.norm_query.weight",WIDTH,0,0);
     g->loop=router_weight(f,h,"loopres.k_loop",IDS,WIDTH,0);
@@ -118,6 +119,35 @@ LoopRes *loopres_open(const VkllmHeader *h,const MappedFile *f,int rows) {
 fail:
     loopres_close(g);
     return NULL;
+}
+
+int loopres_validate(const LoopRes *g, int stored_layers) {
+    if (!g || stored_layers!=64 || g->visits!=96) return -1;
+    int seen[64]={0};
+    int next_cap=0, next_mix=0;
+    for (int v=0;v<g->visits;v++) {
+        const Visit *p=g->plan+v;
+        if (p->layer<0 || p->layer>=stored_layers) return -1;
+        seen[p->layer]++;
+        if (p->capture>=0) {
+            if (p->capture!=next_cap || v<16 || v>80 || (v-16)%4!=0) return -1;
+            next_cap++;
+        } else if (v>=16 && v<=80 && (v-16)%4==0) {
+            return -1;
+        }
+        if (p->mix>=0) {
+            if (p->mix!=next_mix || p->capture<GROUPS || v<48 || v>80 || (v-48)%4!=0) return -1;
+            next_mix++;
+        } else if (v>=48 && v<=80 && (v-48)%4==0) {
+            return -1;
+        }
+    }
+    if (next_cap!=BANK || next_mix!=SITES) return -1;
+    for (int l=0;l<stored_layers;l++) {
+        int want=(l>=16 && l<48) ? 2 : 1;
+        if (seen[l]!=want) return -1;
+    }
+    return 0;
 }
 
 int loopres_visits(const LoopRes *g) { return g->visits; }

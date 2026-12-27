@@ -26,6 +26,7 @@ typedef struct {
 
 typedef struct {
     int prompt_tokens, output_tokens, stop_token, passes;
+    int spec_drafted, spec_accepted;
     double prefill_s, first_token_s, generation_s;
 } TextResult;
 

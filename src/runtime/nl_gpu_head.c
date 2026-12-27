@@ -99,6 +99,28 @@ static int nl_full_prefill_bridge(void *ud, const int *ids, int pos0, int count,
     return 0;
 }
 
+static int nl_full_spec_cap_bridge(void *ud) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    return (ctx && ctx->gpu) ? gpu_nl_full_spec_cap(ctx->gpu) : 0;
+}
+
+static int nl_full_verify_bridge(void *ud, const int *ids, int pos0, int count,
+                                 float *logits, char *err, size_t cap) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    if (!ctx || !ctx->gpu || !ctx->model || !ctx->embed_batch || !ids || !logits ||
+        count < 2 || count > 64)
+        return -1;
+    nl_embed_tokens(ctx->model, ids, count, ctx->embed_batch);
+    return gpu_nl_full_verify(ctx->gpu, ctx->embed_batch, pos0, count, logits,
+                              nl_cold_batch_bridge, ctx, err, (int)cap);
+}
+
+static int nl_full_commit_bridge(void *ud, int accepted, char *err, size_t cap) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    if (!ctx || !ctx->gpu) return -1;
+    return gpu_nl_full_commit(ctx->gpu, accepted, err, (int)cap);
+}
+
 static void nl_full_reset_bridge(void *ud) {
     NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
     if (ctx && ctx->gpu) gpu_nl_full_reset(ctx->gpu);
@@ -189,11 +211,13 @@ int runtime_nl_gpu_full_enable(NLModel *model, const GpuCatalogDevice *device,
         return -1;
     }
     if (nl_step_bind_backend(model, ctx, nl_full_step_bridge, nl_full_reset_bridge, nl_full_destroy_bridge) ||
-        nl_prefill_bind_backend(model, nl_full_prefill_bridge)) {
+        nl_prefill_bind_backend(model, nl_full_prefill_bridge) ||
+        nl_verify_bind_backend(model, nl_full_spec_cap_bridge, nl_full_verify_bridge, nl_full_commit_bridge)) {
         nl_full_destroy_bridge(ctx);
         return -1;
     }
-    fprintf(stderr, "Lightning: full 52-layer Vulkan active on %s (context %d, %d hot NVFP4 expert slots)\n",
-            gpu_name(ctx->gpu), context, cache_slots);
+    int scap = gpu_nl_full_spec_cap(ctx->gpu);
+    fprintf(stderr, "Lightning: full 52-layer Vulkan active on %s (context %d, %d hot NVFP4 expert slots%s)\n",
+            gpu_name(ctx->gpu), context, cache_slots, scap > 0 ? ", spec verify T<=4" : "");
     return 0;
 }

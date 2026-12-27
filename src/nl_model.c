@@ -62,8 +62,14 @@ typedef struct { float history[NL_HISTORY], ssm[NL_STATE]; } Recurrence;
 enum { SS_RANK = 512 };
 typedef struct { const float *a, *b; int cols, rows; } NLLora;
 typedef struct {
-    MappedFile map;
+    const float *M, *T, *Wh, *Wm, *Wu, *Wv;
+    const float *alpha, *bn, *eq, *g, *gh, *log_a;
+    const float *mk_in, *mlp0_b, *mlp0_w, *mlp2_b, *mlp2_w, *q, *w;
+} NLScorer;
+typedef struct {
+    MappedFile map, scorer_map;
     NLLora mamba[MAMBAS][2], attention[ATTNS][4];
+    NLScorer scorer;
 } NLAdapter;
 typedef struct NLSoloSpec {
     NLAdapter adapter;
@@ -83,8 +89,12 @@ struct NLModel {
     void *step_ctx;
     NLStepBackendFn step_backend;
     NLPrefillBackendFn prefill_backend;
+    NLSpecCapBackendFn spec_cap_backend;
+    NLVerifyBackendFn verify_backend;
+    NLCommitBackendFn commit_backend;
     NLResetBackendFn step_reset;
     NLHeadDestroyFn step_destroy;
+    int verify_active, verify_start, verify_count;
     float *batch_up, *batch_down;
     int batch_cap;
     const TextPack *pack;
@@ -384,6 +394,7 @@ void nl_close(NLModel *m)
     if (m) {
         if (m->ss) {
             unmap_file(&m->ss->adapter.map);
+            unmap_file(&m->ss->adapter.scorer_map);
             free(m->ss);
         }
         free(m->kv);
@@ -435,6 +446,9 @@ void nl_reset(NLModel *m)
     for (int i = 0; i < ATTNS; ++i)
         memset(m->kv + (size_t)i * (size_t)m->context * 2 * KV_WIDTH, 0, used * 2 * KV_WIDTH);
     m->pos = 0;
+    m->verify_active = 0;
+    m->verify_start = 0;
+    m->verify_count = 0;
     if (m->step_reset) m->step_reset(m->step_ctx);
     if (m->ss) {
         m->ss->verify_count = 0;
@@ -444,6 +458,7 @@ void nl_reset(NLModel *m)
 
 int nl_position(const NLModel *m)
 {
+    if (m->verify_active) return m->verify_start;
     return m->ss && m->ss->verify_count ? m->ss->verify_start : m->pos;
 }
 
@@ -957,6 +972,15 @@ int nl_prefill_bind_backend(NLModel *m, NLPrefillBackendFn prefill_fn) {
     m->prefill_backend = prefill_fn;
     return 0;
 }
+
+int nl_verify_bind_backend(NLModel *m, NLSpecCapBackendFn cap_fn,
+                           NLVerifyBackendFn verify_fn, NLCommitBackendFn commit_fn) {
+    if (!m || !m->step_backend || !cap_fn || !verify_fn || !commit_fn || m->pos || m->ss) return -1;
+    m->spec_cap_backend = cap_fn;
+    m->verify_backend = verify_fn;
+    m->commit_backend = commit_fn;
+    return 0;
+}
 static int output_head(NLModel *m)
 {
     if (!m->head_project) return project(&m->head, m->x, m->logits);
@@ -1187,7 +1211,7 @@ static int step(NLModel *m, int id, float *logits)
 
 int nl_step(NLModel *m, int id, float *logits)
 {
-    if (m && m->ss && (m->ss->verify_count || m->ss->failed)) return -1;
+    if (m && (m->verify_active || (m->ss && (m->ss->verify_count || m->ss->failed)))) return -1;
     if (m && m->step_backend && !m->ss) {
         if (id < 0 || id >= VOCAB || m->pos >= m->context || ctrlc_pressed()) return -1;
         char err[192] = "";
@@ -1214,9 +1238,18 @@ static int nl_prefill_enabled(void) {
     return v;
 }
 
+static int nl_spec_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("VKLLM_NL_SPEC");
+        v = (!e || strcmp(e, "0") != 0);
+    }
+    return v;
+}
+
 int nl_prefill(NLModel *m, const int *ids, int count, float *logits) {
     if (!m || !ids || count < 1 || m->pos + count > m->context || ctrlc_pressed()) return -1;
-    if (m->ss && (m->ss->verify_count || m->ss->failed)) return -1;
+    if (m->verify_active || (m->ss && (m->ss->verify_count || m->ss->failed))) return -1;
     for (int i = 0; i < count; ++i)
         if (ids[i] < 0 || ids[i] >= VOCAB) return -1;
     if (count > 1 && m->prefill_backend && !m->ss && nl_prefill_enabled()) {
@@ -1236,6 +1269,59 @@ int nl_prefill(NLModel *m, const int *ids, int count, float *logits) {
         if (nl_step(m, ids[i], i + 1 == count ? logits : NULL) != 0) return -1;
     }
     return 0;
+}
+
+int nl_verify_limit(const NLModel *m) {
+    if (!m || m->ss || m->verify_active || !m->verify_backend || !m->spec_cap_backend ||
+        !nl_spec_enabled())
+        return 0;
+    int cap = m->spec_cap_backend(m->step_ctx);
+    return cap > 0 ? cap : 0;
+}
+
+int nl_verify(NLModel *m, const int *ids, int count, float *logits) {
+    int cap = nl_verify_limit(m);
+    if (!m || !ids || !logits || cap < 1 || count < 2 || count > cap + 1 ||
+        m->pos + count > m->context || ctrlc_pressed())
+        return -1;
+    for (int i = 0; i < count; ++i)
+        if (ids[i] < 0 || ids[i] >= VOCAB) return -1;
+    char err[192] = "";
+    if (m->verify_backend(m->step_ctx, ids, m->pos, count, logits, err, sizeof err) != 0) {
+        fprintf(stderr, "Lightning Vulkan verify failed: %s\n", *err ? err : "runtime error");
+        nl_reset(m);
+        return -1;
+    }
+    if (projection_f32_result(logits, (size_t)count, VOCAB, NULL) != PROJECTION_OK) {
+        fprintf(stderr, "Lightning Vulkan verify returned nonfinite logits\n");
+        nl_reset(m);
+        return -1;
+    }
+    m->verify_active = 1;
+    m->verify_start = m->pos;
+    m->verify_count = count;
+    return 0;
+}
+
+int nl_verify_commit(NLModel *m, int accepted) {
+    if (!m || !m->verify_active || !m->commit_backend ||
+        accepted < 0 || accepted >= m->verify_count)
+        return -1;
+    char err[192] = "";
+    if (m->commit_backend(m->step_ctx, accepted, err, sizeof err) != 0) {
+        fprintf(stderr, "Lightning Vulkan verify commit failed: %s\n", *err ? err : "runtime error");
+        nl_reset(m);
+        return -1;
+    }
+    m->pos = m->verify_start + accepted + 1;
+    m->verify_active = 0;
+    m->verify_start = 0;
+    m->verify_count = 0;
+    return 0;
+}
+
+void nl_verify_abort(NLModel *m) {
+    if (m && m->verify_active) nl_reset(m);
 }
 
 #include "nl_solospec.inc"

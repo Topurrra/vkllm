@@ -40,4 +40,7 @@ int nl_encode_turn_system(NLToken *tok, const char *system, const char *prompt,
  * The caller handles stop IDs and safe rendering. NULL on invalid id. */
 const uint8_t *nl_piece(const NLToken *tok, int id, int *len);
 
+/* Look up an exact raw-byte piece ID in O(log V), or -1 if absent. */
+int nl_piece_id(const NLToken *tok, const uint8_t *bytes, int len);
+
 #endif

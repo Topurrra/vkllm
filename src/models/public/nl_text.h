@@ -13,6 +13,7 @@ int nl_position(const NLModel *model);
 uint64_t nl_memory(const NLModel *model);
 uint64_t nl_memory_for_context(int context);
 int nl_step(NLModel *model, int id, float *logits);
+int nl_prefill(NLModel *model, const int *ids, int count, float *logits);
 
 /* Read-only weight access and CPU row projection for an external head backend.
    Rows are contiguous FP32 values. The callback follows the GPU head fill
@@ -80,12 +81,19 @@ typedef struct {
 
 int nl_model_view(const NLModel *model, NLModelView *out);
 void nl_embed_token(const NLModel *model, int id, float *out_hidden);
+void nl_embed_tokens(const NLModel *model, const int *ids, int count, float *out_hidden);
 int nl_eval_experts_cpu(NLModel *model, int moe_idx, const float *x,
                         const int *ids, const float *weights, int count,
                         float *accum_out);
+int nl_eval_experts_cpu_batch(NLModel *model, int moe_idx, const float *x,
+                              int n_tokens, const int *tok_ids, const int *ex_ids,
+                              const float *weights, int count, float *accum_out);
 
 typedef int (*NLStepBackendFn)(void *ctx, int id, int pos, float *logits,
                                char *err, size_t cap);
+typedef int (*NLPrefillBackendFn)(void *ctx, const int *ids, int pos0, int count,
+                                  float *logits, char *err, size_t cap);
 typedef void (*NLResetBackendFn)(void *ctx);
 int nl_step_bind_backend(NLModel *model, void *ctx, NLStepBackendFn step_fn,
                          NLResetBackendFn reset_fn, NLHeadDestroyFn destroy_fn);
+int nl_prefill_bind_backend(NLModel *model, NLPrefillBackendFn prefill_fn);

@@ -405,14 +405,17 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
     TextRuntime *rt=r->rt;
     const TextRequest *q=r->request;
     double begin=now_sec();
-    for (int i=0;i<n;i++) {
+    for (int i=0;i<n;) {
         if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
-        float *scores=i+1==n?rt->logits:NULL;
-        if (nl_step(rt->nl,rt->ids[i],scores)) {
+        int chunk=n-i;
+        if (chunk>64) chunk=64;
+        float *scores=i+chunk==n?rt->logits:NULL;
+        if (nl_prefill(rt->nl,rt->ids+i,chunk,scores)) {
             if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
             snprintf(r->err,r->cap,"prefill failed at token %d",i);
             return TEXT_RUN_ERROR;
         }
+        i+=chunk;
     }
     double ready=now_sec();
     r->result.prefill_s=ready-begin;
@@ -450,9 +453,8 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
     }
     if (close_ids) {
         /* EOS and a budget stop both close the same assistant template. */
-        for (int i=0;i<LIGHTNING_CLOSE_TOKENS;i++)
-            if (nl_step(rt->nl,close_ids[i],NULL))
-                return run_error(r,"could not close the assistant turn");
+        if (nl_prefill(rt->nl,close_ids,LIGHTNING_CLOSE_TOKENS,NULL))
+            return run_error(r,"could not close the assistant turn");
     }
     r->result.generation_s=now_sec()-ready;
     return run_cancelled(r)?TEXT_RUN_CANCELLED:TEXT_RUN_OK;

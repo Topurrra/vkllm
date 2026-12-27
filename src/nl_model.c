@@ -82,8 +82,11 @@ struct NLModel {
     NLHeadDestroyFn head_destroy;
     void *step_ctx;
     NLStepBackendFn step_backend;
+    NLPrefillBackendFn prefill_backend;
     NLResetBackendFn step_reset;
     NLHeadDestroyFn step_destroy;
+    float *batch_up, *batch_down;
+    int batch_cap;
     const TextPack *pack;
     NLSoloSpec *ss;
     int head_checked, head_failed;
@@ -386,6 +389,8 @@ void nl_close(NLModel *m)
         free(m->kv);
         if (m->step_destroy) m->step_destroy(m->step_ctx);
         if (m->head_destroy) m->head_destroy(m->head_ctx);
+        free(m->batch_up);
+        free(m->batch_down);
         free(m->scores);
         free(m);
     }
@@ -725,6 +730,12 @@ void nl_embed_token(const NLModel *m, int id, float *out_hidden) {
     for (int i = 0; i < NL_HIDDEN; ++i) out_hidden[i] = bf16(row + 2 * i);
 }
 
+void nl_embed_tokens(const NLModel *m, const int *ids, int count, float *out_hidden) {
+    if (!m || !ids || !out_hidden || count <= 0) return;
+    for (int t = 0; t < count; ++t)
+        nl_embed_token(m, ids[t], out_hidden + (size_t)t * NL_HIDDEN);
+}
+
 typedef struct {
     const Moe *w;
     const float *x;
@@ -803,6 +814,134 @@ int nl_eval_experts_cpu(NLModel *m, int moe_idx, const float *x,
     return finite_vector(accum_out, NL_HIDDEN) ? 0 : -1;
 }
 
+typedef struct {
+    const Moe *w;
+    const float *x;
+    const int *tok_ids;
+    const int *u_ex;
+    const int *u_start;
+    const int *u_cnt;
+    const int *perm;
+    float *up_buf;
+    float *down_buf;
+    int chunks;
+    int stage;
+} NLColdBatchJob;
+
+static void cold_expert_batch_worker(void *ctx, int task, int thread) {
+    const NLColdBatchJob *j = (const NLColdBatchJob *)ctx;
+    (void)thread;
+    if (ctrlc_pressed()) return;
+    int g = task / j->chunks;
+    int c = task % j->chunks;
+    int first = c * 32;
+    const Expert *ex = &j->w->expert[j->u_ex[g]];
+    int s0 = j->u_start[g], s1 = s0 + j->u_cnt[g];
+    if (j->stage == 0) {
+        int end = first + 32;
+        if (end > EXPAND) end = EXPAND;
+        int r = first;
+        if (ex->up.type == TP_U8) {
+            for (; r + 4 <= end; r += 4) {
+                for (int s = s0; s < s1; ++s) {
+                    const float *xt = j->x + (size_t)j->tok_ids[j->perm[s]] * NL_HIDDEN;
+                    float *dst = j->up_buf + (size_t)s * EXPAND + r;
+                    float tmp4[4];
+                    row_dot4_nvfp4(&ex->up, r, xt, tmp4);
+                    for (int q = 0; q < 4; ++q) {
+                        float v = tmp4[q] < 0.0f ? 0.0f : tmp4[q];
+                        dst[q] = v * v;
+                    }
+                }
+            }
+        }
+        for (; r < end; ++r) {
+            for (int s = s0; s < s1; ++s) {
+                const float *xt = j->x + (size_t)j->tok_ids[j->perm[s]] * NL_HIDDEN;
+                float v = row_dot(&ex->up, r, xt);
+                if (v < 0.0f) v = 0.0f;
+                j->up_buf[(size_t)s * EXPAND + r] = v * v;
+            }
+        }
+    } else {
+        int end = first + 32;
+        if (end > NL_HIDDEN) end = NL_HIDDEN;
+        int r = first;
+        if (ex->down.type == TP_U8) {
+            for (; r + 4 <= end; r += 4) {
+                for (int s = s0; s < s1; ++s) {
+                    const float *src = j->up_buf + (size_t)s * EXPAND;
+                    float *dst = j->down_buf + (size_t)s * NL_HIDDEN + r;
+                    row_dot4_nvfp4(&ex->down, r, src, dst);
+                }
+            }
+        }
+        for (; r < end; ++r) {
+            for (int s = s0; s < s1; ++s) {
+                const float *src = j->up_buf + (size_t)s * EXPAND;
+                j->down_buf[(size_t)s * NL_HIDDEN + r] = row_dot(&ex->down, r, src);
+            }
+        }
+    }
+}
+
+int nl_eval_experts_cpu_batch(NLModel *m, int moe_idx, const float *x,
+                              int n_tokens, const int *tok_ids, const int *ex_ids,
+                              const float *weights, int count, float *accum_out) {
+    if (!m || moe_idx < 0 || moe_idx >= MOES || !x || !tok_ids || !ex_ids || !weights || !accum_out ||
+        n_tokens < 1 || n_tokens > 64 || count < 1 || count > n_tokens * NL_TOP_K) return -1;
+    const Moe *w = &m->moe[moe_idx];
+    int cnt[NL_EXPERTS] = {0};
+    for (int u = 0; u < count; ++u) {
+        if (tok_ids[u] < 0 || tok_ids[u] >= n_tokens ||
+            ex_ids[u] < 0 || ex_ids[u] >= NL_EXPERTS || !isfinite(weights[u])) return -1;
+        cnt[ex_ids[u]]++;
+    }
+    if (count > m->batch_cap) {
+        int new_cap = count < 64 * NL_TOP_K ? 64 * NL_TOP_K : count;
+        float *nu = (float *)malloc((size_t)new_cap * EXPAND * sizeof(float));
+        float *nd = (float *)malloc((size_t)new_cap * NL_HIDDEN * sizeof(float));
+        if (!nu || !nd) {
+            free(nu); free(nd);
+            return -1;
+        }
+        free(m->batch_up); free(m->batch_down);
+        m->batch_up = nu; m->batch_down = nd; m->batch_cap = new_cap;
+    }
+    int u_ex[NL_EXPERTS], u_start[NL_EXPERTS], u_cnt[NL_EXPERTS], off[NL_EXPERTS];
+    int n_uniq = 0, cur = 0;
+    for (int e = 0; e < NL_EXPERTS; ++e) {
+        if (cnt[e] > 0) {
+            u_ex[n_uniq] = e;
+            u_start[n_uniq] = cur;
+            u_cnt[n_uniq] = cnt[e];
+            off[e] = cur;
+            cur += cnt[e];
+            n_uniq++;
+        }
+    }
+    int perm[64 * NL_TOP_K], inv_perm[64 * NL_TOP_K];
+    for (int u = 0; u < count; ++u) {
+        int s = off[ex_ids[u]]++;
+        perm[s] = u;
+        inv_perm[u] = s;
+    }
+    int up_chunks = (EXPAND + 31) / 32;
+    NLColdBatchJob j0 = {w, x, tok_ids, u_ex, u_start, u_cnt, perm, m->batch_up, m->batch_down, up_chunks, 0};
+    pool_run(cold_expert_batch_worker, &j0, n_uniq * up_chunks);
+    if (ctrlc_pressed()) return -1;
+    int dn_chunks = (NL_HIDDEN + 31) / 32;
+    NLColdBatchJob j1 = {w, x, tok_ids, u_ex, u_start, u_cnt, perm, m->batch_up, m->batch_down, dn_chunks, 1};
+    pool_run(cold_expert_batch_worker, &j1, n_uniq * dn_chunks);
+    if (ctrlc_pressed()) return -1;
+    memset(accum_out, 0, sizeof(float) * (size_t)n_tokens * NL_HIDDEN);
+    for (int u = 0; u < count; ++u) {
+        axpy_f32(accum_out + (size_t)tok_ids[u] * NL_HIDDEN, weights[u],
+                 m->batch_down + (size_t)inv_perm[u] * NL_HIDDEN, NL_HIDDEN);
+    }
+    return finite_vector(accum_out, n_tokens * NL_HIDDEN) ? 0 : -1;
+}
+
 int nl_step_bind_backend(NLModel *m, void *ctx, NLStepBackendFn step_fn,
                          NLResetBackendFn reset_fn, NLHeadDestroyFn destroy_fn) {
     if (!m || !ctx || !step_fn || m->step_backend || m->head_project || m->pos || m->ss) return -1;
@@ -810,6 +949,12 @@ int nl_step_bind_backend(NLModel *m, void *ctx, NLStepBackendFn step_fn,
     m->step_backend = step_fn;
     m->step_reset = reset_fn;
     m->step_destroy = destroy_fn;
+    return 0;
+}
+
+int nl_prefill_bind_backend(NLModel *m, NLPrefillBackendFn prefill_fn) {
+    if (!m || !m->step_backend || !prefill_fn || m->pos || m->ss) return -1;
+    m->prefill_backend = prefill_fn;
     return 0;
 }
 static int output_head(NLModel *m)
@@ -1058,6 +1203,39 @@ int nl_step(NLModel *m, int id, float *logits)
         return 0;
     }
     return step(m, id, logits);
+}
+
+static int nl_prefill_enabled(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("VKLLM_NL_PREFILL");
+        v = (!e || strcmp(e, "0") != 0);
+    }
+    return v;
+}
+
+int nl_prefill(NLModel *m, const int *ids, int count, float *logits) {
+    if (!m || !ids || count < 1 || m->pos + count > m->context || ctrlc_pressed()) return -1;
+    if (m->ss && (m->ss->verify_count || m->ss->failed)) return -1;
+    for (int i = 0; i < count; ++i)
+        if (ids[i] < 0 || ids[i] >= VOCAB) return -1;
+    if (count > 1 && m->prefill_backend && !m->ss && nl_prefill_enabled()) {
+        char err[192] = "";
+        if (m->prefill_backend(m->step_ctx, ids, m->pos, count, logits, err, sizeof err) != 0) {
+            fprintf(stderr, "Lightning Vulkan prefill failed: %s\n", *err ? err : "runtime error");
+            return -1;
+        }
+        if (logits && projection_f32_result(logits, 1, VOCAB, NULL) != PROJECTION_OK) {
+            fprintf(stderr, "Lightning Vulkan prefill returned nonfinite logits\n");
+            return -1;
+        }
+        m->pos += count;
+        return 0;
+    }
+    for (int i = 0; i < count; ++i) {
+        if (nl_step(m, ids[i], i + 1 == count ? logits : NULL) != 0) return -1;
+    }
+    return 0;
 }
 
 #include "nl_solospec.inc"

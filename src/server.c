@@ -80,19 +80,32 @@ static int g_queue_limit;  /* set once before publishing any connection thread *
 #define FIFO_WAIT_S 120.0
 #if defined(_WIN32)
 static CRITICAL_SECTION g_eng;
+static CONDITION_VARIABLE g_eng_cv = CONDITION_VARIABLE_INIT;
 static SRWLOCK g_json=SRWLOCK_INIT;
 static void eng_lock_init(void) {
     InitializeCriticalSection(&g_eng);
 }
 static void eng_lock(void) { EnterCriticalSection(&g_eng); }
 static void eng_unlock(void) { LeaveCriticalSection(&g_eng); }
+static void eng_cv_wait(unsigned ms) { SleepConditionVariableCS(&g_eng_cv, &g_eng, ms); }
+static void eng_cv_wake(void) { WakeAllConditionVariable(&g_eng_cv); }
 void server_json_enter(void) { AcquireSRWLockExclusive(&g_json); }
 void server_json_leave(void) { ReleaseSRWLockExclusive(&g_json); }
 #else
 static pthread_mutex_t g_eng = PTHREAD_MUTEX_INITIALIZER, g_json = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_eng_cv = PTHREAD_COND_INITIALIZER;
 static void eng_lock_init(void) {}
 static void eng_lock(void) { pthread_mutex_lock(&g_eng); }
 static void eng_unlock(void) { pthread_mutex_unlock(&g_eng); }
+static void eng_cv_wait(unsigned ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(ms / 1000u);
+    ts.tv_nsec += (long)(ms % 1000u) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_cond_timedwait(&g_eng_cv, &g_eng, &ts);
+}
+static void eng_cv_wake(void) { pthread_cond_broadcast(&g_eng_cv); }
 void server_json_enter(void) { pthread_mutex_lock(&g_json); }
 void server_json_leave(void) { pthread_mutex_unlock(&g_json); }
 #endif
@@ -2024,12 +2037,75 @@ static void an_begin(Out *o) {
     sse(o, "message_start", j);
 }
 
+/* M6.2: zero-malloc JSON string escaper + fast stack SSE delta emitters for high-tok/s streaming. */
+static size_t json_escape_buf(char *dst, size_t cap, const char *src, size_t n) {
+    static const char HEX[17] = "0123456789abcdef";
+    size_t w = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') {
+            if (w + 2 > cap) return (size_t)-1;
+            dst[w++] = '\\'; dst[w++] = (char)c;
+        } else if (c == '\n') {
+            if (w + 2 > cap) return (size_t)-1;
+            dst[w++] = '\\'; dst[w++] = 'n';
+        } else if (c == '\r') {
+            if (w + 2 > cap) return (size_t)-1;
+            dst[w++] = '\\'; dst[w++] = 'r';
+        } else if (c == '\t') {
+            if (w + 2 > cap) return (size_t)-1;
+            dst[w++] = '\\'; dst[w++] = 't';
+        } else if (c < 0x20u) {
+            if (w + 6 > cap) return (size_t)-1;
+            dst[w++] = '\\'; dst[w++] = 'u'; dst[w++] = '0'; dst[w++] = '0';
+            dst[w++] = HEX[c >> 4]; dst[w++] = HEX[c & 15u];
+        } else {
+            if (w + 1 > cap) return (size_t)-1;
+            dst[w++] = (char)c;
+        }
+    }
+    return w;
+}
+static int oa_delta_fast(Out *o, const char *field, const char *s, size_t n) {
+    char esc_val[2048], esc_mod[512], pkt[4096];
+    size_t ev = json_escape_buf(esc_val, sizeof esc_val, s, n);
+    if (ev == (size_t)-1) return 0;
+    size_t em = json_escape_buf(esc_mod, sizeof esc_mod, o->model ? o->model : "", strlen(o->model ? o->model : ""));
+    if (em == (size_t)-1) return 0;
+    int w = snprintf(pkt, sizeof pkt,
+                     "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,"
+                     "\"model\":\"%.*s\",\"choices\":[{\"index\":0,\"delta\":{\"%s\":\"%.*s\"},\"finish_reason\":null}]}\n\n",
+                     o->id, o->created, (int)em, esc_mod, field, (int)ev, esc_val);
+    if (w <= 0 || (size_t)w >= sizeof pkt) return 0;
+    stream_headers(o);
+    write_raw(o, pkt, (size_t)w);
+    return 1;
+}
+static int an_delta_fast(Out *o, const char *type, const char *key, const char *s, size_t n) {
+    char esc_val[2048], pkt[3072];
+    size_t ev = json_escape_buf(esc_val, sizeof esc_val, s, n);
+    if (ev == (size_t)-1) return 0;
+    int w = snprintf(pkt, sizeof pkt,
+                     "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":%d,"
+                     "\"delta\":{\"type\":\"%s\",\"%s\":\"%.*s\"}}\n\n",
+                     o->blocks - 1, type, key, (int)ev, esc_val);
+    if (w <= 0 || (size_t)w >= sizeof pkt) return 0;
+    stream_headers(o);
+    write_raw(o, pkt, (size_t)w);
+    return 1;
+}
+
 static void cb_text(void *u, const char *s, size_t n) {
     Out *o = (Out *)u;
     if (n && o->first_answer_s < 0) o->first_answer_s = now_sec() - o->request_start;
     if (!o->stream) { buf_add(&o->text, s, n); if (o->text.failed) o->dead=1; return; }
-    if (o->anthropic) { an_begin(o); an_start(o, 2, NULL, NULL); an_delta(o, "text_delta", "text", s, n); return; }
+    if (o->anthropic) {
+        an_begin(o); an_start(o, 2, NULL, NULL);
+        if (!an_delta_fast(o, "text_delta", "text", s, n)) an_delta(o, "text_delta", "text", s, n);
+        return;
+    }
     oa_role(o);
+    if (oa_delta_fast(o, "content", s, n)) return;
     cJSON *d = cJSON_CreateObject(); char *v = dup_n(s, n);
     if (!v) { o->dead=1; cJSON_Delete(d); return; }
     cJSON_AddStringToObject(d, "content", v); free(v);
@@ -2039,8 +2115,13 @@ static void cb_reasoning(void *u, const char *s, size_t n) {
     Out *o = (Out *)u;
     if (!o->want_reasoning) return;
     if (!o->stream) { buf_add(&o->reasoning, s, n); if (o->reasoning.failed) o->dead=1; return; }
-    if (o->anthropic) { an_begin(o); an_start(o, 1, NULL, NULL); an_delta(o, "thinking_delta", "thinking", s, n); return; }
+    if (o->anthropic) {
+        an_begin(o); an_start(o, 1, NULL, NULL);
+        if (!an_delta_fast(o, "thinking_delta", "thinking", s, n)) an_delta(o, "thinking_delta", "thinking", s, n);
+        return;
+    }
     oa_role(o);
+    if (oa_delta_fast(o, "reasoning_content", s, n)) return;
     cJSON *d = cJSON_CreateObject(); char *v = dup_n(s, n);
     if (!v) { o->dead=1; cJSON_Delete(d); return; }
     cJSON_AddStringToObject(d, "reasoning_content", v); free(v);
@@ -2085,13 +2166,52 @@ static int peer_failed(sock_t s) {
 #endif
 }
 
-/* This is admission, not an engine scheduler: the model retains a
-   continuous lease through cleanup. Enqueue order is validated admission
-   order, not TCP arrival; count and decide do not bypass older requests. */
+/* M6.2: Instant condition-variable wakeup + starvation-free SGLang-style cache-aware LPM admission.
+   Non-chat requests pass depth=0; chat threads pre-hash up to LPM_DEPTH cumulative message turns
+   before waiting, completely overlapped with ongoing GPU execution. */
+#define LPM_DEPTH 8
+#define LPM_MAX_BYPASS 3
 typedef enum { ADMIT_OK, ADMIT_GONE, ADMIT_FULL, ADMIT_EXPIRED } Admission;
-typedef struct Waiter { struct Waiter *next; } Waiter;
-static Waiter *g_head, *g_tail;
+typedef struct Waiter {
+    struct Waiter *next;
+    uint64_t chain[LPM_DEPTH];
+    int depth;
+    int bypassed;
+} Waiter;
+static Waiter *g_head, *g_tail, *g_designated;
 static int g_waiting, g_busy, g_handlers;
+static uint64_t g_live_chain[LPM_DEPTH];
+static int g_live_depth;
+
+static int lpm_sched_enabled(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("VKLLM_SRV_LPM"); on = !(e && !strcmp(e, "0")); }
+    return on;
+}
+static uint64_t lpm_fnv_str(uint64_t h, const char *s) {
+    if (!s) return h;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+        h = (h ^ (uint64_t)*p) * UINT64_C(1099511628211);
+    return (h ^ 0xFFu) * UINT64_C(1099511628211);
+}
+static int chat_req_prefix_chain(const ChatRequest *rq, uint64_t out[LPM_DEPTH]) {
+    if (!rq || !cJSON_IsArray(rq->messages)) return 0;
+    uint64_t h = UINT64_C(1469598103934665603);
+    int d = 0;
+    for (const cJSON *m = rq->messages->child; m && d < LPM_DEPTH; m = m->next) {
+        const char *role = jstr(m, "role");
+        const char *content = jstr(m, "content");
+        h = lpm_fnv_str(h, role ? role : "");
+        h = lpm_fnv_str(h, content ? content : "");
+        out[d++] = h ? h : 1;
+    }
+    return d;
+}
+static int lpm_match_score(const uint64_t *a, int na, const uint64_t *b, int nb) {
+    int n = na < nb ? na : nb, k = 0;
+    while (k < n && a[k] == b[k]) k++;
+    return k;
+}
 
 static void unlink_waiter(Waiter *w) {  /* admission lock held; w is linked */
     Waiter *p = NULL, *q = g_head;
@@ -2099,58 +2219,95 @@ static void unlink_waiter(Waiter *w) {  /* admission lock held; w is linked */
     if (p) p->next = w->next;
     else g_head = w->next;
     if (g_tail == w) g_tail = p;
+    if (g_designated == w) { g_designated = NULL; eng_cv_wake(); }
     --g_waiting;
 }
-static void engine_leave(void) {
-    eng_lock(); g_busy = 0;
+static void engine_leave_chat(const uint64_t *chain, int depth) {
+    eng_lock();
+    if (chain && depth >= 0) {
+        if (depth > LPM_DEPTH) depth = LPM_DEPTH;
+        if (depth > 0) memcpy(g_live_chain, chain, (size_t)depth * sizeof(uint64_t));
+        g_live_depth = depth;
+    }
+    Waiter *chosen = g_head;
+    if (chosen && chosen->next && g_live_depth > 0 && chosen->bypassed < LPM_MAX_BYPASS && lpm_sched_enabled()) {
+        int head_score = lpm_match_score(chosen->chain, chosen->depth, g_live_chain, g_live_depth);
+        int best_score = head_score;
+        Waiter *best_w = chosen;
+        for (Waiter *w = chosen->next; w; w = w->next) {
+            int sc = lpm_match_score(w->chain, w->depth, g_live_chain, g_live_depth);
+            if (sc > best_score) { best_score = sc; best_w = w; }
+        }
+        if (best_w != chosen) {
+            for (Waiter *w = chosen; w && w != best_w; w = w->next) w->bypassed++;
+            chosen = best_w;
+        }
+    }
+    g_designated = chosen;
+    g_busy = 0;
+    eng_cv_wake();
     eng_unlock();
+}
+static void engine_leave(void) {
+    engine_leave_chat(NULL, -1);
 }
 static int engine_try_enter(void) {
     eng_lock();
-    if (!g_busy && !g_head) { g_busy = 1; eng_unlock(); return 1; }
+    if (!g_busy && !g_head) { g_busy = 1; g_designated = NULL; eng_unlock(); return 1; }
     eng_unlock();
     return 0;
 }
 static int peer_alive_cb(void *u) {
     return !peer_failed(*(const sock_t *)u);
 }
-static Admission engine_enter(sock_t s, double *seconds) {
+static Admission engine_enter_chat(sock_t s, double *seconds, const uint64_t *chain, int depth) {
     double start = now_sec();
     if (peer_failed(s)) return ADMIT_GONE;
-    Waiter w = {NULL};
+    Waiter w;
+    memset(&w, 0, sizeof w);
+    if (chain && depth > 0) {
+        w.depth = depth > LPM_DEPTH ? LPM_DEPTH : depth;
+        memcpy(w.chain, chain, (size_t)w.depth * sizeof(uint64_t));
+    }
     eng_lock();
-    if (!g_busy && !g_head) g_busy = 1;
+    if (!g_busy && !g_head) { g_busy = 1; g_designated = NULL; }
     else {
         if (g_queue_limit && g_waiting >= g_queue_limit) { eng_unlock(); return ADMIT_FULL; }
         if (g_tail) g_tail->next = &w;
         else g_head = &w;
         g_tail = &w;
         ++g_waiting;
-        eng_unlock();
         for (;;) {
-            int dead = peer_failed(s);
-            eng_lock();
-            /* Default mode bounds live handlers but permits long local jobs. */
-            int expired = g_queue_limit && now_sec() - start >= FIFO_WAIT_S;
-            if (dead || expired) {
-                unlink_waiter(&w);
-                eng_unlock();
-                return dead ? ADMIT_GONE : ADMIT_EXPIRED;
-            }
-            if (!g_busy && g_head == &w) {
+            if (!g_busy && (g_designated ? g_designated == &w : g_head == &w)) {
                 unlink_waiter(&w);
                 g_busy = 1;
+                g_designated = NULL;
                 break;
             }
-            /* No model lock or borrowed request is kept during this poll. */
+            eng_cv_wait(g_queue_limit ? 200u : 100u);
+            int expired = g_queue_limit && now_sec() - start >= FIFO_WAIT_S;
+            if (expired) {
+                unlink_waiter(&w);
+                eng_unlock();
+                return ADMIT_EXPIRED;
+            }
             eng_unlock();
-            sleep_ms(g_queue_limit ? 50 : 10);
+            int dead = peer_failed(s);
+            eng_lock();
+            if (dead) {
+                unlink_waiter(&w);
+                eng_unlock();
+                return ADMIT_GONE;
+            }
         }
     }
     eng_unlock();
     if (seconds) *seconds = now_sec() - start;
     if (peer_failed(s)) { engine_leave(); return ADMIT_GONE; }
     return ADMIT_OK;
+}
+static Admission engine_enter(sock_t s, double *seconds) {
+    return engine_enter_chat(s, seconds, NULL, 0);
 }
 static int admission_error(sock_t s, Admission a, int anthropic) {
     if (a == ADMIT_GONE) return 499;  /* no write to a known dead connection */
@@ -2353,8 +2510,11 @@ static void do_chat(sock_t s, const ServerEngine *eng, Req *rq, int anthropic, i
     ChatResult res; memset(&res, 0, sizeof res);
     const char *stage = "before engine wait";
     if (dead || peer_failed(s)) goto abandoned;
+    /* Overlapped CPU/GPU intake: hash cumulative message turns before waiting on the engine lock. */
+    uint64_t pfx_chain[LPM_DEPTH];
+    int pfx_depth = chat_req_prefix_chain(&req, pfx_chain);
     double queue_s = 0;
-    Admission a = engine_enter(s, &queue_s);
+    Admission a = engine_enter_chat(s, &queue_s, pfx_chain, pfx_depth);
     if (a == ADMIT_GONE) { stage = "during or after engine wait"; goto abandoned; }
     if (a != ADMIT_OK) {
         int status = admission_error(s, a, anthropic);
@@ -2375,7 +2535,8 @@ static void do_chat(sock_t s, const ServerEngine *eng, Req *rq, int anthropic, i
     double model_answer = res.first_model_answer_s;
     if (res.first_internal_s >= 0) res.first_internal_s += engine_start - t0;
     if (res.first_model_answer_s >= 0) res.first_model_answer_s += engine_start - t0;
-    engine_leave();
+    if (!rc && !res.status) engine_leave_chat(pfx_chain, pfx_depth);
+    else engine_leave();
     request_history_release(book);
     book = NULL;
     res.queue_s = queue_s;   /* chat initializes res; the wait is not part of engine TTFT */

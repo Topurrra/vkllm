@@ -4488,12 +4488,20 @@ static void cli_delivery_report(const Model *m, const Settings *s, const CallSta
    reuses what the model has already read (prefix cache), generates, and splits the words into thinking, answer and tool calls. */
 #define SRV_SHARED_CAP (UINT64_C(256) * 1024 * 1024)
 #define SRV_IMG_CACHE 4
+#define SRV_RADIX_NODES 16
+#define SRV_RADIX_DEFAULT_MB 512
 typedef struct { char *key; int *tok; int n, prefix, route; size_t bytes; } Span;
 typedef struct { const unsigned char *key; int route; } SrvScope;
 typedef struct { unsigned char key[CHAT_CACHE_SCOPE_BYTES]; int route; } SrvScopeKey;
 typedef struct { uint64_t hash; int rows, cols, n; float *emb; uint64_t last; } SrvImgCache;
 typedef struct { int at; uint64_t hash; } SrvImgTag;
 typedef struct { int *tok; int n; uint64_t last; ModelSnap *snap; uint64_t pfx; int pfx_n; SrvScopeKey scope; SrvImgTag imgs[16]; int nimgs; } SrvSlot;
+typedef struct {
+    int *tok; int n; uint64_t pfx64;
+    ModelSnap *snap; uint64_t bytes, last_hit;
+    int hits, is_branch;
+    SrvImgTag imgs[16]; int nimgs;
+} SrvRadixNode;
 typedef struct {
     Model *m; TextRuntime *text_rt; Vision *vis; Settings base; int family, tools_ok, ink, decide_max_state;
     char effort_default[16];
@@ -4505,6 +4513,9 @@ typedef struct {
     int max_slots, cur_slot, prefix_cache; uint64_t srv_clock;
     SrvScopeKey ckpt_scope;
     SrvSlot *slots;
+    SrvRadixNode radix[SRV_RADIX_NODES];                 /* M6.2: SGLang-style multi-branch Radix KV prefix cache */
+    uint64_t radix_bytes;
+    long radix_hits, radix_branches;
     Span spans[SRV_SPANS]; int span_next;                /* what the model wrote for earlier answers (see srv_key) */
     long served;
     double ema_prefill_tps;
@@ -4651,6 +4662,7 @@ static int pressure_ckpt_optional(const Srv *s) {
 }
 static uint64_t srv_parked(const Srv *s) {
     uint64_t n=pressure_snapshot(s->ckpt,s->ckpt_tok,s->ckpt_n);
+    n=pressure_add(n,s->radix_bytes);
     for (int i=0;i<SRV_SPANS;i++) n=pressure_add(n,s->spans[i].bytes);
     if (s->slots) for (int k=0;k<s->max_slots;++k)
         n=pressure_add(n,pressure_snapshot(s->slots[k].snap,s->slots[k].tok,s->slots[k].n));
@@ -4686,6 +4698,40 @@ static uint64_t srv_drop_slot(SrvSlot *slot) {
     free(slot->tok); slot->tok = NULL; slot->n = 0; slot->last = 0; slot->nimgs = 0;
     srv_scope_clear(&slot->scope);
     return bytes;
+}
+static uint64_t srv_radix_cap_bytes(void) {
+    static uint64_t cap = UINT64_MAX;
+    if (cap == UINT64_MAX) {
+        const char *e = env_get("RADIX_MB");
+        long mb = e ? strtol(e, NULL, 10) : SRV_RADIX_DEFAULT_MB;
+        if (mb < 0) mb = 0;
+        if (mb > 16384) mb = 16384;
+        cap = (uint64_t)mb * 1024ULL * 1024ULL;
+    }
+    return cap;
+}
+static int srv_radix_enabled(const Srv *s) {
+    static int env_on = -1;
+    if (env_on < 0) { const char *e = env_get("RADIX_CACHE"); env_on = !(e && !strcmp(e, "0")); }
+    return env_on && s && s->prefix_cache && !s->ink && !s->base.shared_prefix_pages && srv_radix_cap_bytes() > 0;
+}
+static uint64_t srv_radix_drop_node(Srv *s, int k) {
+    if (!s || k < 0 || k >= SRV_RADIX_NODES) return 0;
+    SrvRadixNode *nd = &s->radix[k];
+    uint64_t freed = nd->bytes;
+    model_snap_free(nd->snap);
+    free(nd->tok);
+    if (s->radix_bytes >= nd->bytes) s->radix_bytes -= nd->bytes;
+    else s->radix_bytes = 0;
+    memset(nd, 0, sizeof *nd);
+    return freed;
+}
+static uint64_t srv_radix_clear(Srv *s) {
+    if (!s) return 0;
+    uint64_t freed = 0;
+    for (int k = 0; k < SRV_RADIX_NODES; k++) freed = pressure_add(freed, srv_radix_drop_node(s, k));
+    s->radix_bytes = 0;
+    return freed;
 }
 static uint64_t srv_shared_used(const Srv *s) {
     uint64_t n = pressure_add(srv_parked(s),pressure_add(model_snap_page_bytes(s->m),model_snap_pool_bytes(s->m)));
@@ -5109,13 +5155,171 @@ static uint64_t srv_shared_make_room(Srv *s) {
     }
     return freed;
 }
-static int srv_prepare(Srv *S, const Toks *P, LatencyCache *h) {
+static int srv_radix_evict_for(Srv *S, uint64_t need) {
+    uint64_t cap = srv_radix_cap_bytes();
+    if (!S || need == 0 || need > cap) return -1;
+    for (;;) {
+        int empty = -1;
+        for (int k = 0; k < SRV_RADIX_NODES; k++) if (!S->radix[k].snap) { empty = k; break; }
+        if (empty >= 0 && S->radix_bytes + need <= cap) return empty;
+        /* SGLang branch-weighted LRU: evict unshared leaf nodes first, then oldest shared interior branch. */
+        int victim = -1;
+        for (int pass = 0; pass < 2 && victim < 0; pass++) {
+            for (int k = 0; k < SRV_RADIX_NODES; k++) {
+                const SrvRadixNode *nd = &S->radix[k];
+                if (!nd->snap) continue;
+                if (pass == 0 && (nd->is_branch || nd->hits > 1)) continue;
+                if (victim < 0 || nd->last_hit < S->radix[victim].last_hit) victim = k;
+            }
+        }
+        if (victim < 0) return -1;
+        srv_radix_drop_node(S, victim);
+    }
+}
+static int srv_radix_put(Srv *S, ModelSnap *snap, const int *tok, int n,
+                         const SrvImgTag *imgs, int nimgs, int is_branch) {
+    if (!S || !snap || !tok || n <= 0) { model_snap_free(snap); return -1; }
+    uint64_t pfx64 = srv_pfx_hash(tok, n, n < 64 ? n : 64);
+    for (int k = 0; k < SRV_RADIX_NODES; k++) {
+        SrvRadixNode *nd = &S->radix[k];
+        if (nd->snap && nd->n == n && nd->pfx64 == pfx64 && !memcmp(nd->tok, tok, (size_t)n * sizeof(int))) {
+            nd->last_hit = ++S->srv_clock;
+            nd->hits++;
+            nd->is_branch |= is_branch;
+            model_snap_free(snap);
+            return k;
+        }
+    }
+    uint64_t bytes = (uint64_t)model_snap_bytes(snap) + (uint64_t)n * sizeof(int);
+    int slot = srv_radix_evict_for(S, bytes);
+    if (slot < 0) { model_snap_free(snap); return -1; }
+    int *copy = (int *)malloc((size_t)n * sizeof(int));
+    if (!copy) { model_snap_free(snap); return -1; }
+    memcpy(copy, tok, (size_t)n * sizeof(int));
+    SrvRadixNode *nd = &S->radix[slot];
+    memset(nd, 0, sizeof *nd);
+    nd->tok = copy; nd->n = n; nd->pfx64 = pfx64;
+    nd->snap = snap; nd->bytes = bytes;
+    nd->last_hit = ++S->srv_clock; nd->hits = 1; nd->is_branch = is_branch;
+    if (imgs && nimgs > 0) {
+        int keep = 0;
+        for (int i = 0; i < nimgs && keep < 16; i++)
+            if (imgs[i].at < n) nd->imgs[keep++] = imgs[i];
+        nd->nimgs = keep;
+    }
+    S->radix_bytes += bytes;
+    pressure_parked(S);
+    return slot;
+}
+static int srv_radix_restore_node(Srv *S, int idx, int target_lcp, LatencyCache *h) {
+    SrvRadixNode *nd = &S->radix[idx];
+    double t0 = now_sec();
+    if (srv_restore_mode(S->m, nd->snap, nd->n, h, NULL)) {
+        srv_radix_drop_node(S, idx);
+        return -1;
+    }
+    double dt = (h && h->restore_s > 0.0) ? h->restore_s : (now_sec() - t0);
+    if (dt > 1e-4) {
+        double fixed_mib = srv_fixed_state_mib(S->m);
+        if (fixed_mib > 0.0) {
+            double mbps = fixed_mib / dt;
+            if (mbps > 10.0 && mbps < 50000.0)
+                S->ema_restore_mbps = S->ema_restore_mbps > 0.0 ?
+                    (0.75 * S->ema_restore_mbps + 0.25 * mbps) : mbps;
+        }
+    }
+    if (target_lcp < nd->n) {
+        if (!model_truncatable(S->m) || model_truncate(S->m, target_lcp)) {
+            model_reset(S->m); S->nlive = 0; S->nlive_img = 0; S->cur_slot = -1;
+            return -1;
+        }
+        nd->is_branch = 1;
+        if (h) h->kind = LH_RESTORED_TRUNCATED;
+    }
+    if (srv_set_live(S, nd->tok, target_lcp)) return -1;
+    int keep = 0;
+    for (int i = 0; i < nd->nimgs && keep < 16; i++)
+        if (nd->imgs[i].at < target_lcp) S->live_img[keep++] = nd->imgs[i];
+    S->nlive_img = keep;
+    nd->last_hit = ++S->srv_clock;
+    nd->hits++;
+    S->radix_hits++;
+    S->cur_slot = -1;
+    return target_lcp;
+}
+static int srv_prepare_ex(Srv *S, const Toks *P, LatencyCache *h, int *out_split_pos) {
+    if (out_split_pos) *out_split_pos = 0;
     Model *m = S->m;
     if (!S->prefix_cache) {   /* prefix_cache = off: the whole prompt is prefilled every request */
-        model_reset(m); S->nlive = 0; S->cur_slot = -1;
+        model_reset(m); S->nlive = 0; S->nlive_img = 0; S->cur_slot = -1;
         return 0;
     }
     int min_toks = srv_snap_min_tokens(S);
+    if (srv_radix_enabled(S)) {
+        int trunc_ok = model_truncatable(m);
+        if (model_pos(m) != S->nlive) { model_reset(m); S->nlive = 0; S->nlive_img = 0; }
+        int best_idx = -1, best_restore = 0;
+        int best_branch_lcp = 0, best_branch_src = -1;
+        for (int k = 0; k < SRV_RADIX_NODES; k++) {
+            const SrvRadixNode *nd = &S->radix[k];
+            if (!nd->snap || nd->n <= 0) continue;
+            int L = srv_lcp(nd->tok, nd->n, P->v, P->n);
+            if (L > P->n - 1) L = P->n - 1;
+            if (L >= min_toks && L < nd->n && L > best_branch_lcp) {
+                best_branch_lcp = L; best_branch_src = k;
+            }
+            int eff = (nd->n <= L) ? nd->n : (trunc_ok && L >= min_toks ? L : 0);
+            if (eff >= min_toks && eff > best_restore) {
+                best_restore = eff; best_idx = k;
+            }
+        }
+        int ckpt_ok = S->ckpt && S->ckpt_n >= min_toks && S->ckpt_n < P->n &&
+                      srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n;
+        int ckpt_lcp = ckpt_ok ? S->ckpt_n : 0;
+        int best_snap_lcp = best_restore >= ckpt_lcp ? best_restore : ckpt_lcp;
+
+        /* 0.00 ms zero-restore fast path: reuse live GPU/CPU KV if it matches at least as deeply. */
+        int live_L = S->nlive > 0 ? srv_lcp(S->live, S->nlive, P->v, P->n) : 0;
+        if (live_L > P->n - 1) live_L = P->n - 1;
+        if (live_L >= min_toks && live_L < S->nlive && live_L > best_branch_lcp)
+            best_branch_lcp = live_L;
+        if (live_L > 0 && live_L == S->nlive && live_L >= best_snap_lcp) {
+            if (out_split_pos && best_branch_lcp >= live_L + min_toks && best_branch_lcp < P->n)
+                *out_split_pos = best_branch_lcp;
+            return live_L;
+        }
+        if (live_L > 0 && trunc_ok && live_L >= best_snap_lcp && !model_truncate(m, live_L)) {
+            if (h) h->kind = LH_TRUNCATED;
+            S->nlive = live_L;
+            int keep = 0;
+            while (keep < S->nlive_img && S->live_img[keep].at < live_L) keep++;
+            S->nlive_img = keep;
+            if (out_split_pos && best_branch_lcp >= live_L + min_toks && best_branch_lcp < P->n)
+                *out_split_pos = best_branch_lcp;
+            return live_L;
+        }
+        if (best_idx >= 0 && best_restore >= ckpt_lcp) {
+            int got = srv_radix_restore_node(S, best_idx, best_restore, h);
+            if (got >= 0) {
+                if (best_branch_src >= 0 && S->radix[best_branch_src].snap)
+                    S->radix[best_branch_src].is_branch = 1;
+                if (out_split_pos && best_branch_lcp >= got + min_toks && best_branch_lcp < P->n)
+                    *out_split_pos = best_branch_lcp;
+                return got;
+            }
+            return -1;
+        }
+        if (ckpt_ok) {
+            int got = srv_restore(S, -1, h);
+            if (got >= 0 && out_split_pos && best_branch_lcp >= got + min_toks && best_branch_lcp < P->n)
+                *out_split_pos = best_branch_lcp;
+            return got;
+        }
+        model_reset(m); S->nlive = 0; S->nlive_img = 0; S->cur_slot = -1;
+        if (out_split_pos && best_branch_lcp >= min_toks && best_branch_lcp < P->n)
+            *out_split_pos = best_branch_lcp;
+        return 0;
+    }
     if (S->max_slots > 1) {
         int best = -1, bl = -1;
         for (int i = 0; i < S->max_slots; i++)
@@ -5168,6 +5372,9 @@ static int srv_prepare(Srv *S, const Toks *P, LatencyCache *h) {
         return srv_restore(S,-1,h);
     model_reset(m); S->nlive = 0;
     return 0;
+}
+static int srv_prepare(Srv *S, const Toks *P, LatencyCache *h) {
+    return srv_prepare_ex(S, P, h, NULL);
 }
 
 /* ---- the answer on its way out: thinking / answer / tool call, UTF-8 pieces, stop sequences */
@@ -5480,9 +5687,9 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     /* what the model has read already */
     double tp0 = now_sec();
     if (pf) pf->phase = MP_CACHE;
-    int hit_slot = -1;
+    int hit_slot = -1, split_pos = 0;
     int from = scoped ? srv_prepare_scoped(S,&P,scope,&hcache,&hit_slot) :
-        srv_prepare(S,&P,hkey || ss.sustained_policy ? &hcache : NULL);
+        srv_prepare_ex(S,&P,hkey || ss.sustained_policy ? &hcache : NULL,&split_pos);
     if (from<0) {
         srv_discard_live(S);
         res->status=500;
@@ -5513,6 +5720,8 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     if (pf) pf->cached_tokens = cached;
     double fresh_prefix_s = 0;
     ModelSnap *candidate = NULL;  /* unpublished until this request succeeds */
+    ModelSnap *branch_cand = NULL;
+    int branch_pos = 0;
     if (sink_gone((void *)sk)) {
         srv_discard_live(S);
         res->status = 499; srv_img_free(&im); free(P.v); tools_free(tl); return -1;
@@ -5544,6 +5753,27 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
                 if (S->base.memory_pressure) model_runtime_set(m,MODEL_RT_CANDIDATE,model_snap_capacity(candidate));
             }
         }
+    }
+    /* M6.2: auto-materialize a shared interior Radix branch checkpoint on detected prefix fork (helps non-truncatable DeltaNet too). */
+    if (!scoped && srv_radix_enabled(S) && split_pos >= from + snap_min && split_pos < P.n &&
+        !(im.n > 0 && im.s[0].at < split_pos) &&
+        !(pressure_ckpt_optional(S) && observed_pressure.state == SYS_PRESSURE_LOW)) {
+        double pf1 = now_sec();
+        if (pf) pf->phase = MP_PROMPT;
+        int pref = model_prefill_mm(m, P.v + from, split_pos - from, NULL, NULL, NULL, NULL, sink_gone, (void *)sk);
+        fresh_prefix_s += now_sec() - pf1;
+        if (pf) pf->prompt_s = fresh_prefix_s;
+        if (pref || sink_gone((void *)sk)) {
+            model_snap_free(candidate);
+            res->status = pref == MODEL_PREFILL_CANCELLED || sink_gone((void *)sk) ? 499 : 500;
+            snprintf(res->error, sizeof res->error, "%s",
+                     pref == MODEL_KV_IO_ERROR ? kv_io_error : "prefix prefill interrupted or failed");
+            srv_discard_live(S); srv_img_free(&im); free(P.v); tools_free(tl); return -1;
+        }
+        from = split_pos;
+        if (pf) pf->phase = MP_CACHE;
+        branch_cand = model_snap_take(m);
+        if (branch_cand) { branch_pos = split_pos; S->radix_branches++; }
     }
     double pre_s = now_sec() - tp0;
 
@@ -5727,51 +5957,85 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
             end = NULL;
         }
         model_snap_free(end);
-        model_snap_free(candidate); candidate = NULL;
+        model_snap_free(branch_cand);
+    model_snap_free(candidate); candidate = NULL;
         if (end_budget)
             budget_reclaimed = srv_shared_make_room(S);
         srv_discard_live(S); /* the scoped snapshot is the only resumable state */
         if (S->base.memory_pressure) model_runtime_set(m,MODEL_RT_CANDIDATE,0);
         pressure_parked(S);
     } else if (S->prefix_cache) {
-        /* Stage both caches before publishing either. Snapshot serialization
-           can be slow enough for a client to disappear while it runs. */
-        int i=S->max_slots>1 ? (S->cur_slot>=0 ? S->cur_slot : srv_slot_lru(S)) : -1;
-        SrvSlot next={0};
-        if (i>=0 && S->nlive>0 && S->nlive<model_ctx(m) && model_pos(m)==S->nlive &&
-            (size_t)S->nlive<=SIZE_MAX/sizeof(int)) {
-            next.tok=malloc(sizeof(int)*(size_t)S->nlive);
-            if (next.tok && (next.snap=model_snap_take(m))!=NULL) {
-                next.n=S->nlive;
-                memcpy(next.tok,S->live,sizeof(int)*(size_t)next.n);
-                next.pfx_n=next.n<64?next.n:64;
-                next.pfx=srv_pfx_hash(next.tok,next.n,next.pfx_n);
-                next.nimgs=S->nlive_img;
-                if (next.nimgs>0) memcpy(next.imgs,S->live_img,sizeof(SrvImgTag)*(size_t)next.nimgs);
+        /* Stage caches before publishing. Snapshot serialization can be slow enough
+           for a client to disappear while it runs. */
+        if (srv_radix_enabled(S)) {
+            ModelSnap *leaf = NULL;
+            if (S->nlive >= snap_min && S->nlive < model_ctx(m) && model_pos(m) == S->nlive &&
+                !(pressure_ckpt_optional(S) && observed_pressure.state == SYS_PRESSURE_LOW))
+                leaf = model_snap_take(m);
+            int *ids = candidate ? (int *)malloc(sizeof *ids * (size_t)sys_end) : NULL;
+            if (sink_gone((void *)sk)) {
+                free(ids); model_snap_free(leaf); cJSON_Delete(calls);
+                srv_discard_live(S); res->status=499; outcome->end=CHAT_END_CANCELLED;
+                goto done;
             }
-        }
-        int *ids = candidate ? (int *)malloc(sizeof *ids * (size_t)sys_end) : NULL;
-        if (sink_gone((void *)sk)) {
-            free(ids); srv_drop_slot(&next); cJSON_Delete(calls);
-            srv_discard_live(S); res->status=499; outcome->end=CHAT_END_CANCELLED;
-            goto done;
-        }
-        S->cur_slot=-1;
-        if (next.snap) {
-            next.last=++S->srv_clock;
-            srv_drop_slot(&S->slots[i]);
-            S->slots[i]=next;
-            S->cur_slot=i;
-        } else free(next.tok);
-        if (ids) {
-            memcpy(ids,P.v,sizeof *ids * (size_t)sys_end);
-            free(S->ckpt_tok); model_snap_free(S->ckpt);
-            S->ckpt_tok=ids; S->ckpt_n=sys_end; S->ckpt=candidate; candidate=NULL;
-            if (S->base.memory_pressure) {
-                model_runtime_set(m,MODEL_RT_CANDIDATE,0);
+            if (ids) {
+                /* Preserve previous system root inside the Radix tree before switching S->ckpt. */
+                if (S->ckpt && S->ckpt_tok && S->ckpt_n > 0) {
+                    srv_radix_put(S, S->ckpt, S->ckpt_tok, S->ckpt_n, NULL, 0, 1);
+                    free(S->ckpt_tok);
+                    S->ckpt = NULL; S->ckpt_tok = NULL; S->ckpt_n = 0;
+                }
+                memcpy(ids, P.v, sizeof *ids * (size_t)sys_end);
+                S->ckpt_tok = ids; S->ckpt_n = sys_end; S->ckpt = candidate; candidate = NULL;
+                if (S->base.memory_pressure) model_runtime_set(m, MODEL_RT_CANDIDATE, 0);
             }
+            if (branch_cand) {
+                srv_radix_put(S, branch_cand, P.v, branch_pos, NULL, 0, 1);
+                branch_cand = NULL;
+            }
+            if (leaf) {
+                srv_radix_put(S, leaf, S->live, S->nlive, S->live_img, S->nlive_img, 0);
+            }
+            S->cur_slot = -1;
+            pressure_parked(S);
+        } else {
+            int i=S->max_slots>1 ? (S->cur_slot>=0 ? S->cur_slot : srv_slot_lru(S)) : -1;
+            SrvSlot next={0};
+            if (i>=0 && S->nlive>0 && S->nlive<model_ctx(m) && model_pos(m)==S->nlive &&
+                (size_t)S->nlive<=SIZE_MAX/sizeof(int)) {
+                next.tok=malloc(sizeof(int)*(size_t)S->nlive);
+                if (next.tok && (next.snap=model_snap_take(m))!=NULL) {
+                    next.n=S->nlive;
+                    memcpy(next.tok,S->live,sizeof(int)*(size_t)next.n);
+                    next.pfx_n=next.n<64?next.n:64;
+                    next.pfx=srv_pfx_hash(next.tok,next.n,next.pfx_n);
+                    next.nimgs=S->nlive_img;
+                    if (next.nimgs>0) memcpy(next.imgs,S->live_img,sizeof(SrvImgTag)*(size_t)next.nimgs);
+                }
+            }
+            int *ids = candidate ? (int *)malloc(sizeof *ids * (size_t)sys_end) : NULL;
+            if (sink_gone((void *)sk)) {
+                free(ids); srv_drop_slot(&next); cJSON_Delete(calls);
+                srv_discard_live(S); res->status=499; outcome->end=CHAT_END_CANCELLED;
+                goto done;
+            }
+            S->cur_slot=-1;
+            if (next.snap) {
+                next.last=++S->srv_clock;
+                srv_drop_slot(&S->slots[i]);
+                S->slots[i]=next;
+                S->cur_slot=i;
+            } else free(next.tok);
+            if (ids) {
+                memcpy(ids,P.v,sizeof *ids * (size_t)sys_end);
+                free(S->ckpt_tok); model_snap_free(S->ckpt);
+                S->ckpt_tok=ids; S->ckpt_n=sys_end; S->ckpt=candidate; candidate=NULL;
+                if (S->base.memory_pressure) {
+                    model_runtime_set(m,MODEL_RT_CANDIDATE,0);
+                }
+            }
+            pressure_parked(S);
         }
-        pressure_parked(S);
     }
     int replay_bare = cs.bare == 3 && !outcome->tools ? 0 : cs.bare;
     size_t replay_n = delivery_text_end(x.text.s, answer_n, replay_bare, outcome->tools || outcome->incomplete_tool);
@@ -5794,6 +6058,7 @@ done:
     if (ss.sustained_policy) sustain_finish(&turn_sustain,m,!res->status && outcome->useful &&
                     !outcome->interrupted_utf8 && (outcome->end==CHAT_END_EOS || outcome->end==CHAT_END_BUDGET),
                     g_gt.n_gen,res->first_model_answer_s,res->fresh_prefill_s,1);
+    model_snap_free(branch_cand);
     model_snap_free(candidate);
     if (S->base.memory_pressure) model_runtime_set(m,MODEL_RT_CANDIDATE,0);
     if (scoped) {
@@ -5823,10 +6088,10 @@ static int srv_chat_observe(void *user, const ChatRequest *rq, const ChatSink *s
 #ifdef VKLLM_METAL
         if (low) model_release_apple_workspace(S->m);
 #endif
-        if (low && pressure_ckpt_optional(S) && S->ckpt) {
-            /* No request can currently borrow ckpt: the engine serializes this
+        if (low && pressure_ckpt_optional(S) && (S->ckpt || S->radix_bytes)) {
+            /* No request can currently borrow ckpt/radix: the engine serializes this
                boundary. Live model and parked conversations are not reclaimed. */
-            reclaimed=srv_drop_root(S);
+            reclaimed=pressure_add(srv_drop_root(S),srv_radix_clear(S));
             pressure_parked(S);
         }
     }
@@ -7144,6 +7409,7 @@ static int srv_reload_model(Srv *S, const char *new_path, char *err, size_t err_
 
     /* Tear down current model state cleanly before loading the next model. */
     srv_drop_root(S);
+    srv_radix_clear(S);
     if (S->slots) for (int k = 0; k < S->max_slots; ++k) srv_drop_slot(&S->slots[k]);
     free(S->live); S->live = NULL; S->nlive = 0; S->caplive = 0; S->nlive_img = 0;
     srv_clear_img_cache(S);
@@ -7762,6 +8028,7 @@ static char *srv_manage_sessions(void *user, const char *action, cJSON *body, in
             S->nlive = 0;
         }
         S->cur_slot = -1;
+        srv_radix_clear(S);
         cJSON *jspans = cJSON_GetObjectItemCaseSensitive(meta, "spans");
         if (jspans && cJSON_IsArray(jspans) && S->live && S->nlive > 0) {
             cJSON *sit = NULL;
@@ -10901,6 +11168,7 @@ static int native_serve(const Settings *s,const TextRuntimeOptions *opts,const c
     srv_close_speech(S);
     if (S->vis) vision_free(S->vis);
     srv_drop_root(S);
+    srv_radix_clear(S);
     if (S->slots) for (int k = 0; k < S->max_slots; k++) srv_drop_slot(&S->slots[k]);
     free(S->slots);
     if (S->text_rt) text_runtime_close(S->text_rt);
@@ -12318,6 +12586,7 @@ int main(int argc, char **argv) {
         srv_close_speech(S);
         if (S->vis) vision_free(S->vis);
         srv_drop_root(S);
+        srv_radix_clear(S);
         if (S->slots) for (int k = 0; k < S->max_slots; k++) srv_drop_slot(&S->slots[k]);
         free(S->slots); free(S);
         return rc;

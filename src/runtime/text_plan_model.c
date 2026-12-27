@@ -2,6 +2,7 @@
 #include "text_pack.h"
 #include "models/public/nl_text.h"
 #include "nl_token.h"
+#include "speculative/public/token_draft.h"
 #include "dg_model.h"
 #include "dg_math.h"
 #include "diffusiongemma.h"
@@ -25,8 +26,11 @@ int text_plan_info(const char *path, int context, TextPlanInfo *info, char *err,
         return -1;
     }
     uint64_t token_bytes = family == TP_LIGHTNING ?
-        (uint64_t)context * sizeof(int) + (uint64_t)NL_TOKEN_VOCAB * sizeof(float) :
-        dg_canvas_workspace_bytes() + dg_math_workspace_bytes();
+        (2ull * (uint64_t)context * sizeof(int) +
+         4ull * (uint64_t)NL_TOKEN_VOCAB * sizeof(float) +
+         sizeof(TokenDraft) + nl_token_struct_bytes()) :
+        (dg_canvas_workspace_bytes() + dg_math_workspace_bytes() +
+         (uint64_t)context * (sizeof(int) + sizeof(uint32_t)));
     TextPlanInputs inputs = {
         family, tp_mapped(pack), tp_heap(pack), graph, token_bytes
     };

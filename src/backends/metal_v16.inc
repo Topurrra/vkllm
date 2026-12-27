@@ -6,20 +6,38 @@ kernel void scale_top(device const uchar *w [[buffer(0)]],
                       device const uchar *seen [[buffer(2)]],
                       device uint2 *out [[buffer(3)]],
                       constant Q8Shape &p [[buffer(4)]],
+                      device const uchar *scales [[buffer(5)]],
                       constant float &penalty [[buffer(6)]],
                       uint gid [[thread_position_in_grid]]) {
     uint lane=gid%32, first=4*(gid/32);
+    float4 sums=0;
+    if (p.paired) {
+        uint n=p.cols/32;
+        for (uint i=lane*8;i<p.cols;i+=256) {
+            float4 a=x[i/4],b=x[i/4+1];
+            #pragma unroll
+            for (uint j=0;j<4;j++) {
+                uint r=first+j;
+                if (r<p.rows) {
+                    uint2 v=((device const uint2 *)(w+r*p.cols))[i/8];
+                    float dot8=dot(a,float4(as_type<char4>(v.x)))+dot(b,float4(as_type<char4>(v.y)));
+                    sums[j]+=dot8*native_scale(scales+2*n*r,i/32);
+                }
+            }
+        }
+    } else {
 #ifdef VK_HEAD18
-    float4 sums=project_four_direct(w+p.prefix+first*p.rowBytes,x,p.cols,p.rowBytes,lane);
+        sums=project_four_direct(w+p.prefix+first*p.rowBytes,x,p.cols,p.rowBytes,lane);
 #else
-    float4 sums=scale_panel4(w+p.prefix+first*p.rowBytes,x,p.cols,p.rowBytes,lane);
+        sums=scale_panel4(w+p.prefix+first*p.rowBytes,x,p.cols,p.rowBytes,lane);
 #endif
+    }
     float best=-INFINITY;
     uint token=0xffffffffu;
     bool bad=false;
     for (uint j=0;j<4;j++) {
         float raw=simd_sum(sums[j]);
-        if (!lane) {
+        if (!lane && first+j<p.rows) {
             float v=raw-(seen[first+j]?penalty:0.0f);
             bad=bad || !isfinite(v);
             if (v>best) { best=v; token=first+j; }

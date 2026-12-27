@@ -2056,7 +2056,9 @@ int apple_compute_delta(AppleCompute *s,const DeltaDecodeRun *run,AppleFinalPick
             const QMat &w=*last->weight;
             normalize(gamma,s->foldResidual,direct(w));
             size_t off=uintptr_t(w.data)-s->base;
-            bool scaleTop=s->scaleTop && s->scaleRows && s->directRows && direct(w) &&
+            bool split=s->splitValues && s->splitSource==w.data &&
+                       s->splitRows==w.rows && s->splitCols==w.cols;
+            bool scaleTop=!split && s->scaleTop && s->scaleRows && s->directRows && direct(w) &&
                 !q8_long_contraction(w.rows,w.cols) && q8_scale_panel(w.rows,w.cols,off,w.row_bytes);
             bool top=scaleTop || (s->vocabTop && direct(w) && q8_aligned_vector_tile(w.rows,w.cols,off,w.row_bytes));
             if (s->headTimer && !prefix && !isolate) {
@@ -2071,8 +2073,6 @@ int apple_compute_delta(AppleCompute *s,const DeltaDecodeRun *run,AppleFinalPick
                 }
             }
             if (top) {
-                bool split=s->splitValues && s->splitSource==w.data &&
-                           s->splitRows==w.rows && s->splitCols==w.cols;
                 uint32_t shape[]={(uint32_t)w.cols,(uint32_t)w.row_bytes,(uint32_t)w.rows,
                                   (uint32_t)(off%256),0,(uint32_t)split};
                 if (scaleTop) { ++s->scaleTopJobs; if (s->fastHead) ++s->fastHeadJobs; }

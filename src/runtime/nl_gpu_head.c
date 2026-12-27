@@ -1,4 +1,5 @@
 #include "runtime/nl_gpu_head.h"
+#include "gpu_evidence.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +50,7 @@ int runtime_nl_gpu_head_enable(NLModel *model, const GpuCatalogDevice *device,
 typedef struct {
     Gpu *gpu;
     NLModel *model;
+    float *embed_batch;
 } NLGpuFullCtx;
 
 static int nl_cold_bridge(void *ud, int moe_idx, const float *x,
@@ -58,12 +60,66 @@ static int nl_cold_bridge(void *ud, int moe_idx, const float *x,
     return (!ctx || !ctx->model) ? -1 : nl_eval_experts_cpu(ctx->model, moe_idx, x, ids, weights, count, accum_out);
 }
 
+static int nl_cold_batch_bridge(void *ud, int moe_idx, const float *x,
+                                int n_tokens, const int *tok_ids,
+                                const int *ex_ids, const float *weights,
+                                int count, float *accum_out) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    return (!ctx || !ctx->model) ? -1 :
+           nl_eval_experts_cpu_batch(ctx->model, moe_idx, x, n_tokens, tok_ids, ex_ids, weights, count, accum_out);
+}
+
 static int nl_full_step_bridge(void *ud, int id, int pos, float *logits, char *err, size_t cap) {
     NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
     if (!ctx || !ctx->gpu || !ctx->model) return -1;
     float emb[2688];
     nl_embed_token(ctx->model, id, emb);
     return gpu_nl_full_step(ctx->gpu, emb, pos, logits != NULL, logits, nl_cold_bridge, ctx, err, (int)cap);
+}
+
+static int nl_full_prefill_bridge(void *ud, const int *ids, int pos0, int count,
+                                  float *logits, char *err, size_t cap) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    if (!ctx || !ctx->gpu || !ctx->model || !ctx->embed_batch || !ids || count < 1) return -1;
+    int off = 0;
+    while (off < count) {
+        int chunk = count - off;
+        if (chunk > 64) chunk = 64;
+        float *want = (off + chunk == count) ? logits : NULL;
+        if (chunk == 1) {
+            if (nl_full_step_bridge(ctx, ids[off], pos0 + off, want, err, cap) != 0) return -1;
+        } else {
+            nl_embed_tokens(ctx->model, ids + off, chunk, ctx->embed_batch);
+            if (gpu_nl_full_prefill(ctx->gpu, ctx->embed_batch, pos0 + off, chunk,
+                                    want != NULL, want, nl_cold_batch_bridge, ctx,
+                                    err, (int)cap) != 0)
+                return -1;
+        }
+        off += chunk;
+    }
+    return 0;
+}
+
+static int nl_full_spec_cap_bridge(void *ud) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    return (ctx && ctx->gpu) ? gpu_nl_full_spec_cap(ctx->gpu) : 0;
+}
+
+static int nl_full_verify_bridge(void *ud, const int *ids, int pos0, int count,
+                                 float *logits, char *err, size_t cap) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    if (!ctx || !ctx->gpu || !ctx->model || !ctx->embed_batch || !ids || !logits ||
+        count < 2 || count > 64)
+        return -1;
+    nl_embed_tokens(ctx->model, ids, count, ctx->embed_batch);
+    return gpu_nl_full_verify(ctx->gpu, ctx->embed_batch, pos0, count, logits,
+                              nl_cold_batch_bridge, ctx, err, (int)cap);
+}
+
+static int nl_full_commit_bridge(void *ud, int accepted, char *err, size_t cap) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    if (!ctx || !ctx->gpu) return -1;
+    return gpu_nl_full_commit(ctx->gpu, accepted, err, (int)cap);
 }
 
 static void nl_full_reset_bridge(void *ud) {
@@ -75,6 +131,7 @@ static void nl_full_destroy_bridge(void *ud) {
     NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
     if (!ctx) return;
     gpu_close(ctx->gpu);
+    free(ctx->embed_batch);
     free(ctx);
 }
 
@@ -133,6 +190,12 @@ int runtime_nl_gpu_full_enable(NLModel *model, const GpuCatalogDevice *device,
     desc->head = (GpuNLNvfp4Mat){ mv->head.data, mv->head.blocks, mv->head.rows, mv->head.cols, mv->head.lut };
 
     ctx->model = model;
+    ctx->embed_batch = (float *)malloc((size_t)64 * 2688 * sizeof(float));
+    if (!ctx->embed_batch) {
+        free(mv); free(desc); free(ctx);
+        if (err && cap) snprintf(err, cap, "out of memory allocating Lightning batch embedding buffer");
+        return -1;
+    }
     char lerr[256] = "";
     int rc = gpu_nl_full_open_checked(device->raw_index, device, &ctx->gpu, lerr, sizeof lerr);
     int cache_slots = 0;
@@ -148,11 +211,23 @@ int runtime_nl_gpu_full_enable(NLModel *model, const GpuCatalogDevice *device,
         if (err && cap) snprintf(err, cap, "%s", lerr[0] ? lerr : "Lightning Vulkan setup failed");
         return -1;
     }
-    if (nl_step_bind_backend(model, ctx, nl_full_step_bridge, nl_full_reset_bridge, nl_full_destroy_bridge)) {
+    if (nl_step_bind_backend(model, ctx, nl_full_step_bridge, nl_full_reset_bridge, nl_full_destroy_bridge) ||
+        nl_prefill_bind_backend(model, nl_full_prefill_bridge) ||
+        nl_verify_bind_backend(model, nl_full_spec_cap_bridge, nl_full_verify_bridge, nl_full_commit_bridge)) {
         nl_full_destroy_bridge(ctx);
         return -1;
     }
-    fprintf(stderr, "Lightning: full 52-layer Vulkan active on %s (context %d, %d hot NVFP4 expert slots)\n",
-            gpu_name(ctx->gpu), context, cache_slots);
+    int scap = gpu_nl_full_spec_cap(ctx->gpu);
+    fprintf(stderr, "Lightning: full 52-layer Vulkan active on %s (context %d, %d hot NVFP4 expert slots%s)\n",
+            gpu_name(ctx->gpu), context, cache_slots, scap > 0 ? ", spec verify T<=4" : "");
     return 0;
+}
+
+void runtime_nl_gpu_evidence(const NLModel *model, const char *boundary) {
+    int is_full = 0;
+    void *ctx = nl_backend_handle(model, &is_full);
+    if (!ctx) return;
+    const Gpu *gpu = is_full ? ((const NLGpuFullCtx *)ctx)->gpu
+                             : ((const NLGpuHead *)ctx)->gpu;
+    if (gpu) gpu_evidence_print(stderr, is_full ? "target" : "projection", boundary, gpu);
 }

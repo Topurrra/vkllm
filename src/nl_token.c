@@ -16,6 +16,11 @@ const uint8_t *nl_piece(const NLToken *t, int id, int *len) {
     return ref_piece(t ? &t->bpe : NULL, id, len);
 }
 
+int nl_piece_id(const NLToken *t, const uint8_t *bytes, int len) {
+    if (!t || !bytes || len <= 0) return -1;
+    return lookup(&t->bpe, bytes, len);
+}
+
 static int validate_lightning(NLToken *t) {
     static const char *const added[] = {
         "<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]",
@@ -63,6 +68,7 @@ bad:
 
 void nl_token_close(NLToken *t) { free(t); }
 uint64_t nl_token_memory(const NLToken *t) { return t ? sizeof(*t) : 0; }
+uint64_t nl_token_struct_bytes(void) { return sizeof(NLToken); }
 
 static int bpe(const NLToken *t, const uint8_t *s, int n, int *out, int cap) {
     if (!cap) return -1;

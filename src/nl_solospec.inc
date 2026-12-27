@@ -1,6 +1,6 @@
 /* Private Lightning CPU recipe. Included by nl_model.c to keep package,
  * projection and sequence-state access local to the family. */
-enum { SS_MASK_ID = 18, SS_TENSORS = 140 };
+enum { SS_MASK_ID = 18, SS_TENSORS = 140, SS_SCORER_TENSORS = 19 };
 
 static const struct {
     const char *name, *sha256;
@@ -88,26 +88,39 @@ static int ss_json_size(const cJSON *item, size_t max, size_t *value)
     return (double)*value == item->valuedouble;
 }
 
-static const float *ss_tensor(SSDirectory *d, const char *name, size_t rows, size_t cols)
+static const float *ss_tensor_nd(SSDirectory *d, const char *name, int ndim,
+                                 size_t s0, size_t s1, size_t s2)
 {
     const cJSON *tensor = cJSON_GetObjectItemCaseSensitive(d->header, name);
-    if (!cJSON_IsObject(tensor) || cJSON_GetArraySize(tensor) != 3 || d->used >= SS_TENSORS)
+    if (!cJSON_IsObject(tensor) || cJSON_GetArraySize(tensor) != 3 ||
+        d->used >= SS_TENSORS || ndim < 1 || ndim > 3)
         return NULL;
     const cJSON *dtype = cJSON_GetObjectItemCaseSensitive(tensor, "dtype");
     const cJSON *shape = cJSON_GetObjectItemCaseSensitive(tensor, "shape");
     const cJSON *offsets = cJSON_GetObjectItemCaseSensitive(tensor, "data_offsets");
-    size_t r, c, start, end;
+    size_t want[3] = {s0, s1, s2};
+    size_t elems = 1, start = 0, end = 0;
     if (!cJSON_IsString(dtype) || strcmp(dtype->valuestring, "F32") != 0 ||
-        !cJSON_IsArray(shape) || cJSON_GetArraySize(shape) != 2 ||
-        !ss_json_size(cJSON_GetArrayItem(shape, 0), rows, &r) || r != rows ||
-        !ss_json_size(cJSON_GetArrayItem(shape, 1), cols, &c) || c != cols ||
-        !cJSON_IsArray(offsets) || cJSON_GetArraySize(offsets) != 2 ||
-        !ss_json_size(cJSON_GetArrayItem(offsets, 0), d->bytes, &start) ||
+        !cJSON_IsArray(shape) || cJSON_GetArraySize(shape) != ndim ||
+        !cJSON_IsArray(offsets) || cJSON_GetArraySize(offsets) != 2)
+        return NULL;
+    for (int i = 0; i < ndim; ++i) {
+        size_t dim = 0;
+        if (!ss_json_size(cJSON_GetArrayItem(shape, i), want[i], &dim) || dim != want[i])
+            return NULL;
+        elems *= dim;
+    }
+    if (!ss_json_size(cJSON_GetArrayItem(offsets, 0), d->bytes, &start) ||
         !ss_json_size(cJSON_GetArrayItem(offsets, 1), d->bytes, &end) ||
-        start % _Alignof(float) || end < start || end - start != rows * cols * sizeof(float))
+        start % _Alignof(float) || end < start || end - start != elems * sizeof(float))
         return NULL;
     d->range[d->used++] = (SSRange){start, end};
     return (const float *)(d->data + start);
+}
+
+static const float *ss_tensor(SSDirectory *d, const char *name, size_t rows, size_t cols)
+{
+    return ss_tensor_nd(d, name, 2, rows, cols, 0);
 }
 
 static int ss_bind_projection(SSDirectory *d, int layer, const char *name,
@@ -181,6 +194,64 @@ static int ss_bind_adapter(const NLModel *m, NLAdapter *adapter)
     return ok;
 }
 
+static int ss_bind_scorer_inventory(NLScorer *sc, SSDirectory *d)
+{
+    sc->M = ss_tensor_nd(d, "M.weight", 2, 512, 512, 0);
+    sc->T = ss_tensor_nd(d, "T", 3, 7, 21, 20);
+    sc->Wh = ss_tensor_nd(d, "Wh.weight", 2, 512, NL_HIDDEN, 0);
+    sc->Wm = ss_tensor_nd(d, "Wm.weight", 2, 32, 512, 0);
+    sc->Wu = ss_tensor_nd(d, "Wu.weight", 2, 512, NL_HIDDEN, 0);
+    sc->Wv = ss_tensor_nd(d, "Wv.weight", 2, 512, NL_HIDDEN, 0);
+    sc->alpha = ss_tensor_nd(d, "alpha", 1, 7, 0, 0);
+    sc->bn = ss_tensor_nd(d, "bn", 1, 7, 0, 0);
+    sc->eq = ss_tensor_nd(d, "eq", 1, 7, 0, 0);
+    sc->g = ss_tensor_nd(d, "g", 2, 7, 512, 0);
+    sc->gh = ss_tensor_nd(d, "gh", 2, 7, 512, 0);
+    sc->log_a = ss_tensor_nd(d, "log_a", 1, 7, 0, 0);
+    sc->mk_in = ss_tensor_nd(d, "mk_in.weight", 2, 512, 20, 0);
+    sc->mlp0_b = ss_tensor_nd(d, "mlp.0.bias", 1, 512, 0, 0);
+    sc->mlp0_w = ss_tensor_nd(d, "mlp.0.weight", 2, 512, 123, 0);
+    sc->mlp2_b = ss_tensor_nd(d, "mlp.2.bias", 1, 22, 0, 0);
+    sc->mlp2_w = ss_tensor_nd(d, "mlp.2.weight", 2, 22, 512, 0);
+    sc->q = ss_tensor_nd(d, "q.weight", 2, 1, 42, 0);
+    sc->w = ss_tensor_nd(d, "w.weight", 2, 1, NL_HIDDEN, 0);
+    if (!sc->M || !sc->T || !sc->Wh || !sc->Wm || !sc->Wu || !sc->Wv ||
+        !sc->alpha || !sc->bn || !sc->eq || !sc->g || !sc->gh || !sc->log_a ||
+        !sc->mk_in || !sc->mlp0_b || !sc->mlp0_w || !sc->mlp2_b || !sc->mlp2_w ||
+        !sc->q || !sc->w || d->used != SS_SCORER_TENSORS)
+        return 0;
+    qsort(d->range, SS_SCORER_TENSORS, sizeof(d->range[0]), ss_extent_order);
+    size_t end = 0;
+    for (int i = 0; i < d->used; ++i) {
+        if (d->range[i].start != end) return 0;
+        end = d->range[i].end;
+    }
+    return end == d->bytes;
+}
+
+static int ss_bind_scorer(NLAdapter *adapter)
+{
+    const MappedFile *map = &adapter->scorer_map;
+    uint64_t header_bytes = 0;
+    if (!map->base || map->size < 8 || map->size > SIZE_MAX) return 0;
+    for (int i = 0; i < 8; ++i) header_bytes |= (uint64_t)map->base[i] << (8 * i);
+    if (!header_bytes || header_bytes > 65536 || header_bytes > map->size - 8 ||
+        header_bytes % _Alignof(float)) return 0;
+    const char *begin = (const char *)map->base + 8, *end = begin + (size_t)header_bytes;
+    const char *parsed = NULL;
+    cJSON *header = cJSON_ParseWithLengthOpts(begin, (size_t)header_bytes, &parsed, 0);
+    if (!header) return 0;
+    while (parsed < end && *parsed == ' ') ++parsed;
+    const cJSON *metadata = cJSON_GetObjectItemCaseSensitive(header, "__metadata__");
+    SSDirectory d = {.header = header, .data = (const uint8_t *)end,
+                     .bytes = (size_t)(map->size - 8 - header_bytes)};
+    int ok = parsed == end && cJSON_IsObject(header) && (!metadata || cJSON_IsObject(metadata)) &&
+             cJSON_GetArraySize(header) == SS_SCORER_TENSORS + (metadata != NULL) &&
+             ss_bind_scorer_inventory(&adapter->scorer, &d);
+    cJSON_Delete(header);
+    return ok;
+}
+
 static int ss_load_adapter(const NLModel *m, const char *dir, NLAdapter *adapter,
                            char *err, size_t cap)
 {
@@ -190,11 +261,14 @@ static int ss_load_adapter(const NLModel *m, const char *dir, NLAdapter *adapter
         MappedFile file = {0};
         if (!ss_map(dir, i, &file))
             return ss_error(err, cap, "Missing, changed or cancelled SoloSpec file: ", ss_release[i].name);
-        if (i + 1 == count) adapter->map = file;
+        if (i == 2) adapter->scorer_map = file;
+        else if (i + 1 == count) adapter->map = file;
         else unmap_file(&file);
     }
     if (ctrlc_pressed() || !ss_bind_adapter(m, adapter))
         return ss_error(err, cap, "Invalid SoloSpec adapter tensor inventory", "");
+    if (ctrlc_pressed() || !ss_bind_scorer(adapter))
+        return ss_error(err, cap, "Invalid SoloSpec tree_head scorer tensor inventory", "");
     uint8_t base[32];
     ss_digest("f5ba01963fb8435f05c827875caab6559741c7369da1d8d1162f772ca0850a3c", base);
     if (!tp_matches_sha256(m->pack, UINT64_C(18901328448), base))
@@ -211,6 +285,7 @@ int nl_solospec_check_file(const char *base, const char *dir, char *err, size_t 
     NLAdapter adapter = {0};
     int rc = m ? ss_load_adapter(m, dir, &adapter, err, cap) : -1;
     if (adapter.map.base) unmap_file(&adapter.map);
+    if (adapter.scorer_map.base) unmap_file(&adapter.scorer_map);
     nl_close(m);
     tp_close(pack);
     return rc;
@@ -218,16 +293,18 @@ int nl_solospec_check_file(const char *base, const char *dir, char *err, size_t 
 
 int nl_solospec_attach(NLModel *m, const char *dir, char *err, size_t cap)
 {
-    if (!m || m->ss || m->pos || m->context < NL_SOLOSPEC_WIDTH || m->head_project)
+    if (!m || m->ss || m->pos || m->context < NL_SOLOSPEC_WIDTH || m->head_project || m->step_backend)
         return ss_error(err, cap, "SoloSpec attachment requires an idle CPU-only Lightning target", "");
     const uint64_t available = sys_ram_avail();
     const size_t adapter = sizeof(ss_release) / sizeof(ss_release[0]) - 1;
-    if (!available || available < ss_release[adapter].bytes + sizeof(NLSoloSpec))
+    const uint64_t need = ss_release[2].bytes + ss_release[adapter].bytes + sizeof(NLSoloSpec);
+    if (!available || available < need)
         return ss_error(err, cap, "Unable to budget host memory for SoloSpec", "");
     NLSoloSpec *ss = calloc(1, sizeof(*ss));
     if (!ss) return ss_error(err, cap, "Cannot allocate Lightning SoloSpec state", "");
     if (ss_load_adapter(m, dir, &ss->adapter, err, cap)) {
         if (ss->adapter.map.base) unmap_file(&ss->adapter.map);
+        if (ss->adapter.scorer_map.base) unmap_file(&ss->adapter.scorer_map);
         free(ss);
         return -1;
     }
@@ -462,4 +539,115 @@ int nl_solospec_commit(NLModel *m, int accepted)
     }
     ss->verify_count = 0;
     return 0;
+}
+
+int nl_solospec_extract_carry(const float *draft_logits, int n_rows, int accepted,
+                              NLSoloSpecCarry *out_carry, int *out_ncarry)
+{
+    if (!draft_logits || !out_carry || !out_ncarry ||
+        n_rows < 1 || n_rows >= NL_SOLOSPEC_WIDTH || accepted < 0 || accepted > n_rows)
+        return -1;
+    *out_ncarry = 0;
+    int count = n_rows - 1 - accepted;
+    if (count <= 0) return 0;
+    for (int r = 0; r < count; ++r) {
+        const float *row = draft_logits + (size_t)(accepted + 1 + r) * VOCAB;
+        int best_id[NL_SOLOSPEC_CARRY];
+        float best_val[NL_SOLOSPEC_CARRY];
+        int filled = 0;
+        for (int v = 0; v < VOCAB; ++v) {
+            if (v == SS_MASK_ID) continue;
+            float val = row[v];
+            if (!isfinite(val)) return -1;
+            if (filled == NL_SOLOSPEC_CARRY && val <= best_val[NL_SOLOSPEC_CARRY - 1])
+                continue;
+            int pos = filled < NL_SOLOSPEC_CARRY ? filled++ : NL_SOLOSPEC_CARRY - 1;
+            while (pos > 0 && (val > best_val[pos - 1] ||
+                               (val == best_val[pos - 1] && v < best_id[pos - 1]))) {
+                best_val[pos] = best_val[pos - 1];
+                best_id[pos] = best_id[pos - 1];
+                --pos;
+            }
+            best_val[pos] = val;
+            best_id[pos] = v;
+        }
+        if (filled < 1) return -1;
+        float peak = best_val[0], sum = 0.0f;
+        NLSoloSpecCarry *c = &out_carry[r];
+        c->count = filled;
+        for (int k = 0; k < filled; ++k) {
+            c->id[k] = best_id[k];
+            c->weight[k] = expf(best_val[k] - peak);
+            sum += c->weight[k];
+        }
+        if (!(sum > 0.0f) || !isfinite(sum)) return -1;
+        for (int k = 0; k < filled; ++k) c->weight[k] /= sum;
+    }
+    if (!ss_valid_carry(out_carry, count)) return -1;
+    *out_ncarry = count;
+    return 0;
+}
+
+int nl_solospec_verify_tree(NLModel *m, const int *tokens, const int *parents,
+                            int n_nodes, int *accepted_path, int *out_accepted,
+                            int *out_bonus, float *out_bonus_logits)
+{
+    if (!ss_ready(m) || m->pos <= 0 || !tokens || !parents || !accepted_path ||
+        !out_accepted || !out_bonus || n_nodes < 1 || n_nodes > NL_SOLOSPEC_MAX_NODES ||
+        parents[0] != -1 || tokens[0] < 0 || tokens[0] >= VOCAB || m->pos >= m->context)
+        return -1;
+    int depth[NL_SOLOSPEC_MAX_NODES];
+    depth[0] = 0;
+    for (int i = 1; i < n_nodes; ++i) {
+        int p = parents[i];
+        if (p < 0 || p >= i || tokens[i] < 0 || tokens[i] >= VOCAB) return -1;
+        depth[i] = depth[p] + 1;
+        if (depth[i] >= NL_SOLOSPEC_WIDTH || m->pos + depth[i] >= m->context) return -1;
+    }
+    float *cur_logits = (float *)malloc((size_t)VOCAB * sizeof(float));
+    if (!cur_logits) return -1;
+    NLSoloSpec *ss = m->ss;
+    memcpy(ss->verify_anchor, m->bank[m->pos & 1], sizeof(ss->verify_anchor));
+    ss->verify_start = m->pos;
+    ss->verify_count = 1;
+    int cur = 0, accepted = 0;
+    for (;;) {
+        if (step(m, tokens[cur], cur_logits)) {
+            free(cur_logits);
+            nl_solospec_abort(m);
+            return -1;
+        }
+        int best = 0;
+        if (!isfinite(cur_logits[0])) {
+            free(cur_logits);
+            nl_solospec_abort(m);
+            return -1;
+        }
+        for (int v = 1; v < VOCAB; ++v) {
+            if (!isfinite(cur_logits[v])) {
+                free(cur_logits);
+                nl_solospec_abort(m);
+                return -1;
+            }
+            if (cur_logits[v] > cur_logits[best]) best = v;
+        }
+        int child = -1;
+        for (int i = cur + 1; i < n_nodes; ++i) {
+            if (parents[i] == cur && tokens[i] == best) {
+                child = i;
+                break;
+            }
+        }
+        if (child < 0) {
+            *out_accepted = accepted;
+            *out_bonus = best;
+            if (out_bonus_logits)
+                memcpy(out_bonus_logits, cur_logits, (size_t)VOCAB * sizeof(float));
+            ss->verify_count = 0;
+            free(cur_logits);
+            return 0;
+        }
+        accepted_path[accepted++] = best;
+        cur = child;
+    }
 }

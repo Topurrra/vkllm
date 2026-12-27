@@ -272,6 +272,12 @@ static int vocab_find(const Tokenizer *t, const uint8_t *p, int n) {
         h = (h + 1) & t->vhash_mask;
     }
 }
+int tok_piece_id(const Tokenizer *t, const uint8_t *bytes, int len) {
+    if (!t || !t->vhash || !bytes || len <= 0) return -1;
+    int id = vocab_find(t, bytes, len);
+    if (id < 0 || id >= t->n_vocab || (t->is_special && t->is_special[id])) return -1;
+    return id;
+}
 /* merges: rank packed with result id */
 static int merge_find(const Tokenizer *t, int a, int b, int *result) {
     uint64_t key = ((uint64_t)(uint32_t)a << 32) | (uint32_t)b;

@@ -18,6 +18,7 @@ enum {
 NLToken *nl_token_open(const uint8_t *blob, size_t size, char *err, size_t cap);
 void nl_token_close(NLToken *tok);
 uint64_t nl_token_memory(const NLToken *tok);
+uint64_t nl_token_struct_bytes(void);
 
 /* UTF-8 with no automatic BOS/EOS. raw=1 encodes the supplied text,
  * raw=0 renders one user message, no tools, thinking disabled.
@@ -39,5 +40,8 @@ int nl_encode_turn_system(NLToken *tok, const char *system, const char *prompt,
 /* Borrow the exact bytes, which can include NUL or partial UTF-8 sequences.
  * The caller handles stop IDs and safe rendering. NULL on invalid id. */
 const uint8_t *nl_piece(const NLToken *tok, int id, int *len);
+
+/* Look up an exact raw-byte piece ID in O(log V), or -1 if absent. */
+int nl_piece_id(const NLToken *tok, const uint8_t *bytes, int len);
 
 #endif

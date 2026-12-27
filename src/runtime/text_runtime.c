@@ -1,9 +1,11 @@
 /* Shared text inference runtime. */
 #include "runtime/public/text_runtime.h"
 #include "text_pack.h"
+#include "text_plan.h"
 #include "models/public/nl_text.h"
 #include "runtime/nl_gpu_head.h"
 #include "nl_token.h"
+#include "speculative/public/token_draft.h"
 #include "diffusiongemma.h"
 #include "dg_math.h"
 #include "dg_model.h"
@@ -16,7 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 enum { TEXT_MAX_CONTEXT=1048576, TEXT_MAX_PROMPT_BYTES=65536,
-       LIGHTNING_CLOSE_TOKENS=2 };
+       LIGHTNING_CLOSE_TOKENS=2, NL_VERIFY_MAX=4 };
 
 /* Already formatted token IDs for reference comparisons. Refuse trailing
    garbage, oversized inputs and out-of-vocabulary IDs. */
@@ -50,7 +52,9 @@ struct TextRuntime {
     NLToken *nl_token;
     DGModel *dg;
     DGToken *dg_token;
-    int *ids;
+    int *ids, *hist;
+    int hist_len;
+    TokenDraft *draft;
     float *logits;
     uint32_t *dg_input;
     int context, quiet, family, ram_unknown;
@@ -252,6 +256,8 @@ void text_runtime_close(TextRuntime *rt) {
     dg_close(rt->dg);
     dg_token_close(rt->dg_token);
     free(rt->ids);
+    free(rt->hist);
+    free(rt->draft);
     free(rt->logits);
     free(rt->dg_input);
     tp_close(rt->pack);
@@ -306,12 +312,15 @@ static TextRuntime *text_runtime_prepare(const char *path,const TextRuntimeOptio
     const uint8_t *blob=tp_tokenizer(rt->pack,&size);
     uint64_t buffers=(uint64_t)rt->context*sizeof *rt->ids;
     if (rt->family==TP_LIGHTNING) {
-        buffers+=NL_TOKEN_VOCAB*sizeof *rt->logits;
+        buffers+=(uint64_t)NL_VERIFY_MAX*NL_TOKEN_VOCAB*sizeof *rt->logits +
+                 (uint64_t)rt->context*sizeof *rt->hist + sizeof *rt->draft;
         if (!admit(rt,(128ull<<20)+3200ull*(uint64_t)rt->context+buffers,err,cap)) goto fail;
         rt->nl_token=nl_token_open(blob,size,err,cap);
         if (!rt->nl_token) goto fail;
-        rt->logits=malloc(NL_TOKEN_VOCAB*sizeof *rt->logits);
-        if (!rt->logits) goto no_memory;
+        rt->logits=malloc((size_t)NL_VERIFY_MAX*NL_TOKEN_VOCAB*sizeof *rt->logits);
+        rt->hist=malloc((size_t)rt->context*sizeof *rt->hist);
+        rt->draft=calloc(1,sizeof *rt->draft);
+        if (!rt->logits || !rt->hist || !rt->draft) goto no_memory;
         rt->workspace=buffers+tp_heap(rt->pack)+nl_token_memory(rt->nl_token);
     } else if (rt->family==TP_DIFFUSION_GEMMA) {
         uint64_t core=dg_memory(rt->context);
@@ -371,9 +380,26 @@ static int text_runtime_bind(TextRuntime *rt,const TextRuntimeOptions *opts,char
         if (grc) return 0;
     }
     if (sys_memory_reporting()) {
+        TextPlanInfo planned = {0};
+        uint64_t graph_bytes = rt->nl ? nl_memory_for_context(rt->context) : dg_memory(rt->context);
+        uint64_t token_bytes = rt->nl
+            ? (2ull * (uint64_t)rt->context * sizeof(int) +
+               (uint64_t)NL_VERIFY_MAX * NL_TOKEN_VOCAB * sizeof(float) +
+               sizeof(TokenDraft) + nl_token_struct_bytes())
+            : (dg_canvas_workspace_bytes() + dg_math_workspace_bytes() +
+               (uint64_t)rt->context * (sizeof *rt->ids + sizeof *rt->dg_input));
+        TextPlanInputs pin = {
+            rt->family, tp_mapped(rt->pack), tp_heap(rt->pack), graph_bytes, token_bytes
+        };
+        int have_plan = text_plan_compute(&pin, &planned) == 0;
         fprintf(stderr,"MEMORY_NATIVE family=%s mapped=%" PRIu64 " workspace=%" PRIu64
-                " basis=%s units=bytes\n",rt->nl?"lightning":"diffusiongemma",
-                tp_mapped(rt->pack),rt->workspace,rt->nl?"retained-subtotal":"workspace-estimate");
+                " planned=%" PRIu64 " match=%d basis=%s units=bytes\n",
+                rt->nl?"lightning":"diffusiongemma",
+                tp_mapped(rt->pack),rt->workspace,
+                have_plan?planned.workspace:0ull,
+                have_plan && planned.workspace==rt->workspace ? 1 : 0,
+                rt->nl?"retained-subtotal":"workspace-estimate");
+        if (rt->nl) runtime_nl_gpu_evidence(rt->nl,"load-complete");
         sys_memory_report("native-text","load");
     }
     return 1;
@@ -401,48 +427,189 @@ int text_runtime_count(TextRuntime *rt,const TextRequest *request,int *count) {
     return TEXT_RUN_OK;
 }
 
+static const uint8_t *nl_td_piece(const void *tok, int id, int *len) {
+    return nl_piece((const NLToken *)tok, id, len);
+}
+
+static int nl_td_lookup(const void *tok, const uint8_t *bytes, int len) {
+    return nl_piece_id((const NLToken *)tok, bytes, len);
+}
+
+static int nl_td_bad(const void *tok, int id) {
+    (void)tok;
+    return id < NL_TOKEN_ADDED || id >= NL_TOKEN_VOCAB;
+}
+
+static int nl_env_on(const char *name) {
+    const char *e = getenv(name);
+    return !e || strcmp(e, "0") != 0;
+}
+
+static int lightning_select(Run *r, float *scores, const int *close_ids,
+                            int generated_count, int *out_id) {
+    const TextRequest *q = r->request;
+    int best = -1;
+    for (int j = 0; j < NL_TOKEN_VOCAB; ++j) {
+        if (!isfinite(scores[j])) return run_error(r, "nonfinite output scores");
+        if (q->sample || (close_ids && j < NL_TOKEN_ADDED &&
+                          j != NL_TOKEN_EOS && j != NL_TOKEN_IM_END)) continue;
+        if (best < 0 || scores[j] > scores[best]) best = j;
+    }
+    if (q->sample)
+        best = q->sample(q->sample_ctx, scores, NL_TOKEN_VOCAB, generated_count);
+    if (best < 0 || best >= NL_TOKEN_VOCAB) return run_error(r, "sampler returned an invalid ID");
+    *out_id = best;
+    return TEXT_RUN_OK;
+}
+
 static int lightning_turn(Run *r,int n,const int *close_ids) {
     TextRuntime *rt=r->rt;
     const TextRequest *q=r->request;
+    int pos0=nl_position(rt->nl);
+    if (!close_ids || pos0==0 || rt->hist_len!=pos0) {
+        rt->hist_len=0;
+        token_draft_reset(rt->draft);
+    }
     double begin=now_sec();
-    for (int i=0;i<n;i++) {
+    for (int i=0;i<n;) {
         if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
-        float *scores=i+1==n?rt->logits:NULL;
-        if (nl_step(rt->nl,rt->ids[i],scores)) {
+        int chunk=n-i;
+        if (chunk>64) chunk=64;
+        float *scores=i+chunk==n?rt->logits:NULL;
+        if (nl_prefill(rt->nl,rt->ids+i,chunk,scores)) {
             if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
             snprintf(r->err,r->cap,"prefill failed at token %d",i);
             return TEXT_RUN_ERROR;
         }
+        i+=chunk;
+    }
+    if (rt->hist && rt->hist_len+n<=rt->context) {
+        memcpy(rt->hist+rt->hist_len,rt->ids,(size_t)n*sizeof(int));
+        rt->hist_len+=n;
     }
     double ready=now_sec();
     r->result.prefill_s=ready-begin;
-    while (r->result.output_tokens<q->limit) {
-        if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
-        int best=-1;
-        for (int j=0;j<NL_TOKEN_VOCAB;j++) {
-            if (!isfinite(rt->logits[j])) return run_error(r,"nonfinite output scores");
-            if (q->sample || (close_ids && j<NL_TOKEN_ADDED &&
-                              j!=NL_TOKEN_EOS && j!=NL_TOKEN_IM_END)) continue;
-            if (best<0 || rt->logits[j]>rt->logits[best]) best=j;
-        }
-        if (q->sample)
-            best=q->sample(q->sample_ctx,rt->logits,NL_TOKEN_VOCAB,r->result.output_tokens);
-        if (best<0 || best>=NL_TOKEN_VOCAB) return run_error(r,"sampler returned an invalid ID");
-        if (best==NL_TOKEN_EOS || best==NL_TOKEN_IM_END) {
-            r->result.stop_token=best;
-            break;
-        }
-        if (!r->result.output_tokens) r->result.first_token_s=now_sec()-begin;
-        /* Count a selected ID once even if a server stop sequence ends
-           inside one of the token's UTF-8 spans. */
-        r->result.output_tokens++;
-        int status=emit_token(r,best);
-        if (status) return status;
 
-        /* For a live conversation, commit even the last ID at the budget. */
-        int more=r->result.output_tokens<q->limit;
-        if ((close_ids || more) && nl_step(rt->nl,best,more?rt->logits:NULL))
+    int cur=-1, need_feed_last=0;
+    if (r->result.output_tokens<q->limit) {
+        if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
+        int s_rc=lightning_select(r,rt->logits,close_ids,r->result.output_tokens,&cur);
+        if (s_rc) return s_rc;
+        if (cur==NL_TOKEN_EOS || cur==NL_TOKEN_IM_END) {
+            r->result.stop_token=cur;
+            cur=-1;
+        } else {
+            r->result.first_token_s=now_sec()-begin;
+            /* Count a selected ID once even if a server stop sequence ends
+               inside one of the token's UTF-8 spans. */
+            r->result.output_tokens++;
+            int status=emit_token(r,cur);
+            if (status) return status;
+            need_feed_last=1;
+        }
+    }
+
+    int copy_on=nl_env_on("VKLLM_AUTO_COPY");
+    int syntax_on=nl_env_on("VKLLM_SYNTAX_SPEC");
+    while (cur>=0 && r->result.output_tokens<q->limit) {
+        if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
+        int rem=q->limit-r->result.output_tokens;
+        int k_cap=copy_on ? nl_verify_limit(rt->nl) : 0;
+        int max_k=rem-1;
+        int room_left=rt->context-nl_position(rt->nl)-(close_ids?LIGHTNING_CLOSE_TOKENS:0)-1;
+        if (max_k>room_left) max_k=room_left;
+        if (max_k>k_cap) max_k=k_cap;
+        if (max_k>NL_VERIFY_MAX-1) max_k=NL_VERIFY_MAX-1;
+
+        int drafts[NL_VERIFY_MAX-1], nd=0;
+        if (max_k>0 && rt->draft && rt->hist && rt->hist_len==nl_position(rt->nl)) {
+            token_draft_tick(rt->draft);
+            nd=token_draft_propose(rt->draft,rt->nl_token,
+                                   nl_td_piece,nl_td_lookup,nl_td_bad,
+                                   1,syntax_on,1,
+                                   rt->hist,rt->hist_len,cur,max_k,drafts);
+        }
+
+        if (nd<=0) {
+            if (nl_step(rt->nl,cur,rt->logits))
+                return run_error(r,"could not advance text generation");
+            if (rt->hist && rt->hist_len<rt->context) rt->hist[rt->hist_len++]=cur;
+            need_feed_last=0;
+            int nxt=-1;
+            int s_rc=lightning_select(r,rt->logits,close_ids,r->result.output_tokens,&nxt);
+            if (s_rc) return s_rc;
+            if (nxt==NL_TOKEN_EOS || nxt==NL_TOKEN_IM_END) {
+                r->result.stop_token=nxt;
+                cur=-1;
+                break;
+            }
+            r->result.output_tokens++;
+            int status=emit_token(r,nxt);
+            if (status) return status;
+            cur=nxt;
+            need_feed_last=1;
+        } else {
+            int v_ids[NL_VERIFY_MAX];
+            v_ids[0]=cur;
+            for (int k=0;k<nd;++k) v_ids[1+k]=drafts[k];
+            if (nl_verify(rt->nl,v_ids,1+nd,rt->logits))
+                return run_error(r,"could not advance speculative text generation");
+            if (rt->hist && rt->hist_len<rt->context) rt->hist[rt->hist_len++]=cur;
+            need_feed_last=0;
+
+            int accepted=0, next_cur=-1, stop_tok=0;
+            for (int a=0;a<nd;++a) {
+                int cand=-1;
+                int s_rc=lightning_select(r,rt->logits+(size_t)a*NL_TOKEN_VOCAB,
+                                          close_ids,r->result.output_tokens,&cand);
+                if (s_rc) { nl_verify_abort(rt->nl); return s_rc; }
+                if (cand==drafts[a]) {
+                    r->result.output_tokens++;
+                    int status=emit_token(r,cand);
+                    if (status) { nl_verify_abort(rt->nl); return status; }
+                    if (rt->hist && rt->hist_len<rt->context) rt->hist[rt->hist_len++]=cand;
+                    ++accepted;
+                } else {
+                    if (cand==NL_TOKEN_EOS || cand==NL_TOKEN_IM_END) stop_tok=cand;
+                    else next_cur=cand;
+                    break;
+                }
+            }
+            if (nl_verify_commit(rt->nl,accepted))
+                return run_error(r,"could not commit verified text generation");
+            r->result.spec_drafted+=nd;
+            r->result.spec_accepted+=accepted;
+            token_draft_feedback(rt->draft,1,nd,accepted);
+
+            if (stop_tok) {
+                r->result.stop_token=stop_tok;
+                cur=-1;
+                break;
+            }
+            if (accepted==nd) {
+                int bonus=-1;
+                int s_rc=lightning_select(r,rt->logits+(size_t)nd*NL_TOKEN_VOCAB,
+                                          close_ids,r->result.output_tokens,&bonus);
+                if (s_rc) return s_rc;
+                if (bonus==NL_TOKEN_EOS || bonus==NL_TOKEN_IM_END) {
+                    r->result.stop_token=bonus;
+                    cur=-1;
+                    break;
+                }
+                next_cur=bonus;
+            }
+            r->result.output_tokens++;
+            int status=emit_token(r,next_cur);
+            if (status) return status;
+            cur=next_cur;
+            need_feed_last=1;
+        }
+    }
+    /* For a live conversation, commit even the last ID at the budget. */
+    if (close_ids && need_feed_last && cur>=0) {
+        if (nl_step(rt->nl,cur,NULL))
             return run_error(r,"could not advance text generation");
+        if (rt->hist && rt->hist_len<rt->context) rt->hist[rt->hist_len++]=cur;
     }
     if (r->pending_count) {
         int status=replace_pending(r);
@@ -450,9 +617,12 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
     }
     if (close_ids) {
         /* EOS and a budget stop both close the same assistant template. */
-        for (int i=0;i<LIGHTNING_CLOSE_TOKENS;i++)
-            if (nl_step(rt->nl,close_ids[i],NULL))
-                return run_error(r,"could not close the assistant turn");
+        if (nl_prefill(rt->nl,close_ids,LIGHTNING_CLOSE_TOKENS,NULL))
+            return run_error(r,"could not close the assistant turn");
+        if (rt->hist && rt->hist_len+LIGHTNING_CLOSE_TOKENS<=rt->context) {
+            memcpy(rt->hist+rt->hist_len,close_ids,LIGHTNING_CLOSE_TOKENS*sizeof(int));
+            rt->hist_len+=LIGHTNING_CLOSE_TOKENS;
+        }
     }
     r->result.generation_s=now_sec()-ready;
     return run_cancelled(r)?TEXT_RUN_CANCELLED:TEXT_RUN_OK;
@@ -539,6 +709,8 @@ static int diffusion_turn(Run *r,int n) {
 
 void text_runtime_reset(TextRuntime *rt) {
     rt->prepared_rows=0;
+    rt->hist_len=0;
+    token_draft_reset(rt->draft);
     if (rt->nl) nl_reset(rt->nl);
     if (rt->dg) dg_reset(rt->dg);
 }
@@ -583,6 +755,7 @@ int text_runtime_run(TextRuntime *rt,const TextRequest *request,TextOutputFn out
     /* A failed or cancelled run may have committed earlier prompt/output
        tokens. Discard that partial prefix before this runtime is reused. */
     if (rt && status!=TEXT_RUN_OK) text_runtime_reset(rt);
+    if (rt && rt->nl && sys_memory_reporting()) runtime_nl_gpu_evidence(rt->nl,"turn-end");
     sys_memory_report("native-http","turn-end");
     if (result) *result=run.result;
     return status;
@@ -686,6 +859,7 @@ int text_session_execute(TextRuntime *rt,const TextRequest *q,TextOutputFn outpu
     int n=rt->prepared_rows;
     rt->prepared_rows=0;
     int status=prepared_turn(&run,n,rt->interactive && rt->nl ? rt->close_ids : NULL);
+    if (rt->nl && sys_memory_reporting()) runtime_nl_gpu_evidence(rt->nl,"turn-end");
     sys_memory_report("native-text","turn-end");
     if (status) text_runtime_reset(rt);
     *result=run.result;

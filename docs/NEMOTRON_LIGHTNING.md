@@ -1,6 +1,6 @@
 # Nemotron 3.5 Lightning
 
-Current source builds support [offline SoloSpec validation](SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) with `--solospec-check BASE.vklm DIR`. It reads the original adapter directory and hashes the full converted base. The CPU draft and recovery implementation is internal. Leave `solospec` empty for normal Lightning generation until the trained tree scorer, traversal and parity checks are complete.
+Current source builds support [offline SoloSpec validation](SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) with `--solospec-check BASE.vklm DIR`. It validates both the 140 F32 LoRA adapter tensors and all 19 F32 `tree_head/model.safetensors` scorer tensors natively and hashes the full converted base. The CPU draft, carry extraction, and isolated multi-branch tree verification implementation is internal. Leave `solospec` empty for normal Lightning generation until the trained tree scorer forward pass and owner parity checks are complete.
 
 Use ordinary `.vklm` commands. Omit `-p` for interactive chat. Set a system prompt with `-s TEXT`. The standard Lightning sampler supports temperature, top-k, top-p, presence penalty and seed. Use `--temp 0 --presence-penalty 0` for greedy comparisons.
 
@@ -15,12 +15,13 @@ vkllm -m lightning.vklm --serve
 
 Serving supports both API dialects and alternating text-only turns. `-f FILE` supplies prompt text from a file and `--raw` bypasses chat formatting. Existing `.vktxt` packages remain available through the legacy `--text-cpu` path. Runtime validation is pending.
 
-## Full 52-layer Vulkan acceleration (M3.1–M5.1 + C23 Clang ThinLTO, owner-verified on RTX 4060)
+## Full 52-layer Vulkan acceleration (M3.1–M6.4 + C23 Clang ThinLTO, owner-verified on RTX 4060)
 
 By default (or with `--gpu -1` / `--gpu 99`), Lightning offloads all 52 layers onto Vulkan (`nl_gemv32.comp` / `nl_ops32.comp` 32-lane warp subgroup shaders with portable `nl_gemv` / `nl_ops` fallback) while decoding the single BF16 input embedding row on CPU (saving 672 MiB VRAM):
 
 - **Resident GPU backbone (~1.64 GiB):** 23 FP8 Mamba-2 layers (852 MiB) + 6 BF16/FP8-KV GQA Attention layers (268 MiB) + 23 NVFP4 MoE routers & shared experts (277 MiB) + packed NVFP4 131K `lm_head` (189 MiB) + recurrent SSM/conv state (~48 MiB) + FP8 KV cache (~48 MiB at 16K ctx).
 - **Persistent warm NVFP4 expert cache + overlapped 4-row AVX2 cold experts:** Remaining VRAM up to the WDDM-safe `60%` device ceiling (or `--gpu-expert-cache MiB`) holds hot NVFP4 routed experts (~5.35 MiB/slot, **565 slots** measured on an 8 GB RTX 4060). `M5.1` persists hot expert heat tables (`ec_nl_<fp>.bin`) and bulk-restores `565/565` slots on startup (`VKLLM_GPU_ECACHE=0` to disable). On each MoE layer, the GPU runs the shared expert and cached routed experts asynchronously while 4-row register-blocked AVX2 CPU workers (`row_dot4_nvfp4`) evaluate cold routed experts in parallel, followed by a 1-expert/layer Zipf promotion. Async `PrefetchVirtualMemory` in `tp_open` cuts cold start 3× (`25.6 s → 8.4 s`, `VKLLM_TP_PREFETCH=0` to disable).
+- **Batched Vulkan speculative verify & zero-replay device Mamba rollback (`M6.3`):** Full Vulkan Lightning automatically allocates up to 3 device-local Mamba state checkpoints (`snap_buf`, ~143 MiB allocated *after* the WDDM-capped hot-expert cache so 0 hot-expert slots are lost, falling back cleanly on tight VRAM) and pairs the shared zero-weight `TokenDraft` (`AutoCopy` 3-gram + `M6.1` code 2-gram, identifier stem, and block-delta indentation) with single-tile `T <= 4` (`gy = 1`) batched verification (`gpu_nl_full_verify` + `gpu_nl_full_commit`). Accepted drafts produce 2–4× tokens in one 4-row register-tiled pass over the 52 layers and `lm_head`; partial/zero acceptance rolls back `state_buf` on-device in ~0.25 ms with zero 52-layer replay. Kill-switches: `VKLLM_NL_SPEC=0`, `VKLLM_AUTO_COPY=0`, `VKLLM_SYNTAX_SPEC=0`.
 - **Mode controls:**
   - Default / `--gpu -1` / `--gpu 99`: full 52-layer Vulkan (automatically falls back to head-only or CPU if allocation fails or no Vulkan GPU is available when unpinned).
   - `--gpu 0 --gpu-head 1` or `VKLLM_NL_GPU=0`: output-head-only Vulkan offload.
@@ -28,7 +29,7 @@ By default (or with `--gpu -1` / `--gpu 99`), Lightning offloads all 52 layers o
 - **Owner-verified RTX 4060 8 GB + i9-14900KF (16 threads, greedy 47-token answer, exact token parity across all modes):**
   - `--gpu 0` (CPU): prefill 2.6 tok/s, decode 4.7 tok/s, total 29.67 s.
   - `--gpu 0 --gpu-head 1` (head-only): prefill 8.3 tok/s, decode 10.7 tok/s, total 9.88 s.
-  - `--gpu -1` (full 52-layer Vulkan + M4.3b/M5.1 warm cache + Clang 23 C23 ThinLTO): prefill **18.1–19.9 tok/s (7×)**, warm decode **27.0–28.9 tok/s (6×)**, total **6.5–6.8 s**. Next optimization: **M5.3** batched multi-token GPU prefill projections ([roadmap](INFERENCE_ROADMAP_M0_M6.md)).
+  - `--gpu -1` (full 52-layer Vulkan + M5.1 warm cache + M5.3b batched prefill + M6.3 `spec verify T<=4` + M6.4 memory accounting & UMA coherent uploads + Clang 23 C23 ThinLTO): DNS 23-tok prefill **24.7–25.0 tok/s** / decode **24.8–25.7 tok/s** (exact 47-tok parity); 144-tok batched prefill **63.7 tok/s** (`2.00×`); 256-tok C refactor decode **42.8 tok/s** (**9.1×** over CPU, `49%` copy draft accepted, `562/562` warm NVFP4 slots preserved); `MEMORY_NATIVE match=1` (`168,782,248` B) & `GPU_MEMORY valid=1` (`5,108,350,208` B reserved, 0-byte role/heap delta); native `--solospec-check` verified on `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-SoloSpec` (140 LoRA + 19 `tree_head` tensors + 18.9 GB base). On integrated UMA GPUs, Lightning enforces a 4 GiB shared-RAM reserve, half-free expert cache cap, and direct host-coherent mapped uploads without staging copies.
 
 ## Optional Vulkan output layer
 

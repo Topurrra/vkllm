@@ -1,4 +1,5 @@
 #include "models/public/decoder_layers.h"
+#include <math.h>
 #include <stdio.h>
 
 void decoder_hc(const DecoderWeights *m, HyperConn *hc, const char *prefix, int with_inj) {
@@ -29,6 +30,12 @@ void decoder_layer(const DecoderWeights *m, Layer *L, const char *pre, int full)
         FO(q_b, "self_attn.q_proj.bias"); FO(k_b, "self_attn.k_proj.bias"); FO(v_b, "self_attn.v_proj.bias"); FO(o_b, "self_attn.o_proj.bias");
         snprintf(n, sizeof n, "%sself_attn.q_norm.weight", pre);
         if (m->has(m->source, n)) { F(q_norm, "self_attn.q_norm.weight"); FO(k_norm, "self_attn.k_norm.weight"); }   /* MiniCPM5 has none; Gemma 4's sharing layers have no k_norm */
+        snprintf(n, sizeof n, "%sself_attn.v_lambda", pre);
+        if (m->has(m->source, n)) {
+            const float *vl = m->vector(m->source, n);
+            L->has_vres = 1;
+            L->vres_lam = 1.0f / (1.0f + expf(-vl[0]));
+        }
         snprintf(n, sizeof n, "%sself_attn.indexer.index_qk_proj.weight", pre);
         L->has_idx = m->c[C_IDX_HEADS] > 0 && m->has(m->source, n);
         if (L->has_idx) {

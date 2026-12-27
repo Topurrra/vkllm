@@ -715,6 +715,13 @@ static int g_think_unset;   /* ... and effort = auto: write no <think> tag at al
 /* The [INST] / Zephyr templates (Mistral, Llama 2, TinyLlama). g_sys_hold: the system prompt that goes into a user turn (the first one; Mistral v0.3's template
    puts it into the last one, the server arranges that). */
 static int g_kind, g_bos_id = -1, g_eos_id = -1, g_inst = -1, g_inst_end = -1;
+static int g_phi_sys = -1, g_phi_user = -1, g_phi_asst = -1, g_si_effort = 0;
+static const char *si_effort_level(const char *e) {
+    if (!e || !e[0] || !strcmp(e, "auto") || !strcmp(e, "on") || !strcmp(e, "medium")) return "medium";
+    if (!strcmp(e, "off") || !strcmp(e, "none") || !strcmp(e, "minimal")) return "none";
+    if (!strcmp(e, "low")) return "low";
+    return "high";
+}
 static const char *g_sys_hold, *g_role = "";
 static int g_gemma_think;   /* Gemma 4 (CHAT_KIND_GEMMA4): the system turn starts with <|think|> (enable_thinking) */
 static int g_keep_lead;   /* Llama 2: the template strips (system block + question) as a whole, so a question after a system block keeps its leading spaces */
@@ -738,6 +745,10 @@ static void kind_turn_start(Toks *t, const Tokenizer *tok, const char *role) {
     case CHAT_KIND_GEMMA4:     /* <|turn>user\nquestion<turn|>\n<|turn>model\nanswer<turn|>\n */
         tk_push(t, g_inst); tk_text(t, tok, asst ? "model" : g_role); tk_text(t, tok, "\n");
         break;
+    case CHAT_KIND_PHI3:       /* <|system|>system<|end|><|user|>question<|end|><|assistant|>answer<|end|> */
+        tk_push(t, user ? g_phi_user : asst ? g_phi_asst : g_phi_sys);
+        t->spm_started = 0;    /* HF Prepend('▁') applies to each segment after <|role|> */
+        break;
     case CHAT_KIND_ZEPHYR: {   /* <|user|>\nquestion</s><|assistant|>\nanswer</s> */
         char h[32]; snprintf(h, sizeof h, "<|%s|>\n", g_role); tk_text(t, tok, h);
         break;
@@ -751,6 +762,7 @@ static void kind_turn_end(Toks *t, const Tokenizer *tok) {
     case CHAT_KIND_MISTRAL1: if (user) tk_text(t, tok, " [/INST]"); else tk_push(t, g_eos_id); break;
     case CHAT_KIND_LLAMA2:   if (user) tk_text(t, tok, " [/INST]"); else { tk_text(t, tok, " "); tk_push(t, g_eos_id); } break;
     case CHAT_KIND_GEMMA4:   tk_push(t, g_inst_end); tk_text(t, tok, "\n"); break;
+    case CHAT_KIND_PHI3:     tk_push(t, g_eos_id); break;
     default:                 tk_push(t, g_eos_id); tk_text(t, tok, "\n"); break;   /* Zephyr: <|user|>\nquestion</s>\n */
     }
 }
@@ -778,6 +790,11 @@ static void turn_end(Toks *t, const Tokenizer *tok) {
 /* the text of a message: the Llama-3 template strips it (content | trim) */
 static void tk_content(Toks *t, const Tokenizer *tok, const char *s) {
     if (g_tools_hold && !strcmp(g_role, "user")) { tk_text(t, tok, g_tools_hold); free(g_tools_hold); g_tools_hold = NULL; }   /* Llama 3.1+: the tools go in front of the first question */
+    if (g_kind == CHAT_KIND_PHI3) {
+        while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
+        tk_text(t, tok, s);
+        return;
+    }
     if (!g_llama3 && g_kind != CHAT_KIND_LLAMA2 && g_kind != CHAT_KIND_GEMMA4) { tk_text(t, tok, s); return; }   /* (the Llama-2 and Gemma 4 templates strip it as well) */
     if (!(g_kind == CHAT_KIND_LLAMA2 && g_keep_lead)) while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
     g_keep_lead = 0;
@@ -1841,6 +1858,94 @@ static int dlm_cut(int keep) {
     if (model_truncate(g_dlm, keep)) { model_reset(g_dlm); keep = 0; }
     g_dhn = keep; return keep;
 }
+static void dlm_close_global(void) {
+    if (g_dlm) { model_free(g_dlm); g_dlm = NULL; }
+    g_dhn = 0;
+    free(g_dlogits); g_dlogits = NULL;
+}
+/* Same-family padded-vocab compatibility: allow identical vocabs or tail Tensor Core [PAD] differences <= 1024
+   when anchor tokenizer pieces match across the shared vocabulary range. */
+static int dlm_models_compatible(const Model *dm, const Model *tm) {
+    if (!dm || !tm || !model_truncatable(dm) || !model_truncatable(tm)) return 0;
+    int dv = model_vocab(dm), tv = model_vocab(tm);
+    if (dv == tv) return dv > 0;
+    int vmin = dv < tv ? dv : tv, vmax = dv > tv ? dv : tv;
+    if (vmin <= 256 || vmax - vmin > 1024) return 0;
+    if (model_cfg(dm, C_FAMILY) != model_cfg(tm, C_FAMILY)) return 0;
+    const Tokenizer *td = model_tokenizer(dm), *tt = model_tokenizer(tm);
+    if (!td || !tt) return 0;
+    int anchors[6] = { 0, 64, 256, 1024, vmin / 2, vmin - 256 };
+    for (int i = 0; i < 6; i++) {
+        int id = anchors[i];
+        if (id < 0 || id >= vmin || id >= td->n_vocab || id >= tt->n_vocab) continue;
+        int l1 = 0, l2 = 0;
+        const uint8_t *b1 = tok_bytes(td, id, &l1);
+        const uint8_t *b2 = tok_bytes(tt, id, &l2);
+        if (l1 != l2 || (l1 > 0 && (!b1 || !b2 || memcmp(b1, b2, (size_t)l1) != 0))) return 0;
+    }
+    return 1;
+}
+static int dlm_open_unmanaged(const char *lm_path, const Settings *s, const ModelOptions *base_mo,
+                              const Model *target_m, int draft_gpu_pinned, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!lm_path || !lm_path[0] || !s || !base_mo || !target_m) return -1;
+    ModelOptions dopt = *base_mo;
+    int want_dgpu = s->draft_gpu_layers;
+    const char *dg_env = env_get("DRAFT_GPU");
+    if (!draft_gpu_pinned && base_mo->gpu_layers != 0 && !(dg_env && !strcmp(dg_env, "0")))
+        want_dgpu = -1;
+    dopt.gpu_layers = want_dgpu;
+    dopt.gpu_head = (want_dgpu != 0) ? -1 : 0;
+    dopt.mtp = 0;
+    dopt.gpu_prefill_only = 0;
+    dopt.draft_model = NULL;
+    dopt.dflash_block = 0;
+    dopt.solospec = NULL;
+    dopt.control_vector = NULL;
+    dopt.kv_sparse_pages = 0;
+    dopt.kv_ssd = NULL;
+    dopt.auto_cache_base = 0;
+    dopt.auto_gpu_limit = 0;
+    if (want_dgpu != 0) {
+        const char *dc_env = env_get("DRAFT_CTX");
+        int dctx = (dc_env && atoi(dc_env) > 0) ? atoi(dc_env) : 4096;
+        if (dctx < 256) dctx = 256;
+        if (dopt.ctx_len > dctx) dopt.ctx_len = dctx;
+        if (dopt.kv_initial <= 0 || dopt.kv_initial > 2048)
+            dopt.kv_initial = dopt.ctx_len < 2048 ? dopt.ctx_len : 2048;
+    }
+    Model *dm = model_load(lm_path, &dopt);
+    if (!dm) {
+        if (err && err_cap) snprintf(err, err_cap, "Failed to load draft model '%s'.", lm_path);
+        return -1;
+    }
+    if (model_is_dense_pilot(dm)) {
+        model_free(dm);
+        if (err && err_cap) snprintf(err, err_cap, "Native v3 dense layout pilots cannot serve as external draft models.");
+        return -2;
+    }
+    if (!dlm_models_compatible(dm, target_m)) {
+        model_free(dm);
+        if (err && err_cap) snprintf(err, err_cap, "%s cannot be paired with the active model (requires matching family/tokenizer and plain attention in both).", lm_path);
+        return -1;
+    }
+    int v = model_vocab(dm);
+    float *dl = (v > 0 && (size_t)v <= SIZE_MAX / sizeof *dl) ? (float *)malloc((size_t)v * sizeof *dl) : NULL;
+    if (!dl) {
+        model_free(dm);
+        if (err && err_cap) snprintf(err, err_cap, "Out of memory allocating draft score row.");
+        return -1;
+    }
+    dlm_close_global();
+    g_dlm = dm;
+    g_dlogits = dl;
+    g_dhn = 0;
+    if (!s->quiet)
+        fprintf(stderr, "draft model: %s (%d layers, %s%s), vocab %d\n", lm_path, model_cfg(g_dlm, C_LAYERS),
+                model_gpu_layers(g_dlm) > 0 ? "GPU" : "CPU",
+                model_gpu_head(g_dlm) ? " + GPU head" : "", v);
+    return 0;
+}
 static int dlm_sync(const Model *tm) {   /* the draft model reads what the main model has read */
     int n = model_pos(tm);
     if (n < 0 || n >= model_ctx(g_dlm) - 4 || dlm_reserve(n)) return -1;
@@ -1852,6 +1957,10 @@ static int dlm_sync(const Model *tm) {   /* the draft model reads what the main 
     while (l < n && l < g_dhn && g_dh[l] == th[l]) l++;
     if (g_dhn > l) l = dlm_cut(l);
     if (l < n) {
+        int dv = model_vocab(g_dlm);
+        for (int i = l; i < n; i++) {
+            if ((unsigned)th[i] >= (unsigned)dv) { free(th); return -1; }
+        }
         if (model_prefill_mm(g_dlm, th+l, n-l, NULL, NULL, NULL, NULL, request_stop, NULL)) {
             model_reset(g_dlm); g_dhn = 0; free(th); return -1;
         }
@@ -1862,15 +1971,63 @@ static int dlm_sync(const Model *tm) {   /* the draft model reads what the main 
     return 0;
 }
 static int dlm_draft(const Model *tm, int tok_id, int K, int *drafts) {   /* tok_id: the next word, which the main model has not read yet */
+    int V = model_vocab(g_dlm), Vt = model_vocab(tm), Vc = V < Vt ? V : Vt;
+    if (K < 1 || (unsigned)tok_id >= (unsigned)Vc) return 0;
     if (dlm_sync(tm)) return 0;
-    int V = model_vocab(g_dlm), t = tok_id, nd = 0;
-    for (int i = 0; i < K; i++) {
+    const char *dc_env = env_get("DRAFT_CHAIN");
+    int allow_chain = !(dc_env && !strcmp(dc_env, "0"));
+    int t = tok_id, nd = 0;
+    while (nd < K) {
         if (gen_stopped() || model_pos(g_dlm) + 2 >= model_ctx(g_dlm)) break;
+        if (allow_chain && K - nd >= 2 && model_gpu_layers(g_dlm) > 0 && model_gpu_head(g_dlm)) {
+            int rem = K - nd;
+            int c = model_chain_greedy(g_dlm, t, drafts + nd, rem);
+            if (c < 0) { model_reset(g_dlm); g_dhn = 0; break; }
+            if (c > 0) {
+                if (g_dhn > INT_MAX - c || dlm_reserve(g_dhn + c)) { model_reset(g_dlm); g_dhn = 0; break; }
+                for (int j = 0; j < c; j++) g_dh[g_dhn++] = j ? drafts[nd + j - 1] : t;
+                int stopped = 0;
+                for (int j = 0; j < c; j++) {
+                    int id = drafts[nd + j];
+                    if ((unsigned)id >= (unsigned)Vc) {
+                        dlm_cut(g_dhn - (c - j));
+                        nd += j;
+                        stopped = 1;
+                        break;
+                    }
+                    if (is_stop(id)) {
+                        if (j + 1 < c) dlm_cut(g_dhn - (c - j - 1));
+                        nd += j + 1;
+                        stopped = 1;
+                        break;
+                    }
+                }
+                if (stopped) break;
+                nd += c;
+                t = drafts[nd - 1];
+                continue;
+            }
+        }
         if (g_dhn == INT_MAX || dlm_reserve(g_dhn+1)) break;
-        if (model_forward(g_dlm, &t, 1, g_dlogits, 0)) { model_reset(g_dlm); g_dhn = 0; break; }
-        g_dh[g_dhn++] = t;
-        int best = 0;
-        for (int j = 1; j < V; j++) if (g_dlogits[j] > g_dlogits[best]) best = j;
+        int best = -1;
+        if (model_gpu_head(g_dlm)) {
+            model_pick_config(g_dlm, 1, 0.0f, NULL, 0);
+            model_sample_config(g_dlm, 0.0f, 1.0f, NULL, 0);
+            if (model_forward(g_dlm, &t, 1, g_dlogits, FWD_PICK)) { model_reset(g_dlm); g_dhn = 0; break; }
+            g_dh[g_dhn++] = t;
+            const Pick *dpk = model_picks(g_dlm);
+            if (dpk && dpk[0].n >= 1 && (unsigned)dpk[0].id[0] < (unsigned)Vc) best = dpk[0].id[0];
+            else {
+                model_row_logits(g_dlm, 0, g_dlogits);
+                best = 0;
+                for (int j = 1; j < Vc; j++) if (g_dlogits[j] > g_dlogits[best]) best = j;
+            }
+        } else {
+            if (model_forward(g_dlm, &t, 1, g_dlogits, 0)) { model_reset(g_dlm); g_dhn = 0; break; }
+            g_dh[g_dhn++] = t;
+            best = 0;
+            for (int j = 1; j < Vc; j++) if (g_dlogits[j] > g_dlogits[best]) best = j;
+        }
         drafts[nd++] = best; t = best;
         if (is_stop(best)) break;
     }
@@ -2386,6 +2543,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     double adapt_rate = 0;   /* EMA of the acceptance rate, for the report */
     int mtp_adapt = 0, mtp_adapt_good = 0, mtp_adapt_bad = 0;
     double mtp_adapt_rate = 0;   /* EMA of the MTP acceptance rate, for the report */
+    int lm_adapt = 0, lm_adapt_good = 0, lm_adapt_bad = 0;
     if (use_df) {
         /* default 4: measured fastest on a 4-core CPU; the full block (8/16) needs fast
            verification and high acceptance to pay off */
@@ -2423,6 +2581,13 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     SpecCost cost = {0};
     cost.producer = producer;
     int safe_width = model_spec_limit(m);
+    if (use_lm && !opt_is_set(find_opt("draft_tokens")) &&
+        !(env_get("LM_ADAPT") && !strcmp(env_get("LM_ADAPT"), "0")) && safe_width >= 2) {
+        lm_adapt = 1;
+        adapt_kmin = 2;
+        adapt_kmax = safe_width < 5 ? safe_width : 5;
+        K = adapt_kmax < 4 ? adapt_kmax : 4;
+    }
     SoloSpecRound ss_round=request_draft_begin(m,seq,safe_width);
     /* Request-local experiment. Never change a fixed depth or combine
        controllers. Copy blocks can exceed neural depth, so exclude them. */
@@ -2478,7 +2643,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         cost.pair=cost.limit=idx_cap; cost.incumbent=0; cost.min_depth=independent ? 1 : 2;
         cost.challenger=idx_cap<3 ? idx_cap : 3; /* plain wins ties and has no lookup cost */
         cost.previous=model_spec_meter_bind(&cost.meter);
-        adapt=mtp_adapt=0;
+        adapt=mtp_adapt=lm_adapt=0;
     } else if (!cost_inactive) {
         const char *hc_env = getenv("VKLLM_MTP_HC_CHAIN");
         int hc_chain = !hc_env || !*hc_env || strcmp(hc_env, "0") != 0;
@@ -2496,7 +2661,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
             cost.pin = !depth_adapt && (opt_is_set(find_opt(depth)) ||
                        ((use_mtp || use_df) && opt_is_set(find_opt(ad))));
             cost.previous = model_spec_meter_bind(&cost.meter);
-            adapt = mtp_adapt = 0; /* one depth controller, cap/fixed semantics retained */
+            adapt = mtp_adapt = lm_adapt = 0; /* one depth controller, cap/fixed semantics retained */
         }
     }
     /* On explicit opt-in only, an impossible verified width is never launched. */
@@ -2518,7 +2683,13 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     int use_copy = !(ac_env && !strcmp(ac_env, "0")) &&
         s->copy_ahead && independent && !indexed && !s->spec_cost && !qv && !trace_ids &&
         s->gpu_kv_max == 0 && copy_cap >= 1 && model_truncatable(m);
-    if (use_copy) model_auto_copy_reset(m);
+    const char *hc_copy_env = env_get("HYBRID_COPY");
+    int hybrid_copy = !(ac_env && !strcmp(ac_env, "0")) && !(hc_copy_env && !strcmp(hc_copy_env, "0")) &&
+        use_lm && s->copy_ahead && !indexed && !cost.on && !s->spec_cost && !qv && !trace_ids &&
+        s->gpu_kv_max == 0 && copy_cap >= 2 && model_truncatable(m);
+    if (use_copy || hybrid_copy) model_auto_copy_reset(m);
+    int round_from_copy = 0;
+    long hyb_copy_drafted = 0, hyb_copy_accepted = 0, hyb_lm_drafted = 0, hyb_lm_accepted = 0;
     int queued[16], next_id=0, pending_ids=0;
     const char *chain_env = getenv("VKLLM_GPU_CHAIN");
     int chain_lim = session_features(m).chain_limit;
@@ -2743,13 +2914,24 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                     nd = k ? model_dflash_draft(m, tok_id, k, drafts) : 0;
                 }
                 else if (use_mtp) nd = model_mtp_draft(m, tok_id, k, drafts);
-                else if (use_lm) nd = dlm_draft(m, tok_id, k, drafts);
+                else if (use_lm) {
+                    if (hybrid_copy) {
+                        int max_cd = room - 1 < s->max_tokens - n_gen - 1 ? room - 1 : s->max_tokens - n_gen - 1;
+                        if (max_cd > copy_cap) max_cd = copy_cap;
+                        int chit = (max_cd >= 2 && !is_stop(tok_id)) ? model_auto_copy_draft(m, tok_id, max_cd, drafts) : 0;
+                        if (chit >= 2) { nd = chit; round_from_copy = 1; }
+                        else { model_auto_copy_tick(m); round_from_copy = 0; nd = dlm_draft(m, tok_id, k, drafts); }
+                    } else {
+                        round_from_copy = 0;
+                        nd = dlm_draft(m, tok_id, k, drafts);
+                    }
+                }
                 else if (use_ss && vl && !is_stop(tok_id) && !gen_stopped()) {
                     ss_rc=ss_round_propose(&ss_round,tok_id,k,s->max_tokens-n_gen,&nd);
                     if (nd) memcpy(drafts,seq+1,(size_t)nd*sizeof *drafts);
                 }
                 if (session_failed(m) || (use_lm && session_failed(g_dlm))) goto forward_failed;
-                enum ModelProfSource charged=indexed && (!idx_try || independent ||
+                enum ModelProfSource charged = round_from_copy ? MP_COPY : indexed && (!idx_try || independent ||
                     (pf && pf->copy_without_forward!=no_forward_before)) ? MP_COPY : producer;
                 proposal = profile_proposed(pf, pp, charged, nd, attempt);
                 if (cost.on) {
@@ -3061,15 +3243,50 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
             nd = 0; tok_id = next;
             continue;
         }
-        if (use_lm) {   /* undo what the main model should not have read, then the draft model guesses again from the new word */
+        if (use_lm) {   /* undo what the main model should not have read, then hybrid AutoCopy or draft model guesses again */
+            if (round_from_copy) {
+                hyb_copy_drafted += words_offered;
+                hyb_copy_accepted += a;
+                model_auto_copy_feedback(m, words_offered, a);
+            } else if (words_offered > 0) {
+                hyb_lm_drafted += words_offered;
+                hyb_lm_accepted += a;
+                if (lm_adapt) {
+                    if (a == words_offered && words_offered == K && !t_end && !is_stop(next)) {
+                        lm_adapt_bad = 0;
+                        if (++lm_adapt_good >= 2 && K < adapt_kmax) { K++; lm_adapt_good = 0; }
+                    } else if ((double)a / words_offered <= 0.34) {
+                        lm_adapt_good = 0;
+                        if (++lm_adapt_bad >= 2 && K > adapt_kmin) { K--; lm_adapt_bad = 0; }
+                    } else {
+                        lm_adapt_good = lm_adapt_bad = 0;
+                    }
+                }
+            }
+            round_from_copy = 0;
+            redraft = (is_stop(next) || s->max_tokens - n_gen <= 1) ? 0 : K;
             if (model_accept_checked(m, 0, a, next, 0, drafts, &nd)) goto forward_failed;
             profile_round_keep(pf, pr, verified_width, a);
             ProfileProposal pp = profile_propose(pf);
             if (g_dhn > model_pos(m)) dlm_cut(model_pos(m));
             int attempt = redraft && !gen_stopped();
-            nd = attempt ? dlm_draft(m, next, redraft, drafts) : 0;
+            enum ModelProfSource next_src = producer;
+            nd = 0;
+            if (attempt) {
+                if (hybrid_copy) {
+                    int rem_room = model_ctx(m) - model_pos(m) - 2;
+                    int rem_bud = s->max_tokens - n_gen - 2;
+                    int max_cd = rem_room < rem_bud ? rem_room : rem_bud;
+                    if (max_cd > copy_cap) max_cd = copy_cap;
+                    int chit = max_cd >= 2 ? model_auto_copy_draft(m, next, max_cd, drafts) : 0;
+                    if (chit >= 2) { nd = chit; round_from_copy = 1; next_src = MP_COPY; }
+                    else { model_auto_copy_tick(m); nd = dlm_draft(m, next, redraft, drafts); }
+                } else {
+                    nd = dlm_draft(m, next, redraft, drafts);
+                }
+            }
             if (session_failed(g_dlm)) goto forward_failed;
-            proposal = profile_proposed(pf, pp, producer, nd, attempt);
+            proposal = profile_proposed(pf, pp, next_src, nd, attempt);
         } else {
             ProfileProposal pp = profile_propose(pf);
             double commit_before = pf ? pf->time[MP_VERIFY][MP_COMMIT].seconds : 0.0;
@@ -3161,12 +3378,21 @@ gen_cleanup:
     if (s->memory_pressure) model_runtime_set(m,MODEL_RT_COPY_LOGITS,0);
     g_gt.prefill_s = t1 - t0; g_gt.decode_s = t2 - t1; g_gt.n_gen = n_gen;
     if (!s->quiet && !g_hook && stop != GEN_KV_IO_ERROR) {
-        char extra[128] = "";
-        if ((use_mtp || use_df || use_lm || use_ss) && st->drafted)
+        char extra[160] = "";
+        if (use_lm && hyb_copy_drafted > 0) {
+            if (hyb_lm_drafted > 0)
+                snprintf(extra, sizeof extra, " | draft model: %.0f%% (%ld/%ld) + copy: %.0f%% (%ld/%ld)",
+                         100.0 * hyb_lm_accepted / hyb_lm_drafted, hyb_lm_accepted, hyb_lm_drafted,
+                         100.0 * hyb_copy_accepted / hyb_copy_drafted, hyb_copy_accepted, hyb_copy_drafted);
+            else
+                snprintf(extra, sizeof extra, " | copy draft: %ld/%ld accepted (%.0f%%)",
+                         hyb_copy_accepted, hyb_copy_drafted, 100.0 * hyb_copy_accepted / hyb_copy_drafted);
+        } else if ((use_mtp || use_df || use_lm || use_ss) && st->drafted)
             snprintf(extra, sizeof extra, " | %s: %.0f%% of guesses right", use_lm ? "draft model" : use_ss ? "solospec" : "draft layer", 100.0 * st->accepted / st->drafted);
         else if (use_copy && st->drafted)
             snprintf(extra, sizeof extra, " | copy draft: %ld/%ld accepted (%.0f%%)", st->accepted, st->drafted, 100.0 * st->accepted / st->drafted);
         if (mtp_adapt) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | adaptive mtp: %d", K);
+        if (lm_adapt && hyb_lm_drafted > 0) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | adaptive draft: %d", K);
         if (adapt) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | adaptive block: %d (last steps: %.0f%% right)", K + 1, 100.0 * adapt_rate);
         fprintf(stderr, GRAY "[prompt: %d tokens, %.1f tok/s | answer: %d tokens, %.1f tok/s%s | context %d/%d]" RESET "\n",
                 prompt->n, prompt->n / (t1 - t0 + 1e-9), n_gen, n_gen / (t2 - t1 + 1e-9), extra, model_pos(m), model_ctx(m));
@@ -3910,7 +4136,7 @@ static void assistant_start_(Toks *p, const Tokenizer *tok, int family, int thin
     if (g_kind) {   /* the answer follows [/INST]; Zephyr asks for it with <|assistant|> */
         g_role = "assistant";
         if (g_kind == CHAT_KIND_ZEPHYR) tk_text(p, tok, "<|assistant|>\n");
-        if (g_kind == CHAT_KIND_GEMMA4) turn_start(p, tok, "assistant");
+        if (g_kind == CHAT_KIND_GEMMA4 || g_kind == CHAT_KIND_PHI3) turn_start(p, tok, "assistant");
         return;
     }
     turn_start(p, tok, "assistant");
@@ -4051,6 +4277,27 @@ static void chat_start(Toks *p, const Tokenizer *tok, int family, const char *sy
     if (family == FAMILY_LLAMA && g_kind) {
         g_sys_hold = system[0] ? system : NULL;
         if (g_kind == CHAT_KIND_MISTRAL3 || g_kind == CHAT_KIND_MISTRAL1) tk_push(p, g_bos_id);   /* once; Llama 2 starts every question with it */
+        if (g_kind == CHAT_KIND_PHI3) {
+            g_sys_hold = NULL;
+            if (g_si_effort && g_phi_sys >= 0) {
+                const char *eff = (effort_msg && strncmp(effort_msg, "Reasoning effort:", 17) == 0)
+                                  ? effort_msg : "Reasoning effort: medium";
+                turn_start(p, tok, "system");
+                if (!system[0]) {
+                    tk_content(p, tok, eff);
+                } else if (strstr(system, "Reasoning effort:") || strstr(system, "reasoning effort:")) {
+                    tk_content(p, tok, system);
+                } else {
+                    tk_content(p, tok, eff);
+                    tk_text(p, tok, "\n");
+                    tk_content(p, tok, system);
+                }
+                turn_end(p, tok);
+            } else if (system[0] && g_phi_sys >= 0) {
+                turn_start(p, tok, "system"); tk_content(p, tok, system); turn_end(p, tok);
+            }
+            return;
+        }
         if (g_kind == CHAT_KIND_ZEPHYR && system[0]) { g_sys_hold = NULL; turn_start(p, tok, "system"); tk_text(p, tok, system); turn_end(p, tok); }
         return;
     }
@@ -4605,9 +4852,10 @@ static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinkin
                 if (S->family == FAMILY_LLAMA && !g_lfm3) turn_start(P, tok, "assistant"); else assistant_start(P, tok, S->family, 0);
                 const char *a = content; size_t n = strlen(a);
                 if (g_tools_json && nc) { a = ""; n = 0; }   /* Llama 3.1+: a message with a tool call is just the call */
-                if (g_lfm3) {
+                if (g_lfm3 || g_kind == CHAT_KIND_PHI3) {
                     const char *end;
                     while ((end=strstr(a,"</think>"))!=NULL) a=end+8;
+                    if (g_kind == CHAT_KIND_PHI3) while (*a == ' ' || *a == '\t' || *a == '\n' || *a == '\r') a++;
                     n=strlen(a);
                 }
                 if (S->family != FAMILY_LLAMA || g_llama3 || g_lfm3 || g_kind == CHAT_KIND_MISTRAL3 || g_kind == CHAT_KIND_LLAMA2 || g_kind == CHAT_KIND_GEMMA4) {
@@ -5042,7 +5290,8 @@ static void srv_effort(Srv *S, const ChatRequest *rq, int *thinking_on, char *ms
     if (!strcmp(e, "auto")) off = !g_lfm3;
     *thinking_on = !off && !g_ink && (S->family != FAMILY_LLAMA || g_llama_think);
     if (g_kind == CHAT_KIND_GEMMA4) { g_gemma_think = !off; *thinking_on = 0; }   /* Gemma 4: <|think|> in the system turn; the answer itself starts outside the thought (it opens <|channel>thought itself) */
-    snprintf(msg, n, "Reasoning effort is set to %s.", !strcmp(e, "on") || !strcmp(e, "medium") ? "high" : off ? "off" : e);
+    if (g_si_effort) snprintf(msg, n, "Reasoning effort: %s", si_effort_level(e));
+    else snprintf(msg, n, "Reasoning effort is set to %s.", !strcmp(e, "on") || !strcmp(e, "medium") ? "high" : off ? "off" : e);
 }
 static int srv_tools_ok(Srv *S, const ChatRequest *rq, ChatResult *res) {
     if (!rq->tools || !cJSON_GetArraySize(rq->tools)) return 1;
@@ -6158,6 +6407,7 @@ static int init_chat_model_globals(Model *m, const Settings *s, Vision **vis_ptr
     g_tools_json = 0; g_tools_xml = 0;
     g_llama_think = 0; g_default_system = NULL; g_low_special = 0; g_think_unset = 0;
     g_kind = 0; g_bos_id = -1; g_eos_id = -1; g_inst = -1; g_inst_end = -1;
+    g_phi_sys = -1; g_phi_user = -1; g_phi_asst = -1; g_si_effort = 0;
     g_sys_hold = NULL; g_role = ""; g_gemma_think = 0; g_keep_lead = 0;
     g_joint = 0; g_accum = 0;
     g_nadded = 0;
@@ -6188,6 +6438,21 @@ static int init_chat_model_globals(Model *m, const Settings *s, Vision **vis_ptr
             SP.im_start = -1; SP.im_end = g_inst_end; SP.eot = tok_special(tok, "<eos>");
             SP.think = tok_special(tok, "<|channel>"); SP.think_end = tok_special(tok, "<channel|>");
             g_accum = 1; g_low_special = 1;
+        } else if (style == 3 && ((g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK) == CHAT_KIND_PHI3) {
+            g_kind = CHAT_KIND_PHI3;
+            g_phi_sys = tok_special(tok, "<|system|>");
+            g_phi_user = tok_special(tok, "<|user|>");
+            g_phi_asst = tok_special(tok, "<|assistant|>");
+            g_eos_id = tok_special(tok, "<|end|>");
+            if (g_phi_user < 0 || g_phi_asst < 0 || g_eos_id < 0) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks the chat tokens (<|user|>, <|assistant|>, <|end|>)");
+                return -1;
+            }
+            SP.im_start = -1; SP.im_end = g_eos_id;
+            if (SP.eot < 0) SP.eot = tok_special(tok, "<|endoftext|>");
+            SP.think = SP.think_end = -1;
+            g_accum = 1; g_low_special = 1;
+            g_si_effort = (model_cfg(m, C_G_FLAGS) & 8) != 0;
         } else if (style == 3) {
             g_kind = (g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK;
             g_bos_id = g_chat_bos >= 0 ? g_chat_bos : tok_special(tok, "<s>"); g_eos_id = tok_special(tok, "</s>");
@@ -6266,7 +6531,12 @@ static int init_chat_model_globals(Model *m, const Settings *s, Vision **vis_ptr
 
     const char *e = s->effort[0] ? s->effort : "auto";
     int llama_auto = 0;
-    if (!strcmp(e, "auto") && family == FAMILY_LLAMA && !g_lfm3) {
+    if (g_si_effort) {
+        if (!strcmp(e, "auto")) {
+            e = "medium";
+            if (!s->quiet) fprintf(stderr, "thinking: medium (Superintelligence-1 default; set effort = none/low/medium/high to change)\n");
+        }
+    } else if (!strcmp(e, "auto") && family == FAMILY_LLAMA && !g_lfm3) {
         llama_auto = g_llama_think; e = "off";
         if (!s->quiet && g_llama_think) fprintf(stderr, "thinking: the model's own choice (effort = on writes <think>, effort = off skips it)\n");
     }
@@ -6807,11 +7077,64 @@ static int srv_activate_path(Srv *S, const char *target_path, char *err, size_t 
     S->ink = g_ink;
     S->tools_ok = tools_ok;
     srv_stem(target_path, S->model_id, sizeof S->model_id);
+    if (!model_jev_available(nm) && S->base.draft_model[0] && draft_file_is_model(S->base.draft_model) &&
+        !srv_path_equal(S->base.draft_model, target_path)) {
+        char derr[256] = "";
+        if (dlm_open_unmanaged(S->base.draft_model, &S->base, &mo, nm, 0, derr, sizeof derr) != 0) {
+            if (!S->base.quiet && derr[0]) fprintf(stderr, "note: %s\n", derr);
+            S->base.draft_model[0] = 0;
+        }
+    }
     if (!S->base.quiet) {
         model_print_info(S->m);
         if (S->vis) fprintf(stderr, "vision: enabled for %s\n", S->model_id);
     }
     return 0;
+}
+
+static void srv_resolve_model_locator(const Srv *S, const char *req, char *resolved, size_t cap) {
+    if (!resolved || !cap) return;
+    resolved[0] = 0;
+    if (!S || !req || !req[0]) return;
+    char root[1024];
+    srv_resolve_root(S, root, sizeof root);
+    if (file_exists(req)) {
+        snprintf(resolved, cap, "%s", req);
+        return;
+    }
+    const char *cand = req;
+    char lbuf[1024] = "";
+    if (library_file(root, &cand, lbuf, sizeof lbuf) == 0 && file_exists(cand)) {
+        snprintf(resolved, cap, "%s", cand);
+        return;
+    }
+    /* Also allow matching by model id (stem) or display path from library scan. */
+    const char *roots[2] = { root, NULL };
+    int nroots = 1;
+#ifdef _WIN32
+    if (!srv_path_equal(root, "C:\\Models")) roots[nroots++] = "C:\\Models";
+#endif
+    for (int ri = 0; ri < nroots && !resolved[0]; ++ri) {
+        const char *cand2 = req;
+        char lbuf2[1024] = "";
+        if (ri > 0 && library_file(roots[ri], &cand2, lbuf2, sizeof lbuf2) == 0 && file_exists(cand2)) {
+            snprintf(resolved, cap, "%s", cand2);
+            break;
+        }
+        SetupModelEntry *items = NULL;
+        int count = 0;
+        if (setup_list_models(roots[ri], &items, &count) == 0 && items) {
+            for (int i = 0; i < count; ++i) {
+                char stem[256];
+                srv_stem(items[i].path, stem, sizeof stem);
+                if (srv_path_equal(items[i].display, req) || !strcmp(stem, req)) {
+                    snprintf(resolved, cap, "%s", items[i].path);
+                    break;
+                }
+            }
+            free(items);
+        }
+    }
 }
 
 static int srv_reload_model(Srv *S, const char *new_path, char *err, size_t err_cap) {
@@ -6832,7 +7155,7 @@ static int srv_reload_model(Srv *S, const char *new_path, char *err, size_t err_
     S->span_next = 0;
     S->cur_slot = -1;
     free(S->logits); S->logits = NULL;
-    if (g_dlm) { model_free(g_dlm); g_dlm = NULL; g_dhn = 0; free(g_dlogits); g_dlogits = NULL; }
+    dlm_close_global();
     if (S->vis) { vision_free(S->vis); S->vis = NULL; }
     if (S->m) { model_free(S->m); S->m = NULL; }
     if (S->text_rt) { text_runtime_close(S->text_rt); S->text_rt = NULL; }
@@ -6867,48 +7190,8 @@ static char *srv_switch_model(void *user, cJSON *body, int *status,
     cJSON *jsave = cJSON_GetObjectItemCaseSensitive(body, "save");
     int want_save = jsave && cJSON_IsTrue(jsave);
 
-    char root[1024];
-    srv_resolve_root(S, root, sizeof root);
     char resolved[1024] = "";
-    const char *req = jm->valuestring;
-
-    if (file_exists(req)) {
-        snprintf(resolved, sizeof resolved, "%s", req);
-    } else {
-        const char *cand = req;
-        char lbuf[1024] = "";
-        if (library_file(root, &cand, lbuf, sizeof lbuf) == 0 && file_exists(cand)) {
-            snprintf(resolved, sizeof resolved, "%s", cand);
-        } else {
-            /* Also allow matching by model id (stem) or display path from library scan. */
-            const char *roots[2] = { root, NULL };
-            int nroots = 1;
-#ifdef _WIN32
-            if (!srv_path_equal(root, "C:\\Models")) roots[nroots++] = "C:\\Models";
-#endif
-            for (int ri = 0; ri < nroots && !resolved[0]; ++ri) {
-                const char *cand2 = req;
-                char lbuf2[1024] = "";
-                if (ri > 0 && library_file(roots[ri], &cand2, lbuf2, sizeof lbuf2) == 0 && file_exists(cand2)) {
-                    snprintf(resolved, sizeof resolved, "%s", cand2);
-                    break;
-                }
-                SetupModelEntry *items = NULL;
-                int count = 0;
-                if (setup_list_models(roots[ri], &items, &count) == 0 && items) {
-                    for (int i = 0; i < count; ++i) {
-                        char stem[256];
-                        srv_stem(items[i].path, stem, sizeof stem);
-                        if (srv_path_equal(items[i].display, req) || !strcmp(stem, req)) {
-                            snprintf(resolved, sizeof resolved, "%s", items[i].path);
-                            break;
-                        }
-                    }
-                    free(items);
-                }
-            }
-        }
-    }
+    srv_resolve_model_locator(S, jm->valuestring, resolved, sizeof resolved);
 
     if (!resolved[0] || !file_exists(resolved))
         return srv_json_err(status, 404, "Model file not found in the configured model library.");
@@ -6975,6 +7258,8 @@ static char *srv_build_config_json(const Srv *S, int is_post, int saved, int rel
         cJSON_AddStringToObject(res, "thinking", thinking);
         cJSON_AddStringToObject(res, "length", length);
         cJSON_AddStringToObject(res, "pc_mode", pc_mode);
+        cJSON_AddStringToObject(res, "draft_model", (g_dlm && S->base.draft_model[0]) ? S->base.draft_model : "");
+        cJSON_AddBoolToObject(res, "draft_active", g_dlm != NULL);
         cJSON_AddStringToObject(res, "system", S->base.system);
         cJSON_AddStringToObject(res, "ini_path", S->ini_path);
         cJSON *adv = cJSON_AddObjectToObject(res, "advanced");
@@ -7066,6 +7351,35 @@ static char *srv_manage_config(void *user, cJSON *body, int is_post, int *status
     if (jsys && cJSON_IsString(jsys) && jsys->valuestring) {
         snprintf(S->base.system, sizeof S->base.system, "%s", jsys->valuestring);
         srv_add_changed(changed, &nchanged, 32, "system");
+    }
+
+    cJSON *jdraft = cJSON_GetObjectItemCaseSensitive(body, "draft_model");
+    if (jdraft && cJSON_IsString(jdraft) && jdraft->valuestring) {
+        const char *req_d = jdraft->valuestring;
+        if (!req_d[0] || !strcmp(req_d, "none")) {
+            dlm_close_global();
+            S->base.draft_model[0] = 0;
+            srv_add_changed(changed, &nchanged, 32, "draft_model");
+        } else {
+            if (!S->m || model_jev_available(S->m) || !model_truncatable(S->m))
+                return srv_json_err(status, 400, "Active model uses recurrent layers or built-in runtime and cannot pair with an external plain-attention draft model.");
+            char resolved_d[1024] = "";
+            srv_resolve_model_locator(S, req_d, resolved_d, sizeof resolved_d);
+            if (!resolved_d[0] || !file_exists(resolved_d))
+                return srv_json_err(status, 404, "Selected draft model file was not found.");
+            if (!draft_file_is_model(resolved_d))
+                return srv_json_err(status, 400, "Selected draft file must be a compatible classic .vklm text model.");
+            if (srv_path_equal(resolved_d, S->base.model))
+                return srv_json_err(status, 400, "Draft model must be different from the active target model.");
+            if (!g_dlm || !srv_path_equal(resolved_d, S->base.draft_model)) {
+                ModelOptions dbase = loader_options(&S->base, 1, 0, 0, 0);
+                char derr[256] = "";
+                if (dlm_open_unmanaged(resolved_d, &S->base, &dbase, S->m, 0, derr, sizeof derr) != 0)
+                    return srv_json_err(status, 400, derr[0] ? derr : "Failed to load compatible draft model.");
+                snprintf(S->base.draft_model, sizeof S->base.draft_model, "%s", resolved_d);
+                srv_add_changed(changed, &nchanged, 32, "draft_model");
+            }
+        }
     }
 
     cJSON *adv = cJSON_GetObjectItemCaseSensitive(body, "advanced");
@@ -8755,6 +9069,20 @@ static char *srv_pull_hf_safetensors(Srv *S, const char *clean_repo, const char 
     return out;
 }
 
+static int gguf_pull_qtype(const char *path) {
+    const char *leaf = strrchr(path, '/'), *b = strrchr(path, '\\');
+    if (b && (!leaf || b > leaf)) leaf = b;
+    leaf = leaf ? leaf + 1 : path;
+    char lo[256];
+    size_t i = 0;
+    for (; leaf[i] && i + 1 < sizeof lo; i++) lo[i] = (char)tolower((unsigned char)leaf[i]);
+    lo[i] = '\0';
+    if (strstr(lo, "f32") || strstr(lo, "f16") || strstr(lo, "bf16") ||
+        strstr(lo, "q8")  || strstr(lo, "q6"))
+        return WT_Q8;
+    return WT_Q4;
+}
+
 static char *srv_import_model(void *user, const char *action, cJSON *body, const ImportSink *sink, int *status) {
     Srv *S = (Srv *)user;
     if (!body || !cJSON_IsObject(body))
@@ -9059,8 +9387,9 @@ static char *srv_import_model(void *user, const char *action, cJSON *body, const
                 convert_folder_stem(dest_path, gstem, sizeof gstem);
                 snprintf(vklm_leaf, sizeof vklm_leaf, "%s.vklm", gstem);
                 snprintf(vklm_path, sizeof vklm_path, "%.*s/%s", (int)dl, dest_dir, vklm_leaf);
-                fprintf(stderr, "import: auto-converting %s -> %s (native pre-transposed .vklm)...\n",
-                        dest_path, vklm_path);
+                int gg_wt = gguf_pull_qtype(dest_path);
+                fprintf(stderr, "import: auto-converting %s -> %s (native pre-transposed .vklm, %s)...\n",
+                        dest_path, vklm_path, gg_wt == WT_Q8 ? "Q8" : "Q4");
                 fflush(stderr);
                 if (srv_emit_progress(sink, "convert", vklm_leaf, 0.0, 0.0, -1.0, -1.0, -1.0, "Preparing native .vklm conversion...") != 0) {
                     srv_remove_file_utf8(dest_path);
@@ -9076,8 +9405,8 @@ static char *srv_import_model(void *user, const char *action, cJSON *body, const
                 ConvertOptions copt = {
                     .src_dir = dest_path,
                     .out_path = vklm_path,
-                    .expert_type = WT_Q4,
-                    .dense_type = WT_Q4,
+                    .expert_type = gg_wt,
+                    .dense_type = gg_wt,
                     .repack = 1,
                     .threads = conv_threads,
                     .quiet = 0,
@@ -10095,7 +10424,8 @@ static int trial_prepare(TrialRequest *r,const ModelMeta *meta,const Settings *s
         }
         r->thinking=strcmp(e,"off")!=0;
         char msg[64];
-        snprintf(msg,sizeof msg,"Reasoning effort is set to %s.",!strcmp(e,"on")?"high":e);
+        if (g_si_effort) snprintf(msg, sizeof msg, "Reasoning effort: %s", si_effort_level(e));
+        else snprintf(msg,sizeof msg,"Reasoning effort is set to %s.",!strcmp(e,"on")?"high":e);
         Toks p={0};
         chat_start(&p,&t,family,s->system,msg);
         turn_start(&p,&t,"user"); tk_content(&p,&t,text); turn_end(&p,&t);
@@ -11759,37 +12089,43 @@ int main(int argc, char **argv) {
         tl = now_sec() - load_s;
     }
     if (lm_path[0] && !decide_file && !jev_serve) {
-        ModelOptions dopt = mo;
-        if (dopt.evidence_role) dopt.evidence_role=2;
-        dopt.auto_gpu_limit=auto_draft_limit;
-        dopt.gpu_layers = s.draft_gpu_layers; dopt.mtp = 0; dopt.gpu_head = 0; dopt.draft_model = NULL; dopt.dflash_block = 0; dopt.control_vector = NULL;
-        dopt.kv_sparse_pages = 0; dopt.kv_ssd = NULL;   /* the draft model must stay truncatable: undoing by cutting cannot reload spilled pages */
         if (managed) {
+            ModelOptions dopt = mo;
+            if (dopt.evidence_role) dopt.evidence_role=2;
+            dopt.auto_gpu_limit=auto_draft_limit;
+            dopt.gpu_layers = mo.draft_gpu_layers; dopt.mtp = 0; dopt.gpu_head = 0; dopt.draft_model = NULL; dopt.dflash_block = 0; dopt.control_vector = NULL;
+            dopt.kv_sparse_pages = 0; dopt.kv_ssd = NULL;   /* the draft model must stay truncatable: undoing by cutting cannot reload spilled pages */
             dopt.gpu_prefill_only = 0; dopt.draft_gpu_layers = 0;
-            /* Metadata-only and CPU-only diagnostic modes may also have narrowed mo. */
-            dopt.gpu_layers = mo.draft_gpu_layers;
             g_dlm = model_load_admitted(lm_path, &dopt, &admission, require_draft && dopt.gpu_layers != 0, 0);
             if (!g_dlm && (require_draft || (admission.failed && admission.explicit_device))) { model_free(m); return 1; }
-        } else g_dlm = model_load(lm_path, &dopt);
-        if (g_dlm && model_is_dense_pilot(g_dlm)) {
-            fputs("error: native v3 dense layout pilots cannot serve as external draft models\n",stderr);
-            model_free(g_dlm); g_dlm=NULL; model_free(m); return 1;
+            if (g_dlm && model_is_dense_pilot(g_dlm)) {
+                fputs("error: native v3 dense layout pilots cannot serve as external draft models\n",stderr);
+                dlm_close_global(); model_free(m); return 1;
+            }
+            if (g_dlm && !dlm_models_compatible(g_dlm, m)) {
+                fprintf(stderr, "note: %s cannot be a draft model for this one (it needs a matching tokenizer and plain attention in both); not used\n", lm_path);
+                dlm_close_global();
+                if (require_draft) { model_free(m); return 1; }
+            }
+            if (g_dlm) {
+                int v=model_vocab(g_dlm);
+                if (v>0 && (size_t)v<=SIZE_MAX/sizeof *g_dlogits)
+                    g_dlogits=malloc((size_t)v*sizeof *g_dlogits);
+                if (!g_dlogits) {
+                    fprintf(stderr,"note: cannot allocate draft score row; external draft not used\n");
+                    dlm_close_global();
+                    if (require_draft) { model_free(m); return 1; }
+                } else if (!s.quiet)
+                    fprintf(stderr, "draft model: %s (%d layers, %s), vocab %d\n", lm_path, model_cfg(g_dlm, C_LAYERS),
+                            model_gpu_layers(g_dlm) > 0 ? "GPU" : "CPU", v);
+            }
+        } else {
+            char derr[256] = "";
+            int drc = dlm_open_unmanaged(lm_path, &s, &mo, m, opt_is_set(find_opt("draft_gpu_layers")), derr, sizeof derr);
+            if (drc == -2) { fprintf(stderr, "error: %s\n", derr); model_free(m); return 1; }
+            if (drc != 0 && derr[0]) fprintf(stderr, "note: %s; not used\n", derr);
         }
-        if (g_dlm && (model_vocab(g_dlm) != model_vocab(m) || !model_truncatable(g_dlm) || !model_truncatable(m))) {
-            fprintf(stderr, "note: %s cannot be a draft model for this one (it needs the same vocabulary and plain attention in both); not used\n", lm_path);
-            model_free(g_dlm); g_dlm = NULL;
-            if (managed && require_draft) { model_free(m); return 1; }
-        }
-        if (g_dlm) {
-            int v=model_vocab(g_dlm);
-            if (v>0 && (size_t)v<=SIZE_MAX/sizeof *g_dlogits)
-                g_dlogits=malloc((size_t)v*sizeof *g_dlogits);
-            if (!g_dlogits) {
-                fprintf(stderr,"note: cannot allocate draft score row; external draft not used\n");
-                model_free(g_dlm); g_dlm=NULL;
-                if (managed && require_draft) { model_free(m); return 1; }
-            } else if (!s.quiet) fprintf(stderr, "draft model: %s (%d layers), it guesses %d words ahead\n", lm_path, model_cfg(g_dlm, C_LAYERS), s.draft_tokens);
-        }
+        if (g_dlm && serve) snprintf(s.draft_model, sizeof s.draft_model, "%s", lm_path);
     }
     if (sys_memory_reporting() || (auto_explain && explain_costs.context>0 && regular_load))
         explain_memory_loaded(explain_costs.context>0 ? &explain_costs : NULL,m);
@@ -11944,7 +12280,8 @@ int main(int argc, char **argv) {
     SpecStats st = {0};
     e = effort_default;
     char effort_msg[64];
-    snprintf(effort_msg, sizeof effort_msg, "Reasoning effort is set to %s.", !strcmp(e, "on") ? "high" : e);
+    if (g_si_effort) snprintf(effort_msg, sizeof effort_msg, "Reasoning effort: %s", si_effort_level(e));
+    else snprintf(effort_msg, sizeof effort_msg, "Reasoning effort is set to %s.", !strcmp(e, "on") ? "high" : e);
     if (serve) {   /* the HTTP server (see "server engine" above) */
         if (family == FAMILY_LLAMA && (g_chat_flags & CHAT_STYLE_MASK) == 2) { fprintf(stderr, "error: this model has no chat template that vkllm can write (a base model?), so it cannot be served\n"); return 1; }
         Srv *S = (Srv *)calloc(1, sizeof *S);

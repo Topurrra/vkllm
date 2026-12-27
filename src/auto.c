@@ -755,7 +755,8 @@ static AutoFit price_plan(const Hardware *h, const ModelMeta *meta, const ModelM
         m->unknown |= dm.unknown;
         /* CPU draft load overlaps the entire live target. Charge target
            verification scratch and the draft logit buffer as runtime storage. */
-        uint64_t logits=(uint64_t)model_meta_header(external)->cfg[C_VOCAB]*(SPEC_MAX+2)*4;
+        int dv = model_meta_header(external)->cfg[C_VOCAB], tv = cfg[C_VOCAB];
+        uint64_t logits=(uint64_t)(dv > tv ? dv : tv)*(SPEC_MAX+2)*4;
         if (auto_sum(&m->host_peak,dm.host_peak) || auto_sum(&m->host_peak,logits) ||
             auto_sum(&m->device,dm.device) || auto_sum(&m->device_growth,dm.device_growth) ||
             auto_sum(&m->staging,dm.staging) || auto_sum(&m->device_kv_initial,dm.device_kv_initial)) return c->fit=AUTO_FIT_UNSUPPORTED;
@@ -950,7 +951,10 @@ static void plan_checked(const Hardware *h,const ModelMeta *meta,const char *dra
         int bad=0;
         if (s==MODEL_META_OK) {
             const VkllmHeader *d=model_meta_header(draft), *t=model_meta_header(meta);
-            bad=d->cfg[C_VOCAB]!=t->cfg[C_VOCAB] || !model_memory_plain_draft(draft) ||
+            int dv=d->cfg[C_VOCAB], tv=t->cfg[C_VOCAB];
+            int vdiff=dv>tv ? dv-tv : tv-dv;
+            int vocab_bad=dv!=tv && (d->cfg[C_FAMILY]!=t->cfg[C_FAMILY] || dv<=256 || tv<=256 || vdiff>1024);
+            bad=vocab_bad || !model_memory_plain_draft(draft) ||
                 !model_memory_plain_draft(meta) || (initial.o.kv_ssd&&initial.o.kv_ssd[0]) ||
                 (initial.o.solospec&&initial.o.solospec[0]);
         } else {

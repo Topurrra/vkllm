@@ -49,6 +49,7 @@ typedef struct {
     uint8_t *pfill, *res;                     /* tokens written in the page so far / resident-page bitmap (qnbl bytes each) */
     int qpb;                                  /* bytes of one page record in the spill file (K rows then V rows); 0 = unpaged, RAM-only */
     int vnorm, k_eq_v;                        /* Gemma 4: values are RMS-normalised (no weight); the value is the key projection (no v_proj) */
+    int has_vres; float vres_lam;             /* Value Residual (Superintelligence-1): V = (1 - lam) * V + lam * V0 before KV cache write */
     int inter;                                /* dense MLP width of this layer */
     const float *pa_norm, *pf_norm;           /* Gemma 4: norms on the attention / MLP output before it joins the residual */
     float scalar;                             /* Gemma 4: the residual stream is multiplied by this after the layer (0 = none) */

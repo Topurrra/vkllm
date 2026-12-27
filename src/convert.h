@@ -27,7 +27,7 @@ int vkllm_preflight_safetensors_json(const char *json_text, size_t json_len, cha
 int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_cap);
 
 /* Native C11 single-file .gguf -> .vklm v2 converter (0 Python/NumPy).
-   Supports dense & MoE GGUF architectures (llama, mistral, qwen2, qwen3, qwen3moe, mixtral)
+   Supports dense & MoE GGUF architectures (llama, mistral, qwen2, qwen3, qwen3moe, superintelligence)
    and streaming dequantization of F32/F16/BF16/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q2_K..Q6_K/IQ4_NL/IQ4_XS
    into pre-transposed WT_RP_* tiles. opt->src_dir is the path to the input .gguf file. */
 int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap);

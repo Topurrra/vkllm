@@ -18,6 +18,7 @@
 // 13 PLE gate:    a[t*as + i] = gelu_tanh(b[t*bs + i]) * e[t*es + i]      (Gemma 4 per-layer input)
 // 14 head gate:   a[t*as + i] *= sigmoid(b[t*bs + i/k])                 (k = head width)
 // 15 hc mid+inj:  gi < as_: a[gi] = silu(a[gi] * f); else c[gi - as_] = 2 * sigmoid(b[gi - as_] * f)
+// 16 vres lerp:   a[t*as + i] = (1 - f) * a[t*as + i] + f * b[t*bs + i]
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uvec2 a, b, c, d, e;
@@ -77,5 +78,8 @@ void main() {
     } else if (p.op == 15) {
         if (gi < p.as_) A.v[gi] = silu(A.v[gi] * p.f);
         else F32(p.c).v[gi - p.as_] = 2.0 * sigmoid(B.v[gi - p.as_] * p.f);
+    } else if (p.op == 16) {
+        int o = t * p.as_ + i;
+        A.v[o] = (1.0 - p.f) * A.v[o] + p.f * B.v[t * p.bs + i];
     }
 }

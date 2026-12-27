@@ -145,7 +145,7 @@ struct Model {
     ModelStopFn weight_stop; void *weight_stop_user; /* borrowed only across forward_chunk */
     float *inv_freq;
     char *chat_system;                        /* default system prompt of the chat template ("chat.default_system" tensor; Llama-style models), or NULL */
-    int gemma, gelu, hdm, nkvm, imax;         /* Gemma 4: on, GELU (tanh) MLP, the largest head size / KV heads / MLP width of any layer (buffer sizes) */
+    int gemma, si, vres, gelu, hdm, nkvm, imax; /* Gemma 4 / Superintelligence-1: flags, GELU MLP, largest head / KV / MLP widths */
     float embed_scale, softcap;               /* Gemma 4: embeddings times sqrt(hidden); final logits = softcap * tanh(logits / softcap) (0 = none) */
     const float *inv_freq_g;                  /* Gemma 4: RoPE table of the global layers (the model's inv_freq is the sliding layers') */
     int gple_dim;                             /* Gemma 4 E-models: width of the per-layer embeddings (0 = none) */
@@ -179,7 +179,7 @@ struct Model {
     float *H, *normed, *mid, *upb, *X, *Y, *inj, *injraw, *tmp;
     int8_t *qa, *qb; float *qad, *qbd;
     float *QKV, *Z, *BA, *CORE;
-    float *QP, *KP, *VP, *IDX, *QH, *IQ, *AO; int *sel; int *nsel; float *tscore;
+    float *QP, *KP, *VP, *V0, *IDX, *QH, *IQ, *AO; int *sel; int *nsel; float *tscore;
     float *RL, *SG, *Xs, *GU, *Hs, *DS; int *slot_tok; float *slot_w; int *ex_count, *ex_start; int *topi; float *topw;
     float *E, *KB, *VB, *GV;
     float *hidrows, *cat2;

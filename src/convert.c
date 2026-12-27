@@ -469,6 +469,7 @@ static const char *normalize_name(const char *raw) {
     if (starts_with(raw, "model.mtp.")) return raw + 6;
     if (starts_with(raw, "model.language_model.")) return raw + 21;
     if (starts_with(raw, "model.")) return raw + 6;
+    if (starts_with(raw, "inner.")) return raw + 6;
     return raw;
 }
 
@@ -521,27 +522,32 @@ static int st_add_shard(StIndex *idx, const char *path, char *err, size_t err_ca
             return -1;
         }
         int nd = cJSON_GetArraySize(jsh);
-        if (nd < 1 || nd > 4) {
+        if (nd < 0 || nd > 4) {
             cJSON_Delete(root);
             set_err(err, err_cap, "Unsupported tensor rank %d for '%s' in '%s'.", nd, it->string, path);
             return -1;
         }
         uint64_t shape[4] = { 0, 0, 0, 0 };
         uint64_t numel = 1;
-        for (int d = 0; d < nd; d++) {
-            const cJSON *sd = cJSON_GetArrayItem(jsh, d);
-            if (!cJSON_IsNumber(sd) || sd->valuedouble < 0) {
-                cJSON_Delete(root);
-                set_err(err, err_cap, "Invalid shape dimension for '%s' in '%s'.", it->string, path);
-                return -1;
+        if (nd == 0) {
+            nd = 1;
+            shape[0] = 1;
+        } else {
+            for (int d = 0; d < nd; d++) {
+                const cJSON *sd = cJSON_GetArrayItem(jsh, d);
+                if (!cJSON_IsNumber(sd) || sd->valuedouble < 0) {
+                    cJSON_Delete(root);
+                    set_err(err, err_cap, "Invalid shape dimension for '%s' in '%s'.", it->string, path);
+                    return -1;
+                }
+                shape[d] = (uint64_t)sd->valuedouble;
+                if (shape[d] > 0 && numel > UINT64_MAX / shape[d]) {
+                    cJSON_Delete(root);
+                    set_err(err, err_cap, "Shape overflow for '%s' in '%s'.", it->string, path);
+                    return -1;
+                }
+                numel *= shape[d];
             }
-            shape[d] = (uint64_t)sd->valuedouble;
-            if (shape[d] > 0 && numel > UINT64_MAX / shape[d]) {
-                cJSON_Delete(root);
-                set_err(err, err_cap, "Shape overflow for '%s' in '%s'.", it->string, path);
-                return -1;
-            }
-            numel *= shape[d];
         }
         const cJSON *jb = cJSON_GetArrayItem(jof, 0);
         const cJSON *je = cJSON_GetArrayItem(jof, 1);
@@ -762,6 +768,7 @@ typedef struct {
     float rope_theta;
     int is_llama;
     int is_gemma;
+    int is_si;
     int is_minicpm;
     int is_qwen_dense;
     int tied_embeddings;
@@ -856,6 +863,30 @@ static int build_rope_tables(ModelCfg *mc, const cJSON *t, char *err, size_t err
             for (int i = 0; i < ang; i++)
                 mc->rope_inv_freq_g[i] = (float)((1.0 / pow(f_theta, (double)(2 * i) / (double)ghd)) / factor);
         }
+        return 0;
+    }
+
+    if (mc->is_si) {
+        int rot = mc->cfg[C_ROT_DIM];
+        int half = rot / 2;
+        if (half <= 0) {
+            set_err(err, err_cap, "Invalid rotary dimension %d.", rot);
+            return -1;
+        }
+        double s_theta = (double)mc->rope_theta;
+        double f_theta = j_dbl(t, "rope_theta", 100000.0);
+        mc->rope_inv_len = half + 1;
+        mc->rope_inv_freq = (float *)calloc((size_t)mc->rope_inv_len, sizeof(float));
+        if (!mc->rope_inv_freq) return -1;
+        for (int i = 0; i < half; i++)
+            mc->rope_inv_freq[i] = (float)(1.0 / pow(s_theta, (double)(2 * i) / (double)rot));
+        mc->rope_inv_freq[half] = 1.0f;
+
+        mc->rope_inv_g_len = half;
+        mc->rope_inv_freq_g = (float *)calloc((size_t)mc->rope_inv_g_len, sizeof(float));
+        if (!mc->rope_inv_freq_g) return -1;
+        for (int i = 0; i < half; i++)
+            mc->rope_inv_freq_g[i] = (float)(1.0 / pow(f_theta, (double)(2 * i) / (double)rot));
         return 0;
     }
 
@@ -1023,13 +1054,18 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
         set_err(err, err_cap, "Gemma 4 MoE is not supported by vkllm; dense Gemma 4 models (E2B, E4B, 12B, 31B) are.");
         return -1;
     }
+    mc->is_si = !strcmp(mt_text, "reasoning_lm") || !strcmp(mt_root, "reasoning_lm");
+    if (mc->is_si && j_int(t, "attn_res_blocks", 0) > 0) {
+        set_err(err, err_cap, "reasoning_lm checkpoints with attn_res_blocks > 0 are not supported.");
+        return -1;
+    }
     mc->is_qwen_dense = !has_lin && experts == 0 && str_in_list(mt_text, QWEN_DENSE_TYPES);
     mc->is_minicpm = strstr(mt_both, "minicpm5") != NULL;
-    mc->is_llama = mc->is_gemma || mc->is_qwen_dense || (!has_lin && str_in_list(mt_text, LLAMA_TYPES));
+    mc->is_llama = mc->is_gemma || mc->is_si || mc->is_qwen_dense || (!has_lin && str_in_list(mt_text, LLAMA_TYPES));
 
     if (!has_lin && !mc->is_gemma && !mc->is_llama && !mc->is_minicpm) {
         set_err(err, err_cap,
-                "Unsupported HuggingFace model_type '%s' (supported: Qwen3/3.5/3.6/4, Qwen3-MoE, Llama 3, Mistral, Mixtral, Gemma 4, MiniCPM5, SmolLM).",
+                "Unsupported HuggingFace model_type '%s' (supported: Qwen3/3.5/3.6/4, Qwen3-MoE, Llama 3, Mistral, Mixtral, Gemma 4, MiniCPM5, SmolLM, Superintelligence-1).",
                 mt_text[0] ? mt_text : "unknown");
         return -1;
     }
@@ -1165,6 +1201,12 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
             for (int i = 0; i < layers; i++) mc->layer_types[i] = ((i + 1) % 6) ? 2 : 1;
         }
         mc->layer_types[layers - 1] = 1;
+    } else if (mc->is_si) {
+        int sw = j_int(t, "sliding_window", 0);
+        int ge = j_int(t, "global_attention_every", 4);
+        c[C_WINDOW] = sw;
+        for (int i = 0; i < layers; i++)
+            mc->layer_types[i] = (sw > 0 && (ge <= 0 || ((i + 1) % ge) != 0)) ? 2 : 1;
     } else if (mc->is_llama) {
         int sw = !strcmp(mt_text, "mistral") ? j_int(t, "sliding_window", 0) : 0;
         for (int i = 0; i < layers; i++) mc->layer_types[i] = sw > 0 ? 2 : 1;
@@ -1189,6 +1231,10 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
         c[C_G_SOFTCAP] = (int)llround(j_dbl(t, "final_logit_softcapping", 0.0) * 1000.0);
         c[C_G_PLE] = j_int(t, "hidden_size_per_layer_input", 0);
         c[C_G_KVSHARE] = j_int(t, "num_kv_shared_layers", 0);
+    } else if (mc->is_si) {
+        theta = j_dbl(t, "rope_local_theta", theta);
+        c[C_G_FLAGS] = 8;
+        c[C_G_SOFTCAP] = (int)llround(j_dbl(t, "final_logit_softcapping", 0.0) * 1000.0);
     }
 
     mc->rms_eps = (float)j_dbl(t, "rms_norm_eps", 1e-6);
@@ -1660,6 +1706,7 @@ static int detect_chat_kind(const char *tmpl) {
     if (strstr(tmpl, "[INST]")) {
         return (strstr(tmpl, "' [/INST]") || strstr(tmpl, "\" [/INST]")) ? CHAT_KIND_MISTRAL1 : CHAT_KIND_MISTRAL3;
     }
+    if (strstr(tmpl, "<|user|>") && strstr(tmpl, "<|assistant|>") && strstr(tmpl, "<|end|>")) return CHAT_KIND_PHI3;
     if (strstr(tmpl, "<|user|>") && strstr(tmpl, "<|assistant|>") && strstr(tmpl, "eos_token")) return CHAT_KIND_ZEPHYR;
     return 0;
 }
@@ -2036,7 +2083,7 @@ static int stream_quantize_rows(VklmWriter *w, const uint8_t *src, int src_dtype
 static int is_f32_key(const char *name) {
     static const char *const F32_KEYS[] = {
         "mlp.gate.weight", "shared_expert_gate", "block_inject_weight",
-        "in_proj_a", "in_proj_b", "pos_embed", NULL
+        "in_proj_a", "in_proj_b", "pos_embed", "self_attn.gate_proj.weight", NULL
     };
     if (ends_with(name, "conv1d.weight")) return 1;
     if (strstr(name, "norm") != NULL || strstr(name, "bias") != NULL) return 1;
@@ -2056,6 +2103,9 @@ static int select_qtype(const char *name, int ndim, const uint64_t shape[4], int
     else if (strstr(name, ".mlp.experts.") != NULL) q = expert_type;
     else q = dense_type;
     uint64_t cols = shape[ndim - 1];
+    if (q == WT_Q4 && cols <= 1024 &&
+        (!strcmp(name, "embed_tokens.weight") || !strcmp(name, "lm_head.weight")))
+        q = WT_Q8;
     if (q != WT_F16 && q != WT_F32 && (cols % QBLOCK) != 0) q = WT_F32;
     return q;
 }
@@ -2079,8 +2129,8 @@ static int is_repack_eligible(const char *name, int qtype, int ndim, const uint6
 static int needs_norm_shift(const ModelCfg *mc, const char *name) {
     int fam = mc->cfg[C_FAMILY];
     if (fam != FAMILY_MINICPM5 && fam != FAMILY_LLAMA) return 0;
-    if (mc->is_gemma) return ends_with(name, "norm.weight");
-    if (ends_with(name, "layernorm.weight") || !strcmp(name, "norm.weight")) return 1;
+    if (mc->is_gemma || mc->is_si) return ends_with(name, "norm.weight");
+    if (ends_with(name, "layernorm.weight") || ends_with(name, "_out_norm.weight") || !strcmp(name, "norm.weight")) return 1;
     if (fam == FAMILY_LLAMA && (ends_with(name, "q_norm.weight") || ends_with(name, "k_norm.weight"))) return 1;
     return 0;
 }
@@ -2100,6 +2150,14 @@ static void map_tensor_name(const ModelCfg *mc, const char *norm, char *out, siz
         replace_substr(out, cap, "post_attention_layernorm.weight", "post_attn_out_norm.weight");
         replace_substr(out, cap, "pre_feedforward_layernorm.weight", "post_attention_layernorm.weight");
         replace_substr(out, cap, "post_feedforward_layernorm.weight", "post_ffn_out_norm.weight");
+    } else if (mc->is_si) {
+        if (!strcmp(out, "tok_emb.weight")) snprintf(out, cap, "embed_tokens.weight");
+        replace_substr(out, cap, ".attn_norm.weight", ".input_layernorm.weight");
+        replace_substr(out, cap, ".mlp_norm.weight", ".post_attention_layernorm.weight");
+        replace_substr(out, cap, ".post_attn_norm.weight", ".post_attn_out_norm.weight");
+        replace_substr(out, cap, ".post_mlp_norm.weight", ".post_ffn_out_norm.weight");
+        replace_substr(out, cap, ".attn.g_proj.weight", ".self_attn.gate_proj.weight");
+        replace_substr(out, cap, ".attn.", ".self_attn.");
     }
     replace_substr(out, cap, "mlp.shared_experts.", "mlp.shared_expert.");
     replace_substr(out, cap, "block_sparse_moe.gate.weight", "mlp.gate.weight");
@@ -2597,6 +2655,7 @@ int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_c
             (void)engram_done;
         }
     }
+    if (rc == 0 && mc.is_si && !mc.default_system) mc.default_system = xstrdup("Reasoning effort: medium");
     if (rc == 0 && mc.default_system && mc.default_system[0]) {
         size_t slen = strlen(mc.default_system);
         int64_t *sb = (int64_t *)malloc(slen * sizeof(int64_t));
@@ -3162,7 +3221,9 @@ typedef struct {
     uint64_t alignment;
     int layers, hidden, inter, heads, kv_heads, head_dim, rot_dim, sliding_window;
     int experts, topk, moe_inter, shared_experts, shared_inter;
-    double rms_eps, rope_theta, rope_factor, rope_orig_ctx;
+    double rms_eps, rope_theta, rope_theta_swa, rope_factor, rope_orig_ctx, logit_softcap;
+    uint8_t swa_pattern[MAX_LAYERS];
+    int swa_pattern_n;
     char rope_scaling_type[32];
     char tok_model[32], tok_pre[64];
     const uint8_t *tok_pieces; uint64_t tok_n; size_t tok_pieces_bytes;
@@ -3392,6 +3453,12 @@ static int gg_map_tensor_name(const char *gg_name, char *out, size_t cap, int *i
     else if (!strcmp(s, "attn_output.bias"))      dst = "self_attn.o_proj.bias";
     else if (!strcmp(s, "attn_q_norm.weight"))    dst = "self_attn.q_norm.weight";
     else if (!strcmp(s, "attn_k_norm.weight"))    dst = "self_attn.k_norm.weight";
+    else if (!strcmp(s, "attn_gate.weight"))      dst = "self_attn.gate_proj.weight";
+    else if (!strcmp(s, "post_attention_norm.weight") || !strcmp(s, "attn_post_norm.weight"))
+                                                  dst = "post_attn_out_norm.weight";
+    else if (!strcmp(s, "post_ffw_norm.weight") || !strcmp(s, "ffn_post_norm.weight"))
+                                                  dst = "post_ffn_out_norm.weight";
+    else if (!strcmp(s, "attn_vres_lambda.weight")) dst = "self_attn.v_lambda";
     else if (!strcmp(s, "ffn_gate.weight"))       dst = "mlp.gate_proj.weight";
     else if (!strcmp(s, "ffn_up.weight"))         dst = "mlp.up_proj.weight";
     else if (!strcmp(s, "ffn_down.weight"))       dst = "mlp.down_proj.weight";
@@ -3570,6 +3637,22 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
             double v; if (gg_val_to_dbl(&cur, vt, &v) != 0) goto kv_err; gm.rms_eps = v;
         } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "rope.freq_base")) {
             double v; if (gg_val_to_dbl(&cur, vt, &v) != 0) goto kv_err; gm.rope_theta = v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "rope.freq_base_swa")) {
+            double v; if (gg_val_to_dbl(&cur, vt, &v) != 0) goto kv_err; gm.rope_theta_swa = v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "final_logit_softcapping")) {
+            double v; if (gg_val_to_dbl(&cur, vt, &v) != 0) goto kv_err; gm.logit_softcap = v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "attention.sliding_window_pattern") && vt == GG_V_ARR) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            if (gg_read_u32(&cur, &et) != 0 || gg_read_u64(&cur, &cnt) != 0 || !gg_scalar_size(et)) goto kv_err;
+            gm.swa_pattern_n = 0;
+            for (uint64_t j = 0; j < cnt; j++) {
+                int64_t bv = 0;
+                if (gg_val_to_i64(&cur, et, &bv) != 0) goto kv_err;
+                if (j < MAX_LAYERS) {
+                    gm.swa_pattern[j] = bv ? 1 : 0;
+                    gm.swa_pattern_n = (int)(j + 1);
+                }
+            }
         } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "rope.dimension_count")) {
             int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.rot_dim = (int)v;
         } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "rope.scaling.type") && vt == GG_V_STR) {
@@ -3600,14 +3683,16 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
     }
 
     int arch_ok = !strcmp(gm.arch, "llama") || !strcmp(gm.arch, "mistral") ||
-                  !strcmp(gm.arch, "qwen2") || !strcmp(gm.arch, "qwen3") || !strcmp(gm.arch, "qwen3moe");
+                  !strcmp(gm.arch, "qwen2") || !strcmp(gm.arch, "qwen3") || !strcmp(gm.arch, "qwen3moe") ||
+                  !strcmp(gm.arch, "superintelligence");
     if (!arch_ok) {
         set_err(err, err_cap,
-                "Unsupported GGUF architecture '%s' (supported: llama, mistral, qwen2, qwen3, qwen3moe).",
+                "Unsupported GGUF architecture '%s' (supported: llama, mistral, qwen2, qwen3, qwen3moe, superintelligence).",
                 gm.arch[0] ? gm.arch : "unknown");
         goto cleanup;
     }
-    int is_neox = starts_with(gm.arch, "qwen");
+    int is_si = !strcmp(gm.arch, "superintelligence");
+    int is_neox = starts_with(gm.arch, "qwen") || is_si;
 
     /* Parse tensor directory */
     tensors = (GgConvTensor *)calloc((size_t)n_tensors, sizeof(GgConvTensor));
@@ -3703,6 +3788,7 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
 
     /* Populate ModelCfg */
     mc.is_llama = 1;
+    mc.is_si = is_si;
     mc.rms_eps = (float)gm.rms_eps;
     mc.rope_theta = (float)gm.rope_theta;
     mc.ple_layer = -1;
@@ -3729,7 +3815,19 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
     c[C_FAMILY]       = FAMILY_LLAMA;
     c[C_BOS]          = gm.bos_id;
     c[C_WINDOW]       = gm.sliding_window;
-    for (int l = 0; l < gm.layers; l++) mc.layer_types[l] = gm.sliding_window > 0 ? 2 : 1;
+    for (int l = 0; l < gm.layers; l++) {
+        if (gm.swa_pattern_n >= gm.layers)
+            mc.layer_types[l] = (gm.sliding_window > 0 && gm.swa_pattern[l]) ? 2 : 1;
+        else if (is_si && gm.sliding_window > 0)
+            mc.layer_types[l] = ((l + 1) % 4 == 0) ? 1 : 2;
+        else
+            mc.layer_types[l] = gm.sliding_window > 0 ? 2 : 1;
+    }
+    if (is_si) {
+        c[C_G_FLAGS] |= 8;
+        if (gm.logit_softcap > 0.0)
+            c[C_G_SOFTCAP] = (int)llround(gm.logit_softcap * 1000.0);
+    }
 
     /* Chat template flags */
     {
@@ -3761,6 +3859,7 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
         if (strstr(tmpl, "<tool_call>") && strstr(tmpl, "<function=")) flags |= CHAT_TOOLS_QWEN;
         c[C_CHAT] = flags;
         if ((flags & CHAT_STYLE_MASK) == 0 && tmpl[0]) mc.default_system = extract_default_system(tmpl);
+        if (is_si && !mc.default_system) mc.default_system = xstrdup("Reasoning effort: medium");
     }
 
     /* Build RoPE inv_freq table */
@@ -3770,8 +3869,10 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
         mc.rope_inv_freq = (float *)malloc((size_t)mc.rope_inv_len * sizeof(float));
         if (!mc.rope_inv_freq) { set_err(err, err_cap, "Out of memory allocating RoPE table."); goto cleanup; }
         double lin_factor = (!strcmp(gm.rope_scaling_type, "linear") && gm.rope_factor > 0.0) ? gm.rope_factor : 1.0;
+        double base_theta = (is_si && gm.rope_theta_swa > 0.0) ? gm.rope_theta_swa : gm.rope_theta;
+        if (is_si) mc.rope_theta = (float)base_theta;
         for (int i = 0; i < half; i++) {
-            double inv = 1.0 / pow(gm.rope_theta, (double)(2 * i) / (double)gm.rot_dim);
+            double inv = 1.0 / pow(base_theta, (double)(2 * i) / (double)gm.rot_dim);
             mc.rope_inv_freq[i] = (float)(inv / lin_factor);
         }
         mc.rope_inv_freq[half] = 1.0f;
@@ -3781,6 +3882,15 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
                 gg_decode_row_to_f32(rope_freqs_t->data, rope_freqs_t->gtype, (int)rope_freqs_t->ne[0], rf, 0);
                 for (int i = 0; i < half; i++) if (rf[i] > 0.0f && isfinite(rf[i])) mc.rope_inv_freq[i] /= rf[i];
                 free(rf);
+            }
+        }
+        if (is_si) {
+            mc.rope_inv_g_len = half;
+            mc.rope_inv_freq_g = (float *)malloc((size_t)mc.rope_inv_g_len * sizeof(float));
+            if (!mc.rope_inv_freq_g) { set_err(err, err_cap, "Out of memory allocating global RoPE table."); goto cleanup; }
+            for (int i = 0; i < half; i++) {
+                double inv = 1.0 / pow(gm.rope_theta, (double)(2 * i) / (double)gm.rot_dim);
+                mc.rope_inv_freq_g[i] = (float)(inv / lin_factor);
             }
         }
     }
@@ -4069,6 +4179,11 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
             if (writer_add_blob(&w, "chat.default_system", WT_I64, 1, sh, sb, slen * 8, err, err_cap) != 0) rc = -1;
             free(sb);
         }
+    }
+    if (rc == 0 && mc.rope_inv_freq_g && mc.rope_inv_g_len > 0) {
+        uint64_t sh[4] = { (uint64_t)mc.rope_inv_g_len, 0, 0, 0 };
+        if (writer_add_blob(&w, "rope.inv_freq_g", WT_F32, 1, sh,
+                            mc.rope_inv_freq_g, (size_t)mc.rope_inv_g_len * 4, err, err_cap) != 0) rc = -1;
     }
     if (rc == 0 && mc.rope_inv_freq && mc.rope_inv_len > 0) {
         uint64_t sh[4] = { (uint64_t)mc.rope_inv_len, 0, 0, 0 };

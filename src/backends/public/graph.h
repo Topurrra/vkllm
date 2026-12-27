@@ -23,7 +23,7 @@ typedef struct GpuGraph {
 
     /* Operator semantics and opt-in routes granted by the validated graph.
        A grant still requires each backend's geometry and resource checks. */
-    int short_conv, direct_gamma, scalar_gate, separate_rope, post_norm;
+    int short_conv, direct_gamma, scalar_gate, separate_rope, post_norm, vres;
     int packed_prompt, packed_gate, grouped_decode, wide_decode, residual_norm, greedy_replay;
 
     /* Callbacks consume ready host data synchronously. Expert work can overlap

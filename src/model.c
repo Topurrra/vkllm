@@ -3901,6 +3901,14 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
     if (L->q_b) bias_rows(m->QP, nh * hd * qm, L->q_b, nh * hd * qm, T);
     if (own && L->k_b) bias_rows(m->KP, nkv * hd, L->k_b, nkv * hd, T);
     if (own && L->v_b) bias_rows(m->VP, nkv * hd, L->v_b, nkv * hd, T);
+    if (m->vres && own && L->v.data) {
+        size_t nv0 = (size_t)T * nkv * hd;
+        if (L->idx == 0) memcpy(m->V0, m->VP, sizeof(float) * nv0);
+        else if (L->has_vres) {
+            float lam = L->vres_lam, c0 = 1.0f - lam;
+            for (size_t i = 0; i < nv0; i++) m->VP[i] = c0 * m->VP[i] + lam * m->V0[i];
+        }
+    }
     float *tmp = m->tmp;
     for (int t = 0; t < T; t++) {
         int p = m->slot0 + t;
@@ -8631,6 +8639,7 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
         !isfinite(o->ram_budget) || o->ram_budget<0)) return -1;
     const int ink = c[C_FAMILY] == FAMILY_INKLING2;
     int gemma = c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 2);
+    if (c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 8) && gpu_layers > 0 && gpu_layers < nl) return -1;
     int first_share = gemma && c[C_G_KVSHARE] > 0 ? nl - c[C_G_KVSHARE] : nl;
     if (first_share < 1) return -1;
     const int mtp = o->mtp && c[C_MTP_LAYERS] > 0 &&
@@ -9301,7 +9310,7 @@ static const char *dense_text_preflight(Model *m, const VkllmHeader *h, int affi
         nt<12 || nt>64u*1024u*1024u || nt>dir-tok || dir%8 || ds!=size-dir)
         return "invalid bounded tokenizer/directory extent";
     if ((family!=FAMILY_QWEN35 && family!=FAMILY_LLAMA) ||
-        (family==FAMILY_LLAMA && (c[C_G_FLAGS]&2)) || c[C_EXPERTS] || c[C_TOPK] ||
+        (family==FAMILY_LLAMA && (c[C_G_FLAGS]&(2|8))) || c[C_EXPERTS] || c[C_TOPK] ||
         c[C_PLE_LAYER]!=-1 || c[C_IDX_HEADS] || c[C_JEV_SLOTS] || c[C_V_DEPTH] ||
         c[C_MROPE_T]<0 || c[C_MROPE_T]>rd/2 || c[C_MROPE_H]<0 || c[C_MROPE_H]>rd/2 ||
         c[C_MROPE_W]<0 || c[C_MROPE_W]>rd/2 ||
@@ -9623,6 +9632,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     }
     m->eps = hdr->rms_eps; m->theta = hdr->rope_theta;
     m->gemma = m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 2) != 0;   /* Gemma 4 (text) */
+    m->si = m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 8) != 0;      /* Superintelligence / reasoning_lm */
     m->ndir = (int)hdr->n_tensors;
     if (gg) {
         m->dir=model_meta_tensor(gg_meta,0);
@@ -9648,7 +9658,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     m->embed = get_mat(m, "embed_tokens.weight", 1);
     m->lm_head = get_mat(m, "lm_head.weight", 0);
     if (!m->lm_head.data) m->lm_head = m->embed;   /* tied embeddings (small models) */
-    DecoderWeights weights = {m, m->c, HC, m->gemma, m->lfm2, m->lfm3, layer_matrix, layer_vector, layer_has};
+    DecoderWeights weights = {m, m->c, HC, m->gemma, m->lfm2, m->lfm3 || m->si, layer_matrix, layer_vector, layer_has};
     if (HC > 1) decoder_hc(&weights, &m->final_hc, "hyper_connection_mixer", 0);
     else m->final_norm = get_f32(m, "norm.weight");
     char n[200];
@@ -9716,12 +9726,15 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             m->gple_norm = get_f32(m, "per_layer_projection_norm.weight");
             if (m->gple_embed.cols != (int64_t)NL * m->gple_dim || m->gple_proj.rows != (int64_t)NL * m->gple_dim) { fprintf(stderr, "error: bad per-layer embeddings in the model file\n"); exit(1); }
         }
+    } else if (m->si) {
+        m->softcap = m->c[C_G_SOFTCAP] / 1000.0f;
     }
     for (int l = 0; l < NL && !m->ink; l++) {
         const Layer *L = &m->layers[l];
         if (L->full && L->hd > m->hdm) m->hdm = L->hd;
         if (L->full && L->nkv > m->nkvm) m->nkvm = L->nkv;
         if (!L->moe && L->inter > m->imax) m->imax = L->inter;
+        if (L->has_vres) m->vres = 1;
     }
     if (!m->ink && !m->gemma)   /* is there an output gate in q_proj? (Qwen3.5 / Qwen4 / MiniCPM5-MoE yes; Llama no) */
         for (int l = 0; l < NL; l++) {
@@ -9835,6 +9848,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     m->qb = (int8_t *)rm_aligned(m,RM_SCRATCH,(size_t)B * qmax); m->qbd = AF(XD_ROW(B * qmax / QBLOCK) + 64);
     m->QKV = AF(B * CD); m->Z = AF(B * VD); m->BA = AF(B * 2 * nv); m->CORE = AF(B * VD);
     m->QP = AF(B * nh * hd * 2); m->KP = AF(B * nkv * hd); m->VP = AF(B * nkv * hd);
+    if (m->vres) m->V0 = AF((size_t)B * nkv * hd);
     m->IDX = AF(B * (ih + 1) * (id > 0 ? id : 1)); m->QH = AF(B * nh * hd); m->IQ = AF(B * (ih > 0 ? ih : 1) * (id > 0 ? id : 1)); m->AO = AF(B * nh * hd);
     m->sel = (int *)rm_aligned(m,RM_SCRATCH,sizeof(int) * (size_t)B * (budget + ratio + 1)); m->nsel = (int *)rm_aligned(m,RM_SCRATCH,sizeof(int) * B);
     m->tscore = AF((size_t)m->nthreads * ctx * 2);
@@ -9928,6 +9942,16 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             Layer *L = &m->layers[l];
             if (!L->window && rg->nbytes != sizeof(float) * (size_t)(L->hd / 2)) { fprintf(stderr, "error: bad rope.inv_freq_g in the model file\n"); exit(1); }
             L->inv = L->window ? NULL : m->inv_freq_g;
+        }
+    } else if (m->si) {
+        const VkllmTensor *rg = find_tensor(m, "rope.inv_freq_g");
+        if (rg) {
+            if (rg->nbytes != sizeof(float) * (size_t)(m->c[C_ROT_DIM] / 2)) {
+                fprintf(stderr, "error: bad rope.inv_freq_g in the model file\n"); exit(1);
+            }
+            m->inv_freq_g = get_f32(m, "rope.inv_freq_g");
+            for (int l = 0; l < NL; l++)
+                if (m->layers[l].full && !m->layers[l].window) m->layers[l].inv = m->inv_freq_g;
         }
     }
     /* GPU offload */

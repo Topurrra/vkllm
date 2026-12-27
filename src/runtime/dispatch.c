@@ -51,11 +51,13 @@ GpuGraph *session_graph(Model *m) {
        at dispatch. A matching filename or width grants no capabilities. */
     g->short_conv = m->lfm2;
     g->direct_gamma = model_is_gguf(m) != 0;
-    g->scalar_gate = g->post_norm = m->lfm3;
-    g->separate_rope = m->gemma || g->scalar_gate;
+    g->scalar_gate = m->lfm3 || m->si;
+    g->post_norm = m->lfm3;
+    g->separate_rope = m->gemma || m->lfm3 || m->si;
+    g->vres = m->vres;
     g->packed_prompt = g->packed_gate = g->short_conv;
     g->grouped_decode = g->short_conv;
-    g->wide_decode = g->scalar_gate;
+    g->wide_decode = m->lfm3;
     g->residual_norm = g->short_conv || g->post_norm;
     g->greedy_replay = g->short_conv || (!m->ink && m->HCn == 1 && !m->gple_dim && !m->ple.ring && model_truncatable(m));
     if (m->ink) {

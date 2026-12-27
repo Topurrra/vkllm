@@ -161,7 +161,7 @@ typedef struct {
 } GLayer;
 
 enum { S_H, S_X, S_NRM, S_MID, S_UPB, S_INJR, S_INJ, S_Y, S_QKV, S_Z, S_BA, S_CORE, S_QP, S_KP, S_VP, S_QH, S_AO,
-       S_IDX, S_IQ, S_ISC, S_IFL, S_RL, S_SG, S_TOPI, S_TOPW, S_GU, S_GUS, S_HS, S_HSS, S_DS, S_DSS, S_RP, S_INVF, S_CPUP, S_IDX2, S_W2, S_ATP, S_INVFG, S_PLI, S_PG, S_PG2, S_DYN, S_QX, S_QXD, S_N };
+       S_IDX, S_IQ, S_ISC, S_IFL, S_RL, S_SG, S_TOPI, S_TOPW, S_GU, S_GUS, S_HS, S_HSS, S_DS, S_DSS, S_RP, S_INVF, S_CPUP, S_IDX2, S_W2, S_ATP, S_INVFG, S_PLI, S_PG, S_PG2, S_DYN, S_QX, S_QXD, S_V0, S_N };
 
 #define EC_PER_LAYER 4   /* side queue of the hot-expert cache: the most experts one MoE layer step copies in */
 #define TQ_N 64          /* its command buffers: the most layer steps of one decoding step that hand copies to the copy queue */
@@ -2068,6 +2068,7 @@ static VkDeviceSize scratch_layout_n(const GpuGraph *m, int Bc, Addr base, Addr 
     if (m->short_conv) { n[S_QKV] = (size_t)Bc * 3 * D; n[S_CORE] = (size_t)Bc * D; }
     if (m->scalar_gate) n[S_Z] = (size_t)Bc * nh;   /* packed scalar gate logits, never concurrent with DeltaNet */
     n[S_QP] = (size_t)Bc * nh * hd * 2; n[S_KP] = (size_t)Bc * nkv * hd; n[S_VP] = (size_t)Bc * nkv * hd;
+    if (m->vres) n[S_V0] = (size_t)Bc * nkv * hd;
     n[S_QH] = (size_t)Bc * nh * hd; n[S_AO] = (size_t)Bc * nh * hd;
     n[S_IDX] = (size_t)Bc * IW; n[S_IQ] = (size_t)Bc * ih * id; n[S_ISC] = (size_t)Bc * maxg; n[S_IFL] = (size_t)Bc * maxg;
     n[S_RL] = (size_t)Bc * (E > 0 ? E : 1); n[S_SG] = Bc; n[S_TOPI] = (size_t)Bc * K; n[S_TOPW] = (size_t)Bc * K;
@@ -2159,6 +2160,7 @@ int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint
     }
     VkDeviceSize budget = (VkDeviceSize)(g->vram * 0.85);
     VkDeviceSize live_cache = 0;
+    VkDeviceSize proc_usage = 0;
     if (g->has_budget) {   /* what the OS lets this program have now, minus some room for the driver */
         VkPhysicalDeviceMemoryBudgetPropertiesEXT mb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
         VkPhysicalDeviceMemoryProperties2 mp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &mb};
@@ -2170,8 +2172,11 @@ int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint
                 best = mb.heapBudget[i];
                 usage = mb.heapUsage[i];
             }
+        proc_usage = usage;
         VkDeviceSize reserve = 384ull << 20;
-        if (best > reserve && best - reserve < budget) budget = best - reserve;
+        VkDeviceSize avail = best > usage ? best - usage : 0;
+        if (avail > reserve && avail - reserve < budget) budget = avail - reserve;
+        else if (best > 0 && avail <= reserve) budget = 0;
         if (auto_cache_base) live_cache = gpu_auto_cache_room(g->vram, best, usage, auto_cache_base);
         fprintf(stderr, "gpu: %.1f GB of GPU memory, the system lets this program use %.1f GB\n", g->vram / 1e9, best / 1e9);
     }
@@ -2211,11 +2216,16 @@ int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint
         /* A model that does not fit whole shares the card with the CPU anyway: other programs (the desktop, a browser) keep part of the card, and
            once this program's memory reaches that, the driver spills layers into system memory over PCIe (Gemma 4 12B q4 on an 8 GB RTX 4060 with
            2.3 GB used by the desktop: 36 layers write 18 tok/s, 38 layers 10, 40 layers 4). So the last 15% are not used for it. */
-        VkDeviceSize safe = (VkDeviceSize)(g->vram * 0.70);
+        VkDeviceSize safe_tot = (VkDeviceSize)(g->vram * 0.70);
+        VkDeviceSize safe = safe_tot > proc_usage ? safe_tot - proc_usage : 0;
         if (pass == 0 && want < 0 && n < maxn && safe < budget) budget = safe; else break;
     }
     if (want > 0 && n < want && n < maxn)
         fprintf(stderr, "gpu: only %d of the %d requested layers fit in %.1f GB of GPU memory\n", n, want, g->vram / 1e9);
+    if (m->vres && n > 0 && n < NL) {
+        if (want > 0) fprintf(stderr, "gpu: value-residual models require all %d layers in GPU memory; using the CPU\n", NL);
+        n = 0;
+    }
     /* automatic: the DFlash draft after the dense layers (it runs every step), before the routed experts and their cache */
     if (g->df_need && !g->df_force && used + g->df_need <= budget) { used += g->df_need; g->df_fit = 1; }
     int nex = 0, E = m->c[C_EXPERTS];
@@ -4003,6 +4013,16 @@ static void attention(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T, int
         add_bias(g, s[S_QP], nh * hd * qm, G->q_b, nh * hd * qm, T);
         if (own) { add_bias(g, s[S_KP], nkv * hd, G->k_b, nkv * hd, T); add_bias(g, s[S_VP], nkv * hd, G->v_b, nkv * hd, T); }
         group(g, 0);
+    }
+    if (m->vres && own && G->v.rows && (L->idx == 0 || L->has_vres)) {
+        PcEw e = {0};
+        e.op = L->idx == 0 ? 6 : 16;
+        e.a = L->idx == 0 ? s[S_V0] : s[S_VP];
+        e.b = L->idx == 0 ? s[S_VP] : s[S_V0];
+        e.count = T * nkv * hd;
+        e.n = e.as = e.bs = nkv * hd;
+        e.f = L->vres_lam;
+        ew(g, e);
     }
     group(g, 1);   /* q and k/v preparation read different inputs and write different outputs */
     PcQk q = {s[S_QP], s[S_QH], G->q_norm, s[S_RP], invf, 0, 0, hd, nh * hd * qm, hd * qm, nh * hd, hd, rot, sh, sw,

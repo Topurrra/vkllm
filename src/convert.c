@@ -1041,7 +1041,7 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
     snprintf(mt_both, sizeof mt_both, "%s%s", mt_root, mt_text);
 
     static const char *const GEMMA4_TYPES[] = { "gemma4_text", "gemma4_unified_text", "gemma4", "gemma4_unified", NULL };
-    static const char *const LLAMA_TYPES[]  = { "llama", "mistral", "smollm", "smollm2", "smollm3", "qwen3_moe", "mixtral", NULL };
+    static const char *const LLAMA_TYPES[]  = { "llama", "mistral", "smollm", "smollm2", "smollm3", "qwen2_moe", "qwen3_moe", "mixtral", NULL };
     static const char *const QWEN_DENSE_TYPES[] = { "qwen2", "qwen3", NULL };
 
     int has_lin = cJSON_GetObjectItemCaseSensitive(t, "linear_num_key_heads") != NULL;
@@ -1064,10 +1064,33 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
     mc->is_llama = mc->is_gemma || mc->is_si || mc->is_qwen_dense || (!has_lin && str_in_list(mt_text, LLAMA_TYPES));
 
     if (!has_lin && !mc->is_gemma && !mc->is_llama && !mc->is_minicpm) {
+        const char *why = NULL;
+        if (strstr(mt_both, "deepseek"))
+            why = "DeepSeek MLA does not map onto an existing vkllm kernel";
+        else if (strstr(mt_both, "qwen3_next") || strstr(mt_both, "qwen3next"))
+            why = "qwen3_next is not the Qwen3.5 gated-delta path";
+        else if (strstr(mt_both, "gemma3") || strstr(mt_both, "gemma2"))
+            why = "Gemma 2/3 per-layer sliding windows are not the supported Gemma 4 path";
+        else if (strstr(mt_both, "phi3") || !strcmp(mt_text, "phi"))
+            why = "Phi-3 fused qkv/gate_up is not split onto the existing projections";
+        else if (strstr(mt_both, "gpt_oss") || strstr(mt_both, "gpt-oss"))
+            why = "gpt_oss attention sinks are not a vkllm kernel";
+        if (why) {
+            set_err(err, err_cap, "Refused model_type '%s': %s.", mt_text[0] ? mt_text : "unknown", why);
+            return -1;
+        }
         set_err(err, err_cap,
-                "Unsupported HuggingFace model_type '%s' (supported: Qwen3/3.5/3.6/4, Qwen3-MoE, Llama 3, Mistral, Mixtral, Gemma 4, MiniCPM5, SmolLM, Superintelligence-1).",
+                "Unsupported HuggingFace model_type '%s' (supported: Qwen2/2-MoE/3/3.5/3.6/4, Qwen3-MoE, Llama 3, Mistral, Mixtral, Gemma 4, MiniCPM5, SmolLM, Superintelligence-1).",
                 mt_text[0] ? mt_text : "unknown");
         return -1;
+    }
+    if (strstr(mt_both, "qwen2_moe")) {
+        int sparse = j_int(t, "decoder_sparse_step", 1);
+        const cJSON *dense_layers = cJSON_GetObjectItemCaseSensitive(t, "mlp_only_layers");
+        if (sparse != 1 || (cJSON_IsArray(dense_layers) && cJSON_GetArraySize(dense_layers) > 0)) {
+            set_err(err, err_cap, "Qwen2-MoE with dense layers mixed into the expert stack is not supported.");
+            return -1;
+        }
     }
 
     if (mc->is_minicpm && (j_int(t, "n_group", 1) != 1 || j_int(t, "topk_group", 1) != 1)) {
@@ -3682,12 +3705,27 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
         if (!handled && gg_skip_val(&cur, vt, 0) != 0) goto kv_err;
     }
 
-    int arch_ok = !strcmp(gm.arch, "llama") || !strcmp(gm.arch, "mistral") ||
-                  !strcmp(gm.arch, "qwen2") || !strcmp(gm.arch, "qwen3") || !strcmp(gm.arch, "qwen3moe") ||
+    int arch_ok = !strcmp(gm.arch, "llama") || !strcmp(gm.arch, "mistral") || !strcmp(gm.arch, "mixtral") ||
+                  !strcmp(gm.arch, "qwen2") || !strcmp(gm.arch, "qwen2moe") ||
+                  !strcmp(gm.arch, "qwen3") || !strcmp(gm.arch, "qwen3moe") ||
                   !strcmp(gm.arch, "superintelligence");
     if (!arch_ok) {
+        const char *why = NULL;
+        if (strstr(gm.arch, "deepseek")) why = "DeepSeek MLA does not map onto an existing vkllm kernel";
+        else if (strstr(gm.arch, "qwen3next") || strstr(gm.arch, "qwen3_next"))
+            why = "qwen3_next is not the Qwen3.5 gated-delta path";
+        else if (strstr(gm.arch, "gemma3") || strstr(gm.arch, "gemma2"))
+            why = "Gemma 2/3 per-layer sliding windows are not the supported Gemma 4 path";
+        else if (strstr(gm.arch, "phi3") || !strcmp(gm.arch, "phi"))
+            why = "Phi-3 fused qkv/gate_up is not split onto the existing projections";
+        else if (strstr(gm.arch, "gpt-oss") || strstr(gm.arch, "gpt_oss"))
+            why = "gpt_oss attention sinks are not a vkllm kernel";
+        if (why) {
+            set_err(err, err_cap, "Refused GGUF architecture '%s': %s.", gm.arch[0] ? gm.arch : "unknown", why);
+            goto cleanup;
+        }
         set_err(err, err_cap,
-                "Unsupported GGUF architecture '%s' (supported: llama, mistral, qwen2, qwen3, qwen3moe, superintelligence).",
+                "Unsupported GGUF architecture '%s' (supported: llama, mistral, mixtral, qwen2, qwen2moe, qwen3, qwen3moe, superintelligence).",
                 gm.arch[0] ? gm.arch : "unknown");
         goto cleanup;
     }

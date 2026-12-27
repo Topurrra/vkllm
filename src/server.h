@@ -53,6 +53,7 @@ typedef struct {
     double restore_s, fresh_prefill_s, first_internal_s, total_s;
     double first_model_answer_s; /* model-routed answer only; legacy callback latency stays separate */
     ChatDelivery delivery;
+    int spec_drafted, spec_accepted, spec_rounds, spec_kind; /* this turn only; 0 = no drafter */
     AutoLatencyTurn latency;         /* request-local scalar data; no model pointers after engine unlock */
     double latency_history_overhead, latency_restore_s;
 } ChatResult;

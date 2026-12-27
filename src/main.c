@@ -1037,7 +1037,9 @@ static void grammar_report(const CallState *cs, int success, double start, const
 
 /* ================================================================ generation */
 
-typedef struct { long drafted, accepted, steps; } SpecStats;
+enum { SPEC_KIND_NONE = 0, SPEC_KIND_MTP = 1, SPEC_KIND_COPY = 2, SPEC_KIND_DRAFT_MODEL = 3,
+       SPEC_KIND_SOLOSPEC = 4, SPEC_KIND_DFLASH = 5, SPEC_KIND_HYBRID = 6 };
+typedef struct { long drafted, accepted, steps; int kind; } SpecStats;
 
 /* Generated-byte routing is scalar-complete even when a tokenizer splits a Unicode
    scalar between tokens. Carry at most three bytes; never send an orphaned fragment
@@ -3377,6 +3379,20 @@ gen_cleanup:
     model_auto_copy_reset(m); free(copy_logits);
     if (s->memory_pressure) model_runtime_set(m,MODEL_RT_COPY_LOGITS,0);
     g_gt.prefill_s = t1 - t0; g_gt.decode_s = t2 - t1; g_gt.n_gen = n_gen;
+    if (st) {
+        int kind = SPEC_KIND_NONE;
+        if (use_lm && hyb_copy_drafted > 0 && hyb_lm_drafted > 0) kind = SPEC_KIND_HYBRID;
+        else if (use_copy || (use_lm && hyb_copy_drafted > 0)) kind = SPEC_KIND_COPY;
+        else if (use_ss) kind = SPEC_KIND_SOLOSPEC;
+        else if (use_lm) kind = SPEC_KIND_DRAFT_MODEL;
+        else if (use_df) kind = SPEC_KIND_DFLASH;
+        else if (use_mtp) kind = SPEC_KIND_MTP;
+        st->kind = kind;
+        if (st->drafted == 0 && (hyb_lm_drafted > 0 || hyb_copy_drafted > 0)) {
+            st->drafted = hyb_lm_drafted + hyb_copy_drafted;
+            st->accepted = hyb_lm_accepted + hyb_copy_accepted;
+        }
+    }
     if (!s->quiet && !g_hook && stop != GEN_KV_IO_ERROR) {
         char extra[160] = "";
         if (use_lm && hyb_copy_drafted > 0) {
@@ -3419,6 +3435,7 @@ gen_cleanup:
 static int generate_core(Model *m, const Settings *s, Toks *prompt, Images *im, float *logits,
                          int thinking, SpecStats *st, CallState *cs, ModelProfile *pf) {
     int V = model_vocab(m);
+    if (st) memset(st, 0, sizeof *st);
     g_gt.prefill_s = g_gt.decode_s = 0; g_gt.n_gen = g_gt.partial_tool = 0;
     g_gt.end = CHAT_END_UNSET; g_gt.first_answer = g_gt.first_internal = -1.0;
     if (cs) {
@@ -5823,6 +5840,10 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     g_turn_effort = rq->effort[0] ? rq->effort : S->effort_default;
     g_hook = &hook;
     int stop = generate(m, &ss, &suffix, &suffix_im, S->logits, thinking_on, &S->st, tl ? &cs : NULL);
+    res->spec_drafted = (int)S->st.drafted;
+    res->spec_accepted = (int)S->st.accepted;
+    res->spec_rounds = (int)S->st.steps;
+    res->spec_kind = S->st.kind;
     g_hook = NULL;
     g_turn_user_text = NULL;
     g_turn_effort = NULL;
@@ -7242,7 +7263,8 @@ static TextRuntime *srv_open_text_model(const char *path, const Settings *s, int
         .threads = thr,
         .context = ctx,
         .quiet = s->quiet,
-        .expected_family = family
+        .expected_family = family,
+        .solospec = (family == TP_LIGHTNING && s->solospec[0]) ? s->solospec : NULL
     };
     static AutoGpuCollection gpu_col;
     if (family == TP_LIGHTNING && (s->gpu_layers != 0 || s->gpu_head == 1)) {
@@ -7502,6 +7524,89 @@ static void srv_add_changed(int *keys, int *nkeys, int cap, const char *name) {
     if (*nkeys < cap) keys[(*nkeys)++] = k;
 }
 
+static int convert_dir_exists(const char *path);
+
+static int ascii_has_tail(const char *name, const char *tail) {
+    size_t n = name ? strlen(name) : 0, t = tail ? strlen(tail) : 0;
+    if (!n || n < t) return 0;
+    for (size_t i = 0; i < t; i++) {
+        unsigned char a = (unsigned char)name[n - t + i], b = (unsigned char)tail[i];
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+static int name_is_solospec_dir(const char *name) {
+    return name && strcmp(name, ".") && strcmp(name, "..") && ascii_has_tail(name, "solospec");
+}
+
+static int join_child(char *out, size_t cap, const char *dir, const char *name) {
+    int k = snprintf(out, cap, "%s/%s", dir, name);
+#ifdef _WIN32
+    for (char *p = out; *p; ++p) if (*p == '/') *p = '\\';
+#endif
+    return k > 0 && (size_t)k < cap;
+}
+
+/* A folder whose name ends in SoloSpec, in the same directory as the .vklm. */
+static void srv_find_solospec_dir(const char *model_path, char *out, size_t cap) {
+    if (!out || !cap) return;
+    out[0] = 0;
+    if (!model_path || !*model_path) return;
+    char parent[1024];
+    snprintf(parent, sizeof parent, "%s", model_path);
+    char *slash = NULL;
+    for (char *p = parent; *p; ++p) if (*p == '/' || *p == '\\') slash = p;
+    if (!slash) return;
+    *slash = 0;
+    if (!parent[0] || !convert_dir_exists(parent)) return;
+    const char *stem = slash + 1;
+    char best[1024] = "";
+    int best_score = -1;
+#ifdef _WIN32
+    wchar_t wdir[1100], pat[1120];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, parent, -1, wdir, 1100)) return;
+    if (swprintf(pat, 1120, L"%ls\\*", wdir) < 0) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        char name[512];
+        if (!WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, (int)sizeof name, NULL, NULL)) continue;
+        if (!name_is_solospec_dir(name)) continue;
+        char full[1024];
+        if (!join_child(full, sizeof full, parent, name)) continue;
+        int score = ascii_has_tail(name, "-solospec") ? 8 : 1;
+        for (int i = 0; stem[i] && name[i]; ++i) {
+            unsigned char a = (unsigned char)stem[i], b = (unsigned char)name[i];
+            if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+            if (a != b) break;
+            ++score;
+        }
+        if (score > best_score) { best_score = score; snprintf(best, sizeof best, "%s", full); }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(parent);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!name_is_solospec_dir(e->d_name)) continue;
+        char full[1024];
+        if (!join_child(full, sizeof full, parent, e->d_name) || !convert_dir_exists(full)) continue;
+        int score = ascii_has_tail(e->d_name, "-solospec") ? 8 : 1;
+        if (score > best_score) { best_score = score; snprintf(best, sizeof best, "%s", full); }
+    }
+    closedir(d);
+#endif
+    if (best[0]) snprintf(out, cap, "%s", best);
+}
+
 static char *srv_build_config_json(const Srv *S, int is_post, int saved, int reloaded) {
     const char *style = S->base.temperature <= 0.15 ? "coding" :
                         S->base.temperature >= 0.95 ? "creative" : "balanced";
@@ -7526,6 +7631,16 @@ static char *srv_build_config_json(const Srv *S, int is_post, int saved, int rel
         cJSON_AddStringToObject(res, "pc_mode", pc_mode);
         cJSON_AddStringToObject(res, "draft_model", (g_dlm && S->base.draft_model[0]) ? S->base.draft_model : "");
         cJSON_AddBoolToObject(res, "draft_active", g_dlm != NULL);
+        {
+            int lightning = S->text_rt && text_runtime_family(S->text_rt) == TP_LIGHTNING;
+            char detected[1024] = "";
+            if (lightning) srv_find_solospec_dir(S->base.model, detected, sizeof detected);
+            cJSON_AddBoolToObject(res, "lightning", lightning);
+            cJSON_AddBoolToObject(res, "solospec_on", S->base.solospec[0] != 0);
+            cJSON_AddBoolToObject(res, "solospec_available", detected[0] != 0 || S->base.solospec[0] != 0);
+            cJSON_AddStringToObject(res, "solospec", S->base.solospec);
+            cJSON_AddStringToObject(res, "solospec_detected", detected[0] ? detected : S->base.solospec);
+        }
         cJSON_AddStringToObject(res, "system", S->base.system);
         cJSON_AddStringToObject(res, "ini_path", S->ini_path);
         cJSON *adv = cJSON_AddObjectToObject(res, "advanced");
@@ -7718,6 +7833,48 @@ static char *srv_manage_config(void *user, cJSON *body, int is_post, int *status
         if (srv_reload_model(S, S->base.model, err, sizeof err) != 0)
             return srv_json_err(status, 500, err[0] ? err : "Failed to reload model with new hardware settings.");
         reloaded = 1;
+    }
+
+    cJSON *jsolo = cJSON_GetObjectItemCaseSensitive(body, "solospec");
+    if (jsolo) {
+        int lightning = S->text_rt && text_runtime_family(S->text_rt) == TP_LIGHTNING;
+        if (!lightning)
+            return srv_json_err(status, 400, "SoloSpec is only for a loaded Nemotron Lightning model.");
+        int turn_on = 0;
+        char requested[1024] = "";
+        if (cJSON_IsBool(jsolo)) turn_on = cJSON_IsTrue(jsolo);
+        else if (cJSON_IsString(jsolo) && jsolo->valuestring) {
+            const char *v = jsolo->valuestring;
+            if (!v[0] || !strcmp(v, "off") || !strcmp(v, "false")) turn_on = 0;
+            else if (!strcmp(v, "on") || !strcmp(v, "true")) turn_on = 1;
+            else { turn_on = 1; snprintf(requested, sizeof requested, "%s", v); }
+        } else return srv_json_err(status, 400, "solospec must be true, false, or a folder path.");
+        char detected[1024] = "";
+        srv_find_solospec_dir(S->base.model, detected, sizeof detected);
+        char owned[1024] = "";
+        const char *next = "";
+        if (turn_on) {
+            if (requested[0]) {
+                if (!convert_dir_exists(requested))
+                    return srv_json_err(status, 404, "SoloSpec folder was not found.");
+                snprintf(owned, sizeof owned, "%s", requested);
+            } else if (detected[0]) snprintf(owned, sizeof owned, "%s", detected);
+            else return srv_json_err(status, 404, "No SoloSpec folder sits next to this Lightning model.");
+            next = owned;
+        }
+        if (strcmp(S->base.solospec, next)) {
+            char old[1024];
+            snprintf(old, sizeof old, "%s", S->base.solospec);
+            snprintf(S->base.solospec, sizeof S->base.solospec, "%s", next);
+            char err[256] = "";
+            if (S->base.model[0] && srv_reload_model(S, S->base.model, err, sizeof err) != 0) {
+                snprintf(S->base.solospec, sizeof S->base.solospec, "%s", old);
+                if (old[0] && S->base.model[0]) (void)srv_reload_model(S, S->base.model, NULL, 0);
+                return srv_json_err(status, 500, err[0] ? err : "Failed to reload with SoloSpec.");
+            }
+            reloaded = 1;
+            srv_add_changed(changed, &nchanged, 32, "solospec");
+        }
     }
 
     cJSON *jsave = cJSON_GetObjectItemCaseSensitive(body, "save");

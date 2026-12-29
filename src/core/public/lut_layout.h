@@ -1,4 +1,4 @@
-/* Hardware-adaptive LUT execution layer wire/mode definitions (Phase L0-L5).
+/* Hardware-adaptive LUT execution layer wire/mode/container definitions (Phase L0-L5).
    Pure core header: zero cross-module dependencies. */
 #pragma once
 #include <stddef.h>
@@ -31,13 +31,119 @@ typedef enum {
 
 typedef enum {
     LUT_KIND_NONE     = 0,
-    LUT_KIND_BP4_Q2A  = 1,
-    LUT_KIND_BP4_Q3   = 2,
-    LUT_KIND_TL1      = 3,
-    LUT_KIND_TL2      = 4,
-    LUT_KIND_FLUTE_Q4 = 5,
-    LUT_KIND_FLUTE_Q3 = 6
+    LUT_KIND_BP4_Q2A  = 1, /* 2 bit-planes, g=4 nibbles, TR-row tiled */
+    LUT_KIND_BP4_Q3   = 2, /* 3 bit-planes, g=4 nibbles, TR-row tiled */
+    LUT_KIND_TL1      = 3, /* 2 ternary -> 4-bit nibble (9 states), ARM preferred */
+    LUT_KIND_TL2      = 4, /* 3 ternary -> 4-bit canonical + 1-bit sign, x86 preferred */
+    LUT_KIND_FLUTE_Q4 = 5, /* non-straddling 4-bit codebook tile for Vulkan SMEM */
+    LUT_KIND_FLUTE_Q3 = 6, /* non-straddling 3-bit tile for Vulkan SMEM */
+    LUT_KIND_BP4_Q4   = 7  /* 4 bit-planes, g=4 nibbles, TR-row tiled */
 } LutLayoutKind;
+
+/* Optional read-only compiled bit-plane sidecar container (Phase L1, data-only). */
+#define VKLUT_MAGIC        "VKLUT001"
+#define VKLUT_VERSION      1u
+#define VKLUT_COMPILER_VER 1u
+#define VKLUT_MAX_TENSORS  8192u
+
+typedef struct {
+    char     magic[8];           /* "VKLUT001" */
+    uint32_t version;            /* VKLUT_VERSION (1) */
+    uint32_t compiler_ver;       /* VKLUT_COMPILER_VER (1) */
+    uint32_t isa_tag;            /* LutIsaTag */
+    uint32_t n_entries;          /* 1 .. VKLUT_MAX_TENSORS */
+    uint8_t  package_sha256[32]; /* model_sha256() of immutable source file */
+    uint8_t  header_sha256[32];  /* SHA-256 over LutCacheHdr (header_sha256 zeroed) + LutCacheEnt[n_entries] */
+    uint64_t src_size;           /* source MappedFile.size */
+    uint64_t dir_offset;         /* 64-byte aligned offset of LutCacheEnt[n_entries] */
+    uint64_t total_size;         /* exact file byte length */
+    uint64_t reserved[2];        /* must be 0 */
+} LutCacheHdr;
+
+typedef struct {
+    uint64_t src_off;            /* byte offset of source tensor in source MappedFile */
+    uint64_t lut_off;            /* 64-byte aligned offset in .vklut payload */
+    uint64_t nbytes;             /* exact compiled payload byte length (rows_tiled * row_bytes) */
+    int64_t  rows;               /* original tensor rows */
+    int64_t  cols;               /* original tensor cols */
+    uint32_t src_type;           /* original WT_* wire type (never altered) */
+    uint32_t lut_kind;           /* LutLayoutKind */
+    uint32_t payload_crc32c;     /* Castagnoli CRC32C of [lut_off, lut_off + nbytes) */
+    uint32_t flags;              /* reserved flags (0 in L1) */
+} LutCacheEnt;
+
+_Static_assert(sizeof(LutCacheHdr) == 128, "LutCacheHdr must be 128 bytes");
+_Static_assert(sizeof(LutCacheEnt) == 56,  "LutCacheEnt must be 56 bytes");
+
+/* Borrowed view over one compiled (or sub-sliced) .vklut tensor payload. */
+typedef struct {
+    const uint8_t *data;
+    size_t         nbytes;
+    int64_t        rows;
+    int64_t        rows_tiled;
+    int            cols;
+    uint32_t       src_type;
+    uint32_t       kind;      /* LutLayoutKind */
+    uint32_t       tile_rows; /* 16 (LUT_ISA_X86_AVX2/512) or 4 (LUT_ISA_ARM_NEON/SVE2/REF) */
+    uint32_t       flags;
+} LutTensorView;
+
+static inline uint32_t lut_isa_tile_rows(int isa_tag) {
+    switch (isa_tag) {
+    case LUT_ISA_X86_AVX2:
+    case LUT_ISA_X86_AVX512:
+        return 16u;
+    case LUT_ISA_ARM_NEON:
+    case LUT_ISA_ARM_SVE2:
+    case LUT_ISA_REF:
+        return 4u;
+    default:
+        return 0u;
+    }
+}
+
+static inline int lut_kind_for_wire(int wire_type) {
+    switch (wire_type) {
+    case WT_Q2A:   return LUT_KIND_BP4_Q2A;
+    case WT_Q3:    return LUT_KIND_BP4_Q3;
+    case WT_Q4:
+    case WT_RP_Q4: return LUT_KIND_BP4_Q4;
+    default:       return LUT_KIND_NONE;
+    }
+}
+
+static inline int lut_kind_bits(int kind) {
+    switch (kind) {
+    case LUT_KIND_BP4_Q2A: return 2;
+    case LUT_KIND_BP4_Q3:  return 3;
+    case LUT_KIND_BP4_Q4:  return 4;
+    default:               return 0;
+    }
+}
+
+static inline size_t lut_bp4_row_bytes(int kind, int cols) {
+    if (cols <= 0 || cols > (1 << 20)) return 0;
+    switch (kind) {
+    case LUT_KIND_BP4_Q2A:
+        return (cols >= 256 && (cols % 256) == 0) ? weight_row_bytes(WT_Q2A, cols) : 0u;
+    case LUT_KIND_BP4_Q3:
+        return (cols >= 256 && (cols % 256) == 0) ? weight_row_bytes(WT_Q3, cols) : 0u;
+    case LUT_KIND_BP4_Q4:
+        return (cols >= QBLOCK && (cols % QBLOCK) == 0) ? weight_row_bytes(WT_Q4, cols) : 0u;
+    default:
+        return 0u;
+    }
+}
+
+static inline uint64_t lut_tile_bytes(int kind, uint32_t tile_rows, int64_t rows, int cols) {
+    if ((tile_rows != 4u && tile_rows != 16u) || rows < (int64_t)tile_rows) return 0u;
+    size_t rb = lut_bp4_row_bytes(kind, cols);
+    if (!rb) return 0u;
+    int64_t rows_tiled = rows & ~(int64_t)(tile_rows - 1u);
+    if (rows_tiled <= 0) return 0u;
+    if ((uint64_t)rows_tiled > UINT64_MAX / (uint64_t)rb) return 0u;
+    return (uint64_t)rows_tiled * (uint64_t)rb;
+}
 
 /* Aligned scratch byte count needed to hold one LutActTable for [nt] tokens of width [cols].
    Rounds cols up to a multiple of QBLOCK (32). Returns 0 on invalid/overflowing arguments. */

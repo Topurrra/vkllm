@@ -1,4 +1,4 @@
-/* Shared CPU activation-LUT & codebook-LUT execution interface (Phase L0). */
+/* Shared CPU activation-LUT & codebook-LUT execution interface (Phase L0-L1). */
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -37,8 +37,16 @@ void lut_act_build_cpu(const float *x, int x_stride, int cols, int nt, int prec,
 /* Portable C23 reference for single weight row (WT_Q2A, WT_Q3, WT_Q4) against a built LutActTable. */
 void lut_dot_asym_ref(const uint8_t *row, int wire_type, int cols, const LutActTable *act, float *res);
 
-/* Evaluate rows [r0, r0 + nrows) of original file-backed matrix W0 into out[t * out_stride + r] (for r in r0..r0+nrows-1).
-   Dispatches to 16-row AVX2 vpshufb tiles on x86-64, 4-row NEON vqtbl1q_u8 / vqtbl1q_s8 tiles on ARM64, or portable ref. */
+/* Portable C23 reference for compiled .vklut BP4 tiles (tile_rows 4 or 16), with W0 fallback on tails. */
+void lut_dot_bp4_tile_ref(const QMat *W0, const LutTensorView *compiled, int64_t r0, int nrows,
+                          const LutActTable *act, float *out, int out_stride);
+
+/* Evaluate rows [r0, r0 + nrows) using optional compiled .vklut view [compiled] (may be NULL). */
+void lut_dot_rows_compiled_cpu(const QMat *W0, const LutTensorView *compiled, int64_t r0, int nrows,
+                               const int8_t *xq, const float *xd, int x_cols,
+                               const LutActTable *act, float *out, int out_stride);
+
+/* Backwards-compatible L0 wrapper (compiled == NULL). */
 void lut_dot_rows_cpu(const QMat *W0, int64_t r0, int nrows,
                       const int8_t *xq, const float *xd, int x_cols,
                       const LutActTable *act, float *out, int out_stride);

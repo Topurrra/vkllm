@@ -28,6 +28,7 @@
 #include <math.h>
 #include "operations/public/attention_exp.h"
 #include "operations/public/lut_plan.h"
+#include "formats/public/lut_cache.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +64,7 @@ typedef struct {
     void *gguf_allocation;
     uint8_t *gguf_weights;
     MappedFile rp_mf;
+    LutCache lut_cache;
     unsigned overflow, watch;
     int evidence_role;
     const char *route_reason;
@@ -515,7 +517,81 @@ static int g_gpu_kv_max = 0;
 void model_set_gpu_kv_max(int max_tokens) { g_gpu_kv_max = max_tokens; }
 
 static int g_lut_mode = 0, g_lut_prec = 0;
+static int g_lut_compile = 0;
+static uint64_t g_lut_cache_max_bytes = UINT64_C(16384) << 20;
 void model_set_lut_config(int mode, int prec) { g_lut_mode = mode; g_lut_prec = prec; }
+void model_set_lut_cache_config(int compile_on_load, uint64_t max_cache_bytes) {
+    g_lut_compile = compile_on_load ? 1 : 0;
+    g_lut_cache_max_bytes = max_cache_bytes;
+}
+
+static int lut_model_ctrlc_stop(void *user) {
+    (void)user;
+    return ctrlc_pressed();
+}
+
+static void lut_cache_setup_model(Model *m, int want_compile, uint64_t cache_cap) {
+    if (!m || !m->mf.base || !m->dir || m->ndir <= 0) return;
+    char cache_dir[1024];
+    if (lut_default_cache_dir(cache_dir, sizeof(cache_dir)) != 0) return;
+
+    uint32_t isa_tag = lut_host_cpu_isa_tag();
+    uint32_t tile_rows = lut_isa_tile_rows((int)isa_tag);
+    if (!tile_rows) return;
+
+    int primary_q4 = (m->lut_mode == LUT_MODE_ON || want_compile) ? 1 : 0;
+    LutCache *lc = &rm_store(m)->lut_cache;
+    char why[192] = {0};
+
+    /* Probe primary tensor set first, then alternate (so a superset --lut-compile-only cache also hits under --lut auto). */
+    for (int pass = 0; pass < 2 && !lc->active; pass++) {
+        int inc_q4 = (pass == 0) ? primary_q4 : (1 - primary_q4);
+        LutSourceTensor *list = NULL;
+        size_t n_list = 0u;
+        if (lut_collect_vklm_tensors(m->dir, (uint32_t)m->ndir, m->mf.size, tile_rows, inc_q4, &list, &n_list) != 0)
+            continue;
+        if (!n_list) { free(list); continue; }
+
+        LutCacheSpec spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.cache_dir       = cache_dir;
+        spec.src_mf          = &m->mf;
+        spec.tensors         = list;
+        spec.n_tensors       = n_list;
+        spec.isa_tag         = isa_tag;
+        spec.max_cache_bytes = cache_cap ? cache_cap : (UINT64_C(16384) << 20);
+        spec.verify_pkg_sha  = 0;
+        spec.force_allow_cap = want_compile;
+
+        int rc = lut_cache_open(&spec, lc, why, sizeof(why));
+        if (rc < 0) {
+            fprintf(stderr, "note: lut_cache: %s; falling back to on-the-fly LUT\n",
+                    why[0] ? why : "invalid or stale sidecar");
+        }
+        if (!lc->active && pass == 0 && want_compile) {
+            double t0 = now_sec();
+            fprintf(stderr, "lut_cache: building one-time bit-plane cache (%zu tensors)...\n", n_list);
+            char out_path[1152] = {0};
+            if (lut_cache_compile_and_commit(&spec, lut_model_ctrlc_stop, NULL, out_path, sizeof(out_path)) == 0) {
+                fprintf(stderr, "lut_cache: compiled %zu tensors into %s in %.1f s\n",
+                        n_list, out_path, now_sec() - t0);
+                if (lut_cache_open(&spec, lc, why, sizeof(why)) != 0) {
+                    fprintf(stderr, "note: lut_cache: compiled sidecar failed re-open (%s); falling back to on-the-fly LUT\n",
+                            why[0] ? why : "validation error");
+                }
+            } else {
+                fprintf(stderr, "note: lut_cache: compilation %s; falling back to on-the-fly LUT\n",
+                        ctrlc_pressed() ? "cancelled" : "failed");
+            }
+        }
+        free(list);
+    }
+
+    if (lc->active) {
+        fprintf(stderr, "lut_cache: mapped %u bit-plane tensors (%.2f GB mapped, +0.00 GB private RAM)\n",
+                lut_cache_entry_count(lc), (double)lut_cache_mapped_bytes(lc) / 1e9);
+    }
+}
 
 #if defined(__x86_64__) || defined(_M_X64)
 extern const int8_t KF4_VALUES[16];   /* in kernels.c */
@@ -2017,6 +2093,7 @@ typedef struct MMJob {
     uint64_t dispatch_first;  /* inline spill for large lists; dense/small jobs use the stack */
     const float *xf; const int8_t *xq; const float *xd; float *out;
     const LutActTable *lut_act;
+    LutTensorView lut_view;
     int T, xf_stride, out_stride, dispatch_chunk, lut_route;
 } MMJob;
 typedef struct {
@@ -2107,8 +2184,9 @@ MM_INLINE void mm_task_impl(void *vctx, int task, int thread, int exact_nt1) {
     int cols = j->W.cols, nb = cols / QBLOCK;
     if (!exact_nt1 && j->lut_route > 0) {
         LutActTable cb_meta = {.nt = j->T};
-        lut_dot_rows_cpu(&j->W0, r0, (int)(r1 - r0), j->xq, j->xd, cols,
-                         j->lut_act ? j->lut_act : &cb_meta, j->out, j->out_stride);
+        lut_dot_rows_compiled_cpu(&j->W0, j->lut_view.data ? &j->lut_view : NULL, r0, (int)(r1 - r0),
+                                  j->xq, j->xd, cols, j->lut_act ? j->lut_act : &cb_meta,
+                                  j->out, j->out_stride);
         return;
     }
     float res[4];
@@ -2199,6 +2277,7 @@ static void mm_lut_prepare(const Model *m, MMJob *packed, int n, MMLutState *st,
     for (int k = 0; k < n; k++) {
         packed[k].lut_act = NULL;
         packed[k].lut_route = 0;
+        memset(&packed[k].lut_view, 0, sizeof(packed[k].lut_view));
         int cols = packed[k].W0.cols;
         int nt = packed[k].T;
         int rt = lut_cpu_route(m->lut_mode, packed[k].W0.type, cols, nt);
@@ -2210,6 +2289,15 @@ static void mm_lut_prepare(const Model *m, MMJob *packed, int n, MMLutState *st,
             continue;
         }
         if (rt != 1 || !packed[k].xf) continue;
+        if (rm_view(m)->lut_cache.active && !model_is_gguf(m) && m->mf.base && packed[k].W0.data) {
+            uintptr_t base = (uintptr_t)m->mf.base;
+            uintptr_t ptr  = (uintptr_t)packed[k].W0.data;
+            if (ptr >= base && (uint64_t)(ptr - base) < m->mf.size) {
+                (void)lut_cache_lookup(&rm_store((Model *)m)->lut_cache,
+                                       (uint64_t)(ptr - base), packed[k].W0.rows,
+                                       cols, (uint32_t)packed[k].W0.type, &packed[k].lut_view);
+            }
+        }
         int found = -1;
         for (int t = 0; t < st->n_tabs; t++) {
             if (st->key_xf[t] == packed[k].xf &&
@@ -2260,6 +2348,7 @@ static void mm_lut_cleanup(MMJob *packed, int n, MMLutState *st) {
     for (int k = 0; k < n; k++) {
         packed[k].lut_act = NULL;
         packed[k].lut_route = 0;
+        packed[k].lut_view.data = NULL;
     }
     for (int t = 0; t < st->n_tabs; t++) {
         free(st->heap[t]);
@@ -2355,6 +2444,7 @@ static void mm_run_mode(Model *m, MMJob *jobs, int njobs, int nrouted, int exact
         int64_t ch = exact_nt1 ? target : target / (jobs[i].T > 4 ? 4 : jobs[i].T);
         ch = ch < ROW_CHUNK ? ROW_CHUNK : ch > 1024 ? 1024 : ch;
         ch &= ~(int64_t)3;   /* Task 4.7.1: repacked views hold contiguous 4-row blocks - keep chunk starts 4-row aligned */
+        if (m && m->lut_mode != LUT_MODE_OFF && !exact_nt1 && ch >= 16) ch &= ~(int64_t)15;
         uint64_t tasks = 1 + (uint64_t)(jobs[i].W.rows - 1) / (unsigned)ch;
         if (UINT64_MAX - total < tasks) {
             mm_dispatch_lut(m, packed, n, first, chunk, total, exact_nt1); n = 0; total = 0;
@@ -8843,7 +8933,7 @@ void model_runtime_memory(const Model *m, ModelRuntimeMemory *o) {
     const ModelStorage *r=rm_view(m);
     unsigned *bad=&o->overflow;
     *bad=r->overflow;
-    o->mapped=rm_add(m->mf.size,r->rp_mf.size,bad); o->dflash_mapped=m->df.mf.size;
+    o->mapped=rm_add(rm_add(m->mf.size,r->rp_mf.size,bad),lut_cache_mapped_bytes(&r->lut_cache),bad); o->dflash_mapped=m->df.mf.size;
     o->prefetched_requests=r->prefetch;
 #if defined(__x86_64__) || defined(_M_X64)
     for (int i=0;i<g_rp_n;i++) if (g_rp[i].m==m && !g_rp[i].mapped)
@@ -10688,6 +10778,15 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         fprintf(stderr, "lut: %s (%s, %s activation tables)\n",
                 lut_mode_name(m->lut_mode), lut_isa_name(),
                 m->lut_prec == LUT_PREC_FP32 ? "fp32" : "int16");
+    {
+        int want_lut_compile = g_lut_compile || env_bool_default("VKLLM_LUT_COMPILE", 0);
+        uint64_t lut_cap = g_lut_cache_max_bytes;
+        if (((m->lut_mode != LUT_MODE_OFF && lut_cap > 0u) || want_lut_compile) &&
+            !gg && !opt->loopres && !dense_pilot &&
+            m->mf.base && m->ndir > 0) {
+            lut_cache_setup_model(m, want_lut_compile, lut_cap);
+        }
+    }
     if (opt->fast_scores) build_head2(m, opt->fast_scores == 2);
     weight_io_init(m,opt->preload?opt->ram_budget:0.0);
 #if defined(__x86_64__) || defined(_M_X64)
@@ -10896,6 +10995,7 @@ void model_free(Model *m) {
     rp_free_model(m);   /* Task 4.6.3: the pre-transposed weight copies of this model */
 #endif
     unmap_file(&rm_store(m)->rp_mf);
+    lut_cache_close(&rm_store(m)->lut_cache);
     ss_free(m->ss);
     if (model_is_gguf(m)) {
         ModelStorage *r=rm_store(m);
@@ -10965,6 +11065,8 @@ void model_print_info(const Model *m) {
         if (native_rp) fprintf(stderr, ", native repack active");
     }
 #endif
+    if (rm_view(m)->lut_cache.active)
+        fprintf(stderr, ", lut cache mapped (%.2f GB)", (double)lut_cache_mapped_bytes(&rm_view(m)->lut_cache) / 1e9);
     if (m->skip > 0) fprintf(stderr, ", input skipping %.2f", m->skip);
     if (m->cvec_n) fprintf(stderr, ", control vector on %d layers (%s, %.2f)", m->cvec_n, m->cvec_mode == CVEC_ADD ? "add" : "project", m->cvec_scale);
     if (m->gpu_last > m->gpu_first) {

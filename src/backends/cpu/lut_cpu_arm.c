@@ -1,17 +1,12 @@
 /* ARM64 NEON activation-LUT and codebook-LUT kernels (Phase L0, Gap G2 fix). */
 #if defined(__aarch64__) || defined(_M_ARM64)
 
-#include "operations/public/lut_plan.h"
+#include "backends/cpu/lut_cpu_internal.h"
 #include "operations/public/quant_math.h"
 #include <arm_neon.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
-
-/* Exported ARM64 LUT entry points (matching backends/cpu/lut_cpu_internal.h). */
-void lut_act_build_arm(const float *x, int x_stride, int cols, int nt, int prec, LutActTable *dst);
-void lut_dot_rows_arm(const QMat *W0, int64_t r0, int nrows,
-                      const int8_t *xq, const float *xd, int x_cols,
-                      const LutActTable *act, float *out, int out_stride);
 
 /* -------------------------------------------------------------------------
  * Small NEON helpers
@@ -1046,21 +1041,303 @@ static void lut_asym_q4_arm(const QMat *W0, int64_t r0, int nrows,
     }
 }
 
+static void lut_asym_rpq4_arm(const QMat *W0, int64_t r0, int nrows,
+                              const LutActTable *act, float *out, int out_stride) {
+    int64_t r = r0, r_end = r0 + nrows;
+    uint8_t stack_buf[4u * 4096u];
+    uint8_t *heap_buf = NULL;
+    uint8_t *buf = stack_buf;
+    if (W0->row_bytes > 4096u) {
+        heap_buf = (uint8_t *)malloc(W0->row_bytes);
+        if (!heap_buf) return;
+        buf = heap_buf;
+    }
+
+    if ((r & 3) != 0 || heap_buf != NULL) {
+        float res[4];
+        int64_t stop = heap_buf ? r_end : ((r + 3) & ~(int64_t)3);
+        if (stop > r_end) stop = r_end;
+        for (; r < stop; r++) {
+            const uint8_t *tile4 = W0->data + (size_t)(r & ~(int64_t)3) * W0->row_bytes;
+            weight_unrepack_row(WT_RP_Q4, tile4, (int)(r & 3), W0->cols, buf);
+            lut_dot_asym_ref(buf, WT_Q4, W0->cols, act, res);
+            for (int t = 0; t < act->nt; t++) out[(size_t)t * (size_t)out_stride + (size_t)r] = res[t];
+        }
+    }
+
+    if (!heap_buf) {
+        QMat tmp = { .data = buf, .type = WT_Q4, .rows = 4, .cols = W0->cols, .row_bytes = W0->row_bytes };
+        for (; r + 4 <= r_end; r += 4) {
+            const uint8_t *tile4 = W0->data + (size_t)r * W0->row_bytes;
+            for (int i = 0; i < 4; i++) {
+                weight_unrepack_row(WT_RP_Q4, tile4, i, W0->cols, buf + (size_t)i * W0->row_bytes);
+            }
+            lut_asym_q4_arm(&tmp, 0, 4, act, out + r, out_stride);
+        }
+        if (r < r_end) {
+            float res[4];
+            for (; r < r_end; r++) {
+                const uint8_t *tile4 = W0->data + (size_t)(r & ~(int64_t)3) * W0->row_bytes;
+                weight_unrepack_row(WT_RP_Q4, tile4, (int)(r & 3), W0->cols, buf);
+                lut_dot_asym_ref(buf, WT_Q4, W0->cols, act, res);
+                for (int t = 0; t < act->nt; t++) out[(size_t)t * (size_t)out_stride + (size_t)r] = res[t];
+            }
+        }
+    }
+    free(heap_buf);
+}
+
 static void lut_asym_arm(const QMat *W0, int64_t r0, int nrows,
                          const LutActTable *act, float *out, int out_stride) {
     const int nb = W0->cols / QBLOCK;
     if (nb <= 0 || act->nb < nb) return;
 
     switch (W0->type) {
-    case WT_Q2A: lut_asym_q2a_arm(W0, r0, nrows, act, out, out_stride); break;
-    case WT_Q3:  lut_asym_q3_arm(W0, r0, nrows, act, out, out_stride);  break;
-    case WT_Q4:  lut_asym_q4_arm(W0, r0, nrows, act, out, out_stride);  break;
+    case WT_Q2A:   lut_asym_q2a_arm(W0, r0, nrows, act, out, out_stride);  break;
+    case WT_Q3:    lut_asym_q3_arm(W0, r0, nrows, act, out, out_stride);   break;
+    case WT_Q4:    lut_asym_q4_arm(W0, r0, nrows, act, out, out_stride);   break;
+    case WT_RP_Q4: lut_asym_rpq4_arm(W0, r0, nrows, act, out, out_stride); break;
     default: break;
     }
 }
 
 /* -------------------------------------------------------------------------
- * 4. Top-level ARM64 LUT dispatch
+ * 4. Phase L1: Compiled .vklut 4-row NEON streaming kernels
+ * ------------------------------------------------------------------------- */
+
+static inline int32x4_t recombine_plane_major_4r(int8x16_t acc_hi, uint16x8_t acc_lo0,
+                                                 uint16x8_t acc_lo1, int B) {
+    int16x8_t hi_lo = vmovl_s8(vget_low_s8(acc_hi));
+    int16x8_t hi_hi = vmovl_s8(vget_high_s8(acc_hi));
+    int32x4_t p0 = vaddq_s32(vshlq_n_s32(vmovl_s16(vget_low_s16(hi_lo)), 8),
+                             vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(acc_lo0))));
+    int32x4_t p1 = vaddq_s32(vshlq_n_s32(vmovl_s16(vget_high_s16(hi_lo)), 8),
+                             vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(acc_lo0))));
+    int32x4_t sum = vaddq_s32(p0, vshlq_n_s32(p1, 1));
+    if (B >= 3) {
+        int32x4_t p2 = vaddq_s32(vshlq_n_s32(vmovl_s16(vget_low_s16(hi_hi)), 8),
+                                 vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(acc_lo1))));
+        sum = vaddq_s32(sum, vshlq_n_s32(p2, 2));
+    }
+    if (B == 4) {
+        int32x4_t p3 = vaddq_s32(vshlq_n_s32(vmovl_s16(vget_high_s16(hi_hi)), 8),
+                                 vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(acc_lo1))));
+        sum = vaddq_s32(sum, vshlq_n_s32(p3, 3));
+    }
+    return sum;
+}
+
+static inline uint32_t load_u32_arm(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static void lut_bp4_asym4_arm(const uint8_t *tile, int cols,
+                              const LutActTable *act, float *out, int out_stride,
+                              int64_t r0, int B) {
+    const int nb = cols / QBLOCK;
+    const int ngrp = nb / 8;
+    const int nt = act->nt;
+    const int act_nb = (act->nb > 0) ? act->nb : nb;
+    const int prec = act->prec;
+    const size_t cell_stride = 4u * (16u + (size_t)B * 32u);
+    const float half_mq = 0.5f * (float)((1 << B) - 1);
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+
+    const float dsc_a[4] = {
+        f16_to_f32(load_u16(tile + 0u)), f16_to_f32(load_u16(tile + 2u)),
+        f16_to_f32(load_u16(tile + 4u)), f16_to_f32(load_u16(tile + 6u))
+    };
+    const float dmn_a[4] = {
+        f16_to_f32(load_u16(tile + 8u)),  f16_to_f32(load_u16(tile + 10u)),
+        f16_to_f32(load_u16(tile + 12u)), f16_to_f32(load_u16(tile + 14u))
+    };
+    float32x4_t dsc_v = vld1q_f32(dsc_a);
+    float32x4_t dmn_v = vld1q_f32(dmn_a);
+
+    float32x4_t acc[4];
+    for (int t = 0; t < nt; t++) acc[t] = vdupq_n_f32(0.0f);
+
+    const uint8_t *cell = tile + 16u;
+    for (int g = 0; g < ngrp; g++, cell += cell_stride) {
+        const uint8_t *sc_p  = cell;
+        const uint8_t *mn_p  = cell + 32u;
+        const uint8_t *idx_p = cell + 64u;
+
+        float32x4_t d_v[8], bias_v[8];
+        for (int k = 0; k < 8; k++) {
+            const uint8_t *s = sc_p + (size_t)k * 4u;
+            const uint8_t *m = mn_p + (size_t)k * 4u;
+            const float sf[4] = { (float)s[0], (float)s[1], (float)s[2], (float)s[3] };
+            const float mf[4] = { (float)m[0], (float)m[1], (float)m[2], (float)m[3] };
+            d_v[k]    = vmulq_f32(dsc_v, vld1q_f32(sf));
+            bias_v[k] = vsubq_f32(vmulq_n_f32(d_v[k], half_mq), vmulq_f32(dmn_v, vld1q_f32(mf)));
+        }
+
+        for (int t = 0; t < nt; t++) {
+            const size_t tb_base = (size_t)t * (size_t)act_nb + (size_t)(g * 8);
+            for (int u = 0; u < 4; u++) {
+                int k0 = 2 * u, k1 = 2 * u + 1;
+                size_t blk0 = tb_base + (size_t)k0;
+                size_t blk1 = tb_base + (size_t)k1;
+
+                if (prec == LUT_PREC_INT16) {
+                    const uint8_t *lo0 = act->lo + blk0 * 128u;
+                    const int8_t  *hi0 = act->hi + blk0 * 128u;
+                    const uint8_t *lo1 = act->lo + blk1 * 128u;
+                    const int8_t  *hi1 = act->hi + blk1 * 128u;
+
+                    int8x16_t  ahi0 = vdupq_n_s8(0),  ahi1 = vdupq_n_s8(0);
+                    uint16x8_t alo00 = vdupq_n_u16(0), alo01 = vdupq_n_u16(0);
+                    uint16x8_t alo10 = vdupq_n_u16(0), alo11 = vdupq_n_u16(0);
+
+                    for (int m = 0; m < 8; m++) {
+                        alignas(16) uint32_t w4[4] = { 0u, 0u, 0u, 0u };
+                        for (int p = 0; p < B; p++) {
+                            size_t off = ((((size_t)p * 8u + (size_t)m) * 4u + (size_t)u) * 4u);
+                            w4[p] = load_u32_arm(idx_p + off);
+                        }
+                        uint8x16_t pu = vld1q_u8((const uint8_t *)w4);
+                        uint8x16_t i0 = vandq_u8(pu, m0f);
+                        uint8x16_t i1 = vshrq_n_u8(pu, 4);
+
+                        uint8x16_t lv0 = vqtbl1q_u8(vld1q_u8(lo0 + (size_t)m * 16u), i0);
+                        ahi0  = vaddq_s8(ahi0, vqtbl1q_s8(vld1q_s8(hi0 + (size_t)m * 16u), i0));
+                        alo00 = vaddw_u8(alo00, vget_low_u8(lv0));
+                        alo01 = vaddw_high_u8(alo01, lv0);
+
+                        uint8x16_t lv1 = vqtbl1q_u8(vld1q_u8(lo1 + (size_t)m * 16u), i1);
+                        ahi1  = vaddq_s8(ahi1, vqtbl1q_s8(vld1q_s8(hi1 + (size_t)m * 16u), i1));
+                        alo10 = vaddw_u8(alo10, vget_low_u8(lv1));
+                        alo11 = vaddw_high_u8(alo11, lv1);
+                    }
+
+                    int32x4_t sum0 = recombine_plane_major_4r(ahi0, alo00, alo01, B);
+                    int32x4_t sum1 = recombine_plane_major_4r(ahi1, alo10, alo11, B);
+                    float32x4_t t0v = vmulq_f32(vmulq_n_f32(d_v[k0], 0.5f * act->scale[blk0]), vcvtq_f32_s32(sum0));
+                    float32x4_t t1v = vmulq_f32(vmulq_n_f32(d_v[k1], 0.5f * act->scale[blk1]), vcvtq_f32_s32(sum1));
+                    acc[t] = vaddq_f32(acc[t], vfmaq_n_f32(t0v, bias_v[k0], act->bsum[blk0]));
+                    acc[t] = vaddq_f32(acc[t], vfmaq_n_f32(t1v, bias_v[k1], act->bsum[blk1]));
+                } else {
+                    const float *f0 = act->f32 + blk0 * 128u;
+                    const float *f1 = act->f32 + blk1 * 128u;
+                    float s0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    float s1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    for (int p = 0; p < B; p++) {
+                        float pw = (float)(1 << p);
+                        float ps0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                        float ps1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                        for (int m = 0; m < 8; m++) {
+                            const uint8_t *im = idx_p + ((((size_t)p * 8u + (size_t)m) * 4u + (size_t)u) * 4u);
+                            const float *fm0 = f0 + (size_t)m * 16u;
+                            const float *fm1 = f1 + (size_t)m * 16u;
+                            for (int i = 0; i < 4; i++) {
+                                ps0[i] += fm0[im[i] & 0x0Fu];
+                                ps1[i] += fm1[im[i] >> 4];
+                            }
+                        }
+                        for (int i = 0; i < 4; i++) { s0[i] += pw * ps0[i]; s1[i] += pw * ps1[i]; }
+                    }
+                    float32x4_t t0v = vmulq_f32(vmulq_n_f32(d_v[k0], 0.5f * act->scale[blk0]), vld1q_f32(s0));
+                    float32x4_t t1v = vmulq_f32(vmulq_n_f32(d_v[k1], 0.5f * act->scale[blk1]), vld1q_f32(s1));
+                    acc[t] = vaddq_f32(acc[t], vfmaq_n_f32(t0v, bias_v[k0], act->bsum[blk0]));
+                    acc[t] = vaddq_f32(acc[t], vfmaq_n_f32(t1v, bias_v[k1], act->bsum[blk1]));
+                }
+            }
+        }
+    }
+
+    for (int t = 0; t < nt; t++) {
+        vst1q_f32(out + (size_t)t * (size_t)out_stride + (size_t)r0, acc[t]);
+    }
+}
+
+static void lut_bp4_q4_4_arm(const uint8_t *tile, int cols,
+                             const LutActTable *act, float *out, int out_stride,
+                             int64_t r0) {
+    const int nb = cols / QBLOCK;
+    const int nt = act->nt;
+    const int act_nb = (act->nb > 0) ? act->nb : nb;
+    const int prec = act->prec;
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+
+    float32x4_t acc[4];
+    for (int t = 0; t < nt; t++) acc[t] = vdupq_n_f32(0.0f);
+
+    const uint8_t *cell = tile;
+    for (int b = 0; b < nb; b++, cell += 72u) {
+        const float d_arr[4] = {
+            f16_to_f32(load_u16(cell + 0u)), f16_to_f32(load_u16(cell + 2u)),
+            f16_to_f32(load_u16(cell + 4u)), f16_to_f32(load_u16(cell + 6u))
+        };
+        float32x4_t dv   = vld1q_f32(d_arr);
+        float32x4_t bias = vmulq_n_f32(dv, -0.5f);
+        const uint8_t *idx_p = cell + 8u;
+
+        for (int t = 0; t < nt; t++) {
+            size_t blk_idx = (size_t)t * (size_t)act_nb + (size_t)b;
+            if (prec == LUT_PREC_INT16) {
+                const uint8_t *lo_b = act->lo + blk_idx * 128u;
+                const int8_t  *hi_b = act->hi + blk_idx * 128u;
+                int8x16_t  acc_hi  = vdupq_n_s8(0);
+                uint16x8_t acc_lo0 = vdupq_n_u16(0);
+                uint16x8_t acc_lo1 = vdupq_n_u16(0);
+
+                for (int u = 0; u < 4; u++) {
+                    alignas(16) uint32_t w4[4] = {
+                        load_u32_arm(idx_p + ((0u * 4u + (size_t)u) * 4u)),
+                        load_u32_arm(idx_p + ((1u * 4u + (size_t)u) * 4u)),
+                        load_u32_arm(idx_p + ((2u * 4u + (size_t)u) * 4u)),
+                        load_u32_arm(idx_p + ((3u * 4u + (size_t)u) * 4u))
+                    };
+                    uint8x16_t pu = vld1q_u8((const uint8_t *)w4);
+                    uint8x16_t i0 = vandq_u8(pu, m0f);
+                    uint8x16_t i1 = vshrq_n_u8(pu, 4);
+
+                    uint8x16_t lv0 = vqtbl1q_u8(vld1q_u8(lo_b + (size_t)(2 * u) * 16u), i0);
+                    acc_hi  = vaddq_s8(acc_hi, vqtbl1q_s8(vld1q_s8(hi_b + (size_t)(2 * u) * 16u), i0));
+                    acc_lo0 = vaddw_u8(acc_lo0, vget_low_u8(lv0));
+                    acc_lo1 = vaddw_high_u8(acc_lo1, lv0);
+
+                    uint8x16_t lv1 = vqtbl1q_u8(vld1q_u8(lo_b + (size_t)(2 * u + 1) * 16u), i1);
+                    acc_hi  = vaddq_s8(acc_hi, vqtbl1q_s8(vld1q_s8(hi_b + (size_t)(2 * u + 1) * 16u), i1));
+                    acc_lo0 = vaddw_u8(acc_lo0, vget_low_u8(lv1));
+                    acc_lo1 = vaddw_high_u8(acc_lo1, lv1);
+                }
+
+                int32x4_t sum32 = recombine_plane_major_4r(acc_hi, acc_lo0, acc_lo1, 4);
+                float32x4_t term1 = vmulq_f32(vmulq_n_f32(dv, 0.5f * act->scale[blk_idx]), vcvtq_f32_s32(sum32));
+                acc[t] = vaddq_f32(acc[t], vfmaq_n_f32(term1, bias, act->bsum[blk_idx]));
+            } else {
+                const float *f32_b = act->f32 + blk_idx * 128u;
+                float sf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                for (int p = 0; p < 4; p++) {
+                    float pw = (float)(1 << p);
+                    float ps[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    for (int u = 0; u < 4; u++) {
+                        const uint8_t *im = idx_p + (((size_t)p * 4u + (size_t)u) * 4u);
+                        const float *fm0 = f32_b + (size_t)(2 * u) * 16u;
+                        const float *fm1 = f32_b + (size_t)(2 * u + 1) * 16u;
+                        for (int i = 0; i < 4; i++) {
+                            ps[i] += fm0[im[i] & 0x0Fu] + fm1[im[i] >> 4];
+                        }
+                    }
+                    for (int i = 0; i < 4; i++) sf[i] += pw * ps[i];
+                }
+                float32x4_t term1 = vmulq_f32(vmulq_n_f32(dv, 0.5f * act->scale[blk_idx]), vld1q_f32(sf));
+                acc[t] = vaddq_f32(acc[t], vfmaq_n_f32(term1, bias, act->bsum[blk_idx]));
+            }
+        }
+    }
+
+    for (int t = 0; t < nt; t++) {
+        vst1q_f32(out + (size_t)t * (size_t)out_stride + (size_t)r0, acc[t]);
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * 5. Top-level ARM64 LUT dispatch
  * ------------------------------------------------------------------------- */
 
 void lut_dot_rows_arm(const QMat *W0, int64_t r0, int nrows,
@@ -1073,9 +1350,52 @@ void lut_dot_rows_arm(const QMat *W0, int64_t r0, int nrows,
         lut_codebook_arm(W0, r0, nrows, xq, xd, x_cols, nt, out, out_stride);
         return;
     }
-    if ((W0->type == WT_Q2A || W0->type == WT_Q3 || W0->type == WT_Q4) && act && act->nt > 0) {
+    if ((W0->type == WT_Q2A || W0->type == WT_Q3 || W0->type == WT_Q4 || W0->type == WT_RP_Q4) && act && act->nt > 0) {
         lut_asym_arm(W0, r0, nrows, act, out, out_stride);
         return;
+    }
+}
+
+void lut_dot_rows_compiled_arm(const QMat *W0, const LutTensorView *compiled, int64_t r0, int nrows,
+                               const int8_t *xq, const float *xd, int x_cols,
+                               const LutActTable *act, float *out, int out_stride) {
+    if (!W0 || !W0->data || nrows <= 0 || !out) return;
+    if (!compiled || !compiled->data || compiled->tile_rows != 4u ||
+        compiled->cols != W0->cols || compiled->src_type != (uint32_t)W0->type ||
+        !act || act->nt < 1 || act->nt > 4 ||
+        (compiled->kind != LUT_KIND_BP4_Q2A && compiled->kind != LUT_KIND_BP4_Q3 &&
+         compiled->kind != LUT_KIND_BP4_Q4)) {
+        lut_dot_rows_arm(W0, r0, nrows, xq, xd, x_cols, act, out, out_stride);
+        return;
+    }
+
+    int64_t r = r0;
+    int64_t r_end = r0 + nrows;
+    const size_t tile_stride = 4u * W0->row_bytes;
+
+    if ((r & 3) != 0) {
+        int64_t next4 = (r + 3) & ~(int64_t)3;
+        if (next4 > r_end) next4 = r_end;
+        lut_dot_rows_arm(W0, r, (int)(next4 - r), xq, xd, x_cols, act, out, out_stride);
+        r = next4;
+    }
+
+    if (compiled->kind == LUT_KIND_BP4_Q2A && (W0->cols % 256) == 0) {
+        for (; r + 4 <= r_end && r + 4 <= compiled->rows_tiled; r += 4)
+            lut_bp4_asym4_arm(compiled->data + (size_t)(r >> 2) * tile_stride,
+                              W0->cols, act, out, out_stride, r, 2);
+    } else if (compiled->kind == LUT_KIND_BP4_Q3 && (W0->cols % 256) == 0) {
+        for (; r + 4 <= r_end && r + 4 <= compiled->rows_tiled; r += 4)
+            lut_bp4_asym4_arm(compiled->data + (size_t)(r >> 2) * tile_stride,
+                              W0->cols, act, out, out_stride, r, 3);
+    } else if (compiled->kind == LUT_KIND_BP4_Q4 && (W0->cols % QBLOCK) == 0) {
+        for (; r + 4 <= r_end && r + 4 <= compiled->rows_tiled; r += 4)
+            lut_bp4_q4_4_arm(compiled->data + (size_t)(r >> 2) * tile_stride,
+                             W0->cols, act, out, out_stride, r);
+    }
+
+    if (r < r_end) {
+        lut_dot_rows_arm(W0, r, (int)(r_end - r), xq, xd, x_cols, act, out, out_stride);
     }
 }
 

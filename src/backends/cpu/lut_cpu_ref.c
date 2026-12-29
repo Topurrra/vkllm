@@ -61,6 +61,7 @@ int lut_cpu_route(int mode, int wire_type, int cols, int nt) {
     if (mode == LUT_MODE_OFF || nt < 1 || nt > 4 || cols <= 0) return 0;
     if ((wire_type == WT_Q2A || wire_type == WT_Q3) && (cols % 256) == 0) return 1;
     if (wire_type == WT_Q4 && (cols % QBLOCK) == 0 && mode == LUT_MODE_ON) return 1;
+    if (wire_type == WT_RP_Q4 && cols >= 256 && (cols % 256) == 0 && mode == LUT_MODE_ON) return 1;
 #if defined(__aarch64__) || defined(_M_ARM64)
     if ((wire_type == WT_IQ4NL || wire_type == WT_KF4) && (cols % QBLOCK) == 0) return 2;
 #endif
@@ -315,30 +316,171 @@ void lut_dot_asym_ref(const uint8_t *row, int wire_type, int cols, const LutActT
     for (int t = 0; t < nt; t++) res[t] = acc[t];
 }
 
-void lut_dot_rows_cpu(const QMat *W0, int64_t r0, int nrows,
-                      const int8_t *xq, const float *xd, int x_cols,
-                      const LutActTable *act, float *out, int out_stride) {
+static inline uint16_t lut_ref_u16(const uint8_t *p) {
+    uint16_t v;
+    memcpy(&v, p, 2u);
+    return v;
+}
+
+static void lut_dot_w0_row_ref(const QMat *W0, int64_t r, const LutActTable *act, float *res) {
+    if (W0->type == WT_RP_Q4) {
+        uint8_t stack_row[18432];
+        uint8_t *heap_row = NULL;
+        uint8_t *buf = stack_row;
+        if (W0->row_bytes > sizeof(stack_row)) {
+            heap_row = (uint8_t *)malloc(W0->row_bytes);
+            if (!heap_row) {
+                for (int t = 0; t < act->nt; t++) res[t] = 0.0f;
+                return;
+            }
+            buf = heap_row;
+        }
+        const uint8_t *tile4 = W0->data + (size_t)(r & ~(int64_t)3) * W0->row_bytes;
+        weight_unrepack_row(WT_RP_Q4, tile4, (int)(r & 3), W0->cols, buf);
+        lut_dot_asym_ref(buf, WT_Q4, W0->cols, act, res);
+        free(heap_row);
+        return;
+    }
+    lut_dot_asym_ref(W0->data + (size_t)r * W0->row_bytes, W0->type, W0->cols, act, res);
+}
+
+void lut_dot_bp4_tile_ref(const QMat *W0, const LutTensorView *compiled, int64_t r0, int nrows,
+                          const LutActTable *act, float *out, int out_stride) {
+    if (!W0 || !W0->data || !act || !out || nrows <= 0 || act->nt < 1 || act->nt > 4) return;
+    int nt = act->nt;
+    int64_t r = r0;
+    int64_t r_end = r0 + nrows;
+    float res[4];
+
+    if (!compiled || !compiled->data ||
+        (compiled->tile_rows != 4u && compiled->tile_rows != 16u) ||
+        compiled->cols != W0->cols || compiled->src_type != (uint32_t)W0->type) {
+        for (; r < r_end; r++) {
+            lut_dot_w0_row_ref(W0, r, act, res);
+            for (int t = 0; t < nt; t++) out[(size_t)t * (size_t)out_stride + (size_t)r] = res[t];
+        }
+        return;
+    }
+
+    const int64_t tr = (int64_t)compiled->tile_rows;
+    const size_t  utr = (size_t)compiled->tile_rows;
+    const size_t  rb = lut_bp4_row_bytes((int)compiled->kind, compiled->cols);
+    const size_t  tile_stride = utr * rb;
+    const int     nb = compiled->cols / QBLOCK;
+
+    /* Leading unaligned rows before a tile boundary fall back to W0. */
+    while (r < r_end && (r % tr) != 0) {
+        lut_dot_w0_row_ref(W0, r, act, res);
+        for (int t = 0; t < nt; t++) out[(size_t)t * (size_t)out_stride + (size_t)r] = res[t];
+        r++;
+    }
+
+    /* Full aligned compiled BP4 tiles. */
+    while (r + tr <= r_end && r + tr <= compiled->rows_tiled && rb > 0u) {
+        const uint8_t *tile = compiled->data + (size_t)(r / tr) * tile_stride;
+        float acc[16][4];
+        memset(acc, 0, sizeof(acc));
+
+        if (compiled->kind == LUT_KIND_BP4_Q2A || compiled->kind == LUT_KIND_BP4_Q3) {
+            const int B = (compiled->kind == LUT_KIND_BP4_Q3) ? 3 : 2;
+            const int ngrp = nb / 8;
+            const size_t cell_stride = utr * (16u + (size_t)B * 32u);
+            float dsc[16], dmn[16];
+            for (size_t i = 0; i < utr; i++) {
+                dsc[i] = f16_to_f32(lut_ref_u16(tile + 2u * i));
+                dmn[i] = f16_to_f32(lut_ref_u16(tile + 2u * utr + 2u * i));
+            }
+            for (int g = 0; g < ngrp; g++) {
+                const uint8_t *cell  = tile + 4u * utr + (size_t)g * cell_stride;
+                const uint8_t *sc8   = cell;
+                const uint8_t *mn8   = cell + 8u * utr;
+                const uint8_t *idx_p = cell + 16u * utr;
+
+                for (size_t i = 0; i < utr; i++) {
+                    for (int u = 0; u < 4; u++) {
+                        uint8_t idx0[4][8], idx1[4][8];
+                        memset(idx0, 0, sizeof(idx0));
+                        memset(idx1, 0, sizeof(idx1));
+                        for (int p = 0; p < B; p++) {
+                            for (int m = 0; m < 8; m++) {
+                                size_t off = ((((size_t)p * 8u + (size_t)m) * 4u + (size_t)u) * utr) + i;
+                                uint8_t packed = idx_p[off];
+                                idx0[p][m] = packed & 0x0Fu;
+                                idx1[p][m] = (uint8_t)(packed >> 4);
+                            }
+                        }
+                        int b0 = 8 * g + 2 * u;
+                        int b1 = b0 + 1;
+                        float d0 = dsc[i] * (float)sc8[(size_t)(2 * u) * utr + i];
+                        float m0 = dmn[i] * (float)mn8[(size_t)(2 * u) * utr + i];
+                        float d1 = dsc[i] * (float)sc8[(size_t)(2 * u + 1) * utr + i];
+                        float m1 = dmn[i] * (float)mn8[(size_t)(2 * u + 1) * utr + i];
+                        lut_accum_block_ref(B, d0, m0, b0, idx0, act, acc[i]);
+                        lut_accum_block_ref(B, d1, m1, b1, idx1, act, acc[i]);
+                    }
+                }
+            }
+        } else if (compiled->kind == LUT_KIND_BP4_Q4) {
+            const size_t blk_stride = 18u * utr;
+            for (int b = 0; b < nb; b++) {
+                const uint8_t *cell  = tile + (size_t)b * blk_stride;
+                const uint8_t *d_p   = cell;
+                const uint8_t *idx_p = cell + 2u * utr;
+                for (size_t i = 0; i < utr; i++) {
+                    float d_b = f16_to_f32(lut_ref_u16(d_p + 2u * i));
+                    float m_b = 8.0f * d_b;
+                    uint8_t idx[4][8];
+                    for (int p = 0; p < 4; p++) {
+                        for (int u = 0; u < 4; u++) {
+                            size_t off = (((size_t)p * 4u + (size_t)u) * utr) + i;
+                            uint8_t packed = idx_p[off];
+                            idx[p][2 * u]     = packed & 0x0Fu;
+                            idx[p][2 * u + 1] = (uint8_t)(packed >> 4);
+                        }
+                    }
+                    lut_accum_block_ref(4, d_b, m_b, b, idx, act, acc[i]);
+                }
+            }
+        }
+
+        for (size_t i = 0; i < utr; i++) {
+            for (int t = 0; t < nt; t++) {
+                out[(size_t)t * (size_t)out_stride + (size_t)(r + (int64_t)i)] = acc[i][t];
+            }
+        }
+        r += tr;
+    }
+
+    /* Trailing rows beyond tiled range fall back to W0. */
+    for (; r < r_end; r++) {
+        lut_dot_w0_row_ref(W0, r, act, res);
+        for (int t = 0; t < nt; t++) out[(size_t)t * (size_t)out_stride + (size_t)r] = res[t];
+    }
+}
+
+void lut_dot_rows_compiled_cpu(const QMat *W0, const LutTensorView *compiled, int64_t r0, int nrows,
+                               const int8_t *xq, const float *xd, int x_cols,
+                               const LutActTable *act, float *out, int out_stride) {
     if (!W0 || !W0->data || !out || nrows <= 0) return;
 #if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
     (void)xq;
     (void)xd;
     (void)x_cols;
     if (!act) return;
-    lut_dot_rows_x86(W0, r0, nrows, act, out, out_stride);
+    lut_dot_rows_compiled_x86(W0, compiled, r0, nrows, act, out, out_stride);
 #elif defined(__aarch64__) || defined(_M_ARM64)
-    lut_dot_rows_arm(W0, r0, nrows, xq, xd, x_cols, act, out, out_stride);
+    lut_dot_rows_compiled_arm(W0, compiled, r0, nrows, xq, xd, x_cols, act, out, out_stride);
 #else
     (void)xq;
     (void)xd;
     (void)x_cols;
     if (!act || act->nt < 1 || act->nt > 4) return;
-    float res[4];
-    for (int i = 0; i < nrows; i++) {
-        int64_t r = r0 + i;
-        lut_dot_asym_ref(W0->data + (size_t)r * W0->row_bytes, W0->type, W0->cols, act, res);
-        for (int t = 0; t < act->nt; t++) {
-            out[(size_t)t * (size_t)out_stride + (size_t)r] = res[t];
-        }
-    }
+    lut_dot_bp4_tile_ref(W0, compiled, r0, nrows, act, out, out_stride);
 #endif
+}
+
+void lut_dot_rows_cpu(const QMat *W0, int64_t r0, int nrows,
+                      const int8_t *xq, const float *xd, int x_cols,
+                      const LutActTable *act, float *out, int out_stride) {
+    lut_dot_rows_compiled_cpu(W0, NULL, r0, nrows, xq, xd, x_cols, act, out, out_stride);
 }

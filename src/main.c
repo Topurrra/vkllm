@@ -15,6 +15,7 @@
 #endif
 #include "runtime/public/request.h"
 #include "core/public/lut_layout.h"
+#include "formats/public/lut_cache.h"
 #include "gpu_helper.h"
 #include "platform.h"
 #include "env.h"
@@ -64,7 +65,7 @@ typedef struct {
     char model[1024], system[4096], effort[16], prompt_file[1024], tools[1024], tool_approval[16], tool_log[1024], draft_model[1024], solospec[1024];
     char models_dir[1024];
     char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16], kv_ssd[1024], lut[16];
-    int threads, context, batch, max_tokens, top_k, preload, repack, repack_experts, repack_cache, lut_precision, engram_cache, quiet, profile, fast_scores;
+    int threads, context, batch, max_tokens, top_k, preload, repack, repack_experts, repack_cache, lut_precision, lut_compile, lut_cache_max_mb, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache, latency_history, sustained_policy, grammar_head, shared_prefix_pages, server_queue;
     int metal_compute, metal_q8, metal_head;
     int quest_pages, quest_recent;  /* raw CLI only, zero off */
@@ -102,6 +103,8 @@ static const Opt OPTS[] = {
     {"repack_cache", S_BOOL(repack_cache), "cache pre-transposed 4-row repack tables on disk (<model>.rp4) for instant zero-RAM mapping (x86 only)"},
     {"lut", S_STR(lut), "opt-in CPU LUT execution for low-bit/non-uniform weights: off (default), auto, on (VKLLM_LUT=0|auto|1 overrides)"},
     {"lut_precision", S_INT(lut_precision), "activation LUT precision when lut is active: 16 (default, overflow-proof int16 block-32) or 32 (exact fp32)"},
+    {"lut_compile", S_BOOL(lut_compile), "compile and cache a pre-transposed bit-plane LUT sidecar (.vklut) in local cache dir"},
+    {"lut_cache_max_mb", S_INT(lut_cache_max_mb), "maximum disk space for .vklut sidecar caches in MB (default 16384; LRU eviction, 0 = disable cache)"},
     {"engram_cache", S_BOOL(engram_cache), "read the Engram table through the OS file cache"},
     {"kv_type", S_STR(kv_type), "key/value cache of the attention layers: auto (the most precise that fits: f16, then q8, then q4), f16, q8 (half the size), q4 (a third)"},
     {"kv_sparse_pages", S_INT(kv_sparse_pages), "Quest sparse attention while writing: decode attends to the first 64 tokens, the last 64 and the top kv_sparse_pages 16-token pages between them (0 = full attention, unchanged)"},
@@ -175,7 +178,7 @@ static const Opt OPTS[] = {
 static void defaults(Settings *s) {
     memset(s, 0, sizeof *s);
     strcpy(s->effort, "auto"); strcpy(s->kv_type, "auto");
-    strcpy(s->lut, "off"); s->lut_precision = 16;
+    strcpy(s->lut, "off"); s->lut_precision = 16; s->lut_compile = 0; s->lut_cache_max_mb = 16384;
     s->context = 16384; s->batch = 128; s->max_tokens = 8192; s->top_k = 20;
     s->temperature = 1.0; s->top_p = 0.95; s->presence_penalty = 1.5;
     s->mtp = 1; s->mtp_adapt = 0; s->draft_tokens = 2; s->draft_words = 98304; s->draft_words_strict = 0; s->copy_ahead = 1; s->copy_max = 16; s->copy_strong = 8; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
@@ -447,6 +450,7 @@ static void usage(void) {
         "  --doctor        show CPU and RAM information offline (first argument)\n"
         "  --identify FILE report the package header and intended mode only, without loading weights\n"
         "  --solospec-check BASE.vklm DIR validate a native SoloSpec adapter offline (no inference)\n"
+        "  --lut-compile-only FILE        compile & verify a read-only .vklut bit-plane sidecar offline (no inference)\n"
         "  --loopres          opt in to manual LoopRes LR01 raw CPU generation\n"
         "  --animate       render a portrait and WAV or add --serve for the native HTTP API (--animate --help)\n"
         "  --transcribe    speech to text from WAV or HTTP, see --transcribe --help\n"
@@ -6884,6 +6888,7 @@ static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
                  : !strcmp(s->lut, "auto") ? LUT_MODE_AUTO : LUT_MODE_OFF;
     int lut_prec = s->lut_precision == 32 ? LUT_PREC_FP32 : LUT_PREC_INT16;
     model_set_lut_config(lut_mode, lut_prec);
+    model_set_lut_cache_config(s->lut_compile, s->lut_cache_max_mb > 0 ? ((uint64_t)s->lut_cache_max_mb << 20) : 0u);
     mo.kv_sparse_pages=s->kv_sparse_pages; mo.kv_ssd=resolve_kv_ssd_path(s->kv_ssd); mo.repack=s->repack; mo.repack_experts=s->repack_experts; mo.repack_cache=s->repack_cache;
     /* Server defaults do not describe later requests; target permission is per request. */
     mo.fast_scores=s->fast_scores && !logits_test &&
@@ -12312,6 +12317,12 @@ int main(int argc, char **argv) {
         }
         puts("SoloSpec adapter check passed (offline validation only; no inference or speedup implied).");
         return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "--lut-compile-only")) {
+        if (argc != 3) { fputs("usage: vkllm --lut-compile-only MODEL.vklm\n", stderr); return 2; }
+        console_init();
+        pool_init(0);
+        return lut_compile_vklm_file(argv[2], 1, UINT64_C(16384) << 20) ? 1 : 0;
     }
     if (argc>1 && !strcmp(argv[1],"--identify")) {
         if (argc!=3) { fputs("usage: vkllm --identify FILE\n",stderr); return 2; }

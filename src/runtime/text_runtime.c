@@ -736,7 +736,7 @@ static int lightning_force_tool_prefix(Run *r, int *io_cur, int *io_need_feed,
     int plen = snprintf(pfx, sizeof pfx, "\n<function=%s>\n", q->force_tool_name);
     if (plen <= 0 || plen >= (int)sizeof pfx) return TEXT_RUN_OK;
     int pfx_ids[64];
-    int np = nl_encode(rt->nl_token, pfx, 0, pfx_ids, 64);
+    int np = nl_encode(rt->nl_token, pfx, 1, pfx_ids, 64);
     int room_avail = rt->context - nl_position(rt->nl) - (close_ids ? LIGHTNING_CLOSE_TOKENS : 0);
     if (np <= 0 || np > 64 || r->result.output_tokens + np >= q->limit || 1 + np > room_avail)
         return TEXT_RUN_OK;

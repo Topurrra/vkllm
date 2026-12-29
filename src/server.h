@@ -12,6 +12,8 @@
 typedef struct {
     cJSON *messages;         /* [{"role": system|user|assistant|tool, "content": "text", "tool_calls": [{"id", "name", "arguments": "<JSON text>"}], "tool_call_id"}] */
     cJSON *tools;            /* NULL, or [{"name", "description", "parameters": {JSON schema}}] */
+    int tool_choice;         /* 0 = auto, 1 = required/any, 2 = forced function */
+    char tool_choice_name[128]; /* forced function name when tool_choice == 2 */
     double temperature, top_p, presence_penalty;   /* < 0 (presence: has_presence = 0): not given, the settings of the server apply */
     int has_presence, top_k, max_tokens;           /* top_k < 0 / max_tokens <= 0: not given */
     long long seed;                                /* < 0: not given */

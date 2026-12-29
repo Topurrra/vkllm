@@ -817,6 +817,9 @@ typedef struct {
     Tools *tools; Model *m;
     int filter, in_call, thinking, bare, started;   /* started: Llama 3.1+: the first non-blank character of the answer has been seen */
     int no_calls;                        /* the limit of calls is reached: no new ones */
+    int force_call, allow_gemma_think;   /* tool_choice required/forced enforcement */
+    char force_pfx[192];
+    int force_pfx_len, force_pfx_pos;
     CallFilter f;
     char *buf; size_t n, cap;            /* the call being written */
     char tail[24]; int ntail;            /* the last bytes outside calls (to spot a bare <function=) */
@@ -923,6 +926,13 @@ static void cs_feed(CallState *cs, const Tokenizer *tok, int id) {
     if (!cs) return;
     if (id == SP.think) { cs->thinking = 1; return; }
     if (id == SP.think_end) { cs->thinking = 0; cs->tail[0] = '\n'; cs->ntail = 1; return; }
+    if (!cs->thinking && cs->force_pfx_pos < cs->force_pfx_len && id >= 0 && id < SP.added0) {
+        int flen = 0; tok_bytes(tok, id, &flen);
+        if (flen > 0) {
+            cs->force_pfx_pos += flen;
+            if (cs->force_pfx_pos > cs->force_pfx_len) cs->force_pfx_pos = cs->force_pfx_len;
+        }
+    }
     if (!cs->in_call) {
         if (cs->thinking) return;
         if (id == SP.tc) { if (!cs->no_calls) cs_begin(cs, 0); return; }
@@ -976,6 +986,38 @@ static int cs_allows(CallState *cs, const Tokenizer *tok, int id) {
 static void cs_mask(CallState *cs, const Tokenizer *tok, float *lg) {
     if (!cs) return;
     if (cs->no_calls && !cs->in_call && SP.tc >= 0) lg[SP.tc] = -INFINITY;
+    if (cs->force_call && cs->ncalls == 0 && !cs->thinking) {
+        if (SP.tc >= 0 && !cs->in_call && cs->force_pfx_len == 0) {
+            int V = model_vocab(cs->m);
+            if (SP.tc < V) {
+                if (!isfinite(lg[SP.tc])) lg[SP.tc] = 0.0f;
+                for (int i = 0; i < V; ++i)
+                    if (i != SP.tc) lg[i] = -INFINITY;
+                return;
+            }
+        } else if (cs->force_pfx_pos < cs->force_pfx_len) {
+            const char *rem_s = cs->force_pfx + cs->force_pfx_pos;
+            int rem_n = cs->force_pfx_len - cs->force_pfx_pos;
+            int V = model_vocab(cs->m), lim = SP.added0 < V ? SP.added0 : V, any_ok = 0;
+            for (int i = 0; i < lim; ++i) {
+                if (!isfinite(lg[i])) continue;
+                int len = 0; const uint8_t *b = tok_bytes(tok, i, &len);
+                int cmp_n = len < rem_n ? len : rem_n;
+                if (len > 0 && memcmp(b, rem_s, (size_t)cmp_n) == 0) { any_ok = 1; break; }
+            }
+            if (any_ok) {
+                for (int i = 0; i < V; ++i) {
+                    if (!isfinite(lg[i])) continue;
+                    if (cs->allow_gemma_think && cs->force_pfx_pos == 0 && i == SP.think) continue;
+                    if (i >= lim) { lg[i] = -INFINITY; continue; }
+                    int len = 0; const uint8_t *b = tok_bytes(tok, i, &len);
+                    int cmp_n = len < rem_n ? len : rem_n;
+                    if (len <= 0 || memcmp(b, rem_s, (size_t)cmp_n) != 0) lg[i] = -INFINITY;
+                }
+                return;
+            }
+        }
+    }
     if (!cs->filter) return;
     if (!cs->in_call) {
         if (SP.tc_end >= 0) lg[SP.tc_end] = -INFINITY;
@@ -2048,7 +2090,7 @@ static float gpu_top_p(const Settings *s) {   /* the GPU compares a float sum wi
 /* A bounded GPU pick is valid only if it can represent the requested K and
    no per-token CPU legality mask can change between verification rows. */
 static int pick_setup(Model *m, const Settings *s, CallState *cs) {
-    if (!model_gpu_head(m) || (cs && (cs->filter || cs->no_calls))) return 0;
+    if (!model_gpu_head(m) || (cs && (cs->filter || cs->no_calls || cs->force_call))) return 0;
     int full_vocab_gpu = s->temperature > 0 && s->top_k == 0 && s->top_p >= 0.9999 && s->gpu_sample;
     if (s->temperature > 0 && ((float)s->temperature == 0.0f || s->temperature > FLT_MAX)) return 0;
     if (s->temperature > 0 && !full_vocab_gpu && (s->top_k < 1 || s->top_k > PICK_MAX)) return 0;
@@ -2067,7 +2109,9 @@ static void gpu_rand(Model *m, const Settings *s, int n) {
     model_sample_config(m, (float)s->temperature, (s->top_k == 0 && s->top_p >= 0.9999) ? 1.0f : gpu_top_p(s), u, n);
 }
 static void gpu_take(int k) { while (k-- > 0) rng_float(); }
-static int in_filtered_call(const CallState *cs) { return cs && cs->filter && cs->in_call; }
+static int in_filtered_call(const CallState *cs) {
+    return cs && ((cs->filter && cs->in_call) || (cs->force_call && cs->ncalls == 0 && !cs->thinking));
+}
 /* the distribution for row a of the last forward: from the picked words, or from the logits (cs_mask first). A row whose call
    state changed into a filtered call after the forward gets its full logits from the CPU (model_row_logits). */
 static void row_dist(Model *m, const Settings *s, CallState *cs, const Pick *pk, float *lg, int a, const uint8_t *seen, Dist *d) {
@@ -3061,7 +3105,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
 #ifdef VKLLM_METAL
             if (!pick && !trace_scores && !qv && !use_mtp && !use_df && !use_lm && !indexed &&
                 !use_ss && !s->fast_scores && s->gpu_sample && s->temperature<=0 &&
-                !(cs && (cs->filter || cs->no_calls || cs->in_call)))
+                !(cs && (cs->filter || cs->no_calls || cs->force_call || cs->in_call)))
                 pick=model_apple_greedy(m,(float)s->presence_penalty);
 #endif
             if (chain && pick && (!td || session_features(m).thinking_chain || model_truncatable(m))) {
@@ -3514,7 +3558,7 @@ static int generate_core(Model *m, const Settings *s, Toks *prompt, Images *im, 
         model_runtime_set(m,MODEL_RT_SCORING,tracked);
     }
     if (d.c && seen && (!spec || vl)) {
-        int approx = s->fast_scores && !(cs && (cs->filter || cs->no_calls)) && s->presence_penalty >= 0.0 &&
+        int approx = s->fast_scores && !(cs && (cs->filter || cs->no_calls || cs->force_call)) && s->presence_penalty >= 0.0 &&
                      (s->temperature <= 0 || (s->top_k >= 1 && s->top_k <= 40 && s->top_k < V));
         int prev = model_target_shortlist(m, approx);
         if (!g_hook) cli_begin();
@@ -4895,6 +4939,16 @@ static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinkin
             sb_add(&sys, c->valuestring);
         }
     }
+    if (tl && rq->tool_choice > 0) {
+        if (sys.n) sb_add(&sys, "\n\n");
+        if (rq->tool_choice == 2 && rq->tool_choice_name[0]) {
+            char hint[256];
+            snprintf(hint, sizeof hint, "You must respond by calling the tool '%s' immediately with valid arguments and no plain-text reply.", rq->tool_choice_name);
+            sb_add(&sys, hint);
+        } else {
+            sb_add(&sys, "You must respond by calling one of the provided tools immediately with valid arguments and no plain-text reply.");
+        }
+    }
     const char *system = sys.s ? sys.s : "";
     free(g_tools_hold); g_tools_hold = NULL;
     if (tl) tools_system_tokens(P, tok, tl, system, S->family, effort_msg); else chat_start(P, tok, S->family, system, effort_msg);
@@ -5567,6 +5621,7 @@ static void srv_effort(Srv *S, const ChatRequest *rq, int *thinking_on, char *ms
     int off = !strcmp(e, "off") || !strcmp(e, "none") || !strcmp(e, "minimal");
     g_think_unset = !g_lfm3 && S->family == FAMILY_LLAMA && g_llama_think && !strcmp(e, "auto");
     if (!strcmp(e, "auto")) off = !g_lfm3;
+    if (rq->tool_choice > 0 && !rq->effort[0]) { off = 1; g_think_unset = 0; }
     *thinking_on = !off && !g_ink && (S->family != FAMILY_LLAMA || g_llama_think);
     if (g_kind == CHAT_KIND_GEMMA4) { g_gemma_think = !off; *thinking_on = 0; }   /* Gemma 4: <|think|> in the system turn; the answer itself starts outside the thought (it opens <|channel>thought itself) */
     if (g_si_effort) snprintf(msg, n, "Reasoning effort: %s", si_effort_level(e));
@@ -5928,7 +5983,33 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     Toks suffix = {0};
     for (int i = from; i < P.n; i++) tk_push(&suffix, P.v[i]);
     CallState cs; memset(&cs, 0, sizeof cs);
-    cs.tools = tl; cs.m = m; cs.filter = (g_tools_xml || g_tools_json || (g_kind == CHAT_KIND_GEMMA4 && SP.tc < 0)) ? 0 : ss.tool_filter; cs.no_calls = 0;   /* (the call filter knows only the Qwen formats) */
+    cs.tools = tl; cs.m = m; cs.thinking = thinking_on != 0;
+    cs.filter = (g_tools_xml || g_tools_json || (g_kind == CHAT_KIND_GEMMA4 && SP.tc < 0)) ? 0 : ss.tool_filter; cs.no_calls = 0;   /* (the call filter knows only the Qwen formats) */
+    if (tl && rq->tool_choice > 0) {
+        cs.force_call = rq->tool_choice;
+        cs.allow_gemma_think = (g_kind == CHAT_KIND_GEMMA4 && g_gemma_think && SP.think >= 0);
+        if (!g_tools_xml && !g_tools_json && !(g_kind == CHAT_KIND_GEMMA4 && SP.tc < 0)) {
+            cs.filter = 1;
+        } else {
+            if (g_tools_json) {
+                if (rq->tool_choice == 2 && rq->tool_choice_name[0])
+                    snprintf(cs.force_pfx, sizeof cs.force_pfx, "{\"name\": \"%s\", \"parameters\": ", rq->tool_choice_name);
+                else
+                    snprintf(cs.force_pfx, sizeof cs.force_pfx, "{\"name\": \"");
+            } else if (g_tools_xml) {
+                if (rq->tool_choice == 2 && rq->tool_choice_name[0])
+                    snprintf(cs.force_pfx, sizeof cs.force_pfx, "<function name=\"%s\">", rq->tool_choice_name);
+                else
+                    snprintf(cs.force_pfx, sizeof cs.force_pfx, "<function name=\"");
+            } else {
+                if (rq->tool_choice == 2 && rq->tool_choice_name[0])
+                    snprintf(cs.force_pfx, sizeof cs.force_pfx, "<tool_call>\n<function=%s>\n", rq->tool_choice_name);
+                else
+                    snprintf(cs.force_pfx, sizeof cs.force_pfx, "<tool_call>\n<function=");
+            }
+            cs.force_pfx_len = (int)strlen(cs.force_pfx);
+        }
+    }
     Stream x; memset(&x, 0, sizeof x);
     x.tok = tok; x.sk = sk; x.stop = (const char (*)[64])rq->stop; x.nstop = rq->nstop; x.mode = thinking_on ? 0 : 1; x.t_first = x.t_answer = -1;
     x.xml = g_tools_xml && tl != NULL; x.tc_text = (g_kind == CHAT_KIND_GEMMA4 && SP.tc < 0 && tl != NULL); x.jsonf = g_tools_json && tl != NULL;
@@ -11490,7 +11571,7 @@ static int native_messages(NativeServer *server,const ChatRequest *rq,TextReques
     const char *eff = rq->effort[0] ? rq->effort : server->base->effort;
     if (nl) {
         if (!nl_effort_valid(eff)) return -1;
-        q->thinking = nl_effort_thinking(eff);
+        q->thinking = (rq->tool_choice > 0 && !rq->effort[0]) ? 0 : nl_effort_thinking(eff);
     } else {
         if (rq->effort[0] && strcmp(rq->effort,"off") && strcmp(rq->effort,"none") &&
             strcmp(rq->effort,"minimal") && strcmp(rq->effort,"auto")) return -1;
@@ -11509,6 +11590,18 @@ static int native_messages(NativeServer *server,const ChatRequest *rq,TextReques
             sys_acc = joined;
         }
         q->allow_tools = 1;
+        if (rq->tool_choice > 0) {
+            q->force_tool = rq->tool_choice;
+            q->force_tool_name = (rq->tool_choice == 2 && rq->tool_choice_name[0]) ? rq->tool_choice_name : NULL;
+            char thint[256];
+            if (q->force_tool_name)
+                snprintf(thint, sizeof thint, "You must respond by calling the tool '%s' immediately inside <tool_call> with valid arguments and no plain-text reply.", q->force_tool_name);
+            else
+                snprintf(thint, sizeof thint, "You must respond by calling one of the provided tools immediately inside <tool_call> with valid arguments and no plain-text reply.");
+            const char *joined = native_msg_buf_take(buf, native_join_text(sys_acc, thint));
+            if (!joined) return -1;
+            sys_acc = joined;
+        }
     }
     int seen_chat = 0;
     for (const cJSON *m = rq->messages->child; m; m = m->next) {

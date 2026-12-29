@@ -9520,6 +9520,17 @@ static void kv_pick(Model *m, const ModelOptions *opt, const Gpu *gpu) {
         double limit = usable ? 0.30 * (double)usable : 0.25 * (double)(sys_ram_avail() ? sys_ram_avail() : sys_ram_total() / 2);
         m->kv_auto = 1;
         m->kvt = limit <= 0 || gb[0] * 1e9 <= limit ? KV_F16 : gb[1] * 1e9 <= limit ? KV_Q8 : KV_Q4;
+        if (m->kvt == KV_F16 && usable > 0 && usable <= (12ull << 30) &&
+            !opt->gpu_prefill_only && !m->qsp && !m->qssd && env_bool_default("VKLLM_KV_AUTO_Q8", 1)) {
+            int gqa_f16 = env_bool_default("VKLLM_GQA_DECODE", 0);
+            double kv_saved = elems[0] - elems[1];
+            double min_save = (m->c[C_EXPERTS] > 0 ? 256.0 : 128.0) * 1024.0 * 1024.0;
+            double total_need = (double)m->mf.size + elems[0] + 512.0 * 1024.0 * 1024.0;
+            if (!gqa_f16 && kv_saved >= min_save && total_need > 0.70 * (double)usable &&
+                (limit <= 0 || elems[1] <= limit)) {
+                m->kvt = KV_Q8;
+            }
+        }
     }
     m->kv_row = kv_row_bytes(m->kvt, hd); m->kv_gb = gb[m->kvt]; m->kv_f16_gb = gb[0];
     for (int l = 0; l < m->c[C_LAYERS]; l++) m->layers[l].kv_row = kv_row_bytes(m->kvt, m->layers[l].hd);

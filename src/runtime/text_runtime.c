@@ -85,7 +85,7 @@ typedef struct {
     char *err;
     size_t cap;
     const char *label;
-    int cancelled, in_think, trim_post_think_nl;
+    int cancelled, in_think, trim_post_think_nl, tool_forced_done;
     char pending[4];
     int pending_count, pending_size;
 } Run;
@@ -724,11 +724,68 @@ static int nl_prefill_chunk_cap(void) {
     return n;
 }
 
+static int lightning_force_tool_prefix(Run *r, int *io_cur, int *io_need_feed,
+                                       int base_chat_mask, int tool_bit,
+                                       int gpu_pick, const int *close_ids) {
+    TextRuntime *rt = r->rt;
+    const TextRequest *q = r->request;
+    if (!io_cur || !io_need_feed || *io_cur != NL_TOKEN_TOOL_CALL || !*io_need_feed ||
+        q->force_tool != 2 || !q->force_tool_name || !q->force_tool_name[0])
+        return TEXT_RUN_OK;
+    char pfx[192];
+    int plen = snprintf(pfx, sizeof pfx, "\n<function=%s>\n", q->force_tool_name);
+    if (plen <= 0 || plen >= (int)sizeof pfx) return TEXT_RUN_OK;
+    int pfx_ids[64];
+    int np = nl_encode(rt->nl_token, pfx, 0, pfx_ids, 64);
+    int room_avail = rt->context - nl_position(rt->nl) - (close_ids ? LIGHTNING_CLOSE_TOKENS : 0);
+    if (np <= 0 || np > 64 || r->result.output_tokens + np >= q->limit || 1 + np > room_avail)
+        return TEXT_RUN_OK;
+    int feed[65];
+    feed[0] = NL_TOKEN_TOOL_CALL;
+    memcpy(feed + 1, pfx_ids, (size_t)np * sizeof(int));
+    for (int k = 0; k < np; ++k) {
+        r->result.output_tokens++;
+        int st = emit_token(r, pfx_ids[k]);
+        if (st) return st;
+    }
+    int post_mask = base_chat_mask ? (1 | tool_bit) : 0;
+    int nxt = -1;
+    if (gpu_pick) {
+        if (nl_prefill_pick(rt->nl, feed, 1 + np, post_mask, &nxt))
+            return run_error(r, "could not prefill forced tool call prefix");
+        if (nxt == -2) return run_error(r, "nonfinite output scores");
+        if (nxt < 0 || nxt >= NL_TOKEN_VOCAB)
+            return run_error(r, "sampler returned an invalid ID");
+    } else {
+        if (nl_prefill(rt->nl, feed, 1 + np, rt->logits))
+            return run_error(r, "could not prefill forced tool call prefix");
+        int s_rc = lightning_select(r, rt->logits, close_ids, r->result.output_tokens, &nxt);
+        if (s_rc) return s_rc;
+    }
+    if (rt->hist && rt->hist_len + 1 + np <= rt->context) {
+        memcpy(rt->hist + rt->hist_len, feed, (size_t)(1 + np) * sizeof(int));
+        rt->hist_len += 1 + np;
+    }
+    *io_need_feed = 0;
+    if (nxt == NL_TOKEN_EOS || nxt == NL_TOKEN_IM_END) {
+        r->result.stop_token = nxt;
+        *io_cur = -1;
+        return TEXT_RUN_OK;
+    }
+    r->result.output_tokens++;
+    int st = emit_token(r, nxt);
+    if (st) return st;
+    *io_cur = nxt;
+    *io_need_feed = 1;
+    return TEXT_RUN_OK;
+}
+
 static int lightning_turn(Run *r,int n,const int *close_ids) {
     TextRuntime *rt=r->rt;
     const TextRequest *q=r->request;
     r->in_think = (!q->raw && !q->prompt_ids && q->thinking) ? 1 : 0;
     r->trim_post_think_nl = 0;
+    r->tool_forced_done = 0;
     if (q->on_sample_mode) q->on_sample_mode(q->sample_ctx, r->in_think);
 
     int cached = 0;
@@ -811,7 +868,10 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
     int cur = -1, need_feed_last = 0;
     if (r->result.output_tokens < q->limit) {
         if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
-        if (gpu_pick) {
+        if (!r->in_think && q->force_tool > 0 && !r->tool_forced_done) {
+            cur = NL_TOKEN_TOOL_CALL;
+            r->tool_forced_done = 1;
+        } else if (gpu_pick) {
             if (prefill_pick == -2) return run_error(r, "nonfinite output scores");
             if (prefill_pick < 0 || prefill_pick >= NL_TOKEN_VOCAB)
                 return run_error(r, "sampler returned an invalid ID");
@@ -831,6 +891,11 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
             int status = emit_token(r, cur);
             if (status) return status;
             need_feed_last = 1;
+            if (cur == NL_TOKEN_TOOL_CALL && q->force_tool == 2) {
+                int p_rc = lightning_force_tool_prefix(r, &cur, &need_feed_last,
+                                                       base_chat_mask, tool_bit, gpu_pick, close_ids);
+                if (p_rc) return p_rc;
+            }
         }
     }
 
@@ -899,6 +964,28 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
                     continue;
                 }
             }
+        }
+
+        if (!r->in_think && q->force_tool > 0 && !r->tool_forced_done && rem >= 1 && room_avail >= 2) {
+            if (need_feed_last) {
+                if (nl_step(rt->nl, cur, NULL))
+                    return run_error(r, "could not advance before forced tool call");
+                if (rt->hist && rt->hist_len < rt->context) rt->hist[rt->hist_len++] = cur;
+                need_feed_last = 0;
+            }
+            nl_solospec_reset_carry(rt->nl);
+            r->tool_forced_done = 1;
+            cur = NL_TOKEN_TOOL_CALL;
+            r->result.output_tokens++;
+            int st = emit_token(r, cur);
+            if (st) return st;
+            need_feed_last = 1;
+            if (q->force_tool == 2) {
+                int p_rc = lightning_force_tool_prefix(r, &cur, &need_feed_last,
+                                                       base_chat_mask, tool_bit, gpu_pick, close_ids);
+                if (p_rc) return p_rc;
+            }
+            continue;
         }
 
         if (q->cache_prefix && !close_ids && r->result.output_tokens - last_roll >= 256 &&

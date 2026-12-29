@@ -26,14 +26,28 @@
 #endif
 
 #if NL_HAS_VNNI
-static int nl_vnni_enabled(void) {
+static int nl_vnni_mode(void) {
     static int cached = -1;
     if (cached < 0) {
-        const char *e = getenv("VKLLM_NL_VNNI");
-        int want = (e && !strcmp(e, "1"));
-        cached = (want && cpu_x86_vnni()) ? 1 : 0;
+        if (!cpu_x86_vnni()) {
+            cached = 0;
+        } else {
+            const char *e = getenv("VKLLM_NL_VNNI");
+            if (!e || !*e) cached = 1;           /* Smart Auto: VNNI for decode/verify/SoloSpec (n_tokens <= 16) */
+            else if (!strcmp(e, "0")) cached = 0;
+            else cached = 2;                     /* Explicit =1: force VNNI for all batch sizes */
+        }
     }
     return cached;
+}
+
+static int nl_vnni_for_tokens(int n_tokens) {
+    int m = nl_vnni_mode();
+    return m == 2 || (m == 1 && n_tokens <= 16);
+}
+
+static int nl_vnni_enabled(void) {
+    return nl_vnni_for_tokens(1);
 }
 #endif
 
@@ -1300,11 +1314,13 @@ typedef struct {
     float *down_buf;
     int chunks;
     int stage;
+    int use_vnni;
 } NLColdBatchJob;
 
 static void cold_eval_expert_rows(const Expert *ex, const float *x, const int *tok_ids,
                                   const int *perm, int s0, int s1, float *up_buf,
-                                  float *down_buf, int stage, int first, int end) {
+                                  float *down_buf, int stage, int first, int end, int use_vnni) {
+    (void)use_vnni;
     int m_tok = s1 - s0;
     if (stage == 0) {
         int r = first;
@@ -1313,7 +1329,7 @@ static void cold_eval_expert_rows(const Expert *ex, const float *x, const int *t
                 const float *xt = x + (size_t)tok_ids[perm[s0]] * NL_HIDDEN;
                 float *dst = up_buf + (size_t)s0 * EXPAND;
 #if NL_HAS_VNNI
-                if (nl_vnni_enabled()) {
+                if (use_vnni) {
                     NLQ8ExVec qv1;
                     nl_quant_q8_blocks(xt, NL_HIDDEN, qv1.q, qv1.sx, qv1.sub8);
                     for (; r + 4 <= end; r += 4) {
@@ -1339,7 +1355,7 @@ static void cold_eval_expert_rows(const Expert *ex, const float *x, const int *t
                 if (s_rem > s0) {
                     int r8 = first;
 #if NL_HAS_VNNI
-                    if (nl_vnni_enabled()) {
+                    if (use_vnni) {
                         for (int s = s0; s < s_rem; s += 8) {
                             NLQ8ExVec qv[8];
                             for (int t = 0; t < 8; ++t) {
@@ -1397,7 +1413,7 @@ static void cold_eval_expert_rows(const Expert *ex, const float *x, const int *t
                         const float *xt = x + (size_t)tok_ids[perm[s_rem]] * NL_HIDDEN;
                         float *dst = up_buf + (size_t)s_rem * EXPAND;
 #if NL_HAS_VNNI
-                        if (nl_vnni_enabled()) {
+                        if (use_vnni) {
                             NLQ8ExVec qv1;
                             nl_quant_q8_blocks(xt, NL_HIDDEN, qv1.q, qv1.sx, qv1.sub8);
                             for (; r2 + 4 <= end; r2 += 4) {
@@ -1478,7 +1494,7 @@ static void cold_eval_expert_rows(const Expert *ex, const float *x, const int *t
                 const float *src = up_buf + (size_t)s0 * EXPAND;
                 float *dst = down_buf + (size_t)s0 * NL_HIDDEN;
 #if NL_HAS_VNNI
-                if (nl_vnni_enabled()) {
+                if (use_vnni) {
                     NLQ8ExVec qv1;
                     nl_quant_q8_blocks(src, EXPAND, qv1.q, qv1.sx, qv1.sub8);
                     for (; r + 4 <= end; r += 4)
@@ -1492,7 +1508,7 @@ static void cold_eval_expert_rows(const Expert *ex, const float *x, const int *t
                 if (s_rem > s0) {
                     int r8 = first;
 #if NL_HAS_VNNI
-                    if (nl_vnni_enabled()) {
+                    if (use_vnni) {
                         for (int s = s0; s < s_rem; s += 8) {
                             NLQ8ExVec qv[8];
                             for (int t = 0; t < 8; ++t) {
@@ -1542,7 +1558,7 @@ static void cold_eval_expert_rows(const Expert *ex, const float *x, const int *t
                         const float *src = up_buf + (size_t)s_rem * EXPAND;
                         float *dst = down_buf + (size_t)s_rem * NL_HIDDEN;
 #if NL_HAS_VNNI
-                        if (nl_vnni_enabled()) {
+                        if (use_vnni) {
                             NLQ8ExVec qv1;
                             nl_quant_q8_blocks(src, EXPAND, qv1.q, qv1.sx, qv1.sub8);
                             for (; r2 + 4 <= end; r2 += 4)
@@ -1610,7 +1626,7 @@ static void cold_expert_batch_worker(void *ctx, int task, int thread) {
     const Expert *ex = &j->w->expert[j->u_ex[g]];
     int s0 = j->u_start[g], s1 = s0 + j->u_cnt[g];
     cold_eval_expert_rows(ex, j->x, j->tok_ids, j->perm, s0, s1,
-                          j->up_buf, j->down_buf, j->stage, first, end);
+                          j->up_buf, j->down_buf, j->stage, first, end, j->use_vnni);
 }
 
 static void cold_expert_fused_worker(void *ctx, int task, int thread) {
@@ -1621,7 +1637,7 @@ static void cold_expert_fused_worker(void *ctx, int task, int thread) {
     const Expert *ex = &j->w->expert[j->u_ex[g]];
     int s0 = j->u_start[g], s1 = s0 + j->u_cnt[g];
 #if NL_HAS_VNNI
-    if (nl_vnni_enabled() && ex->up.type == TP_U8 && ex->down.type == TP_U8) {
+    if (j->use_vnni && ex->up.type == TP_U8 && ex->down.type == TP_U8) {
         int m_tok = s1 - s0;
         int s_rem = s0 + (m_tok & ~7);
         for (int s = s0; s < s_rem; s += 8) {
@@ -1661,7 +1677,7 @@ static void cold_expert_fused_worker(void *ctx, int task, int thread) {
                     int end = first + 32;
                     if (end > EXPAND) end = EXPAND;
                     cold_eval_expert_rows(ex, j->x, j->tok_ids, j->perm, s_rem, s1,
-                                          j->up_buf, j->down_buf, 0, first, end);
+                                          j->up_buf, j->down_buf, 0, first, end, j->use_vnni);
                 }
             }
         }
@@ -1694,7 +1710,7 @@ static void cold_expert_fused_worker(void *ctx, int task, int thread) {
                     int end = first + 32;
                     if (end > NL_HIDDEN) end = NL_HIDDEN;
                     cold_eval_expert_rows(ex, j->x, j->tok_ids, j->perm, s_rem, s1,
-                                          j->up_buf, j->down_buf, 1, first, end);
+                                          j->up_buf, j->down_buf, 1, first, end, j->use_vnni);
                 }
             }
         }
@@ -1705,14 +1721,14 @@ static void cold_expert_fused_worker(void *ctx, int task, int thread) {
         int end = first + 32;
         if (end > EXPAND) end = EXPAND;
         cold_eval_expert_rows(ex, j->x, j->tok_ids, j->perm, s0, s1,
-                              j->up_buf, j->down_buf, 0, first, end);
+                              j->up_buf, j->down_buf, 0, first, end, j->use_vnni);
     }
     if (ctrlc_pressed()) return;
     for (int first = 0; first < NL_HIDDEN; first += 32) {
         int end = first + 32;
         if (end > NL_HIDDEN) end = NL_HIDDEN;
         cold_eval_expert_rows(ex, j->x, j->tok_ids, j->perm, s0, s1,
-                              j->up_buf, j->down_buf, 1, first, end);
+                              j->up_buf, j->down_buf, 1, first, end, j->use_vnni);
     }
 }
 
@@ -1793,6 +1809,11 @@ int nl_eval_experts_cpu_batch(NLModel *m, int moe_idx, const float *x,
         inv_perm[u] = s;
     }
     int dn_chunks = (NL_HIDDEN + 31) / 32;
+#if NL_HAS_VNNI
+    int use_vnni = nl_vnni_for_tokens(n_tokens);
+#else
+    int use_vnni = 0;
+#endif
     const char *cf = getenv("VKLLM_NL_COLD_FUSED");
     int fused_on = (!cf || strcmp(cf, "0") != 0);
     if (fused_on && n_uniq >= 32) {
@@ -1805,15 +1826,15 @@ int nl_eval_experts_cpu_batch(NLModel *m, int moe_idx, const float *x,
             }
             ord[k] = g;
         }
-        NLColdBatchJob fj = {w, x, tok_ids, u_ex, u_start, u_cnt, perm, ord, m->batch_up, m->batch_down, 0, 0};
+        NLColdBatchJob fj = {w, x, tok_ids, u_ex, u_start, u_cnt, perm, ord, m->batch_up, m->batch_down, 0, 0, use_vnni};
         pool_run(cold_expert_fused_worker, &fj, n_uniq);
         if (ctrlc_pressed()) return -1;
     } else {
         int up_chunks = (EXPAND + 31) / 32;
-        NLColdBatchJob j0 = {w, x, tok_ids, u_ex, u_start, u_cnt, perm, NULL, m->batch_up, m->batch_down, up_chunks, 0};
+        NLColdBatchJob j0 = {w, x, tok_ids, u_ex, u_start, u_cnt, perm, NULL, m->batch_up, m->batch_down, up_chunks, 0, use_vnni};
         pool_run(cold_expert_batch_worker, &j0, n_uniq * up_chunks);
         if (ctrlc_pressed()) return -1;
-        NLColdBatchJob j1 = {w, x, tok_ids, u_ex, u_start, u_cnt, perm, NULL, m->batch_up, m->batch_down, dn_chunks, 1};
+        NLColdBatchJob j1 = {w, x, tok_ids, u_ex, u_start, u_cnt, perm, NULL, m->batch_up, m->batch_down, dn_chunks, 1, use_vnni};
         pool_run(cold_expert_batch_worker, &j1, n_uniq * dn_chunks);
         if (ctrlc_pressed()) return -1;
     }

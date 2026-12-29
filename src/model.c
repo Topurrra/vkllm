@@ -9950,13 +9950,15 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         const char *wave = getenv("VKLLM_XP_WAVE");
         if (!wave || atoi(wave) != 0) {
             const char *chunk = getenv("VKLLM_XP_WAVE_CHUNK");
-            int want = chunk && atoi(chunk) > 0 ? atoi(chunk) : 1024;
+            int def_want = (m->c[C_EXPERTS] >= 256 && sys_ram_avail() >= (16ull << 30)) ? 2048 : 1024;
+            int want = chunk && atoi(chunk) > 0 ? atoi(chunk) : def_want;
             if (want < 512) want = 512;
             if (want > 2048) want = 2048;
             floor = want;
         }
         if (m->B < floor) m->B = floor;
-        fprintf(stderr, "prefill chunk: %d\n", m->B);
+        if (sys_memory_reporting() || getenv("VKLLM_XP_PROF"))
+            fprintf(stderr, "prefill chunk: %d\n", m->B);
     }
     /* The largest nested MTP pass can prepend a pending row: T <= B+1.
        One job per touched expert plus at most two shared projections. Inkling

@@ -106,15 +106,15 @@ static int vk_load_library(void) {
 /* ------------------------------------------------------------------ types */
 #define ATT_SPLIT_T 8      /* attention over a long context is split over the positions for up to this many rows ... */
 #define ATT_SPLIT_MAX 32   /* ... in at most this many parts (256+ positions each) */
-enum { PL_ATTN, PL_CONV, PL_DELTA, PL_EW, PL_IDX, PL_MM, PL_MM4, PL_MMC, PL_NORM, PL_QKPREP, PL_ROUTE, PL_INKATTN, PL_INKCONV, PL_INKMIX, PL_INKVEC, PL_DFCONV, PL_PICK, PL_MMCW, PL_DELTAR, PL_ATTNT, PL_ATTNC, PL_DENSE_ATTN, PL_CONV3D, PL_BIAS_GELU, PL_HALF_MM, PL_NVFP4, PL_KDECODE, PL_GQADEC, PL_CHAIN, PL_KGATE, PL_KFAST, PL_RESNORM, PL_GQAFAST, PL_KPREFILL, PL_Q8ACT, PL_MMDP4A, PL_ATTNGQA, PL_NL_GEMV, PL_NL_OPS, PL_COUNT };
+enum { PL_ATTN, PL_CONV, PL_DELTA, PL_EW, PL_IDX, PL_MM, PL_MM4, PL_MMC, PL_NORM, PL_QKPREP, PL_ROUTE, PL_INKATTN, PL_INKCONV, PL_INKMIX, PL_INKVEC, PL_DFCONV, PL_PICK, PL_MMCW, PL_DELTAR, PL_ATTNT, PL_ATTNC, PL_DENSE_ATTN, PL_CONV3D, PL_BIAS_GELU, PL_HALF_MM, PL_NVFP4, PL_KDECODE, PL_GQADEC, PL_CHAIN, PL_KGATE, PL_KFAST, PL_RESNORM, PL_GQAFAST, PL_KPREFILL, PL_Q8ACT, PL_MMDP4A, PL_ATTNGQA, PL_NL_GEMV, PL_NL_OPS, PL_NL_COOP, PL_COUNT };
 static const uint32_t *SPV[PL_COUNT] = {SPV_ATTN, SPV_CONV, SPV_DELTA, SPV_EW, SPV_IDX, SPV_MM, SPV_MM4, SPV_MM_COOP, SPV_NORM, SPV_QKPREP, SPV_ROUTE,
                                         SPV_INKATTN, SPV_INKCONV, SPV_INKMIX, SPV_INKVEC, SPV_DFCONV, SPV_PICK, SPV_MM_COOPW, SPV_DELTA_REG, SPV_ATTN_TILE, SPV_ATTN_COOP,
-                                        SPV_DENSE_ATTN, SPV_CONV3D, SPV_BIAS_GELU, SPV_HALF_MM, SPV_NVFP4, SPV_KDECODE, SPV_GQADEC, SPV_CHAIN, SPV_KGATE, SPV_KFAST, SPV_RESNORM, SPV_GQAFAST, SPV_KPREFILL, SPV_Q8ACT, SPV_MM_DP4A, SPV_ATTN_GQA, SPV_NL_GEMV, SPV_NL_OPS};
+                                        SPV_DENSE_ATTN, SPV_CONV3D, SPV_BIAS_GELU, SPV_HALF_MM, SPV_NVFP4, SPV_KDECODE, SPV_GQADEC, SPV_CHAIN, SPV_KGATE, SPV_KFAST, SPV_RESNORM, SPV_GQAFAST, SPV_KPREFILL, SPV_Q8ACT, SPV_MM_DP4A, SPV_ATTN_GQA, SPV_NL_GEMV, SPV_NL_OPS, SPV_NL_COOP};
 static const size_t SPV_SIZE[PL_COUNT] = {sizeof SPV_ATTN, sizeof SPV_CONV, sizeof SPV_DELTA, sizeof SPV_EW, sizeof SPV_IDX,
                                           sizeof SPV_MM, sizeof SPV_MM4, sizeof SPV_MM_COOP, sizeof SPV_NORM, sizeof SPV_QKPREP, sizeof SPV_ROUTE,
                                           sizeof SPV_INKATTN, sizeof SPV_INKCONV, sizeof SPV_INKMIX, sizeof SPV_INKVEC, sizeof SPV_DFCONV, sizeof SPV_PICK, sizeof SPV_MM_COOPW, sizeof SPV_DELTA_REG, sizeof SPV_ATTN_TILE, sizeof SPV_ATTN_COOP,
                                           sizeof SPV_DENSE_ATTN, sizeof SPV_CONV3D, sizeof SPV_BIAS_GELU, sizeof SPV_HALF_MM, sizeof SPV_NVFP4,
-                                          sizeof SPV_KDECODE, sizeof SPV_GQADEC, sizeof SPV_CHAIN, sizeof SPV_KGATE, sizeof SPV_KFAST, sizeof SPV_RESNORM, sizeof SPV_GQAFAST, sizeof SPV_KPREFILL, sizeof SPV_Q8ACT, sizeof SPV_MM_DP4A, sizeof SPV_ATTN_GQA, sizeof SPV_NL_GEMV, sizeof SPV_NL_OPS};
+                                          sizeof SPV_KDECODE, sizeof SPV_GQADEC, sizeof SPV_CHAIN, sizeof SPV_KGATE, sizeof SPV_KFAST, sizeof SPV_RESNORM, sizeof SPV_GQAFAST, sizeof SPV_KPREFILL, sizeof SPV_Q8ACT, sizeof SPV_MM_DP4A, sizeof SPV_ATTN_GQA, sizeof SPV_NL_GEMV, sizeof SPV_NL_OPS, sizeof SPV_NL_COOP};
 /* Optional compute kernels use the same checked identity and private queue
    as the output head. An operation request never enables text-model pipelines. */
 static unsigned op_pipeline_bit(int pl) {
@@ -1415,7 +1415,7 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
     VkPhysicalDeviceShaderIntegerDotProductFeatures dpf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES};
     int has_dp4a_ext = 0;
-    if (mode == VK_OPEN_FULL) {
+    if (mode == VK_OPEN_FULL || mode == VK_OPEN_NL_FULL) {
         const char *env = env_get("COOP");
         int want = !(env && env[0] == '0'), have_ext = 0;
         uint32_t ne = 0;
@@ -1574,6 +1574,11 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             optional = 1;
         } else if (i == PL_NL_GEMV || i == PL_NL_OPS) {
             if (mode != VK_OPEN_NL_FULL) continue;
+        } else if (i == PL_NL_COOP) {
+            const char *v = env_get("NL_COOP");
+            if (mode != VK_OPEN_NL_FULL || !g->has_coop || (v && !strcmp(v, "0")) ||
+                g->props.limits.maxComputeSharedMemorySize < 16384u) continue;
+            optional = 1;
         } else if (i >= PL_KGATE && i <= PL_KPREFILL) {
             if (mode!=VK_OPEN_FULL || !(fuse & (1u<<(i-PL_KGATE)))) continue;
             if (i==PL_KFAST || i==PL_GQAFAST || i==PL_KPREFILL) {
@@ -1613,7 +1618,7 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             if (mode != VK_OPEN_PROJECTION && mode != VK_OPEN_NL_FULL) continue;
             optional = (mode == VK_OPEN_PROJECTION) ? 1 : 0;
         } else if (optional ? !(requested_ops & optional) : (mode != VK_OPEN_FULL && (mode == VK_OPEN_NL_FULL || i != PL_MM))) continue;
-        if ((i == PL_MMC || i == PL_MMCW || i == PL_ATTNC) && !g->has_coop) continue;   /* their SPIR-V needs the tensor-core features */
+        if ((i == PL_MMC || i == PL_MMCW || i == PL_ATTNC || i == PL_NL_COOP) && !g->has_coop) continue;   /* their SPIR-V needs the tensor-core features */
         int use_mm32 = (i == PL_MM || i == PL_MM4) && g->mm_sub32;
         int use_norm32 = (i == PL_NORM) && g->norm_sub32;
         int use_route32 = (i == PL_ROUTE) && g->route_sub32;
@@ -1675,7 +1680,7 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             rssi.requiredSubgroupSize = 32;
             pci.stage.pNext = &rssi;
             pci.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
-        } else if (use_sub32 && g->coop_rss) {
+        } else if ((i == PL_NL_COOP || use_sub32) && g->coop_rss) {
             rssi.requiredSubgroupSize = 32;
             pci.stage.pNext = &rssi;
             pci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
@@ -7431,7 +7436,7 @@ typedef struct GpuNLFull {
     /* Ping-pong command buffer / fence for pipelining CPU cold experts with GPU execution */
     VkCommandBuffer aux_cmd;
     VkFence aux_fence;
-    int prev_in_flight, async_cmd_on, ec_pol;
+    int prev_in_flight, async_cmd_on, ec_pol, coop_on;
     /* M7.3a: in-flight promotions stay unpublished (slot_of = -2) until the copy fence signals. */
     VkSemaphore xfer_sem[2];
     int promo_pend_n, xfer_i, xfer_used, xfer_ring, promo_fence_i;
@@ -7514,6 +7519,11 @@ static void nl_dispatch_gemm_ex(Gpu *g, Addr values, Addr scales, Addr lut, Addr
         uint32_t batch, pad0;
     } pc = { values, scales, lut, x, y, meta, (uint32_t)rows, (uint32_t)cols, mode, flags, alpha, beta, batch, pad0 };
     _Static_assert(sizeof pc == 80, "nl_gemv push constant size");
+    if (g->nl && g->nl->coop_on && mode <= 2u && (cols & 31) == 0 &&
+        (int)batch >= (g->coop_min > 1 ? g->coop_min : 16)) {
+        dispatch(g, PL_NL_COOP, &pc, sizeof pc, ((uint32_t)rows + 63u) / 64u, (batch + 63u) / 64u);
+        return;
+    }
     dispatch(g, PL_NL_GEMV, &pc, sizeof pc, ((uint32_t)rows + 3u) / 4u, (batch + 7u) / 8u);
 }
 
@@ -7973,6 +7983,8 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
         nl->ec_pol = (!ecp || strcmp(ecp, "0") != 0) ? 1 : 0;
         const char *acp = env_get("VKLLM_NL_ASYNC_CMD");
         nl->async_cmd_on = (!acp || strcmp(acp, "0") != 0) ? 1 : 0;
+        const char *ncp = env_get("NL_COOP");
+        nl->coop_on = (g->pipe[PL_NL_COOP] && g->has_coop && (!ncp || strcmp(ncp, "0") != 0)) ? 1 : 0;
         VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
         cai.commandPool = g->pool;
         cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -8105,7 +8117,7 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     /* Upgrade prefill batch window (512 -> 256 -> 128 -> 64) within cap_bytes without losing any hot-expert slots. */
     int target_batch = NLF_MAX_BATCH;
     {
-        const char *cb = env_get("VKLLM_NL_PREFILL_CHUNK");
+        const char *cb = env_get("NL_PREFILL_CHUNK");
         if (cb && *cb) {
             int req_b = atoi(cb);
             if (req_b < NLF_MIN_BATCH) req_b = NLF_MIN_BATCH;

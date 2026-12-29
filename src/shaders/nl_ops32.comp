@@ -28,17 +28,19 @@ float nl_sp(float x) {
     return max(x, 0.0) + log(1.0 + exp(-abs(x)));
 }
 
-uint nl_quant_e4m3_code(float x, float scale, uvec2 e4_addr) {
+uint nl_quant_e4m3_code(float x, float scale) {
+    uint xb = floatBitsToUint(x);
+    uint sign_bit = (xb >> 31) != 0u ? 128u : 0u;
     float ax = min(abs(x) / scale, 448.0);
-    uint lo = 0u, hi = 126u;
-    while (lo < hi) {
-        uint mid = (lo + hi) >> 1;
-        float border = (F32(e4_addr).v[mid] + F32(e4_addr).v[mid + 1u]) * 0.5;
-        if (ax > border || (ax == border && (mid & 1u) != 0u)) lo = mid + 1u;
-        else hi = mid;
-    }
-    uint sign_bit = (floatBitsToUint(x) >> 31) != 0u ? 128u : 0u;
-    return lo + sign_bit;
+    if (ax < 0.015625) return uint(roundEven(ax * 512.0)) + sign_bit;
+    int e = int((floatBitsToUint(ax) >> 23) & 255u) - 127;
+    uint q = uint(roundEven(ax * uintBitsToFloat(uint((130 - e) << 23))));
+    return (uint(e + 7) * 8u + (q - 8u)) + sign_bit;
+}
+
+float nl_decode_e4m3_mag(uint lo) {
+    return lo < 8u ? float(lo) * 0.001953125
+                   : float(8u + (lo & 7u)) * uintBitsToFloat(((lo >> 3) + 117u) << 23);
 }
 
 void main() {
@@ -68,12 +70,13 @@ void main() {
             F32(p.d).v[base + i] = (F32(p.a).v[base + i] * inv) * F32(p.c).v[i];
         }
     } else if (p.op == 1u) {
-        // NL_OP_FAKE_FP8_INPLACE: a[idx] = e4[code] * scale
+        // NL_OP_FAKE_FP8_INPLACE: a[idx] = e4[code] * scale (O(1) bitwise E4M3 RNE, zero LUT loads)
         uint idx = wg * 128u + tid;
         if (idx < p.n) {
             float scale = uintBitsToFloat(p.aux0);
-            uint code = nl_quant_e4m3_code(F32(p.a).v[idx], scale, p.b);
-            F32(p.a).v[idx] = F32(p.b).v[code] * scale;
+            uint code = nl_quant_e4m3_code(F32(p.a).v[idx], scale);
+            float mag = nl_decode_e4m3_mag(code & 127u) * scale;
+            F32(p.a).v[idx] = (code & 128u) != 0u ? -mag : mag;
         }
     } else if (p.op == 2u) {
         // NL_OP_QUANT_KV_FP8: gx = 2, gy = T tokens -> 64 uint32 words/token at c[aux1 + tok*128..]
@@ -82,7 +85,7 @@ void main() {
         uint code = 0u;
         if (idx < p.n) {
             float scale = uintBitsToFloat(p.aux0);
-            code = nl_quant_e4m3_code(F32(p.a).v[tok * p.n + idx], scale, p.b);
+            code = nl_quant_e4m3_code(F32(p.a).v[tok * p.n + idx], scale);
         }
         sc[tid] = code;
         barrier();

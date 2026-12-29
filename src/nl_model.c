@@ -19,20 +19,23 @@
 #include <immintrin.h>
 #endif
 
+#if (defined(__AVX2__) || defined(_M_AVX2)) && ((defined(__clang__) && __clang_major__ >= 12) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
+#define NL_HAS_VNNI 1
+#else
+#define NL_HAS_VNNI 0
+#endif
+
+#if NL_HAS_VNNI
 static int nl_vnni_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
         const char *e = getenv("VKLLM_NL_VNNI");
         int want = (e && !strcmp(e, "1"));
-#if (defined(__AVX2__) || defined(_M_AVX2)) && ((defined(__clang__) && __clang_major__ >= 12) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
         cached = (want && cpu_x86_vnni()) ? 1 : 0;
-#else
-        (void)want;
-        cached = 0;
-#endif
     }
     return cached;
 }
+#endif
 
 enum {
     VOCAB = 131072, MAX_CONTEXT = 1048576,
@@ -731,12 +734,29 @@ static void row_dot4_nvfp4_multi8(const Matrix *w, int row0,
         for (int t = 0; t < 8; ++t) out4x8[r][t] = acc_tot[r][t];
 }
 
-#if (defined(__clang__) && __clang_major__ >= 12) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11)
+#if NL_HAS_VNNI
 /* Opt-in W4A8 AVX-VNNI NVFP4 path (VKLLM_NL_VNNI=1): every E2M1 level * 2 + 12 is an exact
    unsigned byte in [0..24], so _mm256_dpbusd_avx_epi32 evaluates 32 weight*act products per
-   instruction against per-16 Q8 activation blocks with zero weight quantization error. */
-static void nl_quant_q8_16(const float *x, int n, int8_t *qx, float *sx, int32_t *sumx) {
+   instruction against per-16 Q8 activation blocks with zero weight quantization error.
+   Callers hoist nl_quant_q8_blocks once per vector / 8-token group onto stack buffers, and the
+   inner loop accumulates directly in 256-bit float vectors with zero per-block horizontal shuffles. */
+typedef struct {
+    int8_t q[NL_INNER];
+    int32_t sub8[NL_INNER / 4];
+    float sx[NL_INNER / 16];
+} NLQ8Vec;
+
+typedef struct {
+    int8_t q[NL_HIDDEN];
+    int32_t sub8[NL_HIDDEN / 4];
+    float sx[NL_HIDDEN / 16];
+} NLQ8ExVec;
+
+__attribute__((target("avx2,fma,avxvnni")))
+static void nl_quant_q8_blocks(const float *x, int n, int8_t *qx, float *sx, int32_t *sub8) {
     const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const __m128i twelve = _mm_set1_epi8(12);
+    const __m128i z128 = _mm_setzero_si128();
     for (int i = 0; i < n; i += 16) {
         int b = i >> 4;
         __m256 v0 = _mm256_loadu_ps(x + i), v1 = _mm256_loadu_ps(x + i + 8);
@@ -748,7 +768,7 @@ static void nl_quant_q8_16(const float *x, int n, int8_t *qx, float *sx, int32_t
         if (amax <= 0.0f) {
             memset(qx + i, 0, 16);
             sx[b] = 0.0f;
-            sumx[b] = 0;
+            memset(sub8 + (i >> 2), 0, 16);
             continue;
         }
         float inv = 127.0f / amax;
@@ -760,83 +780,96 @@ static void nl_quant_q8_16(const float *x, int n, int8_t *qx, float *sx, int32_t
         __m128i p1 = _mm_packs_epi32(_mm256_castsi256_si128(q1), _mm256_extracti128_si256(q1, 1));
         __m128i qb = _mm_packs_epi16(p0, p1);
         _mm_storeu_si128((__m128i *)(qx + i), qb);
-        __m128i s16 = _mm_add_epi16(p0, p1);
-        __m128i s32 = _mm_madd_epi16(s16, _mm_set1_epi16(1));
-        s32 = _mm_add_epi32(s32, _mm_shuffle_epi32(s32, 0x4E));
-        s32 = _mm_add_epi32(s32, _mm_shuffle_epi32(s32, 0xB1));
-        sumx[b] = 12 * _mm_cvtsi128_si32(s32);
+        __m128i s4 = _mm_dpbusd_avx_epi32(z128, twelve, qb);
+        _mm_storeu_si128((__m128i *)(sub8 + (i >> 2)), s4);
     }
+}
+
+__attribute__((target("avx2,fma,avxvnni")))
+static void row_dot4_nvfp4_vnni_q8(const Matrix *w, int row0,
+                                   const int8_t *qx, const float *sx, const int32_t *sub8,
+                                   float out4[4]) {
+    int n = w->cols;
+    size_t half_n = (size_t)(n / 2), blk_n = (size_t)(n / 16);
+    const uint8_t *p0 = w->data + (size_t)row0 * half_n;
+    const uint8_t *p1 = p0 + half_n, *p2 = p1 + half_n, *p3 = p2 + half_n;
+    const uint8_t *s0 = w->blocks + (size_t)row0 * blk_n;
+    const uint8_t *s1 = s0 + blk_n, *s2 = s1 + blk_n, *s3 = s2 + blk_n;
+    const __m256i lut_u = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(12,13,14,15,16,18,20,24, 12,11,10,9,8,6,4,0));
+    const __m256i m4 = _mm256_set1_epi8(15);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 32 <= n; i += 32) {
+        int bi = i >> 4, pi = i >> 1;
+        __m256i xv = _mm256_loadu_si256((const __m256i *)(qx + i));
+        __m256i sv = _mm256_loadu_si256((const __m256i *)(sub8 + (i >> 2)));
+        float sx0 = sx[bi], sx1 = sx[bi + 1];
+#define NL_VNNI_ROW(px, sb, acc) do { \
+            __m128i p16 = _mm_loadu_si128((const __m128i *)((px) + pi)); \
+            __m128i lo_b = _mm_unpacklo_epi8(p16, _mm_srli_epi16(p16, 4)); \
+            __m128i hi_b = _mm_unpackhi_epi8(p16, _mm_srli_epi16(p16, 4)); \
+            __m256i codes = _mm256_inserti128_si256(_mm256_castsi128_si256(lo_b), hi_b, 1); \
+            __m256i u = _mm256_shuffle_epi8(lut_u, _mm256_and_si256(codes, m4)); \
+            __m256i d = _mm256_sub_epi32(_mm256_dpbusd_avx_epi32(zero, u, xv), sv); \
+            __m256 sc = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(w->value[(sb)[bi]] * sx0)), \
+                                             _mm_set1_ps(w->value[(sb)[bi + 1]] * sx1), 1); \
+            (acc) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), sc, (acc)); \
+        } while (0)
+        NL_VNNI_ROW(p0, s0, a0);
+        NL_VNNI_ROW(p1, s1, a1);
+        NL_VNNI_ROW(p2, s2, a2);
+        NL_VNNI_ROW(p3, s3, a3);
+#undef NL_VNNI_ROW
+    }
+    float tail[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (; i < n; i += 16) {
+        int bi = i >> 4, pi = i >> 1;
+        __m128i x128 = _mm_loadu_si128((const __m128i *)(qx + i));
+        __m128i sv128 = _mm_loadu_si128((const __m128i *)(sub8 + (i >> 2)));
+        const __m128i lut128 = _mm256_castsi256_si128(lut_u);
+        const __m128i m128 = _mm_set1_epi8(15);
+        const uint8_t *ps[4] = {p0, p1, p2, p3};
+        const uint8_t *ss[4] = {s0, s1, s2, s3};
+        for (int r = 0; r < 4; ++r) {
+            __m128i pairs = _mm_loadl_epi64((const __m128i *)(ps[r] + pi));
+            __m128i codes = _mm_unpacklo_epi8(pairs, _mm_srli_epi16(pairs, 4));
+            __m128i u128 = _mm_shuffle_epi8(lut128, _mm_and_si128(codes, m128));
+            __m128i d0 = _mm_sub_epi32(_mm_dpbusd_avx_epi32(_mm_setzero_si128(), u128, x128), sv128);
+            d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0x4E));
+            d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0xB1));
+            tail[r] += (float)_mm_cvtsi128_si32(d0) * (w->value[ss[r][bi]] * sx[bi]);
+        }
+    }
+    out4[0] = hsum256_one(a0) + tail[0];
+    out4[1] = hsum256_one(a1) + tail[1];
+    out4[2] = hsum256_one(a2) + tail[2];
+    out4[3] = hsum256_one(a3) + tail[3];
 }
 
 __attribute__((target("avx2,fma,avxvnni")))
 static void row_dot4_nvfp4_vnni(const Matrix *w, int row0, const float *x, float out4[4]) {
-    int n = w->cols;
-    int8_t qx[NL_INNER];
-    float sx[NL_INNER / 16];
-    int32_t sumx[NL_INNER / 16];
-    nl_quant_q8_16(x, n, qx, sx, sumx);
-    size_t half_n = (size_t)(n / 2), blk_n = (size_t)(n / 16);
-    const __m256i lut_u = _mm256_broadcastsi128_si256(
-        _mm_setr_epi8(12,13,14,15,16,18,20,24, 12,11,10,9,8,6,4,0));
-    const __m256i m4 = _mm256_set1_epi8(15);
-    __m256i zero = _mm256_setzero_si256();
-    for (int r = 0; r < 4; ++r) {
-        const uint8_t *p = w->data + (size_t)(row0 + r) * half_n;
-        const uint8_t *s = w->blocks + (size_t)(row0 + r) * blk_n;
-        float acc = 0.0f;
-        int i = 0;
-        for (; i + 32 <= n; i += 32) {
-            int bi = i >> 4, pi = i >> 1;
-            __m128i p16 = _mm_loadu_si128((const __m128i *)(p + pi));
-            __m128i lo_b = _mm_unpacklo_epi8(p16, _mm_srli_epi16(p16, 4));
-            __m128i hi_b = _mm_unpackhi_epi8(p16, _mm_srli_epi16(p16, 4));
-            __m256i codes = _mm256_inserti128_si256(_mm256_castsi128_si256(lo_b), hi_b, 1);
-            __m256i u = _mm256_shuffle_epi8(lut_u, _mm256_and_si256(codes, m4));
-            __m256i xv = _mm256_loadu_si256((const __m256i *)(qx + i));
-            __m256i d = _mm256_dpbusd_avx_epi32(zero, u, xv);
-            __m128i d0 = _mm256_castsi256_si128(d);
-            __m128i d1 = _mm256_extracti128_si256(d, 1);
-            d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0x4E));
-            d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0xB1));
-            d1 = _mm_add_epi32(d1, _mm_shuffle_epi32(d1, 0x4E));
-            d1 = _mm_add_epi32(d1, _mm_shuffle_epi32(d1, 0xB1));
-            int32_t s0 = _mm_cvtsi128_si32(d0) - sumx[bi];
-            int32_t s1 = _mm_cvtsi128_si32(d1) - sumx[bi + 1];
-            acc += (float)s0 * (w->value[s[bi]] * sx[bi]) +
-                   (float)s1 * (w->value[s[bi + 1]] * sx[bi + 1]);
-        }
-        for (; i < n; i += 16) {
-            int bi = i >> 4, pi = i >> 1;
-            __m128i pairs = _mm_loadl_epi64((const __m128i *)(p + pi));
-            __m128i codes = _mm_unpacklo_epi8(pairs, _mm_srli_epi16(pairs, 4));
-            __m128i u128 = _mm_shuffle_epi8(_mm256_castsi256_si128(lut_u), _mm_and_si128(codes, _mm_set1_epi8(15)));
-            __m128i x128 = _mm_loadu_si128((const __m128i *)(qx + i));
-            __m128i d0 = _mm_dpbusd_avx_epi32(_mm_setzero_si128(), u128, x128);
-            d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0x4E));
-            d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0xB1));
-            acc += (float)(_mm_cvtsi128_si32(d0) - sumx[bi]) * (w->value[s[bi]] * sx[bi]);
-        }
-        out4[r] = acc;
-    }
+    NLQ8Vec qv;
+    nl_quant_q8_blocks(x, w->cols, qv.q, qv.sx, qv.sub8);
+    row_dot4_nvfp4_vnni_q8(w, row0, qv.q, qv.sx, qv.sub8, out4);
 }
 
 __attribute__((target("avx2,fma,avxvnni")))
-static void row_dot4_nvfp4_vnni_multi8(const Matrix *w, int row0,
-                                       const float *const xs[8], float out4x8[4][8]) {
+static void row_dot4_nvfp4_vnni_q8_multi8(const Matrix *w, int row0,
+                                          const NLQ8ExVec qv[8], float out4x8[4][8]) {
     int n = w->cols;
-    int8_t qx[8][NL_INNER];
-    float sx[8][NL_INNER / 16];
-    int32_t sumx[8][NL_INNER / 16];
-    for (int t = 0; t < 8; ++t) nl_quant_q8_16(xs[t], n, qx[t], sx[t], sumx[t]);
     size_t half_n = (size_t)(n / 2), blk_n = (size_t)(n / 16);
     const __m256i lut_u = _mm256_broadcastsi128_si256(
         _mm_setr_epi8(12,13,14,15,16,18,20,24, 12,11,10,9,8,6,4,0));
     const __m256i m4 = _mm256_set1_epi8(15);
-    __m256i zero = _mm256_setzero_si256();
+    const __m256i zero = _mm256_setzero_si256();
     for (int r = 0; r < 4; ++r) {
         const uint8_t *p = w->data + (size_t)(row0 + r) * half_n;
         const uint8_t *s = w->blocks + (size_t)(row0 + r) * blk_n;
-        float acc[8] = {0};
+        __m256 acc[8];
+        for (int t = 0; t < 8; ++t) acc[t] = _mm256_setzero_ps();
         int i = 0;
         for (; i + 32 <= n; i += 32) {
             int bi = i >> 4, pi = i >> 1;
@@ -847,18 +880,15 @@ static void row_dot4_nvfp4_vnni_multi8(const Matrix *w, int row0,
             __m256i u = _mm256_shuffle_epi8(lut_u, _mm256_and_si256(codes, m4));
             float w0 = w->value[s[bi]], w1 = w->value[s[bi + 1]];
             for (int t = 0; t < 8; ++t) {
-                __m256i xv = _mm256_loadu_si256((const __m256i *)(qx[t] + i));
-                __m256i d = _mm256_dpbusd_avx_epi32(zero, u, xv);
-                __m128i d0 = _mm256_castsi256_si128(d);
-                __m128i d1 = _mm256_extracti128_si256(d, 1);
-                d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0x4E));
-                d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0xB1));
-                d1 = _mm_add_epi32(d1, _mm_shuffle_epi32(d1, 0x4E));
-                d1 = _mm_add_epi32(d1, _mm_shuffle_epi32(d1, 0xB1));
-                acc[t] += (float)(_mm_cvtsi128_si32(d0) - sumx[t][bi]) * (w0 * sx[t][bi]) +
-                          (float)(_mm_cvtsi128_si32(d1) - sumx[t][bi + 1]) * (w1 * sx[t][bi + 1]);
+                __m256i xv = _mm256_loadu_si256((const __m256i *)(qv[t].q + i));
+                __m256i d = _mm256_sub_epi32(_mm256_dpbusd_avx_epi32(zero, u, xv),
+                                             _mm256_loadu_si256((const __m256i *)(qv[t].sub8 + (i >> 2))));
+                __m256 sc = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(w0 * qv[t].sx[bi])),
+                                                 _mm_set1_ps(w1 * qv[t].sx[bi + 1]), 1);
+                acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), sc, acc[t]);
             }
         }
+        float tail[8] = {0};
         for (; i < n; i += 16) {
             int bi = i >> 4, pi = i >> 1;
             __m128i pairs = _mm_loadl_epi64((const __m128i *)(p + pi));
@@ -866,21 +896,22 @@ static void row_dot4_nvfp4_vnni_multi8(const Matrix *w, int row0,
             __m128i u128 = _mm_shuffle_epi8(_mm256_castsi256_si128(lut_u), _mm_and_si128(codes, _mm_set1_epi8(15)));
             float w0 = w->value[s[bi]];
             for (int t = 0; t < 8; ++t) {
-                __m128i x128 = _mm_loadu_si128((const __m128i *)(qx[t] + i));
-                __m128i d0 = _mm_dpbusd_avx_epi32(_mm_setzero_si128(), u128, x128);
+                __m128i x128 = _mm_loadu_si128((const __m128i *)(qv[t].q + i));
+                __m128i d0 = _mm_sub_epi32(_mm_dpbusd_avx_epi32(_mm_setzero_si128(), u128, x128),
+                                           _mm_loadu_si128((const __m128i *)(qv[t].sub8 + (i >> 2))));
                 d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0x4E));
                 d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0xB1));
-                acc[t] += (float)(_mm_cvtsi128_si32(d0) - sumx[t][bi]) * (w0 * sx[t][bi]);
+                tail[t] += (float)_mm_cvtsi128_si32(d0) * (w0 * qv[t].sx[bi]);
             }
         }
-        for (int t = 0; t < 8; ++t) out4x8[r][t] = acc[t];
+        for (int t = 0; t < 8; ++t) out4x8[r][t] = hsum256_one(acc[t]) + tail[t];
     }
 }
 #endif
 
 static void row_dot4_nvfp4(const Matrix *w, int row0, const float *x, float out4[4])
 {
-#if (defined(__clang__) && __clang_major__ >= 12) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11)
+#if NL_HAS_VNNI
     if (nl_vnni_enabled()) { row_dot4_nvfp4_vnni(w, row0, x, out4); return; }
 #endif
     int n = w->cols;
@@ -1137,6 +1168,9 @@ typedef struct {
     float *up_buf;
     float *accum_out;
     _Atomic int *bad;
+#if NL_HAS_VNNI
+    const NLQ8ExVec *qx;
+#endif
     int count;
     int chunks;
     int stage;
@@ -1158,6 +1192,10 @@ static void cold_expert_worker(void *ctx, int task, int thread) {
         if (ex->up.type == TP_U8) {
             for (; r + 4 <= end; r += 4) {
                 float tmp4[4];
+#if NL_HAS_VNNI
+                if (j->qx) row_dot4_nvfp4_vnni_q8(&ex->up, r, j->qx->q, j->qx->sx, j->qx->sub8, tmp4);
+                else
+#endif
                 row_dot4_nvfp4(&ex->up, r, j->x, tmp4);
                 for (int q = 0; q < 4; ++q) {
                     float v = tmp4[q] < 0.0f ? 0.0f : tmp4[q];
@@ -1182,8 +1220,13 @@ static void cold_expert_worker(void *ctx, int task, int thread) {
                 const Expert *ex = &j->w->expert[j->ids[k]];
                 const float *src = j->up_buf + (size_t)k * EXPAND;
                 float tmp4[4];
-                if (ex->down.type == TP_U8) row_dot4_nvfp4(&ex->down, r, src, tmp4);
-                else for (int q = 0; q < 4; ++q) tmp4[q] = row_dot(&ex->down, r + q, src);
+                if (ex->down.type == TP_U8) {
+#if NL_HAS_VNNI
+                    if (j->qx) row_dot4_nvfp4_vnni_q8(&ex->down, r, j->qx[k].q, j->qx[k].sx, j->qx[k].sub8, tmp4);
+                    else
+#endif
+                    row_dot4_nvfp4(&ex->down, r, src, tmp4);
+                } else for (int q = 0; q < 4; ++q) tmp4[q] = row_dot(&ex->down, r + q, src);
                 float wk = j->weights[k];
                 for (int q = 0; q < 4; ++q) acc[q] += wk * tmp4[q];
             }
@@ -1216,11 +1259,27 @@ int nl_eval_experts_cpu(NLModel *m, int moe_idx, const float *x,
         if (ids[k] < 0 || ids[k] >= NL_EXPERTS || !isfinite(weights[k])) return -1;
     _Atomic int bad = 0;
     int up_chunks = (EXPAND + 31) / 32;
+#if NL_HAS_VNNI
+    int use_vnni = nl_vnni_enabled();
+    NLQ8ExVec qx0;
+    if (use_vnni) nl_quant_q8_blocks(x, NL_HIDDEN, qx0.q, qx0.sx, qx0.sub8);
+    NLColdJob j0 = {w, x, ids, weights, m->cold_up, accum_out, &bad, use_vnni ? &qx0 : NULL, count, up_chunks, 0};
+#else
     NLColdJob j0 = {w, x, ids, weights, m->cold_up, accum_out, &bad, count, up_chunks, 0};
+#endif
     pool_run(cold_expert_worker, &j0, count * up_chunks);
     if (ctrlc_pressed()) return -1;
     int dn_chunks = (NL_HIDDEN + 31) / 32;
+#if NL_HAS_VNNI
+    NLQ8ExVec qx_up[NL_TOP_K];
+    if (use_vnni) {
+        for (int k = 0; k < count; ++k)
+            nl_quant_q8_blocks(m->cold_up + (size_t)k * EXPAND, EXPAND, qx_up[k].q, qx_up[k].sx, qx_up[k].sub8);
+    }
+    NLColdJob j1 = {w, x, ids, weights, m->cold_up, accum_out, &bad, use_vnni ? qx_up : NULL, count, dn_chunks, 1};
+#else
     NLColdJob j1 = {w, x, ids, weights, m->cold_up, accum_out, &bad, count, dn_chunks, 1};
+#endif
     pool_run(cold_expert_worker, &j1, dn_chunks);
     if (ctrlc_pressed()) return -1;
     return atomic_load_explicit(&bad, memory_order_relaxed) ? -1 : 0;
@@ -1253,6 +1312,20 @@ static void cold_eval_expert_rows(const Expert *ex, const float *x, const int *t
             if (m_tok == 1) {
                 const float *xt = x + (size_t)tok_ids[perm[s0]] * NL_HIDDEN;
                 float *dst = up_buf + (size_t)s0 * EXPAND;
+#if NL_HAS_VNNI
+                if (nl_vnni_enabled()) {
+                    NLQ8ExVec qv1;
+                    nl_quant_q8_blocks(xt, NL_HIDDEN, qv1.q, qv1.sx, qv1.sub8);
+                    for (; r + 4 <= end; r += 4) {
+                        float tmp4[4];
+                        row_dot4_nvfp4_vnni_q8(&ex->up, r, qv1.q, qv1.sx, qv1.sub8, tmp4);
+                        for (int q = 0; q < 4; ++q) {
+                            float v = tmp4[q] < 0.0f ? 0.0f : tmp4[q];
+                            dst[r + q] = v * v;
+                        }
+                    }
+                } else
+#endif
                 for (; r + 4 <= end; r += 4) {
                     float tmp4[4];
                     row_dot4_nvfp4(&ex->up, r, xt, tmp4);
@@ -1265,16 +1338,35 @@ static void cold_eval_expert_rows(const Expert *ex, const float *x, const int *t
                 int s_rem = s0 + (m_tok & ~7);
                 if (s_rem > s0) {
                     int r8 = first;
+#if NL_HAS_VNNI
+                    if (nl_vnni_enabled()) {
+                        for (int s = s0; s < s_rem; s += 8) {
+                            NLQ8ExVec qv[8];
+                            for (int t = 0; t < 8; ++t) {
+                                const float *xt = x + (size_t)tok_ids[perm[s + t]] * NL_HIDDEN;
+                                nl_quant_q8_blocks(xt, NL_HIDDEN, qv[t].q, qv[t].sx, qv[t].sub8);
+                            }
+                            for (int rr = first; rr + 4 <= end; rr += 4) {
+                                float out4x8[4][8];
+                                row_dot4_nvfp4_vnni_q8_multi8(&ex->up, rr, qv, out4x8);
+                                for (int t = 0; t < 8; ++t) {
+                                    float *dst = up_buf + (size_t)(s + t) * EXPAND + rr;
+                                    for (int q = 0; q < 4; ++q) {
+                                        float v = out4x8[q][t] < 0.0f ? 0.0f : out4x8[q][t];
+                                        dst[q] = v * v;
+                                    }
+                                }
+                            }
+                        }
+                        r8 = first + ((end - first) & ~3);
+                    } else
+#endif
                     for (; r8 + 4 <= end; r8 += 4) {
                         for (int s = s0; s < s_rem; s += 8) {
                             const float *xs[8];
                             for (int t = 0; t < 8; ++t)
                                 xs[t] = x + (size_t)tok_ids[perm[s + t]] * NL_HIDDEN;
                             float out4x8[4][8];
-#if (defined(__AVX2__) || defined(_M_AVX2)) && ((defined(__clang__) && __clang_major__ >= 12) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
-                            if (nl_vnni_enabled()) row_dot4_nvfp4_vnni_multi8(&ex->up, r8, xs, out4x8);
-                            else
-#endif
                             row_dot4_nvfp4_multi8(&ex->up, r8, xs, out4x8);
                             for (int t = 0; t < 8; ++t) {
                                 float *dst = up_buf + (size_t)(s + t) * EXPAND + r8;
@@ -1304,6 +1396,20 @@ static void cold_eval_expert_rows(const Expert *ex, const float *x, const int *t
                     if (s1 - s_rem == 1) {
                         const float *xt = x + (size_t)tok_ids[perm[s_rem]] * NL_HIDDEN;
                         float *dst = up_buf + (size_t)s_rem * EXPAND;
+#if NL_HAS_VNNI
+                        if (nl_vnni_enabled()) {
+                            NLQ8ExVec qv1;
+                            nl_quant_q8_blocks(xt, NL_HIDDEN, qv1.q, qv1.sx, qv1.sub8);
+                            for (; r2 + 4 <= end; r2 += 4) {
+                                float tmp4[4];
+                                row_dot4_nvfp4_vnni_q8(&ex->up, r2, qv1.q, qv1.sx, qv1.sub8, tmp4);
+                                for (int q = 0; q < 4; ++q) {
+                                    float v = tmp4[q] < 0.0f ? 0.0f : tmp4[q];
+                                    dst[r2 + q] = v * v;
+                                }
+                            }
+                        } else
+#endif
                         for (; r2 + 4 <= end; r2 += 4) {
                             float tmp4[4];
                             row_dot4_nvfp4(&ex->up, r2, xt, tmp4);
@@ -1371,22 +1477,46 @@ static void cold_eval_expert_rows(const Expert *ex, const float *x, const int *t
             if (m_tok == 1) {
                 const float *src = up_buf + (size_t)s0 * EXPAND;
                 float *dst = down_buf + (size_t)s0 * NL_HIDDEN;
+#if NL_HAS_VNNI
+                if (nl_vnni_enabled()) {
+                    NLQ8ExVec qv1;
+                    nl_quant_q8_blocks(src, EXPAND, qv1.q, qv1.sx, qv1.sub8);
+                    for (; r + 4 <= end; r += 4)
+                        row_dot4_nvfp4_vnni_q8(&ex->down, r, qv1.q, qv1.sx, qv1.sub8, dst + r);
+                } else
+#endif
                 for (; r + 4 <= end; r += 4)
                     row_dot4_nvfp4(&ex->down, r, src, dst + r);
             } else {
                 int s_rem = s0 + (m_tok & ~7);
                 if (s_rem > s0) {
                     int r8 = first;
+#if NL_HAS_VNNI
+                    if (nl_vnni_enabled()) {
+                        for (int s = s0; s < s_rem; s += 8) {
+                            NLQ8ExVec qv[8];
+                            for (int t = 0; t < 8; ++t) {
+                                const float *src = up_buf + (size_t)(s + t) * EXPAND;
+                                nl_quant_q8_blocks(src, EXPAND, qv[t].q, qv[t].sx, qv[t].sub8);
+                            }
+                            for (int rr = first; rr + 4 <= end; rr += 4) {
+                                float out4x8[4][8];
+                                row_dot4_nvfp4_vnni_q8_multi8(&ex->down, rr, qv, out4x8);
+                                for (int t = 0; t < 8; ++t) {
+                                    float *dst = down_buf + (size_t)(s + t) * NL_HIDDEN + rr;
+                                    for (int q = 0; q < 4; ++q) dst[q] = out4x8[q][t];
+                                }
+                            }
+                        }
+                        r8 = first + ((end - first) & ~3);
+                    } else
+#endif
                     for (; r8 + 4 <= end; r8 += 4) {
                         for (int s = s0; s < s_rem; s += 8) {
                             const float *xs[8];
                             for (int t = 0; t < 8; ++t)
                                 xs[t] = up_buf + (size_t)(s + t) * EXPAND;
                             float out4x8[4][8];
-#if (defined(__AVX2__) || defined(_M_AVX2)) && ((defined(__clang__) && __clang_major__ >= 12) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
-                            if (nl_vnni_enabled()) row_dot4_nvfp4_vnni_multi8(&ex->down, r8, xs, out4x8);
-                            else
-#endif
                             row_dot4_nvfp4_multi8(&ex->down, r8, xs, out4x8);
                             for (int t = 0; t < 8; ++t) {
                                 float *dst = down_buf + (size_t)(s + t) * NL_HIDDEN + r8;
@@ -1411,6 +1541,14 @@ static void cold_eval_expert_rows(const Expert *ex, const float *x, const int *t
                     if (s1 - s_rem == 1) {
                         const float *src = up_buf + (size_t)s_rem * EXPAND;
                         float *dst = down_buf + (size_t)s_rem * NL_HIDDEN;
+#if NL_HAS_VNNI
+                        if (nl_vnni_enabled()) {
+                            NLQ8ExVec qv1;
+                            nl_quant_q8_blocks(src, EXPAND, qv1.q, qv1.sx, qv1.sub8);
+                            for (; r2 + 4 <= end; r2 += 4)
+                                row_dot4_nvfp4_vnni_q8(&ex->down, r2, qv1.q, qv1.sx, qv1.sub8, dst + r2);
+                        } else
+#endif
                         for (; r2 + 4 <= end; r2 += 4)
                             row_dot4_nvfp4(&ex->down, r2, src, dst + r2);
                     } else {
@@ -1482,6 +1620,87 @@ static void cold_expert_fused_worker(void *ctx, int task, int thread) {
     int g = j->ord[task];
     const Expert *ex = &j->w->expert[j->u_ex[g]];
     int s0 = j->u_start[g], s1 = s0 + j->u_cnt[g];
+#if NL_HAS_VNNI
+    if (nl_vnni_enabled() && ex->up.type == TP_U8 && ex->down.type == TP_U8) {
+        int m_tok = s1 - s0;
+        int s_rem = s0 + (m_tok & ~7);
+        for (int s = s0; s < s_rem; s += 8) {
+            NLQ8ExVec qv[8];
+            for (int t = 0; t < 8; ++t) {
+                const float *xt = j->x + (size_t)j->tok_ids[j->perm[s + t]] * NL_HIDDEN;
+                nl_quant_q8_blocks(xt, NL_HIDDEN, qv[t].q, qv[t].sx, qv[t].sub8);
+            }
+            for (int r = 0; r < EXPAND; r += 4) {
+                float out4x8[4][8];
+                row_dot4_nvfp4_vnni_q8_multi8(&ex->up, r, qv, out4x8);
+                for (int t = 0; t < 8; ++t) {
+                    float *dst = j->up_buf + (size_t)(s + t) * EXPAND + r;
+                    for (int q = 0; q < 4; ++q) {
+                        float v = out4x8[q][t] < 0.0f ? 0.0f : out4x8[q][t];
+                        dst[q] = v * v;
+                    }
+                }
+            }
+        }
+        if (s_rem < s1) {
+            if (s1 - s_rem == 1) {
+                const float *xt = j->x + (size_t)j->tok_ids[j->perm[s_rem]] * NL_HIDDEN;
+                float *dst = j->up_buf + (size_t)s_rem * EXPAND;
+                NLQ8ExVec qv1;
+                nl_quant_q8_blocks(xt, NL_HIDDEN, qv1.q, qv1.sx, qv1.sub8);
+                for (int r = 0; r < EXPAND; r += 4) {
+                    float tmp4[4];
+                    row_dot4_nvfp4_vnni_q8(&ex->up, r, qv1.q, qv1.sx, qv1.sub8, tmp4);
+                    for (int q = 0; q < 4; ++q) {
+                        float v = tmp4[q] < 0.0f ? 0.0f : tmp4[q];
+                        dst[r + q] = v * v;
+                    }
+                }
+            } else {
+                for (int first = 0; first < EXPAND; first += 32) {
+                    int end = first + 32;
+                    if (end > EXPAND) end = EXPAND;
+                    cold_eval_expert_rows(ex, j->x, j->tok_ids, j->perm, s_rem, s1,
+                                          j->up_buf, j->down_buf, 0, first, end);
+                }
+            }
+        }
+        if (ctrlc_pressed()) return;
+        for (int s = s0; s < s_rem; s += 8) {
+            NLQ8ExVec qv[8];
+            for (int t = 0; t < 8; ++t) {
+                const float *src = j->up_buf + (size_t)(s + t) * EXPAND;
+                nl_quant_q8_blocks(src, EXPAND, qv[t].q, qv[t].sx, qv[t].sub8);
+            }
+            for (int r = 0; r < NL_HIDDEN; r += 4) {
+                float out4x8[4][8];
+                row_dot4_nvfp4_vnni_q8_multi8(&ex->down, r, qv, out4x8);
+                for (int t = 0; t < 8; ++t) {
+                    float *dst = j->down_buf + (size_t)(s + t) * NL_HIDDEN + r;
+                    for (int q = 0; q < 4; ++q) dst[q] = out4x8[q][t];
+                }
+            }
+        }
+        if (s_rem < s1) {
+            if (s1 - s_rem == 1) {
+                const float *src = j->up_buf + (size_t)s_rem * EXPAND;
+                float *dst = j->down_buf + (size_t)s_rem * NL_HIDDEN;
+                NLQ8ExVec qv1;
+                nl_quant_q8_blocks(src, EXPAND, qv1.q, qv1.sx, qv1.sub8);
+                for (int r = 0; r < NL_HIDDEN; r += 4)
+                    row_dot4_nvfp4_vnni_q8(&ex->down, r, qv1.q, qv1.sx, qv1.sub8, dst + r);
+            } else {
+                for (int first = 0; first < NL_HIDDEN; first += 32) {
+                    int end = first + 32;
+                    if (end > NL_HIDDEN) end = NL_HIDDEN;
+                    cold_eval_expert_rows(ex, j->x, j->tok_ids, j->perm, s_rem, s1,
+                                          j->up_buf, j->down_buf, 1, first, end);
+                }
+            }
+        }
+        return;
+    }
+#endif
     for (int first = 0; first < EXPAND; first += 32) {
         int end = first + 32;
         if (end > EXPAND) end = EXPAND;

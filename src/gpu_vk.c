@@ -7643,7 +7643,7 @@ typedef struct GpuNLFull {
     Addr ws_res, ws_x, ws_y, ws_cold, ws_proj, ws_conv, ws_inner;
     Addr ws_q, ws_k, ws_v, ws_att, ws_gate, ws_up, ws_ids, ws_w, ws_meta, ws_logits;
     Addr ws_pick_part, ws_pick_ids, ws_lora_low, ws_topk_part, ws_topk_out, ws_slot_tab;
-    VkDeviceSize off_res, off_x, off_y, off_cold, off_ids, off_w, off_meta, off_logits;
+    VkDeviceSize off_res, off_x, off_y, off_cold, off_up, off_ids, off_w, off_meta, off_logits;
     VkDeviceSize off_pick_part, off_pick_ids, off_topk_out, off_slot_tab;
     VkDeviceSize io_off_embed, io_off_x, io_off_ids, io_off_w, io_off_meta, io_off_cold, io_off_logits;
     VkDeviceSize io_off_pick_ids, io_off_draft_hid, io_off_topk_out, io_off_slot_tab;
@@ -8371,6 +8371,7 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     nl->off_x         = lay.off_x;
     nl->off_y         = lay.off_y;
     nl->off_cold      = lay.off_cold;
+    nl->off_up        = lay.off_up;
     nl->off_ids       = lay.off_ids;
     nl->off_w         = lay.off_w;
     nl->off_meta      = lay.off_meta;
@@ -9139,6 +9140,76 @@ int gpu_nl_full_step_pick(Gpu *g, const float *embed_row, int pos, int mask_chat
                              eval_cold, cold_ud, err, errn);
 }
 
+typedef struct {
+    gpu_nl_cold_experts_batch_fn fn;
+    void *ud;
+    int moe_idx, T, n_uses, rc;
+    const float *x;
+    const int *tok, *ex;
+    const float *w;
+    float *out;
+} NlColdCpuJob;
+
+typedef struct {
+#ifdef _WIN32
+    HANDLE th;
+#else
+    pthread_t th;
+#endif
+    NlColdCpuJob *job;
+    int on;
+} NlColdCpuRun;
+
+#ifdef _WIN32
+static DWORD WINAPI nl_cold_cpu_thread(void *v) {
+    NlColdCpuJob *j = (NlColdCpuJob *)v;
+    j->rc = j->fn(j->ud, j->moe_idx, j->x, j->T, j->tok, j->ex, j->w, j->n_uses, j->out);
+    return 0;
+}
+#else
+static void *nl_cold_cpu_thread(void *v) {
+    NlColdCpuJob *j = (NlColdCpuJob *)v;
+    j->rc = j->fn(j->ud, j->moe_idx, j->x, j->T, j->tok, j->ex, j->w, j->n_uses, j->out);
+    return NULL;
+}
+#endif
+
+static void nl_cold_cpu_launch(NlColdCpuRun *r) {
+    r->on = 0;
+    if (!r->job || !r->job->fn || r->job->n_uses <= 0) return;
+#ifdef _WIN32
+    r->th = CreateThread(NULL, 0, nl_cold_cpu_thread, r->job, 0, NULL);
+    r->on = r->th != NULL;
+#else
+    r->on = pthread_create(&r->th, NULL, nl_cold_cpu_thread, r->job) == 0;
+#endif
+}
+
+static void nl_cold_cpu_join(NlColdCpuRun *r) {
+    if (!r || !r->on) return;
+#ifdef _WIN32
+    WaitForSingleObject(r->th, INFINITE);
+    CloseHandle(r->th);
+#else
+    pthread_join(r->th, NULL);
+#endif
+    r->on = 0;
+}
+
+static int nl_prefill_stream_min(const Gpu *g, const GpuNLFull *nl, int T, int verify_mode) {
+    if (!g || !nl || verify_mode || !nl->coop_on || !nl->promo_stage.buf || !nl->promo_stage.map)
+        return 0;
+    int coop_thr = g->coop_min > 1 ? g->coop_min : 16;
+    if (T < coop_thr) return 0;
+    const char *e = env_get("NL_PREFILL_STREAM");
+    if (e && strcmp(e, "0") == 0) return 0;
+    int m = 16;
+    const char *me = env_get("NL_PREFILL_STREAM_MIN");
+    if (me && *me) m = atoi(me);
+    if (m < coop_thr) m = coop_thr;
+    return m;
+}
+
 static int nl_full_batch_run(Gpu *g, const float *embed_rows, int pos0, int T,
                              int want_logits, int want_pick, int mask_chat, int verify_mode,
                              float *logits, int *out_ids,
@@ -9385,8 +9456,26 @@ static int nl_full_batch_run(Gpu *g, const float *embed_rows, int pos0, int T,
                 }
             }
 
+            int stream_min = nl_prefill_stream_min(g, nl, T, verify_mode);
+            VkDeviceSize scratch_bytes = nl->cap_up_floats * 4;
+            int total_stage_slots = nl->promo_stage.size >= (VkDeviceSize)NLF_EX_SLOT_BYTES
+                ? (int)(nl->promo_stage.size / (VkDeviceSize)NLF_EX_SLOT_BYTES) : 0;
+            int dual_stage = (total_stage_slots >= 2 && nl->async_cmd_on && nl->aux_cmd && nl->aux_fence) ? 1 : 0;
+            int half_slots = dual_stage ? (total_stage_slots / 2) : total_stage_slots;
+            if (half_slots > NLF_PROMO_CAP) half_slots = NLF_PROMO_CAP;
+            int ws_stream_cap = 0;
+            if (stream_min > 0 && half_slots > 0) {
+                for (int s = half_slots; s >= 1; --s) {
+                    VkDeviceSize need = (VkDeviceSize)s * ((VkDeviceSize)NLF_EX_SLOT_BYTES + (VkDeviceSize)T * NLF_EXPAND * 4);
+                    if (need <= scratch_bytes) { ws_stream_cap = s; break; }
+                }
+            }
+            if (ws_stream_cap <= 0) stream_min = 0;
+
             int hit_start[NLF_EXPERTS], hit_fill[NLF_EXPERTS], hit_cnt[NLF_EXPERTS] = {0};
             int active_ex[NLF_EXPERTS], active_sl[NLF_EXPERTS], n_active = 0;
+            int stream_ex[NLF_EXPERTS], n_stream = 0;
+            uint8_t is_stream[NLF_EXPERTS] = {0};
             int n_hit_uses = 0;
             for (int id = 0; id < NLF_EXPERTS; ++id) {
                 if (!ex_cnt[id]) continue;
@@ -9398,7 +9487,17 @@ static int nl_full_batch_run(Gpu *g, const float *embed_rows, int pos0, int T,
                     hit_start[id] = hit_fill[id] = n_hit_uses;
                     hit_cnt[id] = ex_cnt[id];
                     n_hit_uses += ex_cnt[id];
+                } else if (stream_min > 0 && ex_cnt[id] >= stream_min) {
+                    stream_ex[n_stream++] = id;
+                    is_stream[id] = 1;
                 }
+            }
+            int n_meta_uses = n_hit_uses;
+            for (int s = 0; s < n_stream; ++s) {
+                int id = stream_ex[s];
+                hit_start[id] = hit_fill[id] = n_meta_uses;
+                hit_cnt[id] = ex_cnt[id];
+                n_meta_uses += ex_cnt[id];
             }
 
             uint32_t *host_meta = (uint32_t *)(nl->io_buf.map + nl->io_off_meta);
@@ -9415,6 +9514,10 @@ static int nl_full_batch_run(Gpu *g, const float *embed_rows, int pos0, int T,
                         host_meta[2 * p] = (uint32_t)t;
                         host_meta[2 * p + 1] = nl_f2u(wv);
                         g->evidence.cache_hits++;
+                    } else if (is_stream[id]) {
+                        int p = hit_fill[id]++;
+                        host_meta[2 * p] = (uint32_t)t;
+                        host_meta[2 * p + 1] = nl_f2u(wv);
                     } else {
                         cold_tok[n_cold_uses] = t;
                         cold_ex[n_cold_uses] = id;
@@ -9458,8 +9561,8 @@ static int nl_full_batch_run(Gpu *g, const float *embed_rows, int pos0, int T,
                 record_buffer_copy(g, &g->evidence.staged_recorded, nl->promo_stage.buf, nl->ec_buf.buf, (uint32_t)n_promo, pcp);
                 need_bar = 1;
             }
-            if (n_hit_uses > 0) {
-                VkBufferCopy mcp = { nl->io_off_meta, nl->off_meta, (VkDeviceSize)n_hit_uses * 8 };
+            if (n_meta_uses > 0) {
+                VkBufferCopy mcp = { nl->io_off_meta, nl->off_meta, (VkDeviceSize)n_meta_uses * 8 };
                 record_io_copy(g, 1, nl->io_buf.buf, nl->ws_buf.buf, 1, &mcp);
                 need_bar = 1;
             }
@@ -9518,7 +9621,155 @@ static int nl_full_batch_run(Gpu *g, const float *embed_rows, int pos0, int T,
                 }
             }
 
-            if (n_cold_uses > 0) {
+            if (n_stream > 0) {
+                if (n_cold_uses > 0 && !eval_cold_batch) {
+                    ret = op_error(err, errn, GPU_PROBE_ARGUMENT, "missing CPU batch cold-expert evaluator");
+                    goto out;
+                }
+                if (nl_submit_async(g, err, errn) != GPU_PROBE_OK) { ret = GPU_PROBE_SUBMISSION; goto out; }
+                if (nl->async_cmd_on) {
+                    VkCommandBuffer tc = g->cmd; g->cmd = nl->aux_cmd; nl->aux_cmd = tc;
+                    VkFence tf = g->fence; g->fence = nl->aux_fence; nl->aux_fence = tf;
+                    nl->prev_in_flight = 1;
+                } else {
+                    int wrc = nl_wait_async(g, err, errn);
+                    if (wrc != GPU_PROBE_OK) { ret = wrc; goto out; }
+                }
+
+                NlColdCpuJob cjob = {
+                    eval_cold_batch, cold_ud, e, T, n_cold_uses, 0,
+                    (const float *)(nl->io_buf.map + nl->io_off_x),
+                    cold_tok, cold_ex, cold_w,
+                    (float *)(nl->io_buf.map + nl->io_off_cold)
+                };
+                NlColdCpuRun crun = { 0 };
+                crun.job = &cjob;
+                if (n_cold_uses > 0) nl_cold_cpu_launch(&crun);
+
+                nl_xfer_retire(g);
+                if (g->op_failed) {
+                    nl_cold_cpu_join(&crun);
+                    nl_drain_async(g);
+                    ret = GPU_PROBE_SUBMISSION;
+                    goto out;
+                }
+
+                VkDeviceSize ws_slot_off = nl->off_up + scratch_bytes - (VkDeviceSize)ws_stream_cap * NLF_EX_SLOT_BYTES;
+                for (int w0 = 0, wi = 0; w0 < n_stream; w0 += ws_stream_cap, ++wi) {
+                    int w_cnt = n_stream - w0 < ws_stream_cap ? n_stream - w0 : ws_stream_cap;
+                    int is_last = (w0 + w_cnt >= n_stream);
+                    int half = dual_stage ? (wi & 1) : 0;
+                    VkDeviceSize stage_off = (VkDeviceSize)half * (VkDeviceSize)ws_stream_cap * NLF_EX_SLOT_BYTES;
+
+                    if (!dual_stage) {
+                        nl_drain_async(g);
+                        if (g->op_failed) {
+                            nl_cold_cpu_join(&crun);
+                            ret = GPU_PROBE_SUBMISSION;
+                            goto out;
+                        }
+                    }
+
+                    if (crun.on) {
+                        for (int s = 0; s < w_cnt; ++s) {
+                            nl_pack_expert_to(nl->promo_stage.map + stage_off + (size_t)s * NLF_EX_SLOT_BYTES,
+                                              nl, e, stream_ex[w0 + s]);
+                        }
+                    } else if (w_cnt == 1) {
+                        nl_pack_expert_parallel(nl->promo_stage.map + stage_off, nl, e, stream_ex[w0]);
+                    } else {
+                        int sl_layers[NLF_PROMO_CAP];
+                        for (int s = 0; s < w_cnt; ++s) sl_layers[s] = e;
+                        NLPackJob sjob = { nl->promo_stage.map + stage_off, nl, sl_layers, stream_ex + w0, NULL };
+                        pool_run(nl_pack_task, &sjob, w_cnt);
+                    }
+
+                    if (nl_begin_cmd(g, err, errn) != GPU_PROBE_OK) {
+                        nl_cold_cpu_join(&crun);
+                        nl_drain_async(g);
+                        ret = GPU_PROBE_SUBMISSION;
+                        goto out;
+                    }
+                    barrier(g);
+                    VkBufferCopy scp = { stage_off, ws_slot_off, (VkDeviceSize)w_cnt * NLF_EX_SLOT_BYTES };
+                    record_buffer_copy(g, &g->evidence.staged_recorded, nl->promo_stage.buf, nl->ws_buf.buf, 1, &scp);
+                    barrier(g);
+
+                    VkDeviceSize up_cur = 0;
+                    for (int s = 0; s < w_cnt; ++s) {
+                        int id = stream_ex[w0 + s];
+                        uint32_t cnt = (uint32_t)hit_cnt[id];
+                        Addr base = nl->ws_buf.addr + ws_slot_off + (VkDeviceSize)s * NLF_EX_SLOT_BYTES;
+                        Addr maddr = nl->ws_meta + (VkDeviceSize)hit_start[id] * 8;
+                        Addr up_dst = nl->ws_up + up_cur * 4;
+                        up_cur += (VkDeviceSize)cnt * NLF_EXPAND;
+                        nl_dispatch_gemm(g, base, base + NLF_EX_OFF_UP_S, base + NLF_EX_OFF_UP_L,
+                                         nl->ws_x, up_dst, maddr, NLF_EXPAND, NLF_HIDDEN, 0u, 3u, 1.0f, 0.0f, cnt);
+                    }
+                    barrier(g);
+                    up_cur = 0;
+                    for (int s = 0; s < w_cnt; ++s) {
+                        int id = stream_ex[w0 + s];
+                        uint32_t cnt = (uint32_t)hit_cnt[id];
+                        Addr base = nl->ws_buf.addr + ws_slot_off + (VkDeviceSize)s * NLF_EX_SLOT_BYTES;
+                        Addr maddr = nl->ws_meta + (VkDeviceSize)hit_start[id] * 8;
+                        Addr up_src = nl->ws_up + up_cur * 4;
+                        up_cur += (VkDeviceSize)cnt * NLF_EXPAND;
+                        nl_dispatch_gemm(g, base + NLF_EX_OFF_DN_V, base + NLF_EX_OFF_DN_S, base + NLF_EX_OFF_DN_L,
+                                         up_src, nl->ws_y, maddr, NLF_HIDDEN, NLF_EXPAND, 0u, 4u, 1.0f, 1.0f, cnt);
+                        barrier(g);
+                    }
+
+                    if (!(is_last && n_cold_uses == 0)) {
+                        nl_drain_async(g);
+                        if (g->op_failed || nl_submit_async(g, err, errn) != GPU_PROBE_OK) {
+                            nl_cold_cpu_join(&crun);
+                            nl_drain_async(g);
+                            ret = GPU_PROBE_SUBMISSION;
+                            goto out;
+                        }
+                        if (nl->async_cmd_on) {
+                            VkCommandBuffer tc = g->cmd; g->cmd = nl->aux_cmd; nl->aux_cmd = tc;
+                            VkFence tf = g->fence; g->fence = nl->aux_fence; nl->aux_fence = tf;
+                            nl->prev_in_flight = 1;
+                        } else {
+                            int wrc = nl_wait_async(g, err, errn);
+                            if (wrc != GPU_PROBE_OK) {
+                                nl_cold_cpu_join(&crun);
+                                ret = wrc;
+                                goto out;
+                            }
+                        }
+                    }
+                }
+
+                if (n_cold_uses > 0) {
+                    int crc = 0;
+                    if (crun.on) {
+                        nl_cold_cpu_join(&crun);
+                        crc = cjob.rc;
+                    } else {
+                        crc = eval_cold_batch(cold_ud, e, cjob.x, T, cold_tok, cold_ex, cold_w, n_cold_uses, cjob.out);
+                    }
+                    if (crc != 0) {
+                        nl_drain_async(g);
+                        ret = op_error(err, errn, GPU_PROBE_BAD_OUTPUT, "Lightning CPU batch cold-expert evaluation failed");
+                        goto out;
+                    }
+                    if (nl_begin_cmd(g, err, errn) != GPU_PROBE_OK) {
+                        nl_drain_async(g);
+                        ret = GPU_PROBE_SUBMISSION;
+                        goto out;
+                    }
+                    VkBufferCopy ccp = { nl->io_off_cold, nl->off_cold, batch_hid_bytes };
+                    record_io_copy(g, 1, nl->io_buf.buf, nl->ws_buf.buf, 1, &ccp);
+                    barrier(g);
+                    uint32_t n_hid = uT * NLF_HIDDEN;
+                    nl_dispatch_op(g, nl->ws_y, nl->ws_cold, 0, 0, 0, n_hid, 0, 0,
+                                   NLF_OP_ADD_INPLACE, (n_hid + 127u) / 128u);
+                    barrier(g);
+                }
+            } else if (n_cold_uses > 0) {
                 if (!eval_cold_batch) {
                     ret = op_error(err, errn, GPU_PROBE_ARGUMENT, "missing CPU batch cold-expert evaluator");
                     goto out;

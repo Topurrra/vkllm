@@ -2686,9 +2686,11 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     const char *ac_env = env_get("AUTO_COPY");
     int copy_cap = safe_width < 7 ? safe_width : 7;
     if (s->copy_max > 0 && s->copy_max < copy_cap) copy_cap = s->copy_max;
+    int copy_commit_ok = model_truncatable(m) ||
+        (model_cfg(m, C_FAMILY) == FAMILY_INKLING2 && (model_session_caps(m) & SESSION_COMMIT) != 0);
     int use_copy = !(ac_env && !strcmp(ac_env, "0")) &&
         s->copy_ahead && independent && !indexed && !s->spec_cost && !qv && !trace_ids &&
-        s->gpu_kv_max == 0 && copy_cap >= 1 && model_truncatable(m);
+        s->gpu_kv_max == 0 && copy_cap >= 1 && copy_commit_ok;
     const char *hc_copy_env = env_get("HYBRID_COPY");
     int hybrid_copy = !(ac_env && !strcmp(ac_env, "0")) && !(hc_copy_env && !strcmp(hc_copy_env, "0")) &&
         use_lm && s->copy_ahead && !indexed && !cost.on && !s->spec_cost && !qv && !trace_ids &&

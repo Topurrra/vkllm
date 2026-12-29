@@ -8432,7 +8432,7 @@ int model_state_load(Model *m, const char *path, uint64_t key) {
 }
 int model_session_disk_ok(const Model *m) {
     return m && !gpu_failed(m->gpu) && !m->loopres && !m->qssd &&
-           !m->df.ring_layers && !model_is_gguf(m) && !model_is_dense_pilot(m);
+           !m->df.ring_layers && !model_is_dense_pilot(m);
 }
 int model_session_save(const Model *m, const char *path, uint64_t key) {
     if (!model_session_disk_ok(m) || !path || !path[0]) return -1;
@@ -8766,8 +8766,8 @@ unsigned model_session_caps(const Model *m) {
     if (model_spec_limit(m)>0 && !m->ink) caps|=SESSION_COMMIT;
     if (m->qssd) return caps;
     caps|=SESSION_RESTORE;
-    if (!m->df.ring_layers && !model_is_gguf(m) && !model_is_dense_pilot(m) &&
-        (!model_gpu_layers(m) || model_gpu_prefill_only(m) || m->ink)) caps|=SESSION_DISK;
+    if (!m->df.ring_layers && !model_is_dense_pilot(m) &&
+        (!model_gpu_layers(m) || model_gpu_prefill_only(m))) caps|=SESSION_DISK;
     if (m->spec_rows || m->snap_n || (m->ss && ss_runtime(m)->broken)) return caps;
     caps|=SESSION_SNAPSHOT|SESSION_PREFIX;
     if (model_truncatable(m)) caps|=SESSION_TRUNCATE;

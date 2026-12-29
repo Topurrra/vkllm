@@ -956,6 +956,9 @@ static void cs_feed(CallState *cs, const Tokenizer *tok, int id) {
         if (cs->n >= 11 && !memcmp(cs->buf + cs->n - 11, "</function>", 11)) cs_end(cs);
         return;
     }
+    if (cs->bare == 1 && SP.tc_end < 0) {
+        if (cs->n >= 11 && !memcmp(cs->buf + cs->n - 11, "</function>", 11)) { cs_end(cs); return; }
+    }
     if (cs->f.st >= 0) cf_feed(&cs->f, cs->tools, (const char *)b, len);
 }
 /* may the model write word id now? */
@@ -1716,8 +1719,9 @@ static int feed_prompt(Model *m, Toks *p, const Images *im, int D, float *logits
    model's context is cut back with model_truncate when guesses were wrong). */
 static int draft_file_is_model(const char *path) {
     PackageIdentity id=package_identify(path);
-    return id.status==PKG_RECOGNIZED && id.kind==PKG_CLASSIC;
+    return id.status==PKG_RECOGNIZED && (id.kind==PKG_CLASSIC || id.kind==PKG_GGUF);
 }
+static Model *srv_load_one_model(const char *path, const ModelOptions *mo);
 static Model *g_dlm;
 static int *g_dh, g_dhn, g_dhcap;   /* the words the draft model has read */
 static float *g_dlogits;
@@ -1916,7 +1920,7 @@ static int dlm_open_unmanaged(const char *lm_path, const Settings *s, const Mode
         if (dopt.kv_initial <= 0 || dopt.kv_initial > 2048)
             dopt.kv_initial = dopt.ctx_len < 2048 ? dopt.ctx_len : 2048;
     }
-    Model *dm = model_load(lm_path, &dopt);
+    Model *dm = srv_load_one_model(lm_path, &dopt);
     if (!dm) {
         if (err && err_cap) snprintf(err, err_cap, "Failed to load draft model '%s'.", lm_path);
         return -1;
@@ -4182,6 +4186,19 @@ static void tool_results_tokens(Toks *p, const Tokenizer *tok, char **res, int n
         }
         return;
     }
+    if (g_kind == CHAT_KIND_GEMMA4) {
+        turn_start(p, tok, "user");
+        for (int i = 0; i < n; i++) {
+            if (i) tk_text(p, tok, "\n");
+            if (SP.tr >= 0) tk_push(p, SP.tr); else tk_text(p, tok, "<tool_response>");
+            tk_text(p, tok, "\n");
+            tk_text(p, tok, res[i]);
+            tk_text(p, tok, "\n");
+            if (SP.tr_end >= 0) tk_push(p, SP.tr_end); else tk_text(p, tok, "</tool_response>");
+        }
+        turn_end(p, tok);
+        return;
+    }
     if (family == FAMILY_QWEN4) {
         for (int i = 0; i < n; i++) {
             turn_start(p, tok, "tool");
@@ -4255,6 +4272,32 @@ static void tools_system_tokens_json(Toks *t, const Tokenizer *tok, Tools *tools
 static void tools_system_tokens(Toks *t, const Tokenizer *tok, Tools *tools, const char *system, int family, const char *effort_msg) {
     if (g_tools_xml) { tools_system_tokens_xml(t, tok, tools, system); return; }
     if (g_tools_json) { tools_system_tokens_json(t, tok, tools, system); return; }
+    if (g_kind == CHAT_KIND_GEMMA4) {
+        tk_push(t, g_bos_id);
+        turn_start(t, tok, "system");
+        if (g_gemma_think) { tk_push(t, tok_special(tok, "<|think|>")); tk_text(t, tok, "\n"); }
+        tk_text(t, tok, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        for (int i = 0; i < tools_count(tools); i++) {
+            char *j = tools_json(tools, i);
+            tk_text(t, tok, j);
+            free(j);
+            tk_text(t, tok, "\n");
+        }
+        tk_text(t, tok, "</tools>\n\nFor each function call, return a call within ");
+        if (SP.tc >= 0 && SP.tc_end >= 0) {
+            tk_push(t, SP.tc); tk_text(t, tok, " ... "); tk_push(t, SP.tc_end);
+        } else {
+            tk_text(t, tok, "<tool_call> ... </tool_call>");
+        }
+        tk_text(t, tok, " using exactly this format:\n");
+        if (SP.tc >= 0 && SP.tc_end >= 0) tk_push(t, SP.tc); else tk_text(t, tok, "<tool_call>");
+        tk_text(t, tok, "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n");
+        if (SP.tc >= 0 && SP.tc_end >= 0) tk_push(t, SP.tc_end); else tk_text(t, tok, "</tool_call>");
+        if (system[0]) { tk_text(t, tok, "\n\n"); tk_content(t, tok, system); }
+        turn_end(t, tok);
+        return;
+    }
     if (family != FAMILY_QWEN4) {
         char *text = tools_system_text(tools, system);
         tk_chat(t, tok, text);
@@ -4901,7 +4944,7 @@ static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinkin
         } else if (!strcmp(role, "assistant")) {
             const cJSON *calls = cJSON_GetObjectItemCaseSensitive(msg, "tool_calls");
             int nc = cJSON_IsArray(calls) ? cJSON_GetArraySize(calls) : 0;
-            if (nc && SP.tc < 0 && !g_tools_json) { snprintf(err, errn, "this model cannot write tool calls"); free(sys.s); return -1; }
+            if (nc && SP.tc < 0 && !g_tools_json && g_kind != CHAT_KIND_GEMMA4) { snprintf(err, errn, "this model cannot write tool calls"); free(sys.s); return -1; }
             /* A history text match is not authorization to replay hidden
                reasoning. The scoped pilot never probes or publishes spans. */
             char *key = S->base.shared_prefix_pages || !S->prefix_cache ? NULL : srv_key(content, calls);
@@ -4951,7 +4994,7 @@ static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinkin
                         continue;
                     }
                     tk_text(P, tok, k ? "\n" : n ? "\n\n" : "");
-                    tk_push(P, SP.tc);
+                    if (SP.tc >= 0) tk_push(P, SP.tc); else tk_text(P, tok, "<tool_call>");
                     Sb t = {0};
                     sb_add(&t, "\n<function="); sb_add(&t, cJSON_IsString(nm) ? nm->valuestring : ""); sb_add(&t, ">\n");
                     for (const cJSON *p = cJSON_IsObject(args) ? args->child : NULL; p; p = p->next) {
@@ -4962,14 +5005,14 @@ static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinkin
                     }
                     sb_add(&t, "</function>\n");
                     tk_text(P, tok, t.s); free(t.s); cJSON_Delete(args);
-                    tk_push(P, SP.tc_end);
+                    if (SP.tc_end >= 0) tk_push(P, SP.tc_end); else tk_text(P, tok, "</tool_call>");
                 }
                 turn_end(P, tok);
                 g_accum = accum_before;
             }
             free(key);
         } else if (!strcmp(role, "tool")) {
-            if (SP.tr < 0 && S->family != FAMILY_QWEN4 && !g_tools_json) { snprintf(err, errn, "this model has no tool results"); free(sys.s); return -1; }
+            if (SP.tr < 0 && S->family != FAMILY_QWEN4 && !g_tools_json && g_kind != CHAT_KIND_GEMMA4) { snprintf(err, errn, "this model has no tool results"); free(sys.s); return -1; }
             int j = i; char **res = NULL; int nr = 0;
             for (; j < nmsg; j++) {
                 const cJSON *mj = cJSON_GetArrayItem(rq->messages, j), *rj = cJSON_GetObjectItemCaseSensitive(mj, "role"), *cj = cJSON_GetObjectItemCaseSensitive(mj, "content");
@@ -5403,7 +5446,7 @@ typedef struct {
     const Tokenizer *tok; const ChatSink *sk; const char (*stop)[64]; int nstop;
     int mode, stopped, started_text, started_reason, has_reasoning;     /* mode: 0 thinking, 1 answer, 2 inside a tool call */
     int skip;                                            /* Gemma 4: bytes of "thought\n" still to drop from the start of the thought */
-    int xml; char mh[32]; size_t nmh;                    /* MiniCPM5 tool calls: the start of a possible <function name=" is held back */
+    int xml, tc_text; char mh[32]; size_t nmh;           /* MiniCPM5 / Gemma 4 text tool calls: hold potential opening tag */
     int jsonf, jstate;                                   /* Llama 3.1+: an answer that starts with {"name" is a tool call (jstate: 0 undecided, 1 call, 2 text) */
     double t_first, t_answer;
     ModelProfile *profile; double profile_start;
@@ -5464,15 +5507,21 @@ static void st_xml(Stream *x, const char *s, size_t n) {
         free(all);
         return;
     }
-    if (!x->xml) { st_text(x, s, n); return; }
+    if (!x->xml && !x->tc_text) { st_text(x, s, n); return; }
+    const char *open_tag = x->xml ? XML_OPEN : "<tool_call>";
     size_t h = x->nmh, len = h + n;
     char *all = (char *)malloc(len + 1);
     memcpy(all, x->mh, h); memcpy(all + h, s, n); all[len] = 0;
     x->nmh = 0;
-    const char *f = strstr(all, XML_OPEN);
+    const char *f = strstr(all, open_tag);
+    if (!f && x->tc_text) f = strstr(all, "<function=");
     if (f) { st_text(x, all, (size_t)(f - all)); x->mode = 2; free(all); return; }
-    size_t keep = 0, ml = strlen(XML_OPEN);
-    for (size_t l = len < ml - 1 ? len : ml - 1; l > 0 && !keep; l--) if (!strncmp(all + len - l, XML_OPEN, l)) keep = l;
+    size_t keep = 0, ml = strlen(open_tag);
+    for (size_t l = len < ml - 1 ? len : ml - 1; l > 0 && !keep; l--) if (!strncmp(all + len - l, open_tag, l)) keep = l;
+    if (!keep && x->tc_text) {
+        size_t fl = 10;
+        for (size_t l = len < fl - 1 ? len : fl - 1; l > 0 && !keep; l--) if (!strncmp(all + len - l, "<function=", l)) keep = l;
+    }
     st_text(x, all, len - keep);
     memcpy(x->mh, all + len - keep, keep); x->nmh = keep;
     free(all);
@@ -5489,7 +5538,7 @@ static int st_route(void *u, const char *s, size_t n) {
 }
 static void st_end(Stream *x) {
     utf_boundary(&x->utf, x->mode);
-    if ((x->xml || (x->jsonf && x->jstate == 0)) && x->mode == 1 && x->nmh) { st_text(x, x->mh, x->nmh); x->nmh = 0; }
+    if ((x->xml || x->tc_text || (x->jsonf && x->jstate == 0)) && x->mode == 1 && x->nmh) { st_text(x, x->mh, x->nmh); x->nmh = 0; }
     if (x->nhold && !x->stopped) { st_answer(x, x->hold, x->nhold); }
     x->nhold = 0;
 }
@@ -5807,10 +5856,10 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     Toks suffix = {0};
     for (int i = from; i < P.n; i++) tk_push(&suffix, P.v[i]);
     CallState cs; memset(&cs, 0, sizeof cs);
-    cs.tools = tl; cs.m = m; cs.filter = (g_tools_xml || g_tools_json) ? 0 : ss.tool_filter; cs.no_calls = 0;   /* (the call filter knows only the Qwen formats) */
+    cs.tools = tl; cs.m = m; cs.filter = (g_tools_xml || g_tools_json || (g_kind == CHAT_KIND_GEMMA4 && SP.tc < 0)) ? 0 : ss.tool_filter; cs.no_calls = 0;   /* (the call filter knows only the Qwen formats) */
     Stream x; memset(&x, 0, sizeof x);
     x.tok = tok; x.sk = sk; x.stop = (const char (*)[64])rq->stop; x.nstop = rq->nstop; x.mode = thinking_on ? 0 : 1; x.t_first = x.t_answer = -1;
-    x.xml = g_tools_xml && tl != NULL; x.jsonf = g_tools_json && tl != NULL;
+    x.xml = g_tools_xml && tl != NULL; x.tc_text = (g_kind == CHAT_KIND_GEMMA4 && SP.tc < 0 && tl != NULL); x.jsonf = g_tools_json && tl != NULL;
     x.profile = pf; x.profile_start = t_start;
     GenHook hook = {srv_tok, srv_stop, &x};
     Images suffix_im; memset(&suffix_im, 0, sizeof suffix_im);
@@ -6806,6 +6855,12 @@ static int init_chat_model_globals(Model *m, const Settings *s, Vision **vis_ptr
     }
     SP.tc = tok_special(tok, "<tool_call>"); SP.tc_end = tok_special(tok, "</tool_call>");
     SP.tr = tok_special(tok, "<tool_response>"); SP.tr_end = tok_special(tok, "</tool_response>");
+    if (g_kind == CHAT_KIND_GEMMA4) {
+        if (SP.tc < 0) SP.tc = tok_special(tok, "<|tool_call>");
+        if (SP.tc_end < 0) SP.tc_end = tok_special(tok, "<tool_call|>");
+        if (SP.tr < 0) SP.tr = tok_special(tok, "<|tool_response>");
+        if (SP.tr_end < 0) SP.tr_end = tok_special(tok, "<tool_response|>");
+    }
     g_tools_json = family == FAMILY_LLAMA && g_llama3 && (g_chat_flags & CHAT_TOOLS_JSON) && (g_chat_flags & CHAT_PREAMBLE);
     g_tools_xml = family == FAMILY_LLAMA && (g_chat_flags & CHAT_TOOLS_XML) && SP.tr >= 0 && SP.tr_end >= 0;
     SP.added0 = model_is_gguf(m) ? g_chat_bos : SP.im_start >= 0 ? SP.im_start : tok->n_vocab;
@@ -6858,6 +6913,7 @@ static int init_chat_model_globals(Model *m, const Settings *s, Vision **vis_ptr
                         (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0) ||
                         (family == FAMILY_LLAMA && (g_chat_flags & CHAT_TOOLS_QWEN) &&
                          SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0) ||
+                        g_kind == CHAT_KIND_GEMMA4 ||
                         g_tools_xml || g_tools_json;
     if (out_thinking_on) *out_thinking_on = thinking_on;
     if (out_effort_default && eff_cap)
@@ -7780,7 +7836,7 @@ static char *srv_manage_config(void *user, cJSON *body, int is_post, int *status
             if (!resolved_d[0] || !file_exists(resolved_d))
                 return srv_json_err(status, 404, "Selected draft model file was not found.");
             if (!draft_file_is_model(resolved_d))
-                return srv_json_err(status, 400, "Selected draft file must be a compatible classic .vklm text model.");
+                return srv_json_err(status, 400, "Selected draft file must be a compatible .vklm or .gguf text model.");
             if (srv_path_equal(resolved_d, S->base.model))
                 return srv_json_err(status, 400, "Draft model must be different from the active target model.");
             if (!g_dlm || !srv_path_equal(resolved_d, S->base.draft_model)) {

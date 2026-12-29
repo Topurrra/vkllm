@@ -48,14 +48,8 @@ def _byte_decoder():
     return decoder
 
 
-def build_tokenizer(path: Path) -> bytes:
-    """Compile tokenizer.json to NLT1. All integer fields are little-endian."""
-    with path.open("rb") as src:
-        data = src.read(17_077_484 + 1)
-    if len(data) != 17_077_484 or hashlib.sha256(data).hexdigest() != (
-            "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7"):
-        raise ValueError("expected the pinned Lightning tokenizer.json")
-    spec = json.loads(data)
+def _compile(spec) -> bytes:
+    """Compile a parsed tokenizer spec to NLT1. All integer fields are little-endian."""
     model = spec["model"]
     vocab = model["vocab"]
     added = spec["added_tokens"]
@@ -94,3 +88,26 @@ def build_tokenizer(path: Path) -> bytes:
     for row in merges:
         blob.extend(struct.pack("<4I", *row))
     return bytes(blob)
+
+
+def build_tokenizer(path: Path) -> bytes:
+    """Compile the pinned Lightning tokenizer.json to NLT1."""
+    with path.open("rb") as src:
+        data = src.read(17_077_484 + 1)
+    if len(data) != 17_077_484 or hashlib.sha256(data).hexdigest() != (
+            "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7"):
+        raise ValueError("expected the pinned Lightning tokenizer.json")
+    return _compile(json.loads(data))
+
+
+def build_tokenizer_compatible(path: Path) -> bytes:
+    """Compile a Nemotron-family tokenizer.json that matches the NLT1 loader.
+
+    Cascade-3 uses the same special-token ids as Lightning. The file hash is
+    not pinned; the structural checks are the ones nl_token.c enforces.
+    """
+    with path.open("rb") as src:
+        data = src.read(32 << 20)
+    if len(data) >= 32 << 20:
+        raise ValueError("tokenizer.json is larger than 32 MiB")
+    return _compile(json.loads(data))

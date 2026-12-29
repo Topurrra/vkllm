@@ -19,6 +19,8 @@
 // 14 head gate:   a[t*as + i] *= sigmoid(b[t*bs + i/k])                 (k = head width)
 // 15 hc mid+inj:  gi < as_: a[gi] = silu(a[gi] * f); else c[gi - as_] = 2 * sigmoid(b[gi - as_] * f)
 // 16 vres lerp:   a[t*as + i] = (1 - f) * a[t*as + i] + f * b[t*bs + i]
+// 17 gather rows: a[t*as + i] = b[u16(c)[t] * bs + i]
+// 18 moe gather-combine: a[t*as + i] = sum_{k<K, o=i16(c+bs)[t*K+k]>=0} f32(c+hc)[t*K+k] * b[o*n + i] + shared(d, e)
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uvec2 a, b, c, d, e;
@@ -81,5 +83,21 @@ void main() {
     } else if (p.op == 16) {
         int o = t * p.as_ + i;
         A.v[o] = (1.0 - p.f) * A.v[o] + p.f * B.v[t * p.bs + i];
+    } else if (p.op == 17) {
+        uint pair = U32(p.c).v[t >> 1];
+        int tok = int((t & 1) != 0 ? (pair >> 16) : (pair & 0xffffu));
+        A.v[t * p.as_ + i] = B.v[tok * p.bs + i];
+    } else if (p.op == 18) {
+        F32 TW = F32(p.c);
+        U32 INV = U32(p.c);
+        float acc = 0.0;
+        for (int k = 0; k < p.k; k++) {
+            int idx = t * p.k + k;
+            uint pair = INV.v[p.bs + (idx >> 1)];
+            int o = bitfieldExtract(int(pair), (idx & 1) * 16, 16);
+            if (o >= 0) acc += TW.v[p.hc + idx] * B.v[o * p.n + i];
+        }
+        if (p.e != uvec2(0)) acc += (p.d != uvec2(0) ? sigmoid(F32(p.d).v[t]) : 1.0) * F32(p.e).v[t * p.es + i];
+        A.v[t * p.as_ + i] = acc;
     }
 }

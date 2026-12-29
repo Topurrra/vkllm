@@ -314,6 +314,10 @@ static int ss_load_adapter(const NLModel *m, const char *dir, int full_hash,
         return ss_error(err, cap, "Invalid SoloSpec adapter tensor inventory", "");
     if (ctrlc_pressed() || !ss_bind_scorer(adapter))
         return ss_error(err, cap, "Invalid SoloSpec tree_head scorer tensor inventory", "");
+    size_t tok_sz = 0;
+    const uint8_t *tok_ptr = tp_tokenizer(m->pack, &tok_sz);
+    if (!tok_ptr || memcmp(tok_ptr - 64, "bee7596271d1495f6992ae224aefde4410e816b8", 40) != 0)
+        return ss_error(err, cap, "SoloSpec adapter requires pinned Nemotron 3.5 Lightning base revision", "");
     if (full_hash) {
         uint8_t base[32];
         ss_digest("f5ba01963fb8435f05c827875caab6559741c7369da1d8d1162f772ca0850a3c", base);

@@ -9,10 +9,13 @@ import zlib
 
 # family, pinned source revision, exact physical tensor count, payload bytes
 LIGHTNING = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4"
+CASCADE = "nvidia/Nemotron-Labs-Cascade-3-30B-A3B"
 DIFFUSION = "google/diffusiongemma-26B-A4B-it"
 MODELS = {
     DIFFUSION: (2, "cd40195554d3cfcb56f34b9adfb66efc790ed5b6", 691, 50501973624),
     LIGHTNING: (1, "bee7596271d1495f6992ae224aefde4410e816b8", 18217, 18888937436),
+    # Same physical layout and the same 52-layer Vulkan path. Different revision.
+    CASCADE: (1, "382ac0c782af4bf77e1648df08cbfd219b99dcf1", 18217, 18888937436),
 }
 TYPES = {"U8": (1, 1), "F8_E4M3": (2, 1), "BF16": (3, 2), "F32": (4, 4)}
 HEADER = struct.Struct("<8s6I4Q40s24x")
@@ -104,7 +107,9 @@ def _target(args):
     if cfg.get("model_type") == "diffusion_gemma":
         return DIFFUSION
     if cfg.get("model_type") == "nemotron_h":
-        return LIGHTNING
+        if (Path(args.hf_dir) / "hf_quant_config.json").is_file():
+            return LIGHTNING
+        return CASCADE
     return None
 
 
@@ -129,12 +134,18 @@ def maybe_convert(args, parser):
         source = Path(args.tmp_dir) / ("text-" + MODELS[target][1])
     else:
         source = Path(args.hf_dir)
-    print(f"Manual CPU text package for {target}. Input files retained in {source}.", file=sys.stderr)
+    kind = "Vulkan text package" if target in (LIGHTNING, CASCADE) else "text package"
+    print(f"{kind} for {target}. Input files retained in {source}.", file=sys.stderr)
     if target == LIGHTNING:
         if __package__:
             from .nemotron_lightning import export_model
         else:
             from nemotron_lightning import export_model
+    elif target == CASCADE:
+        if __package__:
+            from .nemotron_cascade import export_model
+        else:
+            from nemotron_cascade import export_model
     elif target == DIFFUSION:
         if __package__:
             from .diffusiongemma import export_model

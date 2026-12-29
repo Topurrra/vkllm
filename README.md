@@ -16,11 +16,22 @@ Moving to another machine? [Start from a clean checkout and regenerate the profi
 
 On a build from this checkout, run `vkllm --identify FILE` to see the package version and intended mode. This reads at most 16 bytes, skips profiles and device discovery, and leaves the file untouched. A recognized header still needs its normal loader checks. See [package routes](docs/UNIVERSAL_ARCHITECTURE.md#package-identification) for the offline tools and limits.
 
-This checkout also includes experimental [LoopRes raw CPU inference](docs/LOOPRES.md) for a freshly converted v6 LR01 package and end-to-end [native Lightning SoloSpec + LiteTree inference](docs/SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) (`--solospec DIR` and `--solospec-check`). See the [M0–M7 inference roadmap](docs/INFERENCE_ROADMAP_M0_M6.md) for the verified milestones shipped through v1.11.0.
+This checkout also includes experimental [LoopRes raw CPU inference](docs/LOOPRES.md) for a freshly converted v6 LR01 package and end-to-end [native Lightning SoloSpec + LiteTree inference](docs/SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) (`--solospec DIR` and `--solospec-check`). See the [M0–M7 inference roadmap](docs/INFERENCE_ROADMAP_M0_M6.md) for the verified milestones shipped through v1.12.0.
 
 Keep models anywhere. Set `models_dir = D:\Models` in `vkllm.ini` or use `vkllm --list-models --models-dir D:\Models` for a one-time listing. A configured [model library](docs/SETTINGS.md#local-model-library) includes subfolders. Use `vkllm --setup` to choose a supported model and create a device profile, then `vkllm -m model.vklm` to chat. Portrait animation uses the separate command below.
 
-## What's new in v1.11.0
+## What's new in v1.12.0
+
+[Read the full v1.12.0 release notes](docs/releases/v1.12.0.md) and the [M0–M7 inference roadmap](docs/INFERENCE_ROADMAP_M0_M6.md).
+
+- **Coalesced GPU Gather/Scatter-Combine & Wave MoE Prefill (`M7.3b`):** Added `ew.comp` `op=17` gather and bit-identical `op=18` indexed scatter-combine (`VKLLM_XP_GPU_PERM=1`, zero extra VRAM), direct `HOST_CACHED` IO pointers for CPU cold experts, overlapped CPU/GPU recording, and `2048`-token wave chunks for `E >= 256` — lifting RTX 4060 4.4K prefill to **`845.4 tok/s`** on `Qwen3-Coder-30B` (`+16.0%`, `local_recorded` **`27.67 → 0.50 GB`**, bit-identical greedy output) and **`802.1 tok/s`** on `Qwen3.6-35B` (`+34.6%`, `local_recorded` **`20.96 → 0.25 GB`**).
+- **Dual-Queue DMA Promotion & Adaptive SoloSpec Prose Crossover (`M7.3a`, `M7.4`):** Dedicated per-slot Lightning DMA semaphores (`xfer_sem[2]`) with non-blocking mid-step fence polling pushed SoloSpec C refactor to a new RTX 4060 record of **`47.1 tok/s`** (**`10.0×` CPU**, `5.80 tok/round`), while `VKLLM_NL_SS_ADAPT=1` lifted SoloSpec hard novel prose **`28.4 → 35.8 tok/s` (`+26.1%`)**.
+- **Web Studio Live Telemetry, Scoped SoloSpec & Extended Converters (`M7.4`):** Live `Prefill`, `Decode`, `TTFT`, `Cache %`, and `Draft` (`MTP`, `SoloSpec`, `Copy`, `Model`, `DFlash`, `Hybrid`) header pills across classic and Lightning turns (verified live at **`180 tok/s` prefill**, **`46.6 tok/s` decode**, `Draft Copy 59%` over 2,744 tokens); `SoloSpec` toggle scoped strictly to pinned Lightning `bee75962...` with a `vkllm.ini` directory guard on classic models; `Qwen2-MoE` / `Mixtral` converter fixes; and experimental `Nemotron-Labs-Cascade-3-30B-A3B` BF16 → NVFP4 v4 export.
+- **Gated Memory Audit & Shared-Memory Safety (`M7.5`):** `MEMORY_AUDIT` (`discrete_8gb` / `uma_16gb`) emitted strictly under `--memory-report` (`0` lines otherwise) with a fail-closed 4 GiB shared-RAM reserve on UMA GPUs (`GPU_MEMORY valid=1`, `MEMORY_NATIVE match=1`).
+
+For Windows, Linux and macOS select the matching asset from [v1.12.0](https://github.com/Topurrra/vkllm/releases/tag/v1.12.0) and verify against `SHA256SUMS.txt`.
+
+## Previous changes in v1.11.0
 
 [Read the full v1.11.0 release notes](docs/releases/v1.11.0.md) and the [M0–M7 inference roadmap](docs/INFERENCE_ROADMAP_M0_M6.md).
 

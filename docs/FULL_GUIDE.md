@@ -1969,13 +1969,16 @@ These experimental CPU paths use the unified version 4 `.vklm` container. Conver
 ```powershell
 python tools/convert.py --download nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 lightning.vklm
 .\vkllm.exe -m lightning.vklm -t 4 -c 4096 -n 64 -p "Why is the sky blue?"
+
+python tools/convert.py --download nvidia/Nemotron-Labs-Cascade-3-30B-A3B cascade.vklm
+.\vkllm.exe -m cascade.vklm --gpu 99 -p "Why is the sky blue?"
 .\vkllm.exe -m lightning.vklm -t 4 -c 4096 -n 128
 
 python tools/convert.py --download google/diffusiongemma-26B-A4B-it diffusion.vklm
 .\vkllm.exe -m diffusion.vklm -t 4 -c 4096 -n 256 --seed 1 -p "Why is the sky blue?"
 ```
 
-The same `-m MODEL.vklm` command accepts the INI, CLI overrides, `--auto --dry-run` and `--serve` with both chat APIs. Use [per-model setup](SETTINGS.md#per-model-setup) to generate the configuration. `-p TEXT` and `-f FILE` submit one prompt. `--raw` bypasses formatting. Lightning accepts `-s TEXT` for a system message, alternating text turns, and the usual sampling controls; by default (`--gpu -1` / `--gpu 99`) it uses full 52-layer Vulkan acceleration with dynamic NVFP4 expert caching, overlapped 4-row AVX2 CPU cold experts, and asynchronous background OS prefetch on spacious-RAM hosts (`VKLLM_TP_PREFETCH=0` to disable) *(owner-verified RTX 4060: 25.6 tok/s warm decode; use `--gpu 0 --gpu-head 1` or `VKLLM_NL_GPU=0` for head-only, `--gpu 0` for pure CPU)*. DiffusionGemma uses the checkpoint's fixed sampler and block schedule with one user message per request. Neither family uses tools, MTP or cached HTTP slots.
+Cascade-3 is the same 52-layer graph. Conversion quantizes the BF16 repo into that NVFP4 pack, then `--gpu 99` runs the existing Vulkan path. The same `-m MODEL.vklm` command accepts the INI, CLI overrides, `--auto --dry-run` and `--serve` with both chat APIs. Use [per-model setup](SETTINGS.md#per-model-setup) to generate the configuration. `-p TEXT` and `-f FILE` submit one prompt. `--raw` bypasses formatting. Lightning accepts `-s TEXT` for a system message, alternating text turns, and the usual sampling controls; by default (`--gpu -1` / `--gpu 99`) it uses full 52-layer Vulkan acceleration with dynamic NVFP4 expert caching, overlapped 4-row AVX2 CPU cold experts, and asynchronous background OS prefetch on spacious-RAM hosts (`VKLLM_TP_PREFETCH=0` to disable) *(owner-verified RTX 4060: 25.6 tok/s warm decode; use `--gpu 0 --gpu-head 1` or `VKLLM_NL_GPU=0` for head-only, `--gpu 0` for pure CPU)*. DiffusionGemma uses the checkpoint's fixed sampler and block schedule with one user message per request. Neither family uses tools, MTP or cached HTTP slots.
 
 `--text-cpu` remains available for existing `.vktxt` packages. That compatibility path bypasses INI, Auto, GPU, serving and persistent sessions. See [Lightning](NEMOTRON_LIGHTNING.md) and [DiffusionGemma](DIFFUSIONGEMMA.md) for model-specific limits. Runtime validation is pending.
 

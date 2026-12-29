@@ -1,0 +1,534 @@
+/* x86-64 AVX2 vpshufb LUT activation builder and 16-row matvec kernels (Phase L0). */
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
+
+#include "backends/cpu/lut_cpu_internal.h"
+#include "operations/public/quant_math.h"
+#include <immintrin.h>
+#include <string.h>
+
+static inline __m256 lut_fmadd_ps(__m256 a, __m256 b, __m256 c) {
+#ifdef __FMA__
+    return _mm256_fmadd_ps(a, b, c);
+#else
+    return _mm256_add_ps(_mm256_mul_ps(a, b), c);
+#endif
+}
+
+static inline float lut_hmax256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 m  = _mm_max_ps(lo, hi);
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+    return _mm_cvtss_f32(m);
+}
+
+static inline uint16_t lut_read_u16(const uint8_t *p) {
+    uint16_t v;
+    memcpy(&v, p, 2);
+    return v;
+}
+
+static inline uint32_t lut_read_u32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+void lut_act_build_x86(const float *x, int x_stride, int cols, int nt, int prec, LutActTable *dst) {
+    if (!x || !dst || cols <= 0 || nt <= 0) return;
+    int nb = (cols + QBLOCK - 1) / QBLOCK;
+    const __m256  sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256i vmin_q    = _mm256_set1_epi32(-4095);
+    const __m256i vmax_q    = _mm256_set1_epi32(4095);
+    const __m256i mask_lo   = _mm256_set1_epi16(0x00FF);
+
+    for (int t = 0; t < nt; t++) {
+        const float *xt = x + (size_t)t * (size_t)x_stride;
+        for (int b = 0; b < nb; b++) {
+            _Alignas(32) float buf[QBLOCK];
+            const float *xv;
+            int base = b * QBLOCK;
+            if (base + QBLOCK <= cols) {
+                xv = xt + base;
+            } else {
+                int rem = cols - base;
+                memset(buf, 0, sizeof(buf));
+                if (rem > 0) memcpy(buf, xt + base, (size_t)rem * sizeof(float));
+                xv = buf;
+            }
+
+            __m256 vlo_arr[8];
+            __m256 vhi_arr[8];
+            __m256 vmax = _mm256_setzero_ps();
+            float S_b = 0.0f;
+
+            for (int m = 0; m < 8; m++) {
+                float x0 = xv[4 * m + 0];
+                float x1 = xv[4 * m + 1];
+                float x2 = xv[4 * m + 2];
+                float x3 = xv[4 * m + 3];
+                float a  = x0 + x1;
+                float d0 = x0 - x1;
+                float c  = x2 + x3;
+                float d2 = x2 - x3;
+                S_b += a + c;
+
+                /* L[8..15] = (-a-d2, d0-d2, -d0-d2, a-d2, -a+c, d0+c, -d0+c, a+c) */
+                __m256 base8 = _mm256_setr_ps(-a, d0, -d0, a, -a, d0, -d0, a);
+                __m256 add8  = _mm256_setr_ps(-d2, -d2, -d2, -d2, c, c, c, c);
+                __m256 vhi   = _mm256_add_ps(base8, add8);
+
+                /* Mirror symmetry: L[0..7] = -reverse(L[8..15]). */
+                __m256 neg = _mm256_xor_ps(vhi, sign_mask);
+                __m256 vlo = _mm256_permute_ps(_mm256_permute2f128_ps(neg, neg, 0x01), _MM_SHUFFLE(0, 1, 2, 3));
+
+                vlo_arr[m] = vlo;
+                vhi_arr[m] = vhi;
+                vmax = _mm256_max_ps(vmax, _mm256_andnot_ps(sign_mask, vhi));
+            }
+
+            size_t tb = (size_t)t * (size_t)dst->nb + (size_t)b;
+            dst->bsum[tb] = S_b;
+            if (prec == LUT_PREC_FP32) {
+                dst->scale[tb] = 1.0f;
+                float *df = dst->f32 + tb * 128u;
+                for (int m = 0; m < 8; m++) {
+                    _mm256_storeu_ps(df + m * 16 + 0, vlo_arr[m]);
+                    _mm256_storeu_ps(df + m * 16 + 8, vhi_arr[m]);
+                }
+            } else {
+                float A_b = lut_hmax256_ps(vmax);
+                float sb  = A_b / 4095.0f;
+                float inv = (A_b > 0.0f) ? (4095.0f / A_b) : 0.0f;
+                dst->scale[tb] = sb;
+                __m256 vinv = _mm256_set1_ps(inv);
+                uint8_t *dlo = dst->lo + tb * 128u;
+                int8_t  *dhi = dst->hi + tb * 128u;
+
+                for (int m = 0; m < 8; m++) {
+                    __m256i qlo = _mm256_cvtps_epi32(_mm256_round_ps(
+                        _mm256_mul_ps(vlo_arr[m], vinv),
+                        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                    __m256i qhi = _mm256_cvtps_epi32(_mm256_round_ps(
+                        _mm256_mul_ps(vhi_arr[m], vinv),
+                        _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                    qlo = _mm256_min_epi32(_mm256_max_epi32(qlo, vmin_q), vmax_q);
+                    qhi = _mm256_min_epi32(_mm256_max_epi32(qhi, vmin_q), vmax_q);
+
+                    __m256i q16 = _mm256_permute4x64_epi64(
+                        _mm256_packs_epi32(qlo, qhi), _MM_SHUFFLE(3, 1, 2, 0));
+
+                    __m256i lo16 = _mm256_and_si256(q16, mask_lo);
+                    __m256i hi16 = _mm256_srai_epi16(q16, 8);
+
+                    __m256i lo8 = _mm256_permute4x64_epi64(
+                        _mm256_packus_epi16(lo16, lo16), _MM_SHUFFLE(3, 1, 2, 0));
+                    __m256i hi8 = _mm256_permute4x64_epi64(
+                        _mm256_packs_epi16(hi16, hi16), _MM_SHUFFLE(3, 1, 2, 0));
+
+                    _mm_storeu_si128((__m128i *)(dlo + m * 16), _mm256_castsi256_si128(lo8));
+                    _mm_storeu_si128((__m128i *)(dhi + m * 16), _mm256_castsi256_si128(hi8));
+                }
+            }
+        }
+    }
+}
+
+/* Transpose 16 rows x 4 bytes (mask[0..15]) into 4 x __m128i vectors p[0..3]:
+   byte r of p[u] holds byte u of mask[r] (low nibble = block 2u, high nibble = block 2u+1). */
+static inline void lut_transpose_16x4(const uint32_t mask[16], __m128i p[4]) {
+    const __m128i shuf = _mm_setr_epi8(
+        0, 4, 8, 12,  1, 5, 9, 13,  2, 6, 10, 14,  3, 7, 11, 15);
+    __m128i s0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(mask +  0)), shuf);
+    __m128i s1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(mask +  4)), shuf);
+    __m128i s2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(mask +  8)), shuf);
+    __m128i s3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(mask + 12)), shuf);
+
+    __m128i t0 = _mm_unpacklo_epi32(s0, s1);
+    __m128i t1 = _mm_unpackhi_epi32(s0, s1);
+    __m128i t2 = _mm_unpacklo_epi32(s2, s3);
+    __m128i t3 = _mm_unpackhi_epi32(s2, s3);
+
+    p[0] = _mm_unpacklo_epi64(t0, t2);
+    p[1] = _mm_unpackhi_epi64(t0, t2);
+    p[2] = _mm_unpacklo_epi64(t1, t3);
+    p[3] = _mm_unpackhi_epi64(t1, t3);
+}
+
+/* 16-row AVX2 vpshufb kernel for WT_Q2A (B=2) and WT_Q3 (B=3) under LUT_PREC_INT16. */
+static inline void lut_asym16_int16_avx2(const QMat *W0, int64_t r0,
+                                         const LutActTable *act,
+                                         float *out, int out_stride,
+                                         const int B) {
+    const int nb = W0->cols / QBLOCK;
+    const int nt = act->nt;
+    const size_t G = (B == 3) ? 96u : 64u;
+    const __m128i m0f_128 = _mm_set1_epi8(0x0F);
+    const __m256 vhalf     = _mm256_set1_ps(0.5f);
+    const __m256 vhalf_mq  = _mm256_set1_ps(0.5f * (float)((1 << B) - 1));
+
+    const uint8_t *row_ptr[16];
+    float dsc_arr[16], dmn_arr[16];
+    for (int i = 0; i < 16; i++) {
+        const uint8_t *rp = W0->data + (size_t)(r0 + i) * W0->row_bytes;
+        row_ptr[i] = rp;
+        dsc_arr[i] = f16_to_f32(lut_read_u16(rp));
+        dmn_arr[i] = f16_to_f32(lut_read_u16(rp + 2));
+    }
+    const __m256 dsc_lo = _mm256_loadu_ps(dsc_arr);
+    const __m256 dsc_hi = _mm256_loadu_ps(dsc_arr + 8);
+    const __m256 dmn_lo = _mm256_loadu_ps(dmn_arr);
+    const __m256 dmn_hi = _mm256_loadu_ps(dmn_arr + 8);
+
+    __m256 facc_lo[4], facc_hi[4];
+    for (int t = 0; t < nt; t++) {
+        facc_lo[t] = _mm256_setzero_ps();
+        facc_hi[t] = _mm256_setzero_ps();
+    }
+
+    for (int b = 0; b + 8 <= nb; b += 8) {
+        const size_t q_off = 4u + 2u * (size_t)nb + (size_t)(b >> 3) * G;
+        _Alignas(32) uint32_t mask[3][8][16];
+
+        /* 1. Extract bit-plane masks across all 16 rows in one sequential weight sweep. */
+        for (int i = 0; i < 16; i++) {
+            const uint8_t *gi = row_ptr[i] + q_off;
+            __m256i g0 = _mm256_loadu_si256((const __m256i *)(gi));
+            __m256i g1 = _mm256_loadu_si256((const __m256i *)(gi + 32));
+
+            /* h = 0 (m = 0..3): bit 2*i_g (p=0) and 2*i_g + 1 (p=1). */
+            mask[0][0][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(g0, 7));
+            mask[1][0][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(g0, 6));
+            mask[0][1][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(g0, 5));
+            mask[1][1][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(g0, 4));
+            mask[0][2][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(g0, 3));
+            mask[1][2][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(g0, 2));
+            mask[0][3][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(g0, 1));
+            mask[1][3][i] = (uint32_t)_mm256_movemask_epi8(g0);
+
+            /* h = 1 (m = 4..7): bit 2*i_g (p=0) and 2*i_g + 1 (p=1). */
+            mask[0][4][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(g1, 7));
+            mask[1][4][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(g1, 6));
+            mask[0][5][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(g1, 5));
+            mask[1][5][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(g1, 4));
+            mask[0][6][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(g1, 3));
+            mask[1][6][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(g1, 2));
+            mask[0][7][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(g1, 1));
+            mask[1][7][i] = (uint32_t)_mm256_movemask_epi8(g1);
+
+            if (B == 3) {
+                /* High bit plane p = 2: bit v = 2*(m&3) + (m>>2), shift = 7 - v. */
+                __m256i hv = _mm256_loadu_si256((const __m256i *)(gi + 64));
+                mask[2][0][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(hv, 7));
+                mask[2][4][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(hv, 6));
+                mask[2][1][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(hv, 5));
+                mask[2][5][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(hv, 4));
+                mask[2][2][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(hv, 3));
+                mask[2][6][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(hv, 2));
+                mask[2][3][i] = (uint32_t)_mm256_movemask_epi8(_mm256_slli_epi16(hv, 1));
+                mask[2][7][i] = (uint32_t)_mm256_movemask_epi8(hv);
+            }
+        }
+
+        /* 2. Transpose 16 rows x 8 blocks once for all tokens. */
+        __m128i pm[3][8][4];
+        for (int p = 0; p < B; p++) {
+            for (int m = 0; m < 8; m++) {
+                lut_transpose_16x4(mask[p][m], pm[p][m]);
+            }
+        }
+
+        /* 3. Precompute per-block 16-row scale and bias vectors for blocks b..b+7. */
+        __m256 half_d_lo[8], half_d_hi[8], bias_lo[8], bias_hi[8];
+        for (int k = 0; k < 8; k++) {
+            size_t sc_off = 4u + (size_t)(b + k);
+            size_t mn_off = 4u + (size_t)nb + (size_t)(b + k);
+            __m256 sc_lo = _mm256_cvtepi32_ps(_mm256_setr_epi32(
+                row_ptr[0][sc_off], row_ptr[1][sc_off], row_ptr[2][sc_off], row_ptr[3][sc_off],
+                row_ptr[4][sc_off], row_ptr[5][sc_off], row_ptr[6][sc_off], row_ptr[7][sc_off]));
+            __m256 sc_hi = _mm256_cvtepi32_ps(_mm256_setr_epi32(
+                row_ptr[8][sc_off],  row_ptr[9][sc_off],  row_ptr[10][sc_off], row_ptr[11][sc_off],
+                row_ptr[12][sc_off], row_ptr[13][sc_off], row_ptr[14][sc_off], row_ptr[15][sc_off]));
+            __m256 mn_lo = _mm256_cvtepi32_ps(_mm256_setr_epi32(
+                row_ptr[0][mn_off], row_ptr[1][mn_off], row_ptr[2][mn_off], row_ptr[3][mn_off],
+                row_ptr[4][mn_off], row_ptr[5][mn_off], row_ptr[6][mn_off], row_ptr[7][mn_off]));
+            __m256 mn_hi = _mm256_cvtepi32_ps(_mm256_setr_epi32(
+                row_ptr[8][mn_off],  row_ptr[9][mn_off],  row_ptr[10][mn_off], row_ptr[11][mn_off],
+                row_ptr[12][mn_off], row_ptr[13][mn_off], row_ptr[14][mn_off], row_ptr[15][mn_off]));
+
+            __m256 d_lo = _mm256_mul_ps(dsc_lo, sc_lo);
+            __m256 d_hi = _mm256_mul_ps(dsc_hi, sc_hi);
+            __m256 m_lo = _mm256_mul_ps(dmn_lo, mn_lo);
+            __m256 m_hi = _mm256_mul_ps(dmn_hi, mn_hi);
+
+            half_d_lo[k] = _mm256_mul_ps(vhalf, d_lo);
+            half_d_hi[k] = _mm256_mul_ps(vhalf, d_hi);
+            bias_lo[k]   = _mm256_sub_ps(_mm256_mul_ps(vhalf_mq, d_lo), m_lo);
+            bias_hi[k]   = _mm256_sub_ps(_mm256_mul_ps(vhalf_mq, d_hi), m_hi);
+        }
+
+        /* 4. Per-token LUT lookups, deferred S_hi(i8)/S_lo(u16) accumulation, recombination & FMA. */
+        for (int t = 0; t < nt; t++) {
+            const size_t tb_base = (size_t)t * (size_t)act->nb + (size_t)b;
+            const uint8_t *tlo_b = act->lo + tb_base * 128u;
+            const int8_t  *thi_b = act->hi + tb_base * 128u;
+
+            __m256i tot_lo[8], tot_hi[8];
+            for (int p = 0; p < B; p++) {
+                __m256i shi[4];
+                __m256i slo[8];
+                for (int u = 0; u < 4; u++) shi[u] = _mm256_setzero_si256();
+                for (int k = 0; k < 8; k++) slo[k] = _mm256_setzero_si256();
+
+                for (int m = 0; m < 8; m++) {
+                    for (int u = 0; u < 4; u++) {
+                        __m128i pu   = pm[p][m][u];
+                        __m128i ilo  = _mm_and_si128(pu, m0f_128);
+                        __m128i ihi  = _mm_and_si128(_mm_srli_epi16(pu, 4), m0f_128);
+                        __m256i idxu = _mm256_inserti128_si256(_mm256_castsi128_si256(ilo), ihi, 1);
+
+                        size_t off0 = ((size_t)(2 * u) * 8u + (size_t)m) * 16u;
+                        size_t off1 = ((size_t)(2 * u + 1) * 8u + (size_t)m) * 16u;
+                        __m256i tlo_pair = _mm256_inserti128_si256(
+                            _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(tlo_b + off0))),
+                            _mm_loadu_si128((const __m128i *)(tlo_b + off1)), 1);
+                        __m256i thi_pair = _mm256_inserti128_si256(
+                            _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(thi_b + off0))),
+                            _mm_loadu_si128((const __m128i *)(thi_b + off1)), 1);
+
+                        __m256i vlo = _mm256_shuffle_epi8(tlo_pair, idxu);
+                        __m256i vhi = _mm256_shuffle_epi8(thi_pair, idxu);
+
+                        /* Guaranteed overflow-proof: 8 * [-16, +15] = [-128, +120] in int8. */
+                        shi[u] = _mm256_add_epi8(shi[u], vhi);
+                        slo[2 * u]     = _mm256_add_epi16(
+                            slo[2 * u],     _mm256_cvtepu8_epi16(_mm256_castsi256_si128(vlo)));
+                        slo[2 * u + 1] = _mm256_add_epi16(
+                            slo[2 * u + 1], _mm256_cvtepu8_epi16(_mm256_extracti128_si256(vlo, 1)));
+                    }
+                }
+
+                /* Recombine (S_hi << 8) + S_lo in int16 (exact in [-32760, +32760]), widen to int32. */
+                for (int u = 0; u < 4; u++) {
+                    __m256i s16_0 = _mm256_add_epi16(
+                        _mm256_slli_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(shi[u])), 8),
+                        slo[2 * u]);
+                    __m256i s16_1 = _mm256_add_epi16(
+                        _mm256_slli_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(shi[u], 1)), 8),
+                        slo[2 * u + 1]);
+
+                    __m256i v0_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(s16_0));
+                    __m256i v0_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(s16_0, 1));
+                    __m256i v1_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(s16_1));
+                    __m256i v1_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(s16_1, 1));
+
+                    if (p == 0) {
+                        tot_lo[2 * u]     = v0_lo;
+                        tot_hi[2 * u]     = v0_hi;
+                        tot_lo[2 * u + 1] = v1_lo;
+                        tot_hi[2 * u + 1] = v1_hi;
+                    } else if (p == 1) {
+                        tot_lo[2 * u]     = _mm256_add_epi32(tot_lo[2 * u],     _mm256_slli_epi32(v0_lo, 1));
+                        tot_hi[2 * u]     = _mm256_add_epi32(tot_hi[2 * u],     _mm256_slli_epi32(v0_hi, 1));
+                        tot_lo[2 * u + 1] = _mm256_add_epi32(tot_lo[2 * u + 1], _mm256_slli_epi32(v1_lo, 1));
+                        tot_hi[2 * u + 1] = _mm256_add_epi32(tot_hi[2 * u + 1], _mm256_slli_epi32(v1_hi, 1));
+                    } else {
+                        tot_lo[2 * u]     = _mm256_add_epi32(tot_lo[2 * u],     _mm256_slli_epi32(v0_lo, 2));
+                        tot_hi[2 * u]     = _mm256_add_epi32(tot_hi[2 * u],     _mm256_slli_epi32(v0_hi, 2));
+                        tot_lo[2 * u + 1] = _mm256_add_epi32(tot_lo[2 * u + 1], _mm256_slli_epi32(v1_lo, 2));
+                        tot_hi[2 * u + 1] = _mm256_add_epi32(tot_hi[2 * u + 1], _mm256_slli_epi32(v1_hi, 2));
+                    }
+                }
+            }
+
+            for (int k = 0; k < 8; k++) {
+                __m256 vs = _mm256_set1_ps(act->scale[tb_base + (size_t)k]);
+                __m256 vS = _mm256_set1_ps(act->bsum[tb_base + (size_t)k]);
+                __m256 fsum_lo = _mm256_cvtepi32_ps(tot_lo[k]);
+                __m256 fsum_hi = _mm256_cvtepi32_ps(tot_hi[k]);
+                facc_lo[t] = lut_fmadd_ps(
+                    _mm256_mul_ps(half_d_lo[k], vs), fsum_lo,
+                    lut_fmadd_ps(bias_lo[k], vS, facc_lo[t]));
+                facc_hi[t] = lut_fmadd_ps(
+                    _mm256_mul_ps(half_d_hi[k], vs), fsum_hi,
+                    lut_fmadd_ps(bias_hi[k], vS, facc_hi[t]));
+            }
+        }
+    }
+
+    for (int t = 0; t < nt; t++) {
+        float *dst_row = out + (size_t)t * (size_t)out_stride + (size_t)r0;
+        _mm256_storeu_ps(dst_row + 0, facc_lo[t]);
+        _mm256_storeu_ps(dst_row + 8, facc_hi[t]);
+    }
+}
+
+/* 16-row AVX2 vpshufb kernel for WT_Q4 (B=4, --lut on) under LUT_PREC_INT16. */
+static void lut_q4_16_int16_avx2(const QMat *W0, int64_t r0,
+                                 const LutActTable *act,
+                                 float *out, int out_stride) {
+    const int nb = W0->cols / QBLOCK;
+    const int nt = act->nt;
+    const size_t q_base = (size_t)nb * 2u;
+    const __m256 vhalf = _mm256_set1_ps(0.5f);
+    const __m256 vneg_half = _mm256_set1_ps(-0.5f);
+
+    const uint8_t *row_ptr[16];
+    for (int i = 0; i < 16; i++) {
+        row_ptr[i] = W0->data + (size_t)(r0 + i) * W0->row_bytes;
+    }
+
+    __m256 facc_lo[4], facc_hi[4];
+    for (int t = 0; t < nt; t++) {
+        facc_lo[t] = _mm256_setzero_ps();
+        facc_hi[t] = _mm256_setzero_ps();
+    }
+
+    for (int b = 0; b < nb; b++) {
+        /* 1. Extract bit-plane LUT indices for all 16 rows x 8 groups via SWAR. */
+        _Alignas(32) uint8_t idx_buf[4][8][16];
+        const size_t blk_off = q_base + (size_t)b * 16u;
+        for (int i = 0; i < 16; i++) {
+            const uint8_t *qb = row_ptr[i] + blk_off;
+            for (int j = 0; j < 4; j++) {
+                uint32_t dw = lut_read_u32(qb + (size_t)j * 4u);
+                /* Low nibbles -> groups m = 0..3; high nibbles -> groups m = 4..7. */
+                idx_buf[0][j][i]     = (uint8_t)(((((dw >> 0) & 0x01010101u) * 0x01020408u) >> 24) & 0x0Fu);
+                idx_buf[1][j][i]     = (uint8_t)(((((dw >> 1) & 0x01010101u) * 0x01020408u) >> 24) & 0x0Fu);
+                idx_buf[2][j][i]     = (uint8_t)(((((dw >> 2) & 0x01010101u) * 0x01020408u) >> 24) & 0x0Fu);
+                idx_buf[3][j][i]     = (uint8_t)(((((dw >> 3) & 0x01010101u) * 0x01020408u) >> 24) & 0x0Fu);
+                idx_buf[0][j + 4][i] = (uint8_t)(((((dw >> 4) & 0x01010101u) * 0x01020408u) >> 24) & 0x0Fu);
+                idx_buf[1][j + 4][i] = (uint8_t)(((((dw >> 5) & 0x01010101u) * 0x01020408u) >> 24) & 0x0Fu);
+                idx_buf[2][j + 4][i] = (uint8_t)(((((dw >> 6) & 0x01010101u) * 0x01020408u) >> 24) & 0x0Fu);
+                idx_buf[3][j + 4][i] = (uint8_t)(((((dw >> 7) & 0x01010101u) * 0x01020408u) >> 24) & 0x0Fu);
+            }
+        }
+
+        /* 2. Load block scales d_b for all 16 rows (for Q4: 0.5*15*d_b - 8*d_b = -0.5*d_b). */
+        float d_arr[16];
+        const size_t sc_off = (size_t)b * 2u;
+        for (int i = 0; i < 16; i++) {
+            d_arr[i] = f16_to_f32(lut_read_u16(row_ptr[i] + sc_off));
+        }
+        __m256 d_lo = _mm256_loadu_ps(d_arr);
+        __m256 d_hi = _mm256_loadu_ps(d_arr + 8);
+        __m256 half_d_lo = _mm256_mul_ps(vhalf, d_lo);
+        __m256 half_d_hi = _mm256_mul_ps(vhalf, d_hi);
+        __m256 bias_lo   = _mm256_mul_ps(vneg_half, d_lo);
+        __m256 bias_hi   = _mm256_mul_ps(vneg_half, d_hi);
+
+        /* 3. Per-token LUT lookups pairing consecutive groups (2u, 2u+1) into one 256-bit vpshufb. */
+        for (int t = 0; t < nt; t++) {
+            const size_t tb = (size_t)t * (size_t)act->nb + (size_t)b;
+            const uint8_t *tlo_b = act->lo + tb * 128u;
+            const int8_t  *thi_b = act->hi + tb * 128u;
+
+            __m256i tot_lo = _mm256_setzero_si256();
+            __m256i tot_hi = _mm256_setzero_si256();
+
+            for (int p = 0; p < 4; p++) {
+                __m256i shi_pair = _mm256_setzero_si256();
+                __m256i slo_0    = _mm256_setzero_si256();
+                __m256i slo_1    = _mm256_setzero_si256();
+
+                for (int u = 0; u < 4; u++) {
+                    __m256i idx2 = _mm256_loadu_si256((const __m256i *)&idx_buf[p][2 * u][0]);
+                    __m256i tlo2 = _mm256_loadu_si256((const __m256i *)(tlo_b + (size_t)u * 32u));
+                    __m256i thi2 = _mm256_loadu_si256((const __m256i *)(thi_b + (size_t)u * 32u));
+
+                    __m256i vlo = _mm256_shuffle_epi8(tlo2, idx2);
+                    __m256i vhi = _mm256_shuffle_epi8(thi2, idx2);
+
+                    shi_pair = _mm256_add_epi8(shi_pair, vhi);
+                    slo_0 = _mm256_add_epi16(slo_0, _mm256_cvtepu8_epi16(_mm256_castsi256_si128(vlo)));
+                    slo_1 = _mm256_add_epi16(slo_1, _mm256_cvtepu8_epi16(_mm256_extracti128_si256(vlo, 1)));
+                }
+
+                __m128i shi_128 = _mm_add_epi8(
+                    _mm256_castsi256_si128(shi_pair),
+                    _mm256_extracti128_si256(shi_pair, 1));
+                __m256i slo_tot = _mm256_add_epi16(slo_0, slo_1);
+                __m256i s16 = _mm256_add_epi16(
+                    _mm256_slli_epi16(_mm256_cvtepi8_epi16(shi_128), 8), slo_tot);
+
+                __m256i v_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(s16));
+                __m256i v_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(s16, 1));
+
+                if (p == 0) {
+                    tot_lo = v_lo;
+                    tot_hi = v_hi;
+                } else if (p == 1) {
+                    tot_lo = _mm256_add_epi32(tot_lo, _mm256_slli_epi32(v_lo, 1));
+                    tot_hi = _mm256_add_epi32(tot_hi, _mm256_slli_epi32(v_hi, 1));
+                } else if (p == 2) {
+                    tot_lo = _mm256_add_epi32(tot_lo, _mm256_slli_epi32(v_lo, 2));
+                    tot_hi = _mm256_add_epi32(tot_hi, _mm256_slli_epi32(v_hi, 2));
+                } else {
+                    tot_lo = _mm256_add_epi32(tot_lo, _mm256_slli_epi32(v_lo, 3));
+                    tot_hi = _mm256_add_epi32(tot_hi, _mm256_slli_epi32(v_hi, 3));
+                }
+            }
+
+            __m256 vs = _mm256_set1_ps(act->scale[tb]);
+            __m256 vS = _mm256_set1_ps(act->bsum[tb]);
+            __m256 fsum_lo = _mm256_cvtepi32_ps(tot_lo);
+            __m256 fsum_hi = _mm256_cvtepi32_ps(tot_hi);
+            facc_lo[t] = lut_fmadd_ps(
+                _mm256_mul_ps(half_d_lo, vs), fsum_lo,
+                lut_fmadd_ps(bias_lo, vS, facc_lo[t]));
+            facc_hi[t] = lut_fmadd_ps(
+                _mm256_mul_ps(half_d_hi, vs), fsum_hi,
+                lut_fmadd_ps(bias_hi, vS, facc_hi[t]));
+        }
+    }
+
+    for (int t = 0; t < nt; t++) {
+        float *dst_row = out + (size_t)t * (size_t)out_stride + (size_t)r0;
+        _mm256_storeu_ps(dst_row + 0, facc_lo[t]);
+        _mm256_storeu_ps(dst_row + 8, facc_hi[t]);
+    }
+}
+
+static void lut_dot_rows_tail_ref(const QMat *W0, int64_t r0, int64_t r_end,
+                                  const LutActTable *act, float *out, int out_stride) {
+    float res[4];
+    int nt = act->nt;
+    for (int64_t r = r0; r < r_end; r++) {
+        lut_dot_asym_ref(W0->data + (size_t)r * W0->row_bytes, W0->type, W0->cols, act, res);
+        for (int t = 0; t < nt; t++) {
+            out[(size_t)t * (size_t)out_stride + (size_t)r] = res[t];
+        }
+    }
+}
+
+void lut_dot_rows_x86(const QMat *W0, int64_t r0, int nrows,
+                      const LutActTable *act, float *out, int out_stride) {
+    if (!W0 || !W0->data || !act || !out || nrows <= 0 || act->nt < 1 || act->nt > 4) return;
+    int64_t r = r0;
+    int64_t r_end = r0 + nrows;
+
+    if (act->prec == LUT_PREC_INT16) {
+        if (W0->type == WT_Q2A && (W0->cols % 256) == 0) {
+            for (; r + 16 <= r_end; r += 16) {
+                lut_asym16_int16_avx2(W0, r, act, out, out_stride, 2);
+            }
+        } else if (W0->type == WT_Q3 && (W0->cols % 256) == 0) {
+            for (; r + 16 <= r_end; r += 16) {
+                lut_asym16_int16_avx2(W0, r, act, out, out_stride, 3);
+            }
+        } else if (W0->type == WT_Q4 && (W0->cols % QBLOCK) == 0) {
+            for (; r + 16 <= r_end; r += 16) {
+                lut_q4_16_int16_avx2(W0, r, act, out, out_stride);
+            }
+        }
+    }
+
+    if (r < r_end) {
+        lut_dot_rows_tail_ref(W0, r, r_end, act, out, out_stride);
+    }
+}
+
+#else
+typedef int lut_x86_iso_c_t;
+#endif

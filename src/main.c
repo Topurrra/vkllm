@@ -14,6 +14,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "runtime/public/request.h"
+#include "core/public/lut_layout.h"
 #include "gpu_helper.h"
 #include "platform.h"
 #include "env.h"
@@ -62,8 +63,8 @@
 typedef struct {
     char model[1024], system[4096], effort[16], prompt_file[1024], tools[1024], tool_approval[16], tool_log[1024], draft_model[1024], solospec[1024];
     char models_dir[1024];
-    char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16], kv_ssd[1024];
-    int threads, context, batch, max_tokens, top_k, preload, repack, repack_experts, repack_cache, engram_cache, quiet, profile, fast_scores;
+    char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16], kv_ssd[1024], lut[16];
+    int threads, context, batch, max_tokens, top_k, preload, repack, repack_experts, repack_cache, lut_precision, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache, latency_history, sustained_policy, grammar_head, shared_prefix_pages, server_queue;
     int metal_compute, metal_q8, metal_head;
     int quest_pages, quest_recent;  /* raw CLI only, zero off */
@@ -99,6 +100,8 @@ static const Opt OPTS[] = {
     {"repack", S_BOOL(repack), "at load time copy the dense weights into RAM pre-transposed into the 4-row CPU kernel's order (faster writing, +RAM; x86 only)"},
     {"repack_experts", S_BOOL(repack_experts), "at load time copy routed CPU expert weights into 2 MB huge pages pre-transposed into the 4-row kernel's order (+RAM; x86 only)"},
     {"repack_cache", S_BOOL(repack_cache), "cache pre-transposed 4-row repack tables on disk (<model>.rp4) for instant zero-RAM mapping (x86 only)"},
+    {"lut", S_STR(lut), "opt-in CPU LUT execution for low-bit/non-uniform weights: off (default), auto, on (VKLLM_LUT=0|auto|1 overrides)"},
+    {"lut_precision", S_INT(lut_precision), "activation LUT precision when lut is active: 16 (default, overflow-proof int16 block-32) or 32 (exact fp32)"},
     {"engram_cache", S_BOOL(engram_cache), "read the Engram table through the OS file cache"},
     {"kv_type", S_STR(kv_type), "key/value cache of the attention layers: auto (the most precise that fits: f16, then q8, then q4), f16, q8 (half the size), q4 (a third)"},
     {"kv_sparse_pages", S_INT(kv_sparse_pages), "Quest sparse attention while writing: decode attends to the first 64 tokens, the last 64 and the top kv_sparse_pages 16-token pages between them (0 = full attention, unchanged)"},
@@ -172,6 +175,7 @@ static const Opt OPTS[] = {
 static void defaults(Settings *s) {
     memset(s, 0, sizeof *s);
     strcpy(s->effort, "auto"); strcpy(s->kv_type, "auto");
+    strcpy(s->lut, "off"); s->lut_precision = 16;
     s->context = 16384; s->batch = 128; s->max_tokens = 8192; s->top_k = 20;
     s->temperature = 1.0; s->top_p = 0.95; s->presence_penalty = 1.5;
     s->mtp = 1; s->mtp_adapt = 0; s->draft_tokens = 2; s->draft_words = 98304; s->draft_words_strict = 0; s->copy_ahead = 1; s->copy_max = 16; s->copy_strong = 8; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
@@ -6876,6 +6880,10 @@ static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
     mo.moe_prefill_gpu=s->moe_prefill_gpu; mo.moe_prefill_min=s->moe_prefill_min;
     mo.prompt_refill=s->prompt_refill; mo.kv_initial=s->kv_initial; mo.ink_passes=s->ink_passes;
     model_set_gpu_kv_max(s->gpu_kv_max);
+    int lut_mode = (!strcmp(s->lut, "on") || !strcmp(s->lut, "1")) ? LUT_MODE_ON
+                 : !strcmp(s->lut, "auto") ? LUT_MODE_AUTO : LUT_MODE_OFF;
+    int lut_prec = s->lut_precision == 32 ? LUT_PREC_FP32 : LUT_PREC_INT16;
+    model_set_lut_config(lut_mode, lut_prec);
     mo.kv_sparse_pages=s->kv_sparse_pages; mo.kv_ssd=resolve_kv_ssd_path(s->kv_ssd); mo.repack=s->repack; mo.repack_experts=s->repack_experts; mo.repack_cache=s->repack_cache;
     /* Server defaults do not describe later requests; target permission is per request. */
     mo.fast_scores=s->fast_scores && !logits_test &&

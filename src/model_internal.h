@@ -169,6 +169,7 @@ struct Model {
     uint16_t last_cpu_ex[MAX_LAYERS][8];
     uint8_t last_cpu_ex_n[MAX_LAYERS];
     int ex_prefetch;
+    int lut_mode, lut_prec;
     float *mtp_dump;                          /* test hook: logits of every MTP row */
     float *lastx; int nlastx;                 /* final hidden rows behind the last logits (for model_rescore) */
     GpuGraph dispatch;

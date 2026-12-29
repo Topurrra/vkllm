@@ -1154,9 +1154,11 @@ static void ss_extract_carry_from_tree(const int *parents, int n_nodes,
     *out_ncarry = ss_valid_carry(out_carry, nc) ? nc : 0;
 }
 
-int nl_solospec_step_round(NLModel *m, int cur, int max_accept, int mask_chat,
-                           int out_accepted_ids[7], int *out_accepted_count,
-                           int *out_next_id)
+int nl_solospec_step_round_ex(NLModel *m, int cur, int max_accept, int mask_chat,
+                              NLSoloSpecSelectFn select_fn, void *select_ctx,
+                              float *verify_logits8,
+                              int out_accepted_ids[7], int *out_accepted_count,
+                              int *out_next_id)
 {
     if (!ss_ready(m) || !out_accepted_ids || !out_accepted_count || !out_next_id ||
         cur < 0 || cur >= VOCAB || max_accept < 1 ||
@@ -1173,6 +1175,7 @@ int nl_solospec_step_round(NLModel *m, int cur, int max_accept, int mask_chat,
     int n_nodes = NL_SOLOSPEC_WIDTH;
 
     if (m->ss_draft_backend && m->ss_verify_tree_backend && m->ss_commit_tree_backend) {
+        if (select_fn && !verify_logits8) return -1;
         ss_seed(m, cur, ss->carry, ss->ncarry);
         char err[256] = "";
         if (m->ss_draft_backend(m->step_ctx, &ss->residual[0][0], m->pos,
@@ -1193,24 +1196,36 @@ int nl_solospec_step_round(NLModel *m, int cur, int max_accept, int mask_chat,
         float top8_vals[NL_SOLOSPEC_WIDTH * NL_SOLOSPEC_CARRY];
         if (m->ss_verify_tree_backend(m->step_ctx, &ss->residual[0][0], m->pos,
                                       n_nodes, tree_parents, mask_chat, best_ids,
+                                      select_fn ? verify_logits8 : NULL,
                                       top8_ids, top8_vals, err, sizeof(err)) != 0) {
             fprintf(stderr, "Lightning SoloSpec verify failed: %s\n", *err ? err : "runtime error");
             nl_reset(m);
             return -1;
         }
-        for (int i = 0; i < n_nodes; ++i) {
-            if (best_ids[i] < 0 || best_ids[i] >= VOCAB) {
-                fprintf(stderr, "Lightning SoloSpec verify returned nonfinite/invalid logits\n");
-                nl_reset(m);
-                return -1;
+        if (!select_fn) {
+            for (int i = 0; i < n_nodes; ++i) {
+                if (best_ids[i] < 0 || best_ids[i] >= VOCAB) {
+                    fprintf(stderr, "Lightning SoloSpec verify returned nonfinite/invalid logits\n");
+                    nl_reset(m);
+                    return -1;
+                }
             }
         }
 
         int accepted_nodes[NL_SOLOSPEC_WIDTH];
-        int cur_node = 0, accepted = 0;
+        int cur_node = 0, accepted = 0, next_tok = -1;
         accepted_nodes[0] = 0;
-        int next_tok = best_ids[0];
-        while (accepted < max_accept && next_tok != SS_EOS && next_tok != SS_IM_END) {
+        if (select_fn) {
+            if (select_fn(select_ctx, verify_logits8, 0, &next_tok) != 0 ||
+                next_tok < 0 || next_tok >= VOCAB) {
+                nl_reset(m);
+                return -1;
+            }
+        } else {
+            next_tok = best_ids[0];
+        }
+        while (accepted < max_accept && next_tok != SS_EOS && next_tok != SS_IM_END &&
+               !(mask_chat == 2 && next_tok == 13)) {
             int child = -1;
             for (int i = cur_node + 1; i < n_nodes; ++i) {
                 if (tree_parents[i] == cur_node && tree_tokens[i] == next_tok) {
@@ -1222,7 +1237,16 @@ int nl_solospec_step_round(NLModel *m, int cur, int max_accept, int mask_chat,
             out_accepted_ids[accepted++] = next_tok;
             accepted_nodes[accepted] = child;
             cur_node = child;
-            next_tok = best_ids[cur_node];
+            if (select_fn) {
+                if (select_fn(select_ctx, verify_logits8 + (size_t)cur_node * VOCAB,
+                              accepted, &next_tok) != 0 ||
+                    next_tok < 0 || next_tok >= VOCAB) {
+                    nl_reset(m);
+                    return -1;
+                }
+            } else {
+                next_tok = best_ids[cur_node];
+            }
         }
 
         if (m->ss_commit_tree_backend(m->step_ctx, m->pos, accepted_nodes,
@@ -1274,14 +1298,25 @@ int nl_solospec_step_round(NLModel *m, int cur, int max_accept, int mask_chat,
             return -1;
         }
         int best = -1;
-        for (int v = 0; v < VOCAB; ++v) {
-            if (!isfinite(step_logits[v])) {
+        if (select_fn) {
+            if (select_fn(select_ctx, step_logits, accepted, &best) != 0 ||
+                best < 0 || best >= VOCAB) {
                 free(step_logits);
                 free(draft_logits);
                 return -1;
             }
-            if (mask_chat && v < SS_ADDED && v != SS_EOS && v != SS_IM_END) continue;
-            if (best < 0 || step_logits[v] > step_logits[best]) best = v;
+        } else {
+            for (int v = 0; v < VOCAB; ++v) {
+                if (!isfinite(step_logits[v])) {
+                    free(step_logits);
+                    free(draft_logits);
+                    return -1;
+                }
+                if (mask_chat && v < SS_ADDED && v != SS_EOS && v != SS_IM_END &&
+                    !(mask_chat == 2 && v == 13))
+                    continue;
+                if (best < 0 || step_logits[v] > step_logits[best]) best = v;
+            }
         }
         if (best < 0) {
             free(step_logits);
@@ -1289,7 +1324,9 @@ int nl_solospec_step_round(NLModel *m, int cur, int max_accept, int mask_chat,
             return -1;
         }
         next_tok = best;
-        if (accepted >= max_accept || next_tok == SS_EOS || next_tok == SS_IM_END) break;
+        if (accepted >= max_accept || next_tok == SS_EOS || next_tok == SS_IM_END ||
+            (mask_chat == 2 && next_tok == 13))
+            break;
         int child = -1;
         for (int i = cur_node + 1; i < n_nodes; ++i) {
             if (tree_parents[i] == cur_node && tree_tokens[i] == next_tok) {
@@ -1309,4 +1346,12 @@ int nl_solospec_step_round(NLModel *m, int cur, int max_accept, int mask_chat,
     *out_accepted_count = accepted;
     *out_next_id = next_tok;
     return 0;
+}
+
+int nl_solospec_step_round(NLModel *m, int cur, int max_accept, int mask_chat,
+                           int out_accepted_ids[7], int *out_accepted_count,
+                           int *out_next_id)
+{
+    return nl_solospec_step_round_ex(m, cur, max_accept, mask_chat, NULL, NULL, NULL,
+                                     out_accepted_ids, out_accepted_count, out_next_id);
 }

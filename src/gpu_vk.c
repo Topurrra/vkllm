@@ -8313,6 +8313,8 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     return GPU_PROBE_OK;
 }
 
+static inline uint32_t nl_argmax_extra(int mask_chat) { return mask_chat == 2 ? 13u : 0u; }
+
 void gpu_nl_full_reset(Gpu *g) {
     if (g && g->nl) {
         g->nl->need_reset = 1;
@@ -8743,7 +8745,7 @@ static int nl_full_step_impl(Gpu *g, const float *embed_row, int pos,
         nvfp4_gemv(g, nl->head_v, nl->head_s, nl->head_l, nl->ws_x, nl->ws_logits, NLF_VOCAB, NLF_HIDDEN);
         barrier(g);
         nl_dispatch_op2d(g, nl->ws_logits, 0, 0, nl->ws_pick_part, 0, NLF_VOCAB,
-                         mask_chat ? 1000u : 0u, 0u, NLF_OP_ARGMAX, 64u, 1u);
+                         mask_chat ? 1000u : 0u, nl_argmax_extra(mask_chat), NLF_OP_ARGMAX, 64u, 1u);
         barrier(g);
         nl_dispatch_op(g, nl->ws_pick_part, 0, 0, nl->ws_pick_ids, 0, 64u, 0u, 0u,
                        NLF_OP_ARGMAX_MERGE, 1u);
@@ -9232,7 +9234,7 @@ static int nl_full_batch_run(Gpu *g, const float *embed_rows, int pos0, int T,
         barrier(g);
         if (want_pick) {
             nl_dispatch_op2d(g, nl->ws_logits, 0, 0, nl->ws_pick_part, 0, NLF_VOCAB,
-                             mask_chat ? 1000u : 0u, 0u, NLF_OP_ARGMAX, 64u, uT);
+                             mask_chat ? 1000u : 0u, nl_argmax_extra(mask_chat), NLF_OP_ARGMAX, 64u, uT);
             barrier(g);
             nl_dispatch_op(g, nl->ws_pick_part, 0, 0, nl->ws_pick_ids, 0, 64u, 0u, 0u,
                            NLF_OP_ARGMAX_MERGE, uT);
@@ -9271,7 +9273,7 @@ static int nl_full_batch_run(Gpu *g, const float *embed_rows, int pos0, int T,
         nvfp4_gemv(g, nl->head_v, nl->head_s, nl->head_l, nl->ws_x, nl->ws_logits, NLF_VOCAB, NLF_HIDDEN);
         barrier(g);
         nl_dispatch_op2d(g, nl->ws_logits, 0, 0, nl->ws_pick_part, 0, NLF_VOCAB,
-                         mask_chat ? 1000u : 0u, 0u, NLF_OP_ARGMAX, 64u, 1u);
+                         mask_chat ? 1000u : 0u, nl_argmax_extra(mask_chat), NLF_OP_ARGMAX, 64u, 1u);
         barrier(g);
         nl_dispatch_op(g, nl->ws_pick_part, 0, 0, nl->ws_pick_ids, 0, 64u, 0u, 0u,
                        NLF_OP_ARGMAX_MERGE, 1u);
@@ -9919,13 +9921,13 @@ out:
 
 int gpu_nl_full_solospec_verify_tree(Gpu *g, const float *embed_rows, int pos0,
                                      int n_nodes, const int *parents, int mask_chat,
-                                     int *out_best_ids, int *out_top8_ids,
-                                     float *out_top8_vals,
+                                     int *out_best_ids, float *out_logits,
+                                     int *out_top8_ids, float *out_top8_vals,
                                      gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
                                      char *err, int errn) {
     if (err && errn > 0) err[0] = 0;
     if (!g || !g->nl || g->op_failed || !g->nl->ss_ready || !embed_rows || !parents ||
-        !out_best_ids || !out_top8_ids || !out_top8_vals ||
+        (!out_best_ids && !out_logits) || !out_top8_ids || !out_top8_vals ||
         n_nodes < 2 || n_nodes > NLF_TREE_MAX ||
         pos0 <= 0 || pos0 + n_nodes > g->nl->context ||
         parents[0] != -1 || g->nl->verify_T || g->nl->tree_verify_active)
@@ -10310,18 +10312,24 @@ int gpu_nl_full_solospec_verify_tree(Gpu *g, const float *embed_rows, int pos0,
     nl_dispatch_gemm(g, nl->head_v, nl->head_s, nl->head_l,
                      nl->ws_x, nl->ws_logits, 0, NLF_VOCAB, NLF_HIDDEN, 0u, 0u, 1.0f, 0.0f, uT);
     barrier(g);
-    nl_dispatch_op2d(g, nl->ws_logits, 0, 0, nl->ws_pick_part, 0, NLF_VOCAB,
-                     mask_chat ? 1000u : 0u, 0u, NLF_OP_ARGMAX, 64u, uT);
+    if (!out_logits) {
+        nl_dispatch_op2d(g, nl->ws_logits, 0, 0, nl->ws_pick_part, 0, NLF_VOCAB,
+                         mask_chat ? 1000u : 0u, nl_argmax_extra(mask_chat), NLF_OP_ARGMAX, 64u, uT);
+    }
     nl_dispatch_op2d(g, nl->ws_logits, 0, 0, nl->ws_topk_part, 0, NLF_VOCAB,
                      18u, 8u, NLF_OP_TOPK_LSE_PART, 64u, uT);
     barrier(g);
-    nl_dispatch_op(g, nl->ws_pick_part, 0, 0, nl->ws_pick_ids, 0, 64u, 0u, 0u,
-                   NLF_OP_ARGMAX_MERGE, uT);
+    if (!out_logits) {
+        nl_dispatch_op(g, nl->ws_pick_part, 0, 0, nl->ws_pick_ids, 0, 64u, 0u, 0u,
+                       NLF_OP_ARGMAX_MERGE, uT);
+    }
     nl_dispatch_op(g, nl->ws_topk_part, 0, 0, nl->ws_topk_out, 0, 64u, 0u, 8u,
                    NLF_OP_TOPK_LSE_MERGE, uT);
     barrier(g);
     VkBufferCopy out_cp[2] = {
-        { nl->off_pick_ids, nl->io_off_pick_ids, (VkDeviceSize)T * 4u },
+        out_logits
+            ? (VkBufferCopy){ nl->off_logits, nl->io_off_logits, (VkDeviceSize)T * NLF_VOCAB * 4u }
+            : (VkBufferCopy){ nl->off_pick_ids, nl->io_off_pick_ids, (VkDeviceSize)T * 4u },
         { nl->off_topk_out, nl->io_off_topk_out, (VkDeviceSize)T * 40u * 4u }
     };
     record_io_copy(g, 0, nl->ws_buf.buf, nl->io_buf.buf, 2, out_cp);
@@ -10334,10 +10342,17 @@ int gpu_nl_full_solospec_verify_tree(Gpu *g, const float *embed_rows, int pos0,
                          0, 1, &mb, 0, NULL, 0, NULL);
     if (nl_finish_cmd(g, err, errn) != GPU_PROBE_OK) { ret = GPU_PROBE_SUBMISSION; goto out; }
 
-    uint32_t raw_ids[NLF_TREE_MAX];
-    memcpy(raw_ids, nl->io_buf.map + nl->io_off_pick_ids, (size_t)T * sizeof(uint32_t));
-    for (int t = 0; t < T; ++t)
-        out_best_ids[t] = (raw_ids[t] == 0xfffffffeu) ? -2 : (raw_ids[t] == 0xffffffffu ? -1 : (int)raw_ids[t]);
+    if (out_logits) {
+        memcpy(out_logits, nl->io_buf.map + nl->io_off_logits, (size_t)T * NLF_VOCAB * sizeof(float));
+        if (out_best_ids) {
+            for (int t = 0; t < T; ++t) out_best_ids[t] = 0;
+        }
+    } else if (out_best_ids) {
+        uint32_t raw_ids[NLF_TREE_MAX];
+        memcpy(raw_ids, nl->io_buf.map + nl->io_off_pick_ids, (size_t)T * sizeof(uint32_t));
+        for (int t = 0; t < T; ++t)
+            out_best_ids[t] = (raw_ids[t] == 0xfffffffeu) ? -2 : (raw_ids[t] == 0xffffffffu ? -1 : (int)raw_ids[t]);
+    }
 
     const uint32_t *tk = (const uint32_t *)(nl->io_buf.map + nl->io_off_topk_out);
     for (int t = 0; t < T; ++t) {
@@ -10405,6 +10420,157 @@ int gpu_nl_full_solospec_commit_tree(Gpu *g, int pos0, const int *accepted_nodes
     nl->tree_verify_active = 0;
     nl->step_clock += (uint64_t)n_keep;
     nl_xfer_publish(g, 1);
+out:
+    g->defer = saved_defer;
+    return ret;
+}
+
+int gpu_nl_full_state_save(Gpu *g, int pos, void *mamba_dst, void *kv_dst, char *err, int errn) {
+    if (err && errn > 0) err[0] = 0;
+    if (!g || !g->nl || g->op_failed || g->nl->need_reset ||
+        pos <= 0 || pos > g->nl->context || !mamba_dst || !kv_dst ||
+        g->nl->verify_T || g->nl->tree_verify_active)
+        return op_error(err, errn, GPU_PROBE_ARGUMENT, "invalid Lightning GPU state save arguments");
+    GpuNLFull *nl = g->nl;
+    const VkDeviceSize expected_mamba = (VkDeviceSize)NLF_MAMBAS * ((VkDeviceSize)NLF_HISTORY + (VkDeviceSize)NLF_SSM) * 4u;
+    if (nl->state_bytes != expected_mamba || nl->io_buf.size < (4u << 20))
+        return op_error(err, errn, GPU_PROBE_ARGUMENT, "unexpected Lightning GPU state layout");
+
+    nl_drain_async(g);
+    nl_xfer_publish(g, 1);
+
+    const VkDeviceSize chunk_max = (VkDeviceSize)4u << 20;
+    int saved_defer = g->defer;
+    g->defer = 1;
+    int ret = GPU_PROBE_OK;
+
+    /* 1. Stream 23 Mamba-2 recurrent + conv states through existing HOST_CACHED io_buf. */
+    uint8_t *mdst = (uint8_t *)mamba_dst;
+    for (VkDeviceSize off = 0; off < nl->state_bytes; off += chunk_max) {
+        VkDeviceSize sz = nl->state_bytes - off;
+        if (sz > chunk_max) sz = chunk_max;
+        if (nl_begin_cmd(g, err, errn) != GPU_PROBE_OK) { ret = GPU_PROBE_SUBMISSION; goto out; }
+        VkBufferCopy cp = { off, 0, sz };
+        record_io_copy(g, 0, nl->state_buf.buf, nl->io_buf.buf, 1, &cp);
+        VkMemoryBarrier mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_HOST_READ_BIT
+        };
+        vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &mb, 0, NULL, 0, NULL);
+        if (nl_finish_cmd(g, err, errn) != GPU_PROBE_OK) { ret = GPU_PROBE_SUBMISSION; goto out; }
+        memcpy(mdst + (size_t)off, nl->io_buf.map, (size_t)sz);
+    }
+
+    /* 2. Copy the 6 FP8 attention KV prefixes [0 .. pos-1]. */
+    const VkDeviceSize kv_row = (VkDeviceSize)pos * NLF_KV_TOK_BYTES;
+    uint8_t *kdst = (uint8_t *)kv_dst;
+    if ((VkDeviceSize)NLF_ATTNS * kv_row <= chunk_max) {
+        if (nl_begin_cmd(g, err, errn) != GPU_PROBE_OK) { ret = GPU_PROBE_SUBMISSION; goto out; }
+        VkBufferCopy cps[NLF_ATTNS];
+        for (int a = 0; a < NLF_ATTNS; ++a)
+            cps[a] = (VkBufferCopy){ (VkDeviceSize)a * nl->kv_layer_sz, (VkDeviceSize)a * kv_row, kv_row };
+        record_io_copy(g, 0, nl->kv_buf.buf, nl->io_buf.buf, NLF_ATTNS, cps);
+        VkMemoryBarrier mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_HOST_READ_BIT
+        };
+        vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &mb, 0, NULL, 0, NULL);
+        if (nl_finish_cmd(g, err, errn) != GPU_PROBE_OK) { ret = GPU_PROBE_SUBMISSION; goto out; }
+        memcpy(kdst, nl->io_buf.map, (size_t)((VkDeviceSize)NLF_ATTNS * kv_row));
+    } else {
+        for (int a = 0; a < NLF_ATTNS; ++a) {
+            VkDeviceSize lbase = (VkDeviceSize)a * nl->kv_layer_sz;
+            uint8_t *ldst = kdst + (size_t)a * (size_t)kv_row;
+            for (VkDeviceSize off = 0; off < kv_row; off += chunk_max) {
+                VkDeviceSize sz = kv_row - off;
+                if (sz > chunk_max) sz = chunk_max;
+                if (nl_begin_cmd(g, err, errn) != GPU_PROBE_OK) { ret = GPU_PROBE_SUBMISSION; goto out; }
+                VkBufferCopy cp = { lbase + off, 0, sz };
+                record_io_copy(g, 0, nl->kv_buf.buf, nl->io_buf.buf, 1, &cp);
+                VkMemoryBarrier mb = {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_HOST_READ_BIT
+                };
+                vkCmdPipelineBarrier(g->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                     0, 1, &mb, 0, NULL, 0, NULL);
+                if (nl_finish_cmd(g, err, errn) != GPU_PROBE_OK) { ret = GPU_PROBE_SUBMISSION; goto out; }
+                memcpy(ldst + (size_t)off, nl->io_buf.map, (size_t)sz);
+            }
+        }
+    }
+out:
+    g->defer = saved_defer;
+    return ret;
+}
+
+int gpu_nl_full_state_load(Gpu *g, int pos, const void *mamba_src, const void *kv_src, char *err, int errn) {
+    if (err && errn > 0) err[0] = 0;
+    if (!g || !g->nl || g->op_failed || pos < 0 || pos > g->nl->context ||
+        (pos > 0 && (!mamba_src || !kv_src)))
+        return op_error(err, errn, GPU_PROBE_ARGUMENT, "invalid Lightning GPU state load arguments");
+    GpuNLFull *nl = g->nl;
+    nl_drain_async(g);
+    nl_xfer_publish(g, 1);
+    nl->verify_T = 0;
+    nl->tree_verify_active = 0;
+    if (pos == 0) {
+        nl->need_reset = 1;
+        return GPU_PROBE_OK;
+    }
+    const VkDeviceSize expected_mamba = (VkDeviceSize)NLF_MAMBAS * ((VkDeviceSize)NLF_HISTORY + (VkDeviceSize)NLF_SSM) * 4u;
+    if (nl->state_bytes != expected_mamba || nl->io_buf.size < (4u << 20))
+        return op_error(err, errn, GPU_PROBE_ARGUMENT, "unexpected Lightning GPU state layout");
+
+    nl->need_reset = 0;
+    const VkDeviceSize chunk_max = (VkDeviceSize)4u << 20;
+    int saved_defer = g->defer;
+    g->defer = 1;
+    int ret = GPU_PROBE_OK;
+
+    const uint8_t *msrc = (const uint8_t *)mamba_src;
+    for (VkDeviceSize off = 0; off < nl->state_bytes; off += chunk_max) {
+        VkDeviceSize sz = nl->state_bytes - off;
+        if (sz > chunk_max) sz = chunk_max;
+        memcpy(nl->io_buf.map, msrc + (size_t)off, (size_t)sz);
+        if (nl_begin_cmd(g, err, errn) != GPU_PROBE_OK) { ret = GPU_PROBE_SUBMISSION; goto out; }
+        VkBufferCopy cp = { 0, off, sz };
+        record_io_copy(g, 1, nl->io_buf.buf, nl->state_buf.buf, 1, &cp);
+        barrier(g);
+        if (nl_finish_cmd(g, err, errn) != GPU_PROBE_OK) { ret = GPU_PROBE_SUBMISSION; goto out; }
+    }
+
+    const VkDeviceSize kv_row = (VkDeviceSize)pos * NLF_KV_TOK_BYTES;
+    const uint8_t *ksrc = (const uint8_t *)kv_src;
+    if ((VkDeviceSize)NLF_ATTNS * kv_row <= chunk_max) {
+        memcpy(nl->io_buf.map, ksrc, (size_t)((VkDeviceSize)NLF_ATTNS * kv_row));
+        if (nl_begin_cmd(g, err, errn) != GPU_PROBE_OK) { ret = GPU_PROBE_SUBMISSION; goto out; }
+        VkBufferCopy cps[NLF_ATTNS];
+        for (int a = 0; a < NLF_ATTNS; ++a)
+            cps[a] = (VkBufferCopy){ (VkDeviceSize)a * kv_row, (VkDeviceSize)a * nl->kv_layer_sz, kv_row };
+        record_io_copy(g, 1, nl->io_buf.buf, nl->kv_buf.buf, NLF_ATTNS, cps);
+        barrier(g);
+        if (nl_finish_cmd(g, err, errn) != GPU_PROBE_OK) { ret = GPU_PROBE_SUBMISSION; goto out; }
+    } else {
+        for (int a = 0; a < NLF_ATTNS; ++a) {
+            VkDeviceSize lbase = (VkDeviceSize)a * nl->kv_layer_sz;
+            const uint8_t *lsrc = ksrc + (size_t)a * (size_t)kv_row;
+            for (VkDeviceSize off = 0; off < kv_row; off += chunk_max) {
+                VkDeviceSize sz = kv_row - off;
+                if (sz > chunk_max) sz = chunk_max;
+                memcpy(nl->io_buf.map, lsrc + (size_t)off, (size_t)sz);
+                if (nl_begin_cmd(g, err, errn) != GPU_PROBE_OK) { ret = GPU_PROBE_SUBMISSION; goto out; }
+                VkBufferCopy cp = { 0, lbase + off, sz };
+                record_io_copy(g, 1, nl->io_buf.buf, nl->kv_buf.buf, 1, &cp);
+                barrier(g);
+                if (nl_finish_cmd(g, err, errn) != GPU_PROBE_OK) { ret = GPU_PROBE_SUBMISSION; goto out; }
+            }
+        }
+    }
 out:
     g->defer = saved_defer;
     return ret;

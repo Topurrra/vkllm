@@ -262,14 +262,16 @@ static int message_bytes(NLToken *t, const char *text, int assistant) {
     return last;
 }
 
-int nl_encode_messages(NLToken *t, const char *system, const char *const *turns,
-                       int count, int *ids, int capacity) {
+int nl_encode_messages_ex(NLToken *t, const char *system, const char *const *turns,
+                          int count, int thinking, int *ids, int capacity) {
     if (!t || !ids || !turns || count < 1 || !(count & 1) || count > capacity || count > MAX_INPUT / 16)
         return -1;
     if (!system) system = "";
     const char *sys = "<|im_start|>system\n", *user = "<|im_start|>user\n";
-    const char *assistant = "<|im_start|>assistant\n<think></think>", *close = "<|im_end|>\n";
-    size_t size = strlen(assistant);
+    const char *assistant = "<|im_start|>assistant\n<think></think>";
+    const char *assistant_gen = thinking ? "<|im_start|>assistant\n<think>\n" : assistant;
+    const char *close = "<|im_end|>\n";
+    size_t size = strlen(assistant_gen);
     for (int i = -1; i < count; ++i) {
         const char *msg = i < 0 ? system : turns[i];
         if (!msg) return -1;
@@ -289,10 +291,22 @@ int nl_encode_messages(NLToken *t, const char *system, const char *const *turns,
         memcpy(dst, msg, (size_t)bytes); dst += bytes;
         memcpy(dst, close, strlen(close)); dst += strlen(close);
     }
-    memcpy(dst, assistant, strlen(assistant) + 1);
+    memcpy(dst, assistant_gen, strlen(assistant_gen) + 1);
     int n = nl_encode(t, buf, 1, ids, capacity);
     free(buf);
     return n;
+}
+
+int nl_encode_messages(NLToken *t, const char *system, const char *const *turns,
+                       int count, int *ids, int capacity) {
+    return nl_encode_messages_ex(t, system, turns, count, 0, ids, capacity);
+}
+
+int nl_encode_ex(NLToken *t, const char *prompt, const char *system, int raw,
+                 int thinking, int *ids, int capacity) {
+    if (raw) return nl_encode(t, prompt, 1, ids, capacity);
+    if (!thinking && (!system || !*system)) return nl_encode(t, prompt, 0, ids, capacity);
+    return nl_encode_messages_ex(t, system, &prompt, 1, thinking, ids, capacity);
 }
 
 int nl_encode_turn_system(NLToken *t, const char *system, const char *prompt,

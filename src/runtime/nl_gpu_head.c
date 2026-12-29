@@ -190,13 +190,28 @@ static int nl_full_ss_draft_bridge(void *ud, const float *embed_rows8, int pos0,
 
 static int nl_full_ss_verify_tree_bridge(void *ud, const float *embed_rows, int pos0,
                                          int n_nodes, const int *parents, int mask_chat,
-                                         int *out_best_ids, int *out_top8_ids,
-                                         float *out_top8_vals, char *err, size_t cap) {
+                                         int *out_best_ids, float *out_logits,
+                                         int *out_top8_ids, float *out_top8_vals,
+                                         char *err, size_t cap) {
     NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
     if (!ctx || !ctx->gpu) return -1;
     return gpu_nl_full_solospec_verify_tree(ctx->gpu, embed_rows, pos0, n_nodes, parents, mask_chat,
-                                            out_best_ids, out_top8_ids, out_top8_vals,
+                                            out_best_ids, out_logits, out_top8_ids, out_top8_vals,
                                             nl_cold_batch_bridge, ctx, err, (int)cap);
+}
+
+static int nl_full_state_save_bridge(void *ud, int pos, void *mamba_dst, void *kv_dst,
+                                     char *err, size_t cap) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    if (!ctx || !ctx->gpu) return -1;
+    return gpu_nl_full_state_save(ctx->gpu, pos, mamba_dst, kv_dst, err, (int)cap);
+}
+
+static int nl_full_state_load_bridge(void *ud, int pos, const void *mamba_src, const void *kv_src,
+                                     char *err, size_t cap) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    if (!ctx || !ctx->gpu) return -1;
+    return gpu_nl_full_state_load(ctx->gpu, pos, mamba_src, kv_src, err, (int)cap);
 }
 
 static int nl_full_ss_commit_tree_bridge(void *ud, int pos0, const int *accepted_nodes, int n_keep,
@@ -298,7 +313,8 @@ int runtime_nl_gpu_full_enable(NLModel *model, const GpuCatalogDevice *device,
     if (nl_step_bind_backend(model, ctx, nl_full_step_bridge, nl_full_reset_bridge, nl_full_destroy_bridge) ||
         nl_prefill_bind_backend(model, nl_full_prefill_bridge) ||
         nl_verify_bind_backend(model, nl_full_spec_cap_bridge, nl_full_verify_bridge, nl_full_commit_bridge) ||
-        nl_pick_bind_backend(model, nl_full_step_pick_bridge, nl_full_prefill_pick_bridge, nl_full_verify_pick_bridge)) {
+        nl_pick_bind_backend(model, nl_full_step_pick_bridge, nl_full_prefill_pick_bridge, nl_full_verify_pick_bridge) ||
+        nl_state_bind_backend(model, nl_full_state_save_bridge, nl_full_state_load_bridge)) {
         nl_full_destroy_bridge(ctx);
         return -1;
     }

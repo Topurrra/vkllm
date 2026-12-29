@@ -38,6 +38,14 @@ Authoritative tracker for the Windows CPU + Vulkan universal inference milestone
 
 ---
 
+## Wave M8 — Post-`v1.12.0` Milestones
+
+| Milestone | Status | Scope & Key Capabilities | Kill-Switches / Controls |
+| :--- | :--- | :--- | :--- |
+| **M8.1** | **Verified (RTX 4060)** | **Nemotron Lightning `NlRadix` Multi-Branch Prefix Cache, Typing Prefill, Lossless Sampled `SoloSpec`, & Thinking in `--serve`:** Zero-copy live GPU/CPU continuation (`0.00 ms` restore), 16-node branch-weighted LRU `NlRadix` Mamba+KV snapshot pool (zero extra VRAM, streaming through existing `io_buf`, lazy-on-fork & assistant-turn boundary snapshots, `n - 1` prompt checkpoints), rolling 256-token mid-decode checkpoints (protecting `Esc` stops and trailing-whitespace trims), cancellable 64-token typing-time `/v1/chat/prefill`, lossless non-greedy `SoloSpec` (`VKLLM_NL_SS_SAMPLE=1`, reading `ws_logits` strictly along visited tree nodes + 4-round adaptive break-even window), OpenAI content-array & same-role message normalization, and explicit `<think>` / `thinking_budget` streaming (`effort = on\|low\|medium\|high\|xhigh`, `nl_ops`/`nl_ops32` `aux1` unmasking of `</think>` token `13`). **RTX 4060 verified (`5/5`, `0` failures):** lossless sampled SoloSpec **`41.9 tok/s`** (`5.19 tok/round`, `-49%` Vulkan submits `9,995 → 5,080`, `0` extra VRAM); `--serve` `4,225`-tok Turn 2 live continuation **`27.26 s → 0.284 s`** (`96×` TTFT, `99.35%` cache, `38.8 tok/s`); Turn 2b Regenerate **`60.7 ms`** TTFT (`449×`, **`9.89 ms`** `restore_s`, `99.98%` cache); `/v1/chat/prefill` `4,301` cached in `288 ms` → Turn 3 **`56.4 ms`** TTFT (`483×`, `99.91%` cache); `effort=high` Thinking **`38.1 tok/s`** (`reasoning_content` → `</think>` → `content`); exact 47-tok greedy DNS parity, `MEMORY_NATIVE match=1` (`238,398,352` B), `GPU_MEMORY valid=1`. | `VKLLM_RADIX_CACHE=0`, `VKLLM_RADIX_MB=512`, `VKLLM_NL_SS_SAMPLE=0`, `--effort on\|off` |
+
+---
+
 ## Status
 
-All **`M0–M7.5`** milestones are shipped through **`v1.12.0`** and owner-verified on the reference RTX 4060 desktop (`10/10` verification runs + live Web Studio). Device-specific 16 GB UMA laptop (`uma_16gb`), macOS Metal `V18`, and `Cascade-3` converted-weight parity checks remain open owner checks. Audio/speech and vision enhancements remain deferred by owner choice. The compiler stays Clang.
+All **`M0–M7.5`** milestones are shipped through **`v1.12.0`** and owner-verified on the reference RTX 4060 desktop (`10/10` verification runs + live Web Studio). **`M8.1`** is owner-verified (`5/5` on RTX 4060) on `codex/m8-1-lightning-radix-and-sampled-solospec`. Device-specific 16 GB UMA laptop (`uma_16gb`), macOS Metal `V18`, and `Cascade-3` converted-weight parity checks remain open owner checks. Audio/speech and vision enhancements remain deferred by owner choice. The compiler stays Clang.

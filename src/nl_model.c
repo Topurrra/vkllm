@@ -112,6 +112,8 @@ struct NLModel {
     NLSoloSpecDraftBackendFn ss_draft_backend;
     NLSoloSpecVerifyTreeBackendFn ss_verify_tree_backend;
     NLSoloSpecCommitTreeBackendFn ss_commit_tree_backend;
+    NLStateSaveBackendFn state_save_backend;
+    NLStateLoadBackendFn state_load_backend;
     NLResetBackendFn step_reset;
     NLHeadDestroyFn step_destroy;
     int verify_active, verify_start, verify_count;
@@ -1196,6 +1198,58 @@ int nl_pick_bind_backend(NLModel *m, NLStepPickBackendFn step_pick,
     m->step_pick_backend = step_pick;
     m->prefill_pick_backend = prefill_pick;
     m->verify_pick_backend = verify_pick;
+    return 0;
+}
+
+int nl_state_bind_backend(NLModel *m, NLStateSaveBackendFn save_fn,
+                          NLStateLoadBackendFn load_fn) {
+    if (!m || !m->step_backend || !save_fn || !load_fn || m->pos) return -1;
+    m->state_save_backend = save_fn;
+    m->state_load_backend = load_fn;
+    return 0;
+}
+
+void nl_state_sizes(const NLModel *m, int pos, size_t *out_mamba_bytes, size_t *out_kv_bytes) {
+    (void)m;
+    if (out_mamba_bytes) *out_mamba_bytes = sizeof(((const NLModel *)0)->bank[0]);
+    if (out_kv_bytes) *out_kv_bytes = pos > 0 ? (size_t)pos * KV_BYTES : 0u;
+}
+
+int nl_state_save(NLModel *m, void *mamba_dst, void *kv_dst, int *out_pos) {
+    if (!m || m->verify_active || m->pos <= 0 || m->pos > m->context || !mamba_dst || !kv_dst)
+        return -1;
+    if (m->step_backend) {
+        if (!m->state_save_backend) return -1;
+        char err[256] = "";
+        if (m->state_save_backend(m->step_ctx, m->pos, mamba_dst, kv_dst, err, sizeof err) != 0)
+            return -1;
+    } else {
+        memcpy(mamba_dst, m->bank[m->pos & 1], sizeof(m->bank[0]));
+        memcpy(kv_dst, m->kv, (size_t)m->pos * KV_BYTES);
+    }
+    if (out_pos) *out_pos = m->pos;
+    return 0;
+}
+
+int nl_state_load(NLModel *m, int pos, const void *mamba_src, const void *kv_src) {
+    if (!m || pos < 0 || pos > m->context || (pos > 0 && (!mamba_src || !kv_src)))
+        return -1;
+    if (m->step_backend) {
+        if (!m->state_load_backend) return -1;
+        char err[256] = "";
+        if (m->state_load_backend(m->step_ctx, pos, mamba_src, kv_src, err, sizeof err) != 0)
+            return -1;
+    } else if (pos == 0) {
+        memset(m->bank, 0, sizeof(m->bank));
+    } else {
+        memcpy(m->bank[pos & 1], mamba_src, sizeof(m->bank[0]));
+        memcpy(m->kv, kv_src, (size_t)pos * KV_BYTES);
+    }
+    m->pos = pos;
+    m->verify_active = 0;
+    m->verify_start = 0;
+    m->verify_count = 0;
+    nl_solospec_reset_carry(m);
     return 0;
 }
 

@@ -55,6 +55,16 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     return GPU_PROBE_UNSUPPORTED;
 }
 void gpu_nl_full_reset(Gpu *g) { (void)g; }
+int gpu_nl_full_state_save(Gpu *g, int pos, void *mamba_dst, void *kv_dst, char *err, int errn) {
+    (void)g; (void)pos; (void)mamba_dst; (void)kv_dst;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
+    return GPU_PROBE_UNSUPPORTED;
+}
+int gpu_nl_full_state_load(Gpu *g, int pos, const void *mamba_src, const void *kv_src, char *err, int errn) {
+    (void)g; (void)pos; (void)mamba_src; (void)kv_src;
+    if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
+    return GPU_PROBE_UNSUPPORTED;
+}
 int gpu_nl_full_step(Gpu *g, const float *embed_row, int pos, int want_logits, float *logits,
                      gpu_nl_cold_experts_fn eval_cold, void *cold_ud, char *err, int errn) {
     (void)g; (void)embed_row; (void)pos; (void)want_logits; (void)logits; (void)eval_cold; (void)cold_ud;
@@ -124,12 +134,12 @@ int gpu_nl_full_solospec_draft(Gpu *g, const float *embed_rows8, int pos0,
 }
 int gpu_nl_full_solospec_verify_tree(Gpu *g, const float *embed_rows, int pos0,
                                      int n_nodes, const int *parents, int mask_chat,
-                                     int *out_best_ids, int *out_top8_ids,
-                                     float *out_top8_vals,
+                                     int *out_best_ids, float *out_logits,
+                                     int *out_top8_ids, float *out_top8_vals,
                                      gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
                                      char *err, int errn) {
     (void)g; (void)embed_rows; (void)pos0; (void)n_nodes; (void)parents; (void)mask_chat;
-    (void)out_best_ids; (void)out_top8_ids; (void)out_top8_vals;
+    (void)out_best_ids; (void)out_logits; (void)out_top8_ids; (void)out_top8_vals;
     (void)eval_cold_batch; (void)cold_ud;
     if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
     return GPU_PROBE_UNSUPPORTED;

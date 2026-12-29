@@ -186,6 +186,8 @@ int  gpu_nl_full_open_checked(int raw_index, const GpuCatalogDevice *expected, G
 int  gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_cache_mib,
                        int *out_cache_slots, char *err, int errn);
 void gpu_nl_full_reset(Gpu *g);
+int  gpu_nl_full_state_save(Gpu *g, int pos, void *mamba_dst, void *kv_dst, char *err, int errn);
+int  gpu_nl_full_state_load(Gpu *g, int pos, const void *mamba_src, const void *kv_src, char *err, int errn);
 int  gpu_nl_full_step(Gpu *g, const float *embed_row, int pos, int want_logits, float *logits,
                       gpu_nl_cold_experts_fn eval_cold, void *cold_ud, char *err, int errn);
 int  gpu_nl_full_step_pick(Gpu *g, const float *embed_row, int pos, int mask_chat, int *out_id,
@@ -224,8 +226,8 @@ int  gpu_nl_full_solospec_draft(Gpu *g, const float *embed_rows8, int pos0,
                                 char *err, int errn);
 int  gpu_nl_full_solospec_verify_tree(Gpu *g, const float *embed_rows, int pos0,
                                       int n_nodes, const int *parents, int mask_chat,
-                                      int *out_best_ids, int *out_top8_ids,
-                                      float *out_top8_vals,
+                                      int *out_best_ids, float *out_logits,
+                                      int *out_top8_ids, float *out_top8_vals,
                                       gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
                                       char *err, int errn);
 int  gpu_nl_full_solospec_commit_tree(Gpu *g, int pos0, const int *accepted_nodes, int n_keep,

@@ -4662,9 +4662,12 @@ static int srv_encode_b64_image(Srv *S, const char *b64, float **out_emb, int *o
     return n;
 }
 
-typedef struct { TextRuntime *rt; const Settings *base; } NativeServer;
+typedef struct { TextRuntime *rt; const Settings *base; int prefix_cache; } NativeServer;
 static int native_count(void *user, const ChatRequest *rq, int *n);
 static int native_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatResult *res);
+static int native_prefill_chat(NativeServer *server, const ChatRequest *rq,
+                               int (*alive)(void *), void *client,
+                               int *out_cached, int *out_prefilled);
 
 /* Snapshot headers, buffers and token lists are exclusive. The model
    accounts physical reference-counted pages once, even with a candidate. */
@@ -4748,6 +4751,7 @@ static uint64_t srv_radix_clear(Srv *s) {
     uint64_t freed = 0;
     for (int k = 0; k < SRV_RADIX_NODES; k++) freed = pressure_add(freed, srv_radix_drop_node(s, k));
     s->radix_bytes = 0;
+    if (s->text_rt) text_runtime_clear_cache(s->text_rt);
     return freed;
 }
 static uint64_t srv_shared_used(const Srv *s) {
@@ -5527,7 +5531,7 @@ static int srv_tools_ok(Srv *S, const ChatRequest *rq, ChatResult *res) {
 static int srv_count(void *user, const ChatRequest *rq, int *n) {
     Srv *S = (Srv *)user;
     if (S->text_rt) {
-        NativeServer ns = { S->text_rt, &S->base };
+        NativeServer ns = { S->text_rt, &S->base, S->prefix_cache };
         return native_count(&ns, rq, n);
     }
     if (!S->m) { *n = -1; return -1; }
@@ -5555,8 +5559,14 @@ static int srv_prefill_chat(void *user, const ChatRequest *rq, int (*alive)(void
     if (out_cached) *out_cached = 0;
     if (out_prefilled) *out_prefilled = 0;
     Srv *S = (Srv *)user;
-    if (!S || S->text_rt || !S->m || S->base.shared_prefix_pages || !S->prefix_cache || srv_has_images(rq)) return 0;
+    if (!S || S->base.shared_prefix_pages || !S->prefix_cache || srv_has_images(rq)) return 0;
     if (alive && !alive(client)) return 0;
+    if (S->text_rt) {
+        if (text_runtime_family(S->text_rt) != TP_LIGHTNING) return 0;
+        NativeServer ns = { S->text_rt, &S->base, S->prefix_cache };
+        return native_prefill_chat(&ns, rq, alive, client, out_cached, out_prefilled);
+    }
+    if (!S->m) return 0;
     ChatResult tmp; memset(&tmp, 0, sizeof tmp);
     if (!srv_tools_ok(S, rq, &tmp)) return 0;
     Tools *tl = rq->tools && cJSON_GetArraySize(rq->tools) ? tools_from_defs(rq->tools) : NULL;
@@ -6147,7 +6157,7 @@ static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatR
             snprintf(res->error, sizeof res->error, "this model does not support image input (switch to a vision model such as Qwen3.5 / Qwen4)");
             return -1;
         }
-        NativeServer ns = { s->text_rt, &s->base };
+        NativeServer ns = { s->text_rt, &s->base, s->prefix_cache };
         return native_chat(&ns, rq, sk, res);
     }
     if (!s->m) {
@@ -11179,9 +11189,24 @@ typedef struct {
     const Settings *settings;
     Dist dist;
     uint8_t *seen;
-    int plain;
+    int plain, raw_mode;
 } NativeSampler;
 
+static int nl_effort_valid(const char *e) {
+    if (!e || !*e) return 1;
+    return !strcmp(e,"off") || !strcmp(e,"none") || !strcmp(e,"minimal") ||
+           !strcmp(e,"auto") || !strcmp(e,"on") || !strcmp(e,"low") ||
+           !strcmp(e,"medium") || !strcmp(e,"high") || !strcmp(e,"xhigh");
+}
+static int nl_effort_thinking(const char *e) {
+    if (!e || !*e) return 0;
+    return !strcmp(e,"on") || !strcmp(e,"low") || !strcmp(e,"medium") ||
+           !strcmp(e,"high") || !strcmp(e,"xhigh");
+}
+static void native_sample_mode(void *ud, int in_think) {
+    NativeSampler *a = ud;
+    if (a && !a->raw_mode) a->plain = in_think ? 2 : 0;
+}
 static int native_draw(void *ud,float *scores,int n,int generated) {
     NativeSampler *a=ud;
     if (request_lightning_scores(scores,n,a->plain)) return -1;
@@ -11198,53 +11223,178 @@ static int native_sampling(NativeSampler *a,TextRequest *q,const Settings *s) {
         fabs(s->presence_penalty)>FLT_MAX) return -1;
     int cap=s->temperature<=0 ? 1 :
             s->top_k>0 && s->top_k<request_lightning_vocab() ? s->top_k : request_lightning_vocab();
-    a->settings=s; a->plain=q->raw || q->prompt_ids;
+    a->settings=s;
+    a->raw_mode=q->raw || q->prompt_ids;
+    a->plain=a->raw_mode ? 1 : (q->thinking ? 2 : 0);
     a->dist.cap=cap; a->dist.c=malloc(sizeof(Cand)*(size_t)cap);
     a->seen=malloc(request_lightning_vocab());
     if (!a->dist.c || !a->seen) { free(a->dist.c); free(a->seen); return -1; }
     q->sample=native_draw; q->sample_ctx=a;
-    q->greedy_pick = (s->temperature<=0 && s->presence_penalty==0.0) ? ((q->raw || q->prompt_ids) ? 1 : 2) : 0;
+    q->on_sample_mode=native_sample_mode;
+    q->greedy_pick = (s->temperature<=0 && s->presence_penalty==0.0)
+        ? (a->raw_mode ? 1 : (q->thinking ? 3 : 2)) : 0;
     return 0;
 }
 static void native_sampling_free(NativeSampler *a) {
     free(a->dist.c); free(a->seen);
 }
 
-static int native_messages(NativeServer *server,const ChatRequest *rq,TextRequest *q,
-                           const char **messages,int max) {
-    if (!cJSON_IsArray(rq->messages) || cJSON_GetArraySize(rq->tools) ||
-        (rq->effort[0] && strcmp(rq->effort,"off") && strcmp(rq->effort,"none") &&
-         strcmp(rq->effort,"minimal") && strcmp(rq->effort,"auto"))) return -1;
-    q->system=*server->base->system ? server->base->system : NULL;
-    int first=1;
-    for (const cJSON *m=rq->messages->child;m;m=m->next) {
-        const char *role=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m,"role"));
-        const char *text=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m,"content"));
-        if (!role || !text || cJSON_GetObjectItemCaseSensitive(m,"tool_calls") ||
-            cJSON_GetObjectItemCaseSensitive(m,"tool_call_id")) return -1;
-        if (first && !strcmp(role,"system")) q->system=*text ? text : NULL;
-        else {
-            if (q->turn_count>=max || strcmp(role,(q->turn_count&1)?"assistant":"user")) return -1;
-            messages[q->turn_count++]=text;
-        }
-        first=0;
+typedef struct {
+    char **items;
+    int count, cap;
+} NativeMsgBuf;
+
+static void native_msg_buf_free(NativeMsgBuf *b) {
+    if (!b) return;
+    for (int i = 0; i < b->count; ++i) free(b->items[i]);
+    free(b->items);
+    memset(b, 0, sizeof *b);
+}
+static const char *native_msg_buf_take(NativeMsgBuf *b, char *s) {
+    if (!s) return NULL;
+    if (b->count == b->cap) {
+        int nc = b->cap ? b->cap * 2 : 16;
+        char **ni = (char **)realloc(b->items, (size_t)nc * sizeof *ni);
+        if (!ni) { free(s); return NULL; }
+        b->items = ni; b->cap = nc;
     }
-    if (!(q->turn_count&1)) return -1;
-    q->turns=messages;
-    if (text_runtime_family(server->rt)==TP_DIFFUSION_GEMMA &&
-        (q->turn_count!=1 || q->system)) return -1;
+    b->items[b->count++] = s;
+    return s;
+}
+static char *native_join_text(const char *a, const char *b) {
+    size_t la = a ? strlen(a) : 0, lb = b ? strlen(b) : 0;
+    int sep = (la > 0 && lb > 0) ? 2 : 0;
+    char *out = (char *)malloc(la + lb + (size_t)sep + 1);
+    if (!out) return NULL;
+    if (la) memcpy(out, a, la);
+    if (sep) { out[la] = '\n'; out[la + 1] = '\n'; }
+    if (lb) memcpy(out + la + sep, b, lb);
+    out[la + sep + lb] = 0;
+    return out;
+}
+static const char *native_extract_content(const cJSON *content, NativeMsgBuf *buf) {
+    if (cJSON_IsString(content) && content->valuestring) return content->valuestring;
+    if (!cJSON_IsArray(content)) return NULL;
+    char *acc = NULL;
+    for (const cJSON *part = content->child; part; part = part->next) {
+        if (!cJSON_IsObject(part)) { free(acc); return NULL; }
+        const char *tp = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(part, "type"));
+        if (!tp || (strcmp(tp, "text") && strcmp(tp, "input_text") && strcmp(tp, "output_text"))) {
+            free(acc); return NULL;
+        }
+        const char *txt = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(part, "text"));
+        if (!txt) { free(acc); return NULL; }
+        char *joined = native_join_text(acc ? acc : "", txt);
+        free(acc);
+        if (!joined) return NULL;
+        acc = joined;
+    }
+    if (!acc) return "";
+    return native_msg_buf_take(buf, acc);
+}
+
+static int native_messages(NativeServer *server,const ChatRequest *rq,TextRequest *q,
+                           const char **messages,int max,NativeMsgBuf *buf) {
+    int nl = text_runtime_family(server->rt) == TP_LIGHTNING;
+    if (!cJSON_IsArray(rq->messages) || cJSON_GetArraySize(rq->tools)) return -1;
+    const char *eff = rq->effort[0] ? rq->effort : server->base->effort;
+    if (nl) {
+        if (!nl_effort_valid(eff)) return -1;
+        q->thinking = nl_effort_thinking(eff);
+    } else {
+        if (rq->effort[0] && strcmp(rq->effort,"off") && strcmp(rq->effort,"none") &&
+            strcmp(rq->effort,"minimal") && strcmp(rq->effort,"auto")) return -1;
+        q->thinking = 0;
+    }
+    const char *sys_acc = *server->base->system ? server->base->system : NULL;
+    int seen_chat = 0;
+    for (const cJSON *m = rq->messages->child; m; m = m->next) {
+        const char *role = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m, "role"));
+        const cJSON *jc = cJSON_GetObjectItemCaseSensitive(m, "content");
+        if (!role || !jc || cJSON_GetObjectItemCaseSensitive(m, "tool_calls") ||
+            cJSON_GetObjectItemCaseSensitive(m, "tool_call_id")) return -1;
+        const char *text = native_extract_content(jc, buf);
+        if (!text) return -1;
+        if (!strcmp(role, "system") || !strcmp(role, "developer")) {
+            if (seen_chat) return -1;
+            if (*text) {
+                if (!sys_acc || !*sys_acc) sys_acc = text;
+                else {
+                    const char *joined = native_msg_buf_take(buf, native_join_text(sys_acc, text));
+                    if (!joined) return -1;
+                    sys_acc = joined;
+                }
+            }
+            continue;
+        }
+        seen_chat = 1;
+        int want_asst = !strcmp(role, "assistant");
+        if (!want_asst && strcmp(role, "user")) return -1;
+        if (q->turn_count == 0) {
+            if (want_asst) return -1;
+            if (q->turn_count >= max) return -1;
+            messages[q->turn_count++] = text;
+        } else {
+            int last_asst = ((q->turn_count - 1) & 1) != 0;
+            if (want_asst == last_asst) {
+                const char *joined = native_msg_buf_take(buf, native_join_text(messages[q->turn_count - 1], text));
+                if (!joined) return -1;
+                messages[q->turn_count - 1] = joined;
+            } else {
+                if (q->turn_count >= max) return -1;
+                messages[q->turn_count++] = text;
+            }
+        }
+    }
+    q->system = (sys_acc && *sys_acc) ? sys_acc : NULL;
+    if (!(q->turn_count & 1)) return -1;
+    q->turns = messages;
+    if (!nl && (q->turn_count != 1 || q->system)) return -1;
     return 0;
 }
 static int native_count(void *user,const ChatRequest *rq,int *n) {
     NativeServer *server=user;
-    const char *messages[2048]; TextRequest q={0};
-    if (native_messages(server,rq,&q,messages,2048)) return -1;
-    return text_runtime_count(server->rt,&q,n);
+    const char *messages[2048]; TextRequest q={0}; NativeMsgBuf buf={0};
+    int rc = native_messages(server,rq,&q,messages,2048,&buf) ? -1 : text_runtime_count(server->rt,&q,n);
+    native_msg_buf_free(&buf);
+    return rc;
+}
+static int native_prefill_chat(NativeServer *server, const ChatRequest *rq,
+                               int (*alive)(void *), void *client,
+                               int *out_cached, int *out_prefilled) {
+    const char *messages[2048]; TextRequest q={0}; NativeMsgBuf buf={0};
+    if (native_messages(server, rq, &q, messages, 2048, &buf) != 0) {
+        native_msg_buf_free(&buf);
+        return 0;
+    }
+    q.cache_prefix = 1;
+    int n = 0;
+    if (text_runtime_count(server->rt, &q, &n) == TEXT_RUN_OK && n > 20) {
+        int target_n = n - 4;
+        int max_ctx = server->base->context - 64;
+        if (target_n > max_ctx) target_n = max_ctx;
+        if (target_n >= 16) {
+            SrvPrefillStop sc = { alive, client };
+            (void)text_runtime_prefill(server->rt, &q, target_n, srv_prefill_stop, &sc,
+                                       out_cached, out_prefilled);
+        }
+    }
+    native_msg_buf_free(&buf);
+    return 0;
+}
+static int native_reasoning(void *ud,const char *bytes,size_t n) {
+    Stream *x=ud;
+    if (x->stopped) return 0;
+    if (x->t_first<0 && n) x->t_first=now_sec();
+    x->mode=0;
+    st_route(x,bytes,n);
+    return sink_gone((void *)x->sk);
 }
 static int native_output(void *ud,const char *bytes,size_t n) {
     Stream *x=ud;
     if (x->stopped) return 0;
     if (x->t_first<0 && n) x->t_first=now_sec();
+    x->mode=1;
     st_text(x,bytes,n);
     return sink_gone((void *)x->sk);
 }
@@ -11252,51 +11402,61 @@ static int native_chat(void *user,const ChatRequest *rq,const ChatSink *sk,ChatR
     double start=now_sec();
     NativeServer *server=user;
     const char *messages[2048];
+    NativeMsgBuf mbuf={0};
     Settings s=*server->base;
     TextRequest q={0};
     NativeSampler sampler={0};
     int nl=text_runtime_family(server->rt)==TP_LIGHTNING;
     memset(res,0,sizeof *res);
     res->first_model_answer_s=res->first_internal_s=-1;
-    if (native_messages(server,rq,&q,messages,2048)) {
+    if (native_messages(server,rq,&q,messages,2048,&mbuf)) {
+        native_msg_buf_free(&mbuf);
         snprintf(res->error,sizeof res->error,"%s",nl ?
-                 "Lightning needs optional system then alternating text turns ending in user, no tools or thinking" :
+                 "Lightning needs text messages ending in user without tools or images" :
                  "DiffusionGemma needs one user text message without tools or thinking");
         res->status=400; return -1;
     }
     int n=0;
     if (text_runtime_count(server->rt,&q,&n)) {
+        native_msg_buf_free(&mbuf);
         snprintf(res->error,sizeof res->error,"invalid, reserved or oversized prompt");
         res->status=400; return -1;
     }
     int room=s.context-n;
     if (!nl) room=request_canvas_room(room);
     if (room<=0) {
+        native_msg_buf_free(&mbuf);
         res->status=400; snprintf(res->error,sizeof res->error,"context has no space for an answer"); return -1;
     }
     int wanted=rq->max_tokens>0 ? rq->max_tokens : s.max_tokens;
     q.limit=wanted>room ? room : wanted;
     if (nl) {
+        q.cache_prefix = server->prefix_cache && !s.shared_prefix_pages;
+        q.thinking_budget = s.thinking_budget;
         if (rq->temperature>=0) s.temperature=rq->temperature;
         if (rq->top_p>=0) s.top_p=rq->top_p;
         if (rq->top_k>=0) s.top_k=rq->top_k;
         if (rq->has_presence) s.presence_penalty=rq->presence_penalty;
         if (native_sampling(&sampler,&q,&s)) {
+            native_msg_buf_free(&mbuf);
             res->status=400; snprintf(res->error,sizeof res->error,"invalid or unavailable sampler"); return -1;
         }
     } else {
         if (rq->temperature>=0 || rq->top_k>=0 || rq->top_p>=0 || rq->has_presence || rq->seed>INT_MAX) {
+            native_msg_buf_free(&mbuf);
             res->status=400; snprintf(res->error,sizeof res->error,"DiffusionGemma uses a fixed canvas sampler and a 31-bit seed"); return -1;
         }
         q.seed_set=1; q.seed=rq->seed>=0 ? (int)rq->seed : (int)s.seed;
     }
-    Stream x={.sk=sk,.stop=rq->stop,.nstop=rq->nstop,.t_first=-1,.t_answer=-1,.mode=1};
+    Stream x={.sk=sk,.stop=rq->stop,.nstop=rq->nstop,.t_first=-1,.t_answer=-1,.mode=q.thinking?0:1};
+    q.reasoning_output = q.thinking ? native_reasoning : NULL;
     TextResult out={0};
     uint64_t saved_rng=rng_state;
     if (rq->seed>=0) rng_state=(uint64_t)rq->seed*UINT64_C(0x9E3779B97F4A7C15)^UINT64_C(0x5DEECE66D);
     double invoked=now_sec();
     int rc=text_runtime_run(server->rt,&q,native_output,srv_stop,&x,&out,res->error,sizeof res->error);
     native_sampling_free(&sampler);
+    native_msg_buf_free(&mbuf);
     if (rc==TEXT_RUN_CANCELLED && x.stopped && !sink_gone((void *)sk)) {
         rc=TEXT_RUN_OK; res->error[0]=0;
     }
@@ -11308,6 +11468,7 @@ static int native_chat(void *user,const ChatRequest *rq,const ChatSink *sk,ChatR
         if (!*res->error) snprintf(res->error,sizeof res->error,"generation interrupted");
     }
     res->prompt_tokens=out.prompt_tokens;
+    res->cached_tokens=out.cached_tokens;
     res->completion_tokens=out.output_tokens;
     res->spec_drafted=out.spec_drafted;
     res->spec_accepted=out.spec_accepted;
@@ -11316,6 +11477,7 @@ static int native_chat(void *user,const ChatRequest *rq,const ChatSink *sk,ChatR
         ? (out.spec_solospec ? SPEC_KIND_SOLOSPEC : SPEC_KIND_COPY)
         : SPEC_KIND_NONE;
     res->fresh_prefill_s=res->prefill_s=out.prefill_s;
+    res->restore_s=res->latency_restore_s=out.restore_s;
     res->decode_s=out.generation_s;
     if (x.stopped && !res->decode_s) res->decode_s=fmax(0,now_sec()-invoked-out.prefill_s);
     res->ttft_s=(x.t_first>=0 ? x.t_first : now_sec())-start;
@@ -11326,6 +11488,7 @@ static int native_chat(void *user,const ChatRequest *rq,const ChatSink *sk,ChatR
         x.stopped ? CHAT_END_STOP_SEQUENCE : out.stop_token ? CHAT_END_EOS :
         wanted>room ? CHAT_END_CONTEXT : CHAT_END_BUDGET;
     res->delivery.visible=delivery_visible(x.text.s,x.text.n);
+    res->delivery.reasoning=x.has_reasoning || out.reasoning_tokens>0;
     res->delivery.json=delivery_json(x.text.s,x.text.n,rq->observe_json);
     delivery_finish(&res->delivery);
     strcpy(res->finish,x.stopped || out.stop_token ? "stop" : "length");
@@ -11447,8 +11610,9 @@ static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *pla
         (native_pinned("mtp") && s->mtp) || (native_pinned("repack") && s->repack) ||
         (native_pinned("preload") && s->preload) || (native_pinned("fast_scores") && s->fast_scores) ||
         (native_pinned("vision") && s->vision) || (native_pinned("kv_type") && strcmp(s->kv_type,"auto")) ||
-        (native_pinned("max_slots") && s->max_slots!=1) || (native_pinned("prefix_cache") && s->prefix_cache) ||
-        (strcmp(s->effort,"off") && strcmp(s->effort,"auto") && strcmp(s->effort,"none")) ||
+        (native_pinned("max_slots") && s->max_slots!=1) ||
+        (!nl && native_pinned("prefix_cache") && s->prefix_cache) ||
+        (nl ? !nl_effort_valid(s->effort) : (strcmp(s->effort,"off") && strcmp(s->effort,"auto") && strcmp(s->effort,"none"))) ||
         (!nl && (s->system[0] || native_pinned("temperature") || native_pinned("top_p") ||
                  native_pinned("top_k") || native_pinned("presence_penalty")))) {
         fprintf(stderr,"%s: text only, fixed cache, no thinking, drafts, tools, adapters or optional weight/cache policies.%s\n",
@@ -11481,14 +11645,16 @@ static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *pla
     if (!s->quiet && (s->mtp || s->repack || s->preload || s->fast_scores || strcmp(s->kv_type,"auto")) &&
         (*run->config || run->explain))
         fprintf(stderr,"%s uses mapped weights and its own KV layout. Generic preload, repack, fast scores and MTP are inactive.\n",name);
-    strcpy(s->effort,"off"); strcpy(s->kv_type,"auto");
+    if (!nl || !nl_effort_thinking(s->effort)) strcpy(s->effort,"off");
+    strcpy(s->kv_type,"auto");
     s->gpu_layers=full_gpu ? (s->gpu_layers<0 || s->gpu_layers>52 ? 52 : s->gpu_layers) : 0;
     s->gpu_head=full_gpu ? 1 : head;
     s->gpu_sample=s->gpu_replay=s->moe_prefill_gpu=s->prompt_refill=0;
     s->gpu_experts=0;
     s->gpu_expert_cache=full_gpu ? (s->gpu_expert_cache>0 ? s->gpu_expert_cache : 0) : 0;
     s->mtp=s->mtp_adapt=s->copy_ahead=s->fast_scores=s->preload=s->repack=s->engram_cache=0;
-    s->prefix_cache=s->vision=s->loop_guard=s->thinking_budget=0; s->max_slots=1; s->batch=1;
+    s->vision=s->loop_guard=0; s->max_slots=1; s->batch=1;
+    if (!nl) { s->prefix_cache=0; s->thinking_budget=0; }
     TextPlanInfo info; char err[256]="";
     if (text_plan_info(s->model,s->context,&info,err,sizeof err) || info.family!=family) {
         fprintf(stderr,"model: %s\n",*err?err:"model changed during planning"); return 1;
@@ -11589,7 +11755,11 @@ static int native_run(Settings *s,int family,const NativeRun *run) {
         return native_serve(&srv_base,&opts,run->host,run->port,run->config);
     }
     TextRequest q={.prompt=run->prompt,.prompt_ids=run->ids,.limit=s->max_tokens,.raw=run->raw,.ids=!!run->ids};
-    if (family==TP_LIGHTNING && !run->raw && !run->ids) q.system=s->system;
+    if (family==TP_LIGHTNING && !run->raw && !run->ids) {
+        q.system=s->system;
+        q.thinking=nl_effort_thinking(s->effort);
+        q.thinking_budget=s->thinking_budget;
+    }
     char *text=NULL;
     if (run->file) {
         FILE *f=fopen_utf8(run->file,"rb"); text=malloc(65537);

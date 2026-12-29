@@ -86,6 +86,8 @@ static int nl_full_step_pick_bridge(void *ud, int id, int pos, int mask_chat, in
     return gpu_nl_full_step_pick(ctx->gpu, emb, pos, mask_chat, out_id, nl_cold_bridge, ctx, err, (int)cap);
 }
 
+enum { NL_GPU_PREFILL_BRIDGE_MAX = 512 };
+
 static int nl_full_prefill_bridge(void *ud, const int *ids, int pos0, int count,
                                   float *logits, char *err, size_t cap) {
     NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
@@ -93,7 +95,7 @@ static int nl_full_prefill_bridge(void *ud, const int *ids, int pos0, int count,
     int off = 0;
     while (off < count) {
         int chunk = count - off;
-        if (chunk > 64) chunk = 64;
+        if (chunk > NL_GPU_PREFILL_BRIDGE_MAX) chunk = NL_GPU_PREFILL_BRIDGE_MAX;
         float *want = (off + chunk == count) ? logits : NULL;
         if (chunk == 1) {
             if (nl_full_step_bridge(ctx, ids[off], pos0 + off, want, err, cap) != 0) return -1;
@@ -116,7 +118,7 @@ static int nl_full_prefill_pick_bridge(void *ud, const int *ids, int pos0, int c
     int off = 0;
     while (off < count) {
         int chunk = count - off;
-        if (chunk > 64) chunk = 64;
+        if (chunk > NL_GPU_PREFILL_BRIDGE_MAX) chunk = NL_GPU_PREFILL_BRIDGE_MAX;
         int is_last = (off + chunk == count);
         if (chunk == 1) {
             if (is_last) {
@@ -190,13 +192,28 @@ static int nl_full_ss_draft_bridge(void *ud, const float *embed_rows8, int pos0,
 
 static int nl_full_ss_verify_tree_bridge(void *ud, const float *embed_rows, int pos0,
                                          int n_nodes, const int *parents, int mask_chat,
-                                         int *out_best_ids, int *out_top8_ids,
-                                         float *out_top8_vals, char *err, size_t cap) {
+                                         int *out_best_ids, float *out_logits,
+                                         int *out_top8_ids, float *out_top8_vals,
+                                         char *err, size_t cap) {
     NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
     if (!ctx || !ctx->gpu) return -1;
     return gpu_nl_full_solospec_verify_tree(ctx->gpu, embed_rows, pos0, n_nodes, parents, mask_chat,
-                                            out_best_ids, out_top8_ids, out_top8_vals,
+                                            out_best_ids, out_logits, out_top8_ids, out_top8_vals,
                                             nl_cold_batch_bridge, ctx, err, (int)cap);
+}
+
+static int nl_full_state_save_bridge(void *ud, int pos, void *mamba_dst, void *kv_dst,
+                                     char *err, size_t cap) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    if (!ctx || !ctx->gpu) return -1;
+    return gpu_nl_full_state_save(ctx->gpu, pos, mamba_dst, kv_dst, err, (int)cap);
+}
+
+static int nl_full_state_load_bridge(void *ud, int pos, const void *mamba_src, const void *kv_src,
+                                     char *err, size_t cap) {
+    NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
+    if (!ctx || !ctx->gpu) return -1;
+    return gpu_nl_full_state_load(ctx->gpu, pos, mamba_src, kv_src, err, (int)cap);
 }
 
 static int nl_full_ss_commit_tree_bridge(void *ud, int pos0, const int *accepted_nodes, int n_keep,
@@ -274,7 +291,7 @@ int runtime_nl_gpu_full_enable(NLModel *model, const GpuCatalogDevice *device,
     desc->head = (GpuNLNvfp4Mat){ mv->head.data, mv->head.blocks, mv->head.rows, mv->head.cols, mv->head.lut };
 
     ctx->model = model;
-    ctx->embed_batch = (float *)malloc((size_t)64 * 2688 * sizeof(float));
+    ctx->embed_batch = (float *)malloc((size_t)NL_GPU_PREFILL_BRIDGE_MAX * 2688 * sizeof(float));
     if (!ctx->embed_batch) {
         free(mv); free(desc); free(ctx);
         if (err && cap) snprintf(err, cap, "out of memory allocating Lightning batch embedding buffer");
@@ -298,7 +315,8 @@ int runtime_nl_gpu_full_enable(NLModel *model, const GpuCatalogDevice *device,
     if (nl_step_bind_backend(model, ctx, nl_full_step_bridge, nl_full_reset_bridge, nl_full_destroy_bridge) ||
         nl_prefill_bind_backend(model, nl_full_prefill_bridge) ||
         nl_verify_bind_backend(model, nl_full_spec_cap_bridge, nl_full_verify_bridge, nl_full_commit_bridge) ||
-        nl_pick_bind_backend(model, nl_full_step_pick_bridge, nl_full_prefill_pick_bridge, nl_full_verify_pick_bridge)) {
+        nl_pick_bind_backend(model, nl_full_step_pick_bridge, nl_full_prefill_pick_bridge, nl_full_verify_pick_bridge) ||
+        nl_state_bind_backend(model, nl_full_state_save_bridge, nl_full_state_load_bridge)) {
         nl_full_destroy_bridge(ctx);
         return -1;
     }

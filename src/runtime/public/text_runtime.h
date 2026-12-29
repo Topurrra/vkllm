@@ -23,14 +23,17 @@ typedef struct {
     /* Lightning only. Return the selected ID or -1 on failure. */
     int (*sample)(void *ctx, float *scores, int vocab, int generated_count);
     void *sample_ctx;
-    /* Lightning greedy on-GPU argmax hint: 0 = off, 1 = raw, 2 = chat-masked. */
+    /* Lightning greedy on-GPU argmax hint: 0 = off, 1 = raw, 2 = chat-masked, 3 = chat-think. */
     int greedy_pick;
+    int cache_prefix, thinking, thinking_budget;
+    int (*reasoning_output)(void *ctx, const char *bytes, size_t count);
+    void (*on_sample_mode)(void *sample_ctx, int in_think);
 } TextRequest;
 
 typedef struct {
-    int prompt_tokens, output_tokens, stop_token, passes;
+    int prompt_tokens, cached_tokens, output_tokens, reasoning_tokens, stop_token, passes;
     int spec_drafted, spec_accepted, spec_rounds, spec_solospec;
-    double prefill_s, first_token_s, generation_s;
+    double prefill_s, restore_s, first_token_s, generation_s;
 } TextResult;
 
 typedef struct {
@@ -76,3 +79,11 @@ int text_runtime_count(TextRuntime *rt, const TextRequest *request, int *count);
 int text_runtime_run(TextRuntime *rt, const TextRequest *request, TextOutputFn output,
                      TextCancelFn cancel, void *ctx, TextResult *result,
                      char *err, size_t cap);
+
+/* Speculatively prefill up to target_tokens (< full prompt) into the live prefix cache. */
+int text_runtime_prefill(TextRuntime *rt, const TextRequest *request, int target_tokens,
+                         TextCancelFn cancel, void *ctx,
+                         int *out_cached, int *out_prefilled);
+
+/* Discard both live state and any retained NlRadix prefix snapshots. */
+void text_runtime_clear_cache(TextRuntime *rt);

@@ -112,6 +112,10 @@ typedef int (*NLPrefillPickBackendFn)(void *ctx, const int *ids, int pos0, int c
                                       int mask_chat, int *out_id, char *err, size_t cap);
 typedef int (*NLVerifyPickBackendFn)(void *ctx, const int *ids, int pos0, int count,
                                      int mask_chat, int *out_ids, char *err, size_t cap);
+typedef int (*NLStateSaveBackendFn)(void *ctx, int pos, void *mamba_dst, void *kv_dst,
+                                    char *err, size_t cap);
+typedef int (*NLStateLoadBackendFn)(void *ctx, int pos, const void *mamba_src, const void *kv_src,
+                                    char *err, size_t cap);
 int nl_step_bind_backend(NLModel *model, void *ctx, NLStepBackendFn step_fn,
                          NLResetBackendFn reset_fn, NLHeadDestroyFn destroy_fn);
 int nl_prefill_bind_backend(NLModel *model, NLPrefillBackendFn prefill_fn);
@@ -120,6 +124,11 @@ int nl_verify_bind_backend(NLModel *model, NLSpecCapBackendFn cap_fn,
 int nl_pick_bind_backend(NLModel *model, NLStepPickBackendFn step_pick,
                          NLPrefillPickBackendFn prefill_pick,
                          NLVerifyPickBackendFn verify_pick);
+int nl_state_bind_backend(NLModel *model, NLStateSaveBackendFn save_fn,
+                          NLStateLoadBackendFn load_fn);
+void nl_state_sizes(const NLModel *model, int pos, size_t *out_mamba_bytes, size_t *out_kv_bytes);
+int nl_state_save(NLModel *model, void *mamba_dst, void *kv_dst, int *out_pos);
+int nl_state_load(NLModel *model, int pos, const void *mamba_src, const void *kv_src);
 void *nl_backend_handle(const NLModel *model, int *out_is_full);
 
 /* SoloSpec LoRA + 19-tensor LiteTree speculative decoding interface. */
@@ -138,11 +147,13 @@ typedef int (*NLSoloSpecDraftBackendFn)(void *ctx, const float *embed_rows8, int
                                         float *out_top20_lp, char *err, size_t cap);
 typedef int (*NLSoloSpecVerifyTreeBackendFn)(void *ctx, const float *embed_rows, int pos0,
                                              int n_nodes, const int *parents, int mask_chat,
-                                             int *out_best_ids, int *out_top8_ids,
-                                             float *out_top8_vals, char *err, size_t cap);
+                                             int *out_best_ids, float *out_logits,
+                                             int *out_top8_ids, float *out_top8_vals,
+                                             char *err, size_t cap);
 typedef int (*NLSoloSpecCommitTreeBackendFn)(void *ctx, int pos0,
                                              const int *accepted_nodes, int n_keep,
                                              char *err, size_t cap);
+typedef int (*NLSoloSpecSelectFn)(void *ctx, float *scores, int step_offset, int *out_id);
 
 int nl_solospec_enable(NLModel *model, const char *dir, int full_hash,
                        char *err, size_t cap);
@@ -159,3 +170,8 @@ void nl_solospec_reset_carry(NLModel *model);
 int nl_solospec_step_round(NLModel *model, int cur, int max_accept, int mask_chat,
                            int out_accepted_ids[7], int *out_accepted_count,
                            int *out_next_id);
+int nl_solospec_step_round_ex(NLModel *model, int cur, int max_accept, int mask_chat,
+                              NLSoloSpecSelectFn select_fn, void *select_ctx,
+                              float *verify_logits8,
+                              int out_accepted_ids[7], int *out_accepted_count,
+                              int *out_next_id);

@@ -285,7 +285,7 @@ void main() {
         if (idx < p.n) F32(p.a).v[idx] += F32(p.b).v[idx];
     } else if (p.op == 9u) {
         // NL_OP_ARGMAX: gx = 64 chunks, gy = T rows; a = logits[T * n], d = partial[T * 64 * 3] uints
-        // aux0 = chat-mask limit (0 = raw, 1000 = mask j < aux0 except EOS=2 and IM_END=11)
+        // aux0 = chat-mask limit (0 = raw, 1000 = mask j < aux0 except EOS=2, IM_END=11, and optional aux1)
         uint row = gl_WorkGroupID.y;
         uint chunk = (p.n + 63u) >> 6;
         uint lo = wg * chunk;
@@ -300,7 +300,7 @@ void main() {
                 bad = 1u;
                 continue;
             }
-            if (p.aux0 != 0u && j < p.aux0 && j != 2u && j != 11u) continue;
+            if (p.aux0 != 0u && j < p.aux0 && j != 2u && j != 11u && (p.aux1 == 0u || j != p.aux1)) continue;
             if (best_id == 0xffffffffu || v > best_v || (v == best_v && j < best_id)) {
                 best_v = v;
                 best_id = j;

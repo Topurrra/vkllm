@@ -113,11 +113,14 @@ void request_scores_release(ScoreScratch *s) {
 const char *request_allocator(void) { return vk_score_allocator(); }
 int request_canvas_room(int room) { return room/DG_CANVAS*DG_CANVAS; }
 int request_lightning_vocab(void) { return NL_TOKEN_VOCAB; }
-int request_lightning_scores(float *scores, int count, int raw) {
+int request_lightning_scores(float *scores, int count, int mode) {
     if (!scores || count!=NL_TOKEN_VOCAB) return -1;
-    if (!raw)
+    if (mode != 1) {
+        int allow_think_end = (mode == 2);
         for (int j=0;j<NL_TOKEN_ADDED;++j)
-            if (j!=NL_TOKEN_EOS && j!=NL_TOKEN_IM_END) scores[j]=-INFINITY;
+            if (j!=NL_TOKEN_EOS && j!=NL_TOKEN_IM_END && (!allow_think_end || j!=NL_TOKEN_THINK_END))
+                scores[j]=-INFINITY;
+    }
     return 0;
 }
 int request_adapter_check(const char *base,const char *dir,char *err,size_t cap) {

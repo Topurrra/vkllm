@@ -11,7 +11,9 @@ enum {
     NL_TOKEN_VOCAB = 131072,
     NL_TOKEN_ADDED = 1000,
     NL_TOKEN_EOS = 2,
-    NL_TOKEN_IM_END = 11
+    NL_TOKEN_IM_END = 11,
+    NL_TOKEN_THINK = 12,
+    NL_TOKEN_THINK_END = 13
 };
 
 /* Borrow the verified container section until nl_token_close. */
@@ -31,9 +33,14 @@ int nl_encode(NLToken *tok, const char *prompt, int raw, int *ids, int capacity)
  * may not contain any pinned added-token marker. */
 int nl_encode_turn(NLToken *tok, const char *prompt, int fresh, int *ids, int capacity);
 
-/* No-tools, thinking-disabled chat. Turns alternate user/assistant and end in user. */
+/* No-tools chat. Turns alternate user/assistant and end in user.
+ * thinking=0 appends <think></think>; thinking=1 appends <think>\n. */
 int nl_encode_messages(NLToken *tok, const char *system, const char *const *turns,
                        int count, int *ids, int capacity);
+int nl_encode_messages_ex(NLToken *tok, const char *system, const char *const *turns,
+                          int count, int thinking, int *ids, int capacity);
+int nl_encode_ex(NLToken *tok, const char *prompt, const char *system, int raw,
+                 int thinking, int *ids, int capacity);
 int nl_encode_turn_system(NLToken *tok, const char *system, const char *prompt,
                           int fresh, int *ids, int capacity);
 

@@ -8289,7 +8289,22 @@ static int state_io(Model *m, SIO *f, int wr, const StateHdr *h) {
     IO(m->nrp, sizeof(int) * pos);
     Mtp *P = &m->mtp;
     int nl = m->c[C_LAYERS];
-    for (int l = 0; l <= nl; l++) {
+    if (m->ink) {
+        Ink *k = m->ink;
+        if (k->gpu_on) {
+            if (gpu_ink_state(m->gpu, session_graph(m), wr, pos, sio_gpu, f)) return -1;
+        } else {
+            size_t kv_n = (size_t)pos * (size_t)k->nkv * (size_t)k->hd * sizeof(uint16_t);
+            size_t conv_n = sizeof(float) * (size_t)k->nch * (INK_NCV - 1);
+            for (int v = 0; v < k->nvis; v++) {
+                if (kv_n) {
+                    IO(k->V[v].kc, kv_n);
+                    IO(k->V[v].vc, kv_n);
+                }
+                if (conv_n) IO(k->V[v].conv, conv_n);
+            }
+        }
+    } else for (int l = 0; l <= nl; l++) {
         Layer *L = l < nl ? &m->layers[l] : (P->on ? &P->L : NULL);
         if (!L) break;
         if (l < nl && L->gpu) { if (gpu_state_layer(m->gpu, session_graph(m), l, wr, pos, sio_gpu, f)) return -1; continue; }
@@ -8353,7 +8368,8 @@ static void state_hdr(const Model *m, StateHdr *h, uint64_t key) {
     h->layers = m->c[C_LAYERS]; h->vocab = m->c[C_VOCAB]; h->hidden = m->c[C_HIDDEN]; h->width = m->W;
     h->nv = m->c[C_LIN_NV]; h->dk = m->c[C_LIN_DK]; h->dv = m->c[C_LIN_DV]; h->nkv = m->c[C_KV_HEADS]; h->hd = m->c[C_HEAD_DIM];
     h->conv_k = m->c[C_CONV_K]; h->idx_dim = m->c[C_IDX_DIM]; h->idx_ratio = m->c[C_IDX_RATIO];
-    h->ple_slots = m->ple.ring ? m->ple.nslot : 0; h->mtp = m->mtp.on; h->df_on = m->df.on; h->kvt = m->kvt; h->key = key;
+    h->ple_slots = m->ink ? -(m->ink->nvis * 2 + (m->ink->gpu_on ? 1 : 0)) : (m->ple.ring ? m->ple.nslot : 0);
+    h->mtp = m->mtp.on; h->df_on = m->df.on; h->kvt = m->kvt; h->key = key;
     h->pos = m->pos; h->mtp_pos = m->mtp.pos; h->have_pend = m->mtp.have_pend;
     h->ndx = m->dseen ? m->ndx : 0; h->dn_tot = m->dn_tot; h->dn_new = m->dn_new;
     h->df_pos = m->df.pos;
@@ -8415,7 +8431,7 @@ int model_state_load(Model *m, const char *path, uint64_t key) {
     return ok ? 0 : -1;
 }
 int model_session_disk_ok(const Model *m) {
-    return m && !gpu_failed(m->gpu) && !m->loopres && !m->ink && !m->qssd &&
+    return m && !gpu_failed(m->gpu) && !m->loopres && !m->qssd &&
            !m->df.ring_layers && !model_is_gguf(m) && !model_is_dense_pilot(m);
 }
 int model_session_save(const Model *m, const char *path, uint64_t key) {
@@ -8748,10 +8764,10 @@ unsigned model_session_caps(const Model *m) {
     if (m->loopres) return m->verify_cap > 0 ? (caps | SESSION_COMMIT) : caps;
     caps|=SESSION_CONTINUE;
     if (model_spec_limit(m)>0 && !m->ink) caps|=SESSION_COMMIT;
-    if (m->ink || m->qssd) return caps;
+    if (m->qssd) return caps;
     caps|=SESSION_RESTORE;
     if (!m->df.ring_layers && !model_is_gguf(m) && !model_is_dense_pilot(m) &&
-        (!model_gpu_layers(m) || model_gpu_prefill_only(m))) caps|=SESSION_DISK;
+        (!model_gpu_layers(m) || model_gpu_prefill_only(m) || m->ink)) caps|=SESSION_DISK;
     if (m->spec_rows || m->snap_n || (m->ss && ss_runtime(m)->broken)) return caps;
     caps|=SESSION_SNAPSHOT|SESSION_PREFIX;
     if (model_truncatable(m)) caps|=SESSION_TRUNCATE;

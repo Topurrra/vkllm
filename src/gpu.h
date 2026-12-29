@@ -307,6 +307,7 @@ void  gpu_state_done(Gpu *g);
 int   gpu_ink_setup(Gpu *g, GpuGraph *m, int want_cache_mb);
 void  gpu_ink_forward(Gpu *g, GpuGraph *m, int T, const float *cur0, const float *tau, int rows, int stop_after, float *out);
 void  gpu_ink_reset(Gpu *g);
+int   gpu_ink_state(Gpu *g, GpuGraph *m, int wr, int pos, gpu_io_fn io, void *ud);
 /* DFlash draft in GPU memory (see the end of gpu_vk.c). gpu_df_want before gpu_plan (force: place it before the
    layers); gpu_df_setup after gpu_upload (0 on success). gpu_df_run appends cT context rows to the draft cache at row
    crow and, with R > 0, runs the noise block x (R x hidden) at rows drow..; out gets the final-normed rows 1..R-1. */

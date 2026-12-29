@@ -4733,7 +4733,7 @@ static uint64_t srv_radix_cap_bytes(void) {
 static int srv_radix_enabled(const Srv *s) {
     static int env_on = -1;
     if (env_on < 0) { const char *e = env_get("RADIX_CACHE"); env_on = !(e && !strcmp(e, "0")); }
-    return env_on && s && s->prefix_cache && !s->ink && !s->base.shared_prefix_pages && srv_radix_cap_bytes() > 0;
+    return env_on && s && s->prefix_cache && !s->base.shared_prefix_pages && srv_radix_cap_bytes() > 0;
 }
 static uint64_t srv_radix_drop_node(Srv *s, int k) {
     if (!s || k < 0 || k >= SRV_RADIX_NODES) return 0;
@@ -5732,7 +5732,7 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
         double begin = now_sec();
         if (hcache.unknown || (hcache.attempts && !cached)) res->latency.lookup = OBS_UNKNOWN_SCOPE;
         else {
-            int split = S->prefix_cache && from < sys_end && sys_end >= snap_min && sys_end < P.n && !S->ink;
+            int split = S->prefix_cache && from < sys_end && sys_end >= snap_min && sys_end < P.n;
             int take = split && !(S->ckpt && S->ckpt_n == sys_end &&
                                    !memcmp(S->ckpt_tok, P.v, sizeof(int) * (size_t)sys_end));
             const int mode[] = {latency_bucket(hcache.restored_rows), split ? latency_bucket(sys_end - from) : 0, take};
@@ -5754,7 +5754,7 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
         res->status = 499; srv_img_free(&im); free(P.v); tools_free(tl); return -1;
     }
     int img_before_sys = (im.n > 0 && im.s[0].at < sys_end);
-    if (S->prefix_cache && (!scoped || scope.key) && !img_before_sys && from < sys_end && sys_end >= snap_min && sys_end < P.n && !S->ink) {
+    if (S->prefix_cache && (!scoped || scope.key) && !img_before_sys && from < sys_end && sys_end >= snap_min && sys_end < P.n) {
         /* Read and capture the legal root checkpoint before decoding.
            No split or cache metadata is touched on ineligible scoped turns. */
         /* The generation hook does not yet exist: poll this request's own sink. */

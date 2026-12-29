@@ -13,7 +13,11 @@ enum {
     NL_TOKEN_EOS = 2,
     NL_TOKEN_IM_END = 11,
     NL_TOKEN_THINK = 12,
-    NL_TOKEN_THINK_END = 13
+    NL_TOKEN_THINK_END = 13,
+    NL_TOKEN_TOOL_CALL = 14,
+    NL_TOKEN_TOOL_CALL_END = 15,
+    NL_TOKEN_TOOL_RESP = 16,
+    NL_TOKEN_TOOL_RESP_END = 17
 };
 
 /* Borrow the verified container section until nl_token_close. */
@@ -39,6 +43,9 @@ int nl_encode_messages(NLToken *tok, const char *system, const char *const *turn
                        int count, int *ids, int capacity);
 int nl_encode_messages_ex(NLToken *tok, const char *system, const char *const *turns,
                           int count, int thinking, int *ids, int capacity);
+int nl_encode_messages_tools(NLToken *tok, const char *system, int allow_sys_tools,
+                             const char *const *turns, const uint8_t *turn_flags,
+                             int count, int thinking, int *ids, int capacity);
 int nl_encode_ex(NLToken *tok, const char *prompt, const char *system, int raw,
                  int thinking, int *ids, int capacity);
 int nl_encode_turn_system(NLToken *tok, const char *system, const char *prompt,

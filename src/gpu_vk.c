@@ -8571,7 +8571,12 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     return GPU_PROBE_OK;
 }
 
-static inline uint32_t nl_argmax_extra(int mask_chat) { return mask_chat == 2 ? 13u : 0u; }
+static inline uint32_t nl_argmax_extra(int mask_chat) {
+    uint32_t m = 0u;
+    if (mask_chat & 2) m |= (1u << 13);
+    if (mask_chat & 4) m |= (1u << 14) | (1u << 15);
+    return m ? (0x80000000u | m) : 0u;
+}
 
 void gpu_nl_full_reset(Gpu *g) {
     if (g && g->nl) {

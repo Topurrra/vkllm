@@ -240,8 +240,8 @@ static int encode_request(TextRuntime *rt,const TextRequest *q,int room,
         if (q->prompt_ids)
             n=read_ids(q->prompt_ids,rt->ids,room,NL_TOKEN_VOCAB);
         else if (q->turns)
-            n=nl_encode_messages_ex(rt->nl_token,q->system,q->turns,q->turn_count,
-                                    q->thinking,rt->ids,room);
+            n=nl_encode_messages_tools(rt->nl_token,q->system,q->allow_tools,q->turns,
+                                       q->turn_flags,q->turn_count,q->thinking,rt->ids,room);
         else
             n=nl_encode_ex(rt->nl_token,q->prompt,q->system,q->raw,
                            q->thinking,rt->ids,room);
@@ -690,7 +690,9 @@ static int lightning_select(Run *r, float *scores, const int *close_ids,
         if (!isfinite(scores[j])) return run_error(r, "nonfinite output scores");
         if (q->sample || (close_ids && j < NL_TOKEN_ADDED &&
                           j != NL_TOKEN_EOS && j != NL_TOKEN_IM_END &&
-                          !(r->in_think && j == NL_TOKEN_THINK_END)))
+                          !(r->in_think && j == NL_TOKEN_THINK_END) &&
+                          !(!r->in_think && q->allow_tools &&
+                            (j == NL_TOKEN_TOOL_CALL || j == NL_TOKEN_TOOL_CALL_END))))
             continue;
         if (best < 0 || scores[j] > scores[best]) best = j;
     }
@@ -752,7 +754,8 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
     int pick_mode = q->sample ? q->greedy_pick : (close_ids ? (r->in_think ? 3 : 2) : 1);
     int gpu_pick = pick_mode != 0 && nl_env_on("VKLLM_NL_GPU_PICK") && nl_has_gpu_pick(rt->nl);
     int base_chat_mask = (pick_mode == 2 || pick_mode == 3) ? 1 : 0;
-    int prefill_mask = base_chat_mask ? (r->in_think ? 2 : 1) : 0;
+    int tool_bit = q->allow_tools ? 4 : 0;
+    int prefill_mask = base_chat_mask ? ((r->in_think ? 2 : 1) | (r->in_think ? 0 : tool_bit)) : 0;
     int prefill_pick = -1;
     double begin = now_sec();
     int save_prompt_snap = (q->cache_prefix && !close_ids && n >= 17 && (n - 1) - cached >= 16);
@@ -864,7 +867,7 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
                     r->trim_post_think_nl = 1;
                     if (q->on_sample_mode) q->on_sample_mode(q->sample_ctx, 0);
                     nl_solospec_reset_carry(rt->nl);
-                    int post_mask = base_chat_mask ? 1 : 0;
+                    int post_mask = base_chat_mask ? (1 | tool_bit) : 0;
                     int nxt = -1;
                     if (gpu_pick) {
                         if (nl_prefill_pick(rt->nl, feed, nf, post_mask, &nxt))
@@ -904,7 +907,7 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
             last_roll = r->result.output_tokens;
         }
 
-        int mask_chat = base_chat_mask ? (r->in_think ? 2 : 1) : 0;
+        int mask_chat = base_chat_mask ? ((r->in_think ? 2 : 1) | (r->in_think ? 0 : tool_bit)) : 0;
         if (ss_on && ss_cooldown <= 0 && rem >= 2 && room_avail >= 8) {
             int max_acc = rem - 1;
             if (max_acc > 7) max_acc = 7;

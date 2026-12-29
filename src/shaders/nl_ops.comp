@@ -303,7 +303,10 @@ void main() {
                 bad = 1u;
                 continue;
             }
-            if (p.aux0 != 0u && j < p.aux0 && j != 2u && j != 11u && (p.aux1 == 0u || j != p.aux1)) continue;
+            bool extra_ok = ((p.aux1 & 0x80000000u) != 0u)
+                ? (j < 31u && ((p.aux1 >> j) & 1u) != 0u)
+                : (p.aux1 != 0u && j == p.aux1);
+            if (p.aux0 != 0u && j < p.aux0 && j != 2u && j != 11u && !extra_ok) continue;
             if (best_id == 0xffffffffu || v > best_v || (v == best_v && j < best_id)) {
                 best_v = v;
                 best_id = j;

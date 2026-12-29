@@ -5572,6 +5572,7 @@ static void srv_effort(Srv *S, const ChatRequest *rq, int *thinking_on, char *ms
 }
 static int srv_tools_ok(Srv *S, const ChatRequest *rq, ChatResult *res) {
     if (!rq->tools || !cJSON_GetArraySize(rq->tools)) return 1;
+    if (S->text_rt && text_runtime_family(S->text_rt) == TP_LIGHTNING) return 1;
     if (S->tools_ok) return 1;
     res->status = 400; snprintf(res->error, sizeof res->error, "this model does not use the Qwen3.5 / Qwen4 tool format, so tools are not supported");
     return 0;
@@ -5694,6 +5695,45 @@ static int srv_img_clamp_from(Srv *S, int from, const Images *im, const uint64_t
     return 0;
 }
 
+static int srv_ctx_shift_enabled(void) {
+    const char *e = env_get("CTX_SHIFT");
+    return !(e && !strcmp(e, "0"));
+}
+
+/* Drop the oldest non-system turn group (one user message plus any following
+   assistant/tool messages before the next user message), preserving all system
+   /developer messages and at least the final user turn. */
+static cJSON *srv_trim_oldest_group(const cJSON *msgs, int *out_dropped) {
+    if (out_dropped) *out_dropped = 0;
+    if (!cJSON_IsArray(msgs)) return NULL;
+    int n = cJSON_GetArraySize(msgs);
+    int first_non_sys = -1, next_user = -1, last_user = -1;
+    for (int i = 0; i < n; ++i) {
+        const cJSON *m = cJSON_GetArrayItem(msgs, i);
+        const char *role = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m, "role"));
+        if (!role) continue;
+        if (!strcmp(role, "system") || !strcmp(role, "developer")) continue;
+        if (first_non_sys < 0) first_non_sys = i;
+        else if (next_user < 0 && !strcmp(role, "user")) next_user = i;
+        if (!strcmp(role, "user")) last_user = i;
+    }
+    if (first_non_sys < 0 || next_user < 0 || last_user <= first_non_sys) return NULL;
+    cJSON *out = cJSON_CreateArray();
+    if (!out) return NULL;
+    int dropped = 0;
+    for (int i = 0; i < n; ++i) {
+        if (i >= first_non_sys && i < next_user) {
+            ++dropped;
+            continue;
+        }
+        cJSON *cp = cJSON_Duplicate(cJSON_GetArrayItem(msgs, i), 1);
+        if (!cp) { cJSON_Delete(out); return NULL; }
+        cJSON_AddItemToArray(out, cp);
+    }
+    if (out_dropped) *out_dropped = dropped;
+    return out;
+}
+
 static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, ChatResult *res, ModelProfile *pf) {
     Srv *S = (Srv *)user; Model *m = S->m;
     const Tokenizer *tok = model_tokenizer(m);
@@ -5711,9 +5751,39 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
         res->status = 400; snprintf(res->error, sizeof res->error, "%s", err);
         srv_img_free(&im); free(P.v); tools_free(tl); return -1;
     }
-    if (pf) pf->prompt_tokens = P.n;
     SrvScope scope = {NULL, rq->latency_anthropic ? 2 : 1};
     int scoped = S->base.shared_prefix_pages && !im.n;
+    if (!scoped && srv_ctx_shift_enabled()) {
+        int ctx_max = model_ctx(m);
+        int want_room = (rq->max_tokens > 0 && rq->max_tokens < 256) ? rq->max_tokens : 256;
+        if (want_room > ctx_max / 4) want_room = ctx_max / 4;
+        if (want_room < 32) want_room = 32;
+        if (ctx_max - P.n - 1 < want_room) {
+            ChatRequest rq_trim = *rq;
+            cJSON *cur_msgs = NULL;
+            int total_dropped = 0;
+            while (ctx_max - P.n - 1 < want_room) {
+                int dropped = 0;
+                cJSON *next_msgs = srv_trim_oldest_group(cur_msgs ? cur_msgs : rq->messages, &dropped);
+                if (!next_msgs || dropped <= 0) { cJSON_Delete(next_msgs); break; }
+                rq_trim.messages = next_msgs;
+                Toks P2 = {0}; Images im2 = {0}; uint64_t h2[16] = {0}; int se2 = 0, be2 = 0; char err2[200] = "";
+                if (srv_render(S, &rq_trim, tl, thinking_on, emsg, &P2, &se2, &be2, &im2, h2, err2, sizeof err2) != 0) {
+                    srv_img_free(&im2); free(P2.v); cJSON_Delete(next_msgs); break;
+                }
+                srv_img_free(&im); free(P.v);
+                P = P2; im = im2; memcpy(img_hashes, h2, sizeof img_hashes);
+                sys_end = se2; base_end = be2;
+                cJSON_Delete(cur_msgs); cur_msgs = next_msgs;
+                total_dropped += dropped;
+            }
+            cJSON_Delete(cur_msgs);
+            if (total_dropped > 0)
+                fprintf(stderr, "[context-shift: trimmed %d oldest messages -> %d/%d prompt tokens]\n",
+                        total_dropped, P.n, ctx_max);
+        }
+    }
+    if (pf) pf->prompt_tokens = P.n;
     if (scoped && S->prefix_cache && !tl && rq->cache_scope && !g_dlm &&
         !P.has_mm && !P.is_emb && !P.pos3 && model_snap_scoped_supported(m)) scope.key = rq->cache_scope;
     if (!scoped) { const char *dump = env_get("SERVER_DUMP");   /* test hook: VKLLM_SERVER_DUMP=file keeps the ids of the last rendered prompt */
@@ -7730,6 +7800,8 @@ static char *srv_build_config_json(const Srv *S, int is_post, int saved, int rel
         }
         cJSON_AddStringToObject(res, "system", S->base.system);
         cJSON_AddStringToObject(res, "ini_path", S->ini_path);
+        int ctx_max = S->text_rt ? S->base.context : (S->m ? model_ctx(S->m) : S->base.context);
+        cJSON_AddNumberToObject(res, "context", ctx_max);
         cJSON *adv = cJSON_AddObjectToObject(res, "advanced");
         if (adv) {
             cJSON_AddNumberToObject(adv, "temperature", S->base.temperature);
@@ -7737,6 +7809,7 @@ static char *srv_build_config_json(const Srv *S, int is_post, int saved, int rel
             cJSON_AddNumberToObject(adv, "top_k", S->base.top_k);
             cJSON_AddNumberToObject(adv, "presence_penalty", S->base.presence_penalty);
             cJSON_AddNumberToObject(adv, "max_tokens", S->base.max_tokens);
+            cJSON_AddNumberToObject(adv, "context", ctx_max);
             cJSON_AddStringToObject(adv, "effort", S->base.effort);
             cJSON_AddNumberToObject(adv, "thinking_budget", S->base.thinking_budget);
             cJSON_AddNumberToObject(adv, "gpu_expert_cache", S->base.gpu_expert_cache);
@@ -11265,7 +11338,7 @@ typedef struct {
     const Settings *settings;
     Dist dist;
     uint8_t *seen;
-    int plain, raw_mode;
+    int plain, raw_mode, allow_tools;
 } NativeSampler;
 
 static int nl_effort_valid(const char *e) {
@@ -11281,7 +11354,7 @@ static int nl_effort_thinking(const char *e) {
 }
 static void native_sample_mode(void *ud, int in_think) {
     NativeSampler *a = ud;
-    if (a && !a->raw_mode) a->plain = in_think ? 2 : 0;
+    if (a && !a->raw_mode) a->plain = in_think ? 2 : (a->allow_tools ? 4 : 0);
 }
 static int native_draw(void *ud,float *scores,int n,int generated) {
     NativeSampler *a=ud;
@@ -11301,7 +11374,8 @@ static int native_sampling(NativeSampler *a,TextRequest *q,const Settings *s) {
             s->top_k>0 && s->top_k<request_lightning_vocab() ? s->top_k : request_lightning_vocab();
     a->settings=s;
     a->raw_mode=q->raw || q->prompt_ids;
-    a->plain=a->raw_mode ? 1 : (q->thinking ? 2 : 0);
+    a->allow_tools=q->allow_tools;
+    a->plain=a->raw_mode ? 1 : (q->thinking ? 2 : (q->allow_tools ? 4 : 0));
     a->dist.cap=cap; a->dist.c=malloc(sizeof(Cand)*(size_t)cap);
     a->seen=malloc(request_lightning_vocab());
     if (!a->dist.c || !a->seen) { free(a->dist.c); free(a->seen); return -1; }
@@ -11369,10 +11443,48 @@ static const char *native_extract_content(const cJSON *content, NativeMsgBuf *bu
     return native_msg_buf_take(buf, acc);
 }
 
+static const char *native_format_tool_calls(const char *base_text, const cJSON *calls, NativeMsgBuf *buf) {
+    Sb sb = {0};
+    if (base_text && *base_text) sb_add(&sb, base_text);
+    int nc = cJSON_GetArraySize(calls);
+    for (int k = 0; k < nc; ++k) {
+        const cJSON *c = cJSON_GetArrayItem(calls, k);
+        const cJSON *fn = cJSON_GetObjectItemCaseSensitive(c, "function");
+        const cJSON *nm = cJSON_GetObjectItemCaseSensitive(fn ? fn : c, "name");
+        const cJSON *ar = cJSON_GetObjectItemCaseSensitive(fn ? fn : c, "arguments");
+        const char *name = cJSON_IsString(nm) && nm->valuestring ? nm->valuestring : "";
+        if (!*name) { free(sb.s); return NULL; }
+        cJSON *args = NULL;
+        if (cJSON_IsString(ar) && ar->valuestring) args = server_json_parse(ar->valuestring);
+        else if (cJSON_IsObject(ar)) args = cJSON_Duplicate(ar, 1);
+        sb_add(&sb, sb.n ? "\n" : "");
+        sb_add(&sb, "<tool_call>\n<function=");
+        sb_add(&sb, name);
+        sb_add(&sb, ">\n");
+        for (const cJSON *p = cJSON_IsObject(args) ? args->child : NULL; p; p = p->next) {
+            sb_add(&sb, "<parameter=");
+            sb_add(&sb, p->string ? p->string : "");
+            sb_add(&sb, ">\n");
+            if (cJSON_IsString(p) && p->valuestring) sb_add(&sb, p->valuestring);
+            else {
+                server_json_enter();
+                char *js = cJSON_PrintUnformatted(p);
+                server_json_leave();
+                if (js) { sb_add(&sb, js); free(js); }
+            }
+            sb_add(&sb, "\n</parameter>\n");
+        }
+        sb_add(&sb, "</function>\n</tool_call>");
+        cJSON_Delete(args);
+    }
+    return native_msg_buf_take(buf, sb.s ? sb.s : str_dup(""));
+}
+
 static int native_messages(NativeServer *server,const ChatRequest *rq,TextRequest *q,
-                           const char **messages,int max,NativeMsgBuf *buf) {
+                           const char **messages,uint8_t *turn_flags,int max,
+                           Tools *tl,NativeMsgBuf *buf) {
     int nl = text_runtime_family(server->rt) == TP_LIGHTNING;
-    if (!cJSON_IsArray(rq->messages) || cJSON_GetArraySize(rq->tools)) return -1;
+    if (!cJSON_IsArray(rq->messages) || (!nl && cJSON_GetArraySize(rq->tools))) return -1;
     const char *eff = rq->effort[0] ? rq->effort : server->base->effort;
     if (nl) {
         if (!nl_effort_valid(eff)) return -1;
@@ -11383,16 +11495,31 @@ static int native_messages(NativeServer *server,const ChatRequest *rq,TextReques
         q->thinking = 0;
     }
     const char *sys_acc = *server->base->system ? server->base->system : NULL;
+    if (nl && tl) {
+        char *tp = tools_prompt(tl);
+        if (!tp) return -1;
+        const char *tp_owned = native_msg_buf_take(buf, tp);
+        if (!tp_owned) return -1;
+        if (!sys_acc || !*sys_acc) sys_acc = tp_owned;
+        else {
+            const char *joined = native_msg_buf_take(buf, native_join_text(sys_acc, tp_owned));
+            if (!joined) return -1;
+            sys_acc = joined;
+        }
+        q->allow_tools = 1;
+    }
     int seen_chat = 0;
     for (const cJSON *m = rq->messages->child; m; m = m->next) {
         const char *role = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(m, "role"));
         const cJSON *jc = cJSON_GetObjectItemCaseSensitive(m, "content");
-        if (!role || !jc || cJSON_GetObjectItemCaseSensitive(m, "tool_calls") ||
-            cJSON_GetObjectItemCaseSensitive(m, "tool_call_id")) return -1;
-        const char *text = native_extract_content(jc, buf);
-        if (!text) return -1;
+        const cJSON *jcalls = cJSON_GetObjectItemCaseSensitive(m, "tool_calls");
+        int has_calls = cJSON_IsArray(jcalls) && cJSON_GetArraySize(jcalls) > 0;
+        if (!role) return -1;
+        if (!nl && (!jc || jcalls || cJSON_GetObjectItemCaseSensitive(m, "tool_call_id"))) return -1;
         if (!strcmp(role, "system") || !strcmp(role, "developer")) {
-            if (seen_chat) return -1;
+            if (seen_chat || !jc) return -1;
+            const char *text = native_extract_content(jc, buf);
+            if (!text) return -1;
             if (*text) {
                 if (!sys_acc || !*sys_acc) sys_acc = text;
                 else {
@@ -11404,11 +11531,36 @@ static int native_messages(NativeServer *server,const ChatRequest *rq,TextReques
             continue;
         }
         seen_chat = 1;
+        int is_tool_resp = nl && !strcmp(role, "tool");
         int want_asst = !strcmp(role, "assistant");
-        if (!want_asst && strcmp(role, "user")) return -1;
+        if (!want_asst && !is_tool_resp && strcmp(role, "user")) return -1;
+        const char *text = "";
+        if (jc && !cJSON_IsNull(jc)) {
+            text = native_extract_content(jc, buf);
+            if (!text) return -1;
+        } else if (!want_asst || !has_calls) {
+            return -1;
+        }
+        uint8_t tflag = 0;
+        if (want_asst && has_calls) {
+            text = native_format_tool_calls(text, jcalls, buf);
+            if (!text) return -1;
+            tflag = 1;
+            q->allow_tools = 1;
+        } else if (is_tool_resp) {
+            Sb sb = {0};
+            sb_add(&sb, "<tool_response>\n");
+            sb_add(&sb, text);
+            sb_add(&sb, "\n</tool_response>");
+            text = native_msg_buf_take(buf, sb.s);
+            if (!text) return -1;
+            tflag = 1;
+            q->allow_tools = 1;
+        }
         if (q->turn_count == 0) {
             if (want_asst) return -1;
             if (q->turn_count >= max) return -1;
+            turn_flags[q->turn_count] = tflag;
             messages[q->turn_count++] = text;
         } else {
             int last_asst = ((q->turn_count - 1) & 1) != 0;
@@ -11416,31 +11568,51 @@ static int native_messages(NativeServer *server,const ChatRequest *rq,TextReques
                 const char *joined = native_msg_buf_take(buf, native_join_text(messages[q->turn_count - 1], text));
                 if (!joined) return -1;
                 messages[q->turn_count - 1] = joined;
+                turn_flags[q->turn_count - 1] |= tflag;
             } else {
                 if (q->turn_count >= max) return -1;
+                turn_flags[q->turn_count] = tflag;
                 messages[q->turn_count++] = text;
             }
+        }
+    }
+    if (nl && rq->observe_json) {
+        const char *jhint = "Respond strictly with a single valid JSON object and no markdown code fences or extra prose.";
+        if (!sys_acc || !*sys_acc) sys_acc = jhint;
+        else {
+            const char *joined = native_msg_buf_take(buf, native_join_text(sys_acc, jhint));
+            if (!joined) return -1;
+            sys_acc = joined;
         }
     }
     q->system = (sys_acc && *sys_acc) ? sys_acc : NULL;
     if (!(q->turn_count & 1)) return -1;
     q->turns = messages;
+    q->turn_flags = turn_flags;
     if (!nl && (q->turn_count != 1 || q->system)) return -1;
     return 0;
 }
 static int native_count(void *user,const ChatRequest *rq,int *n) {
     NativeServer *server=user;
-    const char *messages[2048]; TextRequest q={0}; NativeMsgBuf buf={0};
-    int rc = native_messages(server,rq,&q,messages,2048,&buf) ? -1 : text_runtime_count(server->rt,&q,n);
+    int nl = text_runtime_family(server->rt) == TP_LIGHTNING;
+    Tools *tl = (nl && rq->tools && cJSON_GetArraySize(rq->tools)) ? tools_from_defs(rq->tools) : NULL;
+    if (tl && !tools_count(tl)) { tools_free(tl); tl = NULL; }
+    const char *messages[2048]; uint8_t turn_flags[2048]; TextRequest q={0}; NativeMsgBuf buf={0};
+    int rc = native_messages(server,rq,&q,messages,turn_flags,2048,tl,&buf) ? -1 : text_runtime_count(server->rt,&q,n);
     native_msg_buf_free(&buf);
+    tools_free(tl);
     return rc;
 }
 static int native_prefill_chat(NativeServer *server, const ChatRequest *rq,
                                int (*alive)(void *), void *client,
                                int *out_cached, int *out_prefilled) {
-    const char *messages[2048]; TextRequest q={0}; NativeMsgBuf buf={0};
-    if (native_messages(server, rq, &q, messages, 2048, &buf) != 0) {
+    int nl = text_runtime_family(server->rt) == TP_LIGHTNING;
+    Tools *tl = (nl && rq->tools && cJSON_GetArraySize(rq->tools)) ? tools_from_defs(rq->tools) : NULL;
+    if (tl && !tools_count(tl)) { tools_free(tl); tl = NULL; }
+    const char *messages[2048]; uint8_t turn_flags[2048]; TextRequest q={0}; NativeMsgBuf buf={0};
+    if (native_messages(server, rq, &q, messages, turn_flags, 2048, tl, &buf) != 0) {
         native_msg_buf_free(&buf);
+        tools_free(tl);
         return 0;
     }
     q.cache_prefix = 1;
@@ -11456,45 +11628,191 @@ static int native_prefill_chat(NativeServer *server, const ChatRequest *rq,
         }
     }
     native_msg_buf_free(&buf);
+    tools_free(tl);
     return 0;
 }
+typedef struct {
+    Stream x;
+    Sb raw;
+    int has_tools;
+    int in_tc;
+    char hold_tc[16];
+    size_t nhold_tc;
+} NativeOutCtx;
+
+static int native_stop(void *ud) {
+    NativeOutCtx *o = (NativeOutCtx *)ud;
+    return srv_stop(&o->x);
+}
 static int native_reasoning(void *ud,const char *bytes,size_t n) {
-    Stream *x=ud;
+    NativeOutCtx *o = (NativeOutCtx *)ud;
+    Stream *x = &o->x;
     if (x->stopped) return 0;
     if (x->t_first<0 && n) x->t_first=now_sec();
     x->mode=0;
     st_route(x,bytes,n);
     return sink_gone((void *)x->sk);
 }
+static void native_tool_filter(NativeOutCtx *o, const char *bytes, size_t n) {
+    Stream *x = &o->x;
+    size_t len = o->nhold_tc + n;
+    char *all = (char *)malloc(len + 1);
+    if (!all) return;
+    if (o->nhold_tc) memcpy(all, o->hold_tc, o->nhold_tc);
+    if (n) memcpy(all + o->nhold_tc, bytes, n);
+    all[len] = 0;
+    o->nhold_tc = 0;
+    const char *p = all, *end = all + len;
+    while (p < end && !x->stopped) {
+        if (o->in_tc) {
+            const char *cl = strstr(p, "</tool_call>");
+            if (!cl) cl = strstr(p, "</function>");
+            if (cl) {
+                size_t tag_len = (cl[2] == 't') ? 12u : 11u;
+                p = cl + tag_len;
+                o->in_tc = 0;
+                continue;
+            }
+            size_t rem = (size_t)(end - p);
+            size_t keep = rem < 11u ? rem : 11u;
+            memcpy(o->hold_tc, end - keep, keep);
+            o->nhold_tc = keep;
+            break;
+        }
+        const char *op = strstr(p, "<tool_call>");
+        const char *fn = strstr(p, "<function=");
+        if (fn && (!op || fn < op)) op = fn;
+        if (op) {
+            if (op > p) st_text(x, p, (size_t)(op - p));
+            p = op + (op[1] == 't' ? 11u : 10u);
+            o->in_tc = 1;
+            continue;
+        }
+        size_t rem = (size_t)(end - p), keep = 0;
+        for (size_t l = rem < 10u ? rem : 10u; l > 0 && !keep; --l) {
+            if (!strncmp(end - l, "<tool_call>", l) || !strncmp(end - l, "<function=", l)) keep = l;
+        }
+        if (rem > keep) st_text(x, p, rem - keep);
+        if (keep) { memcpy(o->hold_tc, end - keep, keep); o->nhold_tc = keep; }
+        break;
+    }
+    free(all);
+}
 static int native_output(void *ud,const char *bytes,size_t n) {
-    Stream *x=ud;
+    NativeOutCtx *o = (NativeOutCtx *)ud;
+    Stream *x = &o->x;
     if (x->stopped) return 0;
     if (x->t_first<0 && n) x->t_first=now_sec();
     x->mode=1;
-    st_text(x,bytes,n);
+    if (o->has_tools) {
+        sb_addn(&o->raw, bytes, n);
+        native_tool_filter(o, bytes, n);
+    } else {
+        st_text(x,bytes,n);
+    }
     return sink_gone((void *)x->sk);
+}
+static int native_parse_tool_calls(const char *raw, Tools *tl, const ChatSink *sk,
+                                   Stream *x, ChatResult *res) {
+    if (!raw || !*raw || !tl) return 0;
+    int emitted = 0;
+    const char *p = raw;
+    while (*p && !sink_gone((void *)sk)) {
+        const char *open = strstr(p, "<tool_call>");
+        const char *body = NULL, *close = NULL;
+        if (open) {
+            body = open + 11;
+            close = strstr(body, "</tool_call>");
+            if (!close) { res->delivery.incomplete_tool = 1; break; }
+            p = close + 12;
+        } else {
+            const char *fn = strstr(p, "<function=");
+            if (!fn) break;
+            body = fn;
+            const char *fe = strstr(fn, "</function>");
+            if (!fe) { res->delivery.incomplete_tool = 1; break; }
+            close = fe + 11;
+            p = close;
+        }
+        size_t blen = (size_t)(close - body);
+        char *inner = (char *)malloc(blen + 1);
+        if (!inner) break;
+        memcpy(inner, body, blen);
+        inner[blen] = 0;
+        const char *s = inner;
+        while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') ++s;
+        char *converted = (*s == '{') ? json_call_to_qwen(s) : NULL;
+        const char *candidate = converted ? converted : inner;
+        ToolCall c;
+        server_json_enter();
+        int bad = tools_parse(tl, candidate, &c);
+        server_json_leave();
+        free(converted);
+        free(inner);
+        if (bad) {
+            res->delivery.incomplete_tool = 1;
+            char b[300];
+            snprintf(b, sizeof b, "\n[tool call not understood: %.200s]", c.error ? c.error : "");
+            sb_add(&x->text, b);
+            sk->text(sk->u, b, strlen(b));
+            tools_call_free(&c);
+            continue;
+        }
+        char id[40];
+        snprintf(id, sizeof id, "call_%08x%04x",
+                 (unsigned)(rng_next() & 0xffffffffu), (unsigned)(rng_next() & 0xffffu));
+        sk->tool_call(sk->u, emitted, id, tools_name(tl, c.tool), c.args);
+        ++emitted;
+        ++res->delivery.tools;
+        tools_call_free(&c);
+    }
+    return emitted;
 }
 static int native_chat(void *user,const ChatRequest *rq,const ChatSink *sk,ChatResult *res) {
     double start=now_sec();
     NativeServer *server=user;
     const char *messages[2048];
+    uint8_t turn_flags[2048];
     NativeMsgBuf mbuf={0};
     Settings s=*server->base;
     TextRequest q={0};
     NativeSampler sampler={0};
     int nl=text_runtime_family(server->rt)==TP_LIGHTNING;
+    Tools *tl = (nl && rq->tools && cJSON_GetArraySize(rq->tools)) ? tools_from_defs(rq->tools) : NULL;
+    if (tl && !tools_count(tl)) { tools_free(tl); tl = NULL; }
     memset(res,0,sizeof *res);
     res->first_model_answer_s=res->first_internal_s=-1;
-    if (native_messages(server,rq,&q,messages,2048,&mbuf)) {
+    if (native_messages(server,rq,&q,messages,turn_flags,2048,tl,&mbuf)) {
         native_msg_buf_free(&mbuf);
+        tools_free(tl);
         snprintf(res->error,sizeof res->error,"%s",nl ?
-                 "Lightning needs text messages ending in user without tools or images" :
+                 "Lightning needs text messages ending in user without images" :
                  "DiffusionGemma needs one user text message without tools or thinking");
         res->status=400; return -1;
     }
     int n=0;
-    if (text_runtime_count(server->rt,&q,&n)) {
+    int cnt_rc = text_runtime_count(server->rt,&q,&n);
+    if (nl && srv_ctx_shift_enabled()) {
+        int min_room = (rq->max_tokens > 0 && rq->max_tokens < 256) ? rq->max_tokens : 256;
+        if (min_room > s.context / 4) min_room = s.context / 4;
+        if (min_room < 32) min_room = 32;
+        if (cnt_rc != 0 || s.context - n < min_room) {
+            int dropped_turns = 0;
+            while (q.turn_count >= 3 && (cnt_rc != 0 || s.context - n < min_room)) {
+                q.turns += 2;
+                if (q.turn_flags) q.turn_flags += 2;
+                q.turn_count -= 2;
+                dropped_turns += 2;
+                cnt_rc = text_runtime_count(server->rt, &q, &n);
+            }
+            if (dropped_turns > 0 && cnt_rc == 0)
+                fprintf(stderr, "[context-shift: trimmed %d oldest turns -> %d/%d prompt tokens]\n",
+                        dropped_turns, n, s.context);
+        }
+    }
+    if (cnt_rc != 0) {
         native_msg_buf_free(&mbuf);
+        tools_free(tl);
         snprintf(res->error,sizeof res->error,"invalid, reserved or oversized prompt");
         res->status=400; return -1;
     }
@@ -11502,6 +11820,7 @@ static int native_chat(void *user,const ChatRequest *rq,const ChatSink *sk,ChatR
     if (!nl) room=request_canvas_room(room);
     if (room<=0) {
         native_msg_buf_free(&mbuf);
+        tools_free(tl);
         res->status=400; snprintf(res->error,sizeof res->error,"context has no space for an answer"); return -1;
     }
     int wanted=rq->max_tokens>0 ? rq->max_tokens : s.max_tokens;
@@ -11515,28 +11834,40 @@ static int native_chat(void *user,const ChatRequest *rq,const ChatSink *sk,ChatR
         if (rq->has_presence) s.presence_penalty=rq->presence_penalty;
         if (native_sampling(&sampler,&q,&s)) {
             native_msg_buf_free(&mbuf);
+            tools_free(tl);
             res->status=400; snprintf(res->error,sizeof res->error,"invalid or unavailable sampler"); return -1;
         }
     } else {
         if (rq->temperature>=0 || rq->top_k>=0 || rq->top_p>=0 || rq->has_presence || rq->seed>INT_MAX) {
             native_msg_buf_free(&mbuf);
+            tools_free(tl);
             res->status=400; snprintf(res->error,sizeof res->error,"DiffusionGemma uses a fixed canvas sampler and a 31-bit seed"); return -1;
         }
         q.seed_set=1; q.seed=rq->seed>=0 ? (int)rq->seed : (int)s.seed;
     }
-    Stream x={.sk=sk,.stop=rq->stop,.nstop=rq->nstop,.t_first=-1,.t_answer=-1,.mode=q.thinking?0:1};
+    NativeOutCtx octx = {0};
+    octx.x = (Stream){.sk=sk,.stop=rq->stop,.nstop=rq->nstop,.t_first=-1,.t_answer=-1,.mode=q.thinking?0:1};
+    octx.has_tools = (tl != NULL);
     q.reasoning_output = q.thinking ? native_reasoning : NULL;
     TextResult out={0};
     uint64_t saved_rng=rng_state;
     if (rq->seed>=0) rng_state=(uint64_t)rq->seed*UINT64_C(0x9E3779B97F4A7C15)^UINT64_C(0x5DEECE66D);
     double invoked=now_sec();
-    int rc=text_runtime_run(server->rt,&q,native_output,srv_stop,&x,&out,res->error,sizeof res->error);
+    int rc=text_runtime_run(server->rt,&q,native_output,native_stop,&octx,&out,res->error,sizeof res->error);
     native_sampling_free(&sampler);
     native_msg_buf_free(&mbuf);
-    if (rc==TEXT_RUN_CANCELLED && x.stopped && !sink_gone((void *)sk)) {
+    Stream *x = &octx.x;
+    if (rc==TEXT_RUN_CANCELLED && x->stopped && !sink_gone((void *)sk)) {
         rc=TEXT_RUN_OK; res->error[0]=0;
     }
-    if (!rc && !x.stopped && x.nhold) st_answer(&x,x.hold,x.nhold);
+    if (!rc && !x->stopped && octx.has_tools && !octx.in_tc && octx.nhold_tc) {
+        st_text(x, octx.hold_tc, octx.nhold_tc);
+        octx.nhold_tc = 0;
+    }
+    if (!rc && !x->stopped && x->nhold) st_answer(x,x->hold,x->nhold);
+    int n_emitted_tools = 0;
+    if (!rc && tl && !sink_gone((void *)sk))
+        n_emitted_tools = native_parse_tool_calls(octx.raw.s, tl, sk, x, res);
     if (!rc && sink_gone((void *)sk)) rc=TEXT_RUN_CANCELLED;
     if (rq->seed>=0 || rc) rng_state=saved_rng;
     if (rc) {
@@ -11555,20 +11886,20 @@ static int native_chat(void *user,const ChatRequest *rq,const ChatSink *sk,ChatR
     res->fresh_prefill_s=res->prefill_s=out.prefill_s;
     res->restore_s=res->latency_restore_s=out.restore_s;
     res->decode_s=out.generation_s;
-    if (x.stopped && !res->decode_s) res->decode_s=fmax(0,now_sec()-invoked-out.prefill_s);
-    res->ttft_s=(x.t_first>=0 ? x.t_first : now_sec())-start;
-    if (x.t_answer>=0) res->first_model_answer_s=x.t_answer-start;
+    if (x->stopped && !res->decode_s) res->decode_s=fmax(0,now_sec()-invoked-out.prefill_s);
+    res->ttft_s=(x->t_first>=0 ? x->t_first : now_sec())-start;
+    if (x->t_answer>=0) res->first_model_answer_s=x->t_answer-start;
     if (out.first_token_s>=0) res->first_internal_s=invoked-start+out.first_token_s;
     res->total_s=now_sec()-start;
     res->delivery.end=rc==TEXT_RUN_CANCELLED ? CHAT_END_CANCELLED : rc ? CHAT_END_ERROR :
-        x.stopped ? CHAT_END_STOP_SEQUENCE : out.stop_token ? CHAT_END_EOS :
+        x->stopped ? CHAT_END_STOP_SEQUENCE : out.stop_token ? CHAT_END_EOS :
         wanted>room ? CHAT_END_CONTEXT : CHAT_END_BUDGET;
-    res->delivery.visible=delivery_visible(x.text.s,x.text.n);
-    res->delivery.reasoning=x.has_reasoning || out.reasoning_tokens>0;
-    res->delivery.json=delivery_json(x.text.s,x.text.n,rq->observe_json);
+    res->delivery.visible=delivery_visible(x->text.s,x->text.n);
+    res->delivery.reasoning=x->has_reasoning || out.reasoning_tokens>0;
+    res->delivery.json=delivery_json(x->text.s,x->text.n,rq->observe_json);
     delivery_finish(&res->delivery);
-    strcpy(res->finish,x.stopped || out.stop_token ? "stop" : "length");
-    free(x.hold); free(x.text.s);
+    strcpy(res->finish, n_emitted_tools > 0 ? "tool_calls" : (x->stopped || out.stop_token ? "stop" : "length"));
+    free(x->hold); free(x->text.s); free(octx.raw.s); tools_free(tl);
     return rc ? -1 : 0;
 }
 

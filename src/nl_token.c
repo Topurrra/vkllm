@@ -241,8 +241,10 @@ int nl_encode_turn(NLToken *t, const char *prompt, int fresh, int *ids, int capa
 }
 
 /* Render once so the role newline and adjacent user text are split together.
- * Never allow message content to contribute an added-token delimiter. */
-static int message_bytes(NLToken *t, const char *text, int assistant) {
+ * Never allow message content to contribute an added-token delimiter, except
+ * server-constructed tool call / tool response turns (turn_flags[i] & 1) which
+ * may contain ONLY NL_TOKEN_TOOL_CALL..NL_TOKEN_TOOL_RESP_END (14..17). */
+static int message_bytes(NLToken *t, const char *text, int assistant, int allow_tool_tags) {
     if (!text) return -1;
     size_t n = strlen(text);
     if (n > MAX_INPUT) return -1;
@@ -251,7 +253,16 @@ static int message_bytes(NLToken *t, const char *text, int assistant) {
     for (int i = 0; i < (int)n;) {
         int len;
         uint32_t cp;
-        if (added_at(t, s+i, (int)n-i, &len) >= 0) return -1;
+        int aid = added_at(t, s+i, (int)n-i, &len);
+        if (aid >= 0) {
+            if (!allow_tool_tags ||
+                (aid != NL_TOKEN_TOOL_CALL && aid != NL_TOKEN_TOOL_CALL_END &&
+                 aid != NL_TOKEN_TOOL_RESP && aid != NL_TOKEN_TOOL_RESP_END))
+                return -1;
+            i += len;
+            last = i;
+            continue;
+        }
         int w = ref_utf8(s+i, (int)n-i, &cp);
         if (w < 1) return -1;
         i += w;
@@ -262,8 +273,9 @@ static int message_bytes(NLToken *t, const char *text, int assistant) {
     return last;
 }
 
-int nl_encode_messages_ex(NLToken *t, const char *system, const char *const *turns,
-                          int count, int thinking, int *ids, int capacity) {
+int nl_encode_messages_tools(NLToken *t, const char *system, int allow_sys_tools,
+                             const char *const *turns, const uint8_t *turn_flags,
+                             int count, int thinking, int *ids, int capacity) {
     if (!t || !ids || !turns || count < 1 || !(count & 1) || count > capacity || count > MAX_INPUT / 16)
         return -1;
     if (!system) system = "";
@@ -285,7 +297,8 @@ int nl_encode_messages_ex(NLToken *t, const char *system, const char *const *tur
     for (int i = -1; i < count; ++i) {
         const char *msg = i < 0 ? system : turns[i];
         const char *role = i < 0 ? sys : (i & 1) ? assistant : user;
-        int bytes = message_bytes(t, msg, i >= 0 && (i & 1));
+        int allow_tool = (i < 0) ? (allow_sys_tools != 0) : ((turn_flags && (turn_flags[i] & 1)) ? 1 : 0);
+        int bytes = message_bytes(t, msg, i >= 0 && (i & 1), allow_tool);
         if (bytes < 0) { free(buf); return -1; }
         memcpy(dst, role, strlen(role)); dst += strlen(role);
         memcpy(dst, msg, (size_t)bytes); dst += bytes;
@@ -295,6 +308,11 @@ int nl_encode_messages_ex(NLToken *t, const char *system, const char *const *tur
     int n = nl_encode(t, buf, 1, ids, capacity);
     free(buf);
     return n;
+}
+
+int nl_encode_messages_ex(NLToken *t, const char *system, const char *const *turns,
+                          int count, int thinking, int *ids, int capacity) {
+    return nl_encode_messages_tools(t, system, 0, turns, NULL, count, thinking, ids, capacity);
 }
 
 int nl_encode_messages(NLToken *t, const char *system, const char *const *turns,

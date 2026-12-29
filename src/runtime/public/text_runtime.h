@@ -19,13 +19,14 @@ typedef struct {
     const char *system;
     /* Alternating user/assistant messages, ending with a user message. */
     const char *const *turns;
+    const uint8_t *turn_flags;
     int turn_count;
     /* Lightning only. Return the selected ID or -1 on failure. */
     int (*sample)(void *ctx, float *scores, int vocab, int generated_count);
     void *sample_ctx;
     /* Lightning greedy on-GPU argmax hint: 0 = off, 1 = raw, 2 = chat-masked, 3 = chat-think. */
     int greedy_pick;
-    int cache_prefix, thinking, thinking_budget;
+    int cache_prefix, thinking, thinking_budget, allow_tools;
     int (*reasoning_output)(void *ctx, const char *bytes, size_t count);
     void (*on_sample_mode)(void *sample_ctx, int in_think);
 } TextRequest;

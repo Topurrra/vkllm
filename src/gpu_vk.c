@@ -7979,9 +7979,9 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     nl->context = context;
     nl->need_reset = 1;
     {
-        const char *ecp = env_get("VKLLM_NL_EC_POL");
+        const char *ecp = env_get("NL_EC_POL");
         nl->ec_pol = (!ecp || strcmp(ecp, "0") != 0) ? 1 : 0;
-        const char *acp = env_get("VKLLM_NL_ASYNC_CMD");
+        const char *acp = env_get("NL_ASYNC_CMD");
         nl->async_cmd_on = (!acp || strcmp(acp, "0") != 0) ? 1 : 0;
         const char *ncp = env_get("NL_COOP");
         nl->coop_on = (g->pipe[PL_NL_COOP] && g->has_coop && (!ncp || strcmp(ncp, "0") != 0)) ? 1 : 0;
@@ -8253,7 +8253,7 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     /* Optional device-local Mamba state checkpoints for zero-replay speculative verify (M6.3).
        Allocated after the WDDM-capped hot-expert cache so it costs 0 expert slots. */
     {
-        const char *sp_env = env_get("VKLLM_NL_SPEC");
+        const char *sp_env = env_get("NL_SPEC");
         int want_spec = (!sp_env || strcmp(sp_env, "0") != 0);
         uint64_t used_so_far = (uint64_t)base_bytes +
                                (uint64_t)slots * (uint64_t)NLF_EX_SLOT_BYTES +
@@ -9720,7 +9720,7 @@ int gpu_nl_full_solospec_draft(Gpu *g, const float *embed_rows8, int pos0,
     const VkDeviceSize batch_hid_bytes = (VkDeviceSize)T * row_bytes;
     memcpy(nl->io_buf.map + nl->io_off_embed, embed_rows8, (size_t)batch_hid_bytes);
 
-    const char *gd_env = env_get("VKLLM_NL_SS_GPU_DRAFT");
+    const char *gd_env = env_get("NL_SS_GPU_DRAFT");
     int gpu_draft_on = (gd_env && strcmp(gd_env, "1") == 0) && nl->n_slots >= NLF_TOPK;
     int hot_cnt[NLF_MOES] = {0};
     if (gpu_draft_on) {

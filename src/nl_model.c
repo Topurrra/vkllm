@@ -19,6 +19,21 @@
 #include <immintrin.h>
 #endif
 
+static int nl_vnni_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("VKLLM_NL_VNNI");
+        int want = (e && !strcmp(e, "1"));
+#if (defined(__AVX2__) || defined(_M_AVX2)) && ((defined(__clang__) && __clang_major__ >= 12) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
+        cached = (want && cpu_x86_vnni()) ? 1 : 0;
+#else
+        (void)want;
+        cached = 0;
+#endif
+    }
+    return cached;
+}
+
 enum {
     VOCAB = 131072, MAX_CONTEXT = 1048576,
     LAYERS = 52, MAMBAS = 23, MOES = 23, ATTNS = 6,
@@ -663,8 +678,211 @@ static void row_dot1_nvfp4_multi8(const Matrix *w, int row,
     out8[6] = hsum256_one(r6); out8[7] = hsum256_one(r7);
 }
 
+static void row_dot4_nvfp4_multi8(const Matrix *w, int row0,
+                                  const float *const xs[8], float out4x8[4][8])
+{
+    int n = w->cols;
+    size_t half_n = (size_t)(n / 2), blk_n = (size_t)(n / 16);
+    const __m128i twice = _mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
+    const __m128i mask = _mm_set1_epi8(15);
+    float acc_tot[4][8] = {{0}};
+    /* 256-float K tile keeps all 8 activation slices (8 KB) L1D-resident across all 4 rows
+       while unpacking each weight row once across all 8 tokens with zero YMM register spills. */
+    for (int k0 = 0; k0 < n; k0 += 256) {
+        int kend = k0 + 256;
+        if (kend > n) kend = n;
+        for (int r = 0; r < 4; ++r) {
+            const uint8_t *p = w->data + (size_t)(row0 + r) * half_n;
+            const uint8_t *s = w->blocks + (size_t)(row0 + r) * blk_n;
+            __m256 r0 = _mm256_setzero_ps(), r1 = _mm256_setzero_ps();
+            __m256 r2 = _mm256_setzero_ps(), r3 = _mm256_setzero_ps();
+            __m256 r4 = _mm256_setzero_ps(), r5 = _mm256_setzero_ps();
+            __m256 r6 = _mm256_setzero_ps(), r7 = _mm256_setzero_ps();
+            for (int i = k0; i < kend; i += 16) {
+                int bi = i >> 4, pi = i >> 1;
+                __m128i pairs = _mm_loadl_epi64((const __m128i *)(p + pi));
+                __m128i codes = _mm_unpacklo_epi8(pairs, _mm_srli_epi16(pairs, 4));
+                __m128i vals = _mm_shuffle_epi8(twice, _mm_and_si128(codes, mask));
+                __m256 hsc = _mm256_set1_ps(w->value[s[bi]] * 0.5f);
+                __m256 lo = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vals)), hsc);
+                __m256 hi = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vals, 8))), hsc);
+#if defined(__FMA__)
+#define NL_FMA256(a, b, c) _mm256_fmadd_ps((a), (b), (c))
+#else
+#define NL_FMA256(a, b, c) _mm256_add_ps((c), _mm256_mul_ps((a), (b)))
+#endif
+                r0 = NL_FMA256(hi, _mm256_loadu_ps(xs[0] + i + 8), NL_FMA256(lo, _mm256_loadu_ps(xs[0] + i), r0));
+                r1 = NL_FMA256(hi, _mm256_loadu_ps(xs[1] + i + 8), NL_FMA256(lo, _mm256_loadu_ps(xs[1] + i), r1));
+                r2 = NL_FMA256(hi, _mm256_loadu_ps(xs[2] + i + 8), NL_FMA256(lo, _mm256_loadu_ps(xs[2] + i), r2));
+                r3 = NL_FMA256(hi, _mm256_loadu_ps(xs[3] + i + 8), NL_FMA256(lo, _mm256_loadu_ps(xs[3] + i), r3));
+                r4 = NL_FMA256(hi, _mm256_loadu_ps(xs[4] + i + 8), NL_FMA256(lo, _mm256_loadu_ps(xs[4] + i), r4));
+                r5 = NL_FMA256(hi, _mm256_loadu_ps(xs[5] + i + 8), NL_FMA256(lo, _mm256_loadu_ps(xs[5] + i), r5));
+                r6 = NL_FMA256(hi, _mm256_loadu_ps(xs[6] + i + 8), NL_FMA256(lo, _mm256_loadu_ps(xs[6] + i), r6));
+                r7 = NL_FMA256(hi, _mm256_loadu_ps(xs[7] + i + 8), NL_FMA256(lo, _mm256_loadu_ps(xs[7] + i), r7));
+#undef NL_FMA256
+            }
+            acc_tot[r][0] += hsum256_one(r0); acc_tot[r][1] += hsum256_one(r1);
+            acc_tot[r][2] += hsum256_one(r2); acc_tot[r][3] += hsum256_one(r3);
+            acc_tot[r][4] += hsum256_one(r4); acc_tot[r][5] += hsum256_one(r5);
+            acc_tot[r][6] += hsum256_one(r6); acc_tot[r][7] += hsum256_one(r7);
+        }
+    }
+    for (int r = 0; r < 4; ++r)
+        for (int t = 0; t < 8; ++t) out4x8[r][t] = acc_tot[r][t];
+}
+
+#if (defined(__clang__) && __clang_major__ >= 12) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11)
+/* Opt-in W4A8 AVX-VNNI NVFP4 path (VKLLM_NL_VNNI=1): every E2M1 level * 2 + 12 is an exact
+   unsigned byte in [0..24], so _mm256_dpbusd_avx_epi32 evaluates 32 weight*act products per
+   instruction against per-16 Q8 activation blocks with zero weight quantization error. */
+static void nl_quant_q8_16(const float *x, int n, int8_t *qx, float *sx, int32_t *sumx) {
+    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    for (int i = 0; i < n; i += 16) {
+        int b = i >> 4;
+        __m256 v0 = _mm256_loadu_ps(x + i), v1 = _mm256_loadu_ps(x + i + 8);
+        __m256 am = _mm256_max_ps(_mm256_and_ps(v0, abs_mask), _mm256_and_ps(v1, abs_mask));
+        __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(am), _mm256_extractf128_ps(am, 1));
+        m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+        float amax = _mm_cvtss_f32(m128);
+        if (amax <= 0.0f) {
+            memset(qx + i, 0, 16);
+            sx[b] = 0.0f;
+            sumx[b] = 0;
+            continue;
+        }
+        float inv = 127.0f / amax;
+        sx[b] = amax * (0.5f / 127.0f);
+        __m256 vinv = _mm256_set1_ps(inv);
+        __m256i q0 = _mm256_cvtps_epi32(_mm256_mul_ps(v0, vinv));
+        __m256i q1 = _mm256_cvtps_epi32(_mm256_mul_ps(v1, vinv));
+        __m128i p0 = _mm_packs_epi32(_mm256_castsi256_si128(q0), _mm256_extracti128_si256(q0, 1));
+        __m128i p1 = _mm_packs_epi32(_mm256_castsi256_si128(q1), _mm256_extracti128_si256(q1, 1));
+        __m128i qb = _mm_packs_epi16(p0, p1);
+        _mm_storeu_si128((__m128i *)(qx + i), qb);
+        __m128i s16 = _mm_add_epi16(p0, p1);
+        __m128i s32 = _mm_madd_epi16(s16, _mm_set1_epi16(1));
+        s32 = _mm_add_epi32(s32, _mm_shuffle_epi32(s32, 0x4E));
+        s32 = _mm_add_epi32(s32, _mm_shuffle_epi32(s32, 0xB1));
+        sumx[b] = 12 * _mm_cvtsi128_si32(s32);
+    }
+}
+
+__attribute__((target("avx2,fma,avxvnni")))
+static void row_dot4_nvfp4_vnni(const Matrix *w, int row0, const float *x, float out4[4]) {
+    int n = w->cols;
+    int8_t qx[NL_INNER];
+    float sx[NL_INNER / 16];
+    int32_t sumx[NL_INNER / 16];
+    nl_quant_q8_16(x, n, qx, sx, sumx);
+    size_t half_n = (size_t)(n / 2), blk_n = (size_t)(n / 16);
+    const __m256i lut_u = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(12,13,14,15,16,18,20,24, 12,11,10,9,8,6,4,0));
+    const __m256i m4 = _mm256_set1_epi8(15);
+    __m256i zero = _mm256_setzero_si256();
+    for (int r = 0; r < 4; ++r) {
+        const uint8_t *p = w->data + (size_t)(row0 + r) * half_n;
+        const uint8_t *s = w->blocks + (size_t)(row0 + r) * blk_n;
+        float acc = 0.0f;
+        int i = 0;
+        for (; i + 32 <= n; i += 32) {
+            int bi = i >> 4, pi = i >> 1;
+            __m128i p16 = _mm_loadu_si128((const __m128i *)(p + pi));
+            __m128i lo_b = _mm_unpacklo_epi8(p16, _mm_srli_epi16(p16, 4));
+            __m128i hi_b = _mm_unpackhi_epi8(p16, _mm_srli_epi16(p16, 4));
+            __m256i codes = _mm256_inserti128_si256(_mm256_castsi128_si256(lo_b), hi_b, 1);
+            __m256i u = _mm256_shuffle_epi8(lut_u, _mm256_and_si256(codes, m4));
+            __m256i xv = _mm256_loadu_si256((const __m256i *)(qx + i));
+            __m256i d = _mm256_dpbusd_avx_epi32(zero, u, xv);
+            __m128i d0 = _mm256_castsi256_si128(d);
+            __m128i d1 = _mm256_extracti128_si256(d, 1);
+            d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0x4E));
+            d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0xB1));
+            d1 = _mm_add_epi32(d1, _mm_shuffle_epi32(d1, 0x4E));
+            d1 = _mm_add_epi32(d1, _mm_shuffle_epi32(d1, 0xB1));
+            int32_t s0 = _mm_cvtsi128_si32(d0) - sumx[bi];
+            int32_t s1 = _mm_cvtsi128_si32(d1) - sumx[bi + 1];
+            acc += (float)s0 * (w->value[s[bi]] * sx[bi]) +
+                   (float)s1 * (w->value[s[bi + 1]] * sx[bi + 1]);
+        }
+        for (; i < n; i += 16) {
+            int bi = i >> 4, pi = i >> 1;
+            __m128i pairs = _mm_loadl_epi64((const __m128i *)(p + pi));
+            __m128i codes = _mm_unpacklo_epi8(pairs, _mm_srli_epi16(pairs, 4));
+            __m128i u128 = _mm_shuffle_epi8(_mm256_castsi256_si128(lut_u), _mm_and_si128(codes, _mm_set1_epi8(15)));
+            __m128i x128 = _mm_loadu_si128((const __m128i *)(qx + i));
+            __m128i d0 = _mm_dpbusd_avx_epi32(_mm_setzero_si128(), u128, x128);
+            d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0x4E));
+            d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0xB1));
+            acc += (float)(_mm_cvtsi128_si32(d0) - sumx[bi]) * (w->value[s[bi]] * sx[bi]);
+        }
+        out4[r] = acc;
+    }
+}
+
+__attribute__((target("avx2,fma,avxvnni")))
+static void row_dot4_nvfp4_vnni_multi8(const Matrix *w, int row0,
+                                       const float *const xs[8], float out4x8[4][8]) {
+    int n = w->cols;
+    int8_t qx[8][NL_INNER];
+    float sx[8][NL_INNER / 16];
+    int32_t sumx[8][NL_INNER / 16];
+    for (int t = 0; t < 8; ++t) nl_quant_q8_16(xs[t], n, qx[t], sx[t], sumx[t]);
+    size_t half_n = (size_t)(n / 2), blk_n = (size_t)(n / 16);
+    const __m256i lut_u = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(12,13,14,15,16,18,20,24, 12,11,10,9,8,6,4,0));
+    const __m256i m4 = _mm256_set1_epi8(15);
+    __m256i zero = _mm256_setzero_si256();
+    for (int r = 0; r < 4; ++r) {
+        const uint8_t *p = w->data + (size_t)(row0 + r) * half_n;
+        const uint8_t *s = w->blocks + (size_t)(row0 + r) * blk_n;
+        float acc[8] = {0};
+        int i = 0;
+        for (; i + 32 <= n; i += 32) {
+            int bi = i >> 4, pi = i >> 1;
+            __m128i p16 = _mm_loadu_si128((const __m128i *)(p + pi));
+            __m128i lo_b = _mm_unpacklo_epi8(p16, _mm_srli_epi16(p16, 4));
+            __m128i hi_b = _mm_unpackhi_epi8(p16, _mm_srli_epi16(p16, 4));
+            __m256i codes = _mm256_inserti128_si256(_mm256_castsi128_si256(lo_b), hi_b, 1);
+            __m256i u = _mm256_shuffle_epi8(lut_u, _mm256_and_si256(codes, m4));
+            float w0 = w->value[s[bi]], w1 = w->value[s[bi + 1]];
+            for (int t = 0; t < 8; ++t) {
+                __m256i xv = _mm256_loadu_si256((const __m256i *)(qx[t] + i));
+                __m256i d = _mm256_dpbusd_avx_epi32(zero, u, xv);
+                __m128i d0 = _mm256_castsi256_si128(d);
+                __m128i d1 = _mm256_extracti128_si256(d, 1);
+                d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0x4E));
+                d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0xB1));
+                d1 = _mm_add_epi32(d1, _mm_shuffle_epi32(d1, 0x4E));
+                d1 = _mm_add_epi32(d1, _mm_shuffle_epi32(d1, 0xB1));
+                acc[t] += (float)(_mm_cvtsi128_si32(d0) - sumx[t][bi]) * (w0 * sx[t][bi]) +
+                          (float)(_mm_cvtsi128_si32(d1) - sumx[t][bi + 1]) * (w1 * sx[t][bi + 1]);
+            }
+        }
+        for (; i < n; i += 16) {
+            int bi = i >> 4, pi = i >> 1;
+            __m128i pairs = _mm_loadl_epi64((const __m128i *)(p + pi));
+            __m128i codes = _mm_unpacklo_epi8(pairs, _mm_srli_epi16(pairs, 4));
+            __m128i u128 = _mm_shuffle_epi8(_mm256_castsi256_si128(lut_u), _mm_and_si128(codes, _mm_set1_epi8(15)));
+            float w0 = w->value[s[bi]];
+            for (int t = 0; t < 8; ++t) {
+                __m128i x128 = _mm_loadu_si128((const __m128i *)(qx[t] + i));
+                __m128i d0 = _mm_dpbusd_avx_epi32(_mm_setzero_si128(), u128, x128);
+                d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0x4E));
+                d0 = _mm_add_epi32(d0, _mm_shuffle_epi32(d0, 0xB1));
+                acc[t] += (float)(_mm_cvtsi128_si32(d0) - sumx[t][bi]) * (w0 * sx[t][bi]);
+            }
+        }
+        for (int t = 0; t < 8; ++t) out4x8[r][t] = acc[t];
+    }
+}
+#endif
+
 static void row_dot4_nvfp4(const Matrix *w, int row0, const float *x, float out4[4])
 {
+#if (defined(__clang__) && __clang_major__ >= 12) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11)
+    if (nl_vnni_enabled()) { row_dot4_nvfp4_vnni(w, row0, x, out4); return; }
+#endif
     int n = w->cols;
     size_t half_n = (size_t)(n / 2), blk_n = (size_t)(n / 16);
     const uint8_t *p0 = w->data + (size_t)row0 * half_n;
@@ -681,6 +899,11 @@ static void row_dot4_nvfp4(const Matrix *w, int row0, const float *x, float out4
         __m256 x0 = _mm256_loadu_ps(x + i);
         __m256 x1 = _mm256_loadu_ps(x + i + 8);
         int bi = i >> 4, pi = i >> 1;
+#if defined(__FMA__)
+#define NL_FMA256(a, b, c) _mm256_fmadd_ps((a), (b), (c))
+#else
+#define NL_FMA256(a, b, c) _mm256_add_ps((c), _mm256_mul_ps((a), (b)))
+#endif
 #define NL_ACC_ROW(px, sx, ax, bx) do { \
             __m128i pairs = _mm_loadl_epi64((const __m128i *)((px) + pi)); \
             __m128i codes = _mm_unpacklo_epi8(pairs, _mm_srli_epi16(pairs, 4)); \
@@ -688,14 +911,15 @@ static void row_dot4_nvfp4(const Matrix *w, int row0, const float *x, float out4
             __m256 hsc = _mm256_set1_ps(w->value[(sx)[bi]] * 0.5f); \
             __m256 lo = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vals)), hsc); \
             __m256 hi = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vals, 8))), hsc); \
-            (ax) = _mm256_add_ps((ax), _mm256_mul_ps(lo, x0)); \
-            (bx) = _mm256_add_ps((bx), _mm256_mul_ps(hi, x1)); \
+            (ax) = NL_FMA256(lo, x0, (ax)); \
+            (bx) = NL_FMA256(hi, x1, (bx)); \
         } while (0)
         NL_ACC_ROW(p0, s0, a0, b0);
         NL_ACC_ROW(p1, s1, a1, b1);
         NL_ACC_ROW(p2, s2, a2, b2);
         NL_ACC_ROW(p3, s3, a3, b3);
 #undef NL_ACC_ROW
+#undef NL_FMA256
     }
     out4[0] = hsum256_pair(a0, b0);
     out4[1] = hsum256_pair(a1, b1);
@@ -743,6 +967,12 @@ static void row_dot1_nvfp4_multi8(const Matrix *w, int row,
                                   const float *const xs[8], float out8[8])
 {
     for (int t = 0; t < 8; ++t) out8[t] = row_dot(w, row, xs[t]);
+}
+
+static void row_dot4_nvfp4_multi8(const Matrix *w, int row0,
+                                  const float *const xs[8], float out4x8[4][8])
+{
+    for (int r = 0; r < 4; ++r) row_dot1_nvfp4_multi8(w, row0 + r, xs, out4x8[r]);
 }
 #endif
 
@@ -1034,7 +1264,28 @@ static void cold_eval_expert_rows(const Expert *ex, const float *x, const int *t
             } else {
                 int s_rem = s0 + (m_tok & ~7);
                 if (s_rem > s0) {
-                    for (int r8 = first; r8 < end; ++r8) {
+                    int r8 = first;
+                    for (; r8 + 4 <= end; r8 += 4) {
+                        for (int s = s0; s < s_rem; s += 8) {
+                            const float *xs[8];
+                            for (int t = 0; t < 8; ++t)
+                                xs[t] = x + (size_t)tok_ids[perm[s + t]] * NL_HIDDEN;
+                            float out4x8[4][8];
+#if (defined(__AVX2__) || defined(_M_AVX2)) && ((defined(__clang__) && __clang_major__ >= 12) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
+                            if (nl_vnni_enabled()) row_dot4_nvfp4_vnni_multi8(&ex->up, r8, xs, out4x8);
+                            else
+#endif
+                            row_dot4_nvfp4_multi8(&ex->up, r8, xs, out4x8);
+                            for (int t = 0; t < 8; ++t) {
+                                float *dst = up_buf + (size_t)(s + t) * EXPAND + r8;
+                                for (int q = 0; q < 4; ++q) {
+                                    float v = out4x8[q][t] < 0.0f ? 0.0f : out4x8[q][t];
+                                    dst[q] = v * v;
+                                }
+                            }
+                        }
+                    }
+                    for (; r8 < end; ++r8) {
                         for (int s = s0; s < s_rem; s += 8) {
                             const float *xs[8];
                             for (int t = 0; t < 8; ++t)
@@ -1125,7 +1376,25 @@ static void cold_eval_expert_rows(const Expert *ex, const float *x, const int *t
             } else {
                 int s_rem = s0 + (m_tok & ~7);
                 if (s_rem > s0) {
-                    for (int r8 = first; r8 < end; ++r8) {
+                    int r8 = first;
+                    for (; r8 + 4 <= end; r8 += 4) {
+                        for (int s = s0; s < s_rem; s += 8) {
+                            const float *xs[8];
+                            for (int t = 0; t < 8; ++t)
+                                xs[t] = up_buf + (size_t)(s + t) * EXPAND;
+                            float out4x8[4][8];
+#if (defined(__AVX2__) || defined(_M_AVX2)) && ((defined(__clang__) && __clang_major__ >= 12) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
+                            if (nl_vnni_enabled()) row_dot4_nvfp4_vnni_multi8(&ex->down, r8, xs, out4x8);
+                            else
+#endif
+                            row_dot4_nvfp4_multi8(&ex->down, r8, xs, out4x8);
+                            for (int t = 0; t < 8; ++t) {
+                                float *dst = down_buf + (size_t)(s + t) * NL_HIDDEN + r8;
+                                for (int q = 0; q < 4; ++q) dst[q] = out4x8[q][t];
+                            }
+                        }
+                    }
+                    for (; r8 < end; ++r8) {
                         for (int s = s0; s < s_rem; s += 8) {
                             const float *xs[8];
                             for (int t = 0; t < 8; ++t)

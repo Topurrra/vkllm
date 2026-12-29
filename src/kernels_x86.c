@@ -414,20 +414,47 @@ static kq_fn4 g_kqa4 = kq_dot_asym4_avx2;
 /* the repacked 4-row blocks (Task 4.7.1): one sequential pointer, no row stride (see kq_dot_rp4) */
 typedef void (*kq_rp4_fn)(const uint8_t *, int, int, const int8_t *, const float *, int, float *, int);
 static kq_rp4_fn g_kqr4 = kq_rp4_avx2;
+#if KERNEL_RP4_Q4_PREFILL8
+typedef void (*kq_rp4_p8_fn)(const uint8_t *, int, const int8_t *, const float *, int, float *);
+static kq_rp4_p8_fn g_kqr4_p8 = kq_rp4_q4_prefill8_avx2;
+#endif
 static const char *g_isa = "AVX2";
 void kernels_init_isa(void) {
+#if KERNEL_RP4_Q4_PREFILL8
+    g_kqr4_p8 = kq_rp4_q4_prefill8_avx2;
+#endif
 #ifdef HAVE_VNNI_BUILD
     const char *e = env_get("ISA");
     int v = cpu_x86_vnni();
     if (e && !strcmp(e, "avx2")) v = 0;
     else if (e && !strcmp(e, "avx512vnni") && v) v = cpu_x86_vnni_512() ? 2 : v;
-    if (v == 1) { g_kq = kq_dot_avxvnni; g_kq4 = kq_dot4_avxvnni; g_kqa4 = kq_dot_asym4_avxvnni; g_kqr4 = kq_rp4_avxvnni; g_isa = "AVX2 + AVX-VNNI"; }
-    else if (v == 2) { g_kq = kq_dot_vnni512; g_kq4 = kq_dot4_vnni512; g_kqa4 = kq_dot_asym4_vnni512; g_kqr4 = kq_rp4_vnni512; g_isa = "AVX2 + AVX512-VNNI"; }
+    if (v == 1) {
+        g_kq = kq_dot_avxvnni; g_kq4 = kq_dot4_avxvnni; g_kqa4 = kq_dot_asym4_avxvnni; g_kqr4 = kq_rp4_avxvnni;
+#if KERNEL_RP4_Q4_PREFILL8
+        g_kqr4_p8 = kq_rp4_q4_prefill8_avxvnni;
+#endif
+        g_isa = "AVX2 + AVX-VNNI";
+    } else if (v == 2) {
+        g_kq = kq_dot_vnni512; g_kq4 = kq_dot4_vnni512; g_kqa4 = kq_dot_asym4_vnni512; g_kqr4 = kq_rp4_vnni512;
+#if KERNEL_RP4_Q4_PREFILL8
+        g_kqr4_p8 = kq_rp4_q4_prefill8_vnni512;
+#endif
+        g_isa = "AVX2 + AVX512-VNNI";
+    }
+#endif
+#if KERNEL_RP4_Q4_PREFILL8
+    {
+        const char *p8 = env_get("RP4_PREFILL8");
+        if (p8 && !strcmp(p8, "0")) g_kqr4_p8 = NULL;
+    }
 #endif
 }
 const char *kernels_isa(void) { return g_isa; }
 #if KERNEL_RP4_Q4_PREFILL8
-int kernels_rp4_q4_prefill8_available(void) { return g_kqr4 == kq_rp4_avx2; }
+int kernels_rp4_q4_prefill8_available(void) { return g_kqr4_p8 != NULL; }
+void kq_dot_rp4_q4_prefill8(const uint8_t *row, int nb, const int8_t *xq, const float *xd, int cols, float *out) {
+    g_kqr4_p8(row, nb, xq, xd, cols, out);
+}
 #endif
 
 void kq_dot_quant(const uint8_t *row, int nb, int nt, const int8_t *xq, const float *xd, int cols, float *res, int mode) {

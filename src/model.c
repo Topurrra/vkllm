@@ -2022,8 +2022,8 @@ typedef struct {
 } MMCtx;
 
 #if KERNEL_RP4_Q4_PREFILL8
-static int mm_prefill8(const MMJob *j, int avx2) {
-    return avx2 && j->W.type == WT_RP_Q4 && j->T >= 17 && j->T <= 64 && j->xq && j->xd;
+static int mm_prefill8(const MMJob *j, int avail) {
+    return avail && j->W.type == WT_RP_Q4 && j->T >= 8 && j->xq && j->xd;
 }
 #endif
 

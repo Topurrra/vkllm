@@ -218,12 +218,22 @@ FORCE_INLINE ATTR void V(dot_g4)(const uint8_t *row, size_t row_bytes, int nb, c
    half-group sums the way dot_asym takes the full group, so per block (and per output)
    xdb * (dsc * sc8 * sum(q x) - dmn * mn8 * sum(x)) comes out within a float reassociation of
    the single-row kernel (hsum products per half instead of per-lane fmadd). */
-FORCE_INLINE ATTR void V(dot_asym4)(const uint8_t *row, size_t row_bytes, int nb, const int8_t *xq, const float *xd, int cols, float *res, const int mode, const int NT) {
+/* 2-row subtile for Q3/Q2A when NT >= 2: cuts live accumulators from 4*NT (8..16 YMMs)
+   to 2*NT (4..8 YMMs), eliminating stack spills during MTP/DFlash verification while
+   keeping every per-row reduction bit-identical to dot_asym4. */
+#if defined(_MSC_VER)
+#define ASYM_NOINLINE __declspec(noinline)
+#else
+#define ASYM_NOINLINE __attribute__((noinline))
+#endif
+static ATTR ASYM_NOINLINE void V(dot_asym_pair)(const uint8_t *row, size_t row_bytes, int nb,
+                                                const int8_t *xq, const float *xd, int cols,
+                                                float *res, const int mode, const int NT) {
     const size_t xr = XD_ROW(nb), G = mode == 3 ? 96 : 64;
-    __m256 acc[16];
-    for (int i = 0; i < 4 * NT; i++) acc[i] = _mm256_setzero_ps();
+    __m256 acc[8];
+    for (int i = 0; i < 2 * NT; i++) acc[i] = _mm256_setzero_ps();
     for (int b = 0; b + 8 <= nb; b += 8) {
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 2; i++) {
             const uint8_t *ri = row + i * row_bytes;
             __m256i w[8];
             if (mode == 3) group_q3(ri + 4 + (size_t)2 * nb + (size_t)(b >> 3) * G, w);
@@ -241,7 +251,36 @@ FORCE_INLINE ATTR void V(dot_asym4)(const uint8_t *row, size_t row_bytes, int nb
         }
     }
     for (int t = 0; t < NT; t++)
-        for (int i = 0; i < 4; i++) res[i * NT + t] = hsum256(acc[i * NT + t]);
+        for (int i = 0; i < 2; i++) res[i * NT + t] = hsum256(acc[i * NT + t]);
+}
+#undef ASYM_NOINLINE
+
+FORCE_INLINE ATTR void V(dot_asym4)(const uint8_t *row, size_t row_bytes, int nb, const int8_t *xq, const float *xd, int cols, float *res, const int mode, const int NT) {
+    if (NT >= 2) {
+        V(dot_asym_pair)(row, row_bytes, nb, xq, xd, cols, res, mode, NT);
+        V(dot_asym_pair)(row + 2 * row_bytes, row_bytes, nb, xq, xd, cols, res + 2 * NT, mode, NT);
+        return;
+    }
+    const size_t G = mode == 3 ? 96 : 64;
+    __m256 acc[4];
+    for (int i = 0; i < 4; i++) acc[i] = _mm256_setzero_ps();
+    for (int b = 0; b + 8 <= nb; b += 8) {
+        for (int i = 0; i < 4; i++) {
+            const uint8_t *ri = row + i * row_bytes;
+            __m256i w[8];
+            if (mode == 3) group_q3(ri + 4 + (size_t)2 * nb + (size_t)(b >> 3) * G, w);
+            else group_q2(ri + 4 + (size_t)2 * nb + (size_t)(b >> 3) * G, w);
+            __m256 dw = _mm256_mul_ps(_mm256_set1_ps(f16_to_f32(((const uint16_t *)ri)[0])),
+                                      _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(ri + 4 + b)))));
+            __m256 mw = _mm256_mul_ps(_mm256_set1_ps(f16_to_f32(((const uint16_t *)ri)[1])),
+                                      _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(ri + 4 + nb + b)))));
+            const int8_t *y = xq + (size_t)b * QBLOCK;
+            const float *dx = xd + b;
+            __m256 v = _mm256_fnmadd_ps(mw, _mm256_loadu_ps(dx + nb), _mm256_mul_ps(dw, _mm256_cvtepi32_ps(V(gsum_u)(w, y))));
+            acc[i] = _mm256_fmadd_ps(v, _mm256_loadu_ps(dx), acc[i]);
+        }
+    }
+    for (int i = 0; i < 4; i++) res[i] = hsum256(acc[i]);
 }
 
 /* the mode and the row count are constants inside each call: every case gets its own loop */
@@ -421,19 +460,18 @@ KQ_PAIR(4)
 #undef KQ_NOINLINE
 #endif
 
-#if !defined(DPBUSD) && KERNEL_RP4_Q4_PREFILL8
-/* Width-eight W4A8 projection pilot: consume an eight-token tile while one
-   output row's packed nibbles/scales are live. A four-row cell is visited
-   once per output row, but each row loads/unpacks its weights once instead
-   of twice for the two legacy NT=4 calls. Keep group order, affine offset,
-   FMA and horizontal reduction exactly as in dot_rp4. */
+#if KERNEL_RP4_Q4_PREFILL8
+/* Width-eight W4A8 projection across AVX2, AVX-VNNI, and AVX512-VNNI: consume an
+   eight-token tile while one output row's packed nibbles/scales are live. Each row
+   loads/unpacks its weights once instead of twice for two legacy NT=4 calls while
+   keeping group order, affine offset, FMA and horizontal reduction bit-exact with dot_rp4. */
 #if defined(_MSC_VER)
 #define RP8_NOINLINE __declspec(noinline)
 #else
 #define RP8_NOINLINE __attribute__((noinline))
 #endif
-static RP8_NOINLINE void V(dot_rp4_q4_one8)(const uint8_t *p, int nb, const int8_t *xq,
-                                           const float *xd, int cols, float *out, int r) {
+static ATTR RP8_NOINLINE void V(dot_rp4_q4_one8)(const uint8_t *p, int nb, const int8_t *xq,
+                                                 const float *xd, int cols, float *out, int r) {
     const size_t xr = XD_ROW(nb);
     const __m256 off = _mm256_set1_ps(8.0f);
     const __m256i m4 = _mm256_set1_epi8(0x0F);
@@ -460,8 +498,8 @@ static RP8_NOINLINE void V(dot_rp4_q4_one8)(const uint8_t *p, int nb, const int8
 }
 #undef RP8_NOINLINE
 
-void V(kq_rp4_q4_prefill8)(const uint8_t *row, int nb, const int8_t *xq,
-                          const float *xd, int cols, float *out) {
+ATTR void V(kq_rp4_q4_prefill8)(const uint8_t *row, int nb, const int8_t *xq,
+                                const float *xd, int cols, float *out) {
     for (int r = 0; r < 4; r++) V(dot_rp4_q4_one8)(row, nb, xq, xd, cols, out + 8 * r, r);
 }
 #endif

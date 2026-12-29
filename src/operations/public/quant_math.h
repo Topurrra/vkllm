@@ -33,10 +33,12 @@ void swiglu_quant_q8_rows(const float *gu, int rows, int inter, int gu_stride,
 #define KERNEL_Q8_PACK_GROUP 1
 void quantize_row_q8_grouped(const float *x, int8_t *q, float *d, int n);
 #endif
-#if (defined(__x86_64__) || defined(_M_X64)) && VKLLM_EXPERIMENT_RP4_Q4_PREFILL8
-#define KERNEL_RP4_Q4_PREFILL8 1
+#if defined(__x86_64__) || defined(_M_X64)
 #include "operations/public/cpu_caps.h"
+#if VKLLM_EXPERIMENT_RP4_Q4_PREFILL8
+#define KERNEL_RP4_Q4_PREFILL8 1
 void dot_rows4_q4_prefill8(const QMat *W, int64_t r, const int8_t *xq, const float *xd, float *out); /* four RP-Q4 rows x eight tokens */
+#endif
 #endif
 /* where quantize_row_q8 stored value i of an n-value row (for tests and checks) */
 size_t xq_pos(int n, int i);

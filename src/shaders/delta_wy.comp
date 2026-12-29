@@ -5,8 +5,9 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #include "common.glsl"
 // Chunkwise gated DeltaNet for T >= 64. Same I/O and recurrence as delta_reg32.comp.
-// A 64-token chunk keeps K in shared memory. Each K dot is formed once, then the
-// causal correction uses the same decay product as the serial state update.
+// Pre-normalizes K into shared memory for each 64-token chunk, then fuses the serial
+// state recurrence, output projection, subgroup RMSNorm, and SiLU/sigmoid gate per
+// token with zero thread-private delta[64]/outv[64] arrays (eliminating register spill).
 // Needs dk == dv == 128. Shared memory stays under the 48 KB Vulkan limit.
 layout(local_size_x = 128) in;
 layout(push_constant) uniform P {
@@ -17,9 +18,9 @@ layout(push_constant) uniform P {
 #define DK 128
 #define C 64
 shared vec4 ks[C][DK / 4];
-shared float nq[C], nkk[C], dec[C], bet[C], inv[C];
+shared float nq[C], nkk[C], dec[C], bet[C];
 shared float s_ra[C][4], s_rb[C][4];
-shared float kd[C];
+shared float s_ro[4];
 void main() {
     int h = int(gl_WorkGroupID.x), tid = int(gl_LocalInvocationID.x);
     uint sg_id = gl_SubgroupID, sg_lane = gl_SubgroupInvocationID;
@@ -27,8 +28,8 @@ void main() {
     F32 Q = F32(p.qkv), BA = F32(p.ba), Z = F32(p.z), O = F32(p.core), S = F32(p.S);
     uint ssz = uint(dk * dv), sbase = uint(h) * ssz;
     float Ahead = exp(F32(p.alog).v[h]), dtb = F32(p.dtb).v[h];
+    float gnorm_j = F32(p.gnorm).v[tid];
     float st[DK];
-    float delta[C], outv[C];
     [[unroll]] for (int i = 0; i < DK; i++) st[i] = S.v[sbase + uint(i * dv + tid)];
     for (int t0 = 0; t0 < p.T; t0 += C) {
         int nb = min(C, p.T - t0);
@@ -56,44 +57,23 @@ void main() {
             ks[t][i >> 2][i & 3] *= nkk[t];
         }
         barrier();
-        for (int i = 0; i < nb; i++) {
-            if (tid < nb) {
-                float dotk = 0.0;
-                [[unroll]] for (int i4 = 0; i4 < DK / 4; i4++) {
-                    vec4 a4 = ks[tid][i4], b4 = ks[i][i4];
-                    dotk += a4.x * b4.x + a4.y * b4.y + a4.z * b4.z + a4.w * b4.w;
-                }
-                kd[tid] = dotk;
-            }
-            barrier();
-            int r = (t0 + i) * CD;
-            float vi = Q.v[r + 2 * KD + h * dv + tid];
-            float s0 = 0.0;
-            [[unroll]] for (int i4 = 0; i4 < DK / 4; i4++) {
-                vec4 k4 = ks[i][i4];
-                s0 += st[4 * i4] * k4.x + st[4 * i4 + 1] * k4.y + st[4 * i4 + 2] * k4.z + st[4 * i4 + 3] * k4.w;
-            }
-            /* S_{i-1}^T k_i = (prod_{j<i} decay_j) * (S0^T k_i)
-               + sum_{j<i} (prod_{j<u<i} decay_u) * (k_j · k_i) * delta_j.
-               Multiplying the correction by the full prefix as well over-decays it. */
-            float corr = 0.0, run = 1.0;
-            for (int j = i - 1; j >= 0; j--) {
-                corr += run * kd[j] * delta[j];
-                run *= dec[j];
-            }
-            delta[i] = bet[i] * (vi - dec[i] * (run * s0 + corr));
-            barrier();
-        }
         for (int t = 0; t < nb; t++) {
-            float decay = dec[t], dt = delta[t];
-            float acc = 0.0;
             int r = (t0 + t) * CD;
+            float decay = dec[t], beta = bet[t], nqt = nq[t];
+            float vi = Q.v[r + 2 * KD + h * dv + tid];
+            float s_k = 0.0;
             [[unroll]] for (int i4 = 0; i4 < DK / 4; i4++) {
                 vec4 k4 = ks[t][i4];
-                float q0 = Q.v[r + kh * dk + 4 * i4] * nq[t];
-                float q1 = Q.v[r + kh * dk + 4 * i4 + 1] * nq[t];
-                float q2 = Q.v[r + kh * dk + 4 * i4 + 2] * nq[t];
-                float q3 = Q.v[r + kh * dk + 4 * i4 + 3] * nq[t];
+                s_k += st[4 * i4] * k4.x + st[4 * i4 + 1] * k4.y + st[4 * i4 + 2] * k4.z + st[4 * i4 + 3] * k4.w;
+            }
+            float dt = beta * (vi - decay * s_k);
+            float acc = 0.0;
+            [[unroll]] for (int i4 = 0; i4 < DK / 4; i4++) {
+                vec4 k4 = ks[t][i4];
+                float q0 = Q.v[r + kh * dk + 4 * i4] * nqt;
+                float q1 = Q.v[r + kh * dk + 4 * i4 + 1] * nqt;
+                float q2 = Q.v[r + kh * dk + 4 * i4 + 2] * nqt;
+                float q3 = Q.v[r + kh * dk + 4 * i4 + 3] * nqt;
                 st[4 * i4]     = decay * st[4 * i4]     + k4.x * dt;
                 st[4 * i4 + 1] = decay * st[4 * i4 + 1] + k4.y * dt;
                 st[4 * i4 + 2] = decay * st[4 * i4 + 2] + k4.z * dt;
@@ -105,22 +85,16 @@ void main() {
                 [[unroll]] for (int i = 0; i < DK; i++) F32(p.snap).v[sb + uint(i * dv)] = st[i];
             }
             float sgo = subgroupAdd(acc * acc);
-            if (sg_lane == 0u) s_rb[t][sg_id] = sgo;
-            outv[t] = acc;
-        }
-        barrier();
-        if (tid < nb) {
-            float tot_o = (s_rb[tid][0] + s_rb[tid][1]) + (s_rb[tid][2] + s_rb[tid][3]);
-            inv[tid] = inversesqrt(tot_o / float(p.dv) + p.eps);
-        }
-        barrier();
-        for (int t = 0; t < nb; t++) {
-            int j = tid, r = (t0 + t) * VD + h * dv + j;
-            float zv = Z.v[r];
+            if (sg_lane == 0u) s_ro[sg_id] = sgo;
+            barrier();
+            float tot_o = (s_ro[0] + s_ro[1]) + (s_ro[2] + s_ro[3]);
+            float inv_t = inversesqrt(tot_o / float(p.dv) + p.eps);
+            int out_r = (t0 + t) * VD + h * dv + tid;
+            float zv = Z.v[out_r];
             float gate = p.sig != 0 ? sigmoid(zv) : silu(zv);
-            O.v[r] = outv[t] * inv[t] * F32(p.gnorm).v[j] * gate;
+            O.v[out_r] = acc * inv_t * gnorm_j * gate;
+            barrier();
         }
-        barrier();
     }
     [[unroll]] for (int i = 0; i < DK; i++) S.v[sbase + uint(i * dv + tid)] = st[i];
 }

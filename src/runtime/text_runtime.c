@@ -679,6 +679,16 @@ static int ss_select_cb(void *ctx, float *scores, int step_offset, int *out_id) 
                             sc->r->result.output_tokens + step_offset, out_id) == TEXT_RUN_OK ? 0 : -1;
 }
 
+static int nl_prefill_chunk_cap(void) {
+    if (!nl_env_on("VKLLM_NL_PREFILL")) return 1;
+    const char *v = getenv("VKLLM_NL_PREFILL_CHUNK");
+    if (!v || !*v) return 512;
+    int n = atoi(v);
+    if (n < 1) n = 1;
+    if (n > 512) n = 512;
+    return n;
+}
+
 static int lightning_turn(Run *r,int n,const int *close_ids) {
     TextRuntime *rt=r->rt;
     const TextRequest *q=r->request;
@@ -714,10 +724,11 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
     double begin = now_sec();
     int save_prompt_snap = (q->cache_prefix && !close_ids && n >= 17 && (n - 1) - cached >= 16);
     int prefill_stop = save_prompt_snap ? (n - 1) : n;
+    int max_chunk = nl_prefill_chunk_cap();
     for (int i = cached; i < prefill_stop;) {
         if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
         int chunk = prefill_stop - i;
-        if (chunk > 64) chunk = 64;
+        if (chunk > max_chunk) chunk = max_chunk;
         int is_last = (!save_prompt_snap && i + chunk == n);
         if (is_last && gpu_pick) {
             if (nl_prefill_pick(rt->nl, rt->ids + i, chunk, prefill_mask, &prefill_pick)) {

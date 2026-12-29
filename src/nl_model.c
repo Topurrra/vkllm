@@ -621,6 +621,48 @@ static void row_dot2_nvfp4_multi(const Matrix *w, int row0,
     if (m > 3) { out_m[3][0] = hsum256_one(r0_3); out_m[3][1] = hsum256_one(r1_3); }
 }
 
+static void row_dot1_nvfp4_multi8(const Matrix *w, int row,
+                                  const float *const xs[8], float out8[8])
+{
+    int n = w->cols;
+    size_t half_n = (size_t)(n / 2), blk_n = (size_t)(n / 16);
+    const uint8_t *p = w->data + (size_t)row * half_n;
+    const uint8_t *s = w->blocks + (size_t)row * blk_n;
+    const __m128i twice = _mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
+    const __m128i mask = _mm_set1_epi8(15);
+    __m256 r0 = _mm256_setzero_ps(), r1 = _mm256_setzero_ps();
+    __m256 r2 = _mm256_setzero_ps(), r3 = _mm256_setzero_ps();
+    __m256 r4 = _mm256_setzero_ps(), r5 = _mm256_setzero_ps();
+    __m256 r6 = _mm256_setzero_ps(), r7 = _mm256_setzero_ps();
+    for (int i = 0; i < n; i += 16) {
+        int bi = i >> 4, pi = i >> 1;
+        __m128i pairs = _mm_loadl_epi64((const __m128i *)(p + pi));
+        __m128i codes = _mm_unpacklo_epi8(pairs, _mm_srli_epi16(pairs, 4));
+        __m128i vals = _mm_shuffle_epi8(twice, _mm_and_si128(codes, mask));
+        __m256 hsc = _mm256_set1_ps(w->value[s[bi]] * 0.5f);
+        __m256 lo = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vals)), hsc);
+        __m256 hi = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(vals, 8))), hsc);
+#if defined(__FMA__)
+#define NL_FMA256(a, b, c) _mm256_fmadd_ps((a), (b), (c))
+#else
+#define NL_FMA256(a, b, c) _mm256_add_ps((c), _mm256_mul_ps((a), (b)))
+#endif
+        r0 = NL_FMA256(hi, _mm256_loadu_ps(xs[0] + i + 8), NL_FMA256(lo, _mm256_loadu_ps(xs[0] + i), r0));
+        r1 = NL_FMA256(hi, _mm256_loadu_ps(xs[1] + i + 8), NL_FMA256(lo, _mm256_loadu_ps(xs[1] + i), r1));
+        r2 = NL_FMA256(hi, _mm256_loadu_ps(xs[2] + i + 8), NL_FMA256(lo, _mm256_loadu_ps(xs[2] + i), r2));
+        r3 = NL_FMA256(hi, _mm256_loadu_ps(xs[3] + i + 8), NL_FMA256(lo, _mm256_loadu_ps(xs[3] + i), r3));
+        r4 = NL_FMA256(hi, _mm256_loadu_ps(xs[4] + i + 8), NL_FMA256(lo, _mm256_loadu_ps(xs[4] + i), r4));
+        r5 = NL_FMA256(hi, _mm256_loadu_ps(xs[5] + i + 8), NL_FMA256(lo, _mm256_loadu_ps(xs[5] + i), r5));
+        r6 = NL_FMA256(hi, _mm256_loadu_ps(xs[6] + i + 8), NL_FMA256(lo, _mm256_loadu_ps(xs[6] + i), r6));
+        r7 = NL_FMA256(hi, _mm256_loadu_ps(xs[7] + i + 8), NL_FMA256(lo, _mm256_loadu_ps(xs[7] + i), r7));
+#undef NL_FMA256
+    }
+    out8[0] = hsum256_one(r0); out8[1] = hsum256_one(r1);
+    out8[2] = hsum256_one(r2); out8[3] = hsum256_one(r3);
+    out8[4] = hsum256_one(r4); out8[5] = hsum256_one(r5);
+    out8[6] = hsum256_one(r6); out8[7] = hsum256_one(r7);
+}
+
 static void row_dot4_nvfp4(const Matrix *w, int row0, const float *x, float out4[4])
 {
     int n = w->cols;
@@ -695,6 +737,12 @@ static void row_dot2_nvfp4_multi(const Matrix *w, int row0,
         out_m[t][0] = row_dot(w, row0, xs[t]);
         out_m[t][1] = row_dot(w, row0 + 1, xs[t]);
     }
+}
+
+static void row_dot1_nvfp4_multi8(const Matrix *w, int row,
+                                  const float *const xs[8], float out8[8])
+{
+    for (int t = 0; t < 8; ++t) out8[t] = row_dot(w, row, xs[t]);
 }
 #endif
 
@@ -948,6 +996,8 @@ int nl_eval_experts_cpu(NLModel *m, int moe_idx, const float *x,
     return atomic_load_explicit(&bad, memory_order_relaxed) ? -1 : 0;
 }
 
+enum { NL_MAX_PREFILL_BATCH = 512 };
+
 typedef struct {
     const Moe *w;
     const float *x;
@@ -956,29 +1006,23 @@ typedef struct {
     const int *u_start;
     const int *u_cnt;
     const int *perm;
+    const int *ord;
     float *up_buf;
     float *down_buf;
     int chunks;
     int stage;
 } NLColdBatchJob;
 
-static void cold_expert_batch_worker(void *ctx, int task, int thread) {
-    const NLColdBatchJob *j = (const NLColdBatchJob *)ctx;
-    (void)thread;
-    if (ctrlc_pressed()) return;
-    int g = task / j->chunks;
-    int c = task % j->chunks;
-    int first = c * 32;
-    const Expert *ex = &j->w->expert[j->u_ex[g]];
-    int s0 = j->u_start[g], s1 = s0 + j->u_cnt[g];
-    if (j->stage == 0) {
-        int end = first + 32;
-        if (end > EXPAND) end = EXPAND;
+static void cold_eval_expert_rows(const Expert *ex, const float *x, const int *tok_ids,
+                                  const int *perm, int s0, int s1, float *up_buf,
+                                  float *down_buf, int stage, int first, int end) {
+    int m_tok = s1 - s0;
+    if (stage == 0) {
         int r = first;
         if (ex->up.type == TP_U8) {
-            if (s1 - s0 == 1) {
-                const float *xt = j->x + (size_t)j->tok_ids[j->perm[s0]] * NL_HIDDEN;
-                float *dst = j->up_buf + (size_t)s0 * EXPAND;
+            if (m_tok == 1) {
+                const float *xt = x + (size_t)tok_ids[perm[s0]] * NL_HIDDEN;
+                float *dst = up_buf + (size_t)s0 * EXPAND;
                 for (; r + 4 <= end; r += 4) {
                     float tmp4[4];
                     row_dot4_nvfp4(&ex->up, r, xt, tmp4);
@@ -988,91 +1032,199 @@ static void cold_expert_batch_worker(void *ctx, int task, int thread) {
                     }
                 }
             } else {
-                for (; r + 2 <= end; r += 2) {
-                    for (int s = s0; s < s1; ) {
-                        int sm = s1 - s;
-                        if (sm > 4) sm = 4;
-                        if (sm >= 2) {
-                            const float *xs[4];
-                            for (int t = 0; t < sm; ++t)
-                                xs[t] = j->x + (size_t)j->tok_ids[j->perm[s + t]] * NL_HIDDEN;
-                            float out_m[4][2];
-                            row_dot2_nvfp4_multi(&ex->up, r, xs, sm, out_m);
-                            for (int t = 0; t < sm; ++t) {
-                                float v0 = out_m[t][0] < 0.0f ? 0.0f : out_m[t][0];
-                                float v1 = out_m[t][1] < 0.0f ? 0.0f : out_m[t][1];
-                                float *dst = j->up_buf + (size_t)(s + t) * EXPAND + r;
-                                dst[0] = v0 * v0;
-                                dst[1] = v1 * v1;
+                int s_rem = s0 + (m_tok & ~7);
+                if (s_rem > s0) {
+                    for (int r8 = first; r8 < end; ++r8) {
+                        for (int s = s0; s < s_rem; s += 8) {
+                            const float *xs[8];
+                            for (int t = 0; t < 8; ++t)
+                                xs[t] = x + (size_t)tok_ids[perm[s + t]] * NL_HIDDEN;
+                            float out8[8];
+                            row_dot1_nvfp4_multi8(&ex->up, r8, xs, out8);
+                            for (int t = 0; t < 8; ++t) {
+                                float v = out8[t] < 0.0f ? 0.0f : out8[t];
+                                up_buf[(size_t)(s + t) * EXPAND + r8] = v * v;
                             }
-                            s += sm;
-                        } else {
-                            const float *xt = j->x + (size_t)j->tok_ids[j->perm[s]] * NL_HIDDEN;
-                            float v0 = row_dot(&ex->up, r, xt);
-                            float v1 = row_dot(&ex->up, r + 1, xt);
-                            if (v0 < 0.0f) v0 = 0.0f;
-                            if (v1 < 0.0f) v1 = 0.0f;
-                            float *dst = j->up_buf + (size_t)s * EXPAND + r;
-                            dst[0] = v0 * v0;
-                            dst[1] = v1 * v1;
-                            s++;
                         }
                     }
                 }
+                if (s_rem < s1) {
+                    int r2 = first;
+                    if (s1 - s_rem == 1) {
+                        const float *xt = x + (size_t)tok_ids[perm[s_rem]] * NL_HIDDEN;
+                        float *dst = up_buf + (size_t)s_rem * EXPAND;
+                        for (; r2 + 4 <= end; r2 += 4) {
+                            float tmp4[4];
+                            row_dot4_nvfp4(&ex->up, r2, xt, tmp4);
+                            for (int q = 0; q < 4; ++q) {
+                                float v = tmp4[q] < 0.0f ? 0.0f : tmp4[q];
+                                dst[r2 + q] = v * v;
+                            }
+                        }
+                    } else {
+                        for (; r2 + 2 <= end; r2 += 2) {
+                            for (int s = s_rem; s < s1; ) {
+                                int sm = s1 - s;
+                                if (sm > 4) sm = 4;
+                                if (sm >= 2) {
+                                    const float *xs[4];
+                                    for (int t = 0; t < sm; ++t)
+                                        xs[t] = x + (size_t)tok_ids[perm[s + t]] * NL_HIDDEN;
+                                    float out_m[4][2];
+                                    row_dot2_nvfp4_multi(&ex->up, r2, xs, sm, out_m);
+                                    for (int t = 0; t < sm; ++t) {
+                                        float v0 = out_m[t][0] < 0.0f ? 0.0f : out_m[t][0];
+                                        float v1 = out_m[t][1] < 0.0f ? 0.0f : out_m[t][1];
+                                        float *dst = up_buf + (size_t)(s + t) * EXPAND + r2;
+                                        dst[0] = v0 * v0;
+                                        dst[1] = v1 * v1;
+                                    }
+                                    s += sm;
+                                } else {
+                                    const float *xt = x + (size_t)tok_ids[perm[s]] * NL_HIDDEN;
+                                    float v0 = row_dot(&ex->up, r2, xt);
+                                    float v1 = row_dot(&ex->up, r2 + 1, xt);
+                                    if (v0 < 0.0f) v0 = 0.0f;
+                                    if (v1 < 0.0f) v1 = 0.0f;
+                                    float *dst = up_buf + (size_t)s * EXPAND + r2;
+                                    dst[0] = v0 * v0;
+                                    dst[1] = v1 * v1;
+                                    s++;
+                                }
+                            }
+                        }
+                    }
+                    for (; r2 < end; ++r2) {
+                        for (int s = s_rem; s < s1; ++s) {
+                            const float *xt = x + (size_t)tok_ids[perm[s]] * NL_HIDDEN;
+                            float v = row_dot(&ex->up, r2, xt);
+                            if (v < 0.0f) v = 0.0f;
+                            up_buf[(size_t)s * EXPAND + r2] = v * v;
+                        }
+                    }
+                }
+                r = end;
             }
         }
         for (; r < end; ++r) {
             for (int s = s0; s < s1; ++s) {
-                const float *xt = j->x + (size_t)j->tok_ids[j->perm[s]] * NL_HIDDEN;
+                const float *xt = x + (size_t)tok_ids[perm[s]] * NL_HIDDEN;
                 float v = row_dot(&ex->up, r, xt);
                 if (v < 0.0f) v = 0.0f;
-                j->up_buf[(size_t)s * EXPAND + r] = v * v;
+                up_buf[(size_t)s * EXPAND + r] = v * v;
             }
         }
     } else {
-        int end = first + 32;
-        if (end > NL_HIDDEN) end = NL_HIDDEN;
         int r = first;
         if (ex->down.type == TP_U8) {
-            if (s1 - s0 == 1) {
-                const float *src = j->up_buf + (size_t)s0 * EXPAND;
-                float *dst = j->down_buf + (size_t)s0 * NL_HIDDEN;
+            if (m_tok == 1) {
+                const float *src = up_buf + (size_t)s0 * EXPAND;
+                float *dst = down_buf + (size_t)s0 * NL_HIDDEN;
                 for (; r + 4 <= end; r += 4)
                     row_dot4_nvfp4(&ex->down, r, src, dst + r);
             } else {
-                for (; r + 2 <= end; r += 2) {
-                    for (int s = s0; s < s1; ) {
-                        int sm = s1 - s;
-                        if (sm > 4) sm = 4;
-                        if (sm >= 2) {
-                            const float *xs[4];
-                            for (int t = 0; t < sm; ++t)
-                                xs[t] = j->up_buf + (size_t)(s + t) * EXPAND;
-                            float out_m[4][2];
-                            row_dot2_nvfp4_multi(&ex->down, r, xs, sm, out_m);
-                            for (int t = 0; t < sm; ++t) {
-                                float *dst = j->down_buf + (size_t)(s + t) * NL_HIDDEN + r;
-                                dst[0] = out_m[t][0];
-                                dst[1] = out_m[t][1];
-                            }
-                            s += sm;
-                        } else {
-                            const float *src = j->up_buf + (size_t)s * EXPAND;
-                            float *dst = j->down_buf + (size_t)s * NL_HIDDEN + r;
-                            dst[0] = row_dot(&ex->down, r, src);
-                            dst[1] = row_dot(&ex->down, r + 1, src);
-                            s++;
+                int s_rem = s0 + (m_tok & ~7);
+                if (s_rem > s0) {
+                    for (int r8 = first; r8 < end; ++r8) {
+                        for (int s = s0; s < s_rem; s += 8) {
+                            const float *xs[8];
+                            for (int t = 0; t < 8; ++t)
+                                xs[t] = up_buf + (size_t)(s + t) * EXPAND;
+                            float out8[8];
+                            row_dot1_nvfp4_multi8(&ex->down, r8, xs, out8);
+                            for (int t = 0; t < 8; ++t)
+                                down_buf[(size_t)(s + t) * NL_HIDDEN + r8] = out8[t];
                         }
                     }
                 }
+                if (s_rem < s1) {
+                    int r2 = first;
+                    if (s1 - s_rem == 1) {
+                        const float *src = up_buf + (size_t)s_rem * EXPAND;
+                        float *dst = down_buf + (size_t)s_rem * NL_HIDDEN;
+                        for (; r2 + 4 <= end; r2 += 4)
+                            row_dot4_nvfp4(&ex->down, r2, src, dst + r2);
+                    } else {
+                        for (; r2 + 2 <= end; r2 += 2) {
+                            for (int s = s_rem; s < s1; ) {
+                                int sm = s1 - s;
+                                if (sm > 4) sm = 4;
+                                if (sm >= 2) {
+                                    const float *xs[4];
+                                    for (int t = 0; t < sm; ++t)
+                                        xs[t] = up_buf + (size_t)(s + t) * EXPAND;
+                                    float out_m[4][2];
+                                    row_dot2_nvfp4_multi(&ex->down, r2, xs, sm, out_m);
+                                    for (int t = 0; t < sm; ++t) {
+                                        float *dst = down_buf + (size_t)(s + t) * NL_HIDDEN + r2;
+                                        dst[0] = out_m[t][0];
+                                        dst[1] = out_m[t][1];
+                                    }
+                                    s += sm;
+                                } else {
+                                    const float *src = up_buf + (size_t)s * EXPAND;
+                                    float *dst = down_buf + (size_t)s * NL_HIDDEN + r2;
+                                    dst[0] = row_dot(&ex->down, r2, src);
+                                    dst[1] = row_dot(&ex->down, r2 + 1, src);
+                                    s++;
+                                }
+                            }
+                        }
+                    }
+                    for (; r2 < end; ++r2) {
+                        for (int s = s_rem; s < s1; ++s) {
+                            const float *src = up_buf + (size_t)s * EXPAND;
+                            down_buf[(size_t)s * NL_HIDDEN + r2] = row_dot(&ex->down, r2, src);
+                        }
+                    }
+                }
+                r = end;
             }
         }
         for (; r < end; ++r) {
             for (int s = s0; s < s1; ++s) {
-                const float *src = j->up_buf + (size_t)s * EXPAND;
-                j->down_buf[(size_t)s * NL_HIDDEN + r] = row_dot(&ex->down, r, src);
+                const float *src = up_buf + (size_t)s * EXPAND;
+                down_buf[(size_t)s * NL_HIDDEN + r] = row_dot(&ex->down, r, src);
             }
         }
+    }
+}
+
+static void cold_expert_batch_worker(void *ctx, int task, int thread) {
+    const NLColdBatchJob *j = (const NLColdBatchJob *)ctx;
+    (void)thread;
+    if (ctrlc_pressed()) return;
+    int g = task / j->chunks;
+    int c = task % j->chunks;
+    int first = c * 32;
+    int limit = j->stage == 0 ? EXPAND : NL_HIDDEN;
+    int end = first + 32;
+    if (end > limit) end = limit;
+    const Expert *ex = &j->w->expert[j->u_ex[g]];
+    int s0 = j->u_start[g], s1 = s0 + j->u_cnt[g];
+    cold_eval_expert_rows(ex, j->x, j->tok_ids, j->perm, s0, s1,
+                          j->up_buf, j->down_buf, j->stage, first, end);
+}
+
+static void cold_expert_fused_worker(void *ctx, int task, int thread) {
+    const NLColdBatchJob *j = (const NLColdBatchJob *)ctx;
+    (void)thread;
+    if (ctrlc_pressed()) return;
+    int g = j->ord[task];
+    const Expert *ex = &j->w->expert[j->u_ex[g]];
+    int s0 = j->u_start[g], s1 = s0 + j->u_cnt[g];
+    for (int first = 0; first < EXPAND; first += 32) {
+        int end = first + 32;
+        if (end > EXPAND) end = EXPAND;
+        cold_eval_expert_rows(ex, j->x, j->tok_ids, j->perm, s0, s1,
+                              j->up_buf, j->down_buf, 0, first, end);
+    }
+    if (ctrlc_pressed()) return;
+    for (int first = 0; first < NL_HIDDEN; first += 32) {
+        int end = first + 32;
+        if (end > NL_HIDDEN) end = NL_HIDDEN;
+        cold_eval_expert_rows(ex, j->x, j->tok_ids, j->perm, s0, s1,
+                              j->up_buf, j->down_buf, 1, first, end);
     }
 }
 
@@ -1115,7 +1267,7 @@ int nl_eval_experts_cpu_batch(NLModel *m, int moe_idx, const float *x,
                               int n_tokens, const int *tok_ids, const int *ex_ids,
                               const float *weights, int count, float *accum_out) {
     if (!m || moe_idx < 0 || moe_idx >= MOES || !x || !tok_ids || !ex_ids || !weights || !accum_out ||
-        n_tokens < 1 || n_tokens > 64 || count < 1 || count > n_tokens * NL_TOP_K) return -1;
+        n_tokens < 1 || n_tokens > NL_MAX_PREFILL_BATCH || count < 1 || count > n_tokens * NL_TOP_K) return -1;
     const Moe *w = &m->moe[moe_idx];
     int cnt[NL_EXPERTS] = {0};
     for (int u = 0; u < count; ++u) {
@@ -1146,20 +1298,37 @@ int nl_eval_experts_cpu_batch(NLModel *m, int moe_idx, const float *x,
             n_uniq++;
         }
     }
-    int perm[64 * NL_TOP_K], inv_perm[64 * NL_TOP_K];
+    int perm[NL_MAX_PREFILL_BATCH * NL_TOP_K], inv_perm[NL_MAX_PREFILL_BATCH * NL_TOP_K];
     for (int u = 0; u < count; ++u) {
         int s = off[ex_ids[u]]++;
         perm[s] = u;
         inv_perm[u] = s;
     }
-    int up_chunks = (EXPAND + 31) / 32;
-    NLColdBatchJob j0 = {w, x, tok_ids, u_ex, u_start, u_cnt, perm, m->batch_up, m->batch_down, up_chunks, 0};
-    pool_run(cold_expert_batch_worker, &j0, n_uniq * up_chunks);
-    if (ctrlc_pressed()) return -1;
     int dn_chunks = (NL_HIDDEN + 31) / 32;
-    NLColdBatchJob j1 = {w, x, tok_ids, u_ex, u_start, u_cnt, perm, m->batch_up, m->batch_down, dn_chunks, 1};
-    pool_run(cold_expert_batch_worker, &j1, n_uniq * dn_chunks);
-    if (ctrlc_pressed()) return -1;
+    const char *cf = getenv("VKLLM_NL_COLD_FUSED");
+    int fused_on = (!cf || strcmp(cf, "0") != 0);
+    if (fused_on && n_uniq >= 32) {
+        int ord[NL_EXPERTS];
+        for (int g = 0; g < n_uniq; ++g) {
+            int k = g;
+            while (k > 0 && u_cnt[ord[k - 1]] < u_cnt[g]) {
+                ord[k] = ord[k - 1];
+                k--;
+            }
+            ord[k] = g;
+        }
+        NLColdBatchJob fj = {w, x, tok_ids, u_ex, u_start, u_cnt, perm, ord, m->batch_up, m->batch_down, 0, 0};
+        pool_run(cold_expert_fused_worker, &fj, n_uniq);
+        if (ctrlc_pressed()) return -1;
+    } else {
+        int up_chunks = (EXPAND + 31) / 32;
+        NLColdBatchJob j0 = {w, x, tok_ids, u_ex, u_start, u_cnt, perm, NULL, m->batch_up, m->batch_down, up_chunks, 0};
+        pool_run(cold_expert_batch_worker, &j0, n_uniq * up_chunks);
+        if (ctrlc_pressed()) return -1;
+        NLColdBatchJob j1 = {w, x, tok_ids, u_ex, u_start, u_cnt, perm, NULL, m->batch_up, m->batch_down, dn_chunks, 1};
+        pool_run(cold_expert_batch_worker, &j1, n_uniq * dn_chunks);
+        if (ctrlc_pressed()) return -1;
+    }
     _Atomic int bad = 0;
     NLColdBatchAccumJob aj = {m->batch_down, tok_ids, inv_perm, weights, accum_out, &bad, n_tokens, count};
     pool_run(cold_expert_batch_accum_worker, &aj, dn_chunks);

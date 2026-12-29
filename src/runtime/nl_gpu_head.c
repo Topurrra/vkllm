@@ -86,6 +86,8 @@ static int nl_full_step_pick_bridge(void *ud, int id, int pos, int mask_chat, in
     return gpu_nl_full_step_pick(ctx->gpu, emb, pos, mask_chat, out_id, nl_cold_bridge, ctx, err, (int)cap);
 }
 
+enum { NL_GPU_PREFILL_BRIDGE_MAX = 512 };
+
 static int nl_full_prefill_bridge(void *ud, const int *ids, int pos0, int count,
                                   float *logits, char *err, size_t cap) {
     NLGpuFullCtx *ctx = (NLGpuFullCtx *)ud;
@@ -93,7 +95,7 @@ static int nl_full_prefill_bridge(void *ud, const int *ids, int pos0, int count,
     int off = 0;
     while (off < count) {
         int chunk = count - off;
-        if (chunk > 64) chunk = 64;
+        if (chunk > NL_GPU_PREFILL_BRIDGE_MAX) chunk = NL_GPU_PREFILL_BRIDGE_MAX;
         float *want = (off + chunk == count) ? logits : NULL;
         if (chunk == 1) {
             if (nl_full_step_bridge(ctx, ids[off], pos0 + off, want, err, cap) != 0) return -1;
@@ -116,7 +118,7 @@ static int nl_full_prefill_pick_bridge(void *ud, const int *ids, int pos0, int c
     int off = 0;
     while (off < count) {
         int chunk = count - off;
-        if (chunk > 64) chunk = 64;
+        if (chunk > NL_GPU_PREFILL_BRIDGE_MAX) chunk = NL_GPU_PREFILL_BRIDGE_MAX;
         int is_last = (off + chunk == count);
         if (chunk == 1) {
             if (is_last) {
@@ -289,7 +291,7 @@ int runtime_nl_gpu_full_enable(NLModel *model, const GpuCatalogDevice *device,
     desc->head = (GpuNLNvfp4Mat){ mv->head.data, mv->head.blocks, mv->head.rows, mv->head.cols, mv->head.lut };
 
     ctx->model = model;
-    ctx->embed_batch = (float *)malloc((size_t)64 * 2688 * sizeof(float));
+    ctx->embed_batch = (float *)malloc((size_t)NL_GPU_PREFILL_BRIDGE_MAX * 2688 * sizeof(float));
     if (!ctx->embed_batch) {
         free(mv); free(desc); free(ctx);
         if (err && cap) snprintf(err, cap, "out of memory allocating Lightning batch embedding buffer");

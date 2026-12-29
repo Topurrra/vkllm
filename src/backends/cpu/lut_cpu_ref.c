@@ -57,15 +57,29 @@ const char *lut_isa_name(void) {
 #endif
 }
 
-int lut_cpu_route(int mode, int wire_type, int cols, int nt) {
-    if (mode == LUT_MODE_OFF || nt < 1 || nt > 4 || cols <= 0) return 0;
-    if ((wire_type == WT_Q2A || wire_type == WT_Q3) && (cols % 256) == 0) return 1;
-    if (wire_type == WT_Q4 && (cols % QBLOCK) == 0 && mode == LUT_MODE_ON) return 1;
-    if (wire_type == WT_RP_Q4 && cols >= 256 && (cols % 256) == 0 && mode == LUT_MODE_ON) return 1;
+int lut_cpu_route_ex(int mode, int prec, int wire_type, int cols, int nt, int sensitive) {
+    (void)prec;
+    if (mode == LUT_MODE_OFF || nt < 1 || cols <= 0) return 0;
+    int allow_any_t = (mode == LUT_MODE_ON) || (sensitive != 0);
+#if defined(__aarch64__) || defined(_M_ARM64)
+    allow_any_t = 1; /* ARM64 baseline lacks SIMD for Q2A/Q3/IQ4NL/KF4 at all T */
+#endif
+    if (!allow_any_t && nt > LUT_MAX_KERNEL_T) return 0;
+
+    if ((wire_type == WT_Q2A || wire_type == WT_Q3) && cols >= 256 && (cols % 256) == 0) return 1;
+
+    if (mode == LUT_MODE_ON || sensitive != 0) {
+        if ((wire_type == WT_Q4 || wire_type == WT_Q8) && (cols % QBLOCK) == 0) return 1;
+        if ((wire_type == WT_RP_Q4 || wire_type == WT_RP_Q8) && cols >= 256 && (cols % 256) == 0) return 1;
+    }
 #if defined(__aarch64__) || defined(_M_ARM64)
     if ((wire_type == WT_IQ4NL || wire_type == WT_KF4) && (cols % QBLOCK) == 0) return 2;
 #endif
     return 0;
+}
+
+int lut_cpu_route(int mode, int wire_type, int cols, int nt) {
+    return lut_cpu_route_ex(mode, LUT_PREC_INT16, wire_type, cols, nt, 0);
 }
 
 int lut_act_init(LutActTable *dst, void *scratch, size_t scratch_cap, int cols, int nt, int prec) {
@@ -97,6 +111,32 @@ int lut_act_init(LutActTable *dst, void *scratch, size_t scratch_cap, int cols, 
     dst->cols = cols;
     dst->nb   = (int)nb;
     dst->nt   = nt;
+    return 0;
+}
+
+int lut_act_gather_rows(LutActTable *dst, void *scratch, size_t scratch_cap,
+                        const LutActTable *src, const int *tok_ids, int sub_nt) {
+    if (!dst || !scratch || !src || !tok_ids || sub_nt < 1 || sub_nt > LUT_MAX_KERNEL_T || src->nb <= 0) {
+        return -1;
+    }
+    if (lut_act_init(dst, scratch, scratch_cap, src->cols, sub_nt, src->prec) != 0) {
+        return -1;
+    }
+    size_t nb = (size_t)src->nb;
+    for (int r = 0; r < sub_nt; r++) {
+        int tok = tok_ids[r];
+        if (tok < 0 || tok >= src->nt) return -1;
+        size_t s_off = (size_t)tok * nb;
+        size_t d_off = (size_t)r * nb;
+        if (src->prec == LUT_PREC_FP32) {
+            memcpy(dst->f32 + d_off * 128u, src->f32 + s_off * 128u, nb * 128u * sizeof(float));
+        } else {
+            memcpy(dst->lo + d_off * 128u, src->lo + s_off * 128u, nb * 128u);
+            memcpy(dst->hi + d_off * 128u, src->hi + s_off * 128u, nb * 128u);
+        }
+        memcpy(dst->scale + d_off, src->scale + s_off, nb * sizeof(float));
+        memcpy(dst->bsum  + d_off, src->bsum  + s_off, nb * sizeof(float));
+    }
     return 0;
 }
 
@@ -194,7 +234,7 @@ static inline int lut_asym_code(const uint8_t *q, int type, int b, int j) {
 }
 
 static inline void lut_accum_block_ref(int B, float d_b, float m_b, int b,
-                                       const uint8_t idx[4][8],
+                                       const uint8_t (*idx)[8],
                                        const LutActTable *act, float acc[4]) {
     int nt = act->nt;
     float half_d = 0.5f * d_b;
@@ -311,6 +351,34 @@ void lut_dot_asym_ref(const uint8_t *row, int wire_type, int cols, const LutActT
             }
             lut_accum_block_ref(4, d_b, m_b, b, idx, act, acc);
         }
+    } else if (wire_type == WT_Q8) {
+        if ((cols % QBLOCK) != 0) {
+            for (int t = 0; t < nt; t++) res[t] = 0.0f;
+            return;
+        }
+        const uint8_t *q = row + (size_t)nb * 2u;
+        for (int b = 0; b < nb; b++) {
+            uint16_t h;
+            memcpy(&h, row + (size_t)b * 2u, 2);
+            float d_b = f16_to_f32(h);
+            float m_b = 128.0f * d_b;
+            const uint8_t *qb = q + (size_t)b * 32u;
+            uint8_t idx[8][8];
+
+            for (int m = 0; m < 8; m++) {
+                uint8_t u0 = qb[4 * m + 0] ^ 0x80u;
+                uint8_t u1 = qb[4 * m + 1] ^ 0x80u;
+                uint8_t u2 = qb[4 * m + 2] ^ 0x80u;
+                uint8_t u3 = qb[4 * m + 3] ^ 0x80u;
+                for (int p = 0; p < 8; p++) {
+                    idx[p][m] = (uint8_t)(((u0 >> p) & 1u) |
+                                          (((u1 >> p) & 1u) << 1) |
+                                          (((u2 >> p) & 1u) << 2) |
+                                          (((u3 >> p) & 1u) << 3));
+                }
+            }
+            lut_accum_block_ref(8, d_b, m_b, b, idx, act, acc);
+        }
     }
 
     for (int t = 0; t < nt; t++) res[t] = acc[t];
@@ -323,7 +391,7 @@ static inline uint16_t lut_ref_u16(const uint8_t *p) {
 }
 
 static void lut_dot_w0_row_ref(const QMat *W0, int64_t r, const LutActTable *act, float *res) {
-    if (W0->type == WT_RP_Q4) {
+    if (W0->type == WT_RP_Q4 || W0->type == WT_RP_Q8) {
         uint8_t stack_row[18432];
         uint8_t *heap_row = NULL;
         uint8_t *buf = stack_row;
@@ -336,8 +404,8 @@ static void lut_dot_w0_row_ref(const QMat *W0, int64_t r, const LutActTable *act
             buf = heap_row;
         }
         const uint8_t *tile4 = W0->data + (size_t)(r & ~(int64_t)3) * W0->row_bytes;
-        weight_unrepack_row(WT_RP_Q4, tile4, (int)(r & 3), W0->cols, buf);
-        lut_dot_asym_ref(buf, WT_Q4, W0->cols, act, res);
+        weight_unrepack_row(W0->type, tile4, (int)(r & 3), W0->cols, buf);
+        lut_dot_asym_ref(buf, weight_rp_base(W0->type), W0->cols, act, res);
         free(heap_row);
         return;
     }

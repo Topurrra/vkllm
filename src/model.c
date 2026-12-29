@@ -65,6 +65,12 @@ typedef struct {
     uint8_t *gguf_weights;
     MappedFile rp_mf;
     LutCache lut_cache;
+    uint8_t *lut_scratch;
+    size_t lut_hoist_cap, lut_batch_cap;
+    LutActTable lut_hoist_tab;
+    const float *lut_hoist_xf;
+    int lut_hoist_stride, lut_hoist_cols, lut_hoist_nt;
+    int lut_hoist_built, lut_hoist_active, lut_sensitive;
     unsigned overflow, watch;
     int evidence_role;
     const char *route_reason;
@@ -2093,6 +2099,7 @@ typedef struct MMJob {
     uint64_t dispatch_first;  /* inline spill for large lists; dense/small jobs use the stack */
     const float *xf; const int8_t *xq; const float *xd; float *out;
     const LutActTable *lut_act;
+    const int *lut_tok_ids;   /* Phase L2: optional token indices into active lut_hoist scope (for gathered MoE jobs) */
     LutTensorView lut_view;
     int T, xf_stride, out_stride, dispatch_chunk, lut_route;
 } MMJob;
@@ -2189,6 +2196,7 @@ MM_INLINE void mm_task_impl(void *vctx, int task, int thread, int exact_nt1) {
                                   j->out, j->out_stride);
         return;
     }
+    if (!j->xq && j->W0.type != WT_F32 && j->W0.type != WT_GG_Q4_K && j->W0.type != WT_GG_Q6_K) return;
     float res[4];
     size_t rb = j->W.row_bytes;
 #if KERNEL_RP4_Q4_PREFILL8
@@ -2259,7 +2267,8 @@ static void mm_dispatch(MMJob *jobs, int n, const uint64_t *first, const int *ch
     }
 }
 
-#define LUT_BATCH_MAX_TABS 16
+enum { LUT_JOB_WIN = 36, LUT_HOIST_MAX_T = 8 };
+#define LUT_BATCH_MAX_TABS LUT_JOB_WIN
 typedef struct {
     LutActTable tabs[LUT_BATCH_MAX_TABS];
     const float *key_xf[LUT_BATCH_MAX_TABS];
@@ -2270,17 +2279,93 @@ typedef struct {
     int n_tabs;
 } MMLutState;
 
-static void mm_lut_prepare(const Model *m, MMJob *packed, int n, MMLutState *st,
-                           uint8_t *stack_buf, size_t stack_cap) {
+/* Direct GGUF K blocks multiply the original activation. A shared group
+   still needs packing if any one of its matrices consumes Q8 inputs. */
+static int needs_packed_input(const QMat *w) {
+    int bt = weight_rp_base(w->type);
+    return bt != WT_F32 && bt != WT_GG_Q4_K && bt != WT_GG_Q6_K;
+}
+
+static inline int lut_is_sensitive(const Model *m) {
+    return m && (rm_view(m)->lut_sensitive || (m->gemma && m->lut_prec == LUT_PREC_FP32));
+}
+static inline void lut_sensitive_begin(Model *m) {
+    if (m) rm_store(m)->lut_sensitive = 1;
+}
+static inline void lut_sensitive_end(Model *m) {
+    if (m) rm_store(m)->lut_sensitive = 0;
+}
+
+static int mm_needs_q8_input(const Model *m, const QMat *w, int T, int exact_nt1, int sensitive) {
+    if (!w || !w->data || !needs_packed_input(w)) return 0;
+#ifdef VKLLM_METAL
+    if (m && m->apple) return 1;
+#endif
+    if (m && !exact_nt1 && m->lut_mode != LUT_MODE_OFF && rm_view(m)->lut_scratch &&
+        lut_cpu_route_ex(m->lut_mode, m->lut_prec, w->type, w->cols, T, sensitive) == 1) {
+        return 0;
+    }
+    return 1;
+}
+
+/* Lexical graph-level hoisting scope (Phase L2): pins one read-only activation vector [xf]
+   across back-to-back mm_run calls and MoE expert jobs, lazy-building one L1D-resident
+   LutActTable in RM_SCRATCH on first rt==1 use and invalidating immediately at lut_hoist_end. */
+static inline void lut_hoist_end(Model *m) {
+    if (!m) return;
+    ModelStorage *r = rm_store(m);
+    r->lut_hoist_active = 0;
+    r->lut_hoist_built  = 0;
+    r->lut_hoist_xf     = NULL;
+}
+
+static inline void lut_hoist_begin(Model *m, const float *xf, int stride, int cols, int nt) {
+    if (!m) return;
+    lut_hoist_end(m);
+    if (m->lut_mode == LUT_MODE_OFF || !xf || cols <= 0 || stride < cols ||
+        nt < 1 || nt > LUT_HOIST_MAX_T) return;
+    ModelStorage *r = rm_store(m);
+    if (!r->lut_scratch || !r->lut_hoist_cap) return;
+    size_t need = lut_act_scratch_bytes(cols, nt, m->lut_prec);
+    if (!need || need > r->lut_hoist_cap) return;
+    r->lut_hoist_xf     = xf;
+    r->lut_hoist_stride = stride;
+    r->lut_hoist_cols   = cols;
+    r->lut_hoist_nt     = nt;
+    r->lut_hoist_built  = 0;
+    r->lut_hoist_active = 1;
+}
+
+static const LutActTable *lut_hoist_ensure(Model *m) {
+    ModelStorage *r = rm_store(m);
+    if (!r->lut_hoist_active || !r->lut_scratch) return NULL;
+    if (!r->lut_hoist_built) {
+        if (lut_act_init(&r->lut_hoist_tab, r->lut_scratch, r->lut_hoist_cap,
+                         r->lut_hoist_cols, r->lut_hoist_nt, m->lut_prec) != 0) {
+            r->lut_hoist_active = 0;
+            return NULL;
+        }
+        lut_act_build_cpu(r->lut_hoist_xf, r->lut_hoist_stride, r->lut_hoist_cols,
+                          r->lut_hoist_nt, m->lut_prec, &r->lut_hoist_tab);
+        r->lut_hoist_built = 1;
+    }
+    return &r->lut_hoist_tab;
+}
+
+static void mm_lut_prepare(Model *m, MMJob *packed, int n, MMLutState *st,
+                           uint8_t *arena_buf, size_t arena_cap) {
+    ModelStorage *r = rm_store(m);
+    int sens = lut_is_sensitive(m);
     st->n_tabs = 0;
-    size_t stack_off = (32u - ((uintptr_t)stack_buf & 31u)) & 31u;
+    size_t arena_off = arena_buf ? ((32u - ((uintptr_t)arena_buf & 31u)) & 31u) : 0u;
     for (int k = 0; k < n; k++) {
         packed[k].lut_act = NULL;
         packed[k].lut_route = 0;
         memset(&packed[k].lut_view, 0, sizeof(packed[k].lut_view));
         int cols = packed[k].W0.cols;
         int nt = packed[k].T;
-        int rt = lut_cpu_route(m->lut_mode, packed[k].W0.type, cols, nt);
+        if (nt < 1 || nt > LUT_MAX_KERNEL_T) continue;
+        int rt = lut_cpu_route_ex(m->lut_mode, m->lut_prec, packed[k].W0.type, cols, nt, sens);
         if (rt == 2) {
             if (packed[k].xq && packed[k].xd) {
                 packed[k].lut_route = 2;
@@ -2288,24 +2373,119 @@ static void mm_lut_prepare(const Model *m, MMJob *packed, int n, MMLutState *st,
             }
             continue;
         }
-        if (rt != 1 || !packed[k].xf) continue;
-        if (rm_view(m)->lut_cache.active && !model_is_gguf(m) && m->mf.base && packed[k].W0.data) {
+        if (rt != 1) continue;
+        if (!packed[k].xf && !(r->lut_hoist_active && packed[k].lut_tok_ids)) continue;
+
+        if (r->lut_cache.active && !model_is_gguf(m) && m->mf.base && packed[k].W0.data) {
             uintptr_t base = (uintptr_t)m->mf.base;
             uintptr_t ptr  = (uintptr_t)packed[k].W0.data;
             if (ptr >= base && (uint64_t)(ptr - base) < m->mf.size) {
-                (void)lut_cache_lookup(&rm_store((Model *)m)->lut_cache,
+                (void)lut_cache_lookup(&r->lut_cache,
                                        (uint64_t)(ptr - base), packed[k].W0.rows,
                                        cols, (uint32_t)packed[k].W0.type, &packed[k].lut_view);
             }
         }
+
+        /* 1. Check graph-level hoisted scope first (0 rebuilds; 0 arena bytes for full/slice hits). */
+        if (r->lut_hoist_active && cols == r->lut_hoist_cols) {
+            if (!packed[k].lut_tok_ids &&
+                packed[k].xf == r->lut_hoist_xf &&
+                (nt == 1 || packed[k].xf_stride == r->lut_hoist_stride) &&
+                nt == r->lut_hoist_nt) {
+                const LutActTable *ht = lut_hoist_ensure(m);
+                if (ht) {
+                    packed[k].lut_route = 1;
+                    packed[k].lut_act = ht;
+                    continue;
+                }
+            }
+            if (!packed[k].lut_tok_ids && packed[k].xf &&
+                (nt == 1 || packed[k].xf_stride == r->lut_hoist_stride) &&
+                packed[k].xf >= r->lut_hoist_xf) {
+                ptrdiff_t df = packed[k].xf - r->lut_hoist_xf;
+                if (df >= 0 && (df % r->lut_hoist_stride) == 0) {
+                    int t0 = (int)(df / r->lut_hoist_stride);
+                    if (t0 >= 0 && t0 + nt <= r->lut_hoist_nt) {
+                        /* Deduplicate identical slices within this batch. */
+                        int found = -1;
+                        for (int t = 0; t < st->n_tabs; t++) {
+                            if (st->key_xf[t] == packed[k].xf &&
+                                st->key_cols[t] == cols &&
+                                st->key_nt[t] == nt &&
+                                (nt == 1 || st->key_stride[t] == packed[k].xf_stride)) {
+                                found = t;
+                                break;
+                            }
+                        }
+                        if (found >= 0) {
+                            packed[k].lut_route = 1;
+                            packed[k].lut_act = &st->tabs[found];
+                            continue;
+                        }
+                        if (st->n_tabs < LUT_BATCH_MAX_TABS) {
+                            const LutActTable *ht = lut_hoist_ensure(m);
+                            if (ht) {
+                                int idx = st->n_tabs++;
+                                st->tabs[idx]       = lut_act_slice(ht, t0, nt);
+                                st->key_xf[idx]     = packed[k].xf;
+                                st->key_stride[idx] = packed[k].xf_stride;
+                                st->key_cols[idx]   = cols;
+                                st->key_nt[idx]     = nt;
+                                st->heap[idx]       = NULL;
+                                packed[k].lut_route = 1;
+                                packed[k].lut_act   = &st->tabs[idx];
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            if (packed[k].lut_tok_ids && st->n_tabs < LUT_BATCH_MAX_TABS) {
+                const LutActTable *ht = lut_hoist_ensure(m);
+                size_t need = lut_act_scratch_bytes(cols, nt, m->lut_prec);
+                if (ht && need) {
+                    void *mem = NULL, *hmem = NULL;
+                    if (arena_buf && arena_off <= arena_cap && need <= arena_cap - arena_off) {
+                        mem = arena_buf + arena_off;
+                        size_t adv = (need + 31u) & ~(size_t)31u;
+                        arena_off = (adv <= arena_cap - arena_off) ? (arena_off + adv) : arena_cap;
+                    } else {
+                        hmem = malloc(need);
+                        mem = hmem;
+                    }
+                    if (mem) {
+                        int idx = st->n_tabs;
+                        if (lut_act_gather_rows(&st->tabs[idx], mem, need, ht,
+                                                packed[k].lut_tok_ids, nt) == 0) {
+                            st->key_xf[idx]     = NULL;
+                            st->key_stride[idx] = 0;
+                            st->key_cols[idx]   = cols;
+                            st->key_nt[idx]     = nt;
+                            st->heap[idx]       = hmem;
+                            st->n_tabs          = idx + 1;
+                            packed[k].lut_route = 1;
+                            packed[k].lut_act   = &st->tabs[idx];
+                            continue;
+                        }
+                        free(hmem);
+                    }
+                }
+            }
+        }
+
+        if (!packed[k].xf) continue;
+
+        /* 2. Batch-local deduplication across projections sharing identical (xf, stride, cols, nt). */
         int found = -1;
-        for (int t = 0; t < st->n_tabs; t++) {
-            if (st->key_xf[t] == packed[k].xf &&
-                st->key_stride[t] == packed[k].xf_stride &&
-                st->key_cols[t] == cols &&
-                st->key_nt[t] == nt) {
-                found = t;
-                break;
+        if (!packed[k].lut_tok_ids) {
+            for (int t = 0; t < st->n_tabs; t++) {
+                if (st->key_xf[t] == packed[k].xf &&
+                    st->key_stride[t] == packed[k].xf_stride &&
+                    st->key_cols[t] == cols &&
+                    st->key_nt[t] == nt) {
+                    found = t;
+                    break;
+                }
             }
         }
         if (found >= 0) {
@@ -2319,10 +2499,10 @@ static void mm_lut_prepare(const Model *m, MMJob *packed, int n, MMLutState *st,
         int idx = st->n_tabs;
         void *mem = NULL;
         void *hmem = NULL;
-        if (stack_off <= stack_cap && need <= stack_cap - stack_off) {
-            mem = stack_buf + stack_off;
+        if (arena_buf && arena_off <= arena_cap && need <= arena_cap - arena_off) {
+            mem = arena_buf + arena_off;
             size_t adv = (need + 31u) & ~(size_t)31u;
-            stack_off = (adv <= stack_cap - stack_off) ? (stack_off + adv) : stack_cap;
+            arena_off = (adv <= arena_cap - arena_off) ? (arena_off + adv) : arena_cap;
         } else {
             hmem = malloc(need);
             if (!hmem) continue;
@@ -2333,14 +2513,14 @@ static void mm_lut_prepare(const Model *m, MMJob *packed, int n, MMLutState *st,
             continue;
         }
         lut_act_build_cpu(packed[k].xf, packed[k].xf_stride, cols, nt, m->lut_prec, &st->tabs[idx]);
-        st->key_xf[idx] = packed[k].xf;
+        st->key_xf[idx]     = packed[k].lut_tok_ids ? NULL : packed[k].xf;
         st->key_stride[idx] = packed[k].xf_stride;
-        st->key_cols[idx] = cols;
-        st->key_nt[idx] = nt;
-        st->heap[idx] = hmem;
-        st->n_tabs = idx + 1;
+        st->key_cols[idx]   = cols;
+        st->key_nt[idx]     = nt;
+        st->heap[idx]       = hmem;
+        st->n_tabs          = idx + 1;
         packed[k].lut_route = 1;
-        packed[k].lut_act = &st->tabs[idx];
+        packed[k].lut_act   = &st->tabs[idx];
     }
 }
 
@@ -2366,11 +2546,102 @@ static void mm_lut_cleanup(MMJob *packed, int n, MMLutState *st) {
 #endif
 MM_NOINLINE void mm_dispatch_lut_active(Model *m, MMJob *packed, int n,
                                         const uint64_t *first, const int *chunk, uint64_t total) {
-    uint8_t lut_stack[65536 + 32];
-    MMLutState st;
-    mm_lut_prepare(m, packed, n, &st, lut_stack, sizeof(lut_stack));
-    mm_dispatch(packed, n, first, chunk, total, 0);
-    mm_lut_cleanup(packed, n, &st);
+    ModelStorage *r = rm_store(m);
+    uint8_t *arena = r->lut_scratch ? (r->lut_scratch + r->lut_hoist_cap) : NULL;
+    size_t arena_cap = r->lut_scratch ? r->lut_batch_cap : 0u;
+    int sens = lut_is_sensitive(m);
+
+    int need_window = (n > LUT_JOB_WIN);
+    if (!need_window) {
+        for (int k = 0; k < n; k++) {
+            if (packed[k].T > LUT_MAX_KERNEL_T &&
+                lut_cpu_route_ex(m->lut_mode, m->lut_prec, packed[k].W0.type,
+                                 packed[k].W0.cols, packed[k].T, sens) > 0) {
+                need_window = 1;
+                break;
+            }
+        }
+    }
+
+    if (!need_window) {
+        MMLutState st;
+        mm_lut_prepare(m, packed, n, &st, arena, arena_cap);
+        mm_dispatch(packed, n, first, chunk, total, 0);
+        mm_lut_cleanup(packed, n, &st);
+        return;
+    }
+
+    /* Windowed + chunked path (e.g., T > 4 prefill or MoE batches with n > LUT_JOB_WIN):
+       Step through fixed windows of at most LUT_JOB_WIN == LUT_BATCH_MAX_TABS jobs on the
+       stack so st.n_tabs can never overflow and no heap allocation is needed.
+       Within each window:
+       1. Run non-LUT jobs (rt == 0) at full T so prefill8/dot_rows4 stay intact.
+       2. Step LUT jobs (rt > 0) in 4-token slices inside the pre-allocated RM_SCRATCH arena. */
+    MMJob sub_jobs[LUT_JOB_WIN];
+    uint64_t sub_first[LUT_JOB_WIN];
+    int sub_chunk[LUT_JOB_WIN];
+
+    for (int j0 = 0; j0 < n; j0 += LUT_JOB_WIN) {
+        int wn = n - j0;
+        if (wn > LUT_JOB_WIN) wn = LUT_JOB_WIN;
+
+        int n_nonlut = 0, max_lut_t = 0;
+        uint64_t tot_nonlut = 0;
+        for (int k = 0; k < wn; k++) {
+            const MMJob *src_j = &packed[j0 + k];
+            int rt = lut_cpu_route_ex(m->lut_mode, m->lut_prec, src_j->W0.type,
+                                      src_j->W0.cols, src_j->T, sens);
+            if (rt > 0) {
+                if (src_j->T > max_lut_t) max_lut_t = src_j->T;
+            } else {
+                int ch = chunk ? chunk[j0 + k] : src_j->dispatch_chunk;
+                sub_jobs[n_nonlut] = *src_j;
+                sub_jobs[n_nonlut].lut_act = NULL;
+                sub_jobs[n_nonlut].lut_route = 0;
+                sub_chunk[n_nonlut] = ch;
+                sub_first[n_nonlut] = tot_nonlut;
+                tot_nonlut += 1u + (uint64_t)(src_j->W.rows - 1) / (unsigned)ch;
+                n_nonlut++;
+            }
+        }
+        if (n_nonlut > 0) {
+            mm_dispatch(sub_jobs, n_nonlut, sub_first, sub_chunk, tot_nonlut, 0);
+        }
+
+        for (int t0 = 0; t0 < max_lut_t; t0 += LUT_MAX_KERNEL_T) {
+            int ns = 0;
+            uint64_t sub_tot = 0;
+            for (int k = 0; k < wn; k++) {
+                const MMJob *src_j = &packed[j0 + k];
+                int rt = lut_cpu_route_ex(m->lut_mode, m->lut_prec, src_j->W0.type,
+                                          src_j->W0.cols, src_j->T, sens);
+                if (rt <= 0 || t0 >= src_j->T) continue;
+                int sub_t = src_j->T - t0;
+                if (sub_t > LUT_MAX_KERNEL_T) sub_t = LUT_MAX_KERNEL_T;
+                int ch = chunk ? chunk[j0 + k] : src_j->dispatch_chunk;
+                int cols = src_j->W0.cols;
+                int nb = cols / QBLOCK;
+                MMJob sj = *src_j;
+                sj.T = sub_t;
+                if (sj.xf) sj.xf += (size_t)t0 * (size_t)sj.xf_stride;
+                if (sj.xq) sj.xq += (size_t)t0 * (size_t)cols;
+                if (sj.xd) sj.xd += (size_t)t0 * (size_t)XD_ROW(nb);
+                sj.out += (size_t)t0 * (size_t)sj.out_stride;
+                if (sj.lut_tok_ids) sj.lut_tok_ids += t0;
+                sub_jobs[ns]  = sj;
+                sub_chunk[ns] = ch;
+                sub_first[ns] = sub_tot;
+                sub_tot += 1u + (uint64_t)(sj.W.rows - 1) / (unsigned)ch;
+                ns++;
+            }
+            if (ns > 0) {
+                MMLutState st;
+                mm_lut_prepare(m, sub_jobs, ns, &st, arena, arena_cap);
+                mm_dispatch(sub_jobs, ns, sub_first, sub_chunk, sub_tot, 0);
+                mm_lut_cleanup(sub_jobs, ns, &st);
+            }
+        }
+    }
 }
 #undef MM_NOINLINE
 
@@ -2802,7 +3073,9 @@ static void hyper_in(Model *m, const HyperConn *hc, int T, float *X, float *inj)
     MMJob j[2]; int nj = 0;
     int full_down=m->hc_work && hc->down.type!=WT_F32;
     int full_up=m->hc_work && hc->up.type!=WT_F32;
-    if ((!full_down && hc->down.type!=WT_F32) || (m->hc_work && inj && hc->inj.type!=WT_F32))
+    lut_sensitive_begin(m);
+    if ((!full_down && mm_needs_q8_input(m, &hc->down, T, 0, 1)) ||
+        (inj && (m->hc_work ? hc->inj.type != WT_F32 : mm_needs_q8_input(m, &hc->inj, T, 0, 1))))
         quant_rows(m->normed, T, W, W, m->qa, m->qad);
     if (full_down) hc_project(m,&hc->down,m->normed,T,m->mid);
     else j[nj++] = job(&hc->down, T, m->normed, W, m->qa, m->qad, m->mid, R);
@@ -2817,10 +3090,11 @@ static void hyper_in(Model *m, const HyperConn *hc, int T, float *X, float *inj)
     for (int i = 0; i < T * R; i++) m->mid[i] = siluf(m->mid[i] / (float)HC);
     if (full_up) hc_project(m,&hc->up,m->mid,T,m->upb);
     else {
-        if (hc->up.type != WT_F32) quant_rows(m->mid, T, R, R, m->qb, m->qbd);
+        if (mm_needs_q8_input(m, &hc->up, T, 0, 1)) quant_rows(m->mid, T, R, R, m->qb, m->qbd);
         j[0] = job(&hc->up, T, m->mid, R, m->qb, m->qbd, m->upb, W);
         mm_run(m, j, 1);
     }
+    lut_sensitive_end(m);
     if (m->hc_measured) m->hc_projections+=full_down+full_up;
     if (tap) {
         moe_stage(m,"hc_mid",T,R,m->mid);
@@ -3024,7 +3298,9 @@ static int ple_forward(Model *m, int T) {
     free(ids);
     if (rc) return rc;
 
-    if (P->key.type != WT_F32 || P->value.type != WT_F32) quant_rows(m->E, T, PD, PD, m->qa, m->qad);
+    if (mm_needs_q8_input(m, &P->key, T, 0, lut_is_sensitive(m)) ||
+        mm_needs_q8_input(m, &P->value, T, 0, lut_is_sensitive(m)))
+        quant_rows(m->E, T, PD, PD, m->qa, m->qad);
     MMJob j[2];
     j[0] = job(&P->key, T, m->E, PD, m->qa, m->qad, m->KB, W);
     j[1] = job(&P->value, T, m->E, PD, m->qa, m->qad, m->VB, D);
@@ -3226,7 +3502,11 @@ static void deltanet(Model *m, Layer *L, int T, int *finished) {
             mm_run(m, j, 4);
         }
 #else
-        quant_rows(m->X, T, D, D, m->qa, m->qad);
+        if (mm_needs_q8_input(m, &L->qkv, T, 0, lut_is_sensitive(m)) ||
+            mm_needs_q8_input(m, &L->z, T, 0, lut_is_sensitive(m)) ||
+            mm_needs_q8_input(m, &L->b, T, 0, lut_is_sensitive(m)) ||
+            mm_needs_q8_input(m, &L->a, T, 0, lut_is_sensitive(m)))
+            quant_rows(m->X, T, D, D, m->qa, m->qad);
         mm_run(m, j, 4);
 #endif
     }
@@ -3266,7 +3546,8 @@ static void deltanet(Model *m, Layer *L, int T, int *finished) {
     if (!direct_prompt_jobs(m,j,1))
 #endif
     {
-        quant_rows(m->CORE, T, VD, VD, m->qa, m->qad);
+        if (mm_needs_q8_input(m, &L->out, T, 0, lut_is_sensitive(m)))
+            quant_rows(m->CORE, T, VD, VD, m->qa, m->qad);
         mm_run(m, j, 1);
     }
     if (stages) prompt_stage("delta_out",m->Y,T,D);
@@ -3988,23 +4269,17 @@ done:
 }
 
 static void ss_apply(Model *m, int mod, const float *x, int xs, float *y, int ys, int nout, int T);
-/* Direct GGUF K blocks multiply the original activation. A shared group
-   still needs packing if any one of its matrices consumes Q8 inputs. */
-static int needs_packed_input(const QMat *w) {
-    int bt = weight_rp_base(w->type);
-    return bt!=WT_F32 && bt!=WT_GG_Q4_K && bt!=WT_GG_Q6_K;
-}
 
 /* LFM2 projects [B,C,X], filters B*X causally, then gates by C.
    The same absolute-position ring is used across prompt chunks and decode. */
 static void shortconv(Model *m,Layer *l,int t) {
-    int d=m->c[C_HIDDEN];
-    if (needs_packed_input(&l->short_in)) quant_rows(m->X,t,d,d,m->qa,m->qad);
+    int d=m->c[C_HIDDEN], sens=lut_is_sensitive(m);
+    if (mm_needs_q8_input(m,&l->short_in,t,0,sens)) quant_rows(m->X,t,d,d,m->qa,m->qad);
     MMJob j=job(&l->short_in,t,m->X,d,m->qa,m->qad,m->QKV,3*d);
     mm_run(m, &j,1);
     LinCtx c={m,l,t};
     pool_run(lin_conv_task,&c,(d+255)/256);
-    if (needs_packed_input(&l->short_out)) quant_rows(m->CORE,t,d,d,m->qa,m->qad);
+    if (mm_needs_q8_input(m,&l->short_out,t,0,sens)) quant_rows(m->CORE,t,d,d,m->qa,m->qad);
     j=job(&l->short_out,t,m->CORE,d,m->qa,m->qad,m->Y,d);
     mm_run(m, &j,1);
 }
@@ -4094,10 +4369,13 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
         if (phase==QVA_VERIFY || !direct_prompt_jobs(m,j,nj))
 #endif
         {
-            if (needs_packed_input(&L->q) || (own && (needs_packed_input(&L->k) || needs_packed_input(&L->v))) || L->has_idx ||
-                (L->attn_gate.data && needs_packed_input(&L->attn_gate)))
+            int ex1 = phase == QVA_VERIFY, sens = lut_is_sensitive(m);
+            if (mm_needs_q8_input(m, &L->q, T, ex1, sens) ||
+                (own && (mm_needs_q8_input(m, &L->k, T, ex1, sens) || mm_needs_q8_input(m, &L->v, T, ex1, sens))) ||
+                (L->has_idx && mm_needs_q8_input(m, &L->idx_qk, T, ex1, sens)) ||
+                (L->attn_gate.data && mm_needs_q8_input(m, &L->attn_gate, T, ex1, sens)))
                 quant_rows(m->X, T, D, D, m->qa, m->qad);
-            mm_run_mode(m, j,nj,-1,phase==QVA_VERIFY);
+            mm_run_mode(m, j,nj,-1,ex1);
         }
         if (m->ss_on && m->ss && L->idx >= 0) {   /* SoloSpec: adapter deltas on the fly (draft pass, CPU layers) */
             int *sl = m->ss->slot + L->idx * 7;
@@ -4265,7 +4543,8 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
     if (phase==QVA_VERIFY || !direct_prompt_jobs(m,j,1))
 #endif
     {
-        if (needs_packed_input(&L->o)) quant_rows(m->AO, T, nh * hd, nh * hd, m->qa, m->qad);
+        if (mm_needs_q8_input(m, &L->o, T, phase == QVA_VERIFY, lut_is_sensitive(m)))
+            quant_rows(m->AO, T, nh * hd, nh * hd, m->qa, m->qad);
         mm_run_mode(m, j,1,-1,phase==QVA_VERIFY);
     }
     if (m->ss_on && m->ss && L->idx >= 0) ss_apply(m, m->ss->slot[L->idx * 7 + 3], m->AO, nh * hd, m->Y, D, D, T);
@@ -4604,7 +4883,8 @@ static void dense_mlp(Model *m, Layer *L, int T, int exact_nt1) {
 #endif
     if (skip_on(m, &L->c_gu, T, 0.5f * m->skip)) skip_mm(m, &L->c_gu, 0.5f * m->skip, m->X, D, T, m->GU, 2 * I);
     else {
-        if (needs_packed_input(&L->mlp_gate) || needs_packed_input(&L->mlp_up))
+        if (mm_needs_q8_input(m, &L->mlp_gate, T, exact_nt1, lut_is_sensitive(m)) ||
+            mm_needs_q8_input(m, &L->mlp_up, T, exact_nt1, lut_is_sensitive(m)))
             quant_rows(m->X, T, D, D, m->qa, m->qad);
 #ifdef VKLLM_METAL
         /* Consume borrowed outputs before the next Metal dispatch. Bypass
@@ -4650,7 +4930,8 @@ static void dense_mlp(Model *m, Layer *L, int T, int exact_nt1) {
     DenseImatrix *di=rm_store(m)->dense_imatrix;
     if (di) dim_collect(di,m,L,T,D,I);
     if (skip_on(m, &L->c_down, T, m->skip)) { skip_mm(m, &L->c_down, m->skip, m->Hs, I, T, m->Y, D); bias_rows(m->Y, D, L->down_b, D, T); return; }
-    if (needs_packed_input(&L->mlp_down)) quant_rows(down_input, T, I, I, m->qb, m->qbd);
+    if (mm_needs_q8_input(m, &L->mlp_down, T, exact_nt1, lut_is_sensitive(m)))
+        quant_rows(down_input, T, I, I, m->qb, m->qbd);
     j[0] = job(&L->mlp_down, T, down_input==m->Hs ? m->Hs : NULL, I, m->qb, m->qbd, m->Y, D);
     mm_run_mode(m, j,1,-1,exact_nt1);
     if (m->ss_on && m->ss && L->idx >= 0) ss_apply(m, m->ss->slot[L->idx * 7 + 6], m->Hs, I, m->Y, D, D, T);
@@ -5064,6 +5345,8 @@ static void moe(Model *m, Layer *L, int T) {
     int D = m->c[C_HIDDEN], E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER];
     int has_sh = SI > 0 && L->sh_gate.data && L->sh_up.data && L->sh_down.data;
     int IM = MI > SI ? MI : SI, nb = D / QBLOCK;
+    int sens = lut_is_sensitive(m);
+    lut_hoist_begin(m, m->X, D, D, T);
     MMJob j[2];
     int nj0 = 0, sig = m->c[C_ROUTER] == 1;
     j[nj0++] = job(&L->router, T, m->X, D, NULL, NULL, m->RL, E);
@@ -5114,77 +5397,112 @@ static void moe(Model *m, Layer *L, int T) {
     int acc = 0;
     for (int e = 0; e < E; e++) { m->ex_start[e] = acc; acc += m->ex_count[e]; m->ex_count[e] = 0; }
     int NA = T * K;
-    quant_rows(m->X, T, D, D, m->qb, m->qbd);  /* quantize each token once, then copy into its slots */
+    int all_lut_ex = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
+                     (lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_gate_up.type, D, 1, sens) == 1) &&
+                     (T <= LUT_MAX_KERNEL_T || lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_gate_up.type, D, T, sens) == 1);
+    int ex_need_q = !all_lut_ex && needs_packed_input(&L->ex_gate_up);
+    int sh_need_q = has_sh && (mm_needs_q8_input(m, &L->sh_gate, T, 0, sens) ||
+                               mm_needs_q8_input(m, &L->sh_up, T, 0, sens));
+    if (ex_need_q || sh_need_q)
+        quant_rows(m->X, T, D, D, m->qb, m->qbd);  /* quantize each token once, then copy into its slots */
     for (int t = 0; t < T; t++)
         for (int k = 0; k < K; k++) {
             int e = m->topi[t * K + k], s = m->ex_start[e] + m->ex_count[e]++;
             m->slot_tok[s] = t; m->slot_w[s] = m->topw[t * K + k];
         }
-    int copy_slots = has_sh ? NA + T : NA;
-    const int8_t *qsh = m->qa + (size_t)NA * D;
-    const float *dsh = m->qad + (size_t)NA * XD_ROW(nb);
+    const int8_t *qsh = NULL;
+    const float *dsh = NULL;
+    if (has_sh && sh_need_q) {
+        qsh = m->qa + (size_t)NA * D;
+        dsh = m->qad + (size_t)NA * XD_ROW(nb);
 #if VKLLM_EXPERIMENT_MOE_INPUT_REUSE
-    /* Shared gate/up see every current token once, in original order. Reuse
-       the still-live read-only quantized input, with routed gathers retained.
-       Keep the legacy copy path for F32, missing or unsupported weights. */
-    if (has_sh &&
-        mm_uses_quantized_input(L->sh_gate.type) && mm_uses_quantized_input(L->sh_up.type)) {
-        qsh = m->qb;
-        dsh = m->qbd;
-        copy_slots = NA;
-        ProjectionCoverage *cov = profile ? active_projection_coverage() : NULL;
-        if (cov) coverage_add(&cov->shared_pack_borrowed_rows[profile->phase], (unsigned)T);
-    }
+        /* Shared gate/up see every current token once, in original order. Reuse
+           the still-live read-only quantized input, with routed gathers retained.
+           Keep the legacy copy path for F32, missing or unsupported weights. */
+        if (mm_uses_quantized_input(L->sh_gate.type) && mm_uses_quantized_input(L->sh_up.type)) {
+            qsh = m->qb;
+            dsh = m->qbd;
+            ProjectionCoverage *cov = profile ? active_projection_coverage() : NULL;
+            if (cov) coverage_add(&cov->shared_pack_borrowed_rows[profile->phase], (unsigned)T);
+        } else
 #endif
-    int lut_gu = (m->lut_mode != LUT_MODE_OFF) &&
-                 (lut_cpu_route(m->lut_mode, L->ex_gate_up.type, D, T) == 1 ||
-                  (T > 1 && lut_cpu_route(m->lut_mode, L->ex_gate_up.type, D, 1) == 1) ||
-                  (has_sh && (lut_cpu_route(m->lut_mode, L->sh_gate.type, D, T) == 1 ||
-                              lut_cpu_route(m->lut_mode, L->sh_up.type, D, T) == 1)));
-    for (int s = 0; s < copy_slots; s++) {
-        int t = s < NA ? m->slot_tok[s] : s - NA;
-        memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
-        memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
-        if (L->ex_gate_up.type == WT_F32 || (has_sh && L->sh_gate.type == WT_F32) || (T > 1 && lut_gu))
-            memcpy(m->Xs + (size_t)s * D, m->X + (size_t)t * D, sizeof(float) * D);
+        {
+            for (int t = 0; t < T; t++) {
+                memcpy(m->qa + (size_t)(NA + t) * D, m->qb + (size_t)t * D, D);
+                memcpy(m->qad + (NA + t) * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
+            }
+        }
     }
+    int hoist_on = rm_view(m)->lut_hoist_active;
     /* phase 1: gate+up projections of every active expert */
     MMJob *jobs = m->moe_jobs;
     int nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
         if (!n) continue;
+        const float *xf_e;
+        const int8_t *xq_e;
+        const float *xd_e;
+        const int *tok_ids = NULL;
+        if (n == 1) {
+            int t = m->slot_tok[s0];
+            xf_e = m->X + (size_t)t * D;
+            xq_e = ex_need_q ? (m->qb + (size_t)t * D) : NULL;
+            xd_e = ex_need_q ? (m->qbd + t * XD_ROW(nb)) : NULL;
+        } else {
+            int lut_e = (m->lut_mode != LUT_MODE_OFF) &&
+                        (lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_gate_up.type, D, n, sens) == 1);
+            int use_hoist_gather = lut_e && hoist_on && (n <= LUT_MAX_KERNEL_T);
+            int need_xs = (L->ex_gate_up.type == WT_F32) || (lut_e && !use_hoist_gather);
+            if (ex_need_q || need_xs) {
+                for (int s = s0; s < s0 + n; s++) {
+                    int t = m->slot_tok[s];
+                    if (ex_need_q) {
+                        memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
+                        memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
+                    }
+                    if (need_xs) memcpy(m->Xs + (size_t)s * D, m->X + (size_t)t * D, sizeof(float) * D);
+                }
+            }
+            xf_e = need_xs ? (m->Xs + (size_t)s0 * D) : NULL;
+            xq_e = ex_need_q ? (m->qa + (size_t)s0 * D) : NULL;
+            xd_e = ex_need_q ? (m->qad + s0 * XD_ROW(nb)) : NULL;
+            if (use_hoist_gather) tok_ids = m->slot_tok + s0;
+        }
         QMat w = expert_rows(m,L,e,0,(int64_t)2*MI);
-        const float *xf_e = (T == 1) ? m->X : (m->Xs + (size_t)s0 * D);
-        jobs[nj++] = job(&w, n, xf_e, D, m->qa + (size_t)s0 * D, m->qad + s0 * XD_ROW(nb),
-                         m->GU + (size_t)s0 * 2 * IM, 2 * IM);
+        jobs[nj] = job(&w, n, xf_e, D, xq_e, xd_e, m->GU + (size_t)s0 * 2 * IM, 2 * IM);
+        jobs[nj].lut_tok_ids = tok_ids;
+        nj++;
     }
     int nrouted = nj;
     if (spec_meter) spec_meter->cpu_expert_sets += (unsigned)nj;
     if (has_sh) {
-        const float *xf_sh = (T == 1 || lut_gu) ? m->X : (m->Xs + (size_t)NA * D);
-        jobs[nj++] = job(&L->sh_gate, T, xf_sh, D, qsh, dsh, m->GU + (size_t)NA * 2 * IM, 2 * IM);
-        jobs[nj++] = job(&L->sh_up, T, xf_sh, D, qsh, dsh, m->GU + (size_t)NA * 2 * IM + SI, 2 * IM);
+        jobs[nj++] = job(&L->sh_gate, T, m->X, D, qsh, dsh, m->GU + (size_t)NA * 2 * IM, 2 * IM);
+        jobs[nj++] = job(&L->sh_up, T, m->X, D, qsh, dsh, m->GU + (size_t)NA * 2 * IM + SI, 2 * IM);
     }
     mm_run_ex(m, jobs, nj, nrouted);
+    lut_hoist_end(m);
     /* SwiGLU */
     int8_t *qe = m->qb, *qs = m->qb + (size_t)NA * MI;
     float *de = m->qbd, *ds = m->qbd + NA * XD_ROW(MI / QBLOCK);
+    int all_lut_dn_ex = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
+                        (lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_down.type, MI, 1, sens) == 1) &&
+                        (T <= LUT_MAX_KERNEL_T || lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_down.type, MI, T, sens) == 1);
+    int need_q_ex = !all_lut_dn_ex && needs_packed_input(&L->ex_down);
+    int need_q_sh = has_sh && mm_needs_q8_input(m, &L->sh_down, T, 0, sens);
     if (fused_swiglu_enabled()) {
         int lut_dn_ex = (m->lut_mode != LUT_MODE_OFF) &&
-                        (lut_cpu_route(m->lut_mode, L->ex_down.type, MI, T) == 1 ||
-                         (T > 1 && lut_cpu_route(m->lut_mode, L->ex_down.type, MI, 1) == 1));
+                        (lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_down.type, MI, T, sens) == 1 ||
+                         (T > 1 && lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_down.type, MI, 1, sens) == 1));
         int need_hs_ex = (L->ex_down.type == WT_F32 || lut_dn_ex || (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32));
-        int need_q_ex = (L->ex_down.type != WT_F32);
         moe_swiglu_quant(m->GU, NA, MI, 2 * IM, need_hs_ex ? m->Hs : NULL, IM,
                          need_q_ex ? qe : NULL, need_q_ex ? de : NULL);
         if (has_sh) {
             int lut_dn_sh = (m->lut_mode != LUT_MODE_OFF) &&
-                            lut_cpu_route(m->lut_mode, L->sh_down.type, SI, T) == 1;
+                            lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->sh_down.type, SI, T, sens) == 1;
             moe_swiglu_quant(m->GU + (size_t)NA * 2 * IM, T, SI, 2 * IM,
                              (L->sh_down.type == WT_F32 || lut_dn_sh) ? m->Hs + (size_t)NA * IM : NULL, IM,
-                             L->sh_down.type != WT_F32 ? qs : NULL,
-                             L->sh_down.type != WT_F32 ? ds : NULL);
+                             need_q_sh ? qs : NULL, need_q_sh ? ds : NULL);
         }
         if (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32) imatrix_add(m, L, NA, IM);
     } else {
@@ -5196,8 +5514,8 @@ static void moe(Model *m, Layer *L, int T) {
             for (int i = 0; i < I; i++) h[i] = siluf(g[i]) * g[I + i];
         }
         if (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32) imatrix_add(m, L, NA, IM);
-        quant_rows(m->Hs, NA, MI, IM, qe, de);
-        if (has_sh) quant_rows(m->Hs + (size_t)NA * IM, T, SI, IM, qs, ds);
+        if (need_q_ex) quant_rows(m->Hs, NA, MI, IM, qe, de);
+        if (has_sh && need_q_sh) quant_rows(m->Hs + (size_t)NA * IM, T, SI, IM, qs, ds);
     }
     /* phase 2: down projections */
     nj = 0;
@@ -5205,11 +5523,15 @@ static void moe(Model *m, Layer *L, int T) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
         if (!n) continue;
         QMat w = expert_rows(m,L,e,1,D);
-        jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * IM, IM, qe + (size_t)s0 * MI, de + s0 * XD_ROW(MI / QBLOCK),
+        jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * IM, IM,
+                         need_q_ex ? (qe + (size_t)s0 * MI) : NULL,
+                         need_q_ex ? (de + s0 * XD_ROW(MI / QBLOCK)) : NULL,
                          m->DS + (size_t)s0 * D, D);
     }
     nrouted = nj;
-    if (has_sh) jobs[nj++] = job(&L->sh_down, T, m->Hs + (size_t)NA * IM, IM, qs, ds, m->DS + (size_t)NA * D, D);
+    if (has_sh) jobs[nj++] = job(&L->sh_down, T, m->Hs + (size_t)NA * IM, IM,
+                                 need_q_sh ? qs : NULL, need_q_sh ? ds : NULL,
+                                 m->DS + (size_t)NA * D, D);
     mm_run_ex(m, jobs, nj, nrouted);
     /* combine */
     memset(m->Y, 0, sizeof(float) * T * D);
@@ -5228,6 +5550,7 @@ static void moe(Model *m, Layer *L, int T) {
    moe() above, without the shared expert. */
 void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *topi, const float *topw, const uint8_t *cpu, float *out) {
     int D = m->c[C_HIDDEN], E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], nb = D / QBLOCK;
+    int sens = lut_is_sensitive(m);
     memset(out, 0, sizeof(float) * (size_t)T * D);
     memset(m->ex_count, 0, sizeof(int) * E);
     int NA = 0;
@@ -5235,13 +5558,19 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
     if (!NA) return;
     int acc = 0;
     for (int e = 0; e < E; e++) { m->ex_start[e] = acc; acc += m->ex_count[e]; m->ex_count[e] = 0; }
-    quant_rows(X, T, D, D, m->qb, m->qbd);
+    int all_lut_ex = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
+                     (lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_gate_up.type, D, 1, sens) == 1) &&
+                     (T <= LUT_MAX_KERNEL_T || lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_gate_up.type, D, T, sens) == 1);
+    int ex_need_q = !all_lut_ex && needs_packed_input(&L->ex_gate_up);
+    if (ex_need_q) quant_rows(X, T, D, D, m->qb, m->qbd);
     for (int t = 0; t < T; t++)
         for (int k = 0; k < K; k++) {
             if (cpu && !cpu[t * K + k]) continue;
             int e = topi[t * K + k], s = m->ex_start[e] + m->ex_count[e]++;
             m->slot_tok[s] = t; m->slot_w[s] = topw[t * K + k];
         }
+    lut_hoist_begin(m, X, D, D, T);
+    int hoist_on = rm_view(m)->lut_hoist_active;
     MMJob *jobs = m->moe_jobs;
     int nj = 0;
     for (int e = 0; e < E; e++) {
@@ -5250,26 +5579,36 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
         const float *xf_e;
         const int8_t *xq_e;
         const float *xd_e;
+        const int *tok_ids = NULL;
         if (n == 1) {
             int t = m->slot_tok[s0];
             xf_e = X + (size_t)t * D;
-            xq_e = m->qb + (size_t)t * D;
-            xd_e = m->qbd + t * XD_ROW(nb);
+            xq_e = ex_need_q ? (m->qb + (size_t)t * D) : NULL;
+            xd_e = ex_need_q ? (m->qbd + t * XD_ROW(nb)) : NULL;
         } else {
-            int need_xs = (L->ex_gate_up.type == WT_F32) ||
-                          (m->lut_mode != LUT_MODE_OFF && lut_cpu_route(m->lut_mode, L->ex_gate_up.type, D, n) == 1);
-            for (int s = s0; s < s0 + n; s++) {
-                int t = m->slot_tok[s];
-                memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
-                memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
-                if (need_xs) memcpy(m->Xs + (size_t)s * D, X + (size_t)t * D, sizeof(float) * D);
+            int lut_e = (m->lut_mode != LUT_MODE_OFF) &&
+                        (lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_gate_up.type, D, n, sens) == 1);
+            int use_hoist_gather = lut_e && hoist_on && (n <= LUT_MAX_KERNEL_T);
+            int need_xs = (L->ex_gate_up.type == WT_F32) || (lut_e && !use_hoist_gather);
+            if (ex_need_q || need_xs) {
+                for (int s = s0; s < s0 + n; s++) {
+                    int t = m->slot_tok[s];
+                    if (ex_need_q) {
+                        memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
+                        memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
+                    }
+                    if (need_xs) memcpy(m->Xs + (size_t)s * D, X + (size_t)t * D, sizeof(float) * D);
+                }
             }
-            xf_e = m->Xs + (size_t)s0 * D;
-            xq_e = m->qa + (size_t)s0 * D;
-            xd_e = m->qad + s0 * XD_ROW(nb);
+            xf_e = need_xs ? (m->Xs + (size_t)s0 * D) : NULL;
+            xq_e = ex_need_q ? (m->qa + (size_t)s0 * D) : NULL;
+            xd_e = ex_need_q ? (m->qad + s0 * XD_ROW(nb)) : NULL;
+            if (use_hoist_gather) tok_ids = m->slot_tok + s0;
         }
         QMat w = expert_rows(m,L,e,0,(int64_t)2*MI);
-        jobs[nj++] = job(&w, n, xf_e, D, xq_e, xd_e, m->GU + (size_t)s0 * 2 * MI, 2 * MI);
+        jobs[nj] = job(&w, n, xf_e, D, xq_e, xd_e, m->GU + (size_t)s0 * 2 * MI, 2 * MI);
+        jobs[nj].lut_tok_ids = tok_ids;
+        nj++;
     }
     int layer = (int)(L - m->layers);
     if (layer >= 0 && layer < MAX_LAYERS && T <= 8) {
@@ -5281,13 +5620,17 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
     }
     if (spec_meter) spec_meter->cpu_expert_sets += (unsigned)nj;
     mm_run_ex(m, jobs, nj, nj);
+    lut_hoist_end(m);
     int8_t *qe = m->qb; float *de = m->qbd;
+    int all_lut_dn = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
+                     (lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_down.type, MI, 1, sens) == 1) &&
+                     (T <= LUT_MAX_KERNEL_T || lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_down.type, MI, T, sens) == 1);
+    int need_q = !all_lut_dn && needs_packed_input(&L->ex_down);
     if (fused_swiglu_enabled()) {
         int lut_dn = (m->lut_mode != LUT_MODE_OFF) &&
-                     (lut_cpu_route(m->lut_mode, L->ex_down.type, MI, T) == 1 ||
-                      (T > 1 && lut_cpu_route(m->lut_mode, L->ex_down.type, MI, 1) == 1));
+                     (lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_down.type, MI, T, sens) == 1 ||
+                      (T > 1 && lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_down.type, MI, 1, sens) == 1));
         int need_hs = (L->ex_down.type == WT_F32 || lut_dn);
-        int need_q = (L->ex_down.type != WT_F32);
         moe_swiglu_quant(m->GU, NA, MI, 2 * MI, need_hs ? m->Hs : NULL, MI,
                          need_q ? qe : NULL, need_q ? de : NULL);
     } else {
@@ -5296,14 +5639,16 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
             float *h = m->Hs + (size_t)s * MI;
             for (int i = 0; i < MI; i++) h[i] = siluf(g[i]) * g[MI + i];
         }
-        quant_rows(m->Hs, NA, MI, MI, qe, de);
+        if (need_q) quant_rows(m->Hs, NA, MI, MI, qe, de);
     }
     nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
         if (!n) continue;
         QMat w = expert_rows(m,L,e,1,D);
-        jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * MI, MI, qe + (size_t)s0 * MI, de + s0 * XD_ROW(MI / QBLOCK),
+        jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * MI, MI,
+                         need_q ? (qe + (size_t)s0 * MI) : NULL,
+                         need_q ? (de + s0 * XD_ROW(MI / QBLOCK)) : NULL,
                          m->DS + (size_t)s0 * D, D);
     }
     mm_run_ex(m, jobs, nj, nj);
@@ -5353,7 +5698,8 @@ static void post_norm_rows(Model *m, const float *w, int T) {
 /* Gemma 4 E-models: the per-layer inputs of the T new rows, (norm(proj(embedding) / sqrt(D)) + table row * sqrt(width)) / sqrt(2), for every layer */
 static void gple_prepare(Model *m, const int *tokens, int T) {
     int D = m->c[C_HIDDEN], NL = m->c[C_LAYERS], pd = m->gple_dim, PW = NL * pd;
-    quant_rows(m->X, T, D, D, m->qa, m->qad);
+    if (mm_needs_q8_input(m, &m->gple_proj, T, 0, lut_is_sensitive(m)))
+        quant_rows(m->X, T, D, D, m->qa, m->qad);
     MMJob j = job(&m->gple_proj, T, m->X, D, m->qa, m->qad, m->PLP, PW);
     mm_run(m, &j, 1);
     float *tab = m->PG;   /* scratch: one table row */
@@ -5370,7 +5716,9 @@ static void gple_prepare(Model *m, const int *tokens, int T) {
 }
 static void ple_block(Model *m, Layer *L, int T) {
     int D = m->c[C_HIDDEN], NL = m->c[C_LAYERS], pd = m->gple_dim;
-    quant_rows(m->H, T, D, D, m->qa, m->qad);
+    int sens = lut_is_sensitive(m);
+    if (mm_needs_q8_input(m, &L->ple_gate, T, 0, sens))
+        quant_rows(m->H, T, D, D, m->qa, m->qad);
     MMJob j = job(&L->ple_gate, T, m->H, D, m->qa, m->qad, m->PG, pd);
     mm_run(m, &j, 1);
     for (int t = 0; t < T; t++) {
@@ -5378,7 +5726,8 @@ static void ple_block(Model *m, Layer *L, int T) {
         const float *pli = m->PLI + ((size_t)t * NL + L->idx) * pd;
         for (int i = 0; i < pd; i++) g[i] = gelu_tanhf(g[i]) * pli[i];
     }
-    quant_rows(m->PG, T, pd, pd, m->qb, m->qbd);
+    if (mm_needs_q8_input(m, &L->ple_proj, T, 0, sens))
+        quant_rows(m->PG, T, pd, pd, m->qb, m->qbd);
     j = job(&L->ple_proj, T, m->PG, pd, m->qb, m->qbd, m->Y, D);
     mm_run(m, &j, 1);
     post_norm_rows(m, L->ple_norm, T);
@@ -5468,7 +5817,8 @@ static void lm_head_mode(Model *m, const float *x, int n, float *logits, int exa
     int D = m->c[C_HIDDEN];
     MP_BEGIN;
     if (profile) profile->full_rows[profile->phase] += (uint64_t)n;
-    if (needs_packed_input(&m->lm_head)) quant_rows(x, n, D, D, m->qa, m->qad);
+    if (mm_needs_q8_input(m, &m->lm_head, n, exact_nt1, lut_is_sensitive(m)))
+        quant_rows(x, n, D, D, m->qa, m->qad);
     MMJob j = job(&m->lm_head, n, x, D, m->qa, m->qad, logits, m->c[C_VOCAB]);
     mm_run_mode(m, &j,1,-1,exact_nt1);
     MP_END(MP_FULL_HEAD);
@@ -5937,17 +6287,21 @@ static void mtp_rows(Model *m, const float *hid, const int *next, int slot0, int
             memcpy(m->cat2 + (size_t)r * 2 * D, e + (size_t)r * D, sizeof(float) * D);
             rmsnorm(m->cat2 + (size_t)r * 2 * D + D, hid + (size_t)r * D, P->hnorm, D, m->eps, 1);
         }
-        if (P->fc.type != WT_F32) quant_rows(m->cat2, R, 2 * D, 2 * D, m->qa, m->qad);
+        if (mm_needs_q8_input(m, &P->fc, R, 0, lut_is_sensitive(m)))
+            quant_rows(m->cat2, R, 2 * D, 2 * D, m->qa, m->qad);
         MMJob j = job(&P->fc, R, m->cat2, 2 * D, m->qa, m->qad, m->H, D);
         mm_run(m, &j, 1);
     } else {
-        if (P->e_proj.type != WT_F32) quant_rows(e, R, D, D, m->qa, m->qad);
+        int sens = lut_is_sensitive(m);
+        if (mm_needs_q8_input(m, &P->e_proj, R, 0, sens))
+            quant_rows(e, R, D, D, m->qa, m->qad);
         MMJob j = job(&P->e_proj, R, e, D, m->qa, m->qad, m->Y, D);
         mm_run(m, &j, 1);
         for (int r = 0; r < R; r++)
             for (int s = 0; s < HC; s++)
                 rmsnorm(m->cat2 + (size_t)r * W + s * D, hid + (size_t)r * W + s * D, P->hnorm + s * D, D, m->eps, 1);
-        if (P->h_proj.type != WT_F32) quant_rows(m->cat2, R * HC, D, D, m->qa, m->qad);
+        if (mm_needs_q8_input(m, &P->h_proj, R * HC, 0, sens))
+            quant_rows(m->cat2, R * HC, D, D, m->qa, m->qad);
         j = job(&P->h_proj, R * HC, m->cat2, D, m->qa, m->qad, m->H, D);
         mm_run(m, &j, 1);
         for (int r = 0; r < R; r++)
@@ -10774,10 +11128,56 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     m->ex_prefetch = env_bool_default("VKLLM_CPU_EX_PREFETCH", 1);
     m->lut_mode = lut_resolve_mode(g_lut_mode);
     m->lut_prec = lut_resolve_prec(g_lut_prec);
-    if (m->lut_mode != LUT_MODE_OFF)
-        fprintf(stderr, "lut: %s (%s, %s activation tables)\n",
+    if (m->lut_mode != LUT_MODE_OFF) {
+        int max_lut_cols = D;
+        int lut_cands[] = {
+            2 * D, W, R, nh * m->hdm, VD, m->imax, MI, SI, PD, m->gple_dim,
+            m->df.on ? m->df.feat_w : 0, m->df.on ? m->df.H : 0,
+            m->df.on ? m->df.nh * m->df.hd : 0, m->df.on ? m->df.I : 0
+        };
+        for (size_t ci = 0; ci < sizeof(lut_cands) / sizeof(lut_cands[0]); ci++) {
+            if (lut_cands[ci] > max_lut_cols) max_lut_cols = lut_cands[ci];
+        }
+        if (m->dir && m->ndir > 0) {
+            for (int di = 0; di < m->ndir; di++) {
+                const VkllmTensor *t = &m->dir[di];
+                if (t->ndim >= 2 && t->ndim <= 4) {
+                    uint64_t tc = t->shape[t->ndim - 1];
+                    if (tc <= (1u << 20) && (int)tc > max_lut_cols &&
+                        lut_cpu_route_ex(LUT_MODE_ON, m->lut_prec, (int)t->type, (int)tc, 1, 1) == 1) {
+                        max_lut_cols = (int)tc;
+                    }
+                }
+            }
+        }
+        int hoist_cols = W > D ? W : D;
+        size_t align32 = 31u;
+        size_t h_cap = (lut_act_scratch_bytes(hoist_cols, LUT_HOIST_MAX_T, m->lut_prec) + 63u) & ~(size_t)63u;
+        size_t wide_one = (lut_act_scratch_bytes(max_lut_cols, LUT_MAX_KERNEL_T, m->lut_prec) + align32) & ~align32;
+        size_t b_cap = 2u * wide_one;
+        if (K > 0) {
+            size_t moe1 = (size_t)(LUT_MAX_KERNEL_T * K + LUT_MAX_KERNEL_T) *
+                          ((lut_act_scratch_bytes(D, 1, m->lut_prec) + align32) & ~align32);
+            int dn_w = MI > 0 ? MI : D;
+            size_t moe2 = (size_t)(LUT_MAX_KERNEL_T * K) *
+                          ((lut_act_scratch_bytes(dn_w, 1, m->lut_prec) + align32) & ~align32);
+            if (SI > 0) moe2 += (lut_act_scratch_bytes(SI, LUT_MAX_KERNEL_T, m->lut_prec) + align32) & ~align32;
+            if (moe1 > b_cap) b_cap = moe1;
+            if (moe2 > b_cap) b_cap = moe2;
+        }
+        b_cap = (b_cap + 63u) & ~(size_t)63u;
+        size_t tot_lut = h_cap + b_cap;
+        uint8_t *lbuf = tot_lut ? (uint8_t *)rm_aligned(m, RM_SCRATCH, tot_lut) : NULL;
+        if (lbuf) {
+            rm_store(m)->lut_scratch   = lbuf;
+            rm_store(m)->lut_hoist_cap = h_cap;
+            rm_store(m)->lut_batch_cap = b_cap;
+        }
+        fprintf(stderr, "lut: %s (%s, %s activation tables, %.1f KB scratch)\n",
                 lut_mode_name(m->lut_mode), lut_isa_name(),
-                m->lut_prec == LUT_PREC_FP32 ? "fp32" : "int16");
+                m->lut_prec == LUT_PREC_FP32 ? "fp32" : "int16",
+                (double)(lbuf ? tot_lut : 0u) / 1024.0);
+    }
     {
         int want_lut_compile = g_lut_compile || env_bool_default("VKLLM_LUT_COMPILE", 0);
         uint64_t lut_cap = g_lut_cache_max_bytes;
@@ -10996,6 +11396,7 @@ void model_free(Model *m) {
 #endif
     unmap_file(&rm_store(m)->rp_mf);
     lut_cache_close(&rm_store(m)->lut_cache);
+    aligned_free(rm_store(m)->lut_scratch);
     ss_free(m->ss);
     if (model_is_gguf(m)) {
         ModelStorage *r=rm_store(m);

@@ -1,8 +1,10 @@
-/* Shared CPU activation-LUT & codebook-LUT execution interface (Phase L0-L1). */
+/* Shared CPU activation-LUT & codebook-LUT execution interface (Phase L0-L2). */
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 #include "core/public/lut_layout.h"
+
+enum { LUT_MAX_KERNEL_T = 4 };
 
 typedef struct {
     uint8_t *lo;    /* [nt][nb * 8][16] unsigned low bytes (LUT_PREC_INT16) */
@@ -22,6 +24,10 @@ int         lut_resolve_prec(int cli_prec);
 const char *lut_mode_name(int mode);
 const char *lut_isa_name(void);
 
+/* Extended CPU LUT router supporting G3 sensitive projections (hyper-connections, Gemma 4 FP32 mode)
+   and arbitrary-T 4-token chunking when mode == LUT_MODE_ON, sensitive != 0, or on ARM64 NEON. */
+int lut_cpu_route_ex(int mode, int prec, int wire_type, int cols, int nt, int sensitive);
+
 /* Returns CPU LUT routing kind for (mode, wire_type, cols, nt):
    - 1 when an activation LutActTable (`xf`) is required;
    - 2 on ARM64 for weight-codebook LUT types (WT_IQ4NL, WT_KF4) that consume (xq, xd) directly;
@@ -30,6 +36,24 @@ int lut_cpu_route(int mode, int wire_type, int cols, int nt);
 
 /* Bind a LutActTable over caller-provided scratch buffer of at least lut_act_scratch_bytes(cols, nt, prec). */
 int lut_act_init(LutActTable *dst, void *scratch, size_t scratch_cap, int cols, int nt, int prec);
+
+/* Zero-copy contiguous token sub-slice [t0, t0 + sub_nt) over an already-built LutActTable. */
+static inline LutActTable lut_act_slice(const LutActTable *src, int t0, int sub_nt) {
+    LutActTable s = *src;
+    size_t blk_off = (size_t)t0 * (size_t)src->nb;
+    if (s.lo)    s.lo    += blk_off * 128u;
+    if (s.hi)    s.hi    += blk_off * 128u;
+    if (s.f32)   s.f32   += blk_off * 128u;
+    if (s.scale) s.scale += blk_off;
+    if (s.bsum)  s.bsum  += blk_off;
+    s.nt = sub_nt;
+    return s;
+}
+
+/* Assemble a [sub_nt]-row LutActTable over [scratch] by copying pre-built rows tok_ids[0..sub_nt-1]
+   from [src] (avoids float gather + subset-sum rebuild for multi-token MoE experts). Returns 0 on success. */
+int lut_act_gather_rows(LutActTable *dst, void *scratch, size_t scratch_cap,
+                        const LutActTable *src, const int *tok_ids, int sub_nt);
 
 /* Build centered {-1, +1} g=4 subset-sum tables for [nt] activation rows (x_t at x + t * x_stride). */
 void lut_act_build_cpu(const float *x, int x_stride, int cols, int nt, int prec, LutActTable *dst);

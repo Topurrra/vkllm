@@ -27,8 +27,8 @@ static void ink_rmsw(float *out, const float *x, const float *w, int n) {
 }
 /* Y (T rows of W->rows) = W X, several matrices of the same input at once (one quantization, one parallel run) */
 static void ink_mm_n(Model *m, const float *X, int T, int cols, const QMat **W, float **Y, int n) {
-    MMJob jobs[8]; int quant = 0;
-    for (int i = 0; i < n; i++) if (W[i]->type != WT_F32) quant = 1;
+    MMJob jobs[8]; int quant = 0, sens = lut_is_sensitive(m);
+    for (int i = 0; i < n; i++) if (mm_needs_q8_input(m, W[i], T, 0, sens)) quant = 1;
     if (quant) quant_rows(X, T, cols, cols, m->qa, m->qad);
     for (int i = 0; i < n; i++) jobs[i] = job(W[i], T, X, cols, quant ? m->qa : NULL, quant ? m->qad : NULL, Y[i], (int)W[i]->rows);
     mm_run(m, jobs, n);
@@ -200,7 +200,9 @@ static void ink_softcap_task(void *v, int task, int th) {
 static void ink_moe(Model *m, const InkLayer *IL, int T) {
     Ink *k = m->ink;
     int D = m->c[C_HIDDEN], E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], nb = D / QBLOCK;
+    int sens = lut_is_sensitive(m);
     float scale = m->c[C_ROUTE_SCALE] > 0 ? (float)m->c[C_ROUTE_SCALE] / 10000.0f : 1.0f;
+    lut_hoist_begin(m, m->X, D, D, T);
     MMJob j0 = job(&IL->router, T, m->X, D, NULL, NULL, m->RL, E);
     mm_run(m, &j0, 1);
     float *pick = m->tmp;
@@ -231,35 +233,74 @@ static void ink_moe(Model *m, const InkLayer *IL, int T) {
     int acc = 0;
     for (int e = 0; e < E; e++) { m->ex_start[e] = acc; acc += m->ex_count[e]; m->ex_count[e] = 0; }
     int NA = T * K;
-    quant_rows(m->X, T, D, D, m->qb, m->qbd);
+    int all_lut_ex = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
+                     (lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_gate_up.type, D, 1, sens) == 1) &&
+                     (T <= LUT_MAX_KERNEL_T || lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_gate_up.type, D, T, sens) == 1);
+    int ex_need_q = !all_lut_ex && needs_packed_input(&IL->ex_gate_up);
+    if (ex_need_q) quant_rows(m->X, T, D, D, m->qb, m->qbd);
     for (int t = 0; t < T; t++)
         for (int kk = 0; kk < K; kk++) {
             int e = m->topi[t * K + kk], s = m->ex_start[e] + m->ex_count[e]++;
             m->slot_tok[s] = t; m->slot_w[s] = m->topw[t * K + kk];
         }
-    for (int s = 0; s < NA; s++) {
-        int t = m->slot_tok[s];
-        memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
-        memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
-    }
+    int hoist_on = rm_view(m)->lut_hoist_active;
     MMJob jobs_stack[258];
     MMJob *jobs = (E + 1 <= 258) ? jobs_stack : (MMJob *)malloc(sizeof(MMJob) * (size_t)(E + 1));
     int nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
         if (!n) continue;
+        const float *xf_e;
+        const int8_t *xq_e;
+        const float *xd_e;
+        const int *tok_ids = NULL;
+        if (n == 1) {
+            int t = m->slot_tok[s0];
+            xf_e = m->X + (size_t)t * D;
+            xq_e = ex_need_q ? (m->qb + (size_t)t * D) : NULL;
+            xd_e = ex_need_q ? (m->qbd + t * XD_ROW(nb)) : NULL;
+        } else {
+            int lut_e = (m->lut_mode != LUT_MODE_OFF) &&
+                        (lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_gate_up.type, D, n, sens) == 1);
+            int use_hoist_gather = lut_e && hoist_on && (n <= LUT_MAX_KERNEL_T);
+            int need_xs = (IL->ex_gate_up.type == WT_F32) || (lut_e && !use_hoist_gather);
+            if (ex_need_q || need_xs) {
+                for (int s = s0; s < s0 + n; s++) {
+                    int t = m->slot_tok[s];
+                    if (ex_need_q) {
+                        memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
+                        memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
+                    }
+                    if (need_xs) memcpy(m->Xs + (size_t)s * D, m->X + (size_t)t * D, sizeof(float) * D);
+                }
+            }
+            xf_e = need_xs ? (m->Xs + (size_t)s0 * D) : NULL;
+            xq_e = ex_need_q ? (m->qa + (size_t)s0 * D) : NULL;
+            xd_e = ex_need_q ? (m->qad + s0 * XD_ROW(nb)) : NULL;
+            if (use_hoist_gather) tok_ids = m->slot_tok + s0;
+        }
         QMat w = sub_rows(&IL->ex_gate_up, (int64_t)e * 2 * MI, 2 * MI);
-        jobs[nj++] = job(&w, n, m->Xs + (size_t)s0 * D, D, m->qa + (size_t)s0 * D, m->qad + s0 * XD_ROW(nb), m->GU + (size_t)s0 * 2 * MI, 2 * MI);
+        jobs[nj] = job(&w, n, xf_e, D, xq_e, xd_e, m->GU + (size_t)s0 * 2 * MI, 2 * MI);
+        jobs[nj].lut_tok_ids = tok_ids;
+        nj++;
     }
     mm_run(m, jobs, nj);
+    lut_hoist_end(m);
     ink_apply_situ(m->GU, m->Hs, NA, MI, k->situ_b, k->situ_lb);
-    quant_rows(m->Hs, NA, MI, MI, m->qb, m->qbd);
+    int all_lut_dn = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
+                     (lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_down.type, MI, 1, sens) == 1) &&
+                     (T <= LUT_MAX_KERNEL_T || lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_down.type, MI, T, sens) == 1);
+    int need_q_dn = !all_lut_dn && needs_packed_input(&IL->ex_down);
+    if (need_q_dn) quant_rows(m->Hs, NA, MI, MI, m->qb, m->qbd);
     nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
         if (!n) continue;
         QMat w = sub_rows(&IL->ex_down, (int64_t)e * D, D);
-        jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * MI, MI, m->qb + (size_t)s0 * MI, m->qbd + s0 * XD_ROW(MI / QBLOCK), m->DS + (size_t)s0 * D, D);
+        jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * MI, MI,
+                         need_q_dn ? (m->qb + (size_t)s0 * MI) : NULL,
+                         need_q_dn ? (m->qbd + s0 * XD_ROW(MI / QBLOCK)) : NULL,
+                         m->DS + (size_t)s0 * D, D);
     }
     mm_run(m, jobs, nj);
     if (jobs != jobs_stack) free(jobs);
@@ -271,6 +312,7 @@ static void ink_moe(Model *m, const InkLayer *IL, int T) {
 void model_ink_moe_cpu(Model *m, int ip, int T, const float *X, const int *topi, const float *topw, const uint8_t *cpu, float *out) {
     Ink *k = m->ink; const InkLayer *IL = &k->L[ip];
     int D = k->D, E = k->E, K = k->K, MI = k->MI, nb = D / QBLOCK;
+    int sens = lut_is_sensitive(m);
     memset(out, 0, sizeof(float) * (size_t)T * D);
     memset(m->ex_count, 0, sizeof(int) * E);
     int NA = 0;
@@ -278,36 +320,76 @@ void model_ink_moe_cpu(Model *m, int ip, int T, const float *X, const int *topi,
     if (!NA) return;
     int acc = 0;
     for (int e = 0; e < E; e++) { m->ex_start[e] = acc; acc += m->ex_count[e]; m->ex_count[e] = 0; }
-    quant_rows(X, T, D, D, m->qb, m->qbd);
+    int all_lut_ex = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
+                     (lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_gate_up.type, D, 1, sens) == 1) &&
+                     (T <= LUT_MAX_KERNEL_T || lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_gate_up.type, D, T, sens) == 1);
+    int ex_need_q = !all_lut_ex && needs_packed_input(&IL->ex_gate_up);
+    if (ex_need_q) quant_rows(X, T, D, D, m->qb, m->qbd);
     for (int t = 0; t < T; t++)
         for (int kk = 0; kk < K; kk++) {
             if (cpu && !cpu[t * K + kk]) continue;
             int e = topi[t * K + kk], s = m->ex_start[e] + m->ex_count[e]++;
             m->slot_tok[s] = t; m->slot_w[s] = topw[t * K + kk];
         }
-    for (int s = 0; s < NA; s++) {
-        int t = m->slot_tok[s];
-        memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
-        memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
-    }
+    lut_hoist_begin(m, X, D, D, T);
+    int hoist_on = rm_view(m)->lut_hoist_active;
     MMJob jobs_stack[258];
     MMJob *jobs = (E + 1 <= 258) ? jobs_stack : (MMJob *)malloc(sizeof(MMJob) * (size_t)(E + 1));
     int nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
         if (!n) continue;
+        const float *xf_e;
+        const int8_t *xq_e;
+        const float *xd_e;
+        const int *tok_ids = NULL;
+        if (n == 1) {
+            int t = m->slot_tok[s0];
+            xf_e = X + (size_t)t * D;
+            xq_e = ex_need_q ? (m->qb + (size_t)t * D) : NULL;
+            xd_e = ex_need_q ? (m->qbd + t * XD_ROW(nb)) : NULL;
+        } else {
+            int lut_e = (m->lut_mode != LUT_MODE_OFF) &&
+                        (lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_gate_up.type, D, n, sens) == 1);
+            int use_hoist_gather = lut_e && hoist_on && (n <= LUT_MAX_KERNEL_T);
+            int need_xs = (IL->ex_gate_up.type == WT_F32) || (lut_e && !use_hoist_gather);
+            if (ex_need_q || need_xs) {
+                for (int s = s0; s < s0 + n; s++) {
+                    int t = m->slot_tok[s];
+                    if (ex_need_q) {
+                        memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
+                        memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
+                    }
+                    if (need_xs) memcpy(m->Xs + (size_t)s * D, X + (size_t)t * D, sizeof(float) * D);
+                }
+            }
+            xf_e = need_xs ? (m->Xs + (size_t)s0 * D) : NULL;
+            xq_e = ex_need_q ? (m->qa + (size_t)s0 * D) : NULL;
+            xd_e = ex_need_q ? (m->qad + s0 * XD_ROW(nb)) : NULL;
+            if (use_hoist_gather) tok_ids = m->slot_tok + s0;
+        }
         QMat w = sub_rows(&IL->ex_gate_up, (int64_t)e * 2 * MI, 2 * MI);
-        jobs[nj++] = job(&w, n, m->Xs + (size_t)s0 * D, D, m->qa + (size_t)s0 * D, m->qad + s0 * XD_ROW(nb), m->GU + (size_t)s0 * 2 * MI, 2 * MI);
+        jobs[nj] = job(&w, n, xf_e, D, xq_e, xd_e, m->GU + (size_t)s0 * 2 * MI, 2 * MI);
+        jobs[nj].lut_tok_ids = tok_ids;
+        nj++;
     }
     mm_run(m, jobs, nj);
+    lut_hoist_end(m);
     ink_apply_situ(m->GU, m->Hs, NA, MI, k->situ_b, k->situ_lb);
-    quant_rows(m->Hs, NA, MI, MI, m->qb, m->qbd);
+    int all_lut_dn = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
+                     (lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_down.type, MI, 1, sens) == 1) &&
+                     (T <= LUT_MAX_KERNEL_T || lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_down.type, MI, T, sens) == 1);
+    int need_q_dn = !all_lut_dn && needs_packed_input(&IL->ex_down);
+    if (need_q_dn) quant_rows(m->Hs, NA, MI, MI, m->qb, m->qbd);
     nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
         if (!n) continue;
         QMat w = sub_rows(&IL->ex_down, (int64_t)e * D, D);
-        jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * MI, MI, m->qb + (size_t)s0 * MI, m->qbd + s0 * XD_ROW(MI / QBLOCK), m->DS + (size_t)s0 * D, D);
+        jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * MI, MI,
+                         need_q_dn ? (m->qb + (size_t)s0 * MI) : NULL,
+                         need_q_dn ? (m->qbd + s0 * XD_ROW(MI / QBLOCK)) : NULL,
+                         m->DS + (size_t)s0 * D, D);
     }
     mm_run(m, jobs, nj);
     if (jobs != jobs_stack) free(jobs);
@@ -363,6 +445,7 @@ static void ink_layer(Model *m, int ip, int il, const float *cur, float *out, in
         const QMat *w0[6] = {&IL->wq, &IL->wgate, &IL->wrel, &IL->wsink}; float *y0[6] = {k->Q, k->Gt, k->Rb, k->Sk}; int n0 = 4;
         int shared = xn[1] == xn[0];
         if (shared) { w0[n0] = &IL->wk; y0[n0++] = k->Kb; w0[n0] = &IL->wv; y0[n0++] = k->Vb; }
+        if (shared && !IL->swa) lut_hoist_begin(m, xn[0], D, D, T);
         ink_mm_n(m, xn[0], T, D, w0, y0, n0);
         if (!shared) {
             const QMat *w1[2] = {&IL->wk, &IL->kcp}; float *y1[2] = {k->Kb, k->dynK};
@@ -372,6 +455,7 @@ static void ink_layer(Model *m, int ip, int il, const float *cur, float *out, in
         } else if (!IL->swa) {
             const QMat *w1[2] = {&IL->kcp, &IL->vcp}; float *y1[2] = {k->dynK, k->dynV};
             ink_mm_n(m, xn[0], T, D, w1, y1, 2);
+            lut_hoist_end(m);
         }
     }
     ink_conv(T, KV, k->Kb, IL->k_conv, IL->swa ? NULL : k->dynK, nkv, conv_k, k->Kc, snap_k, sn);

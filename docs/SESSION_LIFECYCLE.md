@@ -10,9 +10,10 @@ The shared flags in `src/session_caps.h` describe which operations a live runtim
 
 | Runtime | Allowed scope | Limits |
 |---|---|---|
-| Classic text | Reset, continuation and eligible prefix snapshots. Plain compatible state can truncate. | In-flight verification and broken draft state restrict capture. Only eligible CPU-owned layouts support disk state. |
+| Classic text (`.vklm` & direct `.gguf`) | Reset, continuation, `SrvRadix` snapshots, and `/v1/sessions` persistent disk sessions (CPU & GPU, `M9.3`). Plain compatible state can truncate. | In-flight verification and broken draft state restrict capture. CLI `--tool-cache` stays restricted to eligible CPU-owned layouts. |
 | Sparse KV | Completed prefixes include active key bounds and rebuild page residency on restore. Sparse disk state uses version 3. | Earlier sparse caches require fresh prefill. Other layouts keep version 2. Arbitrary sparse truncation and sparse SoloSpec rollback stay disabled. |
-| Inkling and SSD spill | Continue live state where supported. | No generic snapshot recovery. LoopRes separately exposes reset only. |
+| Inkling-2-Mini | Continue live state, `SrvRadix` snapshots, and `/v1/sessions` persistent disk sessions (CPU & GPU, `M9.2`). | No arbitrary truncation; `StateHdr.ple_slots` encodes per-visit count and GPU mode. |
+| SSD spill & LoopRes | Continue live state where supported. | No generic snapshot recovery. LoopRes separately exposes reset only. |
 | Lightning | Reset, interactive continuation, `NlRadix` HTTP prefix reuse, and keyed `NLSTATE1` disk sessions (`SESSION_DISK`). | Disk load validates header, model key, base `.vklm` mapped size, exact file length, in-vocab token IDs, finite Mamba F32 state, and non-NaN FP8 KV before activation; failed loads reset live state. No classic slot restore or arbitrary Mamba truncation. |
 | DiffusionGemma | Reset per turn. | No cross-turn continuation or generic snapshot. |
 

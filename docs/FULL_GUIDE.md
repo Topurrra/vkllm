@@ -663,8 +663,8 @@ On the command line: `--tools tools.json`, `--tool-approval allow`, and so on.
 
 ### Limits
 
-- Models with tools: Qwen3.5 / Qwen3.6, Qwen4, MiniCPM5 1B / 2B and Llama 3.1+ (each in its own tool-call format).
-  No tools on MiniCPM5 15B-A2.5B, Gemma 4, Inkling-2 or Mistral (`[TOOL_CALLS]`); they chat without them.
+- Models with tools: Qwen3.5 / Qwen3.6, Qwen4, Nemotron 3.5 Lightning (`--serve` OpenAI/Anthropic `tools`), Gemma 4 (`<tool_call>`), MiniCPM5 1B / 2B and Llama 3.1+ (each in its own tool-call format).
+  No tools on MiniCPM5 15B-A2.5B, Inkling-2 or Mistral (`[TOOL_CALLS]`); they chat without them.
 - MCP servers that run as programs (stdio) only, not web (`url`) ones. Tools only, not MCP "resources" or "prompts".
 - Pictures returned by a tool are not shown to the model (it's told there was one).
 - A tool runs with your permissions. Use `ask` (the default) for anything that writes, deletes or sends, and put
@@ -1327,7 +1327,7 @@ are soft-capped (30 * tanh(x / 30)); on the global layers of the 12B and 31B the
 **Chat.** `<bos><|turn>system\n...<turn|>\n<|turn>user\n...<turn|>\n<|turn>model\n`; the system turn exists when there is a system prompt or thinking is on. Messages are trimmed like the template does. Thinking: with `effort = on` (or `reasoning_effort` high / medium / low) vkllm writes `<|think|>` into the system turn and
 the model answers with `<|channel>thought ... <channel|>` and then the answer (gray in the console, `reasoning_content` over `--serve`); `auto` and `off` do what the template does without `enable_thinking`.
 
-**Limits.** No pictures or audio; no tools (MCP: a `--serve` request with `tools` gets HTTP 400, Gemma's tool format is not written); no GGUF (`--gguf` is for Inkling-2); no draft model tried. The sliding layers keep all positions in the cache (a long context takes the memory of a full cache; the 12B at 16K words needs 5.4 GB for f16, so prefer `kv_type = q8`).
+**Limits.** No pictures or audio; native `<tool_call>` tools are supported (`M9.3`); no GGUF (`--gguf` is for Inkling-2); no draft model tried. The sliding layers keep all positions in the cache (a long context takes the memory of a full cache; the 12B at 16K words needs 5.4 GB for f16, so prefer `kv_type = q8`).
 **Key/value cache quality:** Gemma's softmax is sharp (unscaled scores), so rounding of the cache shows: on E2B (vs transformers) f16 KL 0.00000, **q8 0.001**, **q4 0.05** (95% same top word); `kv_type = auto` can pick q4 for a very long context on a small GPU, so set `kv_type = q8` if you care. On the CPU the 8-bit rounding of activations costs more than on other models
 (E2B q8: KL 0.006-0.028; the GPU, which does not round them, 0.001-0.009; with `--dense f32` both are exact). `--gpu-check` has wider limits for Gemma (0.56 for f16 / q8 caches, 5 for q4) because the same sharpness amplifies the unavoidable CPU / GPU differences; a broken GPU shows an average near 7.
 
@@ -2177,8 +2177,7 @@ thinking mode, so `effort` has no effect. No pictures, tools or draft model. KV 
 
 Decode is on par with llama.cpp on the CPU and about 12% faster with the GPU; reading a long prompt is still slower than llama.cpp's CPU.
 
-**GPU path** (`src/gpu_vk.c`, new shaders `inkmix`, `inkconv`, `inkvec`, `inkattn`; `mm` / `mm4` / `mm_coop` got the IQ4_NL table lookup): all 48 layer visits run on the GPU: the depth mixing, the loop
-controllers, the convolutions, the attention with the relative-position bias and sinks (local layers use a ring buffer of window + batch rows), the router and the cached experts. The dense weights (0.5 GB), the per-visit
+**GPU path** (`src/gpu_vk.c`, shaders `inkmix`, `inkconv`, `inkvec`, `inkattn`, `inkattn32`; `mm` / `mm4` / `mm_dp4a` / `mm_coop` support IQ4_NL): all 48 layer visits run on the GPU with 32-lane warp subgroup attention (`inkattn32`, `VKLLM_GPU_INKATTN32=0` fallback), decode INT8 `dp4a`, async copy queue (`xp_async`), coalesced `ew op=17/18` MoE prefill gather/scatter-combine, and persistent `/v1/sessions` & `SrvRadix` snapshots (`M9.2`). The dense weights (0.5 GB), the per-visit
 KV caches and convolution states (0.8 GB at the default context and batch) and a hot-expert cache (what is left up to 60% of the card, 558 of the 3,072 experts on an RTX 4060, shared by the three passes of the loop) live in
 GPU memory. The embedding, the output matrix and the experts that miss the cache stay on the CPU, as in the Qwen4 MoE path (one GPU round trip per layer visit). The dense matrices use the tensor cores (`mm_coop`) from
 16 tokens. For prompts with more than 8 tokens all routed experts run on the CPU, which batches them per expert; `VKLLM_INK_POOL_T=n` raises that limit.

@@ -110,6 +110,58 @@ static void ink_att_task(void *v, int task, int th) {
     for (int j = lo; j <= p; j++) axpy_f16(o, sc[j - lo] / sum, c->V->vc + (size_t)j * stride + g * hd, hd);
 }
 
+typedef struct { const float *gu; float *hs; int NA, MI; float beta, lb; } InkSituCtx;
+static void ink_situ_task(void *v, int task, int th) {
+    (void)th; InkSituCtx *c = (InkSituCtx *)v;
+    int s0 = task * 4, s1 = s0 + 4;
+    if (s1 > c->NA) s1 = c->NA;
+    const float beta = c->beta, lb = c->lb;
+    const int MI = c->MI;
+    for (int s = s0; s < s1; s++) {
+        const float *g = c->gu + (size_t)s * 2 * MI;
+        float *h = c->hs + (size_t)s * MI;
+        for (int i = 0; i < MI; i++) {
+            float gate = g[i], up = g[MI + i];
+            float act = beta * tanhf(gate / beta) * (1.0f / (1.0f + expf(-gate)));
+            h[i] = act * (lb > 0 ? lb * tanhf(up / lb) : up);
+        }
+    }
+}
+static void ink_apply_situ(const float *gu, float *hs, int NA, int MI, float beta, float lb) {
+    if ((size_t)NA * (size_t)MI >= 4096 && NA > 4) {
+        InkSituCtx sc = {gu, hs, NA, MI, beta, lb};
+        pool_run(ink_situ_task, &sc, (NA + 3) / 4);
+        return;
+    }
+    for (int s = 0; s < NA; s++) {
+        const float *g = gu + (size_t)s * 2 * MI;
+        float *h = hs + (size_t)s * MI;
+        for (int i = 0; i < MI; i++) {
+            float gate = g[i], up = g[MI + i];
+            float act = beta * tanhf(gate / beta) * (1.0f / (1.0f + expf(-gate)));
+            h[i] = act * (lb > 0 ? lb * tanhf(up / lb) : up);
+        }
+    }
+}
+
+typedef struct { float *ao; const float *gt; size_t n; } InkGateCtx;
+static void ink_gate_task(void *v, int task, int th) {
+    (void)th; InkGateCtx *c = (InkGateCtx *)v;
+    size_t i0 = (size_t)task * 2048, i1 = i0 + 2048;
+    if (i1 > c->n) i1 = c->n;
+    for (size_t i = i0; i < i1; i++) c->ao[i] *= 1.0f / (1.0f + expf(-c->gt[i]));
+}
+
+typedef struct { float *logits; size_t n; float cap; } InkCapCtx;
+static void ink_softcap_task(void *v, int task, int th) {
+    (void)th; InkCapCtx *c = (InkCapCtx *)v;
+    size_t i0 = (size_t)task * 4096, i1 = i0 + 4096;
+    if (i1 > c->n) i1 = c->n;
+    const float cap = c->cap, inv_cap = 1.0f / cap;
+    for (size_t i = i0; i < i1; i++)
+        if (isfinite(c->logits[i])) c->logits[i] = cap * tanhf(c->logits[i] * inv_cap);
+}
+
 /* MoE of one layer: m->X (T rows, already normalised) -> m->Y. Same steps as moe() above: sigmoid scores, the best K by
    score + bias, weights = scores renormalised and scaled; SiTU instead of SwiGLU; no shared expert. */
 static void ink_moe(Model *m, const InkLayer *IL, int T) {
@@ -157,7 +209,8 @@ static void ink_moe(Model *m, const InkLayer *IL, int T) {
         memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
         memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
     }
-    MMJob *jobs = (MMJob *)malloc(sizeof(MMJob) * (E + 1));
+    MMJob jobs_stack[258];
+    MMJob *jobs = (E + 1 <= 258) ? jobs_stack : (MMJob *)malloc(sizeof(MMJob) * (size_t)(E + 1));
     int nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
@@ -166,16 +219,7 @@ static void ink_moe(Model *m, const InkLayer *IL, int T) {
         jobs[nj++] = job(&w, n, m->Xs + (size_t)s0 * D, D, m->qa + (size_t)s0 * D, m->qad + s0 * XD_ROW(nb), m->GU + (size_t)s0 * 2 * MI, 2 * MI);
     }
     mm_run(m, jobs, nj);
-    const float beta = k->situ_b, lb = k->situ_lb;
-    for (int s = 0; s < NA; s++) {
-        const float *g = m->GU + (size_t)s * 2 * MI;
-        float *h = m->Hs + (size_t)s * MI;
-        for (int i = 0; i < MI; i++) {
-            float gate = g[i], up = g[MI + i];
-            float act = beta * tanhf(gate / beta) * (1.0f / (1.0f + expf(-gate)));
-            h[i] = act * (lb > 0 ? lb * tanhf(up / lb) : up);
-        }
-    }
+    ink_apply_situ(m->GU, m->Hs, NA, MI, k->situ_b, k->situ_lb);
     quant_rows(m->Hs, NA, MI, MI, m->qb, m->qbd);
     nj = 0;
     for (int e = 0; e < E; e++) {
@@ -185,7 +229,7 @@ static void ink_moe(Model *m, const InkLayer *IL, int T) {
         jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * MI, MI, m->qb + (size_t)s0 * MI, m->qbd + s0 * XD_ROW(MI / QBLOCK), m->DS + (size_t)s0 * D, D);
     }
     mm_run(m, jobs, nj);
-    free(jobs);
+    if (jobs != jobs_stack) free(jobs);
     memset(m->Y, 0, sizeof(float) * (size_t)T * D);
     for (int s = 0; s < NA; s++) axpy_f32(m->Y + (size_t)m->slot_tok[s] * D, m->slot_w[s], m->DS + (size_t)s * D, D);
 }
@@ -213,7 +257,8 @@ void model_ink_moe_cpu(Model *m, int ip, int T, const float *X, const int *topi,
         memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
         memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
     }
-    MMJob *jobs = (MMJob *)malloc(sizeof(MMJob) * (E + 1));
+    MMJob jobs_stack[258];
+    MMJob *jobs = (E + 1 <= 258) ? jobs_stack : (MMJob *)malloc(sizeof(MMJob) * (size_t)(E + 1));
     int nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
@@ -222,16 +267,7 @@ void model_ink_moe_cpu(Model *m, int ip, int T, const float *X, const int *topi,
         jobs[nj++] = job(&w, n, m->Xs + (size_t)s0 * D, D, m->qa + (size_t)s0 * D, m->qad + s0 * XD_ROW(nb), m->GU + (size_t)s0 * 2 * MI, 2 * MI);
     }
     mm_run(m, jobs, nj);
-    const float beta = k->situ_b, lb = k->situ_lb;
-    for (int s = 0; s < NA; s++) {
-        const float *g = m->GU + (size_t)s * 2 * MI;
-        float *h = m->Hs + (size_t)s * MI;
-        for (int i = 0; i < MI; i++) {
-            float gate = g[i], up = g[MI + i];
-            float act = beta * tanhf(gate / beta) * (1.0f / (1.0f + expf(-gate)));
-            h[i] = act * (lb > 0 ? lb * tanhf(up / lb) : up);
-        }
-    }
+    ink_apply_situ(m->GU, m->Hs, NA, MI, k->situ_b, k->situ_lb);
     quant_rows(m->Hs, NA, MI, MI, m->qb, m->qbd);
     nj = 0;
     for (int e = 0; e < E; e++) {
@@ -241,7 +277,7 @@ void model_ink_moe_cpu(Model *m, int ip, int T, const float *X, const int *topi,
         jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * MI, MI, m->qb + (size_t)s0 * MI, m->qbd + s0 * XD_ROW(MI / QBLOCK), m->DS + (size_t)s0 * D, D);
     }
     mm_run(m, jobs, nj);
-    free(jobs);
+    if (jobs != jobs_stack) free(jobs);
     for (int s = 0; s < NA; s++) axpy_f32(out + (size_t)m->slot_tok[s] * D, m->slot_w[s], m->DS + (size_t)s * D, D);
 }
 
@@ -323,7 +359,15 @@ static void ink_layer(Model *m, int ip, int il, const float *cur, float *out, in
     }
     InkAttCtx ac = {m, k, IL, V, T, pos0};
     pool_run(ink_att_task, &ac, T * nh);
-    for (size_t i = 0; i < (size_t)T * nh * hd; i++) k->AO[i] *= 1.0f / (1.0f + expf(-k->Gt[i]));
+    {
+        size_t ng = (size_t)T * (size_t)nh * (size_t)hd;
+        if (ng >= 4096) {
+            InkGateCtx gc = {k->AO, k->Gt, ng};
+            pool_run(ink_gate_task, &gc, (int)((ng + 2047) / 2048));
+        } else {
+            for (size_t i = 0; i < ng; i++) k->AO[i] *= 1.0f / (1.0f + expf(-k->Gt[i]));
+        }
+    }
     ink_mm(m, &IL->wo, k->AO, T, k->Ob);
     ink_conv(T, D, k->Ob, IL->post_conv, NULL, 0, conv_a, k->Oc);
     /* residual: the first layer of a block starts a new stream */
@@ -363,8 +407,15 @@ static void ink_head(Model *m, int n, float *logits, int flags) {
     else {
         { PROF_START; head_scores(m, m->X, n, logits, m->head_c); PROF_END(1); }
         size_t V = (size_t)m->c[C_VOCAB];
-        if (k->softcap > 0)
-            for (size_t i = 0; i < (size_t)n * V; i++) if (isfinite(logits[i])) logits[i] = k->softcap * tanhf(logits[i] / k->softcap);
+        if (k->softcap > 0) {
+            size_t tot = (size_t)n * V;
+            if (tot >= 4096) {
+                InkCapCtx cc = {logits, tot, k->softcap};
+                pool_run(ink_softcap_task, &cc, (int)((tot + 4095) / 4096));
+            } else {
+                for (size_t i = 0; i < tot; i++) if (isfinite(logits[i])) logits[i] = k->softcap * tanhf(logits[i] / k->softcap);
+            }
+        }
     }
     m->nlastx = n < SPEC_MAX + 1 ? n : SPEC_MAX + 1;
     memcpy(m->lastx, m->X, sizeof(float) * (size_t)m->nlastx * D);

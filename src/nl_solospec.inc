@@ -1225,7 +1225,7 @@ int nl_solospec_step_round_ex(NLModel *m, int cur, int max_accept, int mask_chat
             next_tok = best_ids[0];
         }
         while (accepted < max_accept && next_tok != SS_EOS && next_tok != SS_IM_END &&
-               !(mask_chat == 2 && next_tok == 13)) {
+               !((mask_chat & 2) && next_tok == 13)) {
             int child = -1;
             for (int i = cur_node + 1; i < n_nodes; ++i) {
                 if (tree_parents[i] == cur_node && tree_tokens[i] == next_tok) {
@@ -1313,7 +1313,8 @@ int nl_solospec_step_round_ex(NLModel *m, int cur, int max_accept, int mask_chat
                     return -1;
                 }
                 if (mask_chat && v < SS_ADDED && v != SS_EOS && v != SS_IM_END &&
-                    !(mask_chat == 2 && v == 13))
+                    !((mask_chat & 2) && v == 13) &&
+                    !((mask_chat & 4) && (v == 14 || v == 15)))
                     continue;
                 if (best < 0 || step_logits[v] > step_logits[best]) best = v;
             }
@@ -1325,7 +1326,7 @@ int nl_solospec_step_round_ex(NLModel *m, int cur, int max_accept, int mask_chat
         }
         next_tok = best;
         if (accepted >= max_accept || next_tok == SS_EOS || next_tok == SS_IM_END ||
-            (mask_chat == 2 && next_tok == 13))
+            ((mask_chat & 2) && next_tok == 13))
             break;
         int child = -1;
         for (int i = cur_node + 1; i < n_nodes; ++i) {

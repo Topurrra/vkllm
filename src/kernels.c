@@ -310,10 +310,10 @@ void dot_rows4(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
 }
 
 #if KERNEL_RP4_Q4_PREFILL8
-void kq_rp4_q4_prefill8_avx2(const uint8_t *row, int nb, const int8_t *xq, const float *xd, int cols, float *out);
+void kq_dot_rp4_q4_prefill8(const uint8_t *row, int nb, const int8_t *xq, const float *xd, int cols, float *out);
 void dot_rows4_q4_prefill8(const QMat *W, int64_t r, const int8_t *xq, const float *xd, float *out) {
     /* Only called for a complete, four-aligned RP-Q4 block (cols % 256 == 0). */
-    kq_rp4_q4_prefill8_avx2(W->data + (size_t)r * W->row_bytes, W->cols / QBLOCK, xq, xd, W->cols, out);
+    kq_dot_rp4_q4_prefill8(W->data + (size_t)r * W->row_bytes, W->cols / QBLOCK, xq, xd, W->cols, out);
 }
 #endif
 

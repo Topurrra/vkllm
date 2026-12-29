@@ -115,10 +115,14 @@ int request_canvas_room(int room) { return room/DG_CANVAS*DG_CANVAS; }
 int request_lightning_vocab(void) { return NL_TOKEN_VOCAB; }
 int request_lightning_scores(float *scores, int count, int mode) {
     if (!scores || count!=NL_TOKEN_VOCAB) return -1;
+    if (mode!=0 && mode!=1 && mode!=2 && mode!=4 && mode!=6) return -1;
     if (mode != 1) {
-        int allow_think_end = (mode == 2);
+        int allow_think_end = (mode & 2) != 0;
+        int allow_tools = (mode & 4) != 0;
         for (int j=0;j<NL_TOKEN_ADDED;++j)
-            if (j!=NL_TOKEN_EOS && j!=NL_TOKEN_IM_END && (!allow_think_end || j!=NL_TOKEN_THINK_END))
+            if (j!=NL_TOKEN_EOS && j!=NL_TOKEN_IM_END &&
+                (!allow_think_end || j!=NL_TOKEN_THINK_END) &&
+                (!allow_tools || (j!=NL_TOKEN_TOOL_CALL && j!=NL_TOKEN_TOOL_CALL_END)))
                 scores[j]=-INFINITY;
     }
     return 0;

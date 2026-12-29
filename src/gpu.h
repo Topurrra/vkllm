@@ -305,7 +305,8 @@ int   gpu_state_layer(Gpu *g, GpuGraph *m, int layer, int wr, int pos, gpu_io_fn
 void  gpu_state_done(Gpu *g);
 /* Inkling-2: all layer visits on the GPU (see the end of gpu_vk.c). setup returns 0 on success. */
 int   gpu_ink_setup(Gpu *g, GpuGraph *m, int want_cache_mb);
-void  gpu_ink_forward(Gpu *g, GpuGraph *m, int T, const float *cur0, const float *tau, int rows, int stop_after, float *out);
+void  gpu_ink_forward(Gpu *g, GpuGraph *m, int T, const float *cur0, const float *tau, int rows, int stop_after, int snap_n, float *out);
+void  gpu_ink_restore_state(Gpu *g, int row);
 void  gpu_ink_reset(Gpu *g);
 int   gpu_ink_state(Gpu *g, GpuGraph *m, int wr, int pos, gpu_io_fn io, void *ud);
 /* DFlash draft in GPU memory (see the end of gpu_vk.c). gpu_df_want before gpu_plan (force: place it before the

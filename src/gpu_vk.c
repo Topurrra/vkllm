@@ -5511,7 +5511,12 @@ typedef struct {
     Addr attn_norm, q_inp_norm, k_inp_norm, v_inp_norm, ffn_norm, q_clip, rel_clip, rel_bias, k_conv, v_conv, post_conv, ffn_conv,
          attn_res, ffn_res, router_bias, msg_query;
 } GInkL;
-typedef struct { Buf b; Addr kc, vc, conv; int ring; VkDeviceSize conv_off, conv_bytes; } GInkV;
+static int head_type_ok(const QMat *q);
+static VkDeviceSize head_bytes(const GpuGraph *m, int *chunk, int *nchunk, int *per0, int *per1);
+static int head_ink_prepare(Gpu *g, GpuGraph *m, int rows, int allow);
+static void head_cmds_from_x(Gpu *g, GpuGraph *m, int n);
+
+typedef struct { Buf b; Addr kc, vc, conv, conv_snap; int ring; VkDeviceSize conv_off, conv_bytes, snap_off, snap_bytes; } GInkV;
 enum { I_CUR0, I_CUR1, I_PRE, I_BOUTN, I_CURN, I_FF, I_OB, I_OC, I_GAIN, I_FORGET, I_IN0, I_IN1, I_IN2, I_XN0, I_XN1, I_XN2, I_MIXED, I_MSG,
        I_GIN, I_G64, I_Q, I_GT, I_AO, I_KB, I_VB, I_KC, I_VC, I_RB, I_DYNK, I_DYNV, I_SK, I_TAU, I_BLK, I_N };
 typedef struct GInk GInk;
@@ -5521,7 +5526,8 @@ struct GInk {
     int reset_pending, pool_t;   /* pool_t: the cached experts are used for up to this many rows (more: all experts on the CPU, which batches them) */
 };
 typedef struct { Addr arr, extra, query, out; int32_t D, nq, ns_arr, stride; int32_t sl[10]; } PcIMix;
-typedef struct { Addr x, w, dyn, hist, out; int32_t ch, T, nheads, xs; float scale; } PcIConv;
+typedef struct { Addr x, w, dyn, hist, out, snap; int32_t ch, T, nheads, xs, snap_n; float scale; } PcIConv;
+_Static_assert(sizeof(PcIConv) == 72, "PcIConv layout must match inkconv.comp");
 typedef struct { Addr x, y, scale, tau; int32_t n, xs, xg, ys, yg, op, mode, ring, pos0, rowf; float thr, eps; } PcIVec;
 typedef struct { Addr q, r, sink, kc, vc, bias, gate, out; int32_t nh, nkv, nrel, extent, pos0, swa, ring, rowf; } PcIAttn;
 typedef struct { int slot[INK_POOL]; int cnt; } IBl;
@@ -5584,7 +5590,8 @@ static int ink_ring(const GpuGraph *m, int ip) {   /* ring length of a local lay
 static VkDeviceSize ink_visit_bytes(const GpuGraph *m, int il, int *rows_out) {
     const LoopGraph *k = m->ink; int ip = ink_phys(k, il), ring = ink_ring(m, ip), rows = ring ? ring : m->ctx, KV = k->nkv * k->hd;
     if (rows_out) *rows_out = rows;
-    return 2 * ALIGN((VkDeviceSize)rows * KV * 2) + VEC((size_t)k->nch * (INK_NCV - 1));
+    VkDeviceSize cb = VEC((size_t)k->nch * (INK_NCV - 1));
+    return 2 * ALIGN((VkDeviceSize)rows * KV * 2) + (1 + (VkDeviceSize)SPEC_MAX) * cb;
 }
 
 int gpu_ink_setup(Gpu *g, GpuGraph *m, int want_cache_mb) {
@@ -5627,7 +5634,18 @@ int gpu_ink_setup(Gpu *g, GpuGraph *m, int want_cache_mb) {
         ink_free(g);
         return -1;
     }
-    /* the hot-expert cache takes what is left (automatic: up to 60% of the card, like gpu_plan) */
+    /* the hot-expert cache takes what is left (automatic: up to 60% of the card, like gpu_plan),
+       leaving room for the GPU output head when enabled and fitting inside budget. */
+    VkDeviceSize head_res = 0;
+    if (!(env_get("INK_GPU_HEAD") && !strcmp(env_get("INK_GPU_HEAD"), "0"))) {
+        QMat lh = m->lm_head; lh.rows = m->c[C_VOCAB];
+        int hc0, hnc, hp0, hp1;
+        if (head_type_ok(&lh) && m->lm_head.rows >= m->c[C_VOCAB]) {
+            VkDeviceSize hb = head_bytes(m, &hc0, &hnc, &hp0, &hp1);
+            if (hb && used + hb + GPU_HEAD_MARGIN <= budget) head_res = hb + GPU_HEAD_MARGIN;
+        }
+    }
+    VkDeviceSize pool_budget = budget - head_res;
     const Layer *LM = &m->layers[0];
     int uniform = 1;
     for (int ip = 0; ip < NL; ip++) if (weight_rp_base(m->layers[ip].ex_gate_up.type) != weight_rp_base(LM->ex_gate_up.type) || weight_rp_base(m->layers[ip].ex_down.type) != weight_rp_base(LM->ex_down.type)) uniform = 0;
@@ -5637,7 +5655,7 @@ int gpu_ink_setup(Gpu *g, GpuGraph *m, int want_cache_mb) {
         VkDeviceSize cap = (VkDeviceSize)(g->vram * 0.60);
         cap = cap > used ? cap - used : 0;
         if (want_cache_mb > 0) cap = (VkDeviceSize)want_cache_mb << 20;
-        if (used + cap > budget) cap = budget > used ? budget - used : 0;
+        if (used + cap > pool_budget) cap = pool_budget > used ? pool_budget - used : 0;
         long np = (long)(cap / slot) - 1;
         if (np > (long)E * NL) np = (long)E * NL;
         if (np >= 16) { g->pool_n = (int)np; used += (VkDeviceSize)(np + 1) * slot; g->pool_tg = weight_rp_base(LM->ex_gate_up.type); g->pool_td = weight_rp_base(LM->ex_down.type); }
@@ -5685,6 +5703,7 @@ int gpu_ink_setup(Gpu *g, GpuGraph *m, int want_cache_mb) {
         VkDeviceSize sz = ink_visit_bytes(m, il, &rows), kb = ALIGN((VkDeviceSize)rows * k->nkv * k->hd * 2);
         if (buf_create(g, GPU_MEM_STATE, &V->b, sz, 0)) { fprintf(stderr, "gpu: out of GPU memory for the caches\n"); return -1; }
         V->kc = V->b.addr; V->vc = V->b.addr + kb; V->conv = V->b.addr + 2 * kb; V->conv_off = 2 * kb; V->conv_bytes = VEC((size_t)k->nch * (INK_NCV - 1));
+        V->snap_off = V->conv_off + V->conv_bytes; V->snap_bytes = (VkDeviceSize)SPEC_MAX * V->conv_bytes; V->conv_snap = V->b.addr + V->snap_off;
         V->ring = ink_ring(m, ink_phys(k, il));
     }
     if (buf_create(g, GPU_MEM_WORKSPACE, &g->scratch, scratch_layout(m, 0, NULL), 0) || buf_create(g, GPU_MEM_WORKSPACE, &gi->sc, ink_scratch(m, 0, NULL), 0)) { fprintf(stderr, "gpu: out of GPU memory\n"); return -1; }
@@ -5752,8 +5771,8 @@ static void imix(Gpu *g, const IBl *bl, int row0, Addr extra, Addr query, Addr o
 static void icopy(Gpu *g, Addr dst, Addr src, int T) {
     int D = g->m->ink->D; PcEw e = {0}; e.op = 6; e.a = dst; e.b = src; e.count = T * D; e.n = D; e.as = D; e.bs = D; ew(g, e);
 }
-static void iconv(Gpu *g, Addr x, Addr w, Addr dyn, Addr hist, Addr out, int ch, int T, int nheads, float scale) {
-    PcIConv p = {x, w, dyn, hist, out, ch, T, nheads, ch, scale};
+static void iconv(Gpu *g, Addr x, Addr w, Addr dyn, Addr hist, Addr out, Addr snap, int ch, int T, int nheads, int snap_n, float scale) {
+    PcIConv p = {x, w, dyn, hist, out, snap, ch, T, nheads, ch, snap_n, scale};
     dispatch(g, PL_INKCONV, &p, sizeof p, (uint32_t)((ch + 63) / 64), 1);
 }
 static void ivec(Gpu *g, int op, Addr x, int xs, int xg, Addr y, int ys, int yg, int n, int groups, int T, Addr scale, Addr tau, float thr, int mode, int ring, int pos0, int rowf) {
@@ -6072,11 +6091,15 @@ static void ink_xp_layer(Gpu *g, GpuGraph *m, int ip, int il, int T, double t0) 
 }
 
 /* One visit of physical layer ip (cache slot il) on the T rows at cur; the layer output goes to out. Mirrors ink_layer on the CPU. */
-static void ink_visit(Gpu *g, GpuGraph *m, int ip, int il, int T, Addr cur, Addr out, IBl *bl, int *npool, Addr msg) {
+static void ink_visit(Gpu *g, GpuGraph *m, int ip, int il, int T, int snap_n, Addr cur, Addr out, IBl *bl, int *npool, Addr msg) {
     const LoopGraph *k = m->ink; GInk *gi = g->ink; Addr *a = gi->a;
     const InkLayer *IL = &k->L[ip]; const GInkL *GL = &gi->L[ip]; const GInkV *V = &gi->V[il];
     int D = k->D, nh = k->nh, nkv = k->nkv, hd = k->hd, nrel = k->nrel, KV = nkv * hd, QH = nh * hd, pos0 = m->slot0, B = m->Bcap;
     Addr conv_k = V->conv, conv_v = conv_k + 4 * (Addr)KV * 3, conv_a = conv_k + 4 * (Addr)2 * KV * 3, conv_f = conv_k + 4 * (Addr)(2 * KV + D) * 3;
+    Addr snap_k = snap_n > 0 ? V->conv_snap : 0;
+    Addr snap_v = snap_n > 0 ? V->conv_snap + (Addr)SPEC_MAX * 4 * (Addr)KV * 3 : 0;
+    Addr snap_a = snap_n > 0 ? V->conv_snap + (Addr)SPEC_MAX * 4 * (Addr)(2 * KV) * 3 : 0;
+    Addr snap_f = snap_n > 0 ? V->conv_snap + (Addr)SPEC_MAX * 4 * (Addr)(2 * KV + D) * 3 : 0;
     Addr inp[3] = {cur, cur, cur}; int ins[3] = {D, D, D};
     const float s5 = 1.0f / sqrtf((float)(INK_NCV + 1)), s9 = 1.0f / sqrtf((float)(2 * INK_NCV + 1));
     if (IL->nres) {
@@ -6108,8 +6131,8 @@ static void ink_visit(Gpu *g, GpuGraph *m, int ip, int il, int T, Addr cur, Addr
     if (!IL->swa) { MMX(GL->kcp, xn[1], a[I_DYNK]); MMX(GL->vcp, xn[2], a[I_DYNV]); }
     group(g, 0);
     group(g, 1);
-    iconv(g, a[I_KB], GL->k_conv, IL->swa ? 0 : a[I_DYNK], conv_k, a[I_KC], KV, T, nkv, IL->swa ? s5 : s9);
-    iconv(g, a[I_VB], GL->v_conv, IL->swa ? 0 : a[I_DYNV], conv_v, a[I_VC], KV, T, nkv, IL->swa ? s5 : s9);
+    iconv(g, a[I_KB], GL->k_conv, IL->swa ? 0 : a[I_DYNK], conv_k, a[I_KC], snap_k, KV, T, nkv, snap_n, IL->swa ? s5 : s9);
+    iconv(g, a[I_VB], GL->v_conv, IL->swa ? 0 : a[I_DYNV], conv_v, a[I_VC], snap_v, KV, T, nkv, snap_n, IL->swa ? s5 : s9);
     group(g, 0);
     Addr tau = IL->swa ? 0 : a[I_TAU];
     group(g, 1);
@@ -6121,7 +6144,7 @@ static void ink_visit(Gpu *g, GpuGraph *m, int ip, int il, int T, Addr cur, Addr
     PcIAttn pa = {a[I_Q], a[I_RB], a[I_SK], V->kc, V->vc, GL->rel_bias, a[I_GT], a[I_AO], nh, nkv, nrel, k->extent, pos0, IL->swa ? k->swa : 0, V->ring, KV};
     dispatch(g, PL_INKATTN, &pa, sizeof pa, (uint32_t)nh, (uint32_t)T);
     mm(g, &GL->wo, a[I_AO], QH, a[I_OB], D, T, 0, 0, 1);
-    iconv(g, a[I_OB], GL->post_conv, 0, conv_a, a[I_OC], D, T, 0, s5);
+    iconv(g, a[I_OB], GL->post_conv, 0, conv_a, a[I_OC], snap_a, D, T, 0, snap_n, s5);
     if (ip % k->block == 0) {   /* the first layer of a block starts a new stream */
         int sl = (*npool)++; Addr b = a[I_BLK] + (Addr)sl * B * D * 4;
         inorm(g, cur, D, b, D, 0, D, T);
@@ -6134,17 +6157,20 @@ static void ink_visit(Gpu *g, GpuGraph *m, int ip, int il, int T, Addr cur, Addr
     inorm(g, a[I_FF], D, g->s[S_X], D, GL->ffn_norm, D, T);
     ink_moe_gpu(g, m, ip, il, T);
     if (gpu_failed(g)) return;
-    iconv(g, g->s[S_Y], GL->ffn_conv, 0, conv_f, a[I_OC], D, T, 0, s5);
+    iconv(g, g->s[S_Y], GL->ffn_conv, 0, conv_f, a[I_OC], snap_f, D, T, 0, snap_n, s5);
     PcEw e = {0}; e.op = 9; e.a = out; e.b = out; e.e = a[I_OC]; e.count = T * D; e.n = D; e.as = D; e.bs = D; e.es = D; ew(g, e);
 }
 
 /* The T rows (embedded and normalised on the CPU: cur0, positions' tau) through all visits. rows > 0: the last rows' final hidden state
    (after the output norm) goes to out (rows x D); stop_after > 0: stop after that many visits and return the layer output instead. */
-void gpu_ink_forward(Gpu *g, GpuGraph *m, int T, const float *cur0, const float *tau, int rows, int stop_after, float *out) {
+void gpu_ink_forward(Gpu *g, GpuGraph *m, int T, const float *cur0, const float *tau, int rows, int stop_after, int snap_n, float *out) {
     if (gpu_failed(g)) return;
     const LoopGraph *k = m->ink; GInk *gi = g->ink; Addr *a = gi->a;
     int D = k->D;
     size_t db = (size_t)D * 4;
+    if (snap_n < 0) snap_n = 0;
+    if (snap_n > SPEC_MAX) snap_n = SPEC_MAX;
+    int run_hd = head_ink_prepare(g, m, rows, rows > 0 && stop_after <= 0);
     /* Count completed layer calls after the fence. */
     memcpy(g->io.map, cur0, (size_t)T * db);
     memcpy(g->io.map + g->io_rp_off, tau, sizeof(float) * (size_t)T);
@@ -6162,7 +6188,7 @@ void gpu_ink_forward(Gpu *g, GpuGraph *m, int T, const float *cur0, const float 
     IBl bank; memset(&bank, 0, sizeof bank);
     int npool = 0, vis = 0, stopped = 0;
     Addr cur = a[I_CUR0], oth = a[I_CUR1];
-#define VISIT(ip_, il_, msg_) do { ink_visit(g, m, (ip_), (il_), T, cur, oth, &bl, &npool, (msg_)); if (gpu_failed(g)) return; Addr s_ = cur; cur = oth; oth = s_; \
+#define VISIT(ip_, il_, msg_) do { ink_visit(g, m, (ip_), (il_), T, snap_n, cur, oth, &bl, &npool, (msg_)); if (gpu_failed(g)) return; Addr s_ = cur; cur = oth; oth = s_; \
                                    if (stop_after > 0 && ++vis >= stop_after) { stopped = 1; goto done; } } while (0)
     for (int ip = 0; ip < k->start; ip++) VISIT(ip, ip, 0);
     icopy(g, a[I_PRE], cur, T);
@@ -6193,15 +6219,42 @@ done:
             inorm(g, cur + (Addr)t0 * db, D, a[I_CURN], D, 0, D, rows);
             imix(g, &bl, t0, a[I_CURN], gi->out_res, a[I_FF], 1, rows);
             inorm(g, a[I_FF], D, g->s[S_X], D, gi->out_norm, D, rows);
-            copy_out(g, g->s[S_X], 0, (size_t)rows * db);
+            if (run_hd) head_cmds_from_x(g, m, rows);
+            else copy_out(g, g->s[S_X], 0, (size_t)rows * db);
         }
     }
     wait_gpu(g, 0);
     if (gpu_failed(g)) return;
     ++g->pn;
-    if (rows > 0) memcpy(out, g->io.map, (size_t)rows * db);
+    if (run_hd && !stopped) head_collect(g, m);
+    else if (rows > 0) memcpy(out, g->io.map, (size_t)rows * db);
     if (g->dbg == 2) ++g->phase_forwards;
     pool_promote(g, m, 0);   /* (Inkling: no side queue, the copies go in now) */
+}
+
+/* M10.1: restore per-visit 3-tap convolution history from snapshot `row` (0 .. SPEC_MAX-1) on speculative rollback. */
+void gpu_ink_restore_state(Gpu *g, int row) {
+    if (!g || gpu_failed(g) || !g->ink || !g->m || !g->m->ink || row < 0 || row >= SPEC_MAX) return;
+    const LoopGraph *k = g->m->ink;
+    GInk *gi = g->ink;
+    VkDeviceSize kvb = (VkDeviceSize)(k->nkv * k->hd) * 12u;
+    VkDeviceSize db = (VkDeviceSize)k->D * 12u;
+    if (cmd_begin(g)) return;
+    for (int v = 0; v < k->nvis; v++) {
+        const GInkV *V = &gi->V[v];
+        VkBufferCopy cp[4] = {
+            { V->snap_off + (VkDeviceSize)row * kvb,
+              V->conv_off, kvb },
+            { V->snap_off + (VkDeviceSize)(SPEC_MAX + row) * kvb,
+              V->conv_off + kvb, kvb },
+            { V->snap_off + (VkDeviceSize)(2 * SPEC_MAX) * kvb + (VkDeviceSize)row * db,
+              V->conv_off + 2 * kvb, db },
+            { V->snap_off + (VkDeviceSize)(2 * SPEC_MAX) * kvb + (VkDeviceSize)(SPEC_MAX + row) * db,
+              V->conv_off + 2 * kvb + db, db }
+        };
+        record_buffer_copy(g, &g->evidence.local_recorded, V->b.buf, V->b.buf, 4, cp);
+    }
+    cmd_submit_wait(g);
 }
 
 /* M9.2: Inkling-2 per-visit KV + convolution state serialization for SrvRadix & /v1/sessions. */
@@ -6647,19 +6700,21 @@ void gpu_head_free(Gpu *g) {
 int gpu_head_setup(Gpu *g, GpuGraph *m, int verbose) {
     if (g) g->evidence.head_attempted = 1;
     int V = m->c[C_VOCAB], D = m->c[C_HIDDEN], chunk, nc, per0, per1;
-    if (!g || m->ink || m->gpu_last != m->c[C_LAYERS] || m->gpu_last <= m->gpu_first) return -1;
+    if (!g || m->gpu_last != m->c[C_LAYERS] || m->gpu_last <= m->gpu_first) return -1;
     rep_clear(g);
     QMat lh = m->lm_head; lh.rows = V;
-    if (!head_type_ok(&lh) || m->lm_head.rows < V || (m->HCn > 1 && (!head_type_ok(&m->final_hc.down) || !head_type_ok(&m->final_hc.up)))) {
+    if (!head_type_ok(&lh) || m->lm_head.rows < V || (!m->ink && m->HCn > 1 && (!head_type_ok(&m->final_hc.down) || !head_type_ok(&m->final_hc.up)))) {
         if (verbose) fprintf(stderr, "gpu: the output head's matrix type has no GPU code; it stays on the CPU\n");
         return -1;
     }
     VkDeviceSize need = head_bytes(m, &chunk, &nc, &per0, &per1), budget = gpu_usable_bytes(g);
     if (!need) return -1;
     VkDeviceSize grow = 0;   /* the key/value caches still to grow to the whole context (kv_grow): the head may not take that memory */
-    for (int l = g->first; l < g->last; l++) {
-        const Layer *L = &m->layers[l];
-        if (g->L[l].on && L->full && L->kv_src < 0 && !g->L[l].vkv_on && g->kv_cap < m->ctx) grow += kv_bytes(L, m->ctx) - kv_bytes(L, g->kv_cap);
+    if (!m->ink) {
+        for (int l = g->first; l < g->last; l++) {
+            const Layer *L = &m->layers[l];
+            if (g->L[l].on && L->full && L->kv_src < 0 && !g->L[l].vkv_on && g->kv_cap < m->ctx) grow += kv_bytes(L, m->ctx) - kv_bytes(L, g->kv_cap);
+        }
     }
     if (g->dev_alloc + grow + need + HEAD_MARGIN > budget) {
         if (verbose) fprintf(stderr, "gpu: the output head (%.2f GB) stays on the CPU: it would leave less than %d MB of GPU memory free next to the layers and caches\n",
@@ -6667,12 +6722,12 @@ int gpu_head_setup(Gpu *g, GpuGraph *m, int verbose) {
         return -1;
     }
     QMat em = m->embed; em.rows = V;
-    int want_emb = (m->lm_head.data != m->embed.data) && (!m->HCn || m->HCn == 1) &&
+    int want_emb = !m->ink && (m->lm_head.data != m->embed.data) && (!m->HCn || m->HCn == 1) &&
                    m->embed.data && m->embed.rows >= V && head_type_ok(&em) && chain_emb_type_ok(em.type) &&
                    (g->dev_alloc + grow + need + mat_bytes(&em) + HEAD_MARGIN <= budget);
     struct GHead *h = (struct GHead *)calloc(1, sizeof *h);
     h->V = V; h->chunk = chunk; h->nchunk = nc; h->per0 = per0; h->per1 = per1;
-    VkDeviceSize wsz = mat_bytes(&lh) + VEC(m->W) + (m->HCn > 1 ? mat_bytes(&m->final_hc.down) + mat_bytes(&m->final_hc.up) : 0);
+    VkDeviceSize wsz = mat_bytes(&lh) + (m->ink ? 0 : VEC(m->W)) + (!m->ink && m->HCn > 1 ? mat_bytes(&m->final_hc.down) + mat_bytes(&m->final_hc.up) : 0);
     VkDeviceSize sz[6] = {VEC((size_t)HEAD_ROWS * V), VEC((size_t)HEAD_ROWS * nc * PICK_MAX * 2), VEC(V / 32 + 1), VEC(HEAD_ROWS),
                           VEC((size_t)HEAD_ROWS * (2 * PICK_MAX + 1)), VEC(DRAW_N)};
     VkDeviceSize ssz = sz[0] + sz[1] + sz[2] + sz[3] + sz[4] + sz[5];
@@ -6688,11 +6743,11 @@ int gpu_head_setup(Gpu *g, GpuGraph *m, int verbose) {
     if (made_stage && !g->uma && buf_create(g, GPU_MEM_STAGING, &g->stage, STAGE_SIZE, 1)) goto fail;
     VkDeviceSize off = 0;
     if (upload_mat(g, &h->wb, &off, &lh, &h->mat)) goto fail;
-    if (m->HCn > 1) {
+    if (!m->ink && m->HCn > 1) {
         if (upload_mat(g, &h->wb, &off, &m->final_hc.down, &h->hc.down) || upload_mat(g, &h->wb, &off, &m->final_hc.up, &h->hc.up)) goto fail;
         if (upload(g, &h->wb, off, m->final_hc.norm, sizeof(float) * m->W)) goto fail;
         h->hc.norm = h->wb.addr + off;
-    } else {
+    } else if (!m->ink) {
         if (upload(g, &h->wb, off, m->final_norm, sizeof(float) * D)) goto fail;
         h->norm = h->wb.addr + off;
     }
@@ -6777,25 +6832,24 @@ static void head_host(Gpu *g, int replay) {
     }
     if (replay) h->seen_dirty = 0;   /* the recorded step copies them */
 }
-static void head_cmds(Gpu *g, GpuGraph *m, int T) {
+static int head_ink_prepare(Gpu *g, GpuGraph *m, int rows, int allow) {
+    if (!g || !g->hd) return 0;
+    if (!allow) { g->hd->req.mode = 0; return 0; }
+    g->hd->req.t0 = 0;
+    head_check(g, m, rows);
+    if (!g->hd->req.mode) return 0;
+    head_host(g, 0);
+    return 1;
+}
+static void head_cmds_from_x(Gpu *g, GpuGraph *m, int n) {
     struct GHead *h = g->hd;
     GpuHeadReq *r = &h->req;
-    int D = m->c[C_HIDDEN], W = m->W, V = h->V, t0 = r->t0, n = T - t0;
-    if (!r->mode) return;
+    int D = m->c[C_HIDDEN], V = h->V;
+    float cap = m->ink ? m->ink->softcap : m->softcap;
     Addr *s = g->s;
-    if (m->HCn == 1) norm(g, s[S_H] + 4 * (Addr)t0 * W, W, 0, s[S_X], D, 0, h->norm, 0, D, 1, n, m->eps);
-    else {   /* hyper_in without the injection output */
-        int HC = m->HCn, R = m->c[C_HC_RANK];
-        norm(g, s[S_H] + 4 * (Addr)t0 * W, W, D, s[S_NRM], W, D, h->hc.norm, D, D, HC, n, m->eps);
-        mm(g, &h->hc.down, s[S_NRM], W, s[S_MID], R, n, 0, 0, 1);
-        PcEw e = {0}; e.op = 3; e.a = s[S_MID]; e.count = n * R; e.n = R; e.f = 1.0f / HC; ew(g, e);
-        mm(g, &h->hc.up, s[S_MID], R, s[S_UPB], W, n, 0, 0, 1);
-        PcEw x = {0}; x.op = 2; x.a = s[S_X]; x.b = s[S_UPB]; x.c = s[S_NRM]; x.count = n * D; x.n = D; x.as = D; x.bs = W; x.hc = HC;
-        ew(g, x);
-    }
     mm(g, &h->mat, s[S_X], D, h->logits, V, n, 0, 0, 1);
     if (g->chain_n) {
-        pick(g, h, 1, r, m->softcap);
+        pick(g, h, 1, r, cap);
         struct { Addr pick, ids, dyn, rp, hidden, weight, scale; int32_t width, vocab, type; float embed_scale; } c =
             {h->outp, h->io.addr + h->io_tok, g->dyn, s[S_RP], s[S_H], h->emb.d, h->emb.s, D, V, h->emb.type, m->embed_scale};
         dispatch(g, PL_CHAIN, &c, sizeof c, 1, 1);
@@ -6823,10 +6877,28 @@ static void head_cmds(Gpu *g, GpuGraph *m, int T) {
         if (!rec) h->seen_dirty = 0;
         barrier(g);
     }
-    pick(g, h, n, r, m->softcap);
+    pick(g, h, n, r, cap);
     VkBufferCopy co = {h->outp - h->st.addr, h->io_out, sizeof(uint32_t) * (VkDeviceSize)n * (2 * PICK_MAX + 1)};
     if (r->temp != 0) { co.srcOffset = h->draw - h->st.addr + 4 * 64; co.dstOffset = h->io_draw + 4 * 64; co.size = sizeof(int) * 4 * (VkDeviceSize)n; }
     record_io_copy(g, 0, h->st.buf, h->io.buf, 1, &co);
+}
+static void head_cmds(Gpu *g, GpuGraph *m, int T) {
+    struct GHead *h = g->hd;
+    GpuHeadReq *r = &h->req;
+    int D = m->c[C_HIDDEN], W = m->W, t0 = r->t0, n = T - t0;
+    if (!r->mode) return;
+    Addr *s = g->s;
+    if (m->HCn == 1) norm(g, s[S_H] + 4 * (Addr)t0 * W, W, 0, s[S_X], D, 0, h->norm, 0, D, 1, n, m->eps);
+    else {   /* hyper_in without the injection output */
+        int HC = m->HCn, R = m->c[C_HC_RANK];
+        norm(g, s[S_H] + 4 * (Addr)t0 * W, W, D, s[S_NRM], W, D, h->hc.norm, D, D, HC, n, m->eps);
+        mm(g, &h->hc.down, s[S_NRM], W, s[S_MID], R, n, 0, 0, 1);
+        PcEw e = {0}; e.op = 3; e.a = s[S_MID]; e.count = n * R; e.n = R; e.f = 1.0f / HC; ew(g, e);
+        mm(g, &h->hc.up, s[S_MID], R, s[S_UPB], W, n, 0, 0, 1);
+        PcEw x = {0}; x.op = 2; x.a = s[S_X]; x.b = s[S_UPB]; x.c = s[S_NRM]; x.count = n * D; x.n = D; x.as = D; x.bs = W; x.hc = HC;
+        ew(g, x);
+    }
+    head_cmds_from_x(g, m, n);
 }
 /* the DFlash draft's guesses: the best word (or top-K picks) of each of its n final-normed rows x (no penalty, no banned words) */
 static void head_draft(Gpu *g, Addr x, int n) {

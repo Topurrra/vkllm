@@ -6425,6 +6425,7 @@ int model_mtp_draft(Model *m, int next_tok, int k, int *drafts) {
     P->pos = slot + 1;
     return copy_or_chain(m, slot, next_tok, k, drafts);
 }
+static void ink_restore_state(Model *m, int row);
 /* Finalize the last successful FWD_SPEC, including width one and full acceptance.
    All target verification modes publish history here, once, before redrafting. */
 static int commit_verified(Model *m, int accepted) {
@@ -6435,20 +6436,24 @@ static int commit_verified(Model *m, int accepted) {
     int n_rows = m->pos - m->spec_base;
     if (keep < n_rows) {
         MP_BEGIN;
-        for (int l = 0; l < m->c[C_LAYERS]; l++) {
-            Layer *L = &m->layers[l];
-            if (L->full) continue;
-            if (L->gpu) {
-                gpu_restore_state(m->gpu, l, keep - 1);
-                if (profile) ++profile->gpu_restore_requests;
-            } else {
-                size_t row = m->df_replay ? 0 : (size_t)(keep - 1);
-                memcpy(L->S, L->S_snap + row * sz, sizeof(float) * sz);
-                if (m->df_replay && accepted) {
-                    LinCtx replay = {m, L, accepted};
-                    pool_run(lin_replay_task, &replay, nv);
+        if (m->ink) {
+            ink_restore_state(m, keep - 1);
+        } else {
+            for (int l = 0; l < m->c[C_LAYERS]; l++) {
+                Layer *L = &m->layers[l];
+                if (L->full) continue;
+                if (L->gpu) {
+                    gpu_restore_state(m->gpu, l, keep - 1);
+                    if (profile) ++profile->gpu_restore_requests;
+                } else {
+                    size_t row = m->df_replay ? 0 : (size_t)(keep - 1);
+                    memcpy(L->S, L->S_snap + row * sz, sizeof(float) * sz);
+                    if (m->df_replay && accepted) {
+                        LinCtx replay = {m, L, accepted};
+                        pool_run(lin_replay_task, &replay, nv);
+                    }
+                    if (profile) profile->recur_restore += (uint64_t)sizeof(float) * sz;
                 }
-                if (profile) profile->recur_restore += (uint64_t)sizeof(float) * sz;
             }
         }
         MP_END(MP_RESTORE);
@@ -8763,7 +8768,7 @@ unsigned model_session_caps(const Model *m) {
     if (gpu_failed(m->gpu)) return caps;
     if (m->loopres) return m->verify_cap > 0 ? (caps | SESSION_COMMIT) : caps;
     caps|=SESSION_CONTINUE;
-    if (model_spec_limit(m)>0 && !m->ink) caps|=SESSION_COMMIT;
+    if (model_spec_limit(m)>0) caps|=SESSION_COMMIT;
     if (m->qssd) return caps;
     caps|=SESSION_RESTORE;
     if (!m->df.ring_layers && !model_is_dense_pilot(m) &&
@@ -10441,7 +10446,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             return NULL;
         }
     }
-    if (m->ink) ink_alloc(m);
+    if (m->ink) { ink_alloc(m); m->softcap = m->ink->softcap; }
     /* Task 4.6.1: the Quest selection buffers and the kv_ssd spill file layout (one record per
        page = the K rows then the V rows, layer by layer in layer order) */
     if (m->qsp > 0) {
@@ -10491,7 +10496,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     }
     if (m->gpu && df_gpu_want && gpu_df_setup(m->gpu, session_graph(m)) == 0) m->df_gpu = 1;
     if (gpu_failed(m->gpu)) { model_free(m); return NULL; }
-    if (m->gpu && opt->gpu_head != 0 && !m->ink && !gpo && m->gpu_last == NL && m->gpu_first < NL && gpu_head_setup(m->gpu, session_graph(m), 1) == 0) m->head_gpu = 1;
+    if (m->gpu && opt->gpu_head != 0 && (!m->ink || env_bool_default("VKLLM_INK_GPU_HEAD", 1)) && !gpo && m->gpu_last == NL && m->gpu_first < NL && gpu_head_setup(m->gpu, session_graph(m), 1) == 0) m->head_gpu = 1;
     if (gpu_failed(m->gpu)) { model_free(m); return NULL; }
     if (m->gpu) gpu_set_replay(m->gpu, opt->gpu_replay);
     if (m->gpu && !m->df_gpu && opt->gpu_layers == 0 && !m->ink && !gpo)
@@ -10658,12 +10663,15 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
        setup. A direct FWD_SPEC caller must not access absent CPU or GPU snapshots.
        Plain attention undoes by position alone. GPU recurrent state_bytes() reserves
        SPEC_MAX copies only when MTP or DFlash tensors were present at upload. */
-    m->verify_cap = (m->ink || (m->loopres && !lr_spec)) ? -1
+    m->verify_cap = m->ink ? (env_bool_default("VKLLM_INK_SPEC", 1) ? SPEC_MAX : -1)
+                  : (m->loopres && !lr_spec) ? -1
                   : (m->mtp.on || m->df.on || m->ss || lr_spec ? m->spec_cap : SPEC_MAX);
-    for (int l = 0; l < NL; ++l) if (!m->layers[l].full) {
-        const Layer *L = &m->layers[l];
-        int cap = L->gpu ? (m->mtp.present || m->df.present ? SPEC_MAX : 0) : (L->S_snap ? m->spec_cap : 0);
-        if (m->verify_cap > cap) m->verify_cap = cap;
+    if (!m->ink) {
+        for (int l = 0; l < NL; ++l) if (!m->layers[l].full) {
+            const Layer *L = &m->layers[l];
+            int cap = L->gpu ? (m->mtp.present || m->df.present ? SPEC_MAX : 0) : (L->S_snap ? m->spec_cap : 0);
+            if (m->verify_cap > cap) m->verify_cap = cap;
+        }
     }
     model_reset(m);
     return m;
@@ -10718,6 +10726,7 @@ void model_free(Model *m) {
     apple_compute_destroy(m->apple);
 #endif
     if (m->gpu) gpu_close(m->gpu);
+    if (m->ink) ink_free_cpu(m);
     raw_close(&m->raw);
     aligned_free(m->iobuf);
     if (!model_is_gguf(m)) {

@@ -65,19 +65,52 @@ static void ink_control(Model *m, const InkLayer *IL, int c, int T, const float 
 }
 
 /* causal depthwise convolution of length 4 over time with a residual; dyn: per-head input-dependent taps (T x nheads x 4) */
-static void ink_conv(int T, int ch, const float *x, const float *w, const float *dyn, int nheads, float *hist, float *out) {
+static void ink_conv(int T, int ch, const float *x, const float *w, const float *dyn, int nheads,
+                     float *hist, float *out, float *snap, int snap_n) {
     float sc = 1.0f / sqrtf((float)((dyn ? 2 : 1) * INK_NCV + 1));
     int per = dyn ? ch / nheads : 1;
     for (int c = 0; c < ch; c++) {
-        const float *wc = w + (size_t)c * INK_NCV; float *hc = hist + (size_t)c * (INK_NCV - 1), nh[INK_NCV - 1];
+        const float *wc = w + (size_t)c * INK_NCV; float *hc = hist + (size_t)c * (INK_NCV - 1);
+        float a = hc[0], b = hc[1], d = hc[2];
         for (int t = 0; t < T; t++) {
-            float acc = 0, xin[INK_NCV];
-            for (int q = 0; q < INK_NCV; q++) { int j = t - (INK_NCV - 1) + q; xin[q] = j >= 0 ? x[(size_t)j * ch + c] : hc[(INK_NCV - 1) + j]; acc += wc[q] * xin[q]; }
-            if (dyn) { const float *dt = dyn + (size_t)t * nheads * INK_NCV + (size_t)(c / per) * INK_NCV; for (int lag = 0; lag < INK_NCV; lag++) acc += xin[INK_NCV - 1 - lag] * dt[lag]; }
-            out[(size_t)t * ch + c] = (x[(size_t)t * ch + c] + acc) * sc;
+            float cur = x[(size_t)t * ch + c];
+            float acc = wc[0] * a + wc[1] * b + wc[2] * d + wc[3] * cur;
+            if (dyn) {
+                const float *dt = dyn + (size_t)t * nheads * INK_NCV + (size_t)(c / per) * INK_NCV;
+                acc += cur * dt[0] + d * dt[1] + b * dt[2] + a * dt[3];
+            }
+            out[(size_t)t * ch + c] = (cur + acc) * sc;
+            a = b; b = d; d = cur;
+            if (snap && t < snap_n) {
+                float *sp = snap + ((size_t)t * ch + c) * (INK_NCV - 1);
+                sp[0] = a; sp[1] = b; sp[2] = d;
+            }
         }
-        for (int i = 0; i < INK_NCV - 1; i++) { int j = T - (INK_NCV - 1) + i; nh[i] = j >= 0 ? x[(size_t)j * ch + c] : hc[(INK_NCV - 1) + j]; }
-        memcpy(hc, nh, sizeof nh);
+        hc[0] = a; hc[1] = b; hc[2] = d;
+    }
+}
+static void ink_restore_conv_cpu(Ink *k, int row) {
+    if (!k || row < 0 || row >= SPEC_MAX) return;
+    size_t kvf = (size_t)(k->nkv * k->hd) * (INK_NCV - 1);
+    size_t df = (size_t)k->D * (INK_NCV - 1);
+    for (int v = 0; v < k->nvis; v++) {
+        InkVisit *V = &k->V[v];
+        if (!V->conv || !V->conv_snap) continue;
+        const float *sn = V->conv_snap;
+        memcpy(V->conv, sn + (size_t)row * kvf, sizeof(float) * kvf);
+        memcpy(V->conv + kvf, sn + (size_t)(SPEC_MAX + row) * kvf, sizeof(float) * kvf);
+        memcpy(V->conv + 2 * kvf, sn + (size_t)(2 * SPEC_MAX) * kvf + (size_t)row * df, sizeof(float) * df);
+        memcpy(V->conv + 2 * kvf + df, sn + (size_t)(2 * SPEC_MAX) * kvf + (size_t)(SPEC_MAX + row) * df, sizeof(float) * df);
+    }
+}
+static void ink_restore_state(Model *m, int row) {
+    Ink *k = m ? m->ink : NULL;
+    if (!k || row < 0 || row >= SPEC_MAX) return;
+    if (k->gpu_on) {
+        gpu_ink_restore_state(m->gpu, row);
+        if (profile) ++profile->gpu_restore_requests;
+    } else {
+        ink_restore_conv_cpu(k, row);
     }
 }
 /* x *= scale (if any), then scaled down to an L2 norm of at most thr */
@@ -287,9 +320,13 @@ typedef struct { const float *n[INK_POOL]; int cnt; } InkBlocks;   /* normalised
 static void ink_layer(Model *m, int ip, int il, const float *cur, float *out, int T, InkBlocks *bl, const float *msg) {
     Ink *k = m->ink; const InkLayer *IL = &k->L[ip]; InkVisit *V = &k->V[il];
     k->cur_il = il;
-    int D = k->D, nh = k->nh, nkv = k->nkv, hd = k->hd, nrel = k->nrel, pos0 = m->slot0, KV = nkv * hd;
+    int D = k->D, nh = k->nh, nkv = k->nkv, hd = k->hd, nrel = k->nrel, pos0 = m->slot0, KV = nkv * hd, sn = m->snap_n;
     float *conv_k = V->conv, *conv_v = V->conv + (size_t)KV * (INK_NCV - 1), *conv_a = V->conv + (size_t)2 * KV * (INK_NCV - 1),
           *conv_f = V->conv + (size_t)(2 * KV + D) * (INK_NCV - 1);
+    float *snap_k = (sn > 0 && V->conv_snap) ? V->conv_snap : NULL;
+    float *snap_v = snap_k ? snap_k + (size_t)SPEC_MAX * KV * (INK_NCV - 1) : NULL;
+    float *snap_a = snap_k ? snap_k + (size_t)SPEC_MAX * 2 * KV * (INK_NCV - 1) : NULL;
+    float *snap_f = snap_k ? snap_k + (size_t)SPEC_MAX * (2 * KV + D) * (INK_NCV - 1) : NULL;
     const float *inp[3] = {cur, cur, cur};
     /* attention inputs */
     if (IL->nres) {
@@ -337,8 +374,8 @@ static void ink_layer(Model *m, int ip, int il, const float *cur, float *out, in
             ink_mm_n(m, xn[0], T, D, w1, y1, 2);
         }
     }
-    ink_conv(T, KV, k->Kb, IL->k_conv, IL->swa ? NULL : k->dynK, nkv, conv_k, k->Kc);
-    ink_conv(T, KV, k->Vb, IL->v_conv, IL->swa ? NULL : k->dynV, nkv, conv_v, k->Vc);
+    ink_conv(T, KV, k->Kb, IL->k_conv, IL->swa ? NULL : k->dynK, nkv, conv_k, k->Kc, snap_k, sn);
+    ink_conv(T, KV, k->Vb, IL->v_conv, IL->swa ? NULL : k->dynV, nkv, conv_v, k->Vc, snap_v, sn);
     for (int t = 0; t < T; t++) {
         for (int h = 0; h < nh; h++) {
             ink_clip(k->Q + ((size_t)t * nh + h) * hd, hd, IL->q_clip + (size_t)h * hd, k->qk_clip);
@@ -369,7 +406,7 @@ static void ink_layer(Model *m, int ip, int il, const float *cur, float *out, in
         }
     }
     ink_mm(m, &IL->wo, k->AO, T, k->Ob);
-    ink_conv(T, D, k->Ob, IL->post_conv, NULL, 0, conv_a, k->Oc);
+    ink_conv(T, D, k->Ob, IL->post_conv, NULL, 0, conv_a, k->Oc, snap_a, sn);
     /* residual: the first layer of a block starts a new stream */
     if (ip % k->block == 0) {
         float *b = k->pool[k->npool++];
@@ -393,7 +430,7 @@ static void ink_layer(Model *m, int ip, int il, const float *cur, float *out, in
     }
     for (int t = 0; t < T; t++) ink_rmsw(m->X + (size_t)t * D, k->Ff + (size_t)t * D, IL->ffn_norm, D);
     ink_moe(m, IL, T);
-    ink_conv(T, D, m->Y, IL->ffn_conv, NULL, 0, conv_f, k->Oc);
+    ink_conv(T, D, m->Y, IL->ffn_conv, NULL, 0, conv_f, k->Oc, snap_f, sn);
     for (size_t i = 0; i < (size_t)T * D; i++) out[i] += k->Oc[i];
 }
 
@@ -425,6 +462,9 @@ static void ink_forward(Model *m, const int *tokens, int T, float *logits, int f
     Ink *k = m->ink; int D = k->D;
     PROF_START;
     m->slot0 = m->pos;
+    m->picked = m->drew = 0;
+    m->snap_n = (flags & FWD_SPEC) ? T - 1 : 0;
+    if (flags & FWD_SPEC) m->spec_base = m->pos;
     k->npool = 0;
     for (int t = 0; t < T; t++) {
         m->hist[m->pos + t] = tokens[t];
@@ -435,10 +475,43 @@ static void ink_forward(Model *m, const int *tokens, int T, float *logits, int f
     }
     if (k->gpu_on) {   /* the visits run on the GPU */
         int tg = (flags & FWD_ALL_LOGITS) ? 0 : T - 1, ng = T - tg;
-        gpu_ink_forward(m->gpu, session_graph(m), T, k->cur[0], k->tau, logits ? ng : 0, k->stop_after, m->X);
+        int ghead = logits && !(flags & FWD_HIDDEN) && !k->stop_after && m->head_gpu &&
+                    ng <= SPEC_MAX + 1 && !getenv("VKLLM_INK_HIDDEN") && env_bool_default("VKLLM_INK_GPU_HEAD", 1);
+        if (ghead) {
+            GpuHeadReq r = {0};
+            r.mode = (flags & FWD_PICK) ? 2 : 1; r.t0 = 0; r.K = m->pick_K; r.spec = (flags & FWD_SPEC) != 0;
+            r.nban = m->pick_nban; memcpy(r.ban, m->pick_ban, sizeof r.ban); r.pen = m->pick_pen;
+            r.tok = tokens + tg; r.logits = logits; r.x = m->X; r.pick = m->picks;
+            if (flags & FWD_PICK) { r.temp = m->samp_temp; r.topp = m->samp_topp; r.u = m->samp_u; r.draw = m->draws; }
+            gpu_head_request(m->gpu, &r);
+        } else if (m->head_gpu) {
+            GpuHeadReq r0 = {0};
+            gpu_head_request(m->gpu, &r0);
+        }
+        gpu_ink_forward(m->gpu, session_graph(m), T, k->cur[0], k->tau, logits ? ng : 0, k->stop_after, m->snap_n, m->X);
         if (gpu_failed(m->gpu)) { PROF_END(0); return; }
         PROF_END(0);
-        if (logits) ink_head(m, ng, logits, flags);
+        if (logits) {
+            int served = ghead ? gpu_head_served(m->gpu) : 0;
+            if (ghead && !served) { GpuHeadReq r0 = {0}; gpu_head_request(m->gpu, &r0); }
+            if (served) {
+                if (served == 1 && k->softcap > 0) {
+                    size_t tot = (size_t)ng * (size_t)m->c[C_VOCAB];
+                    if (tot >= 4096) {
+                        InkCapCtx cc = {logits, tot, k->softcap};
+                        pool_run(ink_softcap_task, &cc, (int)((tot + 4095) / 4096));
+                    } else {
+                        for (size_t i = 0; i < tot; i++) if (isfinite(logits[i])) logits[i] = k->softcap * tanhf(logits[i] / k->softcap);
+                    }
+                }
+                m->drew = served == 2 && (flags & FWD_PICK) && m->samp_temp != 0;
+                m->picked = served == 2 && !m->drew;
+                m->nlastx = ng < SPEC_MAX + 1 ? ng : SPEC_MAX + 1;
+                memcpy(m->lastx, m->X, sizeof(float) * (size_t)m->nlastx * D);
+            } else {
+                ink_head(m, ng, logits, flags);
+            }
+        }
         m->pos += T;
         return;
     }
@@ -552,7 +625,32 @@ static void ink_alloc(Model *m) {
         k->V[v].kc = (uint16_t *)aligned_alloc64(sizeof(uint16_t) * (size_t)ctx * nkv * hd);
         k->V[v].vc = (uint16_t *)aligned_alloc64(sizeof(uint16_t) * (size_t)ctx * nkv * hd);
         k->V[v].conv = (float *)aligned_alloc64(sizeof(float) * (size_t)k->nch * (INK_NCV - 1));
+        k->V[v].conv_snap = (float *)aligned_alloc64(sizeof(float) * (size_t)SPEC_MAX * k->nch * (INK_NCV - 1));
     }
+}
+
+static void ink_free_cpu(Model *m) {
+    Ink *k = m ? m->ink : NULL;
+    if (!k) return;
+    for (int i = 0; i < 2; i++) aligned_free(k->cur[i]);
+    aligned_free(k->pre); aligned_free(k->bank_out); aligned_free(k->bank_outn); aligned_free(k->curn);
+    for (int i = 0; i < INK_POOL; i++) aligned_free(k->pool[i]);
+    for (int i = 0; i < 3; i++) { aligned_free(k->in[i]); aligned_free(k->xn[i]); }
+    aligned_free(k->Q); aligned_free(k->Kb); aligned_free(k->Vb); aligned_free(k->Kc); aligned_free(k->Vc);
+    aligned_free(k->Rb); aligned_free(k->dynK); aligned_free(k->dynV); aligned_free(k->Sk);
+    aligned_free(k->AO); aligned_free(k->Gt); aligned_free(k->Ob); aligned_free(k->Oc); aligned_free(k->Ff);
+    aligned_free(k->mixed); aligned_free(k->msg); aligned_free(k->msgc);
+    aligned_free(k->gin); aligned_free(k->g64); aligned_free(k->gain); aligned_free(k->forget);
+    aligned_free(k->tau); aligned_free(k->tmp1);
+    free(k->min_margin); free(k->min_visit);
+    for (int v = 0; v < INK_MAXV; v++) {
+        aligned_free(k->V[v].kc);
+        aligned_free(k->V[v].vc);
+        aligned_free(k->V[v].conv);
+        aligned_free(k->V[v].conv_snap);
+    }
+    free(k);
+    m->ink = NULL;
 }
 
 static void ink_print_info(const Model *m) {

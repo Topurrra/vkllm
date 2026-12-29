@@ -16,13 +16,21 @@ Moving to another machine? [Start from a clean checkout and regenerate the profi
 
 On a build from this checkout, run `vkllm --identify FILE` to see the package version and intended mode. This reads at most 16 bytes, skips profiles and device discovery, and leaves the file untouched. A recognized header still needs its normal loader checks. See [package routes](docs/UNIVERSAL_ARCHITECTURE.md#package-identification) for the offline tools and limits.
 
-This checkout also includes experimental [LoopRes raw CPU inference](docs/LOOPRES.md) for a freshly converted v6 LR01 package and end-to-end [native Lightning SoloSpec + LiteTree inference](docs/SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) (`--solospec DIR` and `--solospec-check`). See the [M0–M7 inference roadmap](docs/INFERENCE_ROADMAP_M0_M6.md) for the verified milestones shipped through v1.12.0.
+This checkout also includes experimental [LoopRes raw CPU inference](docs/LOOPRES.md) for a freshly converted v6 LR01 package and end-to-end [native Lightning SoloSpec + LiteTree inference](docs/SOLOSPEC_RECOVERY.md#ss3-native-lightning-cpu-reference) (`--solospec DIR` and `--solospec-check`). See the [M0–M8 inference roadmap](docs/INFERENCE_ROADMAP_M0_M6.md) for the verified milestones through `v1.12.0` and `Wave M8` (`M8.1–M8.4`) on `main`.
 
 Keep models anywhere. Set `models_dir = D:\Models` in `vkllm.ini` or use `vkllm --list-models --models-dir D:\Models` for a one-time listing. A configured [model library](docs/SETTINGS.md#local-model-library) includes subfolders. Use `vkllm --setup` to choose a supported model and create a device profile, then `vkllm -m model.vklm` to chat. Portrait animation uses the separate command below.
 
+## Post-v1.12.0 on `main` (`Wave M8`: `M8.1–M8.4`, RTX 4060 verified)
+
+See the [M0–M8 inference roadmap](docs/INFERENCE_ROADMAP_M0_M6.md) and [Nemotron Lightning guide](docs/NEMOTRON_LIGHTNING.md).
+
+- **`NlRadix` Prefix Cache, Typing Prefill, Lossless Sampled `SoloSpec`, & `<think>` Streaming (`M8.1`):** 16-node zero-VRAM `NlRadix` Mamba+KV prefix tree (`9.5 ms` restore, `99.98%` Regenerate cache), cancellable `/v1/chat/prefill`, lossless non-greedy `SoloSpec` (`41.9–46.6 tok/s`, `-49%` Vulkan submits), and explicit `effort` thinking (`reasoning_content` streaming).
+- **`512`-Token Zero-Slot-Loss Prefill, `16×16×16` Tensor-Core GEMM & O(1) E4M3 Quant (`M8.2`, `M8.3`):** Workspace-aliased `512`-token prefill (`562/562` hot NVFP4 slots preserved), L2-fused AVX2 cold experts, `nl_coop.comp` `VK_KHR_cooperative_matrix` Tensor Cores for `batch >= 16`, and O(1) exact `roundEven` E4M3 quantization — lifting 4.2K Lightning prefill to **`305.1 tok/s` CLI / `346.8 tok/s` (`12.18 s`) `--serve`** (`2.24×–2.46×` faster than `M8.1`, GPU `fence_ms` cut `2.19×`).
+- **Persistent Disk Sessions Across Cold Restarts (`M8.4`):** Atomic `NLSTATE1` `/v1/sessions` `save`/`load`/`delete` for Nemotron Lightning plus canonical 6-layer CPU/GPU KV packing — saving `4,290`-token conversations (`60.2 MiB`) in **`50 ms`** and resuming across full server restarts in **`29.86 ms`** (**`778×` faster** than re-prefill, bit-exact greedy parity, `99.35%` Turn 2 cache).
+
 ## What's new in v1.12.0
 
-[Read the full v1.12.0 release notes](docs/releases/v1.12.0.md) and the [M0–M7 inference roadmap](docs/INFERENCE_ROADMAP_M0_M6.md).
+[Read the full v1.12.0 release notes](docs/releases/v1.12.0.md) and the [M0–M8 inference roadmap](docs/INFERENCE_ROADMAP_M0_M6.md).
 
 - **Coalesced GPU Gather/Scatter-Combine & Wave MoE Prefill (`M7.3b`):** Added `ew.comp` `op=17` gather and bit-identical `op=18` indexed scatter-combine (`VKLLM_XP_GPU_PERM=1`, zero extra VRAM), direct `HOST_CACHED` IO pointers for CPU cold experts, overlapped CPU/GPU recording, and `2048`-token wave chunks for `E >= 256` — lifting RTX 4060 4.4K prefill to **`845.4 tok/s`** on `Qwen3-Coder-30B` (`+16.0%`, `local_recorded` **`27.67 → 0.50 GB`**, bit-identical greedy output) and **`802.1 tok/s`** on `Qwen3.6-35B` (`+34.6%`, `local_recorded` **`20.96 → 0.25 GB`**).
 - **Dual-Queue DMA Promotion & Adaptive SoloSpec Prose Crossover (`M7.3a`, `M7.4`):** Dedicated per-slot Lightning DMA semaphores (`xfer_sem[2]`) with non-blocking mid-step fence polling pushed SoloSpec C refactor to a new RTX 4060 record of **`47.1 tok/s`** (**`10.0×` CPU**, `5.80 tok/round`), while `VKLLM_NL_SS_ADAPT=1` lifted SoloSpec hard novel prose **`28.4 → 35.8 tok/s` (`+26.1%`)**.

@@ -164,7 +164,7 @@ The model has a small built-in "draft" layer that guesses the next word(s); the 
 | `copy_ahead` | `on` | When the answer repeats earlier text (code being edited, names, quotes), guess several words ahead by copying what came next there. |
 | `mtp_adapt` | `off` | With the built-in draft layer (`mtp`): adapt the guess-ahead depth to the recent acceptance rate - after 3 consecutive good steps (70%+ of the guesses right) one more token is guessed ahead, after 3 bad ones (40%-) one fewer, always between 1 and `draft_tokens`. The target model checks every guess either way, so the answers stay exactly the same; `off` keeps the depth fixed. |
 
-For Qwen4 / MoE models, environment variables tune confidence-gated MTP chaining (`VKLLM_MTP_HC_CHAIN`, `VKLLM_MTP_HC_MARGIN`, `VKLLM_MTP_MOE_MARGIN`) and lossless syntax-aware newline indentation drafting (`VKLLM_SYNTAX_SPEC`) alongside `mtp` and `copy_ahead`. Target verification keeps outputs exact.
+For Qwen4 / MoE models, environment variables tune confidence-gated MTP chaining (`VKLLM_MTP_HC_CHAIN`, `VKLLM_MTP_HC_MARGIN`, `VKLLM_MTP_MOE_MARGIN`) and lossless syntax-aware newline indentation drafting (`VKLLM_SYNTAX_SPEC`) alongside `mtp` and `copy_ahead`. Target verification keeps outputs exact. For Nemotron 3.5 Lightning, `VKLLM_NL_PREFILL_CHUNK` (default `512`, range `1..512`, stepped down automatically within VRAM/UMA caps without losing hot-expert slots) and `VKLLM_NL_COLD_FUSED` (default `1`, set `0` for 2-stage 32-row split) control large-prompt prefill batching.
 
 ### SoloSpec (two-pass LoRA speculative decoding)
 

@@ -7369,7 +7369,7 @@ enum {
     NLF_PROJECTED = 10304, NLF_INNER = 4096, NLF_CHANNELS = 6144,
     NLF_HISTORY = 18432, NLF_SSM = 524288, NLF_EXPAND = 1856, NLF_SHARED = 3712,
     NLF_QWIDTH = 4096, NLF_KVWIDTH = 256, NLF_KV_TOK_BYTES = 512,
-    NLF_MAX_BATCH = 64, NLF_PROMO_CAP = 4, NLF_SPEC_MAX = 3, NLF_VERIFY_MAX = 4,
+    NLF_MIN_BATCH = 64, NLF_MAX_BATCH = 512, NLF_PROMO_CAP = 4, NLF_SPEC_MAX = 3, NLF_VERIFY_MAX = 4,
     NLF_TREE_MAX = 8, NLF_SS_RANK = 512,
     NLF_OP_RMSNORM = 0, NLF_OP_FAKE_FP8 = 1, NLF_OP_QUANT_KV = 2,
     NLF_OP_MAMBA_CONV = 3, NLF_OP_MAMBA_SSM = 4, NLF_OP_GROUP_NORM = 5,
@@ -7424,6 +7424,8 @@ typedef struct GpuNLFull {
     VkDeviceSize off_pick_part, off_pick_ids, off_topk_out, off_slot_tab;
     VkDeviceSize io_off_embed, io_off_x, io_off_ids, io_off_w, io_off_meta, io_off_cold, io_off_logits;
     VkDeviceSize io_off_pick_ids, io_off_draft_hid, io_off_topk_out, io_off_slot_tab;
+    int max_batch;
+    VkDeviceSize cap_up_floats;
     int promo_cap;
 
     /* Ping-pong command buffer / fence for pipelining CPU cold experts with GPU execution */
@@ -7878,6 +7880,74 @@ static void ecache_save_nl(const Gpu *g, const GpuNLFull *nl) {
                              n < ECACHE_MAX_ENTRIES ? n : ECACHE_MAX_ENTRIES);
 }
 
+typedef struct {
+    VkDeviceSize off_res, off_x, off_y, off_cold;
+    VkDeviceSize off_proj, off_conv, off_inner;
+    VkDeviceSize off_q, off_k, off_v, off_att;
+    VkDeviceSize off_gate, off_up;
+    VkDeviceSize off_ids, off_w, off_meta, off_logits;
+    VkDeviceSize off_pick_part, off_pick_ids, off_lora_low, off_topk_part, off_topk_out, off_slot_tab;
+    VkDeviceSize cap_up_floats, ws_bytes;
+    VkDeviceSize io_off_embed, io_off_x, io_off_ids, io_off_w, io_off_meta, io_off_cold, io_off_logits;
+    VkDeviceSize io_off_pick_ids, io_off_draft_hid, io_off_topk_out, io_off_slot_tab;
+    VkDeviceSize io_bytes;
+} NLWsIoLayout;
+
+static void nl_compute_ws_io_layout(int B, NLWsIoLayout *lo) {
+    VkDeviceSize wso = 0;
+    lo->off_res  = wso; wso += NL_ALIGN((VkDeviceSize)B * NLF_HIDDEN * 4);
+    lo->off_x    = wso; wso += NL_ALIGN((VkDeviceSize)B * NLF_HIDDEN * 4);
+    lo->off_y    = wso; wso += NL_ALIGN((VkDeviceSize)B * NLF_HIDDEN * 4);
+    /* Keep off_cold disjoint from per-layer scratch so async cmd_B H2D copies never hazard cmd_A ws_up reads. */
+    lo->off_cold = wso; wso += NL_ALIGN((VkDeviceSize)B * NLF_HIDDEN * 4);
+
+    /* Mutually exclusive per-layer scratch union: Mamba ('M'), Attention ('A'), and MoE ('E'). */
+    VkDeviceSize off_scratch = wso;
+    lo->off_proj  = off_scratch;
+    lo->off_conv  = lo->off_proj + NL_ALIGN((VkDeviceSize)B * NLF_PROJECTED * 4);
+    lo->off_inner = lo->off_conv + NL_ALIGN((VkDeviceSize)B * NLF_CHANNELS * 4);
+    VkDeviceSize scratch_end = lo->off_inner + NL_ALIGN((VkDeviceSize)B * NLF_INNER * 4);
+
+    lo->off_q   = off_scratch;
+    lo->off_k   = lo->off_q + NL_ALIGN((VkDeviceSize)B * NLF_QWIDTH * 4);
+    lo->off_v   = lo->off_k + NL_ALIGN((VkDeviceSize)B * NLF_KVWIDTH * 4);
+    lo->off_att = lo->off_v + NL_ALIGN((VkDeviceSize)B * NLF_KVWIDTH * 4);
+
+    lo->off_gate = off_scratch;
+    lo->off_up   = off_scratch;
+    lo->cap_up_floats = (scratch_end - off_scratch) / 4;
+    wso = scratch_end;
+
+    lo->off_ids       = wso; wso += NL_ALIGN((VkDeviceSize)B * NLF_TOPK * 4);
+    lo->off_w         = wso; wso += NL_ALIGN((VkDeviceSize)B * NLF_TOPK * 4);
+    lo->off_meta      = wso; wso += NL_ALIGN((VkDeviceSize)B * NLF_TOPK * 8);
+    lo->off_logits    = wso; wso += NL_ALIGN((VkDeviceSize)NLF_TREE_MAX * NLF_VOCAB * 4);
+    lo->off_pick_part = wso; wso += NL_ALIGN((VkDeviceSize)NLF_TREE_MAX * 64 * 12);
+    lo->off_pick_ids  = wso; wso += NL_ALIGN((VkDeviceSize)NLF_TREE_MAX * 4);
+    lo->off_lora_low  = wso; wso += NL_ALIGN((VkDeviceSize)3 * NLF_TREE_MAX * NLF_SS_RANK * 4);
+    lo->off_topk_part = wso; wso += NL_ALIGN((VkDeviceSize)NLF_TREE_MAX * 64 * 43 * 4);
+    lo->off_topk_out  = wso; wso += NL_ALIGN((VkDeviceSize)NLF_TREE_MAX * 40 * 4);
+    lo->off_slot_tab  = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MOES * NLF_EXPERTS * 4);
+    lo->ws_bytes = wso;
+
+    /* Host-visible IO buffer: embed (layer 0 entry) aliases x (MoE layers); cold (MoE) aliases logits (post-layer 51). */
+    VkDeviceSize ioo = 0;
+    VkDeviceSize hid_sz = NL_ALIGN((VkDeviceSize)B * NLF_HIDDEN * 4);
+    VkDeviceSize logits_sz = NL_ALIGN((VkDeviceSize)NLF_TREE_MAX * NLF_VOCAB * 4);
+    lo->io_off_embed     = ioo;
+    lo->io_off_x         = ioo; ioo += hid_sz;
+    lo->io_off_cold      = ioo;
+    lo->io_off_logits    = ioo; ioo += (hid_sz > logits_sz ? hid_sz : logits_sz);
+    lo->io_off_ids       = ioo; ioo += NL_ALIGN((VkDeviceSize)B * NLF_TOPK * 4);
+    lo->io_off_w         = ioo; ioo += NL_ALIGN((VkDeviceSize)B * NLF_TOPK * 4);
+    lo->io_off_meta      = ioo; ioo += NL_ALIGN((VkDeviceSize)B * NLF_TOPK * 8);
+    lo->io_off_pick_ids  = ioo; ioo += NL_ALIGN((VkDeviceSize)NLF_TREE_MAX * 4);
+    lo->io_off_draft_hid = ioo; ioo += NL_ALIGN((VkDeviceSize)(NLF_TREE_MAX - 1) * NLF_HIDDEN * 4);
+    lo->io_off_topk_out  = ioo; ioo += NL_ALIGN((VkDeviceSize)NLF_TREE_MAX * 40 * 4);
+    lo->io_off_slot_tab  = ioo; ioo += NL_ALIGN((VkDeviceSize)NLF_MOES * NLF_EXPERTS * 4);
+    lo->io_bytes = ioo;
+}
+
 int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_cache_mib,
                       int *out_cache_slots, char *err, int errn) {
     if (out_cache_slots) *out_cache_slots = 0;
@@ -7976,58 +8046,22 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     const VkDeviceSize kv_layer_sz = NL_ALIGN((VkDeviceSize)context * NLF_KV_TOK_BYTES);
     const VkDeviceSize kv_bytes = kv_layer_sz * NLF_ATTNS;
 
-    VkDeviceSize wso = 0;
-    nl->off_res    = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_HIDDEN * 4);
-    nl->off_x      = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_HIDDEN * 4);
-    nl->off_y      = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_HIDDEN * 4);
-    nl->off_cold   = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_HIDDEN * 4);
-    VkDeviceSize off_proj  = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_PROJECTED * 4);
-    VkDeviceSize off_conv  = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_CHANNELS * 4);
-    VkDeviceSize off_inner = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_INNER * 4);
-    VkDeviceSize off_q     = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_QWIDTH * 4);
-    VkDeviceSize off_k     = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_KVWIDTH * 4);
-    VkDeviceSize off_v     = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_KVWIDTH * 4);
-    VkDeviceSize off_att   = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_QWIDTH * 4);
-    VkDeviceSize off_gate  = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_EXPERTS * 4);
-    VkDeviceSize off_up    = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_SHARED * 4);
-    nl->off_ids       = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_TOPK * 4);
-    nl->off_w         = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_TOPK * 4);
-    nl->off_meta      = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_TOPK * 8);
-    nl->off_logits    = wso; wso += NL_ALIGN((VkDeviceSize)NLF_TREE_MAX * NLF_VOCAB * 4);
-    nl->off_pick_part = wso; wso += NL_ALIGN((VkDeviceSize)NLF_TREE_MAX * 64 * 12);
-    nl->off_pick_ids  = wso; wso += NL_ALIGN((VkDeviceSize)NLF_TREE_MAX * 4);
-    VkDeviceSize off_lora_low  = wso; wso += NL_ALIGN((VkDeviceSize)3 * NLF_TREE_MAX * NLF_SS_RANK * 4);
-    VkDeviceSize off_topk_part = wso; wso += NL_ALIGN((VkDeviceSize)NLF_TREE_MAX * 64 * 43 * 4);
-    nl->off_topk_out  = wso; wso += NL_ALIGN((VkDeviceSize)NLF_TREE_MAX * 40 * 4);
-    nl->off_slot_tab  = wso; wso += NL_ALIGN((VkDeviceSize)NLF_MOES * NLF_EXPERTS * 4);
-    const VkDeviceSize ws_bytes = wso;
-
-    VkDeviceSize ioo = 0;
-    nl->io_off_embed     = ioo; ioo += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_HIDDEN * 4);
-    nl->io_off_x         = ioo; ioo += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_HIDDEN * 4);
-    nl->io_off_ids       = ioo; ioo += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_TOPK * 4);
-    nl->io_off_w         = ioo; ioo += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_TOPK * 4);
-    nl->io_off_meta      = ioo; ioo += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_TOPK * 8);
-    nl->io_off_cold      = ioo; ioo += NL_ALIGN((VkDeviceSize)NLF_MAX_BATCH * NLF_HIDDEN * 4);
-    nl->io_off_logits    = ioo; ioo += NL_ALIGN((VkDeviceSize)NLF_TREE_MAX * NLF_VOCAB * 4);
-    nl->io_off_pick_ids  = ioo; ioo += NL_ALIGN((VkDeviceSize)NLF_TREE_MAX * 4);
-    nl->io_off_draft_hid = ioo; ioo += NL_ALIGN((VkDeviceSize)(NLF_TREE_MAX - 1) * NLF_HIDDEN * 4);
-    nl->io_off_topk_out  = ioo; ioo += NL_ALIGN((VkDeviceSize)NLF_TREE_MAX * 40 * 4);
-    nl->io_off_slot_tab  = ioo; ioo += NL_ALIGN((VkDeviceSize)NLF_MOES * NLF_EXPERTS * 4);
-    const VkDeviceSize io_bytes = ioo;
+    NLWsIoLayout lay_min;
+    nl_compute_ws_io_layout(NLF_MIN_BATCH, &lay_min);
     nl->st_hist_sz = st_hist_sz;
     nl->st_layer_sz = st_layer_sz;
     nl->state_bytes = state_bytes;
     nl->kv_layer_sz = kv_layer_sz;
 
-    /* 2. Check VRAM / shared UMA limits & size WDDM/UMA-safe hot-expert NVFP4 cache */
-    const VkDeviceSize base_bytes = woff + head_bytes + state_bytes + kv_bytes + ws_bytes + io_bytes;
+    /* 2. Check VRAM / shared UMA limits & size WDDM/UMA-safe hot-expert NVFP4 cache using baseline 64-tok layout */
+    const VkDeviceSize static_bytes = woff + head_bytes + state_bytes + kv_bytes;
+    const VkDeviceSize base_bytes_min = static_bytes + lay_min.ws_bytes + lay_min.io_bytes;
     uint64_t usable = gpu_usable_bytes(g);
     uint64_t cap_bytes = usable;
     uint64_t host_avail = g->uma ? sys_ram_avail() : 0;
     const uint64_t uma_reserve = 4096ull << 20;
     if (g->uma) {
-        if (!host_avail || (uint64_t)base_bytes + uma_reserve > host_avail) {
+        if (!host_avail || (uint64_t)base_bytes_min + uma_reserve > host_avail) {
             memory_audit(g, "lightning", cap_bytes, uma_reserve, 0,
                          host_avail ? "reserve" : "host_unknown");
             nl_full_free(g);
@@ -8046,7 +8080,7 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     VkPhysicalDeviceMaintenance3Properties m3 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES };
     VkPhysicalDeviceProperties2 props2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &m3 };
     vkGetPhysicalDeviceProperties2(g->phys, &props2);
-    if (base_bytes + (32ull << 20) > usable || woff > m3.maxMemoryAllocationSize || head_bytes > m3.maxMemoryAllocationSize) {
+    if (base_bytes_min + (32ull << 20) > usable || woff > m3.maxMemoryAllocationSize || head_bytes > m3.maxMemoryAllocationSize) {
         nl_full_free(g);
         return op_error(err, errn, GPU_PROBE_ALLOCATION, "insufficient GPU VRAM for full 52-layer Lightning engine");
     }
@@ -8055,18 +8089,84 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     uint64_t room_for_ec = 0;
     if (want_cache_mib > 0) {
         uint64_t req = (uint64_t)want_cache_mib << 20;
-        uint64_t max_room = usable > base_bytes + (64ull << 20) ? (usable - base_bytes - (64ull << 20)) : 0;
+        uint64_t max_room = usable > base_bytes_min + (64ull << 20) ? (usable - base_bytes_min - (64ull << 20)) : 0;
         if (g->uma && host_avail > 0) {
-            uint64_t host_room = host_avail > base_bytes + uma_reserve ? (host_avail - base_bytes - uma_reserve) : 0;
+            uint64_t host_room = host_avail > base_bytes_min + uma_reserve ? (host_avail - base_bytes_min - uma_reserve) : 0;
             if (host_room < max_room) max_room = host_room;
         }
         room_for_ec = req < max_room ? req : max_room;
-    } else if (cap_bytes > base_bytes + (64ull << 20)) {
-        room_for_ec = cap_bytes - base_bytes - (64ull << 20);
+    } else if (cap_bytes > base_bytes_min + (64ull << 20)) {
+        room_for_ec = cap_bytes - base_bytes_min - (64ull << 20);
     }
     if (room_for_ec > m3.maxMemoryAllocationSize) room_for_ec = m3.maxMemoryAllocationSize;
     slots = (int)(room_for_ec / (uint64_t)NLF_EX_SLOT_BYTES);
     if (slots > NLF_MOES * NLF_EXPERTS) slots = NLF_MOES * NLF_EXPERTS;
+
+    /* Upgrade prefill batch window (512 -> 256 -> 128 -> 64) within cap_bytes without losing any hot-expert slots. */
+    int target_batch = NLF_MAX_BATCH;
+    {
+        const char *cb = env_get("VKLLM_NL_PREFILL_CHUNK");
+        if (cb && *cb) {
+            int req_b = atoi(cb);
+            if (req_b < NLF_MIN_BATCH) req_b = NLF_MIN_BATCH;
+            if (req_b > NLF_MAX_BATCH) req_b = NLF_MAX_BATCH;
+            req_b = (req_b + 7) & ~7;
+            if (req_b > NLF_MAX_BATCH) req_b = NLF_MAX_BATCH;
+            target_batch = req_b;
+        }
+    }
+    int chosen_batch = NLF_MIN_BATCH;
+    NLWsIoLayout lay = lay_min;
+    const uint64_t ec_bytes_u64 = (uint64_t)slots * (uint64_t)NLF_EX_SLOT_BYTES;
+    const int cands[4] = { target_batch, 256, 128, NLF_MIN_BATCH };
+    for (int ci = 0; ci < 4; ++ci) {
+        int cb = cands[ci];
+        if (cb > target_batch || cb <= NLF_MIN_BATCH) continue;
+        NLWsIoLayout try_lay;
+        nl_compute_ws_io_layout(cb, &try_lay);
+        if (try_lay.ws_bytes > m3.maxMemoryAllocationSize || try_lay.io_bytes > m3.maxMemoryAllocationSize)
+            continue;
+        uint64_t try_base = (uint64_t)static_bytes + (uint64_t)try_lay.ws_bytes + (uint64_t)try_lay.io_bytes;
+        uint64_t try_plan = try_base + ec_bytes_u64;
+        if (want_cache_mib <= 0 && try_plan > cap_bytes) continue;
+        if (try_plan + (64ull << 20) > usable) continue;
+        if (g->uma && host_avail > 0 && try_plan + uma_reserve > host_avail) continue;
+        chosen_batch = cb;
+        lay = try_lay;
+        break;
+    }
+    nl->max_batch = chosen_batch;
+    nl->cap_up_floats = lay.cap_up_floats;
+    nl->off_res       = lay.off_res;
+    nl->off_x         = lay.off_x;
+    nl->off_y         = lay.off_y;
+    nl->off_cold      = lay.off_cold;
+    nl->off_ids       = lay.off_ids;
+    nl->off_w         = lay.off_w;
+    nl->off_meta      = lay.off_meta;
+    nl->off_logits    = lay.off_logits;
+    nl->off_pick_part = lay.off_pick_part;
+    nl->off_pick_ids  = lay.off_pick_ids;
+    nl->off_topk_out  = lay.off_topk_out;
+    nl->off_slot_tab  = lay.off_slot_tab;
+    nl->io_off_embed     = lay.io_off_embed;
+    nl->io_off_x         = lay.io_off_x;
+    nl->io_off_ids       = lay.io_off_ids;
+    nl->io_off_w         = lay.io_off_w;
+    nl->io_off_meta      = lay.io_off_meta;
+    nl->io_off_cold      = lay.io_off_cold;
+    nl->io_off_logits    = lay.io_off_logits;
+    nl->io_off_pick_ids  = lay.io_off_pick_ids;
+    nl->io_off_draft_hid = lay.io_off_draft_hid;
+    nl->io_off_topk_out  = lay.io_off_topk_out;
+    nl->io_off_slot_tab  = lay.io_off_slot_tab;
+    VkDeviceSize off_proj = lay.off_proj, off_conv = lay.off_conv, off_inner = lay.off_inner;
+    VkDeviceSize off_q = lay.off_q, off_k = lay.off_k, off_v = lay.off_v, off_att = lay.off_att;
+    VkDeviceSize off_gate = lay.off_gate, off_up = lay.off_up;
+    VkDeviceSize off_lora_low = lay.off_lora_low, off_topk_part = lay.off_topk_part;
+    const VkDeviceSize ws_bytes = lay.ws_bytes;
+    const VkDeviceSize io_bytes = lay.io_bytes;
+    const VkDeviceSize base_bytes = static_bytes + ws_bytes + io_bytes;
 
     /* 3. Allocate device buffers (coherent UMA avoids redundant upload/promotion staging) */
     Buf stage = { 0 };
@@ -8811,7 +8911,7 @@ static int nl_full_batch_run(Gpu *g, const float *embed_rows, int pos0, int T,
                              char *err, int errn) {
     if (err && errn > 0) err[0] = 0;
     if (!g || !g->nl || g->op_failed || g->nl->verify_T || !embed_rows ||
-        T < 1 || T > NLF_MAX_BATCH || pos0 < 0 || pos0 + T > g->nl->context ||
+        T < 1 || T > g->nl->max_batch || pos0 < 0 || pos0 + T > g->nl->context ||
         (want_logits && !logits) || (want_pick && !out_ids))
         return op_error(err, errn, GPU_PROBE_ARGUMENT, "invalid Lightning Vulkan batch arguments");
     if (verify_mode && (T < 2 || T > 1 + g->nl->spec_cap || (!want_logits && !want_pick) || !g->nl->snap_buf.buf))
@@ -9132,7 +9232,7 @@ static int nl_full_batch_run(Gpu *g, const float *embed_rows, int pos0, int T,
 
             /* Concurrent ws_up slices when shared + all cached routed expert rows fit in ws_up */
             size_t need_up_f = (size_t)T * NLF_SHARED + (size_t)n_hit_uses * NLF_EXPAND;
-            size_t cap_up_f = (size_t)NLF_MAX_BATCH * NLF_SHARED;
+            size_t cap_up_f = (size_t)nl->cap_up_floats;
             if (need_up_f <= cap_up_f) {
                 nl_dispatch_gemm(g, nl->moe[e].sh_up_v, nl->moe[e].sh_up_s, nl->moe[e].sh_up_l,
                                  nl->ws_x, nl->ws_up, 0, NLF_SHARED, NLF_HIDDEN, 0u, 1u, 1.0f, 0.0f, uT);
@@ -9326,16 +9426,44 @@ int gpu_nl_full_prefill(Gpu *g, const float *embed_rows, int pos0, int T,
                         int want_logits, float *logits,
                         gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
                         char *err, int errn) {
-    return nl_full_batch_run(g, embed_rows, pos0, T, want_logits, 0, 0, 0, logits, NULL,
-                             eval_cold_batch, cold_ud, err, errn);
+    if (!g || !g->nl || g->nl->max_batch < 1 || T <= g->nl->max_batch)
+        return nl_full_batch_run(g, embed_rows, pos0, T, want_logits, 0, 0, 0, logits, NULL,
+                                 eval_cold_batch, cold_ud, err, errn);
+    int max_b = g->nl->max_batch;
+    for (int off = 0; off < T; ) {
+        int sub = T - off;
+        if (sub > max_b) sub = max_b;
+        int is_last = (off + sub == T);
+        int rc = nl_full_batch_run(g, embed_rows + (size_t)off * NLF_HIDDEN, pos0 + off, sub,
+                                   is_last ? want_logits : 0, 0, 0, 0,
+                                   is_last ? logits : NULL, NULL,
+                                   eval_cold_batch, cold_ud, err, errn);
+        if (rc != GPU_PROBE_OK) return rc;
+        off += sub;
+    }
+    return GPU_PROBE_OK;
 }
 
 int gpu_nl_full_prefill_pick(Gpu *g, const float *embed_rows, int pos0, int T,
                              int mask_chat, int *out_id,
                              gpu_nl_cold_experts_batch_fn eval_cold_batch, void *cold_ud,
                              char *err, int errn) {
-    return nl_full_batch_run(g, embed_rows, pos0, T, 0, 1, mask_chat, 0, NULL, out_id,
-                             eval_cold_batch, cold_ud, err, errn);
+    if (!g || !g->nl || g->nl->max_batch < 1 || T <= g->nl->max_batch)
+        return nl_full_batch_run(g, embed_rows, pos0, T, 0, 1, mask_chat, 0, NULL, out_id,
+                                 eval_cold_batch, cold_ud, err, errn);
+    int max_b = g->nl->max_batch;
+    for (int off = 0; off < T; ) {
+        int sub = T - off;
+        if (sub > max_b) sub = max_b;
+        int is_last = (off + sub == T);
+        int rc = nl_full_batch_run(g, embed_rows + (size_t)off * NLF_HIDDEN, pos0 + off, sub,
+                                   0, is_last ? 1 : 0, mask_chat, 0,
+                                   NULL, is_last ? out_id : NULL,
+                                   eval_cold_batch, cold_ud, err, errn);
+        if (rc != GPU_PROBE_OK) return rc;
+        off += sub;
+    }
+    return GPU_PROBE_OK;
 }
 
 int gpu_nl_full_verify(Gpu *g, const float *embed_rows, int pos0, int T,

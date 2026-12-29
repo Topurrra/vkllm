@@ -384,6 +384,39 @@ static void nl_radix_save(TextRuntime *rt, int pos, int is_rolling) {
     rt->radix_bytes += need;
 }
 
+static int nl_radix_adopt(TextRuntime *rt, int pos, int *tok, void *mamba, void *kv) {
+    if (!rt || !rt->nl || !tok || !mamba || !kv || pos < 16 || !nl_radix_enabled())
+        return -1;
+    for (int k = 0; k < NL_RADIX_NODES; ++k) {
+        NlRadixNode *nd = &rt->radix[k];
+        if (nd->tok && nd->n == pos && !memcmp(nd->tok, tok, (size_t)pos * sizeof(int))) {
+            nd->last_hit = ++rt->radix_clock;
+            nd->hits++;
+            nd->is_rolling = 0;
+            nd->is_branch = 1;
+            return -1;
+        }
+    }
+    size_t mamba_sz = 0, kv_sz = 0;
+    nl_state_sizes(rt->nl, pos, &mamba_sz, &kv_sz);
+    uint64_t need = (uint64_t)mamba_sz + (uint64_t)kv_sz + (uint64_t)pos * sizeof(int);
+    int slot = nl_radix_evict_for(rt, need);
+    if (slot < 0) return -1;
+    NlRadixNode *nd = &rt->radix[slot];
+    memset(nd, 0, sizeof *nd);
+    nd->tok = tok;
+    nd->n = pos;
+    nd->bytes = need;
+    nd->last_hit = ++rt->radix_clock;
+    nd->hits = 1;
+    nd->is_branch = 1;
+    nd->is_rolling = 0;
+    nd->mamba = mamba;
+    nd->kv = kv;
+    rt->radix_bytes += need;
+    return 0;
+}
+
 static int nl_prepare_prefix(TextRuntime *rt, int max_reuse, int *out_cached, double *out_restore_s) {
     *out_cached = 0;
     *out_restore_s = 0.0;
@@ -458,12 +491,12 @@ int text_runtime_family(const TextRuntime *rt) { return rt?rt->family:0; }
 
 unsigned text_runtime_caps(const TextRuntime *rt) {
     if (!rt) return 0;
-    /* Lightning owns a committed recurrent/KV prefix and supports clearing it
-       and continuing a formatted user/assistant conversation. DiffusionGemma
-       is a canvas denoiser: requests are independent and resettable, but its
-       finalized canvases do not form a continuation history. Neither family
-       currently exposes portable checkpoints or truncation. */
-    return SESSION_RESET | (rt->family==TP_LIGHTNING?SESSION_CONTINUE:0);
+    /* Lightning owns a committed recurrent/KV prefix and supports clearing it,
+       continuing a formatted user/assistant conversation, and saving/loading
+       keyed NLSTATE1 disk checkpoints. DiffusionGemma is a canvas denoiser:
+       requests are independent and resettable, but its finalized canvases do
+       not form a continuation history or disk checkpoint. */
+    return SESSION_RESET | (rt->family==TP_LIGHTNING?(SESSION_CONTINUE|SESSION_DISK):0);
 }
 
 static TextRuntime *text_runtime_prepare(const char *path,const TextRuntimeOptions *opts,
@@ -1184,6 +1217,263 @@ void text_runtime_clear_cache(TextRuntime *rt) {
     if (!rt) return;
     nl_radix_clear(rt);
     text_runtime_reset(rt);
+}
+
+typedef struct {
+    char magic[8];         /* "NLSTATE1" */
+    uint32_t version;      /* 1 */
+    uint32_t family;       /* TP_LIGHTNING */
+    uint32_t layers;       /* NL_VIEW_LAYERS (52) */
+    uint32_t mambas;       /* NL_VIEW_MAMBAS (23) */
+    uint32_t attns;        /* NL_VIEW_ATTNS (6) */
+    uint32_t vocab;        /* NL_TOKEN_VOCAB (131072) */
+    int32_t pos;           /* 1 .. context - 1 */
+    uint32_t flags;        /* bit 0: live_turn_end */
+    uint64_t model_key;    /* server model key */
+    uint64_t mapped_bytes; /* tp_mapped(rt->pack) — base .vklm size */
+    uint64_t mamba_bytes;  /* 23 * (18432 + 524288) * 4 = 49,930,240 */
+    uint64_t kv_bytes;     /* pos * 3072 */
+} NlSessionHdr;
+_Static_assert(sizeof(NlSessionHdr) == 72, "NlSessionHdr layout");
+_Static_assert(sizeof(int) == sizeof(int32_t), "32-bit token ids");
+
+typedef struct {
+    NlSessionHdr hdr;
+    const int *tok;
+    const void *mamba;
+    const void *kv;
+} NlSessionWriteCtx;
+
+static int nl_session_write_stream(FILE *f, void *opaque) {
+    const NlSessionWriteCtx *w = (const NlSessionWriteCtx *)opaque;
+    if (!f || !w || !w->tok || !w->mamba || !w->kv) return -1;
+    (void)setvbuf(f, NULL, _IOFBF, 262144);
+    if (fwrite(&w->hdr, sizeof w->hdr, 1, f) != 1) return -1;
+    if (fwrite(w->tok, sizeof(int32_t), (size_t)w->hdr.pos, f) != (size_t)w->hdr.pos) return -1;
+    if (fwrite(w->mamba, (size_t)w->hdr.mamba_bytes, 1, f) != 1) return -1;
+    if (fwrite(w->kv, (size_t)w->hdr.kv_bytes, 1, f) != 1) return -1;
+    return 0;
+}
+
+static int nl_mamba_finite(const void *buf, size_t bytes) {
+    if (!buf || (bytes & 3u) != 0u) return 0;
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t n = bytes / 4u;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t w = 0;
+        memcpy(&w, p + i * 4u, sizeof w);
+        if ((w & 0x7f800000u) == 0x7f800000u) return 0;
+    }
+    return 1;
+}
+
+static int nl_kv_valid(const void *buf, size_t bytes) {
+    if (!buf) return 0;
+    const uint8_t *p = (const uint8_t *)buf;
+    for (size_t i = 0; i < bytes; ++i)
+        if ((p[i] & 0x7fu) == 0x7fu) return 0;
+    return 1;
+}
+
+int text_runtime_session_disk_ok(const TextRuntime *rt) {
+    return rt != NULL && rt->family == TP_LIGHTNING && rt->nl != NULL &&
+           (text_runtime_caps(rt) & SESSION_DISK) != 0u;
+}
+
+int text_runtime_session_tokens(const TextRuntime *rt) {
+    if (!text_runtime_session_disk_ok(rt) || !rt->hist) return 0;
+    int pos = nl_position(rt->nl);
+    return (pos > 0 && pos < rt->context && rt->hist_len == pos) ? pos : 0;
+}
+
+int text_runtime_session_save(TextRuntime *rt, const char *path, uint64_t model_key,
+                              char *err, size_t cap) {
+    if (err && cap) err[0] = 0;
+    if (!text_runtime_session_disk_ok(rt) || !path || !path[0]) {
+        if (err && cap) snprintf(err, cap, "Current model mode does not support persistent disk sessions.");
+        return -1;
+    }
+    int pos = text_runtime_session_tokens(rt);
+    if (pos <= 0 || pos >= rt->context) {
+        if (err && cap) snprintf(err, cap, "Send at least one message before saving a session.");
+        return -1;
+    }
+    size_t mamba_sz = 0, kv_sz = 0;
+    nl_state_sizes(rt->nl, pos, &mamba_sz, &kv_sz);
+    if (mamba_sz == 0 || kv_sz == 0) {
+        if (err && cap) snprintf(err, cap, "Unexpected Lightning state size.");
+        return -1;
+    }
+
+    void *mamba = NULL;
+    void *kv = NULL;
+    int borrowed = 0;
+    for (int k = 0; k < NL_RADIX_NODES; ++k) {
+        const NlRadixNode *nd = &rt->radix[k];
+        if (nd->tok && nd->n == pos && !memcmp(nd->tok, rt->hist, (size_t)pos * sizeof(int))) {
+            mamba = nd->mamba;
+            kv = nd->kv;
+            borrowed = 1;
+            break;
+        }
+    }
+    if (!borrowed) {
+        mamba = malloc(mamba_sz);
+        kv = malloc(kv_sz);
+        int saved_pos = 0;
+        if (!mamba || !kv || nl_state_save(rt->nl, mamba, kv, &saved_pos) != 0 || saved_pos != pos) {
+            free(mamba);
+            free(kv);
+            if (err && cap) snprintf(err, cap, "Failed to read Lightning state for disk session save.");
+            return -1;
+        }
+    }
+
+    NlSessionWriteCtx wctx;
+    memset(&wctx, 0, sizeof wctx);
+    memcpy(wctx.hdr.magic, "NLSTATE1", 8);
+    wctx.hdr.version = 1u;
+    wctx.hdr.family = (uint32_t)TP_LIGHTNING;
+    wctx.hdr.layers = (uint32_t)NL_VIEW_LAYERS;
+    wctx.hdr.mambas = (uint32_t)NL_VIEW_MAMBAS;
+    wctx.hdr.attns = (uint32_t)NL_VIEW_ATTNS;
+    wctx.hdr.vocab = (uint32_t)NL_TOKEN_VOCAB;
+    wctx.hdr.pos = (int32_t)pos;
+    wctx.hdr.flags = rt->live_turn_end ? 1u : 0u;
+    wctx.hdr.model_key = model_key;
+    wctx.hdr.mapped_bytes = tp_mapped(rt->pack);
+    wctx.hdr.mamba_bytes = (uint64_t)mamba_sz;
+    wctx.hdr.kv_bytes = (uint64_t)kv_sz;
+    wctx.tok = rt->hist;
+    wctx.mamba = mamba;
+    wctx.kv = kv;
+
+    int rc = atomic_stream_utf8(path, nl_session_write_stream, &wctx);
+    if (rc != 0) {
+        if (!borrowed) { free(mamba); free(kv); }
+        if (err && cap) snprintf(err, cap, "Failed to write session state file to disk.");
+        return -1;
+    }
+
+    if (!borrowed) {
+        int adopted = 0;
+        if (nl_radix_enabled() && pos >= 16) {
+            int *tok_copy = (int *)malloc((size_t)pos * sizeof(int));
+            if (tok_copy) {
+                memcpy(tok_copy, rt->hist, (size_t)pos * sizeof(int));
+                if (nl_radix_adopt(rt, pos, tok_copy, mamba, kv) == 0) adopted = 1;
+                else free(tok_copy);
+            }
+        }
+        if (!adopted) { free(mamba); free(kv); }
+    }
+    return 0;
+}
+
+int text_runtime_session_load(TextRuntime *rt, const char *path, uint64_t model_key,
+                              int *out_tokens, char *err, size_t cap) {
+    if (out_tokens) *out_tokens = 0;
+    if (err && cap) err[0] = 0;
+    if (!text_runtime_session_disk_ok(rt) || !rt->hist || !path || !path[0]) {
+        if (err && cap) snprintf(err, cap, "Current model mode does not support persistent disk sessions.");
+        return -1;
+    }
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f) {
+        if (err && cap) snprintf(err, cap, "Saved session state file could not be opened.");
+        return -1;
+    }
+    (void)setvbuf(f, NULL, _IOFBF, 262144);
+
+    NlSessionHdr hdr;
+    if (fread(&hdr, sizeof hdr, 1, f) != 1) {
+        fclose(f);
+        if (err && cap) snprintf(err, cap, "Session state file is truncated or unreadable.");
+        return -1;
+    }
+    if (memcmp(hdr.magic, "NLSTATE1", 8) != 0 || hdr.version != 1u ||
+        hdr.family != (uint32_t)TP_LIGHTNING ||
+        hdr.layers != (uint32_t)NL_VIEW_LAYERS ||
+        hdr.mambas != (uint32_t)NL_VIEW_MAMBAS ||
+        hdr.attns != (uint32_t)NL_VIEW_ATTNS ||
+        hdr.vocab != (uint32_t)NL_TOKEN_VOCAB ||
+        hdr.pos < 1 || hdr.pos >= rt->context ||
+        (hdr.flags & ~1u) != 0u ||
+        hdr.model_key != model_key ||
+        hdr.mapped_bytes != tp_mapped(rt->pack)) {
+        fclose(f);
+        if (err && cap) snprintf(err, cap, "Session state header is incompatible with the active Lightning model or context.");
+        return -1;
+    }
+
+    size_t exp_mamba = 0, exp_kv = 0;
+    nl_state_sizes(rt->nl, hdr.pos, &exp_mamba, &exp_kv);
+    if (exp_mamba == 0 || exp_kv == 0 || (exp_mamba & 3u) != 0u ||
+        hdr.mamba_bytes != (uint64_t)exp_mamba || hdr.kv_bytes != (uint64_t)exp_kv) {
+        fclose(f);
+        if (err && cap) snprintf(err, cap, "Session state payload sizes do not match Lightning layout.");
+        return -1;
+    }
+    uint64_t exp_total = (uint64_t)sizeof(NlSessionHdr) +
+                         (uint64_t)hdr.pos * (uint64_t)sizeof(int32_t) +
+                         hdr.mamba_bytes + hdr.kv_bytes;
+    if (file_size_utf8(path) != exp_total) {
+        fclose(f);
+        if (err && cap) snprintf(err, cap, "Session state file size does not match expected checkpoint size.");
+        return -1;
+    }
+
+    int *tok = (int *)malloc((size_t)hdr.pos * sizeof(int));
+    void *mamba = malloc(exp_mamba);
+    void *kv = malloc(exp_kv);
+    if (!tok || !mamba || !kv) {
+        fclose(f);
+        free(tok); free(mamba); free(kv);
+        if (err && cap) snprintf(err, cap, "Out of memory reading saved Lightning session.");
+        return -1;
+    }
+    int io_ok = fread(tok, sizeof(int32_t), (size_t)hdr.pos, f) == (size_t)hdr.pos &&
+                fread(mamba, exp_mamba, 1, f) == 1 &&
+                fread(kv, exp_kv, 1, f) == 1 &&
+                fgetc(f) == EOF && !ferror(f);
+    fclose(f);
+    if (!io_ok) {
+        free(tok); free(mamba); free(kv);
+        if (err && cap) snprintf(err, cap, "Session state file payload is truncated or corrupt.");
+        return -1;
+    }
+
+    for (int i = 0; i < hdr.pos; ++i) {
+        if (tok[i] < 0 || tok[i] >= NL_TOKEN_VOCAB) {
+            free(tok); free(mamba); free(kv);
+            if (err && cap) snprintf(err, cap, "Session state contains out-of-vocabulary token IDs.");
+            return -1;
+        }
+    }
+    if (!nl_mamba_finite(mamba, exp_mamba) || !nl_kv_valid(kv, exp_kv)) {
+        free(tok); free(mamba); free(kv);
+        if (err && cap) snprintf(err, cap, "Session state contains non-finite Mamba or FP8 KV values.");
+        return -1;
+    }
+
+    nl_radix_clear(rt);
+    if (nl_state_load(rt->nl, hdr.pos, mamba, kv) != 0) {
+        text_runtime_reset(rt);
+        free(tok); free(mamba); free(kv);
+        if (err && cap) snprintf(err, cap, "Failed to upload Lightning session state to runtime.");
+        return -1;
+    }
+    memcpy(rt->hist, tok, (size_t)hdr.pos * sizeof(int));
+    rt->hist_len = hdr.pos;
+    rt->prepared_rows = 0;
+    rt->live_turn_end = 1;
+    token_draft_reset(rt->draft);
+
+    if (nl_radix_adopt(rt, hdr.pos, tok, mamba, kv) != 0) {
+        free(tok); free(mamba); free(kv);
+    }
+    if (out_tokens) *out_tokens = hdr.pos;
+    return 0;
 }
 
 static int prepared_turn(Run *r,int n,const int *close_ids) {

@@ -8080,9 +8080,12 @@ static char *srv_manage_sessions(void *user, const char *action, cJSON *body, in
         return srv_json_err(status, 400, "Expected JSON object.");
 
     if (!strcmp(action, "save")) {
-        if (S->text_rt || !S->m || !model_session_disk_ok(S->m))
+        int nl_disk = S->text_rt != NULL && text_runtime_session_disk_ok(S->text_rt);
+        int classic_disk = !S->text_rt && S->m != NULL && model_session_disk_ok(S->m);
+        if (!nl_disk && !classic_disk)
             return srv_json_err(status, 400, "Current model mode does not support persistent disk sessions.");
-        if (S->nlive <= 0 || model_pos(S->m) != S->nlive)
+        int live_tokens = nl_disk ? text_runtime_session_tokens(S->text_rt) : S->nlive;
+        if (live_tokens <= 0 || (!nl_disk && model_pos(S->m) != live_tokens))
             return srv_json_err(status, 400, "Send at least one message before saving a session.");
         const char *title = "Untitled session";
         cJSON *jtitle = cJSON_GetObjectItemCaseSensitive(body, "title");
@@ -8102,8 +8105,12 @@ static char *srv_manage_sessions(void *user, const char *action, cJSON *body, in
 
         char sp[1100], jp[1100];
         srv_session_paths(dir, id, sp, sizeof sp, jp, sizeof jp);
-        if (model_session_save(S->m, sp, mkey) != 0)
-            return srv_json_err(status, 500, "Failed to save session state to disk.");
+        char serr[256] = "";
+        int save_rc = nl_disk
+            ? text_runtime_session_save(S->text_rt, sp, mkey, serr, sizeof serr)
+            : model_session_save(S->m, sp, mkey);
+        if (save_rc != 0)
+            return srv_json_err(status, 500, serr[0] ? serr : "Failed to save session state to disk.");
 
         double updated = (double)time(NULL);
         server_json_enter();
@@ -8111,11 +8118,11 @@ static char *srv_manage_sessions(void *user, const char *action, cJSON *body, in
         cJSON_AddStringToObject(meta, "id", id);
         cJSON_AddStringToObject(meta, "title", title);
         cJSON_AddStringToObject(meta, "model", S->model_id);
-        cJSON_AddNumberToObject(meta, "tokens", S->nlive);
+        cJSON_AddNumberToObject(meta, "tokens", live_tokens);
         cJSON_AddNumberToObject(meta, "updated", updated);
         cJSON_AddItemToObject(meta, "messages", jmsgs ? cJSON_Duplicate(jmsgs, 1) : cJSON_CreateArray());
         cJSON *jspans = cJSON_AddArrayToObject(meta, "spans");
-        if (jspans && S->live && S->nlive > 0) {
+        if (!nl_disk && jspans && S->live && S->nlive > 0) {
             for (int i = 0; i < SRV_SPANS; i++) {
                 const Span *sp_it = &S->spans[i];
                 if (!sp_it->key || !sp_it->tok || sp_it->prefix <= 0 ||
@@ -8148,7 +8155,7 @@ static char *srv_manage_sessions(void *user, const char *action, cJSON *body, in
         cJSON_AddStringToObject(entry, "id", id);
         cJSON_AddStringToObject(entry, "title", title);
         cJSON_AddStringToObject(entry, "model", S->model_id);
-        cJSON_AddNumberToObject(entry, "tokens", S->nlive);
+        cJSON_AddNumberToObject(entry, "tokens", live_tokens);
         cJSON_AddNumberToObject(entry, "updated", updated);
         cJSON_AddItemToArray(new_arr, entry);
         cJSON *it = NULL;
@@ -8167,7 +8174,7 @@ static char *srv_manage_sessions(void *user, const char *action, cJSON *body, in
         cJSON_AddStringToObject(res, "id", id);
         cJSON_AddStringToObject(res, "title", title);
         cJSON_AddStringToObject(res, "model", S->model_id);
-        cJSON_AddNumberToObject(res, "tokens", S->nlive);
+        cJSON_AddNumberToObject(res, "tokens", live_tokens);
         cJSON_AddNumberToObject(res, "updated", updated);
         char *out = cJSON_PrintUnformatted(res);
         cJSON_Delete(res);
@@ -8180,7 +8187,9 @@ static char *srv_manage_sessions(void *user, const char *action, cJSON *body, in
         cJSON *jid = cJSON_GetObjectItemCaseSensitive(body, "id");
         if (!jid || !cJSON_IsString(jid) || !srv_session_id_valid(jid->valuestring))
             return srv_json_err(status, 400, "Valid session 'id' is required.");
-        if (S->text_rt || !S->m || !model_session_disk_ok(S->m))
+        int nl_disk = S->text_rt != NULL && text_runtime_session_disk_ok(S->text_rt);
+        int classic_disk = !S->text_rt && S->m != NULL && model_session_disk_ok(S->m);
+        if (!nl_disk && !classic_disk)
             return srv_json_err(status, 400, "Current model mode does not support persistent disk sessions.");
         char sp[1100], jp[1100];
         srv_session_paths(dir, jid->valuestring, sp, sizeof sp, jp, sizeof jp);
@@ -8206,55 +8215,66 @@ static char *srv_manage_sessions(void *user, const char *action, cJSON *body, in
             return srv_json_err(status, 400, msg);
         }
         double t0 = now_sec();
-        if (model_session_load(S->m, sp, mkey) != 0) {
-            cJSON_Delete(meta);
-            srv_discard_live(S);
-            return srv_json_err(status, 500, "Failed to load session state from disk (incompatible or corrupt state).");
-        }
-        int pos = model_pos(S->m);
-        if (pos > 0) {
-            int *hist = (int *)malloc((size_t)pos * sizeof *hist);
-            if (!hist || model_history(S->m, hist, pos) < pos || srv_set_live(S, hist, pos) != 0) {
-                free(hist);
+        int pos = 0;
+        if (nl_disk) {
+            char lerr[256] = "";
+            if (text_runtime_session_load(S->text_rt, sp, mkey, &pos, lerr, sizeof lerr) != 0) {
+                text_runtime_reset(S->text_rt);
+                cJSON_Delete(meta);
+                return srv_json_err(status, 500,
+                                    lerr[0] ? lerr : "Failed to load session state from disk (incompatible or corrupt state).");
+            }
+        } else {
+            if (model_session_load(S->m, sp, mkey) != 0) {
                 cJSON_Delete(meta);
                 srv_discard_live(S);
-                return srv_json_err(status, 500, "Failed to restore session token history.");
+                return srv_json_err(status, 500, "Failed to load session state from disk (incompatible or corrupt state).");
             }
-            free(hist);
-        } else {
-            S->nlive = 0;
-        }
-        S->cur_slot = -1;
-        srv_radix_clear(S);
-        cJSON *jspans = cJSON_GetObjectItemCaseSensitive(meta, "spans");
-        if (jspans && cJSON_IsArray(jspans) && S->live && S->nlive > 0) {
-            cJSON *sit = NULL;
-            cJSON_ArrayForEach(sit, jspans) {
-                cJSON *jk = cJSON_GetObjectItemCaseSensitive(sit, "key");
-                cJSON *jpfx = cJSON_GetObjectItemCaseSensitive(sit, "prefix");
-                cJSON *jn = cJSON_GetObjectItemCaseSensitive(sit, "n");
-                cJSON *jrt = cJSON_GetObjectItemCaseSensitive(sit, "route");
-                if (!jk || !cJSON_IsString(jk) || !jk->valuestring[0] ||
-                    !jpfx || !cJSON_IsNumber(jpfx) || !jn || !cJSON_IsNumber(jn))
-                    continue;
-                int pfx = (int)jpfx->valuedouble;
-                int sn = (int)jn->valuedouble;
-                int rt = (jrt && cJSON_IsNumber(jrt)) ? (int)jrt->valuedouble : 0;
-                size_t klen = strlen(jk->valuestring) + 1;
-                if (pfx <= 0 || sn <= pfx || sn > S->nlive || klen > SRV_SPAN_BYTES ||
-                    (size_t)sn > (SRV_SPAN_BYTES - klen) / sizeof(int))
-                    continue;
-                char *kcopy = (char *)malloc(klen);
-                int *tcopy = (int *)malloc((size_t)sn * sizeof(int));
-                if (!kcopy || !tcopy) { free(kcopy); free(tcopy); continue; }
-                memcpy(kcopy, jk->valuestring, klen);
-                memcpy(tcopy, S->live, (size_t)sn * sizeof(int));
-                Span *dst = srv_find_span(S, kcopy, tcopy, pfx, rt);
-                if (!dst) { dst = &S->spans[S->span_next]; S->span_next = (S->span_next + 1) % SRV_SPANS; }
-                free(dst->key); free(dst->tok);
-                *dst = (Span){ kcopy, tcopy, sn, pfx, rt, klen + (size_t)sn * sizeof(int) };
+            pos = model_pos(S->m);
+            if (pos > 0) {
+                int *hist = (int *)malloc((size_t)pos * sizeof *hist);
+                if (!hist || model_history(S->m, hist, pos) < pos || srv_set_live(S, hist, pos) != 0) {
+                    free(hist);
+                    cJSON_Delete(meta);
+                    srv_discard_live(S);
+                    return srv_json_err(status, 500, "Failed to restore session token history.");
+                }
+                free(hist);
+            } else {
+                S->nlive = 0;
             }
-            pressure_parked(S);
+            S->cur_slot = -1;
+            srv_radix_clear(S);
+            cJSON *jspans = cJSON_GetObjectItemCaseSensitive(meta, "spans");
+            if (jspans && cJSON_IsArray(jspans) && S->live && S->nlive > 0) {
+                cJSON *sit = NULL;
+                cJSON_ArrayForEach(sit, jspans) {
+                    cJSON *jk = cJSON_GetObjectItemCaseSensitive(sit, "key");
+                    cJSON *jpfx = cJSON_GetObjectItemCaseSensitive(sit, "prefix");
+                    cJSON *jn = cJSON_GetObjectItemCaseSensitive(sit, "n");
+                    cJSON *jrt = cJSON_GetObjectItemCaseSensitive(sit, "route");
+                    if (!jk || !cJSON_IsString(jk) || !jk->valuestring[0] ||
+                        !jpfx || !cJSON_IsNumber(jpfx) || !jn || !cJSON_IsNumber(jn))
+                        continue;
+                    int pfx = (int)jpfx->valuedouble;
+                    int sn = (int)jn->valuedouble;
+                    int rt = (jrt && cJSON_IsNumber(jrt)) ? (int)jrt->valuedouble : 0;
+                    size_t klen = strlen(jk->valuestring) + 1;
+                    if (pfx <= 0 || sn <= pfx || sn > S->nlive || klen > SRV_SPAN_BYTES ||
+                        (size_t)sn > (SRV_SPAN_BYTES - klen) / sizeof(int))
+                        continue;
+                    char *kcopy = (char *)malloc(klen);
+                    int *tcopy = (int *)malloc((size_t)sn * sizeof(int));
+                    if (!kcopy || !tcopy) { free(kcopy); free(tcopy); continue; }
+                    memcpy(kcopy, jk->valuestring, klen);
+                    memcpy(tcopy, S->live, (size_t)sn * sizeof(int));
+                    Span *dst = srv_find_span(S, kcopy, tcopy, pfx, rt);
+                    if (!dst) { dst = &S->spans[S->span_next]; S->span_next = (S->span_next + 1) % SRV_SPANS; }
+                    free(dst->key); free(dst->tok);
+                    *dst = (Span){ kcopy, tcopy, sn, pfx, rt, klen + (size_t)sn * sizeof(int) };
+                }
+                pressure_parked(S);
+            }
         }
         double resume_ms = (now_sec() - t0) * 1000.0;
 

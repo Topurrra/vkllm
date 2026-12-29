@@ -1393,8 +1393,11 @@ int nl_state_save(NLModel *m, void *mamba_dst, void *kv_dst, int *out_pos) {
         if (m->state_save_backend(m->step_ctx, m->pos, mamba_dst, kv_dst, err, sizeof err) != 0)
             return -1;
     } else {
+        const size_t kv_row = (size_t)m->pos * 2u * KV_WIDTH;
+        const size_t stride = (size_t)m->context * 2u * KV_WIDTH;
         memcpy(mamba_dst, m->bank[m->pos & 1], sizeof(m->bank[0]));
-        memcpy(kv_dst, m->kv, (size_t)m->pos * KV_BYTES);
+        for (int a = 0; a < ATTNS; ++a)
+            memcpy((uint8_t *)kv_dst + (size_t)a * kv_row, m->kv + (size_t)a * stride, kv_row);
     }
     if (out_pos) *out_pos = m->pos;
     return 0;
@@ -1411,8 +1414,11 @@ int nl_state_load(NLModel *m, int pos, const void *mamba_src, const void *kv_src
     } else if (pos == 0) {
         memset(m->bank, 0, sizeof(m->bank));
     } else {
+        const size_t kv_row = (size_t)pos * 2u * KV_WIDTH;
+        const size_t stride = (size_t)m->context * 2u * KV_WIDTH;
         memcpy(m->bank[pos & 1], mamba_src, sizeof(m->bank[0]));
-        memcpy(m->kv, kv_src, (size_t)pos * KV_BYTES);
+        for (int a = 0; a < ATTNS; ++a)
+            memcpy(m->kv + (size_t)a * stride, (const uint8_t *)kv_src + (size_t)a * kv_row, kv_row);
     }
     m->pos = pos;
     m->verify_active = 0;

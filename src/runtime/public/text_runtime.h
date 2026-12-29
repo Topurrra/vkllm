@@ -87,3 +87,11 @@ int text_runtime_prefill(TextRuntime *rt, const TextRequest *request, int target
 
 /* Discard both live state and any retained NlRadix prefix snapshots. */
 void text_runtime_clear_cache(TextRuntime *rt);
+
+/* Keyed persistent disk session checkpoints (Lightning only). */
+int text_runtime_session_disk_ok(const TextRuntime *rt);
+int text_runtime_session_tokens(const TextRuntime *rt);
+int text_runtime_session_save(TextRuntime *rt, const char *path, uint64_t model_key,
+                              char *err, size_t cap);
+int text_runtime_session_load(TextRuntime *rt, const char *path, uint64_t model_key,
+                              int *out_tokens, char *err, size_t cap);

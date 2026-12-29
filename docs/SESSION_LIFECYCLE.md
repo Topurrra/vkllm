@@ -13,7 +13,7 @@ The shared flags in `src/session_caps.h` describe which operations a live runtim
 | Classic text | Reset, continuation and eligible prefix snapshots. Plain compatible state can truncate. | In-flight verification and broken draft state restrict capture. Only eligible CPU-owned layouts support disk state. |
 | Sparse KV | Completed prefixes include active key bounds and rebuild page residency on restore. Sparse disk state uses version 3. | Earlier sparse caches require fresh prefill. Other layouts keep version 2. Arbitrary sparse truncation and sparse SoloSpec rollback stay disabled. |
 | Inkling and SSD spill | Continue live state where supported. | No generic snapshot recovery. LoopRes separately exposes reset only. |
-| Lightning | Reset and interactive continuation. | Each independent HTTP request starts fresh. No classic slot restore. |
+| Lightning | Reset, interactive continuation, `NlRadix` HTTP prefix reuse, and keyed `NLSTATE1` disk sessions (`SESSION_DISK`). | Disk load validates header, model key, base `.vklm` mapped size, exact file length, in-vocab token IDs, finite Mamba F32 state, and non-NaN FP8 KV before activation; failed loads reset live state. No classic slot restore or arbitrary Mamba truncation. |
 | DiffusionGemma | Reset per turn. | No cross-turn continuation or generic snapshot. |
 
 An in-memory snapshot holds an ownership reference to its original loaded model's pool. A second load of the same file cannot adopt it. Disk caches are local trusted data. The layout, key, counters and complete payload must match before restored counters become live. Format checks do not authenticate cache contents.

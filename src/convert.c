@@ -1185,7 +1185,10 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
     c[C_IDX_BUDGET]       = j_int(t, "indexer_budget", 0);
     c[C_IDX_RATIO]        = j_int(t, "indexer_compress_ratio", 0);
     c[C_OUT_GATE_SIGMOID] = !strcmp(gate, "sigmoid") ? 1 : 0;
-    c[C_NORM_TOPK]        = j_bool(t, "norm_topk_prob", 1);
+    {
+        int def_norm_topk = strstr(mt_both, "qwen2_moe") != NULL ? 0 : 1;
+        c[C_NORM_TOPK] = j_bool(t, "norm_topk_prob", def_norm_topk);
+    }
     c[C_INTER]            = (mc->is_minicpm || mc->is_llama || !experts) ? j_int(t, "intermediate_size", 0) : 0;
     c[C_MROPE_T]          = sec[0];
     c[C_MROPE_H]          = sec[1];
@@ -1231,7 +1234,8 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
         for (int i = 0; i < layers; i++)
             mc->layer_types[i] = (sw > 0 && (ge <= 0 || ((i + 1) % ge) != 0)) ? 2 : 1;
     } else if (mc->is_llama) {
-        int sw = !strcmp(mt_text, "mistral") ? j_int(t, "sliding_window", 0) : 0;
+        int sw = (!strcmp(mt_text, "mistral") || !strcmp(mt_text, "mixtral")) ? j_int(t, "sliding_window", 0) : 0;
+        if (sw > 0) c[C_WINDOW] = sw;
         for (int i = 0; i < layers; i++) mc->layer_types[i] = sw > 0 ? 2 : 1;
     } else {
         if (cJSON_IsArray(jlt) && cJSON_GetArraySize(jlt) == layers) {
@@ -3243,7 +3247,7 @@ typedef struct {
     char arch[64];
     uint64_t alignment;
     int layers, hidden, inter, heads, kv_heads, head_dim, rot_dim, sliding_window;
-    int experts, topk, moe_inter, shared_experts, shared_inter;
+    int experts, topk, moe_inter, shared_experts, shared_inter, norm_topk;
     double rms_eps, rope_theta, rope_theta_swa, rope_factor, rope_orig_ctx, logit_softcap;
     uint8_t swa_pattern[MAX_LAYERS];
     int swa_pattern_n;
@@ -3553,6 +3557,7 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
     gm.eos_id = -1;
     gm.add_bos = -1;
     gm.add_space_prefix = 1;
+    gm.norm_topk = -1;
 
     GgConvTensor *tensors = NULL;
     uint64_t n_tensors = 0;
@@ -3699,6 +3704,8 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
             int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.shared_experts = (int)v;
         } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "expert_shared_feed_forward_length")) {
             int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.shared_inter = (int)v;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "expert_weights_norm")) {
+            int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.norm_topk = v ? 1 : 0;
         } else {
             handled = 0;
         }
@@ -3812,6 +3819,14 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
     }
     if (gm.experts > 0 && gm.shared_inter <= 0 && gm.shared_experts > 0)
         gm.shared_inter = gm.shared_experts * gm.moe_inter;
+    if (gm.experts > 0 && gm.shared_inter <= 0) {
+        for (uint64_t i = 0; i < n_tensors; i++) {
+            if (ends_with(tensors[i].name, ".ffn_gate_shexp.weight") && tensors[i].ndim >= 2) {
+                gm.shared_inter = (int)tensors[i].ne[1];
+                break;
+            }
+        }
+    }
     if (gm.layers <= 0 || gm.layers > MAX_LAYERS || gm.hidden <= 0 || gm.heads <= 0 || gm.head_dim <= 0) {
         set_err(err, err_cap, "GGUF metadata is missing required dimensions (layers=%d, hidden=%d, heads=%d).",
                 gm.layers, gm.hidden, gm.heads);
@@ -3848,7 +3863,7 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
     c[C_HEADS_PER_NGRAM] = 8;
     c[C_PLE_CONV_K]   = 4;
     c[C_EOS]          = gm.eos_id >= 0 ? gm.eos_id : (tok_eos_guess >= 0 ? tok_eos_guess : 0);
-    c[C_NORM_TOPK]    = 1;
+    c[C_NORM_TOPK]    = gm.norm_topk >= 0 ? gm.norm_topk : (strcmp(gm.arch, "qwen2moe") != 0);
     c[C_INTER]        = gm.experts > 0 ? 0 : gm.inter;
     c[C_FAMILY]       = FAMILY_LLAMA;
     c[C_BOS]          = gm.bos_id;

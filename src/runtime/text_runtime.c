@@ -546,12 +546,15 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
     int copy_on=nl_env_on("VKLLM_AUTO_COPY");
     int syntax_on=nl_env_on("VKLLM_SYNTAX_SPEC");
     int ss_on = pick_mode != 0 && nl_solospec_ready(rt->nl) && nl_env_on("VKLLM_NL_SOLOSPEC");
+    int ss_adapt = nl_env_on("VKLLM_NL_SS_ADAPT");
+    int ss_low_streak = 0, ss_cooldown = 0;
+    int copy_drafted = 0, copy_accepted = 0;
     nl_solospec_reset_carry(rt->nl);
     while (cur>=0 && r->result.output_tokens<q->limit) {
         if (run_cancelled(r)) return TEXT_RUN_CANCELLED;
         int rem=q->limit-r->result.output_tokens;
         int room_avail=rt->context-nl_position(rt->nl)-(close_ids?LIGHTNING_CLOSE_TOKENS:0);
-        if (ss_on && rem>=2 && room_avail>=8) {
+        if (ss_on && ss_cooldown<=0 && rem>=2 && room_avail>=8) {
             int max_acc = rem - 1;
             if (max_acc > 7) max_acc = 7;
             int ss_acc[7], n_acc = 0, next_tok = -1;
@@ -563,6 +566,17 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
             r->result.spec_rounds++;
             r->result.spec_drafted+=7;
             r->result.spec_accepted+=n_acc;
+            if (ss_adapt) {
+                if (n_acc <= 1) {
+                    if (++ss_low_streak >= 3) {
+                        ss_cooldown = 16;
+                        ss_low_streak = 0;
+                        nl_solospec_reset_carry(rt->nl);
+                    }
+                } else {
+                    ss_low_streak = 0;
+                }
+            }
             for (int a=0;a<n_acc;++a) {
                 r->result.output_tokens++;
                 int status=emit_token(r,ss_acc[a]);
@@ -629,6 +643,7 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
             if (status) return status;
             cur=nxt;
             need_feed_last=1;
+            if (ss_cooldown > 0) ss_cooldown--;
         } else {
             int v_ids[NL_VERIFY_MAX], v_picks[NL_VERIFY_MAX];
             v_ids[0]=cur;
@@ -677,8 +692,8 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
             }
             if (nl_verify_commit(rt->nl,accepted))
                 return run_error(r,"could not commit verified text generation");
-            r->result.spec_drafted+=nd;
-            r->result.spec_accepted+=accepted;
+            copy_drafted+=nd;
+            copy_accepted+=accepted;
             token_draft_feedback(rt->draft,1,nd,accepted);
 
             if (stop_tok) {
@@ -707,7 +722,15 @@ static int lightning_turn(Run *r,int n,const int *close_ids) {
             if (status) return status;
             cur=next_cur;
             need_feed_last=1;
+            if (ss_cooldown > 0) {
+                int step_emit = accepted + 1;
+                ss_cooldown = ss_cooldown > step_emit ? ss_cooldown - step_emit : 0;
+            }
         }
+    }
+    if (!r->result.spec_solospec) {
+        r->result.spec_drafted = copy_drafted;
+        r->result.spec_accepted = copy_accepted;
     }
     /* For a live conversation, commit even the last ID at the budget. */
     if (close_ids && need_feed_last && cur>=0) {

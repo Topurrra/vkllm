@@ -98,8 +98,11 @@ TextPack *tp_open(const char *path,int verify,char *err,size_t cap) {
     uint64_t tok=u64(h+32), dir=u64(h+40), payload=u64(h+56);
     switch (p->family) {
     case TP_LIGHTNING:
+        /* Same physical layout. The second revision is Cascade-3 BF16 quantized
+           into this pack; the Vulkan path does not distinguish the source. */
         if (p->n!=18217 || payload!=UINT64_C(18888937436) ||
-            memcmp(h+64,"bee7596271d1495f6992ae224aefde4410e816b8",40))
+            (memcmp(h+64,"bee7596271d1495f6992ae224aefde4410e816b8",40) &&
+             memcmp(h+64,"382ac0c782af4bf77e1648df08cbfd219b99dcf1",40)))
             FAIL("unrecognized Nemotron Lightning layout or revision");
         break;
     case TP_DIFFUSION_GEMMA:

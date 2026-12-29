@@ -71,6 +71,7 @@ applies on the fly; the base model still verifies every guessed token, so output
 Needs numpy and, for repo downloads, huggingface_hub.
 Manual CPU text packages (fixed format, no quantization switches, sources retained):
   --download nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 lightning.vklm
+  --download nvidia/Nemotron-Labs-Cascade-3-30B-A3B cascade.vklm
   --download google/diffusiongemma-26B-A4B-it diffusion.vklm
 Use --hf-dir PATH for a pinned local snapshot. Lightning requires Hugging Face tokenizers.
 """

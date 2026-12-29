@@ -6651,6 +6651,7 @@ static const char *resolve_kv_ssd_path(const char *cfg) {
 #endif
     return buf;
 }
+static int convert_dir_exists(const char *path);
 static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
                                    int fast_always,int mtp_out) {
     ModelOptions mo={0};
@@ -6669,7 +6670,8 @@ static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
          (serve || s->temperature<=0 || (s->top_k>=1 && s->top_k<=40));
     if (fast_always) mo.fast_scores=2;
     mo.skip_inputs=(float)s->skip_inputs; mo.draft_words=s->draft_words; mo.draft_strict=s->draft_words_strict; mo.copy_ahead=s->copy_ahead;
-    mo.draft_model=s->draft_model; mo.dflash_block=s->dflash_block; mo.solospec=s->solospec;
+    mo.draft_model=s->draft_model; mo.dflash_block=s->dflash_block;
+    mo.solospec=(s->solospec[0] && !convert_dir_exists(s->solospec)) ? s->solospec : NULL;
     mo.copy_max=s->copy_max; mo.copy_strong=s->copy_strong; mo.draft_gpu_layers=s->draft_gpu_layers;
     int64_t sm=s->draft_tokens, db=(int64_t)s->dflash_block-1;
     if (db>sm) sm=db;
@@ -7251,6 +7253,18 @@ static char *srv_list_library(void *user, int *status) {
     return out;
 }
 
+static int path_is_pinned_lightning(const char *path) {
+    if (!path || !*path) return 0;
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f) return 0;
+    unsigned char h[128];
+    size_t got = fread(h, 1, sizeof h, f);
+    fclose(f);
+    if (got < sizeof h) return 0;
+    if (memcmp(h, "VKLLM001", 8) && memcmp(h, "VKTXT001", 8)) return 0;
+    return memcmp(h + 64, "bee7596271d1495f6992ae224aefde4410e816b8", 40) == 0;
+}
+
 static TextRuntime *srv_open_text_model(const char *path, const Settings *s, int family, char *err, size_t err_cap) {
     int cores = cpu_count();
     if (cores < 1) cores = 1;
@@ -7264,7 +7278,7 @@ static TextRuntime *srv_open_text_model(const char *path, const Settings *s, int
         .context = ctx,
         .quiet = s->quiet,
         .expected_family = family,
-        .solospec = (family == TP_LIGHTNING && s->solospec[0]) ? s->solospec : NULL
+        .solospec = (family == TP_LIGHTNING && s->solospec[0] && path_is_pinned_lightning(path)) ? s->solospec : NULL
     };
     static AutoGpuCollection gpu_col;
     if (family == TP_LIGHTNING && (s->gpu_layers != 0 || s->gpu_head == 1)) {
@@ -7607,6 +7621,11 @@ static void srv_find_solospec_dir(const char *model_path, char *out, size_t cap)
     if (best[0]) snprintf(out, cap, "%s", best);
 }
 
+static int srv_is_pinned_lightning(const Srv *S) {
+    return S && S->text_rt && text_runtime_family(S->text_rt) == TP_LIGHTNING &&
+           path_is_pinned_lightning(S->base.model);
+}
+
 static char *srv_build_config_json(const Srv *S, int is_post, int saved, int reloaded) {
     const char *style = S->base.temperature <= 0.15 ? "coding" :
                         S->base.temperature >= 0.95 ? "creative" : "balanced";
@@ -7632,14 +7651,16 @@ static char *srv_build_config_json(const Srv *S, int is_post, int saved, int rel
         cJSON_AddStringToObject(res, "draft_model", (g_dlm && S->base.draft_model[0]) ? S->base.draft_model : "");
         cJSON_AddBoolToObject(res, "draft_active", g_dlm != NULL);
         {
-            int lightning = S->text_rt && text_runtime_family(S->text_rt) == TP_LIGHTNING;
+            int lightning = srv_is_pinned_lightning(S);
             char detected[1024] = "";
             if (lightning) srv_find_solospec_dir(S->base.model, detected, sizeof detected);
+            int solo_on = lightning && S->base.solospec[0] != 0;
+            int solo_avail = lightning && (detected[0] != 0 || S->base.solospec[0] != 0);
             cJSON_AddBoolToObject(res, "lightning", lightning);
-            cJSON_AddBoolToObject(res, "solospec_on", S->base.solospec[0] != 0);
-            cJSON_AddBoolToObject(res, "solospec_available", detected[0] != 0 || S->base.solospec[0] != 0);
-            cJSON_AddStringToObject(res, "solospec", S->base.solospec);
-            cJSON_AddStringToObject(res, "solospec_detected", detected[0] ? detected : S->base.solospec);
+            cJSON_AddBoolToObject(res, "solospec_on", solo_on);
+            cJSON_AddBoolToObject(res, "solospec_available", solo_avail);
+            cJSON_AddStringToObject(res, "solospec", solo_on ? S->base.solospec : "");
+            cJSON_AddStringToObject(res, "solospec_detected", lightning ? (detected[0] ? detected : S->base.solospec) : "");
         }
         cJSON_AddStringToObject(res, "system", S->base.system);
         cJSON_AddStringToObject(res, "ini_path", S->ini_path);
@@ -7837,9 +7858,6 @@ static char *srv_manage_config(void *user, cJSON *body, int is_post, int *status
 
     cJSON *jsolo = cJSON_GetObjectItemCaseSensitive(body, "solospec");
     if (jsolo) {
-        int lightning = S->text_rt && text_runtime_family(S->text_rt) == TP_LIGHTNING;
-        if (!lightning)
-            return srv_json_err(status, 400, "SoloSpec is only for a loaded Nemotron Lightning model.");
         int turn_on = 0;
         char requested[1024] = "";
         if (cJSON_IsBool(jsolo)) turn_on = cJSON_IsTrue(jsolo);
@@ -7849,31 +7867,43 @@ static char *srv_manage_config(void *user, cJSON *body, int is_post, int *status
             else if (!strcmp(v, "on") || !strcmp(v, "true")) turn_on = 1;
             else { turn_on = 1; snprintf(requested, sizeof requested, "%s", v); }
         } else return srv_json_err(status, 400, "solospec must be true, false, or a folder path.");
-        char detected[1024] = "";
-        srv_find_solospec_dir(S->base.model, detected, sizeof detected);
-        char owned[1024] = "";
-        const char *next = "";
-        if (turn_on) {
-            if (requested[0]) {
-                if (!convert_dir_exists(requested))
-                    return srv_json_err(status, 404, "SoloSpec folder was not found.");
-                snprintf(owned, sizeof owned, "%s", requested);
-            } else if (detected[0]) snprintf(owned, sizeof owned, "%s", detected);
-            else return srv_json_err(status, 404, "No SoloSpec folder sits next to this Lightning model.");
-            next = owned;
-        }
-        if (strcmp(S->base.solospec, next)) {
-            char old[1024];
-            snprintf(old, sizeof old, "%s", S->base.solospec);
-            snprintf(S->base.solospec, sizeof S->base.solospec, "%s", next);
-            char err[256] = "";
-            if (S->base.model[0] && srv_reload_model(S, S->base.model, err, sizeof err) != 0) {
-                snprintf(S->base.solospec, sizeof S->base.solospec, "%s", old);
-                if (old[0] && S->base.model[0]) (void)srv_reload_model(S, S->base.model, NULL, 0);
-                return srv_json_err(status, 500, err[0] ? err : "Failed to reload with SoloSpec.");
+        int lightning = srv_is_pinned_lightning(S);
+        if (!lightning) {
+            if (!turn_on) {
+                if (S->base.solospec[0]) {
+                    S->base.solospec[0] = 0;
+                    srv_add_changed(changed, &nchanged, 32, "solospec");
+                }
+            } else {
+                return srv_json_err(status, 400, "SoloSpec is only available for pinned Nemotron 3.5 Lightning.");
             }
-            reloaded = 1;
-            srv_add_changed(changed, &nchanged, 32, "solospec");
+        } else {
+            char detected[1024] = "";
+            srv_find_solospec_dir(S->base.model, detected, sizeof detected);
+            char owned[1024] = "";
+            const char *next = "";
+            if (turn_on) {
+                if (requested[0]) {
+                    if (!convert_dir_exists(requested))
+                        return srv_json_err(status, 404, "SoloSpec folder was not found.");
+                    snprintf(owned, sizeof owned, "%s", requested);
+                } else if (detected[0]) snprintf(owned, sizeof owned, "%s", detected);
+                else return srv_json_err(status, 404, "No SoloSpec folder sits next to this Lightning model.");
+                next = owned;
+            }
+            if (strcmp(S->base.solospec, next)) {
+                char old[1024];
+                snprintf(old, sizeof old, "%s", S->base.solospec);
+                snprintf(S->base.solospec, sizeof S->base.solospec, "%s", next);
+                char err[256] = "";
+                if (S->base.model[0] && srv_reload_model(S, S->base.model, err, sizeof err) != 0) {
+                    snprintf(S->base.solospec, sizeof S->base.solospec, "%s", old);
+                    if (old[0] && S->base.model[0]) (void)srv_reload_model(S, S->base.model, NULL, 0);
+                    return srv_json_err(status, 500, err[0] ? err : "Failed to reload with SoloSpec.");
+                }
+                reloaded = 1;
+                srv_add_changed(changed, &nchanged, 32, "solospec");
+            }
         }
     }
 
@@ -11279,6 +11309,12 @@ static int native_chat(void *user,const ChatRequest *rq,const ChatSink *sk,ChatR
     }
     res->prompt_tokens=out.prompt_tokens;
     res->completion_tokens=out.output_tokens;
+    res->spec_drafted=out.spec_drafted;
+    res->spec_accepted=out.spec_accepted;
+    res->spec_rounds=out.spec_rounds;
+    res->spec_kind=out.spec_drafted>0
+        ? (out.spec_solospec ? SPEC_KIND_SOLOSPEC : SPEC_KIND_COPY)
+        : SPEC_KIND_NONE;
     res->fresh_prefill_s=res->prefill_s=out.prefill_s;
     res->decode_s=out.generation_s;
     if (x.stopped && !res->decode_s) res->decode_s=fmax(0,now_sec()-invoked-out.prefill_s);

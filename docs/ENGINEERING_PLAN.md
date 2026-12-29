@@ -121,6 +121,21 @@ Compare plain greedy, eligible copy-ahead alone and syntax drafts on matched Qwe
 
 The [coding harness](HARNESS_ARCHITECTURE.md#coding-edits-and-formatting) can reduce how much code the model needs to emit. File access, patch application and formatting stay outside the decoder.
 
+### Phase 2 — hardware-adaptive LUT execution layer (planned, opt-in)
+
+**Planned, opt-in architecture.** Keep the Phase 2 hold, the existing priority order and the owner-only benchmarking rule. No default dispatch changes without explicit owner authorization and matched [validation evidence](PHASE_1_VALIDATION.md#planned-lut-execution-layer-validation-gates). See [LUT_EXECUTION_LAYER.md](LUT_EXECUTION_LAYER.md) for the full design.
+
+- **Invariants and provenance.** Never silently requantize stored checkpoint weights. Ship no font or OpenType runtime (`Neuron.ttf` is owner-confirmed free to use and may be placed under `src/third_party/` if an offline reference utility is ever needed, while `vkllm` itself executes native C23/SIMD/Vulkan). Prefer clean-room C23 and GLSL kernels; if studying or adapting upstream techniques (`T-MAC` MIT, `bitnet.cpp` MIT, `LUT-GEMM` Apache-2.0, `FLUTE` Apache-2.0), follow [Reusing upstream work](#reusing-upstream-work) and verify pinned file-level licenses.
+
+| Stage | Scope | Notes |
+|---|---|---|
+| L0 | Smallest high-value MVP: ARM64 NEON `vtbl1q_u8` for `WT_IQ4NL`, `WT_KF4`, `WT_Q3`, `WT_Q2A`, plus x86 AVX2 hoisted `vpshufb` activation-LUT for `WT_Q2A` and `WT_Q3` CPU MoE cold experts | Opt-in kernels over existing stored layouts without format churn |
+| L1 | Optional SHA-256 `.vklut` sidecar cache | Data-only sidecar artifact with strict integrity checks and clean fallback |
+| L2 | Shared-activation LUT hoisting | Amortize activation-LUT builds across projections sharing one input vector |
+| L3 | Native ternary `TL1`, `TL2` and `I2_S` routes | Dedicated ternary LUT packing and dispatch without altering non-ternary paths |
+| L4 | Vulkan `lut_gemv32.comp` bank-conflict-free shared-memory LUT | Reusable GPU GEMV shader respecting Vulkan accounting and device limits |
+| L5 | Smart Auto roofline crossover | Feed owner-validated LUT routes into 2.8 using measured hardware roofline crossovers |
+
 ### Phase 3 backlog — Lightning acceleration, deferred
 
 The PC assessment at d7a98d5 found only optional Vulkan output scoring. The 23 Mamba, six attention and 23 MoE layers run on CPU. Keep the CPU reference available at every step.

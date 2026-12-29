@@ -15,5 +15,6 @@ Start with your task. The support matrix distinguishes implemented features from
 | Use audio or video | [Native services](NATIVE_SERVICES.md) | [Recognition](ASR.md) · [Synthesis](OMNIVOICE.md) · [FlashHead](FLASHHEAD.md) |
 | Integrate an application | [Harness design](HARNESS_ARCHITECTURE.md) | [Knowledge packs](CARTRIDGES.md) · [Video deployment](VIDEO_DEPLOYMENT.md) |
 | Explore planned coding improvements | [Syntax-aware speculative decoding](ENGINEERING_PLAN.md#phase-2--syntax-aware-speculative-decoding) | [Patches, templates and formatting](HARNESS_ARCHITECTURE.md#coding-edits-and-formatting) |
+| Design LUT acceleration | [Hardware-adaptive LUT execution layer](LUT_EXECUTION_LAYER.md) | [Roadmap](ENGINEERING_PLAN.md#phase-2--hardware-adaptive-lut-execution-layer-planned-opt-in) · [Validation gates](PHASE_1_VALIDATION.md#planned-lut-execution-layer-validation-gates) |
 
 **For contributors.** Update the page that owns the decision. Lead with status, the next action and the main limitation. Link to detailed evidence instead of duplicating it. Keep private reports, model paths and credentials out of shared pages.

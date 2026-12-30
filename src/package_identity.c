@@ -1,5 +1,6 @@
 #include "package_identity.h"
 #include "formats/public/vklm_format.h"
+#include "formats/public/tinyasr_io.h"
 #include "text_pack.h"
 #include "platform.h"
 #include <errno.h>
@@ -131,6 +132,13 @@ PackageIdentity package_header(const void *data, size_t n) {
                                "unsupported GGUF version (direct reader requires v3)";
         return id;
     }
+    if (!memcmp(h,"TZF",3) && h[3]>='1' && h[3]<='7') {
+        id.status=PKG_RECOGNIZED; id.kind=PKG_TRANSCRIPTION;
+        id.format="TZF"; id.family="tinyasr";
+        id.version=(uint32_t)(h[3]-'0');
+        id.hint="TinyASR: use --transcribe -m FILE";
+        return id;
+    }
     if (n<8) return id;
     if (!memcmp(h,VKLLM_MAGIC,8)) id.format=VKLLM_MAGIC;
     else if (!memcmp(h,Q4PC_MAGIC,8)) { id.format=Q4PC_MAGIC; id.legacy=1; }
@@ -193,5 +201,10 @@ PackageIdentity package_identify(const char *path) {
     size_t n=fread(prefix,1,sizeof prefix,f);
     int bad=ferror(f);
     if (fclose(f) || bad) return error;
+    if (n>=2 && prefix[0]==0x1f && prefix[1]==0x8b && tasr_peek_tzf_file(path)) {
+        PackageIdentity gz={PKG_RECOGNIZED,PKG_TRANSCRIPTION,"TZF.GZ","tinyasr",
+                            "TinyASR (gzip): use --transcribe -m FILE",7,0,0};
+        return gz;
+    }
     return package_header(prefix,n);
 }

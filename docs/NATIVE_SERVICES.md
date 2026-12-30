@@ -8,7 +8,7 @@
 | `--transcribe --serve` with AS01 or AS02 | Georgian full utterance | vkllm and a [converted FastConformer](ASR.md). CPU and eligible Vulkan projections. |
 | `--transcribe --serve` with GA01 | Formatted Georgian, English or Russian transcription | [GigaAM](GIGAAM.md) with one explicit language per process. |
 | `--synthesize --serve` with OV01 | Default Georgian voice to PCM16 WAV | [OmniVoice](OMNIVOICE.md) including its decoder. |
-| `--transcribe --serve --sherpa-library PATH` | English or Russian partial or final recognition | [Exact Sherpa CPU library and ONNX bundle](SHERPA.md). No CUDA or Python required. |
+| `--transcribe --serve -m MODEL.tzf.gz --language auto` | 75-language full-context & live partial recognition (`TinyASR`) | [Native C23 TinyASR guide](TINYASR.md). Zero external DLLs, CUDA, or Python required. |
 
 Keep the AI-Guide service for reference voices, multi-span audio, live Georgian partials, automatic language identification, WebSockets, persistent job queues and per-client keys. Use the native services behind the application backend. Do not route traffic from a browser directly to these listeners.
 
@@ -89,7 +89,7 @@ Measure cold startup, first playable clip and final byte separately. Use the cli
 
 ## Compare speech with AI-Guide
 
-Use [AS01 or AS02 conversion and CLI instructions](ASR.md) or the [pinned Sherpa installation](SHERPA.md). Launch a dedicated process on port 8092 with the matching language. Use a different token from the video listener. Raw PCM requests must be little-endian mono PCM16 at 16 kHz. For PCM16 WAV, supported rates are 8–96 kHz with one or two channels. HTTP also enforces AI-Guide's 3,900,000-byte limit on realtime WAV (20 seconds maximum) and 12,000,000-byte limit for full-context WAV (30 seconds). Raw limits are 640,000 and 960,000 bytes respectively. The first limit reached wins. The command below uses the conversational Georgian model.
+Use [TinyASR `.tzf.gz`](TINYASR.md) or [AS01/AS02 conversion and CLI instructions](ASR.md). Launch a dedicated process on port 8092 with the matching language (`--language auto` for TinyASR). Use a different token from the video listener. Raw PCM requests must be little-endian mono PCM16 at 16 kHz. For PCM16 WAV, supported rates are 8–96 kHz with one or two channels. HTTP also enforces AI-Guide's 3,900,000-byte limit on realtime WAV (20 seconds maximum) and 12,000,000-byte limit for full-context WAV (30 seconds); TinyASR accepts up to 64 MiB. Raw limits are 640,000 and 960,000 bytes respectively. The first limit reached wins. The command below uses the conversational Georgian model.
 
 ~~~powershell
 & $exe --transcribe --serve -m .\ka-conversation.vklm --language ka --gpu auto --port 8092

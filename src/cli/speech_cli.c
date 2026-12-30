@@ -8,12 +8,13 @@
 #include <string.h>
 
 static int speech_help(FILE *out) {
-    fputs("vkllm --transcribe -m ka.vklm --language ka [--gpu auto|0|-1] [--gpu-device N] [-t N]\n"
+    fputs("vkllm --transcribe -m MODEL.tzf[.gz] [--language auto|CODE] [--beam 4] [--context-bias TEXT] [-t N]\n"
+          "vkllm --transcribe -m ka.vklm --language ka [--gpu auto|0|-1] [--gpu-device N] [-t N]\n"
           "vkllm --transcribe -m gigaam.vklm --language ka|en|ru [--gpu auto|0|-1]\n"
-          "vkllm --transcribe -m EN_RU_DIR --sherpa-library ABSOLUTE_PATH --language en|ru\n"
           "  Add --audio FILE.wav [--partial] or --serve [--host 127.0.0.1] [--port 8092]\n"
           "  POST /v1/audio/transcriptions with PCM16 WAV, bearer via VKLLM_SPEECH_TOKEN.\n"
-          "  AS01 is conversational, AS02 is final utterance only. Sherpa is an optional CPU library.\n"
+          "  TinyASR (.tzf/.tzf.gz) auto-loads sibling silero_vad.onnx[.gz], tinylid.bin[.gz], tinypar.tpar[.gz].\n"
+          "  AS01 is conversational, AS02 is final utterance only.\n"
           "vkllm --synthesize -m omni-ka.vklm [--language ka] [--seed N] [--gpu auto|0|-1]\n"
           "  Add --text TEXT --output NEW.wav or --serve [--host 127.0.0.1] [--port 8093]\n"
           "  POST /v1/audio/speech with JSON input and language ka. Default voice, PCM16 WAV.\n",out);
@@ -34,9 +35,9 @@ static int uint_option(const char *s,int max,int *out) {
 int speech_cli(int argc,char **argv) {
     const char *root=NULL;
     char resolved[4096];
-    const char *model=NULL,*library=NULL,*audio=NULL,*host="127.0.0.1",*language=NULL;
+    const char *model=NULL,*audio=NULL,*host="127.0.0.1",*language=NULL,*ctx_bias=NULL;
     const char *input=NULL,*output=NULL;
-    int tts=!strcmp(argv[1],"--synthesize"),seed=87021;
+    int tts=!strcmp(argv[1],"--synthesize"),seed=87021,beam=4;
     int serve=0,port=tts ? 8093 : 8092,partial=0,device=-1,gpu=1,threads=0,server_opt=0;
     for (int i=2;i<argc;i++) {
         const char *a=argv[i];
@@ -48,12 +49,15 @@ int speech_cli(int argc,char **argv) {
         if (!strcmp(a,"-m") || !strcmp(a,"--model")) model=v;
         else if (!strcmp(a,"--models-dir")) root=v;
         else if (!strcmp(a,"--audio")) audio=v;
+        else if (!tts && !strcmp(a,"--context-bias")) ctx_bias=v;
+        else if (!tts && !strcmp(a,"--beam")) {
+            if (uint_option(v,16,&beam) || !beam) return speech_help(stderr);
+        }
         else if (tts && !strcmp(a,"--text")) input=v;
         else if (tts && !strcmp(a,"--output")) output=v;
         else if (tts && !strcmp(a,"--seed")) {
             if (uint_option(v,2147483647,&seed)) return speech_help(stderr);
         }
-        else if (!strcmp(a,"--sherpa-library")) library=v;
         else if (!strcmp(a,"--language")) language=v;
         else if (!strcmp(a,"--host")) { host=v; server_opt=1; }
         else if (!strcmp(a,"--port")) {
@@ -70,19 +74,25 @@ int speech_cli(int argc,char **argv) {
             if (uint_option(v,256,&threads) || !threads) return speech_help(stderr);
         } else return speech_help(stderr);
     }
-    if (!library && library_file(root,&model,resolved,sizeof resolved)) return 1;
+    if (library_file(root,&model,resolved,sizeof resolved)) return 1;
     if (tts && !language) language="ka";
-    if (!model || !language || (!gpu && device>=0) || (!serve && server_opt) ||
+    if (!model || (!gpu && device>=0) || (!serve && server_opt) ||
         (serve && (audio || input || output || partial)) ||
-        (tts ? audio || library || partial || strcmp(language,"ka") || (!serve && (!input || !output))
-             : (!serve && !audio) || (partial && !library)) ||
-        (library && (device>=0 || gpu<0 || threads))) return speech_help(stderr);
-    SpeechOptions options={.model=model,.library=library,.language=language,.seed=(unsigned)seed,
+        (tts ? audio || partial || !language || strcmp(language,"ka") || (!serve && (!input || !output))
+             : (!serve && !audio))) return speech_help(stderr);
+    SpeechOptions options={.model=model,.language=language,.context_bias=ctx_bias,
+                           .seed=(unsigned)seed,.beam=beam,
                            .synthesis=tts,.gpu=gpu,.device=device,.threads=threads};
     char err[512]={0};
     SpeechSession *session=speech_session_open(&options,err,sizeof err);
     int rc=1;
     if (!session) goto done;
+
+    const SpeechSessionInfo *info=speech_session_info(session);
+    if (partial && !info->partial) {
+        snprintf(err,sizeof err,"--partial is supported on TinyASR (.tzf/.tzf.gz) models only");
+        goto done;
+    }
 
     if (serve) {
         rc=speech_http_run(session,host,port);
@@ -100,7 +110,7 @@ int speech_cli(int argc,char **argv) {
         if (map_file(audio,&f)) { snprintf(err,sizeof err,"cannot open audio"); goto done; }
         char *json=NULL;
         double start=now_sec();
-        size_t limit=speech_session_info(session)->full_context ? 12000000u : 7800000u;
+        size_t limit=info->is_tinyasr ? (128u << 20) : (info->full_context ? 12000000u : 7800000u);
         if (f.size>limit || f.size<4 || memcmp(f.base,"RIFF",4)) snprintf(err,sizeof err,"expected a bounded WAV file");
         else if (speech_session_transcribe(session,f.base,(size_t)f.size,partial,1,&json,err,sizeof err,NULL,NULL)==SPEECH_OK) {
             fprintf(stderr,"speech: transcribe %.3f s\n",now_sec()-start);

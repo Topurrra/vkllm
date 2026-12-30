@@ -1,23 +1,22 @@
 # vkllm
 
-[Full Guide](docs/FULL_GUIDE.md) · [Settings](docs/SETTINGS.md) · [Supported Models](SUPPORTED_MODELS.md) · [Roadmap](docs/INFERENCE_ROADMAP_M0_M6.md) · [LUT Engine](docs/LUT_EXECUTION_LAYER.md) · [Releases](https://github.com/Topurrra/vkllm/releases)
+[Full Guide](docs/FULL_GUIDE.md) · [Settings](docs/SETTINGS.md) · [Supported Models](SUPPORTED_MODELS.md) · [Roadmap](docs/INFERENCE_ROADMAP_M0_M6.md) · [LUT Engine](docs/LUT_EXECUTION_LAYER.md) · [TinyASR](docs/TINYASR.md) · [Releases](https://github.com/Topurrra/vkllm/releases)
 
 **vkllm** is a standalone native C23 + Vulkan LLM inference engine for Windows, Linux, and macOS (x64 & ARM64). It runs dense, hybrid Mamba/DeltaNet, and 30B–35B Mixture-of-Experts (MoE) models on consumer 8 GB GPUs by keeping dense layers and hot experts in VRAM while streaming cold experts on the CPU—with zero CUDA, Python, PyTorch, or ONNX Runtime dependencies. It ships as a single executable with a built-in Web Studio UI, OpenAI & Anthropic APIs, native tool calling, persistent disk sessions, and a zero-Python model converter.
 
-## What's new in v1.14.0
+## What's new in v1.15.0
 
-Read the full [v1.14.0 release notes](docs/releases/v1.14.0.md) (previous releases: [v1.13.0](docs/releases/v1.13.0.md), [v1.12.0](docs/releases/v1.12.0.md), [v1.11.0](docs/releases/v1.11.0.md), [v1.10.0](docs/releases/v1.10.0.md), [v1.9.0](docs/releases/v1.9.0.md)).
+Read the full [v1.15.0 release notes](docs/releases/v1.15.0.md) (previous releases: [v1.14.0](docs/releases/v1.14.0.md), [v1.13.0](docs/releases/v1.13.0.md), [v1.12.0](docs/releases/v1.12.0.md), [v1.11.0](docs/releases/v1.11.0.md), [v1.10.0](docs/releases/v1.10.0.md), [v1.9.0](docs/releases/v1.9.0.md)).
 
-- **Hardware-Adaptive LUT Execution Layer (`Phases L0–L5`):** Opt-in `--lut auto|on` activation-LUT and Vulkan FLUTE shared-memory shaders (`+17.3%` to `+23.1%` decode on `WT_KF4`, `+4.9%` to `+5.9%` on `WT_IQ4NL`, `0` extra VRAM), optional `.vklut` read-only `mmap` sidecar cache (`--lut-compile`, `+0.00 GB` private RAM), native lossless 1.58-bit ternary (`WT_TQ2` / BitNet / GGUF `TQ1_0`/`TQ2_0`/`I2_S`), and roofline-calibrated Smart Auto planning (`--auto-explain`).
-- **Faster Multi-Model Decode & Prefill (`Wave M10`):** Inkling-2 GPU `lm_head` + softcap picking + 4-token AutoCopy conv3d rollback (**`22.6 tok/s`** warm decode); Nemotron 3.5 Lightning Tensor-Core cold-expert streaming prefill (**`378+ tok/s`**) + default-on Smart Auto W4A8 AVX-VNNI (**`61.8+ tok/s`** SoloSpec decode).
-- **Smart `q8` KV Auto-Budgeting:** Automatically switches KV cache to `q8` on 8–12 GB GPUs when `f16` KV crowds out GPU layers or hot-expert slots (`VKLLM_KV_AUTO_Q8=0` to disable).
-- **Universal `tool_choice` & Web Studio Markdown:** Enforces OpenAI/Anthropic `tool_choice` (`required` and named functions) across classic and Nemotron Lightning models, plus rich Markdown rendering in Web Studio.
-- **CPU Stability Fix:** Fixed a pre-existing CPU (`--gpu 0`) scalar-gate scratch allocation bug on `Superintelligence-1` and `LFM3`.
+- **Native C23 75-Language Speech Recognition (`Waves A1–A4`):** Pure zero-dependency C23 port of [TinyASR](docs/TINYASR.md) (`~30–38 MiB` `.tzf.gz` Zipformer2 & Zapformer v10 models, `55×` realtime on CPU, built-in Silero VAD, 78-language `tinylid` auto-detection, `tinypar` paragraphing, hotword context biasing, 320 ms live streaming + neural end-of-turn `eou`), replacing external `sherpa-onnx` DLLs completely and upgrading Web Studio **Mic** with live partial preview & auto-stop.
+- **Hardware-Adaptive LUT Execution Layer (`Phases L0–L5`):** Opt-in `--lut auto|on` activation-LUT and Vulkan FLUTE shared-memory shaders (`+17.3%` to `+23.1%` decode on `WT_KF4`, `+4.9%` to `+5.9%` on `WT_IQ4NL`, `0` extra VRAM), optional `.vklut` read-only `mmap` sidecar cache (`--lut-compile`, `+0.00 GB` private RAM), native lossless 1.58-bit ternary (`WT_TQ2` / BitNet), and roofline-calibrated Smart Auto planning (`--auto-explain`).
+- **Faster Multi-Model Decode & Prefill (`Wave M10`):** Inkling-2 GPU `lm_head` + softcap picking + 4-token AutoCopy conv3d rollback (**`22.6 tok/s`**); Nemotron 3.5 Lightning Tensor-Core cold-expert streaming prefill (**`378+ tok/s`**) + Smart Auto W4A8 AVX-VNNI (**`61.8+ tok/s`** SoloSpec decode); Smart `q8` KV auto-budgeting; universal `tool_choice` enforcement.
+- **Startup & CPU Fixes:** Automatically ignores an INI `solospec` adapter when launching non-pinned Nemotron v4 models (`Cascade-3`), and fixes `Superintelligence-1` / `LFM3` CPU (`--gpu 0`) scalar-gate scratch allocation.
 
 ## Quick start
 
 ### 1. Get `vkllm`
-- **Prebuilt binaries:** Download the asset for your OS from [Releases](https://github.com/Topurrra/vkllm/releases/tag/v1.14.0) and verify with `SHA256SUMS.txt`.
+- **Prebuilt binaries:** Download the asset for your OS from [Releases](https://github.com/Topurrra/vkllm/releases/tag/v1.15.0) and verify with `SHA256SUMS.txt`.
 - **Build from source:**
   - **Windows:** run `build.bat` (auto-detects LLVM Clang 19+ with C23 + ThinLTO; falls back to GCC / MSVC).
   - **Linux / macOS:** run `make` (Linux CPU + Vulkan) or `make CC=clang GPU=0` (macOS Apple Silicon CPU; see [macOS workflows](docs/MACOS_WORKFLOWS.md) for optional Metal/Vulkan).
@@ -57,7 +56,7 @@ Measured on **NVIDIA RTX 4060 8 GB + Intel i9-14900KF (16 threads, AVX2 + AVX-VN
 | **Superintelligence-1 (73M)** | Dense Value-Residual (`Q4`/`F16`) | **~440–982 tok/s** decode · **~14,377 tok/s** prefill | Full CPU & GPU support, Phi-3 effort control |
 | **JEV-9B** | Decision model (`--decide`) | **~122 ms** / short decision | Single-pass calibrated probabilities (yes/no, choice, score) |
 
-See [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md) for the full matrix. Experimental speech recognition/synthesis (FastConformer, GigaAM, OmniVoice, optional Sherpa-ONNX) and talking-portrait video (`--animate`, SoulX-FlashHead) are documented in [docs/NATIVE_SERVICES.md](docs/NATIVE_SERVICES.md) and [docs/FLASHHEAD.md](docs/FLASHHEAD.md).
+See [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md) for the full matrix. Native 75-language speech recognition ([TinyASR](docs/TINYASR.md), `~30–38 MiB` `.tzf.gz`, `55×` realtime CPU with Silero VAD, `tinylid`, `tinypar`, and live Web Studio Mic) and experimental speech synthesis / talking-portrait video (`--animate`, SoulX-FlashHead) are documented in [docs/TINYASR.md](docs/TINYASR.md), [docs/NATIVE_SERVICES.md](docs/NATIVE_SERVICES.md), and [docs/FLASHHEAD.md](docs/FLASHHEAD.md).
 
 ## Common commands & local server (`--serve`)
 
@@ -69,7 +68,7 @@ See [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md) for the full matrix. Experimental
 | `vkllm -m FILE --solospec DIR` | Enable Nemotron Lightning native `SoloSpec` + `LiteTree` speculative decoding |
 | `vkllm -m FILE --draft DRAFT` | Attach a DFlash / DFlash2 or smaller `.vklm`/`.gguf` speculative drafter |
 | `vkllm -m FILE --lut auto` | Enable roofline-calibrated CPU/Vulkan LUT kernels (`--lut-compile` caches `.vklut`) |
-| `vkllm --lut-check` / `--gpu-check` | Run offline LUT (`L3`+`L4`+`L5`) or CPU-vs-GPU numerical parity self-tests |
+| `vkllm --lut-check` / `--asr-check` / `--gpu-check` | Run offline LUT, TinyASR, or CPU-vs-GPU numerical parity self-tests |
 | `vkllm --memory-report -m FILE` | Log exact host/VRAM memory accounting (`GPU_MEMORY`, `MEMORY_NATIVE`) |
 | `vkllm -m JEV.vklm --decide q.json` | Run single-pass JEV decision probabilities |
 | `vkllm --identify FILE` | Inspect `.vklm` package version and route (reads at most 16 bytes) |

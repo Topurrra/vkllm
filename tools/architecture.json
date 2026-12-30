@@ -22,7 +22,7 @@
     "memory": ["vk_alloc"],
     "operations": ["conv3d","tensor_projection"],
     "formats": ["v5_tensors","model_meta","package_identity","text_pack"],
-    "models": ["asr_model","dg_math","dg_model","dg_token","diffusiongemma","fh_color","fh_dit","fh_media","fh_model","fh_pro_schema","fh_vae","fh_wan","fh_wan_attention","fh_wav","flashhead","gigaam","ink","loopres","nemotron_lightning","nl_model","nl_solospec","nl_token","omni_codec","omnivoice","ref_bpe","speech_graph","speech_rnnt","speech_sherpa","speech_synthesis","tokenizer","unicode_tables","vision"],
+    "models": ["asr_model","dg_math","dg_model","dg_token","diffusiongemma","fh_color","fh_dit","fh_media","fh_model","fh_pro_schema","fh_vae","fh_wan","fh_wan_attention","fh_wav","flashhead","gigaam","ink","loopres","nemotron_lightning","nl_model","nl_solospec","nl_token","omni_codec","omnivoice","ref_bpe","speech_graph","speech_rnnt","speech_synthesis","tokenizer","unicode_tables","vision"],
     "backends": ["gpu","gpu_projection_args"],
     "backends/cpu": ["kernels","kernels_arm","kernels_x86","kernels_x86_dot"],
     "backends/vulkan": ["gpu_none","gpu_vk","gpu_shaders","gpu_conv","gpu_dense_attn","gpu_ffn","gpu_ops"],

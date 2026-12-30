@@ -43,7 +43,7 @@ static int selection(const SpeechSessionInfo *s,const char *path,int *partial) {
             if (strcmp(v,s->model) && strcmp(v,"auto")) return -1;
         } else if (!strcmp(p,"language")) {
             bit=2;
-            if (strcmp(v,s->language) && !(s->auto_language && !strcmp(v,"auto"))) return -1;
+            if (!s->is_tinyasr && strcmp(v,s->language) && !(s->auto_language && !strcmp(v,"auto"))) return -1;
         } else if (!strcmp(p,"mode")) {
             bit=4;
             if (strcmp(v,s->full_context ? "full-context" : "realtime")) return -1;
@@ -72,7 +72,7 @@ static void speech_request(void *state,HttpExchange *x,const char *path,const ch
     if ((n&1) || (wav && (n<4 || memcmp(body,"RIFF",4)))) {
         http_error(x,400,"invalid PCM16 audio"); return;
     }
-    if (!wav && n>(info->full_context ? 960000u : 640000u)) { http_error(x,413,"audio too large"); return; }
+    if (!wav && n>(info->is_tinyasr ? 67108864u : info->full_context ? 960000u : 640000u)) { http_error(x,413,"audio too large"); return; }
     char err[256]={0},*json=NULL;
     if (match_type(type,"application/octet-stream") && n>=4 && !memcmp(body,"RIFF",4)) wav=1;
     double start=now_sec();
@@ -162,7 +162,7 @@ static void synthesis_request(void *state,HttpExchange *x,const char *path,const
 int speech_http_run(SpeechSession *session,const char *host,int port) {
     const SpeechSessionInfo *info=speech_session_info(session);
     int tts=info->synthesis;
-    size_t limit=tts ? 65536u : info->full_context ? 12000000u : 3900000u;
+    size_t limit=tts ? 65536u : info->is_tinyasr ? 67108864u : info->full_context ? 12000000u : 3900000u;
     HttpService api={"speech",host,getenv("VKLLM_SPEECH_TOKEN"),port,limit,session,NULL,
                      tts ? synthesis_accepts : speech_accepts,tts ? synthesis_request : speech_request,
                      tts ? "/v1/audio/speech/cancel" : "/v1/audio/transcriptions/cancel"};

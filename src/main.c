@@ -12234,6 +12234,11 @@ static int native_run(Settings *s,int family,const NativeRun *run) {
         fputs("Select one prompt source or --serve. Raw text and token IDs bypass system prompts.\n",stderr);
         return 1;
     }
+    if (family == TP_LIGHTNING && s->solospec[0] && !native_pinned("solospec") && !path_is_pinned_lightning(s->model)) {
+        if (!s->quiet)
+            fputs("note: ignoring INI solospec adapter (requires pinned Nemotron 3.5 Lightning base model)\n", stderr);
+        s->solospec[0] = 0;
+    }
     Settings srv_base = *s;
     AutoPlan plan={0};
     if (native_plan(s,family,run,&plan)) return 1;

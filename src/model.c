@@ -9757,6 +9757,8 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
         !isfinite(o->ram_budget) || o->ram_budget<0)) return -1;
     const int ink = c[C_FAMILY] == FAMILY_INKLING2;
     int gemma = c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 2);
+    const int si = c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 8) != 0;
+    const int scalar_gate = (gg && gg->lfm3) || si;
     if (c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 8) && gpu_layers > 0 && gpu_layers < nl) return -1;
     if (c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 16) && gpu_layers > 0) return -1;
     int first_share = gemma && c[C_G_KVSHARE] > 0 ? nl - c[C_G_KVSHARE] : nl;
@@ -9809,11 +9811,14 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     uint64_t nk = c[C_LIN_NK], nv = c[C_LIN_NV], dk = c[C_LIN_DK], dv = c[C_LIN_DV], VD = 0, CD = 0;
     MADD(VD,nv,dv,1); MADD(CD,nk,dk,2); MADD(CD,VD,1,1);
     if (gg && gg->lfm2) { CD=3*D; VD=D; }
+    uint64_t ZD = (scalar_gate && nh > VD) ? nh : VD;
+    int has_vres = 0;
     uint64_t kvh[MAX_LAYERS], head[MAX_LAYERS], idx[MAX_LAYERS], DI = c[C_INTER];
     for (int l = 0; l < nl; ++l) {
         head[l] = c[C_HEAD_DIM]; kvh[l] = c[C_KV_HEADS];
         const VkllmTensor *t = mem_layer(meta,l,"mlp.gate_proj.weight");
         if (t && t->ndim == 2) DI = mem_max(DI,t->shape[0]);
+        if (mem_layer(meta,l,"self_attn.v_proj.vres_lambda")) has_vres = 1;
         idx[l] = c[C_IDX_HEADS] > 0 &&
             mem_layer(meta,l,"self_attn.indexer.index_qk_proj.weight") != NULL;
         if (idx[l] && (!c[C_IDX_DIM] || !c[C_IDX_RATIO])) return -1;
@@ -9853,13 +9858,13 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     /* The largest operands below remain within a signed int product at the
        loader sites that do not promote before multiplying. */
     if (hd > INT_MAX / 2 || !nh || nh > INT_MAX / hd / 2 || W > INT_MAX / 4 ||
-        CD > INT_MAX || VD > INT_MAX || (K + 1) * D > INT_MAX ||
+        CD > INT_MAX || VD > INT_MAX || ZD > INT_MAX || (K + 1) * D > INT_MAX ||
         (K + 1) * IM > INT_MAX / 2 || DI > INT_MAX / 2 || B * (K+1) > INT_MAX ||
-        B * E > INT_MAX || B * mem_max(CD, mem_max(R, mem_max(PD, W))) > INT_MAX ||
+        B * E > INT_MAX || B * mem_max(ZD, mem_max(CD, mem_max(R, mem_max(PD, W)))) > INT_MAX ||
         B > INT_MAX/2 || (nv && B>INT_MAX/nv/2) ||
         B * nkv > INT_MAX / hd || B * nh > INT_MAX / hd / 2 ||
         (ih+1) * (id ? id : 1) > (uint64_t)INT_MAX / B) return -1;
-    uint64_t qmax = mem_max(2*W,mem_max((K+1)*D,mem_max(PD,mem_max(VD,
+    uint64_t qmax = mem_max(2*W,mem_max((K+1)*D,mem_max(PD,mem_max(ZD,
                     mem_max(nh*hd,mem_max(CD,mem_max((K+1)*IM,DI)))))));
     uint64_t wide = 2 * mem_max(DI,(K+1)*IM), qa = 0;
     MADD(qa,B,qmax,1);
@@ -9882,7 +9887,7 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     MADD(m->scratch,mem_max(W,4096),16,1);
     MADD(m->scratch,qa,2,1);
     MADD(m->scratch,XD_ROW(qa/QBLOCK)+64,8,1);
-    MADD(m->scratch,B,CD+2*VD+2*nv+4*nh*hd+2*nkv*hd,4);
+    MADD(m->scratch,B,CD+ZD+VD+2*nv+4*nh*hd+(has_vres?3:2)*nkv*hd,4);
     MADD(m->scratch,B,((ih+1)+(ih?ih:1))*(id?id:1),4);
     MADD(m->scratch,B,(uint64_t)c[C_IDX_BUDGET]+rat+2,4);
     MADD(m->scratch,threads,ctx,8);
@@ -11013,13 +11018,14 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     int nk = m->c[C_LIN_NK], nv = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV];
     int CD = 2 * nk * dk + nv * dv, VD = nv * dv, E = m->c[C_EXPERTS] > 0 ? m->c[C_EXPERTS] : 1, K = m->c[C_TOPK];
     if (m->lfm2) { CD=3*D; VD=D; }
+    int ZD = ((m->lfm3 || m->si) && nh > VD) ? nh : VD;
     int MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER], IM = MI > SI ? MI : SI, DI = m->imax;
     int ih = m->c[C_IDX_HEADS], id = m->c[C_IDX_DIM], ratio = m->c[C_IDX_RATIO] > 0 ? m->c[C_IDX_RATIO] : 1, budget = m->c[C_IDX_BUDGET];
     int PD = m->c[C_PLE_DIM], R = m->c[C_HC_RANK] > 0 ? m->c[C_HC_RANK] : 1;
     if (dk > 512 || dv > 512) { fprintf(stderr, "error: head too large\n"); exit(1); }
     if (m->c[C_EXPERTS] <= 0) K = 0;
     size_t qmax = (size_t)W * 2;
-    size_t cand[] = {(size_t)(K + 1) * D, (size_t)PD, (size_t)VD, (size_t)nh * hd, (size_t)CD, (size_t)(K + 1) * IM, (size_t)DI};
+    size_t cand[] = {(size_t)(K + 1) * D, (size_t)PD, (size_t)ZD, (size_t)nh * hd, (size_t)CD, (size_t)(K + 1) * IM, (size_t)DI};
     for (int i = 0; i < 7; i++) if (cand[i] > qmax) qmax = cand[i];
     size_t wide = (size_t)(2 * DI > 2 * (K + 1) * IM ? 2 * DI : 2 * (K + 1) * IM);
     m->H = AF(B * W); m->normed = AF(B * W); m->mid = AF(B * R); m->upb = AF(B * W);
@@ -11027,7 +11033,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     m->tmp = AF(4 * (W > 4096 ? W : 4096));
     m->qa = (int8_t *)rm_aligned(m,RM_SCRATCH,(size_t)B * qmax); m->qad = AF(XD_ROW(B * qmax / QBLOCK) + 64);
     m->qb = (int8_t *)rm_aligned(m,RM_SCRATCH,(size_t)B * qmax); m->qbd = AF(XD_ROW(B * qmax / QBLOCK) + 64);
-    m->QKV = AF(B * CD); m->Z = AF(B * VD); m->BA = AF(B * 2 * nv); m->CORE = AF(B * VD);
+    m->QKV = AF(B * CD); m->Z = AF((size_t)B * ZD); m->BA = AF(B * 2 * nv); m->CORE = AF(B * VD);
     m->QP = AF(B * nh * hd * 2); m->KP = AF(B * nkv * hd); m->VP = AF(B * nkv * hd);
     if (m->vres) m->V0 = AF((size_t)B * nkv * hd);
     m->IDX = AF(B * (ih + 1) * (id > 0 ? id : 1)); m->QH = AF(B * nh * hd); m->IQ = AF(B * (ih > 0 ? ih : 1) * (id > 0 ? id : 1)); m->AO = AF(B * nh * hd);

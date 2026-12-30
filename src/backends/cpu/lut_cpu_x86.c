@@ -949,7 +949,8 @@ static void lut_q4_16_fp32_avx2(const QMat *W0, int64_t r0,
 static inline void lut_bp4_asym16_int16_avx2(const uint8_t *tile, int cols,
                                              const LutActTable *act,
                                              float *out, int out_stride,
-                                             int64_t r0, const int B) {
+                                             int64_t r0, const int B,
+                                             const uint8_t *nz_grp) {
     const int nb = cols / QBLOCK;
     const int nt = act->nt;
     const int ngrp = nb / 8;
@@ -971,6 +972,8 @@ static inline void lut_bp4_asym16_int16_avx2(const uint8_t *tile, int cols,
 
     const uint8_t *cell = tile + 64u;
     for (int g = 0; g < ngrp; g++, cell += cell_stride) {
+        uint8_t gmask = nz_grp ? nz_grp[g] : 0xFFu;
+        if (!gmask) continue;
         const int b = g * 8;
         const uint8_t *sc_p  = cell;
         const uint8_t *mn_p  = cell + 128u;
@@ -978,6 +981,7 @@ static inline void lut_bp4_asym16_int16_avx2(const uint8_t *tile, int cols,
 
         __m256 half_d_lo[8], half_d_hi[8], bias_lo[8], bias_hi[8];
         for (int k = 0; k < 8; k++) {
+            if (!((gmask >> (k & ~1)) & 3u)) continue;
             __m128i sc16 = _mm_loadu_si128((const __m128i *)(sc_p + (size_t)k * 16u));
             __m128i mn16 = _mm_loadu_si128((const __m128i *)(mn_p + (size_t)k * 16u));
             __m256 sc_lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(sc16));
@@ -1011,6 +1015,7 @@ static inline void lut_bp4_asym16_int16_avx2(const uint8_t *tile, int cols,
                 for (int m = 0; m < 8; m++) {
                     const uint8_t *pm_base = p_base + (size_t)m * 64u;
                     for (int u = 0; u < 4; u++) {
+                        if (!((gmask >> (2 * u)) & 3u)) continue;
                         __m128i pu   = _mm_loadu_si128((const __m128i *)(pm_base + (size_t)u * 16u));
                         __m128i ilo  = _mm_and_si128(pu, m0f_128);
                         __m128i ihi  = _mm_and_si128(_mm_srli_epi16(pu, 4), m0f_128);
@@ -1037,6 +1042,7 @@ static inline void lut_bp4_asym16_int16_avx2(const uint8_t *tile, int cols,
                 }
 
                 for (int u = 0; u < 4; u++) {
+                    if (!((gmask >> (2 * u)) & 3u)) continue;
                     __m256i s16_0 = _mm256_add_epi16(
                         _mm256_slli_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(shi[u])), 8),
                         slo[2 * u]);
@@ -1069,6 +1075,7 @@ static inline void lut_bp4_asym16_int16_avx2(const uint8_t *tile, int cols,
             }
 
             for (int k = 0; k < 8; k++) {
+                if (!((gmask >> (k & ~1)) & 3u)) continue;
                 __m256 vs = _mm256_set1_ps(act->scale[tb_base + (size_t)k]);
                 __m256 vS = _mm256_set1_ps(act->bsum[tb_base + (size_t)k]);
                 facc_lo[t] = lut_fmadd_ps(_mm256_mul_ps(half_d_lo[k], vs), _mm256_cvtepi32_ps(tot_lo[k]),
@@ -1089,7 +1096,8 @@ static inline void lut_bp4_asym16_int16_avx2(const uint8_t *tile, int cols,
 static inline void lut_bp4_asym16_fp32_avx2(const uint8_t *tile, int cols,
                                             const LutActTable *act,
                                             float *out, int out_stride,
-                                            int64_t r0, const int B) {
+                                            int64_t r0, const int B,
+                                            const uint8_t *nz_grp) {
     const int nb = cols / QBLOCK;
     const int nt = act->nt;
     const int ngrp = nb / 8;
@@ -1113,6 +1121,8 @@ static inline void lut_bp4_asym16_fp32_avx2(const uint8_t *tile, int cols,
 
     const uint8_t *cell = tile + 64u;
     for (int g = 0; g < ngrp; g++, cell += cell_stride) {
+        uint8_t gmask = nz_grp ? nz_grp[g] : 0xFFu;
+        if (!gmask) continue;
         const int b = g * 8;
         const uint8_t *sc_p  = cell;
         const uint8_t *mn_p  = cell + 128u;
@@ -1120,6 +1130,7 @@ static inline void lut_bp4_asym16_fp32_avx2(const uint8_t *tile, int cols,
 
         __m256 half_d_lo[8], half_d_hi[8], bias_lo[8], bias_hi[8];
         for (int k = 0; k < 8; k++) {
+            if (!((gmask >> (k & ~1)) & 3u)) continue;
             __m128i sc16 = _mm_loadu_si128((const __m128i *)(sc_p + (size_t)k * 16u));
             __m128i mn16 = _mm_loadu_si128((const __m128i *)(mn_p + (size_t)k * 16u));
             __m256 sc_lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(sc16));
@@ -1142,6 +1153,7 @@ static inline void lut_bp4_asym16_fp32_avx2(const uint8_t *tile, int cols,
             const float *tf_b = act->f32 + tb_base * 128u;
 
             for (int u = 0; u < 4; u++) {
+                if (!((gmask >> (2 * u)) & 3u)) continue;
                 const float *tf0 = tf_b + (size_t)(2 * u) * 128u;
                 const float *tf1 = tf_b + (size_t)(2 * u + 1) * 128u;
                 __m256 blk0_lo = _mm256_setzero_ps(), blk0_hi = _mm256_setzero_ps();
@@ -2302,15 +2314,20 @@ void lut_dot_rows_compiled_x86(const QMat *W0, const LutTensorView *compiled, in
     }
 
     /* Full 16-row aligned tiles stream directly from the pre-transposed .vklut payload. */
+    const int ngrp = W0->cols / 256;
+    const uint8_t *nz_base = ((compiled->flags & LUT_F_ZERO_BITMAP) && compiled->nz_tile_map)
+                           ? compiled->nz_tile_map : NULL;
     if (act->prec == LUT_PREC_INT16) {
         if (compiled->kind == LUT_KIND_BP4_Q2A && (W0->cols % 256) == 0) {
             for (; r + 16 <= r_end && r + 16 <= compiled->rows_tiled; r += 16)
                 lut_bp4_asym16_int16_avx2(compiled->data + (size_t)(r >> 4) * tile_stride,
-                                          W0->cols, act, out, out_stride, r, 2);
+                                          W0->cols, act, out, out_stride, r, 2,
+                                          nz_base ? (nz_base + (size_t)(r >> 4) * (size_t)ngrp) : NULL);
         } else if (compiled->kind == LUT_KIND_BP4_Q3 && (W0->cols % 256) == 0) {
             for (; r + 16 <= r_end && r + 16 <= compiled->rows_tiled; r += 16)
                 lut_bp4_asym16_int16_avx2(compiled->data + (size_t)(r >> 4) * tile_stride,
-                                          W0->cols, act, out, out_stride, r, 3);
+                                          W0->cols, act, out, out_stride, r, 3,
+                                          nz_base ? (nz_base + (size_t)(r >> 4) * (size_t)ngrp) : NULL);
         } else if (compiled->kind == LUT_KIND_BP4_Q4 && (W0->cols % QBLOCK) == 0) {
             for (; r + 16 <= r_end && r + 16 <= compiled->rows_tiled; r += 16)
                 lut_bp4_q4_16_int16_avx2(compiled->data + (size_t)(r >> 4) * tile_stride,
@@ -2320,11 +2337,13 @@ void lut_dot_rows_compiled_x86(const QMat *W0, const LutTensorView *compiled, in
         if (compiled->kind == LUT_KIND_BP4_Q2A && (W0->cols % 256) == 0) {
             for (; r + 16 <= r_end && r + 16 <= compiled->rows_tiled; r += 16)
                 lut_bp4_asym16_fp32_avx2(compiled->data + (size_t)(r >> 4) * tile_stride,
-                                         W0->cols, act, out, out_stride, r, 2);
+                                         W0->cols, act, out, out_stride, r, 2,
+                                         nz_base ? (nz_base + (size_t)(r >> 4) * (size_t)ngrp) : NULL);
         } else if (compiled->kind == LUT_KIND_BP4_Q3 && (W0->cols % 256) == 0) {
             for (; r + 16 <= r_end && r + 16 <= compiled->rows_tiled; r += 16)
                 lut_bp4_asym16_fp32_avx2(compiled->data + (size_t)(r >> 4) * tile_stride,
-                                         W0->cols, act, out, out_stride, r, 3);
+                                         W0->cols, act, out, out_stride, r, 3,
+                                         nz_base ? (nz_base + (size_t)(r >> 4) * (size_t)ngrp) : NULL);
         } else if (compiled->kind == LUT_KIND_BP4_Q4 && (W0->cols % QBLOCK) == 0) {
             for (; r + 16 <= r_end && r + 16 <= compiled->rows_tiled; r += 16)
                 lut_bp4_q4_16_fp32_avx2(compiled->data + (size_t)(r >> 4) * tile_stride,

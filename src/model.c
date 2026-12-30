@@ -29,6 +29,7 @@
 #include "operations/public/attention_exp.h"
 #include "operations/public/lut_plan.h"
 #include "formats/public/lut_cache.h"
+#include "auto/public/auto_lut.h"
 #include "tensor_projection.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,6 +67,7 @@ typedef struct {
     uint8_t *gguf_weights;
     MappedFile rp_mf;
     LutCache lut_cache;
+    LutPlan lut_plan;
     uint8_t *lut_scratch;
     size_t lut_hoist_cap, lut_batch_cap;
     LutActTable lut_hoist_tab;
@@ -86,6 +88,7 @@ typedef struct {
 
 static ModelStorage *rm_store(Model *m) { return (ModelStorage *)m; }
 static const ModelStorage *rm_view(const Model *m) { return (const ModelStorage *)m; }
+const struct LutPlan *model_lut_plan(const Model *m) { return m ? &rm_view(m)->lut_plan : NULL; }
 int model_is_gguf(const Model *m) { return m && rm_view(m)->gguf_meta!=NULL; }
 static uint64_t rm_add(uint64_t a, uint64_t b, unsigned *overflow) {
     if (b > UINT64_MAX-a) { if (overflow) *overflow=1; return UINT64_MAX; }
@@ -2433,13 +2436,20 @@ static inline void lut_sensitive_end(Model *m) {
     if (m) rm_store(m)->lut_sensitive = 0;
 }
 
+static inline int model_lut_cpu_route(const Model *m, int wire_type, int64_t rows, int cols, int nt, int sens) {
+    if (!m || m->lut_mode == LUT_MODE_OFF) return 0;
+    int64_t r = rows > 0 ? rows : 256;
+    int reuse = rm_view(m)->lut_hoist_active ? 4096 : (int)(r > 65536 ? 65536 : r);
+    return lut_plan_should_use_cpu(&rm_view(m)->lut_plan, wire_type, r, cols, nt, reuse, sens);
+}
+
 static int mm_needs_q8_input(const Model *m, const QMat *w, int T, int exact_nt1, int sensitive) {
     if (!w || !w->data || !needs_packed_input(w)) return 0;
 #ifdef VKLLM_METAL
     if (m && m->apple) return 1;
 #endif
     if (m && !exact_nt1 && m->lut_mode != LUT_MODE_OFF && rm_view(m)->lut_scratch &&
-        lut_cpu_route_ex(m->lut_mode, m->lut_prec, w->type, w->cols, T, sensitive) == 1) {
+        model_lut_cpu_route(m, w->type, w->rows, w->cols, T, sensitive) == 1) {
         return 0;
     }
     return 1;
@@ -2514,7 +2524,7 @@ static void mm_lut_prepare(Model *m, MMJob *packed, int n, MMLutState *st,
         int cols = packed[k].W0.cols;
         int nt = packed[k].T;
         if (nt < 1 || nt > LUT_MAX_KERNEL_T) continue;
-        int rt = lut_cpu_route_ex(m->lut_mode, m->lut_prec, packed[k].W0.type, cols, nt, sens);
+        int rt = model_lut_cpu_route(m, packed[k].W0.type, packed[k].W0.rows, cols, nt, sens);
         if (rt == 2) {
             if (packed[k].xq && packed[k].xd) {
                 packed[k].lut_route = 2;
@@ -2711,8 +2721,8 @@ MM_NOINLINE void mm_dispatch_lut_active(Model *m, MMJob *packed, int n,
     if (!need_window) {
         for (int k = 0; k < n; k++) {
             if (packed[k].T > LUT_MAX_KERNEL_T &&
-                lut_cpu_route_ex(m->lut_mode, m->lut_prec, packed[k].W0.type,
-                                 packed[k].W0.cols, packed[k].T, sens) > 0) {
+                model_lut_cpu_route(m, packed[k].W0.type, packed[k].W0.rows,
+                                    packed[k].W0.cols, packed[k].T, sens) > 0) {
                 need_window = 1;
                 break;
             }
@@ -2745,8 +2755,8 @@ MM_NOINLINE void mm_dispatch_lut_active(Model *m, MMJob *packed, int n,
         uint64_t tot_nonlut = 0;
         for (int k = 0; k < wn; k++) {
             const MMJob *src_j = &packed[j0 + k];
-            int rt = lut_cpu_route_ex(m->lut_mode, m->lut_prec, src_j->W0.type,
-                                      src_j->W0.cols, src_j->T, sens);
+            int rt = model_lut_cpu_route(m, src_j->W0.type, src_j->W0.rows,
+                                         src_j->W0.cols, src_j->T, sens);
             if (rt > 0) {
                 if (src_j->T > max_lut_t) max_lut_t = src_j->T;
             } else {
@@ -2769,8 +2779,8 @@ MM_NOINLINE void mm_dispatch_lut_active(Model *m, MMJob *packed, int n,
             uint64_t sub_tot = 0;
             for (int k = 0; k < wn; k++) {
                 const MMJob *src_j = &packed[j0 + k];
-                int rt = lut_cpu_route_ex(m->lut_mode, m->lut_prec, src_j->W0.type,
-                                          src_j->W0.cols, src_j->T, sens);
+                int rt = model_lut_cpu_route(m, src_j->W0.type, src_j->W0.rows,
+                                             src_j->W0.cols, src_j->T, sens);
                 if (rt <= 0 || t0 >= src_j->T) continue;
                 int sub_t = src_j->T - t0;
                 if (sub_t > LUT_MAX_KERNEL_T) sub_t = LUT_MAX_KERNEL_T;
@@ -5573,8 +5583,8 @@ static void moe(Model *m, Layer *L, int T) {
     for (int e = 0; e < E; e++) { m->ex_start[e] = acc; acc += m->ex_count[e]; m->ex_count[e] = 0; }
     int NA = T * K;
     int all_lut_ex = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
-                     (lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_gate_up.type, D, 1, sens) == 1) &&
-                     (T <= LUT_MAX_KERNEL_T || lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_gate_up.type, D, T, sens) == 1);
+                     (model_lut_cpu_route(m, L->ex_gate_up.type, (int64_t)2 * MI, D, 1, sens) == 1) &&
+                     (T <= LUT_MAX_KERNEL_T || model_lut_cpu_route(m, L->ex_gate_up.type, (int64_t)2 * MI, D, T, sens) == 1);
     int ex_need_q = !all_lut_ex && needs_packed_input(&L->ex_gate_up);
     int sh_need_q = has_sh && (mm_needs_q8_input(m, &L->sh_gate, T, 0, sens) ||
                                mm_needs_q8_input(m, &L->sh_up, T, 0, sens));
@@ -5626,7 +5636,7 @@ static void moe(Model *m, Layer *L, int T) {
             xd_e = ex_need_q ? (m->qbd + t * XD_ROW(nb)) : NULL;
         } else {
             int lut_e = (m->lut_mode != LUT_MODE_OFF) &&
-                        (lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_gate_up.type, D, n, sens) == 1);
+                        (model_lut_cpu_route(m, L->ex_gate_up.type, (int64_t)2 * MI, D, n, sens) == 1);
             int use_hoist_gather = lut_e && hoist_on && (n <= LUT_MAX_KERNEL_T);
             int need_xs = (L->ex_gate_up.type == WT_F32) || (lut_e && !use_hoist_gather);
             if (ex_need_q || need_xs) {
@@ -5661,20 +5671,20 @@ static void moe(Model *m, Layer *L, int T) {
     int8_t *qe = m->qb, *qs = m->qb + (size_t)NA * MI;
     float *de = m->qbd, *ds = m->qbd + NA * XD_ROW(MI / QBLOCK);
     int all_lut_dn_ex = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
-                        (lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_down.type, MI, 1, sens) == 1) &&
-                        (T <= LUT_MAX_KERNEL_T || lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_down.type, MI, T, sens) == 1);
+                        (model_lut_cpu_route(m, L->ex_down.type, D, MI, 1, sens) == 1) &&
+                        (T <= LUT_MAX_KERNEL_T || model_lut_cpu_route(m, L->ex_down.type, D, MI, T, sens) == 1);
     int need_q_ex = !all_lut_dn_ex && needs_packed_input(&L->ex_down);
     int need_q_sh = has_sh && mm_needs_q8_input(m, &L->sh_down, T, 0, sens);
     if (fused_swiglu_enabled()) {
         int lut_dn_ex = (m->lut_mode != LUT_MODE_OFF) &&
-                        (lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_down.type, MI, T, sens) == 1 ||
-                         (T > 1 && lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_down.type, MI, 1, sens) == 1));
+                        (model_lut_cpu_route(m, L->ex_down.type, D, MI, T, sens) == 1 ||
+                         (T > 1 && model_lut_cpu_route(m, L->ex_down.type, D, MI, 1, sens) == 1));
         int need_hs_ex = (L->ex_down.type == WT_F32 || lut_dn_ex || (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32));
         moe_swiglu_quant(m->GU, NA, MI, 2 * IM, need_hs_ex ? m->Hs : NULL, IM,
                          need_q_ex ? qe : NULL, need_q_ex ? de : NULL);
         if (has_sh) {
             int lut_dn_sh = (m->lut_mode != LUT_MODE_OFF) &&
-                            lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->sh_down.type, SI, T, sens) == 1;
+                            model_lut_cpu_route(m, L->sh_down.type, D, SI, T, sens) == 1;
             moe_swiglu_quant(m->GU + (size_t)NA * 2 * IM, T, SI, 2 * IM,
                              (L->sh_down.type == WT_F32 || lut_dn_sh) ? m->Hs + (size_t)NA * IM : NULL, IM,
                              need_q_sh ? qs : NULL, need_q_sh ? ds : NULL);
@@ -5734,8 +5744,8 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
     int acc = 0;
     for (int e = 0; e < E; e++) { m->ex_start[e] = acc; acc += m->ex_count[e]; m->ex_count[e] = 0; }
     int all_lut_ex = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
-                     (lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_gate_up.type, D, 1, sens) == 1) &&
-                     (T <= LUT_MAX_KERNEL_T || lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_gate_up.type, D, T, sens) == 1);
+                     (model_lut_cpu_route(m, L->ex_gate_up.type, (int64_t)2 * MI, D, 1, sens) == 1) &&
+                     (T <= LUT_MAX_KERNEL_T || model_lut_cpu_route(m, L->ex_gate_up.type, (int64_t)2 * MI, D, T, sens) == 1);
     int ex_need_q = !all_lut_ex && needs_packed_input(&L->ex_gate_up);
     if (ex_need_q) quant_rows(X, T, D, D, m->qb, m->qbd);
     for (int t = 0; t < T; t++)
@@ -5762,7 +5772,7 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
             xd_e = ex_need_q ? (m->qbd + t * XD_ROW(nb)) : NULL;
         } else {
             int lut_e = (m->lut_mode != LUT_MODE_OFF) &&
-                        (lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_gate_up.type, D, n, sens) == 1);
+                        (model_lut_cpu_route(m, L->ex_gate_up.type, (int64_t)2 * MI, D, n, sens) == 1);
             int use_hoist_gather = lut_e && hoist_on && (n <= LUT_MAX_KERNEL_T);
             int need_xs = (L->ex_gate_up.type == WT_F32) || (lut_e && !use_hoist_gather);
             if (ex_need_q || need_xs) {
@@ -5798,13 +5808,13 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
     lut_hoist_end(m);
     int8_t *qe = m->qb; float *de = m->qbd;
     int all_lut_dn = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
-                     (lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_down.type, MI, 1, sens) == 1) &&
-                     (T <= LUT_MAX_KERNEL_T || lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_down.type, MI, T, sens) == 1);
+                     (model_lut_cpu_route(m, L->ex_down.type, D, MI, 1, sens) == 1) &&
+                     (T <= LUT_MAX_KERNEL_T || model_lut_cpu_route(m, L->ex_down.type, D, MI, T, sens) == 1);
     int need_q = !all_lut_dn && needs_packed_input(&L->ex_down);
     if (fused_swiglu_enabled()) {
         int lut_dn = (m->lut_mode != LUT_MODE_OFF) &&
-                     (lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_down.type, MI, T, sens) == 1 ||
-                      (T > 1 && lut_cpu_route_ex(m->lut_mode, m->lut_prec, L->ex_down.type, MI, 1, sens) == 1));
+                     (model_lut_cpu_route(m, L->ex_down.type, D, MI, T, sens) == 1 ||
+                      (T > 1 && model_lut_cpu_route(m, L->ex_down.type, D, MI, 1, sens) == 1));
         int need_hs = (L->ex_down.type == WT_F32 || lut_dn);
         moe_swiglu_quant(m->GU, NA, MI, 2 * MI, need_hs ? m->Hs : NULL, MI,
                          need_q ? qe : NULL, need_q ? de : NULL);
@@ -11165,6 +11175,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     int gpo = 0;   /* gpu_prefill_only took over: prefill-sized chunks run on the GPU, decode on the CPU (decided below) */
     m->lut_mode = lut_resolve_mode(g_lut_mode);
     m->lut_prec = lut_resolve_prec(g_lut_prec);
+    lut_plan_init_host(m->lut_mode, m->lut_prec, 0, 1, 1, 0, 0, 16, 0.0, 0.0, 0u, &rm_store(m)->lut_plan);
     if ((m->qsp > 0 || m->qssd) && (opt->gpu_layers != 0 || opt->gpu_prefill_only))
         fprintf(stderr, "note: kv_sparse_pages / kv_ssd keep the attention on the CPU (the GPU attention path is not paged)\n");
     int is_bitnet_cpu = (m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 16)) ||
@@ -11378,10 +11389,15 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             rm_store(m)->lut_hoist_cap = h_cap;
             rm_store(m)->lut_batch_cap = b_cap;
         }
+        lut_plan_init_host(m->lut_mode, m->lut_prec, m->gpu != NULL, 1, 1, 0, 0, 16,
+                           0.0, 0.0, lbuf ? tot_lut : 0u, &rm_store(m)->lut_plan);
         fprintf(stderr, "lut: %s (%s, %s activation tables, %.1f KB scratch)\n",
                 lut_mode_name(m->lut_mode), lut_isa_name(),
                 m->lut_prec == LUT_PREC_FP32 ? "fp32" : "int16",
                 (double)(lbuf ? tot_lut : 0u) / 1024.0);
+    } else {
+        lut_plan_init_host(m->lut_mode, m->lut_prec, m->gpu != NULL, 1, 1, 0, 0, 16,
+                           0.0, 0.0, 0u, &rm_store(m)->lut_plan);
     }
     {
         int want_lut_compile = g_lut_compile || env_bool_default("VKLLM_LUT_COMPILE", 0);
@@ -11973,5 +11989,264 @@ int model_lut_selftest(void) {
 
     puts("LUT Phase L3 self-test passed (WT_TQ2 I2_S, TL1 TR=4/16, TL2 TR=4/16, int16/fp32, outlier/zero, lossless TQ1_0/TQ2_0/I2_S).");
     if (gpu_lut_selftest() != 0) return 1;
+
+    /* 6. Phase L5 self-test A: LUT_F_ZERO_BITMAP sparse (>15%) & dense (<=15%) + sub-slice bit-exact parity. */
+    {
+        static const int wtypes[2] = { WT_Q2A, WT_Q3 };
+        const int zrows = 35, zcols = 512;
+        const int znb = zcols / QBLOCK, zngrp = znb / 8;
+        uint32_t zrng = 0xC0DEC515u;
+
+        for (int wi = 0; wi < 2; wi++) {
+            int wt = wtypes[wi];
+            int kind = (wt == WT_Q3) ? LUT_KIND_BP4_Q3 : LUT_KIND_BP4_Q2A;
+            size_t rb = weight_row_bytes(wt, zcols);
+            uint8_t *wbuf = (uint8_t *)calloc((size_t)zrows, rb);
+            float *w_f32  = (float *)malloc((size_t)zrows * (size_t)zcols * sizeof(float));
+            if (!wbuf || !w_f32) { free(wbuf); free(w_f32); return 1; }
+
+            /* Populate sparse tensor:
+               - tile 0 (rows 0..15), group 0 (blocks 0..7): ALL zero (tests whole-supergroup skip)
+               - tile 1 (rows 16..31), group 1 pair u=1 (blocks 10..11): ALL zero (tests block-pair skip)
+               - remaining blocks: ~35% zero blocks so total zero density > 15%. */
+            for (int r = 0; r < zrows; r++) {
+                uint8_t *rp = wbuf + (size_t)r * rb;
+                uint16_t h_dsc = f32_to_f16(lut_test_u(&zrng, 0.02f, 0.08f));
+                uint16_t h_dmn = f32_to_f16(lut_test_u(&zrng, 0.01f, 0.05f));
+                memcpy(rp, &h_dsc, 2u);
+                memcpy(rp + 2u, &h_dmn, 2u);
+                uint8_t *sc8 = rp + 4u;
+                uint8_t *mn8 = sc8 + znb;
+                uint8_t *q   = mn8 + znb;
+                size_t qbytes = rb - (4u + 2u * (size_t)znb);
+                for (size_t qb = 0; qb < qbytes; qb++) q[qb] = (uint8_t)(lut_test_lcg(&zrng) & 0xFFu);
+                for (int b = 0; b < znb; b++) {
+                    int force_zero = (r < 16 && b < 8) || (r >= 16 && r < 32 && (b == 10 || b == 11));
+                    int rand_zero  = (lut_test_lcg(&zrng) % 100u) < 35u;
+                    if (force_zero || rand_zero) {
+                        sc8[b] = 0u;
+                        mn8[b] = 0u;
+                    } else {
+                        sc8[b] = (uint8_t)(1u + (lut_test_lcg(&zrng) % 200u));
+                        mn8[b] = (uint8_t)(1u + (lut_test_lcg(&zrng) % 120u));
+                    }
+                }
+                dequant_row_raw(wt, rp, zcols, w_f32 + (size_t)r * (size_t)zcols);
+            }
+
+            uint64_t zb = 0u, tb = 0u;
+            if (lut_audit_zero_blocks(wbuf, zrows, zcols, (uint32_t)wt, &zb, &tb) != 0 ||
+                tb != (uint64_t)zrows * (uint64_t)znb || zb * 100u <= tb * LUT_ZERO_SKIP_MIN_PCT) {
+                fprintf(stderr, "error: lut-check: L5 sparse zero-block audit failed (wt=%d z=%" PRIu64 "/%" PRIu64 ")\n", wt, zb, tb);
+                free(wbuf); free(w_f32);
+                return 1;
+            }
+
+            QMat W0 = { .data = wbuf, .type = wt, .rows = zrows, .cols = zcols, .row_bytes = rb };
+            static const uint32_t trs[2] = { 4u, 16u };
+            for (int ti = 0; ti < 2; ti++) {
+                uint32_t tr = trs[ti];
+                uint64_t tbytes = lut_tile_bytes(kind, tr, zrows, zcols);
+                uint64_t bmbytes = lut_zero_bitmap_bytes(kind, tr, zrows, zcols);
+                uint8_t *tbuf = (uint8_t *)aligned_alloc64((size_t)tbytes);
+                uint8_t *bmbuf = (uint8_t *)malloc((size_t)bmbytes);
+                if (!tbuf || !bmbuf ||
+                    lut_compile_tensor_kind(wbuf, zrows, zcols, (uint32_t)wt, (uint32_t)kind, tr, tbuf, (size_t)tbytes, 0) != 0 ||
+                    lut_build_zero_bitmap(wbuf, zrows, zcols, (uint32_t)wt, tr, bmbuf, (size_t)bmbytes) != 0) {
+                    fprintf(stderr, "error: lut-check: L5 zero-bitmap build failed (wt=%d tr=%u)\n", wt, tr);
+                    aligned_free(tbuf); free(bmbuf); free(wbuf); free(w_f32);
+                    return 1;
+                }
+
+                LutTensorView v_plain = { tbuf, (size_t)tbytes, zrows, zrows & ~(int64_t)(tr - 1u),
+                                          zcols, (uint32_t)wt, (uint32_t)kind, tr, 0u, NULL };
+                LutTensorView v_bm    = v_plain;
+                v_bm.flags            = LUT_F_ZERO_BITMAP;
+                v_bm.nz_tile_map      = bmbuf;
+
+                static const int znt[3] = { 1, 3, 4 };
+                for (int ni = 0; ni < 3; ni++) {
+                    int nt = znt[ni];
+                    float *xf    = (float *)malloc((size_t)nt * (size_t)zcols * sizeof(float));
+                    float *y_ref = (float *)calloc((size_t)nt * (size_t)zrows, sizeof(float));
+                    float *y_pl  = (float *)calloc((size_t)nt * (size_t)zrows, sizeof(float));
+                    float *y_bm  = (float *)calloc((size_t)nt * (size_t)zrows, sizeof(float));
+                    size_t sc_cap = lut_act_scratch_bytes(zcols, nt, LUT_PREC_FP32);
+                    void *scratch = aligned_alloc64(sc_cap);
+                    if (!xf || !y_ref || !y_pl || !y_bm || !scratch) {
+                        free(xf); free(y_ref); free(y_pl); free(y_bm); aligned_free(scratch);
+                        aligned_free(tbuf); free(bmbuf); free(wbuf); free(w_f32);
+                        return 1;
+                    }
+                    for (int i = 0; i < nt * zcols; i++) xf[i] = lut_test_u(&zrng, -2.0f, 2.0f);
+                    for (int t = 0; t < nt; t++) {
+                        for (int r = 0; r < zrows; r++) {
+                            double acc = 0.0;
+                            for (int j = 0; j < zcols; j++)
+                                acc += (double)w_f32[(size_t)r * (size_t)zcols + (size_t)j] *
+                                       (double)xf[(size_t)t * (size_t)zcols + (size_t)j];
+                            y_ref[(size_t)t * (size_t)zrows + (size_t)r] = (float)acc;
+                        }
+                    }
+
+                    for (int prec = 0; prec < 2; prec++) {
+                        LutActTable act;
+                        if (lut_act_init(&act, scratch, sc_cap, zcols, nt, prec) != 0) return 1;
+                        lut_act_build_cpu(xf, zcols, zcols, nt, prec, &act);
+
+                        /* Reference tile kernel: bit-exact 0.0f parity between plain and bitmap views. */
+                        memset(y_pl, 0, (size_t)nt * (size_t)zrows * sizeof(float));
+                        memset(y_bm, 0, (size_t)nt * (size_t)zrows * sizeof(float));
+                        lut_dot_bp4_tile_ref(&W0, &v_plain, 0, zrows, &act, y_pl, zrows);
+                        lut_dot_bp4_tile_ref(&W0, &v_bm,    0, zrows, &act, y_bm, zrows);
+                        if (projection_f32_compare(y_pl, y_bm, (size_t)nt * (size_t)zrows, 0.0f, 0.0f) != PROJECTION_OK) {
+                            fprintf(stderr, "error: lut-check: L5 ref zero-bitmap parity mismatch (wt=%d tr=%u nt=%d prec=%d)\n", wt, tr, nt, prec);
+                            free(xf); free(y_ref); free(y_pl); free(y_bm); aligned_free(scratch);
+                            aligned_free(tbuf); free(bmbuf); free(wbuf); free(w_f32);
+                            return 1;
+                        }
+
+                        /* CPU SIMD compiled dispatch: bit-exact 0.0f parity + FP64 oracle check. */
+                        memset(y_pl, 0, (size_t)nt * (size_t)zrows * sizeof(float));
+                        memset(y_bm, 0, (size_t)nt * (size_t)zrows * sizeof(float));
+                        lut_dot_rows_compiled_cpu(&W0, &v_plain, 0, zrows, NULL, NULL, zcols, &act, y_pl, zrows);
+                        lut_dot_rows_compiled_cpu(&W0, &v_bm,    0, zrows, NULL, NULL, zcols, &act, y_bm, zrows);
+                        float atol = (prec == LUT_PREC_FP32) ? 2e-4f : 0.15f;
+                        float rtol = (prec == LUT_PREC_FP32) ? 2e-4f : 2e-2f;
+                        if (projection_f32_compare(y_pl, y_bm, (size_t)nt * (size_t)zrows, 0.0f, 0.0f) != PROJECTION_OK ||
+                            projection_f32_compare(y_ref, y_bm, (size_t)nt * (size_t)zrows, atol, rtol) != PROJECTION_OK) {
+                            fprintf(stderr, "error: lut-check: L5 cpu zero-bitmap parity mismatch (wt=%d tr=%u nt=%d prec=%d)\n", wt, tr, nt, prec);
+                            free(xf); free(y_ref); free(y_pl); free(y_bm); aligned_free(scratch);
+                            aligned_free(tbuf); free(bmbuf); free(wbuf); free(w_f32);
+                            return 1;
+                        }
+
+                        /* Tile-aligned MoE sub-slice test at r_sub = 16 (16 rows). */
+                        QMat Wsub = W0;
+                        Wsub.data = wbuf + 16u * rb;
+                        Wsub.rows = 16;
+                        LutTensorView vs_pl = v_plain;
+                        vs_pl.data       = tbuf + 16u * lut_bp4_row_bytes(kind, zcols);
+                        vs_pl.rows       = 16;
+                        vs_pl.rows_tiled = 16;
+                        LutTensorView vs_bm = vs_pl;
+                        vs_bm.flags       = LUT_F_ZERO_BITMAP;
+                        vs_bm.nz_tile_map = bmbuf + (size_t)(16u / tr) * (size_t)zngrp;
+                        memset(y_pl, 0, (size_t)nt * 16u * sizeof(float));
+                        memset(y_bm, 0, (size_t)nt * 16u * sizeof(float));
+                        lut_dot_rows_compiled_cpu(&Wsub, &vs_pl, 0, 16, NULL, NULL, zcols, &act, y_pl, 16);
+                        lut_dot_rows_compiled_cpu(&Wsub, &vs_bm, 0, 16, NULL, NULL, zcols, &act, y_bm, 16);
+                        if (projection_f32_compare(y_pl, y_bm, (size_t)nt * 16u, 0.0f, 0.0f) != PROJECTION_OK) {
+                            fprintf(stderr, "error: lut-check: L5 sub-slice zero-bitmap mismatch (wt=%d tr=%u nt=%d prec=%d)\n", wt, tr, nt, prec);
+                            free(xf); free(y_ref); free(y_pl); free(y_bm); aligned_free(scratch);
+                            aligned_free(tbuf); free(bmbuf); free(wbuf); free(w_f32);
+                            return 1;
+                        }
+                    }
+
+                    free(xf); free(y_ref); free(y_pl); free(y_bm); aligned_free(scratch);
+                }
+                aligned_free(tbuf);
+                free(bmbuf);
+            }
+            free(wbuf);
+            free(w_f32);
+        }
+
+        /* Dense control (~5% zero blocks <= 15% gate). */
+        {
+            size_t rb = weight_row_bytes(WT_Q3, zcols);
+            uint8_t *dbuf = (uint8_t *)calloc((size_t)zrows, rb);
+            if (!dbuf) return 1;
+            for (int r = 0; r < zrows; r++) {
+                uint8_t *rp = dbuf + (size_t)r * rb;
+                uint16_t h1 = f32_to_f16(0.05f);
+                memcpy(rp, &h1, 2u);
+                memcpy(rp + 2u, &h1, 2u);
+                uint8_t *sc8 = rp + 4u;
+                uint8_t *mn8 = sc8 + znb;
+                for (int b = 0; b < znb; b++) {
+                    int is_z = ((r * znb + b) % 20 == 0); /* exact 5% */
+                    sc8[b] = is_z ? 0u : 42u;
+                    mn8[b] = is_z ? 0u : 17u;
+                }
+            }
+            uint64_t dz = 0u, dt = 0u;
+            int rc_d = lut_audit_zero_blocks(dbuf, zrows, zcols, WT_Q3, &dz, &dt);
+            free(dbuf);
+            if (rc_d != 0 || dt == 0u || dz * 100u > dt * LUT_ZERO_SKIP_MIN_PCT) {
+                fprintf(stderr, "error: lut-check: L5 dense zero-block gate failed (z=%" PRIu64 "/%" PRIu64 ")\n", dz, dt);
+                return 1;
+            }
+        }
+    }
+
+    /* 7. Phase L5 self-test B: 4-profile roofline LutPlan & auto_lut_from_hardware verification. */
+    {
+        Hardware hw_laptop = {0};
+        hw_laptop.cores = 4; hw_laptop.threads = 8; hw_laptop.ram_total = UINT64_C(16) << 30;
+        hw_laptop.isa = "AVX2"; hw_laptop.has_gpu = 1;
+        hw_laptop.gpu.integrated = 1; hw_laptop.gpu.coop = 0; hw_laptop.gpu.vram = UINT64_C(8) << 30;
+
+        Hardware hw_arm = {0};
+        hw_arm.cores = 10; hw_arm.threads = 10; hw_arm.ram_total = UINT64_C(32) << 30;
+        hw_arm.isa = "ARM64 NEON + dotprod"; hw_arm.has_gpu = 0;
+
+        Hardware hw_desk = {0};
+        hw_desk.cores = 16; hw_desk.threads = 24; hw_desk.ram_total = UINT64_C(64) << 30;
+        hw_desk.isa = "AVX2 + AVX-VNNI"; hw_desk.has_gpu = 1;
+        hw_desk.gpu.discrete = 1; hw_desk.gpu.coop = 1; hw_desk.gpu.vram = UINT64_C(8) << 30;
+
+        Hardware hw_srv = {0};
+        hw_srv.cores = 48; hw_srv.threads = 96; hw_srv.ram_total = UINT64_C(256) << 30;
+        hw_srv.isa = "AVX-512 + VNNI"; hw_srv.has_gpu = 0;
+
+        LutPlan p_lap, p_arm, p_desk, p_srv, p_off;
+        auto_lut_from_hardware(&hw_laptop, NULL, NULL, LUT_MODE_AUTO, LUT_PREC_INT16, 0u, &p_lap);
+        auto_lut_from_hardware(&hw_arm,    NULL, NULL, LUT_MODE_AUTO, LUT_PREC_INT16, 0u, &p_arm);
+        auto_lut_from_hardware(&hw_desk,   NULL, NULL, LUT_MODE_AUTO, LUT_PREC_INT16, 0u, &p_desk);
+        auto_lut_from_hardware(&hw_srv,    NULL, NULL, LUT_MODE_AUTO, LUT_PREC_INT16, 0u, &p_srv);
+        auto_lut_from_hardware(&hw_desk,   NULL, NULL, LUT_MODE_OFF,  LUT_PREC_INT16, 0u, &p_off);
+
+        int ok = 1;
+        /* Off kill-switch disables everything. */
+        ok &= (lut_plan_should_use_cpu(&p_off, WT_Q3, 2048, 2048, 1, 4096, 0) == 0);
+        ok &= (lut_plan_should_use_vk(&p_off, WT_KF4, 2048, 2048, 1, 0) == 0);
+        /* Uniform WT_Q4/WT_Q8 stay baseline under auto across all 4 tiers. */
+        ok &= (lut_plan_should_use_cpu(&p_lap,  WT_Q4, 2048, 2048, 1, 4096, 0) == 0);
+        ok &= (lut_plan_should_use_cpu(&p_arm,  WT_Q4, 2048, 2048, 1, 4096, 0) == 0);
+        ok &= (lut_plan_should_use_cpu(&p_desk, WT_Q4, 2048, 2048, 1, 4096, 0) == 0);
+        ok &= (lut_plan_should_use_cpu(&p_srv,  WT_Q8, 2048, 2048, 1, 4096, 0) == 0);
+        ok &= (lut_plan_should_use_vk(&p_desk,  WT_Q4, 2048, 2048, 1, 0) == 0);
+        /* WT_Q2A/WT_Q3 CPU crossovers: T<=4 on AVX2, T<=8 on AVX-512, all T on ARM64. */
+        ok &= (lut_plan_should_use_cpu(&p_lap,  WT_Q3, 2048, 2048, 4, 4096, 0) == 1);
+        ok &= (lut_plan_should_use_cpu(&p_lap,  WT_Q3, 2048, 2048, 8, 4096, 0) == 0);
+        ok &= (lut_plan_should_use_cpu(&p_desk, WT_Q2A, 2048, 2048, 1, 4096, 0) == 1);
+        ok &= (lut_plan_should_use_cpu(&p_srv,  WT_Q3, 2048, 2048, 8, 4096, 0) == 1);
+        ok &= (lut_plan_should_use_cpu(&p_arm,  WT_Q3, 2048, 2048, 16, 4096, 0) == 1);
+        /* ARM64 codebook LUT (route 2) for WT_IQ4NL/WT_KF4; x86 stays baseline. */
+        ok &= (lut_plan_should_use_cpu(&p_arm,  WT_IQ4NL, 2048, 2048, 1, 4096, 0) == 2);
+        ok &= (lut_plan_should_use_cpu(&p_arm,  WT_KF4,   2048, 2048, 8, 4096, 0) == 2);
+        ok &= (lut_plan_should_use_cpu(&p_desk, WT_IQ4NL, 2048, 2048, 1, 4096, 0) == 0);
+        /* WT_TQ2: LUT for T < 8, I2_S baseline (0) for T >= 8. */
+        ok &= (lut_plan_should_use_cpu(&p_desk, WT_TQ2, 2048, 2048, 4, 4096, 0) == 1);
+        ok &= (lut_plan_should_use_cpu(&p_desk, WT_TQ2, 2048, 2048, 8, 4096, 0) == 0);
+        ok &= (lut_plan_should_use_cpu(&p_arm,  WT_TQ2, 2048, 2048, 1, 4096, 0) == 1);
+        ok &= (lut_plan_should_use_cpu(&p_arm,  WT_TQ2, 2048, 2048, 8, 4096, 0) == 0);
+        /* Vulkan FLUTE32 at T <= 8 for WT_IQ4NL/WT_KF4/WT_Q3/WT_Q2A; strict Tensor-Core coop preservation at T >= 16. */
+        ok &= (lut_plan_should_use_vk(&p_desk, WT_KF4,   2048, 2048, 1, 0) == 1);
+        ok &= (lut_plan_should_use_vk(&p_desk, WT_IQ4NL, 2048, 2048, 1, 1) == 1);
+        ok &= (lut_plan_should_use_vk(&p_desk, WT_KF4,   2048, 2048, 16, 0) == 0);
+        ok &= (lut_plan_should_use_vk(&p_desk, WT_IQ4NL, 2048, 2048, 16, 0) == 0);
+        ok &= (lut_plan_should_use_vk(&p_lap,  WT_Q3,    2048, 2048, 4, 0) == 1);
+        ok &= (lut_plan_should_use_vk(&p_srv,  WT_KF4,   2048, 2048, 1, 0) == 0);
+
+        if (!ok) {
+            fputs("error: lut-check: L5 4-profile roofline planner assertion failed\n", stderr);
+            return 1;
+        }
+    }
+
+    puts("LUT Phase L5 self-test passed (LUT_F_ZERO_BITMAP sparse/dense + sub-slice bit-exact parity, 4-tier roofline planner).");
     return 0;
 }

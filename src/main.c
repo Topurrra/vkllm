@@ -35,6 +35,7 @@
 #include "auto.h"
 #include "auto_candidates.h"
 #include "auto_tune.h"
+#include "auto/public/auto_lut.h"
 #include "text_cli.h"
 #include "cli/public/video.h"
 #include "cli/public/speech_cli.h"
@@ -6872,6 +6873,13 @@ static const char *resolve_kv_ssd_path(const char *cfg) {
 #endif
     return buf;
 }
+static int settings_lut_mode(const Settings *s) {
+    return (!strcmp(s->lut, "on") || !strcmp(s->lut, "1")) ? LUT_MODE_ON
+         : !strcmp(s->lut, "auto") ? LUT_MODE_AUTO : LUT_MODE_OFF;
+}
+static int settings_lut_prec(const Settings *s) {
+    return s->lut_precision == 32 ? LUT_PREC_FP32 : LUT_PREC_INT16;
+}
 static int convert_dir_exists(const char *path);
 static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
                                    int fast_always,int mtp_out) {
@@ -6885,9 +6893,8 @@ static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
     mo.moe_prefill_gpu=s->moe_prefill_gpu; mo.moe_prefill_min=s->moe_prefill_min;
     mo.prompt_refill=s->prompt_refill; mo.kv_initial=s->kv_initial; mo.ink_passes=s->ink_passes;
     model_set_gpu_kv_max(s->gpu_kv_max);
-    int lut_mode = (!strcmp(s->lut, "on") || !strcmp(s->lut, "1")) ? LUT_MODE_ON
-                 : !strcmp(s->lut, "auto") ? LUT_MODE_AUTO : LUT_MODE_OFF;
-    int lut_prec = s->lut_precision == 32 ? LUT_PREC_FP32 : LUT_PREC_INT16;
+    int lut_mode = settings_lut_mode(s);
+    int lut_prec = settings_lut_prec(s);
     model_set_lut_config(lut_mode, lut_prec);
     model_set_lut_cache_config(s->lut_compile, s->lut_cache_max_mb > 0 ? ((uint64_t)s->lut_cache_max_mb << 20) : 0u);
     mo.kv_sparse_pages=s->kv_sparse_pages; mo.kv_ssd=resolve_kv_ssd_path(s->kv_ssd); mo.repack=s->repack; mo.repack_experts=s->repack_experts; mo.repack_cache=s->repack_cache;
@@ -12977,11 +12984,20 @@ int main(int argc, char **argv) {
     if ((auto_flag || auto_write) && !s.model[0]) {   /* no model to tune for: what this PC has and what suits it */
         AutoPlan pl;
         if (resolve_auto(&s,&hw,NULL,&pins,&collection.decision,&auto_run,!!decide_file,decide_max_state,&pl)) return 1;
-        if (show_cfg) { show_config(&s,cfg_path); if(auto_explain) auto_print_plan(&pl,stderr,"  "); return 0; }
+        if (show_cfg) {
+            show_config(&s,cfg_path);
+            if (auto_explain) {
+                auto_print_plan(&pl,stderr,"  ");
+                auto_lut_explain_wires(&hw,NULL,0u,lut_resolve_mode(settings_lut_mode(&s)),lut_resolve_prec(settings_lut_prec(&s)),stderr);
+            }
+            return 0;
+        }
         fprintf(stderr, "vkllm autopilot\n\nThis PC:\n");
         print_managed_hw(&hw);
         fprintf(stderr, "\nSettings for %s:\n", pl.tier);
         auto_print_plan(&pl, stderr, "  ");
+        if (auto_explain)
+            auto_lut_explain_wires(&hw,NULL,0u,lut_resolve_mode(settings_lut_mode(&s)),lut_resolve_prec(settings_lut_prec(&s)),stderr);
         fprintf(stderr, "\n");
         auto_print_models(&hw, stderr);
         if (auto_write) {
@@ -13048,6 +13064,7 @@ int main(int argc, char **argv) {
             int status=trial_manage(tune,&s,prompt,meta,&collection,&auto_run,profile,&pl,&tuning);
             if (status) { model_meta_free(meta); return status-1; }
         }
+        uint64_t lut_wires = (!bad && meta) ? auto_lut_meta_wires(meta) : 0u;
         if (!gguf_plan || bad) model_meta_free(meta);
         if (bad) return 1;
         auto_layer_limit=pl.costs.decode_gpu_layers;
@@ -13058,12 +13075,22 @@ int main(int argc, char **argv) {
             explain_costs=pl.costs;
             explain_memory_plan(&explain_costs);
         }
-        if (show_cfg) { show_config(&s,cfg_path); if(auto_explain) auto_print_plan(&pl,stderr,"  "); model_meta_free(gguf_plan); return 0; }
+        if (show_cfg) {
+            show_config(&s,cfg_path);
+            if (auto_explain) {
+                auto_print_plan(&pl,stderr,"  ");
+                auto_lut_explain_wires(&hw,NULL,lut_wires,lut_resolve_mode(settings_lut_mode(&s)),lut_resolve_prec(settings_lut_prec(&s)),stderr);
+            }
+            model_meta_free(gguf_plan);
+            return 0;
+        }
         if (auto_write || auto_dry) {
             fprintf(stderr, "vkllm autopilot\n\nThis PC:\n"); print_managed_hw(&hw);
             fprintf(stderr, "\nModel: %s (%.1f GB%s; experts %.1f, Engram table %.1f, rest %.1f)\n", s.model, fi.file_bytes / 1e9, fi.experts ? ", mixture of experts" : "",
                               fi.expert_bytes / 1e9, fi.engram_bytes / 1e9, fi.dense_bytes / 1e9);
             fprintf(stderr, "\nSettings for %s:\n", pl.tier); auto_print_plan(&pl, stderr, "  ");
+            if (auto_explain)
+                auto_lut_explain_wires(&hw,NULL,lut_wires,lut_resolve_mode(settings_lut_mode(&s)),lut_resolve_prec(settings_lut_prec(&s)),stderr);
             if (!auto_write) { model_meta_free(gguf_plan); return 0; }
             if (model_cfg_file.setup) {
                 int rc=save_profile(&model_cfg_file,&pl,&s);
@@ -13087,7 +13114,10 @@ int main(int argc, char **argv) {
             fputc('\n',stderr);
         }
         fprintf(stderr, "autopilot: %s, %.0f GB RAM -> %s\n", hw.has_gpu ? hw.gpu.name : "no GPU", hw.ram_total / 1073741824.0, pl.tier);
-        if (auto_explain) auto_print_plan(&pl,stderr,"  ");
+        if (auto_explain) {
+            auto_print_plan(&pl,stderr,"  ");
+            auto_lut_explain_wires(&hw,NULL,lut_wires,lut_resolve_mode(settings_lut_mode(&s)),lut_resolve_prec(settings_lut_prec(&s)),stderr);
+        }
         else for (int i = 0; i < pl.nnotes && !s.quiet; i++) fprintf(stderr, "  * %s\n", pl.notes[i]);
     }
     const char *cpu_err = session_cpu_check();

@@ -1,10 +1,47 @@
-/* Shared CPU activation-LUT & codebook-LUT execution interface (Phase L0-L3). */
+/* Shared CPU/GPU roofline LUT execution plan & activation-LUT interface (Phase L0-L5). */
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 #include "core/public/lut_layout.h"
 
 enum { LUT_MAX_KERNEL_T = 4 };
+
+typedef struct LutPlan {
+    int      mode;                 /* LutMode: OFF / AUTO / ON */
+    int      prec;                 /* LutPrecision: INT16 / FP32 */
+    int      cpu_isa;              /* LutIsaTag */
+    int      cpu_has_vnni;         /* 1 on AVX-VNNI / AVX512-VNNI / ARM SDOT */
+    int      vk_flute_enabled;     /* 1 when Vulkan PL_LUT_GEMV is available */
+    int      vk_has_dp4a;          /* 1 when Vulkan INT8 DP4A is available */
+    int      vk_has_coop;          /* 1 when VK_KHR_cooperative_matrix is available */
+    int      vk_uma;               /* 1 on shared-memory iGPU */
+    int      vk_igpu_lut_gemm;     /* 1 when opt-in VKLLM_VK_LUT_GEMM=1 SLM mode is requested */
+    int      vk_coop_min;          /* minimum T for cooperative matrix prefill (default 16) */
+    int      max_cpu_batch_t;      /* CPU activation-LUT batch crossover (default 4 on AVX2, 8 on AVX-512) */
+    int      max_vk_batch_t;       /* Vulkan FLUTE batch crossover (default 8) */
+    double   cpu_bw_gbs;           /* effective host DRAM bandwidth (GB/s) */
+    double   vk_bw_gbs;            /* effective GPU memory bandwidth (GB/s) */
+    size_t   scratch_budget_bytes; /* RM_SCRATCH budget cap for hoisted LUTs (0 = default) */
+} LutPlan;
+
+/* Initialize a roofline LutPlan from host ISA and observed/estimated bandwidths. */
+void   lut_plan_init_host(int mode, int prec, int vk_has_flute, int vk_has_dp4a, int vk_has_coop,
+                          int vk_uma, int vk_igpu_gemm, int vk_coop_min,
+                          double cpu_bw_gbs, double vk_bw_gbs, size_t scratch_budget, LutPlan *out);
+
+/* Analytical roofline execution time estimate (nanoseconds) for CPU baseline vs LUT kernel. */
+double lut_roofline_cpu_cost_ns(const LutPlan *plan, int wire_type, int64_t rows, int cols,
+                                int nt, int reuse_rows, int use_lut);
+
+/* Roofline-calibrated CPU LUT routing (returns 0=baseline, 1=activation LUT, 2=ARM64 codebook LUT).
+   Applies 5% hysteresis (t_lut < 0.95 * t_baseline) and scratch budget checks under LUT_MODE_AUTO. */
+int    lut_plan_should_use_cpu(const LutPlan *plan, int wire_type, int64_t rows, int cols,
+                               int nt, int reuse_rows, int sensitive);
+
+/* Roofline-calibrated Vulkan FLUTE routing (returns 1 when PL_LUT_GEMV should handle the projection).
+   Always preserves mm_coopw/mm_coop for T >= vk_coop_min and uniform WT_Q4/WT_Q8 on mm_dp4a/mm32. */
+int    lut_plan_should_use_vk(const LutPlan *plan, int wire_type, int64_t rows, int cols,
+                              int nt, int is_expert);
 
 typedef struct {
     uint8_t *lo;      /* [nt][nb * G][16] unsigned low bytes (LUT_PREC_INT16) */

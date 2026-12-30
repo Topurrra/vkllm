@@ -61,6 +61,7 @@ GpuGraph *session_graph(Model *m) {
     g->residual_norm = g->short_conv || g->post_norm;
     g->greedy_replay = g->short_conv || (!m->ink && m->HCn == 1 && !m->gple_dim && !m->ple.ring && model_truncatable(m));
     g->lut_mode = m->lut_mode;
+    g->lut_plan = model_lut_plan(m);
     if (m->ink) {
         const Ink *k = m->ink;
         g->loop = (LoopGraph){

@@ -60,6 +60,31 @@ Authoritative tracker for the Windows CPU + Vulkan universal inference milestone
 
 ---
 
+## Wave M10 — Multi-Model Speed, Smart Budgeting & Universal Tooling (`M10.1–M10.4`, Verified on RTX 4060)
+
+| Milestone | Status | Scope & Key Capabilities | Kill-Switches / Controls |
+| :--- | :--- | :--- | :--- |
+| **M10.1** (`e786ab5`) | **Verified (RTX 4060)** | **Inkling-2 GPU `lm_head` + Softcap Pick & AutoCopy Conv Rollback:** On-GPU Inkling-2 output head + logit softcap argmax/sampling, 4-token AutoCopy short-conv rollback, and hot-swap cleanup. | `VKLLM_INK_GPU_HEAD=0` |
+| **M10.2** (`aa1340f`) | **Verified (RTX 4060)** | **Lightning Tensor-Core Cold-Expert Streaming Prefill, Hoisted AVX-VNNI & Inkling AutoCopy Gate Fix:** Overlapped Tensor-Core prefill with hoisted AVX-VNNI NVFP4 cold-expert streaming and Inkling AutoCopy acceptance gate fix. | `VKLLM_NL_VNNI=0` |
+| **M10.3–M10.4** (`65fa5f5`, `2586ddf`) | **Verified (RTX 4060)** | **Smart Auto VNNI, Smart `q8` KV Budgeting, Universal `tool_choice` Enforcement & Rich Web Studio Markdown:** Default-on Smart Auto `NL_VNNI`, automatic `q8` KV budgeting on large models, universal OpenAI/Anthropic `tool_choice` enforcement (including raw BPE prefix encoding on Nemotron Lightning), and rich Web Studio Markdown rendering. | `VKLLM_KV_AUTO_Q8=0`, `--serve` |
+
+---
+
+## Hardware-Adaptive LUT Execution Layer (`Phases L0–L5`, Verified on RTX 4060)
+
+Detailed design & measured evidence: [LUT_EXECUTION_LAYER.md](LUT_EXECUTION_LAYER.md). All phases remain strictly opt-in (`--lut off` default) under the Phase 2 hold until cross-device owner runs complete.
+
+| Phase | Status | Scope & Key Capabilities | Kill-Switches / Controls |
+| :--- | :--- | :--- | :--- |
+| **L0** (`df08d21`) | **Verified (RTX 4060 / x86; ARM64 `-Werror`)** | Hoisted CPU `g=4` activation-LUT kernels (`src/backends/cpu/lut_cpu_{ref,x86,arm}.c`): x86 AVX2 `vpshufb` `int16` LUT for `WT_Q2A`/`WT_Q3`/`WT_Q4`/`WT_Q8`, ARM64 NEON `vqtbl1q` codebook+activation LUTs replacing scalar fallbacks for `WT_IQ4NL`/`WT_KF4`/`WT_Q3`/`WT_Q2A`, and portable C23 oracle. | `--lut off\|auto\|on`, `VKLLM_LUT` |
+| **L1** (`0bea206`) | **Verified (RTX 4060)** | Offline bit-plane compiler + optional read-only `.vklut` (`VKLUT001`) sidecar cache (`src/formats/lut_cache.c`) keyed by `model_sha256` with SHA-256 header digest, per-tensor CRC32C, `+0.00 GB` private RAM `mmap`, bounded LRU eviction journal, and AVX2 FP32 `vpermps` kernels (`--lut-compile-only`). | `--lut-compile-only`, `--lut-compile`, `VKLLM_LUT_VERIFY=1` |
+| **L2** (`63897a7`) | **Verified (RTX 4060)** | Graph-level shared-activation LUT hoisting in `src/model.c` (`{Q,K,V}`, DeltaNet `{QKV,Z,BA}`, `{gate,up}`, and all `K=6..8` MoE experts + shared expert) with exact `RM_SCRATCH` accounting and `--lut-precision 32` for sensitive projections. | `--lut-precision 16\|32`, `VKLLM_LUT_PREC` |
+| **L3** (`2c3f331`) | **Verified (RTX 4060)** | Native lossless 1.58-bit ternary (`WT_TQ2 = 11`): `TL1` (ARM NEON) and `TL2` (x86 AVX2) LUT decode kernels, `I2_S` SIMD prefill (`T >= 8`), lossless GGUF `TQ1_0`/`TQ2_0`/`I2_S` import, BitNet sub-norm support, and `--lut-check` offline self-test. | `--lut-check`, `--quant tq2` |
+| **L4** (`8e5cc61`) | **Verified (RTX 4060)** | Vulkan `lut_gemv32.comp` (32-lane FLUTE bank-conflict-free paired `f16vec2` / quad-ternary / quad-Q2/Q3 SMEM codebook LUT + opt-in SLM `LUT-GEMM` `VKLLM_VK_LUT_GEMM=1`) and portable `lut_gemv.comp`, `WT_TQ2` GPU pipeline support, and `gpu_lut_selftest()`. **RTX 4060 warm A/B (`0` extra VRAM, `GPU_EVIDENCE accounting=valid`):** `Qwen3-Coder-30B-A3B` (`WT_KF4`) **`33.4 → 41.1 tok/s` (`+23.1%`)**; `Inkling-2-Mini 26B` (`WT_IQ4NL`) **`20.3 → 21.5 tok/s` (`+5.9%`)**. | `--lut off\|auto\|on`, `VKLLM_VK_LUT_GEMM=1` |
+| **L5** | **Verified (RTX 4060 `5/5`)** | Roofline-calibrated Smart Auto LUT planner (`src/auto/auto_lut.c` + `LutPlan`, 5% hysteresis, Tensor-Core `T >= 16` preservation, `--auto-explain` `lut plan:`/`lut auto-route:` printout preserving 24-key `tracked[]` union) + exact `LUT_F_ZERO_BITMAP` zero-block skipping (`> 15%` sparsity gate in `.vklut` & ref/AVX2/NEON kernels). **RTX 4060 `5/5` (`0` failures):** `--lut-check` passes L3+L4+L5; `--lut auto` automatically activates FLUTE32 on `Qwen3-Coder-30B-A3B` (`WT_KF4`: **`31.8 → 37.3 tok/s`, `+17.3%`**) and `Inkling-2-Mini 26B` (`WT_IQ4NL`: **`20.4 → 21.4 tok/s`, `+4.9%`**), keeps `Superintelligence-1` (`WT_Q4`) bit-identical on `dp4a`, and maps `.vklut` at `+0.00 GB` private RAM (`GPU_EVIDENCE accounting=valid`). | `--auto-explain`, `--lut off\|auto\|on`, `--lut-check` |
+
+---
+
 ## Status
 
-All **`M0–M7.5`** milestones are shipped through **`v1.12.0`** and owner-verified on the reference RTX 4060 desktop (`10/10` verification runs + live Web Studio). **`Wave M8`** is complete and owner-verified on RTX 4060: **`M8.1`** (`5/5`, PR #24), **`M8.2`** (`4/4`, PR #25), **`M8.3`** (`4/4`, PR #26), and **`M8.4`** (`2/2`, PR #27). **`Wave M9` (`M9.1–M9.4`)** is complete and owner-verified on RTX 4060 (**`5/5`, `0` failures** across `Qwen3-Coder-30B`, `Qwen3.6-35B`, `Superintelligence-1`, `Nemotron-3.5-Lightning + SoloSpec`, `Inkling-2-Mini`, and `Gemma 4 12B`), ready for **`v1.13.0`** release. Device-specific 16 GB UMA laptop (`uma_16gb`), macOS Metal `V18`, and `Cascade-3` converted-weight parity checks remain open owner checks. Audio/speech and vision enhancements remain deferred by owner choice. The compiler stays Clang.
+All **`M0–M9.4`** milestones are shipped through **`v1.13.0`**. **`Wave M10` (`M10.1–M10.4`)** and the complete **Hardware-Adaptive LUT Execution Layer (`Phases L0–L5`)** are implemented and verified on the reference RTX 4060 + `i9-14900KF` desktop (`5/5` Phase L5 suite, `0` failures, `tools/architecture.py` `219 native files | 0 findings`, 4-target Clang `-Werror` clean). Device-specific 16 GB UMA laptop (`uma_16gb` / UHD 620), physical ARM64 NEON laptop, AVX-512 server, macOS Metal `V18`, and `Cascade-3` converted-weight parity checks remain open owner checks before lifting the Phase 2 `--lut off` default gate. Audio/speech and vision enhancements remain deferred by owner choice. The compiler stays Clang.

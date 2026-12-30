@@ -1,6 +1,8 @@
 #pragma once
 #include "operations/public/layer_graph.h"
 
+struct LutPlan;
+
 /* Borrowed for one serialized model lifetime. The runtime refreshes cursor,
    scratch and placement at each entry. An implementation may retain this
    address until close, never a pointer to the application's Model. */
@@ -26,6 +28,7 @@ typedef struct GpuGraph {
     int short_conv, direct_gamma, scalar_gate, separate_rope, post_norm, vres;
     int packed_prompt, packed_gate, grouped_decode, wide_decode, residual_norm, greedy_replay;
     int lut_mode;
+    const struct LutPlan *lut_plan;
 
     /* Callbacks consume ready host data synchronously. Expert work can overlap
        other queued device work. Do not re-enter the session or retain views. */

@@ -1421,7 +1421,7 @@ static inline uint32_t load_u32_arm(const uint8_t *p) {
 
 static void lut_bp4_asym4_arm(const uint8_t *tile, int cols,
                               const LutActTable *act, float *out, int out_stride,
-                              int64_t r0, int B) {
+                              int64_t r0, int B, const uint8_t *nz_grp) {
     const int nb = cols / QBLOCK;
     const int ngrp = nb / 8;
     const int nt = act->nt;
@@ -1447,12 +1447,15 @@ static void lut_bp4_asym4_arm(const uint8_t *tile, int cols,
 
     const uint8_t *cell = tile + 16u;
     for (int g = 0; g < ngrp; g++, cell += cell_stride) {
+        uint8_t gmask = nz_grp ? nz_grp[g] : 0xFFu;
+        if (!gmask) continue;
         const uint8_t *sc_p  = cell;
         const uint8_t *mn_p  = cell + 32u;
         const uint8_t *idx_p = cell + 64u;
 
         float32x4_t d_v[8], bias_v[8];
         for (int k = 0; k < 8; k++) {
+            if (!((gmask >> (k & ~1)) & 3u)) continue;
             const uint8_t *s = sc_p + (size_t)k * 4u;
             const uint8_t *m = mn_p + (size_t)k * 4u;
             const float sf[4] = { (float)s[0], (float)s[1], (float)s[2], (float)s[3] };
@@ -1464,6 +1467,7 @@ static void lut_bp4_asym4_arm(const uint8_t *tile, int cols,
         for (int t = 0; t < nt; t++) {
             const size_t tb_base = (size_t)t * (size_t)act_nb + (size_t)(g * 8);
             for (int u = 0; u < 4; u++) {
+                if (!((gmask >> (2 * u)) & 3u)) continue;
                 int k0 = 2 * u, k1 = 2 * u + 1;
                 size_t blk0 = tb_base + (size_t)k0;
                 size_t blk1 = tb_base + (size_t)k1;
@@ -1872,14 +1876,19 @@ void lut_dot_rows_compiled_arm(const QMat *W0, const LutTensorView *compiled, in
         r = next4;
     }
 
+    const int ngrp = W0->cols / 256;
+    const uint8_t *nz_base = ((compiled->flags & LUT_F_ZERO_BITMAP) && compiled->nz_tile_map)
+                           ? compiled->nz_tile_map : NULL;
     if (compiled->kind == LUT_KIND_BP4_Q2A && (W0->cols % 256) == 0) {
         for (; r + 4 <= r_end && r + 4 <= compiled->rows_tiled; r += 4)
             lut_bp4_asym4_arm(compiled->data + (size_t)(r >> 2) * tile_stride,
-                              W0->cols, act, out, out_stride, r, 2);
+                              W0->cols, act, out, out_stride, r, 2,
+                              nz_base ? (nz_base + (size_t)(r >> 2) * (size_t)ngrp) : NULL);
     } else if (compiled->kind == LUT_KIND_BP4_Q3 && (W0->cols % 256) == 0) {
         for (; r + 4 <= r_end && r + 4 <= compiled->rows_tiled; r += 4)
             lut_bp4_asym4_arm(compiled->data + (size_t)(r >> 2) * tile_stride,
-                              W0->cols, act, out, out_stride, r, 3);
+                              W0->cols, act, out, out_stride, r, 3,
+                              nz_base ? (nz_base + (size_t)(r >> 2) * (size_t)ngrp) : NULL);
     } else if (compiled->kind == LUT_KIND_BP4_Q4 && (W0->cols % QBLOCK) == 0) {
         for (; r + 4 <= r_end && r + 4 <= compiled->rows_tiled; r += 4)
             lut_bp4_q4_4_arm(compiled->data + (size_t)(r >> 2) * tile_stride,

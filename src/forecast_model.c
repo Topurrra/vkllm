@@ -100,7 +100,7 @@ static void head(Map *m) {
     m->w.head=tied?FC_TIED_FULL:FC_FULL;
     if(!m->p->shortlist) return;
     int t=h->type;
-    if(d%32 || !(t==WT_Q8||t==WT_Q4||t==WT_Q3||t==WT_IQ4NL||t==WT_KF4)) {
+    if(d%32 || !(t==WT_Q8||t==WT_Q4||t==WT_Q3||t==WT_IQ4NL||t==WT_KF4||t==WT_TQ2)) {
         m->out->shortlist_fallback=1; return;
     }
     m->w.shortlist=m->p->shortlist;

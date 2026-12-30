@@ -12,6 +12,7 @@
 #include "env.h"
 #include "gpu_shaders.h"
 #include "core/public/lut_layout.h"
+#include "operations/public/lut_plan.h"
 #include "operations/public/quant_math.h"
 #include "tensor_projection.h"
 #include "backends/public/snapshot_format.h"
@@ -3960,25 +3961,26 @@ static int vk_lut_should_dispatch(const Gpu *g, const GMat *W, int T, Addr idx) 
     if (!g || !g->pipe[PL_LUT_GEMV] || !W || W->cols < QBLOCK || (W->cols & 31) != 0) return 0;
     int lm = g->m ? g->m->lut_mode : LUT_MODE_OFF;
     if (lm == LUT_MODE_OFF) return 0;
-    int eff_t = idx ? 1 : T;
-    if (W->type == WT_TQ2) return 1;
-    if (W->type == WT_Q3 || W->type == WT_Q2A)
-        return (W->cols & 255) == 0 && (eff_t <= 8 || lm == LUT_MODE_ON);
-    if (W->type == WT_IQ4NL || W->type == WT_KF4) {
-        if (g->has_coop && !idx && T >= g->coop_min) return 0;
-        if (eff_t > 8) return 0;
-        if (lm == LUT_MODE_ON) return 1;
-        return !dp4a_active(g);
+    LutPlan lp;
+    if (g->m && g->m->lut_plan) {
+        lp = *g->m->lut_plan;
+    } else {
+        memset(&lp, 0, sizeof(lp));
+        lp.max_vk_batch_t = 8;
     }
-    return 0;
+    lp.mode             = lm;
+    lp.vk_flute_enabled = 1;
+    lp.vk_has_dp4a      = dp4a_active(g);
+    lp.vk_has_coop      = g->has_coop;
+    lp.vk_coop_min      = g->coop_min > 0 ? g->coop_min : 16;
+    lp.vk_igpu_lut_gemm = g->vk_lut_gemm;
+    return lut_plan_should_use_vk(&lp, W->type, W->rows, W->cols, T, idx != 0);
 }
-static int dp4a_mat_ok_g(const Gpu *g, const GMat *W) {
-    if (g && g->m && g->m->lut_mode == LUT_MODE_ON && g->pipe[PL_LUT_GEMV] &&
-        (W->type == WT_IQ4NL || W->type == WT_KF4))
-        return 0;
+static int dp4a_mat_ok_gt(const Gpu *g, const GMat *W, int T, Addr idx) {
+    if (vk_lut_should_dispatch(g, W, T, idx)) return 0;
     return W->type == WT_Q8 || W->type == WT_Q4 || W->type == WT_IQ4NL || W->type == WT_KF4;
 }
-#define dp4a_mat_ok(W) dp4a_mat_ok_g(g, (W))
+#define dp4a_mat_ok_t(W, T, idx) dp4a_mat_ok_gt(g, (W), (T), (idx))
 static int qx_find(const Gpu *g, Addr x, int cols, int x_rows, int xs, Addr *qx_out, Addr *dx_out) {
     for (int i = 0; i < g->qx_n; i++) {
         const QxEntry *e = &g->qx_tab[i];
@@ -4067,7 +4069,7 @@ static void mm(Gpu *g, const GMat *W, Addr x, int xs, Addr y, int ys, int T, Add
     }
     if (dp4a_active(g) &&
         (T < g->coop_min || idx || !g->has_coop) &&
-        p.cols >= 256 && !(p.rows & 15) && !(p.cols & 31) && dp4a_mat_ok(W)) {
+        p.cols >= 256 && !(p.rows & 15) && !(p.cols & 31) && dp4a_mat_ok_t(W, T, idx)) {
         int x_rows = (idx && xdiv > 1) ? (T + xdiv - 1) / xdiv : T;
         Addr qx_a = 0, dx_a = 0;
         int hit = x_rows > 0 && qx_find(g, x, p.cols, x_rows, xs, &qx_a, &dx_a);
@@ -4553,7 +4555,7 @@ static void mlp(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T) {
     mm(g, &G->ex_gate_up, s[S_X], D, s[S_GU], 2 * MI, NA, s[S_TOPI], 2 * MI, K);
     PcEw e = {0}; e.op = 0; e.a = s[S_HS]; e.b = s[S_GU]; e.count = NA * MI; e.n = MI; e.as = MI; e.bs = 2 * MI; ew(g, e);
     if (dp4a_active(g) && has_sh && (T < g->coop_min || !g->has_coop) &&
-        dp4a_mat_ok(&G->ex_down) && dp4a_mat_ok(&G->sh_down) && D >= 512 && !(D & 15)) {
+        dp4a_mat_ok_t(&G->ex_down, NA, s[S_TOPI]) && dp4a_mat_ok_t(&G->sh_down, T, 0) && D >= 512 && !(D & 15)) {
         q8act_prep_begin(g);
         q8act_prep_add(g, s[S_HS], MI, NA, MI);
         q8act_prep_add(g, s[S_HSS], SI, T, SI);
@@ -4859,16 +4861,20 @@ static void xp_layer(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T, doub
     if (xtq) g->xsem_wait = g->xs[layer];   /* cmd_submit waits at COMPUTE_SHADER_BIT so the transfer copies above overlap with tq */
     if (xq) vkCmdWriteTimestamp(g->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->xqp, 1);
     int has_sh = SI > 0 && G->sh_gate.rows > 0 && G->sh_up.rows > 0 && G->sh_down.rows > 0;
-    int xp_dp4a_ex = 0;
+    int xp_dp4a_ex = 0, xp_dp4a_dn = 0;
     if (dp4a_active(g) && ngpu) {
-        for (int e = 0; e < E; e++)
-            if (slot[e] >= 0 && cnt[e] > 0 && (cnt[e] < g->coop_min || !g->has_coop)) { xp_dp4a_ex = 1; break; }
+        for (int e = 0; e < E; e++) {
+            if (slot[e] < 0 || cnt[e] <= 0 || !(cnt[e] < g->coop_min || !g->has_coop)) continue;
+            if (!xp_dp4a_ex && dp4a_mat_ok_t(&g->pgu, cnt[e], 0)) xp_dp4a_ex = 1;
+            if (!xp_dp4a_dn && dp4a_mat_ok_t(&g->pdn, cnt[e], 0)) xp_dp4a_dn = 1;
+            if (xp_dp4a_ex && xp_dp4a_dn) break;
+        }
     }
     if (dp4a_active(g) && (xp_dp4a_ex || (has_sh && (T < g->coop_min || !g->has_coop)))) {
         q8act_prep_begin(g);
-        if (has_sh && (T < g->coop_min || !g->has_coop) && dp4a_mat_ok(&G->sh_gate) && SI >= 512 && !(SI & 15))
+        if (has_sh && (T < g->coop_min || !g->has_coop) && dp4a_mat_ok_t(&G->sh_gate, T, 0) && SI >= 512 && !(SI & 15))
             q8act_prep_add(g, s[S_X], D, T, D);
-        if (xp_dp4a_ex && dp4a_mat_ok(&g->pgu) && 2 * MI >= 512 && !(2 * MI & 15))
+        if (xp_dp4a_ex && 2 * MI >= 512 && !(2 * MI & 15))
             q8act_prep_add(g, g->xg.addr, D, ngpu, D);
         q8act_prep_end(g);
     }
@@ -4890,11 +4896,11 @@ static void xp_layer(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T, doub
     if (has_sh) { PcEw f = {0}; f.op = 0; f.a = s[S_HSS]; f.b = s[S_GUS]; f.count = T * SI; f.n = SI; f.as = SI; f.bs = 2 * SI; ew(g, f); }
     if (ngpu) { PcEw e = {0}; e.op = 0; e.a = s[S_HS]; e.b = s[S_GU]; e.count = ngpu * MI; e.n = MI; e.as = MI; e.bs = 2 * MI; ew(g, e); }
     group(g, 0);
-    if (dp4a_active(g) && D >= 512 && !(D & 15) && (xp_dp4a_ex || (has_sh && (T < g->coop_min || !g->has_coop)))) {
+    if (dp4a_active(g) && D >= 512 && !(D & 15) && (xp_dp4a_dn || (has_sh && (T < g->coop_min || !g->has_coop)))) {
         q8act_prep_begin(g);
-        if (has_sh && (T < g->coop_min || !g->has_coop) && dp4a_mat_ok(&G->sh_down))
+        if (has_sh && (T < g->coop_min || !g->has_coop) && dp4a_mat_ok_t(&G->sh_down, T, 0))
             q8act_prep_add(g, s[S_HSS], SI, T, SI);
-        if (xp_dp4a_ex && dp4a_mat_ok(&g->pdn))
+        if (xp_dp4a_dn)
             q8act_prep_add(g, s[S_HS], MI, ngpu, MI);
         q8act_prep_end(g);
     }
@@ -5104,7 +5110,7 @@ static void mlp_hybrid(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T) {
     if (nhit) { PcEw e = {0}; e.op = 0; e.a = s[S_HS]; e.b = s[S_GU]; e.count = NA * MI; e.n = MI; e.as = MI; e.bs = 2 * MI; ew(g, e); }
     group(g, 0);
     if (dp4a_active(g) && has_sh && nhit && (T < g->coop_min || !g->has_coop) &&
-        dp4a_mat_ok(&G->sh_down) && dp4a_mat_ok(&g->pdn) && D >= 512 && !(D & 15)) {
+        dp4a_mat_ok_t(&G->sh_down, T, 0) && dp4a_mat_ok_t(&g->pdn, NA, s[S_IDX2]) && D >= 512 && !(D & 15)) {
         q8act_prep_begin(g);
         q8act_prep_add(g, s[S_HSS], SI, T, SI);
         q8act_prep_add(g, s[S_HS], MI, NA, MI);
@@ -5949,14 +5955,14 @@ static void ink_moe_gpu(Gpu *g, GpuGraph *m, int ip, int il, int T) {
         record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &c2);
         barrier(g);
         int ink_dp4a = dp4a_active(g) && (T < g->coop_min || !g->has_coop);
-        if (ink_dp4a && dp4a_mat_ok(&g->pgu) && 2 * MI >= 512 && !(2 * MI & 15)) {
+        if (ink_dp4a && dp4a_mat_ok_t(&g->pgu, NA, s[S_IDX2]) && 2 * MI >= 512 && !(2 * MI & 15)) {
             q8act_prep_begin(g);
             q8act_prep_add(g, s[S_X], D, T, D);
             q8act_prep_end(g);
         }
         mm(g, &g->pgu, s[S_X], D, s[S_GU], 2 * MI, NA, s[S_IDX2], 2 * MI, K);
         PcEw e = {0}; e.op = 8; e.a = s[S_HS]; e.b = s[S_GU]; e.count = NA * MI; e.n = MI; e.as = MI; e.bs = 2 * MI; e.f = k->situ_b; e.f2 = k->situ_lb; ew(g, e);
-        if (ink_dp4a && dp4a_mat_ok(&g->pdn) && D >= 512 && !(D & 15)) {
+        if (ink_dp4a && dp4a_mat_ok_t(&g->pdn, NA, s[S_IDX2]) && D >= 512 && !(D & 15)) {
             q8act_prep_begin(g);
             q8act_prep_add(g, s[S_HS], MI, NA, MI);
             q8act_prep_end(g);
@@ -6119,12 +6125,16 @@ static void ink_xp_layer(Gpu *g, GpuGraph *m, int ip, int il, int T, double t0) 
         barrier(g);
     }
     if (xtq) g->xsem_wait = g->xs[il];
-    int ixp_dp4a = 0;
+    int ixp_dp4a_gu = 0, ixp_dp4a_dn = 0;
     if (dp4a_active(g) && ngpu) {
-        for (int e = 0; e < E; e++)
-            if (slot[e] >= 0 && cnt[e] > 0 && (cnt[e] < g->coop_min || !g->has_coop)) { ixp_dp4a = 1; break; }
+        for (int e = 0; e < E; e++) {
+            if (slot[e] < 0 || cnt[e] <= 0 || !(cnt[e] < g->coop_min || !g->has_coop)) continue;
+            if (!ixp_dp4a_gu && dp4a_mat_ok_t(&g->pgu, cnt[e], 0)) ixp_dp4a_gu = 1;
+            if (!ixp_dp4a_dn && dp4a_mat_ok_t(&g->pdn, cnt[e], 0)) ixp_dp4a_dn = 1;
+            if (ixp_dp4a_gu && ixp_dp4a_dn) break;
+        }
     }
-    if (ixp_dp4a && dp4a_mat_ok(&g->pgu) && 2 * MI >= 512 && !(2 * MI & 15)) {
+    if (ixp_dp4a_gu && 2 * MI >= 512 && !(2 * MI & 15)) {
         q8act_prep_begin(g);
         q8act_prep_add(g, g->xg.addr, D, ngpu, D);
         q8act_prep_end(g);
@@ -6143,7 +6153,7 @@ static void ink_xp_layer(Gpu *g, GpuGraph *m, int ip, int il, int T, double t0) 
         PcEw e = {0}; e.op = 8; e.a = s[S_HS]; e.b = s[S_GU]; e.count = ngpu * MI; e.n = MI; e.as = MI; e.bs = 2 * MI; e.f = k->situ_b; e.f2 = k->situ_lb; ew(g, e);
     }
     group(g, 0);
-    if (ixp_dp4a && dp4a_mat_ok(&g->pdn) && D >= 512 && !(D & 15)) {
+    if (ixp_dp4a_dn && D >= 512 && !(D & 15)) {
         q8act_prep_begin(g);
         q8act_prep_add(g, s[S_HS], MI, ngpu, MI);
         q8act_prep_end(g);

@@ -1,5 +1,7 @@
 /* Portable C23 reference LUT activation builder, router, and row dot kernels (Phase L0). */
 #include "backends/cpu/lut_cpu_internal.h"
+#include "core/public/weight_layout.h"
+#include "operations/public/cpu_caps.h"
 #include "operations/public/quant_math.h"
 #include <math.h>
 #include <stdlib.h>
@@ -86,6 +88,221 @@ int lut_cpu_route_ex(int mode, int prec, int wire_type, int cols, int nt, int se
 
 int lut_cpu_route(int mode, int wire_type, int cols, int nt) {
     return lut_cpu_route_ex(mode, LUT_PREC_INT16, wire_type, cols, nt, 0);
+}
+
+void lut_plan_init_host(int mode, int prec, int vk_has_flute, int vk_has_dp4a, int vk_has_coop,
+                        int vk_uma, int vk_igpu_gemm, int vk_coop_min,
+                        double cpu_bw_gbs, double vk_bw_gbs, size_t scratch_budget, LutPlan *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->mode = lut_resolve_mode(mode);
+    out->prec = lut_resolve_prec(prec);
+
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX512BW__)
+    out->cpu_isa = LUT_ISA_X86_AVX512;
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
+    out->cpu_isa = LUT_ISA_X86_AVX2;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    out->cpu_isa = LUT_ISA_ARM_NEON;
+#else
+    out->cpu_isa = LUT_ISA_REF;
+#endif
+
+    const char *kisa = kernels_isa();
+    if (kisa && (strstr(kisa, "VNNI") != NULL || strstr(kisa, "dotprod") != NULL || strstr(kisa, "SDOT") != NULL)) {
+        out->cpu_has_vnni = 1;
+    }
+#if defined(__aarch64__) || defined(_M_ARM64)
+#ifdef __ARM_FEATURE_DOTPROD
+    out->cpu_has_vnni = 1;
+#endif
+#endif
+
+    out->vk_flute_enabled     = vk_has_flute ? 1 : 0;
+    out->vk_has_dp4a          = vk_has_dp4a ? 1 : 0;
+    out->vk_has_coop          = vk_has_coop ? 1 : 0;
+    out->vk_uma               = vk_uma ? 1 : 0;
+    out->vk_igpu_lut_gemm     = vk_igpu_gemm ? 1 : 0;
+    out->vk_coop_min          = vk_coop_min > 0 ? vk_coop_min : 16;
+    out->max_cpu_batch_t      = (out->cpu_isa == LUT_ISA_X86_AVX512) ? 8 : 4;
+    out->max_vk_batch_t       = 8;
+    out->cpu_bw_gbs           = (cpu_bw_gbs > 1.0) ? cpu_bw_gbs : 75.0;
+    out->vk_bw_gbs            = (vk_bw_gbs > 1.0) ? vk_bw_gbs : (vk_uma ? out->cpu_bw_gbs : 256.0);
+    out->scratch_budget_bytes = scratch_budget;
+}
+
+double lut_roofline_cpu_cost_ns(const LutPlan *plan, int wire_type, int64_t rows, int cols,
+                                int nt, int reuse_rows, int use_lut) {
+    if (!plan || rows <= 0 || cols <= 0 || nt <= 0) return 0.0;
+    size_t rb = weight_row_bytes(wire_type, cols);
+    if (!rb) return 1e18;
+
+    double bw = (plan->cpu_bw_gbs > 1.0) ? plan->cpu_bw_gbs : 75.0;
+    int passes;
+    if (use_lut == 1) {
+        passes = (nt + 3) / 4;
+    } else if (nt >= 8 && (wire_type == WT_Q4 || wire_type == WT_RP_Q4 ||
+                           wire_type == WT_Q8 || wire_type == WT_RP_Q8 ||
+                           wire_type == WT_TQ2)) {
+        passes = (nt + 7) / 8;
+    } else {
+        passes = (nt + 3) / 4;
+    }
+
+    double w_bytes = (double)rows * (double)rb * (double)passes;
+    double io_bytes = (double)nt * ((double)cols + (double)rows) * 4.0;
+    double mem_ns = (w_bytes + io_bytes) / bw;
+
+    double gmac = 1.5;
+    if (plan->cpu_isa == LUT_ISA_ARM_NEON || plan->cpu_isa == LUT_ISA_ARM_SVE2) {
+        if (!use_lut) {
+            if (wire_type == WT_IQ4NL || wire_type == WT_KF4 ||
+                wire_type == WT_Q2A || wire_type == WT_Q3) {
+                gmac = 1.5;
+            } else if (wire_type == WT_TQ2) {
+                gmac = plan->cpu_has_vnni ? 34.0 : 20.0;
+            } else {
+                gmac = plan->cpu_has_vnni ? 42.0 : 24.0;
+            }
+        } else {
+            if (wire_type == WT_IQ4NL || wire_type == WT_KF4) {
+                gmac = plan->cpu_has_vnni ? 38.0 : 24.0;
+            } else if (wire_type == WT_Q2A || wire_type == WT_Q3) {
+                gmac = 28.0;
+            } else if (wire_type == WT_TQ2) {
+                gmac = 36.0;
+            } else if (wire_type == WT_Q4 || wire_type == WT_RP_Q4) {
+                gmac = 16.0;
+            } else {
+                gmac = 8.0;
+            }
+        }
+    } else if (plan->cpu_isa == LUT_ISA_X86_AVX2 || plan->cpu_isa == LUT_ISA_X86_AVX512) {
+        double w512 = (plan->cpu_isa == LUT_ISA_X86_AVX512) ? 1.75 : 1.0;
+        if (!use_lut) {
+            if (wire_type == WT_Q2A || wire_type == WT_Q3) {
+                gmac = (plan->cpu_has_vnni ? 17.5 : 13.5) * w512;
+            } else if (wire_type == WT_TQ2) {
+                gmac = (plan->cpu_has_vnni ? 26.0 : 20.0) * w512;
+            } else {
+                gmac = (plan->cpu_has_vnni ? 52.0 : 40.0) * w512;
+            }
+        } else {
+            if (wire_type == WT_Q2A) {
+                gmac = 36.0 * w512;
+            } else if (wire_type == WT_Q3) {
+                gmac = 31.0 * w512;
+            } else if (wire_type == WT_TQ2) {
+                gmac = 40.0 * w512;
+            } else if (wire_type == WT_Q4 || wire_type == WT_RP_Q4) {
+                gmac = 20.0 * w512;
+            } else {
+                gmac = 10.0 * w512;
+            }
+        }
+    } else {
+        if (!use_lut) gmac = 1.5;
+        else gmac = (wire_type == WT_Q2A || wire_type == WT_Q3 || wire_type == WT_TQ2) ? 1.8 : 0.9;
+    }
+
+    double macs = (double)rows * (double)cols * (double)nt;
+    double alu_ns = macs / gmac;
+    double core_ns = (mem_ns > alu_ns) ? mem_ns : alu_ns;
+
+    double build_ns = 0.0;
+    if (use_lut == 1) {
+        double eff_rows = (reuse_rows > rows) ? (double)reuse_rows : (double)rows;
+        double nb = (double)((cols + QBLOCK - 1) / QBLOCK);
+        double per_blk = (plan->prec == LUT_PREC_FP32) ? 2.2 : 1.4;
+        if (plan->cpu_isa == LUT_ISA_X86_AVX512) per_blk *= 0.7;
+        else if (plan->cpu_isa == LUT_ISA_REF) per_blk *= 2.5;
+        build_ns = nb * (double)nt * per_blk * ((double)rows / eff_rows);
+    }
+    return core_ns + build_ns;
+}
+
+int lut_plan_should_use_cpu(const LutPlan *plan, int wire_type, int64_t rows, int cols,
+                            int nt, int reuse_rows, int sensitive) {
+    if (!plan || plan->mode == LUT_MODE_OFF || nt < 1 || cols <= 0 || rows <= 0) return 0;
+
+    int is_arm = (plan->cpu_isa == LUT_ISA_ARM_NEON || plan->cpu_isa == LUT_ISA_ARM_SVE2);
+    int geom_ok = 0;
+    int cand_route = 0;
+    if (wire_type == WT_TQ2) {
+        geom_ok = (cols % QBLOCK) == 0;
+        cand_route = 1;
+    } else if (wire_type == WT_Q2A || wire_type == WT_Q3) {
+        geom_ok = (cols >= 256 && (cols % 256) == 0);
+        cand_route = 1;
+    } else if (wire_type == WT_Q4 || wire_type == WT_Q8) {
+        geom_ok = (cols % QBLOCK) == 0;
+        cand_route = 1;
+    } else if (wire_type == WT_RP_Q4 || wire_type == WT_RP_Q8) {
+        geom_ok = (cols >= 256 && (cols % 256) == 0);
+        cand_route = 1;
+    } else if ((wire_type == WT_IQ4NL || wire_type == WT_KF4) && is_arm) {
+        geom_ok = (cols % QBLOCK) == 0;
+        cand_route = 2;
+    }
+    if (!geom_ok || !cand_route) return 0;
+
+    if (cand_route == 1 && plan->scratch_budget_bytes > 0u) {
+        int chunk_t = (nt <= LUT_MAX_KERNEL_T) ? nt : LUT_MAX_KERNEL_T;
+        int ak = (wire_type == WT_TQ2) ? LUT_ACT_TL1 : LUT_ACT_BP4;
+        size_t need = lut_act_scratch_bytes_ex(cols, chunk_t, plan->prec, ak);
+        if (!need || need > plan->scratch_budget_bytes) return 0;
+    }
+
+    if (plan->mode == LUT_MODE_ON || sensitive != 0) {
+        return cand_route;
+    }
+
+    /* LUT_MODE_AUTO: roofline cost check with 5% hysteresis. */
+    if (cand_route == 2) {
+        double t_base = lut_roofline_cpu_cost_ns(plan, wire_type, rows, cols, nt, reuse_rows, 0);
+        double t_lut  = lut_roofline_cpu_cost_ns(plan, wire_type, rows, cols, nt, reuse_rows, 2);
+        return (t_lut < 0.95 * t_base) ? 2 : 0;
+    }
+    if (wire_type == WT_TQ2) {
+        if (nt >= 8) return 0; /* I2_S prefill wins at T >= 8 */
+        double t_base = lut_roofline_cpu_cost_ns(plan, wire_type, rows, cols, nt, reuse_rows, 0);
+        double t_lut  = lut_roofline_cpu_cost_ns(plan, wire_type, rows, cols, nt, reuse_rows, 1);
+        return (t_lut < 0.95 * t_base) ? 1 : 0;
+    }
+    if (wire_type == WT_Q2A || wire_type == WT_Q3) {
+        int max_t = (plan->max_cpu_batch_t > 0) ? plan->max_cpu_batch_t : 4;
+        if (!is_arm && nt > max_t) return 0;
+        double t_base = lut_roofline_cpu_cost_ns(plan, wire_type, rows, cols, nt, reuse_rows, 0);
+        double t_lut  = lut_roofline_cpu_cost_ns(plan, wire_type, rows, cols, nt, reuse_rows, 1);
+        return (t_lut < 0.95 * t_base) ? 1 : 0;
+    }
+    return 0; /* uniform WT_Q4/WT_RP_Q4/WT_Q8/WT_RP_Q8 stay on native SIMD baseline under auto */
+}
+
+int lut_plan_should_use_vk(const LutPlan *plan, int wire_type, int64_t rows, int cols,
+                           int nt, int is_expert) {
+    if (!plan || !plan->vk_flute_enabled || plan->mode == LUT_MODE_OFF ||
+        rows <= 0 || cols < QBLOCK || (cols & 31) != 0 || nt < 1) {
+        return 0;
+    }
+    int eff_t = is_expert ? 1 : nt;
+    int coop_min = (plan->vk_coop_min > 0) ? plan->vk_coop_min : 16;
+    int max_vk_t = (plan->max_vk_batch_t > 0) ? plan->max_vk_batch_t : 8;
+
+    if (wire_type == WT_TQ2) return 1;
+    if (plan->vk_has_coop && !is_expert && nt >= coop_min) return 0;
+
+    if (wire_type == WT_Q3 || wire_type == WT_Q2A) {
+        if ((cols & 255) != 0) return 0;
+        return (plan->mode == LUT_MODE_ON || eff_t <= max_vk_t) ? 1 : 0;
+    }
+    if (wire_type == WT_IQ4NL || wire_type == WT_KF4) {
+        if (eff_t > max_vk_t) return 0;
+        /* Calibrated by RTX 4060 Phase L4 A/B (+23.1% WT_KF4, +5.9% WT_IQ4NL over DP4A)
+           and even larger gains on non-DP4A GPUs. */
+        return 1;
+    }
+    return 0;
 }
 
 int lut_act_init_ex(LutActTable *dst, void *scratch, size_t scratch_cap,
@@ -602,12 +819,17 @@ void lut_dot_bp4_tile_ref(const QMat *W0, const LutTensorView *compiled, int64_t
             const int B = (compiled->kind == LUT_KIND_BP4_Q3) ? 3 : 2;
             const int ngrp = nb / 8;
             const size_t cell_stride = utr * (16u + (size_t)B * 32u);
+            const uint8_t *nz_grp = ((compiled->flags & LUT_F_ZERO_BITMAP) && compiled->nz_tile_map)
+                                  ? (compiled->nz_tile_map + (size_t)(r / tr) * (size_t)ngrp)
+                                  : NULL;
             float dsc[16], dmn[16];
             for (size_t i = 0; i < utr; i++) {
                 dsc[i] = f16_to_f32(lut_ref_u16(tile + 2u * i));
                 dmn[i] = f16_to_f32(lut_ref_u16(tile + 2u * utr + 2u * i));
             }
             for (int g = 0; g < ngrp; g++) {
+                uint8_t gmask = nz_grp ? nz_grp[g] : 0xFFu;
+                if (!gmask) continue;
                 const uint8_t *cell  = tile + 4u * utr + (size_t)g * cell_stride;
                 const uint8_t *sc8   = cell;
                 const uint8_t *mn8   = cell + 8u * utr;
@@ -615,6 +837,7 @@ void lut_dot_bp4_tile_ref(const QMat *W0, const LutTensorView *compiled, int64_t
 
                 for (size_t i = 0; i < utr; i++) {
                     for (int u = 0; u < 4; u++) {
+                        if (!((gmask >> (2 * u)) & 3u)) continue;
                         uint8_t idx0[4][8], idx1[4][8];
                         memset(idx0, 0, sizeof(idx0));
                         memset(idx1, 0, sizeof(idx1));

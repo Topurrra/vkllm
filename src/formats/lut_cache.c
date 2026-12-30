@@ -651,6 +651,108 @@ int lut_compile_tensor_kind(const uint8_t *src, int64_t rows, int cols, uint32_t
     return 0;
 }
 
+int lut_audit_zero_blocks(const uint8_t *src, int64_t rows, int cols, uint32_t src_type,
+                          uint64_t *out_zero_blocks, uint64_t *out_total_blocks) {
+    if (out_zero_blocks)  *out_zero_blocks  = 0u;
+    if (out_total_blocks) *out_total_blocks = 0u;
+    if (!src || rows <= 0 || cols <= 0 || (cols % QBLOCK) != 0) return -1;
+    size_t srb = weight_row_bytes((int)src_type, cols);
+    if (!srb) return -1;
+    int nb = cols / QBLOCK;
+    uint64_t z = 0u, tot = (uint64_t)rows * (uint64_t)nb;
+
+    if (src_type == WT_Q2A || src_type == WT_Q3) {
+        if (cols < 256 || (cols % 256) != 0) return -1;
+        for (int64_t r = 0; r < rows; r++) {
+            const uint8_t *rp = src + (size_t)r * srb;
+            uint16_t hd[2];
+            memcpy(hd, rp, 4u);
+            int dsc_z = (hd[0] & 0x7FFFu) == 0u;
+            int dmn_z = (hd[1] & 0x7FFFu) == 0u;
+            const uint8_t *sc8 = rp + 4u;
+            const uint8_t *mn8 = sc8 + nb;
+            for (int b = 0; b < nb; b++) {
+                if ((dsc_z || sc8[b] == 0u) && (dmn_z || mn8[b] == 0u)) z++;
+            }
+        }
+    } else if (src_type == WT_TQ2) {
+        for (int64_t r = 0; r < rows; r++) {
+            const uint8_t *rp = src + (size_t)r * srb;
+            float rd;
+            memcpy(&rd, rp, 4u);
+            if (rd == 0.0f) {
+                z += (uint64_t)nb;
+                continue;
+            }
+            const uint8_t *sc = rp + 4u;
+            const uint8_t *qs = sc + (size_t)nb * 2u;
+            for (int b = 0; b < nb; b++) {
+                uint16_t h;
+                memcpy(&h, sc + (size_t)b * 2u, 2u);
+                if ((h & 0x7FFFu) == 0u) {
+                    z++;
+                    continue;
+                }
+                const uint8_t *qb = qs + (size_t)b * 8u;
+                int all_zero = 1;
+                for (int k = 0; k < 8; k++) {
+                    if (qb[k] != 0x55u) { all_zero = 0; break; } /* code 1 = trit 0 -> 01010101 = 0x55 */
+                }
+                if (all_zero) z++;
+            }
+        }
+    } else {
+        return 0;
+    }
+
+    if (out_zero_blocks)  *out_zero_blocks  = z;
+    if (out_total_blocks) *out_total_blocks = tot;
+    return 0;
+}
+
+int lut_build_zero_bitmap(const uint8_t *src, int64_t rows, int cols, uint32_t src_type,
+                          uint32_t tile_rows, uint8_t *dst_bitmap, size_t dst_cap) {
+    if (!src || !dst_bitmap || (src_type != WT_Q2A && src_type != WT_Q3)) return -1;
+    int kind = (src_type == WT_Q3) ? LUT_KIND_BP4_Q3 : LUT_KIND_BP4_Q2A;
+    uint64_t need = lut_zero_bitmap_bytes(kind, tile_rows, rows, cols);
+    uint64_t tmap_sz = lut_zero_tile_map_bytes(kind, tile_rows, rows, cols);
+    if (!need || need > (uint64_t)dst_cap) return -1;
+
+    size_t srb = weight_row_bytes((int)src_type, cols);
+    int nb = cols / QBLOCK;
+    int ngrp = nb / 8;
+    int64_t n_tiles = rows / (int64_t)tile_rows;
+    int64_t rows_tiled = n_tiles * (int64_t)tile_rows;
+    uint8_t *tmap = dst_bitmap;
+    uint8_t *rmap = dst_bitmap + (size_t)tmap_sz;
+    memset(tmap, 0, (size_t)tmap_sz);
+
+    for (int64_t r = 0; r < rows_tiled; r++) {
+        const uint8_t *rp = src + (size_t)r * srb;
+        uint16_t hd[2];
+        memcpy(hd, rp, 4u);
+        int dsc_z = (hd[0] & 0x7FFFu) == 0u;
+        int dmn_z = (hd[1] & 0x7FFFu) == 0u;
+        const uint8_t *sc8 = rp + 4u;
+        const uint8_t *mn8 = sc8 + nb;
+        int64_t ti = r / (int64_t)tile_rows;
+        uint8_t *r_dst = rmap + (size_t)r * (size_t)ngrp;
+        uint8_t *t_dst = tmap + (size_t)ti * (size_t)ngrp;
+        for (int g = 0; g < ngrp; g++) {
+            uint8_t mask = 0u;
+            for (int k = 0; k < 8; k++) {
+                int b = g * 8 + k;
+                if (!((dsc_z || sc8[b] == 0u) && (dmn_z || mn8[b] == 0u))) {
+                    mask |= (uint8_t)(1u << k);
+                }
+            }
+            r_dst[g] = mask;
+            t_dst[g] |= mask;
+        }
+    }
+    return 0;
+}
+
 int lut_compile_bp4_tensor(const uint8_t *src, int64_t rows, int cols, uint32_t src_type,
                            uint32_t tile_rows, uint8_t *dst, size_t dst_cap, int use_pool) {
     int isa_tag = (tile_rows == 16u) ? LUT_ISA_X86_AVX2 : LUT_ISA_ARM_NEON;
@@ -1086,8 +1188,12 @@ static int lc_validate_mapped(const MappedFile *mf, const LutCacheSpec *spec,
     for (uint32_t i = 0; i < hdr.n_entries; i++) {
         LutCacheEnt ent;
         memcpy(&ent, mf->base + hdr.dir_offset + (uint64_t)i * sizeof(LutCacheEnt), sizeof(ent));
-        if (ent.flags != 0u) {
+        if ((ent.flags & ~LUT_F_ZERO_BITMAP) != 0u) {
             return lc_fail_why(why, why_cap, "VKLUT001 unsupported entry flags");
+        }
+        if ((ent.flags & LUT_F_ZERO_BITMAP) != 0u &&
+            ent.lut_kind != LUT_KIND_BP4_Q2A && ent.lut_kind != LUT_KIND_BP4_Q3) {
+            return lc_fail_why(why, why_cap, "VKLUT001 zero bitmap flag on non-asymmetric entry");
         }
         if ((ent.lut_off & 63u) != 0u || ent.lut_off != expected_lut_off ||
             ent.lut_off > hdr.dir_offset || ent.nbytes == 0u ||
@@ -1105,7 +1211,9 @@ static int lc_validate_mapped(const MappedFile *mf, const LutCacheSpec *spec,
             return lc_fail_why(why, why_cap, "VKLUT001 invalid WT_RP_Q4 dimensions");
         }
         uint64_t need = lut_tile_bytes((int)ent.lut_kind, tile_rows, ent.rows, (int)ent.cols);
-        if (!need || ent.nbytes != need) {
+        uint64_t bm_need = (ent.flags & LUT_F_ZERO_BITMAP)
+                         ? lut_zero_bitmap_bytes((int)ent.lut_kind, tile_rows, ent.rows, (int)ent.cols) : 0u;
+        if (!need || bm_need > UINT64_MAX - need || ent.nbytes != need + bm_need) {
             return lc_fail_why(why, why_cap, "VKLUT001 entry payload byte count mismatch");
         }
         size_t src_rb = weight_row_bytes((int)ent.src_type, (int)ent.cols);
@@ -1240,7 +1348,9 @@ static int lc_write_stream_cb(FILE *f, void *vctx) {
             if (!scratch) { rc = -1; break; }
         }
 
-        int64_t total_tiles = (int64_t)(ent->nbytes / (uint64_t)dst_tile_stride);
+        uint64_t base_tile_bytes = lut_tile_bytes((int)ent->lut_kind, w->tile_rows, t->rows, t->cols);
+        if (!base_tile_bytes) { rc = -1; break; }
+        int64_t total_tiles = (int64_t)(base_tile_bytes / (uint64_t)dst_tile_stride);
         int64_t batch_tiles = (int64_t)(scratch_cap / dst_tile_stride);
         if (batch_tiles < 1) batch_tiles = 1;
 
@@ -1274,6 +1384,22 @@ static int lc_write_stream_cb(FILE *f, void *vctx) {
             }
         }
         if (rc != 0) break;
+
+        if ((ent->flags & LUT_F_ZERO_BITMAP) != 0u) {
+            uint64_t bm_bytes = lut_zero_bitmap_bytes((int)ent->lut_kind, w->tile_rows, t->rows, t->cols);
+            uint8_t *bm_buf = bm_bytes ? (uint8_t *)malloc((size_t)bm_bytes) : NULL;
+            if (!bm_buf ||
+                lut_build_zero_bitmap(w->spec->src_mf->base + t->src_off, t->rows, t->cols,
+                                      t->src_type, w->tile_rows, bm_buf, (size_t)bm_bytes) != 0 ||
+                fwrite(bm_buf, 1u, (size_t)bm_bytes, f) != (size_t)bm_bytes) {
+                free(bm_buf);
+                rc = -1;
+                break;
+            }
+            crc = lut_crc32c(crc, bm_buf, (size_t)bm_bytes);
+            written_bytes += bm_bytes;
+            free(bm_buf);
+        }
 
         ent->payload_crc32c = crc;
         size_t pad = (size_t)((64u - (ent->nbytes & 63u)) & 63u);
@@ -1320,24 +1446,49 @@ int lut_cache_compile_and_commit(const LutCacheSpec *spec,
 
     uint64_t off = sizeof(LutCacheHdr);
     int ok = 1;
+    uint64_t audit_z = 0u, audit_tot = 0u;
+    size_t bm_emitted = 0u;
     for (size_t i = 0; i < n_canon; i++) {
         int kind = lut_kind_for_wire_isa((int)canon[i].src_type, (int)spec->isa_tag);
         uint64_t nb = lut_tile_bytes(kind, tile_rows, canon[i].rows, canon[i].cols);
-        if (!nb || nb > UINT64_MAX - off) { ok = 0; break; }
+        uint32_t eflags = 0u;
+        uint64_t bm_sz = 0u;
+        if (kind == LUT_KIND_BP4_Q2A || kind == LUT_KIND_BP4_Q3) {
+            uint64_t tz = 0u, ttot = 0u;
+            if (lut_audit_zero_blocks(spec->src_mf->base + canon[i].src_off,
+                                      canon[i].rows, canon[i].cols, canon[i].src_type, &tz, &ttot) == 0) {
+                audit_z += tz;
+                audit_tot += ttot;
+                if (ttot > 0u && tz * 100u > ttot * LUT_ZERO_SKIP_MIN_PCT) {
+                    bm_sz = lut_zero_bitmap_bytes(kind, tile_rows, canon[i].rows, canon[i].cols);
+                    if (bm_sz > 0u) {
+                        eflags = LUT_F_ZERO_BITMAP;
+                        bm_emitted++;
+                    }
+                }
+            }
+        }
+        if (!nb || bm_sz > UINT64_MAX - nb || (nb + bm_sz) > UINT64_MAX - off) { ok = 0; break; }
         ents[i].src_off  = canon[i].src_off;
         ents[i].lut_off  = off;
-        ents[i].nbytes   = nb;
+        ents[i].nbytes   = nb + bm_sz;
         ents[i].rows     = canon[i].rows;
         ents[i].cols     = (int64_t)canon[i].cols;
         ents[i].src_type = canon[i].src_type;
         ents[i].lut_kind = (uint32_t)kind;
         ents[i].payload_crc32c = 0u;
-        ents[i].flags    = 0u;
+        ents[i].flags    = eflags;
 
-        off += nb;
+        off += nb + bm_sz;
         uint64_t pad = (64u - (off & 63u)) & 63u;
         if (pad > UINT64_MAX - off) { ok = 0; break; }
         off += pad;
+    }
+    if (audit_tot > 0u) {
+        fprintf(stderr, "lut_cache: zero-block audit: %" PRIu64 " / %" PRIu64 " blocks (%.2f%%), "
+                        "LUT_F_ZERO_BITMAP emitted on %zu tensor(s) (gate > %u%%)\n",
+                audit_z, audit_tot, 100.0 * (double)audit_z / (double)audit_tot,
+                bm_emitted, (unsigned)LUT_ZERO_SKIP_MIN_PCT);
     }
     uint64_t dir_bytes = (uint64_t)n_canon * (uint64_t)sizeof(LutCacheEnt);
     if (!ok || dir_bytes > UINT64_MAX - off) {
@@ -1453,9 +1604,10 @@ int lut_cache_lookup(LutCache *c, uint64_t src_off, int64_t rows, int cols, uint
     if (r_sub < 0 || rows > ent.rows - r_sub) return 0;
     int64_t rows_tiled = rows & ~(int64_t)(c->tile_rows - 1u);
     if (rows_tiled <= 0) return 0;
+    uint64_t base_tile_bytes = lut_tile_bytes((int)ent.lut_kind, c->tile_rows, ent.rows, cols);
     uint64_t rel_dst = (uint64_t)r_sub * (uint64_t)dst_rb;
     uint64_t slice_bytes = (uint64_t)rows_tiled * (uint64_t)dst_rb;
-    if (rel_dst > ent.nbytes || slice_bytes > ent.nbytes - rel_dst) return 0;
+    if (!base_tile_bytes || rel_dst > base_tile_bytes || slice_bytes > base_tile_bytes - rel_dst) return 0;
 
     /* Verify per-tensor CRC32C on first bind for entries <= 16 MiB (or all entries when requested);
        cache verdict for the session. */
@@ -1488,6 +1640,13 @@ int lut_cache_lookup(LutCache *c, uint64_t src_off, int64_t rows, int cols, uint
     view->kind       = ent.lut_kind;
     view->tile_rows  = c->tile_rows;
     view->flags      = ent.flags;
+    if ((ent.flags & LUT_F_ZERO_BITMAP) != 0u && cols >= 256 && (cols % 256) == 0) {
+        uint64_t ngrp = (uint64_t)(cols / 256);
+        uint64_t tile_off = (uint64_t)(r_sub / (int64_t)c->tile_rows) * ngrp;
+        view->nz_tile_map = c->mf.base + ent.lut_off + base_tile_bytes + tile_off;
+    } else {
+        view->nz_tile_map = NULL;
+    }
     return 1;
 }
 

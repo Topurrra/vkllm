@@ -49,11 +49,16 @@ typedef enum {
     LUT_KIND_BP4_Q4   = 7  /* 4 bit-planes, g=4 nibbles, TR-row tiled */
 } LutLayoutKind;
 
-/* Optional read-only compiled bit-plane sidecar container (Phase L1, data-only). */
-#define VKLUT_MAGIC        "VKLUT001"
-#define VKLUT_VERSION      1u
-#define VKLUT_COMPILER_VER 1u
-#define VKLUT_MAX_TENSORS  8192u
+/* Optional read-only compiled bit-plane sidecar container (Phase L1/L5, data-only). */
+#define VKLUT_MAGIC           "VKLUT001"
+#define VKLUT_VERSION         1u
+#define VKLUT_COMPILER_VER    1u
+#define VKLUT_MAX_TENSORS     8192u
+#define LUT_ZERO_SKIP_MIN_PCT 15u
+
+enum {
+    LUT_F_ZERO_BITMAP = 1u << 0 /* trailing [n_tiles*ngrp] tile-OR + [rows_tiled*ngrp] per-row non-zero bitmap */
+};
 
 typedef struct {
     char     magic[8];           /* "VKLUT001" */
@@ -92,9 +97,10 @@ typedef struct {
     int64_t        rows_tiled;
     int            cols;
     uint32_t       src_type;
-    uint32_t       kind;      /* LutLayoutKind */
-    uint32_t       tile_rows; /* 16 (LUT_ISA_X86_AVX2/512) or 4 (LUT_ISA_ARM_NEON/SVE2/REF) */
-    uint32_t       flags;
+    uint32_t       kind;        /* LutLayoutKind */
+    uint32_t       tile_rows;   /* 16 (LUT_ISA_X86_AVX2/512) or 4 (LUT_ISA_ARM_NEON/SVE2/REF) */
+    uint32_t       flags;       /* LUT_F_* */
+    const uint8_t *nz_tile_map; /* optional [n_tiles * (cols/256)] tile-OR non-zero mask when LUT_F_ZERO_BITMAP */
 } LutTensorView;
 
 static inline uint32_t lut_isa_tile_rows(int isa_tag) {
@@ -170,6 +176,26 @@ static inline uint64_t lut_tile_bytes(int kind, uint32_t tile_rows, int64_t rows
     if (rows_tiled <= 0) return 0u;
     if ((uint64_t)rows_tiled > UINT64_MAX / (uint64_t)rb) return 0u;
     return (uint64_t)rows_tiled * (uint64_t)rb;
+}
+
+static inline uint64_t lut_zero_tile_map_bytes(int kind, uint32_t tile_rows, int64_t rows, int cols) {
+    if (kind != LUT_KIND_BP4_Q2A && kind != LUT_KIND_BP4_Q3) return 0u;
+    if ((tile_rows != 4u && tile_rows != 16u) || rows < (int64_t)tile_rows ||
+        cols < 256 || (cols % 256) != 0) return 0u;
+    uint64_t n_tiles = (uint64_t)(rows / (int64_t)tile_rows);
+    uint64_t ngrp    = (uint64_t)(cols / 256);
+    if (n_tiles > UINT64_MAX / ngrp) return 0u;
+    return n_tiles * ngrp;
+}
+
+/* Trailing bitmap payload when LUT_F_ZERO_BITMAP is set:
+   [n_tiles * ngrp] tile-OR group mask + [rows_tiled * ngrp] 1-bit-per-block per-row bitmap. */
+static inline uint64_t lut_zero_bitmap_bytes(int kind, uint32_t tile_rows, int64_t rows, int cols) {
+    uint64_t tmap = lut_zero_tile_map_bytes(kind, tile_rows, rows, cols);
+    if (!tmap) return 0u;
+    uint64_t mult = (uint64_t)tile_rows + 1u;
+    if (tmap > UINT64_MAX / mult) return 0u;
+    return tmap * mult;
 }
 
 /* Aligned scratch byte count needed to hold one LutActTable for [nt] tokens of width [cols] and [act_kind].

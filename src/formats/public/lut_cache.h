@@ -62,6 +62,15 @@ int lut_compile_tensor_kind(const uint8_t *src, int64_t rows, int cols, uint32_t
                             uint32_t lut_kind, uint32_t tile_rows, uint8_t *dst, size_t dst_cap,
                             int use_pool);
 
+/* Measure exact algebraic zero-block density for WT_Q2A, WT_Q3, and WT_TQ2 tensors (Phase L5). */
+int lut_audit_zero_blocks(const uint8_t *src, int64_t rows, int cols, uint32_t src_type,
+                          uint64_t *out_zero_blocks, uint64_t *out_total_blocks);
+
+/* Build trailing LUT_F_ZERO_BITMAP payload ([n_tiles*ngrp] tile-OR + [rows_tiled*ngrp] per-row)
+   for WT_Q2A / WT_Q3 tensors. Returns 0 on success. */
+int lut_build_zero_bitmap(const uint8_t *src, int64_t rows, int cols, uint32_t src_type,
+                          uint32_t tile_rows, uint8_t *dst_bitmap, size_t dst_cap);
+
 /* Compile one source matrix [rows x cols] into pre-transposed BP4 tiles [dst] (rows_tiled * row_bytes).
    Supports WT_Q2A, WT_Q3, WT_Q4, and WT_RP_Q4. Uses pool_run when use_pool != 0 and n_tiles >= 4. */
 int lut_compile_bp4_tensor(const uint8_t *src, int64_t rows, int cols, uint32_t src_type,

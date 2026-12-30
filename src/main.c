@@ -10590,12 +10590,12 @@ static int gguf_local_target(Settings *s,const char *cfg_file) {
 }
 static int gguf_setting_conflict(const Settings *s,int lfm2) {
     (void)lfm2;
-    return (s->gpu_experts!=0 && opt_is_set(find_opt("gpu_experts"))) ||
-        (s->gpu_expert_cache!=0 && opt_is_set(find_opt("gpu_expert_cache"))) ||
+    return (s->gpu_experts>0 && opt_is_set(find_opt("gpu_experts"))) ||
+        (s->gpu_expert_cache>0 && opt_is_set(find_opt("gpu_expert_cache"))) ||
         s->draft_model[0] || s->solospec[0] || s->kv_ssd[0] || s->kv_sparse_pages ||
         s->skip_inputs || (s->control_vector[0] && s->control_vector_scale!=0) ||
         s->quest_pages || s->spec_cost || s->copy_index || s->sustained_policy ||
-        s->grammar_head || s->tools[0] || (s->mtp && opt_is_set(find_opt("mtp")));
+        s->grammar_head || s->tools[0] || (s->mtp && g_set[find_opt("mtp")]==AUTO_SRC_CLI);
 }
 
 static AutoInputs current_inputs(const Settings *s,const AutoGpuDecision *gate,const AutoRuntimeInput *run) {
@@ -12742,8 +12742,12 @@ int main(int argc, char **argv) {
         console_init();
         char aerr[512] = "";
         int arc = speech_asr_selftest(argc == 3 ? argv[2] : NULL, aerr, (int)sizeof aerr);
-        if (arc && aerr[0]) fprintf(stderr, "asr-check failed: %s\n", aerr);
-        return arc ? 1 : 0;
+        if (arc) {
+            if (aerr[0]) fprintf(stderr, "asr-check failed: %s\n", aerr);
+            return 1;
+        }
+        puts("TinyASR native C23 self-test passed (SIMD/Fbank kernels, gzip inflate, TZF/TPAR/ONNX bounds, UTF-8 text normalization).");
+        return 0;
     }
     if (argc>1 && !strcmp(argv[1],"--identify")) {
         if (argc!=3) { fputs("usage: vkllm --identify FILE\n",stderr); return 2; }
@@ -13041,6 +13045,17 @@ int main(int argc, char **argv) {
     if (*s.models_dir && !list_gpus && !bench_ram && !reset_history && !calibrate &&
         (resolve_setting(s.models_dir,cfg_path,s.draft_model,sizeof s.draft_model) ||
          resolve_setting(s.models_dir,cfg_path,s.solospec,sizeof s.solospec))) return 1;
+    {
+        int ss_idx = find_opt("solospec");
+        if (s.solospec[0] && ss_idx >= 0 && g_set[ss_idx] != AUTO_SRC_CLI &&
+            convert_dir_exists(s.solospec) &&
+            (text_family != TP_LIGHTNING || !path_is_pinned_lightning(s.model))) {
+            if (!s.quiet && s.model[0] && !list_gpus && !bench_ram && !reset_history && !calibrate && !show_cfg)
+                fputs("note: ignoring INI solospec adapter (requires pinned Nemotron 3.5 Lightning base model)\n", stderr);
+            s.solospec[0] = 0;
+            g_set[ss_idx] = AUTO_SRC_BUILTIN;
+        }
+    }
     if (hc_precision>=0 && (!prompt || raw || text_family || n_images || serve || loopres ||
         auto_flag || tune || use_tuning || auto_write || calibrate || reset_history || pull_spec ||
         show_cfg || gpu_check || list_gpus || bench_ram || prompt_dump || prompt_ids || imat_out ||

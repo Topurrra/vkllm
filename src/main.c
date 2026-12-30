@@ -14,6 +14,8 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "runtime/public/request.h"
+#include "core/public/lut_layout.h"
+#include "formats/public/lut_cache.h"
 #include "gpu_helper.h"
 #include "platform.h"
 #include "env.h"
@@ -33,6 +35,7 @@
 #include "auto.h"
 #include "auto_candidates.h"
 #include "auto_tune.h"
+#include "auto/public/auto_lut.h"
 #include "text_cli.h"
 #include "cli/public/video.h"
 #include "cli/public/speech_cli.h"
@@ -62,8 +65,8 @@
 typedef struct {
     char model[1024], system[4096], effort[16], prompt_file[1024], tools[1024], tool_approval[16], tool_log[1024], draft_model[1024], solospec[1024];
     char models_dir[1024];
-    char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16], kv_ssd[1024];
-    int threads, context, batch, max_tokens, top_k, preload, repack, repack_experts, repack_cache, engram_cache, quiet, profile, fast_scores;
+    char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16], kv_ssd[1024], lut[16];
+    int threads, context, batch, max_tokens, top_k, preload, repack, repack_experts, repack_cache, lut_precision, lut_compile, lut_cache_max_mb, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache, latency_history, sustained_policy, grammar_head, shared_prefix_pages, server_queue;
     int metal_compute, metal_q8, metal_head;
     int quest_pages, quest_recent;  /* raw CLI only, zero off */
@@ -99,6 +102,10 @@ static const Opt OPTS[] = {
     {"repack", S_BOOL(repack), "at load time copy the dense weights into RAM pre-transposed into the 4-row CPU kernel's order (faster writing, +RAM; x86 only)"},
     {"repack_experts", S_BOOL(repack_experts), "at load time copy routed CPU expert weights into 2 MB huge pages pre-transposed into the 4-row kernel's order (+RAM; x86 only)"},
     {"repack_cache", S_BOOL(repack_cache), "cache pre-transposed 4-row repack tables on disk (<model>.rp4) for instant zero-RAM mapping (x86 only)"},
+    {"lut", S_STR(lut), "opt-in CPU LUT execution for low-bit/non-uniform weights: off (default), auto, on (VKLLM_LUT=0|auto|1 overrides)"},
+    {"lut_precision", S_INT(lut_precision), "activation LUT precision when lut is active: 16 (default, overflow-proof int16 block-32) or 32 (exact fp32)"},
+    {"lut_compile", S_BOOL(lut_compile), "compile and cache a pre-transposed bit-plane LUT sidecar (.vklut) in local cache dir"},
+    {"lut_cache_max_mb", S_INT(lut_cache_max_mb), "maximum disk space for .vklut sidecar caches in MB (default 16384; LRU eviction, 0 = disable cache)"},
     {"engram_cache", S_BOOL(engram_cache), "read the Engram table through the OS file cache"},
     {"kv_type", S_STR(kv_type), "key/value cache of the attention layers: auto (the most precise that fits: f16, then q8, then q4), f16, q8 (half the size), q4 (a third)"},
     {"kv_sparse_pages", S_INT(kv_sparse_pages), "Quest sparse attention while writing: decode attends to the first 64 tokens, the last 64 and the top kv_sparse_pages 16-token pages between them (0 = full attention, unchanged)"},
@@ -172,6 +179,7 @@ static const Opt OPTS[] = {
 static void defaults(Settings *s) {
     memset(s, 0, sizeof *s);
     strcpy(s->effort, "auto"); strcpy(s->kv_type, "auto");
+    strcpy(s->lut, "off"); s->lut_precision = 16; s->lut_compile = 0; s->lut_cache_max_mb = 16384;
     s->context = 16384; s->batch = 128; s->max_tokens = 8192; s->top_k = 20;
     s->temperature = 1.0; s->top_p = 0.95; s->presence_penalty = 1.5;
     s->mtp = 1; s->mtp_adapt = 0; s->draft_tokens = 2; s->draft_words = 98304; s->draft_words_strict = 0; s->copy_ahead = 1; s->copy_max = 16; s->copy_strong = 8; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
@@ -443,6 +451,8 @@ static void usage(void) {
         "  --doctor        show CPU and RAM information offline (first argument)\n"
         "  --identify FILE report the package header and intended mode only, without loading weights\n"
         "  --solospec-check BASE.vklm DIR validate a native SoloSpec adapter offline (no inference)\n"
+        "  --lut-compile-only FILE        compile & verify a read-only .vklut bit-plane sidecar offline (no inference)\n"
+        "  --lut-check                    run offline LUT ternary/bit-plane kernel & transcode self-test\n"
         "  --loopres          opt in to manual LoopRes LR01 raw CPU generation\n"
         "  --animate       render a portrait and WAV or add --serve for the native HTTP API (--animate --help)\n"
         "  --transcribe    speech to text from WAV or HTTP, see --transcribe --help\n"
@@ -464,7 +474,7 @@ static void usage(void) {
         "  --pull REPO[:FILE]   download a .vklm model from Hugging Face into models/<name>/ (skipped if there) and then use it,\n"
         "                  e.g. --pull Topurrra/Qwen3.5-4B-VKLM; --pull-dir DIR, --pull-only (download, then exit), --pull-dry (show the plan)\n"
         "  --convert DIR [OUT.vklm]  convert a local Hugging Face safetensors folder to .vklm (no Python needed);\n"
-        "                  options: --quant q4|kf4|q8|f32, --dense, --experts, --no-repack, -t N, -q\n"
+        "                  options: --quant q4|kf4|q8|tq2|f32, --dense, --experts, --no-repack, -t N, -q\n"
         "  --bench-ram     measure how fast this computer reads RAM (the speed limit for writing)\n"
         "  --profile       after each answer, show where the time went\n"
         "  --decide FILE   JEV decision model: answer the typed questions in FILE.json (- = stdin) in one pass each and print\n"
@@ -817,6 +827,9 @@ typedef struct {
     Tools *tools; Model *m;
     int filter, in_call, thinking, bare, started;   /* started: Llama 3.1+: the first non-blank character of the answer has been seen */
     int no_calls;                        /* the limit of calls is reached: no new ones */
+    int force_call, allow_gemma_think;   /* tool_choice required/forced enforcement */
+    char force_pfx[192];
+    int force_pfx_len, force_pfx_pos;
     CallFilter f;
     char *buf; size_t n, cap;            /* the call being written */
     char tail[24]; int ntail;            /* the last bytes outside calls (to spot a bare <function=) */
@@ -923,6 +936,13 @@ static void cs_feed(CallState *cs, const Tokenizer *tok, int id) {
     if (!cs) return;
     if (id == SP.think) { cs->thinking = 1; return; }
     if (id == SP.think_end) { cs->thinking = 0; cs->tail[0] = '\n'; cs->ntail = 1; return; }
+    if (!cs->thinking && cs->force_pfx_pos < cs->force_pfx_len && id >= 0 && id < SP.added0) {
+        int flen = 0; tok_bytes(tok, id, &flen);
+        if (flen > 0) {
+            cs->force_pfx_pos += flen;
+            if (cs->force_pfx_pos > cs->force_pfx_len) cs->force_pfx_pos = cs->force_pfx_len;
+        }
+    }
     if (!cs->in_call) {
         if (cs->thinking) return;
         if (id == SP.tc) { if (!cs->no_calls) cs_begin(cs, 0); return; }
@@ -976,6 +996,38 @@ static int cs_allows(CallState *cs, const Tokenizer *tok, int id) {
 static void cs_mask(CallState *cs, const Tokenizer *tok, float *lg) {
     if (!cs) return;
     if (cs->no_calls && !cs->in_call && SP.tc >= 0) lg[SP.tc] = -INFINITY;
+    if (cs->force_call && cs->ncalls == 0 && !cs->thinking) {
+        if (SP.tc >= 0 && !cs->in_call && cs->force_pfx_len == 0) {
+            int V = model_vocab(cs->m);
+            if (SP.tc < V) {
+                if (!isfinite(lg[SP.tc])) lg[SP.tc] = 0.0f;
+                for (int i = 0; i < V; ++i)
+                    if (i != SP.tc) lg[i] = -INFINITY;
+                return;
+            }
+        } else if (cs->force_pfx_pos < cs->force_pfx_len) {
+            const char *rem_s = cs->force_pfx + cs->force_pfx_pos;
+            int rem_n = cs->force_pfx_len - cs->force_pfx_pos;
+            int V = model_vocab(cs->m), lim = SP.added0 < V ? SP.added0 : V, any_ok = 0;
+            for (int i = 0; i < lim; ++i) {
+                if (!isfinite(lg[i])) continue;
+                int len = 0; const uint8_t *b = tok_bytes(tok, i, &len);
+                int cmp_n = len < rem_n ? len : rem_n;
+                if (len > 0 && memcmp(b, rem_s, (size_t)cmp_n) == 0) { any_ok = 1; break; }
+            }
+            if (any_ok) {
+                for (int i = 0; i < V; ++i) {
+                    if (!isfinite(lg[i])) continue;
+                    if (cs->allow_gemma_think && cs->force_pfx_pos == 0 && i == SP.think) continue;
+                    if (i >= lim) { lg[i] = -INFINITY; continue; }
+                    int len = 0; const uint8_t *b = tok_bytes(tok, i, &len);
+                    int cmp_n = len < rem_n ? len : rem_n;
+                    if (len <= 0 || memcmp(b, rem_s, (size_t)cmp_n) != 0) lg[i] = -INFINITY;
+                }
+                return;
+            }
+        }
+    }
     if (!cs->filter) return;
     if (!cs->in_call) {
         if (SP.tc_end >= 0) lg[SP.tc_end] = -INFINITY;
@@ -2048,7 +2100,7 @@ static float gpu_top_p(const Settings *s) {   /* the GPU compares a float sum wi
 /* A bounded GPU pick is valid only if it can represent the requested K and
    no per-token CPU legality mask can change between verification rows. */
 static int pick_setup(Model *m, const Settings *s, CallState *cs) {
-    if (!model_gpu_head(m) || (cs && (cs->filter || cs->no_calls))) return 0;
+    if (!model_gpu_head(m) || (cs && (cs->filter || cs->no_calls || cs->force_call))) return 0;
     int full_vocab_gpu = s->temperature > 0 && s->top_k == 0 && s->top_p >= 0.9999 && s->gpu_sample;
     if (s->temperature > 0 && ((float)s->temperature == 0.0f || s->temperature > FLT_MAX)) return 0;
     if (s->temperature > 0 && !full_vocab_gpu && (s->top_k < 1 || s->top_k > PICK_MAX)) return 0;
@@ -2067,7 +2119,9 @@ static void gpu_rand(Model *m, const Settings *s, int n) {
     model_sample_config(m, (float)s->temperature, (s->top_k == 0 && s->top_p >= 0.9999) ? 1.0f : gpu_top_p(s), u, n);
 }
 static void gpu_take(int k) { while (k-- > 0) rng_float(); }
-static int in_filtered_call(const CallState *cs) { return cs && cs->filter && cs->in_call; }
+static int in_filtered_call(const CallState *cs) {
+    return cs && ((cs->filter && cs->in_call) || (cs->force_call && cs->ncalls == 0 && !cs->thinking));
+}
 /* the distribution for row a of the last forward: from the picked words, or from the logits (cs_mask first). A row whose call
    state changed into a filtered call after the forward gets its full logits from the CPU (model_row_logits). */
 static void row_dist(Model *m, const Settings *s, CallState *cs, const Pick *pk, float *lg, int a, const uint8_t *seen, Dist *d) {
@@ -2686,9 +2740,11 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     const char *ac_env = env_get("AUTO_COPY");
     int copy_cap = safe_width < 7 ? safe_width : 7;
     if (s->copy_max > 0 && s->copy_max < copy_cap) copy_cap = s->copy_max;
+    int copy_commit_ok = model_truncatable(m) ||
+        (model_cfg(m, C_FAMILY) == FAMILY_INKLING2 && (model_session_caps(m) & SESSION_COMMIT) != 0);
     int use_copy = !(ac_env && !strcmp(ac_env, "0")) &&
         s->copy_ahead && independent && !indexed && !s->spec_cost && !qv && !trace_ids &&
-        s->gpu_kv_max == 0 && copy_cap >= 1 && model_truncatable(m);
+        s->gpu_kv_max == 0 && copy_cap >= 1 && copy_commit_ok;
     const char *hc_copy_env = env_get("HYBRID_COPY");
     int hybrid_copy = !(ac_env && !strcmp(ac_env, "0")) && !(hc_copy_env && !strcmp(hc_copy_env, "0")) &&
         use_lm && s->copy_ahead && !indexed && !cost.on && !s->spec_cost && !qv && !trace_ids &&
@@ -3059,7 +3115,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
 #ifdef VKLLM_METAL
             if (!pick && !trace_scores && !qv && !use_mtp && !use_df && !use_lm && !indexed &&
                 !use_ss && !s->fast_scores && s->gpu_sample && s->temperature<=0 &&
-                !(cs && (cs->filter || cs->no_calls || cs->in_call)))
+                !(cs && (cs->filter || cs->no_calls || cs->force_call || cs->in_call)))
                 pick=model_apple_greedy(m,(float)s->presence_penalty);
 #endif
             if (chain && pick && (!td || session_features(m).thinking_chain || model_truncatable(m))) {
@@ -3512,7 +3568,7 @@ static int generate_core(Model *m, const Settings *s, Toks *prompt, Images *im, 
         model_runtime_set(m,MODEL_RT_SCORING,tracked);
     }
     if (d.c && seen && (!spec || vl)) {
-        int approx = s->fast_scores && !(cs && (cs->filter || cs->no_calls)) && s->presence_penalty >= 0.0 &&
+        int approx = s->fast_scores && !(cs && (cs->filter || cs->no_calls || cs->force_call)) && s->presence_penalty >= 0.0 &&
                      (s->temperature <= 0 || (s->top_k >= 1 && s->top_k <= 40 && s->top_k < V));
         int prev = model_target_shortlist(m, approx);
         if (!g_hook) cli_begin();
@@ -4893,6 +4949,16 @@ static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinkin
             sb_add(&sys, c->valuestring);
         }
     }
+    if (tl && rq->tool_choice > 0) {
+        if (sys.n) sb_add(&sys, "\n\n");
+        if (rq->tool_choice == 2 && rq->tool_choice_name[0]) {
+            char hint[256];
+            snprintf(hint, sizeof hint, "You must respond by calling the tool '%s' immediately with valid arguments and no plain-text reply.", rq->tool_choice_name);
+            sb_add(&sys, hint);
+        } else {
+            sb_add(&sys, "You must respond by calling one of the provided tools immediately with valid arguments and no plain-text reply.");
+        }
+    }
     const char *system = sys.s ? sys.s : "";
     free(g_tools_hold); g_tools_hold = NULL;
     if (tl) tools_system_tokens(P, tok, tl, system, S->family, effort_msg); else chat_start(P, tok, S->family, system, effort_msg);
@@ -5565,6 +5631,7 @@ static void srv_effort(Srv *S, const ChatRequest *rq, int *thinking_on, char *ms
     int off = !strcmp(e, "off") || !strcmp(e, "none") || !strcmp(e, "minimal");
     g_think_unset = !g_lfm3 && S->family == FAMILY_LLAMA && g_llama_think && !strcmp(e, "auto");
     if (!strcmp(e, "auto")) off = !g_lfm3;
+    if (rq->tool_choice > 0 && !rq->effort[0]) { off = 1; g_think_unset = 0; }
     *thinking_on = !off && !g_ink && (S->family != FAMILY_LLAMA || g_llama_think);
     if (g_kind == CHAT_KIND_GEMMA4) { g_gemma_think = !off; *thinking_on = 0; }   /* Gemma 4: <|think|> in the system turn; the answer itself starts outside the thought (it opens <|channel>thought itself) */
     if (g_si_effort) snprintf(msg, n, "Reasoning effort: %s", si_effort_level(e));
@@ -5926,7 +5993,33 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     Toks suffix = {0};
     for (int i = from; i < P.n; i++) tk_push(&suffix, P.v[i]);
     CallState cs; memset(&cs, 0, sizeof cs);
-    cs.tools = tl; cs.m = m; cs.filter = (g_tools_xml || g_tools_json || (g_kind == CHAT_KIND_GEMMA4 && SP.tc < 0)) ? 0 : ss.tool_filter; cs.no_calls = 0;   /* (the call filter knows only the Qwen formats) */
+    cs.tools = tl; cs.m = m; cs.thinking = thinking_on != 0;
+    cs.filter = (g_tools_xml || g_tools_json || (g_kind == CHAT_KIND_GEMMA4 && SP.tc < 0)) ? 0 : ss.tool_filter; cs.no_calls = 0;   /* (the call filter knows only the Qwen formats) */
+    if (tl && rq->tool_choice > 0) {
+        cs.force_call = rq->tool_choice;
+        cs.allow_gemma_think = (g_kind == CHAT_KIND_GEMMA4 && g_gemma_think && SP.think >= 0);
+        if (!g_tools_xml && !g_tools_json && !(g_kind == CHAT_KIND_GEMMA4 && SP.tc < 0)) {
+            cs.filter = 1;
+        } else {
+            if (g_tools_json) {
+                if (rq->tool_choice == 2 && rq->tool_choice_name[0])
+                    snprintf(cs.force_pfx, sizeof cs.force_pfx, "{\"name\": \"%s\", \"parameters\": ", rq->tool_choice_name);
+                else
+                    snprintf(cs.force_pfx, sizeof cs.force_pfx, "{\"name\": \"");
+            } else if (g_tools_xml) {
+                if (rq->tool_choice == 2 && rq->tool_choice_name[0])
+                    snprintf(cs.force_pfx, sizeof cs.force_pfx, "<function name=\"%s\">", rq->tool_choice_name);
+                else
+                    snprintf(cs.force_pfx, sizeof cs.force_pfx, "<function name=\"");
+            } else {
+                if (rq->tool_choice == 2 && rq->tool_choice_name[0])
+                    snprintf(cs.force_pfx, sizeof cs.force_pfx, "<tool_call>\n<function=%s>\n", rq->tool_choice_name);
+                else
+                    snprintf(cs.force_pfx, sizeof cs.force_pfx, "<tool_call>\n<function=");
+            }
+            cs.force_pfx_len = (int)strlen(cs.force_pfx);
+        }
+    }
     Stream x; memset(&x, 0, sizeof x);
     x.tok = tok; x.sk = sk; x.stop = (const char (*)[64])rq->stop; x.nstop = rq->nstop; x.mode = thinking_on ? 0 : 1; x.t_first = x.t_answer = -1;
     x.xml = g_tools_xml && tl != NULL; x.tc_text = (g_kind == CHAT_KIND_GEMMA4 && SP.tc < 0 && tl != NULL); x.jsonf = g_tools_json && tl != NULL;
@@ -6780,6 +6873,13 @@ static const char *resolve_kv_ssd_path(const char *cfg) {
 #endif
     return buf;
 }
+static int settings_lut_mode(const Settings *s) {
+    return (!strcmp(s->lut, "on") || !strcmp(s->lut, "1")) ? LUT_MODE_ON
+         : !strcmp(s->lut, "auto") ? LUT_MODE_AUTO : LUT_MODE_OFF;
+}
+static int settings_lut_prec(const Settings *s) {
+    return s->lut_precision == 32 ? LUT_PREC_FP32 : LUT_PREC_INT16;
+}
 static int convert_dir_exists(const char *path);
 static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
                                    int fast_always,int mtp_out) {
@@ -6793,6 +6893,10 @@ static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
     mo.moe_prefill_gpu=s->moe_prefill_gpu; mo.moe_prefill_min=s->moe_prefill_min;
     mo.prompt_refill=s->prompt_refill; mo.kv_initial=s->kv_initial; mo.ink_passes=s->ink_passes;
     model_set_gpu_kv_max(s->gpu_kv_max);
+    int lut_mode = settings_lut_mode(s);
+    int lut_prec = settings_lut_prec(s);
+    model_set_lut_config(lut_mode, lut_prec);
+    model_set_lut_cache_config(s->lut_compile, s->lut_cache_max_mb > 0 ? ((uint64_t)s->lut_cache_max_mb << 20) : 0u);
     mo.kv_sparse_pages=s->kv_sparse_pages; mo.kv_ssd=resolve_kv_ssd_path(s->kv_ssd); mo.repack=s->repack; mo.repack_experts=s->repack_experts; mo.repack_cache=s->repack_cache;
     /* Server defaults do not describe later requests; target permission is per request. */
     mo.fast_scores=s->fast_scores && !logits_test &&
@@ -8497,6 +8601,11 @@ static int convert_parse_quant(const char *s, int *out_type, const char **out_la
     if (!strcmp(low, "q4"))  { *out_type = WT_Q4;  if (out_label) *out_label = "q4";  return 0; }
     if (!strcmp(low, "kf4")) { *out_type = WT_KF4; if (out_label) *out_label = "kf4"; return 0; }
     if (!strcmp(low, "q8"))  { *out_type = WT_Q8;  if (out_label) *out_label = "q8";  return 0; }
+    if (!strcmp(low, "tq2") || !strcmp(low, "ternary")) {
+        *out_type = WT_TQ2;
+        if (out_label) *out_label = "tq2";
+        return 0;
+    }
     if (!strcmp(low, "f32")) { *out_type = WT_F32; if (out_label) *out_label = "f32"; return 0; }
     return -1;
 }
@@ -8615,34 +8724,34 @@ static int run_convert_cli(int argc, char **argv) {
     for (int i = 2; i < argc; ++i) {
         const char *a = argv[i];
         if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
-            fputs("usage: vkllm --convert <hf_folder_or_gguf> [out.vklm] [--quant q4|kf4|q8|f32]\n"
-                  "             [--dense q4|kf4|q8|f32] [--experts q4|kf4|q8|f32]\n"
+            fputs("usage: vkllm --convert <hf_folder_or_gguf> [out.vklm] [--quant q4|kf4|q8|tq2|f32]\n"
+                  "             [--dense q4|kf4|q8|tq2|f32] [--experts q4|kf4|q8|tq2|f32]\n"
                   "             [--no-repack] [-t N] [-q]\n", stdout);
             return 0;
         } else if (!strcmp(a, "--quant")) {
-            if (i + 1 >= argc) { fputs("error: --quant requires q4, kf4, q8, or f32\n", stderr); return 1; }
+            if (i + 1 >= argc) { fputs("error: --quant requires q4, kf4, q8, tq2, or f32\n", stderr); return 1; }
             int wt = WT_Q4;
             const char *lbl = "q4";
             if (convert_parse_quant(argv[++i], &wt, &lbl) != 0) {
-                fprintf(stderr, "error: unknown --quant '%s' (use q4, kf4, q8, or f32)\n", argv[i]);
+                fprintf(stderr, "error: unknown --quant '%s' (use q4, kf4, q8, tq2, or f32)\n", argv[i]);
                 return 1;
             }
             quant_label = lbl;
             if (!dense_set) dense_type = wt;
             if (!experts_set) expert_type = wt;
         } else if (!strcmp(a, "--dense")) {
-            if (i + 1 >= argc) { fputs("error: --dense requires q4, kf4, q8, or f32\n", stderr); return 1; }
+            if (i + 1 >= argc) { fputs("error: --dense requires q4, kf4, q8, tq2, or f32\n", stderr); return 1; }
             const char *lbl = NULL;
             if (convert_parse_quant(argv[++i], &dense_type, &lbl) != 0) {
-                fprintf(stderr, "error: unknown --dense '%s' (use q4, kf4, q8, or f32)\n", argv[i]);
+                fprintf(stderr, "error: unknown --dense '%s' (use q4, kf4, q8, tq2, or f32)\n", argv[i]);
                 return 1;
             }
             dense_set = 1;
             if (!experts_set) quant_label = lbl;
         } else if (!strcmp(a, "--experts")) {
-            if (i + 1 >= argc) { fputs("error: --experts requires q4, kf4, q8, or f32\n", stderr); return 1; }
+            if (i + 1 >= argc) { fputs("error: --experts requires q4, kf4, q8, tq2, or f32\n", stderr); return 1; }
             if (convert_parse_quant(argv[++i], &expert_type, NULL) != 0) {
-                fprintf(stderr, "error: unknown --experts '%s' (use q4, kf4, q8, or f32)\n", argv[i]);
+                fprintf(stderr, "error: unknown --experts '%s' (use q4, kf4, q8, tq2, or f32)\n", argv[i]);
                 return 1;
             }
             experts_set = 1;
@@ -11488,7 +11597,7 @@ static int native_messages(NativeServer *server,const ChatRequest *rq,TextReques
     const char *eff = rq->effort[0] ? rq->effort : server->base->effort;
     if (nl) {
         if (!nl_effort_valid(eff)) return -1;
-        q->thinking = nl_effort_thinking(eff);
+        q->thinking = (rq->tool_choice > 0 && !rq->effort[0]) ? 0 : nl_effort_thinking(eff);
     } else {
         if (rq->effort[0] && strcmp(rq->effort,"off") && strcmp(rq->effort,"none") &&
             strcmp(rq->effort,"minimal") && strcmp(rq->effort,"auto")) return -1;
@@ -11507,6 +11616,18 @@ static int native_messages(NativeServer *server,const ChatRequest *rq,TextReques
             sys_acc = joined;
         }
         q->allow_tools = 1;
+        if (rq->tool_choice > 0) {
+            q->force_tool = rq->tool_choice;
+            q->force_tool_name = (rq->tool_choice == 2 && rq->tool_choice_name[0]) ? rq->tool_choice_name : NULL;
+            char thint[256];
+            if (q->force_tool_name)
+                snprintf(thint, sizeof thint, "You must respond by calling the tool '%s' immediately inside <tool_call> with valid arguments and no plain-text reply.", q->force_tool_name);
+            else
+                snprintf(thint, sizeof thint, "You must respond by calling one of the provided tools immediately inside <tool_call> with valid arguments and no plain-text reply.");
+            const char *joined = native_msg_buf_take(buf, native_join_text(sys_acc, thint));
+            if (!joined) return -1;
+            sys_acc = joined;
+        }
     }
     int seen_chat = 0;
     for (const cJSON *m = rq->messages->child; m; m = m->next) {
@@ -12210,6 +12331,18 @@ int main(int argc, char **argv) {
         puts("SoloSpec adapter check passed (offline validation only; no inference or speedup implied).");
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "--lut-compile-only")) {
+        if (argc != 3) { fputs("usage: vkllm --lut-compile-only MODEL.vklm\n", stderr); return 2; }
+        console_init();
+        pool_init(0);
+        return lut_compile_vklm_file(argv[2], 1, UINT64_C(16384) << 20) ? 1 : 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "--lut-check")) {
+        if (argc != 2) { fputs("usage: vkllm --lut-check\n", stderr); return 2; }
+        console_init();
+        pool_init(0);
+        return model_lut_selftest() ? 1 : 0;
+    }
     if (argc>1 && !strcmp(argv[1],"--identify")) {
         if (argc!=3) { fputs("usage: vkllm --identify FILE\n",stderr); return 2; }
         PackageIdentity id=package_identify(argv[2]);
@@ -12851,11 +12984,20 @@ int main(int argc, char **argv) {
     if ((auto_flag || auto_write) && !s.model[0]) {   /* no model to tune for: what this PC has and what suits it */
         AutoPlan pl;
         if (resolve_auto(&s,&hw,NULL,&pins,&collection.decision,&auto_run,!!decide_file,decide_max_state,&pl)) return 1;
-        if (show_cfg) { show_config(&s,cfg_path); if(auto_explain) auto_print_plan(&pl,stderr,"  "); return 0; }
+        if (show_cfg) {
+            show_config(&s,cfg_path);
+            if (auto_explain) {
+                auto_print_plan(&pl,stderr,"  ");
+                auto_lut_explain_wires(&hw,NULL,0u,lut_resolve_mode(settings_lut_mode(&s)),lut_resolve_prec(settings_lut_prec(&s)),stderr);
+            }
+            return 0;
+        }
         fprintf(stderr, "vkllm autopilot\n\nThis PC:\n");
         print_managed_hw(&hw);
         fprintf(stderr, "\nSettings for %s:\n", pl.tier);
         auto_print_plan(&pl, stderr, "  ");
+        if (auto_explain)
+            auto_lut_explain_wires(&hw,NULL,0u,lut_resolve_mode(settings_lut_mode(&s)),lut_resolve_prec(settings_lut_prec(&s)),stderr);
         fprintf(stderr, "\n");
         auto_print_models(&hw, stderr);
         if (auto_write) {
@@ -12922,6 +13064,7 @@ int main(int argc, char **argv) {
             int status=trial_manage(tune,&s,prompt,meta,&collection,&auto_run,profile,&pl,&tuning);
             if (status) { model_meta_free(meta); return status-1; }
         }
+        uint64_t lut_wires = (!bad && meta) ? auto_lut_meta_wires(meta) : 0u;
         if (!gguf_plan || bad) model_meta_free(meta);
         if (bad) return 1;
         auto_layer_limit=pl.costs.decode_gpu_layers;
@@ -12932,12 +13075,22 @@ int main(int argc, char **argv) {
             explain_costs=pl.costs;
             explain_memory_plan(&explain_costs);
         }
-        if (show_cfg) { show_config(&s,cfg_path); if(auto_explain) auto_print_plan(&pl,stderr,"  "); model_meta_free(gguf_plan); return 0; }
+        if (show_cfg) {
+            show_config(&s,cfg_path);
+            if (auto_explain) {
+                auto_print_plan(&pl,stderr,"  ");
+                auto_lut_explain_wires(&hw,NULL,lut_wires,lut_resolve_mode(settings_lut_mode(&s)),lut_resolve_prec(settings_lut_prec(&s)),stderr);
+            }
+            model_meta_free(gguf_plan);
+            return 0;
+        }
         if (auto_write || auto_dry) {
             fprintf(stderr, "vkllm autopilot\n\nThis PC:\n"); print_managed_hw(&hw);
             fprintf(stderr, "\nModel: %s (%.1f GB%s; experts %.1f, Engram table %.1f, rest %.1f)\n", s.model, fi.file_bytes / 1e9, fi.experts ? ", mixture of experts" : "",
                               fi.expert_bytes / 1e9, fi.engram_bytes / 1e9, fi.dense_bytes / 1e9);
             fprintf(stderr, "\nSettings for %s:\n", pl.tier); auto_print_plan(&pl, stderr, "  ");
+            if (auto_explain)
+                auto_lut_explain_wires(&hw,NULL,lut_wires,lut_resolve_mode(settings_lut_mode(&s)),lut_resolve_prec(settings_lut_prec(&s)),stderr);
             if (!auto_write) { model_meta_free(gguf_plan); return 0; }
             if (model_cfg_file.setup) {
                 int rc=save_profile(&model_cfg_file,&pl,&s);
@@ -12961,7 +13114,10 @@ int main(int argc, char **argv) {
             fputc('\n',stderr);
         }
         fprintf(stderr, "autopilot: %s, %.0f GB RAM -> %s\n", hw.has_gpu ? hw.gpu.name : "no GPU", hw.ram_total / 1073741824.0, pl.tier);
-        if (auto_explain) auto_print_plan(&pl,stderr,"  ");
+        if (auto_explain) {
+            auto_print_plan(&pl,stderr,"  ");
+            auto_lut_explain_wires(&hw,NULL,lut_wires,lut_resolve_mode(settings_lut_mode(&s)),lut_resolve_prec(settings_lut_prec(&s)),stderr);
+        }
         else for (int i = 0; i < pl.nnotes && !s.quiet; i++) fprintf(stderr, "  * %s\n", pl.notes[i]);
     }
     const char *cpu_err = session_cpu_check();

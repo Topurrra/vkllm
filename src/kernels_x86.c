@@ -380,6 +380,57 @@ FORCE_INLINE void group_q3_h(const uint8_t *q, int h, __m256i w[4]) {
     for (int i = 0; i < 4; i++)
         w[i] = _mm256_or_si256(w[i], _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(H, 2 * i + h), one), 2));
 }
+/* Unpack 8 bytes of one WT_TQ2 block -> 32 signed int8 weights {-1, 0, +1} in plain order. */
+FORCE_INLINE __m256i unpack_tq2(const uint8_t *qb) {
+    const __m128i m0f  = _mm_set1_epi8(0x0F);
+    const __m128i tbl0 = _mm_setr_epi8(-1, 0, 1, 0, -1, 0, 1, 0, -1, 0, 1, 0, -1, 0, 1, 0);
+    const __m128i tbl1 = _mm_setr_epi8(-1, -1, -1, -1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0);
+    __m128i r    = _mm_loadl_epi64((const __m128i *)qb);
+    __m128i lo_n = _mm_and_si128(r, m0f);
+    __m128i hi_n = _mm_and_si128(_mm_srli_epi16(r, 4), m0f);
+    __m128i c0 = _mm_shuffle_epi8(tbl0, lo_n);
+    __m128i c1 = _mm_shuffle_epi8(tbl1, lo_n);
+    __m128i c2 = _mm_shuffle_epi8(tbl0, hi_n);
+    __m128i c3 = _mm_shuffle_epi8(tbl1, hi_n);
+    __m128i p01 = _mm_unpacklo_epi8(c0, c1);
+    __m128i p23 = _mm_unpacklo_epi8(c2, c3);
+    return _mm256_set_m128i(_mm_unpackhi_epi16(p01, p23), _mm_unpacklo_epi16(p01, p23));
+}
+
+FORCE_INLINE void tq2_expand_pair(__m128i r, __m128i tbl0, __m128i tbl1, __m128i m0f,
+                                  __m256i *w_a, __m256i *w_b) {
+    __m128i lo_n = _mm_and_si128(r, m0f);
+    __m128i hi_n = _mm_and_si128(_mm_srli_epi16(r, 4), m0f);
+    __m128i c0 = _mm_shuffle_epi8(tbl0, lo_n);
+    __m128i c1 = _mm_shuffle_epi8(tbl1, lo_n);
+    __m128i c2 = _mm_shuffle_epi8(tbl0, hi_n);
+    __m128i c3 = _mm_shuffle_epi8(tbl1, hi_n);
+    __m128i p01_a = _mm_unpacklo_epi8(c0, c1);
+    __m128i p23_a = _mm_unpacklo_epi8(c2, c3);
+    *w_a = _mm256_set_m128i(_mm_unpackhi_epi16(p01_a, p23_a), _mm_unpacklo_epi16(p01_a, p23_a));
+    __m128i p01_b = _mm_unpackhi_epi8(c0, c1);
+    __m128i p23_b = _mm_unpackhi_epi8(c2, c3);
+    *w_b = _mm256_set_m128i(_mm_unpackhi_epi16(p01_b, p23_b), _mm_unpacklo_epi16(p01_b, p23_b));
+}
+
+/* Unpack 8 consecutive WT_TQ2 blocks (64 bytes) -> 8 unsigned vectors w[0..7] ({0,1,2}) in x86 group order. */
+FORCE_INLINE void group_tq2(const uint8_t *q, __m256i w[8]) {
+    const __m128i shuf = _mm_setr_epi8(0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
+    const __m128i m0f  = _mm_set1_epi8(0x0F);
+    const __m128i tbl0 = _mm_setr_epi8(0, 1, 2, 1, 0, 1, 2, 1, 0, 1, 2, 1, 0, 1, 2, 1);
+    const __m128i tbl1 = _mm_setr_epi8(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1);
+    __m128i s0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(q +  0)), shuf);
+    __m128i s1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(q + 16)), shuf);
+    __m128i s2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(q + 32)), shuf);
+    __m128i s3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(q + 48)), shuf);
+    __m128i u0 = _mm_unpacklo_epi16(s0, s1), u1 = _mm_unpackhi_epi16(s0, s1);
+    __m128i u2 = _mm_unpacklo_epi16(s2, s3), u3 = _mm_unpackhi_epi16(s2, s3);
+    tq2_expand_pair(_mm_unpacklo_epi32(u0, u2), tbl0, tbl1, m0f, &w[0], &w[2]);
+    tq2_expand_pair(_mm_unpackhi_epi32(u0, u2), tbl0, tbl1, m0f, &w[4], &w[6]);
+    tq2_expand_pair(_mm_unpacklo_epi32(u1, u3), tbl0, tbl1, m0f, &w[1], &w[3]);
+    tq2_expand_pair(_mm_unpackhi_epi32(u1, u3), tbl0, tbl1, m0f, &w[5], &w[7]);
+}
+
 /* The row kernel in three versions: plain AVX2, and with the VNNI int8 multiply-add of newer
    CPUs: AVX-VNNI (Intel 12th gen and newer, AMD Zen 5) or AVX512-VNNI on 256-bit vectors
    (AMD Zen 4, Intel 11th gen). Chosen at start-up (kernels_init); VKLLM_ISA=avx2 forces
@@ -387,7 +438,7 @@ FORCE_INLINE void group_q3_h(const uint8_t *q, int h, __m256i w[4]) {
    plain AVX2). */
 /* Repacked weight IDs are shared in core/public/weight_layout.h.
    These mode numbers are private to the x86 row kernel. */
-enum { KQ_RPQ8 = 7, KQ_RPQ4 = 8, KQ_RPKF4 = 9 };
+enum { KQ_RPQ8 = 7, KQ_RPQ4 = 8, KQ_RPKF4 = 9, KQ_TQ2 = 10 };
 
 #define VARIANT avx2
 #define ATTR

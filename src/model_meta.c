@@ -199,7 +199,7 @@ ModelMetaStatus model_meta_open(const char *path, ModelMeta **out, char *err, si
         affine64 |= t->type == WT_Q8A64;
         other_encoding |= t->type != WT_Q8A64 && t->type != WT_F32 && t->type != WT_I64;
         if (!valid_name(t->name)) FAIL(MODEL_META_MALFORMED, "invalid tensor name");
-        if (t->type > WT_Q8A64 && !weight_is_rp((int)t->type)) FAIL(MODEL_META_UNSUPPORTED, "unknown tensor encoding");
+        if (t->type > WT_TQ2 && !weight_is_rp((int)t->type)) FAIL(MODEL_META_UNSUPPORTED, "unknown tensor encoding");
         if (!valid_shape(t) || t->offset < sizeof h || !in_file(t->offset, t->nbytes, extent) ||
             overlaps(t->offset, t->nbytes, h.dir_offset, dbytes) ||
             overlaps(t->offset, t->nbytes, h.tok_offset, h.tok_size))
@@ -239,7 +239,8 @@ done:
    accident. Every offset below is bounded before a pointer is formed. */
 enum { GG_U8=0, GG_I8, GG_U16, GG_I16, GG_U32, GG_I32, GG_F32, GG_BOOL,
        GG_STRING, GG_ARRAY, GG_U64, GG_I64, GG_F64 };
-enum { GG_T_F32=0, GG_T_F16=1, GG_T_Q4_0=2, GG_T_Q8_0=8, GG_T_Q4_K=12, GG_T_Q6_K=14, GG_T_BF16=30 };
+enum { GG_T_F32=0, GG_T_F16=1, GG_T_Q4_0=2, GG_T_Q8_0=8, GG_T_Q4_K=12, GG_T_Q6_K=14,
+       GG_T_BF16=30, GG_T_TQ1_0=34, GG_T_TQ2_0=35, GG_T_I2_S=36 };
 
 /* Q4_K and Q6_K retain their native block layout inside the mapping. */
 enum { GG_META_CAP=64u<<20, GG_KEYS_CAP=4096, GG_TENSORS_CAP=2048, GG_VOCAB=128256 };
@@ -361,7 +362,8 @@ static int gg_known(const char *key, int lfm2, int lfm3) {
         "llama.context_length","llama.embedding_length","llama.block_count","llama.feed_forward_length",
         "llama.vocab_size","llama.tie_word_embeddings","llama.expert_count","llama.expert_used_count",
         "llama.use_parallel_residual","llama.logit_scale","llama.final_logit_softcapping",
-        "llama.attn_logit_softcapping","llama.residual_scale","llama.embedding_scale"
+        "llama.attn_logit_softcapping","llama.residual_scale","llama.embedding_scale",
+        "llama.feed_forward_activation"
     };
     for (size_t i=0;i<sizeof handled/sizeof *handled;++i)
         if (!strcmp(key,handled[i])) return 1;
@@ -424,6 +426,16 @@ static int gg_tensor_name(const char *s, const VkllmHeader *h, int qwen3, int lf
         snprintf(name,96,"layers.%d.self_attn.%c_norm.weight",l,p[5]);
         *cols=(unsigned)c[C_HEAD_DIM];*rows=1;*vector=1;
         *optional=!(qwen3 || lfm2);
+        return 1;
+    }
+    if (!conv && (!strcmp(p,"attn_sub_norm.weight") || !strcmp(p,"attn_output_norm_in.weight"))) {
+        snprintf(name,96,"layers.%d.self_attn.attn_sub_norm.weight",l);
+        *cols=(unsigned)q;*rows=1;*vector=1;*optional=1;
+        return 1;
+    }
+    if (!strcmp(p,"ffn_sub_norm.weight") || !strcmp(p,"ffn_down_norm_in.weight")) {
+        snprintf(name,96,"layers.%d.mlp.ffn_sub_norm.weight",l);
+        *cols=(unsigned)i;*rows=1;*vector=1;*optional=1;
         return 1;
     }
     if (!conv) {
@@ -769,14 +781,15 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
     const GgKey *architecture=NULL;
     for (uint32_t j=0;j<nk;++j)
         if (!strcmp(keys[j].key,"general.architecture")) architecture=&keys[j];
-    static const char *const archs[]={"llama","mistral","qwen2","qwen3","lfm2","lfm3"};
+    static const char *const archs[]={"llama","mistral","qwen2","qwen3","lfm2","lfm3","bitnet","bitnet-b1.58","bitnet-25"};
     const char *arch_name=NULL;
     for (size_t a=0;a<sizeof archs/sizeof *archs;++a)
         if (gg_match(architecture,archs[a])) { arch_name=archs[a]; break; }
     if (!arch_name)
-        GG_FAIL(MODEL_META_UNSUPPORTED,"direct GGUF accepts llama, mistral, qwen2, qwen3, lfm2 or lfm3 text models");
+        GG_FAIL(MODEL_META_UNSUPPORTED,"direct GGUF accepts llama, mistral, qwen2, qwen3, lfm2, lfm3 or bitnet text models");
     int lfm3=!strcmp(arch_name,"lfm3"), lfm2=lfm3 || !strcmp(arch_name,"lfm2");
     int qwen3=!strcmp(arch_name,"qwen3"), qwen2=!strcmp(arch_name,"qwen2");
+    int is_bitnet=!strcmp(arch_name,"bitnet") || !strcmp(arch_name,"bitnet-b1.58") || !strcmp(arch_name,"bitnet-25");
     for (uint32_t j=0;j<nk;++j) {
         char *key=keys[j].key;
         for (size_t a=0;a<sizeof archs/sizeof *archs;++a) {
@@ -901,10 +914,16 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
     kv=GG_KEY("llama.vocab_size");
     if (kv && !gg_uint(kv,(unsigned)vocab,524288u,&tmp))
         GG_FAIL(MODEL_META_UNSUPPORTED,"GGUF vocab_size smaller than tokenizer vocabulary");
-    h->rope_theta=10000.0f;
+    h->rope_theta=is_bitnet?500000.0f:10000.0f;
     kv=GG_KEY("llama.rope.freq_base");
     if (kv && !gg_float(kv,1.0f,1e12f,&h->rope_theta))
         GG_FAIL(MODEL_META_UNSUPPORTED,"invalid RoPE frequency base");
+    {
+        const GgKey *act_k=GG_KEY("llama.feed_forward_activation");
+        if ((is_bitnet && (!act_k || !gg_match(act_k,"silu"))) ||
+            (act_k && (gg_match(act_k,"relu2") || gg_match(act_k,"squared_relu"))))
+            c[C_G_FLAGS]|=16;
+    }
     const GgKey *scaling=GG_KEY("llama.rope.scaling.type");
     int linear=gg_match(scaling,"linear");
     if ((qwen3 || lfm2) && linear) GG_FAIL(MODEL_META_UNSUPPORTED,"linear RoPE is unsupported for dense Qwen3 and Liquid GGUF");
@@ -983,17 +1002,27 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         else if (typ==GG_T_F16 || typ==GG_T_BF16) t->type=WT_F32;
         else if (typ==GG_T_Q4_0 && !vector) {t->type=WT_Q4;++m->gguf.q4_tensors;}
         else if (typ==GG_T_Q8_0 && !vector) {t->type=WT_Q8;++m->gguf.q8_tensors;}
-        else if ((typ==GG_T_Q4_K || typ==GG_T_Q6_K) && !vector && cols%256==0) {
+        else if ((typ==GG_T_TQ1_0 || typ==GG_T_TQ2_0) && !vector && cols%256==0) {
+            t->type=WT_TQ2;++m->gguf.tq2_tensors;
+        } else if (typ==GG_T_I2_S && !vector && cols%128==0) {
+            t->type=WT_TQ2;++m->gguf.tq2_tensors;
+        } else if ((typ==GG_T_Q4_K || typ==GG_T_Q6_K) && !vector && cols%256==0) {
             t->type=typ==GG_T_Q4_K ? WT_GG_Q4_K : WT_GG_Q6_K;
             if (typ==GG_T_Q4_K) ++m->gguf.q4_k_tensors;
             else ++m->gguf.q6_k_tensors;
-        } else GG_FAIL(MODEL_META_UNSUPPORTED,"unsupported GGUF tensor type or block width (K matrices require 256-column groups)");
+        } else GG_FAIL(MODEL_META_UNSUPPORTED,"unsupported GGUF tensor type or block width (K/TQ matrices require 256-column groups; I2_S requires 128)");
         t->ndim=(uint32_t)nd;t->offset=off;
         if (vector) t->shape[0]=cols;
         else { t->shape[0]=rows;t->shape[1]=cols; }
         t->nbytes=(uint64_t)weight_row_bytes((int)t->type,(int)cols)*rows;
         if (typ==GG_T_Q4_K || typ==GG_T_Q6_K)
             g->source_bytes=(cols/256)*(typ==GG_T_Q4_K?144u:210u)*rows;
+        else if (typ==GG_T_TQ1_0)
+            g->source_bytes=(cols/256)*54u*rows;
+        else if (typ==GG_T_TQ2_0)
+            g->source_bytes=(cols/256)*66u*rows;
+        else if (typ==GG_T_I2_S)
+            g->source_bytes=(rows*cols)/4u+32u;
         else g->source_bytes=(typ==GG_T_F16 || typ==GG_T_BF16)?cols*rows*2:t->nbytes;
         g->ggml_type=(uint32_t)typ;g->converted_offset=UINT64_MAX;
         if (!valid_shape(t) || g->source_bytes>size)

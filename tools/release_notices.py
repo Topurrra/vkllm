@@ -31,6 +31,8 @@ Sherpa-ONNX C API declarations, Copyright 2023 Xiaomi Corporation
 (Apache-2.0, k2-fsa/sherpa-onnx v2.0.3). No external ASR runtime is bundled.
 The portrait renderer follows the SoulX-FlashHead design
 https://github.com/Soul-AILab/SoulX-FlashHead/tree/95eb6daa3fef29601cd72ac57b5dbc25dbc59f8b
+The hardware-adaptive LUT execution layer and .vklut cache follow ideas from
+Neuron.ttf (https://github.com/M4cs/Neuron.ttf), T-MAC, FLUTE, LUT-GEMM and bitnet.cpp.
 No model weights, FFmpeg, CUDA or Python interpreter are distributed here.
 See the cJSON and stb_image notices below for their MIT terms.""")
     for name, data in component_licenses().items():

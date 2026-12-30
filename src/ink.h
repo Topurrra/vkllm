@@ -3,7 +3,7 @@
 #include "models/public/decoder_layers.h"
 typedef struct Ink Ink;
 
-typedef struct { uint16_t *kc, *vc; float *conv; } InkVisit;
+typedef struct { uint16_t *kc, *vc; float *conv, *conv_snap; } InkVisit;
 struct Ink {
     int NP, start, end, passes, nvis, block, swa, nrel, extent, log_floor, nch, nh, nkv, hd, D, MI, K, B, E;
     float situ_b, situ_lb, qk_clip, rel_clip_max, alpha, softcap, scale_w;

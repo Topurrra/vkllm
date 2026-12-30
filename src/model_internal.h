@@ -79,9 +79,11 @@ struct Solospec {
 typedef struct Solospec Solospec;
 
 /* Single plain CLI generation only. The diagnostic never owns model state. */
+struct LutPlan;
 int moe_trace_begin(Model *m, const char *mode, const char *path);
 GpuGraph *session_graph(Model *m);
 int session_upload(Model *m);
+const struct LutPlan *model_lut_plan(const Model *m);
 void moe_stage(Model *m,const char *name,int rows,int width,const float *values);
 void moe_trace_rows(Model *m, int layer, int rows, const float *residual, int allow_fixed,const float *router);
 int moe_trace_end(Model *m);
@@ -169,6 +171,7 @@ struct Model {
     uint16_t last_cpu_ex[MAX_LAYERS][8];
     uint8_t last_cpu_ex_n[MAX_LAYERS];
     int ex_prefetch;
+    int lut_mode, lut_prec;
     float *mtp_dump;                          /* test hook: logits of every MTP row */
     float *lastx; int nlastx;                 /* final hidden rows behind the last logits (for model_rescore) */
     GpuGraph dispatch;

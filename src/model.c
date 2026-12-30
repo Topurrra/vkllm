@@ -27,6 +27,10 @@
 #include <inttypes.h>
 #include <math.h>
 #include "operations/public/attention_exp.h"
+#include "operations/public/lut_plan.h"
+#include "formats/public/lut_cache.h"
+#include "auto/public/auto_lut.h"
+#include "tensor_projection.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,6 +66,16 @@ typedef struct {
     void *gguf_allocation;
     uint8_t *gguf_weights;
     MappedFile rp_mf;
+    LutCache lut_cache;
+    LutPlan lut_plan;
+    uint8_t *lut_scratch;
+    size_t lut_hoist_cap, lut_batch_cap;
+    LutActTable lut_hoist_tab;
+    const float *lut_hoist_xf;
+    int lut_hoist_stride, lut_hoist_cols, lut_hoist_nt, lut_hoist_kind;
+    int lut_hoist_built, lut_hoist_active, lut_sensitive;
+    const float **attn_sub_norm;
+    const float **ffn_sub_norm;
     unsigned overflow, watch;
     int evidence_role;
     const char *route_reason;
@@ -74,6 +88,7 @@ typedef struct {
 
 static ModelStorage *rm_store(Model *m) { return (ModelStorage *)m; }
 static const ModelStorage *rm_view(const Model *m) { return (const ModelStorage *)m; }
+const struct LutPlan *model_lut_plan(const Model *m) { return m ? &rm_view(m)->lut_plan : NULL; }
 int model_is_gguf(const Model *m) { return m && rm_view(m)->gguf_meta!=NULL; }
 static uint64_t rm_add(uint64_t a, uint64_t b, unsigned *overflow) {
     if (b > UINT64_MAX-a) { if (overflow) *overflow=1; return UINT64_MAX; }
@@ -512,6 +527,83 @@ static int rp_local_cache_dir(char *out, size_t cap) {
 
 static int g_gpu_kv_max = 0;
 void model_set_gpu_kv_max(int max_tokens) { g_gpu_kv_max = max_tokens; }
+
+static int g_lut_mode = 0, g_lut_prec = 0;
+static int g_lut_compile = 0;
+static uint64_t g_lut_cache_max_bytes = UINT64_C(16384) << 20;
+void model_set_lut_config(int mode, int prec) { g_lut_mode = mode; g_lut_prec = prec; }
+void model_set_lut_cache_config(int compile_on_load, uint64_t max_cache_bytes) {
+    g_lut_compile = compile_on_load ? 1 : 0;
+    g_lut_cache_max_bytes = max_cache_bytes;
+}
+
+static int lut_model_ctrlc_stop(void *user) {
+    (void)user;
+    return ctrlc_pressed();
+}
+
+static void lut_cache_setup_model(Model *m, int want_compile, uint64_t cache_cap) {
+    if (!m || !m->mf.base || !m->dir || m->ndir <= 0) return;
+    char cache_dir[1024];
+    if (lut_default_cache_dir(cache_dir, sizeof(cache_dir)) != 0) return;
+
+    uint32_t isa_tag = lut_host_cpu_isa_tag();
+    uint32_t tile_rows = lut_isa_tile_rows((int)isa_tag);
+    if (!tile_rows) return;
+
+    int primary_q4 = (m->lut_mode == LUT_MODE_ON || want_compile) ? 1 : 0;
+    LutCache *lc = &rm_store(m)->lut_cache;
+    char why[192] = {0};
+
+    /* Probe primary tensor set first, then alternate (so a superset --lut-compile-only cache also hits under --lut auto). */
+    for (int pass = 0; pass < 2 && !lc->active; pass++) {
+        int inc_q4 = (pass == 0) ? primary_q4 : (1 - primary_q4);
+        LutSourceTensor *list = NULL;
+        size_t n_list = 0u;
+        if (lut_collect_vklm_tensors(m->dir, (uint32_t)m->ndir, m->mf.size, tile_rows, inc_q4, &list, &n_list) != 0)
+            continue;
+        if (!n_list) { free(list); continue; }
+
+        LutCacheSpec spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.cache_dir       = cache_dir;
+        spec.src_mf          = &m->mf;
+        spec.tensors         = list;
+        spec.n_tensors       = n_list;
+        spec.isa_tag         = isa_tag;
+        spec.max_cache_bytes = cache_cap ? cache_cap : (UINT64_C(16384) << 20);
+        spec.verify_pkg_sha  = 0;
+        spec.force_allow_cap = want_compile;
+
+        int rc = lut_cache_open(&spec, lc, why, sizeof(why));
+        if (rc < 0) {
+            fprintf(stderr, "note: lut_cache: %s; falling back to on-the-fly LUT\n",
+                    why[0] ? why : "invalid or stale sidecar");
+        }
+        if (!lc->active && pass == 0 && want_compile) {
+            double t0 = now_sec();
+            fprintf(stderr, "lut_cache: building one-time bit-plane cache (%zu tensors)...\n", n_list);
+            char out_path[1152] = {0};
+            if (lut_cache_compile_and_commit(&spec, lut_model_ctrlc_stop, NULL, out_path, sizeof(out_path)) == 0) {
+                fprintf(stderr, "lut_cache: compiled %zu tensors into %s in %.1f s\n",
+                        n_list, out_path, now_sec() - t0);
+                if (lut_cache_open(&spec, lc, why, sizeof(why)) != 0) {
+                    fprintf(stderr, "note: lut_cache: compiled sidecar failed re-open (%s); falling back to on-the-fly LUT\n",
+                            why[0] ? why : "validation error");
+                }
+            } else {
+                fprintf(stderr, "note: lut_cache: compilation %s; falling back to on-the-fly LUT\n",
+                        ctrlc_pressed() ? "cancelled" : "failed");
+            }
+        }
+        free(list);
+    }
+
+    if (lc->active) {
+        fprintf(stderr, "lut_cache: mapped %u bit-plane tensors (%.2f GB mapped, +0.00 GB private RAM)\n",
+                lut_cache_entry_count(lc), (double)lut_cache_mapped_bytes(lc) / 1e9);
+    }
+}
 
 #if defined(__x86_64__) || defined(_M_X64)
 extern const int8_t KF4_VALUES[16];   /* in kernels.c */
@@ -1445,6 +1537,108 @@ static uint64_t gg_unperm_index(uint64_t dst_r, int hd, int rot) {
    For interleaved-RoPE GGUF (llama/mistral), Q/K rows are un-permuted to
    split-half order once here so CPU and Vulkan share exact split-half RoPE.
    This rearrangement does not dequantize or reround any low-bit weights. */
+/* Lossless GGUF ternary (TQ1_0 / TQ2_0 / I2_S) -> canonical WT_TQ2 row transcoders (Phase L3). */
+static inline void tq2_pack_row_codes(const uint8_t *codes, int n, uint8_t *dst_q) {
+    for (int k = 0; k < n / 4; k++) {
+        uint8_t c0 = codes[4 * k + 0]; if (c0 > 2u) c0 = 1u;
+        uint8_t c1 = codes[4 * k + 1]; if (c1 > 2u) c1 = 1u;
+        uint8_t c2 = codes[4 * k + 2]; if (c2 > 2u) c2 = 1u;
+        uint8_t c3 = codes[4 * k + 3]; if (c3 > 2u) c3 = 1u;
+        dst_q[k] = (uint8_t)(c0 | (c1 << 2) | (c2 << 4) | (c3 << 6));
+    }
+}
+
+static int tq1_0_row_to_tq2(const uint8_t *src, int cols, uint8_t *dst) {
+    static const uint8_t pow3[5] = { 1u, 3u, 9u, 27u, 81u };
+    int nb = cols / QBLOCK;
+    int nb256 = cols / 256;
+    float row_d = 1.0f;
+    memcpy(dst, &row_d, 4u);
+    uint8_t *sc_dst = dst + 4u;
+    uint8_t *q_dst  = dst + 4u + (size_t)nb * 2u;
+    for (int sb = 0; sb < nb256; sb++) {
+        const uint8_t *b = src + (size_t)sb * 54u;
+        const uint8_t *qs = b;
+        const uint8_t *qh = b + 48u;
+        uint16_t d16;
+        memcpy(&d16, b + 52u, 2u);
+        if ((d16 & 0x7c00u) == 0x7c00u) return -1;
+        for (int k = 0; k < 8; k++) memcpy(sc_dst + (size_t)(8 * sb + k) * 2u, &d16, 2u);
+        uint8_t codes[256];
+        for (int n = 0; n < 5; n++) {
+            for (int m = 0; m < 32; m++) {
+                uint8_t q = (uint8_t)(qs[m] * pow3[n]);
+                codes[32 * n + m] = (uint8_t)(((uint16_t)q * 3u) >> 8);
+            }
+        }
+        for (int n = 0; n < 5; n++) {
+            for (int m = 0; m < 16; m++) {
+                uint8_t q = (uint8_t)(qs[32 + m] * pow3[n]);
+                codes[160 + 16 * n + m] = (uint8_t)(((uint16_t)q * 3u) >> 8);
+            }
+        }
+        for (int n = 0; n < 4; n++) {
+            for (int m = 0; m < 4; m++) {
+                uint8_t q = (uint8_t)(qh[m] * pow3[n]);
+                codes[240 + 4 * n + m] = (uint8_t)(((uint16_t)q * 3u) >> 8);
+            }
+        }
+        tq2_pack_row_codes(codes, 256, q_dst + (size_t)sb * 64u);
+    }
+    return 0;
+}
+
+static int tq2_0_row_to_tq2(const uint8_t *src, int cols, uint8_t *dst) {
+    int nb = cols / QBLOCK;
+    int nb256 = cols / 256;
+    float row_d = 1.0f;
+    memcpy(dst, &row_d, 4u);
+    uint8_t *sc_dst = dst + 4u;
+    uint8_t *q_dst  = dst + 4u + (size_t)nb * 2u;
+    for (int sb = 0; sb < nb256; sb++) {
+        const uint8_t *b = src + (size_t)sb * 66u;
+        const uint8_t *qs = b;
+        uint16_t d16;
+        memcpy(&d16, b + 64u, 2u);
+        if ((d16 & 0x7c00u) == 0x7c00u) return -1;
+        for (int k = 0; k < 8; k++) memcpy(sc_dst + (size_t)(8 * sb + k) * 2u, &d16, 2u);
+        uint8_t codes[256];
+        for (int jj = 0; jj < 2; jj++) {
+            int j_off = jj * 32;
+            for (int l = 0; l < 4; l++) {
+                for (int m = 0; m < 32; m++) {
+                    uint8_t v = (uint8_t)((qs[j_off + m] >> (2 * l)) & 3u);
+                    codes[j_off * 4 + l * 32 + m] = (v > 2u) ? 1u : v;
+                }
+            }
+        }
+        tq2_pack_row_codes(codes, 256, q_dst + (size_t)sb * 64u);
+    }
+    return 0;
+}
+
+static void i2_s_row_to_tq2(const uint8_t *src, int cols, float i2_scale, uint8_t *dst) {
+    int nb = cols / QBLOCK;
+    int nblk128 = cols / 128;
+    uint16_t one16 = 0x3C00u;
+    memcpy(dst, &i2_scale, 4u);
+    uint8_t *sc_dst = dst + 4u;
+    uint8_t *q_dst  = dst + 4u + (size_t)nb * 2u;
+    for (int b = 0; b < nb; b++) memcpy(sc_dst + (size_t)b * 2u, &one16, 2u);
+    for (int blk = 0; blk < nblk128; blk++) {
+        const uint8_t *bp = src + (size_t)blk * 32u;
+        uint8_t codes[128];
+        for (int gp = 0; gp < 32; gp++) {
+            uint8_t byte = bp[gp];
+            codes[0  + gp] = (uint8_t)((byte >> 6) & 3u);
+            codes[32 + gp] = (uint8_t)((byte >> 4) & 3u);
+            codes[64 + gp] = (uint8_t)((byte >> 2) & 3u);
+            codes[96 + gp] = (uint8_t)(byte & 3u);
+        }
+        tq2_pack_row_codes(codes, 128, q_dst + (size_t)blk * 32u);
+    }
+}
+
 static int gg_load_weights(Model *m) {
     ModelStorage *r=rm_store(m);
     const ModelMeta *meta=r->gguf_meta;
@@ -1543,6 +1737,37 @@ static int gg_load_weights(Model *m) {
                         return -1;
                     }
                     memcpy(y+4*j,&v,4);
+                }
+            }
+        } else if (g->ggml_type==34 || g->ggml_type==35 || g->ggml_type==36) {
+            size_t dst_rb = weight_row_bytes(WT_TQ2, (int)cols);
+            float i2_scale = 1.0f;
+            if (g->ggml_type == 36) {
+                memcpy(&i2_scale, src + (size_t)(rows * cols) / 4u, 4u);
+                if (!isfinite(i2_scale)) {
+                    fprintf(stderr, "error: nonfinite GGUF I2_S scale in %s\n", a->name);
+                    return -1;
+                }
+            }
+            size_t src_rb = g->ggml_type == 34 ? (size_t)(cols / 256) * 54u
+                          : g->ggml_type == 35 ? (size_t)(cols / 256) * 66u
+                                               : (size_t)(cols / 4);
+            for (uint64_t row = 0; row < rows; ++row) {
+                uint64_t srow = unperm ? gg_unperm_index(row, hd, rot) : row;
+                const uint8_t *x = src + (size_t)srow * src_rb;
+                uint8_t *y = dst + (size_t)row * dst_rb;
+                if (g->ggml_type == 34) {
+                    if (tq1_0_row_to_tq2(x, (int)cols, y) != 0) {
+                        fprintf(stderr, "error: nonfinite GGUF TQ1_0 scale in %s row %zu\n", a->name, (size_t)row);
+                        return -1;
+                    }
+                } else if (g->ggml_type == 35) {
+                    if (tq2_0_row_to_tq2(x, (int)cols, y) != 0) {
+                        fprintf(stderr, "error: nonfinite GGUF TQ2_0 scale in %s row %zu\n", a->name, (size_t)row);
+                        return -1;
+                    }
+                } else {
+                    i2_s_row_to_tq2(x, (int)cols, i2_scale, y);
                 }
             }
         } else {
@@ -1650,7 +1875,7 @@ static int mapped_extent(const Model *m, const QMat *w, uint64_t *off) {
 static int expert_format(const QMat *a) {
     switch (weight_rp_base(a->type)) {
     case WT_F32: return 1;
-    case WT_Q8: case WT_Q4: case WT_Q2: case WT_IQ4NL: case WT_KF4:
+    case WT_Q8: case WT_Q4: case WT_Q2: case WT_IQ4NL: case WT_KF4: case WT_TQ2:
         return a->cols%QBLOCK==0;
     case WT_Q3: case WT_Q2A: return a->cols%256==0;
     default: return 0;
@@ -2012,7 +2237,10 @@ typedef struct MMJob {
     QMat W, W0;   /* Task 4.6.3: W = the repacked view when `repack = on`, W0 = the original file-backed matrix (the tails and dot_rows read W0) */
     uint64_t dispatch_first;  /* inline spill for large lists; dense/small jobs use the stack */
     const float *xf; const int8_t *xq; const float *xd; float *out;
-    int T, xf_stride, out_stride, dispatch_chunk;
+    const LutActTable *lut_act;
+    const int *lut_tok_ids;   /* Phase L2: optional token indices into active lut_hoist scope (for gathered MoE jobs) */
+    LutTensorView lut_view;
+    int T, xf_stride, out_stride, dispatch_chunk, lut_route;
 } MMJob;
 typedef struct {
     MMJob *jobs; int njobs; const uint64_t *first; const int *chunk; uint64_t base;
@@ -2100,6 +2328,14 @@ MM_INLINE void mm_task_impl(void *vctx, int task, int thread, int exact_nt1) {
     int64_t r0 = (int64_t)((ticket - (c->first ? c->first[lo] : j->dispatch_first)) * (unsigned)ch);
     int64_t r1 = j->W.rows - r0 < ch ? j->W.rows : r0 + ch;
     int cols = j->W.cols, nb = cols / QBLOCK;
+    if (!exact_nt1 && j->lut_route > 0) {
+        LutActTable cb_meta = {.nt = j->T};
+        lut_dot_rows_compiled_cpu(&j->W0, j->lut_view.data ? &j->lut_view : NULL, r0, (int)(r1 - r0),
+                                  j->xq, j->xd, cols, j->lut_act ? j->lut_act : &cb_meta,
+                                  j->out, j->out_stride);
+        return;
+    }
+    if (!j->xq && j->W0.type != WT_F32 && j->W0.type != WT_GG_Q4_K && j->W0.type != WT_GG_Q6_K) return;
     float res[4];
     size_t rb = j->W.row_bytes;
 #if KERNEL_RP4_Q4_PREFILL8
@@ -2169,6 +2405,420 @@ static void mm_dispatch(MMJob *jobs, int n, const uint64_t *first, const int *ch
         c.base += (unsigned)part;
     }
 }
+
+enum { LUT_JOB_WIN = 36, LUT_HOIST_MAX_T = 8 };
+#define LUT_BATCH_MAX_TABS LUT_JOB_WIN
+typedef struct {
+    LutActTable tabs[LUT_BATCH_MAX_TABS];
+    const float *key_xf[LUT_BATCH_MAX_TABS];
+    int key_stride[LUT_BATCH_MAX_TABS];
+    int key_cols[LUT_BATCH_MAX_TABS];
+    int key_nt[LUT_BATCH_MAX_TABS];
+    int key_kind[LUT_BATCH_MAX_TABS];
+    void *heap[LUT_BATCH_MAX_TABS];
+    int n_tabs;
+} MMLutState;
+
+/* Direct GGUF K blocks multiply the original activation. A shared group
+   still needs packing if any one of its matrices consumes Q8 inputs. */
+static int needs_packed_input(const QMat *w) {
+    int bt = weight_rp_base(w->type);
+    return bt != WT_F32 && bt != WT_GG_Q4_K && bt != WT_GG_Q6_K;
+}
+
+static inline int lut_is_sensitive(const Model *m) {
+    return m && (rm_view(m)->lut_sensitive || (m->gemma && m->lut_prec == LUT_PREC_FP32));
+}
+static inline void lut_sensitive_begin(Model *m) {
+    if (m) rm_store(m)->lut_sensitive = 1;
+}
+static inline void lut_sensitive_end(Model *m) {
+    if (m) rm_store(m)->lut_sensitive = 0;
+}
+
+static inline int model_lut_cpu_route(const Model *m, int wire_type, int64_t rows, int cols, int nt, int sens) {
+    if (!m || m->lut_mode == LUT_MODE_OFF) return 0;
+    int64_t r = rows > 0 ? rows : 256;
+    int reuse = rm_view(m)->lut_hoist_active ? 4096 : (int)(r > 65536 ? 65536 : r);
+    return lut_plan_should_use_cpu(&rm_view(m)->lut_plan, wire_type, r, cols, nt, reuse, sens);
+}
+
+static int mm_needs_q8_input(const Model *m, const QMat *w, int T, int exact_nt1, int sensitive) {
+    if (!w || !w->data || !needs_packed_input(w)) return 0;
+#ifdef VKLLM_METAL
+    if (m && m->apple) return 1;
+#endif
+    if (m && !exact_nt1 && m->lut_mode != LUT_MODE_OFF && rm_view(m)->lut_scratch &&
+        model_lut_cpu_route(m, w->type, w->rows, w->cols, T, sensitive) == 1) {
+        return 0;
+    }
+    return 1;
+}
+
+static inline int lut_act_kind_for_job(const QMat *W0, const LutTensorView *view) {
+    if (!W0 || W0->type != WT_TQ2) return LUT_ACT_BP4;
+    if (view && view->data && view->kind == LUT_KIND_TL2) return LUT_ACT_TL2;
+    return LUT_ACT_TL1;
+}
+
+/* Lexical graph-level hoisting scope (Phase L2): pins one read-only activation vector [xf]
+   across back-to-back mm_run calls and MoE expert jobs, lazy-building one L1D-resident
+   LutActTable in RM_SCRATCH on first rt==1 use and invalidating immediately at lut_hoist_end. */
+static inline void lut_hoist_end(Model *m) {
+    if (!m) return;
+    ModelStorage *r = rm_store(m);
+    r->lut_hoist_active = 0;
+    r->lut_hoist_built  = 0;
+    r->lut_hoist_kind   = -1;
+    r->lut_hoist_xf     = NULL;
+}
+
+static inline void lut_hoist_begin(Model *m, const float *xf, int stride, int cols, int nt) {
+    if (!m) return;
+    lut_hoist_end(m);
+    if (m->lut_mode == LUT_MODE_OFF || !xf || cols <= 0 || stride < cols ||
+        nt < 1 || nt > LUT_HOIST_MAX_T) return;
+    ModelStorage *r = rm_store(m);
+    if (!r->lut_scratch || !r->lut_hoist_cap) return;
+    size_t need = lut_act_scratch_bytes_ex(cols, nt, m->lut_prec, LUT_ACT_BP4);
+    if (!need || need > r->lut_hoist_cap) return;
+    r->lut_hoist_xf     = xf;
+    r->lut_hoist_stride = stride;
+    r->lut_hoist_cols   = cols;
+    r->lut_hoist_nt     = nt;
+    r->lut_hoist_kind   = -1;
+    r->lut_hoist_built  = 0;
+    r->lut_hoist_active = 1;
+}
+
+static const LutActTable *lut_hoist_ensure(Model *m, int want_kind) {
+    ModelStorage *r = rm_store(m);
+    if (!r->lut_hoist_active || !r->lut_scratch) return NULL;
+    if (!r->lut_hoist_built) {
+        size_t need = lut_act_scratch_bytes_ex(r->lut_hoist_cols, r->lut_hoist_nt, m->lut_prec, want_kind);
+        if (!need || need > r->lut_hoist_cap) return NULL;
+        if (lut_act_init_ex(&r->lut_hoist_tab, r->lut_scratch, r->lut_hoist_cap,
+                            r->lut_hoist_cols, r->lut_hoist_nt, m->lut_prec, want_kind) != 0) {
+            return NULL;
+        }
+        lut_act_build_cpu_ex(r->lut_hoist_xf, r->lut_hoist_stride, r->lut_hoist_cols,
+                             r->lut_hoist_nt, m->lut_prec, want_kind, &r->lut_hoist_tab);
+        r->lut_hoist_kind  = want_kind;
+        r->lut_hoist_built = 1;
+    } else if (r->lut_hoist_kind != want_kind) {
+        return NULL;
+    }
+    return &r->lut_hoist_tab;
+}
+
+static void mm_lut_prepare(Model *m, MMJob *packed, int n, MMLutState *st,
+                           uint8_t *arena_buf, size_t arena_cap) {
+    ModelStorage *r = rm_store(m);
+    int sens = lut_is_sensitive(m);
+    st->n_tabs = 0;
+    size_t arena_off = arena_buf ? ((32u - ((uintptr_t)arena_buf & 31u)) & 31u) : 0u;
+    for (int k = 0; k < n; k++) {
+        packed[k].lut_act = NULL;
+        packed[k].lut_route = 0;
+        memset(&packed[k].lut_view, 0, sizeof(packed[k].lut_view));
+        int cols = packed[k].W0.cols;
+        int nt = packed[k].T;
+        if (nt < 1 || nt > LUT_MAX_KERNEL_T) continue;
+        int rt = model_lut_cpu_route(m, packed[k].W0.type, packed[k].W0.rows, cols, nt, sens);
+        if (rt == 2) {
+            if (packed[k].xq && packed[k].xd) {
+                packed[k].lut_route = 2;
+                packed[k].lut_act = NULL;
+            }
+            continue;
+        }
+        if (rt != 1) continue;
+        if (!packed[k].xf && !(r->lut_hoist_active && packed[k].lut_tok_ids)) continue;
+
+        if (r->lut_cache.active && !model_is_gguf(m) && m->mf.base && packed[k].W0.data) {
+            uintptr_t base = (uintptr_t)m->mf.base;
+            uintptr_t ptr  = (uintptr_t)packed[k].W0.data;
+            if (ptr >= base && (uint64_t)(ptr - base) < m->mf.size) {
+                (void)lut_cache_lookup(&r->lut_cache,
+                                       (uint64_t)(ptr - base), packed[k].W0.rows,
+                                       cols, (uint32_t)packed[k].W0.type, &packed[k].lut_view);
+            }
+        }
+
+        int want_kind = lut_act_kind_for_job(&packed[k].W0, &packed[k].lut_view);
+
+        /* 1. Check graph-level hoisted scope first (0 rebuilds; 0 arena bytes for full/slice hits). */
+        if (r->lut_hoist_active && cols == r->lut_hoist_cols) {
+            if (!packed[k].lut_tok_ids &&
+                packed[k].xf == r->lut_hoist_xf &&
+                (nt == 1 || packed[k].xf_stride == r->lut_hoist_stride) &&
+                nt == r->lut_hoist_nt) {
+                const LutActTable *ht = lut_hoist_ensure(m, want_kind);
+                if (ht) {
+                    packed[k].lut_route = 1;
+                    packed[k].lut_act = ht;
+                    continue;
+                }
+            }
+            if (!packed[k].lut_tok_ids && packed[k].xf &&
+                (nt == 1 || packed[k].xf_stride == r->lut_hoist_stride) &&
+                packed[k].xf >= r->lut_hoist_xf) {
+                ptrdiff_t df = packed[k].xf - r->lut_hoist_xf;
+                if (df >= 0 && (df % r->lut_hoist_stride) == 0) {
+                    int t0 = (int)(df / r->lut_hoist_stride);
+                    if (t0 >= 0 && t0 + nt <= r->lut_hoist_nt) {
+                        /* Deduplicate identical slices within this batch. */
+                        int found = -1;
+                        for (int t = 0; t < st->n_tabs; t++) {
+                            if (st->key_xf[t] == packed[k].xf &&
+                                st->key_cols[t] == cols &&
+                                st->key_nt[t] == nt &&
+                                st->key_kind[t] == want_kind &&
+                                (nt == 1 || st->key_stride[t] == packed[k].xf_stride)) {
+                                found = t;
+                                break;
+                            }
+                        }
+                        if (found >= 0) {
+                            packed[k].lut_route = 1;
+                            packed[k].lut_act = &st->tabs[found];
+                            continue;
+                        }
+                        if (st->n_tabs < LUT_BATCH_MAX_TABS) {
+                            const LutActTable *ht = lut_hoist_ensure(m, want_kind);
+                            if (ht) {
+                                int idx = st->n_tabs++;
+                                st->tabs[idx]       = lut_act_slice(ht, t0, nt);
+                                st->key_xf[idx]     = packed[k].xf;
+                                st->key_stride[idx] = packed[k].xf_stride;
+                                st->key_cols[idx]   = cols;
+                                st->key_nt[idx]     = nt;
+                                st->key_kind[idx]   = want_kind;
+                                st->heap[idx]       = NULL;
+                                packed[k].lut_route = 1;
+                                packed[k].lut_act   = &st->tabs[idx];
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            if (packed[k].lut_tok_ids && st->n_tabs < LUT_BATCH_MAX_TABS) {
+                const LutActTable *ht = lut_hoist_ensure(m, want_kind);
+                size_t need = lut_act_scratch_bytes_ex(cols, nt, m->lut_prec, want_kind);
+                if (ht && need) {
+                    void *mem = NULL, *hmem = NULL;
+                    if (arena_buf && arena_off <= arena_cap && need <= arena_cap - arena_off) {
+                        mem = arena_buf + arena_off;
+                        size_t adv = (need + 31u) & ~(size_t)31u;
+                        arena_off = (adv <= arena_cap - arena_off) ? (arena_off + adv) : arena_cap;
+                    } else {
+                        hmem = malloc(need);
+                        mem = hmem;
+                    }
+                    if (mem) {
+                        int idx = st->n_tabs;
+                        if (lut_act_gather_rows(&st->tabs[idx], mem, need, ht,
+                                                packed[k].lut_tok_ids, nt) == 0) {
+                            st->key_xf[idx]     = NULL;
+                            st->key_stride[idx] = 0;
+                            st->key_cols[idx]   = cols;
+                            st->key_nt[idx]     = nt;
+                            st->key_kind[idx]   = want_kind;
+                            st->heap[idx]       = hmem;
+                            st->n_tabs          = idx + 1;
+                            packed[k].lut_route = 1;
+                            packed[k].lut_act   = &st->tabs[idx];
+                            continue;
+                        }
+                        free(hmem);
+                    }
+                }
+            }
+        }
+
+        if (!packed[k].xf) continue;
+
+        /* 2. Batch-local deduplication across projections sharing identical (xf, stride, cols, nt, act_kind). */
+        int found = -1;
+        if (!packed[k].lut_tok_ids) {
+            for (int t = 0; t < st->n_tabs; t++) {
+                if (st->key_xf[t] == packed[k].xf &&
+                    st->key_stride[t] == packed[k].xf_stride &&
+                    st->key_cols[t] == cols &&
+                    st->key_nt[t] == nt &&
+                    st->key_kind[t] == want_kind) {
+                    found = t;
+                    break;
+                }
+            }
+        }
+        if (found >= 0) {
+            packed[k].lut_route = 1;
+            packed[k].lut_act = &st->tabs[found];
+            continue;
+        }
+        if (st->n_tabs >= LUT_BATCH_MAX_TABS) continue;
+        size_t need = lut_act_scratch_bytes_ex(cols, nt, m->lut_prec, want_kind);
+        if (!need) continue;
+        int idx = st->n_tabs;
+        void *mem = NULL;
+        void *hmem = NULL;
+        if (arena_buf && arena_off <= arena_cap && need <= arena_cap - arena_off) {
+            mem = arena_buf + arena_off;
+            size_t adv = (need + 31u) & ~(size_t)31u;
+            arena_off = (adv <= arena_cap - arena_off) ? (arena_off + adv) : arena_cap;
+        } else {
+            hmem = malloc(need);
+            if (!hmem) continue;
+            mem = hmem;
+        }
+        if (lut_act_init_ex(&st->tabs[idx], mem, need, cols, nt, m->lut_prec, want_kind) != 0) {
+            free(hmem);
+            continue;
+        }
+        lut_act_build_cpu_ex(packed[k].xf, packed[k].xf_stride, cols, nt, m->lut_prec, want_kind, &st->tabs[idx]);
+        st->key_xf[idx]     = packed[k].lut_tok_ids ? NULL : packed[k].xf;
+        st->key_stride[idx] = packed[k].xf_stride;
+        st->key_cols[idx]   = cols;
+        st->key_nt[idx]     = nt;
+        st->key_kind[idx]   = want_kind;
+        st->heap[idx]       = hmem;
+        st->n_tabs          = idx + 1;
+        packed[k].lut_route = 1;
+        packed[k].lut_act   = &st->tabs[idx];
+    }
+}
+
+static void mm_lut_cleanup(MMJob *packed, int n, MMLutState *st) {
+    for (int k = 0; k < n; k++) {
+        packed[k].lut_act = NULL;
+        packed[k].lut_route = 0;
+        packed[k].lut_view.data = NULL;
+    }
+    for (int t = 0; t < st->n_tabs; t++) {
+        free(st->heap[t]);
+        st->heap[t] = NULL;
+    }
+    st->n_tabs = 0;
+}
+
+#if defined(_MSC_VER)
+#define MM_NOINLINE static __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define MM_NOINLINE static __attribute__((noinline))
+#else
+#define MM_NOINLINE static
+#endif
+MM_NOINLINE void mm_dispatch_lut_active(Model *m, MMJob *packed, int n,
+                                        const uint64_t *first, const int *chunk, uint64_t total) {
+    ModelStorage *r = rm_store(m);
+    uint8_t *arena = r->lut_scratch ? (r->lut_scratch + r->lut_hoist_cap) : NULL;
+    size_t arena_cap = r->lut_scratch ? r->lut_batch_cap : 0u;
+    int sens = lut_is_sensitive(m);
+
+    int need_window = (n > LUT_JOB_WIN);
+    if (!need_window) {
+        for (int k = 0; k < n; k++) {
+            if (packed[k].T > LUT_MAX_KERNEL_T &&
+                model_lut_cpu_route(m, packed[k].W0.type, packed[k].W0.rows,
+                                    packed[k].W0.cols, packed[k].T, sens) > 0) {
+                need_window = 1;
+                break;
+            }
+        }
+    }
+
+    if (!need_window) {
+        MMLutState st;
+        mm_lut_prepare(m, packed, n, &st, arena, arena_cap);
+        mm_dispatch(packed, n, first, chunk, total, 0);
+        mm_lut_cleanup(packed, n, &st);
+        return;
+    }
+
+    /* Windowed + chunked path (e.g., T > 4 prefill or MoE batches with n > LUT_JOB_WIN):
+       Step through fixed windows of at most LUT_JOB_WIN == LUT_BATCH_MAX_TABS jobs on the
+       stack so st.n_tabs can never overflow and no heap allocation is needed.
+       Within each window:
+       1. Run non-LUT jobs (rt == 0) at full T so prefill8/dot_rows4 stay intact.
+       2. Step LUT jobs (rt > 0) in 4-token slices inside the pre-allocated RM_SCRATCH arena. */
+    MMJob sub_jobs[LUT_JOB_WIN];
+    uint64_t sub_first[LUT_JOB_WIN];
+    int sub_chunk[LUT_JOB_WIN];
+
+    for (int j0 = 0; j0 < n; j0 += LUT_JOB_WIN) {
+        int wn = n - j0;
+        if (wn > LUT_JOB_WIN) wn = LUT_JOB_WIN;
+
+        int n_nonlut = 0, max_lut_t = 0;
+        uint64_t tot_nonlut = 0;
+        for (int k = 0; k < wn; k++) {
+            const MMJob *src_j = &packed[j0 + k];
+            int rt = model_lut_cpu_route(m, src_j->W0.type, src_j->W0.rows,
+                                         src_j->W0.cols, src_j->T, sens);
+            if (rt > 0) {
+                if (src_j->T > max_lut_t) max_lut_t = src_j->T;
+            } else {
+                int ch = chunk ? chunk[j0 + k] : src_j->dispatch_chunk;
+                sub_jobs[n_nonlut] = *src_j;
+                sub_jobs[n_nonlut].lut_act = NULL;
+                sub_jobs[n_nonlut].lut_route = 0;
+                sub_chunk[n_nonlut] = ch;
+                sub_first[n_nonlut] = tot_nonlut;
+                tot_nonlut += 1u + (uint64_t)(src_j->W.rows - 1) / (unsigned)ch;
+                n_nonlut++;
+            }
+        }
+        if (n_nonlut > 0) {
+            mm_dispatch(sub_jobs, n_nonlut, sub_first, sub_chunk, tot_nonlut, 0);
+        }
+
+        for (int t0 = 0; t0 < max_lut_t; t0 += LUT_MAX_KERNEL_T) {
+            int ns = 0;
+            uint64_t sub_tot = 0;
+            for (int k = 0; k < wn; k++) {
+                const MMJob *src_j = &packed[j0 + k];
+                int rt = model_lut_cpu_route(m, src_j->W0.type, src_j->W0.rows,
+                                             src_j->W0.cols, src_j->T, sens);
+                if (rt <= 0 || t0 >= src_j->T) continue;
+                int sub_t = src_j->T - t0;
+                if (sub_t > LUT_MAX_KERNEL_T) sub_t = LUT_MAX_KERNEL_T;
+                int ch = chunk ? chunk[j0 + k] : src_j->dispatch_chunk;
+                int cols = src_j->W0.cols;
+                int nb = cols / QBLOCK;
+                MMJob sj = *src_j;
+                sj.T = sub_t;
+                if (sj.xf) sj.xf += (size_t)t0 * (size_t)sj.xf_stride;
+                if (sj.xq) sj.xq += (size_t)t0 * (size_t)cols;
+                if (sj.xd) sj.xd += (size_t)t0 * (size_t)XD_ROW(nb);
+                sj.out += (size_t)t0 * (size_t)sj.out_stride;
+                if (sj.lut_tok_ids) sj.lut_tok_ids += t0;
+                sub_jobs[ns]  = sj;
+                sub_chunk[ns] = ch;
+                sub_first[ns] = sub_tot;
+                sub_tot += 1u + (uint64_t)(sj.W.rows - 1) / (unsigned)ch;
+                ns++;
+            }
+            if (ns > 0) {
+                MMLutState st;
+                mm_lut_prepare(m, sub_jobs, ns, &st, arena, arena_cap);
+                mm_dispatch(sub_jobs, ns, sub_first, sub_chunk, sub_tot, 0);
+                mm_lut_cleanup(sub_jobs, ns, &st);
+            }
+        }
+    }
+}
+#undef MM_NOINLINE
+
+static void mm_dispatch_lut(Model *m, MMJob *packed, int n,
+                            const uint64_t *first, const int *chunk, uint64_t total, int exact_nt1) {
+    if (!m || m->lut_mode == LUT_MODE_OFF || exact_nt1) {
+        mm_dispatch(packed, n, first, chunk, total, exact_nt1);
+        return;
+    }
+    mm_dispatch_lut_active(m, packed, n, first, chunk, total);
+}
 /* nrouted < 0 is an ordinary list; otherwise expert jobs precede shared jobs.
    Keep descriptors in their checked existing model or caller scratch. */
 static void mm_run_mode(Model *m, MMJob *jobs, int njobs, int nrouted, int exact_nt1) {
@@ -2222,8 +2872,6 @@ static void mm_run_mode(Model *m, MMJob *jobs, int njobs, int nrouted, int exact
         if (m && m->apple && !m->apple_head_only && !exact_nt1 &&
             !apple_compute_project(m->apple,mixed_q8,&j->W0,j->T,j->xf,j->xf_stride,
                                    j->xq,j->xd,j->out,j->out_stride)) continue;
-#else
-        (void)m;
 #endif
         if (cov) {
             mp_projection_job(cov, &jobs[i], nrouted < 0 ? 0 : i < nrouted ? 1 : 2, exact_nt1);
@@ -2233,16 +2881,17 @@ static void mm_run_mode(Model *m, MMJob *jobs, int njobs, int nrouted, int exact
         int64_t ch = exact_nt1 ? target : target / (jobs[i].T > 4 ? 4 : jobs[i].T);
         ch = ch < ROW_CHUNK ? ROW_CHUNK : ch > 1024 ? 1024 : ch;
         ch &= ~(int64_t)3;   /* Task 4.7.1: repacked views hold contiguous 4-row blocks - keep chunk starts 4-row aligned */
+        if (m && m->lut_mode != LUT_MODE_OFF && !exact_nt1 && ch >= 16) ch &= ~(int64_t)15;
         uint64_t tasks = 1 + (uint64_t)(jobs[i].W.rows - 1) / (unsigned)ch;
         if (UINT64_MAX - total < tasks) {
-            mm_dispatch(packed, n, first, chunk, total, exact_nt1); n = 0; total = 0;
+            mm_dispatch_lut(m, packed, n, first, chunk, total, exact_nt1); n = 0; total = 0;
         }
         packed[n] = jobs[i];
         if (first) { chunk[n] = (int)ch; first[n] = total; }
         else { packed[n].dispatch_chunk = (int)ch; packed[n].dispatch_first = total; }
         ++n; total += tasks;
     }
-    if (n) mm_dispatch(packed, n, first, chunk, total, exact_nt1);
+    if (n) mm_dispatch_lut(m, packed, n, first, chunk, total, exact_nt1);
     if (cov && prof_jobs) {
         int group = prof_jobs > 1;
         coverage_add(&cov->lists[profile->phase][group], 1);
@@ -2254,7 +2903,8 @@ static void mm_run_ex(Model *m, MMJob *jobs, int njobs, int nrouted) { mm_run_mo
 static void mm_run(Model *m, MMJob *jobs, int njobs) { mm_run_ex(m, jobs, njobs, -1); }
 static MMJob job(const QMat *W, int T, const float *xf, int xf_stride, const int8_t *xq, const float *xd,
                  float *out, int out_stride) {
-    MMJob j; j.dispatch_chunk = 0; j.dispatch_first = 0; j.W = *W; j.W0 = *W; j.T = T; j.xf = xf; j.xf_stride = xf_stride; j.xq = xq; j.xd = xd;
+    MMJob j = {0};
+    j.W = *W; j.W0 = *W; j.T = T; j.xf = xf; j.xf_stride = xf_stride; j.xq = xq; j.xd = xd;
     j.out = out; j.out_stride = out_stride;
 #if defined(__x86_64__) || defined(_M_X64)
     rp_find_slice(W, &j.W);   /* Task 4.6.3: switch the 4-row path to the pre-transposed copy */
@@ -2589,7 +3239,9 @@ static void hyper_in(Model *m, const HyperConn *hc, int T, float *X, float *inj)
     MMJob j[2]; int nj = 0;
     int full_down=m->hc_work && hc->down.type!=WT_F32;
     int full_up=m->hc_work && hc->up.type!=WT_F32;
-    if ((!full_down && hc->down.type!=WT_F32) || (m->hc_work && inj && hc->inj.type!=WT_F32))
+    lut_sensitive_begin(m);
+    if ((!full_down && mm_needs_q8_input(m, &hc->down, T, 0, 1)) ||
+        (inj && (m->hc_work ? hc->inj.type != WT_F32 : mm_needs_q8_input(m, &hc->inj, T, 0, 1))))
         quant_rows(m->normed, T, W, W, m->qa, m->qad);
     if (full_down) hc_project(m,&hc->down,m->normed,T,m->mid);
     else j[nj++] = job(&hc->down, T, m->normed, W, m->qa, m->qad, m->mid, R);
@@ -2604,10 +3256,11 @@ static void hyper_in(Model *m, const HyperConn *hc, int T, float *X, float *inj)
     for (int i = 0; i < T * R; i++) m->mid[i] = siluf(m->mid[i] / (float)HC);
     if (full_up) hc_project(m,&hc->up,m->mid,T,m->upb);
     else {
-        if (hc->up.type != WT_F32) quant_rows(m->mid, T, R, R, m->qb, m->qbd);
+        if (mm_needs_q8_input(m, &hc->up, T, 0, 1)) quant_rows(m->mid, T, R, R, m->qb, m->qbd);
         j[0] = job(&hc->up, T, m->mid, R, m->qb, m->qbd, m->upb, W);
         mm_run(m, j, 1);
     }
+    lut_sensitive_end(m);
     if (m->hc_measured) m->hc_projections+=full_down+full_up;
     if (tap) {
         moe_stage(m,"hc_mid",T,R,m->mid);
@@ -2811,7 +3464,9 @@ static int ple_forward(Model *m, int T) {
     free(ids);
     if (rc) return rc;
 
-    if (P->key.type != WT_F32 || P->value.type != WT_F32) quant_rows(m->E, T, PD, PD, m->qa, m->qad);
+    if (mm_needs_q8_input(m, &P->key, T, 0, lut_is_sensitive(m)) ||
+        mm_needs_q8_input(m, &P->value, T, 0, lut_is_sensitive(m)))
+        quant_rows(m->E, T, PD, PD, m->qa, m->qad);
     MMJob j[2];
     j[0] = job(&P->key, T, m->E, PD, m->qa, m->qad, m->KB, W);
     j[1] = job(&P->value, T, m->E, PD, m->qa, m->qad, m->VB, D);
@@ -3013,7 +3668,11 @@ static void deltanet(Model *m, Layer *L, int T, int *finished) {
             mm_run(m, j, 4);
         }
 #else
-        quant_rows(m->X, T, D, D, m->qa, m->qad);
+        if (mm_needs_q8_input(m, &L->qkv, T, 0, lut_is_sensitive(m)) ||
+            mm_needs_q8_input(m, &L->z, T, 0, lut_is_sensitive(m)) ||
+            mm_needs_q8_input(m, &L->b, T, 0, lut_is_sensitive(m)) ||
+            mm_needs_q8_input(m, &L->a, T, 0, lut_is_sensitive(m)))
+            quant_rows(m->X, T, D, D, m->qa, m->qad);
         mm_run(m, j, 4);
 #endif
     }
@@ -3053,7 +3712,8 @@ static void deltanet(Model *m, Layer *L, int T, int *finished) {
     if (!direct_prompt_jobs(m,j,1))
 #endif
     {
-        quant_rows(m->CORE, T, VD, VD, m->qa, m->qad);
+        if (mm_needs_q8_input(m, &L->out, T, 0, lut_is_sensitive(m)))
+            quant_rows(m->CORE, T, VD, VD, m->qa, m->qad);
         mm_run(m, j, 1);
     }
     if (stages) prompt_stage("delta_out",m->Y,T,D);
@@ -3775,23 +4435,17 @@ done:
 }
 
 static void ss_apply(Model *m, int mod, const float *x, int xs, float *y, int ys, int nout, int T);
-/* Direct GGUF K blocks multiply the original activation. A shared group
-   still needs packing if any one of its matrices consumes Q8 inputs. */
-static int needs_packed_input(const QMat *w) {
-    int bt = weight_rp_base(w->type);
-    return bt!=WT_F32 && bt!=WT_GG_Q4_K && bt!=WT_GG_Q6_K;
-}
 
 /* LFM2 projects [B,C,X], filters B*X causally, then gates by C.
    The same absolute-position ring is used across prompt chunks and decode. */
 static void shortconv(Model *m,Layer *l,int t) {
-    int d=m->c[C_HIDDEN];
-    if (needs_packed_input(&l->short_in)) quant_rows(m->X,t,d,d,m->qa,m->qad);
+    int d=m->c[C_HIDDEN], sens=lut_is_sensitive(m);
+    if (mm_needs_q8_input(m,&l->short_in,t,0,sens)) quant_rows(m->X,t,d,d,m->qa,m->qad);
     MMJob j=job(&l->short_in,t,m->X,d,m->qa,m->qad,m->QKV,3*d);
     mm_run(m, &j,1);
     LinCtx c={m,l,t};
     pool_run(lin_conv_task,&c,(d+255)/256);
-    if (needs_packed_input(&l->short_out)) quant_rows(m->CORE,t,d,d,m->qa,m->qad);
+    if (mm_needs_q8_input(m,&l->short_out,t,0,sens)) quant_rows(m->CORE,t,d,d,m->qa,m->qad);
     j=job(&l->short_out,t,m->CORE,d,m->qa,m->qad,m->Y,d);
     mm_run(m, &j,1);
 }
@@ -3881,10 +4535,13 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
         if (phase==QVA_VERIFY || !direct_prompt_jobs(m,j,nj))
 #endif
         {
-            if (needs_packed_input(&L->q) || (own && (needs_packed_input(&L->k) || needs_packed_input(&L->v))) || L->has_idx ||
-                (L->attn_gate.data && needs_packed_input(&L->attn_gate)))
+            int ex1 = phase == QVA_VERIFY, sens = lut_is_sensitive(m);
+            if (mm_needs_q8_input(m, &L->q, T, ex1, sens) ||
+                (own && (mm_needs_q8_input(m, &L->k, T, ex1, sens) || mm_needs_q8_input(m, &L->v, T, ex1, sens))) ||
+                (L->has_idx && mm_needs_q8_input(m, &L->idx_qk, T, ex1, sens)) ||
+                (L->attn_gate.data && mm_needs_q8_input(m, &L->attn_gate, T, ex1, sens)))
                 quant_rows(m->X, T, D, D, m->qa, m->qad);
-            mm_run_mode(m, j,nj,-1,phase==QVA_VERIFY);
+            mm_run_mode(m, j,nj,-1,ex1);
         }
         if (m->ss_on && m->ss && L->idx >= 0) {   /* SoloSpec: adapter deltas on the fly (draft pass, CPU layers) */
             int *sl = m->ss->slot + L->idx * 7;
@@ -4039,6 +4696,11 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
             for (int d=0; d<hd; ++d) m->AO[h*hd+d]*=gate;
         }
     }
+    if (L->idx >= 0 && rm_view(m)->attn_sub_norm && rm_view(m)->attn_sub_norm[L->idx]) {
+        const float *sn = rm_view(m)->attn_sub_norm[L->idx];
+        for (int t = 0; t < T; t++)
+            rmsnorm(m->AO + (size_t)t * nh * hd, m->AO + (size_t)t * nh * hd, sn, nh * hd, m->eps, 0);
+    }
     if (skip_on(m, &L->c_out, T, m->skip)) { skip_mm(m, &L->c_out, m->skip, m->AO, nh * hd, T, m->Y, D); bias_rows(m->Y, D, L->o_b, D, T); return 0; }
     if (m->moe_stages && !m->slot0 && L==m->layers) moe_stage(m,"attention",T,nh*hd,m->AO);
 #ifdef VKLLM_METAL
@@ -4052,7 +4714,8 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
     if (phase==QVA_VERIFY || !direct_prompt_jobs(m,j,1))
 #endif
     {
-        if (needs_packed_input(&L->o)) quant_rows(m->AO, T, nh * hd, nh * hd, m->qa, m->qad);
+        if (mm_needs_q8_input(m, &L->o, T, phase == QVA_VERIFY, lut_is_sensitive(m)))
+            quant_rows(m->AO, T, nh * hd, nh * hd, m->qa, m->qad);
         mm_run_mode(m, j,1,-1,phase==QVA_VERIFY);
     }
     if (m->ss_on && m->ss && L->idx >= 0) ss_apply(m, m->ss->slot[L->idx * 7 + 3], m->AO, nh * hd, m->Y, D, D, T);
@@ -4184,7 +4847,7 @@ static const VkllmTensor *dim_find(const Model *m, int layer, const char *suffix
     switch (weight_rp_base(q->type)) {
     case WT_F32: break;
     case WT_Q3: case WT_Q2A: if (cols%256) return NULL; break;
-    case WT_Q4: case WT_Q8: case WT_IQ4NL: case WT_KF4: if (cols%QBLOCK) return NULL; break;
+    case WT_Q4: case WT_Q8: case WT_IQ4NL: case WT_KF4: case WT_TQ2: if (cols%QBLOCK) return NULL; break;
     default: return NULL; /* vision F16 is not a native dense forward type */
     }
     return found;
@@ -4380,23 +5043,26 @@ int model_dense_imatrix_write(Model *m, const char *path, ModelStopFn stop, void
 
 static void dense_mlp(Model *m, Layer *L, int T, int exact_nt1) {
     int D = m->c[C_HIDDEN], I = L->inter ? L->inter : m->c[C_INTER];
+    int relu2 = (m->c[C_FAMILY] == FAMILY_LLAMA) && ((m->c[C_G_FLAGS] & 16) != 0);
+    const float *ffn_sn = (L->idx >= 0 && rm_view(m)->ffn_sub_norm) ? rm_view(m)->ffn_sub_norm[L->idx] : NULL;
     MMJob j[2];
     const float *pair=m->GU, *down_input=m->Hs;
 #ifdef VKLLM_METAL
     if (m->apple && !m->apple_head_only && T>=8 && !exact_nt1 && !profile && !m->ss_on &&
-        !m->gelu && !L->gate_b && !L->up_b && !L->down_b && !rm_store(m)->dense_imatrix &&
+        !m->gelu && !relu2 && !ffn_sn && !L->gate_b && !L->up_b && !L->down_b && !rm_store(m)->dense_imatrix &&
         !skip_on(m,&L->c_gu,T,0.5f*m->skip) && !skip_on(m,&L->c_down,T,m->skip) &&
         apple_compute_prompt_mlp(m->apple,&L->mlp_gate,&L->mlp_up,&L->mlp_down,m->X,m->Y,T,D,I,NULL)) return;
     int activated=0;
 #endif
     if (skip_on(m, &L->c_gu, T, 0.5f * m->skip)) skip_mm(m, &L->c_gu, 0.5f * m->skip, m->X, D, T, m->GU, 2 * I);
     else {
-        if (needs_packed_input(&L->mlp_gate) || needs_packed_input(&L->mlp_up))
+        if (mm_needs_q8_input(m, &L->mlp_gate, T, exact_nt1, lut_is_sensitive(m)) ||
+            mm_needs_q8_input(m, &L->mlp_up, T, exact_nt1, lut_is_sensitive(m)))
             quant_rows(m->X, T, D, D, m->qa, m->qad);
 #ifdef VKLLM_METAL
         /* Consume borrowed outputs before the next Metal dispatch. Bypass
            consumers that require writable, persistent or instrumented GU. */
-        if (m->apple && !exact_nt1 && !m->ss_on && !L->gate_b && !L->up_b &&
+        if (m->apple && !exact_nt1 && !m->ss_on && !relu2 && !ffn_sn && !L->gate_b && !L->up_b &&
             !rm_store(m)->dense_imatrix && weight_is_q8(L->mlp_gate.type) && weight_is_q8(L->mlp_up.type)) {
             int silu=!m->gelu;
             const float *shared=apple_compute_pair(m->apple,&L->mlp_gate,&L->mlp_up,
@@ -4425,19 +5091,32 @@ static void dense_mlp(Model *m, Layer *L, int T, int exact_nt1) {
         if (L->mlp_down.type==WT_Q8 && !skip_on(m,&L->c_down,T,m->skip))
             down_input=pair;
         else memcpy(m->Hs,pair,(size_t)T*I*sizeof(float));
-    } else if (!m->apple || exact_nt1 ||
+    } else if (!m->apple || exact_nt1 || relu2 || ffn_sn ||
         apple_compute_gate(m->apple,weight_is_q8(L->mlp_gate.type),pair,m->Hs,T,I,m->gelu))
 #endif
     for (int t = 0; t < T; t++) {
         const float *g = pair + (size_t)t * 2 * I;
         float *h = m->Hs + (size_t)t * I;
-        if (m->gelu) for (int i = 0; i < I; i++) h[i] = gelu_tanhf(g[i]) * g[I + i];
-        else for (int i = 0; i < I; i++) h[i] = siluf(g[i]) * g[I + i];
+        if (relu2) {
+            for (int i = 0; i < I; i++) {
+                float gi = g[i] > 0.0f ? g[i] : 0.0f;
+                h[i] = (gi * gi) * g[I + i];
+            }
+        } else if (m->gelu) {
+            for (int i = 0; i < I; i++) h[i] = gelu_tanhf(g[i]) * g[I + i];
+        } else {
+            for (int i = 0; i < I; i++) h[i] = siluf(g[i]) * g[I + i];
+        }
+    }
+    if (ffn_sn) {
+        for (int t = 0; t < T; t++)
+            rmsnorm(m->Hs + (size_t)t * I, m->Hs + (size_t)t * I, ffn_sn, I, m->eps, 0);
     }
     DenseImatrix *di=rm_store(m)->dense_imatrix;
     if (di) dim_collect(di,m,L,T,D,I);
     if (skip_on(m, &L->c_down, T, m->skip)) { skip_mm(m, &L->c_down, m->skip, m->Hs, I, T, m->Y, D); bias_rows(m->Y, D, L->down_b, D, T); return; }
-    if (needs_packed_input(&L->mlp_down)) quant_rows(down_input, T, I, I, m->qb, m->qbd);
+    if (mm_needs_q8_input(m, &L->mlp_down, T, exact_nt1, lut_is_sensitive(m)))
+        quant_rows(down_input, T, I, I, m->qb, m->qbd);
     j[0] = job(&L->mlp_down, T, down_input==m->Hs ? m->Hs : NULL, I, m->qb, m->qbd, m->Y, D);
     mm_run_mode(m, j,1,-1,exact_nt1);
     if (m->ss_on && m->ss && L->idx >= 0) ss_apply(m, m->ss->slot[L->idx * 7 + 6], m->Hs, I, m->Y, D, D, T);
@@ -4481,7 +5160,7 @@ static void imatrix_add(Model *m, const Layer *L, int NA, int IM) {
 #if VKLLM_EXPERIMENT_MOE_INPUT_REUSE
 static int mm_uses_quantized_input(int type) {
     switch (weight_rp_base(type)) {
-    case WT_Q8: case WT_Q4: case WT_Q2: case WT_Q3: case WT_Q2A: case WT_IQ4NL: case WT_KF4:
+    case WT_Q8: case WT_Q4: case WT_Q2: case WT_Q3: case WT_Q2A: case WT_IQ4NL: case WT_KF4: case WT_TQ2:
         return 1;
     default: return 0;
     }
@@ -4851,6 +5530,8 @@ static void moe(Model *m, Layer *L, int T) {
     int D = m->c[C_HIDDEN], E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER];
     int has_sh = SI > 0 && L->sh_gate.data && L->sh_up.data && L->sh_down.data;
     int IM = MI > SI ? MI : SI, nb = D / QBLOCK;
+    int sens = lut_is_sensitive(m);
+    lut_hoist_begin(m, m->X, D, D, T);
     MMJob j[2];
     int nj0 = 0, sig = m->c[C_ROUTER] == 1;
     j[nj0++] = job(&L->router, T, m->X, D, NULL, NULL, m->RL, E);
@@ -4901,65 +5582,112 @@ static void moe(Model *m, Layer *L, int T) {
     int acc = 0;
     for (int e = 0; e < E; e++) { m->ex_start[e] = acc; acc += m->ex_count[e]; m->ex_count[e] = 0; }
     int NA = T * K;
-    quant_rows(m->X, T, D, D, m->qb, m->qbd);  /* quantize each token once, then copy into its slots */
+    int all_lut_ex = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
+                     (model_lut_cpu_route(m, L->ex_gate_up.type, (int64_t)2 * MI, D, 1, sens) == 1) &&
+                     (T <= LUT_MAX_KERNEL_T || model_lut_cpu_route(m, L->ex_gate_up.type, (int64_t)2 * MI, D, T, sens) == 1);
+    int ex_need_q = !all_lut_ex && needs_packed_input(&L->ex_gate_up);
+    int sh_need_q = has_sh && (mm_needs_q8_input(m, &L->sh_gate, T, 0, sens) ||
+                               mm_needs_q8_input(m, &L->sh_up, T, 0, sens));
+    if (ex_need_q || sh_need_q)
+        quant_rows(m->X, T, D, D, m->qb, m->qbd);  /* quantize each token once, then copy into its slots */
     for (int t = 0; t < T; t++)
         for (int k = 0; k < K; k++) {
             int e = m->topi[t * K + k], s = m->ex_start[e] + m->ex_count[e]++;
             m->slot_tok[s] = t; m->slot_w[s] = m->topw[t * K + k];
         }
-    int copy_slots = has_sh ? NA + T : NA;
-    const int8_t *qsh = m->qa + (size_t)NA * D;
-    const float *dsh = m->qad + (size_t)NA * XD_ROW(nb);
+    const int8_t *qsh = NULL;
+    const float *dsh = NULL;
+    if (has_sh && sh_need_q) {
+        qsh = m->qa + (size_t)NA * D;
+        dsh = m->qad + (size_t)NA * XD_ROW(nb);
 #if VKLLM_EXPERIMENT_MOE_INPUT_REUSE
-    /* Shared gate/up see every current token once, in original order. Reuse
-       the still-live read-only quantized input, with routed gathers retained.
-       Keep the legacy copy path for F32, missing or unsupported weights. */
-    if (has_sh &&
-        mm_uses_quantized_input(L->sh_gate.type) && mm_uses_quantized_input(L->sh_up.type)) {
-        qsh = m->qb;
-        dsh = m->qbd;
-        copy_slots = NA;
-        ProjectionCoverage *cov = profile ? active_projection_coverage() : NULL;
-        if (cov) coverage_add(&cov->shared_pack_borrowed_rows[profile->phase], (unsigned)T);
-    }
+        /* Shared gate/up see every current token once, in original order. Reuse
+           the still-live read-only quantized input, with routed gathers retained.
+           Keep the legacy copy path for F32, missing or unsupported weights. */
+        if (mm_uses_quantized_input(L->sh_gate.type) && mm_uses_quantized_input(L->sh_up.type)) {
+            qsh = m->qb;
+            dsh = m->qbd;
+            ProjectionCoverage *cov = profile ? active_projection_coverage() : NULL;
+            if (cov) coverage_add(&cov->shared_pack_borrowed_rows[profile->phase], (unsigned)T);
+        } else
 #endif
-    for (int s = 0; s < copy_slots; s++) {
-        int t = s < NA ? m->slot_tok[s] : s - NA;
-        memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
-        memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
-        if (L->ex_gate_up.type == WT_F32 || (has_sh && L->sh_gate.type == WT_F32))
-            memcpy(m->Xs + (size_t)s * D, m->X + (size_t)t * D, sizeof(float) * D);
+        {
+            for (int t = 0; t < T; t++) {
+                memcpy(m->qa + (size_t)(NA + t) * D, m->qb + (size_t)t * D, D);
+                memcpy(m->qad + (NA + t) * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
+            }
+        }
     }
+    int hoist_on = rm_view(m)->lut_hoist_active;
     /* phase 1: gate+up projections of every active expert */
     MMJob *jobs = m->moe_jobs;
     int nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
         if (!n) continue;
+        const float *xf_e;
+        const int8_t *xq_e;
+        const float *xd_e;
+        const int *tok_ids = NULL;
+        if (n == 1) {
+            int t = m->slot_tok[s0];
+            xf_e = m->X + (size_t)t * D;
+            xq_e = ex_need_q ? (m->qb + (size_t)t * D) : NULL;
+            xd_e = ex_need_q ? (m->qbd + t * XD_ROW(nb)) : NULL;
+        } else {
+            int lut_e = (m->lut_mode != LUT_MODE_OFF) &&
+                        (model_lut_cpu_route(m, L->ex_gate_up.type, (int64_t)2 * MI, D, n, sens) == 1);
+            int use_hoist_gather = lut_e && hoist_on && (n <= LUT_MAX_KERNEL_T);
+            int need_xs = (L->ex_gate_up.type == WT_F32) || (lut_e && !use_hoist_gather);
+            if (ex_need_q || need_xs) {
+                for (int s = s0; s < s0 + n; s++) {
+                    int t = m->slot_tok[s];
+                    if (ex_need_q) {
+                        memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
+                        memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
+                    }
+                    if (need_xs) memcpy(m->Xs + (size_t)s * D, m->X + (size_t)t * D, sizeof(float) * D);
+                }
+            }
+            xf_e = need_xs ? (m->Xs + (size_t)s0 * D) : NULL;
+            xq_e = ex_need_q ? (m->qa + (size_t)s0 * D) : NULL;
+            xd_e = ex_need_q ? (m->qad + s0 * XD_ROW(nb)) : NULL;
+            if (use_hoist_gather) tok_ids = m->slot_tok + s0;
+        }
         QMat w = expert_rows(m,L,e,0,(int64_t)2*MI);
-        jobs[nj++] = job(&w, n, m->Xs + (size_t)s0 * D, D, m->qa + (size_t)s0 * D, m->qad + s0 * XD_ROW(nb),
-                         m->GU + (size_t)s0 * 2 * IM, 2 * IM);
+        jobs[nj] = job(&w, n, xf_e, D, xq_e, xd_e, m->GU + (size_t)s0 * 2 * IM, 2 * IM);
+        jobs[nj].lut_tok_ids = tok_ids;
+        nj++;
     }
     int nrouted = nj;
     if (spec_meter) spec_meter->cpu_expert_sets += (unsigned)nj;
     if (has_sh) {
-        jobs[nj++] = job(&L->sh_gate, T, m->Xs + (size_t)NA * D, D, qsh, dsh, m->GU + (size_t)NA * 2 * IM, 2 * IM);
-        jobs[nj++] = job(&L->sh_up, T, m->Xs + (size_t)NA * D, D, qsh, dsh, m->GU + (size_t)NA * 2 * IM + SI, 2 * IM);
+        jobs[nj++] = job(&L->sh_gate, T, m->X, D, qsh, dsh, m->GU + (size_t)NA * 2 * IM, 2 * IM);
+        jobs[nj++] = job(&L->sh_up, T, m->X, D, qsh, dsh, m->GU + (size_t)NA * 2 * IM + SI, 2 * IM);
     }
     mm_run_ex(m, jobs, nj, nrouted);
+    lut_hoist_end(m);
     /* SwiGLU */
     int8_t *qe = m->qb, *qs = m->qb + (size_t)NA * MI;
     float *de = m->qbd, *ds = m->qbd + NA * XD_ROW(MI / QBLOCK);
+    int all_lut_dn_ex = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
+                        (model_lut_cpu_route(m, L->ex_down.type, D, MI, 1, sens) == 1) &&
+                        (T <= LUT_MAX_KERNEL_T || model_lut_cpu_route(m, L->ex_down.type, D, MI, T, sens) == 1);
+    int need_q_ex = !all_lut_dn_ex && needs_packed_input(&L->ex_down);
+    int need_q_sh = has_sh && mm_needs_q8_input(m, &L->sh_down, T, 0, sens);
     if (fused_swiglu_enabled()) {
-        int need_hs_ex = (L->ex_down.type == WT_F32 || (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32));
-        int need_q_ex = (L->ex_down.type != WT_F32);
+        int lut_dn_ex = (m->lut_mode != LUT_MODE_OFF) &&
+                        (model_lut_cpu_route(m, L->ex_down.type, D, MI, T, sens) == 1 ||
+                         (T > 1 && model_lut_cpu_route(m, L->ex_down.type, D, MI, 1, sens) == 1));
+        int need_hs_ex = (L->ex_down.type == WT_F32 || lut_dn_ex || (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32));
         moe_swiglu_quant(m->GU, NA, MI, 2 * IM, need_hs_ex ? m->Hs : NULL, IM,
                          need_q_ex ? qe : NULL, need_q_ex ? de : NULL);
         if (has_sh) {
+            int lut_dn_sh = (m->lut_mode != LUT_MODE_OFF) &&
+                            model_lut_cpu_route(m, L->sh_down.type, D, SI, T, sens) == 1;
             moe_swiglu_quant(m->GU + (size_t)NA * 2 * IM, T, SI, 2 * IM,
-                             L->sh_down.type == WT_F32 ? m->Hs + (size_t)NA * IM : NULL, IM,
-                             L->sh_down.type != WT_F32 ? qs : NULL,
-                             L->sh_down.type != WT_F32 ? ds : NULL);
+                             (L->sh_down.type == WT_F32 || lut_dn_sh) ? m->Hs + (size_t)NA * IM : NULL, IM,
+                             need_q_sh ? qs : NULL, need_q_sh ? ds : NULL);
         }
         if (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32) imatrix_add(m, L, NA, IM);
     } else {
@@ -4971,8 +5699,8 @@ static void moe(Model *m, Layer *L, int T) {
             for (int i = 0; i < I; i++) h[i] = siluf(g[i]) * g[I + i];
         }
         if (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32) imatrix_add(m, L, NA, IM);
-        quant_rows(m->Hs, NA, MI, IM, qe, de);
-        if (has_sh) quant_rows(m->Hs + (size_t)NA * IM, T, SI, IM, qs, ds);
+        if (need_q_ex) quant_rows(m->Hs, NA, MI, IM, qe, de);
+        if (has_sh && need_q_sh) quant_rows(m->Hs + (size_t)NA * IM, T, SI, IM, qs, ds);
     }
     /* phase 2: down projections */
     nj = 0;
@@ -4980,11 +5708,15 @@ static void moe(Model *m, Layer *L, int T) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
         if (!n) continue;
         QMat w = expert_rows(m,L,e,1,D);
-        jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * IM, IM, qe + (size_t)s0 * MI, de + s0 * XD_ROW(MI / QBLOCK),
+        jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * IM, IM,
+                         need_q_ex ? (qe + (size_t)s0 * MI) : NULL,
+                         need_q_ex ? (de + s0 * XD_ROW(MI / QBLOCK)) : NULL,
                          m->DS + (size_t)s0 * D, D);
     }
     nrouted = nj;
-    if (has_sh) jobs[nj++] = job(&L->sh_down, T, m->Hs + (size_t)NA * IM, IM, qs, ds, m->DS + (size_t)NA * D, D);
+    if (has_sh) jobs[nj++] = job(&L->sh_down, T, m->Hs + (size_t)NA * IM, IM,
+                                 need_q_sh ? qs : NULL, need_q_sh ? ds : NULL,
+                                 m->DS + (size_t)NA * D, D);
     mm_run_ex(m, jobs, nj, nrouted);
     /* combine */
     memset(m->Y, 0, sizeof(float) * T * D);
@@ -5003,6 +5735,7 @@ static void moe(Model *m, Layer *L, int T) {
    moe() above, without the shared expert. */
 void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *topi, const float *topw, const uint8_t *cpu, float *out) {
     int D = m->c[C_HIDDEN], E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], nb = D / QBLOCK;
+    int sens = lut_is_sensitive(m);
     memset(out, 0, sizeof(float) * (size_t)T * D);
     memset(m->ex_count, 0, sizeof(int) * E);
     int NA = 0;
@@ -5010,13 +5743,19 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
     if (!NA) return;
     int acc = 0;
     for (int e = 0; e < E; e++) { m->ex_start[e] = acc; acc += m->ex_count[e]; m->ex_count[e] = 0; }
-    quant_rows(X, T, D, D, m->qb, m->qbd);
+    int all_lut_ex = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
+                     (model_lut_cpu_route(m, L->ex_gate_up.type, (int64_t)2 * MI, D, 1, sens) == 1) &&
+                     (T <= LUT_MAX_KERNEL_T || model_lut_cpu_route(m, L->ex_gate_up.type, (int64_t)2 * MI, D, T, sens) == 1);
+    int ex_need_q = !all_lut_ex && needs_packed_input(&L->ex_gate_up);
+    if (ex_need_q) quant_rows(X, T, D, D, m->qb, m->qbd);
     for (int t = 0; t < T; t++)
         for (int k = 0; k < K; k++) {
             if (cpu && !cpu[t * K + k]) continue;
             int e = topi[t * K + k], s = m->ex_start[e] + m->ex_count[e]++;
             m->slot_tok[s] = t; m->slot_w[s] = topw[t * K + k];
         }
+    lut_hoist_begin(m, X, D, D, T);
+    int hoist_on = rm_view(m)->lut_hoist_active;
     MMJob *jobs = m->moe_jobs;
     int nj = 0;
     for (int e = 0; e < E; e++) {
@@ -5025,24 +5764,36 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
         const float *xf_e;
         const int8_t *xq_e;
         const float *xd_e;
+        const int *tok_ids = NULL;
         if (n == 1) {
             int t = m->slot_tok[s0];
             xf_e = X + (size_t)t * D;
-            xq_e = m->qb + (size_t)t * D;
-            xd_e = m->qbd + t * XD_ROW(nb);
+            xq_e = ex_need_q ? (m->qb + (size_t)t * D) : NULL;
+            xd_e = ex_need_q ? (m->qbd + t * XD_ROW(nb)) : NULL;
         } else {
-            for (int s = s0; s < s0 + n; s++) {
-                int t = m->slot_tok[s];
-                memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
-                memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
-                if (L->ex_gate_up.type == WT_F32) memcpy(m->Xs + (size_t)s * D, X + (size_t)t * D, sizeof(float) * D);
+            int lut_e = (m->lut_mode != LUT_MODE_OFF) &&
+                        (model_lut_cpu_route(m, L->ex_gate_up.type, (int64_t)2 * MI, D, n, sens) == 1);
+            int use_hoist_gather = lut_e && hoist_on && (n <= LUT_MAX_KERNEL_T);
+            int need_xs = (L->ex_gate_up.type == WT_F32) || (lut_e && !use_hoist_gather);
+            if (ex_need_q || need_xs) {
+                for (int s = s0; s < s0 + n; s++) {
+                    int t = m->slot_tok[s];
+                    if (ex_need_q) {
+                        memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, D);
+                        memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * XD_ROW(nb));
+                    }
+                    if (need_xs) memcpy(m->Xs + (size_t)s * D, X + (size_t)t * D, sizeof(float) * D);
+                }
             }
-            xf_e = m->Xs + (size_t)s0 * D;
-            xq_e = m->qa + (size_t)s0 * D;
-            xd_e = m->qad + s0 * XD_ROW(nb);
+            xf_e = need_xs ? (m->Xs + (size_t)s0 * D) : NULL;
+            xq_e = ex_need_q ? (m->qa + (size_t)s0 * D) : NULL;
+            xd_e = ex_need_q ? (m->qad + s0 * XD_ROW(nb)) : NULL;
+            if (use_hoist_gather) tok_ids = m->slot_tok + s0;
         }
         QMat w = expert_rows(m,L,e,0,(int64_t)2*MI);
-        jobs[nj++] = job(&w, n, xf_e, D, xq_e, xd_e, m->GU + (size_t)s0 * 2 * MI, 2 * MI);
+        jobs[nj] = job(&w, n, xf_e, D, xq_e, xd_e, m->GU + (size_t)s0 * 2 * MI, 2 * MI);
+        jobs[nj].lut_tok_ids = tok_ids;
+        nj++;
     }
     int layer = (int)(L - m->layers);
     if (layer >= 0 && layer < MAX_LAYERS && T <= 8) {
@@ -5054,10 +5805,17 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
     }
     if (spec_meter) spec_meter->cpu_expert_sets += (unsigned)nj;
     mm_run_ex(m, jobs, nj, nj);
+    lut_hoist_end(m);
     int8_t *qe = m->qb; float *de = m->qbd;
+    int all_lut_dn = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
+                     (model_lut_cpu_route(m, L->ex_down.type, D, MI, 1, sens) == 1) &&
+                     (T <= LUT_MAX_KERNEL_T || model_lut_cpu_route(m, L->ex_down.type, D, MI, T, sens) == 1);
+    int need_q = !all_lut_dn && needs_packed_input(&L->ex_down);
     if (fused_swiglu_enabled()) {
-        int need_hs = (L->ex_down.type == WT_F32);
-        int need_q = (L->ex_down.type != WT_F32);
+        int lut_dn = (m->lut_mode != LUT_MODE_OFF) &&
+                     (model_lut_cpu_route(m, L->ex_down.type, D, MI, T, sens) == 1 ||
+                      (T > 1 && model_lut_cpu_route(m, L->ex_down.type, D, MI, 1, sens) == 1));
+        int need_hs = (L->ex_down.type == WT_F32 || lut_dn);
         moe_swiglu_quant(m->GU, NA, MI, 2 * MI, need_hs ? m->Hs : NULL, MI,
                          need_q ? qe : NULL, need_q ? de : NULL);
     } else {
@@ -5066,14 +5824,16 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
             float *h = m->Hs + (size_t)s * MI;
             for (int i = 0; i < MI; i++) h[i] = siluf(g[i]) * g[MI + i];
         }
-        quant_rows(m->Hs, NA, MI, MI, qe, de);
+        if (need_q) quant_rows(m->Hs, NA, MI, MI, qe, de);
     }
     nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
         if (!n) continue;
         QMat w = expert_rows(m,L,e,1,D);
-        jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * MI, MI, qe + (size_t)s0 * MI, de + s0 * XD_ROW(MI / QBLOCK),
+        jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * MI, MI,
+                         need_q ? (qe + (size_t)s0 * MI) : NULL,
+                         need_q ? (de + s0 * XD_ROW(MI / QBLOCK)) : NULL,
                          m->DS + (size_t)s0 * D, D);
     }
     mm_run_ex(m, jobs, nj, nj);
@@ -5123,7 +5883,8 @@ static void post_norm_rows(Model *m, const float *w, int T) {
 /* Gemma 4 E-models: the per-layer inputs of the T new rows, (norm(proj(embedding) / sqrt(D)) + table row * sqrt(width)) / sqrt(2), for every layer */
 static void gple_prepare(Model *m, const int *tokens, int T) {
     int D = m->c[C_HIDDEN], NL = m->c[C_LAYERS], pd = m->gple_dim, PW = NL * pd;
-    quant_rows(m->X, T, D, D, m->qa, m->qad);
+    if (mm_needs_q8_input(m, &m->gple_proj, T, 0, lut_is_sensitive(m)))
+        quant_rows(m->X, T, D, D, m->qa, m->qad);
     MMJob j = job(&m->gple_proj, T, m->X, D, m->qa, m->qad, m->PLP, PW);
     mm_run(m, &j, 1);
     float *tab = m->PG;   /* scratch: one table row */
@@ -5140,7 +5901,9 @@ static void gple_prepare(Model *m, const int *tokens, int T) {
 }
 static void ple_block(Model *m, Layer *L, int T) {
     int D = m->c[C_HIDDEN], NL = m->c[C_LAYERS], pd = m->gple_dim;
-    quant_rows(m->H, T, D, D, m->qa, m->qad);
+    int sens = lut_is_sensitive(m);
+    if (mm_needs_q8_input(m, &L->ple_gate, T, 0, sens))
+        quant_rows(m->H, T, D, D, m->qa, m->qad);
     MMJob j = job(&L->ple_gate, T, m->H, D, m->qa, m->qad, m->PG, pd);
     mm_run(m, &j, 1);
     for (int t = 0; t < T; t++) {
@@ -5148,7 +5911,8 @@ static void ple_block(Model *m, Layer *L, int T) {
         const float *pli = m->PLI + ((size_t)t * NL + L->idx) * pd;
         for (int i = 0; i < pd; i++) g[i] = gelu_tanhf(g[i]) * pli[i];
     }
-    quant_rows(m->PG, T, pd, pd, m->qb, m->qbd);
+    if (mm_needs_q8_input(m, &L->ple_proj, T, 0, sens))
+        quant_rows(m->PG, T, pd, pd, m->qb, m->qbd);
     j = job(&L->ple_proj, T, m->PG, pd, m->qb, m->qbd, m->Y, D);
     mm_run(m, &j, 1);
     post_norm_rows(m, L->ple_norm, T);
@@ -5238,7 +6002,8 @@ static void lm_head_mode(Model *m, const float *x, int n, float *logits, int exa
     int D = m->c[C_HIDDEN];
     MP_BEGIN;
     if (profile) profile->full_rows[profile->phase] += (uint64_t)n;
-    if (needs_packed_input(&m->lm_head)) quant_rows(x, n, D, D, m->qa, m->qad);
+    if (mm_needs_q8_input(m, &m->lm_head, n, exact_nt1, lut_is_sensitive(m)))
+        quant_rows(x, n, D, D, m->qa, m->qad);
     MMJob j = job(&m->lm_head, n, x, D, m->qa, m->qad, logits, m->c[C_VOCAB]);
     mm_run_mode(m, &j,1,-1,exact_nt1);
     MP_END(MP_FULL_HEAD);
@@ -5271,7 +6036,7 @@ static void head2_task(void *v, int task, int th) {
 static void build_head2(Model *m, int force) {
     int V = m->c[C_VOCAB], D = m->c[C_HIDDEN];
     int bt = weight_rp_base(m->lm_head.type);
-    if ((V < 32768 && !force) || (bt != WT_Q8 && bt != WT_Q4 && bt != WT_Q3 && bt != WT_IQ4NL && bt != WT_KF4 && bt != WT_GG_Q4_K && bt != WT_GG_Q6_K) || m->lm_head.rows < V) return;
+    if ((V < 32768 && !force) || (bt != WT_Q8 && bt != WT_Q4 && bt != WT_Q3 && bt != WT_IQ4NL && bt != WT_KF4 && bt != WT_TQ2 && bt != WT_GG_Q4_K && bt != WT_GG_Q6_K) || m->lm_head.rows < V) return;
     QMat *h = &m->head2;
     h->type = WT_Q2; h->rows = V; h->cols = D; h->row_bytes = qmat_row_bytes(WT_Q2, D);
     int ntask = (V + H2_ROWS - 1) / H2_ROWS;
@@ -5707,17 +6472,21 @@ static void mtp_rows(Model *m, const float *hid, const int *next, int slot0, int
             memcpy(m->cat2 + (size_t)r * 2 * D, e + (size_t)r * D, sizeof(float) * D);
             rmsnorm(m->cat2 + (size_t)r * 2 * D + D, hid + (size_t)r * D, P->hnorm, D, m->eps, 1);
         }
-        if (P->fc.type != WT_F32) quant_rows(m->cat2, R, 2 * D, 2 * D, m->qa, m->qad);
+        if (mm_needs_q8_input(m, &P->fc, R, 0, lut_is_sensitive(m)))
+            quant_rows(m->cat2, R, 2 * D, 2 * D, m->qa, m->qad);
         MMJob j = job(&P->fc, R, m->cat2, 2 * D, m->qa, m->qad, m->H, D);
         mm_run(m, &j, 1);
     } else {
-        if (P->e_proj.type != WT_F32) quant_rows(e, R, D, D, m->qa, m->qad);
+        int sens = lut_is_sensitive(m);
+        if (mm_needs_q8_input(m, &P->e_proj, R, 0, sens))
+            quant_rows(e, R, D, D, m->qa, m->qad);
         MMJob j = job(&P->e_proj, R, e, D, m->qa, m->qad, m->Y, D);
         mm_run(m, &j, 1);
         for (int r = 0; r < R; r++)
             for (int s = 0; s < HC; s++)
                 rmsnorm(m->cat2 + (size_t)r * W + s * D, hid + (size_t)r * W + s * D, P->hnorm + s * D, D, m->eps, 1);
-        if (P->h_proj.type != WT_F32) quant_rows(m->cat2, R * HC, D, D, m->qa, m->qad);
+        if (mm_needs_q8_input(m, &P->h_proj, R * HC, 0, sens))
+            quant_rows(m->cat2, R * HC, D, D, m->qa, m->qad);
         j = job(&P->h_proj, R * HC, m->cat2, D, m->qa, m->qad, m->H, D);
         mm_run(m, &j, 1);
         for (int r = 0; r < R; r++)
@@ -6425,6 +7194,7 @@ int model_mtp_draft(Model *m, int next_tok, int k, int *drafts) {
     P->pos = slot + 1;
     return copy_or_chain(m, slot, next_tok, k, drafts);
 }
+static void ink_restore_state(Model *m, int row);
 /* Finalize the last successful FWD_SPEC, including width one and full acceptance.
    All target verification modes publish history here, once, before redrafting. */
 static int commit_verified(Model *m, int accepted) {
@@ -6435,20 +7205,24 @@ static int commit_verified(Model *m, int accepted) {
     int n_rows = m->pos - m->spec_base;
     if (keep < n_rows) {
         MP_BEGIN;
-        for (int l = 0; l < m->c[C_LAYERS]; l++) {
-            Layer *L = &m->layers[l];
-            if (L->full) continue;
-            if (L->gpu) {
-                gpu_restore_state(m->gpu, l, keep - 1);
-                if (profile) ++profile->gpu_restore_requests;
-            } else {
-                size_t row = m->df_replay ? 0 : (size_t)(keep - 1);
-                memcpy(L->S, L->S_snap + row * sz, sizeof(float) * sz);
-                if (m->df_replay && accepted) {
-                    LinCtx replay = {m, L, accepted};
-                    pool_run(lin_replay_task, &replay, nv);
+        if (m->ink) {
+            ink_restore_state(m, keep - 1);
+        } else {
+            for (int l = 0; l < m->c[C_LAYERS]; l++) {
+                Layer *L = &m->layers[l];
+                if (L->full) continue;
+                if (L->gpu) {
+                    gpu_restore_state(m->gpu, l, keep - 1);
+                    if (profile) ++profile->gpu_restore_requests;
+                } else {
+                    size_t row = m->df_replay ? 0 : (size_t)(keep - 1);
+                    memcpy(L->S, L->S_snap + row * sz, sizeof(float) * sz);
+                    if (m->df_replay && accepted) {
+                        LinCtx replay = {m, L, accepted};
+                        pool_run(lin_replay_task, &replay, nv);
+                    }
+                    if (profile) profile->recur_restore += (uint64_t)sizeof(float) * sz;
                 }
-                if (profile) profile->recur_restore += (uint64_t)sizeof(float) * sz;
             }
         }
         MP_END(MP_RESTORE);
@@ -8698,7 +9472,7 @@ void model_runtime_memory(const Model *m, ModelRuntimeMemory *o) {
     const ModelStorage *r=rm_view(m);
     unsigned *bad=&o->overflow;
     *bad=r->overflow;
-    o->mapped=rm_add(m->mf.size,r->rp_mf.size,bad); o->dflash_mapped=m->df.mf.size;
+    o->mapped=rm_add(rm_add(m->mf.size,r->rp_mf.size,bad),lut_cache_mapped_bytes(&r->lut_cache),bad); o->dflash_mapped=m->df.mf.size;
     o->prefetched_requests=r->prefetch;
 #if defined(__x86_64__) || defined(_M_X64)
     for (int i=0;i<g_rp_n;i++) if (g_rp[i].m==m && !g_rp[i].mapped)
@@ -8763,7 +9537,7 @@ unsigned model_session_caps(const Model *m) {
     if (gpu_failed(m->gpu)) return caps;
     if (m->loopres) return m->verify_cap > 0 ? (caps | SESSION_COMMIT) : caps;
     caps|=SESSION_CONTINUE;
-    if (model_spec_limit(m)>0 && !m->ink) caps|=SESSION_COMMIT;
+    if (model_spec_limit(m)>0) caps|=SESSION_COMMIT;
     if (m->qssd) return caps;
     caps|=SESSION_RESTORE;
     if (!m->df.ring_layers && !model_is_dense_pilot(m) &&
@@ -8983,7 +9757,10 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
         !isfinite(o->ram_budget) || o->ram_budget<0)) return -1;
     const int ink = c[C_FAMILY] == FAMILY_INKLING2;
     int gemma = c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 2);
+    const int si = c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 8) != 0;
+    const int scalar_gate = (gg && gg->lfm3) || si;
     if (c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 8) && gpu_layers > 0 && gpu_layers < nl) return -1;
+    if (c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 16) && gpu_layers > 0) return -1;
     int first_share = gemma && c[C_G_KVSHARE] > 0 ? nl - c[C_G_KVSHARE] : nl;
     if (first_share < 1) return -1;
     const int mtp = o->mtp && c[C_MTP_LAYERS] > 0 &&
@@ -9034,11 +9811,14 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     uint64_t nk = c[C_LIN_NK], nv = c[C_LIN_NV], dk = c[C_LIN_DK], dv = c[C_LIN_DV], VD = 0, CD = 0;
     MADD(VD,nv,dv,1); MADD(CD,nk,dk,2); MADD(CD,VD,1,1);
     if (gg && gg->lfm2) { CD=3*D; VD=D; }
+    uint64_t ZD = (scalar_gate && nh > VD) ? nh : VD;
+    int has_vres = 0;
     uint64_t kvh[MAX_LAYERS], head[MAX_LAYERS], idx[MAX_LAYERS], DI = c[C_INTER];
     for (int l = 0; l < nl; ++l) {
         head[l] = c[C_HEAD_DIM]; kvh[l] = c[C_KV_HEADS];
         const VkllmTensor *t = mem_layer(meta,l,"mlp.gate_proj.weight");
         if (t && t->ndim == 2) DI = mem_max(DI,t->shape[0]);
+        if (mem_layer(meta,l,"self_attn.v_proj.vres_lambda")) has_vres = 1;
         idx[l] = c[C_IDX_HEADS] > 0 &&
             mem_layer(meta,l,"self_attn.indexer.index_qk_proj.weight") != NULL;
         if (idx[l] && (!c[C_IDX_DIM] || !c[C_IDX_RATIO])) return -1;
@@ -9078,13 +9858,13 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     /* The largest operands below remain within a signed int product at the
        loader sites that do not promote before multiplying. */
     if (hd > INT_MAX / 2 || !nh || nh > INT_MAX / hd / 2 || W > INT_MAX / 4 ||
-        CD > INT_MAX || VD > INT_MAX || (K + 1) * D > INT_MAX ||
+        CD > INT_MAX || VD > INT_MAX || ZD > INT_MAX || (K + 1) * D > INT_MAX ||
         (K + 1) * IM > INT_MAX / 2 || DI > INT_MAX / 2 || B * (K+1) > INT_MAX ||
-        B * E > INT_MAX || B * mem_max(CD, mem_max(R, mem_max(PD, W))) > INT_MAX ||
+        B * E > INT_MAX || B * mem_max(ZD, mem_max(CD, mem_max(R, mem_max(PD, W)))) > INT_MAX ||
         B > INT_MAX/2 || (nv && B>INT_MAX/nv/2) ||
         B * nkv > INT_MAX / hd || B * nh > INT_MAX / hd / 2 ||
         (ih+1) * (id ? id : 1) > (uint64_t)INT_MAX / B) return -1;
-    uint64_t qmax = mem_max(2*W,mem_max((K+1)*D,mem_max(PD,mem_max(VD,
+    uint64_t qmax = mem_max(2*W,mem_max((K+1)*D,mem_max(PD,mem_max(ZD,
                     mem_max(nh*hd,mem_max(CD,mem_max((K+1)*IM,DI)))))));
     uint64_t wide = 2 * mem_max(DI,(K+1)*IM), qa = 0;
     MADD(qa,B,qmax,1);
@@ -9107,7 +9887,7 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     MADD(m->scratch,mem_max(W,4096),16,1);
     MADD(m->scratch,qa,2,1);
     MADD(m->scratch,XD_ROW(qa/QBLOCK)+64,8,1);
-    MADD(m->scratch,B,CD+2*VD+2*nv+4*nh*hd+2*nkv*hd,4);
+    MADD(m->scratch,B,CD+ZD+VD+2*nv+4*nh*hd+(has_vres?3:2)*nkv*hd,4);
     MADD(m->scratch,B,((ih+1)+(ih?ih:1))*(id?id:1),4);
     MADD(m->scratch,B,(uint64_t)c[C_IDX_BUDGET]+rat+2,4);
     MADD(m->scratch,threads,ctx,8);
@@ -9515,6 +10295,17 @@ static void kv_pick(Model *m, const ModelOptions *opt, const Gpu *gpu) {
         double limit = usable ? 0.30 * (double)usable : 0.25 * (double)(sys_ram_avail() ? sys_ram_avail() : sys_ram_total() / 2);
         m->kv_auto = 1;
         m->kvt = limit <= 0 || gb[0] * 1e9 <= limit ? KV_F16 : gb[1] * 1e9 <= limit ? KV_Q8 : KV_Q4;
+        if (m->kvt == KV_F16 && usable > 0 && usable <= (12ull << 30) &&
+            !opt->gpu_prefill_only && !m->qsp && !m->qssd && env_bool_default("VKLLM_KV_AUTO_Q8", 1)) {
+            int gqa_f16 = env_bool_default("VKLLM_GQA_DECODE", 0);
+            double kv_saved = elems[0] - elems[1];
+            double min_save = (m->c[C_EXPERTS] > 0 ? 256.0 : 128.0) * 1024.0 * 1024.0;
+            double total_need = (double)m->mf.size + elems[0] + 512.0 * 1024.0 * 1024.0;
+            if (!gqa_f16 && kv_saved >= min_save && total_need > 0.70 * (double)usable &&
+                (limit <= 0 || elems[1] <= limit)) {
+                m->kvt = KV_Q8;
+            }
+        }
     }
     m->kv_row = kv_row_bytes(m->kvt, hd); m->kv_gb = gb[m->kvt]; m->kv_f16_gb = gb[0];
     for (int l = 0; l < m->c[C_LAYERS]; l++) m->layers[l].kv_row = kv_row_bytes(m->kvt, m->layers[l].hd);
@@ -9540,7 +10331,7 @@ static int dp_by_offset(const void *a, const void *b) {
     return (ta->offset>tb->offset)-(ta->offset<tb->offset);
 }
 static int dp_row_extent(const VkllmTensor *t) {
-    if (t->ndim>4 || t->type>WT_Q8A64 || t->type==WT_Q2) return 0;
+    if (t->ndim>4 || t->type>WT_TQ2 || t->type==WT_Q2) return 0;
     if (t->type==WT_Q8A64 && t->ndim!=2) return 0;
     for (unsigned j=t->ndim;j<4;j++) if (t->shape[j]) return 0;
     uint64_t rows=1, cols=t->ndim ? t->shape[t->ndim-1] : 1;
@@ -10013,11 +10804,20 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         if (gg_load_weights(m)) {
             free(rm_store(m)->gguf_allocation);model_meta_free(gg_meta);free(m);return NULL;
         }
-        fprintf(stderr,"direct GGUF v3 %s (%s): %u Q4_0 + %u Q8_0 tensors, %u Q4_K + %u Q6_K in place; mapped %" PRIu64
-                " B, converted arena + alignment %" PRIu64 " B, tokenizer %" PRIu64 " B\n",
-                gg->arch[0]?gg->arch:(gg->lfm3?"lfm3":gg->lfm2?"lfm2":gg->qwen3?"qwen3":"llama"),
-                gg->chat_ok?"chat":"raw",
-                gg->q4_tensors,gg->q8_tensors,gg->q4_k_tensors,gg->q6_k_tensors,m->mf.size,gguf_arena_bytes(gg),gg->tokenizer_bytes);
+        if (gg->tq2_tensors) {
+            fprintf(stderr,"direct GGUF v3 %s (%s): %u TQ2 + %u Q4_0 + %u Q8_0 tensors, %u Q4_K + %u Q6_K in place; mapped %" PRIu64
+                    " B, converted arena + alignment %" PRIu64 " B, tokenizer %" PRIu64 " B\n",
+                    gg->arch[0]?gg->arch:(gg->lfm3?"lfm3":gg->lfm2?"lfm2":gg->qwen3?"qwen3":"llama"),
+                    gg->chat_ok?"chat":"raw",
+                    gg->tq2_tensors,gg->q4_tensors,gg->q8_tensors,gg->q4_k_tensors,gg->q6_k_tensors,
+                    m->mf.size,gguf_arena_bytes(gg),gg->tokenizer_bytes);
+        } else {
+            fprintf(stderr,"direct GGUF v3 %s (%s): %u Q4_0 + %u Q8_0 tensors, %u Q4_K + %u Q6_K in place; mapped %" PRIu64
+                    " B, converted arena + alignment %" PRIu64 " B, tokenizer %" PRIu64 " B\n",
+                    gg->arch[0]?gg->arch:(gg->lfm3?"lfm3":gg->lfm2?"lfm2":gg->qwen3?"qwen3":"llama"),
+                    gg->chat_ok?"chat":"raw",
+                    gg->q4_tensors,gg->q8_tensors,gg->q4_k_tensors,gg->q6_k_tensors,m->mf.size,gguf_arena_bytes(gg),gg->tokenizer_bytes);
+        }
     } else {
         m->dir = (const VkllmTensor *)(m->mf.base + hdr->dir_offset);
         if (tok_load(&m->tok, m->mf.base + hdr->tok_offset, hdr->tok_size)) { fprintf(stderr, "error: bad tokenizer\n"); exit(1); }
@@ -10059,6 +10859,19 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         snprintf(n, sizeof n, "layers.%d.", physical);
         decoder_layer(&weights, &m->layers[l], n, hdr->layer_types[physical]);
         m->layers[l].idx = l;
+        char sn_name[128];
+        snprintf(sn_name, sizeof sn_name, "layers.%d.self_attn.attn_sub_norm.weight", physical);
+        if (find_tensor(m, sn_name)) {
+            if (!rm_store(m)->attn_sub_norm)
+                rm_store(m)->attn_sub_norm = (const float **)calloc((size_t)NL, sizeof(const float *));
+            if (rm_store(m)->attn_sub_norm) rm_store(m)->attn_sub_norm[l] = get_f32(m, sn_name);
+        }
+        snprintf(sn_name, sizeof sn_name, "layers.%d.mlp.ffn_sub_norm.weight", physical);
+        if (find_tensor(m, sn_name)) {
+            if (!rm_store(m)->ffn_sub_norm)
+                rm_store(m)->ffn_sub_norm = (const float **)calloc((size_t)NL, sizeof(const float *));
+            if (rm_store(m)->ffn_sub_norm) rm_store(m)->ffn_sub_norm[l] = get_f32(m, sn_name);
+        }
     }
     m->qgate = 1; m->attn_mul = 1.0f;
     {   /* the chat template's default system prompt, one byte per element of an i64 tensor */
@@ -10205,13 +11018,14 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     int nk = m->c[C_LIN_NK], nv = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV];
     int CD = 2 * nk * dk + nv * dv, VD = nv * dv, E = m->c[C_EXPERTS] > 0 ? m->c[C_EXPERTS] : 1, K = m->c[C_TOPK];
     if (m->lfm2) { CD=3*D; VD=D; }
+    int ZD = ((m->lfm3 || m->si) && nh > VD) ? nh : VD;
     int MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER], IM = MI > SI ? MI : SI, DI = m->imax;
     int ih = m->c[C_IDX_HEADS], id = m->c[C_IDX_DIM], ratio = m->c[C_IDX_RATIO] > 0 ? m->c[C_IDX_RATIO] : 1, budget = m->c[C_IDX_BUDGET];
     int PD = m->c[C_PLE_DIM], R = m->c[C_HC_RANK] > 0 ? m->c[C_HC_RANK] : 1;
     if (dk > 512 || dv > 512) { fprintf(stderr, "error: head too large\n"); exit(1); }
     if (m->c[C_EXPERTS] <= 0) K = 0;
     size_t qmax = (size_t)W * 2;
-    size_t cand[] = {(size_t)(K + 1) * D, (size_t)PD, (size_t)VD, (size_t)nh * hd, (size_t)CD, (size_t)(K + 1) * IM, (size_t)DI};
+    size_t cand[] = {(size_t)(K + 1) * D, (size_t)PD, (size_t)ZD, (size_t)nh * hd, (size_t)CD, (size_t)(K + 1) * IM, (size_t)DI};
     for (int i = 0; i < 7; i++) if (cand[i] > qmax) qmax = cand[i];
     size_t wide = (size_t)(2 * DI > 2 * (K + 1) * IM ? 2 * DI : 2 * (K + 1) * IM);
     m->H = AF(B * W); m->normed = AF(B * W); m->mid = AF(B * R); m->upb = AF(B * W);
@@ -10219,7 +11033,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     m->tmp = AF(4 * (W > 4096 ? W : 4096));
     m->qa = (int8_t *)rm_aligned(m,RM_SCRATCH,(size_t)B * qmax); m->qad = AF(XD_ROW(B * qmax / QBLOCK) + 64);
     m->qb = (int8_t *)rm_aligned(m,RM_SCRATCH,(size_t)B * qmax); m->qbd = AF(XD_ROW(B * qmax / QBLOCK) + 64);
-    m->QKV = AF(B * CD); m->Z = AF(B * VD); m->BA = AF(B * 2 * nv); m->CORE = AF(B * VD);
+    m->QKV = AF(B * CD); m->Z = AF((size_t)B * ZD); m->BA = AF(B * 2 * nv); m->CORE = AF(B * VD);
     m->QP = AF(B * nh * hd * 2); m->KP = AF(B * nkv * hd); m->VP = AF(B * nkv * hd);
     if (m->vres) m->V0 = AF((size_t)B * nkv * hd);
     m->IDX = AF(B * (ih + 1) * (id > 0 ? id : 1)); m->QH = AF(B * nh * hd); m->IQ = AF(B * (ih > 0 ? ih : 1) * (id > 0 ? id : 1)); m->AO = AF(B * nh * hd);
@@ -10365,10 +11179,17 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
 #endif
     int df_gpu_want = m->df.present && opt->draft_gpu_layers != 0 && !m->ink;
     int gpo = 0;   /* gpu_prefill_only took over: prefill-sized chunks run on the GPU, decode on the CPU (decided below) */
+    m->lut_mode = lut_resolve_mode(g_lut_mode);
+    m->lut_prec = lut_resolve_prec(g_lut_prec);
+    lut_plan_init_host(m->lut_mode, m->lut_prec, 0, 1, 1, 0, 0, 16, 0.0, 0.0, 0u, &rm_store(m)->lut_plan);
     if ((m->qsp > 0 || m->qssd) && (opt->gpu_layers != 0 || opt->gpu_prefill_only))
         fprintf(stderr, "note: kv_sparse_pages / kv_ssd keep the attention on the CPU (the GPU attention path is not paged)\n");
+    int is_bitnet_cpu = (m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 16)) ||
+                        rm_view(m)->attn_sub_norm != NULL || rm_view(m)->ffn_sub_norm != NULL;
+    if (is_bitnet_cpu && (opt->gpu_layers != 0 || opt->gpu_prefill_only))
+        fprintf(stderr, "gpu: native ternary / BitNet layers run on the CPU LUT engine; using the CPU\n");
     const int ink_open = opt->gpu_layers != 0 && m->ink;
-    const int route_open = !(m->qsp > 0 || m->qssd) && (opt->gpu_layers != 0 || opt->gpu_prefill_only || df_gpu_want);
+    const int route_open = !is_bitnet_cpu && !(m->qsp > 0 || m->qssd) && (opt->gpu_layers != 0 || opt->gpu_prefill_only || df_gpu_want);
     if (!route_open && (opt->gpu_layers || opt->gpu_prefill_only || df_gpu_want))
         rm_store(m)->route_reason="paged-cpu";
     if (ink_open || route_open) {
@@ -10441,7 +11262,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             return NULL;
         }
     }
-    if (m->ink) ink_alloc(m);
+    if (m->ink) { ink_alloc(m); m->softcap = m->ink->softcap; }
     /* Task 4.6.1: the Quest selection buffers and the kv_ssd spill file layout (one record per
        page = the K rows then the V rows, layer by layer in layer order) */
     if (m->qsp > 0) {
@@ -10491,7 +11312,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     }
     if (m->gpu && df_gpu_want && gpu_df_setup(m->gpu, session_graph(m)) == 0) m->df_gpu = 1;
     if (gpu_failed(m->gpu)) { model_free(m); return NULL; }
-    if (m->gpu && opt->gpu_head != 0 && !m->ink && !gpo && m->gpu_last == NL && m->gpu_first < NL && gpu_head_setup(m->gpu, session_graph(m), 1) == 0) m->head_gpu = 1;
+    if (m->gpu && opt->gpu_head != 0 && (!m->ink || env_bool_default("VKLLM_INK_GPU_HEAD", 1)) && !gpo && m->gpu_last == NL && m->gpu_first < NL && gpu_head_setup(m->gpu, session_graph(m), 1) == 0) m->head_gpu = 1;
     if (gpu_failed(m->gpu)) { model_free(m); return NULL; }
     if (m->gpu) gpu_set_replay(m->gpu, opt->gpu_replay);
     if (m->gpu && !m->df_gpu && opt->gpu_layers == 0 && !m->ink && !gpo)
@@ -10526,6 +11347,73 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     m->copy_on = opt->copy_ahead || (lr_spec && env_bool_default("VKLLM_AUTO_COPY", 1));
     m->syntax_spec = env_bool_default("VKLLM_SYNTAX_SPEC", 1);
     m->ex_prefetch = env_bool_default("VKLLM_CPU_EX_PREFETCH", 1);
+    if (m->lut_mode != LUT_MODE_OFF) {
+        int max_lut_cols = D;
+        int lut_cands[] = {
+            2 * D, W, R, nh * m->hdm, VD, m->imax, MI, SI, PD, m->gple_dim,
+            m->df.on ? m->df.feat_w : 0, m->df.on ? m->df.H : 0,
+            m->df.on ? m->df.nh * m->df.hd : 0, m->df.on ? m->df.I : 0
+        };
+        for (size_t ci = 0; ci < sizeof(lut_cands) / sizeof(lut_cands[0]); ci++) {
+            if (lut_cands[ci] > max_lut_cols) max_lut_cols = lut_cands[ci];
+        }
+        int has_tq2 = 0;
+        if (m->dir && m->ndir > 0) {
+            for (int di = 0; di < m->ndir; di++) {
+                const VkllmTensor *t = &m->dir[di];
+                if (t->type == WT_TQ2) has_tq2 = 1;
+                if (t->ndim >= 2 && t->ndim <= 4) {
+                    uint64_t tc = t->shape[t->ndim - 1];
+                    if (tc <= (1u << 20) && (int)tc > max_lut_cols &&
+                        lut_cpu_route_ex(LUT_MODE_ON, m->lut_prec, (int)t->type, (int)tc, 1, 1) == 1) {
+                        max_lut_cols = (int)tc;
+                    }
+                }
+            }
+        }
+        int scratch_act_kind = has_tq2 ? LUT_ACT_TL1 : LUT_ACT_BP4;
+        int hoist_cols = W > D ? W : D;
+        size_t align32 = 31u;
+        size_t h_cap = (lut_act_scratch_bytes_ex(hoist_cols, LUT_HOIST_MAX_T, m->lut_prec, scratch_act_kind) + 63u) & ~(size_t)63u;
+        size_t wide_one = (lut_act_scratch_bytes_ex(max_lut_cols, LUT_MAX_KERNEL_T, m->lut_prec, scratch_act_kind) + align32) & ~align32;
+        size_t b_cap = 2u * wide_one;
+        if (K > 0) {
+            size_t moe1 = (size_t)(LUT_MAX_KERNEL_T * K + LUT_MAX_KERNEL_T) *
+                          ((lut_act_scratch_bytes_ex(D, 1, m->lut_prec, scratch_act_kind) + align32) & ~align32);
+            int dn_w = MI > 0 ? MI : D;
+            size_t moe2 = (size_t)(LUT_MAX_KERNEL_T * K) *
+                          ((lut_act_scratch_bytes_ex(dn_w, 1, m->lut_prec, scratch_act_kind) + align32) & ~align32);
+            if (SI > 0) moe2 += (lut_act_scratch_bytes_ex(SI, LUT_MAX_KERNEL_T, m->lut_prec, scratch_act_kind) + align32) & ~align32;
+            if (moe1 > b_cap) b_cap = moe1;
+            if (moe2 > b_cap) b_cap = moe2;
+        }
+        b_cap = (b_cap + 63u) & ~(size_t)63u;
+        size_t tot_lut = h_cap + b_cap;
+        uint8_t *lbuf = tot_lut ? (uint8_t *)rm_aligned(m, RM_SCRATCH, tot_lut) : NULL;
+        if (lbuf) {
+            rm_store(m)->lut_scratch   = lbuf;
+            rm_store(m)->lut_hoist_cap = h_cap;
+            rm_store(m)->lut_batch_cap = b_cap;
+        }
+        lut_plan_init_host(m->lut_mode, m->lut_prec, m->gpu != NULL, 1, 1, 0, 0, 16,
+                           0.0, 0.0, lbuf ? tot_lut : 0u, &rm_store(m)->lut_plan);
+        fprintf(stderr, "lut: %s (%s, %s activation tables, %.1f KB scratch)\n",
+                lut_mode_name(m->lut_mode), lut_isa_name(),
+                m->lut_prec == LUT_PREC_FP32 ? "fp32" : "int16",
+                (double)(lbuf ? tot_lut : 0u) / 1024.0);
+    } else {
+        lut_plan_init_host(m->lut_mode, m->lut_prec, m->gpu != NULL, 1, 1, 0, 0, 16,
+                           0.0, 0.0, 0u, &rm_store(m)->lut_plan);
+    }
+    {
+        int want_lut_compile = g_lut_compile || env_bool_default("VKLLM_LUT_COMPILE", 0);
+        uint64_t lut_cap = g_lut_cache_max_bytes;
+        if (((m->lut_mode != LUT_MODE_OFF && lut_cap > 0u) || want_lut_compile) &&
+            !gg && !opt->loopres && !dense_pilot &&
+            m->mf.base && m->ndir > 0) {
+            lut_cache_setup_model(m, want_lut_compile, lut_cap);
+        }
+    }
     if (opt->fast_scores) build_head2(m, opt->fast_scores == 2);
     weight_io_init(m,opt->preload?opt->ram_budget:0.0);
 #if defined(__x86_64__) || defined(_M_X64)
@@ -10658,12 +11546,15 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
        setup. A direct FWD_SPEC caller must not access absent CPU or GPU snapshots.
        Plain attention undoes by position alone. GPU recurrent state_bytes() reserves
        SPEC_MAX copies only when MTP or DFlash tensors were present at upload. */
-    m->verify_cap = (m->ink || (m->loopres && !lr_spec)) ? -1
+    m->verify_cap = m->ink ? (env_bool_default("VKLLM_INK_SPEC", 1) ? SPEC_MAX : -1)
+                  : (m->loopres && !lr_spec) ? -1
                   : (m->mtp.on || m->df.on || m->ss || lr_spec ? m->spec_cap : SPEC_MAX);
-    for (int l = 0; l < NL; ++l) if (!m->layers[l].full) {
-        const Layer *L = &m->layers[l];
-        int cap = L->gpu ? (m->mtp.present || m->df.present ? SPEC_MAX : 0) : (L->S_snap ? m->spec_cap : 0);
-        if (m->verify_cap > cap) m->verify_cap = cap;
+    if (!m->ink) {
+        for (int l = 0; l < NL; ++l) if (!m->layers[l].full) {
+            const Layer *L = &m->layers[l];
+            int cap = L->gpu ? (m->mtp.present || m->df.present ? SPEC_MAX : 0) : (L->S_snap ? m->spec_cap : 0);
+            if (m->verify_cap > cap) m->verify_cap = cap;
+        }
     }
     model_reset(m);
     return m;
@@ -10718,6 +11609,7 @@ void model_free(Model *m) {
     apple_compute_destroy(m->apple);
 #endif
     if (m->gpu) gpu_close(m->gpu);
+    if (m->ink) ink_free_cpu(m);
     raw_close(&m->raw);
     aligned_free(m->iobuf);
     if (!model_is_gguf(m)) {
@@ -10730,6 +11622,10 @@ void model_free(Model *m) {
     rp_free_model(m);   /* Task 4.6.3: the pre-transposed weight copies of this model */
 #endif
     unmap_file(&rm_store(m)->rp_mf);
+    lut_cache_close(&rm_store(m)->lut_cache);
+    aligned_free(rm_store(m)->lut_scratch);
+    free(rm_store(m)->attn_sub_norm);
+    free(rm_store(m)->ffn_sub_norm);
     ss_free(m->ss);
     if (model_is_gguf(m)) {
         ModelStorage *r=rm_store(m);
@@ -10751,7 +11647,7 @@ int model_cfg(const Model *m, int key) { return key >= 0 && key < C_COUNT ? m->c
 const Tokenizer *model_tokenizer(const Model *m) { return &m->tok; }
 const uint8_t *model_file_base(const Model *m) { return m->mf.base; }
 
-static const char *tname(int t) { t = weight_rp_base(t); return t == WT_GG_Q4_K ? "q4_k" : t == WT_GG_Q6_K ? "q6_k" : t == WT_F32 ? "f32" : t == WT_Q8 ? "q8" : t == WT_Q8A64 ? "q8a64" : t == WT_Q4 ? "q4" : t == WT_IQ4NL ? "iq4_nl" : t == WT_KF4 ? "kf4" : t == WT_Q3 ? "q3" : t == WT_Q2A ? "q2" : "?"; }
+static const char *tname(int t) { t = weight_rp_base(t); return t == WT_GG_Q4_K ? "q4_k" : t == WT_GG_Q6_K ? "q6_k" : t == WT_F32 ? "f32" : t == WT_Q8 ? "q8" : t == WT_Q8A64 ? "q8a64" : t == WT_Q4 ? "q4" : t == WT_IQ4NL ? "iq4_nl" : t == WT_KF4 ? "kf4" : t == WT_Q3 ? "q3" : t == WT_Q2A ? "q2" : t == WT_TQ2 ? "tq2" : "?"; }
 void model_print_info(const Model *m) {
     int nfull = 0;
     for (int l = 0; l < m->c[C_LAYERS]; l++) nfull += m->layers[l].full;
@@ -10799,6 +11695,8 @@ void model_print_info(const Model *m) {
         if (native_rp) fprintf(stderr, ", native repack active");
     }
 #endif
+    if (rm_view(m)->lut_cache.active)
+        fprintf(stderr, ", lut cache mapped (%.2f GB)", (double)lut_cache_mapped_bytes(&rm_view(m)->lut_cache) / 1e9);
     if (m->skip > 0) fprintf(stderr, ", input skipping %.2f", m->skip);
     if (m->cvec_n) fprintf(stderr, ", control vector on %d layers (%s, %.2f)", m->cvec_n, m->cvec_mode == CVEC_ADD ? "add" : "project", m->cvec_scale);
     if (m->gpu_last > m->gpu_first) {
@@ -10806,4 +11704,555 @@ void model_print_info(const Model *m) {
         if (gpu_po(m->gpu)) fprintf(stderr, " (prompt chunks only: gpu_prefill_only)");
     }
     fprintf(stderr, "\n");
+}
+
+static uint32_t lut_test_lcg(uint32_t *st) {
+    *st = (*st) * 1664525u + 1013904223u;
+    return *st;
+}
+
+static float lut_test_u(uint32_t *st, float lo, float hi) {
+    float u = (float)(lut_test_lcg(st) >> 8) * (1.0f / 16777216.0f);
+    return lo + (hi - lo) * u;
+}
+
+int model_lut_selftest(void) {
+    kernels_init();
+    static const int cols_list[3] = { 96, 256, 288 };
+    static const int nt_list[3]   = { 1, 3, 4 };
+    const int rows = 19; /* covers TR=16 tile + TR=4 tiles + unaligned tail rows */
+    uint32_t rng = 0x51A7B3E9u;
+
+    for (int ci = 0; ci < 3; ci++) {
+        int cols = cols_list[ci];
+        int nb = cols / QBLOCK;
+        size_t rb = weight_row_bytes(WT_TQ2, cols);
+        uint8_t *wbuf = (uint8_t *)calloc((size_t)rows, rb);
+        float *w_f32  = (float *)malloc((size_t)rows * (size_t)cols * sizeof(float));
+        if (!wbuf || !w_f32) { free(wbuf); free(w_f32); return 1; }
+
+        /* Populate deterministic WT_TQ2 rows (all codes {0,1,2} plus illegal code 3 to test clamp). */
+        for (int r = 0; r < rows; r++) {
+            uint8_t *rp = wbuf + (size_t)r * rb;
+            float row_d = (r == 0) ? 1.0f : lut_test_u(&rng, 0.25f, 1.75f);
+            memcpy(rp, &row_d, 4u);
+            uint16_t *sc = (uint16_t *)(rp + 4u);
+            uint8_t *qp  = rp + 4u + (size_t)nb * 2u;
+            for (int b = 0; b < nb; b++) {
+                sc[b] = f32_to_f16(lut_test_u(&rng, 0.1f, 0.9f));
+                for (int k = 0; k < 8; k++) {
+                    uint8_t byte = 0u;
+                    for (int s = 0; s < 4; s++) {
+                        uint8_t c = (uint8_t)(lut_test_lcg(&rng) % 3u);
+                        if (r == 17 && b == nb - 1 && k == 7 && s == 3) c = 3u; /* illegal code -> clamp to 1 (0) */
+                        byte |= (uint8_t)(c << (2 * s));
+                    }
+                    qp[(size_t)b * 8u + (size_t)k] = byte;
+                }
+            }
+            dequant_row_raw(WT_TQ2, rp, cols, w_f32 + (size_t)r * (size_t)cols);
+        }
+
+        QMat W0 = { .data = wbuf, .type = WT_TQ2, .rows = rows, .cols = cols, .row_bytes = rb };
+
+        /* Compile TL1 (TR=4, TR=16) and TL2 (TR=16, TR=4) in-memory tiles. */
+        uint64_t sz_tl1_4  = lut_tile_bytes(LUT_KIND_TL1, 4u,  rows, cols);
+        uint64_t sz_tl1_16 = lut_tile_bytes(LUT_KIND_TL1, 16u, rows, cols);
+        uint64_t sz_tl2_4  = lut_tile_bytes(LUT_KIND_TL2, 4u,  rows, cols);
+        uint64_t sz_tl2_16 = lut_tile_bytes(LUT_KIND_TL2, 16u, rows, cols);
+        uint8_t *b_tl1_4  = (uint8_t *)aligned_alloc64((size_t)sz_tl1_4);
+        uint8_t *b_tl1_16 = (uint8_t *)aligned_alloc64((size_t)sz_tl1_16);
+        uint8_t *b_tl2_4  = (uint8_t *)aligned_alloc64((size_t)sz_tl2_4);
+        uint8_t *b_tl2_16 = (uint8_t *)aligned_alloc64((size_t)sz_tl2_16);
+        if (!b_tl1_4 || !b_tl1_16 || !b_tl2_4 || !b_tl2_16 ||
+            lut_compile_tensor_kind(wbuf, rows, cols, WT_TQ2, LUT_KIND_TL1, 4u,  b_tl1_4,  (size_t)sz_tl1_4,  0) != 0 ||
+            lut_compile_tensor_kind(wbuf, rows, cols, WT_TQ2, LUT_KIND_TL1, 16u, b_tl1_16, (size_t)sz_tl1_16, 0) != 0 ||
+            lut_compile_tensor_kind(wbuf, rows, cols, WT_TQ2, LUT_KIND_TL2, 4u,  b_tl2_4,  (size_t)sz_tl2_4,  0) != 0 ||
+            lut_compile_tensor_kind(wbuf, rows, cols, WT_TQ2, LUT_KIND_TL2, 16u, b_tl2_16, (size_t)sz_tl2_16, 0) != 0) {
+            fprintf(stderr, "error: lut-check: tile compilation failed (cols=%d)\n", cols);
+            free(wbuf); free(w_f32);
+            aligned_free(b_tl1_4); aligned_free(b_tl1_16); aligned_free(b_tl2_4); aligned_free(b_tl2_16);
+            return 1;
+        }
+
+        LutTensorView views[4] = {
+            { b_tl1_4,  (size_t)sz_tl1_4,  rows, rows & ~3,  cols, WT_TQ2, LUT_KIND_TL1, 4u,  0u },
+            { b_tl1_16, (size_t)sz_tl1_16, rows, rows & ~15, cols, WT_TQ2, LUT_KIND_TL1, 16u, 0u },
+            { b_tl2_4,  (size_t)sz_tl2_4,  rows, rows & ~3,  cols, WT_TQ2, LUT_KIND_TL2, 4u,  0u },
+            { b_tl2_16, (size_t)sz_tl2_16, rows, rows & ~15, cols, WT_TQ2, LUT_KIND_TL2, 16u, 0u }
+        };
+
+        for (int ni = 0; ni < 3; ni++) {
+            int nt = nt_list[ni];
+            for (int reg = 0; reg < 3; reg++) {
+                float *xf    = (float *)calloc((size_t)nt * (size_t)cols, sizeof(float));
+                float *y_ref = (float *)calloc((size_t)nt * (size_t)rows, sizeof(float));
+                float *y_got = (float *)calloc((size_t)nt * (size_t)rows, sizeof(float));
+                int8_t *xq   = (int8_t *)calloc((size_t)nt * (size_t)cols, 1u);
+                float  *xd   = (float *)calloc((size_t)nt * XD_ROW(nb), sizeof(float));
+                size_t sc_cap = lut_act_scratch_bytes_ex(cols, nt, LUT_PREC_FP32, LUT_ACT_TL1);
+                void *scratch = aligned_alloc64(sc_cap);
+                if (!xf || !y_ref || !y_got || !xq || !xd || !scratch) {
+                    free(xf); free(y_ref); free(y_got); free(xq); free(xd); aligned_free(scratch);
+                    free(wbuf); free(w_f32);
+                    aligned_free(b_tl1_4); aligned_free(b_tl1_16); aligned_free(b_tl2_4); aligned_free(b_tl2_16);
+                    return 1;
+                }
+
+                float max_x = 1.0f;
+                if (reg == 0) {
+                    for (int i = 0; i < nt * cols; i++) xf[i] = lut_test_u(&rng, -2.5f, 2.5f);
+                    max_x = 2.5f;
+                } else if (reg == 1) {
+                    for (int i = 0; i < nt * cols; i++) xf[i] = lut_test_u(&rng, -1.0f, 1.0f);
+                    for (int t = 0; t < nt; t++) xf[t * cols] = 100.0f;
+                    max_x = 100.0f;
+                } else {
+                    max_x = 0.0f;
+                }
+
+                /* FP64 ground-truth oracle. */
+                for (int t = 0; t < nt; t++) {
+                    for (int r = 0; r < rows; r++) {
+                        double acc = 0.0;
+                        for (int j = 0; j < cols; j++)
+                            acc += (double)w_f32[(size_t)r * (size_t)cols + (size_t)j] *
+                                   (double)xf[(size_t)t * (size_t)cols + (size_t)j];
+                        y_ref[(size_t)t * (size_t)rows + (size_t)r] = (float)acc;
+                    }
+                }
+
+                /* 1. I2_S-style SIMD baseline (dot_rows + dot_rows4). */
+                for (int t = 0; t < nt; t++)
+                    quantize_row_q8(xf + (size_t)t * (size_t)cols,
+                                    xq + (size_t)t * (size_t)cols,
+                                    xd + (size_t)t * XD_ROW(nb), cols);
+                {
+                    float res16[16];
+                    int r = 0;
+                    for (; r + 4 <= rows; r += 4) {
+                        dot_rows4(&W0, r, nt, xf, cols, xq, xd, cols, res16);
+                        for (int i = 0; i < 4; i++)
+                            for (int t = 0; t < nt; t++)
+                                y_got[(size_t)t * (size_t)rows + (size_t)(r + i)] = res16[i * nt + t];
+                    }
+                    for (; r < rows; r++) {
+                        dot_rows(&W0, r, nt, xf, cols, xq, xd, cols, res16);
+                        for (int t = 0; t < nt; t++)
+                            y_got[(size_t)t * (size_t)rows + (size_t)r] = res16[t];
+                    }
+                    float atol_i2 = (reg == 2) ? 0.0f : (0.35f * max_x);
+                    if (projection_f32_compare(y_ref, y_got, (size_t)nt * (size_t)rows, atol_i2, 3e-2f) != PROJECTION_OK) {
+                        fprintf(stderr, "error: lut-check: WT_TQ2 I2_S SIMD mismatch (cols=%d nt=%d reg=%d)\n", cols, nt, reg);
+                        free(xf); free(y_ref); free(y_got); free(xq); free(xd); aligned_free(scratch);
+                        free(wbuf); free(w_f32);
+                        aligned_free(b_tl1_4); aligned_free(b_tl1_16); aligned_free(b_tl2_4); aligned_free(b_tl2_16);
+                        return 1;
+                    }
+                }
+
+                /* 2-4. Raw TL1 + compiled TL1 (TR=4/16) + compiled TL2 (TR=4/16) in both int16 & fp32. */
+                for (int prec = 0; prec < 2; prec++) {
+                    float atol = (reg == 2) ? 0.0f : (prec == LUT_PREC_FP32 ? 1e-4f : 2.5e-2f * max_x);
+                    float rtol = (reg == 2) ? 0.0f : (prec == LUT_PREC_FP32 ? 1e-4f : 1.5e-2f);
+
+                    LutActTable act;
+                    /* Raw WT_TQ2 + LUT_ACT_TL1 */
+                    if (lut_act_init_ex(&act, scratch, sc_cap, cols, nt, prec, LUT_ACT_TL1) != 0) return 1;
+                    lut_act_build_cpu_ex(xf, cols, cols, nt, prec, LUT_ACT_TL1, &act);
+                    memset(y_got, 0, (size_t)nt * (size_t)rows * sizeof(float));
+                    lut_dot_rows_compiled_cpu(&W0, NULL, 0, rows, xq, xd, cols, &act, y_got, rows);
+                    if (projection_f32_compare(y_ref, y_got, (size_t)nt * (size_t)rows, atol, rtol) != PROJECTION_OK) {
+                        fprintf(stderr, "error: lut-check: raw WT_TQ2 TL1 mismatch (cols=%d nt=%d reg=%d prec=%d)\n", cols, nt, reg, prec);
+                        free(xf); free(y_ref); free(y_got); free(xq); free(xd); aligned_free(scratch);
+                        free(wbuf); free(w_f32);
+                        aligned_free(b_tl1_4); aligned_free(b_tl1_16); aligned_free(b_tl2_4); aligned_free(b_tl2_16);
+                        return 1;
+                    }
+
+                    /* Compiled TL1 (TR=4, TR=16) and TL2 (TR=4, TR=16): both ref tile and CPU dispatch. */
+                    for (int vi = 0; vi < 4; vi++) {
+                        int ak = (views[vi].kind == LUT_KIND_TL2) ? LUT_ACT_TL2 : LUT_ACT_TL1;
+                        if (lut_act_init_ex(&act, scratch, sc_cap, cols, nt, prec, ak) != 0) return 1;
+                        lut_act_build_cpu_ex(xf, cols, cols, nt, prec, ak, &act);
+
+                        memset(y_got, 0, (size_t)nt * (size_t)rows * sizeof(float));
+                        lut_dot_tl_tile_ref(&W0, &views[vi], 0, rows, &act, y_got, rows);
+                        if (projection_f32_compare(y_ref, y_got, (size_t)nt * (size_t)rows, atol, rtol) != PROJECTION_OK) {
+                            fprintf(stderr, "error: lut-check: ref tile mismatch (kind=%u tr=%u cols=%d nt=%d reg=%d prec=%d)\n",
+                                    views[vi].kind, views[vi].tile_rows, cols, nt, reg, prec);
+                            free(xf); free(y_ref); free(y_got); free(xq); free(xd); aligned_free(scratch);
+                            free(wbuf); free(w_f32);
+                            aligned_free(b_tl1_4); aligned_free(b_tl1_16); aligned_free(b_tl2_4); aligned_free(b_tl2_16);
+                            return 1;
+                        }
+
+                        memset(y_got, 0, (size_t)nt * (size_t)rows * sizeof(float));
+                        lut_dot_rows_compiled_cpu(&W0, &views[vi], 0, rows, xq, xd, cols, &act, y_got, rows);
+                        if (projection_f32_compare(y_ref, y_got, (size_t)nt * (size_t)rows, atol, rtol) != PROJECTION_OK) {
+                            fprintf(stderr, "error: lut-check: cpu tile mismatch (kind=%u tr=%u cols=%d nt=%d reg=%d prec=%d)\n",
+                                    views[vi].kind, views[vi].tile_rows, cols, nt, reg, prec);
+                            free(xf); free(y_ref); free(y_got); free(xq); free(xd); aligned_free(scratch);
+                            free(wbuf); free(w_f32);
+                            aligned_free(b_tl1_4); aligned_free(b_tl1_16); aligned_free(b_tl2_4); aligned_free(b_tl2_16);
+                            return 1;
+                        }
+                    }
+                }
+
+                free(xf); free(y_ref); free(y_got); free(xq); free(xd); aligned_free(scratch);
+            }
+        }
+
+        free(wbuf); free(w_f32);
+        aligned_free(b_tl1_4); aligned_free(b_tl1_16); aligned_free(b_tl2_4); aligned_free(b_tl2_16);
+    }
+
+    /* 5. Lossless GGUF ternary transcode round-trip (TQ1_0 / TQ2_0 / I2_S -> WT_TQ2 -> exact 0.0f error). */
+    {
+        uint8_t trits[256];
+        float exact_f32[256], got_f32[256];
+        const float scale_val = 0.125f;
+        const uint16_t scale_f16 = f32_to_f16(scale_val);
+        for (int i = 0; i < 256; i++) {
+            trits[i] = (uint8_t)((i * 7 + 1) % 3);
+            exact_f32[i] = scale_val * (float)((int)trits[i] - 1);
+        }
+
+        uint8_t raw_tq1[54], raw_tq2[66], raw_i2s[64], tq2_row[84];
+        memset(raw_tq1, 0, sizeof(raw_tq1));
+        memset(raw_tq2, 0, sizeof(raw_tq2));
+        memset(raw_i2s, 0, sizeof(raw_i2s));
+
+        /* Encode TQ1_0 (54 B) */
+        for (int m = 0; m < 32; m++) {
+            uint16_t xi = (uint16_t)(trits[m] * 81u + trits[32 + m] * 27u + trits[64 + m] * 9u +
+                                     trits[96 + m] * 3u + trits[128 + m]);
+            raw_tq1[m] = (uint8_t)((xi * 256u + 242u) / 243u);
+        }
+        for (int m = 0; m < 16; m++) {
+            uint16_t xi = (uint16_t)(trits[160 + m] * 81u + trits[176 + m] * 27u + trits[192 + m] * 9u +
+                                     trits[208 + m] * 3u + trits[224 + m]);
+            raw_tq1[32 + m] = (uint8_t)((xi * 256u + 242u) / 243u);
+        }
+        for (int m = 0; m < 4; m++) {
+            uint16_t xi = (uint16_t)(trits[240 + m] * 27u + trits[244 + m] * 9u +
+                                     trits[248 + m] * 3u + trits[252 + m]);
+            raw_tq1[48 + m] = (uint8_t)((xi * 256u + 80u) / 81u);
+        }
+        memcpy(raw_tq1 + 52u, &scale_f16, 2u);
+
+        /* Encode TQ2_0 (66 B) */
+        for (int jj = 0; jj < 2; jj++) {
+            int j_off = jj * 32;
+            for (int m = 0; m < 32; m++) {
+                uint8_t b = 0u;
+                for (int l = 0; l < 4; l++)
+                    b |= (uint8_t)(trits[j_off * 4 + l * 32 + m] << (2 * l));
+                raw_tq2[j_off + m] = b;
+            }
+        }
+        memcpy(raw_tq2 + 64u, &scale_f16, 2u);
+
+        /* Encode I2_S (64 B = 2 x 128-weight blocks) */
+        for (int blk = 0; blk < 2; blk++) {
+            for (int gp = 0; gp < 32; gp++) {
+                raw_i2s[blk * 32 + gp] = (uint8_t)(
+                    (trits[blk * 128 + 0  + gp] << 6) |
+                    (trits[blk * 128 + 32 + gp] << 4) |
+                    (trits[blk * 128 + 64 + gp] << 2) |
+                    (trits[blk * 128 + 96 + gp]));
+            }
+        }
+
+        if (tq1_0_row_to_tq2(raw_tq1, 256, tq2_row) != 0) {
+            fputs("error: lut-check: TQ1_0 transcode failed\n", stderr);
+            return 1;
+        }
+        dequant_row_raw(WT_TQ2, tq2_row, 256, got_f32);
+        if (projection_f32_compare(exact_f32, got_f32, 256u, 0.0f, 0.0f) != PROJECTION_OK) {
+            fputs("error: lut-check: TQ1_0 lossless round-trip mismatch\n", stderr);
+            return 1;
+        }
+
+        if (tq2_0_row_to_tq2(raw_tq2, 256, tq2_row) != 0) {
+            fputs("error: lut-check: TQ2_0 transcode failed\n", stderr);
+            return 1;
+        }
+        dequant_row_raw(WT_TQ2, tq2_row, 256, got_f32);
+        if (projection_f32_compare(exact_f32, got_f32, 256u, 0.0f, 0.0f) != PROJECTION_OK) {
+            fputs("error: lut-check: TQ2_0 lossless round-trip mismatch\n", stderr);
+            return 1;
+        }
+
+        i2_s_row_to_tq2(raw_i2s, 256, scale_val, tq2_row);
+        dequant_row_raw(WT_TQ2, tq2_row, 256, got_f32);
+        if (projection_f32_compare(exact_f32, got_f32, 256u, 0.0f, 0.0f) != PROJECTION_OK) {
+            fputs("error: lut-check: I2_S lossless round-trip mismatch\n", stderr);
+            return 1;
+        }
+    }
+
+    puts("LUT Phase L3 self-test passed (WT_TQ2 I2_S, TL1 TR=4/16, TL2 TR=4/16, int16/fp32, outlier/zero, lossless TQ1_0/TQ2_0/I2_S).");
+    if (gpu_lut_selftest() != 0) return 1;
+
+    /* 6. Phase L5 self-test A: LUT_F_ZERO_BITMAP sparse (>15%) & dense (<=15%) + sub-slice bit-exact parity. */
+    {
+        static const int wtypes[2] = { WT_Q2A, WT_Q3 };
+        const int zrows = 35, zcols = 512;
+        const int znb = zcols / QBLOCK, zngrp = znb / 8;
+        uint32_t zrng = 0xC0DEC515u;
+
+        for (int wi = 0; wi < 2; wi++) {
+            int wt = wtypes[wi];
+            int kind = (wt == WT_Q3) ? LUT_KIND_BP4_Q3 : LUT_KIND_BP4_Q2A;
+            size_t rb = weight_row_bytes(wt, zcols);
+            uint8_t *wbuf = (uint8_t *)calloc((size_t)zrows, rb);
+            float *w_f32  = (float *)malloc((size_t)zrows * (size_t)zcols * sizeof(float));
+            if (!wbuf || !w_f32) { free(wbuf); free(w_f32); return 1; }
+
+            /* Populate sparse tensor:
+               - tile 0 (rows 0..15), group 0 (blocks 0..7): ALL zero (tests whole-supergroup skip)
+               - tile 1 (rows 16..31), group 1 pair u=1 (blocks 10..11): ALL zero (tests block-pair skip)
+               - remaining blocks: ~35% zero blocks so total zero density > 15%. */
+            for (int r = 0; r < zrows; r++) {
+                uint8_t *rp = wbuf + (size_t)r * rb;
+                uint16_t h_dsc = f32_to_f16(lut_test_u(&zrng, 0.02f, 0.08f));
+                uint16_t h_dmn = f32_to_f16(lut_test_u(&zrng, 0.01f, 0.05f));
+                memcpy(rp, &h_dsc, 2u);
+                memcpy(rp + 2u, &h_dmn, 2u);
+                uint8_t *sc8 = rp + 4u;
+                uint8_t *mn8 = sc8 + znb;
+                uint8_t *q   = mn8 + znb;
+                size_t qbytes = rb - (4u + 2u * (size_t)znb);
+                for (size_t qb = 0; qb < qbytes; qb++) q[qb] = (uint8_t)(lut_test_lcg(&zrng) & 0xFFu);
+                for (int b = 0; b < znb; b++) {
+                    int force_zero = (r < 16 && b < 8) || (r >= 16 && r < 32 && (b == 10 || b == 11));
+                    int rand_zero  = (lut_test_lcg(&zrng) % 100u) < 35u;
+                    if (force_zero || rand_zero) {
+                        sc8[b] = 0u;
+                        mn8[b] = 0u;
+                    } else {
+                        sc8[b] = (uint8_t)(1u + (lut_test_lcg(&zrng) % 200u));
+                        mn8[b] = (uint8_t)(1u + (lut_test_lcg(&zrng) % 120u));
+                    }
+                }
+                dequant_row_raw(wt, rp, zcols, w_f32 + (size_t)r * (size_t)zcols);
+            }
+
+            uint64_t zb = 0u, tb = 0u;
+            if (lut_audit_zero_blocks(wbuf, zrows, zcols, (uint32_t)wt, &zb, &tb) != 0 ||
+                tb != (uint64_t)zrows * (uint64_t)znb || zb * 100u <= tb * LUT_ZERO_SKIP_MIN_PCT) {
+                fprintf(stderr, "error: lut-check: L5 sparse zero-block audit failed (wt=%d z=%" PRIu64 "/%" PRIu64 ")\n", wt, zb, tb);
+                free(wbuf); free(w_f32);
+                return 1;
+            }
+
+            QMat W0 = { .data = wbuf, .type = wt, .rows = zrows, .cols = zcols, .row_bytes = rb };
+            static const uint32_t trs[2] = { 4u, 16u };
+            for (int ti = 0; ti < 2; ti++) {
+                uint32_t tr = trs[ti];
+                uint64_t tbytes = lut_tile_bytes(kind, tr, zrows, zcols);
+                uint64_t bmbytes = lut_zero_bitmap_bytes(kind, tr, zrows, zcols);
+                uint8_t *tbuf = (uint8_t *)aligned_alloc64((size_t)tbytes);
+                uint8_t *bmbuf = (uint8_t *)malloc((size_t)bmbytes);
+                if (!tbuf || !bmbuf ||
+                    lut_compile_tensor_kind(wbuf, zrows, zcols, (uint32_t)wt, (uint32_t)kind, tr, tbuf, (size_t)tbytes, 0) != 0 ||
+                    lut_build_zero_bitmap(wbuf, zrows, zcols, (uint32_t)wt, tr, bmbuf, (size_t)bmbytes) != 0) {
+                    fprintf(stderr, "error: lut-check: L5 zero-bitmap build failed (wt=%d tr=%u)\n", wt, tr);
+                    aligned_free(tbuf); free(bmbuf); free(wbuf); free(w_f32);
+                    return 1;
+                }
+
+                LutTensorView v_plain = { tbuf, (size_t)tbytes, zrows, zrows & ~(int64_t)(tr - 1u),
+                                          zcols, (uint32_t)wt, (uint32_t)kind, tr, 0u, NULL };
+                LutTensorView v_bm    = v_plain;
+                v_bm.flags            = LUT_F_ZERO_BITMAP;
+                v_bm.nz_tile_map      = bmbuf;
+
+                static const int znt[3] = { 1, 3, 4 };
+                for (int ni = 0; ni < 3; ni++) {
+                    int nt = znt[ni];
+                    float *xf    = (float *)malloc((size_t)nt * (size_t)zcols * sizeof(float));
+                    float *y_ref = (float *)calloc((size_t)nt * (size_t)zrows, sizeof(float));
+                    float *y_pl  = (float *)calloc((size_t)nt * (size_t)zrows, sizeof(float));
+                    float *y_bm  = (float *)calloc((size_t)nt * (size_t)zrows, sizeof(float));
+                    size_t sc_cap = lut_act_scratch_bytes(zcols, nt, LUT_PREC_FP32);
+                    void *scratch = aligned_alloc64(sc_cap);
+                    if (!xf || !y_ref || !y_pl || !y_bm || !scratch) {
+                        free(xf); free(y_ref); free(y_pl); free(y_bm); aligned_free(scratch);
+                        aligned_free(tbuf); free(bmbuf); free(wbuf); free(w_f32);
+                        return 1;
+                    }
+                    for (int i = 0; i < nt * zcols; i++) xf[i] = lut_test_u(&zrng, -2.0f, 2.0f);
+                    for (int t = 0; t < nt; t++) {
+                        for (int r = 0; r < zrows; r++) {
+                            double acc = 0.0;
+                            for (int j = 0; j < zcols; j++)
+                                acc += (double)w_f32[(size_t)r * (size_t)zcols + (size_t)j] *
+                                       (double)xf[(size_t)t * (size_t)zcols + (size_t)j];
+                            y_ref[(size_t)t * (size_t)zrows + (size_t)r] = (float)acc;
+                        }
+                    }
+
+                    for (int prec = 0; prec < 2; prec++) {
+                        LutActTable act;
+                        if (lut_act_init(&act, scratch, sc_cap, zcols, nt, prec) != 0) return 1;
+                        lut_act_build_cpu(xf, zcols, zcols, nt, prec, &act);
+
+                        /* Reference tile kernel: bit-exact 0.0f parity between plain and bitmap views. */
+                        memset(y_pl, 0, (size_t)nt * (size_t)zrows * sizeof(float));
+                        memset(y_bm, 0, (size_t)nt * (size_t)zrows * sizeof(float));
+                        lut_dot_bp4_tile_ref(&W0, &v_plain, 0, zrows, &act, y_pl, zrows);
+                        lut_dot_bp4_tile_ref(&W0, &v_bm,    0, zrows, &act, y_bm, zrows);
+                        if (projection_f32_compare(y_pl, y_bm, (size_t)nt * (size_t)zrows, 0.0f, 0.0f) != PROJECTION_OK) {
+                            fprintf(stderr, "error: lut-check: L5 ref zero-bitmap parity mismatch (wt=%d tr=%u nt=%d prec=%d)\n", wt, tr, nt, prec);
+                            free(xf); free(y_ref); free(y_pl); free(y_bm); aligned_free(scratch);
+                            aligned_free(tbuf); free(bmbuf); free(wbuf); free(w_f32);
+                            return 1;
+                        }
+
+                        /* CPU SIMD compiled dispatch: bit-exact 0.0f parity + FP64 oracle check. */
+                        memset(y_pl, 0, (size_t)nt * (size_t)zrows * sizeof(float));
+                        memset(y_bm, 0, (size_t)nt * (size_t)zrows * sizeof(float));
+                        lut_dot_rows_compiled_cpu(&W0, &v_plain, 0, zrows, NULL, NULL, zcols, &act, y_pl, zrows);
+                        lut_dot_rows_compiled_cpu(&W0, &v_bm,    0, zrows, NULL, NULL, zcols, &act, y_bm, zrows);
+                        float atol = (prec == LUT_PREC_FP32) ? 2e-4f : 0.15f;
+                        float rtol = (prec == LUT_PREC_FP32) ? 2e-4f : 2e-2f;
+                        if (projection_f32_compare(y_pl, y_bm, (size_t)nt * (size_t)zrows, 0.0f, 0.0f) != PROJECTION_OK ||
+                            projection_f32_compare(y_ref, y_bm, (size_t)nt * (size_t)zrows, atol, rtol) != PROJECTION_OK) {
+                            fprintf(stderr, "error: lut-check: L5 cpu zero-bitmap parity mismatch (wt=%d tr=%u nt=%d prec=%d)\n", wt, tr, nt, prec);
+                            free(xf); free(y_ref); free(y_pl); free(y_bm); aligned_free(scratch);
+                            aligned_free(tbuf); free(bmbuf); free(wbuf); free(w_f32);
+                            return 1;
+                        }
+
+                        /* Tile-aligned MoE sub-slice test at r_sub = 16 (16 rows). */
+                        QMat Wsub = W0;
+                        Wsub.data = wbuf + 16u * rb;
+                        Wsub.rows = 16;
+                        LutTensorView vs_pl = v_plain;
+                        vs_pl.data       = tbuf + 16u * lut_bp4_row_bytes(kind, zcols);
+                        vs_pl.rows       = 16;
+                        vs_pl.rows_tiled = 16;
+                        LutTensorView vs_bm = vs_pl;
+                        vs_bm.flags       = LUT_F_ZERO_BITMAP;
+                        vs_bm.nz_tile_map = bmbuf + (size_t)(16u / tr) * (size_t)zngrp;
+                        memset(y_pl, 0, (size_t)nt * 16u * sizeof(float));
+                        memset(y_bm, 0, (size_t)nt * 16u * sizeof(float));
+                        lut_dot_rows_compiled_cpu(&Wsub, &vs_pl, 0, 16, NULL, NULL, zcols, &act, y_pl, 16);
+                        lut_dot_rows_compiled_cpu(&Wsub, &vs_bm, 0, 16, NULL, NULL, zcols, &act, y_bm, 16);
+                        if (projection_f32_compare(y_pl, y_bm, (size_t)nt * 16u, 0.0f, 0.0f) != PROJECTION_OK) {
+                            fprintf(stderr, "error: lut-check: L5 sub-slice zero-bitmap mismatch (wt=%d tr=%u nt=%d prec=%d)\n", wt, tr, nt, prec);
+                            free(xf); free(y_ref); free(y_pl); free(y_bm); aligned_free(scratch);
+                            aligned_free(tbuf); free(bmbuf); free(wbuf); free(w_f32);
+                            return 1;
+                        }
+                    }
+
+                    free(xf); free(y_ref); free(y_pl); free(y_bm); aligned_free(scratch);
+                }
+                aligned_free(tbuf);
+                free(bmbuf);
+            }
+            free(wbuf);
+            free(w_f32);
+        }
+
+        /* Dense control (~5% zero blocks <= 15% gate). */
+        {
+            size_t rb = weight_row_bytes(WT_Q3, zcols);
+            uint8_t *dbuf = (uint8_t *)calloc((size_t)zrows, rb);
+            if (!dbuf) return 1;
+            for (int r = 0; r < zrows; r++) {
+                uint8_t *rp = dbuf + (size_t)r * rb;
+                uint16_t h1 = f32_to_f16(0.05f);
+                memcpy(rp, &h1, 2u);
+                memcpy(rp + 2u, &h1, 2u);
+                uint8_t *sc8 = rp + 4u;
+                uint8_t *mn8 = sc8 + znb;
+                for (int b = 0; b < znb; b++) {
+                    int is_z = ((r * znb + b) % 20 == 0); /* exact 5% */
+                    sc8[b] = is_z ? 0u : 42u;
+                    mn8[b] = is_z ? 0u : 17u;
+                }
+            }
+            uint64_t dz = 0u, dt = 0u;
+            int rc_d = lut_audit_zero_blocks(dbuf, zrows, zcols, WT_Q3, &dz, &dt);
+            free(dbuf);
+            if (rc_d != 0 || dt == 0u || dz * 100u > dt * LUT_ZERO_SKIP_MIN_PCT) {
+                fprintf(stderr, "error: lut-check: L5 dense zero-block gate failed (z=%" PRIu64 "/%" PRIu64 ")\n", dz, dt);
+                return 1;
+            }
+        }
+    }
+
+    /* 7. Phase L5 self-test B: 4-profile roofline LutPlan & auto_lut_from_hardware verification. */
+    {
+        Hardware hw_laptop = {0};
+        hw_laptop.cores = 4; hw_laptop.threads = 8; hw_laptop.ram_total = UINT64_C(16) << 30;
+        hw_laptop.isa = "AVX2"; hw_laptop.has_gpu = 1;
+        hw_laptop.gpu.integrated = 1; hw_laptop.gpu.coop = 0; hw_laptop.gpu.vram = UINT64_C(8) << 30;
+
+        Hardware hw_arm = {0};
+        hw_arm.cores = 10; hw_arm.threads = 10; hw_arm.ram_total = UINT64_C(32) << 30;
+        hw_arm.isa = "ARM64 NEON + dotprod"; hw_arm.has_gpu = 0;
+
+        Hardware hw_desk = {0};
+        hw_desk.cores = 16; hw_desk.threads = 24; hw_desk.ram_total = UINT64_C(64) << 30;
+        hw_desk.isa = "AVX2 + AVX-VNNI"; hw_desk.has_gpu = 1;
+        hw_desk.gpu.discrete = 1; hw_desk.gpu.coop = 1; hw_desk.gpu.vram = UINT64_C(8) << 30;
+
+        Hardware hw_srv = {0};
+        hw_srv.cores = 48; hw_srv.threads = 96; hw_srv.ram_total = UINT64_C(256) << 30;
+        hw_srv.isa = "AVX-512 + VNNI"; hw_srv.has_gpu = 0;
+
+        LutPlan p_lap, p_arm, p_desk, p_srv, p_off;
+        auto_lut_from_hardware(&hw_laptop, NULL, NULL, LUT_MODE_AUTO, LUT_PREC_INT16, 0u, &p_lap);
+        auto_lut_from_hardware(&hw_arm,    NULL, NULL, LUT_MODE_AUTO, LUT_PREC_INT16, 0u, &p_arm);
+        auto_lut_from_hardware(&hw_desk,   NULL, NULL, LUT_MODE_AUTO, LUT_PREC_INT16, 0u, &p_desk);
+        auto_lut_from_hardware(&hw_srv,    NULL, NULL, LUT_MODE_AUTO, LUT_PREC_INT16, 0u, &p_srv);
+        auto_lut_from_hardware(&hw_desk,   NULL, NULL, LUT_MODE_OFF,  LUT_PREC_INT16, 0u, &p_off);
+
+        int ok = 1;
+        /* Off kill-switch disables everything. */
+        ok &= (lut_plan_should_use_cpu(&p_off, WT_Q3, 2048, 2048, 1, 4096, 0) == 0);
+        ok &= (lut_plan_should_use_vk(&p_off, WT_KF4, 2048, 2048, 1, 0) == 0);
+        /* Uniform WT_Q4/WT_Q8 stay baseline under auto across all 4 tiers. */
+        ok &= (lut_plan_should_use_cpu(&p_lap,  WT_Q4, 2048, 2048, 1, 4096, 0) == 0);
+        ok &= (lut_plan_should_use_cpu(&p_arm,  WT_Q4, 2048, 2048, 1, 4096, 0) == 0);
+        ok &= (lut_plan_should_use_cpu(&p_desk, WT_Q4, 2048, 2048, 1, 4096, 0) == 0);
+        ok &= (lut_plan_should_use_cpu(&p_srv,  WT_Q8, 2048, 2048, 1, 4096, 0) == 0);
+        ok &= (lut_plan_should_use_vk(&p_desk,  WT_Q4, 2048, 2048, 1, 0) == 0);
+        /* WT_Q2A/WT_Q3 CPU crossovers: T<=4 on AVX2, T<=8 on AVX-512, all T on ARM64. */
+        ok &= (lut_plan_should_use_cpu(&p_lap,  WT_Q3, 2048, 2048, 4, 4096, 0) == 1);
+        ok &= (lut_plan_should_use_cpu(&p_lap,  WT_Q3, 2048, 2048, 8, 4096, 0) == 0);
+        ok &= (lut_plan_should_use_cpu(&p_desk, WT_Q2A, 2048, 2048, 1, 4096, 0) == 1);
+        ok &= (lut_plan_should_use_cpu(&p_srv,  WT_Q3, 2048, 2048, 8, 4096, 0) == 1);
+        ok &= (lut_plan_should_use_cpu(&p_arm,  WT_Q3, 2048, 2048, 16, 4096, 0) == 1);
+        /* ARM64 codebook LUT (route 2) for WT_IQ4NL/WT_KF4; x86 stays baseline. */
+        ok &= (lut_plan_should_use_cpu(&p_arm,  WT_IQ4NL, 2048, 2048, 1, 4096, 0) == 2);
+        ok &= (lut_plan_should_use_cpu(&p_arm,  WT_KF4,   2048, 2048, 8, 4096, 0) == 2);
+        ok &= (lut_plan_should_use_cpu(&p_desk, WT_IQ4NL, 2048, 2048, 1, 4096, 0) == 0);
+        /* WT_TQ2: LUT for T < 8, I2_S baseline (0) for T >= 8. */
+        ok &= (lut_plan_should_use_cpu(&p_desk, WT_TQ2, 2048, 2048, 4, 4096, 0) == 1);
+        ok &= (lut_plan_should_use_cpu(&p_desk, WT_TQ2, 2048, 2048, 8, 4096, 0) == 0);
+        ok &= (lut_plan_should_use_cpu(&p_arm,  WT_TQ2, 2048, 2048, 1, 4096, 0) == 1);
+        ok &= (lut_plan_should_use_cpu(&p_arm,  WT_TQ2, 2048, 2048, 8, 4096, 0) == 0);
+        /* Vulkan FLUTE32 at T <= 8 for WT_IQ4NL/WT_KF4/WT_Q3/WT_Q2A; strict Tensor-Core coop preservation at T >= 16. */
+        ok &= (lut_plan_should_use_vk(&p_desk, WT_KF4,   2048, 2048, 1, 0) == 1);
+        ok &= (lut_plan_should_use_vk(&p_desk, WT_IQ4NL, 2048, 2048, 1, 1) == 1);
+        ok &= (lut_plan_should_use_vk(&p_desk, WT_KF4,   2048, 2048, 16, 0) == 0);
+        ok &= (lut_plan_should_use_vk(&p_desk, WT_IQ4NL, 2048, 2048, 16, 0) == 0);
+        ok &= (lut_plan_should_use_vk(&p_lap,  WT_Q3,    2048, 2048, 4, 0) == 1);
+        ok &= (lut_plan_should_use_vk(&p_srv,  WT_KF4,   2048, 2048, 1, 0) == 0);
+
+        if (!ok) {
+            fputs("error: lut-check: L5 4-profile roofline planner assertion failed\n", stderr);
+            return 1;
+        }
+    }
+
+    puts("LUT Phase L5 self-test passed (LUT_F_ZERO_BITMAP sparse/dense + sub-slice bit-exact parity, 4-tier roofline planner).");
+    return 0;
 }

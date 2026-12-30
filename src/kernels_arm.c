@@ -89,9 +89,52 @@ static inline int32x4_t dot_block(int8x16_t w0, int8x16_t w1, const int8_t *y) {
 #endif
 }
 
+/* Unpack one WT_TQ2 8-byte block -> 32 signed int8 weights {-1, 0, +1} in two 16-byte halves. */
+static inline void load_block_tq2(const uint8_t *q, int b, int8x16_t *w0, int8x16_t *w1) {
+    static const int8_t k_t0[16] = { -1, 0, 1, 0, -1, 0, 1, 0, -1, 0, 1, 0, -1, 0, 1, 0 };
+    static const int8_t k_t1[16] = { -1, -1, -1, -1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0 };
+    const int8x16_t tbl0 = vld1q_s8(k_t0);
+    const int8x16_t tbl1 = vld1q_s8(k_t1);
+    const uint8x8_t m0f  = vdup_n_u8(0x0F);
+    uint8x8_t raw  = vld1_u8(q + (size_t)b * 8u);
+    uint8x8_t lo_n = vand_u8(raw, m0f);
+    uint8x8_t hi_n = vshr_n_u8(raw, 4);
+    int8x8_t c0 = vqtbl1_s8(tbl0, lo_n);
+    int8x8_t c1 = vqtbl1_s8(tbl1, lo_n);
+    int8x8_t c2 = vqtbl1_s8(tbl0, hi_n);
+    int8x8_t c3 = vqtbl1_s8(tbl1, hi_n);
+    int8x8_t p01_lo = vzip1_s8(c0, c1), p01_hi = vzip2_s8(c0, c1);
+    int8x8_t p23_lo = vzip1_s8(c2, c3), p23_hi = vzip2_s8(c2, c3);
+    int8x8_t q0 = vreinterpret_s8_s16(vzip1_s16(vreinterpret_s16_s8(p01_lo), vreinterpret_s16_s8(p23_lo)));
+    int8x8_t q1 = vreinterpret_s8_s16(vzip2_s16(vreinterpret_s16_s8(p01_lo), vreinterpret_s16_s8(p23_lo)));
+    int8x8_t q2 = vreinterpret_s8_s16(vzip1_s16(vreinterpret_s16_s8(p01_hi), vreinterpret_s16_s8(p23_hi)));
+    int8x8_t q3 = vreinterpret_s8_s16(vzip2_s16(vreinterpret_s16_s8(p01_hi), vreinterpret_s16_s8(p23_hi)));
+    *w0 = vcombine_s8(q0, q1);
+    *w1 = vcombine_s8(q2, q3);
+}
+
 /* NT activation rows at once: each weight block is unpacked once and used NT times */
 static inline void dot_n(const uint8_t *row, int nb, const int8_t *xq, const float *xd, int cols, float *res, int mode,
                          const int NT) {
+    if (mode == 10) {
+        float row_d;
+        memcpy(&row_d, row, 4u);
+        const uint16_t *sc = (const uint16_t *)(row + 4u);
+        const uint8_t *q = row + 4u + (size_t)nb * 2u;
+        float32x4_t acc[4];
+        for (int t = 0; t < NT; t++) acc[t] = vdupq_n_f32(0);
+        for (int b = 0; b < nb; b++) {
+            int8x16_t w0, w1;
+            load_block_tq2(q, b, &w0, &w1);
+            float dw = f16_to_f32(sc[b]);
+            for (int t = 0; t < NT; t++) {
+                int32x4_t p = dot_block(w0, w1, xq + (size_t)t * cols + b * QBLOCK);
+                acc[t] = vfmaq_n_f32(acc[t], vcvtq_f32_s32(p), dw * xd[t * XD_ROW(nb) + b]);
+            }
+        }
+        for (int t = 0; t < NT; t++) res[t] = row_d * vaddvq_f32(acc[t]);
+        return;
+    }
     const uint16_t *sc = (const uint16_t *)row;
     const uint8_t *q = row + (size_t)nb * 2;
     float32x4_t acc[4];

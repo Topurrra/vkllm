@@ -8,8 +8,8 @@
 // set of 4 per head) may be absent.
 layout(local_size_x = 64) in;
 layout(push_constant) uniform P {
-    uvec2 x, w, dyn, hist, out_;
-    int ch, T, nheads, xs;
+    uvec2 x, w, dyn, hist, out_, snap;
+    int ch, T, nheads, xs, snap_n;
     float scale;
 } p;
 void main() {
@@ -30,6 +30,11 @@ void main() {
         }
         O.v[t * p.ch + c] = (cur + acc) * p.scale;
         a = b; b = d; d = cur;
+        if (t < p.snap_n) {
+            int sb = (t * p.ch + c) * 3;
+            F32 S = F32(p.snap);
+            S.v[sb] = a; S.v[sb + 1] = b; S.v[sb + 2] = d;
+        }
     }
     H.v[c * 3] = a; H.v[c * 3 + 1] = b; H.v[c * 3 + 2] = d;
 }

@@ -357,6 +357,51 @@ static void quant_row_kf4(const float *x, int cols, uint8_t *dst) {
     }
 }
 
+static void quant_row_tq2(const float *x, int cols, uint8_t *dst) {
+    int nb = cols / QBLOCK;
+    float row_d = 1.0f;
+    memcpy(dst, &row_d, 4u);
+    uint16_t *sc = (uint16_t *)(dst + 4u);
+    uint8_t *pk = dst + 4u + (size_t)nb * 2u;
+    for (int b = 0; b < nb; b++) {
+        const float *xb = x + (size_t)b * QBLOCK;
+        double sum_abs = 0.0;
+        for (int j = 0; j < QBLOCK; j++) sum_abs += fabs((double)xb[j]);
+        double s0 = sum_abs / (double)QBLOCK;
+        double s1 = 0.0;
+        if (s0 > 0.0) {
+            double num = 0.0;
+            int nz = 0;
+            for (int j = 0; j < QBLOCK; j++) {
+                long q = lrint((double)xb[j] / s0);
+                if (q < -1L) q = -1L;
+                else if (q > 1L) q = 1L;
+                if (q != 0L) {
+                    num += (double)q * (double)xb[j];
+                    nz++;
+                }
+            }
+            s1 = (nz > 0) ? (num / (double)nz) : 0.0;
+            if (s1 < 0.0) s1 = 0.0;
+        }
+        uint16_t d16 = conv_f32_to_f16((float)s1);
+        float d = conv_f16_to_f32(d16);
+        float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        sc[b] = d16;
+        uint8_t *pb = pk + (size_t)b * 8u;
+        for (int k = 0; k < 8; k++) {
+            uint8_t byte = 0u;
+            for (int s = 0; s < 4; s++) {
+                int q = (d > 0.0f) ? (int)lrintf(xb[4 * k + s] * inv) : 0;
+                if (q < -1) q = -1;
+                else if (q > 1) q = 1;
+                byte |= (uint8_t)((uint32_t)(q + 1) << (2 * s));
+            }
+            pb[k] = byte;
+        }
+    }
+}
+
 static void quant_row_f16(const float *x, int cols, uint8_t *dst) {
     uint16_t *out = (uint16_t *)dst;
     for (int j = 0; j < cols; j++) out[j] = conv_f32_to_f16(x[j]);
@@ -367,6 +412,7 @@ static void quant_row_dispatch(int qtype, const float *x, int cols, uint8_t *dst
     case WT_Q8:  quant_row_q8(x, cols, dst); break;
     case WT_Q4:  quant_row_q4(x, cols, dst); break;
     case WT_KF4: quant_row_kf4(x, cols, dst); break;
+    case WT_TQ2: quant_row_tq2(x, cols, dst); break;
     case WT_F16: quant_row_f16(x, cols, dst); break;
     default:     memcpy(dst, x, (size_t)cols * 4); break;
     }
@@ -769,6 +815,7 @@ typedef struct {
     int is_llama;
     int is_gemma;
     int is_si;
+    int is_bitnet;
     int is_minicpm;
     int is_qwen_dense;
     int tied_embeddings;
@@ -1055,13 +1102,14 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
         return -1;
     }
     mc->is_si = !strcmp(mt_text, "reasoning_lm") || !strcmp(mt_root, "reasoning_lm");
+    mc->is_bitnet = !strcmp(mt_text, "bitnet") || !strcmp(mt_root, "bitnet");
     if (mc->is_si && j_int(t, "attn_res_blocks", 0) > 0) {
         set_err(err, err_cap, "reasoning_lm checkpoints with attn_res_blocks > 0 are not supported.");
         return -1;
     }
     mc->is_qwen_dense = !has_lin && experts == 0 && str_in_list(mt_text, QWEN_DENSE_TYPES);
     mc->is_minicpm = strstr(mt_both, "minicpm5") != NULL;
-    mc->is_llama = mc->is_gemma || mc->is_si || mc->is_qwen_dense || (!has_lin && str_in_list(mt_text, LLAMA_TYPES));
+    mc->is_llama = mc->is_gemma || mc->is_si || mc->is_bitnet || mc->is_qwen_dense || (!has_lin && str_in_list(mt_text, LLAMA_TYPES));
 
     if (!has_lin && !mc->is_gemma && !mc->is_llama && !mc->is_minicpm) {
         const char *why = NULL;
@@ -1080,7 +1128,7 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
             return -1;
         }
         set_err(err, err_cap,
-                "Unsupported HuggingFace model_type '%s' (supported: Qwen2/2-MoE/3/3.5/3.6/4, Qwen3-MoE, Llama 3, Mistral, Mixtral, Gemma 4, MiniCPM5, SmolLM, Superintelligence-1).",
+                "Unsupported HuggingFace model_type '%s' (supported: Qwen2/2-MoE/3/3.5/3.6/4, Qwen3-MoE, Llama 3, Mistral, Mixtral, Gemma 4, MiniCPM5, SmolLM, Superintelligence-1, BitNet).",
                 mt_text[0] ? mt_text : "unknown");
         return -1;
     }
@@ -1250,7 +1298,8 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
     }
 
     const cJSON *rs = cJSON_IsObject(rp) ? rp : cJSON_GetObjectItemCaseSensitive(t, "rope_scaling");
-    double theta = j_dbl(rs, "rope_theta", j_dbl(t, "rope_theta", mc->is_llama ? 10000.0 : 1e7));
+    double def_theta = mc->is_bitnet ? 500000.0 : (mc->is_llama ? 10000.0 : 1e7);
+    double theta = j_dbl(rs, "rope_theta", j_dbl(t, "rope_theta", def_theta));
     if (mc->is_gemma) {
         const cJSON *sa = rp ? cJSON_GetObjectItemCaseSensitive(rp, "sliding_attention") : NULL;
         theta = j_dbl(sa, "rope_theta", 10000.0);
@@ -1262,6 +1311,11 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
         theta = j_dbl(t, "rope_local_theta", theta);
         c[C_G_FLAGS] = 8;
         c[C_G_SOFTCAP] = (int)llround(j_dbl(t, "final_logit_softcapping", 0.0) * 1000.0);
+    }
+    {
+        const char *hact = j_str(t, "hidden_act", mc->is_bitnet ? "relu2" : "silu");
+        if (!strcmp(hact, "relu2") || !strcmp(hact, "squared_relu"))
+            c[C_G_FLAGS] |= 16;
     }
 
     mc->rms_eps = (float)j_dbl(t, "rms_norm_eps", 1e-6);
@@ -2130,7 +2184,7 @@ static int select_qtype(const char *name, int ndim, const uint64_t shape[4], int
     else if (strstr(name, ".mlp.experts.") != NULL) q = expert_type;
     else q = dense_type;
     uint64_t cols = shape[ndim - 1];
-    if (q == WT_Q4 && cols <= 1024 &&
+    if (((q == WT_Q4 && cols <= 1024) || q == WT_TQ2) &&
         (!strcmp(name, "embed_tokens.weight") || !strcmp(name, "lm_head.weight")))
         q = WT_Q8;
     if (q != WT_F16 && q != WT_F32 && (cols % QBLOCK) != 0) q = WT_F32;
@@ -2154,6 +2208,7 @@ static int is_repack_eligible(const char *name, int qtype, int ndim, const uint6
 }
 
 static int needs_norm_shift(const ModelCfg *mc, const char *name) {
+    if (ends_with(name, "sub_norm.weight")) return 0;
     int fam = mc->cfg[C_FAMILY];
     if (fam != FAMILY_MINICPM5 && fam != FAMILY_LLAMA) return 0;
     if (mc->is_gemma || mc->is_si) return ends_with(name, "norm.weight");
@@ -2186,6 +2241,8 @@ static void map_tensor_name(const ModelCfg *mc, const char *norm, char *out, siz
         replace_substr(out, cap, ".attn.g_proj.weight", ".self_attn.gate_proj.weight");
         replace_substr(out, cap, ".attn.", ".self_attn.");
     }
+    replace_substr(out, cap, ".self_attn.inner_attn_ln.weight", ".self_attn.attn_sub_norm.weight");
+    replace_substr(out, cap, ".mlp.ffn_layernorm.weight", ".mlp.ffn_sub_norm.weight");
     replace_substr(out, cap, "mlp.shared_experts.", "mlp.shared_expert.");
     replace_substr(out, cap, "block_sparse_moe.gate.weight", "mlp.gate.weight");
     replace_substr(out, cap, "ple.ple_embedding.layer_multipliers", "ple.layer_multipliers");
@@ -2286,7 +2343,7 @@ static int write_engram_shard(VklmWriter *w, const ModelCfg *mc, const StTensor 
  * ============================================================================ */
 
 static int valid_quant_opt(int qt) {
-    return qt == WT_F32 || qt == WT_Q8 || qt == WT_Q4 || qt == WT_KF4;
+    return qt == WT_F32 || qt == WT_Q8 || qt == WT_Q4 || qt == WT_KF4 || qt == WT_TQ2;
 }
 
 static int is_gguf_path(const char *path) {
@@ -2332,7 +2389,7 @@ int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_c
     if (is_gguf_path(opt->src_dir) || ends_with(opt->src_dir, ".gguf"))
         return vkllm_convert_gguf(opt, err, err_cap);
     if (!valid_quant_opt(opt->expert_type) || !valid_quant_opt(opt->dense_type)) {
-        set_err(err, err_cap, "Unsupported quantization type (supported: WT_Q4, WT_KF4, WT_Q8, WT_F32).");
+        set_err(err, err_cap, "Unsupported quantization type (supported: WT_Q4, WT_KF4, WT_Q8, WT_TQ2, WT_F32).");
         return -1;
     }
 
@@ -2760,7 +2817,8 @@ enum {
     GG_T_F32 = 0, GG_T_F16 = 1, GG_T_Q4_0 = 2, GG_T_Q4_1 = 3,
     GG_T_Q5_0 = 6, GG_T_Q5_1 = 7, GG_T_Q8_0 = 8,
     GG_T_Q2_K = 10, GG_T_Q3_K = 11, GG_T_Q4_K = 12, GG_T_Q5_K = 13, GG_T_Q6_K = 14,
-    GG_T_IQ4_NL = 20, GG_T_IQ4_XS = 23, GG_T_BF16 = 30
+    GG_T_IQ4_NL = 20, GG_T_IQ4_XS = 23, GG_T_BF16 = 30,
+    GG_T_TQ1_0 = 34, GG_T_TQ2_0 = 35, GG_T_I2_S = 36
 };
 
 static const int8_t CONV_IQ4NL_VALUES[16] = {
@@ -2791,6 +2849,9 @@ static int gg_type_info(uint32_t t, int *blk_elems, size_t *blk_bytes, const cha
     case GG_T_Q6_K:   be = 256; bb = 210; nm = "Q6_K";   break;
     case GG_T_IQ4_NL: be = 32;  bb = 18;  nm = "IQ4_NL"; break;
     case GG_T_IQ4_XS: be = 256; bb = 136; nm = "IQ4_XS"; break;
+    case GG_T_TQ1_0:  be = 256; bb = 54;  nm = "TQ1_0";  break;
+    case GG_T_TQ2_0:  be = 256; bb = 66;  nm = "TQ2_0";  break;
+    case GG_T_I2_S:   be = 128; bb = 32;  nm = "I2_S";   break;
     default:
         if (name_out) *name_out = nm;
         return -1;
@@ -3014,6 +3075,53 @@ static void gg_decode_row_to_f32(const uint8_t *src, uint32_t gtype, int cols, f
             }
         }
         break;
+    case GG_T_TQ1_0: {
+        static const uint8_t pow3[5] = { 1u, 3u, 9u, 27u, 81u };
+        int nb = cols / 256;
+        for (int sb = 0; sb < nb; sb++) {
+            const uint8_t *b = src + (size_t)sb * 54u;
+            const uint8_t *qs = b, *qh = b + 48u;
+            float d = conv_f16_to_f32(gg_rd16(b + 52u));
+            float *out = dst + (size_t)sb * 256u;
+            for (int n = 0; n < 5; n++)
+                for (int m = 0; m < 32; m++) {
+                    uint8_t q = (uint8_t)(qs[m] * pow3[n]);
+                    int c = (int)(((uint16_t)q * 3u) >> 8);
+                    out[32 * n + m] = d * (float)(c - 1);
+                }
+            for (int n = 0; n < 5; n++)
+                for (int m = 0; m < 16; m++) {
+                    uint8_t q = (uint8_t)(qs[32 + m] * pow3[n]);
+                    int c = (int)(((uint16_t)q * 3u) >> 8);
+                    out[160 + 16 * n + m] = d * (float)(c - 1);
+                }
+            for (int n = 0; n < 4; n++)
+                for (int m = 0; m < 4; m++) {
+                    uint8_t q = (uint8_t)(qh[m] * pow3[n]);
+                    int c = (int)(((uint16_t)q * 3u) >> 8);
+                    out[240 + 4 * n + m] = d * (float)(c - 1);
+                }
+        }
+        break;
+    }
+    case GG_T_TQ2_0: {
+        int nb = cols / 256;
+        for (int sb = 0; sb < nb; sb++) {
+            const uint8_t *b = src + (size_t)sb * 66u;
+            float d = conv_f16_to_f32(gg_rd16(b + 64u));
+            float *out = dst + (size_t)sb * 256u;
+            for (int jj = 0; jj < 2; jj++) {
+                int j_off = jj * 32;
+                for (int l = 0; l < 4; l++)
+                    for (int m = 0; m < 32; m++) {
+                        int c = (int)((b[j_off + m] >> (2 * l)) & 3u);
+                        if (c > 2) c = 1;
+                        out[j_off * 4 + l * 32 + m] = d * (float)(c - 1);
+                    }
+            }
+        }
+        break;
+    }
     default:
         memset(dst, 0, (size_t)cols * 4);
         break;
@@ -3030,6 +3138,177 @@ static inline int64_t gg_conv_unperm_row(int64_t dst_r, int hd, int rot) {
     int half = rot / 2;
     int src_j = j < half ? 2 * j : j < rot ? 2 * (j - half) + 1 : j;
     return h * hd + src_j;
+}
+
+static inline void conv_tq2_pack_codes(const uint8_t *codes, int n, uint8_t *dst_q) {
+    for (int k = 0; k < n / 4; k++) {
+        uint8_t c0 = codes[4 * k + 0]; if (c0 > 2u) c0 = 1u;
+        uint8_t c1 = codes[4 * k + 1]; if (c1 > 2u) c1 = 1u;
+        uint8_t c2 = codes[4 * k + 2]; if (c2 > 2u) c2 = 1u;
+        uint8_t c3 = codes[4 * k + 3]; if (c3 > 2u) c3 = 1u;
+        dst_q[k] = (uint8_t)(c0 | (c1 << 2) | (c2 << 4) | (c3 << 6));
+    }
+}
+
+static int gg_conv_tq1_0_row(const uint8_t *src, int cols, uint8_t *dst) {
+    static const uint8_t pow3[5] = { 1u, 3u, 9u, 27u, 81u };
+    int nb = cols / QBLOCK, nb256 = cols / 256;
+    float row_d = 1.0f;
+    memcpy(dst, &row_d, 4u);
+    uint8_t *sc_dst = dst + 4u;
+    uint8_t *q_dst  = dst + 4u + (size_t)nb * 2u;
+    for (int sb = 0; sb < nb256; sb++) {
+        const uint8_t *b = src + (size_t)sb * 54u;
+        const uint8_t *qs = b, *qh = b + 48u;
+        uint16_t d16 = gg_rd16(b + 52u);
+        if ((d16 & 0x7c00u) == 0x7c00u) return -1;
+        for (int k = 0; k < 8; k++) memcpy(sc_dst + (size_t)(8 * sb + k) * 2u, &d16, 2u);
+        uint8_t codes[256];
+        for (int n = 0; n < 5; n++)
+            for (int m = 0; m < 32; m++)
+                codes[32 * n + m] = (uint8_t)(((uint16_t)(uint8_t)(qs[m] * pow3[n]) * 3u) >> 8);
+        for (int n = 0; n < 5; n++)
+            for (int m = 0; m < 16; m++)
+                codes[160 + 16 * n + m] = (uint8_t)(((uint16_t)(uint8_t)(qs[32 + m] * pow3[n]) * 3u) >> 8);
+        for (int n = 0; n < 4; n++)
+            for (int m = 0; m < 4; m++)
+                codes[240 + 4 * n + m] = (uint8_t)(((uint16_t)(uint8_t)(qh[m] * pow3[n]) * 3u) >> 8);
+        conv_tq2_pack_codes(codes, 256, q_dst + (size_t)sb * 64u);
+    }
+    return 0;
+}
+
+static int gg_conv_tq2_0_row(const uint8_t *src, int cols, uint8_t *dst) {
+    int nb = cols / QBLOCK, nb256 = cols / 256;
+    float row_d = 1.0f;
+    memcpy(dst, &row_d, 4u);
+    uint8_t *sc_dst = dst + 4u;
+    uint8_t *q_dst  = dst + 4u + (size_t)nb * 2u;
+    for (int sb = 0; sb < nb256; sb++) {
+        const uint8_t *b = src + (size_t)sb * 66u;
+        uint16_t d16 = gg_rd16(b + 64u);
+        if ((d16 & 0x7c00u) == 0x7c00u) return -1;
+        for (int k = 0; k < 8; k++) memcpy(sc_dst + (size_t)(8 * sb + k) * 2u, &d16, 2u);
+        uint8_t codes[256];
+        for (int jj = 0; jj < 2; jj++) {
+            int j_off = jj * 32;
+            for (int l = 0; l < 4; l++)
+                for (int m = 0; m < 32; m++) {
+                    uint8_t v = (uint8_t)((b[j_off + m] >> (2 * l)) & 3u);
+                    codes[j_off * 4 + l * 32 + m] = (v > 2u) ? 1u : v;
+                }
+        }
+        conv_tq2_pack_codes(codes, 256, q_dst + (size_t)sb * 64u);
+    }
+    return 0;
+}
+
+static void gg_conv_i2_s_row(const uint8_t *src, int cols, float i2_scale, uint8_t *dst) {
+    int nb = cols / QBLOCK, nblk128 = cols / 128;
+    uint16_t one16 = 0x3C00u;
+    memcpy(dst, &i2_scale, 4u);
+    uint8_t *sc_dst = dst + 4u;
+    uint8_t *q_dst  = dst + 4u + (size_t)nb * 2u;
+    for (int b = 0; b < nb; b++) memcpy(sc_dst + (size_t)b * 2u, &one16, 2u);
+    for (int blk = 0; blk < nblk128; blk++) {
+        const uint8_t *bp = src + (size_t)blk * 32u;
+        uint8_t codes[128];
+        for (int gp = 0; gp < 32; gp++) {
+            uint8_t byte = bp[gp];
+            codes[0  + gp] = (uint8_t)((byte >> 6) & 3u);
+            codes[32 + gp] = (uint8_t)((byte >> 4) & 3u);
+            codes[64 + gp] = (uint8_t)((byte >> 2) & 3u);
+            codes[96 + gp] = (uint8_t)(byte & 3u);
+        }
+        conv_tq2_pack_codes(codes, 128, q_dst + (size_t)blk * 32u);
+    }
+}
+
+static void conv_dequant_tq2_row(const uint8_t *row, int cols, float *out) {
+    int nb = cols / QBLOCK;
+    float row_d;
+    memcpy(&row_d, row, 4u);
+    const uint8_t *sc_p = row + 4u;
+    const uint8_t *q_p  = row + 4u + (size_t)nb * 2u;
+    for (int b = 0; b < nb; b++) {
+        float d = row_d * conv_f16_to_f32(gg_rd16(sc_p + (size_t)b * 2u));
+        const uint8_t *qb = q_p + (size_t)b * 8u;
+        for (int j = 0; j < QBLOCK; j++) {
+            int c = (int)((qb[j >> 2] >> (2 * (j & 3))) & 3u);
+            if (c > 2) c = 1;
+            out[b * QBLOCK + j] = d * (float)(c - 1);
+        }
+    }
+}
+
+static int gg_stream_transcode_tq2(VklmWriter *w, const uint8_t *src, uint32_t gtype,
+                                   int64_t total_rows, int cols, int target_qt,
+                                   int unperm_hd, int unperm_rot,
+                                   char *err, size_t err_cap) {
+    size_t src_rb = gg_row_bytes(gtype, cols);
+    size_t tq2_rb = weight_row_bytes(WT_TQ2, cols);
+    size_t dst_rb = weight_row_bytes(target_qt, cols);
+    if (!src_rb || !tq2_rb || !dst_rb) {
+        set_err(err, err_cap, "Invalid ternary GGUF row geometry (type=%u, cols=%d).", gtype, cols);
+        return -1;
+    }
+    float i2_scale = 1.0f;
+    if (gtype == GG_T_I2_S) {
+        memcpy(&i2_scale, src + ((uint64_t)total_rows * (uint64_t)cols) / 4u, 4u);
+        if (!isfinite(i2_scale)) {
+            set_err(err, err_cap, "Nonfinite GGUF I2_S tensor scale.");
+            return -1;
+        }
+    }
+    int64_t chunk_rows = (int64_t)(CONV_CHUNK_BYTES / (dst_rb > 0 ? dst_rb : 1));
+    if (chunk_rows > 1024) chunk_rows = 1024;
+    if (chunk_rows < 1) chunk_rows = 1;
+    if (chunk_rows > total_rows) chunk_rows = total_rows;
+
+    uint8_t *dst_buf = (uint8_t *)malloc((size_t)chunk_rows * dst_rb);
+    uint8_t *tmp_tq2 = (target_qt != WT_TQ2) ? (uint8_t *)malloc(tq2_rb) : NULL;
+    float   *tmp_f32 = (target_qt != WT_TQ2) ? (float *)malloc((size_t)cols * sizeof(float)) : NULL;
+    if (!dst_buf || (target_qt != WT_TQ2 && (!tmp_tq2 || !tmp_f32))) {
+        free(dst_buf); free(tmp_tq2); free(tmp_f32);
+        set_err(err, err_cap, "Out of memory allocating ternary transcode buffers.");
+        return -1;
+    }
+    for (int64_t r0 = 0; r0 < total_rows; r0 += chunk_rows) {
+        int64_t nr = total_rows - r0;
+        if (nr > chunk_rows) nr = chunk_rows;
+        for (int64_t r = 0; r < nr; r++) {
+            int64_t sr = gg_conv_unperm_row(r0 + r, unperm_hd, unperm_rot);
+            const uint8_t *sp = src + (size_t)sr * src_rb;
+            uint8_t *tq_out = (target_qt == WT_TQ2) ? (dst_buf + (size_t)r * dst_rb) : tmp_tq2;
+            if (gtype == GG_T_TQ1_0) {
+                if (gg_conv_tq1_0_row(sp, cols, tq_out) != 0) {
+                    free(dst_buf); free(tmp_tq2); free(tmp_f32);
+                    set_err(err, err_cap, "Nonfinite GGUF TQ1_0 scale.");
+                    return -1;
+                }
+            } else if (gtype == GG_T_TQ2_0) {
+                if (gg_conv_tq2_0_row(sp, cols, tq_out) != 0) {
+                    free(dst_buf); free(tmp_tq2); free(tmp_f32);
+                    set_err(err, err_cap, "Nonfinite GGUF TQ2_0 scale.");
+                    return -1;
+                }
+            } else {
+                gg_conv_i2_s_row(sp, cols, i2_scale, tq_out);
+            }
+            if (target_qt != WT_TQ2) {
+                conv_dequant_tq2_row(tmp_tq2, cols, tmp_f32);
+                quant_row_dispatch(target_qt, tmp_f32, cols, dst_buf + (size_t)r * dst_rb);
+            }
+        }
+        if (writer_write_chunk(w, dst_buf, (size_t)nr * dst_rb, err, err_cap) != 0) {
+            free(dst_buf); free(tmp_tq2); free(tmp_f32);
+            return -1;
+        }
+    }
+    free(dst_buf);
+    free(tmp_tq2);
+    free(tmp_f32);
+    return 0;
 }
 
 typedef struct {
@@ -3252,6 +3531,7 @@ typedef struct {
     uint8_t swa_pattern[MAX_LAYERS];
     int swa_pattern_n;
     char rope_scaling_type[32];
+    char ffn_act[32];
     char tok_model[32], tok_pre[64];
     const uint8_t *tok_pieces; uint64_t tok_n; size_t tok_pieces_bytes;
     const uint8_t *tok_types;  uint64_t tok_types_n;
@@ -3480,6 +3760,10 @@ static int gg_map_tensor_name(const char *gg_name, char *out, size_t cap, int *i
     else if (!strcmp(s, "attn_output.bias"))      dst = "self_attn.o_proj.bias";
     else if (!strcmp(s, "attn_q_norm.weight"))    dst = "self_attn.q_norm.weight";
     else if (!strcmp(s, "attn_k_norm.weight"))    dst = "self_attn.k_norm.weight";
+    else if (!strcmp(s, "attn_sub_norm.weight") || !strcmp(s, "attn_output_norm_in.weight"))
+                                                  dst = "self_attn.attn_sub_norm.weight";
+    else if (!strcmp(s, "ffn_sub_norm.weight") || !strcmp(s, "ffn_down_norm_in.weight"))
+                                                  dst = "mlp.ffn_sub_norm.weight";
     else if (!strcmp(s, "attn_gate.weight"))      dst = "self_attn.gate_proj.weight";
     else if (!strcmp(s, "post_attention_norm.weight") || !strcmp(s, "attn_post_norm.weight"))
                                                   dst = "post_attn_out_norm.weight";
@@ -3538,7 +3822,7 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
         return -1;
     }
     if (!valid_quant_opt(opt->expert_type) || !valid_quant_opt(opt->dense_type)) {
-        set_err(err, err_cap, "Unsupported quantization type (supported: WT_Q4, WT_KF4, WT_Q8, WT_F32).");
+        set_err(err, err_cap, "Unsupported quantization type (supported: WT_Q4, WT_KF4, WT_Q8, WT_TQ2, WT_F32).");
         return -1;
     }
 
@@ -3706,16 +3990,21 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
             int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.shared_inter = (int)v;
         } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "expert_weights_norm")) {
             int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.norm_topk = v ? 1 : 0;
+        } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "feed_forward_activation") && vt == GG_V_STR) {
+            const char *s; size_t n; if (gg_read_str_view(&cur, &s, &n) != 0) goto kv_err;
+            size_t cn = n < sizeof(gm.ffn_act) - 1 ? n : sizeof(gm.ffn_act) - 1;
+            memcpy(gm.ffn_act, s, cn); gm.ffn_act[cn] = '\0';
         } else {
             handled = 0;
         }
         if (!handled && gg_skip_val(&cur, vt, 0) != 0) goto kv_err;
     }
 
+    int is_bitnet = !strcmp(gm.arch, "bitnet") || !strcmp(gm.arch, "bitnet-b1.58") || !strcmp(gm.arch, "bitnet-25");
     int arch_ok = !strcmp(gm.arch, "llama") || !strcmp(gm.arch, "mistral") || !strcmp(gm.arch, "mixtral") ||
                   !strcmp(gm.arch, "qwen2") || !strcmp(gm.arch, "qwen2moe") ||
                   !strcmp(gm.arch, "qwen3") || !strcmp(gm.arch, "qwen3moe") ||
-                  !strcmp(gm.arch, "superintelligence");
+                  !strcmp(gm.arch, "superintelligence") || is_bitnet;
     if (!arch_ok) {
         const char *why = NULL;
         if (strstr(gm.arch, "deepseek")) why = "DeepSeek MLA does not map onto an existing vkllm kernel";
@@ -3732,7 +4021,7 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
             goto cleanup;
         }
         set_err(err, err_cap,
-                "Unsupported GGUF architecture '%s' (supported: llama, mistral, mixtral, qwen2, qwen2moe, qwen3, qwen3moe, superintelligence).",
+                "Unsupported GGUF architecture '%s' (supported: llama, mistral, mixtral, qwen2, qwen2moe, qwen3, qwen3moe, superintelligence, bitnet).",
                 gm.arch[0] ? gm.arch : "unknown");
         goto cleanup;
     }
@@ -3787,7 +4076,7 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
         }
         uint64_t nrows = 1;
         for (int d = 1; d < gt->ndim; d++) nrows *= gt->ne[d];
-        uint64_t nb = nrows * (uint64_t)rb;
+        uint64_t nb = nrows * (uint64_t)rb + (gt->gtype == GG_T_I2_S ? 32u : 0u);
         if (gt->rel_off > mf.size - data_off || nb > mf.size - data_off - gt->rel_off) {
             set_err(err, err_cap, "GGUF tensor '%s' exceeds file size.", gt->name);
             goto cleanup;
@@ -3807,7 +4096,7 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
     if (gm.head_dim <= 0 && gm.heads > 0) gm.head_dim = gm.hidden / gm.heads;
     if (gm.rot_dim <= 0) gm.rot_dim = gm.head_dim;
     if (gm.rms_eps <= 0.0) gm.rms_eps = 1e-6;
-    if (gm.rope_theta <= 0.0) gm.rope_theta = is_neox ? 1000000.0 : 10000.0;
+    if (gm.rope_theta <= 0.0) gm.rope_theta = is_bitnet ? 500000.0 : (is_neox ? 1000000.0 : 10000.0);
     if (gm.experts > 0 && gm.moe_inter <= 0) {
         for (uint64_t i = 0; i < n_tensors; i++) {
             int el = -1, ee = -1, ep = 0;
@@ -3880,6 +4169,10 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
         c[C_G_FLAGS] |= 8;
         if (gm.logit_softcap > 0.0)
             c[C_G_SOFTCAP] = (int)llround(gm.logit_softcap * 1000.0);
+    }
+    if ((is_bitnet && strcmp(gm.ffn_act, "silu") != 0) ||
+        !strcmp(gm.ffn_act, "relu2") || !strcmp(gm.ffn_act, "squared_relu")) {
+        c[C_G_FLAGS] |= 16;
     }
 
     /* Chat template flags */
@@ -4174,7 +4467,13 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
         int ndim = gt->ndim;
         for (int d = 0; d < ndim; d++) shape[d] = gt->ne[ndim - 1 - d];
 
+        int is_ternary_src = (gt->gtype == GG_T_TQ1_0 || gt->gtype == GG_T_TQ2_0 || gt->gtype == GG_T_I2_S);
         int qt = select_qtype(name, ndim, shape, ST_BF16, opt->dense_type, opt->expert_type);
+        if (is_ternary_src && ndim == 2 &&
+            strcmp(name, "embed_tokens.weight") != 0 && strcmp(name, "lm_head.weight") != 0 &&
+            opt->dense_type != WT_F32) {
+            qt = WT_TQ2;
+        }
         int do_rp = is_repack_eligible(name, qt, ndim, shape, opt->repack);
         int norm_shift = needs_norm_shift(&mc, name);
         int unperm = (!is_neox && is_qk);
@@ -4196,7 +4495,14 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
 
         uint64_t start_off = 0;
         if (writer_begin_tensor(&w, &start_off, err, err_cap) != 0) { rc = -1; break; }
-        if (gg_stream_quantize_rows(&w, gt->data, gt->gtype, rows, cols, qt, do_rp, norm_shift,
+        if (is_ternary_src && ndim == 2) {
+            do_rp = 0;
+            if (gg_stream_transcode_tq2(&w, gt->data, gt->gtype, rows, cols, qt,
+                                        unperm ? gm.head_dim : 0, unperm ? gm.rot_dim : 0,
+                                        err, err_cap) != 0) {
+                rc = -1; break;
+            }
+        } else if (gg_stream_quantize_rows(&w, gt->data, gt->gtype, rows, cols, qt, do_rp, norm_shift,
                                     unperm ? gm.head_dim : 0, unperm ? gm.rot_dim : 0,
                                     max_threads, err, err_cap) != 0) {
             rc = -1; break;

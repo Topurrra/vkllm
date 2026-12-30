@@ -43,7 +43,7 @@ uint64_t model_meta_storage_bytes(const ModelMeta *m);
    payload. No converted model is written. Open files must stay immutable. */
 typedef struct {
     uint64_t converted_bytes, tokenizer_bytes, metadata_bytes, parse_workspace;
-    uint32_t context, version, q4_tensors, q8_tensors, q4_k_tensors, q6_k_tensors;
+    uint32_t context, version, q4_tensors, q8_tensors, q4_k_tensors, q6_k_tensors, tq2_tensors;
     float rope_multiplier;
     int qwen3; /* dense Qwen3 uses split-half rotation and Q/K RMS */
     int lfm2;  /* dense Liquid short-convolution/attention stack */

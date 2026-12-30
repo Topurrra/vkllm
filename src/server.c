@@ -644,6 +644,22 @@ static const char WEBUI_HTML_B[] =
 ".mimgs img{max-width:220px;max-height:180px;border-radius:6px;border:1px solid var(--bd);display:block}"
 ".mic.rec{border-color:#f87171;color:#f87171;background:#1a0808}"
 "body.drop footer{border-top-color:var(--ac)}"
+".msg.a .body{white-space:normal;line-height:1.58}"
+".msg.a .body p{margin:0 0 8px}.msg.a .body p:last-child{margin-bottom:0}"
+".msg.a .body h1,.msg.a .body h2,.msg.a .body h3,.msg.a .body h4{margin:12px 0 6px;line-height:1.3;font-weight:600;color:var(--tx)}"
+".msg.a .body h1{font-size:18px;border-bottom:1px solid var(--bd);padding-bottom:4px}.msg.a .body h2{font-size:16px}.msg.a .body h3{font-size:14.5px}.msg.a .body h4{font-size:13.5px;color:var(--mu)}"
+".msg.a .body ul,.msg.a .body ol{margin:4px 0 8px;padding-left:22px}.msg.a .body li{margin:2px 0}"
+".msg.a .body blockquote{margin:6px 0;padding:4px 12px;border-left:3px solid var(--ac);background:#09090b;color:var(--mu);border-radius:0 6px 6px 0}"
+".msg.a .body hr{border:0;border-top:1px solid var(--bd);margin:10px 0}"
+".msg.a .body a{color:var(--ac);text-decoration:underline;text-underline-offset:2px}"
+".tw{overflow-x:auto;margin:8px 0;border:1px solid var(--bd);border-radius:6px}"
+".tw table{width:100%;border-collapse:collapse;font-size:13px}"
+".tw th,.tw td{padding:6px 10px;border-bottom:1px solid var(--bd);text-align:left;vertical-align:top}"
+".tw th{background:#09090b;font-weight:600;color:var(--tx)}.tw tr:last-child td{border-bottom:0}"
+".tcc{margin:8px 0 0;border:1px solid var(--bd);border-radius:6px;background:#050505;overflow:hidden}"
+".tch{display:flex;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid var(--bd);font:12px/1.2 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--ac)}"
+".tch small{color:var(--dm);margin-left:auto}"
+".tcc pre{margin:0;padding:8px 10px;overflow-x:auto;font:12px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--mu);white-space:pre-wrap;overflow-wrap:anywhere}"
 "</style>"
 "<section id='addm' hidden><div class='pcard'>"
 "<div class='phd'><strong>Add Model</strong><span class='cfgst' id='addSt'></span><span class='sp'></span><button id='aclose' type='button'>Done</button></div>"
@@ -854,18 +870,90 @@ static const char WEBUI_SCRIPT_A[] =
 "}"
 "function renderInline(t){"
 "var p=t.split('`'),o='';"
-"for(var i=0;i<p.length;i++)o+=(i%2)?'<code>'+esc(p[i])+'</code>':esc(p[i]);"
+"for(var i=0;i<p.length;i++){"
+"if(i%2){o+='<code>'+esc(p[i])+'</code>';continue;}"
+"var s=esc(p[i]);"
+"s=s.replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^\\s<>\"'\\)]+)\\)/g,\"<a href='$2' target='_blank' rel='noopener noreferrer'>$1</a>\");"
+"s=s.replace(/\\*\\*\\*([^\\*\\n]+)\\*\\*\\*/g,'<strong><em>$1</em></strong>');"
+"s=s.replace(/\\*\\*([^\\*\\n]+)\\*\\*/g,'<strong>$1</strong>');"
+"s=s.replace(/\\*([^\\*\\n]+)\\*/g,'<em>$1</em>');"
+"s=s.replace(/~~([^~\\n]+)~~/g,'<s>$1</s>');"
+"o+=s;"
+"}"
+"return o;"
+"}"
+"function splitTblRow(ln){"
+"var t=ln.trim();"
+"if(t.charAt(0)==='|')t=t.slice(1);"
+"if(t.length&&t.charAt(t.length-1)==='|')t=t.slice(0,-1);"
+"var c=t.split('|');for(var i=0;i<c.length;i++)c[i]=c[i].trim();"
+"return c;"
+"}"
+"function isTblSep(ln){"
+"if(ln.indexOf('|')===-1)return false;"
+"var c=splitTblRow(ln);if(!c.length)return false;"
+"for(var i=0;i<c.length;i++)if(!/^:?-{3,}:?$/.test(c[i]))return false;"
+"return true;"
+"}"
+"function renderMdBlock(txt){"
+"var ls=txt.replace(/\\r\\n/g,'\\n').replace(/\\r/g,'\\n').split('\\n'),o='',i=0;"
+"while(i<ls.length){"
+"var ln=ls[i];"
+"if(!ln.trim()){i++;continue;}"
+"if(/^\\s*([-*_])(?:\\s*\\1){2,}\\s*$/.test(ln)){o+='<hr>';i++;continue;}"
+"var hm=/^(#{1,4})\\s+(.+)$/.exec(ln);"
+"if(hm){var lv=hm[1].length;o+='<h'+lv+'>'+renderInline(hm[2].trim())+'</h'+lv+'>';i++;continue;}"
+"if(ln.indexOf('|')!==-1&&i+1<ls.length&&isTblSep(ls[i+1])){"
+"var hd=splitTblRow(ln),sp=splitTblRow(ls[i+1]),al=[];"
+"for(var a=0;a<sp.length;a++){var sc=sp[a];al.push(sc.charAt(0)===':'&&sc.charAt(sc.length-1)===':'?'center':(sc.charAt(sc.length-1)===':'?'right':'left'));}"
+"o+=\"<div class='tw'><table><thead><tr>\";"
+"for(var h=0;h<hd.length;h++)o+=\"<th style='text-align:\"+(al[h]||'left')+\"'>\"+renderInline(hd[h])+'</th>';"
+"o+='</tr></thead><tbody>';i+=2;"
+"while(i<ls.length&&ls[i].trim()&&ls[i].indexOf('|')!==-1){"
+"var rw=splitTblRow(ls[i]);o+='<tr>';"
+"for(var c=0;c<hd.length;c++)o+=\"<td style='text-align:\"+(al[c]||'left')+\"'>\"+renderInline(rw[c]||'')+'</td>';"
+"o+='</tr>';i++;}"
+"o+='</tbody></table></div>';continue;}"
+"if(/^>\\s?/.test(ln)){"
+"var bq=[];while(i<ls.length&&/^>\\s?/.test(ls[i])){bq.push(renderInline(ls[i].replace(/^>\\s?/,'')));i++;}"
+"o+='<blockquote>'+bq.join('<br>')+'</blockquote>';continue;}"
+"if(/^\\s*[-*+]\\s+/.test(ln)){"
+"o+='<ul>';while(i<ls.length&&/^\\s*[-*+]\\s+/.test(ls[i])){o+='<li>'+renderInline(ls[i].replace(/^\\s*[-*+]\\s+/,''))+'</li>';i++;}"
+"o+='</ul>';continue;}"
+"if(/^\\s*\\d+\\.\\s+/.test(ln)){"
+"o+='<ol>';while(i<ls.length&&/^\\s*\\d+\\.\\s+/.test(ls[i])){o+='<li>'+renderInline(ls[i].replace(/^\\s*\\d+\\.\\s+/,''))+'</li>';i++;}"
+"o+='</ol>';continue;}"
+"var pl=[];"
+"while(i<ls.length&&ls[i].trim()&&!/^\\s*([-*_])(?:\\s*\\1){2,}\\s*$/.test(ls[i])&&!/^(#{1,4})\\s+/.test(ls[i])&&!/^>\\s?/.test(ls[i])&&!/^\\s*[-*+]\\s+/.test(ls[i])&&!/^\\s*\\d+\\.\\s+/.test(ls[i])&&!(ls[i].indexOf('|')!==-1&&i+1<ls.length&&isTblSep(ls[i+1]))){"
+"pl.push(renderInline(ls[i]));i++;}"
+"if(pl.length)o+='<p>'+pl.join('<br>')+'</p>';"
+"}"
 "return o;"
 "}"
 "function renderText(el,raw){"
 "var parts=raw.split('```'),h='';"
 "for(var i=0;i<parts.length;i++){"
-"if(i%2===0){if(parts[i])h+=renderInline(parts[i]);}"
+"if(i%2===0){if(parts[i])h+=renderMdBlock(parts[i]);}"
 "else{var b=parts[i],nl=b.indexOf('\\n'),lg='',code=b;"
 "if(nl!==-1){lg=b.slice(0,nl).trim();code=b.slice(nl+1);}"
 "h+=\"<div class='cb'><div class='ch'><span>\"+esc(lg||'code')+\"</span><button type='button' class='cp'>Copy</button></div><pre><code>\"+esc(code)+'</code></pre></div>';"
 "}}"
 "el.innerHTML=h;"
+"}"
+"function renderToolCards(box,tcs){"
+"if(!box)return;box.innerHTML='';"
+"if(!Array.isArray(tcs)||!tcs.length)return;"
+"for(var i=0;i<tcs.length;i++){"
+"var tc=tcs[i];if(!tc)continue;"
+"var fn=tc.function||tc,nm=fn.name||'tool',rawA=(typeof fn.arguments==='string')?fn.arguments:(fn.arguments?JSON.stringify(fn.arguments):'{}'),fmtA=rawA;"
+"try{fmtA=JSON.stringify(JSON.parse(rawA),null,2);}catch(e){}"
+"var d=document.createElement('div');d.className='tcc';"
+"var hd=document.createElement('div');hd.className='tch';"
+"var b=document.createElement('b');b.textContent='Tool: '+nm;hd.appendChild(b);"
+"if(tc.id){var sm=document.createElement('small');sm.textContent=tc.id;hd.appendChild(sm);}"
+"var pr=document.createElement('pre');pr.textContent=fmtA;"
+"d.appendChild(hd);d.appendChild(pr);box.appendChild(d);"
+"}"
 "}"
 "function splitThink(txt){"
 "var think='',ans='',i=0;"
@@ -926,13 +1014,16 @@ static const char WEBUI_SCRIPT_A[] =
 "for(var i=0;i<arr.length;i++){"
 "var m=arr[i];if(!m)continue;"
 "var r=m.role==='assistant'?'assistant':'user';"
-"if(typeof m.content==='string'){"
-"msgs.push({role:r,content:m.content});"
+"if(typeof m.content==='string'||(r==='assistant'&&Array.isArray(m.tool_calls)&&m.tool_calls.length)){"
+"var mc=(typeof m.content==='string')?m.content:'';"
+"var mobj={role:r,content:mc};if(r==='assistant'&&Array.isArray(m.tool_calls)&&m.tool_calls.length)mobj.tool_calls=m.tool_calls;"
+"msgs.push(mobj);"
 "var mi=msgs.length-1;"
-"if(r==='user'){addMsg('user',m.content,null,mi);}"
-"else{var card=addMsg('assistant','',null,mi),sp2=splitThink(m.content);"
+"if(r==='user'){addMsg('user',mc,null,mi);}"
+"else{var card=addMsg('assistant','',null,mi),sp2=splitThink(mc);"
 "if(sp2.t.trim()){var rk=document.createElement('details');rk.className='rk';var rks=document.createElement('summary');rks.textContent='Thinking';var rkp=document.createElement('pre');rkp.textContent=sp2.t.trim();rk.appendChild(rks);rk.appendChild(rkp);card.appendChild(rk);}"
-"var bd=document.createElement('div');bd.className='body';renderText(bd,sp2.a);card.appendChild(bd);}"
+"var bd=document.createElement('div');bd.className='body';renderText(bd,sp2.a);card.appendChild(bd);"
+"if(mobj.tool_calls){var tcb=document.createElement('div');renderToolCards(tcb,mobj.tool_calls);card.appendChild(tcb);}}"
 "}else if(Array.isArray(m.content)&&r==='user'){"
 "var tx='',ims=[];"
 "for(var k=0;k<m.content.length;k++){var p=m.content[k];if(p&&p.type==='text'&&p.text)tx+=(tx?'\\n':'')+p.text;else if(p&&p.type==='image_url'&&p.image_url&&p.image_url.url)ims.push(p.image_url.url);}"
@@ -949,6 +1040,7 @@ static const char WEBUI_SCRIPT_B[] =
 "var rk=document.createElement('details');rk.className='rk';rk.style.display='none';"
 "var rks=document.createElement('summary');rks.textContent='Thinking';var rkp=document.createElement('pre');rk.appendChild(rks);rk.appendChild(rkp);card.appendChild(rk);"
 "var bd=document.createElement('div');bd.className='body';card.appendChild(bd);"
+"var tcBox=document.createElement('div');card.appendChild(tcBox);"
 "var payload={messages:[],stream:true};"
 "var sp=$('sys').value.trim();if(sp)payload.messages.push({role:'system',content:sp});"
 "for(var i=0;i<msgs.length;i++)payload.messages.push(msgs[i]);"
@@ -957,7 +1049,7 @@ static const char WEBUI_SCRIPT_B[] =
 "if(modelId&&modelId!=='unknown')payload.model=modelId;"
 "ctrl=new AbortController();go.textContent='Stop';setSt('Waiting...');"
 "resetMet();"
-"var t0=performance.now(),tf=-1,tok=0,rawR='',rawC='',buf='',tim=null;"
+"var t0=performance.now(),tf=-1,tok=0,rawR='',rawC='',buf='',tim=null,tcs=[];"
 "function updMet(){"
 "var now=performance.now();"
 "if(tf>=0){mf.textContent=Math.round(tf)+' ms';var dt=(now-(t0+tf))/1000;if(dt>0.02&&tok>0)ms.textContent=(tok/dt).toFixed(1)+' tok/s';}"
@@ -966,7 +1058,7 @@ static const char WEBUI_SCRIPT_B[] =
 "function paint(){"
 "var sp2=splitThink(rawC),rt=(rawR+(sp2.t?(rawR?'\\n':'')+sp2.t:'')).trim();"
 "if(rt){rk.style.display='block';rkp.textContent=rt;}"
-"renderText(bd,sp2.a);log.scrollTop=log.scrollHeight;"
+"renderText(bd,sp2.a);if(tcs.length)renderToolCards(tcBox,tcs);log.scrollTop=log.scrollHeight;"
 "}"
 "fetch('/v1/chat/completions',{method:'POST',headers:hdrs(true),body:JSON.stringify(payload),signal:ctrl.signal})"
 ".then(function(r){"
@@ -987,6 +1079,16 @@ static const char WEBUI_SCRIPT_B[] =
 "if(dl){"
 "if(dl.reasoning_content){if(tf<0)tf=performance.now()-t0;rawR+=dl.reasoning_content;tok++;setSt('Thinking...');}"
 "if(dl.content){if(tf<0)tf=performance.now()-t0;rawC+=dl.content;tok++;setSt('Generating...');}"
+"if(Array.isArray(dl.tool_calls)){"
+"if(tf<0)tf=performance.now()-t0;"
+"for(var ti=0;ti<dl.tool_calls.length;ti++){"
+"var dtc=dl.tool_calls[ti],idx=(typeof dtc.index==='number'&&dtc.index>=0)?dtc.index:tcs.length;"
+"if(!tcs[idx])tcs[idx]={id:'',type:'function',function:{name:'',arguments:''}};"
+"if(dtc.id)tcs[idx].id=dtc.id;"
+"if(dtc.function&&dtc.function.name)tcs[idx].function.name+=dtc.function.name;"
+"if(dtc.function&&dtc.function.arguments)tcs[idx].function.arguments+=dtc.function.arguments;"
+"}"
+"setSt('Calling tool...');}"
 "}"
 "}catch(e){}"
 "}"
@@ -1002,7 +1104,7 @@ static const char WEBUI_SCRIPT_B[] =
 "if(typeof tim.first_answer_s==='number'&&tim.first_answer_s>=0)mf.textContent=Math.round(tim.first_answer_s*1000)+' ms';"
 "applyTim(tim);"
 "}"
-"updMet();if(sp2.a){msgs.push({role:'assistant',content:sp2.a});attachAct(card,'assistant',msgs.length-1);}setSt('Idle');"
+"updMet();if(sp2.a||tcs.length){var am={role:'assistant',content:sp2.a||''};if(tcs.length)am.tool_calls=tcs;msgs.push(am);attachAct(card,'assistant',msgs.length-1);}setSt('Idle');"
 "}).catch(function(e){"
 "if(e&&e.name==='AbortError'){setSt('Stopped');var sp2=splitThink(rawC);if(sp2.a){msgs.push({role:'assistant',content:sp2.a});attachAct(card,'assistant',msgs.length-1);}}"
 "else{var er=document.createElement('div');er.className='err';er.textContent=e.message||String(e);card.appendChild(er);setSt('Error');}"
@@ -1720,6 +1822,67 @@ static void set_effort(ChatRequest *rq, const char *e) {
 static void finish_effort(ChatRequest *rq) {
     rq->want_reasoning = strcmp(rq->effort, "off") && strcmp(rq->effort, "none") && strcmp(rq->effort, "minimal");
 }
+static int parse_tool_choice(const cJSON *tcho, int anthropic, ChatRequest *rq, char *err, size_t en) {
+    rq->tool_choice = 0;
+    rq->tool_choice_name[0] = 0;
+    if (!tcho || cJSON_IsNull(tcho)) return 0;
+    if (cJSON_IsString(tcho)) {
+        const char *s = tcho->valuestring;
+        if (!strcmp(s, "auto")) { rq->tool_choice = 0; return 0; }
+        if (!strcmp(s, "none")) { rq->tool_choice = -1; return 0; }
+        if (!strcmp(s, "required") || !strcmp(s, "any")) { rq->tool_choice = 1; return 0; }
+        snprintf(err, en, "unsupported tool_choice '%s'", s);
+        return -1;
+    }
+    if (cJSON_IsObject(tcho)) {
+        const char *ty = jstr(tcho, "type");
+        if (ty && !strcmp(ty, "auto")) { rq->tool_choice = 0; return 0; }
+        if (ty && !strcmp(ty, "none")) { rq->tool_choice = -1; return 0; }
+        if (ty && (!strcmp(ty, "required") || !strcmp(ty, "any"))) { rq->tool_choice = 1; return 0; }
+        const char *nm = NULL;
+        if (ty && !strcmp(ty, "tool")) nm = jstr(tcho, "name");
+        else if (!ty || !strcmp(ty, "function")) {
+            const cJSON *fn = cJSON_GetObjectItemCaseSensitive(tcho, "function");
+            nm = fn ? jstr(fn, "name") : jstr(tcho, "name");
+        }
+        if (nm && nm[0]) {
+            rq->tool_choice = 2;
+            snprintf(rq->tool_choice_name, sizeof rq->tool_choice_name, "%s", nm);
+            return 0;
+        }
+        snprintf(err, en, "%s tool_choice object must specify type 'auto', 'none', '%s', or a tool name",
+            anthropic ? "Anthropic" : "OpenAI", anthropic ? "any" : "required");
+        return -1;
+    }
+    snprintf(err, en, "tool_choice must be a string or object");
+    return -1;
+}
+static int apply_tool_choice(ChatRequest *rq, char *err, size_t en) {
+    if (rq->tool_choice <= 0) return 0;
+    if (!rq->tools || !cJSON_GetArraySize(rq->tools)) {
+        snprintf(err, en, "tool_choice requires at least one tool in 'tools'");
+        return -1;
+    }
+    if (rq->tool_choice == 2) {
+        cJSON *matched = NULL;
+        for (const cJSON *t = rq->tools->child; t; t = t->next) {
+            const char *nm = jstr(t, "name");
+            if (nm && !strcmp(nm, rq->tool_choice_name)) {
+                matched = cJSON_Duplicate(t, 1);
+                break;
+            }
+        }
+        if (!matched) {
+            snprintf(err, en, "tool_choice refers to unknown tool '%s'", rq->tool_choice_name);
+            return -1;
+        }
+        cJSON *one = cJSON_CreateArray();
+        cJSON_AddItemToArray(one, matched);
+        cJSON_Delete(rq->tools);
+        rq->tools = one;
+    }
+    return 0;
+}
 
 static int parse_openai(const cJSON *j, ChatRequest *rq, char *err, size_t en) {
     init_rq(rq);
@@ -1761,8 +1924,8 @@ static int parse_openai(const cJSON *j, ChatRequest *rq, char *err, size_t en) {
         free(t.s);
     }
     const cJSON *ts = cJSON_GetObjectItemCaseSensitive(j, "tools"), *tcho = cJSON_GetObjectItemCaseSensitive(j, "tool_choice");
-    int none = cJSON_IsString(tcho) && !strcmp(tcho->valuestring, "none");
-    if (cJSON_IsArray(ts) && cJSON_GetArraySize(ts) && !none) {
+    if (parse_tool_choice(tcho, 0, rq, err, en)) return -1;
+    if (cJSON_IsArray(ts) && cJSON_GetArraySize(ts) && rq->tool_choice != -1) {
         rq->tools = cJSON_CreateArray();
         for (const cJSON *t = ts->child; t; t = t->next) {
             const cJSON *f = cJSON_GetObjectItemCaseSensitive(t, "function");
@@ -1776,6 +1939,7 @@ static int parse_openai(const cJSON *j, ChatRequest *rq, char *err, size_t en) {
             cJSON_AddItemToArray(rq->tools, o);
         }
     }
+    if (apply_tool_choice(rq, err, en)) return -1;
     rq->temperature = jnum(j, "temperature", -1); rq->top_p = jnum(j, "top_p", -1); rq->top_k = (int)jnum(j, "top_k", -1);
     const cJSON *pp = cJSON_GetObjectItemCaseSensitive(j, "presence_penalty");
     if (cJSON_IsNumber(pp)) { rq->presence_penalty = pp->valuedouble; rq->has_presence = 1; }
@@ -1882,8 +2046,8 @@ static int parse_anthropic(const cJSON *j, ChatRequest *rq, char *err, size_t en
         cJSON_Delete(results); free(t.s);
     }
     const cJSON *ts = cJSON_GetObjectItemCaseSensitive(j, "tools"), *tcho = cJSON_GetObjectItemCaseSensitive(j, "tool_choice");
-    int none = tcho && jstr(tcho, "type") && !strcmp(jstr(tcho, "type"), "none");
-    if (cJSON_IsArray(ts) && cJSON_GetArraySize(ts) && !none) {
+    if (parse_tool_choice(tcho, 1, rq, err, en)) return -1;
+    if (cJSON_IsArray(ts) && cJSON_GetArraySize(ts) && rq->tool_choice != -1) {
         rq->tools = cJSON_CreateArray();
         for (const cJSON *t = ts->child; t; t = t->next) {
             const char *nm = jstr(t, "name");
@@ -1895,6 +2059,7 @@ static int parse_anthropic(const cJSON *j, ChatRequest *rq, char *err, size_t en
             cJSON_AddItemToArray(rq->tools, o);
         }
     }
+    if (apply_tool_choice(rq, err, en)) return -1;
     rq->temperature = jnum(j, "temperature", -1); rq->top_p = jnum(j, "top_p", -1); rq->top_k = (int)jnum(j, "top_k", -1);
     rq->max_tokens = (int)jnum(j, "max_tokens", 0);
     add_stop(rq, cJSON_GetObjectItemCaseSensitive(j, "stop_sequences"));

@@ -27,6 +27,8 @@ typedef struct {
     /* Lightning greedy on-GPU argmax hint: 0 = off, 1 = raw, 2 = chat-masked, 3 = chat-think. */
     int greedy_pick;
     int cache_prefix, thinking, thinking_budget, allow_tools;
+    int force_tool;          /* 0 = auto, 1 = required/any, 2 = forced function */
+    const char *force_tool_name;
     int (*reasoning_output)(void *ctx, const char *bytes, size_t count);
     void (*on_sample_mode)(void *sample_ctx, int in_think);
 } TextRequest;

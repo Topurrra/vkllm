@@ -273,6 +273,7 @@ void dot_rows(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
     case WT_Q8: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 0); break;
     case WT_Q4: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 1); break;
     case WT_Q2: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 2); break;
+    case WT_TQ2: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 10); break;
     default:
         for (int t = 0; t < nt; t++) res[t] = dot_f32((const float *)row, xf + (size_t)t * xf_stride, W->cols);
     }
@@ -302,6 +303,7 @@ void dot_rows4(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
     case WT_RP_KF4: kq_dot_rp4(row, nb, nt, xq, xd, x_cols, res, 9); return;
     case WT_Q3: kq_dot_asym4(row, W->row_bytes, nb, nt, xq, xd, x_cols, res, 3); return;
     case WT_Q2A: kq_dot_asym4(row, W->row_bytes, nb, nt, xq, xd, x_cols, res, 4); return;
+    case WT_TQ2: kq_dot_quant4(row, W->row_bytes, nb, nt, xq, xd, x_cols, res, 10); return;
     default: break;
     }
 #endif
@@ -413,6 +415,22 @@ void dequant_row_raw(int type, const uint8_t *row, int cols, float *out) {
         return;
     }
     if (type == WT_F16) { for (int i = 0; i < cols; i++) out[i] = f16_to_f32(((const uint16_t *)row)[i]); return; }
+    if (type == WT_TQ2) {
+        float row_d;
+        memcpy(&row_d, row, 4u);
+        const uint16_t *sc = (const uint16_t *)(row + 4u);
+        const uint8_t *q = row + 4u + (size_t)nb * 2u;
+        for (int b = 0; b < nb; b++) {
+            float d = row_d * f16_to_f32(sc[b]);
+            const uint8_t *qb = q + (size_t)b * 8u;
+            for (int j = 0; j < QBLOCK; j++) {
+                int c = (qb[j >> 2] >> (2 * (j & 3))) & 3;
+                if (c > 2) c = 1;
+                out[b * QBLOCK + j] = d * (float)(c - 1);
+            }
+        }
+        return;
+    }
     if (type == WT_Q3 || type == WT_Q2A) {
         float dsc = f16_to_f32(((const uint16_t *)row)[0]), dmn = f16_to_f32(((const uint16_t *)row)[1]);
         for (int b = 0; b < nb; b++) {

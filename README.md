@@ -4,20 +4,21 @@
 
 **vkllm** is a standalone native C23 + Vulkan LLM inference engine for Windows, Linux, and macOS (x64 & ARM64). It runs dense, hybrid Mamba/DeltaNet, and 30B–35B Mixture-of-Experts (MoE) models on consumer 8 GB GPUs by keeping dense layers and hot experts in VRAM while streaming cold experts on the CPU—with zero CUDA, Python, PyTorch, or ONNX Runtime dependencies. It ships as a single executable with a built-in Web Studio UI, OpenAI & Anthropic APIs, native tool calling, persistent disk sessions, and a zero-Python model converter.
 
-## What's new in v1.15.0
+## What's new in v1.16.0 & Wave M12
 
-Read the full [v1.15.0 release notes](docs/releases/v1.15.0.md) (previous releases: [v1.14.0](docs/releases/v1.14.0.md), [v1.13.0](docs/releases/v1.13.0.md), [v1.12.0](docs/releases/v1.12.0.md), [v1.11.0](docs/releases/v1.11.0.md), [v1.10.0](docs/releases/v1.10.0.md), [v1.9.0](docs/releases/v1.9.0.md)).
+Read the full [v1.16.0 release notes](docs/releases/v1.16.0.md) (previous releases: [v1.15.0](docs/releases/v1.15.0.md), [v1.14.0](docs/releases/v1.14.0.md), [v1.13.0](docs/releases/v1.13.0.md), [v1.12.0](docs/releases/v1.12.0.md), [v1.11.0](docs/releases/v1.11.0.md), [v1.10.0](docs/releases/v1.10.0.md), [v1.9.0](docs/releases/v1.9.0.md)).
 
+- **Chained Vulkan Decode (`Wave M12.1`):** Full-step multi-token Vulkan command-buffer chaining (`gpu_chain_greedy` / `chain.comp`) across untied repacked dense models, DeltaNet hybrids (`Qwen3.5-4B` with 1-slot pre-chain state backup & mid-chain trim), Gemma 4 E2B/E4B on-GPU GPLE (`S_DYN[3]` token handoff), presence penalty (`seen` bitset on GPU), and `--serve` greedy HTTP (`Superintelligence-1`: **`484.5 → 521.2 tok/s` (+7.6%)**, `516.0 tok/s` over HTTP; 100% bit-identical parity across all 4 families).
+- **True Continuous Batching in `--serve` (`Wave M12.2`):** Run `2..8` concurrent OpenAI/Anthropic HTTP requests (JSON & streaming SSE) in a single `T > 1` batched decode step (`--serve --max-slots 4`) sharing one weight stream & hot-expert cache with per-slot LCP prefix reuse (`Qwen3-0.6B-q8`: **`190.5 → 301.5 agg tok/s` (1.58×)**, `4/4` exact; `Qwen3-Coder-30B-A3B` MoE: **`25.6 → 60.6 agg tok/s` (2.37×)**).
+- **DeepSeek-V2 / V3 / R1 Absorbed-Latent MLA MoE & Real-Weight `WT_TQ2` (`Wave M12.3`):** Zero-Python C23 `--convert` for HuggingFace `deepseek_v2`/`deepseek_v3`/`deepseek_r1` `.safetensors` and `deepseek2` `.gguf` (YaRN `mscale`, `kv_b_proj` split/transpose, grouped top-k sigmoid router with `e_score_correction_bias`, shared experts), CPU + Vulkan `mla_attn.comp` single-head FP16 latent KV cache (`--gpu-check` `0.013` avg diff, `accounting=valid`), and live real-weight `SmolLM2-135M` `WT_TQ2` ternary benchmark (`65.3 MB` vs `143.9 MB` Q8 `-54.6%`, `68/68` CPU-vs-GPU match, **`584.9 tok/s`** CPU `TL2` / **`461.5 tok/s`** Vulkan `FLUTE32`).
 - **Native C23 75-Language Speech Recognition (`Waves A1–A4`):** Pure zero-dependency C23 port of [TinyASR](docs/TINYASR.md) (`~30–38 MiB` `.tzf.gz` Zipformer2 & Zapformer v10 models, `55×` realtime on CPU, built-in Silero VAD, 78-language `tinylid` auto-detection, `tinypar` paragraphing, hotword context biasing, 320 ms live streaming + neural end-of-turn `eou`), replacing external `sherpa-onnx` DLLs completely and upgrading Web Studio **Mic** with live partial preview & auto-stop.
 - **Hardware-Adaptive LUT Execution Layer (`Phases L0–L5` + `M11.1`):** Default-on `--lut auto` activation-LUT and Vulkan FLUTE shared-memory shaders (`+17.3%` to `+23.1%` decode on `WT_KF4`, `+4.9%` to `+5.9%` on `WT_IQ4NL`, `0` extra VRAM), optional `.vklut` read-only `mmap` sidecar cache (`--lut-compile`, `+0.00 GB` private RAM), native lossless 1.58-bit ternary (`WT_TQ2` / BitNet), and roofline-calibrated Smart Auto planning (`--auto-explain`).
-- **Model Coverage, Zero-Python `--convert` & SWA KV Ring Buffer (`Wave M11`):** Verified **Nemotron-Cascade-3-30B-A3B** end-to-end (`effort=none/high`, forced `tool_choice`, AutoCopy `42.6 tok/s`, `NlRadix`, `/v1/sessions` `59.8 ms`); 100% Python-free C23 `--convert` (Nemotron Lightning/Cascade-3 v4 + `NLT1`, multi-shard Inkling-2 `IQ4_NL`, Gemma 4 dense & MoE `.safetensors`/`.gguf`); **Gemma 4 `26B-A4B (MoE)`** + direct `gemma4` `.gguf` (CPU & Vulkan); and **Sliding-Window KV Ring Buffer** (`VKLLM_SWA_RING=1`, cutting `16K` KV cache by `63%–88%` on Gemma 4 & Superintelligence-1 with bit-identical wrap-around parity).
-- **Faster Multi-Model Decode & Prefill (`Wave M10`):** Inkling-2 GPU `lm_head` + softcap picking + 4-token AutoCopy conv3d rollback (**`22.6 tok/s`**); Nemotron 3.5 Lightning Tensor-Core cold-expert streaming prefill (**`378+ tok/s`**) + Smart Auto W4A8 AVX-VNNI (**`61.8+ tok/s`** SoloSpec decode); Smart `q8` KV auto-budgeting; universal `tool_choice` enforcement.
-- **Startup & CPU Fixes:** Automatically ignores an INI `solospec` adapter when launching non-pinned Nemotron v4 models (`Cascade-3`), and fixes `Superintelligence-1` / `LFM3` CPU (`--gpu 0`) scalar-gate scratch allocation.
+- **Model Coverage, Zero-Python `--convert` & SWA KV Ring Buffer (`Wave M11`):** Verified **Nemotron-Cascade-3-30B-A3B** end-to-end; 100% Python-free C23 `--convert` (Nemotron Lightning/Cascade-3 v4 + `NLT1`, multi-shard Inkling-2 `IQ4_NL`, Gemma 4 dense & MoE `.safetensors`/`.gguf`); **Gemma 4 `26B-A4B (MoE)`** + direct `gemma4` `.gguf` (CPU & Vulkan); and **Sliding-Window KV Ring Buffer** (`VKLLM_SWA_RING=1`, cutting `16K` KV cache by `63%–88%`).
 
 ## Quick start
 
 ### 1. Get `vkllm`
-- **Prebuilt binaries:** Download the asset for your OS from [Releases](https://github.com/Topurrra/vkllm/releases/tag/v1.15.0) and verify with `SHA256SUMS.txt`.
+- **Prebuilt binaries:** Download the asset for your OS from [Releases](https://github.com/Topurrra/vkllm/releases/tag/v1.16.0) and verify with `SHA256SUMS.txt`.
 - **Build from source:**
   - **Windows:** run `build.bat` (auto-detects LLVM Clang 19+ with C23 + ThinLTO; falls back to GCC / MSVC).
   - **Linux / macOS:** run `make` (Linux CPU + Vulkan) or `make CC=clang GPU=0` (macOS Apple Silicon CPU; see [macOS workflows](docs/MACOS_WORKFLOWS.md) for optional Metal/Vulkan).
@@ -53,7 +54,8 @@ Measured on **NVIDIA RTX 4060 8 GB + Intel i9-14900KF (16 threads, AVX2 + AVX-VN
 | **Inkling-2-Mini 26B** | Looped MoE (`IQ4_NL`) | **~21.5–22.6 tok/s** decode | GPU `lm_head`, `inkattn32`, FLUTE LUT (`+5.9%`), AutoCopy conv rollback |
 | **Gemma 4** (`E2B`, `E4B`, `12B`, `26B-A4B`, `31B`) | Dense & MoE (`.vklm` & direct `.gguf`) | **18.1 tok/s** (`12B Q4`) · **51–53 tok/s** (`E2B Q4`) | SWA KV ring buffer (`-63%..-88%` KV at 16K), `26B-A4B` MoE, direct `.gguf`, native `<tool_call>` |
 | **Llama 3 / Mistral / Mixtral / LFM2-3** | Dense & MoE (`.vklm` & direct `.gguf`) | Hardware-dependent | Direct `.gguf` Tensor-Core prefill, persistent sessions, `--draft` |
-| **BitNet / 1.58-bit Ternary** | Native `WT_TQ2` (`TQ1_0`/`TQ2_0`/`I2_S`) | CPU `TL1`/`TL2`/`I2_S` + Vulkan FLUTE | Lossless ternary import via `--convert` or direct `.gguf` |
+| **BitNet / 1.58-bit Ternary** | Native `WT_TQ2` (`TQ1_0`/`TQ2_0`/`I2_S`) | **`584.9 tok/s`** CPU `TL2` · **`461.5 tok/s`** Vulkan FLUTE (`SmolLM2-135M TQ2`, `-54.6%` size) | Lossless ternary import via `--convert --quant tq2` or direct `.gguf`, `68/68` CPU==GPU parity |
+| **DeepSeek-V2 / V3 / R1 (MLA MoE)** | Absorbed-latent MLA (`GFLAG_MLA=32`, `.safetensors` & `deepseek2` `.gguf`) | CPU + Vulkan `mla_attn.comp` (`0.013` `--gpu-check` diff) | Single-head FP16 latent KV cache `[c_kv, k_pe]`, grouped top-k sigmoid router, C23 `--convert` |
 | **Superintelligence-1 (73M)** | Dense Value-Residual (`Q4`/`F16`) | **~440–982 tok/s** decode · **~14,377 tok/s** prefill | Full CPU & GPU support, Phi-3 effort control |
 | **JEV-9B** | Decision model (`--decide`) | **~122 ms** / short decision | Single-pass calibrated probabilities (yes/no, choice, score) |
 
@@ -65,7 +67,7 @@ See [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md) for the full matrix. Native 75-la
 |---|---|
 | `vkllm -m FILE --auto` | Auto-tune GPU layers, KV cache, threads, and expert cache for this PC |
 | `vkllm -m FILE --auto-explain` | Print the full Smart Auto memory, hardware, and LUT routing plan |
-| `vkllm -m FILE --serve` | Start Web Studio UI (`http://127.0.0.1:8080`) + OpenAI & Anthropic APIs |
+| `vkllm -m FILE --serve --max-slots 4` | Start Web Studio UI + true `2..8`-way continuous batching (`1.58×–2.37×` aggregate tok/s) |
 | `vkllm -m FILE --solospec DIR` | Enable Nemotron Lightning native `SoloSpec` + `LiteTree` speculative decoding |
 | `vkllm -m FILE --draft DRAFT` | Attach a DFlash / DFlash2 or smaller `.vklm`/`.gguf` speculative drafter |
 | `vkllm -m FILE --lut auto` | Default-on roofline-calibrated CPU/Vulkan LUT kernels (`--lut off` disables; `--lut-compile` caches `.vklut`) |

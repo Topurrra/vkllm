@@ -110,8 +110,9 @@ void main() {
     int nrow = p.hpw * min(p.tpw, p.T - t0);   // rows of this workgroup (the last one may have fewer tokens)
     int hd = p.hd, s0 = slot0();
     int last = s0 + t0 + (nrow - 1) / p.hpw;    // the last row's position: the tiles end there
-    int lo = 0;
-    if (p.window > 0) lo = max(0, s0 + t0 - p.window + 1);   // the same for every row (tpw = 1 when it can be > 0)
+    int kv_lo = (p.sparse == 4) ? p.gb : 0;
+    int lo = kv_lo;
+    if (p.window > 0) lo = max(kv_lo, s0 + t0 - p.window + 1);   // the same for every row (tpw = 1 when it can be > 0)
     // row r: head kvh * g + hb * hpw + r % hpw, token t0 + r / hpw, position s0 + token
     for (int i = tid; i < nrow * hd; i += NT) {
         int r = i / hd, h = kvh * g + hb * p.hpw + r % p.hpw, t = t0 + r / p.hpw;
@@ -124,7 +125,7 @@ void main() {
     bool acta = ra < nrow, actb = ra + 1 < nrow;
     int ta = t0 + ra / p.hpw, tb = t0 + (ra + 1) / p.hpw, posa = s0 + ta, posb = s0 + tb;
     int cga = (posa + 1) / p.ratio, cgb = (posb + 1) / p.ratio;
-    bool spa = p.sparse != 0 && cga > p.gb, spb = p.sparse != 0 && cgb > p.gb;
+    bool spa = p.sparse == 1 && cga > p.gb, spb = p.sparse == 1 && cgb > p.gb;
     // values: dimension pair dp for rows r0 + rs * k, k < RPT
     int npair = hd / 2, rs = NT / npair, dp = tid % npair, r0 = tid / npair;
     float l = 0.0;                              // thread r < NR: row r's softmax sum
@@ -137,7 +138,7 @@ void main() {
     [[unroll]] for (int k = 0; k < NR; k++) { acc[k][0] = 0.0; acc[k][1] = 0.0; }
     for (int j0 = lo; j0 <= last; j0 += 64) {
         int j = j0 + ps;
-        bool oka = acta && j <= posa, okb = actb && j <= posb;
+        bool oka = acta && j >= kv_lo && j <= posa, okb = actb && j >= kv_lo && j <= posb;
         if (oka && spa && j < cga * p.ratio) oka = I32(p.fl).v[ta * p.maxg + j / p.ratio] != 0;
         if (okb && spb && j < cgb * p.ratio) okb = I32(p.fl).v[tb * p.maxg + j / p.ratio] != 0;
         vec2 s = vec2(-1e30);

@@ -34,7 +34,7 @@ enum { FAMILY_QWEN4 = 0, FAMILY_QWEN35 = 1, FAMILY_MINICPM5 = 2, FAMILY_INKLING2
 enum { CHAT_KIND_SHIFT = 8, CHAT_KIND_MASK = 15, CHAT_KIND_MISTRAL3 = 1, CHAT_KIND_MISTRAL1 = 2, CHAT_KIND_LLAMA2 = 3, CHAT_KIND_ZEPHYR = 4, CHAT_KIND_GEMMA4 = 5, CHAT_KIND_PHI3 = 6 };
 /* Gemma 4 (text path; FAMILY_LLAMA with these settings, which reuse more Inkling-2 slots): layer_types 1 = global attention, 2 = sliding window (C_WINDOW);
    every layer's head size, KV heads and MLP width come from its tensors */
-#define C_G_FLAGS   C_INK_PASSES      /* bit 0: the global layers have keys = values (no v_proj), bit 1: Gemma 4, bit 2: double-wide MLP in the layers that share KV, bit 3: Superintelligence / reasoning_lm (scalar attn_gate, sandwich post-norms, dual RoPE, softcap, optional value residual) */
+#define C_G_FLAGS   C_INK_PASSES      /* bit 0: k_eq_v, bit 1: Gemma 4, bit 2: double-wide MLP, bit 3: Superintelligence, bit 4: BitNet ReLU^2, bit 5: DeepSeek MLA */
 #define C_G_SOFTCAP C_INK_GATE_RANK   /* final logit soft-cap * 1000 (0 = none) */
 #define C_G_PLE     C_INK_BLOCK       /* width of the per-layer embeddings of the E2B / E4B models (0 = none) */
 #define C_G_KVSHARE C_INK_NREL        /* the last n layers read the key/value cache of earlier layers */

@@ -88,6 +88,7 @@ void moe_stage(Model *m,const char *name,int rows,int width,const float *values)
 void moe_trace_rows(Model *m, int layer, int rows, const float *residual, int allow_fixed,const float *router);
 int moe_trace_end(Model *m);
 int model_hc_precision(Model *m,int full);
+void model_gple_prepare_one(Model *m, int token);
 
 struct Model {
 #ifdef VKLLM_METAL
@@ -165,6 +166,11 @@ struct Model {
     int *qsel, *qnsel;                       /* quest: selected token positions of the decode row / row counts */
     float *qscore;                           /* quest: per-page score scratch */
     int pos, slot0;
+    int mla, mla_q_rank, mla_kv_rank, mla_nope, mla_rope, mla_v_dim, mla_n_group, mla_topk_group;
+    float mla_scale;
+    float *mla_q, *mla_qa, *mla_kva, *mla_qnope, *mla_qabs, *mla_qpe, *mla_olat, *mla_vout;
+    int kv_base_lo, batch_decode, batch_max_slot;
+    int batch_meta[8 * 4];
     int *hist, *rp, *nrp;                     /* token ids, RoPE positions and next text position, per slot */
     int snap_n, spec_base;
     int df_replay, q8_min_context;  /* opt-in CPU experiments, fixed for this load */

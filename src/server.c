@@ -2443,7 +2443,7 @@ typedef struct Waiter {
     int bypassed;
 } Waiter;
 static Waiter *g_head, *g_tail, *g_designated;
-static int g_waiting, g_busy, g_handlers;
+static int g_waiting, g_busy, g_handlers, g_chat_readers;
 static uint64_t g_live_chain[LPM_DEPTH];
 static int g_live_depth;
 
@@ -2517,9 +2517,41 @@ static void engine_leave(void) {
 }
 static int engine_try_enter(void) {
     eng_lock();
-    if (!g_busy && !g_head) { g_busy = 1; g_designated = NULL; eng_unlock(); return 1; }
+    if (!g_busy && !g_head && g_chat_readers == 0) { g_busy = 1; g_designated = NULL; eng_unlock(); return 1; }
     eng_unlock();
     return 0;
+}
+static Admission engine_enter_chat_parallel(sock_t s, int max_readers, double *seconds) {
+    double start = now_sec();
+    if (peer_failed(s)) return ADMIT_GONE;
+    if (max_readers < 1) max_readers = 1;
+    eng_lock();
+    for (;;) {
+        if (!g_busy && !g_head && g_chat_readers < max_readers) {
+            ++g_chat_readers;
+            break;
+        }
+        eng_cv_wait(g_queue_limit ? 200u : 100u);
+        int expired = g_queue_limit && now_sec() - start >= FIFO_WAIT_S;
+        if (expired) { eng_unlock(); return ADMIT_EXPIRED; }
+        eng_unlock();
+        int dead = peer_failed(s);
+        eng_lock();
+        if (dead) { eng_unlock(); return ADMIT_GONE; }
+    }
+    eng_unlock();
+    if (seconds) *seconds = now_sec() - start;
+    if (peer_failed(s)) {
+        eng_lock(); --g_chat_readers; eng_cv_wake(); eng_unlock();
+        return ADMIT_GONE;
+    }
+    return ADMIT_OK;
+}
+static void engine_leave_chat_parallel(void) {
+    eng_lock();
+    if (g_chat_readers > 0) --g_chat_readers;
+    eng_cv_wake();
+    eng_unlock();
 }
 static int peer_alive_cb(void *u) {
     return !peer_failed(*(const sock_t *)u);
@@ -2534,7 +2566,7 @@ static Admission engine_enter_chat(sock_t s, double *seconds, const uint64_t *ch
         memcpy(w.chain, chain, (size_t)w.depth * sizeof(uint64_t));
     }
     eng_lock();
-    if (!g_busy && !g_head) { g_busy = 1; g_designated = NULL; }
+    if (!g_busy && !g_head && g_chat_readers == 0) { g_busy = 1; g_designated = NULL; }
     else {
         if (g_queue_limit && g_waiting >= g_queue_limit) { eng_unlock(); return ADMIT_FULL; }
         if (g_tail) g_tail->next = &w;
@@ -2542,7 +2574,7 @@ static Admission engine_enter_chat(sock_t s, double *seconds, const uint64_t *ch
         g_tail = &w;
         ++g_waiting;
         for (;;) {
-            if (!g_busy && (g_designated ? g_designated == &w : g_head == &w)) {
+            if (!g_busy && g_chat_readers == 0 && (g_designated ? g_designated == &w : g_head == &w)) {
                 unlink_waiter(&w);
                 g_busy = 1;
                 g_designated = NULL;
@@ -2778,29 +2810,55 @@ static void do_chat(sock_t s, const ServerEngine *eng, Req *rq, int anthropic, i
     uint64_t pfx_chain[LPM_DEPTH];
     int pfx_depth = chat_req_prefix_chain(&req, pfx_chain);
     double queue_s = 0;
-    Admission a = engine_enter_chat(s, &queue_s, pfx_chain, pfx_depth);
-    if (a == ADMIT_GONE) { stage = "during or after engine wait"; goto abandoned; }
-    if (a != ADMIT_OK) {
-        int status = admission_error(s, a, anthropic);
-        log_request(n, rq, status, NULL, now_sec() - t0);
-        goto cleanup;
+    int used_parallel = 0;
+    int rc = 2;
+    double engine_start = 0;
+    if (eng->chat_parallel && eng->max_slots >= 2) {
+        int lim = eng->max_slots > 8 ? 8 : eng->max_slots;
+        Admission ap = engine_enter_chat_parallel(s, lim, &queue_s);
+        if (ap == ADMIT_GONE) { stage = "during or after parallel wait"; goto abandoned; }
+        if (ap != ADMIT_OK) {
+            int status = admission_error(s, ap, anthropic);
+            log_request(n, rq, status, NULL, now_sec() - t0);
+            goto cleanup;
+        }
+        model_state_get(cur_model, sizeof cur_model, &cur_jev);
+        if (cur_jev) {
+            engine_leave_chat_parallel();
+            respond_error(s, 400, anthropic, "this server runs a JEV decision model: use POST /v1/decide");
+            log_request(n, rq, 400, NULL, now_sec() - t0);
+            goto cleanup;
+        }
+        engine_start = now_sec();
+        rc = eng->chat_parallel(eng->user, &req, &sk, &res);
+        engine_leave_chat_parallel();
+        if (rc != 2) used_parallel = 1;
     }
-    model_state_get(cur_model, sizeof cur_model, &cur_jev);
-    if (cur_jev) {
-        engine_leave();
-        respond_error(s, 400, anthropic, "this server runs a JEV decision model: use POST /v1/decide");
-        log_request(n, rq, 400, NULL, now_sec() - t0);
-        goto cleanup;
+    if (!used_parallel) {
+        Admission a = engine_enter_chat(s, &queue_s, pfx_chain, pfx_depth);
+        if (a == ADMIT_GONE) { stage = "during or after engine wait"; goto abandoned; }
+        if (a != ADMIT_OK) {
+            int status = admission_error(s, a, anthropic);
+            log_request(n, rq, status, NULL, now_sec() - t0);
+            goto cleanup;
+        }
+        model_state_get(cur_model, sizeof cur_model, &cur_jev);
+        if (cur_jev) {
+            engine_leave();
+            respond_error(s, 400, anthropic, "this server runs a JEV decision model: use POST /v1/decide");
+            log_request(n, rq, 400, NULL, now_sec() - t0);
+            goto cleanup;
+        }
+        engine_start = now_sec();
+        rc = eng->chat(eng->user, &req, &sk, &res);
+        if (!rc && !res.status) engine_leave_chat(pfx_chain, pfx_depth);
+        else engine_leave();
     }
-    double engine_start = now_sec();
-    int rc = eng->chat(eng->user, &req, &sk, &res);
     req.cache_scope = NULL; /* never carry the borrowed capability past the model callback */
     res.total_s = now_sec() - t0;  /* do_chat entry to engine completion, not the final network flush */
     double model_answer = res.first_model_answer_s;
     if (res.first_internal_s >= 0) res.first_internal_s += engine_start - t0;
     if (res.first_model_answer_s >= 0) res.first_model_answer_s += engine_start - t0;
-    if (!rc && !res.status) engine_leave_chat(pfx_chain, pfx_depth);
-    else engine_leave();
     request_history_release(book);
     book = NULL;
     res.queue_s = queue_s;   /* chat initializes res; the wait is not part of engine TTFT */

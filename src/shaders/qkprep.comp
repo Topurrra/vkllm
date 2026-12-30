@@ -23,7 +23,8 @@ shared float red[64];
 float r16(float v) { return unpackHalf2x16(packHalf2x16(vec2(v, 0.0))).x; }   // as a f16 scale is read back
 void main() {
     int g = int(gl_WorkGroupID.x), t = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationID.x);
-    int pos = slot0() + t, n = p.n;
+    bool batched = (p.slot0 == -2 && p.dyn == uvec2(0));
+    int pos = batched ? I32(p.rp).v[4 * t + 2] : (slot0() + t), n = p.n;
     F32 X = F32(p.x);
     int xo = t * p.xs + g * p.xg;
     if (p.mode == 2) {
@@ -44,7 +45,7 @@ void main() {
     }
     barrier();
     I32 RP = I32(p.rp);
-    ivec3 p3 = ivec3(RP.v[3 * pos], RP.v[3 * pos + 1], RP.v[3 * pos + 2]);
+    ivec3 p3 = batched ? ivec3(RP.v[4 * t + 0]) : ivec3(RP.v[3 * pos], RP.v[3 * pos + 1], RP.v[3 * pos + 2]);
     int half_ = p.rot / 2;
     float r0[8], r1[8];
     for (int k = 0; k < 8; k++) {

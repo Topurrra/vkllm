@@ -858,6 +858,8 @@ typedef struct {
     int is_gemma;
     int is_si;
     int is_bitnet;
+    int is_mla;
+    float mla_params[16];
     int is_minicpm;
     int is_qwen_dense;
     int tied_embeddings;
@@ -1143,19 +1145,19 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
         experts = j_int(t, "num_experts", 0);
     mc->is_si = !strcmp(mt_text, "reasoning_lm") || !strcmp(mt_root, "reasoning_lm");
     mc->is_bitnet = !strcmp(mt_text, "bitnet") || !strcmp(mt_root, "bitnet");
+    mc->is_mla = !strcmp(mt_text, "deepseek_v2") || !strcmp(mt_text, "deepseek_v3") || !strcmp(mt_text, "deepseek_r1") ||
+                 !strcmp(mt_root, "deepseek_v2") || !strcmp(mt_root, "deepseek_v3") || !strcmp(mt_root, "deepseek_r1");
     if (mc->is_si && j_int(t, "attn_res_blocks", 0) > 0) {
         set_err(err, err_cap, "reasoning_lm checkpoints with attn_res_blocks > 0 are not supported.");
         return -1;
     }
     mc->is_qwen_dense = !has_lin && experts == 0 && str_in_list(mt_text, QWEN_DENSE_TYPES);
     mc->is_minicpm = strstr(mt_both, "minicpm5") != NULL;
-    mc->is_llama = mc->is_gemma || mc->is_si || mc->is_bitnet || mc->is_qwen_dense || (!has_lin && str_in_list(mt_text, LLAMA_TYPES));
+    mc->is_llama = mc->is_gemma || mc->is_si || mc->is_bitnet || mc->is_mla || mc->is_qwen_dense || (!has_lin && str_in_list(mt_text, LLAMA_TYPES));
 
     if (!has_lin && !mc->is_gemma && !mc->is_llama && !mc->is_minicpm) {
         const char *why = NULL;
-        if (strstr(mt_both, "deepseek"))
-            why = "DeepSeek MLA does not map onto an existing vkllm kernel";
-        else if (strstr(mt_both, "qwen3_next") || strstr(mt_both, "qwen3next"))
+        if (strstr(mt_both, "qwen3_next") || strstr(mt_both, "qwen3next"))
             why = "qwen3_next is not the Qwen3.5 gated-delta path";
         else if (strstr(mt_both, "gemma3") || strstr(mt_both, "gemma2"))
             why = "Gemma 2/3 per-layer sliding windows are not the supported Gemma 4 path";
@@ -1303,8 +1305,39 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
         c[C_V_THETA]  = j_int(vrp, "rope_theta", j_int(vc, "rope_theta", 10000));
     }
     c[C_THINK_DEFAULT] = 0;
-    c[C_ROUTER]        = mc->is_minicpm ? 1 : 0;
-    c[C_ROUTE_SCALE]   = mc->is_minicpm ? (int)llround(j_dbl(t, "routed_scaling_factor", 1.0) * 10000.0) : 0;
+    const char *sfunc = j_str(t, "scoring_func", mc->is_minicpm ? "sigmoid" : "softmax");
+    c[C_ROUTER]        = (mc->is_minicpm || (mc->is_mla && !strcmp(sfunc, "sigmoid"))) ? 1 : 0;
+    c[C_ROUTE_SCALE]   = (mc->is_minicpm || mc->is_mla) ? (int)llround(j_dbl(t, "routed_scaling_factor", 1.0) * 10000.0) : 0;
+    if (mc->is_mla) {
+        int q_rank = j_int(t, "q_lora_rank", 0);
+        int kv_rank = j_int(t, "kv_lora_rank", 512);
+        int d_nope = j_int(t, "qk_nope_head_dim", 128);
+        int d_rope = j_int(t, "qk_rope_head_dim", 64);
+        int v_dim = j_int(t, "v_head_dim", 128);
+        int n_group = j_int(t, "n_group", 1);
+        int topk_group = j_int(t, "topk_group", 1);
+        c[C_KV_HEADS] = 1;
+        c[C_HEAD_DIM] = kv_rank + d_rope;
+        c[C_ROT_DIM]  = d_rope;
+        c[C_G_FLAGS] |= 32;
+        double mscale = 1.0;
+        const cJSON *mrs = cJSON_GetObjectItemCaseSensitive(t, "rope_scaling");
+        if (cJSON_IsObject(mrs)) {
+            double fac = j_dbl(mrs, "factor", 1.0);
+            double mad = j_dbl(mrs, "mscale_all_dim", 0.0);
+            if (fac > 1.0 && mad > 0.0) mscale = 0.1 * mad * log(fac) + 1.0;
+        }
+        float ascale = (float)((mscale * mscale) / sqrt((double)(d_nope + d_rope)));
+        memset(mc->mla_params, 0, sizeof mc->mla_params);
+        mc->mla_params[0] = (float)q_rank;
+        mc->mla_params[1] = (float)kv_rank;
+        mc->mla_params[2] = (float)d_nope;
+        mc->mla_params[3] = (float)d_rope;
+        mc->mla_params[4] = (float)v_dim;
+        mc->mla_params[5] = ascale;
+        mc->mla_params[6] = (float)n_group;
+        mc->mla_params[7] = (float)topk_group;
+    }
 
     /* layer_types */
     const cJSON *jlt = cJSON_GetObjectItemCaseSensitive(t, "layer_types");
@@ -2243,6 +2276,7 @@ static int is_repack_eligible(const char *name, int qtype, int ndim, const uint6
     if (!strcmp(name, "embed_tokens.weight") || !strcmp(name, "lm_head.weight")) return 0;
     if (starts_with(name, "visual.") || starts_with(name, "embed_tokens_per_layer")) return 0;
     if (strstr(name, ".ple.engram") != NULL) return 0;
+    if (strstr(name, ".k_b_proj.") != NULL || strstr(name, ".v_b_proj.") != NULL) return 0;
     uint64_t cols = shape[ndim - 1];
     if (cols < 256 || cols > INT_MAX || (cols % 256) != 0) return 0;
     uint64_t rows = 1;
@@ -3874,6 +3908,55 @@ int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_c
         if (starts_with(name, "mtp.")) has_mtp = 1;
         if (!strcmp(name, "mtp.pre_fc_norm_embedding.weight")) has_mtp_norm = 1;
 
+        if (mc.is_mla && ends_with(name, ".self_attn.kv_b_proj.weight") && t->ndim == 2) {
+            int nh = mc.cfg[C_HEADS];
+            int kvr = (int)mc.mla_params[1], dn = (int)mc.mla_params[2], vd = (int)mc.mla_params[4];
+            if ((int64_t)t->shape[0] != (int64_t)nh * (dn + vd) || (int64_t)t->shape[1] != kvr) {
+                set_err(err, err_cap, "Unexpected MLA kv_b_proj shape [%llu,%llu] for '%s'.",
+                        (unsigned long long)t->shape[0], (unsigned long long)t->shape[1], name);
+                rc = -1; break;
+            }
+            float *full_f32 = (float *)malloc((size_t)nh * (size_t)(dn + vd) * (size_t)kvr * sizeof(float));
+            float *kb_f32 = (float *)malloc((size_t)nh * (size_t)kvr * (size_t)dn * sizeof(float));
+            float *vb_f32 = (float *)malloc((size_t)nh * (size_t)vd * (size_t)kvr * sizeof(float));
+            if (!full_f32 || !kb_f32 || !vb_f32) {
+                free(full_f32); free(kb_f32); free(vb_f32);
+                set_err(err, err_cap, "Out of memory splitting MLA kv_b_proj."); rc = -1; break;
+            }
+            for (int64_t r = 0; r < (int64_t)t->shape[0]; r++)
+                decode_row_to_f32(t->data + (size_t)r * (size_t)kvr * t->elem_size, t->dtype, kvr, full_f32 + (size_t)r * kvr, 0);
+            for (int h = 0; h < nh; h++) {
+                const float *hk = full_f32 + (size_t)h * (dn + vd) * kvr;
+                const float *hv = hk + (size_t)dn * kvr;
+                float *dst_k = kb_f32 + (size_t)h * kvr * dn;
+                float *dst_v = vb_f32 + (size_t)h * vd * kvr;
+                for (int j = 0; j < dn; j++)
+                    for (int r = 0; r < kvr; r++)
+                        dst_k[(size_t)r * dn + j] = hk[(size_t)j * kvr + r];
+                memcpy(dst_v, hv, sizeof(float) * (size_t)vd * (size_t)kvr);
+            }
+            free(full_f32);
+            char kb_name[160], vb_name[160];
+            snprintf(kb_name, sizeof kb_name, "%s", name); replace_substr(kb_name, sizeof kb_name, "kv_b_proj.weight", "k_b_proj.weight");
+            snprintf(vb_name, sizeof vb_name, "%s", name); replace_substr(vb_name, sizeof vb_name, "kv_b_proj.weight", "v_b_proj.weight");
+            uint64_t ksh[4] = {(uint64_t)nh * kvr, (uint64_t)dn, 0, 0};
+            uint64_t vsh[4] = {(uint64_t)nh * vd, (uint64_t)kvr, 0, 0};
+            int kqt = select_qtype(kb_name, 2, ksh, ST_F32, opt->dense_type, opt->expert_type);
+            int vqt = select_qtype(vb_name, 2, vsh, ST_F32, opt->dense_type, opt->expert_type);
+            uint64_t off_k = 0, off_v = 0;
+            if (writer_begin_tensor(&w, &off_k, err, err_cap) != 0 ||
+                stream_quantize_rows(&w, (const uint8_t *)kb_f32, ST_F32, 4, (int64_t)ksh[0], dn, kqt, 0, 0, max_threads, err, err_cap) != 0 ||
+                writer_add_dir(&w, kb_name, (uint32_t)kqt, 2, ksh, off_k, w.end - off_k) != 0 ||
+                writer_begin_tensor(&w, &off_v, err, err_cap) != 0 ||
+                stream_quantize_rows(&w, (const uint8_t *)vb_f32, ST_F32, 4, (int64_t)vsh[0], kvr, vqt, 0, 0, max_threads, err, err_cap) != 0 ||
+                writer_add_dir(&w, vb_name, (uint32_t)vqt, 2, vsh, off_v, w.end - off_v) != 0) {
+                free(kb_f32); free(vb_f32); rc = -1; break;
+            }
+            free(kb_f32); free(vb_f32);
+            done_src += t->nbytes;
+            continue;
+        }
+
         int ndim = t->ndim;
         uint64_t shape[4];
         memcpy(shape, t->shape, sizeof shape);
@@ -3984,6 +4067,10 @@ int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_c
         uint64_t sh[4] = { (uint64_t)mc.rope_inv_g_len, 0, 0, 0 };
         if (writer_add_blob(&w, "rope.inv_freq_g", WT_F32, 1, sh,
                             mc.rope_inv_freq_g, (size_t)mc.rope_inv_g_len * 4, err, err_cap) != 0) rc = -1;
+    }
+    if (rc == 0 && mc.is_mla) {
+        uint64_t sh[4] = { 16, 0, 0, 0 };
+        if (writer_add_blob(&w, "mla.params", WT_F32, 1, sh, mc.mla_params, sizeof mc.mla_params, err, err_cap) != 0) rc = -1;
     }
     if (rc == 0 && mc.rope_inv_freq && mc.rope_inv_len > 0) {
         uint64_t sh[4] = { (uint64_t)mc.rope_inv_len, 0, 0, 0 };
@@ -4790,6 +4877,8 @@ typedef struct {
     int layers, hidden, inter, heads, kv_heads, head_dim, head_dim_swa, val_dim, rot_dim, rot_dim_swa, sliding_window;
     int experts, topk, moe_inter, shared_experts, shared_inter, norm_topk;
     int shared_kv_layers, ple_dim;
+    int q_lora_rank, kv_lora_rank, mla_n_group, mla_topk_group, router_sig;
+    double mla_mscale;
     int vocab_unpadded, shortconv_l_cache;
     int loop_start, loop_end, loop_count, loop_gate_rank, loop_varying;
     int attn_res_block_size, rel_len, rel_extent, log_scale_floor;
@@ -5153,6 +5242,15 @@ static int gg_map_tensor_name_ex(const char *gg_name, int is_gemma4, int is_ink,
     else if (!strcmp(s, "ffn_gate.bias"))         dst = "mlp.gate_proj.bias";
     else if (!strcmp(s, "ffn_up.bias"))           dst = "mlp.up_proj.bias";
     else if (!strcmp(s, "ffn_down.bias"))         dst = "mlp.down_proj.bias";
+    else if (!strcmp(s, "attn_q_a.weight"))       dst = "self_attn.q_a_proj.weight";
+    else if (!strcmp(s, "attn_q_a_norm.weight"))  dst = "self_attn.q_a_layernorm.weight";
+    else if (!strcmp(s, "attn_q_b.weight"))       dst = "self_attn.q_b_proj.weight";
+    else if (!strcmp(s, "attn_kv_a_mqa.weight"))  dst = "self_attn.kv_a_proj_with_mqa.weight";
+    else if (!strcmp(s, "attn_kv_a_norm.weight")) dst = "self_attn.kv_a_layernorm.weight";
+    else if (!strcmp(s, "attn_kv_b.weight"))      dst = "self_attn.kv_b_proj.weight";
+    else if (!strcmp(s, "attn_k_b.weight"))       dst = "self_attn.k_b_proj.weight";
+    else if (!strcmp(s, "attn_v_b.weight"))       dst = "self_attn.v_b_proj.weight";
+    else if (!strcmp(s, "exp_probs_b.bias"))      dst = "mlp.gate.e_score_correction_bias";
     else if (!strcmp(s, "ffn_gate_inp.weight"))        dst = "mlp.gate.weight";
     else if (!strcmp(s, "ffn_gate_inp_shexp.weight"))  dst = "mlp.shared_expert_gate.weight";
     else if (!strcmp(s, "ffn_gate_shexp.weight"))      dst = "mlp.shared_expert.gate_proj.weight";
@@ -5346,6 +5444,18 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
                 int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.head_dim_swa = (int)v;
             } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "attention.value_length")) {
                 int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.val_dim = (int)v;
+            } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "attention.q_lora_rank")) {
+                int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.q_lora_rank = (int)v;
+            } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "attention.kv_lora_rank")) {
+                int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.kv_lora_rank = (int)v;
+            } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "expert_group_count")) {
+                int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.mla_n_group = (int)v;
+            } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "expert_group_used_count")) {
+                int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.mla_topk_group = (int)v;
+            } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "expert_gating_func")) {
+                int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.router_sig = (v == 2) ? 1 : 0;
+            } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "rope.scaling.yarn_log_multiplier")) {
+                double v; if (gg_val_to_dbl(&cur, vt, &v) != 0) goto kv_err; gm.mla_mscale = v;
             } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "attention.shared_kv_layers")) {
                 int64_t v; if (gg_val_to_i64(&cur, vt, &v) != 0) goto kv_err; gm.shared_kv_layers = (int)v;
             } else if (gm.arch[0] && gg_key_suf(k, kl, gm.arch, "attention.layer_norm_rms_epsilon")) {
@@ -5489,14 +5599,14 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
     int is_ink    = !strcmp(gm.arch, "inkling2_loop");
     int is_gemma4 = !strcmp(gm.arch, "gemma4");
     int is_si     = !strcmp(gm.arch, "superintelligence");
+    int is_mla    = !strcmp(gm.arch, "deepseek2");
     int arch_ok = !strcmp(gm.arch, "llama") || !strcmp(gm.arch, "mistral") || !strcmp(gm.arch, "mixtral") ||
                   !strcmp(gm.arch, "qwen2") || !strcmp(gm.arch, "qwen2moe") ||
                   !strcmp(gm.arch, "qwen3") || !strcmp(gm.arch, "qwen3moe") ||
-                  is_si || is_bitnet || is_ink || is_gemma4;
+                  is_si || is_bitnet || is_ink || is_gemma4 || is_mla;
     if (!arch_ok) {
         const char *why = NULL;
-        if (strstr(gm.arch, "deepseek")) why = "DeepSeek MLA does not map onto an existing vkllm kernel";
-        else if (strstr(gm.arch, "qwen3next") || strstr(gm.arch, "qwen3_next"))
+        if (strstr(gm.arch, "qwen3next") || strstr(gm.arch, "qwen3_next"))
             why = "qwen3_next is not the Qwen3.5 gated-delta path";
         else if (strstr(gm.arch, "gemma3") || strstr(gm.arch, "gemma2"))
             why = "Gemma 2/3 per-layer sliding windows are not the supported Gemma 4 path";
@@ -5690,6 +5800,30 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
     if ((is_bitnet && strcmp(gm.ffn_act, "silu") != 0) ||
         !strcmp(gm.ffn_act, "relu2") || !strcmp(gm.ffn_act, "squared_relu")) {
         c[C_G_FLAGS] |= 16;
+    }
+    if (is_mla) {
+        int kv_rank = gm.kv_lora_rank > 0 ? gm.kv_lora_rank : 512;
+        int d_rope = gm.rot_dim > 0 ? gm.rot_dim : 64;
+        int d_nope = gm.head_dim > d_rope ? (gm.head_dim - d_rope) : 128;
+        int v_dim = gm.val_dim > 0 ? gm.val_dim : d_nope;
+        mc.is_mla = 1;
+        c[C_KV_HEADS] = 1;
+        c[C_HEAD_DIM] = kv_rank + d_rope;
+        c[C_ROT_DIM] = d_rope;
+        c[C_G_FLAGS] |= 32;
+        c[C_ROUTER] = gm.router_sig ? 1 : 0;
+        if (gm.expert_weights_scale > 0.0) c[C_ROUTE_SCALE] = (int)llround(gm.expert_weights_scale * 10000.0);
+        if (gm.inter > 0) c[C_INTER] = gm.inter;
+        double mscale = (gm.rope_factor > 1.0 && gm.mla_mscale > 0.0) ? (gm.mla_mscale * log(gm.rope_factor) + 1.0) : 1.0;
+        memset(mc.mla_params, 0, sizeof mc.mla_params);
+        mc.mla_params[0] = (float)gm.q_lora_rank;
+        mc.mla_params[1] = (float)kv_rank;
+        mc.mla_params[2] = (float)d_nope;
+        mc.mla_params[3] = (float)d_rope;
+        mc.mla_params[4] = (float)v_dim;
+        mc.mla_params[5] = (float)((mscale * mscale) / sqrt((double)(d_nope + d_rope)));
+        mc.mla_params[6] = (float)(gm.mla_n_group > 0 ? gm.mla_n_group : 1);
+        mc.mla_params[7] = (float)(gm.mla_topk_group > 0 ? gm.mla_topk_group : 1);
     }
 
     /* Chat template flags */
@@ -6089,6 +6223,56 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
         int64_t rows = 1;
         for (int d = 0; d < ndim - 1; d++) rows *= (int64_t)shape[d];
 
+        if (is_mla && ends_with(name, ".self_attn.kv_b_proj.weight") && gt->ndim == 2) {
+            int nh = c[C_HEADS], kvr = (int)mc.mla_params[1], dn = (int)mc.mla_params[2], vd = (int)mc.mla_params[4];
+            size_t rb_in = gg_row_bytes(gt->gtype, kvr);
+            float *full_f32 = (float *)malloc((size_t)nh * (size_t)(dn + vd) * (size_t)kvr * sizeof(float));
+            float *kb_f32 = (float *)malloc((size_t)nh * (size_t)kvr * (size_t)dn * sizeof(float));
+            float *vb_f32 = (float *)malloc((size_t)nh * (size_t)vd * (size_t)kvr * sizeof(float));
+            if (!rb_in || !full_f32 || !kb_f32 || !vb_f32) {
+                free(full_f32); free(kb_f32); free(vb_f32);
+                set_err(err, err_cap, "Out of memory splitting GGUF MLA attn_kv_b."); rc = -1; break;
+            }
+            for (int64_t r = 0; r < (int64_t)nh * (dn + vd); r++)
+                gg_decode_row_to_f32(gt->data + (size_t)r * rb_in, gt->gtype, kvr, full_f32 + (size_t)r * kvr, 0);
+            for (int h = 0; h < nh; h++) {
+                const float *hk = full_f32 + (size_t)h * (dn + vd) * kvr;
+                const float *hv = hk + (size_t)dn * kvr;
+                float *dst_k = kb_f32 + (size_t)h * kvr * dn;
+                float *dst_v = vb_f32 + (size_t)h * vd * kvr;
+                for (int j = 0; j < dn; j++)
+                    for (int r = 0; r < kvr; r++)
+                        dst_k[(size_t)r * dn + j] = hk[(size_t)j * kvr + r];
+                memcpy(dst_v, hv, sizeof(float) * (size_t)vd * (size_t)kvr);
+            }
+            free(full_f32);
+            char kb_name[160], vb_name[160];
+            snprintf(kb_name, sizeof kb_name, "%s", name); replace_substr(kb_name, sizeof kb_name, "kv_b_proj.weight", "k_b_proj.weight");
+            snprintf(vb_name, sizeof vb_name, "%s", name); replace_substr(vb_name, sizeof vb_name, "kv_b_proj.weight", "v_b_proj.weight");
+            uint64_t ksh[4] = {(uint64_t)nh * kvr, (uint64_t)dn, 0, 0};
+            uint64_t vsh[4] = {(uint64_t)nh * vd, (uint64_t)kvr, 0, 0};
+            int kqt = select_qtype(kb_name, 2, ksh, ST_F32, opt->dense_type, opt->expert_type);
+            int vqt = select_qtype(vb_name, 2, vsh, ST_F32, opt->dense_type, opt->expert_type);
+            uint64_t off_k = 0, off_v = 0;
+            if (writer_begin_tensor(&w, &off_k, err, err_cap) != 0 ||
+                stream_quantize_rows(&w, (const uint8_t *)kb_f32, ST_F32, 4, (int64_t)ksh[0], dn, kqt, 0, 0, max_threads, err, err_cap) != 0 ||
+                writer_add_dir(&w, kb_name, (uint32_t)kqt, 2, ksh, off_k, w.end - off_k) != 0 ||
+                writer_begin_tensor(&w, &off_v, err, err_cap) != 0 ||
+                stream_quantize_rows(&w, (const uint8_t *)vb_f32, ST_F32, 4, (int64_t)vsh[0], kvr, vqt, 0, 0, max_threads, err, err_cap) != 0 ||
+                writer_add_dir(&w, vb_name, (uint32_t)vqt, 2, vsh, off_v, w.end - off_v) != 0) {
+                free(kb_f32); free(vb_f32); rc = -1; break;
+            }
+            free(kb_f32); free(vb_f32);
+            done_src += gt->nbytes;
+            continue;
+        }
+        if (is_mla && (ends_with(name, ".self_attn.k_b_proj.weight") || ends_with(name, ".self_attn.v_b_proj.weight")) && ndim == 3) {
+            shape[0] = shape[0] * shape[1];
+            shape[1] = shape[2];
+            shape[2] = 0;
+            ndim = 2;
+        }
+
         if (ndim == 1 && unperm) {
             /* Un-permute 1D Q/K bias */
             float *raw = (float *)malloc((size_t)cols * sizeof(float));
@@ -6151,6 +6335,10 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
         uint64_t sh[4] = { (uint64_t)mc.rope_inv_g_len, 0, 0, 0 };
         if (writer_add_blob(&w, "rope.inv_freq_g", WT_F32, 1, sh,
                             mc.rope_inv_freq_g, (size_t)mc.rope_inv_g_len * 4, err, err_cap) != 0) rc = -1;
+    }
+    if (rc == 0 && mc.is_mla) {
+        uint64_t sh[4] = { 16, 0, 0, 0 };
+        if (writer_add_blob(&w, "mla.params", WT_F32, 1, sh, mc.mla_params, sizeof mc.mla_params, err, err_cap) != 0) rc = -1;
     }
     if (rc == 0 && mc.rope_inv_freq && mc.rope_inv_len > 0) {
         uint64_t sh[4] = { (uint64_t)mc.rope_inv_len, 0, 0, 0 };

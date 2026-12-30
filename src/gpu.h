@@ -291,6 +291,10 @@ void gpu_po_sync(Gpu *g, GpuGraph *m, int wr, int T);
    negative on failure. A positive count guarantees all IDs were validated.
    Runtime commits the corresponding input rows and may trim the unused suffix. */
 int gpu_chain_greedy(Gpu *g, GpuGraph *m, int token, int *ids, int limit);
+int gpu_chain_trim(Gpu *g, GpuGraph *m, int kept_n, const int *kept_ids);
+int gpu_chain_can_trim(const Gpu *g, const GpuGraph *m);
+int gpu_has_gple(const Gpu *g);
+int gpu_vkv_enabled(const Gpu *g);
 void  gpu_restore_state(Gpu *g, int layer, int snap);      /* undo for speculative decoding */
 void  gpu_reset(Gpu *g);
 /* Sticky failure. Discard the current request and close the context.

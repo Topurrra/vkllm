@@ -10,6 +10,7 @@ layout(push_constant) uniform P {
     uvec2 logits, idx, w, bias;
     int E, K, norm, sig;
     float scale;
+    int n_group, topk_group;
 } p;
 shared float pk[1024];
 shared float sc[1024];
@@ -43,6 +44,32 @@ void main() {
             float nv = pk[e] / tot;
             pk[e] = nv;
             sc[e] = nv;
+        }
+        subgroupMemoryBarrierShared();
+    }
+    if (p.n_group > 1 && p.topk_group > 0 && p.topk_group < p.n_group && (p.E % p.n_group) == 0) {
+        if (tid == 0) {
+            int ng = p.n_group, kg = p.topk_group, gsz = p.E / ng;
+            float gs[64];
+            bool keep[64];
+            for (int g = 0; g < ng && g < 64; g++) {
+                keep[g] = false;
+                float m1 = -2e30, m2 = -2e30;
+                for (int j = 0; j < gsz; j++) {
+                    float v = pk[g * gsz + j];
+                    if (v > m1) { m2 = m1; m1 = v; }
+                    else if (v > m2) m2 = v;
+                }
+                gs[g] = (p.sig != 0 && gsz >= 2) ? (m1 + m2) : m1;
+            }
+            for (int k = 0; k < kg; k++) {
+                int bg = -1; float bv0 = -2e30;
+                for (int g = 0; g < ng && g < 64; g++)
+                    if (!keep[g] && (bg < 0 || gs[g] > bv0)) { bg = g; bv0 = gs[g]; }
+                if (bg >= 0) keep[bg] = true;
+            }
+            for (int g = 0; g < ng && g < 64; g++)
+                if (!keep[g]) for (int j = 0; j < gsz; j++) pk[g * gsz + j] = -1e30;
         }
         subgroupMemoryBarrierShared();
     }

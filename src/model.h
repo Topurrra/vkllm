@@ -63,6 +63,7 @@ Model *model_load_admitted(const char *path, const ModelOptions *opt, ModelGpuAd
    > 0 = cap GPU physical KV cache per full-attention layer at max_tokens and page older
    16-token blocks to local cache; -1 = automatic 4096 tokens when ctx > 8192). */
 void   model_set_gpu_kv_max(int max_tokens);
+void   model_set_multi_slot(int slots);
 /* Opt-in hardware-adaptive LUT execution layer (Phase L0-L1; mode: 0=off, 1=auto, 2=on; prec: 0=int16, 1=fp32). */
 void   model_set_lut_config(int mode, int prec);
 void   model_set_lut_cache_config(int compile_on_load, uint64_t max_cache_bytes);
@@ -90,6 +91,9 @@ int    model_prefill_mm(Model *m, const int *tokens, int n, const float *embeds,
                         const int *pos3, float *logits, ModelStopFn stop, void *user);
 int    model_pos(const Model *m);
 int model_chain_greedy(Model *m, int token, int *ids, int limit);
+int    model_cont_batch_ok(const Model *m);
+int    model_prefill_seq(Model *m, int kv_base, int seq_pos, const int *tokens, int n, float *last_logits);
+int    model_decode_batch(Model *m, int T, const int *tokens, const int *kv_bases, const int *seq_positions, float *logits_out);
 /* Experimental request-local Quest-Verify. Caller has exclusive access to a
    fresh text-only CPU turn: no other mutators or publication during this lease.
    0/1 from propose/verify = no candidate/ready; a negative result must be handled.

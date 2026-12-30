@@ -3,72 +3,121 @@
 #include "common.glsl"
 #include "mm_gguf.glsl"
 
-// A single workgroup publishes the greedy ID, advances the replay position
-// and gathers the next input directly from the tied output matrix.
+// Mode 0 (1 workgroup): publishes the greedy ID, marks seen bitset, advances the
+// replay position, and gathers the next token embedding into hidden (scaled) and
+// optionally x_out (unscaled, for Gemma 4 GPLE).
+// Mode 1 (NL workgroups): Gemma 4 GPLE combine for layer l = gl_WorkGroupID.x:
+// reads PLP[l*pd..], scales by 1/sqrt(D), applies RMSNorm(gple_norm), adds
+// dequantized gple_embed[id, l*pd..] * sqrt(pd), multiplies by 1/sqrt(2) -> S_PLI.
 layout(local_size_x=128) in;
 layout(push_constant) uniform P {
-    uvec2 pick, ids, dyn, rp, hidden, weight, scales;
-    int width, vocab, type;
-    float escale;
+    uvec2 pick, ids, dyn, rp, hidden, weight, scales, seen, x_out;
+    int width, vocab, type, mode, pd, nl, direct_gamma;
+    float escale, inv_sqd, eps;
 } p;
+shared float s_red[128];
+
+float deq_elem(uint row, uint c, uint width, int tp) {
+    if (tp == 50 || tp == 51) {
+        bool q4 = tp == 50;
+        uint start = row * (width / 256u);
+        uint off = (start + c / 256u) * (q4 ? 144u : 210u);
+        uint qpos = (c % 256u) & ~3u;
+        vec4 v = k_weights(U32(p.weight), off, qpos, q4);
+        uint lane4 = c & 3u;
+        return lane4 == 0u ? v.x : lane4 == 1u ? v.y : lane4 == 2u ? v.z : v.w;
+    }
+    if (tp == 0) {
+        return F32(p.weight).v[row * width + c];
+    }
+    U32 W = U32(p.weight);
+    U32 S = U32(p.scales);
+    uint nb = width / 32u;
+    uint b = c / 32u;
+    float d = f16_at(S, row * nb + b);
+    if (tp == 1) {
+        uint bo = row * width + c;
+        float q = float(bitfieldExtract(int(W.v[bo >> 2]), int(bo & 3u) * 8, 8));
+        return q * d;
+    }
+    uint row_bytes = width >> 1;
+    uint j = c & 31u;
+    uint bo = row * row_bytes + b * 16u + (j & 15u);
+    uint by = bitfieldExtract(W.v[bo >> 2], int(bo & 3u) * 8, 8);
+    uint nib = (j < 16u) ? (by & 15u) : (by >> 4);
+    if (tp == 8) return iq4nl(nib) * d;
+    if (tp == 9) return kf4(nib) * d;
+    return (float(nib) - 8.0) * d;
+}
+
 void main() {
-    uint lane=gl_LocalInvocationIndex;
-    I32 choice=I32(p.pick);
-    int id=choice.v[2];
-    bool ok=choice.v[0]==1 && id>=0 && id<p.vocab &&
-            !isnan(F32(p.pick).v[1]) && !isinf(F32(p.pick).v[1]);
-    if (lane==0u) {
-        I32 state=I32(p.dyn);
-        int pos=state.v[0]+1, index=state.v[2];
-        I32(p.ids).v[index]=ok?id:-1;
-        state.v[2]=index+1;
-        state.v[0]=pos;
-        for (int d=0;d<3;++d) I32(p.rp).v[3*pos+d]=pos;
-    }
-    uint row=uint(ok?id:0);
-    float es=p.escale>0.0?p.escale:1.0;
-    if (p.type==50 || p.type==51) {
-        bool q4=p.type==50;
-        uint start=row*uint(p.width)/256u;
-        for (uint c=lane*4u;c<uint(p.width);c+=512u) {
-            uint off=(start+c/256u)*(q4?144u:210u);
-            V4(p.hidden).v[c/4u]=k_weights(U32(p.weight),off,c%256u,q4)*es;
+    uint lane = gl_LocalInvocationIndex;
+
+    if (p.mode == 1) {
+        int gid = (p.pick != uvec2(0)) ? I32(p.pick).v[2] : I32(p.dyn).v[3];
+        uint grow = uint((gid >= 0 && gid < p.vocab) ? gid : 0);
+        uint l = gl_WorkGroupID.x;
+        uint pd = uint(p.pd);
+        uint c0 = l * pd;
+        F32 In = F32(p.hidden);
+        F32 Out = F32(p.x_out);
+        F32 Nw = F32(p.seen);
+        float ss = 0.0;
+        for (uint i = lane; i < pd; i += 128u) {
+            float v = In.v[c0 + i] * p.inv_sqd;
+            ss += v * v;
+        }
+        s_red[lane] = ss;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (lane < s) s_red[lane] += s_red[lane + s];
+            barrier();
+        }
+        float inv = inversesqrt(s_red[0] / float(pd) + p.eps);
+        for (uint i = lane; i < pd; i += 128u) {
+            float a = In.v[c0 + i] * p.inv_sqd;
+            float w = Nw.v[i];
+            float nrm = a * inv * (p.direct_gamma != 0 ? w : (1.0 + w));
+            float tab = deq_elem(grow, c0 + i, uint(p.width), p.type);
+            Out.v[c0 + i] = (nrm + tab * p.escale) * 0.70710678118654752;
         }
         return;
     }
-    F32 H=F32(p.hidden);
-    if (p.type==0) {
-        F32 W=F32(p.weight);
-        uint base=row*uint(p.width);
-        for (uint c=lane;c<uint(p.width);c+=128u) H.v[c]=W.v[base+c]*es;
-        return;
+
+    I32 choice = I32(p.pick);
+    int id = choice.v[2];
+    bool ok = choice.v[0] == 1 && id >= 0 && id < p.vocab &&
+              !isnan(F32(p.pick).v[1]) && !isinf(F32(p.pick).v[1]);
+    uint row = uint(ok ? id : 0);
+
+    if (lane == 0u) {
+        I32 state = I32(p.dyn);
+        int pos = state.v[0] + 1, index = state.v[2];
+        I32(p.ids).v[index] = ok ? id : -1;
+        state.v[2] = index + 1;
+        state.v[0] = pos;
+        state.v[3] = ok ? id : 0;
+        for (int d = 0; d < 3; ++d) I32(p.rp).v[3 * pos + d] = pos;
+        if (ok && p.seen != uvec2(0)) {
+            uint wi = uint(id) >> 5u;
+            U32(p.seen).v[wi] |= (1u << (uint(id) & 31u));
+        }
     }
-    U32 W=U32(p.weight);
-    U32 S=U32(p.scales);
-    uint nb=uint(p.width)/32u;
-    if (p.type==1) {
-        for (uint c=lane;c<uint(p.width);c+=128u) {
-            uint b=c/32u;
-            float d=f16_at(S,row*nb+b);
-            uint bo=row*uint(p.width)+c;
-            float q=float(bitfieldExtract(int(W.v[bo>>2]),int(bo&3u)*8,8));
-            H.v[c]=q*d*es;
+    float es = p.escale > 0.0 ? p.escale : 1.0;
+    bool write_x = p.x_out != uvec2(0);
+    if ((p.type == 50 || p.type == 51) && !write_x) {
+        bool q4 = p.type == 50;
+        uint start = row * uint(p.width) / 256u;
+        for (uint c = lane * 4u; c < uint(p.width); c += 512u) {
+            uint off = (start + c / 256u) * (q4 ? 144u : 210u);
+            V4(p.hidden).v[c / 4u] = k_weights(U32(p.weight), off, c % 256u, q4) * es;
         }
         return;
     }
-    // type 2 = WT_Q4, type 8 = WT_IQ4NL, type 9 = WT_KF4
-    uint row_bytes=uint(p.width)>>1;
-    for (uint c=lane;c<uint(p.width);c+=128u) {
-        uint b=c/32u;
-        uint j=c&31u;
-        float d=f16_at(S,row*nb+b);
-        uint bo=row*row_bytes+b*16u+(j&15u);
-        uint by=bitfieldExtract(W.v[bo>>2],int(bo&3u)*8,8);
-        uint nib=(j<16u)?(by&15u):(by>>4);
-        float val;
-        if (p.type==8) val=iq4nl(nib)*d;
-        else if (p.type==9) val=kf4(nib)*d;
-        else val=(float(nib)-8.0)*d;
-        H.v[c]=val*es;
+    F32 H = F32(p.hidden);
+    for (uint c = lane; c < uint(p.width); c += 128u) {
+        float val = deq_elem(row, c, uint(p.width), p.type);
+        H.v[c] = val * es;
+        if (write_x) F32(p.x_out).v[c] = val;
     }
 }

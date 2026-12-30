@@ -1658,7 +1658,7 @@ int text_runtime_info(const TextRuntime *rt, TextRuntimeInfo *info) {
     uint64_t mapped = tp_mapped(rt->pack) + (rt->nl ? nl_solospec_mapped_bytes(rt->nl) : 0ull);
     *info = (TextRuntimeInfo){rt->family, rt->quiet, pool_size(), rt->ram_unknown,
                               mapped, rt->workspace,
-                              rt->nl ? "Nemotron Lightning" : "DiffusionGemma"};
+                              tp_display_name(rt->pack)};
     return 0;
 }
 

@@ -9,7 +9,8 @@
 Read the full [v1.15.0 release notes](docs/releases/v1.15.0.md) (previous releases: [v1.14.0](docs/releases/v1.14.0.md), [v1.13.0](docs/releases/v1.13.0.md), [v1.12.0](docs/releases/v1.12.0.md), [v1.11.0](docs/releases/v1.11.0.md), [v1.10.0](docs/releases/v1.10.0.md), [v1.9.0](docs/releases/v1.9.0.md)).
 
 - **Native C23 75-Language Speech Recognition (`Waves A1–A4`):** Pure zero-dependency C23 port of [TinyASR](docs/TINYASR.md) (`~30–38 MiB` `.tzf.gz` Zipformer2 & Zapformer v10 models, `55×` realtime on CPU, built-in Silero VAD, 78-language `tinylid` auto-detection, `tinypar` paragraphing, hotword context biasing, 320 ms live streaming + neural end-of-turn `eou`), replacing external `sherpa-onnx` DLLs completely and upgrading Web Studio **Mic** with live partial preview & auto-stop.
-- **Hardware-Adaptive LUT Execution Layer (`Phases L0–L5`):** Opt-in `--lut auto|on` activation-LUT and Vulkan FLUTE shared-memory shaders (`+17.3%` to `+23.1%` decode on `WT_KF4`, `+4.9%` to `+5.9%` on `WT_IQ4NL`, `0` extra VRAM), optional `.vklut` read-only `mmap` sidecar cache (`--lut-compile`, `+0.00 GB` private RAM), native lossless 1.58-bit ternary (`WT_TQ2` / BitNet), and roofline-calibrated Smart Auto planning (`--auto-explain`).
+- **Hardware-Adaptive LUT Execution Layer (`Phases L0–L5` + `M11.1`):** Default-on `--lut auto` activation-LUT and Vulkan FLUTE shared-memory shaders (`+17.3%` to `+23.1%` decode on `WT_KF4`, `+4.9%` to `+5.9%` on `WT_IQ4NL`, `0` extra VRAM), optional `.vklut` read-only `mmap` sidecar cache (`--lut-compile`, `+0.00 GB` private RAM), native lossless 1.58-bit ternary (`WT_TQ2` / BitNet), and roofline-calibrated Smart Auto planning (`--auto-explain`).
+- **Model Coverage, Zero-Python `--convert` & SWA KV Ring Buffer (`Wave M11`):** Verified **Nemotron-Cascade-3-30B-A3B** end-to-end (`effort=none/high`, forced `tool_choice`, AutoCopy `42.6 tok/s`, `NlRadix`, `/v1/sessions` `59.8 ms`); 100% Python-free C23 `--convert` (Nemotron Lightning/Cascade-3 v4 + `NLT1`, multi-shard Inkling-2 `IQ4_NL`, Gemma 4 dense & MoE `.safetensors`/`.gguf`); **Gemma 4 `26B-A4B (MoE)`** + direct `gemma4` `.gguf` (CPU & Vulkan); and **Sliding-Window KV Ring Buffer** (`VKLLM_SWA_RING=1`, cutting `16K` KV cache by `63%–88%` on Gemma 4 & Superintelligence-1 with bit-identical wrap-around parity).
 - **Faster Multi-Model Decode & Prefill (`Wave M10`):** Inkling-2 GPU `lm_head` + softcap picking + 4-token AutoCopy conv3d rollback (**`22.6 tok/s`**); Nemotron 3.5 Lightning Tensor-Core cold-expert streaming prefill (**`378+ tok/s`**) + Smart Auto W4A8 AVX-VNNI (**`61.8+ tok/s`** SoloSpec decode); Smart `q8` KV auto-budgeting; universal `tool_choice` enforcement.
 - **Startup & CPU Fixes:** Automatically ignores an INI `solospec` adapter when launching non-pinned Nemotron v4 models (`Cascade-3`), and fixes `Superintelligence-1` / `LFM3` CPU (`--gpu 0`) scalar-gate scratch allocation.
 
@@ -46,11 +47,11 @@ Measured on **NVIDIA RTX 4060 8 GB + Intel i9-14900KF (16 threads, AVX2 + AVX-VN
 |---|---|---|---|
 | **Qwen3.6-35B-A3B** | Hybrid DeltaNet + Attn MoE (`Q4`) | **~60–78 tok/s** decode · **~771–802 tok/s** 4.4K prefill | Native MTP + syntax drafting, 40/40 GPU dense layers + hot-expert cache |
 | **Qwen3-Coder-30B-A3B** | 128-expert MoE (`Q4` / `KF4`) | **~41–49 tok/s** decode · **~845 tok/s** 4.4K prefill | AutoCopy + syntax drafting; `+17%..+23%` decode via `--lut auto|on` on `KF4` |
-| **Nemotron 3.5 Lightning 30B** | 52-layer Hybrid Mamba + MoE (`NVFP4`) | **~45–63 tok/s** SoloSpec decode · **~347–378 tok/s** prefill | Native `SoloSpec` + `LiteTree`, Tensor Cores, `< 30 ms` persistent disk sessions |
+| **Nemotron 3.5 Lightning & Cascade-3** | 52-layer Hybrid Mamba + MoE (`NVFP4`) | **~43–63 tok/s** decode · **~347–378 tok/s** prefill | Native `SoloSpec` + `LiteTree`, Cascade-3 `effort`/tools/sessions, Tensor Cores, C23 `--convert` |
 | **Qwen4-35B-A3B** | Hybrid MoE + SSD Engram (`Q4`/`Q3`/`IQ2mix`) | **~34 tok/s** decode (MTP) · **~420 tok/s** 2K prefill | 11 GB Engram table streamed directly from SSD |
 | **Qwen3.5-4B** | Dense (`Q4`) | **~62–178 tok/s** decode · **~1,412–5,187 tok/s** prefill | Fits completely in VRAM; optional GPU DFlash drafting |
 | **Inkling-2-Mini 26B** | Looped MoE (`IQ4_NL`) | **~21.5–22.6 tok/s** decode | GPU `lm_head`, `inkattn32`, FLUTE LUT (`+5.9%`), AutoCopy conv rollback |
-| **Gemma 4** (`E2B`, `E4B`, `12B`, `31B`) | Dense (`Q4`/`Q8`) | **18.1 tok/s** (`12B Q4`) · **53 tok/s** (`E2B Q4`) | Native `<tool_call>` tool calling, Smart `q8` KV auto-budgeting |
+| **Gemma 4** (`E2B`, `E4B`, `12B`, `26B-A4B`, `31B`) | Dense & MoE (`.vklm` & direct `.gguf`) | **18.1 tok/s** (`12B Q4`) · **51–53 tok/s** (`E2B Q4`) | SWA KV ring buffer (`-63%..-88%` KV at 16K), `26B-A4B` MoE, direct `.gguf`, native `<tool_call>` |
 | **Llama 3 / Mistral / Mixtral / LFM2-3** | Dense & MoE (`.vklm` & direct `.gguf`) | Hardware-dependent | Direct `.gguf` Tensor-Core prefill, persistent sessions, `--draft` |
 | **BitNet / 1.58-bit Ternary** | Native `WT_TQ2` (`TQ1_0`/`TQ2_0`/`I2_S`) | CPU `TL1`/`TL2`/`I2_S` + Vulkan FLUTE | Lossless ternary import via `--convert` or direct `.gguf` |
 | **Superintelligence-1 (73M)** | Dense Value-Residual (`Q4`/`F16`) | **~440–982 tok/s** decode · **~14,377 tok/s** prefill | Full CPU & GPU support, Phi-3 effort control |
@@ -67,7 +68,7 @@ See [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md) for the full matrix. Native 75-la
 | `vkllm -m FILE --serve` | Start Web Studio UI (`http://127.0.0.1:8080`) + OpenAI & Anthropic APIs |
 | `vkllm -m FILE --solospec DIR` | Enable Nemotron Lightning native `SoloSpec` + `LiteTree` speculative decoding |
 | `vkllm -m FILE --draft DRAFT` | Attach a DFlash / DFlash2 or smaller `.vklm`/`.gguf` speculative drafter |
-| `vkllm -m FILE --lut auto` | Enable roofline-calibrated CPU/Vulkan LUT kernels (`--lut-compile` caches `.vklut`) |
+| `vkllm -m FILE --lut auto` | Default-on roofline-calibrated CPU/Vulkan LUT kernels (`--lut off` disables; `--lut-compile` caches `.vklut`) |
 | `vkllm --lut-check` / `--asr-check` / `--gpu-check` | Run offline LUT, TinyASR, or CPU-vs-GPU numerical parity self-tests |
 | `vkllm --memory-report -m FILE` | Log exact host/VRAM memory accounting (`GPU_MEMORY`, `MEMORY_NATIVE`) |
 | `vkllm -m JEV.vklm --decide q.json` | Run single-pass JEV decision probabilities |

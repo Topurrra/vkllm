@@ -528,7 +528,7 @@ static int rp_local_cache_dir(char *out, size_t cap) {
 static int g_gpu_kv_max = 0;
 void model_set_gpu_kv_max(int max_tokens) { g_gpu_kv_max = max_tokens; }
 
-static int g_lut_mode = 0, g_lut_prec = 0;
+static int g_lut_mode = LUT_MODE_AUTO, g_lut_prec = 0;
 static int g_lut_compile = 0;
 static uint64_t g_lut_cache_max_bytes = UINT64_C(16384) << 20;
 void model_set_lut_config(int mode, int prec) { g_lut_mode = mode; g_lut_prec = prec; }
@@ -1665,7 +1665,9 @@ static int gg_load_weights(Model *m) {
             return -1;
         }
         const uint8_t *src=m->mf.base+a->offset;
-        const uint64_t cols=a->shape[a->ndim-1],rows=a->ndim==1?1:a->shape[0];
+        const uint64_t cols=a->shape[a->ndim-1];
+        uint64_t rows=1;
+        for (uint32_t d=0;d+1<a->ndim;++d) rows*=a->shape[d];
         int unperm=!gg->rope_neox && gg_is_qk_name(a->name);
         if (a->type==WT_GG_Q4_K || a->type==WT_GG_Q6_K) {
             int four=a->type==WT_GG_Q4_K;
@@ -1771,7 +1773,7 @@ static int gg_load_weights(Model *m) {
                 }
             }
         } else {
-            size_t nb=(size_t)cols/QBLOCK, payload=g->ggml_type==2?16u:32u;
+            size_t nb=(size_t)cols/QBLOCK, payload=(g->ggml_type==2 || g->ggml_type==20)?16u:32u;
             size_t rb=nb*(payload+2u);
             for (uint64_t row=0;row<rows;++row) {
                 uint64_t srow=unperm?gg_unperm_index(row,hd,rot):row;
@@ -3792,12 +3794,13 @@ static void att_select_task(void *v, int t, int th) {
 static const uint8_t *att_fork_row(const AttCtx *c, const uint8_t *live, const uint8_t *tail, int slot, int kvh) {
     int base=c->m->slot0;
     const Layer *l=c->L;
+    int pslot = (l->kv_ring > 0) ? (slot % l->kv_ring) : slot;
     return tail && slot>=base ? tail+((size_t)(slot-base)*l->nkv+kvh)*l->kv_row :
-                                live+((size_t)slot*l->nkv+kvh)*l->kv_row;
+                                live+((size_t)pslot*l->nkv+kvh)*l->kv_row;
 }
 static void att_head_task(void *v, int task, int th) {
     AttCtx *c = (AttCtx *)v; Model *m = c->m; Layer *L = c->L;
-    int nh = m->c[C_HEADS], nkv = L->nkv, hd = L->hd;
+    int nh = m->c[C_HEADS], nkv = L->nkv, hd = L->hd, ring = L->kv_ring;
     int t = task / nh, h = task % nh, kvh = h / (nh / nkv), p = m->slot0 + t;
     int budget = m->c[C_IDX_BUDGET], ratio = m->c[C_IDX_RATIO];
     const float *q = m->QH + (size_t)t * nh * hd + h * hd;
@@ -3818,7 +3821,8 @@ static void att_head_task(void *v, int task, int th) {
         }
     } else for (int i = i0; i < n; i++) {
         int j = sel ? sel[i] : i;
-        sc[i] = kv_dot(m->kvt, q, L->kc + ((size_t)j * nkv + kvh) * L->kv_row, hd) * scale;
+        int jp = ring > 0 ? (j % ring) : j;
+        sc[i] = kv_dot(m->kvt, q, L->kc + ((size_t)jp * nkv + kvh) * L->kv_row, hd) * scale;
         if (sc[i] > mx) mx = sc[i];
     }
     float sum = 0;
@@ -3832,7 +3836,8 @@ static void att_head_task(void *v, int task, int th) {
         }
     } else for (int i = i0; i < n; i++) {
         int j = sel ? sel[i] : i;
-        kv_axpy(m->kvt, o, sc[i] / sum, L->vc + ((size_t)j * nkv + kvh) * L->kv_row, hd);
+        int jp = ring > 0 ? (j % ring) : j;
+        kv_axpy(m->kvt, o, sc[i] / sum, L->vc + ((size_t)jp * nkv + kvh) * L->kv_row, hd);
     }
     if (m->qgate) {
         const float *gate = m->QP + (size_t)t * nh * hd * 2 + h * hd * 2 + hd;
@@ -3871,7 +3876,9 @@ static AttQ8Query att_q8_query(const AttCtx *c, int t, int h, int nh, int hd, fl
 }
 
 static const uint8_t *att_q8_row(const Layer *L, const uint8_t *base, const int *sel, int i, int kvh) {
-    return base + ((size_t)(sel ? sel[i] : i) * L->nkv + kvh) * L->kv_row;
+    int slot = sel ? sel[i] : i;
+    if (L->kv_ring > 0) slot %= L->kv_ring;
+    return base + ((size_t)slot * L->nkv + kvh) * L->kv_row;
 }
 
 static void att_q8_put_score(AttQ8Query *a, int i, float dot, float scale) {
@@ -4572,7 +4579,8 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
     for (int t = 0; t < T; t++) {
         int p = m->slot0 + t;
         const int *p3 = qv ? qv->p3[t] : L->rp + 3 * p;
-        size_t kv_off=(size_t)(qv?t:p)*nkv*L->kv_row;
+        int kp = (L->kv_ring > 0) ? (p % L->kv_ring) : p;
+        size_t kv_off=(size_t)(qv?t:kp)*nkv*L->kv_row;
         uint8_t *write_k=own ? (qv ? fork_k : L->kc)+kv_off : NULL;
         uint8_t *write_v=own ? (qv ? fork_v : L->vc)+kv_off : NULL;
         for (int g = 0; own && g < nkv; g++) {
@@ -4655,7 +4663,7 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
     AppleScanTrace scan_trace={0};
     const char *inspect=m->apple?getenv("VKLLM_ATTENTION_TRACE"):NULL;
     float scan_scale=L->scale>0 ? L->scale : m->attn_mul/sqrtf((float)hd);
-    int scanned = m->apple && !qv && !QL && !L->has_idx && !L->qpb && !spill &&
+    int scanned = m->apple && !qv && !QL && !L->has_idx && !L->qpb && !spill && !L->kv_ring &&
         !m->qssd && !m->qsp && phase!=QVA_VERIFY &&
         !apple_compute_attention(m->apple,weight_is_q8(L->q.type),m->QH,L->kc,L->vc,m->AO,m->slot0,T,nh,nkv,
                                 hd,m->kvt,L->kv_row,L->window,
@@ -5529,13 +5537,48 @@ static void moe_swiglu_quant(const float *gu, int rows, int inter, int gu_stride
 static void moe(Model *m, Layer *L, int T) {
     int D = m->c[C_HIDDEN], E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER];
     int has_sh = SI > 0 && L->sh_gate.data && L->sh_up.data && L->sh_down.data;
+    int gemma_moe = m->gemma && L->pre_ffn_norm2 != NULL;
     int IM = MI > SI ? MI : SI, nb = D / QBLOCK;
     int sens = lut_is_sensitive(m);
-    lut_hoist_begin(m, m->X, D, D, T);
+    int NA = T * K;
+    if (gemma_moe) {
+        /* Gemma 4 MoE Step A: parallel dense branch h1 = pf_norm1(sh_down(gelu(sh_gate(x1)) * sh_up(x1)))
+           where m->X currently holds x1 = rms(H, post_norm). Output lands in m->DS + NA*D. */
+        if (has_sh) {
+            int sh_need_q = mm_needs_q8_input(m, &L->sh_gate, T, 0, sens) ||
+                            mm_needs_q8_input(m, &L->sh_up, T, 0, sens);
+            if (sh_need_q) quant_rows(m->X, T, D, D, m->qb, m->qbd);
+            MMJob js[2];
+            js[0] = job(&L->sh_gate, T, m->X, D, sh_need_q ? m->qb : NULL, sh_need_q ? m->qbd : NULL, m->GU + (size_t)NA * 2 * IM, 2 * IM);
+            js[1] = job(&L->sh_up,   T, m->X, D, sh_need_q ? m->qb : NULL, sh_need_q ? m->qbd : NULL, m->GU + (size_t)NA * 2 * IM + SI, 2 * IM);
+            mm_run(m, js, 2);
+            for (int t = 0; t < T; t++) {
+                const float *g = m->GU + (size_t)(NA + t) * 2 * IM;
+                float *h = m->Hs + (size_t)(NA + t) * IM;
+                for (int i = 0; i < SI; i++) h[i] = gelu_tanhf(g[i]) * g[SI + i];
+            }
+            int dn_q = mm_needs_q8_input(m, &L->sh_down, T, 0, sens);
+            if (dn_q) quant_rows(m->Hs + (size_t)NA * IM, T, SI, IM, m->qb, m->qbd);
+            MMJob jd = job(&L->sh_down, T, m->Hs + (size_t)NA * IM, IM, dn_q ? m->qb : NULL, dn_q ? m->qbd : NULL, m->DS + (size_t)NA * D, D);
+            mm_run(m, &jd, 1);
+            if (L->pf_norm1) {
+                for (int t = 0; t < T; t++) {
+                    float *y = m->DS + (size_t)(NA + t) * D;
+                    rmsnorm(m->tmp, y, L->pf_norm1, D, m->eps, !model_is_gguf(m));
+                    memcpy(y, m->tmp, sizeof(float) * (size_t)D);
+                }
+            }
+        }
+        /* Gemma 4 MoE Step B: router input xr = rms(H, router_scale_eff) */
+        for (int t = 0; t < T; t++)
+            rmsnorm(m->X + (size_t)t * D, m->H + (size_t)t * D, L->router_scale_eff, D, m->eps, !model_is_gguf(m));
+    } else {
+        lut_hoist_begin(m, m->X, D, D, T);
+    }
     MMJob j[2];
     int nj0 = 0, sig = m->c[C_ROUTER] == 1;
     j[nj0++] = job(&L->router, T, m->X, D, NULL, NULL, m->RL, E);
-    if (has_sh && L->shared_gate.data) j[nj0++] = job(&L->shared_gate, T, m->X, D, NULL, NULL, m->SG, 1);
+    if (!gemma_moe && has_sh && L->shared_gate.data) j[nj0++] = job(&L->shared_gate, T, m->X, D, NULL, NULL, m->SG, 1);
     mm_run(m, j, nj0);
     if (m->moe_stages && !m->slot0 && L==m->layers) moe_stage(m,"router",T,E,m->RL);
     /* routing. Qwen: softmax over experts, keep top-K. MiniCPM5: sigmoid scores; the top-K are
@@ -5562,8 +5605,18 @@ static void moe(Model *m, Layer *L, int T) {
             ti[k] = best; tw[k] = r[best];
         }
         if (m->c[C_NORM_TOPK]) { float s = sig ? 1e-20f : 0; for (int k = 0; k < K; k++) s += tw[k]; for (int k = 0; k < K; k++) tw[k] /= s; }
-        for (int k = 0; k < K; k++) tw[k] *= scale;
+        for (int k = 0; k < K; k++) {
+            tw[k] *= scale;
+            if (gemma_moe && L->per_expert_scale) tw[k] *= L->per_expert_scale[ti[k]];
+        }
     }
+    if (gemma_moe) {
+        /* Gemma 4 MoE Step C: routed expert input x2 = rms(H, pre_ffn_norm2) */
+        for (int t = 0; t < T; t++)
+            rmsnorm(m->X + (size_t)t * D, m->H + (size_t)t * D, L->pre_ffn_norm2, D, m->eps, !model_is_gguf(m));
+        lut_hoist_begin(m, m->X, D, D, T);
+    }
+    int run_sh = has_sh && !gemma_moe;
     if (m->moe_trace) moe_trace_rows(m,expert_layer_id(m,L),T,m->H,0,NULL);
     if (profile) {
         ProjectionCoverage *c = local_target(m,L);
@@ -5581,12 +5634,11 @@ static void moe(Model *m, Layer *L, int T) {
     if (m->weight_io) expert_hint_down(m,L,E);
     int acc = 0;
     for (int e = 0; e < E; e++) { m->ex_start[e] = acc; acc += m->ex_count[e]; m->ex_count[e] = 0; }
-    int NA = T * K;
     int all_lut_ex = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
                      (model_lut_cpu_route(m, L->ex_gate_up.type, (int64_t)2 * MI, D, 1, sens) == 1) &&
                      (T <= LUT_MAX_KERNEL_T || model_lut_cpu_route(m, L->ex_gate_up.type, (int64_t)2 * MI, D, T, sens) == 1);
     int ex_need_q = !all_lut_ex && needs_packed_input(&L->ex_gate_up);
-    int sh_need_q = has_sh && (mm_needs_q8_input(m, &L->sh_gate, T, 0, sens) ||
+    int sh_need_q = run_sh && (mm_needs_q8_input(m, &L->sh_gate, T, 0, sens) ||
                                mm_needs_q8_input(m, &L->sh_up, T, 0, sens));
     if (ex_need_q || sh_need_q)
         quant_rows(m->X, T, D, D, m->qb, m->qbd);  /* quantize each token once, then copy into its slots */
@@ -5597,7 +5649,7 @@ static void moe(Model *m, Layer *L, int T) {
         }
     const int8_t *qsh = NULL;
     const float *dsh = NULL;
-    if (has_sh && sh_need_q) {
+    if (run_sh && sh_need_q) {
         qsh = m->qa + (size_t)NA * D;
         dsh = m->qad + (size_t)NA * XD_ROW(nb);
 #if VKLLM_EXPERIMENT_MOE_INPUT_REUSE
@@ -5661,28 +5713,28 @@ static void moe(Model *m, Layer *L, int T) {
     }
     int nrouted = nj;
     if (spec_meter) spec_meter->cpu_expert_sets += (unsigned)nj;
-    if (has_sh) {
+    if (run_sh) {
         jobs[nj++] = job(&L->sh_gate, T, m->X, D, qsh, dsh, m->GU + (size_t)NA * 2 * IM, 2 * IM);
         jobs[nj++] = job(&L->sh_up, T, m->X, D, qsh, dsh, m->GU + (size_t)NA * 2 * IM + SI, 2 * IM);
     }
     mm_run_ex(m, jobs, nj, nrouted);
     lut_hoist_end(m);
-    /* SwiGLU */
+    /* SwiGLU / GeGLU */
     int8_t *qe = m->qb, *qs = m->qb + (size_t)NA * MI;
     float *de = m->qbd, *ds = m->qbd + NA * XD_ROW(MI / QBLOCK);
     int all_lut_dn_ex = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
                         (model_lut_cpu_route(m, L->ex_down.type, D, MI, 1, sens) == 1) &&
                         (T <= LUT_MAX_KERNEL_T || model_lut_cpu_route(m, L->ex_down.type, D, MI, T, sens) == 1);
     int need_q_ex = !all_lut_dn_ex && needs_packed_input(&L->ex_down);
-    int need_q_sh = has_sh && mm_needs_q8_input(m, &L->sh_down, T, 0, sens);
-    if (fused_swiglu_enabled()) {
+    int need_q_sh = run_sh && mm_needs_q8_input(m, &L->sh_down, T, 0, sens);
+    if (fused_swiglu_enabled() && !m->gelu) {
         int lut_dn_ex = (m->lut_mode != LUT_MODE_OFF) &&
                         (model_lut_cpu_route(m, L->ex_down.type, D, MI, T, sens) == 1 ||
                          (T > 1 && model_lut_cpu_route(m, L->ex_down.type, D, MI, 1, sens) == 1));
         int need_hs_ex = (L->ex_down.type == WT_F32 || lut_dn_ex || (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32));
         moe_swiglu_quant(m->GU, NA, MI, 2 * IM, need_hs_ex ? m->Hs : NULL, IM,
                          need_q_ex ? qe : NULL, need_q_ex ? de : NULL);
-        if (has_sh) {
+        if (run_sh) {
             int lut_dn_sh = (m->lut_mode != LUT_MODE_OFF) &&
                             model_lut_cpu_route(m, L->sh_down.type, D, SI, T, sens) == 1;
             moe_swiglu_quant(m->GU + (size_t)NA * 2 * IM, T, SI, 2 * IM,
@@ -5691,16 +5743,20 @@ static void moe(Model *m, Layer *L, int T) {
         }
         if (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32) imatrix_add(m, L, NA, IM);
     } else {
-        int total_sw = has_sh ? NA + T : NA;
+        int total_sw = run_sh ? NA + T : NA;
         for (int s = 0; s < total_sw; s++) {
             int I = s < NA ? MI : SI;
             const float *g = m->GU + (size_t)s * 2 * IM;
             float *h = m->Hs + (size_t)s * IM;
-            for (int i = 0; i < I; i++) h[i] = siluf(g[i]) * g[I + i];
+            if (m->gelu) {
+                for (int i = 0; i < I; i++) h[i] = gelu_tanhf(g[i]) * g[I + i];
+            } else {
+                for (int i = 0; i < I; i++) h[i] = siluf(g[i]) * g[I + i];
+            }
         }
         if (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32) imatrix_add(m, L, NA, IM);
         if (need_q_ex) quant_rows(m->Hs, NA, MI, IM, qe, de);
-        if (has_sh && need_q_sh) quant_rows(m->Hs + (size_t)NA * IM, T, SI, IM, qs, ds);
+        if (run_sh && need_q_sh) quant_rows(m->Hs + (size_t)NA * IM, T, SI, IM, qs, ds);
     }
     /* phase 2: down projections */
     nj = 0;
@@ -5714,16 +5770,23 @@ static void moe(Model *m, Layer *L, int T) {
                          m->DS + (size_t)s0 * D, D);
     }
     nrouted = nj;
-    if (has_sh) jobs[nj++] = job(&L->sh_down, T, m->Hs + (size_t)NA * IM, IM,
+    if (run_sh) jobs[nj++] = job(&L->sh_down, T, m->Hs + (size_t)NA * IM, IM,
                                  need_q_sh ? qs : NULL, need_q_sh ? ds : NULL,
                                  m->DS + (size_t)NA * D, D);
     mm_run_ex(m, jobs, nj, nrouted);
     /* combine */
     memset(m->Y, 0, sizeof(float) * T * D);
     for (int s = 0; s < NA; s++) axpy_f32(m->Y + (size_t)m->slot_tok[s] * D, m->slot_w[s], m->DS + (size_t)s * D, D);
+    if (gemma_moe && L->pf_norm2) {
+        for (int t = 0; t < T; t++) {
+            float *y = m->Y + (size_t)t * D;
+            rmsnorm(m->tmp, y, L->pf_norm2, D, m->eps, !model_is_gguf(m));
+            memcpy(y, m->tmp, sizeof(float) * (size_t)D);
+        }
+    }
     if (has_sh) {
-        for (int t = 0; t < T; t++)   /* shared expert: gated (Qwen) or always fully on (MiniCPM5) */
-            axpy_f32(m->Y + (size_t)t * D, L->shared_gate.data ? sigmoidf(m->SG[t]) : 1.0f, m->DS + (size_t)(NA + t) * D, D);
+        for (int t = 0; t < T; t++)   /* shared expert: gated (Qwen) or always fully on (MiniCPM5 / Gemma 4 MoE) */
+            axpy_f32(m->Y + (size_t)t * D, (!gemma_moe && L->shared_gate.data) ? sigmoidf(m->SG[t]) : 1.0f, m->DS + (size_t)(NA + t) * D, D);
     }
     expert_prepare(m,L);
 }
@@ -5811,7 +5874,7 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
                      (model_lut_cpu_route(m, L->ex_down.type, D, MI, 1, sens) == 1) &&
                      (T <= LUT_MAX_KERNEL_T || model_lut_cpu_route(m, L->ex_down.type, D, MI, T, sens) == 1);
     int need_q = !all_lut_dn && needs_packed_input(&L->ex_down);
-    if (fused_swiglu_enabled()) {
+    if (fused_swiglu_enabled() && !m->gelu) {
         int lut_dn = (m->lut_mode != LUT_MODE_OFF) &&
                      (model_lut_cpu_route(m, L->ex_down.type, D, MI, T, sens) == 1 ||
                       (T > 1 && model_lut_cpu_route(m, L->ex_down.type, D, MI, 1, sens) == 1));
@@ -5822,7 +5885,11 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
         for (int s = 0; s < NA; s++) {
             const float *g = m->GU + (size_t)s * 2 * MI;
             float *h = m->Hs + (size_t)s * MI;
-            for (int i = 0; i < MI; i++) h[i] = siluf(g[i]) * g[MI + i];
+            if (m->gelu) {
+                for (int i = 0; i < MI; i++) h[i] = gelu_tanhf(g[i]) * g[MI + i];
+            } else {
+                for (int i = 0; i < MI; i++) h[i] = siluf(g[i]) * g[MI + i];
+            }
         }
         if (need_q) quant_rows(m->Hs, NA, MI, MI, qe, de);
     }
@@ -5876,7 +5943,7 @@ static void post_norm_rows(Model *m, const float *w, int T) {
     int D = m->c[C_HIDDEN];
     for (int t = 0; t < T; t++) {
         float *y = m->Y + (size_t)t * D;
-        rmsnorm(m->tmp, y, w, D, m->eps, !m->lfm3);
+        rmsnorm(m->tmp, y, w, D, m->eps, !model_is_gguf(m));
         memcpy(y, m->tmp, sizeof(float) * D);
     }
 }
@@ -5894,7 +5961,7 @@ static void gple_prepare(Model *m, const int *tokens, int T) {
         for (int l = 0; l < NL; l++) {
             float *a = pp + (size_t)l * pd;
             for (int i = 0; i < pd; i++) a[i] *= 1.0f / sqrtf((float)D);
-            rmsnorm(a, a, m->gple_norm, pd, m->eps, 1);
+            rmsnorm(a, a, m->gple_norm, pd, m->eps, !model_is_gguf(m));
             for (int i = 0; i < pd; i++) pe[(size_t)l * pd + i] = (a[i] + tab[(size_t)l * pd + i] * sqrtf((float)pd)) * 0.70710678118654752f;
         }
     }
@@ -9085,7 +9152,8 @@ static int state_io(Model *m, SIO *f, int wr, const StateHdr *h) {
         if (L->full) {
             if (L->kv_src < 0) {
                 size_t row = (size_t)L->nkv * L->kv_row;
-                if (sio_cpu_kv(f,L->kc,pos,row,wr) || sio_cpu_kv(f,L->vc,pos,row,wr)) return -1;
+                int kv_rows = (L->kv_ring > 0 && L->kv_ring < pos) ? L->kv_ring : pos;
+                if (sio_cpu_kv(f,L->kc,kv_rows,row,wr) || sio_cpu_kv(f,L->vc,kv_rows,row,wr)) return -1;
                 /* Sparse selection uses extrema from the original projection.
                    Dequantizing the stored keys would change the ranking. */
                 if (m->qsp && L->qpb) {
@@ -9737,6 +9805,72 @@ static int mem_device_head(const ModelMeta *meta, const VkllmTensor *head,
     for (size_t j=0;j<sizeof sz/sizeof *sz;++j) if (j!=1) MADD(*io,sz[j],1,1);
     return 0;
 }
+static size_t lut_compute_scratch_bytes(const ModelMeta *meta, const VkllmTensor *dir, int ndir,
+                                        const int32_t *c, int hdm, int imax, int gple_dim,
+                                        int df_on, int df_feat_w, int df_H, int df_nh_hd, int df_I,
+                                        int lut_mode, int lut_prec,
+                                        size_t *out_h_cap, size_t *out_b_cap) {
+    if (out_h_cap) *out_h_cap = 0u;
+    if (out_b_cap) *out_b_cap = 0u;
+    if (lut_mode == LUT_MODE_OFF || !c) return 0u;
+    int D = c[C_HIDDEN], HC = c[C_HC] > 1 ? c[C_HC] : 1, W = D * HC;
+    int R = c[C_HC_RANK] > 0 ? c[C_HC_RANK] : 1;
+    int nh = c[C_HEADS], VD = c[C_LIN_NV] * c[C_LIN_DV];
+    int MI = c[C_MOE_INTER], SI = c[C_SHARED_INTER], PD = c[C_PLE_DIM];
+    int K = c[C_EXPERTS] > 0 ? c[C_TOPK] : 0;
+    int max_lut_cols = D;
+    int lut_cands[] = {
+        2 * D, W, R, nh * hdm, VD, imax, MI, SI, PD, gple_dim,
+        df_on ? df_feat_w : 0, df_on ? df_H : 0,
+        df_on ? df_nh_hd : 0, df_on ? df_I : 0
+    };
+    for (size_t ci = 0; ci < sizeof(lut_cands) / sizeof(lut_cands[0]); ci++) {
+        if (lut_cands[ci] > max_lut_cols) max_lut_cols = lut_cands[ci];
+    }
+    int has_tq2 = 0;
+    const VkllmHeader *mh = meta ? model_meta_header(meta) : NULL;
+    uint32_t tn = mh ? mh->n_tensors : (dir && ndir > 0 ? (uint32_t)ndir : 0u);
+    for (uint32_t di = 0; di < tn; di++) {
+        const VkllmTensor *t = mh ? model_meta_tensor(meta, di) : &dir[di];
+        if (!t) continue;
+        if (t->type == WT_TQ2) has_tq2 = 1;
+        if (t->ndim >= 2 && t->ndim <= 4) {
+            uint64_t tc = t->shape[t->ndim - 1];
+            if (tc <= (1u << 20) && (int)tc > max_lut_cols &&
+                lut_cpu_route_ex(LUT_MODE_ON, lut_prec, (int)t->type, (int)tc, 1, 1) == 1) {
+                max_lut_cols = (int)tc;
+            }
+        }
+    }
+    int scratch_act_kind = has_tq2 ? LUT_ACT_TL1 : LUT_ACT_BP4;
+    int hoist_cols = W > D ? W : D;
+    size_t align32 = 31u;
+    size_t h_cap = (lut_act_scratch_bytes_ex(hoist_cols, LUT_HOIST_MAX_T, lut_prec, scratch_act_kind) + 63u) & ~(size_t)63u;
+    size_t wide_one = (lut_act_scratch_bytes_ex(max_lut_cols, LUT_MAX_KERNEL_T, lut_prec, scratch_act_kind) + align32) & ~align32;
+    size_t b_cap = 2u * wide_one;
+    if (K > 0) {
+        size_t moe1 = (size_t)(LUT_MAX_KERNEL_T * K + LUT_MAX_KERNEL_T) *
+                      ((lut_act_scratch_bytes_ex(D, 1, lut_prec, scratch_act_kind) + align32) & ~align32);
+        int dn_w = MI > 0 ? MI : D;
+        size_t moe2 = (size_t)(LUT_MAX_KERNEL_T * K) *
+                      ((lut_act_scratch_bytes_ex(dn_w, 1, lut_prec, scratch_act_kind) + align32) & ~align32);
+        if (SI > 0) moe2 += (lut_act_scratch_bytes_ex(SI, LUT_MAX_KERNEL_T, lut_prec, scratch_act_kind) + align32) & ~align32;
+        if (moe1 > b_cap) b_cap = moe1;
+        if (moe2 > b_cap) b_cap = moe2;
+    }
+    b_cap = (b_cap + 63u) & ~(size_t)63u;
+    if (out_h_cap) *out_h_cap = h_cap;
+    if (out_b_cap) *out_b_cap = b_cap;
+    return h_cap + b_cap;
+}
+
+static int swa_ring_slots(int window, int has_idx, int qsp, int has_qssd, int loopres, int bcap, int ctx) {
+    if (window <= 0 || has_idx || qsp > 0 || has_qssd || loopres || !env_bool_default("VKLLM_SWA_RING", 1))
+        return 0;
+    int64_t r = ((int64_t)window + (int64_t)bcap + RING_EXTRA + 63) & ~63LL;
+    return (r > 0 && r < ctx) ? (int)r : 0;
+}
+
 int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
                           int threads, int gpu_layers, int slots, int prefix,
                           int vision, ModelMemory *m) {
@@ -9812,12 +9946,13 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     MADD(VD,nv,dv,1); MADD(CD,nk,dk,2); MADD(CD,VD,1,1);
     if (gg && gg->lfm2) { CD=3*D; VD=D; }
     uint64_t ZD = (scalar_gate && nh > VD) ? nh : VD;
-    int has_vres = 0;
+    int has_vres = 0, gemma_moe_layers = 0;
     uint64_t kvh[MAX_LAYERS], head[MAX_LAYERS], idx[MAX_LAYERS], DI = c[C_INTER];
     for (int l = 0; l < nl; ++l) {
         head[l] = c[C_HEAD_DIM]; kvh[l] = c[C_KV_HEADS];
         const VkllmTensor *t = mem_layer(meta,l,"mlp.gate_proj.weight");
         if (t && t->ndim == 2) DI = mem_max(DI,t->shape[0]);
+        if (gemma && c[C_EXPERTS] > 0 && mem_layer(meta,l,"mlp.gate.weight")) gemma_moe_layers++;
         if (mem_layer(meta,l,"self_attn.v_proj.vres_lambda")) has_vres = 1;
         idx[l] = c[C_IDX_HEADS] > 0 &&
             mem_layer(meta,l,"self_attn.indexer.index_qk_proj.weight") != NULL;
@@ -9899,6 +10034,7 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     MADD(m->scratch,ctx+1,20,1);
     MADD(m->scratch,c[C_ROT_DIM]/2+1,4,1);
     if (gg && gg->lfm3) MADD(m->scratch,c[C_ROT_DIM]/2+1,4,1);
+    if (gg && gg->gemma4) MADD(m->scratch,(gg->hd_global>0?gg->hd_global:c[C_HEAD_DIM])/2,4,1);
     MADD(m->scratch,D,SPEC_MAX+1,4);
     if (c[C_EXPERTS] > 0 && !ink) {
         uint64_t jobs = B*K < E ? B*K : E;
@@ -9908,6 +10044,17 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
         uint64_t PW = (uint64_t)nl * c[C_G_PLE];
         MADD(m->scratch,B,PW,8);
         MADD(m->scratch,mem_max(PW,B*c[C_G_PLE]),4,1);
+    }
+    if (gemma_moe_layers > 0) {
+        MADD(m->scratch,(uint64_t)gemma_moe_layers*D,4,1);
+    }
+    {
+        int eff_lut_mode = lut_resolve_mode(g_lut_mode);
+        int eff_lut_prec = lut_resolve_prec(g_lut_prec);
+        size_t lut_bytes = lut_compute_scratch_bytes(
+            meta, NULL, 0, c, (int)hd, (int)DI, gemma ? c[C_G_PLE] : 0,
+            0, 0, 0, 0, 0, eff_lut_mode, eff_lut_prec, NULL, NULL);
+        if (lut_bytes) MADD(m->scratch, lut_bytes, 1, 1);
     }
     const VkllmTensor *cs = model_meta_find(meta,"chat.default_system");
     if (cs && cs->nbytes >= 8 && cs->nbytes < (1u<<20)) MADD(m->scratch,cs->nbytes/8+1,1,1);
@@ -9936,15 +10083,18 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
             if (dim > INT_MAX/2) return -1;
             uint64_t row = kv_row_bytes(m->kv_format,(int)dim);
             if (owned) {
-                if (cpu) MADD(m->kv,ctx,heads,2*row);
+                int lwin = (l < nl && h->layer_types[l] == 2) ? c[C_WINDOW] : 0;
+                int lring = (l < nl) ? swa_ring_slots(lwin, (int)idx[l], qsp, qssd, o->loopres, (int)B, (int)ctx) : 0;
+                uint64_t lctx = lring > 0 ? (uint64_t)lring : ctx;
+                if (cpu) MADD(m->kv,lctx,heads,2*row);
                 if (dev) {
-                    uint64_t full_buf = mem_align(ctx*heads*row,256);
-                    uint64_t initial = o->kv_initial > 0 && o->kv_initial < o->ctx_len ? (uint64_t)o->kv_initial : ctx;
+                    uint64_t full_buf = mem_align(lctx*heads*row,256);
+                    uint64_t initial = o->kv_initial > 0 && o->kv_initial < (int)lctx ? (uint64_t)o->kv_initial : lctx;
                     MADD(m->device,full_buf,2,1);
                     MADD(m->device_kv_initial,mem_align(initial*heads*row,256),2,1);
-                    if (initial < ctx) upload_old = mem_max(upload_old,2*full_buf);
+                    if (initial < lctx) upload_old = mem_max(upload_old,2*full_buf);
                 }
-                MADD(snap,ctx,heads,2*row); /* host snapshot owns a copy even for GPU layers */
+                MADD(snap,lctx,heads,2*row); /* host snapshot owns a copy even for GPU layers */
             }
             if (l < nl && idx[l]) {
                 uint64_t elems = rat+RING_EXTRA+ctx/rat+1;
@@ -10209,6 +10359,37 @@ int model_memory_dflash(const ModelMeta *target, const char *path,
     MADD(bytes,threads,ctx+R+1,4); MADD(bytes,(c[25]?c[25]:c[4])/2+1,4,1);
     m->draft_mapped=extent; m->draft=bytes;
     MADD(m->host_peak,bytes,1,1);
+    {
+        int eff_lut_mode = lut_resolve_mode(g_lut_mode);
+        int eff_lut_prec = lut_resolve_prec(g_lut_prec);
+        if (eff_lut_mode != LUT_MODE_OFF) {
+            const int32_t *tc = th->cfg;
+            int gemma = tc[C_FAMILY] == FAMILY_LLAMA && (tc[C_G_FLAGS] & 2);
+            int thdm = tc[C_HEAD_DIM], timax = tc[C_INTER];
+            for (int l = 0; l < tc[C_LAYERS]; ++l) {
+                const VkllmTensor *t = mem_layer(target, l, "mlp.gate_proj.weight");
+                if (t && t->ndim == 2 && (int)t->shape[0] > timax) timax = (int)t->shape[0];
+                if (gemma) {
+                    t = mem_layer(target, l, "self_attn.q_proj.weight");
+                    if (t && t->ndim == 2 && tc[C_HEADS] > 0) {
+                        int lhd = (int)(t->shape[0] / (uint64_t)tc[C_HEADS]);
+                        if (lhd > thdm) thdm = lhd;
+                    }
+                }
+            }
+            size_t base_lut = lut_compute_scratch_bytes(
+                target, NULL, 0, tc, thdm, timax, gemma ? tc[C_G_PLE] : 0,
+                0, 0, 0, 0, 0, eff_lut_mode, eff_lut_prec, NULL, NULL);
+            size_t df_lut = lut_compute_scratch_bytes(
+                target, NULL, 0, tc, thdm, timax, gemma ? tc[C_G_PLE] : 0,
+                1, (int)fq, (int)H, (int)qr, c[5], eff_lut_mode, eff_lut_prec, NULL, NULL);
+            if (df_lut > base_lut) {
+                size_t delta_lut = df_lut - base_lut;
+                MADD(m->scratch, delta_lut, 1, 1);
+                MADD(m->host_peak, delta_lut, 1, 1);
+            }
+        }
+    }
     /* DFlash state can be serialized into each live retained prefix copy. */
     if (m->snapshot_copies) {
         uint64_t copies=(uint64_t)m->snapshot_copies, dp=P;
@@ -10232,8 +10413,9 @@ static void alloc_layer_state(Model *m, Layer *L, int spec) {
     if (L->full && L->kv_src >= 0) {   /* Gemma 4: the cache of an earlier layer */
         L->kc = m->layers[L->kv_src].kc; L->vc = m->layers[L->kv_src].vc;
     } else if (L->full) {
-        L->kc = (uint8_t *)rm_aligned(m,RM_KV,(size_t)ctx * nkv * L->kv_row);
-        L->vc = (uint8_t *)rm_aligned(m,RM_KV,(size_t)ctx * nkv * L->kv_row);
+        int lctx = L->kv_ring > 0 ? L->kv_ring : ctx;
+        L->kc = (uint8_t *)rm_aligned(m,RM_KV,(size_t)lctx * nkv * L->kv_row);
+        L->vc = (uint8_t *)rm_aligned(m,RM_KV,(size_t)lctx * nkv * L->kv_row);
         if (L->has_idx) {
             /* Retained index and page envelopes follow the same KV ownership
                as model_memory_estimate. They are not reusable scratch. */
@@ -10276,7 +10458,8 @@ static void kv_pick(Model *m, const ModelOptions *opt, const Gpu *gpu) {
         nfull++;
         if (L->hd % 64) bad = 1;
         if (L->kv_src >= 0) continue;   /* shares the cache of an earlier layer */
-        for (int t = 0; t < 3; t++) elems[t] += 2.0 * L->nkv * (double)m->ctx * kv_row_bytes(t, L->hd);
+        int lctx = L->kv_ring > 0 ? L->kv_ring : m->ctx;
+        for (int t = 0; t < 3; t++) elems[t] += 2.0 * L->nkv * (double)lctx * kv_row_bytes(t, L->hd);
     }
     m->kvt = KV_F16; m->kv_auto = 0;
     if (m->ink || !nfull || bad) {
@@ -11014,6 +11197,36 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     }
     m->Bcap = m->B + 1;
     int B = m->Bcap, ctx = m->ctx;
+    if (!m->ink) {
+        for (int l = 0; l < NL; l++) {
+            Layer *L = &m->layers[l];
+            if (L->full && L->kv_src < 0)
+                L->kv_ring = swa_ring_slots(L->window, L->has_idx, m->qsp, m->qssd, m->loopres != NULL, B, ctx);
+        }
+        for (int l = 0; l < NL; l++) {
+            Layer *L = &m->layers[l];
+            if (L->full && L->kv_src >= 0) {
+                Layer *S = &m->layers[L->kv_src];
+                if (!L->window || L->window > S->window) S->kv_ring = 0;
+            }
+        }
+        for (int l = 0; l < NL; l++) {
+            Layer *L = &m->layers[l];
+            if (L->full && L->kv_src >= 0) L->kv_ring = m->layers[L->kv_src].kv_ring;
+        }
+    }
+    if (m->gemma && m->c[C_EXPERTS] > 0) {
+        float inv_sq = 1.0f / sqrtf((float)D);
+        float shift = model_is_gguf(m) ? 0.0f : 1.0f;
+        for (int l = 0; l < NL; l++) {
+            Layer *L = &m->layers[l];
+            if (!L->moe) continue;
+            float *rs = AF(D);
+            for (int i = 0; i < D; i++)
+                rs[i] = (L->router_scale ? L->router_scale[i] : 1.0f) * inv_sq - shift;
+            L->router_scale_eff = rs;
+        }
+    }
     int nh = m->c[C_HEADS], nkv = m->nkvm, hd = m->hdm;
     int nk = m->c[C_LIN_NK], nv = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV];
     int CD = 2 * nk * dk + nv * dv, VD = nv * dv, E = m->c[C_EXPERTS] > 0 ? m->c[C_EXPERTS] : 1, K = m->c[C_TOPK];
@@ -11123,12 +11336,42 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     }
     if (m->gemma) {   /* the global layers' RoPE table */
         const VkllmTensor *rg = find_tensor(m, "rope.inv_freq_g");
-        if (!rg) { fprintf(stderr, "error: rope.inv_freq_g is missing in the Gemma 4 file\n"); exit(1); }
-        m->inv_freq_g = get_f32(m, "rope.inv_freq_g");
-        for (int l = 0; l < NL; l++) {
-            Layer *L = &m->layers[l];
-            if (!L->window && rg->nbytes != sizeof(float) * (size_t)(L->hd / 2)) { fprintf(stderr, "error: bad rope.inv_freq_g in the model file\n"); exit(1); }
-            L->inv = L->window ? NULL : m->inv_freq_g;
+        if (rg) {
+            m->inv_freq_g = get_f32(m, "rope.inv_freq_g");
+            for (int l = 0; l < NL; l++) {
+                Layer *L = &m->layers[l];
+                if (!L->window && rg->nbytes != sizeof(float) * (size_t)(L->hd / 2)) { fprintf(stderr, "error: bad rope.inv_freq_g in the model file\n"); exit(1); }
+                L->inv = L->window ? NULL : m->inv_freq_g;
+            }
+        } else if (gg && gg->gemma4) {
+            int g_hd = gg->hd_global > 0 ? gg->hd_global : m->c[C_HEAD_DIM];
+            int g_rot = gg->rot_global > 0 ? gg->rot_global : g_hd;
+            int g_half = g_hd / 2, g_rot_half = g_rot / 2;
+            float g_theta = gg->rope_theta_global > 0.0f ? gg->rope_theta_global : m->theta;
+            float *ig = AF(g_half);
+            const float *rf = NULL;
+            uint64_t rf_n = 0;
+            for (int l = 0; l < NL; l++) {
+                if (m->layers[l].window) continue;
+                char rn[96];
+                snprintf(rn, sizeof rn, "layers.%d.rope_freqs.weight", l);
+                const VkllmTensor *rt_l = find_tensor(m, rn);
+                if (rt_l) { rf = get_f32(m, rn); rf_n = rt_l->shape[0]; break; }
+            }
+            for (int i = 0; i < g_rot_half && i < g_half; i++) {
+                double inv = (1.0 / pow((double)g_theta, (2.0 * i) / (double)g_hd)) * (double)gg->rope_multiplier;
+                if (rf && (uint64_t)i < rf_n && isfinite(rf[i]) && rf[i] > 0.0f) {
+                    inv = (rf[i] >= 1e20f) ? 0.0 : (inv / (double)rf[i]);
+                }
+                ig[i] = (float)inv;
+            }
+            m->inv_freq_g = ig;
+            for (int l = 0; l < NL; l++) {
+                Layer *L = &m->layers[l];
+                L->inv = L->window ? NULL : m->inv_freq_g;
+            }
+        } else {
+            fprintf(stderr, "error: rope.inv_freq_g is missing in the Gemma 4 file\n"); exit(1);
         }
     } else if (m->si) {
         const VkllmTensor *rg = find_tensor(m, "rope.inv_freq_g");
@@ -11158,6 +11401,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     if (m->df.present && opt->copy_ahead && m->spec_cap < m->copy_max) m->spec_cap = m->copy_max;   /* room for a copy block */
     int cpu_only = !opt->gpu_layers && !opt->draft_gpu_layers && !opt->gpu_prefill_only &&
                    !m->ink && !m->qsp && !m->qssd;
+    (void)cpu_only;
     if (env_bool_default("VKLLM_DFLASH_REPLAY", 1)) {
         m->df_replay = !m->lfm2 && !m->ink && !m->qsp && !m->qssd && (P->on || m->df.on) &&
             m->spec_cap >= 2 && !(opt->solospec && *opt->solospec) &&
@@ -11348,47 +11592,12 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     m->syntax_spec = env_bool_default("VKLLM_SYNTAX_SPEC", 1);
     m->ex_prefetch = env_bool_default("VKLLM_CPU_EX_PREFETCH", 1);
     if (m->lut_mode != LUT_MODE_OFF) {
-        int max_lut_cols = D;
-        int lut_cands[] = {
-            2 * D, W, R, nh * m->hdm, VD, m->imax, MI, SI, PD, m->gple_dim,
-            m->df.on ? m->df.feat_w : 0, m->df.on ? m->df.H : 0,
-            m->df.on ? m->df.nh * m->df.hd : 0, m->df.on ? m->df.I : 0
-        };
-        for (size_t ci = 0; ci < sizeof(lut_cands) / sizeof(lut_cands[0]); ci++) {
-            if (lut_cands[ci] > max_lut_cols) max_lut_cols = lut_cands[ci];
-        }
-        int has_tq2 = 0;
-        if (m->dir && m->ndir > 0) {
-            for (int di = 0; di < m->ndir; di++) {
-                const VkllmTensor *t = &m->dir[di];
-                if (t->type == WT_TQ2) has_tq2 = 1;
-                if (t->ndim >= 2 && t->ndim <= 4) {
-                    uint64_t tc = t->shape[t->ndim - 1];
-                    if (tc <= (1u << 20) && (int)tc > max_lut_cols &&
-                        lut_cpu_route_ex(LUT_MODE_ON, m->lut_prec, (int)t->type, (int)tc, 1, 1) == 1) {
-                        max_lut_cols = (int)tc;
-                    }
-                }
-            }
-        }
-        int scratch_act_kind = has_tq2 ? LUT_ACT_TL1 : LUT_ACT_BP4;
-        int hoist_cols = W > D ? W : D;
-        size_t align32 = 31u;
-        size_t h_cap = (lut_act_scratch_bytes_ex(hoist_cols, LUT_HOIST_MAX_T, m->lut_prec, scratch_act_kind) + 63u) & ~(size_t)63u;
-        size_t wide_one = (lut_act_scratch_bytes_ex(max_lut_cols, LUT_MAX_KERNEL_T, m->lut_prec, scratch_act_kind) + align32) & ~align32;
-        size_t b_cap = 2u * wide_one;
-        if (K > 0) {
-            size_t moe1 = (size_t)(LUT_MAX_KERNEL_T * K + LUT_MAX_KERNEL_T) *
-                          ((lut_act_scratch_bytes_ex(D, 1, m->lut_prec, scratch_act_kind) + align32) & ~align32);
-            int dn_w = MI > 0 ? MI : D;
-            size_t moe2 = (size_t)(LUT_MAX_KERNEL_T * K) *
-                          ((lut_act_scratch_bytes_ex(dn_w, 1, m->lut_prec, scratch_act_kind) + align32) & ~align32);
-            if (SI > 0) moe2 += (lut_act_scratch_bytes_ex(SI, LUT_MAX_KERNEL_T, m->lut_prec, scratch_act_kind) + align32) & ~align32;
-            if (moe1 > b_cap) b_cap = moe1;
-            if (moe2 > b_cap) b_cap = moe2;
-        }
-        b_cap = (b_cap + 63u) & ~(size_t)63u;
-        size_t tot_lut = h_cap + b_cap;
+        size_t h_cap = 0u, b_cap = 0u;
+        size_t tot_lut = lut_compute_scratch_bytes(
+            NULL, m->dir, m->ndir, m->c, m->hdm, m->imax, m->gple_dim,
+            m->df.on, m->df.on ? m->df.feat_w : 0, m->df.on ? m->df.H : 0,
+            m->df.on ? m->df.nh * m->df.hd : 0, m->df.on ? m->df.I : 0,
+            m->lut_mode, m->lut_prec, &h_cap, &b_cap);
         uint8_t *lbuf = tot_lut ? (uint8_t *)rm_aligned(m, RM_SCRATCH, tot_lut) : NULL;
         if (lbuf) {
             rm_store(m)->lut_scratch   = lbuf;

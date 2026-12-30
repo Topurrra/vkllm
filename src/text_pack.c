@@ -17,6 +17,7 @@ struct TextPack {
     Index *index;
     size_t tok_size, n, used;
     unsigned family;
+    int is_cascade;
 };
 
 static uint32_t u32(const uint8_t *p) {
@@ -104,6 +105,7 @@ TextPack *tp_open(const char *path,int verify,char *err,size_t cap) {
             (memcmp(h+64,"bee7596271d1495f6992ae224aefde4410e816b8",40) &&
              memcmp(h+64,"382ac0c782af4bf77e1648df08cbfd219b99dcf1",40)))
             FAIL("unrecognized Nemotron Lightning layout or revision");
+        p->is_cascade = memcmp(h+64,"382ac0c782af4bf77e1648df08cbfd219b99dcf1",40) == 0;
         break;
     case TP_DIFFUSION_GEMMA:
         if (p->n!=691 || payload!=UINT64_C(50501973624) ||
@@ -178,6 +180,13 @@ TextPack *tp_open(const char *path,int verify,char *err,size_t cap) {
 }
 
 int tp_family(const TextPack *p) { return (int)p->family; }
+int tp_is_cascade(const TextPack *p) { return p ? p->is_cascade : 0; }
+const char *tp_display_name(const TextPack *p) {
+    if (!p) return "unknown";
+    if (p->family == TP_LIGHTNING) return p->is_cascade ? "Nemotron Cascade 3" : "Nemotron Lightning";
+    if (p->family == TP_DIFFUSION_GEMMA) return "DiffusionGemma";
+    return "text";
+}
 uint64_t tp_heap(const TextPack *p) { return sizeof *p+p->n*sizeof *p->index+p->hints_bytes; }
 uint64_t tp_mapped(const TextPack *p) { return p->map.size; }
 const uint8_t *tp_tokenizer(const TextPack *p,size_t *n) {

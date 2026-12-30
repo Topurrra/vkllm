@@ -102,7 +102,7 @@ static const Opt OPTS[] = {
     {"repack", S_BOOL(repack), "at load time copy the dense weights into RAM pre-transposed into the 4-row CPU kernel's order (faster writing, +RAM; x86 only)"},
     {"repack_experts", S_BOOL(repack_experts), "at load time copy routed CPU expert weights into 2 MB huge pages pre-transposed into the 4-row kernel's order (+RAM; x86 only)"},
     {"repack_cache", S_BOOL(repack_cache), "cache pre-transposed 4-row repack tables on disk (<model>.rp4) for instant zero-RAM mapping (x86 only)"},
-    {"lut", S_STR(lut), "opt-in CPU LUT execution for low-bit/non-uniform weights: off (default), auto, on (VKLLM_LUT=0|auto|1 overrides)"},
+    {"lut", S_STR(lut), "CPU/Vulkan LUT execution for low-bit/non-uniform weights: auto (default), on, off (VKLLM_LUT=0|auto|1 overrides)"},
     {"lut_precision", S_INT(lut_precision), "activation LUT precision when lut is active: 16 (default, overflow-proof int16 block-32) or 32 (exact fp32)"},
     {"lut_compile", S_BOOL(lut_compile), "compile and cache a pre-transposed bit-plane LUT sidecar (.vklut) in local cache dir"},
     {"lut_cache_max_mb", S_INT(lut_cache_max_mb), "maximum disk space for .vklut sidecar caches in MB (default 16384; LRU eviction, 0 = disable cache)"},
@@ -179,7 +179,7 @@ static const Opt OPTS[] = {
 static void defaults(Settings *s) {
     memset(s, 0, sizeof *s);
     strcpy(s->effort, "auto"); strcpy(s->kv_type, "auto");
-    strcpy(s->lut, "off"); s->lut_precision = 16; s->lut_compile = 0; s->lut_cache_max_mb = 16384;
+    strcpy(s->lut, "auto"); s->lut_precision = 16; s->lut_compile = 0; s->lut_cache_max_mb = 16384;
     s->context = 16384; s->batch = 128; s->max_tokens = 8192; s->top_k = 20;
     s->temperature = 1.0; s->top_p = 0.95; s->presence_penalty = 1.5;
     s->mtp = 1; s->mtp_adapt = 0; s->draft_tokens = 2; s->draft_words = 98304; s->draft_words_strict = 0; s->copy_ahead = 1; s->copy_max = 16; s->copy_strong = 8; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
@@ -7507,6 +7507,18 @@ static int path_is_pinned_lightning(const char *path) {
     return memcmp(h + 64, "bee7596271d1495f6992ae224aefde4410e816b8", 40) == 0;
 }
 
+static int path_is_cascade3(const char *path) {
+    if (!path || !*path) return 0;
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f) return 0;
+    unsigned char h[128];
+    size_t got = fread(h, 1, sizeof h, f);
+    fclose(f);
+    if (got < sizeof h) return 0;
+    if (memcmp(h, "VKLLM001", 8) && memcmp(h, "VKTXT001", 8)) return 0;
+    return memcmp(h + 64, "382ac0c782af4bf77e1648df08cbfd219b99dcf1", 40) == 0;
+}
+
 static TextRuntime *srv_open_text_model(const char *path, const Settings *s, int family, char *err, size_t err_cap) {
     int cores = cpu_count();
     if (cores < 1) cores = 1;
@@ -7572,9 +7584,13 @@ static int srv_activate_path(Srv *S, const char *target_path, char *err, size_t 
         S->tools_ok = 0;
         snprintf(S->effort_default, sizeof S->effort_default, "%s", "off");
         srv_stem(target_path, S->model_id, sizeof S->model_id);
-        if (!S->base.quiet)
-            fprintf(stderr, "loaded %s (%s)\n", S->model_id,
-                    id.text_family == TP_LIGHTNING ? "Nemotron Lightning" : "DiffusionGemma");
+        if (!S->base.quiet) {
+            TextRuntimeInfo tinfo = {0};
+            const char *disp = (text_runtime_info(nrt, &tinfo) == 0 && tinfo.family_name)
+                ? tinfo.family_name
+                : (id.text_family == TP_LIGHTNING ? "Nemotron Lightning" : "DiffusionGemma");
+            fprintf(stderr, "loaded %s (%s)\n", S->model_id, disp);
+        }
         return 0;
     }
 
@@ -8602,6 +8618,11 @@ static int convert_parse_quant(const char *s, int *out_type, const char **out_la
     for (size_t i = 0; i <= n; ++i) low[i] = (char)tolower((unsigned char)s[i]);
     if (!strcmp(low, "q4"))  { *out_type = WT_Q4;  if (out_label) *out_label = "q4";  return 0; }
     if (!strcmp(low, "kf4")) { *out_type = WT_KF4; if (out_label) *out_label = "kf4"; return 0; }
+    if (!strcmp(low, "iq4nl") || !strcmp(low, "iq4_nl")) {
+        *out_type = WT_IQ4NL;
+        if (out_label) *out_label = "iq4nl";
+        return 0;
+    }
     if (!strcmp(low, "q8"))  { *out_type = WT_Q8;  if (out_label) *out_label = "q8";  return 0; }
     if (!strcmp(low, "tq2") || !strcmp(low, "ternary")) {
         *out_type = WT_TQ2;
@@ -8726,34 +8747,34 @@ static int run_convert_cli(int argc, char **argv) {
     for (int i = 2; i < argc; ++i) {
         const char *a = argv[i];
         if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
-            fputs("usage: vkllm --convert <hf_folder_or_gguf> [out.vklm] [--quant q4|kf4|q8|tq2|f32]\n"
-                  "             [--dense q4|kf4|q8|tq2|f32] [--experts q4|kf4|q8|tq2|f32]\n"
+            fputs("usage: vkllm --convert <hf_folder_or_gguf> [out.vklm] [--quant q4|kf4|iq4nl|q8|tq2|f32]\n"
+                  "             [--dense q4|kf4|iq4nl|q8|tq2|f32] [--experts q4|kf4|iq4nl|q8|tq2|f32]\n"
                   "             [--no-repack] [-t N] [-q]\n", stdout);
             return 0;
         } else if (!strcmp(a, "--quant")) {
-            if (i + 1 >= argc) { fputs("error: --quant requires q4, kf4, q8, tq2, or f32\n", stderr); return 1; }
+            if (i + 1 >= argc) { fputs("error: --quant requires q4, kf4, iq4nl, q8, tq2, or f32\n", stderr); return 1; }
             int wt = WT_Q4;
             const char *lbl = "q4";
             if (convert_parse_quant(argv[++i], &wt, &lbl) != 0) {
-                fprintf(stderr, "error: unknown --quant '%s' (use q4, kf4, q8, tq2, or f32)\n", argv[i]);
+                fprintf(stderr, "error: unknown --quant '%s' (use q4, kf4, iq4nl, q8, tq2, or f32)\n", argv[i]);
                 return 1;
             }
             quant_label = lbl;
             if (!dense_set) dense_type = wt;
             if (!experts_set) expert_type = wt;
         } else if (!strcmp(a, "--dense")) {
-            if (i + 1 >= argc) { fputs("error: --dense requires q4, kf4, q8, tq2, or f32\n", stderr); return 1; }
+            if (i + 1 >= argc) { fputs("error: --dense requires q4, kf4, iq4nl, q8, tq2, or f32\n", stderr); return 1; }
             const char *lbl = NULL;
             if (convert_parse_quant(argv[++i], &dense_type, &lbl) != 0) {
-                fprintf(stderr, "error: unknown --dense '%s' (use q4, kf4, q8, tq2, or f32)\n", argv[i]);
+                fprintf(stderr, "error: unknown --dense '%s' (use q4, kf4, iq4nl, q8, tq2, or f32)\n", argv[i]);
                 return 1;
             }
             dense_set = 1;
             if (!experts_set) quant_label = lbl;
         } else if (!strcmp(a, "--experts")) {
-            if (i + 1 >= argc) { fputs("error: --experts requires q4, kf4, q8, tq2, or f32\n", stderr); return 1; }
+            if (i + 1 >= argc) { fputs("error: --experts requires q4, kf4, iq4nl, q8, tq2, or f32\n", stderr); return 1; }
             if (convert_parse_quant(argv[++i], &expert_type, NULL) != 0) {
-                fprintf(stderr, "error: unknown --experts '%s' (use q4, kf4, q8, tq2, or f32)\n", argv[i]);
+                fprintf(stderr, "error: unknown --experts '%s' (use q4, kf4, iq4nl, q8, tq2, or f32)\n", argv[i]);
                 return 1;
             }
             experts_set = 1;
@@ -9842,7 +9863,7 @@ static char *srv_import_model(void *user, const char *action, cJSON *body, const
         cJSON *jq = cJSON_GetObjectItemCaseSensitive(body, "quant");
         if (jq && cJSON_IsString(jq) && jq->valuestring && jq->valuestring[0]) {
             if (convert_parse_quant(jq->valuestring, &wt, &qlabel) != 0)
-                return srv_json_err(status, 400, "Invalid 'quant': use q4, kf4, q8, or f32.");
+                return srv_json_err(status, 400, "Invalid 'quant': use q4, kf4, iq4nl, q8, tq2, or f32.");
         }
         const char *opt_name = NULL;
         cJSON *jname = cJSON_GetObjectItemCaseSensitive(body, "out_name");
@@ -12116,7 +12137,7 @@ static int manual_raw_settings(Settings *s) {
 }
 static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *plan) {
     int nl=family==TP_LIGHTNING;
-    const char *name=nl?"Nemotron Lightning":"DiffusionGemma";
+    const char *name=nl?(path_is_cascade3(s->model)?"Nemotron Cascade 3":"Nemotron Lightning"):"DiffusionGemma";
     int head=s->gpu_head==1 && opt_is_set(find_opt("gpu_head"));
     int nl_gpu_allowed=nl && (run->allowed_modes&PKG_MODE_VULKAN);
     int full_gpu=nl_gpu_allowed && s->gpu_layers!=0;

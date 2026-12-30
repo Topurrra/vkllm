@@ -186,7 +186,7 @@ void auto_lut_explain_wires(const Hardware *hw, const AutoCalRecord *cal,
                 preview.vk_coop_min);
     }
     if (eff.mode == LUT_MODE_OFF) {
-        fputs(" [opt-in: pass --lut auto|on]", out);
+        fputs(" [disabled: pass --lut auto|on]", out);
     }
     fputc('\n', out);
 }

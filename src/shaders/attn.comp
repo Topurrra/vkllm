@@ -73,8 +73,9 @@ float kv_val(U32 c, uint ro, int hd, int d) {
     uint by = kv_b(c, ro + uint(nb * 4 + b * 16 + (d & 15)));
     return float((d & 16) != 0 ? by >> 4 : by & 15u) * dm.x + dm.y;
 }
-// map virtual index to physical KV cache slot (3-zone virtual KV when p.sparse == 2)
+// map virtual index to physical KV cache slot (3-zone virtual KV when p.sparse == 2, SWA ring when p.sparse == 3)
 int phys_slot(int vidx, int ret_n, int hot_start, int hot_base, int hot_cap) {
+    if (p.sparse == 3) return vidx % p.maxg;
     if (p.sparse != 2 || vidx < 64 + ret_n) return vidx;
     int lp = hot_start + (vidx - 64 - ret_n);
     return hot_base + (lp % hot_cap);

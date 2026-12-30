@@ -19,6 +19,7 @@ layout(push_constant) uniform P {
 } p;
 int slot0() { bool d = p.dyn != uvec2(0); int v = I32(d ? p.dyn : p.q).v[0]; return d ? v : p.slot0; }
 int phys_slot(int vidx, int ret_n, int hot_start, int hot_base, int hot_cap) {
+    if (p.sparse == 3) return vidx % p.maxg;
     if (p.sparse != 2 || vidx < 64 + ret_n) return vidx;
     int lp = hot_start + (vidx - 64 - ret_n);
     return hot_base + (lp % hot_cap);

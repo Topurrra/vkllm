@@ -11,6 +11,7 @@ typedef struct {
     QMat short_in, short_out;
     const float *short_conv; /* causal depthwise taps [hidden, kernel] */
     int window;                               /* sliding-window attention: only the last `window` positions are visible (0 = all) */
+    int kv_ring;                              /* SWA KV ring buffer capacity in physical slots (0 = full ctx linear cache) */
     HyperConn attn_hc, mlp_hc;                /* hyper-connections (Qwen4) */
     const float *in_norm, *post_norm;         /* plain pre-norms (Qwen3.5) */
     /* Gated DeltaNet */
@@ -52,6 +53,8 @@ typedef struct {
     int has_vres; float vres_lam;             /* Value Residual (Superintelligence-1): V = (1 - lam) * V + lam * V0 before KV cache write */
     int inter;                                /* dense MLP width of this layer */
     const float *pa_norm, *pf_norm;           /* Gemma 4: norms on the attention / MLP output before it joins the residual */
+    const float *router_scale, *router_scale_eff, *per_expert_scale; /* Gemma 4 MoE: router input scale (pre-baked /sqrt(D)-1) and per-expert multiplier */
+    const float *pre_ffn_norm2, *pf_norm1, *pf_norm2;                /* Gemma 4 MoE: parallel dense/routed sandwich norms */
     float scalar;                             /* Gemma 4: the residual stream is multiplied by this after the layer (0 = none) */
     QMat ple_gate, ple_proj; const float *ple_norm;   /* Gemma 4 E-models: per-layer embedding gate / projection / norm */
 } Layer;

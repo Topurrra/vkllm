@@ -98,7 +98,8 @@ void load_tile(U32 c, int j0, int np, int kvh, int rw, int st) {
     int n = np * rw;
     for (int i = int(gl_LocalInvocationID.x); i < n; i += NT) {
         int r = i / rw, w = i - r * rw;
-        kv[r * st + w] = c.v[uint((j0 + r) * p.nkv + kvh) * uint(rw) + uint(w)];
+        int jp = p.pad > 0 ? ((j0 + r) % p.pad) : (j0 + r);
+        kv[r * st + w] = c.v[uint(jp * p.nkv + kvh) * uint(rw) + uint(w)];
     }
 }
 void main() {

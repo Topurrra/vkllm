@@ -39,8 +39,8 @@ void wide_decode(uint lane, int kv_head, int split, int lo, int hi) {
     for (int start = lo; start <= hi; start += 8) {
         int count = min(8, hi - start + 1);
         bool valid = key_id < uint(count);
-        uint tile_offset = uint(start) * stride + uint(kv_head) * 64u;
-        uint key_offset = tile_offset + key_id * stride;
+        int kslot = (p.sparse == 3) ? ((start + int(key_id)) % p.maxg) : (start + int(key_id));
+        uint key_offset = uint(kslot) * stride + uint(kv_head) * 64u;
         vec4 score = vec4(0.0);
         for (uint pair = pair_id; pair < 32u; pair += 4u) {
             vec2 key_lo = vec2(0.0), key_hi = vec2(0.0);
@@ -68,7 +68,8 @@ void wide_decode(uint lane, int kv_head, int split, int lo, int hi) {
         }
         for (int i = 0; i < count; ++i) {
             vec4 probability = subgroupShuffle(weight, uint(i) * 4u);
-            uint offset = tile_offset + uint(i) * stride + lane;
+            int vslot = (p.sparse == 3) ? ((start + i) % p.maxg) : (start + i);
+            uint offset = uint(vslot) * stride + uint(kv_head) * 64u + lane;
             vec2 value_lo = unpackHalf2x16(values.v[offset]);
             vec2 value_hi = unpackHalf2x16(values.v[offset + 32u]);
             for (int h = 0; h < 4; ++h) {
@@ -137,8 +138,8 @@ void main() {
     for (int start = lo; start <= hi; start += 8) {
         int count = min(8, hi - start + 1);
         bool valid = key_id < uint(count);
-        uint tile_offset = uint(start) * stride + uint(kv_head) * 32u;
-        uint key_offset = tile_offset + key_id * stride;
+        int kslot = (p.sparse == 3) ? ((start + int(key_id)) % p.maxg) : (start + int(key_id));
+        uint key_offset = uint(kslot) * stride + uint(kv_head) * 32u;
         vec2 score = vec2(0.0);
         for (uint pair = pair_id; pair < 32; pair += 4) {
             vec2 q0 = subgroupShuffle(query0, pair);
@@ -160,7 +161,8 @@ void main() {
         acc1 *= correction.y;
         for (int i = 0; i < count; ++i) {
             vec2 probability = subgroupShuffle(weight, uint(i) * 4u);
-            vec2 value = unpackHalf2x16(values.v[tile_offset + uint(i) * stride + lane]);
+            int vslot = (p.sparse == 3) ? ((start + i) % p.maxg) : (start + i);
+            vec2 value = unpackHalf2x16(values.v[uint(vslot) * stride + uint(kv_head) * 32u + lane]);
             acc0 += probability.x * value;
             acc1 += probability.y * value;
         }

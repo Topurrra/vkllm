@@ -68,6 +68,7 @@ void main() {
         for (int k = 0; k < p.K; k++) {
             float v = F32(p.w).v[t * p.K + k];
             if (p.norm != 0) v /= ksum;
-            F32(p.w).v[t * p.K + k] = v * p.scale;
+            float ps = (p.sig == 0 && p.bias != uvec2(0)) ? F32(p.bias).v[I32(p.idx).v[t * p.K + k]] : 1.0;
+            F32(p.w).v[t * p.K + k] = v * p.scale * ps;
         }
 }

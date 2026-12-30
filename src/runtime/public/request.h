@@ -32,6 +32,7 @@ int session_expert_slots(const Model *m);
 int session_head_served(const Model *m);
 int session_history_id(const Model *m, int pos);
 int session_chain_trim(Model *m, int count);
+int session_chain_can_trim(const Model *m);
 void session_chain_limit(Model *m, int limit);
 uint64_t session_hc_projections(const Model *m);
 int model_hc_precision(Model *m, int full);

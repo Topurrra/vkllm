@@ -57,6 +57,7 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -2765,11 +2766,11 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         chain_lim = 8;
     }
     if (chain_lim > 16) chain_lim = 16;
-    int chain = chain_lim > 1 && !g_hook && !cs &&
-        (!thinking || session_features(m).thinking_chain || model_truncatable(m)) &&
+    int chain = chain_lim > 1 && !cs &&
+        (!thinking || session_features(m).thinking_chain || model_truncatable(m) || session_chain_can_trim(m)) &&
         !im->n && !prompt->has_mm &&
         !use_df && !use_ss && !use_mtp && !use_lm && !indexed && !qv && !cost.on &&
-        !trace_scores && !pf && !sustain && s->temperature <= 0 && s->presence_penalty == 0 &&
+        !trace_scores && !pf && !sustain && s->temperature <= 0 &&
         s->gpu_sample && s->gpu_replay && !s->gpu_prefill_only ? chain_lim : 0;
     while (n_gen < s->max_tokens) {
         if (gen_stopped()) goto cancelled;
@@ -2860,7 +2861,14 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         cs_feed(cs, tok, tok_id);
         mark_seen(m, seen, tok_id);
         n_gen++;
-        if (gen_stopped()) goto cancelled;   /* includes stop strings found while routing */
+        if (gen_stopped()) {
+            if (next_id < pending_ids) {
+                int trim = pending_ids - next_id;
+                (void)session_chain_trim(m, trim);
+                next_id = pending_ids = 0;
+            }
+            goto cancelled;   /* includes stop strings found while routing */
+        }
         if (grammar_forced) { ++cs->grammar.forced; grammar_forced = 0; }
         /* A chained group already consumed these inputs. Each output still
            passes the ordinary stop, cancellation and delivery checks. */
@@ -3119,7 +3127,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                 !(cs && (cs->filter || cs->no_calls || cs->force_call || cs->in_call)))
                 pick=model_apple_greedy(m,(float)s->presence_penalty);
 #endif
-            if (chain && pick && (!td || session_features(m).thinking_chain || model_truncatable(m))) {
+            if (chain && pick && (!td || session_features(m).thinking_chain || model_truncatable(m) || session_chain_can_trim(m))) {
                 int count=s->max_tokens-n_gen;
                 if (count>chain) count=chain;
                 if (count>room) count=room;
@@ -3133,7 +3141,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                     if (pending_ids<0) { forward_rc=-1; goto forward_failed; }
                     /* Output i was predicted by input i. Commit through that
                        input only. Later KV rows are masked by position and the
-                       bounded chain preserves the live short-convolution ring. */
+                       bounded chain preserves the live short-convolution/DeltaNet state. */
                     for (int i=0;i<pending_ids;++i) {
                         if (!is_stop(queued[i]) && queued[i]!=SP.think && queued[i]!=SP.think_end) continue;
                         int trim = pending_ids - i - 1;
@@ -4641,6 +4649,7 @@ typedef struct {
     char ini_path[1100];
     SpeechSession *asr_sess, *tts_sess;
     char asr_path[1024], asr_lang[32], tts_path[1024];
+    struct SrvContBatch *cb;
 } Srv;
 
 static void srv_img_free(Images *im) {
@@ -6394,6 +6403,361 @@ static int srv_chat(void *user, const ChatRequest *rq, const ChatSink *sk, ChatR
     return rc;
 }
 
+/* ================================================================ M12.2 True Continuous Batching (--serve --max-slots 2..8) */
+#define CB_MAX_SLOTS 8
+enum { CB_IDLE = 0, CB_PREFILL = 1, CB_DECODE = 2, CB_DONE = 3 };
+typedef struct {
+    int state, busy;
+    int *hist; int nhist, hcap;
+    int *prompt; int n_prompt, lcp;
+    int seq_pos, next_tok, n_gen, max_tokens, slot_cap;
+    int in_think, want_reasoning, has_visible, has_reasoning, stopped, cancelled, err_rc;
+    Settings ss;
+    uint64_t rng;
+    uint8_t *seen;
+    const ChatRequest *rq;
+    const ChatSink *sk;
+    ChatResult *res;
+    double t_admit, t_prefill_end, t_first_tok, t_first_ans;
+    char utf8[8]; int nutf8;
+} SrvCbSlot;
+
+typedef struct SrvContBatch {
+#ifdef _WIN32
+    CRITICAL_SECTION mu;
+    CONDITION_VARIABLE cv;
+#else
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+#endif
+    int n_slots, slot_cap, vocab, stepping, announced;
+    float *logits;
+    Dist dist;
+    SrvCbSlot slots[CB_MAX_SLOTS];
+} SrvContBatch;
+
+static void cb_lock(SrvContBatch *cb) {
+#ifdef _WIN32
+    EnterCriticalSection(&cb->mu);
+#else
+    pthread_mutex_lock(&cb->mu);
+#endif
+}
+static void cb_unlock(SrvContBatch *cb) {
+#ifdef _WIN32
+    LeaveCriticalSection(&cb->mu);
+#else
+    pthread_mutex_unlock(&cb->mu);
+#endif
+}
+static void cb_wait(SrvContBatch *cb) {
+#ifdef _WIN32
+    SleepConditionVariableCS(&cb->cv, &cb->mu, 50);
+#else
+    pthread_cond_wait(&cb->cv, &cb->mu);
+#endif
+}
+static void cb_wake(SrvContBatch *cb) {
+#ifdef _WIN32
+    WakeAllConditionVariable(&cb->cv);
+#else
+    pthread_cond_broadcast(&cb->cv);
+#endif
+}
+static SrvContBatch *srv_cb_create(int max_slots) {
+    SrvContBatch *cb = (SrvContBatch *)calloc(1, sizeof *cb);
+    if (!cb) return NULL;
+#ifdef _WIN32
+    InitializeCriticalSection(&cb->mu);
+    InitializeConditionVariable(&cb->cv);
+#else
+    pthread_mutex_init(&cb->mu, NULL);
+    pthread_cond_init(&cb->cv, NULL);
+#endif
+    cb->n_slots = max_slots > CB_MAX_SLOTS ? CB_MAX_SLOTS : (max_slots < 2 ? 2 : max_slots);
+    return cb;
+}
+static void srv_cb_reset(Srv *S) {
+    if (!S || !S->cb) return;
+    SrvContBatch *cb = S->cb;
+    for (int i = 0; i < CB_MAX_SLOTS; i++) {
+        free(cb->slots[i].hist); cb->slots[i].hist = NULL;
+        cb->slots[i].nhist = cb->slots[i].hcap = 0;
+        cb->slots[i].state = CB_IDLE; cb->slots[i].busy = 0;
+    }
+    free(cb->logits); cb->logits = NULL;
+    free(cb->dist.c); cb->dist.c = NULL; cb->dist.cap = 0;
+    cb->vocab = 0; cb->slot_cap = 0; cb->announced = 0;
+}
+static void srv_cb_free(Srv *S) {
+    if (!S || !S->cb) return;
+    srv_cb_reset(S);
+#ifdef _WIN32
+    DeleteCriticalSection(&S->cb->mu);
+#else
+    pthread_mutex_destroy(&S->cb->mu);
+    pthread_cond_destroy(&S->cb->cv);
+#endif
+    free(S->cb); S->cb = NULL;
+}
+static void cb_hist_set(SrvCbSlot *sl, int pos, int tok) {
+    if (pos < 0) return;
+    if (pos >= sl->hcap) {
+        int nc = sl->hcap ? sl->hcap * 2 : 512;
+        while (nc <= pos) nc *= 2;
+        int *p = (int *)realloc(sl->hist, sizeof(int) * (size_t)nc);
+        if (!p) return;
+        sl->hist = p; sl->hcap = nc;
+    }
+    sl->hist[pos] = tok;
+    if (pos + 1 > sl->nhist) sl->nhist = pos + 1;
+}
+static int cb_sample_one(SrvContBatch *cb, SrvCbSlot *sl, const float *logits, int V) {
+    uint64_t saved_rng = rng_state;
+    rng_state = sl->rng;
+    cb->dist.cap = (sl->ss.temperature <= 0.0) ? 1 : (sl->ss.top_k > 0 && sl->ss.top_k < V ? sl->ss.top_k : V);
+    make_dist(logits, V, &sl->ss, sl->seen, &cb->dist);
+    int tok = cb->dist.n > 0 ? (cb->dist.greedy ? cb->dist.c[0].id : dist_sample(&cb->dist, -1)) : 0;
+    sl->rng = rng_state;
+    rng_state = saved_rng;
+    if (sl->seen && tok >= 0 && tok < V) sl->seen[tok] = 1;
+    return tok;
+}
+static int cb_utf8_complete(const char *s, int n) {
+    int i = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        int need = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
+        if (i + need > n) return i;
+        i += need;
+    }
+    return n;
+}
+static void cb_emit_tok(SrvCbSlot *sl, const Tokenizer *tok, int tok_id, double now) {
+    if (sl->t_first_tok < 0) sl->t_first_tok = now;
+    if (is_stop(tok_id)) { sl->stopped = 1; return; }
+    if (SP.think >= 0 && tok_id == SP.think) { sl->in_think = 1; return; }
+    if (SP.think_end >= 0 && tok_id == SP.think_end) { sl->in_think = 0; return; }
+    int plen_i = 0;
+    const uint8_t *piece = tok_bytes(tok, tok_id, &plen_i);
+    if (!piece || plen_i <= 0) return;
+    size_t plen = (size_t)plen_i;
+    for (size_t i = 0; i < plen; i++) {
+        sl->utf8[sl->nutf8++] = (char)piece[i];
+        if (sl->nutf8 == (int)sizeof(sl->utf8)) {
+            int ok = cb_utf8_complete(sl->utf8, sl->nutf8);
+            if (ok <= 0) ok = sl->nutf8;
+            if (sl->in_think) {
+                sl->has_reasoning = 1;
+                if (sl->want_reasoning && sl->sk->reasoning) sl->sk->reasoning(sl->sk->u, sl->utf8, (size_t)ok);
+            } else {
+                if (sl->t_first_ans < 0) sl->t_first_ans = now;
+                sl->has_visible = 1;
+                if (sl->sk->text) sl->sk->text(sl->sk->u, sl->utf8, (size_t)ok);
+            }
+            if (ok < sl->nutf8) memmove(sl->utf8, sl->utf8 + ok, (size_t)(sl->nutf8 - ok));
+            sl->nutf8 -= ok;
+        }
+    }
+    int ok = cb_utf8_complete(sl->utf8, sl->nutf8);
+    if (ok > 0) {
+        if (sl->in_think) {
+            sl->has_reasoning = 1;
+            if (sl->want_reasoning && sl->sk->reasoning) sl->sk->reasoning(sl->sk->u, sl->utf8, (size_t)ok);
+        } else {
+            if (sl->t_first_ans < 0) sl->t_first_ans = now;
+            sl->has_visible = 1;
+            if (sl->sk->text) sl->sk->text(sl->sk->u, sl->utf8, (size_t)ok);
+        }
+        if (ok < sl->nutf8) memmove(sl->utf8, sl->utf8 + ok, (size_t)(sl->nutf8 - ok));
+        sl->nutf8 -= ok;
+    }
+}
+static int srv_chat_parallel(void *user, const ChatRequest *rq, const ChatSink *sk, ChatResult *res) {
+    Srv *S = (Srv *)user;
+    if (!S || !S->cb || !S->m || S->text_rt || S->max_slots < 2 || !model_cont_batch_ok(S->m)) return 2;
+    if (srv_has_images(rq) || (rq->tools && cJSON_GetArraySize(rq->tools) > 0) || rq->nstop > 0 ||
+        S->base.shared_prefix_pages || S->base.latency_history || S->base.profile) return 2;
+    SrvContBatch *cb = S->cb;
+    Model *m = S->m;
+    int V = model_vocab(m), ctx = model_ctx(m);
+    const Tokenizer *tok = model_tokenizer(m);
+    double t_start = now_sec();
+    memset(res, 0, sizeof *res);
+    res->first_model_answer_s = -1;
+
+    cb_lock(cb);
+    if (!cb->logits || cb->vocab != V) {
+        free(cb->logits); free(cb->dist.c);
+        cb->logits = (float *)malloc(sizeof(float) * (size_t)CB_MAX_SLOTS * (size_t)V);
+        cb->dist.c = (Cand *)malloc(sizeof(Cand) * (size_t)V);
+        cb->dist.cap = cb->dist.c ? V : 0;
+        cb->vocab = V;
+        cb->slot_cap = ctx / cb->n_slots;
+    }
+    if (!cb->logits || !cb->dist.c || cb->slot_cap < 32) { cb_unlock(cb); return 2; }
+    int thinking_on = 0; char emsg[64] = "", err[200] = "";
+    srv_effort(S, rq, &thinking_on, emsg, sizeof emsg);
+    Toks P = {0}; Images im = {0}; uint64_t img_hashes[16] = {0}; int sys_end = 0, base_end = 0;
+    if (srv_render(S, rq, NULL, thinking_on, emsg, &P, &sys_end, &base_end, &im, img_hashes, err, sizeof err)) {
+        cb_unlock(cb);
+        res->status = 400; snprintf(res->error, sizeof res->error, "%s", err);
+        srv_img_free(&im); free(P.v); return -1;
+    }
+    srv_img_free(&im);
+    if (P.has_mm || P.is_emb || P.pos3 || P.n + 2 >= cb->slot_cap) {
+        cb_unlock(cb); free(P.v); return 2;
+    }
+    /* Pick the free slot with the longest live LCP match (or first free slot). */
+    int pick = -1, best_lcp = -1;
+    for (int i = 0; i < cb->n_slots; i++) {
+        if (cb->slots[i].busy) continue;
+        int lcp = 0;
+        int lim = P.n - 1;
+        if (cb->slots[i].nhist < lim) lim = cb->slots[i].nhist;
+        while (lcp < lim && cb->slots[i].hist[lcp] == P.v[lcp]) lcp++;
+        if (pick < 0 || lcp > best_lcp) { pick = i; best_lcp = lcp; }
+    }
+    if (pick < 0) { cb_unlock(cb); free(P.v); return 2; }
+    if (!cb->announced) {
+        cb->announced = 1;
+        fprintf(stderr, "server: continuous batching active (%d slots x %d tokens/slot)\n", cb->n_slots, cb->slot_cap);
+    }
+    SrvCbSlot *sl = &cb->slots[pick];
+    sl->busy = 1;
+    sl->state = CB_PREFILL;
+    sl->prompt = P.v; sl->n_prompt = P.n; sl->lcp = best_lcp;
+    sl->seq_pos = P.n; sl->n_gen = 0; sl->slot_cap = cb->slot_cap;
+    sl->ss = S->base;
+    if (rq->temperature >= 0) sl->ss.temperature = rq->temperature;
+    if (rq->top_p > 0) sl->ss.top_p = rq->top_p;
+    if (rq->top_k >= 0) sl->ss.top_k = rq->top_k;
+    if (rq->has_presence) sl->ss.presence_penalty = rq->presence_penalty;
+    int room = cb->slot_cap - P.n - 1;
+    int req_cap = rq->max_tokens > 0 ? rq->max_tokens : sl->ss.max_tokens;
+    sl->max_tokens = (req_cap <= 0 || req_cap > room) ? room : req_cap;
+    sl->rng = rq->seed >= 0 ? ((uint64_t)rq->seed * 0x9E3779B97F4A7C15ULL ^ 0x5DEECE66DULL)
+                            : ((uint64_t)(uintptr_t)sl ^ (uint64_t)(now_sec() * 1e9) ^ 0x5DEECE66DULL);
+    sl->seen = (uint8_t *)calloc((size_t)V, 1);
+    if (!sl->seen) { sl->busy = 0; sl->state = CB_IDLE; cb_unlock(cb); free(P.v); return 2; }
+    for (int i = 0; i < P.n; i++) if (P.v[i] >= 0 && P.v[i] < V) sl->seen[P.v[i]] = 1;
+    sl->in_think = (thinking_on && SP.think >= 0 && P.n > 0 && (P.v[P.n - 1] == SP.think || (P.n > 1 && P.v[P.n - 2] == SP.think)));
+    sl->want_reasoning = rq->want_reasoning;
+    sl->has_visible = sl->has_reasoning = sl->stopped = sl->cancelled = sl->err_rc = 0;
+    sl->nutf8 = 0;
+    sl->rq = rq; sl->sk = sk; sl->res = res;
+    sl->t_admit = t_start; sl->t_prefill_end = t_start; sl->t_first_tok = -1; sl->t_first_ans = -1;
+    cb_wake(cb);
+
+    while (sl->state != CB_DONE) {
+        if (!cb->stepping) {
+            cb->stepping = 1;
+            /* Step 1: drain all slots waiting in CB_PREFILL so Step 2 decodes at full T width */
+            for (;;) {
+                int did_prefill = 0;
+                for (int j = 0; j < cb->n_slots; j++) {
+                    SrvCbSlot *sj = &cb->slots[j];
+                    if (!sj->busy || sj->state != CB_PREFILL) continue;
+                    did_prefill = 1;
+                    int kv_base = j * cb->slot_cap;
+                    int *ptoks = sj->prompt; int np = sj->n_prompt; int lcp = sj->lcp;
+                    cb_unlock(cb);
+                    if (sj->sk->alive && !sj->sk->alive(sj->sk->u)) {
+                        cb_lock(cb); sj->cancelled = 1; sj->state = CB_DONE; continue;
+                    }
+                    int prc = model_prefill_seq(m, kv_base, lcp, ptoks + lcp, np - lcp, cb->logits);
+                    double now = now_sec();
+                    cb_lock(cb);
+                    if (prc != 0) { sj->err_rc = prc; sj->nhist = 0; sj->state = CB_DONE; continue; }
+                    sj->nhist = 0;
+                    for (int k = 0; k < np; k++) cb_hist_set(sj, k, ptoks[k]);
+                    sj->t_prefill_end = now;
+                    int tok0 = cb_sample_one(cb, sj, cb->logits, V);
+                    sj->next_tok = tok0;
+                    sj->n_gen = 1;
+                    cb_emit_tok(sj, tok, tok0, now);
+                    if (sj->stopped || sj->n_gen >= sj->max_tokens || sj->seq_pos + 1 >= sj->slot_cap)
+                        sj->state = CB_DONE;
+                    else
+                        sj->state = CB_DECODE;
+                }
+                if (!did_prefill) break;
+            }
+            /* Step 2: run ONE batched decode step across all CB_DECODE slots */
+            int act[CB_MAX_SLOTS], toks[CB_MAX_SLOTS], bases[CB_MAX_SLOTS], spos[CB_MAX_SLOTS];
+            int T = 0;
+            for (int j = 0; j < cb->n_slots; j++) {
+                SrvCbSlot *sj = &cb->slots[j];
+                if (!sj->busy || sj->state != CB_DECODE) continue;
+                if (sj->sk->alive && !sj->sk->alive(sj->sk->u)) {
+                    sj->cancelled = 1; sj->state = CB_DONE; continue;
+                }
+                act[T] = j;
+                toks[T] = sj->next_tok;
+                bases[T] = j * cb->slot_cap;
+                spos[T] = sj->seq_pos;
+                T++;
+            }
+            if (T > 0) {
+                cb_unlock(cb);
+                int drc = model_decode_batch(m, T, toks, bases, spos, cb->logits);
+                double now = now_sec();
+                cb_lock(cb);
+                for (int r = 0; r < T; r++) {
+                    SrvCbSlot *sj = &cb->slots[act[r]];
+                    if (drc != 0) { sj->err_rc = drc; sj->nhist = 0; sj->state = CB_DONE; continue; }
+                    cb_hist_set(sj, sj->seq_pos, sj->next_tok);
+                    sj->seq_pos++;
+                    int ntok = cb_sample_one(cb, sj, cb->logits + (size_t)r * (size_t)V, V);
+                    sj->next_tok = ntok;
+                    sj->n_gen++;
+                    cb_emit_tok(sj, tok, ntok, now);
+                    if (sj->stopped || sj->n_gen >= sj->max_tokens || sj->seq_pos + 1 >= sj->slot_cap)
+                        sj->state = CB_DONE;
+                }
+            }
+            cb->stepping = 0;
+            cb_wake(cb);
+        } else {
+            cb_wait(cb);
+        }
+    }
+    /* Flush any trailing UTF-8 bytes and finalize ChatResult */
+    if (sl->nutf8 > 0 && !sl->cancelled && !sl->err_rc) {
+        if (sl->in_think) {
+            if (sl->want_reasoning && sl->sk->reasoning) sl->sk->reasoning(sl->sk->u, sl->utf8, (size_t)sl->nutf8);
+        } else if (sl->sk->text) sl->sk->text(sl->sk->u, sl->utf8, (size_t)sl->nutf8);
+        sl->nutf8 = 0;
+    }
+    double t_end = now_sec();
+    res->prompt_tokens = sl->n_prompt;
+    res->completion_tokens = sl->n_gen;
+    res->cached_tokens = sl->lcp;
+    res->prefill_s = sl->t_prefill_end - sl->t_admit;
+    res->fresh_prefill_s = res->prefill_s;
+    res->decode_s = t_end - sl->t_prefill_end;
+    res->ttft_s = (sl->t_first_tok >= 0 ? sl->t_first_tok : t_end) - sl->t_admit;
+    res->first_internal_s = res->ttft_s;
+    if (sl->t_first_ans >= 0) res->first_model_answer_s = sl->t_first_ans - sl->t_admit;
+    strcpy(res->finish, sl->stopped ? "stop" : "length");
+    res->delivery.end = sl->cancelled ? CHAT_END_CANCELLED : sl->err_rc ? CHAT_END_ERROR :
+                        sl->stopped ? CHAT_END_EOS : CHAT_END_BUDGET;
+    res->delivery.visible = sl->has_visible;
+    res->delivery.reasoning = sl->has_reasoning;
+    res->delivery.json = rq->observe_json ? CHAT_JSON_MISSING : CHAT_JSON_NOT_REQUESTED;
+    delivery_finish(&res->delivery);
+    int out_rc = 0;
+    if (sl->cancelled) { res->status = 499; out_rc = -1; }
+    else if (sl->err_rc) { res->status = 500; snprintf(res->error, sizeof res->error, "continuous batch forward failed"); out_rc = -1; }
+    free(sl->seen); sl->seen = NULL;
+    free(sl->prompt); sl->prompt = NULL;
+    sl->state = CB_IDLE;
+    sl->busy = 0;
+    cb_wake(cb);
+    cb_unlock(cb);
+    return out_rc;
+}
+
 static char *srv_decide_live(void *user, cJSON *body, int *status, int (*alive)(void *), void *client) {
     Srv *S = (Srv *)user;
     if (!S->m) { *status = 400; return NULL; }
@@ -6894,6 +7258,7 @@ static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
     mo.moe_prefill_gpu=s->moe_prefill_gpu; mo.moe_prefill_min=s->moe_prefill_min;
     mo.prompt_refill=s->prompt_refill; mo.kv_initial=s->kv_initial; mo.ink_passes=s->ink_passes;
     model_set_gpu_kv_max(s->gpu_kv_max);
+    model_set_multi_slot(serve ? s->max_slots : 1);
     int lut_mode = settings_lut_mode(s);
     int lut_prec = settings_lut_prec(s);
     model_set_lut_config(lut_mode, lut_prec);
@@ -7714,6 +8079,7 @@ static int srv_reload_model(Srv *S, const char *new_path, char *err, size_t err_
     }
     S->span_next = 0;
     S->cur_slot = -1;
+    srv_cb_reset(S);
     free(S->logits); S->logits = NULL;
     dlm_close_global();
     if (S->vis) { vision_free(S->vis); S->vis = NULL; }
@@ -13533,6 +13899,7 @@ int main(int argc, char **argv) {
         S->prefix_cache = s.prefix_cache;
         if (S->max_slots > 1 || s.shared_prefix_pages) S->slots = (SrvSlot *)calloc((size_t)S->max_slots, sizeof *S->slots);
         if (!S->slots) S->max_slots = 1;
+        if (S->max_slots >= 2) S->cb = srv_cb_create(S->max_slots);
         snprintf(S->effort_default, sizeof S->effort_default, "%s", effort_default);
         static char model_id[1100];
         srv_stem(s.model, model_id, sizeof model_id);
@@ -13540,7 +13907,8 @@ int main(int argc, char **argv) {
         snprintf(S->ini_path, sizeof S->ini_path, "%s", cfg_path[0] ? cfg_path : "vkllm.ini");
         ServerEngine eng; memset(&eng, 0, sizeof eng);
         eng.user = S; eng.model_id = model_id; eng.jev = model_jev_available(m); eng.max_slots = S->max_slots;
-        eng.chat = srv_chat; eng.count_tokens = srv_count; eng.decide = srv_decide;
+        eng.chat = srv_chat; eng.chat_parallel = S->cb ? srv_chat_parallel : NULL;
+        eng.count_tokens = srv_count; eng.decide = srv_decide;
         eng.scoped_cache = s.shared_prefix_pages && !strcmp(serve_host,"127.0.0.1");
         eng.server_queue = s.server_queue; eng.decide_live = srv_decide_live;
         eng.latency_history = s.latency_history && !s.shared_prefix_pages && latency_runtime.scope != 0;
@@ -13559,6 +13927,7 @@ int main(int argc, char **argv) {
         if (S->vis) vision_free(S->vis);
         srv_drop_root(S);
         srv_radix_clear(S);
+        srv_cb_free(S);
         if (S->slots) for (int k = 0; k < S->max_slots; k++) srv_drop_slot(&S->slots[k]);
         free(S->slots); free(S);
         return rc;

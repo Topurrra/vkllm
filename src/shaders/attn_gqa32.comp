@@ -60,7 +60,13 @@ void main() {
     int hot_n = max(0, pos - hot_start + 1);
     int vtotal = (pos < 64) ? (pos + 1) : (64 + ret_n + hot_n);
     int lo = 0, hi = (p.sparse == 2) ? (vtotal - 1) : pos;
-    if (p.sparse != 2 && p.window > 0) lo = max(0, pos - p.window + 1);
+    if (p.sparse == 4) {
+        lo = max(p.gb, p.window > 0 ? pos - p.window + 1 : p.gb);
+    } else if (p.sparse == 5) {
+        int kv_base = I32(p.fl).v[4 * t + 1];
+        hi = I32(p.fl).v[4 * t + 2];
+        lo = max(kv_base, p.window > 0 ? hi - p.window + 1 : kv_base);
+    } else if (p.sparse != 2 && p.window > 0) lo = max(0, pos - p.window + 1);
     if (p.mode == 1) {
         int hi_full = hi;
         lo += sp * p.chunk;

@@ -19,6 +19,8 @@ typedef struct {
     const float *conv_w, *A_log, *dt_bias, *gnorm;
     /* attention */
     QMat q, k, v, o, idx_qk, attn_gate;
+    QMat mla_qa, mla_qb, mla_kva, mla_kb, mla_vb; /* DeepSeek MLA: compressed query/KV projections and absorbed k_b/v_b */
+    const float *mla_qa_norm, *mla_kva_norm;
     const float *q_norm, *k_norm, *idx_qn, *idx_kn;
     const float *router_bias;   /* MiniCPM5: added to the expert scores when choosing (not when weighting) */
     const float *q_b, *k_b, *v_b, *o_b;          /* Llama / Qwen2 style attention biases (NULL = none); q_b has one value per q_proj output row */

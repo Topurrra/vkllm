@@ -95,6 +95,17 @@ Detailed guide: [TINYASR.md](TINYASR.md). Pure zero-dependency C23 port replacin
 
 ---
 
+## Wave M11 & Wave M12 — Zero-Python `--convert`, Chained Vulkan Decode, Continuous Batching & DeepSeek MLA (`v1.16.0` + M12)
+
+| Wave | Status | Scope & Key Capabilities | Controls |
+| :--- | :--- | :--- | :--- |
+| **M11.1–M11.4** *(v1.16.0)* | **Released (`v1.16.0`)** | Default-on `--lut auto` across `WT_KF4`/`WT_IQ4NL`/`WT_Q3`/`WT_Q2A`/`WT_TQ2`; Nemotron-Cascade-3-30B-A3B full parity (`42.6 tok/s`, `NlRadix`, `/v1/sessions` `59.8 ms`); 100% zero-Python C23 `--convert` (Nemotron v4 + `NLT1`, multi-shard Inkling-2 `IQ4_NL`, Gemma 4 dense/MoE); Gemma 4 `26B-A4B (MoE)` + direct `gemma4` `.gguf`; SWA KV Ring Buffer (`-63%..-88%` KV at 16K). | `--lut auto\|off\|on`, `VKLLM_SWA_RING=0`, `--convert` |
+| **M12.1** | **Verified (RTX 4060 `4/4` bit-identical)** | **Chained Vulkan Decode (`gpu_chain_greedy` / `chain.comp`):** Generalized multi-step GPU chaining across untied repacked `WT_RP_*` dense models, DeltaNet hybrids (`Qwen3.5-4B` 1-slot pre-chain state backup + `gpu_chain_trim`), Gemma 4 E2B/E4B on-GPU GPLE (`S_DYN[3]` token handoff), GPU `seen` bitset (`presence_penalty`), and `--serve` greedy HTTP. **RTX 4060 verified (`VKLLM_AUTO_COPY=0`, `accounting=valid`, `100%` bit-identical):** `Superintelligence-1` **`484.5 → 521.2 tok/s` (+7.6%)** (`516.0 tok/s` over `--serve`), `LFM3-1.7B-GGUF` `105.6 → 106.6 tok/s`, `Gemma4-E2B` `78.7 → 79.7 tok/s`, `Qwen3.5-4B-Q8` (`--presence-penalty 1.5`) `44.6 → 45.9 tok/s` (+2.9%). | `VKLLM_GPU_CHAIN=0\|8` |
+| **M12.2** | **Verified (RTX 4060 `4`-way HTTP & SSE)** | **True Continuous Batching in `--serve` (`--max-slots 2..8`):** 7 updated Vulkan shaders (`qkprep`, `qkprep32`, `attn`, `attn_gqa`, `attn_gqa32`, `attn_tile`, `attn_coop` with `sparse=4/5`, `slot0=-2`), `model_prefill_seq` + `model_decode_batch`, shared reader/writer HTTP admission (`server.c`), and `SrvContBatch` leader/follower scheduler with live per-slot LCP prefix reuse. **RTX 4060 verified (4 concurrent requests + SSE):** `Qwen3-0.6B-q8` **`190.5 → 301.5 agg tok/s` (`1.58×`, `4/4` exact)**; `Qwen3-Coder-30B-A3B` MoE **`25.6 → 60.6 agg tok/s` (`2.37×`, `4/4` prefix parity)**. | `--serve --max-slots 2..8` |
+| **M12.3** | **Verified (RTX 4060 CPU==Vulkan)** | **DeepSeek-V2 / V3 / R1 Absorbed-Latent MLA MoE + Real-Weight `WT_TQ2` Benchmark:** `GFLAG_MLA=32` + `"mla.params"`, single-head FP16 latent KV cache `[c_kv, k_pe]`, CPU `mla_attention` + Vulkan `mla_attn.comp`, grouped top-k sigmoid/softmax routing (`route.comp`/`route32.comp` `n_group`/`topk_group`), and C23 `--convert` (HF `deepseek_v2`/`deepseek_v3`/`deepseek_r1` `.safetensors` + `deepseek2` `.gguf`). **Verified:** synthetic 2-layer DeepSeek-V3 MLA MoE `--gpu-check` **`0.013` avg diff** & `accounting=valid`; real-weight `SmolLM2-135M` `WT_TQ2` **`65.3 MB`** (`-54.6%` vs Q8), **`68/68`** `--gpu-check` (`0.013` diff), **`584.9 tok/s`** CPU `TL2` / **`461.5 tok/s`** Vulkan `FLUTE32`. | `--convert`, `--quant tq2`, `--gpu-check` |
+
+---
+
 ## Wave M11 — Default `--lut auto`, Nemotron-Cascade-3, Zero-Python C23 `--convert`, Gemma 4 MoE / Direct GGUF & SWA KV Ring Buffer (`M11.1–M11.5`)
 
 | Milestone | Status | Scope & Key Capabilities | Kill-Switches / Controls |

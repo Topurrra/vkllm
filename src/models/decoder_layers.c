@@ -23,24 +23,41 @@ void decoder_layer(const DecoderWeights *m, Layer *L, const char *pre, int full)
         F(in_norm, "input_layernorm.weight"); F(post_norm, "post_attention_layernorm.weight");
     }
     if (full) {
-        M(q, "self_attn.q_proj.weight"); M(o, "self_attn.o_proj.weight");
-        if (m->scalar_gate) { M(attn_gate, "self_attn.gate_proj.weight"); }
-        if (m->gemma) { snprintf(n, sizeof n, "%sself_attn.k_proj.weight", pre); L->k = m->matrix(m->source, n, 0); snprintf(n, sizeof n, "%sself_attn.v_proj.weight", pre); L->v = m->matrix(m->source, n, 0); }   /* none in layers that share KV; no v_proj with keys = values */
-        else { M(k, "self_attn.k_proj.weight"); M(v, "self_attn.v_proj.weight"); }
-        FO(q_b, "self_attn.q_proj.bias"); FO(k_b, "self_attn.k_proj.bias"); FO(v_b, "self_attn.v_proj.bias"); FO(o_b, "self_attn.o_proj.bias");
-        snprintf(n, sizeof n, "%sself_attn.q_norm.weight", pre);
-        if (m->has(m->source, n)) { F(q_norm, "self_attn.q_norm.weight"); FO(k_norm, "self_attn.k_norm.weight"); }   /* MiniCPM5 has none; Gemma 4's sharing layers have no k_norm */
-        snprintf(n, sizeof n, "%sself_attn.v_lambda", pre);
-        if (m->has(m->source, n)) {
-            const float *vl = m->vector(m->source, n);
-            L->has_vres = 1;
-            L->vres_lam = 1.0f / (1.0f + expf(-vl[0]));
-        }
-        snprintf(n, sizeof n, "%sself_attn.indexer.index_qk_proj.weight", pre);
-        L->has_idx = m->c[C_IDX_HEADS] > 0 && m->has(m->source, n);
-        if (L->has_idx) {
-            M(idx_qk, "self_attn.indexer.index_qk_proj.weight");
-            F(idx_qn, "self_attn.indexer.q_layernorm.weight"); F(idx_kn, "self_attn.indexer.k_layernorm.weight");
+        int is_mla = m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 32);
+        if (is_mla) {
+            M(o, "self_attn.o_proj.weight");
+            snprintf(n, sizeof n, "%sself_attn.q_a_proj.weight", pre);
+            if (m->has(m->source, n)) {
+                M(mla_qa, "self_attn.q_a_proj.weight");
+                F(mla_qa_norm, "self_attn.q_a_layernorm.weight");
+                M(mla_qb, "self_attn.q_b_proj.weight");
+            } else {
+                M(q, "self_attn.q_proj.weight");
+            }
+            M(mla_kva, "self_attn.kv_a_proj_with_mqa.weight");
+            F(mla_kva_norm, "self_attn.kv_a_layernorm.weight");
+            M(mla_kb, "self_attn.k_b_proj.weight");
+            M(mla_vb, "self_attn.v_b_proj.weight");
+        } else {
+            M(q, "self_attn.q_proj.weight"); M(o, "self_attn.o_proj.weight");
+            if (m->scalar_gate) { M(attn_gate, "self_attn.gate_proj.weight"); }
+            if (m->gemma) { snprintf(n, sizeof n, "%sself_attn.k_proj.weight", pre); L->k = m->matrix(m->source, n, 0); snprintf(n, sizeof n, "%sself_attn.v_proj.weight", pre); L->v = m->matrix(m->source, n, 0); }   /* none in layers that share KV; no v_proj with keys = values */
+            else { M(k, "self_attn.k_proj.weight"); M(v, "self_attn.v_proj.weight"); }
+            FO(q_b, "self_attn.q_proj.bias"); FO(k_b, "self_attn.k_proj.bias"); FO(v_b, "self_attn.v_proj.bias"); FO(o_b, "self_attn.o_proj.bias");
+            snprintf(n, sizeof n, "%sself_attn.q_norm.weight", pre);
+            if (m->has(m->source, n)) { F(q_norm, "self_attn.q_norm.weight"); FO(k_norm, "self_attn.k_norm.weight"); }   /* MiniCPM5 has none; Gemma 4's sharing layers have no k_norm */
+            snprintf(n, sizeof n, "%sself_attn.v_lambda", pre);
+            if (m->has(m->source, n)) {
+                const float *vl = m->vector(m->source, n);
+                L->has_vres = 1;
+                L->vres_lam = 1.0f / (1.0f + expf(-vl[0]));
+            }
+            snprintf(n, sizeof n, "%sself_attn.indexer.index_qk_proj.weight", pre);
+            L->has_idx = m->c[C_IDX_HEADS] > 0 && m->has(m->source, n);
+            if (L->has_idx) {
+                M(idx_qk, "self_attn.indexer.index_qk_proj.weight");
+                F(idx_qn, "self_attn.indexer.q_layernorm.weight"); F(idx_kn, "self_attn.indexer.k_layernorm.weight");
+            }
         }
     } else if (m->short_conv) {
         M(short_in,"shortconv.in_proj.weight");

@@ -236,6 +236,14 @@ int gpu_chain_greedy(Gpu *g,GpuGraph *m,int token,int *ids,int limit) {
     (void)g;
     (void)m; (void)token; (void)ids; (void)limit; return 0;
 }
+int gpu_chain_trim(Gpu *g, GpuGraph *m, int kept_n, const int *kept_ids) {
+    (void)g; (void)m; (void)kept_n; (void)kept_ids; return -1;
+}
+int gpu_chain_can_trim(const Gpu *g, const GpuGraph *m) {
+    (void)g; (void)m; return 0;
+}
+int gpu_has_gple(const Gpu *g) { (void)g; return 0; }
+int gpu_vkv_enabled(const Gpu *g) { (void)g; return 0; }
 void gpu_replay_stats(const Gpu *g, long *runs, long *replayed, long *recorded) { (void)g; *runs = *replayed = *recorded = 0; }
 int gpu_po(const Gpu *g) { (void)g; return 0; }
 void gpu_po_set(Gpu *g, int on) { (void)g; (void)on; }

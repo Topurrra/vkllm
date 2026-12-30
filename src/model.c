@@ -527,6 +527,8 @@ static int rp_local_cache_dir(char *out, size_t cap) {
 
 static int g_gpu_kv_max = 0;
 void model_set_gpu_kv_max(int max_tokens) { g_gpu_kv_max = max_tokens; }
+static int g_multi_slot = 1;
+void model_set_multi_slot(int slots) { g_multi_slot = slots > 1 ? slots : 1; }
 
 static int g_lut_mode = LUT_MODE_AUTO, g_lut_prec = 0;
 static int g_lut_compile = 0;
@@ -3813,6 +3815,13 @@ static void att_head_task(void *v, int task, int th) {
     }
     float scale = L->scale > 0 ? L->scale : m->attn_mul / sqrtf((float)hd), mx = -1e30f;
     int i0 = L->window && !sel && n > L->window ? n - L->window : 0;   /* sliding window: the last `window` positions */
+    if (m->batch_decode) {
+        int kv_base = m->batch_meta[4 * t + 1];
+        n = m->batch_meta[4 * t + 2] + 1;
+        i0 = (L->window && n - kv_base > L->window) ? (n - L->window) : kv_base;
+    } else if (m->kv_base_lo > 0 && !sel && i0 < m->kv_base_lo) {
+        i0 = m->kv_base_lo;
+    }
     if (c->fork_k) {
         for (int i=i0;i<n;++i) {
             int j=sel ? sel[i] : i;
@@ -4511,7 +4520,120 @@ static void attention_trace(const Model *m,const Layer *l,int tokens,int heads,
 }
 #endif
 
+static QMat mla_qmat_slice(const QMat *W, int64_t row0, int64_t nrows) {
+    QMat out = *W;
+    out.rows = nrows;
+    if (W->data && row0 > 0) out.data = W->data + (size_t)row0 * W->row_bytes;
+    return out;
+}
+static int mla_attention(Model *m, Layer *L, int T) {
+    int D = m->c[C_HIDDEN], nh = m->c[C_HEADS];
+    int qr = m->mla_q_rank, kvr = m->mla_kv_rank, dn = m->mla_nope, dr = m->mla_rope, vd = m->mla_v_dim;
+    int lat = kvr + dr, plus1 = !model_is_gguf(m);
+    const float *invf = m->inv_freq;
+    if (L->mla_qa.data && qr > 0) {
+        if (mm_needs_q8_input(m, &L->mla_qa, T, 0, lut_is_sensitive(m))) quant_rows(m->X, T, D, D, m->qa, m->qad);
+        MMJob jq = job(&L->mla_qa, T, m->X, D, m->qa, m->qad, m->mla_qa, qr);
+        mm_run(m, &jq, 1);
+        for (int t = 0; t < T; t++)
+            rmsnorm(m->mla_qa + (size_t)t * qr, m->mla_qa + (size_t)t * qr, L->mla_qa_norm, qr, m->eps, plus1);
+        if (mm_needs_q8_input(m, &L->mla_qb, T, 0, lut_is_sensitive(m))) quant_rows(m->mla_qa, T, qr, qr, m->qa, m->qad);
+        MMJob jqb = job(&L->mla_qb, T, m->mla_qa, qr, m->qa, m->qad, m->mla_q, nh * (dn + dr));
+        mm_run(m, &jqb, 1);
+    } else {
+        if (mm_needs_q8_input(m, &L->q, T, 0, lut_is_sensitive(m))) quant_rows(m->X, T, D, D, m->qa, m->qad);
+        MMJob jq = job(&L->q, T, m->X, D, m->qa, m->qad, m->mla_q, nh * (dn + dr));
+        mm_run(m, &jq, 1);
+    }
+    if (mm_needs_q8_input(m, &L->mla_kva, T, 0, lut_is_sensitive(m))) quant_rows(m->X, T, D, D, m->qa, m->qad);
+    MMJob jkv = job(&L->mla_kva, T, m->X, D, m->qa, m->qad, m->mla_kva, lat);
+    mm_run(m, &jkv, 1);
+    /* Prep latent KV cache [c_kv (normed), k_pe (interleaved RoPE)] -> FP16 L->kc */
+    for (int t = 0; t < T; t++) {
+        int pos = m->slot0 + t;
+        int rpos = L->rp[3 * pos];
+        float *row = m->mla_kva + (size_t)t * lat;
+        rmsnorm(m->tmp, row, L->mla_kva_norm, kvr, m->eps, plus1);
+        for (int i = 0; i < dr / 2; i++) {
+            float f = (float)rpos * invf[i], cs = cosf(f), sn = sinf(f);
+            float x0 = row[kvr + 2 * i], x1 = row[kvr + 2 * i + 1];
+            m->tmp[kvr + 2 * i]     = x0 * cs - x1 * sn;
+            m->tmp[kvr + 2 * i + 1] = x0 * sn + x1 * cs;
+        }
+        kv_store(KV_F16, L->kc + (size_t)pos * L->kv_row, m->tmp, lat);
+    }
+    /* Split Q into q_nope_ht[h, t, dn] and interleaved-RoPE q_pe_th[t, h, dr] */
+    for (int t = 0; t < T; t++) {
+        int pos = m->slot0 + t;
+        int rpos = L->rp[3 * pos];
+        for (int h = 0; h < nh; h++) {
+            const float *src = m->mla_q + ((size_t)t * nh + h) * (dn + dr);
+            memcpy(m->mla_qnope + ((size_t)h * T + t) * dn, src, sizeof(float) * dn);
+            float *qr_dst = m->mla_qpe + ((size_t)t * nh + h) * dr;
+            for (int i = 0; i < dr / 2; i++) {
+                float f = (float)rpos * invf[i], cs = cosf(f), sn = sinf(f);
+                float x0 = src[dn + 2 * i], x1 = src[dn + 2 * i + 1];
+                qr_dst[2 * i]     = x0 * cs - x1 * sn;
+                qr_dst[2 * i + 1] = x0 * sn + x1 * cs;
+            }
+        }
+    }
+    /* Absorb k_b per head: q_abs[h, t, kvr] = q_nope[h, t, dn] @ k_b[h]^T */
+    for (int h = 0; h < nh; h++) {
+        QMat kb_h = mla_qmat_slice(&L->mla_kb, (int64_t)h * kvr, kvr);
+        const float *xin = m->mla_qnope + (size_t)h * T * dn;
+        float *yout = m->mla_qabs + (size_t)h * T * kvr;
+        if (mm_needs_q8_input(m, &kb_h, T, 0, lut_is_sensitive(m))) quant_rows(xin, T, dn, dn, m->qa, m->qad);
+        MMJob jh = job(&kb_h, T, xin, dn, m->qa, m->qad, yout, kvr);
+        mm_run(m, &jh, 1);
+    }
+    /* Causal softmax attention over FP16 latent cache */
+    float scale = m->mla_scale;
+    for (int t = 0; t < T; t++) {
+        int pos = m->slot0 + t;
+        for (int h = 0; h < nh; h++) {
+            const float *qa = m->mla_qabs + ((size_t)h * T + t) * kvr;
+            const float *qp = m->mla_qpe + ((size_t)t * nh + h) * dr;
+            float *sc = m->tscore;
+            float mx = -1e30f;
+            for (int j = 0; j <= pos; j++) {
+                const uint16_t *krow = (const uint16_t *)(L->kc + (size_t)j * L->kv_row);
+                float dot = 0.0f;
+                for (int i = 0; i < kvr; i++) dot += qa[i] * f16_to_f32(krow[i]);
+                for (int i = 0; i < dr; i++) dot += qp[i] * f16_to_f32(krow[kvr + i]);
+                sc[j] = dot * scale;
+                if (sc[j] > mx) mx = sc[j];
+            }
+            float sum = 0.0f;
+            for (int j = 0; j <= pos; j++) { sc[j] = expf(sc[j] - mx); sum += sc[j]; }
+            float inv_s = sum > 0.0f ? (1.0f / sum) : 0.0f;
+            float *ol = m->mla_olat + ((size_t)h * T + t) * kvr;
+            memset(ol, 0, sizeof(float) * kvr);
+            for (int j = 0; j <= pos; j++) {
+                float w = sc[j] * inv_s;
+                const uint16_t *vrow = (const uint16_t *)(L->kc + (size_t)j * L->kv_row);
+                for (int i = 0; i < kvr; i++) ol[i] += w * f16_to_f32(vrow[i]);
+            }
+        }
+    }
+    /* Project v_b per head and pack -> AO[t, h, vd] -> o_proj -> Y */
+    for (int h = 0; h < nh; h++) {
+        QMat vb_h = mla_qmat_slice(&L->mla_vb, (int64_t)h * vd, vd);
+        const float *xin = m->mla_olat + (size_t)h * T * kvr;
+        float *yout = m->mla_vout + (size_t)h * T * vd;
+        if (mm_needs_q8_input(m, &vb_h, T, 0, lut_is_sensitive(m))) quant_rows(xin, T, kvr, kvr, m->qa, m->qad);
+        MMJob jv = job(&vb_h, T, xin, kvr, m->qa, m->qad, yout, vd);
+        mm_run(m, &jv, 1);
+        for (int t = 0; t < T; t++)
+            memcpy(m->AO + ((size_t)t * nh + h) * vd, yout + (size_t)t * vd, sizeof(float) * vd);
+    }
+    if (mm_needs_q8_input(m, &L->o, T, 0, lut_is_sensitive(m))) quant_rows(m->AO, T, nh * vd, nh * vd, m->qa, m->qad);
+    MMJob jo = job(&L->o, T, m->AO, nh * vd, m->qa, m->qad, m->Y, D);
+    mm_run(m, &jo, 1);
+    return 0;
+}
 static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int phase, int *finished) {
+    if (m->mla) return mla_attention(m, L, T);
     (void)finished;
     int D = m->c[C_HIDDEN], nh = m->c[C_HEADS], nkv = L->nkv, hd = L->hd;
     int ih = m->c[C_IDX_HEADS], id = m->c[C_IDX_DIM], ratio = m->c[C_IDX_RATIO];
@@ -4577,9 +4699,10 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
     }
     float *tmp = m->tmp;
     for (int t = 0; t < T; t++) {
-        int p = m->slot0 + t;
-        const int *p3 = qv ? qv->p3[t] : L->rp + 3 * p;
-        int kp = (L->kv_ring > 0) ? (p % L->kv_ring) : p;
+        int p = m->batch_decode ? m->batch_meta[4 * t + 2] : (m->slot0 + t);
+        int brp[3] = {m->batch_decode ? m->batch_meta[4 * t] : 0, m->batch_decode ? m->batch_meta[4 * t] : 0, m->batch_decode ? m->batch_meta[4 * t] : 0};
+        const int *p3 = m->batch_decode ? brp : (qv ? qv->p3[t] : L->rp + 3 * p);
+        int kp = (L->kv_ring > 0 && !m->batch_decode) ? (p % L->kv_ring) : p;
         size_t kv_off=(size_t)(qv?t:kp)*nkv*L->kv_row;
         uint8_t *write_k=own ? (qv ? fork_k : L->kc)+kv_off : NULL;
         uint8_t *write_v=own ? (qv ? fork_v : L->vc)+kv_off : NULL;
@@ -4676,7 +4799,7 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
     if (!scanned)
 #endif
 #ifdef GROUPED_Q8_ATTENTION
-    if (qv || !att_q8_tiles(&c, nh, trace ? &trace->work[profile->phase] : NULL))
+    if (qv || m->batch_decode || m->kv_base_lo > 0 || !att_q8_tiles(&c, nh, trace ? &trace->work[profile->phase] : NULL))
 #endif
     {
         if (trace && m->kvt == KV_Q8)
@@ -5594,6 +5717,28 @@ static void moe(Model *m, Layer *L, int T) {
             for (int e = 0; e < E; e++) { r[e] = expf(r[e] - mx); sum += r[e]; }
             for (int e = 0; e < E; e++) pick[e] = r[e] /= sum;
         }
+        if (m->mla_n_group > 1 && m->mla_topk_group > 0 && m->mla_topk_group < m->mla_n_group && (E % m->mla_n_group) == 0) {
+            int ng = m->mla_n_group, kg = m->mla_topk_group, gsz = E / ng;
+            float gs[64]; uint8_t keep[64];
+            for (int g = 0; g < ng && g < 64; g++) {
+                keep[g] = 0;
+                float m1 = -2e30f, m2 = -2e30f;
+                for (int j = 0; j < gsz; j++) {
+                    float v = pick[g * gsz + j];
+                    if (v > m1) { m2 = m1; m1 = v; }
+                    else if (v > m2) m2 = v;
+                }
+                gs[g] = (sig && gsz >= 2) ? (m1 + m2) : m1;
+            }
+            for (int k = 0; k < kg; k++) {
+                int bg = -1; float bv0 = -2e30f;
+                for (int g = 0; g < ng && g < 64; g++)
+                    if (!keep[g] && (bg < 0 || gs[g] > bv0)) { bg = g; bv0 = gs[g]; }
+                if (bg >= 0) keep[bg] = 1;
+            }
+            for (int g = 0; g < ng && g < 64; g++)
+                if (!keep[g]) for (int j = 0; j < gsz; j++) pick[g * gsz + j] = -1e30f;
+        }
         int *ti = m->topi + t * K; float *tw = m->topw + t * K;
         for (int k = 0; k < K; k++) {
             int best = -1;
@@ -5965,6 +6110,13 @@ static void gple_prepare(Model *m, const int *tokens, int T) {
             for (int i = 0; i < pd; i++) pe[(size_t)l * pd + i] = (a[i] + tab[(size_t)l * pd + i] * sqrtf((float)pd)) * 0.70710678118654752f;
         }
     }
+}
+void model_gple_prepare_one(Model *m, int token) {
+    if (!m || !m->gple_dim) return;
+    int D = m->c[C_HIDDEN];
+    dequant_row(&m->embed, token, m->X);
+    if (m->embed_scale > 0) for (int i = 0; i < D; i++) m->X[i] *= m->embed_scale;
+    gple_prepare(m, &token, 1);
 }
 static void ple_block(Model *m, Layer *L, int T) {
     int D = m->c[C_HIDDEN], NL = m->c[C_LAYERS], pd = m->gple_dim;
@@ -8394,7 +8546,8 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
     int D = m->c[C_HIDDEN], HC = m->HCn, W = m->W;
     m->slot0 = m->pos;
     for (int t = 0; t < T; t++) {
-        m->hist[m->pos + t] = tokens[t];
+        int hslot = m->batch_decode ? m->batch_meta[4 * t + 2] : (m->pos + t);
+        if (hslot >= 0 && hslot < m->ctx) m->hist[hslot] = tokens[t];
         if (embeds && is_embed && is_embed[t]) memcpy(m->X + (size_t)t * D, embeds + (size_t)t * D, sizeof(float) * D);
         else {
             dequant_row(&m->embed, tokens[t], m->X + (size_t)t * D);
@@ -8552,7 +8705,7 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
         else if (m->df_gpu) { gpu_df_run(m->gpu, session_graph(m), m->df.pos, m->pos, T, 0, 0, 0, NULL, NULL); if (gpu_failed(m->gpu)) return -1; m->df.pos += T; }
         else df_commit(m, m->pos, T);
     }
-    m->pos += T;
+    if (!m->batch_decode) m->pos += T;
     if (!need_hid) return 0;
     if (flags & FWD_SPEC) { memcpy(P->spec_hid, m->hidrows, sizeof(float) * (size_t)T * P->HW); return 0; }
     /* run the MTP layer on every row whose next token is already known; the last row waits */
@@ -9892,6 +10045,7 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     const int ink = c[C_FAMILY] == FAMILY_INKLING2;
     int gemma = c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 2);
     const int si = c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 8) != 0;
+    const int mla = c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 32) != 0;
     const int scalar_gate = (gg && gg->lfm3) || si;
     if (c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 8) && gpu_layers > 0 && gpu_layers < nl) return -1;
     if (c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 16) && gpu_layers > 0) return -1;
@@ -9978,11 +10132,11 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
         }
         hd = mem_max(hd,head[l]); nkv = mem_max(nkv,kvh[l]);
     }
-    if (!m->kv_attention || o->gpu_prefill_only) {
+    if (!m->kv_attention || o->gpu_prefill_only || mla) {
         m->kv_format=KV_F16; m->kv_auto_bound=0;
     }
     uint64_t B = (uint64_t)(o->batch > SPEC_MAX + 1 ? o->batch : SPEC_MAX + 1);
-    if (dk>512 || dv>512 || (gpu_layers && hd>512)) return -1;
+    if (dk>512 || dv>512 || (gpu_layers && hd>(mla ? 1024 : 512))) return -1;
     if (gpu_layers && !o->gpu_prefill_only && (ink || (c[C_EXPERTS] > 0 && o->moe_prefill_gpu)) && B < 512) B = 512;
     ++B; m->batch_rows = (int)B;
     uint64_t ctx = (uint64_t)o->ctx_len, E = c[C_EXPERTS] > 0 ? (uint64_t)c[C_EXPERTS] : 1;
@@ -10048,6 +10202,24 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     if (gemma_moe_layers > 0) {
         MADD(m->scratch,(uint64_t)gemma_moe_layers*D,4,1);
     }
+    if (mla) {
+        const VkllmTensor *tqa = mem_layer(meta, 0, "self_attn.q_a_proj.weight");
+        const VkllmTensor *tkb = mem_layer(meta, 0, "self_attn.k_b_proj.weight");
+        const VkllmTensor *tvb = mem_layer(meta, 0, "self_attn.v_b_proj.weight");
+        uint64_t qr = (tqa && tqa->ndim == 2) ? tqa->shape[0] : 0;
+        uint64_t kvr = (tkb && tkb->ndim == 2 && nh > 0) ? (tkb->shape[0] / nh) : 0;
+        uint64_t dn = (tkb && tkb->ndim == 2) ? tkb->shape[1] : 0;
+        uint64_t vd = (tvb && tvb->ndim == 2 && nh > 0) ? (tvb->shape[0] / nh) : 0;
+        uint64_t dr = hd > kvr ? (hd - kvr) : 0;
+        MADD(m->scratch, B * nh, dn + dr, 4);
+        MADD(m->scratch, B, qr > 0 ? qr : 1, 4);
+        MADD(m->scratch, B, kvr + dr, 4);
+        MADD(m->scratch, B * nh, dn, 4);
+        MADD(m->scratch, B * nh, kvr, 4);
+        MADD(m->scratch, B * nh, dr, 4);
+        MADD(m->scratch, B * nh, kvr, 4);
+        MADD(m->scratch, B * nh, vd, 4);
+    }
     {
         int eff_lut_mode = lut_resolve_mode(g_lut_mode);
         int eff_lut_prec = lut_resolve_prec(g_lut_prec);
@@ -10084,7 +10256,7 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
             uint64_t row = kv_row_bytes(m->kv_format,(int)dim);
             if (owned) {
                 int lwin = (l < nl && h->layer_types[l] == 2) ? c[C_WINDOW] : 0;
-                int lring = (l < nl) ? swa_ring_slots(lwin, (int)idx[l], qsp, qssd, o->loopres, (int)B, (int)ctx) : 0;
+                int lring = (l < nl && slots <= 1 && g_multi_slot <= 1) ? swa_ring_slots(lwin, (int)idx[l], qsp, qssd, o->loopres, (int)B, (int)ctx) : 0;
                 uint64_t lctx = lring > 0 ? (uint64_t)lring : ctx;
                 if (cpu) MADD(m->kv,lctx,heads,2*row);
                 if (dev) {
@@ -10980,6 +11152,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     m->eps = hdr->rms_eps; m->theta = hdr->rope_theta;
     m->gemma = m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 2) != 0;   /* Gemma 4 (text) */
     m->si = m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 8) != 0;      /* Superintelligence / reasoning_lm */
+    m->mla = m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 32) != 0;    /* DeepSeek-V2/V3/R1 MLA */
     m->ndir = (int)hdr->n_tensors;
     if (gg) {
         m->dir=model_meta_tensor(gg_meta,0);
@@ -11097,6 +11270,18 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         }
     } else if (m->si) {
         m->softcap = m->c[C_G_SOFTCAP] / 1000.0f;
+    } else if (m->mla) {
+        const float *mp = get_f32(m, "mla.params");
+        m->mla_q_rank = (int)mp[0];
+        m->mla_kv_rank = (int)mp[1];
+        m->mla_nope = (int)mp[2];
+        m->mla_rope = (int)mp[3];
+        m->mla_v_dim = (int)mp[4];
+        m->mla_scale = mp[5] > 0.0f ? mp[5] : (1.0f / sqrtf((float)(m->mla_nope + m->mla_rope)));
+        m->mla_n_group = (int)mp[6];
+        m->mla_topk_group = (int)mp[7];
+        m->kvt = KV_F16;
+        m->qgate = 0;
     }
     for (int l = 0; l < NL && !m->ink; l++) {
         const Layer *L = &m->layers[l];
@@ -11105,7 +11290,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         if (!L->moe && L->inter > m->imax) m->imax = L->inter;
         if (L->has_vres) m->vres = 1;
     }
-    if (!m->ink && !m->gemma)   /* is there an output gate in q_proj? (Qwen3.5 / Qwen4 / MiniCPM5-MoE yes; Llama no) */
+    if (!m->ink && !m->gemma && !m->mla)   /* is there an output gate in q_proj? (Qwen3.5 / Qwen4 / MiniCPM5-MoE yes; Llama no) */
         for (int l = 0; l < NL; l++) {
             const Layer *L0 = &m->layers[l];
             if (!L0->full) continue;
@@ -11201,7 +11386,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         for (int l = 0; l < NL; l++) {
             Layer *L = &m->layers[l];
             if (L->full && L->kv_src < 0)
-                L->kv_ring = swa_ring_slots(L->window, L->has_idx, m->qsp, m->qssd, m->loopres != NULL, B, ctx);
+                L->kv_ring = (g_multi_slot <= 1) ? swa_ring_slots(L->window, L->has_idx, m->qsp, m->qssd, m->loopres != NULL, B, ctx) : 0;
         }
         for (int l = 0; l < NL; l++) {
             Layer *L = &m->layers[l];
@@ -11266,6 +11451,16 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     if (m->gple_dim) {   /* Gemma 4 E-models: per-layer inputs of a chunk, their projection, and a scratch row */
         size_t PW = (size_t)NL * m->gple_dim;
         m->PLI = AF((size_t)B * PW); m->PLP = AF((size_t)B * PW); m->PG = AF(PW > (size_t)B * m->gple_dim ? PW : (size_t)B * m->gple_dim);
+    }
+    if (m->mla) {
+        m->mla_q     = AF((size_t)B * nh * (size_t)(m->mla_nope + m->mla_rope));
+        m->mla_qa    = AF((size_t)B * (size_t)(m->mla_q_rank > 0 ? m->mla_q_rank : 1));
+        m->mla_kva   = AF((size_t)B * (size_t)(m->mla_kv_rank + m->mla_rope));
+        m->mla_qnope = AF((size_t)B * nh * (size_t)m->mla_nope);
+        m->mla_qabs  = AF((size_t)B * nh * (size_t)m->mla_kv_rank);
+        m->mla_qpe   = AF((size_t)B * nh * (size_t)m->mla_rope);
+        m->mla_olat  = AF((size_t)B * nh * (size_t)m->mla_kv_rank);
+        m->mla_vout  = AF((size_t)B * nh * (size_t)m->mla_v_dim);
     }
     m->lastx = AF((size_t)(SPEC_MAX + 1) * D);
     if (opt->skip_inputs > 0 && model_has_columns(m)) {   /* input skipping buffers */
@@ -11846,6 +12041,69 @@ void model_free(Model *m) {
 }
 
 int model_pos(const Model *m) { return m->pos; }
+int model_cont_batch_ok(const Model *m) {
+    if (!m || m->ink || m->mla || m->loopres || m->qsp || m->qssd || m->gple_dim || m->ple.ring ||
+        m->vres || m->HCn != 1 || m->df.on || m->mtp.on || m->ss || m->ctx < 64)
+        return 0;
+    if (m->gpu && gpu_vkv_enabled(m->gpu)) return 0;
+    for (int l = 0; l < m->c[C_LAYERS]; l++) {
+        const Layer *L = &m->layers[l];
+        if (!L->full || L->has_idx || L->kv_ring > 0 || L->kv_src >= 0) return 0;
+    }
+    return 1;
+}
+int model_prefill_seq(Model *m, int kv_base, int seq_pos, const int *tokens, int n, float *last_logits) {
+    if (!m || !tokens || n <= 0 || kv_base < 0 || seq_pos < 0) return -1;
+    if (kv_base + seq_pos + n > m->ctx) return -1;
+    for (int i = 0; i < n; i++) if (tokens[i] < 0 || tokens[i] >= m->c[C_VOCAB]) return -2;
+    if (gpu_failed(m->gpu)) return -1;
+    pool_active_begin();
+    m->kv_base_lo = kv_base;
+    m->batch_decode = 0;
+    int rc = 0;
+    for (int i = 0; i < n;) {
+        int T = n - i < m->B ? n - i : m->B;
+        int base = kv_base + seq_pos + i;
+        m->pos = base;
+        for (int t = 0; t < T; t++) {
+            int *p3 = m->rp + 3 * (base + t);
+            p3[0] = p3[1] = p3[2] = seq_pos + i + t;
+            m->nrp[base + t] = seq_pos + i + t + 1;
+        }
+        float *lg = (i + T == n) ? last_logits : NULL;
+        rc = forward_chunk(m, tokens + i, NULL, NULL, T, lg, 0, i + T < n, NULL, 0);
+        if (rc != 0) break;
+        i += T;
+    }
+    m->kv_base_lo = 0;
+    pool_active_end();
+    return rc;
+}
+int model_decode_batch(Model *m, int T, const int *tokens, const int *kv_bases, const int *seq_positions, float *logits_out) {
+    if (!m || !tokens || !kv_bases || !seq_positions || !logits_out || T < 1 || T > 8 || T > m->Bcap) return -1;
+    if (gpu_failed(m->gpu)) return -1;
+    int max_slot = 0;
+    for (int t = 0; t < T; t++) {
+        if (tokens[t] < 0 || tokens[t] >= m->c[C_VOCAB]) return -2;
+        int slot = kv_bases[t] + seq_positions[t];
+        if (kv_bases[t] < 0 || seq_positions[t] < 0 || slot >= m->ctx) return -1;
+        m->batch_meta[4 * t + 0] = seq_positions[t];
+        m->batch_meta[4 * t + 1] = kv_bases[t];
+        m->batch_meta[4 * t + 2] = slot;
+        m->batch_meta[4 * t + 3] = kv_bases[t];
+        if (slot + 1 > max_slot) max_slot = slot + 1;
+    }
+    pool_active_begin();
+    m->batch_decode = 1;
+    m->kv_base_lo = 0;
+    m->batch_max_slot = max_slot;
+    m->pos = 0;
+    int rc = forward_chunk(m, tokens, NULL, NULL, T, logits_out, FWD_ALL_LOGITS, 0, NULL, 0);
+    m->batch_decode = 0;
+    m->batch_max_slot = 0;
+    pool_active_end();
+    return rc;
+}
 int model_gpu_layers(const Model *m) { return m->gpu_last - m->gpu_first; }
 int model_gpu_prefill_only(const Model *m) { return m->gpu ? gpu_po(m->gpu) : 0; }
 int model_kv_type(const Model *m) { return m->kvt; }

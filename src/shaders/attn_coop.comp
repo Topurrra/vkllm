@@ -121,7 +121,8 @@ void main() {
     int nrow = p.hpw * min(p.tpw, p.T - t0);
     int hd = p.hd, s0 = slot0();
     int last = s0 + t0 + (nrow - 1) / p.hpw;    // the last row's position: the tiles end there
-    int lo = p.window > 0 ? max(0, s0 + t0 - p.window + 1) : 0;   // the first row's first position
+    int kv_lo = (p.sparse == 4) ? p.gb : 0;
+    int lo = p.window > 0 ? max(kv_lo, s0 + t0 - p.window + 1) : kv_lo;   // the first row's first position
     int dc = min(hd, DC), nch = hd / dc, npc = dc * RB / 64;   // chunks of dimensions; O tiles per subgroup and chunk
     int rb = (sg % RB) * 16, pb = (sg / RB) * 16 * RB, db = (sg / RB) * (dc * RB / 4);
     bool qres = hd <= HQ;   // Q stays in shared memory; hd 512: chunk c of Q is loaded with chunk c of the keys
@@ -133,7 +134,7 @@ void main() {
     // softmax: thread = row sr, positions sq * SPT ..
     int sr = tid / TPR, sq = tid % TPR;
     bool act = sr < nrow;
-    int pos = s0 + t0 + sr / p.hpw, plo = p.window > 0 ? max(0, pos - p.window + 1) : 0;
+    int pos = s0 + t0 + sr / p.hpw, plo = p.window > 0 ? max(kv_lo, pos - p.window + 1) : kv_lo;
     float m = -1e30, l = 0.0;
     float scale = inversesqrt(float(hd)) * p.smul;
     U32 KC = U32(p.kc), VC = U32(p.vc);

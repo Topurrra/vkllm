@@ -79,10 +79,32 @@ int session_head_served(const Model *m) { return gpu_head_served(m->gpu); }
 int session_history_id(const Model *m,int pos) {
     return pos>=0 && pos<m->pos ? m->hist[pos] : -1;
 }
-int session_chain_trim(Model *m, int count) {
-    if (count<0 || count>SPEC_MAX || count>m->pos-m->slot0 || !m->lfm2) return -1;
-    m->pos-=count;
+int session_chain_can_trim(const Model *m) {
+    if (!m) return 0;
+    if (m->lfm2 || model_truncatable(m)) return 1;
+    if (m->gpu && gpu_chain_can_trim(m->gpu, &m->dispatch)) return 1;
     return 0;
+}
+int session_chain_trim(Model *m, int count) {
+    if (count < 0 || count > SPEC_MAX || count > m->pos - m->slot0) return -1;
+    if (m->lfm2) {
+        if (m->gpu) (void)gpu_chain_trim(m->gpu, session_graph(m), 0, NULL);
+        m->pos -= count;
+        return 0;
+    }
+    if (model_truncatable(m)) {
+        if (m->gpu) (void)gpu_chain_trim(m->gpu, session_graph(m), 0, NULL);
+        return model_truncate(m, m->pos - count);
+    }
+    if (m->gpu) {
+        int kept = (m->pos - m->slot0) - count;
+        int kept_ids[SPEC_MAX + 1];
+        for (int k = 1; k < kept; ++k) kept_ids[k - 1] = m->hist[m->slot0 + k];
+        if (gpu_chain_trim(m->gpu, session_graph(m), kept, kept > 1 ? kept_ids : NULL) != 0) return -1;
+        m->pos -= count;
+        return 0;
+    }
+    return -1;
 }
 void session_chain_limit(Model *m,int limit) { if (m->lfm2) m->cli_chain=limit; }
 uint64_t session_hc_projections(const Model *m) { return m->hc_projections; }

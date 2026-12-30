@@ -1,0 +1,154 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// DeepSeek-V2 / V3 / R1 Multi-Head Latent Attention (MLA) absorbed-latent kernel.
+//   mode 0 (grid = (1, T)):   prep_kv — RMSNorm(kv_a_norm) on c_kv[0..kv_rank), interleaved RoPE on k_pe[0..d_rope),
+//                             store [c_kv, k_pe] as FP16 pairs into L->kc[slot0 + t].
+//   mode 1 (grid = (nh, T)):  prep_q  — split q_raw into q_nope_ht[h, t, d_nope] and interleaved-RoPE q_pe_th[t, h, d_rope].
+//   mode 2 (grid = (nh, T)):  attn    — causal online-softmax attention over FP16 latent cache L->kc[0..slot0+t],
+//                             query = [q_abs_ht[h, t, 0..kv_rank), q_pe_th[t, h, 0..d_rope)],
+//                             output = o_lat_ht[h, t, 0..kv_rank).
+//   mode 3 (grid = (nh, T)):  pack_o  — transpose v_out_ht[h, t, v_dim] -> AO[t, h, v_dim].
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 a, b, c, d, e, rp, invf;
+    int T, nh, kv_rank, d_nope, d_rope, v_dim, slot0, mode, direct_gamma;
+    float eps, scale;
+} p;
+
+shared float s_buf[1280];
+shared float s_red[128];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    int t = int(gl_WorkGroupID.y);
+    int h = int(gl_WorkGroupID.x);
+
+    if (p.mode == 0) {
+        int pos = p.slot0 + t;
+        int rpos = I32(p.rp).v[3 * pos];
+        int kvr = p.kv_rank;
+        int dr = p.d_rope;
+        int lat = kvr + dr;
+        int base = t * lat;
+        F32 In = F32(p.a);
+        F32 Nw = F32(p.b);
+        float ss = 0.0;
+        for (int i = int(lane); i < kvr; i += 128) {
+            float v = In.v[base + i];
+            s_buf[i] = v;
+            ss += v * v;
+        }
+        s_red[lane] = ss;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (lane < s) s_red[lane] += s_red[lane + s];
+            barrier();
+        }
+        float inv = inversesqrt(s_red[0] / float(kvr) + p.eps);
+        for (int i = int(lane); i < kvr; i += 128) {
+            float w = Nw.v[i];
+            s_buf[i] = s_buf[i] * inv * (p.direct_gamma != 0 ? w : (1.0 + w));
+        }
+        for (int i = int(lane); i < dr / 2; i += 128) {
+            float f = float(rpos) * F32(p.invf).v[i];
+            float cs = cos(f), sn = sin(f);
+            float x0 = In.v[base + kvr + 2 * i];
+            float x1 = In.v[base + kvr + 2 * i + 1];
+            s_buf[kvr + 2 * i]     = x0 * cs - x1 * sn;
+            s_buf[kvr + 2 * i + 1] = x0 * sn + x1 * cs;
+        }
+        barrier();
+        U32 KC = U32(p.c);
+        uint dst = uint(pos) * uint(lat / 2);
+        for (int i = int(lane); i < lat / 2; i += 128) {
+            KC.v[dst + uint(i)] = packHalf2x16(vec2(s_buf[2 * i], s_buf[2 * i + 1]));
+        }
+        return;
+    }
+
+    if (p.mode == 1) {
+        int pos = p.slot0 + t;
+        int rpos = I32(p.rp).v[3 * pos];
+        int dn = p.d_nope, dr = p.d_rope;
+        int src = (t * p.nh + h) * (dn + dr);
+        int dst_n = (h * p.T + t) * dn;
+        int dst_r = (t * p.nh + h) * dr;
+        F32 Q = F32(p.a), Qn = F32(p.b), Qr = F32(p.c);
+        for (int i = int(lane); i < dn; i += 128) Qn.v[dst_n + i] = Q.v[src + i];
+        for (int i = int(lane); i < dr / 2; i += 128) {
+            float f = float(rpos) * F32(p.invf).v[i];
+            float cs = cos(f), sn = sin(f);
+            float x0 = Q.v[src + dn + 2 * i];
+            float x1 = Q.v[src + dn + 2 * i + 1];
+            Qr.v[dst_r + 2 * i]     = x0 * cs - x1 * sn;
+            Qr.v[dst_r + 2 * i + 1] = x0 * sn + x1 * cs;
+        }
+        return;
+    }
+
+    if (p.mode == 3) {
+        int vd = p.v_dim;
+        int src = (h * p.T + t) * vd;
+        int dst = (t * p.nh + h) * vd;
+        F32 In = F32(p.a), Out = F32(p.b);
+        for (int i = int(lane); i < vd; i += 128) Out.v[dst + i] = In.v[src + i];
+        return;
+    }
+
+    // mode 2: causal online-softmax attention over latent KV cache
+    int pos = p.slot0 + t;
+    int kvr = p.kv_rank, dr = p.d_rope, lat = kvr + dr;
+    int qa_base = (h * p.T + t) * kvr;
+    int qr_base = (t * p.nh + h) * dr;
+    F32 Qa = F32(p.a), Qr = F32(p.b), Ol = F32(p.d);
+    U32 KC = U32(p.c);
+    for (int i = int(lane); i < kvr; i += 128) s_buf[i] = Qa.v[qa_base + i];
+    for (int i = int(lane); i < dr; i += 128) s_buf[kvr + i] = Qr.v[qr_base + i];
+    barrier();
+
+    float acc[8];
+    for (int k = 0; k < 8; k++) acc[k] = 0.0;
+    float m = -1e30, l = 0.0;
+    int lat2 = lat / 2;
+    int kvr2 = kvr / 2;
+    for (int j = 0; j <= pos; j++) {
+        uint row = uint(j) * uint(lat2);
+        float dot = 0.0;
+        for (int i = int(lane); i < lat2; i += 128) {
+            vec2 kv = unpackHalf2x16(KC.v[row + uint(i)]);
+            dot += s_buf[2 * i] * kv.x + s_buf[2 * i + 1] * kv.y;
+        }
+        s_red[lane] = dot;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (lane < s) s_red[lane] += s_red[lane + s];
+            barrier();
+        }
+        float sc = s_red[0] * p.scale;
+        float mn = max(m, sc);
+        float alpha = (m > -1e29) ? exp(m - mn) : 0.0;
+        float w = exp(sc - mn);
+        l = l * alpha + w;
+        m = mn;
+        for (int k = 0; k < 4; k++) {
+            int i = int(lane) + k * 128;
+            if (i < kvr2) {
+                vec2 vv = unpackHalf2x16(KC.v[row + uint(i)]);
+                acc[2 * k]     = acc[2 * k] * alpha + w * vv.x;
+                acc[2 * k + 1] = acc[2 * k + 1] * alpha + w * vv.y;
+            }
+        }
+        barrier();
+    }
+    int o_base = (h * p.T + t) * kvr;
+    float inv_l = l > 0.0 ? (1.0 / l) : 0.0;
+    for (int k = 0; k < 4; k++) {
+        int i = int(lane) + k * 128;
+        if (i < kvr2) {
+            Ol.v[o_base + 2 * i]     = acc[2 * k] * inv_l;
+            Ol.v[o_base + 2 * i + 1] = acc[2 * k + 1] * inv_l;
+        }
+    }
+}

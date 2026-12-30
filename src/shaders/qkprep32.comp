@@ -75,7 +75,7 @@ void main() {
         for (int i = tid; i < n; i += 32) F32(p.y).v[yo + i] = buf[i];
     } else if (p.kvt != 0) {
         int nb = n / 32;
-        int kpos = (p.ring > 0 && pos >= 64) ? (p.ys + (pos % p.ring)) : pos;
+        int kpos = (p.ring < 0) ? (pos % (-p.ring)) : ((p.ring > 0 && pos >= 64) ? (p.ys + (pos % p.ring)) : pos);
         uint ro = (uint(kpos) * uint(p.yg / n) + uint(g)) * uint(p.rowb);
         for (int kv = 0; kv < 2; kv++) {
             U32 C = U32(kv == 0 ? p.y : p.vc);
@@ -117,7 +117,7 @@ void main() {
             }
         }
     } else {
-        int kpos = (p.ring > 0 && pos >= 64) ? (p.ys + (pos % p.ring)) : pos;
+        int kpos = (p.ring < 0) ? (pos % (-p.ring)) : ((p.ring > 0 && pos >= 64) ? (p.ys + (pos % p.ring)) : pos);
         uint base = (uint(kpos) * uint(p.yg) + uint(g) * uint(n)) / 2u;
         U32 KC = U32(p.y), VC = U32(p.vc);
         for (int i = tid; i < n / 2; i += 32) {

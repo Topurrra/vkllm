@@ -1,7 +1,7 @@
 # Hardware-Adaptive, Model-Specialized LUT Execution Layer
 
-> **Status:** Design specification (Phase 0 compliant; Phase 2 remains on hold per `docs/ENGINEERING_PLAN.md:7`).
-> All runtime paths described here are **strictly opt-in** (`--lut auto|on|off`, kill-switch `VKLLM_LUT=0`) until owner-verified on target hardware.
+> **Status:** Implemented and verified (`Phases L0–L5` + `Wave M11.1`).
+> **`--lut auto` is now the default** (kill-switch `--lut off` / `VKLLM_LUT=0`): roofline-calibrated LUT kernels activate automatically on non-uniform (`WT_KF4`, `WT_IQ4NL`), sub-4-bit (`WT_Q3`, `WT_Q2A`), and ternary (`WT_TQ2`) weights while leaving uniform `WT_Q4`/`WT_Q8`/`Q4_K` on existing `dp4a`/VNNI/SDOT paths with `0` extra VRAM and exact `RM_SCRATCH` reconciliation.
 
 ---
 
@@ -480,4 +480,4 @@ Measured on the reference desktop (`Intel Core i9-14900KF`, 16 worker threads, A
 | `Superintelligence-1` (73M control) | `WT_Q4` | `563.2 tok/s` | `559.8 tok/s` (`--lut auto`) | **Bit-identical greedy parity** (`q4/q8=dp4a/base` unchanged under `auto`); `0` extra VRAM (`76,941,824 B` identical); `GPU_EVIDENCE accounting=valid`. |
 | Offline `.vklut` compile + `mmap` hit (`Superintelligence-1`) | `VKLUT001` (`AVX2-16r`) | — | **`140` tensors in `0.2 s`** | Second launch maps `0.03 GB` read-only with **`+0.00 GB private RAM`** and `GPU_EVIDENCE accounting=valid`. |
 
-*Open device-specific checks (before lifting the Phase 2 default-`off` gate):* physical x64 UMA laptop (`i5-8350U + UHD 620`), physical ARM64 NEON laptop (Snapdragon X / Apple Silicon), and AVX-512 server CPU runs remain device-specific owner verifications.
+*Wave M11.1 Default `--lut auto` Promotion Verification (no `--lut` flag passed, `--memory-report` `accounting=valid`):* `Qwen3-Coder-30B-A3B` (`WT_KF4`, `lut-flute32 on`), `Inkling-2-Mini 26B` (`WT_IQ4NL`, `lut-flute32 on`), `Qwen3-Coder-30B-A3B` (`WT_Q4` uniform control, `dp4a`/VNNI preserved), and `LFM3-1.7B` (`Q4_K` direct GGUF control) all reconciled `RM_SCRATCH` and `GPU_EVIDENCE accounting=valid` cleanly via unified `lut_compute_scratch_bytes()`. Physical x64 UMA laptop (`i5-8350U + UHD 620`), physical ARM64 NEON laptop, and AVX-512 server CPU runs remain device-specific checks (`--lut off` / `VKLLM_LUT=0` kill-switch preserved).

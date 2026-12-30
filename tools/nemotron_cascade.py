@@ -193,9 +193,9 @@ def _quant_nvfp4(values, cols):
 def _kv_scale(values, cols):
     """A cache scale that keeps a unit-RMS activation inside E4M3."""
     matrix = values.reshape(-1, cols)
-    # std(y) ~= ||row|| / sqrt(cols) for an RMSNorm input.
-    row = np.sqrt(np.sum(matrix * matrix, axis=1) / np.float32(cols))
-    bound = float(np.max(row)) * 8.0
+    # std(y) ~= ||row||_2 for a unit-RMS RMSNorm input (NOT divided by sqrt(cols)).
+    row = np.sqrt(np.sum(matrix * matrix, axis=1))
+    bound = float(np.max(row)) * 12.0
     scale = np.float32(1.0 if bound <= 0 else max(bound / 448.0, 1e-6))
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError("invalid KV scale")

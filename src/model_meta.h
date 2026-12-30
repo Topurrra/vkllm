@@ -43,15 +43,18 @@ uint64_t model_meta_storage_bytes(const ModelMeta *m);
    payload. No converted model is written. Open files must stay immutable. */
 typedef struct {
     uint64_t converted_bytes, tokenizer_bytes, metadata_bytes, parse_workspace;
-    uint32_t context, version, q4_tensors, q8_tensors, q4_k_tensors, q6_k_tensors, tq2_tensors;
+    uint32_t context, version, q4_tensors, q8_tensors, q4_k_tensors, q6_k_tensors, tq2_tensors, iq4_nl_tensors;
     float rope_multiplier;
     int qwen3; /* dense Qwen3 uses split-half rotation and Q/K RMS */
     int lfm2;  /* dense Liquid short-convolution/attention stack */
     int lfm3;
+    int gemma4; /* Gemma 4 dense, PLE, KV-sharing, or MoE */
+    int hd_global, rot_global, nkv_global;
     int chat_ok;   /* 1 when a built-in chat template was detected from GGUF metadata/tokens */
-    int rope_neox; /* 1 for split-half RoPE (qwen2/qwen3/lfm2/lfm3); 0 for interleaved (llama/mistral) */
+    int rope_neox; /* 1 for split-half RoPE (qwen2/qwen3/lfm2/lfm3/gemma4); 0 for interleaved (llama/mistral) */
     char arch[16]; /* normalized general.architecture */
     float swa_theta;
+    float rope_theta_global;
 } ModelGgufInfo;
 typedef struct {
     uint64_t source_bytes, converted_offset; /* UINT64_MAX = mapped F32 or K block */

@@ -70,7 +70,8 @@ void load_kv(U32 c, UV4 c4, bool v16, int j0, int last, int kvh, int rw, int d0,
         int r = i >> l8, v = i & ((1 << l8) - 1), d = d0 + v * 8, j = j0 + r;
         f16vec4 x0 = f16vec4(0.0), x1 = f16vec4(0.0);
         if (j <= last) {
-            uint base = uint(j * p.nkv + kvh) * uint(rw);
+            int jp = p.pad > 0 ? (j % p.pad) : j;
+            uint base = uint(jp * p.nkv + kvh) * uint(rw);
             if (p.kvt == 0) {
                 uint o = base + uint(d >> 1);
                 uvec4 w = v16 ? c4.v[o >> 2] : uvec4(c.v[o], c.v[o + 1u], c.v[o + 2u], c.v[o + 3u]);

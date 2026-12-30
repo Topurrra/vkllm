@@ -51,7 +51,8 @@ void main() {
         int count = min(16, hi - start + 1);
         vec2 score = vec2(0.0);
         if (key_pos < count) {
-            uint offset = (uint(start + key_pos) * uint(p.nkv) + uint(kv_head)) * 32u;
+            int kslot = (p.sparse == 3) ? ((start + key_pos) % p.maxg) : (start + key_pos);
+            uint offset = (uint(kslot) * uint(p.nkv) + uint(kv_head)) * 32u;
             for (int pair = key_pair; pair < 32; pair += 4) {
                 vec2 key = unpackHalf2x16(keys.v[offset + uint(pair)]);
                 score += vec2(dot(key, queries[pair]), dot(key, queries[32 + pair]));
@@ -83,7 +84,8 @@ void main() {
             vec2 weight_sum = vec2(0.0);
             for (int i = 0; i < count; ++i) {
                 vec2 weight = probabilities[i];
-                uint offset = (uint(start + i) * uint(p.nkv) + uint(kv_head)) * 32u;
+                int vslot = (p.sparse == 3) ? ((start + i) % p.maxg) : (start + i);
+                uint offset = (uint(vslot) * uint(p.nkv) + uint(kv_head)) * 32u;
                 vec2 value = unpackHalf2x16(values.v[offset + uint(lane)]);
                 acc0 += weight.x * value;
                 acc1 += weight.y * value;

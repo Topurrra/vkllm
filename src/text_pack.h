@@ -21,6 +21,8 @@ TextPack *tp_open(const char *path, int verify_weights, char *err, size_t cap);
 int tp_probe(const char *path, int *family_out, int *native_out);
 void tp_close(TextPack *p);
 int tp_family(const TextPack *p);
+int tp_is_cascade(const TextPack *p);
+const char *tp_display_name(const TextPack *p);
 const uint8_t *tp_tokenizer(const TextPack *p, size_t *size);
 uint64_t tp_mapped(const TextPack *p);
 uint64_t tp_heap(const TextPack *p);

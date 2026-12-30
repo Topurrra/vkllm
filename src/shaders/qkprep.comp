@@ -82,7 +82,7 @@ void main() {
         // quantized rows: one thread per block of 32 values; the row of (kpos, group g) starts at (kpos * groups + g) * rowb bytes
         U32 KC = U32(p.y), VC = U32(p.vc);
         int nb = n / 32;
-        int kpos = (p.ring > 0 && pos >= 64) ? (p.ys + (pos % p.ring)) : pos;
+        int kpos = (p.ring < 0) ? (pos % (-p.ring)) : ((p.ring > 0 && pos >= 64) ? (p.ys + (pos % p.ring)) : pos);
         uint ro = (uint(kpos) * uint(p.yg / n) + uint(g)) * uint(p.rowb);
         for (int kv = 0; kv < 2; kv++) {
             U32 C = U32(kv == 0 ? p.y : p.vc);
@@ -125,7 +125,7 @@ void main() {
         }
     } else {
         // cache layout: [kpos][group][n] as f16 pairs
-        int kpos = (p.ring > 0 && pos >= 64) ? (p.ys + (pos % p.ring)) : pos;
+        int kpos = (p.ring < 0) ? (pos % (-p.ring)) : ((p.ring > 0 && pos >= 64) ? (p.ys + (pos % p.ring)) : pos);
         uint base = (uint(kpos) * uint(p.yg) + uint(g) * uint(n)) / 2u;   // here yg = groups * n
         U32 KC = U32(p.y), VC = U32(p.vc);
         for (int i = tid; i < n / 2; i += 64) {

@@ -391,7 +391,27 @@ static int bind_moe(Binder *b, Moe *w, const char *base)
     return 1;
 }
 
-static int bind_attention(Binder *b, Attention *w, const char *base)
+static float cascade_kv_scale(const uint8_t *bf16_w, const float *gamma)
+{
+    double max_l2 = 0.0;
+    for (int r = 0; r < KV_WIDTH; ++r) {
+        const uint8_t *row = bf16_w + (size_t)r * NL_HIDDEN * 2u;
+        double s2 = 0.0;
+        for (int c = 0; c < NL_HIDDEN; ++c) {
+            uint32_t bits = ((uint32_t)row[2 * c] << 16) | ((uint32_t)row[2 * c + 1] << 24);
+            float wv;
+            memcpy(&wv, &bits, sizeof wv);
+            double wg = (double)wv * (double)gamma[c];
+            s2 += wg * wg;
+        }
+        double l2 = sqrt(s2);
+        if (l2 > max_l2) max_l2 = l2;
+    }
+    double sc = (max_l2 * 12.0) / 448.0;
+    return (sc > 1e-6 && isfinite(sc)) ? (float)sc : 1e-6f;
+}
+
+static int bind_attention(Binder *b, Attention *w, const char *base, const float *gamma)
 {
     if (!projection(b, &w->q, base, "q_proj", TP_BF16, Q_WIDTH, NL_HIDDEN) ||
         !projection(b, &w->k, base, "k_proj", TP_BF16, KV_WIDTH, NL_HIDDEN) ||
@@ -399,6 +419,12 @@ static int bind_attention(Binder *b, Attention *w, const char *base)
         !projection(b, &w->o, base, "o_proj", TP_BF16, NL_HIDDEN, Q_WIDTH) ||
         !scalar(b, base, "k_proj.k_scale", 1, &w->k_scale) ||
         !scalar(b, base, "v_proj.v_scale", 1, &w->v_scale)) return 0;
+    if (tp_is_cascade(b->pack)) {
+        float ks = cascade_kv_scale(w->k.data, gamma);
+        float vs = cascade_kv_scale(w->v.data, gamma);
+        if (ks > w->k_scale) w->k_scale = ks;
+        if (vs > w->v_scale) w->v_scale = vs;
+    }
     e4_table(w->key, w->k_scale);
     e4_table(w->value, w->v_scale);
     return 1;
@@ -422,7 +448,7 @@ static int bind_model(Binder *b, NLModel *m)
             if (ne >= MOES || !bind_moe(b, &m->moe[ne++], base)) return 0;
             break;
         case 'A':
-            if (na >= ATTNS || !bind_attention(b, &m->attention[na++], base)) return 0;
+            if (na >= ATTNS || !bind_attention(b, &m->attention[na++], base, m->gamma[i])) return 0;
             break;
         default: return 0;
         }

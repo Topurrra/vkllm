@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <string.h>
 
-enum { WT_F32 = 0, WT_Q8 = 1, WT_Q4 = 2, WT_I64 = 3, WT_F16 = 4, WT_Q2 = 5, WT_Q3 = 6, WT_Q2A = 7, WT_IQ4NL = 8, WT_KF4 = 9, WT_Q8A64 = 10 };   /* F16: vision encoder; Q2: quick word scores; Q3, Q2A: routed experts; KF4: the 16-level non-uniform grid (Q4 layout) */
+enum { WT_F32 = 0, WT_Q8 = 1, WT_Q4 = 2, WT_I64 = 3, WT_F16 = 4, WT_Q2 = 5, WT_Q3 = 6, WT_Q2A = 7, WT_IQ4NL = 8, WT_KF4 = 9, WT_Q8A64 = 10, WT_TQ2 = 11 };   /* F16: vision encoder; Q2: quick word scores; Q3, Q2A: routed experts; KF4: the 16-level non-uniform grid (Q4 layout); TQ2: lossless 1.58-bit ternary */
 static inline int weight_is_q8(int type) { return type == WT_Q8 || type == WT_Q8A64; }
 #define Q8A64_BLOCK 64
 #define QBLOCK 32   /* weights share one scale per 32 values */
@@ -30,6 +30,11 @@ enum { WT_GG_Q4_K=50, WT_GG_Q6_K=51 };
    same weight. The CPU kernel and the GPU shader read the groups as they are. */
 /* Q8A64 rows store one little-endian BF16 (scale, bias) pair per 64 values,
    followed by the unsigned bytes. weight = scale * code + bias. */
+/* TQ2 (native lossless 1.58-bit ternary, cols % QBLOCK == 0):
+   [f32 row_d (4 B)] [f16 sc x nb (2*nb B)] [u8 qs x (nb*8) (cols/4 B)].
+   In block b (qb = qs + b*8), byte m (0..7) packs 4 consecutive ternary weights
+   4m+s (s=0..3) in bits 2s..2s+1 as code = trit + 1 in {0, 1, 2} -> {-1, 0, +1}
+   (code 3 clamps to 0). weight = (row_d * sc[b]) * trit. */
 typedef struct {
     const uint8_t *data;
     int type;
@@ -65,6 +70,7 @@ static inline size_t weight_row_bytes(int type, int cols) {
     case WT_Q2: return (size_t)nb * 2 + (size_t)(nb + 3) / 4 * 32;
     case WT_Q3: return 4 + (size_t)nb * 2 + (size_t)(nb / 8) * 96;
     case WT_Q2A: return 4 + (size_t)nb * 2 + (size_t)(nb / 8) * 64;
+    case WT_TQ2: return (cols > 0 && (cols % QBLOCK) == 0) ? (4u + (size_t)nb * 10u) : 0u;
     default: return (size_t)cols * 8;
     }
 }

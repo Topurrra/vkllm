@@ -2267,6 +2267,20 @@ int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint
         fprintf(stderr, "gpu: this model's layer sizes are not supported by the GPU code; using the CPU\n");
         return 0;
     }
+    {
+        int has_tq2 = 0;
+        for (int l = 0; l < NL && !has_tq2; l++) {
+            const Layer *L = &m->layers[l];
+            if (L->q.type == WT_TQ2 || L->k.type == WT_TQ2 || L->v.type == WT_TQ2 || L->o.type == WT_TQ2 ||
+                L->mlp_gate.type == WT_TQ2 || L->mlp_up.type == WT_TQ2 || L->mlp_down.type == WT_TQ2 ||
+                L->ex_gate_up.type == WT_TQ2 || L->ex_down.type == WT_TQ2)
+                has_tq2 = 1;
+        }
+        if (has_tq2) {
+            fprintf(stderr, "gpu: native ternary / BitNet layers run on the CPU LUT engine; using the CPU\n");
+            return 0;
+        }
+    }
     VkDeviceSize budget = (VkDeviceSize)(g->vram * 0.85);
     VkDeviceSize live_cache = 0;
     VkDeviceSize proc_usage = 0;

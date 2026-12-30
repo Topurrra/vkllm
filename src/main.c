@@ -451,6 +451,7 @@ static void usage(void) {
         "  --identify FILE report the package header and intended mode only, without loading weights\n"
         "  --solospec-check BASE.vklm DIR validate a native SoloSpec adapter offline (no inference)\n"
         "  --lut-compile-only FILE        compile & verify a read-only .vklut bit-plane sidecar offline (no inference)\n"
+        "  --lut-check                    run offline LUT ternary/bit-plane kernel & transcode self-test\n"
         "  --loopres          opt in to manual LoopRes LR01 raw CPU generation\n"
         "  --animate       render a portrait and WAV or add --serve for the native HTTP API (--animate --help)\n"
         "  --transcribe    speech to text from WAV or HTTP, see --transcribe --help\n"
@@ -472,7 +473,7 @@ static void usage(void) {
         "  --pull REPO[:FILE]   download a .vklm model from Hugging Face into models/<name>/ (skipped if there) and then use it,\n"
         "                  e.g. --pull Topurrra/Qwen3.5-4B-VKLM; --pull-dir DIR, --pull-only (download, then exit), --pull-dry (show the plan)\n"
         "  --convert DIR [OUT.vklm]  convert a local Hugging Face safetensors folder to .vklm (no Python needed);\n"
-        "                  options: --quant q4|kf4|q8|f32, --dense, --experts, --no-repack, -t N, -q\n"
+        "                  options: --quant q4|kf4|q8|tq2|f32, --dense, --experts, --no-repack, -t N, -q\n"
         "  --bench-ram     measure how fast this computer reads RAM (the speed limit for writing)\n"
         "  --profile       after each answer, show where the time went\n"
         "  --decide FILE   JEV decision model: answer the typed questions in FILE.json (- = stdin) in one pass each and print\n"
@@ -8593,6 +8594,11 @@ static int convert_parse_quant(const char *s, int *out_type, const char **out_la
     if (!strcmp(low, "q4"))  { *out_type = WT_Q4;  if (out_label) *out_label = "q4";  return 0; }
     if (!strcmp(low, "kf4")) { *out_type = WT_KF4; if (out_label) *out_label = "kf4"; return 0; }
     if (!strcmp(low, "q8"))  { *out_type = WT_Q8;  if (out_label) *out_label = "q8";  return 0; }
+    if (!strcmp(low, "tq2") || !strcmp(low, "ternary")) {
+        *out_type = WT_TQ2;
+        if (out_label) *out_label = "tq2";
+        return 0;
+    }
     if (!strcmp(low, "f32")) { *out_type = WT_F32; if (out_label) *out_label = "f32"; return 0; }
     return -1;
 }
@@ -8711,34 +8717,34 @@ static int run_convert_cli(int argc, char **argv) {
     for (int i = 2; i < argc; ++i) {
         const char *a = argv[i];
         if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
-            fputs("usage: vkllm --convert <hf_folder_or_gguf> [out.vklm] [--quant q4|kf4|q8|f32]\n"
-                  "             [--dense q4|kf4|q8|f32] [--experts q4|kf4|q8|f32]\n"
+            fputs("usage: vkllm --convert <hf_folder_or_gguf> [out.vklm] [--quant q4|kf4|q8|tq2|f32]\n"
+                  "             [--dense q4|kf4|q8|tq2|f32] [--experts q4|kf4|q8|tq2|f32]\n"
                   "             [--no-repack] [-t N] [-q]\n", stdout);
             return 0;
         } else if (!strcmp(a, "--quant")) {
-            if (i + 1 >= argc) { fputs("error: --quant requires q4, kf4, q8, or f32\n", stderr); return 1; }
+            if (i + 1 >= argc) { fputs("error: --quant requires q4, kf4, q8, tq2, or f32\n", stderr); return 1; }
             int wt = WT_Q4;
             const char *lbl = "q4";
             if (convert_parse_quant(argv[++i], &wt, &lbl) != 0) {
-                fprintf(stderr, "error: unknown --quant '%s' (use q4, kf4, q8, or f32)\n", argv[i]);
+                fprintf(stderr, "error: unknown --quant '%s' (use q4, kf4, q8, tq2, or f32)\n", argv[i]);
                 return 1;
             }
             quant_label = lbl;
             if (!dense_set) dense_type = wt;
             if (!experts_set) expert_type = wt;
         } else if (!strcmp(a, "--dense")) {
-            if (i + 1 >= argc) { fputs("error: --dense requires q4, kf4, q8, or f32\n", stderr); return 1; }
+            if (i + 1 >= argc) { fputs("error: --dense requires q4, kf4, q8, tq2, or f32\n", stderr); return 1; }
             const char *lbl = NULL;
             if (convert_parse_quant(argv[++i], &dense_type, &lbl) != 0) {
-                fprintf(stderr, "error: unknown --dense '%s' (use q4, kf4, q8, or f32)\n", argv[i]);
+                fprintf(stderr, "error: unknown --dense '%s' (use q4, kf4, q8, tq2, or f32)\n", argv[i]);
                 return 1;
             }
             dense_set = 1;
             if (!experts_set) quant_label = lbl;
         } else if (!strcmp(a, "--experts")) {
-            if (i + 1 >= argc) { fputs("error: --experts requires q4, kf4, q8, or f32\n", stderr); return 1; }
+            if (i + 1 >= argc) { fputs("error: --experts requires q4, kf4, q8, tq2, or f32\n", stderr); return 1; }
             if (convert_parse_quant(argv[++i], &expert_type, NULL) != 0) {
-                fprintf(stderr, "error: unknown --experts '%s' (use q4, kf4, q8, or f32)\n", argv[i]);
+                fprintf(stderr, "error: unknown --experts '%s' (use q4, kf4, q8, tq2, or f32)\n", argv[i]);
                 return 1;
             }
             experts_set = 1;
@@ -12323,6 +12329,12 @@ int main(int argc, char **argv) {
         console_init();
         pool_init(0);
         return lut_compile_vklm_file(argv[2], 1, UINT64_C(16384) << 20) ? 1 : 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "--lut-check")) {
+        if (argc != 2) { fputs("usage: vkllm --lut-check\n", stderr); return 2; }
+        console_init();
+        pool_init(0);
+        return model_lut_selftest() ? 1 : 0;
     }
     if (argc>1 && !strcmp(argv[1],"--identify")) {
         if (argc!=3) { fputs("usage: vkllm --identify FILE\n",stderr); return 2; }

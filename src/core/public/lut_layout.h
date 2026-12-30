@@ -5,8 +5,17 @@
 #include <stdint.h>
 #include "core/public/weight_layout.h"
 
-/* Reserved native lossless 2-bit-packed ternary wire type (Phase L3; never emitted silently). */
-enum { WT_TQ2 = 11 };
+/* WT_TQ2 = 11 is defined in core/public/weight_layout.h. */
+
+typedef enum {
+    LUT_ACT_BP4 = 0, /* 8 groups of g=4 bipolar {-1,+1} subset sums per 32-block */
+    LUT_ACT_TL1 = 1, /* 16 pairs of g=2 ternary {-1,0,+1} sums per 32-block */
+    LUT_ACT_TL2 = 2  /* 11 triples of g=3 canonical ternary sums per 32-block */
+} LutActKind;
+
+static inline size_t lut_act_groups_per_block(int act_kind) {
+    return act_kind == LUT_ACT_TL1 ? 16u : (act_kind == LUT_ACT_TL2 ? 11u : 8u);
+}
 
 typedef enum {
     LUT_MODE_OFF  = 0,
@@ -102,14 +111,22 @@ static inline uint32_t lut_isa_tile_rows(int isa_tag) {
     }
 }
 
-static inline int lut_kind_for_wire(int wire_type) {
+static inline int lut_kind_for_wire_isa(int wire_type, int isa_tag) {
     switch (wire_type) {
     case WT_Q2A:   return LUT_KIND_BP4_Q2A;
     case WT_Q3:    return LUT_KIND_BP4_Q3;
     case WT_Q4:
     case WT_RP_Q4: return LUT_KIND_BP4_Q4;
+    case WT_TQ2:
+        return (isa_tag == LUT_ISA_X86_AVX2 || isa_tag == LUT_ISA_X86_AVX512)
+                   ? LUT_KIND_TL2
+                   : LUT_KIND_TL1;
     default:       return LUT_KIND_NONE;
     }
+}
+
+static inline int lut_kind_for_wire(int wire_type) {
+    return lut_kind_for_wire_isa(wire_type, LUT_ISA_REF);
 }
 
 static inline int lut_kind_bits(int kind) {
@@ -117,6 +134,8 @@ static inline int lut_kind_bits(int kind) {
     case LUT_KIND_BP4_Q2A: return 2;
     case LUT_KIND_BP4_Q3:  return 3;
     case LUT_KIND_BP4_Q4:  return 4;
+    case LUT_KIND_TL1:     return 2;
+    case LUT_KIND_TL2:     return 2;
     default:               return 0;
     }
 }
@@ -130,6 +149,14 @@ static inline size_t lut_bp4_row_bytes(int kind, int cols) {
         return (cols >= 256 && (cols % 256) == 0) ? weight_row_bytes(WT_Q3, cols) : 0u;
     case LUT_KIND_BP4_Q4:
         return (cols >= QBLOCK && (cols % QBLOCK) == 0) ? weight_row_bytes(WT_Q4, cols) : 0u;
+    case LUT_KIND_TL1:
+        return (cols >= QBLOCK && (cols % QBLOCK) == 0) ? weight_row_bytes(WT_TQ2, cols) : 0u;
+    case LUT_KIND_TL2:
+        if (cols < QBLOCK || (cols % QBLOCK) != 0) return 0u;
+        {
+            size_t nb = (size_t)(cols / QBLOCK);
+            return 4u + (nb / 2u) * 18u + (nb & 1u) * 10u;
+        }
     default:
         return 0u;
     }
@@ -145,12 +172,12 @@ static inline uint64_t lut_tile_bytes(int kind, uint32_t tile_rows, int64_t rows
     return (uint64_t)rows_tiled * (uint64_t)rb;
 }
 
-/* Aligned scratch byte count needed to hold one LutActTable for [nt] tokens of width [cols].
+/* Aligned scratch byte count needed to hold one LutActTable for [nt] tokens of width [cols] and [act_kind].
    Rounds cols up to a multiple of QBLOCK (32). Returns 0 on invalid/overflowing arguments. */
-static inline size_t lut_act_scratch_bytes(int cols, int nt, int prec) {
+static inline size_t lut_act_scratch_bytes_ex(int cols, int nt, int prec, int act_kind) {
     if (cols <= 0 || nt <= 0 || cols > (1 << 20) || nt > 64) return 0;
     size_t nb = (size_t)((cols + QBLOCK - 1) / QBLOCK);
-    size_t ng = nb * 8u; /* 8 groups of g=4 per 32-element block */
+    size_t ng = nb * lut_act_groups_per_block(act_kind);
     size_t T  = (size_t)nt;
     size_t align_mask = 31u;
     size_t meta = ((T * nb * sizeof(float) + align_mask) & ~align_mask) * 2u; /* scale + bsum */
@@ -161,4 +188,8 @@ static inline size_t lut_act_scratch_bytes(int cols, int nt, int prec) {
     size_t lo = (T * ng * 16u + align_mask) & ~align_mask;
     size_t hi = (T * ng * 16u + align_mask) & ~align_mask;
     return lo + hi + meta + 64u;
+}
+
+static inline size_t lut_act_scratch_bytes(int cols, int nt, int prec) {
+    return lut_act_scratch_bytes_ex(cols, nt, prec, LUT_ACT_BP4);
 }

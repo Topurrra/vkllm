@@ -60,6 +60,12 @@ const char *lut_isa_name(void) {
 int lut_cpu_route_ex(int mode, int prec, int wire_type, int cols, int nt, int sensitive) {
     (void)prec;
     if (mode == LUT_MODE_OFF || nt < 1 || cols <= 0) return 0;
+
+    if (wire_type == WT_TQ2 && (cols % QBLOCK) == 0) {
+        if (mode == LUT_MODE_ON || sensitive != 0 || nt < 8) return 1;
+        return 0; /* nt >= 8 under LUT_MODE_AUTO -> I2_S VNNI/SDOT prefill */
+    }
+
     int allow_any_t = (mode == LUT_MODE_ON) || (sensitive != 0);
 #if defined(__aarch64__) || defined(_M_ARM64)
     allow_any_t = 1; /* ARM64 baseline lacks SIMD for Q2A/Q3/IQ4NL/KF4 at all T */
@@ -82,13 +88,14 @@ int lut_cpu_route(int mode, int wire_type, int cols, int nt) {
     return lut_cpu_route_ex(mode, LUT_PREC_INT16, wire_type, cols, nt, 0);
 }
 
-int lut_act_init(LutActTable *dst, void *scratch, size_t scratch_cap, int cols, int nt, int prec) {
-    size_t need = lut_act_scratch_bytes(cols, nt, prec);
+int lut_act_init_ex(LutActTable *dst, void *scratch, size_t scratch_cap,
+                    int cols, int nt, int prec, int act_kind) {
+    size_t need = lut_act_scratch_bytes_ex(cols, nt, prec, act_kind);
     if (!dst || !scratch || !need || scratch_cap < need) return -1;
 
     uintptr_t p = ((uintptr_t)scratch + 31u) & ~(uintptr_t)31u;
     size_t nb = (size_t)((cols + QBLOCK - 1) / QBLOCK);
-    size_t ng = nb * 8u;
+    size_t ng = nb * lut_act_groups_per_block(act_kind);
     size_t T  = (size_t)nt;
     size_t align_mask = 31u;
     size_t meta_sz = (T * nb * sizeof(float) + align_mask) & ~align_mask;
@@ -108,10 +115,15 @@ int lut_act_init(LutActTable *dst, void *scratch, size_t scratch_cap, int cols, 
         dst->bsum  = (float *)p;       p += meta_sz;
         dst->prec  = LUT_PREC_INT16;
     }
-    dst->cols = cols;
-    dst->nb   = (int)nb;
-    dst->nt   = nt;
+    dst->cols     = cols;
+    dst->nb       = (int)nb;
+    dst->nt       = nt;
+    dst->act_kind = act_kind;
     return 0;
+}
+
+int lut_act_init(LutActTable *dst, void *scratch, size_t scratch_cap, int cols, int nt, int prec) {
+    return lut_act_init_ex(dst, scratch, scratch_cap, cols, nt, prec, LUT_ACT_BP4);
 }
 
 int lut_act_gather_rows(LutActTable *dst, void *scratch, size_t scratch_cap,
@@ -119,20 +131,21 @@ int lut_act_gather_rows(LutActTable *dst, void *scratch, size_t scratch_cap,
     if (!dst || !scratch || !src || !tok_ids || sub_nt < 1 || sub_nt > LUT_MAX_KERNEL_T || src->nb <= 0) {
         return -1;
     }
-    if (lut_act_init(dst, scratch, scratch_cap, src->cols, sub_nt, src->prec) != 0) {
+    if (lut_act_init_ex(dst, scratch, scratch_cap, src->cols, sub_nt, src->prec, src->act_kind) != 0) {
         return -1;
     }
     size_t nb = (size_t)src->nb;
+    size_t grp_stride = lut_act_groups_per_block(src->act_kind) * 16u;
     for (int r = 0; r < sub_nt; r++) {
         int tok = tok_ids[r];
         if (tok < 0 || tok >= src->nt) return -1;
         size_t s_off = (size_t)tok * nb;
         size_t d_off = (size_t)r * nb;
         if (src->prec == LUT_PREC_FP32) {
-            memcpy(dst->f32 + d_off * 128u, src->f32 + s_off * 128u, nb * 128u * sizeof(float));
+            memcpy(dst->f32 + d_off * grp_stride, src->f32 + s_off * grp_stride, nb * grp_stride * sizeof(float));
         } else {
-            memcpy(dst->lo + d_off * 128u, src->lo + s_off * 128u, nb * 128u);
-            memcpy(dst->hi + d_off * 128u, src->hi + s_off * 128u, nb * 128u);
+            memcpy(dst->lo + d_off * grp_stride, src->lo + s_off * grp_stride, nb * grp_stride);
+            memcpy(dst->hi + d_off * grp_stride, src->hi + s_off * grp_stride, nb * grp_stride);
         }
         memcpy(dst->scale + d_off, src->scale + s_off, nb * sizeof(float));
         memcpy(dst->bsum  + d_off, src->bsum  + s_off, nb * sizeof(float));
@@ -140,9 +153,137 @@ int lut_act_gather_rows(LutActTable *dst, void *scratch, size_t scratch_cap,
     return 0;
 }
 
-void lut_act_build_ref(const float *x, int x_stride, int cols, int nt, int prec, LutActTable *dst) {
+void lut_act_build_ref_ex(const float *x, int x_stride, int cols, int nt, int prec, int act_kind, LutActTable *dst) {
     if (!x || !dst || cols <= 0 || nt <= 0) return;
     int nb = (cols + QBLOCK - 1) / QBLOCK;
+    dst->act_kind = act_kind;
+
+    if (act_kind == LUT_ACT_TL1) {
+        for (int t = 0; t < nt; t++) {
+            const float *xt = x + (size_t)t * (size_t)x_stride;
+            for (int b = 0; b < nb; b++) {
+                float xv[QBLOCK];
+                float S_b = 0.0f;
+                int base = b * QBLOCK;
+                for (int j = 0; j < QBLOCK; j++) {
+                    float v = (base + j < cols) ? xt[base + j] : 0.0f;
+                    xv[j] = v;
+                    S_b += v;
+                }
+                float L[16][16];
+                float A_b = 0.0f;
+                for (int p = 0; p < 16; p++) {
+                    float a = xv[2 * p + 0];
+                    float c = xv[2 * p + 1];
+                    L[p][0]  = -a - c;
+                    L[p][1]  = -c;
+                    L[p][2]  =  a - c;
+                    L[p][3]  =  0.0f;
+                    L[p][4]  = -a;
+                    L[p][5]  =  0.0f;
+                    L[p][6]  =  a;
+                    L[p][7]  =  0.0f;
+                    L[p][8]  = -a + c;
+                    L[p][9]  =  c;
+                    L[p][10] =  a + c;
+                    L[p][11] =  0.0f;
+                    L[p][12] =  0.0f;
+                    L[p][13] =  0.0f;
+                    L[p][14] =  0.0f;
+                    L[p][15] =  0.0f;
+                    float av = fabsf(a) + fabsf(c);
+                    if (av > A_b) A_b = av;
+                }
+                size_t tb = (size_t)t * (size_t)dst->nb + (size_t)b;
+                dst->bsum[tb] = S_b;
+                if (prec == LUT_PREC_FP32) {
+                    dst->scale[tb] = 1.0f;
+                    memcpy(dst->f32 + tb * 256u, L, sizeof(L));
+                } else {
+                    float sb  = A_b / 2047.0f;
+                    float inv = (A_b > 0.0f) ? (2047.0f / A_b) : 0.0f;
+                    dst->scale[tb] = sb;
+                    uint8_t *dlo = dst->lo + tb * 256u;
+                    int8_t  *dhi = dst->hi + tb * 256u;
+                    for (int p = 0; p < 16; p++) {
+                        for (int k = 0; k < 16; k++) {
+                            long ql = lrintf(L[p][k] * inv);
+                            if (ql < -2047L) ql = -2047L;
+                            if (ql >  2047L) ql =  2047L;
+                            uint16_t u16 = (uint16_t)(int16_t)ql;
+                            dlo[p * 16 + k] = (uint8_t)(u16 & 0xFFu);
+                            dhi[p * 16 + k] = (int8_t)(u16 >> 8);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (act_kind == LUT_ACT_TL2) {
+        for (int t = 0; t < nt; t++) {
+            const float *xt = x + (size_t)t * (size_t)x_stride;
+            for (int b = 0; b < nb; b++) {
+                float xv[QBLOCK];
+                float S_b = 0.0f;
+                int base = b * QBLOCK;
+                for (int j = 0; j < QBLOCK; j++) {
+                    float v = (base + j < cols) ? xt[base + j] : 0.0f;
+                    xv[j] = v;
+                    S_b += v;
+                }
+                float L[11][16];
+                float A_b = 0.0f;
+                for (int g = 0; g < 11; g++) {
+                    float x0 = xv[3 * g + 0];
+                    float x1 = xv[3 * g + 1];
+                    float x2 = (g < 10) ? xv[3 * g + 2] : 0.0f;
+                    L[g][0]  = 0.0f;
+                    L[g][1]  = x2;
+                    L[g][2]  = x1 - x2;
+                    L[g][3]  = x1;
+                    L[g][4]  = x1 + x2;
+                    L[g][5]  = x0 - x1 - x2;
+                    L[g][6]  = x0 - x1;
+                    L[g][7]  = x0 - x1 + x2;
+                    L[g][8]  = x0 - x2;
+                    L[g][9]  = x0;
+                    L[g][10] = x0 + x2;
+                    L[g][11] = x0 + x1 - x2;
+                    L[g][12] = x0 + x1;
+                    L[g][13] = x0 + x1 + x2;
+                    L[g][14] = 0.0f;
+                    L[g][15] = 0.0f;
+                    float av = fabsf(x0) + fabsf(x1) + fabsf(x2);
+                    if (av > A_b) A_b = av;
+                }
+                size_t tb = (size_t)t * (size_t)dst->nb + (size_t)b;
+                dst->bsum[tb] = S_b;
+                if (prec == LUT_PREC_FP32) {
+                    dst->scale[tb] = 1.0f;
+                    memcpy(dst->f32 + tb * 176u, L, sizeof(L));
+                } else {
+                    float sb  = A_b / 2047.0f;
+                    float inv = (A_b > 0.0f) ? (2047.0f / A_b) : 0.0f;
+                    dst->scale[tb] = sb;
+                    uint8_t *dlo = dst->lo + tb * 176u;
+                    int8_t  *dhi = dst->hi + tb * 176u;
+                    for (int g = 0; g < 11; g++) {
+                        for (int k = 0; k < 16; k++) {
+                            long ql = lrintf(L[g][k] * inv);
+                            if (ql < -2047L) ql = -2047L;
+                            if (ql >  2047L) ql =  2047L;
+                            uint16_t u16 = (uint16_t)(int16_t)ql;
+                            dlo[g * 16 + k] = (uint8_t)(u16 & 0xFFu);
+                            dhi[g * 16 + k] = (int8_t)(u16 >> 8);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     for (int t = 0; t < nt; t++) {
         const float *xt = x + (size_t)t * (size_t)x_stride;
@@ -212,14 +353,22 @@ void lut_act_build_ref(const float *x, int x_stride, int cols, int nt, int prec,
     }
 }
 
-void lut_act_build_cpu(const float *x, int x_stride, int cols, int nt, int prec, LutActTable *dst) {
+void lut_act_build_ref(const float *x, int x_stride, int cols, int nt, int prec, LutActTable *dst) {
+    lut_act_build_ref_ex(x, x_stride, cols, nt, prec, LUT_ACT_BP4, dst);
+}
+
+void lut_act_build_cpu_ex(const float *x, int x_stride, int cols, int nt, int prec, int act_kind, LutActTable *dst) {
 #if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
-    lut_act_build_x86(x, x_stride, cols, nt, prec, dst);
+    lut_act_build_x86_ex(x, x_stride, cols, nt, prec, act_kind, dst);
 #elif defined(__aarch64__) || defined(_M_ARM64)
-    lut_act_build_arm(x, x_stride, cols, nt, prec, dst);
+    lut_act_build_arm_ex(x, x_stride, cols, nt, prec, act_kind, dst);
 #else
-    lut_act_build_ref(x, x_stride, cols, nt, prec, dst);
+    lut_act_build_ref_ex(x, x_stride, cols, nt, prec, act_kind, dst);
 #endif
+}
+
+void lut_act_build_cpu(const float *x, int x_stride, int cols, int nt, int prec, LutActTable *dst) {
+    lut_act_build_cpu_ex(x, x_stride, cols, nt, prec, LUT_ACT_BP4, dst);
 }
 
 /* Exact weight code (0..7 for WT_Q3, 0..3 for WT_Q2A) matching asym_code in src/kernels.c. */
@@ -526,6 +675,254 @@ void lut_dot_bp4_tile_ref(const QMat *W0, const LutTensorView *compiled, int64_t
     }
 }
 
+static inline uint8_t lut_ref_tq2_code(const uint8_t *qb, int j) {
+    uint8_t c = (uint8_t)((qb[j >> 2] >> (2 * (j & 3))) & 3u);
+    return (c > 2u) ? 1u : c;
+}
+
+static inline void lut_accum_tl1_block_ref(float d_b, int b, const uint8_t idx16[16],
+                                           const LutActTable *act, float acc[4]) {
+    int nt = act->nt;
+    if (act->prec == LUT_PREC_FP32) {
+        for (int t = 0; t < nt; t++) {
+            size_t tb = (size_t)t * (size_t)act->nb + (size_t)b;
+            const float *tf = act->f32 + tb * 256u;
+            float sum = 0.0f;
+            for (int p = 0; p < 16; p++) sum += tf[(size_t)p * 16u + idx16[p]];
+            acc[t] += d_b * act->scale[tb] * sum;
+        }
+    } else {
+        for (int t = 0; t < nt; t++) {
+            size_t tb = (size_t)t * (size_t)act->nb + (size_t)b;
+            const uint8_t *tlo = act->lo + tb * 256u;
+            const int8_t  *thi = act->hi + tb * 256u;
+            int32_t s_hi = 0;
+            uint32_t s_lo = 0;
+            for (int p = 0; p < 16; p++) {
+                uint8_t id = idx16[p];
+                s_hi += (int32_t)thi[(size_t)p * 16u + id];
+                s_lo += (uint32_t)tlo[(size_t)p * 16u + id];
+            }
+            int32_t sum = s_hi * 256 + (int32_t)s_lo;
+            acc[t] += d_b * act->scale[tb] * (float)sum;
+        }
+    }
+}
+
+static inline void lut_accum_tl2_block_ref(float d_b, int b, const uint8_t idx11[11],
+                                           const uint8_t sgn11[11],
+                                           const LutActTable *act, float acc[4]) {
+    int nt = act->nt;
+    if (act->prec == LUT_PREC_FP32) {
+        for (int t = 0; t < nt; t++) {
+            size_t tb = (size_t)t * (size_t)act->nb + (size_t)b;
+            const float *tf = act->f32 + tb * 176u;
+            float sum = 0.0f;
+            for (int g = 0; g < 11; g++) {
+                float v = tf[(size_t)g * 16u + idx11[g]];
+                sum += sgn11[g] ? -v : v;
+            }
+            acc[t] += d_b * act->scale[tb] * sum;
+        }
+    } else {
+        for (int t = 0; t < nt; t++) {
+            size_t tb = (size_t)t * (size_t)act->nb + (size_t)b;
+            const uint8_t *tlo = act->lo + tb * 176u;
+            const int8_t  *thi = act->hi + tb * 176u;
+            int32_t sum = 0;
+            for (int g = 0; g < 11; g++) {
+                uint8_t id = idx11[g];
+                int32_t v = (int32_t)thi[(size_t)g * 16u + id] * 256 + (int32_t)tlo[(size_t)g * 16u + id];
+                sum += sgn11[g] ? -v : v;
+            }
+            acc[t] += d_b * act->scale[tb] * (float)sum;
+        }
+    }
+}
+
+void lut_dot_tq2_ref(const uint8_t *row, int cols, const LutActTable *act, float *res) {
+    if (!row || !act || !res || cols <= 0 || (cols % QBLOCK) != 0 || act->nt < 1 || act->nt > 4) return;
+    int nt = act->nt;
+    int nb = cols / QBLOCK;
+    float row_d;
+    memcpy(&row_d, row, 4u);
+    const uint8_t *sc_p = row + 4u;
+    const uint8_t *q_p  = row + 4u + 2u * (size_t)nb;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (act->act_kind == LUT_ACT_TL2) {
+        for (int b = 0; b < nb; b++) {
+            uint16_t h;
+            memcpy(&h, sc_p + 2u * (size_t)b, 2u);
+            float d_b = f16_to_f32(h);
+            const uint8_t *qb = q_p + (size_t)b * 8u;
+            uint8_t idx11[11], sgn11[11];
+            for (int g = 0; g < 11; g++) {
+                uint8_t c0 = lut_ref_tq2_code(qb, 3 * g + 0);
+                uint8_t c1 = lut_ref_tq2_code(qb, 3 * g + 1);
+                uint8_t c2 = (g < 10) ? lut_ref_tq2_code(qb, 3 * g + 2) : 1u;
+                int raw = 9 * (int)c0 + 3 * (int)c1 + (int)c2;
+                if (raw >= 13) { idx11[g] = (uint8_t)(raw - 13); sgn11[g] = 0u; }
+                else           { idx11[g] = (uint8_t)(13 - raw); sgn11[g] = 1u; }
+            }
+            lut_accum_tl2_block_ref(d_b, b, idx11, sgn11, act, acc);
+        }
+    } else {
+        for (int b = 0; b < nb; b++) {
+            uint16_t h;
+            memcpy(&h, sc_p + 2u * (size_t)b, 2u);
+            float d_b = f16_to_f32(h);
+            const uint8_t *qb = q_p + (size_t)b * 8u;
+            uint8_t idx16[16];
+            for (int k = 0; k < 8; k++) {
+                uint8_t c0 = lut_ref_tq2_code(qb, 4 * k + 0);
+                uint8_t c1 = lut_ref_tq2_code(qb, 4 * k + 1);
+                uint8_t c2 = lut_ref_tq2_code(qb, 4 * k + 2);
+                uint8_t c3 = lut_ref_tq2_code(qb, 4 * k + 3);
+                idx16[2 * k + 0] = (uint8_t)(c0 | (c1 << 2));
+                idx16[2 * k + 1] = (uint8_t)(c2 | (c3 << 2));
+            }
+            lut_accum_tl1_block_ref(d_b, b, idx16, act, acc);
+        }
+    }
+    for (int t = 0; t < nt; t++) res[t] = row_d * acc[t];
+}
+
+void lut_dot_tl_tile_ref(const QMat *W0, const LutTensorView *compiled, int64_t r0, int nrows,
+                         const LutActTable *act, float *out, int out_stride) {
+    if (!W0 || !W0->data || !act || !out || nrows <= 0 || act->nt < 1 || act->nt > 4) return;
+    int nt = act->nt;
+    int64_t r = r0;
+    int64_t r_end = r0 + nrows;
+    float res[4];
+
+    if (!compiled || !compiled->data ||
+        (compiled->tile_rows != 4u && compiled->tile_rows != 16u) ||
+        compiled->cols != W0->cols || compiled->src_type != WT_TQ2 ||
+        (compiled->kind != LUT_KIND_TL1 && compiled->kind != LUT_KIND_TL2)) {
+        for (; r < r_end; r++) {
+            lut_dot_tq2_ref(W0->data + (size_t)r * W0->row_bytes, W0->cols, act, res);
+            for (int t = 0; t < nt; t++) out[(size_t)t * (size_t)out_stride + (size_t)r] = res[t];
+        }
+        return;
+    }
+
+    const int64_t tr = (int64_t)compiled->tile_rows;
+    const size_t  utr = (size_t)compiled->tile_rows;
+    const size_t  rb = lut_bp4_row_bytes((int)compiled->kind, compiled->cols);
+    const size_t  tile_stride = utr * rb;
+    const int     nb = compiled->cols / QBLOCK;
+
+    while (r < r_end && (r % tr) != 0) {
+        lut_dot_tq2_ref(W0->data + (size_t)r * W0->row_bytes, W0->cols, act, res);
+        for (int t = 0; t < nt; t++) out[(size_t)t * (size_t)out_stride + (size_t)r] = res[t];
+        r++;
+    }
+
+    while (r + tr <= r_end && r + tr <= compiled->rows_tiled && rb > 0u) {
+        const uint8_t *tile = compiled->data + (size_t)(r / tr) * tile_stride;
+        float row_d[16];
+        memcpy(row_d, tile, 4u * utr);
+        float acc[16][4];
+        memset(acc, 0, sizeof(acc));
+
+        if (compiled->kind == LUT_KIND_TL1) {
+            const size_t blk_stride = 10u * utr;
+            for (int b = 0; b < nb; b++) {
+                const uint8_t *cell  = tile + 4u * utr + (size_t)b * blk_stride;
+                const uint8_t *sc_p  = cell;
+                const uint8_t *idx_p = cell + 2u * utr;
+                for (size_t i = 0; i < utr; i++) {
+                    float d_b = f16_to_f32(lut_ref_u16(sc_p + 2u * i));
+                    uint8_t idx16[16];
+                    for (int k = 0; k < 8; k++) {
+                        uint8_t packed = idx_p[(size_t)k * utr + i];
+                        idx16[2 * k + 0] = packed & 0x0Fu;
+                        idx16[2 * k + 1] = (uint8_t)(packed >> 4);
+                    }
+                    lut_accum_tl1_block_ref(d_b, b, idx16, act, acc[i]);
+                }
+            }
+        } else {
+            const uint8_t *cur = tile + 4u * utr;
+            const int npairs = nb / 2;
+            for (int p = 0; p < npairs; p++) {
+                const int b0 = 2 * p;
+                const int b1 = b0 + 1;
+                const uint8_t *sc0_p = cur;
+                const uint8_t *sc1_p = cur + 2u * utr;
+                const uint8_t *idx_p = cur + 4u * utr;
+                const uint8_t *sgn_p = cur + 15u * utr;
+
+                uint16_t sgn0_16[11] = {0}, sgn1_16[11] = {0};
+                if (utr == 16u) {
+                    memcpy(sgn0_16, sgn_p, 22u);
+                    memcpy(sgn1_16, sgn_p + 22u, 22u);
+                } else {
+                    for (int g = 0; g < 11; g++) {
+                        sgn0_16[g] = (uint16_t)(sgn_p[g] & 0x0Fu);
+                        sgn1_16[g] = (uint16_t)(sgn_p[g] >> 4);
+                    }
+                }
+                for (size_t i = 0; i < utr; i++) {
+                    float d0 = f16_to_f32(lut_ref_u16(sc0_p + 2u * i));
+                    float d1 = f16_to_f32(lut_ref_u16(sc1_p + 2u * i));
+                    uint8_t idx0[11], s0[11], idx1[11], s1[11];
+                    for (int g = 0; g < 11; g++) {
+                        uint8_t packed = idx_p[(size_t)g * utr + i];
+                        idx0[g] = packed & 0x0Fu;
+                        idx1[g] = (uint8_t)(packed >> 4);
+                        s0[g]   = (uint8_t)((sgn0_16[g] >> i) & 1u);
+                        s1[g]   = (uint8_t)((sgn1_16[g] >> i) & 1u);
+                    }
+                    lut_accum_tl2_block_ref(d0, b0, idx0, s0, act, acc[i]);
+                    lut_accum_tl2_block_ref(d1, b1, idx1, s1, act, acc[i]);
+                }
+                cur += 18u * utr;
+            }
+            if (nb & 1) {
+                const int b = nb - 1;
+                const uint8_t *sc_p  = cur;
+                const uint8_t *idx_p = cur + 2u * utr;
+                const uint8_t *sgn_p = cur + 8u * utr;
+                uint16_t sgn_16[11] = {0};
+                if (utr == 16u) {
+                    memcpy(sgn_16, sgn_p, 22u);
+                } else {
+                    for (int u = 0; u < 5; u++) {
+                        sgn_16[2 * u]     = (uint16_t)(sgn_p[u] & 0x0Fu);
+                        sgn_16[2 * u + 1] = (uint16_t)(sgn_p[u] >> 4);
+                    }
+                    sgn_16[10] = (uint16_t)(sgn_p[5] & 0x0Fu);
+                }
+                for (size_t i = 0; i < utr; i++) {
+                    float d_b = f16_to_f32(lut_ref_u16(sc_p + 2u * i));
+                    uint8_t idx11[11], s11[11];
+                    for (int u = 0; u < 6; u++) {
+                        uint8_t packed = idx_p[(size_t)u * utr + i];
+                        idx11[2 * u] = packed & 0x0Fu;
+                        if (2 * u + 1 < 11) idx11[2 * u + 1] = (uint8_t)(packed >> 4);
+                    }
+                    for (int g = 0; g < 11; g++) s11[g] = (uint8_t)((sgn_16[g] >> i) & 1u);
+                    lut_accum_tl2_block_ref(d_b, b, idx11, s11, act, acc[i]);
+                }
+            }
+        }
+
+        for (size_t i = 0; i < utr; i++) {
+            for (int t = 0; t < nt; t++) {
+                out[(size_t)t * (size_t)out_stride + (size_t)(r + (int64_t)i)] = row_d[i] * acc[i][t];
+            }
+        }
+        r += tr;
+    }
+
+    for (; r < r_end; r++) {
+        lut_dot_tq2_ref(W0->data + (size_t)r * W0->row_bytes, W0->cols, act, res);
+        for (int t = 0; t < nt; t++) out[(size_t)t * (size_t)out_stride + (size_t)r] = res[t];
+    }
+}
+
 void lut_dot_rows_compiled_cpu(const QMat *W0, const LutTensorView *compiled, int64_t r0, int nrows,
                                const int8_t *xq, const float *xd, int x_cols,
                                const LutActTable *act, float *out, int out_stride) {
@@ -543,7 +940,11 @@ void lut_dot_rows_compiled_cpu(const QMat *W0, const LutTensorView *compiled, in
     (void)xd;
     (void)x_cols;
     if (!act || act->nt < 1 || act->nt > 4) return;
-    lut_dot_bp4_tile_ref(W0, compiled, r0, nrows, act, out, out_stride);
+    if (W0->type == WT_TQ2) {
+        lut_dot_tl_tile_ref(W0, compiled, r0, nrows, act, out, out_stride);
+    } else {
+        lut_dot_bp4_tile_ref(W0, compiled, r0, nrows, act, out, out_stride);
+    }
 #endif
 }
 

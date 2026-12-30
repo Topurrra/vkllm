@@ -29,6 +29,7 @@
 #include "operations/public/attention_exp.h"
 #include "operations/public/lut_plan.h"
 #include "formats/public/lut_cache.h"
+#include "tensor_projection.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,8 +70,10 @@ typedef struct {
     size_t lut_hoist_cap, lut_batch_cap;
     LutActTable lut_hoist_tab;
     const float *lut_hoist_xf;
-    int lut_hoist_stride, lut_hoist_cols, lut_hoist_nt;
+    int lut_hoist_stride, lut_hoist_cols, lut_hoist_nt, lut_hoist_kind;
     int lut_hoist_built, lut_hoist_active, lut_sensitive;
+    const float **attn_sub_norm;
+    const float **ffn_sub_norm;
     unsigned overflow, watch;
     int evidence_role;
     const char *route_reason;
@@ -1531,6 +1534,108 @@ static uint64_t gg_unperm_index(uint64_t dst_r, int hd, int rot) {
    For interleaved-RoPE GGUF (llama/mistral), Q/K rows are un-permuted to
    split-half order once here so CPU and Vulkan share exact split-half RoPE.
    This rearrangement does not dequantize or reround any low-bit weights. */
+/* Lossless GGUF ternary (TQ1_0 / TQ2_0 / I2_S) -> canonical WT_TQ2 row transcoders (Phase L3). */
+static inline void tq2_pack_row_codes(const uint8_t *codes, int n, uint8_t *dst_q) {
+    for (int k = 0; k < n / 4; k++) {
+        uint8_t c0 = codes[4 * k + 0]; if (c0 > 2u) c0 = 1u;
+        uint8_t c1 = codes[4 * k + 1]; if (c1 > 2u) c1 = 1u;
+        uint8_t c2 = codes[4 * k + 2]; if (c2 > 2u) c2 = 1u;
+        uint8_t c3 = codes[4 * k + 3]; if (c3 > 2u) c3 = 1u;
+        dst_q[k] = (uint8_t)(c0 | (c1 << 2) | (c2 << 4) | (c3 << 6));
+    }
+}
+
+static int tq1_0_row_to_tq2(const uint8_t *src, int cols, uint8_t *dst) {
+    static const uint8_t pow3[5] = { 1u, 3u, 9u, 27u, 81u };
+    int nb = cols / QBLOCK;
+    int nb256 = cols / 256;
+    float row_d = 1.0f;
+    memcpy(dst, &row_d, 4u);
+    uint8_t *sc_dst = dst + 4u;
+    uint8_t *q_dst  = dst + 4u + (size_t)nb * 2u;
+    for (int sb = 0; sb < nb256; sb++) {
+        const uint8_t *b = src + (size_t)sb * 54u;
+        const uint8_t *qs = b;
+        const uint8_t *qh = b + 48u;
+        uint16_t d16;
+        memcpy(&d16, b + 52u, 2u);
+        if ((d16 & 0x7c00u) == 0x7c00u) return -1;
+        for (int k = 0; k < 8; k++) memcpy(sc_dst + (size_t)(8 * sb + k) * 2u, &d16, 2u);
+        uint8_t codes[256];
+        for (int n = 0; n < 5; n++) {
+            for (int m = 0; m < 32; m++) {
+                uint8_t q = (uint8_t)(qs[m] * pow3[n]);
+                codes[32 * n + m] = (uint8_t)(((uint16_t)q * 3u) >> 8);
+            }
+        }
+        for (int n = 0; n < 5; n++) {
+            for (int m = 0; m < 16; m++) {
+                uint8_t q = (uint8_t)(qs[32 + m] * pow3[n]);
+                codes[160 + 16 * n + m] = (uint8_t)(((uint16_t)q * 3u) >> 8);
+            }
+        }
+        for (int n = 0; n < 4; n++) {
+            for (int m = 0; m < 4; m++) {
+                uint8_t q = (uint8_t)(qh[m] * pow3[n]);
+                codes[240 + 4 * n + m] = (uint8_t)(((uint16_t)q * 3u) >> 8);
+            }
+        }
+        tq2_pack_row_codes(codes, 256, q_dst + (size_t)sb * 64u);
+    }
+    return 0;
+}
+
+static int tq2_0_row_to_tq2(const uint8_t *src, int cols, uint8_t *dst) {
+    int nb = cols / QBLOCK;
+    int nb256 = cols / 256;
+    float row_d = 1.0f;
+    memcpy(dst, &row_d, 4u);
+    uint8_t *sc_dst = dst + 4u;
+    uint8_t *q_dst  = dst + 4u + (size_t)nb * 2u;
+    for (int sb = 0; sb < nb256; sb++) {
+        const uint8_t *b = src + (size_t)sb * 66u;
+        const uint8_t *qs = b;
+        uint16_t d16;
+        memcpy(&d16, b + 64u, 2u);
+        if ((d16 & 0x7c00u) == 0x7c00u) return -1;
+        for (int k = 0; k < 8; k++) memcpy(sc_dst + (size_t)(8 * sb + k) * 2u, &d16, 2u);
+        uint8_t codes[256];
+        for (int jj = 0; jj < 2; jj++) {
+            int j_off = jj * 32;
+            for (int l = 0; l < 4; l++) {
+                for (int m = 0; m < 32; m++) {
+                    uint8_t v = (uint8_t)((qs[j_off + m] >> (2 * l)) & 3u);
+                    codes[j_off * 4 + l * 32 + m] = (v > 2u) ? 1u : v;
+                }
+            }
+        }
+        tq2_pack_row_codes(codes, 256, q_dst + (size_t)sb * 64u);
+    }
+    return 0;
+}
+
+static void i2_s_row_to_tq2(const uint8_t *src, int cols, float i2_scale, uint8_t *dst) {
+    int nb = cols / QBLOCK;
+    int nblk128 = cols / 128;
+    uint16_t one16 = 0x3C00u;
+    memcpy(dst, &i2_scale, 4u);
+    uint8_t *sc_dst = dst + 4u;
+    uint8_t *q_dst  = dst + 4u + (size_t)nb * 2u;
+    for (int b = 0; b < nb; b++) memcpy(sc_dst + (size_t)b * 2u, &one16, 2u);
+    for (int blk = 0; blk < nblk128; blk++) {
+        const uint8_t *bp = src + (size_t)blk * 32u;
+        uint8_t codes[128];
+        for (int gp = 0; gp < 32; gp++) {
+            uint8_t byte = bp[gp];
+            codes[0  + gp] = (uint8_t)((byte >> 6) & 3u);
+            codes[32 + gp] = (uint8_t)((byte >> 4) & 3u);
+            codes[64 + gp] = (uint8_t)((byte >> 2) & 3u);
+            codes[96 + gp] = (uint8_t)(byte & 3u);
+        }
+        tq2_pack_row_codes(codes, 128, q_dst + (size_t)blk * 32u);
+    }
+}
+
 static int gg_load_weights(Model *m) {
     ModelStorage *r=rm_store(m);
     const ModelMeta *meta=r->gguf_meta;
@@ -1629,6 +1734,37 @@ static int gg_load_weights(Model *m) {
                         return -1;
                     }
                     memcpy(y+4*j,&v,4);
+                }
+            }
+        } else if (g->ggml_type==34 || g->ggml_type==35 || g->ggml_type==36) {
+            size_t dst_rb = weight_row_bytes(WT_TQ2, (int)cols);
+            float i2_scale = 1.0f;
+            if (g->ggml_type == 36) {
+                memcpy(&i2_scale, src + (size_t)(rows * cols) / 4u, 4u);
+                if (!isfinite(i2_scale)) {
+                    fprintf(stderr, "error: nonfinite GGUF I2_S scale in %s\n", a->name);
+                    return -1;
+                }
+            }
+            size_t src_rb = g->ggml_type == 34 ? (size_t)(cols / 256) * 54u
+                          : g->ggml_type == 35 ? (size_t)(cols / 256) * 66u
+                                               : (size_t)(cols / 4);
+            for (uint64_t row = 0; row < rows; ++row) {
+                uint64_t srow = unperm ? gg_unperm_index(row, hd, rot) : row;
+                const uint8_t *x = src + (size_t)srow * src_rb;
+                uint8_t *y = dst + (size_t)row * dst_rb;
+                if (g->ggml_type == 34) {
+                    if (tq1_0_row_to_tq2(x, (int)cols, y) != 0) {
+                        fprintf(stderr, "error: nonfinite GGUF TQ1_0 scale in %s row %zu\n", a->name, (size_t)row);
+                        return -1;
+                    }
+                } else if (g->ggml_type == 35) {
+                    if (tq2_0_row_to_tq2(x, (int)cols, y) != 0) {
+                        fprintf(stderr, "error: nonfinite GGUF TQ2_0 scale in %s row %zu\n", a->name, (size_t)row);
+                        return -1;
+                    }
+                } else {
+                    i2_s_row_to_tq2(x, (int)cols, i2_scale, y);
                 }
             }
         } else {
@@ -1736,7 +1872,7 @@ static int mapped_extent(const Model *m, const QMat *w, uint64_t *off) {
 static int expert_format(const QMat *a) {
     switch (weight_rp_base(a->type)) {
     case WT_F32: return 1;
-    case WT_Q8: case WT_Q4: case WT_Q2: case WT_IQ4NL: case WT_KF4:
+    case WT_Q8: case WT_Q4: case WT_Q2: case WT_IQ4NL: case WT_KF4: case WT_TQ2:
         return a->cols%QBLOCK==0;
     case WT_Q3: case WT_Q2A: return a->cols%256==0;
     default: return 0;
@@ -2275,6 +2411,7 @@ typedef struct {
     int key_stride[LUT_BATCH_MAX_TABS];
     int key_cols[LUT_BATCH_MAX_TABS];
     int key_nt[LUT_BATCH_MAX_TABS];
+    int key_kind[LUT_BATCH_MAX_TABS];
     void *heap[LUT_BATCH_MAX_TABS];
     int n_tabs;
 } MMLutState;
@@ -2308,6 +2445,12 @@ static int mm_needs_q8_input(const Model *m, const QMat *w, int T, int exact_nt1
     return 1;
 }
 
+static inline int lut_act_kind_for_job(const QMat *W0, const LutTensorView *view) {
+    if (!W0 || W0->type != WT_TQ2) return LUT_ACT_BP4;
+    if (view && view->data && view->kind == LUT_KIND_TL2) return LUT_ACT_TL2;
+    return LUT_ACT_TL1;
+}
+
 /* Lexical graph-level hoisting scope (Phase L2): pins one read-only activation vector [xf]
    across back-to-back mm_run calls and MoE expert jobs, lazy-building one L1D-resident
    LutActTable in RM_SCRATCH on first rt==1 use and invalidating immediately at lut_hoist_end. */
@@ -2316,6 +2459,7 @@ static inline void lut_hoist_end(Model *m) {
     ModelStorage *r = rm_store(m);
     r->lut_hoist_active = 0;
     r->lut_hoist_built  = 0;
+    r->lut_hoist_kind   = -1;
     r->lut_hoist_xf     = NULL;
 }
 
@@ -2326,28 +2470,33 @@ static inline void lut_hoist_begin(Model *m, const float *xf, int stride, int co
         nt < 1 || nt > LUT_HOIST_MAX_T) return;
     ModelStorage *r = rm_store(m);
     if (!r->lut_scratch || !r->lut_hoist_cap) return;
-    size_t need = lut_act_scratch_bytes(cols, nt, m->lut_prec);
+    size_t need = lut_act_scratch_bytes_ex(cols, nt, m->lut_prec, LUT_ACT_BP4);
     if (!need || need > r->lut_hoist_cap) return;
     r->lut_hoist_xf     = xf;
     r->lut_hoist_stride = stride;
     r->lut_hoist_cols   = cols;
     r->lut_hoist_nt     = nt;
+    r->lut_hoist_kind   = -1;
     r->lut_hoist_built  = 0;
     r->lut_hoist_active = 1;
 }
 
-static const LutActTable *lut_hoist_ensure(Model *m) {
+static const LutActTable *lut_hoist_ensure(Model *m, int want_kind) {
     ModelStorage *r = rm_store(m);
     if (!r->lut_hoist_active || !r->lut_scratch) return NULL;
     if (!r->lut_hoist_built) {
-        if (lut_act_init(&r->lut_hoist_tab, r->lut_scratch, r->lut_hoist_cap,
-                         r->lut_hoist_cols, r->lut_hoist_nt, m->lut_prec) != 0) {
-            r->lut_hoist_active = 0;
+        size_t need = lut_act_scratch_bytes_ex(r->lut_hoist_cols, r->lut_hoist_nt, m->lut_prec, want_kind);
+        if (!need || need > r->lut_hoist_cap) return NULL;
+        if (lut_act_init_ex(&r->lut_hoist_tab, r->lut_scratch, r->lut_hoist_cap,
+                            r->lut_hoist_cols, r->lut_hoist_nt, m->lut_prec, want_kind) != 0) {
             return NULL;
         }
-        lut_act_build_cpu(r->lut_hoist_xf, r->lut_hoist_stride, r->lut_hoist_cols,
-                          r->lut_hoist_nt, m->lut_prec, &r->lut_hoist_tab);
+        lut_act_build_cpu_ex(r->lut_hoist_xf, r->lut_hoist_stride, r->lut_hoist_cols,
+                             r->lut_hoist_nt, m->lut_prec, want_kind, &r->lut_hoist_tab);
+        r->lut_hoist_kind  = want_kind;
         r->lut_hoist_built = 1;
+    } else if (r->lut_hoist_kind != want_kind) {
+        return NULL;
     }
     return &r->lut_hoist_tab;
 }
@@ -2386,13 +2535,15 @@ static void mm_lut_prepare(Model *m, MMJob *packed, int n, MMLutState *st,
             }
         }
 
+        int want_kind = lut_act_kind_for_job(&packed[k].W0, &packed[k].lut_view);
+
         /* 1. Check graph-level hoisted scope first (0 rebuilds; 0 arena bytes for full/slice hits). */
         if (r->lut_hoist_active && cols == r->lut_hoist_cols) {
             if (!packed[k].lut_tok_ids &&
                 packed[k].xf == r->lut_hoist_xf &&
                 (nt == 1 || packed[k].xf_stride == r->lut_hoist_stride) &&
                 nt == r->lut_hoist_nt) {
-                const LutActTable *ht = lut_hoist_ensure(m);
+                const LutActTable *ht = lut_hoist_ensure(m, want_kind);
                 if (ht) {
                     packed[k].lut_route = 1;
                     packed[k].lut_act = ht;
@@ -2412,6 +2563,7 @@ static void mm_lut_prepare(Model *m, MMJob *packed, int n, MMLutState *st,
                             if (st->key_xf[t] == packed[k].xf &&
                                 st->key_cols[t] == cols &&
                                 st->key_nt[t] == nt &&
+                                st->key_kind[t] == want_kind &&
                                 (nt == 1 || st->key_stride[t] == packed[k].xf_stride)) {
                                 found = t;
                                 break;
@@ -2423,7 +2575,7 @@ static void mm_lut_prepare(Model *m, MMJob *packed, int n, MMLutState *st,
                             continue;
                         }
                         if (st->n_tabs < LUT_BATCH_MAX_TABS) {
-                            const LutActTable *ht = lut_hoist_ensure(m);
+                            const LutActTable *ht = lut_hoist_ensure(m, want_kind);
                             if (ht) {
                                 int idx = st->n_tabs++;
                                 st->tabs[idx]       = lut_act_slice(ht, t0, nt);
@@ -2431,6 +2583,7 @@ static void mm_lut_prepare(Model *m, MMJob *packed, int n, MMLutState *st,
                                 st->key_stride[idx] = packed[k].xf_stride;
                                 st->key_cols[idx]   = cols;
                                 st->key_nt[idx]     = nt;
+                                st->key_kind[idx]   = want_kind;
                                 st->heap[idx]       = NULL;
                                 packed[k].lut_route = 1;
                                 packed[k].lut_act   = &st->tabs[idx];
@@ -2441,8 +2594,8 @@ static void mm_lut_prepare(Model *m, MMJob *packed, int n, MMLutState *st,
                 }
             }
             if (packed[k].lut_tok_ids && st->n_tabs < LUT_BATCH_MAX_TABS) {
-                const LutActTable *ht = lut_hoist_ensure(m);
-                size_t need = lut_act_scratch_bytes(cols, nt, m->lut_prec);
+                const LutActTable *ht = lut_hoist_ensure(m, want_kind);
+                size_t need = lut_act_scratch_bytes_ex(cols, nt, m->lut_prec, want_kind);
                 if (ht && need) {
                     void *mem = NULL, *hmem = NULL;
                     if (arena_buf && arena_off <= arena_cap && need <= arena_cap - arena_off) {
@@ -2461,6 +2614,7 @@ static void mm_lut_prepare(Model *m, MMJob *packed, int n, MMLutState *st,
                             st->key_stride[idx] = 0;
                             st->key_cols[idx]   = cols;
                             st->key_nt[idx]     = nt;
+                            st->key_kind[idx]   = want_kind;
                             st->heap[idx]       = hmem;
                             st->n_tabs          = idx + 1;
                             packed[k].lut_route = 1;
@@ -2475,14 +2629,15 @@ static void mm_lut_prepare(Model *m, MMJob *packed, int n, MMLutState *st,
 
         if (!packed[k].xf) continue;
 
-        /* 2. Batch-local deduplication across projections sharing identical (xf, stride, cols, nt). */
+        /* 2. Batch-local deduplication across projections sharing identical (xf, stride, cols, nt, act_kind). */
         int found = -1;
         if (!packed[k].lut_tok_ids) {
             for (int t = 0; t < st->n_tabs; t++) {
                 if (st->key_xf[t] == packed[k].xf &&
                     st->key_stride[t] == packed[k].xf_stride &&
                     st->key_cols[t] == cols &&
-                    st->key_nt[t] == nt) {
+                    st->key_nt[t] == nt &&
+                    st->key_kind[t] == want_kind) {
                     found = t;
                     break;
                 }
@@ -2494,7 +2649,7 @@ static void mm_lut_prepare(Model *m, MMJob *packed, int n, MMLutState *st,
             continue;
         }
         if (st->n_tabs >= LUT_BATCH_MAX_TABS) continue;
-        size_t need = lut_act_scratch_bytes(cols, nt, m->lut_prec);
+        size_t need = lut_act_scratch_bytes_ex(cols, nt, m->lut_prec, want_kind);
         if (!need) continue;
         int idx = st->n_tabs;
         void *mem = NULL;
@@ -2508,15 +2663,16 @@ static void mm_lut_prepare(Model *m, MMJob *packed, int n, MMLutState *st,
             if (!hmem) continue;
             mem = hmem;
         }
-        if (lut_act_init(&st->tabs[idx], mem, need, cols, nt, m->lut_prec) != 0) {
+        if (lut_act_init_ex(&st->tabs[idx], mem, need, cols, nt, m->lut_prec, want_kind) != 0) {
             free(hmem);
             continue;
         }
-        lut_act_build_cpu(packed[k].xf, packed[k].xf_stride, cols, nt, m->lut_prec, &st->tabs[idx]);
+        lut_act_build_cpu_ex(packed[k].xf, packed[k].xf_stride, cols, nt, m->lut_prec, want_kind, &st->tabs[idx]);
         st->key_xf[idx]     = packed[k].lut_tok_ids ? NULL : packed[k].xf;
         st->key_stride[idx] = packed[k].xf_stride;
         st->key_cols[idx]   = cols;
         st->key_nt[idx]     = nt;
+        st->key_kind[idx]   = want_kind;
         st->heap[idx]       = hmem;
         st->n_tabs          = idx + 1;
         packed[k].lut_route = 1;
@@ -4530,6 +4686,11 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
             for (int d=0; d<hd; ++d) m->AO[h*hd+d]*=gate;
         }
     }
+    if (L->idx >= 0 && rm_view(m)->attn_sub_norm && rm_view(m)->attn_sub_norm[L->idx]) {
+        const float *sn = rm_view(m)->attn_sub_norm[L->idx];
+        for (int t = 0; t < T; t++)
+            rmsnorm(m->AO + (size_t)t * nh * hd, m->AO + (size_t)t * nh * hd, sn, nh * hd, m->eps, 0);
+    }
     if (skip_on(m, &L->c_out, T, m->skip)) { skip_mm(m, &L->c_out, m->skip, m->AO, nh * hd, T, m->Y, D); bias_rows(m->Y, D, L->o_b, D, T); return 0; }
     if (m->moe_stages && !m->slot0 && L==m->layers) moe_stage(m,"attention",T,nh*hd,m->AO);
 #ifdef VKLLM_METAL
@@ -4676,7 +4837,7 @@ static const VkllmTensor *dim_find(const Model *m, int layer, const char *suffix
     switch (weight_rp_base(q->type)) {
     case WT_F32: break;
     case WT_Q3: case WT_Q2A: if (cols%256) return NULL; break;
-    case WT_Q4: case WT_Q8: case WT_IQ4NL: case WT_KF4: if (cols%QBLOCK) return NULL; break;
+    case WT_Q4: case WT_Q8: case WT_IQ4NL: case WT_KF4: case WT_TQ2: if (cols%QBLOCK) return NULL; break;
     default: return NULL; /* vision F16 is not a native dense forward type */
     }
     return found;
@@ -4872,11 +5033,13 @@ int model_dense_imatrix_write(Model *m, const char *path, ModelStopFn stop, void
 
 static void dense_mlp(Model *m, Layer *L, int T, int exact_nt1) {
     int D = m->c[C_HIDDEN], I = L->inter ? L->inter : m->c[C_INTER];
+    int relu2 = (m->c[C_FAMILY] == FAMILY_LLAMA) && ((m->c[C_G_FLAGS] & 16) != 0);
+    const float *ffn_sn = (L->idx >= 0 && rm_view(m)->ffn_sub_norm) ? rm_view(m)->ffn_sub_norm[L->idx] : NULL;
     MMJob j[2];
     const float *pair=m->GU, *down_input=m->Hs;
 #ifdef VKLLM_METAL
     if (m->apple && !m->apple_head_only && T>=8 && !exact_nt1 && !profile && !m->ss_on &&
-        !m->gelu && !L->gate_b && !L->up_b && !L->down_b && !rm_store(m)->dense_imatrix &&
+        !m->gelu && !relu2 && !ffn_sn && !L->gate_b && !L->up_b && !L->down_b && !rm_store(m)->dense_imatrix &&
         !skip_on(m,&L->c_gu,T,0.5f*m->skip) && !skip_on(m,&L->c_down,T,m->skip) &&
         apple_compute_prompt_mlp(m->apple,&L->mlp_gate,&L->mlp_up,&L->mlp_down,m->X,m->Y,T,D,I,NULL)) return;
     int activated=0;
@@ -4889,7 +5052,7 @@ static void dense_mlp(Model *m, Layer *L, int T, int exact_nt1) {
 #ifdef VKLLM_METAL
         /* Consume borrowed outputs before the next Metal dispatch. Bypass
            consumers that require writable, persistent or instrumented GU. */
-        if (m->apple && !exact_nt1 && !m->ss_on && !L->gate_b && !L->up_b &&
+        if (m->apple && !exact_nt1 && !m->ss_on && !relu2 && !ffn_sn && !L->gate_b && !L->up_b &&
             !rm_store(m)->dense_imatrix && weight_is_q8(L->mlp_gate.type) && weight_is_q8(L->mlp_up.type)) {
             int silu=!m->gelu;
             const float *shared=apple_compute_pair(m->apple,&L->mlp_gate,&L->mlp_up,
@@ -4918,14 +5081,26 @@ static void dense_mlp(Model *m, Layer *L, int T, int exact_nt1) {
         if (L->mlp_down.type==WT_Q8 && !skip_on(m,&L->c_down,T,m->skip))
             down_input=pair;
         else memcpy(m->Hs,pair,(size_t)T*I*sizeof(float));
-    } else if (!m->apple || exact_nt1 ||
+    } else if (!m->apple || exact_nt1 || relu2 || ffn_sn ||
         apple_compute_gate(m->apple,weight_is_q8(L->mlp_gate.type),pair,m->Hs,T,I,m->gelu))
 #endif
     for (int t = 0; t < T; t++) {
         const float *g = pair + (size_t)t * 2 * I;
         float *h = m->Hs + (size_t)t * I;
-        if (m->gelu) for (int i = 0; i < I; i++) h[i] = gelu_tanhf(g[i]) * g[I + i];
-        else for (int i = 0; i < I; i++) h[i] = siluf(g[i]) * g[I + i];
+        if (relu2) {
+            for (int i = 0; i < I; i++) {
+                float gi = g[i] > 0.0f ? g[i] : 0.0f;
+                h[i] = (gi * gi) * g[I + i];
+            }
+        } else if (m->gelu) {
+            for (int i = 0; i < I; i++) h[i] = gelu_tanhf(g[i]) * g[I + i];
+        } else {
+            for (int i = 0; i < I; i++) h[i] = siluf(g[i]) * g[I + i];
+        }
+    }
+    if (ffn_sn) {
+        for (int t = 0; t < T; t++)
+            rmsnorm(m->Hs + (size_t)t * I, m->Hs + (size_t)t * I, ffn_sn, I, m->eps, 0);
     }
     DenseImatrix *di=rm_store(m)->dense_imatrix;
     if (di) dim_collect(di,m,L,T,D,I);
@@ -4975,7 +5150,7 @@ static void imatrix_add(Model *m, const Layer *L, int NA, int IM) {
 #if VKLLM_EXPERIMENT_MOE_INPUT_REUSE
 static int mm_uses_quantized_input(int type) {
     switch (weight_rp_base(type)) {
-    case WT_Q8: case WT_Q4: case WT_Q2: case WT_Q3: case WT_Q2A: case WT_IQ4NL: case WT_KF4:
+    case WT_Q8: case WT_Q4: case WT_Q2: case WT_Q3: case WT_Q2A: case WT_IQ4NL: case WT_KF4: case WT_TQ2:
         return 1;
     default: return 0;
     }
@@ -5851,7 +6026,7 @@ static void head2_task(void *v, int task, int th) {
 static void build_head2(Model *m, int force) {
     int V = m->c[C_VOCAB], D = m->c[C_HIDDEN];
     int bt = weight_rp_base(m->lm_head.type);
-    if ((V < 32768 && !force) || (bt != WT_Q8 && bt != WT_Q4 && bt != WT_Q3 && bt != WT_IQ4NL && bt != WT_KF4 && bt != WT_GG_Q4_K && bt != WT_GG_Q6_K) || m->lm_head.rows < V) return;
+    if ((V < 32768 && !force) || (bt != WT_Q8 && bt != WT_Q4 && bt != WT_Q3 && bt != WT_IQ4NL && bt != WT_KF4 && bt != WT_TQ2 && bt != WT_GG_Q4_K && bt != WT_GG_Q6_K) || m->lm_head.rows < V) return;
     QMat *h = &m->head2;
     h->type = WT_Q2; h->rows = V; h->cols = D; h->row_bytes = qmat_row_bytes(WT_Q2, D);
     int ntask = (V + H2_ROWS - 1) / H2_ROWS;
@@ -9573,6 +9748,7 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     const int ink = c[C_FAMILY] == FAMILY_INKLING2;
     int gemma = c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 2);
     if (c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 8) && gpu_layers > 0 && gpu_layers < nl) return -1;
+    if (c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 16) && gpu_layers > 0) return -1;
     int first_share = gemma && c[C_G_KVSHARE] > 0 ? nl - c[C_G_KVSHARE] : nl;
     if (first_share < 1) return -1;
     const int mtp = o->mtp && c[C_MTP_LAYERS] > 0 &&
@@ -10140,7 +10316,7 @@ static int dp_by_offset(const void *a, const void *b) {
     return (ta->offset>tb->offset)-(ta->offset<tb->offset);
 }
 static int dp_row_extent(const VkllmTensor *t) {
-    if (t->ndim>4 || t->type>WT_Q8A64 || t->type==WT_Q2) return 0;
+    if (t->ndim>4 || t->type>WT_TQ2 || t->type==WT_Q2) return 0;
     if (t->type==WT_Q8A64 && t->ndim!=2) return 0;
     for (unsigned j=t->ndim;j<4;j++) if (t->shape[j]) return 0;
     uint64_t rows=1, cols=t->ndim ? t->shape[t->ndim-1] : 1;
@@ -10613,11 +10789,20 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         if (gg_load_weights(m)) {
             free(rm_store(m)->gguf_allocation);model_meta_free(gg_meta);free(m);return NULL;
         }
-        fprintf(stderr,"direct GGUF v3 %s (%s): %u Q4_0 + %u Q8_0 tensors, %u Q4_K + %u Q6_K in place; mapped %" PRIu64
-                " B, converted arena + alignment %" PRIu64 " B, tokenizer %" PRIu64 " B\n",
-                gg->arch[0]?gg->arch:(gg->lfm3?"lfm3":gg->lfm2?"lfm2":gg->qwen3?"qwen3":"llama"),
-                gg->chat_ok?"chat":"raw",
-                gg->q4_tensors,gg->q8_tensors,gg->q4_k_tensors,gg->q6_k_tensors,m->mf.size,gguf_arena_bytes(gg),gg->tokenizer_bytes);
+        if (gg->tq2_tensors) {
+            fprintf(stderr,"direct GGUF v3 %s (%s): %u TQ2 + %u Q4_0 + %u Q8_0 tensors, %u Q4_K + %u Q6_K in place; mapped %" PRIu64
+                    " B, converted arena + alignment %" PRIu64 " B, tokenizer %" PRIu64 " B\n",
+                    gg->arch[0]?gg->arch:(gg->lfm3?"lfm3":gg->lfm2?"lfm2":gg->qwen3?"qwen3":"llama"),
+                    gg->chat_ok?"chat":"raw",
+                    gg->tq2_tensors,gg->q4_tensors,gg->q8_tensors,gg->q4_k_tensors,gg->q6_k_tensors,
+                    m->mf.size,gguf_arena_bytes(gg),gg->tokenizer_bytes);
+        } else {
+            fprintf(stderr,"direct GGUF v3 %s (%s): %u Q4_0 + %u Q8_0 tensors, %u Q4_K + %u Q6_K in place; mapped %" PRIu64
+                    " B, converted arena + alignment %" PRIu64 " B, tokenizer %" PRIu64 " B\n",
+                    gg->arch[0]?gg->arch:(gg->lfm3?"lfm3":gg->lfm2?"lfm2":gg->qwen3?"qwen3":"llama"),
+                    gg->chat_ok?"chat":"raw",
+                    gg->q4_tensors,gg->q8_tensors,gg->q4_k_tensors,gg->q6_k_tensors,m->mf.size,gguf_arena_bytes(gg),gg->tokenizer_bytes);
+        }
     } else {
         m->dir = (const VkllmTensor *)(m->mf.base + hdr->dir_offset);
         if (tok_load(&m->tok, m->mf.base + hdr->tok_offset, hdr->tok_size)) { fprintf(stderr, "error: bad tokenizer\n"); exit(1); }
@@ -10659,6 +10844,19 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         snprintf(n, sizeof n, "layers.%d.", physical);
         decoder_layer(&weights, &m->layers[l], n, hdr->layer_types[physical]);
         m->layers[l].idx = l;
+        char sn_name[128];
+        snprintf(sn_name, sizeof sn_name, "layers.%d.self_attn.attn_sub_norm.weight", physical);
+        if (find_tensor(m, sn_name)) {
+            if (!rm_store(m)->attn_sub_norm)
+                rm_store(m)->attn_sub_norm = (const float **)calloc((size_t)NL, sizeof(const float *));
+            if (rm_store(m)->attn_sub_norm) rm_store(m)->attn_sub_norm[l] = get_f32(m, sn_name);
+        }
+        snprintf(sn_name, sizeof sn_name, "layers.%d.mlp.ffn_sub_norm.weight", physical);
+        if (find_tensor(m, sn_name)) {
+            if (!rm_store(m)->ffn_sub_norm)
+                rm_store(m)->ffn_sub_norm = (const float **)calloc((size_t)NL, sizeof(const float *));
+            if (rm_store(m)->ffn_sub_norm) rm_store(m)->ffn_sub_norm[l] = get_f32(m, sn_name);
+        }
     }
     m->qgate = 1; m->attn_mul = 1.0f;
     {   /* the chat template's default system prompt, one byte per element of an i64 tensor */
@@ -10967,8 +11165,12 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     int gpo = 0;   /* gpu_prefill_only took over: prefill-sized chunks run on the GPU, decode on the CPU (decided below) */
     if ((m->qsp > 0 || m->qssd) && (opt->gpu_layers != 0 || opt->gpu_prefill_only))
         fprintf(stderr, "note: kv_sparse_pages / kv_ssd keep the attention on the CPU (the GPU attention path is not paged)\n");
+    int is_bitnet_cpu = (m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 16)) ||
+                        rm_view(m)->attn_sub_norm != NULL || rm_view(m)->ffn_sub_norm != NULL;
+    if (is_bitnet_cpu && (opt->gpu_layers != 0 || opt->gpu_prefill_only))
+        fprintf(stderr, "gpu: native ternary / BitNet layers run on the CPU LUT engine; using the CPU\n");
     const int ink_open = opt->gpu_layers != 0 && m->ink;
-    const int route_open = !(m->qsp > 0 || m->qssd) && (opt->gpu_layers != 0 || opt->gpu_prefill_only || df_gpu_want);
+    const int route_open = !is_bitnet_cpu && !(m->qsp > 0 || m->qssd) && (opt->gpu_layers != 0 || opt->gpu_prefill_only || df_gpu_want);
     if (!route_open && (opt->gpu_layers || opt->gpu_prefill_only || df_gpu_want))
         rm_store(m)->route_reason="paged-cpu";
     if (ink_open || route_open) {
@@ -11138,9 +11340,11 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         for (size_t ci = 0; ci < sizeof(lut_cands) / sizeof(lut_cands[0]); ci++) {
             if (lut_cands[ci] > max_lut_cols) max_lut_cols = lut_cands[ci];
         }
+        int has_tq2 = 0;
         if (m->dir && m->ndir > 0) {
             for (int di = 0; di < m->ndir; di++) {
                 const VkllmTensor *t = &m->dir[di];
+                if (t->type == WT_TQ2) has_tq2 = 1;
                 if (t->ndim >= 2 && t->ndim <= 4) {
                     uint64_t tc = t->shape[t->ndim - 1];
                     if (tc <= (1u << 20) && (int)tc > max_lut_cols &&
@@ -11150,18 +11354,19 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
                 }
             }
         }
+        int scratch_act_kind = has_tq2 ? LUT_ACT_TL1 : LUT_ACT_BP4;
         int hoist_cols = W > D ? W : D;
         size_t align32 = 31u;
-        size_t h_cap = (lut_act_scratch_bytes(hoist_cols, LUT_HOIST_MAX_T, m->lut_prec) + 63u) & ~(size_t)63u;
-        size_t wide_one = (lut_act_scratch_bytes(max_lut_cols, LUT_MAX_KERNEL_T, m->lut_prec) + align32) & ~align32;
+        size_t h_cap = (lut_act_scratch_bytes_ex(hoist_cols, LUT_HOIST_MAX_T, m->lut_prec, scratch_act_kind) + 63u) & ~(size_t)63u;
+        size_t wide_one = (lut_act_scratch_bytes_ex(max_lut_cols, LUT_MAX_KERNEL_T, m->lut_prec, scratch_act_kind) + align32) & ~align32;
         size_t b_cap = 2u * wide_one;
         if (K > 0) {
             size_t moe1 = (size_t)(LUT_MAX_KERNEL_T * K + LUT_MAX_KERNEL_T) *
-                          ((lut_act_scratch_bytes(D, 1, m->lut_prec) + align32) & ~align32);
+                          ((lut_act_scratch_bytes_ex(D, 1, m->lut_prec, scratch_act_kind) + align32) & ~align32);
             int dn_w = MI > 0 ? MI : D;
             size_t moe2 = (size_t)(LUT_MAX_KERNEL_T * K) *
-                          ((lut_act_scratch_bytes(dn_w, 1, m->lut_prec) + align32) & ~align32);
-            if (SI > 0) moe2 += (lut_act_scratch_bytes(SI, LUT_MAX_KERNEL_T, m->lut_prec) + align32) & ~align32;
+                          ((lut_act_scratch_bytes_ex(dn_w, 1, m->lut_prec, scratch_act_kind) + align32) & ~align32);
+            if (SI > 0) moe2 += (lut_act_scratch_bytes_ex(SI, LUT_MAX_KERNEL_T, m->lut_prec, scratch_act_kind) + align32) & ~align32;
             if (moe1 > b_cap) b_cap = moe1;
             if (moe2 > b_cap) b_cap = moe2;
         }
@@ -11397,6 +11602,8 @@ void model_free(Model *m) {
     unmap_file(&rm_store(m)->rp_mf);
     lut_cache_close(&rm_store(m)->lut_cache);
     aligned_free(rm_store(m)->lut_scratch);
+    free(rm_store(m)->attn_sub_norm);
+    free(rm_store(m)->ffn_sub_norm);
     ss_free(m->ss);
     if (model_is_gguf(m)) {
         ModelStorage *r=rm_store(m);
@@ -11418,7 +11625,7 @@ int model_cfg(const Model *m, int key) { return key >= 0 && key < C_COUNT ? m->c
 const Tokenizer *model_tokenizer(const Model *m) { return &m->tok; }
 const uint8_t *model_file_base(const Model *m) { return m->mf.base; }
 
-static const char *tname(int t) { t = weight_rp_base(t); return t == WT_GG_Q4_K ? "q4_k" : t == WT_GG_Q6_K ? "q6_k" : t == WT_F32 ? "f32" : t == WT_Q8 ? "q8" : t == WT_Q8A64 ? "q8a64" : t == WT_Q4 ? "q4" : t == WT_IQ4NL ? "iq4_nl" : t == WT_KF4 ? "kf4" : t == WT_Q3 ? "q3" : t == WT_Q2A ? "q2" : "?"; }
+static const char *tname(int t) { t = weight_rp_base(t); return t == WT_GG_Q4_K ? "q4_k" : t == WT_GG_Q6_K ? "q6_k" : t == WT_F32 ? "f32" : t == WT_Q8 ? "q8" : t == WT_Q8A64 ? "q8a64" : t == WT_Q4 ? "q4" : t == WT_IQ4NL ? "iq4_nl" : t == WT_KF4 ? "kf4" : t == WT_Q3 ? "q3" : t == WT_Q2A ? "q2" : t == WT_TQ2 ? "tq2" : "?"; }
 void model_print_info(const Model *m) {
     int nfull = 0;
     for (int l = 0; l < m->c[C_LAYERS]; l++) nfull += m->layers[l].full;
@@ -11475,4 +11682,295 @@ void model_print_info(const Model *m) {
         if (gpu_po(m->gpu)) fprintf(stderr, " (prompt chunks only: gpu_prefill_only)");
     }
     fprintf(stderr, "\n");
+}
+
+static uint32_t lut_test_lcg(uint32_t *st) {
+    *st = (*st) * 1664525u + 1013904223u;
+    return *st;
+}
+
+static float lut_test_u(uint32_t *st, float lo, float hi) {
+    float u = (float)(lut_test_lcg(st) >> 8) * (1.0f / 16777216.0f);
+    return lo + (hi - lo) * u;
+}
+
+int model_lut_selftest(void) {
+    kernels_init();
+    static const int cols_list[3] = { 96, 256, 288 };
+    static const int nt_list[3]   = { 1, 3, 4 };
+    const int rows = 19; /* covers TR=16 tile + TR=4 tiles + unaligned tail rows */
+    uint32_t rng = 0x51A7B3E9u;
+
+    for (int ci = 0; ci < 3; ci++) {
+        int cols = cols_list[ci];
+        int nb = cols / QBLOCK;
+        size_t rb = weight_row_bytes(WT_TQ2, cols);
+        uint8_t *wbuf = (uint8_t *)calloc((size_t)rows, rb);
+        float *w_f32  = (float *)malloc((size_t)rows * (size_t)cols * sizeof(float));
+        if (!wbuf || !w_f32) { free(wbuf); free(w_f32); return 1; }
+
+        /* Populate deterministic WT_TQ2 rows (all codes {0,1,2} plus illegal code 3 to test clamp). */
+        for (int r = 0; r < rows; r++) {
+            uint8_t *rp = wbuf + (size_t)r * rb;
+            float row_d = (r == 0) ? 1.0f : lut_test_u(&rng, 0.25f, 1.75f);
+            memcpy(rp, &row_d, 4u);
+            uint16_t *sc = (uint16_t *)(rp + 4u);
+            uint8_t *qp  = rp + 4u + (size_t)nb * 2u;
+            for (int b = 0; b < nb; b++) {
+                sc[b] = f32_to_f16(lut_test_u(&rng, 0.1f, 0.9f));
+                for (int k = 0; k < 8; k++) {
+                    uint8_t byte = 0u;
+                    for (int s = 0; s < 4; s++) {
+                        uint8_t c = (uint8_t)(lut_test_lcg(&rng) % 3u);
+                        if (r == 17 && b == nb - 1 && k == 7 && s == 3) c = 3u; /* illegal code -> clamp to 1 (0) */
+                        byte |= (uint8_t)(c << (2 * s));
+                    }
+                    qp[(size_t)b * 8u + (size_t)k] = byte;
+                }
+            }
+            dequant_row_raw(WT_TQ2, rp, cols, w_f32 + (size_t)r * (size_t)cols);
+        }
+
+        QMat W0 = { .data = wbuf, .type = WT_TQ2, .rows = rows, .cols = cols, .row_bytes = rb };
+
+        /* Compile TL1 (TR=4, TR=16) and TL2 (TR=16, TR=4) in-memory tiles. */
+        uint64_t sz_tl1_4  = lut_tile_bytes(LUT_KIND_TL1, 4u,  rows, cols);
+        uint64_t sz_tl1_16 = lut_tile_bytes(LUT_KIND_TL1, 16u, rows, cols);
+        uint64_t sz_tl2_4  = lut_tile_bytes(LUT_KIND_TL2, 4u,  rows, cols);
+        uint64_t sz_tl2_16 = lut_tile_bytes(LUT_KIND_TL2, 16u, rows, cols);
+        uint8_t *b_tl1_4  = (uint8_t *)aligned_alloc64((size_t)sz_tl1_4);
+        uint8_t *b_tl1_16 = (uint8_t *)aligned_alloc64((size_t)sz_tl1_16);
+        uint8_t *b_tl2_4  = (uint8_t *)aligned_alloc64((size_t)sz_tl2_4);
+        uint8_t *b_tl2_16 = (uint8_t *)aligned_alloc64((size_t)sz_tl2_16);
+        if (!b_tl1_4 || !b_tl1_16 || !b_tl2_4 || !b_tl2_16 ||
+            lut_compile_tensor_kind(wbuf, rows, cols, WT_TQ2, LUT_KIND_TL1, 4u,  b_tl1_4,  (size_t)sz_tl1_4,  0) != 0 ||
+            lut_compile_tensor_kind(wbuf, rows, cols, WT_TQ2, LUT_KIND_TL1, 16u, b_tl1_16, (size_t)sz_tl1_16, 0) != 0 ||
+            lut_compile_tensor_kind(wbuf, rows, cols, WT_TQ2, LUT_KIND_TL2, 4u,  b_tl2_4,  (size_t)sz_tl2_4,  0) != 0 ||
+            lut_compile_tensor_kind(wbuf, rows, cols, WT_TQ2, LUT_KIND_TL2, 16u, b_tl2_16, (size_t)sz_tl2_16, 0) != 0) {
+            fprintf(stderr, "error: lut-check: tile compilation failed (cols=%d)\n", cols);
+            free(wbuf); free(w_f32);
+            aligned_free(b_tl1_4); aligned_free(b_tl1_16); aligned_free(b_tl2_4); aligned_free(b_tl2_16);
+            return 1;
+        }
+
+        LutTensorView views[4] = {
+            { b_tl1_4,  (size_t)sz_tl1_4,  rows, rows & ~3,  cols, WT_TQ2, LUT_KIND_TL1, 4u,  0u },
+            { b_tl1_16, (size_t)sz_tl1_16, rows, rows & ~15, cols, WT_TQ2, LUT_KIND_TL1, 16u, 0u },
+            { b_tl2_4,  (size_t)sz_tl2_4,  rows, rows & ~3,  cols, WT_TQ2, LUT_KIND_TL2, 4u,  0u },
+            { b_tl2_16, (size_t)sz_tl2_16, rows, rows & ~15, cols, WT_TQ2, LUT_KIND_TL2, 16u, 0u }
+        };
+
+        for (int ni = 0; ni < 3; ni++) {
+            int nt = nt_list[ni];
+            for (int reg = 0; reg < 3; reg++) {
+                float *xf    = (float *)calloc((size_t)nt * (size_t)cols, sizeof(float));
+                float *y_ref = (float *)calloc((size_t)nt * (size_t)rows, sizeof(float));
+                float *y_got = (float *)calloc((size_t)nt * (size_t)rows, sizeof(float));
+                int8_t *xq   = (int8_t *)calloc((size_t)nt * (size_t)cols, 1u);
+                float  *xd   = (float *)calloc((size_t)nt * XD_ROW(nb), sizeof(float));
+                size_t sc_cap = lut_act_scratch_bytes_ex(cols, nt, LUT_PREC_FP32, LUT_ACT_TL1);
+                void *scratch = aligned_alloc64(sc_cap);
+                if (!xf || !y_ref || !y_got || !xq || !xd || !scratch) {
+                    free(xf); free(y_ref); free(y_got); free(xq); free(xd); aligned_free(scratch);
+                    free(wbuf); free(w_f32);
+                    aligned_free(b_tl1_4); aligned_free(b_tl1_16); aligned_free(b_tl2_4); aligned_free(b_tl2_16);
+                    return 1;
+                }
+
+                float max_x = 1.0f;
+                if (reg == 0) {
+                    for (int i = 0; i < nt * cols; i++) xf[i] = lut_test_u(&rng, -2.5f, 2.5f);
+                    max_x = 2.5f;
+                } else if (reg == 1) {
+                    for (int i = 0; i < nt * cols; i++) xf[i] = lut_test_u(&rng, -1.0f, 1.0f);
+                    for (int t = 0; t < nt; t++) xf[t * cols] = 100.0f;
+                    max_x = 100.0f;
+                } else {
+                    max_x = 0.0f;
+                }
+
+                /* FP64 ground-truth oracle. */
+                for (int t = 0; t < nt; t++) {
+                    for (int r = 0; r < rows; r++) {
+                        double acc = 0.0;
+                        for (int j = 0; j < cols; j++)
+                            acc += (double)w_f32[(size_t)r * (size_t)cols + (size_t)j] *
+                                   (double)xf[(size_t)t * (size_t)cols + (size_t)j];
+                        y_ref[(size_t)t * (size_t)rows + (size_t)r] = (float)acc;
+                    }
+                }
+
+                /* 1. I2_S-style SIMD baseline (dot_rows + dot_rows4). */
+                for (int t = 0; t < nt; t++)
+                    quantize_row_q8(xf + (size_t)t * (size_t)cols,
+                                    xq + (size_t)t * (size_t)cols,
+                                    xd + (size_t)t * XD_ROW(nb), cols);
+                {
+                    float res16[16];
+                    int r = 0;
+                    for (; r + 4 <= rows; r += 4) {
+                        dot_rows4(&W0, r, nt, xf, cols, xq, xd, cols, res16);
+                        for (int i = 0; i < 4; i++)
+                            for (int t = 0; t < nt; t++)
+                                y_got[(size_t)t * (size_t)rows + (size_t)(r + i)] = res16[i * nt + t];
+                    }
+                    for (; r < rows; r++) {
+                        dot_rows(&W0, r, nt, xf, cols, xq, xd, cols, res16);
+                        for (int t = 0; t < nt; t++)
+                            y_got[(size_t)t * (size_t)rows + (size_t)r] = res16[t];
+                    }
+                    float atol_i2 = (reg == 2) ? 0.0f : (0.35f * max_x);
+                    if (projection_f32_compare(y_ref, y_got, (size_t)nt * (size_t)rows, atol_i2, 3e-2f) != PROJECTION_OK) {
+                        fprintf(stderr, "error: lut-check: WT_TQ2 I2_S SIMD mismatch (cols=%d nt=%d reg=%d)\n", cols, nt, reg);
+                        free(xf); free(y_ref); free(y_got); free(xq); free(xd); aligned_free(scratch);
+                        free(wbuf); free(w_f32);
+                        aligned_free(b_tl1_4); aligned_free(b_tl1_16); aligned_free(b_tl2_4); aligned_free(b_tl2_16);
+                        return 1;
+                    }
+                }
+
+                /* 2-4. Raw TL1 + compiled TL1 (TR=4/16) + compiled TL2 (TR=4/16) in both int16 & fp32. */
+                for (int prec = 0; prec < 2; prec++) {
+                    float atol = (reg == 2) ? 0.0f : (prec == LUT_PREC_FP32 ? 1e-4f : 2.5e-2f * max_x);
+                    float rtol = (reg == 2) ? 0.0f : (prec == LUT_PREC_FP32 ? 1e-4f : 1.5e-2f);
+
+                    LutActTable act;
+                    /* Raw WT_TQ2 + LUT_ACT_TL1 */
+                    if (lut_act_init_ex(&act, scratch, sc_cap, cols, nt, prec, LUT_ACT_TL1) != 0) return 1;
+                    lut_act_build_cpu_ex(xf, cols, cols, nt, prec, LUT_ACT_TL1, &act);
+                    memset(y_got, 0, (size_t)nt * (size_t)rows * sizeof(float));
+                    lut_dot_rows_compiled_cpu(&W0, NULL, 0, rows, xq, xd, cols, &act, y_got, rows);
+                    if (projection_f32_compare(y_ref, y_got, (size_t)nt * (size_t)rows, atol, rtol) != PROJECTION_OK) {
+                        fprintf(stderr, "error: lut-check: raw WT_TQ2 TL1 mismatch (cols=%d nt=%d reg=%d prec=%d)\n", cols, nt, reg, prec);
+                        free(xf); free(y_ref); free(y_got); free(xq); free(xd); aligned_free(scratch);
+                        free(wbuf); free(w_f32);
+                        aligned_free(b_tl1_4); aligned_free(b_tl1_16); aligned_free(b_tl2_4); aligned_free(b_tl2_16);
+                        return 1;
+                    }
+
+                    /* Compiled TL1 (TR=4, TR=16) and TL2 (TR=4, TR=16): both ref tile and CPU dispatch. */
+                    for (int vi = 0; vi < 4; vi++) {
+                        int ak = (views[vi].kind == LUT_KIND_TL2) ? LUT_ACT_TL2 : LUT_ACT_TL1;
+                        if (lut_act_init_ex(&act, scratch, sc_cap, cols, nt, prec, ak) != 0) return 1;
+                        lut_act_build_cpu_ex(xf, cols, cols, nt, prec, ak, &act);
+
+                        memset(y_got, 0, (size_t)nt * (size_t)rows * sizeof(float));
+                        lut_dot_tl_tile_ref(&W0, &views[vi], 0, rows, &act, y_got, rows);
+                        if (projection_f32_compare(y_ref, y_got, (size_t)nt * (size_t)rows, atol, rtol) != PROJECTION_OK) {
+                            fprintf(stderr, "error: lut-check: ref tile mismatch (kind=%u tr=%u cols=%d nt=%d reg=%d prec=%d)\n",
+                                    views[vi].kind, views[vi].tile_rows, cols, nt, reg, prec);
+                            free(xf); free(y_ref); free(y_got); free(xq); free(xd); aligned_free(scratch);
+                            free(wbuf); free(w_f32);
+                            aligned_free(b_tl1_4); aligned_free(b_tl1_16); aligned_free(b_tl2_4); aligned_free(b_tl2_16);
+                            return 1;
+                        }
+
+                        memset(y_got, 0, (size_t)nt * (size_t)rows * sizeof(float));
+                        lut_dot_rows_compiled_cpu(&W0, &views[vi], 0, rows, xq, xd, cols, &act, y_got, rows);
+                        if (projection_f32_compare(y_ref, y_got, (size_t)nt * (size_t)rows, atol, rtol) != PROJECTION_OK) {
+                            fprintf(stderr, "error: lut-check: cpu tile mismatch (kind=%u tr=%u cols=%d nt=%d reg=%d prec=%d)\n",
+                                    views[vi].kind, views[vi].tile_rows, cols, nt, reg, prec);
+                            free(xf); free(y_ref); free(y_got); free(xq); free(xd); aligned_free(scratch);
+                            free(wbuf); free(w_f32);
+                            aligned_free(b_tl1_4); aligned_free(b_tl1_16); aligned_free(b_tl2_4); aligned_free(b_tl2_16);
+                            return 1;
+                        }
+                    }
+                }
+
+                free(xf); free(y_ref); free(y_got); free(xq); free(xd); aligned_free(scratch);
+            }
+        }
+
+        free(wbuf); free(w_f32);
+        aligned_free(b_tl1_4); aligned_free(b_tl1_16); aligned_free(b_tl2_4); aligned_free(b_tl2_16);
+    }
+
+    /* 5. Lossless GGUF ternary transcode round-trip (TQ1_0 / TQ2_0 / I2_S -> WT_TQ2 -> exact 0.0f error). */
+    {
+        uint8_t trits[256];
+        float exact_f32[256], got_f32[256];
+        const float scale_val = 0.125f;
+        const uint16_t scale_f16 = f32_to_f16(scale_val);
+        for (int i = 0; i < 256; i++) {
+            trits[i] = (uint8_t)((i * 7 + 1) % 3);
+            exact_f32[i] = scale_val * (float)((int)trits[i] - 1);
+        }
+
+        uint8_t raw_tq1[54], raw_tq2[66], raw_i2s[64], tq2_row[84];
+        memset(raw_tq1, 0, sizeof(raw_tq1));
+        memset(raw_tq2, 0, sizeof(raw_tq2));
+        memset(raw_i2s, 0, sizeof(raw_i2s));
+
+        /* Encode TQ1_0 (54 B) */
+        for (int m = 0; m < 32; m++) {
+            uint16_t xi = (uint16_t)(trits[m] * 81u + trits[32 + m] * 27u + trits[64 + m] * 9u +
+                                     trits[96 + m] * 3u + trits[128 + m]);
+            raw_tq1[m] = (uint8_t)((xi * 256u + 242u) / 243u);
+        }
+        for (int m = 0; m < 16; m++) {
+            uint16_t xi = (uint16_t)(trits[160 + m] * 81u + trits[176 + m] * 27u + trits[192 + m] * 9u +
+                                     trits[208 + m] * 3u + trits[224 + m]);
+            raw_tq1[32 + m] = (uint8_t)((xi * 256u + 242u) / 243u);
+        }
+        for (int m = 0; m < 4; m++) {
+            uint16_t xi = (uint16_t)(trits[240 + m] * 27u + trits[244 + m] * 9u +
+                                     trits[248 + m] * 3u + trits[252 + m]);
+            raw_tq1[48 + m] = (uint8_t)((xi * 256u + 80u) / 81u);
+        }
+        memcpy(raw_tq1 + 52u, &scale_f16, 2u);
+
+        /* Encode TQ2_0 (66 B) */
+        for (int jj = 0; jj < 2; jj++) {
+            int j_off = jj * 32;
+            for (int m = 0; m < 32; m++) {
+                uint8_t b = 0u;
+                for (int l = 0; l < 4; l++)
+                    b |= (uint8_t)(trits[j_off * 4 + l * 32 + m] << (2 * l));
+                raw_tq2[j_off + m] = b;
+            }
+        }
+        memcpy(raw_tq2 + 64u, &scale_f16, 2u);
+
+        /* Encode I2_S (64 B = 2 x 128-weight blocks) */
+        for (int blk = 0; blk < 2; blk++) {
+            for (int gp = 0; gp < 32; gp++) {
+                raw_i2s[blk * 32 + gp] = (uint8_t)(
+                    (trits[blk * 128 + 0  + gp] << 6) |
+                    (trits[blk * 128 + 32 + gp] << 4) |
+                    (trits[blk * 128 + 64 + gp] << 2) |
+                    (trits[blk * 128 + 96 + gp]));
+            }
+        }
+
+        if (tq1_0_row_to_tq2(raw_tq1, 256, tq2_row) != 0) {
+            fputs("error: lut-check: TQ1_0 transcode failed\n", stderr);
+            return 1;
+        }
+        dequant_row_raw(WT_TQ2, tq2_row, 256, got_f32);
+        if (projection_f32_compare(exact_f32, got_f32, 256u, 0.0f, 0.0f) != PROJECTION_OK) {
+            fputs("error: lut-check: TQ1_0 lossless round-trip mismatch\n", stderr);
+            return 1;
+        }
+
+        if (tq2_0_row_to_tq2(raw_tq2, 256, tq2_row) != 0) {
+            fputs("error: lut-check: TQ2_0 transcode failed\n", stderr);
+            return 1;
+        }
+        dequant_row_raw(WT_TQ2, tq2_row, 256, got_f32);
+        if (projection_f32_compare(exact_f32, got_f32, 256u, 0.0f, 0.0f) != PROJECTION_OK) {
+            fputs("error: lut-check: TQ2_0 lossless round-trip mismatch\n", stderr);
+            return 1;
+        }
+
+        i2_s_row_to_tq2(raw_i2s, 256, scale_val, tq2_row);
+        dequant_row_raw(WT_TQ2, tq2_row, 256, got_f32);
+        if (projection_f32_compare(exact_f32, got_f32, 256u, 0.0f, 0.0f) != PROJECTION_OK) {
+            fputs("error: lut-check: I2_S lossless round-trip mismatch\n", stderr);
+            return 1;
+        }
+    }
+
+    puts("LUT Phase L3 self-test passed (WT_TQ2 I2_S, TL1 TR=4/16, TL2 TR=4/16, int16/fp32, outlier/zero, lossless TQ1_0/TQ2_0/I2_S).");
+    return 0;
 }

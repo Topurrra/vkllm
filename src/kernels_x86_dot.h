@@ -70,9 +70,44 @@ FORCE_INLINE ATTR void V(dot_asym)(const uint8_t *row, int nb, const int8_t *xq,
     for (int t = 0; t < NT; t++) res[t] = hsum256(acc[t]);
 }
 
+/* WT_TQ2 (mode 10, I2_S-style VNNI/AVX2): [f32 row_d][f16 sc[nb]][u8 q[nb*8]]. */
+FORCE_INLINE ATTR void V(dot_tq2)(const uint8_t *row, int nb, const int8_t *xq, const float *xd, int cols, float *res, const int NT) {
+    float row_d;
+    memcpy(&row_d, row, 4u);
+    const uint16_t *sc = (const uint16_t *)(row + 4u);
+    const uint8_t *q = row + 4u + (size_t)nb * 2u;
+    const size_t xr = XD_ROW(nb);
+    const int nb8 = nb & ~7;
+    __m256 acc[4];
+    for (int t = 0; t < NT; t++) acc[t] = _mm256_setzero_ps();
+    for (int b = 0; b < nb8; b += 8) {
+        __m256i w[8];
+        group_tq2(q + (size_t)b * 8u, w);
+        __m256 dw = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(sc + b)));
+        for (int t = 0; t < NT; t++) {
+            const int8_t *y = xq + (size_t)t * cols + (size_t)b * QBLOCK;
+            const float *dx = xd + t * xr + b;
+            __m256 v = _mm256_sub_ps(_mm256_cvtepi32_ps(V(gsum_u)(w, y)), _mm256_loadu_ps(dx + nb));
+            acc[t] = _mm256_fmadd_ps(v, _mm256_mul_ps(dw, _mm256_loadu_ps(dx)), acc[t]);
+        }
+    }
+    float r[4];
+    for (int t = 0; t < NT; t++) r[t] = hsum256(acc[t]);
+    for (int b = nb8; b < nb; b++) {
+        __m256i w = unpack_tq2(q + (size_t)b * 8u);
+        float dw = f16_to_f32(sc[b]);
+        for (int t = 0; t < NT; t++) {
+            __m256i p = dot_i8_block(w, _mm256_loadu_si256((const __m256i *)(xq + (size_t)t * cols + (size_t)b * QBLOCK)));
+            r[t] += dw * xd[t * xr + b] * (float)hsum_epi32(p);
+        }
+    }
+    for (int t = 0; t < NT; t++) res[t] = row_d * r[t];
+}
+
 /* NT token rows (1..4) at once: each group of weights is put in order once and used NT times. */
 FORCE_INLINE ATTR void V(dot_g)(const uint8_t *row, int nb, const int8_t *xq, const float *xd, int cols, float *res, const int mode, const int NT) {
     if (mode == 3 || mode == 4) { V(dot_asym)(row, nb, xq, xd, cols, res, mode, NT); return; }
+    if (mode == KQ_TQ2) { V(dot_tq2)(row, nb, xq, xd, cols, res, NT); return; }
     const int sgn = mode == 0 || mode == 5 || mode == 6;   /* signed weights (Q8, IQ4_NL, KF4); the others are unsigned with an offset */
     const uint16_t *sc = (const uint16_t *)row;
     const uint8_t *q = row + (size_t)nb * 2;
@@ -119,7 +154,7 @@ static ATTR void V(kq_dot)(const uint8_t *row, int nb, int nt, const int8_t *xq,
     case 3: V(dot_g)(row, nb, xq, xd, cols, res, M, 3); break; \
     default: V(dot_g)(row, nb, xq, xd, cols, res, M, 4); break; \
     }
-    if (mode == 1) { KQ_MODE(1) } else if (mode == 2) { KQ_MODE(2) } else if (mode == 3) { KQ_MODE(3) } else if (mode == 4) { KQ_MODE(4) } else if (mode == 5) { KQ_MODE(5) } else if (mode == 6) { KQ_MODE(6) } else { KQ_MODE(0) }
+    if (mode == 1) { KQ_MODE(1) } else if (mode == 2) { KQ_MODE(2) } else if (mode == 3) { KQ_MODE(3) } else if (mode == 4) { KQ_MODE(4) } else if (mode == 5) { KQ_MODE(5) } else if (mode == 6) { KQ_MODE(6) } else if (mode == KQ_TQ2) { KQ_MODE(KQ_TQ2) } else { KQ_MODE(0) }
 #undef KQ_MODE
 }
 
@@ -161,10 +196,55 @@ FORCE_INLINE ATTR __m256i V(gsum4_s)(const __m256i w[4], const __m256i Y[4]) {
 #undef S
 }
 
+/* 4 WT_TQ2 weight rows x NT token rows (I2_S-style VNNI/AVX2 prefill & baseline). */
+FORCE_INLINE ATTR void V(dot_tq2_4)(const uint8_t *row, size_t row_bytes, int nb, const int8_t *xq, const float *xd, int cols, float *res, const int NT) {
+    const size_t xr = XD_ROW(nb);
+    const int nb8 = nb & ~7;
+    float row_d[4];
+    for (int i = 0; i < 4; i++) memcpy(&row_d[i], row + (size_t)i * row_bytes, 4u);
+    __m256 acc[16];
+    for (int i = 0; i < 4 * NT; i++) acc[i] = _mm256_setzero_ps();
+    for (int b = 0; b < nb8; b += 8) {
+        for (int i = 0; i < 4; i++) {
+            const uint8_t *ri = row + (size_t)i * row_bytes;
+            const uint16_t *sc = (const uint16_t *)(ri + 4u);
+            const uint8_t *qi = ri + 4u + (size_t)nb * 2u;
+            __m256i w[8];
+            group_tq2(qi + (size_t)b * 8u, w);
+            __m256 dw = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(sc + b)));
+            for (int t = 0; t < NT; t++) {
+                const int8_t *y = xq + (size_t)t * cols + (size_t)b * QBLOCK;
+                const float *dx = xd + t * xr + b;
+                __m256 v = _mm256_sub_ps(_mm256_cvtepi32_ps(V(gsum_u)(w, y)), _mm256_loadu_ps(dx + nb));
+                acc[i * NT + t] = _mm256_fmadd_ps(_mm256_mul_ps(dw, _mm256_loadu_ps(dx)), v, acc[i * NT + t]);
+            }
+        }
+    }
+    float ac[16];
+    for (int t = 0; t < NT; t++)
+        for (int i = 0; i < 4; i++) ac[i * NT + t] = hsum256(acc[i * NT + t]);
+    for (int b = nb8; b < nb; b++) {
+        for (int i = 0; i < 4; i++) {
+            const uint8_t *ri = row + (size_t)i * row_bytes;
+            const uint16_t *sc = (const uint16_t *)(ri + 4u);
+            const uint8_t *qi = ri + 4u + (size_t)nb * 2u;
+            __m256i w = unpack_tq2(qi + (size_t)b * 8u);
+            float dw = f16_to_f32(sc[b]);
+            for (int t = 0; t < NT; t++) {
+                __m256i p = dot_i8_block(w, _mm256_loadu_si256((const __m256i *)(xq + (size_t)t * cols + (size_t)b * QBLOCK)));
+                ac[i * NT + t] += dw * xd[t * xr + b] * (float)hsum_epi32(p);
+            }
+        }
+    }
+    for (int t = 0; t < NT; t++)
+        for (int i = 0; i < 4; i++) res[i * NT + t] = row_d[i] * ac[i * NT + t];
+}
+
 /* 4 weight rows (row_bytes apart) x NT token rows (1..4) at once, for the shared-block
    types (Q8 / Q4 / IQ4_NL / KF4; the repacked copies stream one pointer through dot_rp4 below).
    Each weight row's 8-block group is unpacked ONCE and reused across all NT tokens. */
 FORCE_INLINE ATTR void V(dot_g4)(const uint8_t *row, size_t row_bytes, int nb, const int8_t *xq, const float *xd, int cols, float *res, const int mode, const int NT) {
+    if (mode == KQ_TQ2) { V(dot_tq2_4)(row, row_bytes, nb, xq, xd, cols, res, NT); return; }
     const int sgn = mode == 0 || mode == 5 || mode == 6;
     const size_t xr = XD_ROW(nb);
     const int nb8 = nb & ~7;
@@ -306,7 +386,7 @@ static ATTR void V(kq_dot4)(const uint8_t *row, size_t row_bytes, int nb, int nt
     case 3: V(dot_g4)(row, row_bytes, nb, xq, xd, cols, res, M, 3); break; \
     default: V(dot_g4)(row, row_bytes, nb, xq, xd, cols, res, M, 4); break; \
     }
-    if (mode == 0) { KQ_MODE4(0) } else if (mode == 1) { KQ_MODE4(1) } else if (mode == 5) { KQ_MODE4(5) } else { KQ_MODE4(6) }
+    if (mode == 0) { KQ_MODE4(0) } else if (mode == 1) { KQ_MODE4(1) } else if (mode == 5) { KQ_MODE4(5) } else if (mode == KQ_TQ2) { KQ_MODE4(KQ_TQ2) } else { KQ_MODE4(6) }
 #undef KQ_MODE4
 }
 

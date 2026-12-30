@@ -51,6 +51,17 @@ int lut_collect_vklm_tensors(const VkllmTensor *dir, uint32_t ndir, uint64_t mf_
                              uint32_t tile_rows, int include_q4,
                              LutSourceTensor **out_list, size_t *out_n);
 
+/* Compile one tile (tile_rows rows) of [src_rows] into [dst_tile] for [lut_kind].
+   Supports BP4 (Q2A/Q3/Q4/RP_Q4) and ternary TL1/TL2 (WT_TQ2). */
+int lut_compile_tile_mem(const uint8_t *src_rows, int cols, uint32_t src_type,
+                         uint32_t lut_kind, uint32_t tile_rows, uint8_t *dst_tile);
+
+/* Compile one source matrix [rows x cols] into pre-transposed [lut_kind] tiles [dst]
+   (rows_tiled * lut_bp4_row_bytes(lut_kind, cols)). Uses pool_run when use_pool != 0 and n_tiles >= 4. */
+int lut_compile_tensor_kind(const uint8_t *src, int64_t rows, int cols, uint32_t src_type,
+                            uint32_t lut_kind, uint32_t tile_rows, uint8_t *dst, size_t dst_cap,
+                            int use_pool);
+
 /* Compile one source matrix [rows x cols] into pre-transposed BP4 tiles [dst] (rows_tiled * row_bytes).
    Supports WT_Q2A, WT_Q3, WT_Q4, and WT_RP_Q4. Uses pool_run when use_pool != 0 and n_tiles >= 4. */
 int lut_compile_bp4_tensor(const uint8_t *src, int64_t rows, int cols, uint32_t src_type,

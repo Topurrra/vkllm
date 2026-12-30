@@ -401,14 +401,190 @@ static void lc_compile_q4_tile(const uint8_t *src_tile, int cols, uint32_t src_t
     free(heap_row);
 }
 
+static inline uint8_t lc_tq2_code(const uint8_t *qb, int j) {
+    uint8_t c = (uint8_t)((qb[j >> 2] >> (2 * (j & 3))) & 3u);
+    return (c > 2u) ? 1u : c;
+}
+
+static void lc_compile_tl1_tile(const uint8_t *src_tile, int cols,
+                                uint32_t tile_rows, size_t srb, uint8_t *dst_tile) {
+    const int nb = cols / QBLOCK;
+    const size_t tr = (size_t)tile_rows;
+    const size_t blk_stride = 10u * tr;
+    const size_t q_base = 4u + 2u * (size_t)nb;
+
+    uint8_t *row_d_dst = dst_tile;
+    for (size_t i = 0; i < tr; i++) {
+        const uint8_t *rp = src_tile + i * srb;
+        memcpy(row_d_dst + 4u * i, rp, 4u);
+    }
+
+    for (int b = 0; b < nb; b++) {
+        uint8_t *cell    = dst_tile + 4u * tr + (size_t)b * blk_stride;
+        uint8_t *sc_dst  = cell;
+        uint8_t *idx_dst = cell + 2u * tr;
+
+        for (size_t i = 0; i < tr; i++) {
+            const uint8_t *rp = src_tile + i * srb;
+            memcpy(sc_dst + 2u * i, rp + 4u + 2u * (size_t)b, 2u);
+            const uint8_t *qb = rp + q_base + (size_t)b * 8u;
+            for (int k = 0; k < 8; k++) {
+                uint8_t c0 = lc_tq2_code(qb, 4 * k + 0);
+                uint8_t c1 = lc_tq2_code(qb, 4 * k + 1);
+                uint8_t c2 = lc_tq2_code(qb, 4 * k + 2);
+                uint8_t c3 = lc_tq2_code(qb, 4 * k + 3);
+                uint8_t lo = (uint8_t)(c0 | (c1 << 2));
+                uint8_t hi = (uint8_t)(c2 | (c3 << 2));
+                idx_dst[(size_t)k * tr + i] = (uint8_t)(lo | (uint8_t)(hi << 4));
+            }
+        }
+    }
+}
+
+static inline void lc_tl2_canon_triple(const uint8_t *qb, int g, uint8_t *out_idx, uint8_t *out_sgn) {
+    uint8_t c0 = lc_tq2_code(qb, 3 * g + 0);
+    uint8_t c1 = lc_tq2_code(qb, 3 * g + 1);
+    uint8_t c2 = (g < 10) ? lc_tq2_code(qb, 3 * g + 2) : 1u;
+    int raw = 9 * (int)c0 + 3 * (int)c1 + (int)c2;
+    if (raw >= 13) {
+        *out_idx = (uint8_t)(raw - 13);
+        *out_sgn = 0u;
+    } else {
+        *out_idx = (uint8_t)(13 - raw);
+        *out_sgn = 1u;
+    }
+}
+
+static void lc_compile_tl2_tile(const uint8_t *src_tile, int cols,
+                                uint32_t tile_rows, size_t srb, uint8_t *dst_tile) {
+    const int nb = cols / QBLOCK;
+    const int npairs = nb / 2;
+    const size_t tr = (size_t)tile_rows;
+    const size_t q_base = 4u + 2u * (size_t)nb;
+
+    uint8_t *row_d_dst = dst_tile;
+    for (size_t i = 0; i < tr; i++) {
+        const uint8_t *rp = src_tile + i * srb;
+        memcpy(row_d_dst + 4u * i, rp, 4u);
+    }
+
+    uint8_t *cur = dst_tile + 4u * tr;
+    for (int p = 0; p < npairs; p++) {
+        const int b0 = 2 * p;
+        const int b1 = b0 + 1;
+        uint8_t *sc0_dst = cur;
+        uint8_t *sc1_dst = cur + 2u * tr;
+        uint8_t *idx_dst = cur + 4u * tr;
+        uint8_t *sgn_dst = cur + 15u * tr;
+        memset(sgn_dst, 0, 3u * tr);
+
+        uint16_t sgn0_16[11] = {0};
+        uint16_t sgn1_16[11] = {0};
+
+        for (size_t i = 0; i < tr; i++) {
+            const uint8_t *rp  = src_tile + i * srb;
+            memcpy(sc0_dst + 2u * i, rp + 4u + 2u * (size_t)b0, 2u);
+            memcpy(sc1_dst + 2u * i, rp + 4u + 2u * (size_t)b1, 2u);
+            const uint8_t *qb0 = rp + q_base + (size_t)b0 * 8u;
+            const uint8_t *qb1 = rp + q_base + (size_t)b1 * 8u;
+            for (int g = 0; g < 11; g++) {
+                uint8_t idx0 = 0u, s0 = 0u, idx1 = 0u, s1 = 0u;
+                lc_tl2_canon_triple(qb0, g, &idx0, &s0);
+                lc_tl2_canon_triple(qb1, g, &idx1, &s1);
+                idx_dst[(size_t)g * tr + i] = (uint8_t)(idx0 | (uint8_t)(idx1 << 4));
+                if (s0) sgn0_16[g] |= (uint16_t)(1u << i);
+                if (s1) sgn1_16[g] |= (uint16_t)(1u << i);
+            }
+        }
+
+        if (tile_rows == 16u) {
+            memcpy(sgn_dst, sgn0_16, 22u);
+            memcpy(sgn_dst + 22u, sgn1_16, 22u);
+        } else {
+            for (int g = 0; g < 11; g++) {
+                sgn_dst[g] = (uint8_t)((sgn0_16[g] & 0x0Fu) | ((sgn1_16[g] & 0x0Fu) << 4));
+            }
+        }
+        cur += 18u * tr;
+    }
+
+    if (nb & 1) {
+        const int b = nb - 1;
+        uint8_t *sc_dst  = cur;
+        uint8_t *idx_dst = cur + 2u * tr;
+        uint8_t *sgn_dst = cur + 8u * tr;
+        memset(sgn_dst, 0, 2u * tr);
+
+        uint16_t sgn_16[11] = {0};
+        for (size_t i = 0; i < tr; i++) {
+            const uint8_t *rp = src_tile + i * srb;
+            memcpy(sc_dst + 2u * i, rp + 4u + 2u * (size_t)b, 2u);
+            const uint8_t *qb = rp + q_base + (size_t)b * 8u;
+            uint8_t idx_row[12] = {0};
+            for (int g = 0; g < 11; g++) {
+                uint8_t idx = 0u, s = 0u;
+                lc_tl2_canon_triple(qb, g, &idx, &s);
+                idx_row[g] = idx;
+                if (s) sgn_16[g] |= (uint16_t)(1u << i);
+            }
+            for (int u = 0; u < 6; u++) {
+                idx_dst[(size_t)u * tr + i] =
+                    (uint8_t)(idx_row[2 * u] | (uint8_t)(idx_row[2 * u + 1] << 4));
+            }
+        }
+
+        if (tile_rows == 16u) {
+            memcpy(sgn_dst, sgn_16, 22u);
+        } else {
+            for (int u = 0; u < 5; u++) {
+                sgn_dst[u] = (uint8_t)((sgn_16[2 * u] & 0x0Fu) | ((sgn_16[2 * u + 1] & 0x0Fu) << 4));
+            }
+            sgn_dst[5] = (uint8_t)(sgn_16[10] & 0x0Fu);
+        }
+    }
+}
+
+int lut_compile_tile_mem(const uint8_t *src_rows, int cols, uint32_t src_type,
+                         uint32_t lut_kind, uint32_t tile_rows, uint8_t *dst_tile) {
+    if (!src_rows || !dst_tile || (tile_rows != 4u && tile_rows != 16u)) return -1;
+    size_t srb = weight_row_bytes((int)src_type, cols);
+    size_t drb = lut_bp4_row_bytes((int)lut_kind, cols);
+    if (!srb || !drb) return -1;
+    if (src_type == WT_RP_Q4 && (cols < 256 || (cols % 256) != 0)) return -1;
+
+    switch (lut_kind) {
+    case LUT_KIND_BP4_Q2A:
+    case LUT_KIND_BP4_Q3:
+        if ((lut_kind == LUT_KIND_BP4_Q2A && src_type != WT_Q2A) ||
+            (lut_kind == LUT_KIND_BP4_Q3  && src_type != WT_Q3)) return -1;
+        lc_compile_asym_tile(src_rows, cols, src_type, tile_rows, srb, dst_tile);
+        return 0;
+    case LUT_KIND_BP4_Q4:
+        if (src_type != WT_Q4 && src_type != WT_RP_Q4) return -1;
+        lc_compile_q4_tile(src_rows, cols, src_type, tile_rows, srb, dst_tile);
+        return 0;
+    case LUT_KIND_TL1:
+        if (src_type != WT_TQ2) return -1;
+        lc_compile_tl1_tile(src_rows, cols, tile_rows, srb, dst_tile);
+        return 0;
+    case LUT_KIND_TL2:
+        if (src_type != WT_TQ2) return -1;
+        lc_compile_tl2_tile(src_rows, cols, tile_rows, srb, dst_tile);
+        return 0;
+    default:
+        return -1;
+    }
+}
+
 typedef struct {
     const uint8_t *src;
     uint8_t       *dst;
     int            cols;
     uint32_t       src_type;
+    uint32_t       lut_kind;
     uint32_t       tile_rows;
-    size_t         srb;
-    size_t         tile_stride;
+    size_t         src_tile_stride;
+    size_t         dst_tile_stride;
     int64_t        n_tiles;
     int64_t        tiles_per_task;
 } LutCompileTaskCtx;
@@ -420,39 +596,45 @@ static void lc_compile_task(void *vctx, int task, int thread) {
     int64_t t1 = t0 + c->tiles_per_task;
     if (t1 > c->n_tiles) t1 = c->n_tiles;
     for (int64_t ti = t0; ti < t1; ti++) {
-        const uint8_t *sp = c->src + (size_t)ti * c->tile_stride;
-        uint8_t       *dp = c->dst + (size_t)ti * c->tile_stride;
-        if (c->src_type == WT_Q4 || c->src_type == WT_RP_Q4) {
-            lc_compile_q4_tile(sp, c->cols, c->src_type, c->tile_rows, c->srb, dp);
-        } else {
-            lc_compile_asym_tile(sp, c->cols, c->src_type, c->tile_rows, c->srb, dp);
-        }
+        const uint8_t *sp = c->src + (size_t)ti * c->src_tile_stride;
+        uint8_t       *dp = c->dst + (size_t)ti * c->dst_tile_stride;
+        (void)lut_compile_tile_mem(sp, c->cols, c->src_type, c->lut_kind, c->tile_rows, dp);
     }
 }
 
-int lut_compile_bp4_tensor(const uint8_t *src, int64_t rows, int cols, uint32_t src_type,
-                           uint32_t tile_rows, uint8_t *dst, size_t dst_cap, int use_pool) {
+int lut_compile_tensor_kind(const uint8_t *src, int64_t rows, int cols, uint32_t src_type,
+                            uint32_t lut_kind, uint32_t tile_rows, uint8_t *dst, size_t dst_cap,
+                            int use_pool) {
     if (!src || !dst) return -1;
     if (src_type == WT_RP_Q4 && (cols < 256 || (cols % 256) != 0 || (rows & 3) != 0)) return -1;
-    int kind = lut_kind_for_wire((int)src_type);
-    if (kind == LUT_KIND_NONE) return -1;
-    uint64_t need = lut_tile_bytes(kind, tile_rows, rows, cols);
+    if (lut_kind == LUT_KIND_NONE) return -1;
+    if ((lut_kind == LUT_KIND_BP4_Q2A && src_type != WT_Q2A) ||
+        (lut_kind == LUT_KIND_BP4_Q3  && src_type != WT_Q3) ||
+        (lut_kind == LUT_KIND_BP4_Q4  && src_type != WT_Q4 && src_type != WT_RP_Q4) ||
+        ((lut_kind == LUT_KIND_TL1 || lut_kind == LUT_KIND_TL2) && src_type != WT_TQ2)) {
+        return -1;
+    }
+    uint64_t need = lut_tile_bytes((int)lut_kind, tile_rows, rows, cols);
     if (!need || need > (uint64_t)dst_cap) return -1;
 
-    size_t srb = lut_bp4_row_bytes(kind, cols);
-    size_t tile_stride = (size_t)tile_rows * srb;
-    int64_t n_tiles = (int64_t)(need / (uint64_t)tile_stride);
+    size_t srb = weight_row_bytes((int)src_type, cols);
+    size_t drb = lut_bp4_row_bytes((int)lut_kind, cols);
+    if (!srb || !drb) return -1;
+    size_t src_tile_stride = (size_t)tile_rows * srb;
+    size_t dst_tile_stride = (size_t)tile_rows * drb;
+    int64_t n_tiles = (int64_t)(need / (uint64_t)dst_tile_stride);
     if (n_tiles <= 0) return -1;
 
     LutCompileTaskCtx ctx;
-    ctx.src = src;
-    ctx.dst = dst;
-    ctx.cols = cols;
-    ctx.src_type = src_type;
-    ctx.tile_rows = tile_rows;
-    ctx.srb = srb;
-    ctx.tile_stride = tile_stride;
-    ctx.n_tiles = n_tiles;
+    ctx.src             = src;
+    ctx.dst             = dst;
+    ctx.cols            = cols;
+    ctx.src_type        = src_type;
+    ctx.lut_kind        = lut_kind;
+    ctx.tile_rows       = tile_rows;
+    ctx.src_tile_stride = src_tile_stride;
+    ctx.dst_tile_stride = dst_tile_stride;
+    ctx.n_tiles         = n_tiles;
 
     int workers = use_pool ? pool_size() : 1;
     if (workers > 1 && n_tiles >= 4) {
@@ -467,6 +649,13 @@ int lut_compile_bp4_tensor(const uint8_t *src, int64_t rows, int cols, uint32_t 
         lc_compile_task(&ctx, 0, 0);
     }
     return 0;
+}
+
+int lut_compile_bp4_tensor(const uint8_t *src, int64_t rows, int cols, uint32_t src_type,
+                           uint32_t tile_rows, uint8_t *dst, size_t dst_cap, int use_pool) {
+    int isa_tag = (tile_rows == 16u) ? LUT_ISA_X86_AVX2 : LUT_ISA_ARM_NEON;
+    int kind = lut_kind_for_wire_isa((int)src_type, isa_tag);
+    return lut_compile_tensor_kind(src, rows, cols, src_type, (uint32_t)kind, tile_rows, dst, dst_cap, use_pool);
 }
 
 /* -------------------------------------------------------------------------
@@ -491,12 +680,13 @@ int lut_collect_vklm_tensors(const VkllmTensor *dir, uint32_t ndir, uint64_t mf_
     *out_n = 0;
     if (!dir || !ndir || (tile_rows != 4u && tile_rows != 16u)) return 0;
 
+    int isa_tag = (tile_rows == 16u) ? LUT_ISA_X86_AVX2 : LUT_ISA_ARM_NEON;
     LutSourceTensor *list = NULL;
     size_t n = 0, cap = 0;
     for (uint32_t i = 0; i < ndir; i++) {
         const VkllmTensor *t = &dir[i];
         if (t->ndim < 2u || t->ndim > 4u) continue;
-        if (t->type != WT_Q2A && t->type != WT_Q3 &&
+        if (t->type != WT_Q2A && t->type != WT_Q3 && t->type != WT_TQ2 &&
             !(include_q4 && (t->type == WT_Q4 || t->type == WT_RP_Q4))) continue;
         if (lc_skip_vklm_name(t->name)) continue;
 
@@ -514,10 +704,10 @@ int lut_collect_vklm_tensors(const VkllmTensor *dir, uint32_t ndir, uint64_t mf_
         int64_t rows = (int64_t)urows;
         if (t->type == WT_RP_Q4 && (cols < 256 || (cols % 256) != 0 || (rows & 3) != 0)) continue;
 
-        int kind = lut_kind_for_wire((int)t->type);
-        size_t rb = lut_bp4_row_bytes(kind, cols);
-        if (!rb || urows > UINT64_MAX / (uint64_t)rb) continue;
-        uint64_t full_bytes = urows * (uint64_t)rb;
+        int kind = lut_kind_for_wire_isa((int)t->type, isa_tag);
+        size_t src_rb = weight_row_bytes((int)t->type, cols);
+        if (kind == LUT_KIND_NONE || !src_rb || urows > UINT64_MAX / (uint64_t)src_rb) continue;
+        uint64_t full_bytes = urows * (uint64_t)src_rb;
         if (t->nbytes != full_bytes) continue;
         if (t->offset > mf_size || full_bytes > mf_size - t->offset) continue;
         if (!lut_tile_bytes(kind, tile_rows, rows, cols)) continue;
@@ -567,12 +757,12 @@ static int lc_canonicalize_tensors(const LutCacheSpec *spec, uint32_t tile_rows,
     size_t n = 0;
     for (size_t i = 0; i < spec->n_tensors; i++) {
         const LutSourceTensor *t = &spec->tensors[i];
-        int kind = lut_kind_for_wire((int)t->src_type);
+        int kind = lut_kind_for_wire_isa((int)t->src_type, (int)spec->isa_tag);
         if (kind == LUT_KIND_NONE) continue;
         if (t->src_type == WT_RP_Q4 && (t->cols < 256 || (t->cols % 256) != 0 || (t->rows & 3) != 0)) continue;
-        size_t rb = lut_bp4_row_bytes(kind, t->cols);
-        if (!rb || t->rows <= 0 || (uint64_t)t->rows > UINT64_MAX / (uint64_t)rb) continue;
-        uint64_t full_bytes = (uint64_t)t->rows * (uint64_t)rb;
+        size_t src_rb = weight_row_bytes((int)t->src_type, t->cols);
+        if (!src_rb || t->rows <= 0 || (uint64_t)t->rows > UINT64_MAX / (uint64_t)src_rb) continue;
+        uint64_t full_bytes = (uint64_t)t->rows * (uint64_t)src_rb;
         if (t->src_off > spec->src_mf->size || full_bytes > spec->src_mf->size - t->src_off) continue;
         if (!lut_tile_bytes(kind, tile_rows, t->rows, t->cols)) continue;
         tmp[n++] = *t;
@@ -591,9 +781,8 @@ static int lc_canonicalize_tensors(const LutCacheSpec *spec, uint32_t tile_rows,
             tmp[i].src_type == tmp[u - 1u].src_type) {
             continue;
         }
-        int kind = lut_kind_for_wire((int)tmp[i].src_type);
-        size_t rb = lut_bp4_row_bytes(kind, tmp[i].cols);
-        uint64_t full_bytes = (uint64_t)tmp[i].rows * (uint64_t)rb;
+        size_t src_rb = weight_row_bytes((int)tmp[i].src_type, tmp[i].cols);
+        uint64_t full_bytes = (uint64_t)tmp[i].rows * (uint64_t)src_rb;
         if (u > 0u && tmp[i].src_off < prev_end) {
             free(tmp);
             return -1;
@@ -636,7 +825,7 @@ static void lc_compute_cache_key(const LutCacheSpec *spec,
             (uint64_t)canon[i].rows,
             (uint64_t)(uint32_t)canon[i].cols,
             (uint64_t)canon[i].src_type,
-            (uint64_t)(uint32_t)lut_kind_for_wire((int)canon[i].src_type)
+            (uint64_t)(uint32_t)lut_kind_for_wire_isa((int)canon[i].src_type, (int)spec->isa_tag)
         };
         lc_sha256_update(&ctx, rec, sizeof(rec));
     }
@@ -905,7 +1094,7 @@ static int lc_validate_mapped(const MappedFile *mf, const LutCacheSpec *spec,
             ent.nbytes > hdr.dir_offset - ent.lut_off) {
             return lc_fail_why(why, why_cap, "VKLUT001 entry offset or length invalid");
         }
-        int expected_kind = lut_kind_for_wire((int)ent.src_type);
+        int expected_kind = lut_kind_for_wire_isa((int)ent.src_type, (int)spec->isa_tag);
         if (expected_kind == LUT_KIND_NONE || ent.lut_kind != (uint32_t)expected_kind) {
             return lc_fail_why(why, why_cap, "VKLUT001 unsupported entry wire type or kind");
         }
@@ -919,11 +1108,11 @@ static int lc_validate_mapped(const MappedFile *mf, const LutCacheSpec *spec,
         if (!need || ent.nbytes != need) {
             return lc_fail_why(why, why_cap, "VKLUT001 entry payload byte count mismatch");
         }
-        size_t rb = lut_bp4_row_bytes((int)ent.lut_kind, (int)ent.cols);
-        if (!rb || (uint64_t)ent.rows > UINT64_MAX / (uint64_t)rb) {
+        size_t src_rb = weight_row_bytes((int)ent.src_type, (int)ent.cols);
+        if (!src_rb || (uint64_t)ent.rows > UINT64_MAX / (uint64_t)src_rb) {
             return lc_fail_why(why, why_cap, "VKLUT001 source size overflow");
         }
-        uint64_t src_bytes = (uint64_t)ent.rows * (uint64_t)rb;
+        uint64_t src_bytes = (uint64_t)ent.rows * (uint64_t)src_rb;
         if (ent.src_off > spec->src_mf->size || src_bytes > spec->src_mf->size - ent.src_off) {
             return lc_fail_why(why, why_cap, "VKLUT001 entry source offset out of bounds");
         }
@@ -1037,20 +1226,22 @@ static int lc_write_stream_cb(FILE *f, void *vctx) {
         if (w->cancel && w->cancel(w->cancel_ctx)) { rc = -1; break; }
         const LutSourceTensor *t = &w->canon[i];
         LutCacheEnt *ent = &w->ents[i];
-        size_t rb = lut_bp4_row_bytes((int)ent->lut_kind, t->cols);
-        size_t tile_stride = (size_t)w->tile_rows * rb;
-        if (!tile_stride) { rc = -1; break; }
+        size_t src_rb = weight_row_bytes((int)t->src_type, t->cols);
+        size_t dst_rb = lut_bp4_row_bytes((int)ent->lut_kind, t->cols);
+        size_t src_tile_stride = (size_t)w->tile_rows * src_rb;
+        size_t dst_tile_stride = (size_t)w->tile_rows * dst_rb;
+        if (!src_tile_stride || !dst_tile_stride) { rc = -1; break; }
 
         /* Ensure scratch can hold at least 1 tile even for extraordinarily wide matrices. */
-        if (tile_stride > scratch_cap) {
+        if (dst_tile_stride > scratch_cap) {
             aligned_free(scratch);
-            scratch_cap = tile_stride;
+            scratch_cap = dst_tile_stride;
             scratch = (uint8_t *)aligned_alloc64(scratch_cap);
             if (!scratch) { rc = -1; break; }
         }
 
-        int64_t total_tiles = (int64_t)(ent->nbytes / (uint64_t)tile_stride);
-        int64_t batch_tiles = (int64_t)(scratch_cap / tile_stride);
+        int64_t total_tiles = (int64_t)(ent->nbytes / (uint64_t)dst_tile_stride);
+        int64_t batch_tiles = (int64_t)(scratch_cap / dst_tile_stride);
         if (batch_tiles < 1) batch_tiles = 1;
 
         uint32_t crc = 0u;
@@ -1059,12 +1250,12 @@ static int lc_write_stream_cb(FILE *f, void *vctx) {
             if (w->cancel && w->cancel(w->cancel_ctx)) { rc = -1; break; }
             int64_t cur_tiles = total_tiles - done_tiles;
             if (cur_tiles > batch_tiles) cur_tiles = batch_tiles;
-            size_t chunk_bytes = (size_t)cur_tiles * tile_stride;
+            size_t chunk_bytes = (size_t)cur_tiles * dst_tile_stride;
             const uint8_t *src_ptr = w->spec->src_mf->base + t->src_off +
-                                     (size_t)done_tiles * tile_stride;
-            if (lut_compile_bp4_tensor(src_ptr, cur_tiles * (int64_t)w->tile_rows,
-                                       t->cols, t->src_type, w->tile_rows,
-                                       scratch, scratch_cap, 1) != 0) {
+                                     (size_t)done_tiles * src_tile_stride;
+            if (lut_compile_tensor_kind(src_ptr, cur_tiles * (int64_t)w->tile_rows,
+                                        t->cols, t->src_type, ent->lut_kind, w->tile_rows,
+                                        scratch, scratch_cap, 1) != 0) {
                 rc = -1;
                 break;
             }
@@ -1130,7 +1321,7 @@ int lut_cache_compile_and_commit(const LutCacheSpec *spec,
     uint64_t off = sizeof(LutCacheHdr);
     int ok = 1;
     for (size_t i = 0; i < n_canon; i++) {
-        int kind = lut_kind_for_wire((int)canon[i].src_type);
+        int kind = lut_kind_for_wire_isa((int)canon[i].src_type, (int)spec->isa_tag);
         uint64_t nb = lut_tile_bytes(kind, tile_rows, canon[i].rows, canon[i].cols);
         if (!nb || nb > UINT64_MAX - off) { ok = 0; break; }
         ents[i].src_off  = canon[i].src_off;
@@ -1251,18 +1442,20 @@ int lut_cache_lookup(LutCache *c, uint64_t src_off, int64_t rows, int cols, uint
     memcpy(&ent, dir_base + (uint64_t)idx * sizeof(LutCacheEnt), sizeof(ent));
     if (ent.src_type != src_type || ent.cols != (int64_t)cols) return 0;
 
-    size_t rb = lut_bp4_row_bytes((int)ent.lut_kind, cols);
-    if (!rb) return 0;
-    uint64_t tile_bytes = (uint64_t)c->tile_rows * (uint64_t)rb;
-    uint64_t rel = src_off - ent.src_off;
-    if ((rel % tile_bytes) != 0u) return 0;
+    size_t src_rb = weight_row_bytes((int)src_type, cols);
+    size_t dst_rb = lut_bp4_row_bytes((int)ent.lut_kind, cols);
+    if (!src_rb || !dst_rb) return 0;
+    uint64_t src_tile_bytes = (uint64_t)c->tile_rows * (uint64_t)src_rb;
+    uint64_t rel_src = src_off - ent.src_off;
+    if ((rel_src % src_tile_bytes) != 0u) return 0;
 
-    int64_t r_sub = (int64_t)(rel / (uint64_t)rb);
+    int64_t r_sub = (int64_t)(rel_src / (uint64_t)src_rb);
     if (r_sub < 0 || rows > ent.rows - r_sub) return 0;
     int64_t rows_tiled = rows & ~(int64_t)(c->tile_rows - 1u);
     if (rows_tiled <= 0) return 0;
-    uint64_t slice_bytes = (uint64_t)rows_tiled * (uint64_t)rb;
-    if (rel > ent.nbytes || slice_bytes > ent.nbytes - rel) return 0;
+    uint64_t rel_dst = (uint64_t)r_sub * (uint64_t)dst_rb;
+    uint64_t slice_bytes = (uint64_t)rows_tiled * (uint64_t)dst_rb;
+    if (rel_dst > ent.nbytes || slice_bytes > ent.nbytes - rel_dst) return 0;
 
     /* Verify per-tensor CRC32C on first bind for entries <= 16 MiB (or all entries when requested);
        cache verdict for the session. */
@@ -1286,7 +1479,7 @@ int lut_cache_lookup(LutCache *c, uint64_t src_off, int64_t rows, int cols, uint
         return 0;
     }
 
-    view->data       = c->mf.base + ent.lut_off + rel;
+    view->data       = c->mf.base + ent.lut_off + rel_dst;
     view->nbytes     = (size_t)slice_bytes;
     view->rows       = rows;
     view->rows_tiled = rows_tiled;
@@ -1380,7 +1573,7 @@ int lut_compile_vklm_file(const char *model_path, int include_q4, uint64_t max_c
     model_meta_free(meta);
 
     if (col_rc != 0 || !n_list) {
-        fprintf(stderr, "note: lut_compile: no LUT-eligible Q2A/Q3%s tensors found in '%s'\n",
+        fprintf(stderr, "note: lut_compile: no LUT-eligible Q2A/Q3/TQ2%s tensors found in '%s'\n",
                 include_q4 ? "/Q4" : "", model_path);
         free(list);
         unmap_file(&src_mf);

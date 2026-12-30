@@ -66,6 +66,7 @@ void   model_set_gpu_kv_max(int max_tokens);
 /* Opt-in hardware-adaptive LUT execution layer (Phase L0-L1; mode: 0=off, 1=auto, 2=on; prec: 0=int16, 1=fp32). */
 void   model_set_lut_config(int mode, int prec);
 void   model_set_lut_cache_config(int compile_on_load, uint64_t max_cache_bytes);
+int    model_lut_selftest(void);
 void   model_free(Model *m);
 void   model_reset(Model *m);
 unsigned model_session_caps(const Model *m);

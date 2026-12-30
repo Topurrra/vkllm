@@ -11,6 +11,7 @@
 #include "backends/public/graph.h"
 #include "env.h"
 #include "gpu_shaders.h"
+#include "core/public/lut_layout.h"
 #include "operations/public/quant_math.h"
 #include "tensor_projection.h"
 #include "backends/public/snapshot_format.h"
@@ -106,15 +107,15 @@ static int vk_load_library(void) {
 /* ------------------------------------------------------------------ types */
 #define ATT_SPLIT_T 8      /* attention over a long context is split over the positions for up to this many rows ... */
 #define ATT_SPLIT_MAX 32   /* ... in at most this many parts (256+ positions each) */
-enum { PL_ATTN, PL_CONV, PL_DELTA, PL_EW, PL_IDX, PL_MM, PL_MM4, PL_MMC, PL_NORM, PL_QKPREP, PL_ROUTE, PL_INKATTN, PL_INKCONV, PL_INKMIX, PL_INKVEC, PL_DFCONV, PL_PICK, PL_MMCW, PL_DELTAR, PL_ATTNT, PL_ATTNC, PL_DENSE_ATTN, PL_CONV3D, PL_BIAS_GELU, PL_HALF_MM, PL_NVFP4, PL_KDECODE, PL_GQADEC, PL_CHAIN, PL_KGATE, PL_KFAST, PL_RESNORM, PL_GQAFAST, PL_KPREFILL, PL_Q8ACT, PL_MMDP4A, PL_ATTNGQA, PL_NL_GEMV, PL_NL_OPS, PL_NL_COOP, PL_COUNT };
+enum { PL_ATTN, PL_CONV, PL_DELTA, PL_EW, PL_IDX, PL_MM, PL_MM4, PL_MMC, PL_NORM, PL_QKPREP, PL_ROUTE, PL_INKATTN, PL_INKCONV, PL_INKMIX, PL_INKVEC, PL_DFCONV, PL_PICK, PL_MMCW, PL_DELTAR, PL_ATTNT, PL_ATTNC, PL_DENSE_ATTN, PL_CONV3D, PL_BIAS_GELU, PL_HALF_MM, PL_NVFP4, PL_KDECODE, PL_GQADEC, PL_CHAIN, PL_KGATE, PL_KFAST, PL_RESNORM, PL_GQAFAST, PL_KPREFILL, PL_Q8ACT, PL_MMDP4A, PL_ATTNGQA, PL_NL_GEMV, PL_NL_OPS, PL_NL_COOP, PL_LUT_GEMV, PL_COUNT };
 static const uint32_t *SPV[PL_COUNT] = {SPV_ATTN, SPV_CONV, SPV_DELTA, SPV_EW, SPV_IDX, SPV_MM, SPV_MM4, SPV_MM_COOP, SPV_NORM, SPV_QKPREP, SPV_ROUTE,
                                         SPV_INKATTN, SPV_INKCONV, SPV_INKMIX, SPV_INKVEC, SPV_DFCONV, SPV_PICK, SPV_MM_COOPW, SPV_DELTA_REG, SPV_ATTN_TILE, SPV_ATTN_COOP,
-                                        SPV_DENSE_ATTN, SPV_CONV3D, SPV_BIAS_GELU, SPV_HALF_MM, SPV_NVFP4, SPV_KDECODE, SPV_GQADEC, SPV_CHAIN, SPV_KGATE, SPV_KFAST, SPV_RESNORM, SPV_GQAFAST, SPV_KPREFILL, SPV_Q8ACT, SPV_MM_DP4A, SPV_ATTN_GQA, SPV_NL_GEMV, SPV_NL_OPS, SPV_NL_COOP};
+                                        SPV_DENSE_ATTN, SPV_CONV3D, SPV_BIAS_GELU, SPV_HALF_MM, SPV_NVFP4, SPV_KDECODE, SPV_GQADEC, SPV_CHAIN, SPV_KGATE, SPV_KFAST, SPV_RESNORM, SPV_GQAFAST, SPV_KPREFILL, SPV_Q8ACT, SPV_MM_DP4A, SPV_ATTN_GQA, SPV_NL_GEMV, SPV_NL_OPS, SPV_NL_COOP, SPV_LUT_GEMV};
 static const size_t SPV_SIZE[PL_COUNT] = {sizeof SPV_ATTN, sizeof SPV_CONV, sizeof SPV_DELTA, sizeof SPV_EW, sizeof SPV_IDX,
                                           sizeof SPV_MM, sizeof SPV_MM4, sizeof SPV_MM_COOP, sizeof SPV_NORM, sizeof SPV_QKPREP, sizeof SPV_ROUTE,
                                           sizeof SPV_INKATTN, sizeof SPV_INKCONV, sizeof SPV_INKMIX, sizeof SPV_INKVEC, sizeof SPV_DFCONV, sizeof SPV_PICK, sizeof SPV_MM_COOPW, sizeof SPV_DELTA_REG, sizeof SPV_ATTN_TILE, sizeof SPV_ATTN_COOP,
                                           sizeof SPV_DENSE_ATTN, sizeof SPV_CONV3D, sizeof SPV_BIAS_GELU, sizeof SPV_HALF_MM, sizeof SPV_NVFP4,
-                                          sizeof SPV_KDECODE, sizeof SPV_GQADEC, sizeof SPV_CHAIN, sizeof SPV_KGATE, sizeof SPV_KFAST, sizeof SPV_RESNORM, sizeof SPV_GQAFAST, sizeof SPV_KPREFILL, sizeof SPV_Q8ACT, sizeof SPV_MM_DP4A, sizeof SPV_ATTN_GQA, sizeof SPV_NL_GEMV, sizeof SPV_NL_OPS, sizeof SPV_NL_COOP};
+                                          sizeof SPV_KDECODE, sizeof SPV_GQADEC, sizeof SPV_CHAIN, sizeof SPV_KGATE, sizeof SPV_KFAST, sizeof SPV_RESNORM, sizeof SPV_GQAFAST, sizeof SPV_KPREFILL, sizeof SPV_Q8ACT, sizeof SPV_MM_DP4A, sizeof SPV_ATTN_GQA, sizeof SPV_NL_GEMV, sizeof SPV_NL_OPS, sizeof SPV_NL_COOP, sizeof SPV_LUT_GEMV};
 /* Optional compute kernels use the same checked identity and private queue
    as the output head. An operation request never enables text-model pipelines. */
 static unsigned op_pipeline_bit(int pl) {
@@ -198,7 +199,7 @@ struct Gpu {
     QxEntry qx_tab[QX_SLOTS];    /* activation quantization cache across a group(g, 1) */
     int qx_n, qx_keep, qx_no_mid;
     int coop_wide;               /* the smallest token count that uses the wide-tile tensor-core kernel (mm_coopw) */
-    int ex_mm4, hc_fuse, res_fuse, spin_wait, mm_sub32, norm_sub32, route_sub32, nl_sub32, qkprep_sub32, delta_sub32, attngqa_sub32, inkattn_sub32;   /* subgroup-32 + kernel toggles */
+    int ex_mm4, hc_fuse, res_fuse, spin_wait, mm_sub32, norm_sub32, route_sub32, nl_sub32, qkprep_sub32, delta_sub32, attngqa_sub32, inkattn_sub32, lut_sub32, vk_lut_gemm;   /* subgroup-32 + kernel toggles */
     uint32_t subgroup_size, subgroup_min, subgroup_max;   /* Task 4.6.3 audit: the subgroup size the shaders get, and the VK_EXT_subgroup_size_control range */
     int coop_rss;                /* has_coop enabled through required 32-lane full subgroups (VK_EXT_subgroup_size_control) */
     VkDeviceSize vram;
@@ -624,7 +625,7 @@ static int phase_collect(Gpu *g) {
         for (int i = 1; i < g->nq; i++) {
             double dt = (double)((ts[i] - ts[i - 1]) & g->tsmask) * g->tsper * 1e-9;
             g->pk[g->qpl[i]] += dt; g->pkn[g->qpl[i]]++;
-            if (g->qpl[i] == PL_MM || g->qpl[i] == PL_MM4 || g->qpl[i] == PL_MMC || g->qpl[i] == PL_MMCW || g->qpl[i] == PL_KDECODE || g->qpl[i] == PL_KFAST || g->qpl[i] == PL_KPREFILL || g->qpl[i] == PL_MMDP4A) {
+            if (g->qpl[i] == PL_MM || g->qpl[i] == PL_MM4 || g->qpl[i] == PL_MMC || g->qpl[i] == PL_MMCW || g->qpl[i] == PL_KDECODE || g->qpl[i] == PL_KFAST || g->qpl[i] == PL_KPREFILL || g->qpl[i] == PL_MMDP4A || g->qpl[i] == PL_LUT_GEMV) {
                 int c = 0; for (int64_t kb = g->qsz[i] / 1024; kb > 1 && c < 15; kb >>= 1) c++;
                 g->mmt[c] += dt; g->mmn[c]++;
             }
@@ -664,7 +665,7 @@ static void dispatch(Gpu *g, int pl, const void *pc, uint32_t size, uint32_t x, 
         else {
             vkCmdWriteTimestamp(g->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->qp, (uint32_t)g->nq);
             g->qpl[g->nq] = (uint8_t)pl;
-            g->qsz[g->nq] = (pl == PL_MM || pl == PL_MM4 || pl == PL_MMC || pl == PL_MMCW || pl == PL_KDECODE || pl == PL_KFAST || pl == PL_KPREFILL || pl == PL_MMDP4A)
+            g->qsz[g->nq] = (pl == PL_MM || pl == PL_MM4 || pl == PL_MMC || pl == PL_MMCW || pl == PL_KDECODE || pl == PL_KFAST || pl == PL_KPREFILL || pl == PL_MMDP4A || pl == PL_LUT_GEMV)
                 ? ((const PcMMHead *)pc)->rows * (int64_t)((const PcMMHead *)pc)->cols / 2 : 0;
             g->nq++;
         }
@@ -1478,6 +1479,11 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
     }
     g->mm_sub32 = 0; g->norm_sub32 = 0; g->route_sub32 = 0; g->nl_sub32 = 0;
     g->qkprep_sub32 = 0; g->delta_sub32 = 0; g->attngqa_sub32 = 0; g->inkattn_sub32 = 0;
+    g->lut_sub32 = 0;
+    {
+        const char *lg_env = env_get("VK_LUT_GEMM");
+        g->vk_lut_gemm = lg_env && atoi(lg_env) != 0;
+    }
     if ((mode == VK_OPEN_FULL || mode == VK_OPEN_NL_FULL || mode == VK_OPEN_PROJECTION) && vkGetPhysicalDeviceProperties2) {
         VkPhysicalDeviceSubgroupProperties sg = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
         VkPhysicalDeviceProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sg};
@@ -1493,7 +1499,7 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             const char *dl32_env = env_get("GPU_DELTA32");
             const char *ag32_env = env_get("GPU_ATTNGQA32");
             const char *ia32_env = env_get("GPU_INKATTN32");
-            if (!(mm32_env && !strcmp(mm32_env, "0"))) g->mm_sub32 = 1;
+            if (!(mm32_env && !strcmp(mm32_env, "0"))) { g->mm_sub32 = 1; g->lut_sub32 = 1; }
             if (!(n32_env && !strcmp(n32_env, "0"))) g->norm_sub32 = 1;
             if (!(r32_env && !strcmp(r32_env, "0"))) g->route_sub32 = 1;
             if (!(qk32_env && !strcmp(qk32_env, "0"))) g->qkprep_sub32 = 1;
@@ -1574,6 +1580,9 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
         } else if (i == PL_Q8ACT || i == PL_MMDP4A) {
             if (mode != VK_OPEN_FULL || !g->has_dp4a) continue;
             optional = 1;
+        } else if (i == PL_LUT_GEMV) {
+            if (mode != VK_OPEN_FULL) continue;
+            optional = 1;
         } else if (i == PL_NL_GEMV || i == PL_NL_OPS) {
             if (mode != VK_OPEN_NL_FULL) continue;
         } else if (i == PL_NL_COOP) {
@@ -1629,7 +1638,8 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
         int use_delta32 = (i == PL_DELTA || i == PL_DELTAR) && g->delta_sub32;
         int use_attngqa32 = (i == PL_ATTNGQA) && g->attngqa_sub32;
         int use_inkattn32 = (i == PL_INKATTN) && g->inkattn_sub32;
-        int use_sub32 = use_mm32 || use_norm32 || use_route32 || use_nl32 || use_qkprep32 || use_delta32 || use_attngqa32 || use_inkattn32;
+        int use_lut32 = (i == PL_LUT_GEMV) && g->lut_sub32;
+        int use_sub32 = use_mm32 || use_norm32 || use_route32 || use_nl32 || use_qkprep32 || use_delta32 || use_attngqa32 || use_inkattn32 || use_lut32;
         VkShaderModuleCreateInfo sci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         sci.codeSize = SPV_SIZE[i]; sci.pCode = SPV[i];
         if (i==PL_KDECODE && g->subgroup_k) { sci.codeSize=sizeof SPV_KDECODE32; sci.pCode=SPV_KDECODE32; }
@@ -1652,6 +1662,8 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             sci.codeSize = sizeof SPV_ATTN_GQA32; sci.pCode = SPV_ATTN_GQA32;
         } else if (use_inkattn32) {
             sci.codeSize = sizeof SPV_INKATTN32; sci.pCode = SPV_INKATTN32;
+        } else if (use_lut32) {
+            sci.codeSize = sizeof SPV_LUT_GEMV32; sci.pCode = SPV_LUT_GEMV32;
         }
         VkShaderModule sm;
         if ((vr = vkCreateShaderModule(g->dev, &sci, NULL, &sm)) != VK_SUCCESS) {
@@ -1665,6 +1677,7 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
                 else if (use_delta32) g->delta_sub32 = 0;
                 else if (use_attngqa32) g->attngqa_sub32 = 0;
                 else if (use_inkattn32) g->inkattn_sub32 = 0;
+                else if (use_lut32) g->lut_sub32 = 0;
                 i--;
                 continue;
             }
@@ -1704,6 +1717,7 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             else if (use_delta32) g->delta_sub32 = 0;
             else if (use_attngqa32) g->attngqa_sub32 = 0;
             else if (use_inkattn32) g->inkattn_sub32 = 0;
+            else if (use_lut32) g->lut_sub32 = 0;
             i--;
             continue;
         }
@@ -1998,6 +2012,10 @@ static VkDeviceSize mat_bytes_asym(int type, int64_t rows, int cols) {
     VkDeviceSize nb = (VkDeviceSize)cols / QBLOCK;
     return ALIGN((VkDeviceSize)rows * (nb / 8) * asym_G(type)) + ALIGN((VkDeviceSize)rows * (4 + nb)) + ALIGN((VkDeviceSize)rows * nb);
 }
+static VkDeviceSize mat_bytes_tq2(int64_t rows, int cols) {
+    VkDeviceSize nb = (VkDeviceSize)cols / QBLOCK;
+    return ALIGN((VkDeviceSize)rows * ((VkDeviceSize)cols / 4)) + ALIGN((VkDeviceSize)rows * nb * 2 + 2) + ALIGN((VkDeviceSize)rows * 4);
+}
 static VkDeviceSize mat_bytes(const QMat *q) {
     if (!q->data) return 0;
     int nb = q->cols / QBLOCK;
@@ -2008,6 +2026,7 @@ static VkDeviceSize mat_bytes(const QMat *q) {
     case WT_Q8: return ALIGN((VkDeviceSize)q->rows * q->cols) + ALIGN((VkDeviceSize)q->rows * nb * 2 + 2);
     case WT_Q4: case WT_IQ4NL: case WT_KF4: return ALIGN((VkDeviceSize)q->rows * q->cols / 2) + ALIGN((VkDeviceSize)q->rows * nb * 2 + 2);
     case WT_Q3: case WT_Q2A: return mat_bytes_asym(bt, q->rows, q->cols);
+    case WT_TQ2: return mat_bytes_tq2(q->rows, q->cols);
     }
     return 0;
 }
@@ -2165,6 +2184,7 @@ static RowSz row_sz(int type, int cols) {
     int bt = weight_rp_base(type);
     RowSz r = {0, 0, 0};
     if (bt == WT_Q3 || bt == WT_Q2A) { r.d = (VkDeviceSize)(nb / 8) * asym_G(bt); r.s = 4 + (VkDeviceSize)nb; r.m = (VkDeviceSize)nb; }
+    else if (bt == WT_TQ2) { r.d = (VkDeviceSize)cols / 4; r.s = (VkDeviceSize)nb * 2; r.m = 4; }
     else { r.d = bt == WT_Q8 ? (VkDeviceSize)cols : (VkDeviceSize)cols / 2; r.s = (VkDeviceSize)nb * 2; }
     return r;
 }
@@ -2182,6 +2202,15 @@ static void expert_split(const QMat *q, int e, int rows_e, uint8_t *d, uint8_t *
             memcpy(d + r * z.d, raw_buf + z.s, (size_t)z.d);
         }
         if (raw_buf != stack_buf) free(raw_buf);
+        return;
+    }
+    if (q->type == WT_TQ2) {
+        for (int r = 0; r < rows_e; r++) {
+            const uint8_t *row = q->data + (size_t)((int64_t)e * rows_e + r) * q->row_bytes;
+            memcpy(mn + r * z.m, row, (size_t)z.m);
+            memcpy(s + r * z.s, row + z.m, (size_t)z.s);
+            memcpy(d + r * z.d, row + z.m + z.s, (size_t)z.d);
+        }
         return;
     }
     for (int r = 0; r < rows_e; r++) {
@@ -2276,8 +2305,8 @@ int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint
                 L->ex_gate_up.type == WT_TQ2 || L->ex_down.type == WT_TQ2)
                 has_tq2 = 1;
         }
-        if (has_tq2) {
-            fprintf(stderr, "gpu: native ternary / BitNet layers run on the CPU LUT engine; using the CPU\n");
+        if (has_tq2 && (!g->pipe[PL_LUT_GEMV] || m->lut_mode == LUT_MODE_OFF)) {
+            fprintf(stderr, "gpu: native ternary / BitNet layers run on the CPU LUT engine (pass --lut auto or --lut on for Vulkan FLUTE); using the CPU\n");
             return 0;
         }
     }
@@ -2371,7 +2400,7 @@ int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint
             if (c > best) { best = c; LM = &m->layers[l]; }
         }
     }
-#define CACHE_TYPE_BASE(t) ((t) == WT_Q4 || (t) == WT_Q8 || (t) == WT_Q3 || (t) == WT_Q2A || (t) == WT_IQ4NL || (t) == WT_KF4)
+#define CACHE_TYPE_BASE(t) ((t) == WT_Q4 || (t) == WT_Q8 || (t) == WT_Q3 || (t) == WT_Q2A || (t) == WT_IQ4NL || (t) == WT_KF4 || (t) == WT_TQ2)
 #define CACHE_TYPE(t) CACHE_TYPE_BASE(weight_rp_base(t))
     int cache_ok = LM && E > 0 && CACHE_TYPE(LM->ex_gate_up.type) && CACHE_TYPE(LM->ex_down.type) && want_cache_mb != 0;
     /* the hot-expert cache takes the memory that whole layers of experts would (unless gpu_experts asks for some) */
@@ -2654,6 +2683,29 @@ static int upload_mat(Gpu *g, Buf *b, VkDeviceSize *off, const QMat *q, GMat *ou
         *off += mat_bytes(q);
         return 0;
     }
+    if (q->type == WT_TQ2) {
+        VkDeviceSize dsz = (VkDeviceSize)q->cols / 4, ssz = (VkDeviceSize)nb * 2, msz = 4;
+        VkDeviceSize d0 = *off, s0 = d0 + ALIGN(dsz * q->rows), m0 = s0 + ALIGN(ssz * q->rows + 2);
+        out->d = b->addr + d0; out->s = b->addr + s0; out->m = b->addr + m0;
+        const int64_t CH = 2048;
+        uint8_t *tmp = (uint8_t *)malloc((size_t)CH * (dsz + ssz + msz));
+        if (!tmp) return -1;
+        for (int64_t r0 = 0; r0 < q->rows; r0 += CH) {
+            int64_t r1 = r0 + CH < q->rows ? r0 + CH : q->rows, nr = r1 - r0;
+            uint8_t *sr = tmp + nr * dsz, *rd = sr + nr * ssz;
+            for (int64_t r = r0; r < r1; r++) {
+                const uint8_t *row = q->data + (size_t)r * q->row_bytes;
+                memcpy(rd + (r - r0) * msz, row, (size_t)msz);
+                memcpy(sr + (r - r0) * ssz, row + msz, (size_t)ssz);
+                memcpy(tmp + (r - r0) * dsz, row + msz + ssz, (size_t)dsz);
+            }
+            if (upload(g, b, d0 + r0 * dsz, tmp, nr * dsz) || upload(g, b, s0 + r0 * ssz, sr, nr * ssz) || upload(g, b, m0 + r0 * msz, rd, nr * msz)) { free(tmp); return -1; }
+        }
+        free(tmp);
+        matrix_payload(g, b, q, dsz + ssz + msz);
+        *off += mat_bytes(q);
+        return 0;
+    }
     VkDeviceSize dsz = bt == WT_F32 ? (VkDeviceSize)q->cols * 4 : bt == WT_Q8 ? (VkDeviceSize)q->cols : (VkDeviceSize)q->cols / 2;
     VkDeviceSize d0 = *off, s0 = *off + ALIGN(dsz * q->rows);
     out->d = b->addr + d0; out->s = b->addr + s0;
@@ -2698,6 +2750,11 @@ static int pool_bufs(Gpu *g, GpuGraph *m) {
             dbytes = ALIGN((VkDeviceSize)mat[i].rows * (nbi / 8) * asym_G(type)); sbytes = ALIGN((VkDeviceSize)mat[i].rows * (4 + nbi));
             total = mat_bytes_asym(type, mat[i].rows, mat[i].cols);
             mbytes = total > dbytes + sbytes ? total - dbytes - sbytes : 0;
+        } else if (type == WT_TQ2) {
+            dbytes = ALIGN((VkDeviceSize)mat[i].rows * ((VkDeviceSize)mat[i].cols / 4));
+            sbytes = ALIGN((VkDeviceSize)mat[i].rows * nbi * 2 + 2);
+            mbytes = ALIGN((VkDeviceSize)mat[i].rows * 4);
+            total = dbytes + sbytes + mbytes;
         } else {
             VkDeviceSize dsz = type == WT_Q8 ? (VkDeviceSize)mat[i].cols : (VkDeviceSize)mat[i].cols / 2;
             dbytes = ALIGN(dsz * mat[i].rows); sbytes = ALIGN((VkDeviceSize)nbi * 2 * mat[i].rows + 2); total = dbytes + sbytes;
@@ -3669,6 +3726,8 @@ int gpu_upload(Gpu *g, GpuGraph *m, int first, int last) {
         if (gpu_layer_experts(g,l)) g->evidence.whole_expert_mask[l / 64] |= UINT64_C(1) << (l % 64);
     if (g->has_coop) fprintf(stderr, "; coop-matrix on (tensor cores for %d or more tokens)", g->coop_min);
     if (g->has_dp4a && g->pipe[PL_Q8ACT] && g->pipe[PL_MMDP4A]) fprintf(stderr, "; dp4a on");
+    if (g->pipe[PL_LUT_GEMV] && m->lut_mode != LUT_MODE_OFF)
+        fprintf(stderr, "; lut-flute%s on%s", g->lut_sub32 ? "32" : "", g->vk_lut_gemm ? " (+slm)" : "");
     if (g->pool_n) {
         fprintf(stderr, "; hot-expert cache: %d slots (%.2f GB)%s", g->pool_n,
                 ((g->pool_gu_bytes ? g->pool_gu_bytes : g->pool_gu.size) + g->pool_dn.size) / 1e9,
@@ -3897,9 +3956,29 @@ static float route_scale(const GpuGraph *m) { return m->c[C_ROUTE_SCALE] > 0 ? (
 static int dp4a_active(const Gpu *g) {
     return g->has_dp4a && g->pipe[PL_Q8ACT] && g->pipe[PL_MMDP4A] && g->s[S_QX] && g->s[S_QXD];
 }
-static int dp4a_mat_ok(const GMat *W) {
+static int vk_lut_should_dispatch(const Gpu *g, const GMat *W, int T, Addr idx) {
+    if (!g || !g->pipe[PL_LUT_GEMV] || !W || W->cols < QBLOCK || (W->cols & 31) != 0) return 0;
+    int lm = g->m ? g->m->lut_mode : LUT_MODE_OFF;
+    if (lm == LUT_MODE_OFF) return 0;
+    int eff_t = idx ? 1 : T;
+    if (W->type == WT_TQ2) return 1;
+    if (W->type == WT_Q3 || W->type == WT_Q2A)
+        return (W->cols & 255) == 0 && (eff_t <= 8 || lm == LUT_MODE_ON);
+    if (W->type == WT_IQ4NL || W->type == WT_KF4) {
+        if (g->has_coop && !idx && T >= g->coop_min) return 0;
+        if (eff_t > 8) return 0;
+        if (lm == LUT_MODE_ON) return 1;
+        return !dp4a_active(g);
+    }
+    return 0;
+}
+static int dp4a_mat_ok_g(const Gpu *g, const GMat *W) {
+    if (g && g->m && g->m->lut_mode == LUT_MODE_ON && g->pipe[PL_LUT_GEMV] &&
+        (W->type == WT_IQ4NL || W->type == WT_KF4))
+        return 0;
     return W->type == WT_Q8 || W->type == WT_Q4 || W->type == WT_IQ4NL || W->type == WT_KF4;
 }
+#define dp4a_mat_ok(W) dp4a_mat_ok_g(g, (W))
 static int qx_find(const Gpu *g, Addr x, int cols, int x_rows, int xs, Addr *qx_out, Addr *dx_out) {
     for (int i = 0; i < g->qx_n; i++) {
         const QxEntry *e = &g->qx_tab[i];
@@ -3973,6 +4052,17 @@ static void mm(Gpu *g, const GMat *W, Addr x, int xs, Addr y, int ys, int T, Add
             dispatch(g, PL_MMCW, &p, sizeof p, (uint32_t)((p.rows + MMCW_ROWS - 1) / MMCW_ROWS), (uint32_t)((T + 63) / 64));
         else
             dispatch(g, PL_MMC, &p, sizeof p, (uint32_t)((p.rows + 63) / 64), (uint32_t)((T + 15) / 16));
+        return;
+    }
+    if (vk_lut_should_dispatch(g, W, T, idx)) {
+        int eff_t = idx ? 1 : T;
+        int slm = (g->vk_lut_gemm && eff_t <= 4 &&
+                   (W->type == WT_TQ2 || ((W->type == WT_Q3 || W->type == WT_Q2A) && (W->cols & 255) == 0))) ? 2 : 0;
+        int ksplit = (!slm && !idx && p.rows < 64) ? 1 : 0;
+        p.pad = ksplit | slm;
+        uint32_t gx = ksplit ? (uint32_t)((p.rows + 1) / 2) : (uint32_t)((p.rows + 15) / 16);
+        uint32_t gy = idx ? (uint32_t)T : (uint32_t)((T + 7) / 8);
+        dispatch(g, PL_LUT_GEMV, &p, sizeof p, gx, gy);
         return;
     }
     if (dp4a_active(g) &&
@@ -5762,6 +5852,8 @@ int gpu_ink_setup(Gpu *g, GpuGraph *m, int want_cache_mb) {
     fprintf(stderr, "gpu: %s, Inkling-2 %d layers (%.2f GB dense weights, %.2f GB caches) uploaded in %.1f s", g->props.deviceName, NL, dense / 1e9, states / 1e9, now_sec() - t0);
     if (g->has_coop) fprintf(stderr, "; coop-matrix on (tensor cores for %d or more tokens)", g->coop_min);
     if (g->has_dp4a && g->pipe[PL_Q8ACT] && g->pipe[PL_MMDP4A]) fprintf(stderr, "; dp4a on");
+    if (g->pipe[PL_LUT_GEMV] && m->lut_mode != LUT_MODE_OFF)
+        fprintf(stderr, "; lut-flute%s on%s", g->lut_sub32 ? "32" : "", g->vk_lut_gemm ? " (+slm)" : "");
     if (g->pool_n) {
         fprintf(stderr, "; hot-expert cache: %d of %d experts (%.2f GB), the rest run on the CPU", g->pool_n, NL * E, (g->pool_gu.size + g->pool_dn.size) / 1e9);
         if (g->ec_restored > 0) fprintf(stderr, ", %d warm", g->ec_restored);
@@ -6374,7 +6466,7 @@ static void df_free(Gpu *g) {
 static int df_type_ok(const QMat *q) {
     if (!q->data) return 0;
     int t = weight_rp_base(q->type);
-    return q->cols % 4 == 0 && (t == WT_F32 || t == WT_Q8 || t == WT_Q4 || t == WT_IQ4NL || t == WT_KF4 || t == WT_Q3 || t == WT_Q2A);
+    return q->cols % 4 == 0 && (t == WT_F32 || t == WT_Q8 || t == WT_Q4 || t == WT_IQ4NL || t == WT_KF4 || t == WT_Q3 || t == WT_Q2A || (t == WT_TQ2 && (q->cols % QBLOCK) == 0));
 }
 static int df_dw(const DraftGraph *df) { return df->v2 ? 2 * df->conv_k * (df->H / df->conv_group) : 1; }
 /* every draft matrix in upload order (layer l: q k v o gate up down [ac mc]) */
@@ -7388,6 +7480,279 @@ int gpu_selftest_identified(const GpuCatalogDevice *d, int n, double *gbs, char 
         return GPU_PROBE_ARGUMENT;
     }
     return selftest_device(d->raw_index, d, n, gbs, err, errn);
+}
+
+/* Phase L4 Vulkan FLUTE + portable + SLM LUT-GEMM shader parity self-test. */
+static uint32_t vk_lut_lcg(uint32_t *s) { *s = (*s) * 1664525u + 1013904223u; return *s; }
+static float vk_lut_u(uint32_t *s, float lo, float hi) {
+    return lo + (hi - lo) * ((float)(vk_lut_lcg(s) >> 8) * (1.0f / 16777216.0f));
+}
+static void vk_lut_dequant_ref(int type, const uint8_t *row, int cols, float *out) {
+    int nb = cols / QBLOCK;
+    if (type == WT_IQ4NL || type == WT_KF4) {
+        const int8_t *lut = (type == WT_IQ4NL) ? IQ4NL_VALUES : KF4_VALUES;
+        const uint8_t *qs = row + (size_t)nb * 2u;
+        for (int b = 0; b < nb; b++) {
+            uint16_t u; memcpy(&u, row + (size_t)b * 2u, 2u);
+            float d = f16_to_f32(u);
+            const uint8_t *qb = qs + (size_t)b * 16u;
+            for (int j = 0; j < 16; j++) {
+                out[b * 32 + j]      = d * (float)lut[qb[j] & 15u];
+                out[b * 32 + 16 + j] = d * (float)lut[qb[j] >> 4u];
+            }
+        }
+    } else if (type == WT_TQ2) {
+        float rd; memcpy(&rd, row, 4u);
+        const uint8_t *qs = row + 4u + (size_t)nb * 2u;
+        for (int b = 0; b < nb; b++) {
+            uint16_t u; memcpy(&u, row + 4u + (size_t)b * 2u, 2u);
+            float d = rd * f16_to_f32(u);
+            const uint8_t *qb = qs + (size_t)b * 8u;
+            for (int j = 0; j < 32; j++) {
+                uint8_t c = (uint8_t)((qb[j >> 2] >> (2 * (j & 3))) & 3u);
+                int t = (c == 0u) ? -1 : ((c == 2u) ? 1 : 0);
+                out[b * 32 + j] = d * (float)t;
+            }
+        }
+    } else if (type == WT_Q3 || type == WT_Q2A) {
+        uint16_t hd[2]; memcpy(hd, row, 4u);
+        float dsc = f16_to_f32(hd[0]), dmn = f16_to_f32(hd[1]);
+        const uint8_t *sc8 = row + 4u, *mn8 = sc8 + nb, *q = mn8 + nb;
+        int G = (type == WT_Q3) ? 96 : 64;
+        for (int b = 0; b < nb; b++) {
+            float d = dsc * (float)sc8[b], m = dmn * (float)mn8[b];
+            const uint8_t *gp = q + (size_t)(b >> 3) * (size_t)G;
+            for (int j = 0; j < 32; j++) {
+                int v = 2 * ((j >> 2) & 3) + (j >> 4);
+                int pos = 4 * (b & 7) + (j & 3);
+                int c = (gp[(v & 1) * 32 + pos] >> (2 * (v >> 1))) & 3;
+                if (type == WT_Q3) c |= ((gp[64 + pos] >> v) & 1) << 2;
+                out[b * 32 + j] = d * (float)c - m;
+            }
+        }
+    }
+}
+static int vk_lut_run_one(Gpu *g, VkPipeline pipe, const GMat *W, Addr x_addr, Addr y_addr, Addr idx_addr,
+                          int rows_eff, int T, int xdiv, int ks_flags, Buf *io, size_t io_y_off,
+                          const float *y_ref, float *y_got, const char *label) {
+    PcMM p = { W->d, W->s, x_addr, y_addr, idx_addr, W->m,
+               W->type, rows_eff, W->cols, T, W->cols, rows_eff, xdiv, ks_flags };
+    int ksplit = (!(ks_flags & 2) && !idx_addr && (ks_flags & 1)) ? 1 : 0;
+    uint32_t gx = ksplit ? (uint32_t)((rows_eff + 1) / 2) : (uint32_t)((rows_eff + 15) / 16);
+    uint32_t gy = idx_addr ? (uint32_t)T : (uint32_t)((T + 7) / 8);
+    size_t n_out = (size_t)T * (size_t)rows_eff;
+    if (cmd_begin(g)) return -1;
+    vkCmdFillBuffer(g->cmd, io->buf, io_y_off, (VkDeviceSize)(n_out * sizeof(float)), 0x7fc00000u);
+    barrier(g);
+    vkCmdBindPipeline(g->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    g->bound = -1;
+    vkCmdPushConstants(g->cmd, g->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
+    vkCmdDispatch(g->cmd, gx, gy, 1);
+    barrier(g);
+    if (cmd_submit_wait(g)) return -1;
+    memcpy(y_got, io->map + io_y_off, n_out * sizeof(float));
+    if (projection_f32_compare(y_ref, y_got, n_out, 2.5e-2f, 2e-3f) != PROJECTION_OK) {
+        fprintf(stderr, "error: lut-check: Vulkan %s mismatch (type=%d rows=%d cols=%d T=%d ks=%d)\n",
+                label, W->type, rows_eff, W->cols, T, ks_flags);
+        return -1;
+    }
+    return 0;
+}
+int gpu_lut_selftest(void) {
+    Gpu *g = gpu_open(-1);
+    if (!g) {
+        puts("lut-check: no Vulkan 1.2 GPU detected, skipping Phase L4 GPU shader parity check.");
+        return 0;
+    }
+    if (!g->pipe[PL_LUT_GEMV]) {
+        fputs("error: lut-check: Vulkan PL_LUT_GEMV pipeline failed to initialize\n", stderr);
+        gpu_close(g);
+        return 1;
+    }
+    int rc = 1;
+    VkPipeline port_pipe = VK_NULL_HANDLE;
+    {
+        VkShaderModuleCreateInfo sci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        sci.codeSize = sizeof SPV_LUT_GEMV; sci.pCode = SPV_LUT_GEMV;
+        VkShaderModule sm = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(g->dev, &sci, NULL, &sm) == VK_SUCCESS) {
+            VkComputePipelineCreateInfo pci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; pci.stage.module = sm; pci.stage.pName = "main";
+            pci.layout = g->layout;
+            (void)vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &pci, NULL, &port_pipe);
+            vkDestroyShaderModule(g->dev, sm, NULL);
+        }
+    }
+    if (!g->uma && buf_create(g, GPU_MEM_STAGING, &g->stage, STAGE_SIZE, 1)) goto cleanup;
+
+    static const int types[5] = { WT_IQ4NL, WT_KF4, WT_Q3, WT_Q2A, WT_TQ2 };
+    static const int cols_arr[2] = { 256, 512 };
+    const int R_EX = 67, N_EX = 2, R_TOT = R_EX * N_EX, MAX_T = 8;
+    uint32_t rng = 0x71B9C4D3u;
+
+    for (int ci = 0; ci < 2; ci++) {
+        int cols = cols_arr[ci];
+        int nb = cols / QBLOCK;
+        float *X     = (float *)calloc((size_t)MAX_T * (size_t)cols, sizeof(float));
+        float *w_f32 = (float *)calloc((size_t)R_TOT * (size_t)cols, sizeof(float));
+        float *y_ref = (float *)calloc((size_t)MAX_T * (size_t)R_TOT, sizeof(float));
+        float *y_got = (float *)calloc((size_t)MAX_T * (size_t)R_TOT, sizeof(float));
+        if (!X || !w_f32 || !y_ref || !y_got) { free(X); free(w_f32); free(y_ref); free(y_got); goto cleanup; }
+        for (int i = 0; i < MAX_T * cols; i++) X[i] = vk_lut_u(&rng, -2.0f, 2.0f);
+
+        size_t x_sz = ALIGN((size_t)MAX_T * (size_t)cols * sizeof(float));
+        size_t idx_sz = ALIGN(16u * sizeof(int32_t));
+        size_t y_sz = ALIGN((size_t)MAX_T * (size_t)R_TOT * sizeof(float));
+        Buf io = {0};
+        if (buf_create(g, GPU_MEM_TEMPORARY, &io, x_sz + idx_sz + y_sz, 2) || !io.map) {
+            buf_free(g, &io); free(X); free(w_f32); free(y_ref); free(y_got); goto cleanup;
+        }
+        memcpy(io.map, X, (size_t)MAX_T * (size_t)cols * sizeof(float));
+        int32_t ex_idx[4] = { 1, -1, 0, 1 };
+        memcpy(io.map + x_sz, ex_idx, sizeof ex_idx);
+
+        for (int ti = 0; ti < 5; ti++) {
+            int type = types[ti];
+            size_t rb = weight_row_bytes(type, cols);
+            uint8_t *wraw = (uint8_t *)calloc((size_t)R_TOT, rb);
+            if (!wraw) { buf_free(g, &io); free(X); free(w_f32); free(y_ref); free(y_got); goto cleanup; }
+
+            for (int r = 0; r < R_TOT; r++) {
+                uint8_t *rp = wraw + (size_t)r * rb;
+                if (type == WT_IQ4NL || type == WT_KF4) {
+                    for (int b = 0; b < nb; b++) {
+                        uint16_t s = f32_to_f16(vk_lut_u(&rng, 0.005f, 0.025f));
+                        memcpy(rp + (size_t)b * 2u, &s, 2u);
+                    }
+                    uint8_t *qs = rp + (size_t)nb * 2u;
+                    for (int j = 0; j < cols / 2; j++) qs[j] = (uint8_t)(vk_lut_lcg(&rng) >> 24);
+                } else if (type == WT_TQ2) {
+                    float rd = vk_lut_u(&rng, 0.3f, 1.6f);
+                    memcpy(rp, &rd, 4u);
+                    for (int b = 0; b < nb; b++) {
+                        uint16_t s = f32_to_f16(vk_lut_u(&rng, 0.1f, 0.8f));
+                        memcpy(rp + 4u + (size_t)b * 2u, &s, 2u);
+                    }
+                    uint8_t *qs = rp + 4u + (size_t)nb * 2u;
+                    for (int j = 0; j < nb * 8; j++) qs[j] = (uint8_t)(vk_lut_lcg(&rng) >> 24);
+                } else {
+                    uint16_t hd[2] = { f32_to_f16(vk_lut_u(&rng, 0.004f, 0.015f)), f32_to_f16(vk_lut_u(&rng, 0.002f, 0.01f)) };
+                    memcpy(rp, hd, 4u);
+                    uint8_t *sc8 = rp + 4u, *mn8 = sc8 + nb, *qp = mn8 + nb;
+                    for (int b = 0; b < nb; b++) {
+                        sc8[b] = (uint8_t)(vk_lut_lcg(&rng) % 200u);
+                        mn8[b] = (uint8_t)(vk_lut_lcg(&rng) % 150u);
+                    }
+                    size_t qbytes = (size_t)(nb / 8) * (size_t)asym_G(type);
+                    for (size_t j = 0; j < qbytes; j++) qp[j] = (uint8_t)(vk_lut_lcg(&rng) >> 24);
+                }
+                vk_lut_dequant_ref(type, rp, cols, w_f32 + (size_t)r * (size_t)cols);
+            }
+
+            QMat qm = { .data = wraw, .type = type, .rows = R_TOT, .cols = cols, .row_bytes = rb };
+            Buf wb = {0};
+            GMat gm = {0};
+            VkDeviceSize woff = 0;
+            if (buf_create(g, GPU_MEM_TEMPORARY, &wb, mat_bytes(&qm), g->uma) ||
+                upload_mat(g, &wb, &woff, &qm, &gm) || stage_flush(g)) {
+                buf_free(g, &wb); free(wraw); buf_free(g, &io); free(X); free(w_f32); free(y_ref); free(y_got); goto cleanup;
+            }
+
+            VkPipeline pipes[2] = { g->pipe[PL_LUT_GEMV], port_pipe };
+            const char *pnames[2] = { g->lut_sub32 ? "flute32" : "portable", "portable" };
+            int np = (g->lut_sub32 && port_pipe) ? 2 : 1;
+
+            for (int pi = 0; pi < np; pi++) {
+                /* 1. Dense T = 1, 3, 8 (rows = 67, ks = 0) */
+                static const int t_cases[3] = { 1, 3, 8 };
+                for (int tc = 0; tc < 3; tc++) {
+                    int T = t_cases[tc];
+                    for (int t = 0; t < T; t++)
+                        for (int r = 0; r < R_EX; r++) {
+                            double a = 0.0;
+                            for (int j = 0; j < cols; j++) a += (double)w_f32[(size_t)r * (size_t)cols + (size_t)j] * (double)X[(size_t)t * (size_t)cols + (size_t)j];
+                            y_ref[(size_t)t * (size_t)R_EX + (size_t)r] = (float)a;
+                        }
+                    if (vk_lut_run_one(g, pipes[pi], &gm, io.addr, io.addr + x_sz + idx_sz, 0,
+                                       R_EX, T, 1, 0, &io, x_sz + idx_sz, y_ref, y_got, pnames[pi]) != 0) {
+                        buf_free(g, &wb); free(wraw); buf_free(g, &io); free(X); free(w_f32); free(y_ref); free(y_got); goto cleanup;
+                    }
+                }
+                /* 2. Small-row K-split (rows = 19, ks = 1, T = 1, 3) */
+                for (int T = 1; T <= 3; T += 2) {
+                    const int R_SM = 19;
+                    for (int t = 0; t < T; t++)
+                        for (int r = 0; r < R_SM; r++) {
+                            double a = 0.0;
+                            for (int j = 0; j < cols; j++) a += (double)w_f32[(size_t)r * (size_t)cols + (size_t)j] * (double)X[(size_t)t * (size_t)cols + (size_t)j];
+                            y_ref[(size_t)t * (size_t)R_SM + (size_t)r] = (float)a;
+                        }
+                    if (vk_lut_run_one(g, pipes[pi], &gm, io.addr, io.addr + x_sz + idx_sz, 0,
+                                       R_SM, T, 1, 1, &io, x_sz + idx_sz, y_ref, y_got, pnames[pi]) != 0) {
+                        buf_free(g, &wb); free(wraw); buf_free(g, &io); free(X); free(w_f32); free(y_ref); free(y_got); goto cleanup;
+                    }
+                }
+                /* 3. Expert mode (idx = [1, -1, 0, 1], xdiv = 2, T = 4, ks = 0) */
+                for (int s = 0; s < 4; s++) {
+                    int e = ex_idx[s], xr = s / 2;
+                    for (int r = 0; r < R_EX; r++) {
+                        double a = 0.0;
+                        if (e >= 0) {
+                            int wr = e * R_EX + r;
+                            for (int j = 0; j < cols; j++) a += (double)w_f32[(size_t)wr * (size_t)cols + (size_t)j] * (double)X[(size_t)xr * (size_t)cols + (size_t)j];
+                        }
+                        y_ref[(size_t)s * (size_t)R_EX + (size_t)r] = (float)a;
+                    }
+                }
+                if (vk_lut_run_one(g, pipes[pi], &gm, io.addr, io.addr + x_sz + idx_sz, io.addr + x_sz,
+                                   R_EX, 4, 2, 0, &io, x_sz + idx_sz, y_ref, y_got, pnames[pi]) != 0) {
+                    buf_free(g, &wb); free(wraw); buf_free(g, &io); free(X); free(w_f32); free(y_ref); free(y_got); goto cleanup;
+                }
+                /* 4. Mode B SLM LUT-GEMM (ks = 2) for WT_Q3, WT_Q2A, WT_TQ2 at T = 1, 3, 4 */
+                if (type == WT_Q3 || type == WT_Q2A || type == WT_TQ2) {
+                    static const int slm_t[3] = { 1, 3, 4 };
+                    for (int sc = 0; sc < 3; sc++) {
+                        int T = slm_t[sc];
+                        for (int t = 0; t < T; t++)
+                            for (int r = 0; r < R_EX; r++) {
+                                double a = 0.0;
+                                for (int j = 0; j < cols; j++) a += (double)w_f32[(size_t)r * (size_t)cols + (size_t)j] * (double)X[(size_t)t * (size_t)cols + (size_t)j];
+                                y_ref[(size_t)t * (size_t)R_EX + (size_t)r] = (float)a;
+                            }
+                        if (vk_lut_run_one(g, pipes[pi], &gm, io.addr, io.addr + x_sz + idx_sz, 0,
+                                           R_EX, T, 1, 2, &io, x_sz + idx_sz, y_ref, y_got,
+                                           pi == 0 ? "flute32-slm" : "portable-slm") != 0) {
+                            buf_free(g, &wb); free(wraw); buf_free(g, &io); free(X); free(w_f32); free(y_ref); free(y_got); goto cleanup;
+                        }
+                    }
+                }
+            }
+
+            buf_free(g, &wb);
+            free(wraw);
+        }
+
+        buf_free(g, &io);
+        free(X); free(w_f32); free(y_ref); free(y_got);
+    }
+
+    {
+        GpuSnapshot snap;
+        if (gpu_snapshot(g, &snap) != GPU_SNAPSHOT_OK || !snap.accounting_valid) {
+            fputs("error: lut-check: Vulkan GPU_MEMORY accounting_valid != 1\n", stderr);
+            goto cleanup;
+        }
+        printf("LUT Phase L4 Vulkan self-test passed (%s, %s%s + SLM LUT-GEMM, WT_IQ4NL/WT_KF4/WT_Q3/WT_Q2A/WT_TQ2, dense/ksplit/expert-miss, GPU_MEMORY valid=1).\n",
+               g->props.deviceName, g->lut_sub32 ? "FLUTE32" : "portable", (g->lut_sub32 && port_pipe) ? " + portable" : "");
+    }
+    rc = 0;
+
+cleanup:
+    if (port_pipe) vkDestroyPipeline(g->dev, port_pipe, NULL);
+    if (g->stage.buf) buf_free(g, &g->stage);
+    gpu_close(g);
+    return rc;
 }
 
 /* Checked, single-matrix projection. Packed and expanded storage share the

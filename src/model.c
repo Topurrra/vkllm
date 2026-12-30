@@ -11163,6 +11163,8 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
 #endif
     int df_gpu_want = m->df.present && opt->draft_gpu_layers != 0 && !m->ink;
     int gpo = 0;   /* gpu_prefill_only took over: prefill-sized chunks run on the GPU, decode on the CPU (decided below) */
+    m->lut_mode = lut_resolve_mode(g_lut_mode);
+    m->lut_prec = lut_resolve_prec(g_lut_prec);
     if ((m->qsp > 0 || m->qssd) && (opt->gpu_layers != 0 || opt->gpu_prefill_only))
         fprintf(stderr, "note: kv_sparse_pages / kv_ssd keep the attention on the CPU (the GPU attention path is not paged)\n");
     int is_bitnet_cpu = (m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 16)) ||
@@ -11328,8 +11330,6 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     m->copy_on = opt->copy_ahead || (lr_spec && env_bool_default("VKLLM_AUTO_COPY", 1));
     m->syntax_spec = env_bool_default("VKLLM_SYNTAX_SPEC", 1);
     m->ex_prefetch = env_bool_default("VKLLM_CPU_EX_PREFETCH", 1);
-    m->lut_mode = lut_resolve_mode(g_lut_mode);
-    m->lut_prec = lut_resolve_prec(g_lut_prec);
     if (m->lut_mode != LUT_MODE_OFF) {
         int max_lut_cols = D;
         int lut_cands[] = {
@@ -11972,5 +11972,6 @@ int model_lut_selftest(void) {
     }
 
     puts("LUT Phase L3 self-test passed (WT_TQ2 I2_S, TL1 TR=4/16, TL2 TR=4/16, int16/fp32, outlier/zero, lossless TQ1_0/TQ2_0/I2_S).");
+    if (gpu_lut_selftest() != 0) return 1;
     return 0;
 }

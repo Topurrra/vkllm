@@ -345,5 +345,7 @@ enum {
 #define GST_ROWS 4096
 #define GST_COLS 4096
 int   gpu_selftest(int device, int nmats, double *gbs, char *err, int errn);
+/* Phase L4 Vulkan LUT shader parity self-test (returns 0 on pass or when no Vulkan 1.2 GPU is present). */
+int   gpu_lut_selftest(void);
 /* Lists GPUs to stderr; returns how many were found. */
 int   gpu_list(void);

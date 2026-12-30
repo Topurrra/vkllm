@@ -1,0 +1,429 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Hardware-adaptive Vulkan LUT GEMV/GEMM (Phase L4, portable 128-thread variant).
+// Uses zero subgroup extensions (safe on 8/16/32/64-lane subgroups, including Intel UHD 620 / AMD wave64).
+// Supports Mode A (FLUTE replicated SMEM codebook) and Mode B (opt-in LUT-GEMM g=4 / TL1 SLM activation LUT).
+// Dispatch:
+//   x = (p.ks & 1) != 0 ? ceil(rows / 2) : ceil(rows / 16)
+//   y = ex ? T : ceil(T / 8)
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 w, sc, x, y, idx, m;
+    int type, rows, cols, T, xs, ys, xdiv, ks;
+} p;
+
+shared uint  smem[2048];   // 8192 B: FLUTE codebook (Mode A) or SLM activation LUT (Mode B)
+shared float slm_bsum[8];  // 32 B: per-block activation sums in Mode B
+shared vec4  red[128];     // 2048 B: portable tree reduction scratch (reused per token)
+
+float trit_val(uint c) {
+    return c == 0u ? -1.0 : (c == 2u ? 1.0 : 0.0);
+}
+
+uint even_nib(uint b) {
+    return (b & 1u) | ((b >> 1u) & 2u) | ((b >> 2u) & 4u) | ((b >> 3u) & 8u);
+}
+
+void main() {
+    bool ex = p.idx != uvec2(0);
+    int tid = int(gl_LocalInvocationID.x);
+    int lane = tid & 31;
+    int rg = tid >> 5;
+    bool slm_mode = (p.ks & 2) != 0;
+    int ks_bit = slm_mode ? 0 : (p.ks & 1);
+    int r0 = ks_bit != 0 ? int(gl_WorkGroupID.x) * 2 : int(gl_WorkGroupID.x) * 16 + rg * 4;
+    int nr = ks_bit != 0 ? 2 : 4;
+    int t0 = int(gl_WorkGroupID.y) * (ex ? 1 : 8);
+    int nt = min(ex ? 1 : 8, p.T - t0);
+    if (nt <= 0) return;
+
+    bool go = (r0 < p.rows) && !(ex && I32(p.idx).v[t0] < 0);
+    uint wr[4] = uint[4](0u, 0u, 0u, 0u);
+    if (go) {
+        uint base = ex ? uint(I32(p.idx).v[t0] * p.rows) : 0u;
+        wr[0] = base + uint(min(r0, p.rows - 1));
+        wr[1] = base + uint(min(r0 + 1, p.rows - 1));
+        wr[2] = base + uint(min(r0 + 2, p.rows - 1));
+        wr[3] = base + uint(min(r0 + 3, p.rows - 1));
+    }
+
+    int xrow0 = ex ? t0 / p.xdiv : t0;
+    uint nb = uint(p.cols) >> 5;
+    int g0 = ks_bit != 0 ? rg : 0;
+    int gs = ks_bit != 0 ? 4 : 1;
+
+    U32 W32 = U32(p.w);
+    U32 S   = U32(p.sc);
+    U32 MN  = U32(p.m);
+    F32 RM  = F32(p.m);
+    F32 XF  = F32(p.x);
+    V4  XV  = V4(p.x);
+
+    vec4 acc[8];
+    for (int k = 0; k < 8; k++) acc[k] = vec4(0.0);
+
+    if (slm_mode && (p.type == 6 || p.type == 7 || p.type == 11)) {
+        if (p.type == 11) {
+            float row_d[4];
+            for (int r = 0; r < 4; r++) row_d[r] = go ? RM.v[wr[r]] : 0.0;
+            uint nq = nb * 2u;
+            for (int t = 0; t < nt; t++) {
+                uint xbase = uint((xrow0 + t) * p.xs);
+                for (uint b0 = 0u; b0 < nb; b0 += 8u) {
+                    uint nb_tile = min(8u, nb - b0);
+                    uint bk_t = uint(tid) >> 4u;
+                    uint pr_t = uint(tid) & 15u;
+                    if (bk_t < nb_tile) {
+                        uint xo_f = xbase + (b0 + bk_t) * 32u + pr_t * 2u;
+                        float a = XF.v[xo_f];
+                        float c = XF.v[xo_f + 1u];
+                        uint lo_b = uint(tid) * 16u;
+                        smem[lo_b + 0u]  = floatBitsToUint(-a - c);
+                        smem[lo_b + 1u]  = floatBitsToUint(-c);
+                        smem[lo_b + 2u]  = floatBitsToUint(a - c);
+                        smem[lo_b + 3u]  = floatBitsToUint(0.0);
+                        smem[lo_b + 4u]  = floatBitsToUint(-a);
+                        smem[lo_b + 5u]  = floatBitsToUint(0.0);
+                        smem[lo_b + 6u]  = floatBitsToUint(a);
+                        smem[lo_b + 7u]  = floatBitsToUint(0.0);
+                        smem[lo_b + 8u]  = floatBitsToUint(-a + c);
+                        smem[lo_b + 9u]  = floatBitsToUint(c);
+                        smem[lo_b + 10u] = floatBitsToUint(a + c);
+                        smem[lo_b + 11u] = floatBitsToUint(0.0);
+                        smem[lo_b + 12u] = floatBitsToUint(0.0);
+                        smem[lo_b + 13u] = floatBitsToUint(0.0);
+                        smem[lo_b + 14u] = floatBitsToUint(0.0);
+                        smem[lo_b + 15u] = floatBitsToUint(0.0);
+                    }
+                    barrier();
+                    uint bk = uint(lane) >> 2u;
+                    uint sub = uint(lane) & 3u;
+                    if (go && bk < nb_tile) {
+                        uint b = b0 + bk;
+                        uint hb = sub >> 1u;
+                        uint hsh = (sub & 1u) * 16u;
+                        uint pbase = (bk * 16u + sub * 4u) * 16u;
+                        uint woff = b * 2u + hb;
+                        for (int r = 0; r < 4; r++) {
+                            uint wd = (W32.v[wr[r] * nq + woff] >> hsh) & 0xFFFFu;
+                            uint b0v = wd & 255u;
+                            uint b1v = wd >> 8u;
+                            uint c0 = b0v & 3u; if (c0 == 3u) c0 = 1u;
+                            uint c1 = (b0v >> 2u) & 3u; if (c1 == 3u) c1 = 1u;
+                            uint c2 = (b0v >> 4u) & 3u; if (c2 == 3u) c2 = 1u;
+                            uint c3 = (b0v >> 6u) & 3u; if (c3 == 3u) c3 = 1u;
+                            uint c4 = b1v & 3u; if (c4 == 3u) c4 = 1u;
+                            uint c5 = (b1v >> 2u) & 3u; if (c5 == 3u) c5 = 1u;
+                            uint c6 = (b1v >> 4u) & 3u; if (c6 == 3u) c6 = 1u;
+                            uint c7 = (b1v >> 6u) & 3u; if (c7 == 3u) c7 = 1u;
+                            float s = uintBitsToFloat(smem[pbase + 0u  + (c0 | (c1 << 2u))])
+                                    + uintBitsToFloat(smem[pbase + 16u + (c2 | (c3 << 2u))])
+                                    + uintBitsToFloat(smem[pbase + 32u + (c4 | (c5 << 2u))])
+                                    + uintBitsToFloat(smem[pbase + 48u + (c6 | (c7 << 2u))]);
+                            float d = row_d[r] * f16_at(S, wr[r] * nb + b);
+                            acc[t][r] += d * s;
+                        }
+                    }
+                    barrier();
+                }
+            }
+        } else {
+            bool q3 = (p.type == 6);
+            uint G = q3 ? 24u : 16u;
+            uint ng = nb >> 3u;
+            float half_bias = q3 ? 3.5 : 1.5;
+            for (int t = 0; t < nt; t++) {
+                uint xbase = uint((xrow0 + t) * p.xs);
+                for (uint gk = 0u; gk < ng; gk++) {
+                    uint b0 = gk << 3u;
+                    uint g_idx = uint(tid) >> 1u;
+                    uint ch    = uint(tid) & 1u;
+                    uint bk_t  = g_idx >> 3u;
+                    uint h_t   = (g_idx >> 2u) & 1u;
+                    uint s_t   = g_idx & 3u;
+                    uint xq0 = xbase + (b0 + bk_t) * 32u + h_t * 16u + s_t;
+                    float x0 = XF.v[xq0];
+                    float x1 = XF.v[xq0 + 4u];
+                    float x2 = XF.v[xq0 + 8u];
+                    float x3 = XF.v[xq0 + 12u];
+                    uint dst0 = g_idx * 16u + ch * 8u;
+                    float sx3 = ch != 0u ? x3 : -x3;
+                    smem[dst0 + 0u] = floatBitsToUint(-x0 - x1 - x2 + sx3);
+                    smem[dst0 + 1u] = floatBitsToUint( x0 - x1 - x2 + sx3);
+                    smem[dst0 + 2u] = floatBitsToUint(-x0 + x1 - x2 + sx3);
+                    smem[dst0 + 3u] = floatBitsToUint( x0 + x1 - x2 + sx3);
+                    smem[dst0 + 4u] = floatBitsToUint(-x0 - x1 + x2 + sx3);
+                    smem[dst0 + 5u] = floatBitsToUint( x0 - x1 + x2 + sx3);
+                    smem[dst0 + 6u] = floatBitsToUint(-x0 + x1 + x2 + sx3);
+                    smem[dst0 + 7u] = floatBitsToUint( x0 + x1 + x2 + sx3);
+                    if (tid < 8) {
+                        uint xb_v = (xbase >> 2u) + (b0 + uint(tid)) * 8u;
+                        float bs = 0.0;
+                        for (uint j = 0u; j < 8u; j++) {
+                            vec4 v = XV.v[xb_v + j];
+                            bs += v.x + v.y + v.z + v.w;
+                        }
+                        slm_bsum[tid] = bs;
+                    }
+                    barrier();
+                    uint bk = uint(lane) >> 2u;
+                    uint s  = uint(lane) & 3u;
+                    if (go) {
+                        uint b = b0 + bk;
+                        uint sh = s * 8u;
+                        uint lbase0 = (bk * 8u + s) * 16u;
+                        uint lbase1 = (bk * 8u + 4u + s) * 16u;
+                        float bs = slm_bsum[bk];
+                        for (int r = 0; r < 4; r++) {
+                            uint rec = wr[r] * (4u + nb);
+                            vec2 hd = unpackHalf2x16(S.v[rec >> 2u]);
+                            uint sb = rec + 4u + b;
+                            float s8 = float((S.v[sb >> 2u] >> ((sb & 3u) * 8u)) & 255u);
+                            uint mb = wr[r] * nb + b;
+                            float m8 = float((MN.v[mb >> 2u] >> ((mb & 3u) * 8u)) & 255u);
+                            float dd = hd.x * s8;
+                            float mm_ = hd.y * m8;
+                            uint base_w = wr[r] * ng * G + gk * G;
+                            uint b_lo0 = (W32.v[base_w + bk] >> sh) & 255u;
+                            uint b_lo1 = (W32.v[base_w + 8u + bk] >> sh) & 255u;
+                            uint b_hi  = q3 ? ((W32.v[base_w + 16u + bk] >> sh) & 255u) : 0u;
+                            float lut_sum = uintBitsToFloat(smem[lbase0 + even_nib(b_lo0)])
+                                          + 2.0 * uintBitsToFloat(smem[lbase0 + even_nib(b_lo0 >> 1u)])
+                                          + uintBitsToFloat(smem[lbase1 + even_nib(b_lo1)])
+                                          + 2.0 * uintBitsToFloat(smem[lbase1 + even_nib(b_lo1 >> 1u)]);
+                            if (q3) {
+                                lut_sum += 4.0 * uintBitsToFloat(smem[lbase0 + even_nib(b_hi)])
+                                         + 4.0 * uintBitsToFloat(smem[lbase1 + even_nib(b_hi >> 1u)]);
+                            }
+                            float contrib = dd * (0.5 * lut_sum);
+                            if (s == 0u) contrib += (dd * half_bias - mm_) * bs;
+                            acc[t][r] += contrib;
+                        }
+                    }
+                    barrier();
+                }
+            }
+        }
+    } else if (p.type == 8 || p.type == 9) {
+        for (int it = 0; it < 2; it++) {
+            uint e = uint(tid + it * 128);
+            uint lo = e & 15u, hi = e >> 4u;
+            float vlo = (p.type == 8) ? iq4nl(lo) : kf4(lo);
+            float vhi = (p.type == 8) ? iq4nl(hi) : kf4(hi);
+            uint pk = packHalf2x16(vec2(vlo, vhi));
+            uint dst = e * 8u;
+            for (uint rep = 0u; rep < 8u; rep++) smem[dst + rep] = pk;
+        }
+        barrier();
+        if (go) {
+            uint nq = nb * 4u;
+            uint rep8 = uint(lane & 7);
+            uint rw[4] = uint[4](wr[0] * nq, wr[1] * nq, wr[2] * nq, wr[3] * nq);
+            for (uint idx = uint(lane + 32 * g0); idx < nq; idx += uint(32 * gs)) {
+                uint b = idx >> 2u, sub = idx & 3u;
+                vec4 dv = vec4(
+                    f16_at(S, wr[0] * nb + b),
+                    f16_at(S, wr[1] * nb + b),
+                    nr > 2 ? f16_at(S, wr[2] * nb + b) : 0.0,
+                    nr > 3 ? f16_at(S, wr[3] * nb + b) : 0.0
+                );
+                vec4 wl[4], wh[4];
+                for (int r = 0; r < nr; r++) {
+                    uint q = W32.v[rw[r] + idx];
+                    vec2 p0 = unpackHalf2x16(smem[(q & 255u) * 8u + rep8]);
+                    vec2 p1 = unpackHalf2x16(smem[((q >> 8u) & 255u) * 8u + rep8]);
+                    vec2 p2 = unpackHalf2x16(smem[((q >> 16u) & 255u) * 8u + rep8]);
+                    vec2 p3 = unpackHalf2x16(smem[(q >> 24u) * 8u + rep8]);
+                    wl[r] = vec4(p0.x, p1.x, p2.x, p3.x);
+                    wh[r] = vec4(p0.y, p1.y, p2.y, p3.y);
+                }
+                for (int k = 0; k < nt; k++) {
+                    uint xo = (uint((xrow0 + k) * p.xs) >> 2u) + b * 8u;
+                    vec4 xl = XV.v[xo + sub];
+                    vec4 xh = XV.v[xo + 4u + sub];
+                    vec4 sv = vec4(0.0);
+                    for (int r = 0; r < nr; r++) sv[r] = dot(wl[r], xl) + dot(wh[r], xh);
+                    acc[k] += dv * sv;
+                }
+            }
+        }
+    } else if (p.type == 11) {
+        for (int it = 0; it < 2; it++) {
+            uint e = uint(tid + it * 128);
+            uint pk0 = packHalf2x16(vec2(trit_val(e & 3u), trit_val((e >> 2u) & 3u)));
+            uint pk1 = packHalf2x16(vec2(trit_val((e >> 4u) & 3u), trit_val((e >> 6u) & 3u)));
+            for (uint rep = 0u; rep < 4u; rep++) {
+                uint dst = (e * 4u + rep) * 2u;
+                smem[dst]      = pk0;
+                smem[dst + 1u] = pk1;
+            }
+        }
+        barrier();
+        if (go) {
+            uint nq = nb * 2u;
+            uint rep4 = uint(lane & 3);
+            vec4 rd = vec4(
+                RM.v[wr[0]],
+                RM.v[wr[1]],
+                nr > 2 ? RM.v[wr[2]] : 0.0,
+                nr > 3 ? RM.v[wr[3]] : 0.0
+            );
+            uint rw[4] = uint[4](wr[0] * nq, wr[1] * nq, wr[2] * nq, wr[3] * nq);
+            for (uint idx = uint(lane + 32 * g0); idx < nq; idx += uint(32 * gs)) {
+                uint b = idx >> 1u, hb = idx & 1u;
+                vec4 dv = rd * vec4(
+                    f16_at(S, wr[0] * nb + b),
+                    f16_at(S, wr[1] * nb + b),
+                    nr > 2 ? f16_at(S, wr[2] * nb + b) : 0.0,
+                    nr > 3 ? f16_at(S, wr[3] * nb + b) : 0.0
+                );
+                uint qv[4];
+                for (int r = 0; r < nr; r++) qv[r] = W32.v[rw[r] + idx];
+                for (int k = 0; k < nt; k++) {
+                    uint xo = (uint((xrow0 + k) * p.xs) >> 2u) + b * 8u + hb * 4u;
+                    vec4 x0 = XV.v[xo];
+                    vec4 x1 = XV.v[xo + 1u];
+                    vec4 x2 = XV.v[xo + 2u];
+                    vec4 x3 = XV.v[xo + 3u];
+                    vec4 sv = vec4(0.0);
+                    for (int r = 0; r < nr; r++) {
+                        uint w = qv[r];
+                        uint l0 = ((w & 255u) * 4u + rep4) * 2u;
+                        uint l1 = (((w >> 8u) & 255u) * 4u + rep4) * 2u;
+                        uint l2 = (((w >> 16u) & 255u) * 4u + rep4) * 2u;
+                        uint l3 = ((w >> 24u) * 4u + rep4) * 2u;
+                        vec2 a0 = unpackHalf2x16(smem[l0]), b0 = unpackHalf2x16(smem[l0 + 1u]);
+                        vec2 a1 = unpackHalf2x16(smem[l1]), b1 = unpackHalf2x16(smem[l1 + 1u]);
+                        vec2 a2 = unpackHalf2x16(smem[l2]), b2 = unpackHalf2x16(smem[l2 + 1u]);
+                        vec2 a3 = unpackHalf2x16(smem[l3]), b3 = unpackHalf2x16(smem[l3 + 1u]);
+                        sv[r] = dot(vec4(a0.x, a0.y, b0.x, b0.y), x0)
+                              + dot(vec4(a1.x, a1.y, b1.x, b1.y), x1)
+                              + dot(vec4(a2.x, a2.y, b2.x, b2.y), x2)
+                              + dot(vec4(a3.x, a3.y, b3.x, b3.y), x3);
+                    }
+                    acc[k] += dv * sv;
+                }
+            }
+        }
+    } else if (p.type == 6 || p.type == 7) {
+        bool q3 = (p.type == 6);
+        for (int it = 0; it < 2; it++) {
+            uint e = uint(tid + it * 128);
+            uint pk0 = packHalf2x16(vec2(float(e & 3u), float((e >> 2u) & 3u)));
+            uint pk1 = packHalf2x16(vec2(float((e >> 4u) & 3u), float((e >> 6u) & 3u)));
+            for (uint rep = 0u; rep < 2u; rep++) {
+                uint dst = (e * 2u + rep) * 2u;
+                smem[dst]      = pk0;
+                smem[dst + 1u] = pk1;
+            }
+            if (q3) {
+                uint hk0 = packHalf2x16(vec2(float((e & 1u) * 4u), float(((e >> 2u) & 1u) * 4u)));
+                uint hk1 = packHalf2x16(vec2(float(((e >> 4u) & 1u) * 4u), float(((e >> 6u) & 1u) * 4u)));
+                for (uint rep = 0u; rep < 2u; rep++) {
+                    uint dst = 1024u + (e * 2u + rep) * 2u;
+                    smem[dst]      = hk0;
+                    smem[dst + 1u] = hk1;
+                }
+            }
+        }
+        barrier();
+        if (go) {
+            uint G = q3 ? 24u : 16u;
+            uint ng = nb >> 3u;
+            uint rep2 = uint(lane & 1);
+            for (int b = lane + 32 * g0; b < int(nb); b += 32 * gs) {
+                uint gk = uint(b) >> 3u, k = uint(b) & 7u;
+                vec4 dd = vec4(0.0), mm_ = vec4(0.0);
+                uint lo0[4], lo1[4], hi[4];
+                for (int r = 0; r < nr; r++) {
+                    uint rec = wr[r] * (4u + nb);
+                    vec2 hd = unpackHalf2x16(S.v[rec >> 2u]);
+                    uint sb = rec + 4u + uint(b);
+                    float s8 = float((S.v[sb >> 2u] >> ((sb & 3u) * 8u)) & 255u);
+                    uint mb = wr[r] * nb + uint(b);
+                    float m8 = float((MN.v[mb >> 2u] >> ((mb & 3u) * 8u)) & 255u);
+                    dd[r] = hd.x * s8;
+                    mm_[r] = hd.y * m8;
+                    uint base_w = wr[r] * ng * G + gk * G;
+                    lo0[r] = W32.v[base_w + k];
+                    lo1[r] = W32.v[base_w + 8u + k];
+                    hi[r]  = q3 ? W32.v[base_w + 16u + k] : 0u;
+                }
+                for (int t = 0; t < nt; t++) {
+                    uint xo = (uint((xrow0 + t) * p.xs) >> 2u) + uint(b) * 8u;
+                    vec4 sq = vec4(0.0);
+                    float sx = 0.0;
+                    for (int h = 0; h < 2; h++) {
+                        vec4 x0 = XV.v[xo + uint(4 * h)];
+                        vec4 x1 = XV.v[xo + uint(4 * h + 1)];
+                        vec4 x2 = XV.v[xo + uint(4 * h + 2)];
+                        vec4 x3 = XV.v[xo + uint(4 * h + 3)];
+                        vec4 xs0 = vec4(x0.x, x1.x, x2.x, x3.x);
+                        vec4 xs1 = vec4(x0.y, x1.y, x2.y, x3.y);
+                        vec4 xs2 = vec4(x0.z, x1.z, x2.z, x3.z);
+                        vec4 xs3 = vec4(x0.w, x1.w, x2.w, x3.w);
+                        sx += (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w)
+                            + (x2.x + x2.y + x2.z + x2.w) + (x3.x + x3.y + x3.z + x3.w);
+                        for (int r = 0; r < nr; r++) {
+                            uint lw = (h == 0) ? lo0[r] : lo1[r];
+                            uint hw = hi[r];
+                            uint l0 = ((lw & 255u) * 2u + rep2) * 2u;
+                            uint l1 = (((lw >> 8u) & 255u) * 2u + rep2) * 2u;
+                            uint l2 = (((lw >> 16u) & 255u) * 2u + rep2) * 2u;
+                            uint l3 = ((lw >> 24u) * 2u + rep2) * 2u;
+                            vec4 w0 = vec4(unpackHalf2x16(smem[l0]), unpackHalf2x16(smem[l0 + 1u]));
+                            vec4 w1 = vec4(unpackHalf2x16(smem[l1]), unpackHalf2x16(smem[l1 + 1u]));
+                            vec4 w2 = vec4(unpackHalf2x16(smem[l2]), unpackHalf2x16(smem[l2 + 1u]));
+                            vec4 w3 = vec4(unpackHalf2x16(smem[l3]), unpackHalf2x16(smem[l3 + 1u]));
+                            if (q3) {
+                                uint h0 = ((hw & 255u) >> uint(h));
+                                uint h1 = (((hw >> 8u) & 255u) >> uint(h));
+                                uint h2 = (((hw >> 16u) & 255u) >> uint(h));
+                                uint h3 = ((hw >> 24u) >> uint(h));
+                                uint hl0 = 1024u + (h0 * 2u + rep2) * 2u;
+                                uint hl1 = 1024u + (h1 * 2u + rep2) * 2u;
+                                uint hl2 = 1024u + (h2 * 2u + rep2) * 2u;
+                                uint hl3 = 1024u + (h3 * 2u + rep2) * 2u;
+                                w0 += vec4(unpackHalf2x16(smem[hl0]), unpackHalf2x16(smem[hl0 + 1u]));
+                                w1 += vec4(unpackHalf2x16(smem[hl1]), unpackHalf2x16(smem[hl1 + 1u]));
+                                w2 += vec4(unpackHalf2x16(smem[hl2]), unpackHalf2x16(smem[hl2 + 1u]));
+                                w3 += vec4(unpackHalf2x16(smem[hl3]), unpackHalf2x16(smem[hl3 + 1u]));
+                            }
+                            sq[r] += dot(w0, xs0) + dot(w1, xs1) + dot(w2, xs2) + dot(w3, xs3);
+                        }
+                    }
+                    acc[t] += dd * sq - mm_ * sx;
+                }
+            }
+        }
+    }
+
+    // Portable tree reduction (per token)
+    for (int i = 0; i < nt; i++) {
+        red[tid] = acc[i];
+        barrier();
+        for (int s = 16; s > 0; s >>= 1) {
+            if (lane < s) red[tid] += red[tid + s];
+            barrier();
+        }
+        if (ks_bit != 0) {
+            if (tid == 0) {
+                vec4 sum = red[0] + red[32] + red[64] + red[96];
+                int row_t = (t0 + i) * p.ys;
+                if (r0 < p.rows)     F32(p.y).v[row_t + r0]     = sum.x;
+                if (r0 + 1 < p.rows) F32(p.y).v[row_t + r0 + 1] = sum.y;
+            }
+        } else {
+            if (lane == 0) {
+                vec4 sum = red[rg * 32];
+                int row_t = (t0 + i) * p.ys;
+                if (r0 < p.rows)     F32(p.y).v[row_t + r0]     = sum.x;
+                if (r0 + 1 < p.rows) F32(p.y).v[row_t + r0 + 1] = sum.y;
+                if (r0 + 2 < p.rows) F32(p.y).v[row_t + r0 + 2] = sum.z;
+                if (r0 + 3 < p.rows) F32(p.y).v[row_t + r0 + 3] = sum.w;
+            }
+        }
+        barrier();
+    }
+}

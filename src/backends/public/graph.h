@@ -25,6 +25,7 @@ typedef struct GpuGraph {
        A grant still requires each backend's geometry and resource checks. */
     int short_conv, direct_gamma, scalar_gate, separate_rope, post_norm, vres;
     int packed_prompt, packed_gate, grouped_decode, wide_decode, residual_norm, greedy_replay;
+    int lut_mode;
 
     /* Callbacks consume ready host data synchronously. Expert work can overlap
        other queued device work. Do not re-enter the session or retain views. */

@@ -27,8 +27,9 @@ These notices concern third-party components. They do not set the license
 for vkllm itself or for separately obtained models, drivers or media.
 
 Vulkan declarations, Copyright 2015-2024 The Khronos Group Inc. (Apache-2.0).
-Sherpa-ONNX C API declarations, Copyright 2023 Xiaomi Corporation
-(Apache-2.0, k2-fsa/sherpa-onnx v2.0.3). No external ASR runtime is bundled.
+Native multilingual ASR, spoken language ID, and paragraphing follow the tinyasr
+architecture (https://github.com/dkaraush/tinyasr, Apache-2.0) and Silero VAD (MIT);
+no external ASR runtime or model weights are bundled.
 The portrait renderer follows the SoulX-FlashHead design
 https://github.com/Soul-AILab/SoulX-FlashHead/tree/95eb6daa3fef29601cd72ac57b5dbc25dbc59f8b
 The hardware-adaptive LUT execution layer and .vklut cache follow ideas from

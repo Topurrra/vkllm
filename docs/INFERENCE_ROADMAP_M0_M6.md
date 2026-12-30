@@ -85,6 +85,16 @@ Detailed design & measured evidence: [LUT_EXECUTION_LAYER.md](LUT_EXECUTION_LAYE
 
 ---
 
+## Wave A — Native C23 75-Language Speech Engine (`A1–A4`, Oracle-Verified vs `tinyasr.wasm`)
+
+Detailed guide: [TINYASR.md](TINYASR.md). Pure zero-dependency C23 port replacing external `sherpa-onnx` completely across all 5 release targets.
+
+| Wave | Status | Scope & Key Capabilities | Controls |
+| :--- | :--- | :--- | :--- |
+| **A1–A4** *(v1.15.0)* | **Verified (i9-14900KF + WASM oracle)** | **Pure C23 `TinyASR` + `Silero VAD` + `tinylid` + `tinypar` + `sherpa-onnx` Removal:** RFC 1951/1952 `.gz` inflate + SHA-256 `mmap` cache, ONNX protobuf loader, `TZF1..TZF7` / `TPAR4` / `TLID` parsers, AVX-512 VNNI / AVX-VNNI / AVX2 / ARM64 NEON+`dotprod` INT4/INT8 & FP32 panel kernels (`src/formats/tinyasr_io.c`, `src/operations/tinyasr_kernels.c`), Silero VAD v5/v6, **Zipformer2** (`arch=0`) & **Zapformer v10** (`arch=1`, `dec_conv2_k=4`), RNN-T/TDT `beam=4` & greedy decoders, Aho-Corasick context biasing, `tinypar` paragraphing, 78-language `tinylid`, live 320 ms dual-pass streaming + neural `eou` (`src/models/tinyasr_*.c`), Web Studio live `Mic` preview + `eou` auto-stop, and complete `sherpa-onnx` removal. **Verified character-for-character against `tinyasr.wasm`:** `en-ru-uk.tzf.gz` (`beam=4`, `beam=1`, `--language auto` `p=0.5665`, `--partial` `eou=0.9116`), `tinypar.tpar.gz` (`\n\n` break), `ka-hy.tzf.gz` (Zapformer v10), `0.250 s` load, **`0.109 s`** transcribe for `6.0 s` audio (**`55×` realtime**), live HTTP `/v1/audio/transcriptions` + `?partial=1` `HTTP 200`. | `--transcribe`, `--asr-check [DIR]`, `--beam`, `--context-bias`, `--partial`, `VKLLM_ASR_MODEL` |
+
+---
+
 ## Status
 
-All **`M0–M10.4`** milestones and the complete **Hardware-Adaptive LUT Execution Layer (`Phases L0–L5`)** are shipped through **`v1.14.0`** (including the `Superintelligence-1` / `LFM3` CPU scalar-gate scratch fix) and verified on the reference RTX 4060 + `i9-14900KF` desktop (`5/5` Phase L5 suite, `10/10` `Superintelligence-1 --gpu 0` stress + `--gpu-check`, `tools/architecture.py` `219 native files | 0 findings`, 4-target Clang `-Werror` clean). Device-specific 16 GB UMA laptop (`uma_16gb` / UHD 620), physical ARM64 NEON laptop, AVX-512 server, macOS Metal `V18`, and `Cascade-3` converted-weight parity checks remain open owner checks before lifting the Phase 2 `--lut off` default gate. Audio/speech and vision enhancements remain deferred by owner choice. The compiler stays Clang.
+All **`M0–M10.4`** milestones, the **Hardware-Adaptive LUT Execution Layer (`Phases L0–L5`)**, and **Waves `A1–A4` (Native C23 `TinyASR`)** are shipped through **`v1.15.0`** (including the INI `solospec` startup guard for non-pinned Nemotron v4 models) and verified on the reference RTX 4060 + `i9-14900KF` desktop (`tools/architecture.py` `230 native files | 0 findings`, 4-target Clang `-Werror` clean, `tinyasr.wasm` character-for-character parity, `--lut-check` L3+L4+L5 clean). Device-specific 16 GB UMA laptop (`uma_16gb` / UHD 620), physical ARM64 NEON laptop, AVX-512 server, macOS Metal `V18`, and `Cascade-3` converted-weight parity checks remain open owner checks before lifting the Phase 2 `--lut off` default gate. The compiler stays Clang.

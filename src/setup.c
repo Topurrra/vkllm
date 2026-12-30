@@ -109,10 +109,19 @@ typedef struct {
 
 static int suffix_ok(const PathChar *s) {
     const PathChar *dot = path_dot(s);
+    if (!dot) return 0;
 #ifdef _WIN32
-    return dot && (!_wcsicmp(dot,L".vklm") || !_wcsicmp(dot,L".q4pc") || !_wcsicmp(dot,L".gguf"));
+    if (!_wcsicmp(dot,L".vklm") || !_wcsicmp(dot,L".q4pc") || !_wcsicmp(dot,L".gguf") || !_wcsicmp(dot,L".tzf"))
+        return 1;
+    if (!_wcsicmp(dot,L".gz") && dot >= s + 4 && !_wcsnicmp(dot - 4, L".tzf", 4))
+        return 1;
+    return 0;
 #else
-    return dot && (!strcasecmp(dot,".vklm") || !strcasecmp(dot,".q4pc") || !strcasecmp(dot,".gguf"));
+    if (!strcasecmp(dot,".vklm") || !strcasecmp(dot,".q4pc") || !strcasecmp(dot,".gguf") || !strcasecmp(dot,".tzf"))
+        return 1;
+    if (!strcasecmp(dot,".gz") && dot >= s + 4 && !strncasecmp(dot - 4, ".tzf", 4))
+        return 1;
+    return 0;
 #endif
 }
 static int entry_cmp(const void *a, const void *b) {

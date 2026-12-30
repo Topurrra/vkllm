@@ -453,6 +453,7 @@ static void usage(void) {
         "  --solospec-check BASE.vklm DIR validate a native SoloSpec adapter offline (no inference)\n"
         "  --lut-compile-only FILE        compile & verify a read-only .vklut bit-plane sidecar offline (no inference)\n"
         "  --lut-check                    run offline LUT ternary/bit-plane kernel & transcode self-test\n"
+        "  --asr-check [DIR]              run offline native TinyASR (VAD/Fbank/SIMD/TZF/LID) self-test\n"
         "  --loopres          opt in to manual LoopRes LR01 raw CPU generation\n"
         "  --animate       render a portrait and WAV or add --serve for the native HTTP API (--animate --help)\n"
         "  --transcribe    speech to text from WAV or HTTP, see --transcribe --help\n"
@@ -7356,14 +7357,15 @@ static char *srv_transcribe_audio(void *user, const unsigned char *data, size_t 
     char asr_p[1024] = "";
     srv_discover_speech(S, asr_p, sizeof asr_p, NULL, 0);
     if (!asr_p[0])
-        return srv_json_err(status, 503, "No local speech-to-text model (.vklm) found. Place a GigaAM or FastConformer .vklm in your models folder or set VKLLM_ASR_MODEL.");
-    const char *lang = (language && language[0]) ? language : "";
+        return srv_json_err(status, 503, "No local speech-to-text model (.tzf/.tzf.gz or .vklm) found. Place a TinyASR .tzf.gz, GigaAM, or FastConformer model in your models folder or set VKLLM_ASR_MODEL.");
+    const char *lang = (language && language[0]) ? language : "auto";
     if (!S->asr_sess || !srv_path_equal(S->asr_path, asr_p) || strcmp(S->asr_lang, lang)) {
         if (S->asr_sess) { speech_session_close(S->asr_sess); S->asr_sess = NULL; }
         S->asr_path[0] = 0; S->asr_lang[0] = 0;
         SpeechOptions so; memset(&so, 0, sizeof so);
         so.model = asr_p;
-        so.language = lang[0] ? lang : NULL;
+        so.language = lang;
+        so.beam = 4;
         so.synthesis = 0;
         so.gpu = 0; /* CPU-only so active LLM VRAM is never disturbed */
         so.device = -1;
@@ -12347,6 +12349,14 @@ int main(int argc, char **argv) {
         console_init();
         pool_init(0);
         return model_lut_selftest() ? 1 : 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "--asr-check")) {
+        if (argc != 2 && argc != 3) { fputs("usage: vkllm --asr-check [MODELS_DIR]\n", stderr); return 2; }
+        console_init();
+        char aerr[512] = "";
+        int arc = speech_asr_selftest(argc == 3 ? argv[2] : NULL, aerr, (int)sizeof aerr);
+        if (arc && aerr[0]) fprintf(stderr, "asr-check failed: %s\n", aerr);
+        return arc ? 1 : 0;
     }
     if (argc>1 && !strcmp(argv[1],"--identify")) {
         if (argc!=3) { fputs("usage: vkllm --identify FILE\n",stderr); return 2; }

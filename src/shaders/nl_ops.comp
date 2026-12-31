@@ -668,5 +668,29 @@ void main() {
             }
             barrier();
         }
+    } else if (p.op == 15u) {
+        // NL_OP_CVEC: gx = T tokens; a = x[T * n], b = dir[n], aux0 = floatBitsToUint(scale), aux1 = mode (0=project, 1=add)
+        uint base = wg * p.n;
+        float scv = uintBitsToFloat(p.aux0);
+        if (p.aux1 != 0u) {
+            for (uint i = tid; i < p.n; i += 128u) {
+                F32(p.a).v[base + i] += scv * F32(p.b).v[i];
+            }
+        } else {
+            float dp = 0.0;
+            for (uint i = tid; i < p.n; i += 128u) {
+                dp += F32(p.a).v[base + i] * F32(p.b).v[i];
+            }
+            sbuf[tid] = dp;
+            barrier();
+            for (uint s = 64u; s > 0u; s >>= 1) {
+                if (tid < s) sbuf[tid] += sbuf[tid + s];
+                barrier();
+            }
+            float k = sbuf[0] * scv;
+            for (uint i = tid; i < p.n; i += 128u) {
+                F32(p.a).v[base + i] -= k * F32(p.b).v[i];
+            }
+        }
     }
 }

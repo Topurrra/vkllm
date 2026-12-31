@@ -6,6 +6,7 @@
 #include "convert.h"
 #include "formats/public/vklm_format.h"
 #include "core/public/hadamard.h"
+#include "core/public/exl3_trellis.h"
 #include "platform.h"
 #include "cJSON.h"
 
@@ -23,6 +24,8 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include <dirent.h>
 #endif
 
 #define CONV_PI           3.14159265358979323846
@@ -616,6 +619,7 @@ static void quant_row_dispatch_imp(int qtype, const float *x, int cols, const fl
     case WT_Q3:    quant_row_asym(x, cols, 3, imp, dst); break;
     case WT_Q2A:   quant_row_asym(x, cols, 2, imp, dst); break;
     case WT_TQ2:   quant_row_tq2_imp(x, cols, imp, dst); break;
+    case WT_MXFP4: mxfp4_quantize_row_f32(x, cols, dst); break;
     case WT_F16:   quant_row_f16(x, cols, dst); break;
     default:       memcpy(dst, x, (size_t)cols * 4); break;
     }
@@ -726,6 +730,8 @@ static const char *normalize_name(const char *raw) {
     if (starts_with(raw, "model.visual.")) return raw + 6;
     if (starts_with(raw, "model.mtp.")) return raw + 6;
     if (starts_with(raw, "model.language_model.")) return raw + 21;
+    if (starts_with(raw, "language_model.model.")) return raw + 21;
+    if (starts_with(raw, "language_model.")) return raw + 15;
     if (starts_with(raw, "model.")) return raw + 6;
     if (starts_with(raw, "inner.")) return raw + 6;
     return raw;
@@ -861,6 +867,12 @@ static int st_load_dir(StIndex *idx, const char *src_dir, char *err, size_t err_
         set_err(err, err_cap, "Source directory path is too long.");
         return -1;
     }
+    if (!file_exists_utf8(idx_path)) {
+        if (join_path(idx_path, sizeof idx_path, src_dir, "consolidated.safetensors.index.json") != 0) {
+            set_err(err, err_cap, "Source directory path is too long.");
+            return -1;
+        }
+    }
     if (file_exists_utf8(idx_path)) {
         size_t len = 0;
         char *txt = read_whole_file(idx_path, CONV_MAX_CFG_JSON, &len);
@@ -928,22 +940,83 @@ static int st_load_dir(StIndex *idx, const char *src_dir, char *err, size_t err_
     }
 
     char single_path[1200];
-    if (join_path(single_path, sizeof single_path, src_dir, "model.safetensors") != 0) {
-        set_err(err, err_cap, "Source directory path is too long.");
-        return -1;
+    if (join_path(single_path, sizeof single_path, src_dir, "model.safetensors") == 0 && file_exists_utf8(single_path)) {
+        if (st_add_shard(idx, single_path, err, err_cap) != 0) { st_index_free(idx); return -1; }
+        return 0;
     }
-    if (!file_exists_utf8(single_path)) {
-        set_err(err, err_cap,
-                "No model.safetensors or model.safetensors.index.json found in '%s'. "
-                "Point --convert at a HuggingFace model folder containing config.json, tokenizer.json, and .safetensors files.",
-                src_dir);
-        return -1;
+    if (join_path(single_path, sizeof single_path, src_dir, "consolidated.safetensors") == 0 && file_exists_utf8(single_path)) {
+        if (st_add_shard(idx, single_path, err, err_cap) != 0) { st_index_free(idx); return -1; }
+        return 0;
     }
-    if (st_add_shard(idx, single_path, err, err_cap) != 0) {
-        st_index_free(idx);
-        return -1;
+    /* Enumerate consolidated-*.safetensors / *.safetensors shards in sorted order */
+    char **sfiles = NULL;
+    int nsfiles = 0, csfiles = 0;
+#ifdef _WIN32
+    char pat[1280];
+    if (join_path(pat, sizeof pat, src_dir, "*.safetensors") == 0) {
+        int wl = MultiByteToWideChar(CP_UTF8, 0, pat, -1, NULL, 0);
+        wchar_t *wpat = wl > 0 ? (wchar_t *)malloc((size_t)wl * sizeof(wchar_t)) : NULL;
+        if (wpat && MultiByteToWideChar(CP_UTF8, 0, pat, -1, wpat, wl) > 0) {
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileW(wpat, &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    int ul = WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, NULL, 0, NULL, NULL);
+                    char *nm = ul > 0 ? (char *)malloc((size_t)ul) : NULL;
+                    if (!nm) continue;
+                    WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, nm, ul, NULL, NULL);
+                    if (nsfiles == csfiles) {
+                        int nc = csfiles ? csfiles * 2 : 16;
+                        char **nf = (char **)realloc(sfiles, (size_t)nc * sizeof(char *));
+                        if (!nf) { free(nm); break; }
+                        sfiles = nf; csfiles = nc;
+                    }
+                    sfiles[nsfiles++] = nm;
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+        }
+        free(wpat);
     }
-    return 0;
+#else
+    DIR *dp = opendir(src_dir);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (!ends_with(de->d_name, ".safetensors")) continue;
+            if (nsfiles == csfiles) {
+                int nc = csfiles ? csfiles * 2 : 16;
+                char **nf = (char **)realloc(sfiles, (size_t)nc * sizeof(char *));
+                if (!nf) break;
+                sfiles = nf; csfiles = nc;
+            }
+            sfiles[nsfiles++] = xstrdup(de->d_name);
+        }
+        closedir(dp);
+    }
+#endif
+    if (nsfiles > 0) {
+        qsort(sfiles, (size_t)nsfiles, sizeof(char *), cmp_str_ptr);
+        for (int i = 0; i < nsfiles; i++) {
+            char spath[1200];
+            if (join_path(spath, sizeof spath, src_dir, sfiles[i]) != 0 ||
+                st_add_shard(idx, spath, err, err_cap) != 0) {
+                for (int j = 0; j < nsfiles; j++) free(sfiles[j]);
+                free(sfiles);
+                st_index_free(idx);
+                return -1;
+            }
+        }
+        for (int i = 0; i < nsfiles; i++) free(sfiles[i]);
+        free(sfiles);
+        return 0;
+    }
+    set_err(err, err_cap,
+            "No .safetensors shards found in '%s'. "
+            "Point --convert at a HuggingFace or Mistral model folder containing .safetensors files.",
+            src_dir);
+    return -1;
 }
 
 /* ============================================================================
@@ -1032,6 +1105,9 @@ typedef struct {
     int is_bitnet;
     int is_mla;
     float mla_params[16];
+    int is_muse;
+    float muse_params[4];
+    float muse_layer_rope[256];
     int is_minicpm;
     int is_qwen_dense;
     int tied_embeddings;
@@ -1295,10 +1371,12 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
     if (!cJSON_IsObject(qcfg)) qcfg = cJSON_GetObjectItemCaseSensitive(t, "quantization_config");
     if (cJSON_IsObject(qcfg)) {
         const char *qm = j_str(qcfg, "quant_method", "pre-quantized");
-        set_err(err, err_cap,
-                "Pre-quantized '%s' safetensors checkpoints are not supported; pick the standard BF16/FP16 HuggingFace repo or a -GGUF / -VKLM repo.",
-                qm);
-        return -1;
+        if (strcmp(qm, "qtip_trellis") != 0 && strcmp(qm, "exl3") != 0) {
+            set_err(err, err_cap,
+                    "Pre-quantized '%s' safetensors checkpoints are not supported; pick the standard BF16/FP16 HuggingFace repo or a -GGUF / -VKLM repo.",
+                    qm);
+            return -1;
+        }
     }
 
     const char *mt_root = j_str(cfg, "model_type", "");
@@ -1319,6 +1397,8 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
     if (mc->is_gemma && j_bool(t, "enable_moe_block", 0) && experts <= 0)
         experts = j_int(t, "num_experts", 0);
     mc->is_si = !strcmp(mt_text, "reasoning_lm") || !strcmp(mt_root, "reasoning_lm");
+    mc->is_muse = !strcmp(mt_text, "muse_glimmer_text") || !strcmp(mt_text, "muse_glimmer") ||
+                  !strcmp(mt_root, "muse_glimmer");
     mc->is_bitnet = !strcmp(mt_text, "bitnet") || !strcmp(mt_root, "bitnet");
     mc->is_mla = !strcmp(mt_text, "deepseek_v2") || !strcmp(mt_text, "deepseek_v3") || !strcmp(mt_text, "deepseek_r1") ||
                  !strcmp(mt_root, "deepseek_v2") || !strcmp(mt_root, "deepseek_v3") || !strcmp(mt_root, "deepseek_r1");
@@ -1328,7 +1408,7 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
     }
     mc->is_qwen_dense = !has_lin && experts == 0 && str_in_list(mt_text, QWEN_DENSE_TYPES);
     mc->is_minicpm = strstr(mt_both, "minicpm5") != NULL;
-    mc->is_llama = mc->is_gemma || mc->is_si || mc->is_bitnet || mc->is_mla || mc->is_qwen_dense || (!has_lin && str_in_list(mt_text, LLAMA_TYPES));
+    mc->is_llama = mc->is_gemma || mc->is_si || mc->is_muse || mc->is_bitnet || mc->is_mla || mc->is_qwen_dense || (!has_lin && str_in_list(mt_text, LLAMA_TYPES));
 
     if (!has_lin && !mc->is_gemma && !mc->is_llama && !mc->is_minicpm) {
         const char *why = NULL;
@@ -1467,7 +1547,7 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
     c[C_IMG_TOKEN]        = j_int(cfg, "image_token_id", 0);
     c[C_VIS_START]        = j_int(cfg, "vision_start_token_id", 0);
     c[C_VIS_END]          = j_int(cfg, "vision_end_token_id", 0);
-    if (vc && !mc->is_gemma) {
+    if (vc && !mc->is_gemma && !mc->is_muse) {
         c[C_V_DEPTH]  = j_int(vc, "depth", 0);
         c[C_V_HIDDEN] = j_int(vc, "hidden_size", 0);
         c[C_V_HEADS]  = j_int(vc, "num_heads", 0);
@@ -1527,6 +1607,27 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
             for (int i = 0; i < layers; i++) mc->layer_types[i] = ((i + 1) % 6) ? 2 : 1;
         }
         mc->layer_types[layers - 1] = 1;
+    } else if (mc->is_muse) {
+        int sw = j_int(t, "sliding_window", 2048);
+        c[C_WINDOW] = sw;
+        const cJSON *jlrt = cJSON_GetObjectItemCaseSensitive(t, "layer_rope_theta");
+        for (int i = 0; i < layers; i++) {
+            int is_full = 0;
+            if (cJSON_IsArray(jlt) && cJSON_GetArraySize(jlt) == layers) {
+                const cJSON *li = cJSON_GetArrayItem(jlt, i);
+                const char *s = cJSON_IsString(li) ? li->valuestring : NULL;
+                is_full = (s && !strcmp(s, "full_attention"));
+            } else {
+                is_full = (((i + 1) % 4) == 0);
+            }
+            mc->layer_types[i] = is_full ? 1 : 2;
+            if (cJSON_IsArray(jlrt) && cJSON_GetArraySize(jlrt) == layers) {
+                const cJSON *ri = cJSON_GetArrayItem(jlrt, i);
+                mc->muse_layer_rope[i] = (cJSON_IsNumber(ri) && ri->valuedouble > 0.0) ? 1.0f : 0.0f;
+            } else {
+                mc->muse_layer_rope[i] = is_full ? 0.0f : 1.0f;
+            }
+        }
     } else if (mc->is_si) {
         int sw = j_int(t, "sliding_window", 0);
         int ge = j_int(t, "global_attention_every", 4);
@@ -1563,6 +1664,13 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
         theta = j_dbl(t, "rope_local_theta", theta);
         c[C_G_FLAGS] = 8;
         c[C_G_SOFTCAP] = (int)llround(j_dbl(t, "final_logit_softcapping", 0.0) * 1000.0);
+    } else if (mc->is_muse) {
+        c[C_G_FLAGS] = GFLAG_MUSE;
+        c[C_G_SOFTCAP] = (int)llround(j_dbl(t, "final_logit_softcapping", 20.0) * 1000.0);
+        mc->muse_params[0] = (float)j_dbl(t, "post_norm_eps", 1e-8);
+        mc->muse_params[1] = (float)j_dbl(t, "output_multiplier", 0.19611613513818404);
+        mc->muse_params[2] = 1.0f;
+        mc->muse_params[3] = (float)j_dbl(t, "qk_scale_factor", 3.87);
     }
     {
         const char *hact = j_str(t, "hidden_act", mc->is_bitnet ? "relu2" : "silu");
@@ -2035,6 +2143,7 @@ static char *read_chat_template(const char *src_dir) {
 static int detect_chat_kind(const char *tmpl) {
     if (!tmpl || !tmpl[0]) return 0;
     if (strstr(tmpl, "<|turn>") && strstr(tmpl, "<turn|>")) return CHAT_KIND_GEMMA4;
+    if (strstr(tmpl, "<|start|>") && strstr(tmpl, "<|message|>") && strstr(tmpl, "<|eot|>")) return CHAT_KIND_MUSE;
     if (strstr(tmpl, "<<SYS>>")) return CHAT_KIND_LLAMA2;
     if (strstr(tmpl, "[INST]")) {
         return (strstr(tmpl, "' [/INST]") || strstr(tmpl, "\" [/INST]")) ? CHAT_KIND_MISTRAL1 : CHAT_KIND_MISTRAL3;
@@ -2487,6 +2596,7 @@ static int needs_norm_shift(const ModelCfg *mc, const char *name) {
     int fam = mc->cfg[C_FAMILY];
     if (fam != FAMILY_MINICPM5 && fam != FAMILY_LLAMA) return 0;
     if (mc->is_gemma) return ends_with(name, "norm.weight") || strstr(name, "layernorm_") != NULL || strstr(name, "ffw_norm_") != NULL;
+    if (mc->is_muse) return !strcmp(name, "norm.weight");
     if (mc->is_si) return ends_with(name, "norm.weight");
     if (ends_with(name, "layernorm.weight") || ends_with(name, "_out_norm.weight") || !strcmp(name, "norm.weight")) return 1;
     if (fam == FAMILY_LLAMA && (ends_with(name, "q_norm.weight") || ends_with(name, "k_norm.weight"))) return 1;
@@ -2504,11 +2614,11 @@ static void replace_substr(char *buf, size_t cap, const char *old_s, const char 
 
 static void map_tensor_name(const ModelCfg *mc, const char *norm, char *out, size_t cap) {
     snprintf(out, cap, "%s", norm);
-    if (mc->is_gemma) {
+    if (mc->is_gemma || mc->is_muse) {
         replace_substr(out, cap, "post_attention_layernorm.weight", "post_attn_out_norm.weight");
         replace_substr(out, cap, "pre_feedforward_layernorm.weight", "post_attention_layernorm.weight");
         replace_substr(out, cap, "post_feedforward_layernorm.weight", "post_ffn_out_norm.weight");
-        if (mc->cfg[C_EXPERTS] > 0) {
+        if (mc->is_gemma && mc->cfg[C_EXPERTS] > 0) {
             replace_substr(out, cap, ".router.proj.weight", ".mlp.gate.weight");
             replace_substr(out, cap, ".router.scale", ".mlp.router.scale");
             replace_substr(out, cap, ".router.per_expert_scale", ".mlp.router.per_expert_scale");
@@ -2552,6 +2662,11 @@ static int should_skip_tensor(const ModelCfg *mc, const char *name) {
                     return 1;
             }
         }
+    }
+    if (mc->is_muse) {
+        int keep = starts_with(name, "layers.") || starts_with(name, "embed_tokens.") ||
+                   !strcmp(name, "norm.weight") || starts_with(name, "lm_head.");
+        if (!keep) return 1;
     }
     if (ends_with(name, "rotary_emb.inv_freq")) return 1;
     if (starts_with(name, "visual.") && mc->cfg[C_V_DEPTH] == 0) return 1;
@@ -3828,6 +3943,746 @@ static int conv_report_progress(const ConvertOptions *opt, double t0, double *la
     return 0;
 }
 
+/* ============================================================================
+ * P3.2 Mistral-5 NemoChonk (params.json + tekken.json + consolidated*.safetensors)
+ * ============================================================================ */
+
+static size_t nc_b64_decode(const char *src, uint8_t *dst, size_t cap) {
+    static const int8_t T[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    size_t out = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
+        int8_t v = T[*p];
+        if (v == -2) break;
+        if (v < 0) continue;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (out < cap) dst[out] = (uint8_t)((acc >> bits) & 0xFFu);
+            out++;
+        }
+    }
+    return out;
+}
+
+static int smap_get_n(const StrIdMap *m, const char *key, size_t len, uint32_t *val) {
+    uint32_t h = (uint32_t)fnv1a_str(key, len) & m->mask;
+    while (m->keys[h]) {
+        if (m->lens[h] == (uint32_t)len && (len == 0 || memcmp(m->keys[h], key, len) == 0)) {
+            *val = m->vals[h];
+            return 1;
+        }
+        h = (h + 1) & m->mask;
+    }
+    return 0;
+}
+
+static int build_tekken_tokenizer_blob(const cJSON *tk, int vocab_override, ByteBuf *out, int *vocab_out, char *err, size_t err_cap) {
+    memset(out, 0, sizeof *out);
+    const cJSON *cfg = cJSON_GetObjectItemCaseSensitive(tk, "config");
+    const cJSON *vocab = cJSON_GetObjectItemCaseSensitive(tk, "vocab");
+    const cJSON *specials = cJSON_GetObjectItemCaseSensitive(tk, "special_tokens");
+    if (!cJSON_IsArray(vocab)) {
+        set_err(err, err_cap, "tekken.json is missing 'vocab' array.");
+        return -1;
+    }
+    int n_sp = j_int(cfg, "default_num_special_tokens", 1000);
+    if (n_sp < 0) n_sp = 0;
+    int nv = vocab_override > 0 ? vocab_override : j_int(cfg, "default_vocab_size", n_sp + cJSON_GetArraySize(vocab));
+    if (nv <= 0 || nv > 2000000) {
+        set_err(err, err_cap, "Invalid tekken.json vocab size (%d).", nv);
+        return -1;
+    }
+    uint8_t **tok_bytes = (uint8_t **)calloc((size_t)nv, sizeof(uint8_t *));
+    uint16_t *tok_len = (uint16_t *)calloc((size_t)nv, sizeof(uint16_t));
+    uint8_t *is_sp = (uint8_t *)calloc((size_t)nv, 1);
+    StrIdMap smap;
+    if (!tok_bytes || !tok_len || !is_sp || smap_init(&smap, (size_t)nv) != 0) {
+        free(tok_bytes); free(tok_len); free(is_sp); smap_free(&smap);
+        set_err(err, err_cap, "Out of memory building tekken.json tokenizer.");
+        return -1;
+    }
+    /* 1. Special tokens [0 .. n_sp-1] */
+    if (cJSON_IsArray(specials)) {
+        int ns = cJSON_GetArraySize(specials);
+        for (int i = 0; i < ns; i++) {
+            const cJSON *sp = cJSON_GetArrayItem(specials, i);
+            int id = j_int(sp, "rank", -1);
+            const char *s = j_str(sp, "token_str", NULL);
+            if (id < 0 || id >= nv || !s) continue;
+            size_t sl = strlen(s);
+            if (sl > 4096) sl = 4096;
+            tok_bytes[id] = (uint8_t *)malloc(sl + 1);
+            if (tok_bytes[id]) { memcpy(tok_bytes[id], s, sl + 1); tok_len[id] = (uint16_t)sl; is_sp[id] = 1; }
+        }
+    }
+    for (int i = 0; i < n_sp && i < nv; i++) {
+        if (!tok_bytes[i]) {
+            char buf[32];
+            int n = snprintf(buf, sizeof buf, "<SPECIAL_%d>", i);
+            tok_bytes[i] = (uint8_t *)malloc((size_t)n + 1);
+            if (tok_bytes[i]) { memcpy(tok_bytes[i], buf, (size_t)n + 1); tok_len[i] = (uint16_t)n; is_sp[i] = 1; }
+        }
+    }
+    /* 2. Rank-ordered BPE vocab [n_sp .. nv-1] */
+    int n_voc = cJSON_GetArraySize(vocab);
+    uint8_t dec[4096];
+    for (int i = 0; i < n_voc; i++) {
+        const cJSON *it = cJSON_GetArrayItem(vocab, i);
+        int rank = j_int(it, "rank", i);
+        int id = n_sp + rank;
+        if (id < 0 || id >= nv) continue;
+        const char *b64 = j_str(it, "token_bytes", NULL);
+        const char *raw_s = j_str(it, "token_str", NULL);
+        size_t dl = 0;
+        if (b64) dl = nc_b64_decode(b64, dec, sizeof dec);
+        else if (raw_s) { dl = strlen(raw_s); if (dl > sizeof dec) dl = sizeof dec; memcpy(dec, raw_s, dl); }
+        if (dl > 4096) dl = 4096;
+        tok_bytes[id] = (uint8_t *)malloc(dl + 1);
+        if (tok_bytes[id]) {
+            if (dl) memcpy(tok_bytes[id], dec, dl);
+            tok_bytes[id][dl] = 0;
+            tok_len[id] = (uint16_t)dl;
+            smap_put_n(&smap, (const char *)tok_bytes[id], dl, (uint32_t)id);
+        }
+    }
+    /* 3. Serialize 5-part .vklm tokenizer blob: pieces, rank-ordered merges, specials, flags */
+    if (bb_u32(out, (uint32_t)nv) != 0) goto oom;
+    for (int i = 0; i < nv; i++) {
+        uint16_t l = tok_bytes[i] ? tok_len[i] : 0;
+        if (bb_u16(out, l) != 0 || (l && bb_append(out, tok_bytes[i], l) != 0)) goto oom;
+    }
+    /* Reconstruct rank-ordered BPE merges for every multi-byte token in ascending rank order */
+    uint32_t *m_pairs = (uint32_t *)malloc((size_t)nv * 2u * sizeof(uint32_t));
+    if (!m_pairs) goto oom;
+    uint32_t n_merges = 0;
+    for (int id = n_sp; id < nv; id++) {
+        if (!tok_bytes[id] || tok_len[id] < 2) continue;
+        size_t tl = tok_len[id];
+        uint32_t best_a = 0, best_b = 0, best_max = UINT32_MAX;
+        for (size_t sp = 1; sp < tl; sp++) {
+            uint32_t ida = 0, idb = 0;
+            if (smap_get_n(&smap, (const char *)tok_bytes[id], sp, &ida) &&
+                smap_get_n(&smap, (const char *)tok_bytes[id] + sp, tl - sp, &idb) &&
+                ida < (uint32_t)id && idb < (uint32_t)id) {
+                uint32_t mx = ida > idb ? ida : idb;
+                if (mx < best_max) { best_max = mx; best_a = ida; best_b = idb; }
+            }
+        }
+        if (best_max != UINT32_MAX) {
+            m_pairs[2 * n_merges] = best_a;
+            m_pairs[2 * n_merges + 1] = best_b;
+            n_merges++;
+        }
+    }
+    if (bb_u32(out, n_merges) != 0 || (n_merges && bb_append(out, m_pairs, (size_t)n_merges * 8u) != 0)) {
+        free(m_pairs);
+        goto oom;
+    }
+    free(m_pairs);
+    uint32_t n_sp_out = 0;
+    for (int i = 0; i < nv; i++) if (is_sp[i]) n_sp_out++;
+    if (bb_u32(out, n_sp_out) != 0) goto oom;
+    for (int i = 0; i < nv; i++) if (is_sp[i] && bb_u32(out, (uint32_t)i) != 0) goto oom;
+    uint32_t flags = 4u | 16u; /* digits3 + GPT-2 regex splitting */
+    if (bb_u32(out, flags) != 0) goto oom;
+
+    for (int i = 0; i < nv; i++) free(tok_bytes[i]);
+    free(tok_bytes); free(tok_len); free(is_sp); smap_free(&smap);
+    if (vocab_out) *vocab_out = nv;
+    return 0;
+oom:
+    for (int i = 0; i < nv; i++) free(tok_bytes[i]);
+    free(tok_bytes); free(tok_len); free(is_sp); smap_free(&smap);
+    free(out->data); memset(out, 0, sizeof *out);
+    set_err(err, err_cap, "Out of memory serializing tekken.json tokenizer.");
+    return -1;
+}
+
+static StTensor *nc_st_find(StIndex *st, const char *name) {
+    for (int i = 0; i < st->n_tensors; i++) {
+        if (!strcmp(st->tensors[i].raw_name, name) || !strcmp(st->tensors[i].norm_name, name))
+            return &st->tensors[i];
+    }
+    return NULL;
+}
+
+static int nc_read_f32_vec(StTensor *t, float *dst, int n, int norm_shift) {
+    if (!t || (int)(t->nbytes / t->elem_size) < n) return -1;
+    decode_row_to_f32(t->data, t->dtype, n, dst, norm_shift);
+    return 0;
+}
+
+/* Decode one row of dense Mistral tensor (supports BF16/F16/F32 and F8_E4M3 with optional UE8M0/F32 scale). */
+static void nc_decode_dense_row(const StTensor *tw, const StTensor *ts, int64_t r, int cols, float *dst) {
+    decode_row_to_f32(tw->data + (size_t)r * (size_t)cols * tw->elem_size, tw->dtype, cols, dst, 0);
+    if (tw->dtype == ST_F8_E4M3 && ts) {
+        if (ts->nbytes == 4 && ts->dtype == ST_F32) {
+            float sc; memcpy(&sc, ts->data, 4);
+            for (int c = 0; c < cols; c++) dst[c] *= sc;
+        } else if (ts->dtype == ST_U8) {
+            int nb = cols / 32;
+            const uint8_t *sr = ts->data + (size_t)r * (size_t)nb;
+            for (int b = 0; b < nb; b++) {
+                float sc = mxfp4_ue8m0_to_f32(sr[b]);
+                for (int j = 0; j < 32; j++) dst[b * 32 + j] *= sc;
+            }
+        }
+    }
+}
+
+/* Stream-quantize one or more stacked dense matrices (e.g. concat q,k,v) row-by-row (< 1 MB RAM). */
+static int nc_write_stacked_dense(VklmWriter *w, const char *out_name, StTensor **mats, StTensor **scales,
+                                  int n_parts, int cols, int qt, int do_rp, char *err, size_t err_cap) {
+    int64_t total_rows = 0;
+    for (int p = 0; p < n_parts; p++) total_rows += (int64_t)mats[p]->shape[0];
+    uint64_t sh[4] = { (uint64_t)total_rows, (uint64_t)cols, 0, 0 };
+    if (do_rp && !is_repack_eligible(out_name, qt, 2, sh, 1)) do_rp = 0;
+    size_t rb = weight_row_bytes(qt, cols);
+    uint64_t start_off = 0;
+    if (writer_begin_tensor(w, &start_off, err, err_cap) != 0) return -1;
+    float *fbuf = (float *)malloc((size_t)4 * (size_t)cols * sizeof(float));
+    uint8_t *qbuf = (uint8_t *)malloc(4u * rb);
+    uint8_t *rpbuf = do_rp ? (uint8_t *)malloc(4u * rb) : NULL;
+    if (!fbuf || !qbuf || (do_rp && !rpbuf)) {
+        free(fbuf); free(qbuf); free(rpbuf);
+        set_err(err, err_cap, "Out of memory writing '%s'.", out_name);
+        return -1;
+    }
+    int rc = 0;
+    int64_t filled = 0;
+    for (int p = 0; p < n_parts && rc == 0; p++) {
+        int64_t pr = (int64_t)mats[p]->shape[0];
+        for (int64_t r = 0; r < pr && rc == 0; r++) {
+            nc_decode_dense_row(mats[p], scales ? scales[p] : NULL, r, cols, fbuf + (size_t)filled * (size_t)cols);
+            quant_row_dispatch(qt, fbuf + (size_t)filled * (size_t)cols, cols, qbuf + (size_t)filled * rb);
+            filled++;
+            if (!do_rp) {
+                if (writer_write_chunk(w, qbuf, rb, err, err_cap) != 0) rc = -1;
+                filled = 0;
+            } else if (filled == 4) {
+                weight_repack_tile(qt, qbuf, cols, rpbuf);
+                if (writer_write_chunk(w, rpbuf, 4u * rb, err, err_cap) != 0) rc = -1;
+                filled = 0;
+            }
+        }
+    }
+    free(fbuf); free(qbuf); free(rpbuf);
+    if (rc != 0) return -1;
+    uint32_t stored_qt = (uint32_t)(do_rp ? weight_to_rp(qt) : qt);
+    if (writer_add_dir(w, out_name, stored_qt, 2, sh, start_off, w->end - start_off) != 0) {
+        set_err(err, err_cap, "Out of memory recording '%s'.", out_name);
+        return -1;
+    }
+    return 0;
+}
+
+/* Stream-pack E routed experts into WT_MXFP4 ([E, R, C], < 16 MB RAM peak even for 422B!).
+ * Accepts either pre-quantized MXFP4 (qdata U8 [E, R, C/2] + scale U8 UE8M0 [E, R, C/32])
+ * OR floating-point (BF16/F16/F32 [E, R, C]). */
+static int nc_write_mxfp4_experts(VklmWriter *w, const char *out_name, StTensor *tq, StTensor *ts,
+                                  int E, int R, int C, char *err, size_t err_cap) {
+    uint64_t sh[4] = { (uint64_t)E, (uint64_t)R, (uint64_t)C, 0 };
+    int nb = C / 32;
+    size_t rb = weight_row_bytes(WT_MXFP4, C);
+    uint64_t start_off = 0;
+    if (writer_begin_tensor(w, &start_off, err, err_cap) != 0) return -1;
+    uint8_t *row_out = (uint8_t *)malloc(rb);
+    float *row_f = (float *)malloc((size_t)C * sizeof(float));
+    if (!row_out || !row_f) {
+        free(row_out); free(row_f);
+        set_err(err, err_cap, "Out of memory streaming MXFP4 experts '%s'.", out_name);
+        return -1;
+    }
+    int rc = 0;
+    int64_t total_rows = (int64_t)E * (int64_t)R;
+    if (tq->dtype == ST_U8 && ts && ts->dtype == ST_U8) {
+        size_t q_stride = (size_t)C / 2u;
+        size_t s_stride = (size_t)nb;
+        for (int64_t r = 0; r < total_rows && rc == 0; r++) {
+            const uint8_t *qp = tq->data + (size_t)r * q_stride;
+            const uint8_t *sp = ts->data + (size_t)r * s_stride;
+            for (int b = 0; b < nb; b++) {
+                row_out[(size_t)b * 17u] = sp[b];
+                memcpy(row_out + (size_t)b * 17u + 1u, qp + (size_t)b * 16u, 16u);
+            }
+            if (writer_write_chunk(w, row_out, rb, err, err_cap) != 0) rc = -1;
+        }
+    } else {
+        for (int64_t r = 0; r < total_rows && rc == 0; r++) {
+            decode_row_to_f32(tq->data + (size_t)r * (size_t)C * tq->elem_size, tq->dtype, C, row_f, 0);
+            mxfp4_quantize_row_f32(row_f, C, row_out);
+            if (writer_write_chunk(w, row_out, rb, err, err_cap) != 0) rc = -1;
+        }
+    }
+    free(row_out); free(row_f);
+    if (rc != 0) return -1;
+    if (writer_add_dir(w, out_name, WT_MXFP4, 3, sh, start_off, w->end - start_off) != 0) {
+        set_err(err, err_cap, "Out of memory recording '%s'.", out_name);
+        return -1;
+    }
+    return 0;
+}
+
+typedef struct { int mixer_raw; int is_dsa; int ffn_raw; int ffn_kind; int dsa_reuse; } NcBlockMap;
+
+static int convert_nemochonk_dir(const ConvertOptions *opt, double t0, char *err, size_t err_cap) {
+    char p_path[1200], t_path[1200];
+    if (join_path(p_path, sizeof p_path, opt->src_dir, "params.json") != 0 ||
+        join_path(t_path, sizeof t_path, opt->src_dir, "tekken.json") != 0) {
+        set_err(err, err_cap, "Source directory path is too long.");
+        return -1;
+    }
+    size_t plen = 0, tlen = 0;
+    char *ptxt = read_whole_file(p_path, CONV_MAX_CFG_JSON, &plen);
+    if (!ptxt) { set_err(err, err_cap, "Failed to read '%s'.", p_path); return -1; }
+    cJSON *pj = cJSON_ParseWithLength(ptxt, plen);
+    free(ptxt);
+    if (!pj || !cJSON_IsObject(pj)) { cJSON_Delete(pj); set_err(err, err_cap, "Malformed params.json."); return -1; }
+
+    char *ttxt = read_whole_file(t_path, CONV_MAX_HDR_JSON, &tlen);
+    if (!ttxt) { cJSON_Delete(pj); set_err(err, err_cap, "Failed to read '%s'.", t_path); return -1; }
+    cJSON *tj = cJSON_ParseWithLength(ttxt, tlen);
+    free(ttxt);
+    if (!tj || !cJSON_IsObject(tj)) { cJSON_Delete(pj); cJSON_Delete(tj); set_err(err, err_cap, "Malformed tekken.json."); return -1; }
+
+    int dim = j_int(pj, "dim", 0);
+    int vocab_cfg = j_int(pj, "vocab_size", 0);
+    float eps = (float)j_dbl(pj, "norm_eps", 1e-5);
+    const char *pattern = j_str(pj, "layers_block_type", "");
+    const cJSON *jwr = cJSON_GetObjectItemCaseSensitive(pj, "wide_residual");
+    const cJSON *jgdp = cJSON_GetObjectItemCaseSensitive(pj, "gdp");
+    const cJSON *jdsa = cJSON_GetObjectItemCaseSensitive(pj, "dsa");
+    const cJSON *jmoe = cJSON_GetObjectItemCaseSensitive(pj, "moe");
+
+    int ns = j_int(jwr, "n_streams", 3);
+    float max_forget = (float)j_dbl(jwr, "max_forget", 0.5);
+    int gdp_nh = j_int(jgdp, "n_heads", 32);
+    int gdp_dk = j_int(jgdp, "qk_head_dim", 128);
+    int gdp_dv = j_int(jgdp, "v_head_dim", 64);
+    int gdp_nupd = j_int(jgdp, "n_updates", 3);
+    int conv_k = j_int(jgdp, "conv_size", 4);
+    float beta_scale = (float)j_dbl(jgdp, "beta_scale", 2.0);
+    int dsa_nh = j_int(jdsa, "n_heads", j_int(pj, "n_heads", 32));
+    int dsa_hd = j_int(jdsa, "head_dim", j_int(pj, "head_dim", 256));
+    int dsa_ih = j_int(jdsa, "index_n_heads", 4);
+    int dsa_id = j_int(jdsa, "index_head_dim", 128);
+    int dsa_topk = j_int(jdsa, "index_topk", 2048);
+    const char *dsa_sharing = j_str(jdsa, "sharing", "none");
+    int dsa_share_full = !strcmp(dsa_sharing, "full");
+    int E = j_int(jmoe, "num_experts", 0);
+    int K = j_int(jmoe, "num_experts_per_tok", 0);
+    int MI = j_int(jmoe, "expert_dim", 0);
+    int lat = j_int(jmoe, "latent_dim", 768);
+    int SI = j_int(jmoe, "shared_expert_dim", 0);
+    float routed_scale = (float)j_dbl(jmoe, "routed_scale", 3.16);
+    int shortcut_pos1 = j_bool(jmoe, "shortcut_moe_pos1", 1);
+    int ffn_dim = j_int(pj, "hidden_dim", j_int(pj, "ffn_dim", 0));
+    float sqrelu_cap = (float)j_dbl(pj, "sqrelu_cap", 16.0);
+
+    /* Parse [M*][-E]? pattern into fused blocks */
+    NcBlockMap blocks[256];
+    int nb = 0, raw_n = (int)strlen(pattern), seen_dsa = 0;
+    for (int i = 0; i < raw_n && nb < 256; ) {
+        char ch = pattern[i];
+        if (ch != 'M' && ch != '*') {
+            cJSON_Delete(pj); cJSON_Delete(tj);
+            set_err(err, err_cap, "Unexpected layers_block_type char '%c' at index %d.", ch, i);
+            return -1;
+        }
+        NcBlockMap *b = &blocks[nb++];
+        b->mixer_raw = i;
+        b->is_dsa = (ch == '*');
+        b->dsa_reuse = (b->is_dsa && dsa_share_full && seen_dsa) ? 1 : 0;
+        if (b->is_dsa) seen_dsa = 1;
+        b->ffn_raw = -1; b->ffn_kind = 0;
+        i++;
+        if (i < raw_n && (pattern[i] == '-' || pattern[i] == 'E')) {
+            b->ffn_raw = i;
+            b->ffn_kind = (pattern[i] == 'E') ? 2 : 1;
+            i++;
+        }
+    }
+    if (dim <= 0 || nb <= 0 || nb > MAX_LAYERS) {
+        cJSON_Delete(pj); cJSON_Delete(tj);
+        set_err(err, err_cap, "Invalid NemoChonk params.json (dim=%d, fused_blocks=%d).", dim, nb);
+        return -1;
+    }
+
+    ByteBuf tok_blob;
+    int vocab = 0;
+    if (build_tekken_tokenizer_blob(tj, vocab_cfg, &tok_blob, &vocab, err, err_cap) != 0) {
+        cJSON_Delete(pj); cJSON_Delete(tj);
+        return -1;
+    }
+    cJSON_Delete(pj); cJSON_Delete(tj);
+
+    ModelCfg mc;
+    memset(&mc, 0, sizeof mc);
+    int32_t *c = mc.cfg;
+    c[C_FAMILY] = FAMILY_LLAMA;
+    c[C_G_FLAGS] = GFLAG_NEMOCHONK;
+    c[C_HIDDEN] = dim;
+    c[C_LAYERS] = nb;
+    c[C_VOCAB] = vocab;
+    c[C_HEADS] = dsa_nh;
+    c[C_KV_HEADS] = 1;
+    c[C_HEAD_DIM] = dsa_hd;
+    c[C_ROT_DIM] = 0;
+    c[C_LIN_NK] = gdp_nh;
+    c[C_LIN_NV] = gdp_nh;
+    c[C_LIN_DK] = gdp_dk;
+    c[C_LIN_DV] = gdp_dv;
+    c[C_CONV_K] = conv_k;
+    c[C_EXPERTS] = E;
+    c[C_TOPK] = K;
+    c[C_MOE_INTER] = MI;
+    c[C_SHARED_INTER] = SI;
+    c[C_INTER] = ffn_dim;
+    c[C_HC] = 1;
+    c[C_HC_RANK] = gdp_nupd;
+    c[C_G_PLE] = lat;
+    c[C_PLE_LAYER] = -1;
+    c[C_IDX_HEADS] = dsa_ih;
+    c[C_IDX_DIM] = dsa_id;
+    c[C_IDX_BUDGET] = dsa_topk;
+    c[C_IDX_RATIO] = 1;
+    c[C_BOS] = 1;
+    c[C_EOS] = 2;
+    c[C_CHAT] = 3 | (CHAT_KIND_MISTRAL3 << CHAT_KIND_SHIFT) | CHAT_BOS;
+    mc.rms_eps = eps;
+    mc.rope_theta = 10000.0f;
+    for (int b = 0; b < nb; b++) mc.layer_types[b] = blocks[b].is_dsa ? 1 : 0;
+
+    StIndex st;
+    if (st_load_dir(&st, opt->src_dir, err, err_cap) != 0) {
+        free(tok_blob.data);
+        return -1;
+    }
+
+    VklmWriter w;
+    if (writer_open(&w, opt->out_path, 0, err, err_cap) != 0) {
+        st_index_free(&st); free(tok_blob.data);
+        return -1;
+    }
+    if (!opt->quiet) {
+        fprintf(stderr, "convert: NemoChonk %s -> %s (%d shards, %d raw -> %d fused blocks, streaming MXFP4)\n",
+                opt->src_dir, opt->out_path, st.n_shards, raw_n, nb);
+    }
+
+    int dqt = opt->dense_type;
+    int do_rp = opt->repack;
+    int rc = 0;
+
+    /* Global tensors: tok_embeddings, output (lm_head), norm, readout.read_logit */
+    {
+        StTensor *te = nc_st_find(&st, "tok_embeddings.weight");
+        if (!te) te = nc_st_find(&st, "embed_tokens.weight");
+        StTensor *to = nc_st_find(&st, "output.weight");
+        if (!to) to = nc_st_find(&st, "lm_head.weight");
+        StTensor *tn = nc_st_find(&st, "norm.weight");
+        StTensor *tr = nc_st_find(&st, "readout.read_logit");
+        if (!te || !tn) {
+            set_err(err, err_cap, "NemoChonk checkpoint is missing tok_embeddings.weight or norm.weight.");
+            rc = -1;
+        }
+        if (rc == 0) {
+            StTensor *ea[1] = { te };
+            rc = nc_write_stacked_dense(&w, "embed_tokens.weight", ea, NULL, 1, dim, WT_Q8, 0, err, err_cap);
+        }
+        if (rc == 0 && to) {
+            StTensor *oa[1] = { to };
+            rc = nc_write_stacked_dense(&w, "lm_head.weight", oa, NULL, 1, dim, dqt, 0, err, err_cap);
+        }
+        if (rc == 0) {
+            float *nf = (float *)malloc((size_t)dim * sizeof(float));
+            if (!nf || nc_read_f32_vec(tn, nf, dim, 1) != 0) rc = -1;
+            else {
+                uint64_t sh[4] = { (uint64_t)dim, 0, 0, 0 };
+                rc = writer_add_blob(&w, "norm.weight", WT_F32, 1, sh, nf, (size_t)dim * 4u, err, err_cap);
+            }
+            free(nf);
+        }
+        if (rc == 0) {
+            float hr[16] = {0};
+            if (tr && nc_read_f32_vec(tr, hr, ns, 0) == 0) {
+                for (int s = 0; s < ns; s++) hr[s] = 1.0f / (1.0f + expf(-hr[s]));
+            } else {
+                for (int s = 0; s < ns; s++) hr[s] = 1.0f / (float)ns;
+            }
+            uint64_t sh[4] = { (uint64_t)ns, 0, 0, 0 };
+            rc = writer_add_blob(&w, "nc.head_read", WT_F32, 1, sh, hr, (size_t)ns * 4u, err, err_cap);
+        }
+    }
+
+    /* Per fused block */
+    int CD = gdp_nh * (gdp_dk + gdp_nupd * gdp_dk + gdp_nupd * gdp_dv);
+    float *tmp_v = (float *)malloc((size_t)(CD > dim ? CD : dim) * (size_t)(conv_k > 4 ? conv_k : 4) * sizeof(float));
+    if (!tmp_v) rc = -1;
+
+    for (int b = 0; b < nb && rc == 0; b++) {
+        const NcBlockMap *bm = &blocks[b];
+        int mr = bm->mixer_raw, fr = bm->ffn_raw;
+        char rn[160], wn[160];
+
+        /* Wide-residual mixer read/write/mix + input_layernorm */
+        {
+            float ar[16], aw[16], am[16];
+            snprintf(rn, sizeof rn, "layers.%d.wide_residual.read_logit", mr);
+            StTensor *t = nc_st_find(&st, rn);
+            if (t && nc_read_f32_vec(t, ar, ns, 0) == 0) for (int s = 0; s < ns; s++) ar[s] = 1.0f / (1.0f + expf(-ar[s]));
+            else for (int s = 0; s < ns; s++) ar[s] = 1.0f / (float)ns;
+            snprintf(rn, sizeof rn, "layers.%d.wide_residual.write_logit", mr);
+            t = nc_st_find(&st, rn);
+            if (t && nc_read_f32_vec(t, aw, ns, 0) == 0) for (int s = 0; s < ns; s++) aw[s] = 2.0f / (1.0f + expf(-aw[s]));
+            else for (int s = 0; s < ns; s++) aw[s] = 1.0f;
+            snprintf(rn, sizeof rn, "layers.%d.wide_residual.retention_logit", mr);
+            t = nc_st_find(&st, rn);
+            if (t && nc_read_f32_vec(t, am, ns, 0) == 0) for (int s = 0; s < ns; s++) am[s] = 1.0f - max_forget / (1.0f + expf(am[s]));
+            else for (int s = 0; s < ns; s++) am[s] = 1.0f;
+            uint64_t shs[4] = { (uint64_t)ns, 0, 0, 0 };
+            snprintf(wn, sizeof wn, "layers.%d.nc.attn_read", b);  rc |= writer_add_blob(&w, wn, WT_F32, 1, shs, ar, (size_t)ns * 4u, err, err_cap);
+            snprintf(wn, sizeof wn, "layers.%d.nc.attn_write", b); rc |= writer_add_blob(&w, wn, WT_F32, 1, shs, aw, (size_t)ns * 4u, err, err_cap);
+            snprintf(wn, sizeof wn, "layers.%d.nc.attn_mix", b);   rc |= writer_add_blob(&w, wn, WT_F32, 1, shs, am, (size_t)ns * 4u, err, err_cap);
+
+            snprintf(rn, sizeof rn, "layers.%d.attention_norm.weight", mr);
+            t = nc_st_find(&st, rn);
+            if (!t) { snprintf(rn, sizeof rn, "layers.%d.input_layernorm.weight", mr); t = nc_st_find(&st, rn); }
+            if (!t || nc_read_f32_vec(t, tmp_v, dim, 1) != 0) { set_err(err, err_cap, "Missing mixer norm at raw layer %d.", mr); rc = -1; break; }
+            uint64_t shd[4] = { (uint64_t)dim, 0, 0, 0 };
+            snprintf(wn, sizeof wn, "layers.%d.input_layernorm.weight", b);
+            rc |= writer_add_blob(&w, wn, WT_F32, 1, shd, tmp_v, (size_t)dim * 4u, err, err_cap);
+        }
+
+        if (!bm->is_dsa && rc == 0) {
+            /* 3-Householder GDP block */
+            const char *gpre = "gdp";
+            snprintf(rn, sizeof rn, "layers.%d.%s.wq.weight", mr, gpre);
+            StTensor *twq = nc_st_find(&st, rn);
+            snprintf(rn, sizeof rn, "layers.%d.%s.wk.weight", mr, gpre);
+            StTensor *twk = nc_st_find(&st, rn);
+            snprintf(rn, sizeof rn, "layers.%d.%s.wv.weight", mr, gpre);
+            StTensor *twv = nc_st_find(&st, rn);
+            snprintf(rn, sizeof rn, "layers.%d.%s.wo_gate.weight", mr, gpre);
+            StTensor *twz = nc_st_find(&st, rn);
+            snprintf(rn, sizeof rn, "layers.%d.%s.w_beta.weight", mr, gpre);
+            StTensor *twb = nc_st_find(&st, rn);
+            snprintf(rn, sizeof rn, "layers.%d.%s.w_alpha.weight", mr, gpre);
+            StTensor *twa = nc_st_find(&st, rn);
+            snprintf(rn, sizeof rn, "layers.%d.%s.wo.weight", mr, gpre);
+            StTensor *two = nc_st_find(&st, rn);
+            if (!twq || !twk || !twv || !twz || !twb || !twa || !two) {
+                set_err(err, err_cap, "Missing GDP projection at raw layer %d.", mr); rc = -1; break;
+            }
+            StTensor *qkv_p[3] = { twq, twk, twv };
+            StTensor *qkv_s[3] = { NULL, NULL, NULL };
+            snprintf(rn, sizeof rn, "layers.%d.%s.wq.qscale_weight", mr, gpre); qkv_s[0] = nc_st_find(&st, rn);
+            snprintf(rn, sizeof rn, "layers.%d.%s.wk.qscale_weight", mr, gpre); qkv_s[1] = nc_st_find(&st, rn);
+            snprintf(rn, sizeof rn, "layers.%d.%s.wv.qscale_weight", mr, gpre); qkv_s[2] = nc_st_find(&st, rn);
+            snprintf(wn, sizeof wn, "layers.%d.linear_attn.in_proj_qkv.weight", b);
+            rc |= nc_write_stacked_dense(&w, wn, qkv_p, qkv_s, 3, dim, dqt, do_rp, err, err_cap);
+            StTensor *za[1] = { twz }, *ba[1] = { twb }, *aa[1] = { twa }, *oa[1] = { two };
+            snprintf(wn, sizeof wn, "layers.%d.linear_attn.in_proj_z.weight", b); rc |= nc_write_stacked_dense(&w, wn, za, NULL, 1, dim, dqt, do_rp, err, err_cap);
+            snprintf(wn, sizeof wn, "layers.%d.linear_attn.in_proj_b.weight", b); rc |= nc_write_stacked_dense(&w, wn, ba, NULL, 1, dim, WT_F32, 0, err, err_cap);
+            snprintf(wn, sizeof wn, "layers.%d.linear_attn.in_proj_a.weight", b); rc |= nc_write_stacked_dense(&w, wn, aa, NULL, 1, dim, WT_F32, 0, err, err_cap);
+            snprintf(wn, sizeof wn, "layers.%d.linear_attn.out_proj.weight", b);  rc |= nc_write_stacked_dense(&w, wn, oa, NULL, 1, gdp_nh * gdp_dv, dqt, do_rp, err, err_cap);
+
+            /* Concat (q_conv1d, k_conv1d, v_conv1d) into conv1d.weight [CD, conv_k] */
+            snprintf(rn, sizeof rn, "layers.%d.%s.q_conv1d.weight", mr, gpre); StTensor *tcq = nc_st_find(&st, rn);
+            snprintf(rn, sizeof rn, "layers.%d.%s.k_conv1d.weight", mr, gpre); StTensor *tck = nc_st_find(&st, rn);
+            snprintf(rn, sizeof rn, "layers.%d.%s.v_conv1d.weight", mr, gpre); StTensor *tcv = nc_st_find(&st, rn);
+            if (!tcq || !tck || !tcv) { set_err(err, err_cap, "Missing GDP conv1d weights at raw layer %d.", mr); rc = -1; break; }
+            int cq_n = gdp_nh * gdp_dk, ck_n = gdp_nh * gdp_nupd * gdp_dk, cv_n = gdp_nh * gdp_nupd * gdp_dv;
+            nc_read_f32_vec(tcq, tmp_v, cq_n * conv_k, 0);
+            nc_read_f32_vec(tck, tmp_v + (size_t)cq_n * conv_k, ck_n * conv_k, 0);
+            nc_read_f32_vec(tcv, tmp_v + (size_t)(cq_n + ck_n) * conv_k, cv_n * conv_k, 0);
+            uint64_t shc[4] = { (uint64_t)CD, (uint64_t)conv_k, 0, 0 };
+            snprintf(wn, sizeof wn, "layers.%d.linear_attn.conv1d.weight", b);
+            rc |= writer_add_blob(&w, wn, WT_F32, 2, shc, tmp_v, (size_t)CD * (size_t)conv_k * 4u, err, err_cap);
+
+            /* Fold A_log -> -exp(A_log), dt_bias, o_norm (shifted -1) */
+            snprintf(rn, sizeof rn, "layers.%d.%s.A_log", mr, gpre); StTensor *tal = nc_st_find(&st, rn);
+            snprintf(rn, sizeof rn, "layers.%d.%s.dt_bias", mr, gpre); StTensor *tdb = nc_st_find(&st, rn);
+            snprintf(rn, sizeof rn, "layers.%d.%s.o_norm.weight", mr, gpre); StTensor *ton = nc_st_find(&st, rn);
+            if (!tal || !tdb || !ton) { set_err(err, err_cap, "Missing GDP A_log/dt_bias/o_norm at raw layer %d.", mr); rc = -1; break; }
+            nc_read_f32_vec(tal, tmp_v, gdp_nh, 0);
+            for (int h = 0; h < gdp_nh; h++) tmp_v[h] = -expf(tmp_v[h]);
+            uint64_t shh[4] = { (uint64_t)gdp_nh, 0, 0, 0 };
+            snprintf(wn, sizeof wn, "layers.%d.linear_attn.A_log", b); rc |= writer_add_blob(&w, wn, WT_F32, 1, shh, tmp_v, (size_t)gdp_nh * 4u, err, err_cap);
+            nc_read_f32_vec(tdb, tmp_v, gdp_nh, 0);
+            snprintf(wn, sizeof wn, "layers.%d.linear_attn.dt_bias", b); rc |= writer_add_blob(&w, wn, WT_F32, 1, shh, tmp_v, (size_t)gdp_nh * 4u, err, err_cap);
+            nc_read_f32_vec(ton, tmp_v, gdp_dv, 1);
+            uint64_t shdv[4] = { (uint64_t)gdp_dv, 0, 0, 0 };
+            snprintf(wn, sizeof wn, "layers.%d.linear_attn.norm.weight", b); rc |= writer_add_blob(&w, wn, WT_F32, 1, shdv, tmp_v, (size_t)gdp_dv * 4u, err, err_cap);
+        } else if (rc == 0) {
+            /* DSA Sparse MQA block */
+            snprintf(rn, sizeof rn, "layers.%d.attention.wq.weight", mr); StTensor *twq = nc_st_find(&st, rn);
+            snprintf(rn, sizeof rn, "layers.%d.attention.wk.weight", mr); StTensor *twk = nc_st_find(&st, rn);
+            snprintf(rn, sizeof rn, "layers.%d.attention.wv.weight", mr); StTensor *twv = nc_st_find(&st, rn);
+            snprintf(rn, sizeof rn, "layers.%d.attention.wo.weight", mr); StTensor *two = nc_st_find(&st, rn);
+            if (!twq || !twk || !twv || !two) { set_err(err, err_cap, "Missing DSA attention projection at raw layer %d.", mr); rc = -1; break; }
+            StTensor *qa[1] = { twq }, *ka[1] = { twk }, *va[1] = { twv }, *oa[1] = { two };
+            snprintf(wn, sizeof wn, "layers.%d.self_attn.q_proj.weight", b); rc |= nc_write_stacked_dense(&w, wn, qa, NULL, 1, dim, dqt, do_rp, err, err_cap);
+            snprintf(wn, sizeof wn, "layers.%d.self_attn.k_proj.weight", b); rc |= nc_write_stacked_dense(&w, wn, ka, NULL, 1, dim, dqt, do_rp, err, err_cap);
+            snprintf(wn, sizeof wn, "layers.%d.self_attn.v_proj.weight", b); rc |= nc_write_stacked_dense(&w, wn, va, NULL, 1, dim, dqt, do_rp, err, err_cap);
+            snprintf(wn, sizeof wn, "layers.%d.self_attn.o_proj.weight", b); rc |= nc_write_stacked_dense(&w, wn, oa, NULL, 1, dsa_nh * dsa_hd, dqt, do_rp, err, err_cap);
+            snprintf(rn, sizeof rn, "layers.%d.attention.q_norm.weight", mr); StTensor *tqn = nc_st_find(&st, rn);
+            snprintf(rn, sizeof rn, "layers.%d.attention.k_norm.weight", mr); StTensor *tkn = nc_st_find(&st, rn);
+            uint64_t shhd[4] = { (uint64_t)dsa_hd, 0, 0, 0 };
+            if (tqn && nc_read_f32_vec(tqn, tmp_v, dsa_hd, 1) == 0) {
+                snprintf(wn, sizeof wn, "layers.%d.self_attn.q_norm.weight", b); rc |= writer_add_blob(&w, wn, WT_F32, 1, shhd, tmp_v, (size_t)dsa_hd * 4u, err, err_cap);
+            }
+            if (tkn && nc_read_f32_vec(tkn, tmp_v, dsa_hd, 1) == 0) {
+                snprintf(wn, sizeof wn, "layers.%d.self_attn.k_norm.weight", b); rc |= writer_add_blob(&w, wn, WT_F32, 1, shhd, tmp_v, (size_t)dsa_hd * 4u, err, err_cap);
+            }
+            if (!bm->dsa_reuse) {
+                snprintf(rn, sizeof rn, "layers.%d.attention.indexer.wq.weight", mr); StTensor *tiq = nc_st_find(&st, rn);
+                snprintf(rn, sizeof rn, "layers.%d.attention.indexer.wk.weight", mr); StTensor *tik = nc_st_find(&st, rn);
+                snprintf(rn, sizeof rn, "layers.%d.attention.indexer.w_head.weight", mr); StTensor *tih = nc_st_find(&st, rn);
+                if (!tiq || !tik || !tih) { set_err(err, err_cap, "Missing DSA indexer weights at raw layer %d.", mr); rc = -1; break; }
+                StTensor *iqk[2] = { tiq, tik };
+                snprintf(wn, sizeof wn, "layers.%d.self_attn.indexer.index_qk_proj.weight", b);
+                rc |= nc_write_stacked_dense(&w, wn, iqk, NULL, 2, dim, dqt, do_rp, err, err_cap);
+                StTensor *iha[1] = { tih };
+                snprintf(wn, sizeof wn, "layers.%d.self_attn.indexer.head_weights.weight", b);
+                rc |= nc_write_stacked_dense(&w, wn, iha, NULL, 1, dim, WT_F32, 0, err, err_cap);
+                snprintf(rn, sizeof rn, "layers.%d.attention.indexer.k_norm.weight", mr); StTensor *tikn = nc_st_find(&st, rn);
+                snprintf(rn, sizeof rn, "layers.%d.attention.indexer.k_norm.bias", mr); StTensor *tikb = nc_st_find(&st, rn);
+                uint64_t shid[4] = { (uint64_t)dsa_id, 0, 0, 0 };
+                if (tikn && nc_read_f32_vec(tikn, tmp_v, dsa_id, 0) == 0) {
+                    snprintf(wn, sizeof wn, "layers.%d.self_attn.indexer.k_layernorm.weight", b);
+                    rc |= writer_add_blob(&w, wn, WT_F32, 1, shid, tmp_v, (size_t)dsa_id * 4u, err, err_cap);
+                }
+                if (tikb && nc_read_f32_vec(tikb, tmp_v, dsa_id, 0) == 0) {
+                    snprintf(wn, sizeof wn, "layers.%d.self_attn.indexer.k_layernorm.bias", b);
+                    rc |= writer_add_blob(&w, wn, WT_F32, 1, shid, tmp_v, (size_t)dsa_id * 4u, err, err_cap);
+                }
+            }
+        }
+
+        if (bm->ffn_kind > 0 && rc == 0) {
+            float wr_r[16], wr_w[16], wr_m[16];
+            snprintf(rn, sizeof rn, "layers.%d.wide_residual.read_logit", fr); StTensor *t = nc_st_find(&st, rn);
+            if (t && nc_read_f32_vec(t, wr_r, ns, 0) == 0) for (int s = 0; s < ns; s++) wr_r[s] = 1.0f / (1.0f + expf(-wr_r[s]));
+            else for (int s = 0; s < ns; s++) wr_r[s] = 1.0f / (float)ns;
+            snprintf(rn, sizeof rn, "layers.%d.wide_residual.write_logit", fr); t = nc_st_find(&st, rn);
+            if (t && nc_read_f32_vec(t, wr_w, ns, 0) == 0) for (int s = 0; s < ns; s++) wr_w[s] = 2.0f / (1.0f + expf(-wr_w[s]));
+            else for (int s = 0; s < ns; s++) wr_w[s] = 1.0f;
+            snprintf(rn, sizeof rn, "layers.%d.wide_residual.retention_logit", fr); t = nc_st_find(&st, rn);
+            if (t && nc_read_f32_vec(t, wr_m, ns, 0) == 0) for (int s = 0; s < ns; s++) wr_m[s] = 1.0f - max_forget / (1.0f + expf(wr_m[s]));
+            else for (int s = 0; s < ns; s++) wr_m[s] = 1.0f;
+            uint64_t shs[4] = { (uint64_t)ns, 0, 0, 0 };
+            snprintf(wn, sizeof wn, "layers.%d.nc.ffn_read", b);  rc |= writer_add_blob(&w, wn, WT_F32, 1, shs, wr_r, (size_t)ns * 4u, err, err_cap);
+            snprintf(wn, sizeof wn, "layers.%d.nc.ffn_write", b); rc |= writer_add_blob(&w, wn, WT_F32, 1, shs, wr_w, (size_t)ns * 4u, err, err_cap);
+            snprintf(wn, sizeof wn, "layers.%d.nc.ffn_mix", b);   rc |= writer_add_blob(&w, wn, WT_F32, 1, shs, wr_m, (size_t)ns * 4u, err, err_cap);
+
+            snprintf(rn, sizeof rn, "layers.%d.ffn_norm.weight", fr); t = nc_st_find(&st, rn);
+            if (!t || nc_read_f32_vec(t, tmp_v, dim, 1) != 0) { set_err(err, err_cap, "Missing ffn_norm at raw layer %d.", fr); rc = -1; break; }
+            uint64_t shd[4] = { (uint64_t)dim, 0, 0, 0 };
+            snprintf(wn, sizeof wn, "layers.%d.post_attention_layernorm.weight", b);
+            rc |= writer_add_blob(&w, wn, WT_F32, 1, shd, tmp_v, (size_t)dim * 4u, err, err_cap);
+
+            if (bm->ffn_kind == 1) {
+                snprintf(rn, sizeof rn, "layers.%d.feed_forward.w1.weight", fr); StTensor *tw1 = nc_st_find(&st, rn);
+                snprintf(rn, sizeof rn, "layers.%d.feed_forward.w2.weight", fr); StTensor *tw2 = nc_st_find(&st, rn);
+                if (!tw1 || !tw2) { set_err(err, err_cap, "Missing dense FFN w1/w2 at raw layer %d.", fr); rc = -1; break; }
+                StTensor *a1[1] = { tw1 }, *a2[1] = { tw2 };
+                snprintf(wn, sizeof wn, "layers.%d.mlp.up_proj.weight", b);   rc |= nc_write_stacked_dense(&w, wn, a1, NULL, 1, dim, dqt, do_rp, err, err_cap);
+                snprintf(wn, sizeof wn, "layers.%d.mlp.down_proj.weight", b); rc |= nc_write_stacked_dense(&w, wn, a2, NULL, 1, (int)tw1->shape[0], dqt, do_rp, err, err_cap);
+            } else {
+                /* Latent 512-expert WT_MXFP4 MoE + optional shared expert */
+                snprintf(rn, sizeof rn, "layers.%d.feed_forward.gate.weight", fr); StTensor *tg = nc_st_find(&st, rn);
+                snprintf(rn, sizeof rn, "layers.%d.feed_forward.gate.router_biases", fr); StTensor *tgb = nc_st_find(&st, rn);
+                snprintf(rn, sizeof rn, "layers.%d.feed_forward.latent_in.weight", fr); StTensor *tli = nc_st_find(&st, rn);
+                snprintf(rn, sizeof rn, "layers.%d.feed_forward.latent_out.weight", fr); StTensor *tlo = nc_st_find(&st, rn);
+                snprintf(rn, sizeof rn, "layers.%d.feed_forward.latent_norm.weight", fr); StTensor *tln = nc_st_find(&st, rn);
+                if (!tg || !tli || !tlo || !tln) { set_err(err, err_cap, "Missing latent MoE weights at raw layer %d.", fr); rc = -1; break; }
+                StTensor *ga[1] = { tg }, *lia[1] = { tli }, *loa[1] = { tlo };
+                snprintf(wn, sizeof wn, "layers.%d.mlp.gate.weight", b);       rc |= nc_write_stacked_dense(&w, wn, ga, NULL, 1, dim, WT_F32, 0, err, err_cap);
+                snprintf(wn, sizeof wn, "layers.%d.mlp.latent_in.weight", b);  rc |= nc_write_stacked_dense(&w, wn, lia, NULL, 1, dim, dqt, do_rp, err, err_cap);
+                snprintf(wn, sizeof wn, "layers.%d.mlp.latent_out.weight", b); rc |= nc_write_stacked_dense(&w, wn, loa, NULL, 1, lat, dqt, do_rp, err, err_cap);
+                if (tgb && nc_read_f32_vec(tgb, tmp_v, E, 0) == 0) {
+                    uint64_t she[4] = { (uint64_t)E, 0, 0, 0 };
+                    snprintf(wn, sizeof wn, "layers.%d.mlp.gate.e_score_correction_bias", b);
+                    rc |= writer_add_blob(&w, wn, WT_F32, 1, she, tmp_v, (size_t)E * 4u, err, err_cap);
+                }
+                nc_read_f32_vec(tln, tmp_v, lat, 1);
+                uint64_t shlat[4] = { (uint64_t)lat, 0, 0, 0 };
+                snprintf(wn, sizeof wn, "layers.%d.mlp.latent_norm.weight", b);
+                rc |= writer_add_blob(&w, wn, WT_F32, 1, shlat, tmp_v, (size_t)lat * 4u, err, err_cap);
+
+                /* Stream E routed experts into WT_MXFP4 (supports qdata+scale OR BF16/F16/F32) */
+                snprintf(rn, sizeof rn, "layers.%d.feed_forward.experts.w1_qdata", fr); StTensor *tw1q = nc_st_find(&st, rn);
+                snprintf(rn, sizeof rn, "layers.%d.feed_forward.experts.w1_scale", fr); StTensor *tw1s = nc_st_find(&st, rn);
+                if (!tw1q) { snprintf(rn, sizeof rn, "layers.%d.feed_forward.experts.w1.weight", fr); tw1q = nc_st_find(&st, rn); tw1s = NULL; }
+                snprintf(rn, sizeof rn, "layers.%d.feed_forward.experts.w2_qdata", fr); StTensor *tw2q = nc_st_find(&st, rn);
+                snprintf(rn, sizeof rn, "layers.%d.feed_forward.experts.w2_scale", fr); StTensor *tw2s = nc_st_find(&st, rn);
+                if (!tw2q) { snprintf(rn, sizeof rn, "layers.%d.feed_forward.experts.w2.weight", fr); tw2q = nc_st_find(&st, rn); tw2s = NULL; }
+                if (!tw1q || !tw2q) { set_err(err, err_cap, "Missing routed expert w1/w2 at raw layer %d.", fr); rc = -1; break; }
+                snprintf(wn, sizeof wn, "layers.%d.mlp.experts.gate_up_proj", b);
+                rc |= nc_write_mxfp4_experts(&w, wn, tw1q, tw1s, E, MI, lat, err, err_cap);
+                snprintf(wn, sizeof wn, "layers.%d.mlp.experts.down_proj", b);
+                rc |= nc_write_mxfp4_experts(&w, wn, tw2q, tw2s, E, lat, MI, err, err_cap);
+
+                /* Optional shared expert (reads post-mixer wide_residual) */
+                snprintf(rn, sizeof rn, "layers.%d.feed_forward.shared_expert.w1.weight", fr); StTensor *ts1 = nc_st_find(&st, rn);
+                snprintf(rn, sizeof rn, "layers.%d.feed_forward.shared_expert.w2.weight", fr); StTensor *ts2 = nc_st_find(&st, rn);
+                if (ts1 && ts2) {
+                    StTensor *sa1[1] = { ts1 }, *sa2[1] = { ts2 };
+                    snprintf(wn, sizeof wn, "layers.%d.mlp.shared_expert.up_proj.weight", b);   rc |= nc_write_stacked_dense(&w, wn, sa1, NULL, 1, dim, dqt, do_rp, err, err_cap);
+                    snprintf(wn, sizeof wn, "layers.%d.mlp.shared_expert.down_proj.weight", b); rc |= nc_write_stacked_dense(&w, wn, sa2, NULL, 1, (int)ts1->shape[0], dqt, do_rp, err, err_cap);
+                    snprintf(rn, sizeof rn, "layers.%d.wide_residual.shared_read_logit", fr); StTensor *tsr = nc_st_find(&st, rn);
+                    if (tsr && nc_read_f32_vec(tsr, tmp_v, ns, 0) == 0) {
+                        for (int s = 0; s < ns; s++) tmp_v[s] = 1.0f / (1.0f + expf(-tmp_v[s]));
+                        snprintf(wn, sizeof wn, "layers.%d.nc.shared_read", b);
+                        rc |= writer_add_blob(&w, wn, WT_F32, 1, shs, tmp_v, (size_t)ns * 4u, err, err_cap);
+                    }
+                    snprintf(rn, sizeof rn, "layers.%d.shared_norm.weight", fr); StTensor *tsn = nc_st_find(&st, rn);
+                    if (tsn && nc_read_f32_vec(tsn, tmp_v, dim, 1) == 0) {
+                        snprintf(wn, sizeof wn, "layers.%d.mlp.shared_norm.weight", b);
+                        rc |= writer_add_blob(&w, wn, WT_F32, 1, shd, tmp_v, (size_t)dim * 4u, err, err_cap);
+                    }
+                }
+            }
+        }
+    }
+    free(tmp_v);
+
+    if (rc == 0) {
+        float np[16] = {
+            (float)ns, (float)gdp_nh, (float)gdp_dk, (float)gdp_dv, (float)gdp_nupd, (float)conv_k,
+            (float)dsa_nh, (float)dsa_hd, (float)dsa_ih, (float)dsa_id, (float)dsa_topk,
+            (float)lat, routed_scale, (float)shortcut_pos1, beta_scale, sqrelu_cap
+        };
+        uint64_t sh16[4] = { 16, 0, 0, 0 };
+        rc = writer_add_blob(&w, "nemochonk.params", WT_F32, 1, sh16, np, sizeof np, err, err_cap);
+    }
+
+    if (rc == 0) {
+        uint64_t final_bytes = w.end;
+        rc = writer_finish(&w, opt->out_path, &mc, &tok_blob, err, err_cap);
+        if (rc == 0 && !opt->quiet) {
+            fprintf(stderr, "convert: done %s (%.2f GB in %.1fs)\n", opt->out_path, (double)final_bytes / 1e9, now_sec() - t0);
+        }
+    } else {
+        writer_abort(&w);
+    }
+    st_index_free(&st);
+    free(tok_blob.data);
+    return rc;
+}
+
 int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_cap) {
     if (!opt || !opt->src_dir || !opt->src_dir[0] || !opt->out_path || !opt->out_path[0]) {
         set_err(err, err_cap, "ConvertOptions requires non-empty src_dir and out_path.");
@@ -3841,6 +4696,16 @@ int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_c
     }
 
     double t0 = now_sec();
+
+    /* P3.2: Detect Mistral-5 NemoChonk checkpoint (params.json + tekken.json) */
+    {
+        char nc_p[1200], nc_t[1200];
+        if (join_path(nc_p, sizeof nc_p, opt->src_dir, "params.json") == 0 &&
+            join_path(nc_t, sizeof nc_t, opt->src_dir, "tekken.json") == 0 &&
+            file_exists_utf8(nc_p) && file_exists_utf8(nc_t)) {
+            return convert_nemochonk_dir(opt, t0, err, err_cap);
+        }
+    }
 
     /* 1. Locate and parse config.json and tokenizer.json */
     char cfg_path[1200], tok_path[1200];
@@ -4075,6 +4940,114 @@ int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_c
         }
     }
 
+    /* 5b. Pass A2: Ora qtip_trellis mul1 (*.trellis + *.sv + optional *.su -> WT_EXL3)
+       and HAD128_IQ2_XXS embed_tokens (embed_tokens.qweight + embed_tokens.scales -> WT_Q8). */
+    for (int i = 0; i < st.n_tensors && rc == 0; i++) {
+        StTensor *tr = &st.tensors[i];
+        if (tr->consumed || !ends_with(tr->norm_name, ".trellis")) continue;
+        if (should_skip_tensor(&mc, tr->norm_name)) { tr->consumed = 1; continue; }
+        size_t blen = strlen(tr->norm_name) - 8u;
+        char base[160], sv_n[180], su_n[180], out_n[180], su_out_n[196];
+        if (blen >= sizeof base - 10) continue;
+        memcpy(base, tr->norm_name, blen); base[blen] = '\0';
+        snprintf(sv_n, sizeof sv_n, "%s.sv", base);
+        snprintf(su_n, sizeof su_n, "%s.su", base);
+        StTensor *tsv = NULL, *tsu = NULL;
+        for (int j = 0; j < st.n_tensors; j++) {
+            if (!strcmp(st.tensors[j].norm_name, sv_n)) tsv = &st.tensors[j];
+            else if (!strcmp(st.tensors[j].norm_name, su_n)) tsu = &st.tensors[j];
+        }
+        if (!tsv || tr->dtype != ST_I32 || tr->ndim != 2) {
+            set_err(err, err_cap, "Invalid Ora EXL3 trellis tensor '%s' (missing .sv or non-I32 2D).", tr->norm_name);
+            rc = -1; break;
+        }
+        int rows = (int)tsv->shape[0];
+        int cols = (int)(tr->shape[0] * 16u);
+        int k2 = rows > 0 ? (int)((tr->shape[1] * 4u) / (uint64_t)rows) : 0;
+        if (rows <= 0 || (rows % 128) != 0 || cols <= 0 || (cols % 256) != 0 || !exl3_valid_k2(k2) ||
+            (uint64_t)rows * (uint64_t)k2 != tr->shape[1] * 4u) {
+            set_err(err, err_cap, "Invalid Ora EXL3 shape for '%s' (rows=%d cols=%d k2=%d).", tr->norm_name, rows, cols, k2);
+            rc = -1; break;
+        }
+        tr->consumed = 1; tsv->consumed = 1;
+        if (tsu) tsu->consumed = 1;
+        char raw_w[180];
+        snprintf(raw_w, sizeof raw_w, "%s.weight", base);
+        map_tensor_name(&mc, raw_w, out_n, sizeof out_n);
+        if (!strcmp(out_n, "lm_head.weight")) has_lm_head = 1;
+        if (!strcmp(out_n, "embed_tokens.weight")) has_embed = 1;
+        uint16_t *sv16 = (uint16_t *)malloc((size_t)rows * sizeof(uint16_t));
+        float *tmpf = (float *)malloc((size_t)(rows > cols ? rows : cols) * sizeof(float));
+        size_t rb = exl3_row_bytes(cols, k2);
+        size_t dst_bytes = (size_t)rows * rb;
+        uint8_t *dst_buf = (uint8_t *)malloc(dst_bytes);
+        if (!sv16 || !tmpf || !dst_buf) {
+            free(sv16); free(tmpf); free(dst_buf);
+            set_err(err, err_cap, "Out of memory converting Ora EXL3 tensor '%s'.", out_n);
+            rc = -1; break;
+        }
+        decode_row_to_f32(tsv->data, tsv->dtype, rows, tmpf, 0);
+        for (int r = 0; r < rows; r++) sv16[r] = exl3_f32_to_f16(tmpf[r]);
+        exl3_canonical_humming_to_strip((const uint32_t *)tr->data, rows, cols, k2, sv16, dst_buf);
+        uint64_t sh[4] = { (uint64_t)rows, (uint64_t)cols, 0, 0 };
+        if (writer_add_blob(&w, out_n, WT_EXL3, 2, sh, dst_buf, dst_bytes, err, err_cap) != 0) rc = -1;
+        if (rc == 0 && tsu && (int)tsu->shape[0] == cols) {
+            uint16_t *su16 = (uint16_t *)malloc((size_t)cols * sizeof(uint16_t));
+            if (!su16) { set_err(err, err_cap, "Out of memory converting Ora .su '%s'.", su_n); rc = -1; }
+            else {
+                decode_row_to_f32(tsu->data, tsu->dtype, cols, tmpf, 0);
+                for (int c = 0; c < cols; c++) su16[c] = exl3_f32_to_f16(tmpf[c]);
+                snprintf(su_out_n, sizeof su_out_n, "%s.su", out_n);
+                uint64_t sush[4] = { (uint64_t)cols, 0, 0, 0 };
+                if (writer_add_blob(&w, su_out_n, WT_F16, 1, sush, su16, (size_t)cols * 2u, err, err_cap) != 0) rc = -1;
+                free(su16);
+            }
+        }
+        free(sv16); free(tmpf); free(dst_buf);
+        done_src += tr->nbytes + tsv->nbytes + (tsu ? tsu->nbytes : 0);
+    }
+    if (rc == 0 && !has_embed) {
+        StTensor *eqw = NULL, *esc = NULL;
+        for (int i = 0; i < st.n_tensors; i++) {
+            if (!strcmp(st.tensors[i].norm_name, "embed_tokens.qweight")) eqw = &st.tensors[i];
+            else if (!strcmp(st.tensors[i].norm_name, "embed_tokens.scales")) esc = &st.tensors[i];
+        }
+        if (eqw && esc && eqw->ndim == 2 && (eqw->shape[1] * 4u) == (uint64_t)mc.cfg[C_HIDDEN]) {
+            eqw->consumed = 1; esc->consumed = 1;
+            int rows = (int)eqw->shape[0], cols = mc.cfg[C_HIDDEN];
+            int grp = cols / 32;
+            uint64_t start_off = 0;
+            if (writer_begin_tensor(&w, &start_off, err, err_cap) != 0) { rc = -1; }
+            else {
+                size_t qrb = weight_row_bytes(WT_Q8, cols);
+                float *rowf = (float *)malloc((size_t)cols * sizeof(float));
+                float *scf = (float *)malloc((size_t)grp * sizeof(float));
+                uint8_t *qrow = (uint8_t *)malloc(qrb);
+                if (!rowf || !scf || !qrow) { set_err(err, err_cap, "Out of memory decoding Ora embed_tokens."); rc = -1; }
+                else {
+                    static const float IQ2_LVL[4] = { -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f };
+                    for (int r = 0; r < rows && rc == 0; r++) {
+                        decode_row_to_f32(esc->data + (size_t)r * (size_t)grp * esc->elem_size, esc->dtype, grp, scf, 0);
+                        const uint8_t *qp = eqw->data + (size_t)r * (size_t)(cols / 4);
+                        for (int c = 0; c < cols; c++) {
+                            uint8_t code = (qp[c >> 2] >> ((c & 3) * 2)) & 3u;
+                            rowf[c] = IQ2_LVL[code] * scf[c >> 5];
+                        }
+                        for (int c = 0; c < cols; c += 128) exl3_fwht128(rowf + c);
+                        quant_row_q8(rowf, cols, qrow);
+                        if (writer_write_chunk(&w, qrow, qrb, err, err_cap) != 0) rc = -1;
+                    }
+                    if (rc == 0) {
+                        uint64_t sh[4] = { (uint64_t)rows, (uint64_t)cols, 0, 0 };
+                        if (writer_add_dir(&w, "embed_tokens.weight", WT_Q8, 2, sh, start_off, w.end - start_off) != 0) rc = -1;
+                        else has_embed = 1;
+                    }
+                }
+                free(rowf); free(scf); free(qrow);
+            }
+        }
+    }
+
     /* 6. Pass B: stream all remaining tensors */
     for (int i = 0; i < st.n_tensors && rc == 0; i++) {
         StTensor *t = &st.tensors[i];
@@ -4298,6 +5271,36 @@ int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_c
     if (rc == 0 && mc.is_mla) {
         uint64_t sh[4] = { 16, 0, 0, 0 };
         if (writer_add_blob(&w, "mla.params", WT_F32, 1, sh, mc.mla_params, sizeof mc.mla_params, err, err_cap) != 0) rc = -1;
+    }
+    if (rc == 0 && mc.is_muse) {
+        uint64_t sh4[4] = { 4, 0, 0, 0 };
+        uint64_t shl[4] = { (uint64_t)mc.cfg[C_LAYERS], 0, 0, 0 };
+        if (writer_add_blob(&w, "muse.params", WT_F32, 1, sh4, mc.muse_params, sizeof mc.muse_params, err, err_cap) != 0 ||
+            writer_add_blob(&w, "muse.layer_rope", WT_F32, 1, shl, mc.muse_layer_rope, (size_t)mc.cfg[C_LAYERS] * sizeof(float), err, err_cap) != 0) {
+            rc = -1;
+        }
+        int nl = mc.cfg[C_LAYERS], hd = mc.cfg[C_HEAD_DIM];
+        float *qn = (float *)malloc((size_t)hd * sizeof(float));
+        float *kn = (float *)calloc((size_t)hd, sizeof(float));
+        if (!qn || !kn) { set_err(err, err_cap, "Out of memory synthesizing Muse Q/K norms."); rc = -1; }
+        else {
+            float qval = mc.muse_params[3] - 1.0f;
+            for (int d = 0; d < hd; d++) qn[d] = qval;
+            uint64_t shd[4] = { (uint64_t)hd, 0, 0, 0 };
+            for (int l = 0; l < nl && rc == 0; l++) {
+                char qname[96], kname[96];
+                snprintf(qname, sizeof qname, "layers.%d.self_attn.q_norm.weight", l);
+                snprintf(kname, sizeof kname, "layers.%d.self_attn.k_norm.weight", l);
+                int has_q = 0, has_k = 0;
+                for (uint32_t di = 0; di < w.n_dir; di++) {
+                    if (!strcmp(w.dir[di].name, qname)) has_q = 1;
+                    else if (!strcmp(w.dir[di].name, kname)) has_k = 1;
+                }
+                if (!has_q && writer_add_blob(&w, qname, WT_F32, 1, shd, qn, (size_t)hd * sizeof(float), err, err_cap) != 0) rc = -1;
+                if (rc == 0 && !has_k && writer_add_blob(&w, kname, WT_F32, 1, shd, kn, (size_t)hd * sizeof(float), err, err_cap) != 0) rc = -1;
+            }
+        }
+        free(qn); free(kn);
     }
     if (rc == 0 && mc.rope_inv_freq && mc.rope_inv_len > 0) {
         uint64_t sh[4] = { (uint64_t)mc.rope_inv_len, 0, 0, 0 };
@@ -5846,10 +6849,11 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
     int is_gemma4 = !strcmp(gm.arch, "gemma4");
     int is_si     = !strcmp(gm.arch, "superintelligence");
     int is_mla    = !strcmp(gm.arch, "deepseek2");
+    int is_muse   = !strcmp(gm.arch, "muse_glimmer") || !strcmp(gm.arch, "muse-glimmer");
     int arch_ok = !strcmp(gm.arch, "llama") || !strcmp(gm.arch, "mistral") || !strcmp(gm.arch, "mixtral") ||
                   !strcmp(gm.arch, "qwen2") || !strcmp(gm.arch, "qwen2moe") ||
                   !strcmp(gm.arch, "qwen3") || !strcmp(gm.arch, "qwen3moe") ||
-                  is_si || is_bitnet || is_ink || is_gemma4 || is_mla;
+                  is_si || is_bitnet || is_ink || is_gemma4 || is_mla || is_muse;
     if (!arch_ok) {
         const char *why = NULL;
         if (strstr(gm.arch, "qwen3next") || strstr(gm.arch, "qwen3_next"))
@@ -6042,6 +7046,17 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
         c[C_G_FLAGS] |= 8;
         if (gm.logit_softcap > 0.0)
             c[C_G_SOFTCAP] = (int)llround(gm.logit_softcap * 1000.0);
+    }
+    if (is_muse) {
+        mc.is_muse = 1;
+        c[C_G_FLAGS] |= GFLAG_MUSE;
+        c[C_G_SOFTCAP] = (int)llround((gm.logit_softcap > 0.0 ? gm.logit_softcap : 20.0) * 1000.0);
+        mc.muse_params[0] = 1e-8f;
+        mc.muse_params[1] = 0.19611613513818404f;
+        mc.muse_params[2] = 1.0f;
+        mc.muse_params[3] = 3.87f;
+        for (int l = 0; l < gm.layers; l++)
+            mc.muse_layer_rope[l] = (mc.layer_types[l] == 2) ? 1.0f : 0.0f;
     }
     if ((is_bitnet && strcmp(gm.ffn_act, "silu") != 0) ||
         !strcmp(gm.ffn_act, "relu2") || !strcmp(gm.ffn_act, "squared_relu")) {
@@ -6585,6 +7600,36 @@ int vkllm_convert_gguf(const ConvertOptions *opt, char *err, size_t err_cap) {
     if (rc == 0 && mc.is_mla) {
         uint64_t sh[4] = { 16, 0, 0, 0 };
         if (writer_add_blob(&w, "mla.params", WT_F32, 1, sh, mc.mla_params, sizeof mc.mla_params, err, err_cap) != 0) rc = -1;
+    }
+    if (rc == 0 && mc.is_muse) {
+        uint64_t sh4[4] = { 4, 0, 0, 0 };
+        uint64_t shl[4] = { (uint64_t)mc.cfg[C_LAYERS], 0, 0, 0 };
+        if (writer_add_blob(&w, "muse.params", WT_F32, 1, sh4, mc.muse_params, sizeof mc.muse_params, err, err_cap) != 0 ||
+            writer_add_blob(&w, "muse.layer_rope", WT_F32, 1, shl, mc.muse_layer_rope, (size_t)mc.cfg[C_LAYERS] * sizeof(float), err, err_cap) != 0) {
+            rc = -1;
+        }
+        int nl = mc.cfg[C_LAYERS], hd = mc.cfg[C_HEAD_DIM];
+        float *qn = (float *)malloc((size_t)hd * sizeof(float));
+        float *kn = (float *)calloc((size_t)hd, sizeof(float));
+        if (!qn || !kn) { set_err(err, err_cap, "Out of memory synthesizing Muse Q/K norms."); rc = -1; }
+        else {
+            float qval = mc.muse_params[3] - 1.0f;
+            for (int d = 0; d < hd; d++) qn[d] = qval;
+            uint64_t shd[4] = { (uint64_t)hd, 0, 0, 0 };
+            for (int l = 0; l < nl && rc == 0; l++) {
+                char qname[96], kname[96];
+                snprintf(qname, sizeof qname, "layers.%d.self_attn.q_norm.weight", l);
+                snprintf(kname, sizeof kname, "layers.%d.self_attn.k_norm.weight", l);
+                int has_q = 0, has_k = 0;
+                for (uint32_t di = 0; di < w.n_dir; di++) {
+                    if (!strcmp(w.dir[di].name, qname)) has_q = 1;
+                    else if (!strcmp(w.dir[di].name, kname)) has_k = 1;
+                }
+                if (!has_q && writer_add_blob(&w, qname, WT_F32, 1, shd, qn, (size_t)hd * sizeof(float), err, err_cap) != 0) rc = -1;
+                if (rc == 0 && !has_k && writer_add_blob(&w, kname, WT_F32, 1, shd, kn, (size_t)hd * sizeof(float), err, err_cap) != 0) rc = -1;
+            }
+        }
+        free(qn); free(kn);
     }
     if (rc == 0 && mc.rope_inv_freq && mc.rope_inv_len > 0) {
         uint64_t sh[4] = { (uint64_t)mc.rope_inv_len, 0, 0, 0 };

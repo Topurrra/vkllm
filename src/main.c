@@ -49,6 +49,7 @@
 #include "advisor.h"
 #include "pull.h"
 #include "convert.h"
+#include "cli/cvec_extract.h"
 #include "forecast_model.h"
 #include <inttypes.h>
 #include <time.h>
@@ -761,6 +762,10 @@ static void kind_turn_start(Toks *t, const Tokenizer *tok, const char *role) {
         tk_push(t, user ? g_phi_user : asst ? g_phi_asst : g_phi_sys);
         t->spm_started = 0;    /* HF Prepend('▁') applies to each segment after <|role|> */
         break;
+    case CHAT_KIND_MUSE:       /* <|start|>role<|message|>...<|eot|> (assistant generation prompt: <|start|>assistant) */
+        tk_push(t, g_inst); tk_text(t, tok, g_role);
+        if (!asst) tk_push(t, g_phi_sys); /* g_phi_sys holds <|message|> for CHAT_KIND_MUSE */
+        break;
     case CHAT_KIND_ZEPHYR: {   /* <|user|>\nquestion</s><|assistant|>\nanswer</s> */
         char h[32]; snprintf(h, sizeof h, "<|%s|>\n", g_role); tk_text(t, tok, h);
         break;
@@ -775,6 +780,7 @@ static void kind_turn_end(Toks *t, const Tokenizer *tok) {
     case CHAT_KIND_LLAMA2:   if (user) tk_text(t, tok, " [/INST]"); else { tk_text(t, tok, " "); tk_push(t, g_eos_id); } break;
     case CHAT_KIND_GEMMA4:   tk_push(t, g_inst_end); tk_text(t, tok, "\n"); break;
     case CHAT_KIND_PHI3:     tk_push(t, g_eos_id); break;
+    case CHAT_KIND_MUSE:     tk_push(t, g_inst_end); break;
     default:                 tk_push(t, g_eos_id); tk_text(t, tok, "\n"); break;   /* Zephyr: <|user|>\nquestion</s>\n */
     }
 }
@@ -1808,7 +1814,7 @@ static void pressure_model(const char *role,const ModelRuntimeMemory *m) {
 /* Opt-in load boundary only. Do not start the pressure controller or infer
    residency from a mapping, prefetch request, or the driver's heap use. */
 static const char *memory_kv_name(int k) {
-    return k==KV_Q4?"q4":k==KV_Q8?"q8":k==KV_F16?"f16":"unknown";
+    return k==KV_BIPHASIC?"biphasic":k==KV_Q4?"q4":k==KV_Q8?"q8":k==KV_F16?"f16":"unknown";
 }
 static void explain_memory_plan(const AutoCosts *c) {
     if (c->context<=0 || c->fit==AUTO_FIT_UNSUPPORTED) return;
@@ -3963,16 +3969,16 @@ static int run_gpu_check(const Settings *s, const ModelOptions *mo0, ModelMeta *
        that differ only in where a few experts run: 0.014 -> 0.041). The CPU and the GPU round the cache rows with the
        same formula (the 4B model's q4 check, 0.05, is far below its q4-vs-f16 distance, KL 0.12), so the limit is
        raised 2.5 times for q4; a real GPU problem still shows up as an average near 1. */
-    if (kvt == 2) lim *= 2.5;
+    if (kvt == 2 || kvt == 3) lim *= 2.5;
     int need = ngpu > 20 ? n * 8 / 10 : n * 9 / 10;
     /* Gemma 4 does not scale its attention scores (q and k are normalised instead), so the softmax is sharp and every small difference in the
        key / value cache is amplified: the CPU's 8-bit activations give 0.21 with an f16 cache on E2B (q8 weights; 0.001 with f32 weights, where
        the CPU and the GPU agree to the rounding), 0.27 with a q8 cache and 3.6 with a q4 one (f32 weights: 0.08 and 0.9; the q4 cache is
        0.05 KL away from f16 on the real model). A broken GPU gives an average near 7 and different top words. */
-    if (gem) { lim = kvt == 2 ? 5.0 : lim * 2.5; if (kvt == 2) need = n * 6 / 10; }
+    if (gem) { lim = (kvt == 2 || kvt == 3) ? 5.0 : lim * 2.5; if (kvt == 2 || kvt == 3) need = n * 6 / 10; }
     int ok = avg < lim && same >= need;
     printf("\n%d positions on %d GPU layers: average difference %.3f (normal: below %.2f%s), largest %.2f, same top word at %d/%d\n",
-           n, ngpu, avg, lim, kvt == 2 ? ", with the 4-bit key/value cache" : "", worst, same, n);
+           n, ngpu, avg, lim, kvt == 2 ? ", with the 4-bit key/value cache" : kvt == 3 ? ", with the biphasic key/value cache" : "", worst, same, n);
     printf(ok ? "OK: the GPU gives the same results as the CPU.\n"
               : "PROBLEM: the GPU results differ from the CPU. Please report this, and use gpu_layers = 0 for now.\n");
     return ok ? 0 : 2;
@@ -4294,7 +4300,7 @@ static void assistant_start_(Toks *p, const Tokenizer *tok, int family, int thin
     if (g_kind) {   /* the answer follows [/INST]; Zephyr asks for it with <|assistant|> */
         g_role = "assistant";
         if (g_kind == CHAT_KIND_ZEPHYR) tk_text(p, tok, "<|assistant|>\n");
-        if (g_kind == CHAT_KIND_GEMMA4 || g_kind == CHAT_KIND_PHI3) turn_start(p, tok, "assistant");
+        if (g_kind == CHAT_KIND_GEMMA4 || g_kind == CHAT_KIND_PHI3 || g_kind == CHAT_KIND_MUSE) turn_start(p, tok, "assistant");
         return;
     }
     turn_start(p, tok, "assistant");
@@ -4493,6 +4499,22 @@ static void chat_start(Toks *p, const Tokenizer *tok, int family, const char *sy
             } else if (system[0] && g_phi_sys >= 0) {
                 turn_start(p, tok, "system"); tk_content(p, tok, system); turn_end(p, tok);
             }
+            return;
+        }
+        if (g_kind == CHAT_KIND_MUSE) {
+            g_sys_hold = NULL;
+            if (g_bos_id >= 0) tk_push(p, g_bos_id);
+            turn_start(p, tok, "system");
+            tk_text(p, tok, "You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\n");
+            if (system[0]) { tk_text(p, tok, system); tk_text(p, tok, "\n\n"); }
+            const char *strength = "32";
+            if (effort_msg && strstr(effort_msg, "low")) strength = "8";
+            else if (effort_msg && strstr(effort_msg, "high")) strength = "256";
+            if (!strstr(system, "Reasoning strength:") && !strstr(system, "reasoning strength:")) {
+                tk_text(p, tok, "Reasoning strength: "); tk_text(p, tok, strength); tk_text(p, tok, ".\n\n");
+            }
+            tk_text(p, tok, "# Valid recipients: \"self\", \"commentary\", \"user\".");
+            turn_end(p, tok);
             return;
         }
         if (g_kind == CHAT_KIND_ZEPHYR && system[0]) { g_sys_hold = NULL; turn_start(p, tok, "system"); tk_text(p, tok, system); turn_end(p, tok); }
@@ -7274,7 +7296,7 @@ static int bind_gpu_plan(AutoPlan *p, const AutoGpuPins *pins, const AutoGpuDeci
 
 static int loader_kv(const char *s) {
     return !strcmp(s,"auto") ? -1 : !strcmp(s,"f16") ? 0 :
-           !strcmp(s,"q8") ? 1 : !strcmp(s,"q4") ? 2 : -2;
+           !strcmp(s,"q8") ? 1 : !strcmp(s,"q4") ? 2 : !strcmp(s,"biphasic") ? 3 : -2;
 }
 static const char *resolve_kv_ssd_path(const char *cfg) {
     if (!cfg || !cfg[0]) return cfg;
@@ -7412,6 +7434,23 @@ static int init_chat_model_globals(Model *m, const Settings *s, Vision **vis_ptr
             SP.think = SP.think_end = -1;
             g_accum = 1; g_low_special = 1;
             g_si_effort = (model_cfg(m, C_G_FLAGS) & 8) != 0;
+        } else if (style == 3 && ((g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK) == CHAT_KIND_MUSE) {
+            g_kind = CHAT_KIND_MUSE;
+            g_bos_id = g_chat_bos >= 0 ? g_chat_bos : tok_special(tok, "<|bos|>");
+            g_inst = tok_special(tok, "<|start|>");
+            g_phi_sys = tok_special(tok, "<|message|>");
+            g_inst_end = tok_special(tok, "<|eot|>");
+            g_eos_id = g_inst_end >= 0 ? g_inst_end : tok_special(tok, "<|eos|>");
+            g_eom = tok_special(tok, "<|eom|>");
+            if (g_inst < 0 || g_phi_sys < 0 || g_inst_end < 0) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks the Muse-Glimmer chat tokens (<|start|>, <|message|>, <|eot|>)");
+                return -1;
+            }
+            SP.im_start = -1; SP.im_end = g_inst_end;
+            SP.eot = tok_special(tok, "<|eos|>");
+            if (SP.eot < 0) SP.eot = g_eos_id;
+            SP.think = SP.think_end = -1;
+            g_accum = 1; g_low_special = 1;
         } else if (style == 3) {
             g_kind = (g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK;
             g_bos_id = g_chat_bos >= 0 ? g_chat_bos : tok_special(tok, "<s>"); g_eos_id = tok_special(tok, "</s>");
@@ -11198,7 +11237,7 @@ static const char *forecast_fit(AutoFit fit) {
     }
 }
 static const char *forecast_kv(FcKvFormat f) {
-    return f==FC_KV_Q8?"q8":f==FC_KV_Q4?"q4":"f16";
+    return f==FC_KV_Q8?"q8":f==FC_KV_Q4?"q4":f==FC_KV_BIPHASIC?"biphasic":"f16";
 }
 static const char *forecast_meta_state(ModelMetaStatus s) {
     switch (s) {
@@ -12737,7 +12776,7 @@ static int native_plan(Settings *s,int family,const NativeRun *run,AutoPlan *pla
         fputs("Nemotron Lightning SoloSpec requires --gpu 99 (full Vulkan) or --gpu 0 (CPU); --gpu-head 1 is unsupported with --solospec.\n",stderr);
         return 1;
     }
-    if (s->tools[0] || (!nl && s->solospec[0]) || s->draft_model[0] || s->control_vector[0] ||
+    if (s->tools[0] || (!nl && s->solospec[0]) || s->draft_model[0] || (!nl && s->control_vector[0]) ||
         s->kv_ssd[0] || s->kv_sparse_pages || s->shared_prefix_pages || s->skip_inputs ||
         s->spec_cost || s->copy_index || s->memory_pressure || s->sustained_policy || s->grammar_head ||
         (native_pinned("mtp") && s->mtp) || (native_pinned("repack") && s->repack) ||
@@ -12860,8 +12899,17 @@ static int native_run(Settings *s,int family,const NativeRun *run) {
     }
     if (run->temporary && activate_session_ini(s,&plan)) return 1;
     AutoGpuCollection gpu={0};
+    int cvec_first = 0, cvec_last = 0;
+    if (family == TP_LIGHTNING && s->control_vector[0] && s->control_vector_layers[0]) {
+        if (sscanf(s->control_vector_layers, "%d-%d", &cvec_first, &cvec_last) != 2)
+            cvec_first = cvec_last = atoi(s->control_vector_layers);
+    }
     TextRuntimeOptions opts={.threads=s->threads,.context=s->context,.quiet=s->quiet,.expected_family=family,
-                             .solospec=(family==TP_LIGHTNING && s->solospec[0])?s->solospec:NULL};
+                             .solospec=(family==TP_LIGHTNING && s->solospec[0])?s->solospec:NULL,
+                             .control_vector=(family==TP_LIGHTNING && s->control_vector[0] && s->control_vector_scale!=0)?s->control_vector:NULL,
+                             .cvec_scale=(float)s->control_vector_scale,
+                             .cvec_mode=!strcmp(s->control_vector_mode,"add")?CVEC_ADD:CVEC_PROJECT,
+                             .cvec_first=cvec_first,.cvec_last=cvec_last};
     int want_full = (family == TP_LIGHTNING && s->gpu_layers != 0);
     int want_gpu = want_full || s->gpu_head == 1;
     if (want_gpu) {
@@ -12985,6 +13033,7 @@ int main(int argc, char **argv) {
     if (argc>1 && !strcmp(argv[1],"--convert")) return run_convert_cli(argc,argv);
     if (argc>1 && !strcmp(argv[1],"--requant")) return run_requant_cli(argc,argv);
     if (argc>1 && !strcmp(argv[1],"--slim-moe")) return run_slim_moe_cli(argc,argv);
+    if (argc>1 && !strcmp(argv[1],"--extract-vector")) return run_extract_vector_cli(argc,argv);
     Settings s; defaults(&s);
     const char *prompt = NULL, *prompt_file = NULL, *cfg_arg = NULL;
     ModelConfig model_cfg_file={0};
@@ -13768,7 +13817,7 @@ int main(int argc, char **argv) {
 
     ModelOptions mo=loader_options(&s,serve,logits_test!=NULL,fast_always,mtp_out!=NULL);
     mo.loopres=loopres;
-    if (!dense_imat_out && mo.kv_type < -1) { fprintf(stderr,"kv_type must be auto, f16, q8 or q4\n"); return 1; }
+    if (!dense_imat_out && mo.kv_type < -1) { fprintf(stderr,"kv_type must be auto, f16, q8, q4 or biphasic\n"); return 1; }
     mo.gpu_device=managed&&admission.expected?collection.result.selected:s.gpu_device;
     mo.auto_gpu_limit=auto_layer_limit;
     mo.auto_cache_base=auto_cache_base;

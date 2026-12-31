@@ -1053,8 +1053,8 @@ static void plan_checked(const Hardware *h,const ModelMeta *meta,const char *dra
     addb(p,"repack",best.o.repack,best.o.repack?chosen:removed);
     addb(p,"fast_scores",best.o.fast_scores,best.o.fast_scores?chosen:removed);
     addb(p,"mtp",best.o.mtp,best.o.mtp?chosen:removed);
-    static const char *const fmt[]={"f16","q8","q4"};
-    add(p,"kv_type",best.o.kv_type<0?"auto":fmt[best.o.kv_type],1,chosen);
+    static const char *const fmt[]={"f16","q8","q4","biphasic"};
+    add(p,"kv_type",best.o.kv_type<0?"auto":(best.o.kv_type<4?fmt[best.o.kv_type]:"f16"),1,chosen);
     addi(p,"gpu_layers",best.o.gpu_prefill_only?0:best.gpu_layers,chosen);
     addb(p,"gpu_prefill_only",best.o.gpu_prefill_only,chosen);
     addi(p,"draft_gpu_layers",best.o.draft_gpu_layers,chosen);

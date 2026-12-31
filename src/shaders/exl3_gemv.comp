@@ -1,0 +1,134 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Native Vulkan WT_EXL3 (Hadamard mul1 tail-biting trellis) GEMV/GEMM (P3.1 Muse-Glimmer).
+// One workgroup of 128 threads computes one 128-row strip for one token row t:
+//   1. Pre-transform each 256-col input chunk via su * x -> two FWHT_128 in shared memory.
+//   2. Stream 16x16 trellis tiles (4*k2 u32 words), decoding mul1 pairs procedurally (0 B LUT).
+//   3. Post-transform 128-row strip output via FWHT_128 in shared memory and multiply by sv[r].
+// Push constants: 64 bytes (<= 128 B limit).
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 w;      // strip-major WT_EXL3 buffer: per strip [256 B sv][kb * 128 * 4 * k2 u32 words]
+    uvec2 su;     // companion FP16 input scale [cols] (0 = all ones)
+    uvec2 x;      // FP32 input [T, xs]
+    uvec2 y;      // FP32 output [T, ys]
+    int rows, cols, T, xs, ys, k2, rowb, pad;
+} p;
+
+shared float s_xh[256];
+shared float s_y[128];
+
+float f16_u(uint h) {
+    return unpackHalf2x16(h & 0xFFFFu).x;
+}
+
+float mul1_scalar(uint s) {
+    uint x = (s & 0xFFFFu) * 0x83DCD12Du;
+    uint bs = (x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + (x >> 24);
+    float a = f16_u(bs + 0x6400u);
+    float b = f16_u(0x1EEEu);
+    float c = f16_u(0xC931u);
+    return a * b + c;
+}
+
+uint ring16(U32 W, uint base_w, int nwords, int bit_pos) {
+    int nbits = nwords * 32;
+    int bp = bit_pos % nbits;
+    int wi = bp >> 5;
+    int sh = bp & 31;
+    uint lo = W.v[base_w + uint(wi)] >> uint(sh);
+    if (sh > 16) {
+        uint hi = W.v[base_w + uint((wi + 1 < nwords) ? (wi + 1) : 0)];
+        lo |= hi << uint(32 - sh);
+    }
+    return lo & 0xFFFFu;
+}
+
+void fwht128_xh(int off, int tid) {
+    for (int st = 1; st < 128; st <<= 1) {
+        float a = s_xh[off + tid];
+        float b = s_xh[off + (tid ^ st)];
+        float r = ((tid & st) == 0) ? (a + b) : (b - a);
+        barrier();
+        s_xh[off + tid] = r;
+        barrier();
+    }
+    s_xh[off + tid] *= 0.08838834764831845;
+    barrier();
+}
+
+void fwht128_y(int tid) {
+    for (int st = 1; st < 128; st <<= 1) {
+        float a = s_y[tid];
+        float b = s_y[tid ^ st];
+        float r = ((tid & st) == 0) ? (a + b) : (b - a);
+        barrier();
+        s_y[tid] = r;
+        barrier();
+    }
+    s_y[tid] *= 0.08838834764831845;
+    barrier();
+}
+
+void main() {
+    int s = int(gl_WorkGroupID.x);
+    int t = int(gl_WorkGroupID.y);
+    int tid = int(gl_LocalInvocationID.x); // 0..127 = local row r in this 128-row strip
+    if (t >= p.T) return;
+
+    U32 W = U32(p.w);
+    F32 X = F32(p.x);
+    F32 Y = F32(p.y);
+    bool has_su = (p.su != uvec2(0));
+    U32 SU = U32(has_su ? p.su : p.w);
+
+    uint strip_w = (uint(s) * 128u * uint(p.rowb)) >> 2;
+    uint sv_word = W.v[strip_w + uint(tid >> 1)];
+    float sv = ((tid & 1) == 0) ? unpackHalf2x16(sv_word).x : unpackHalf2x16(sv_word).y;
+
+    int kb = p.cols / 256;
+    int nwords = 4 * p.k2;
+    uint blk_words = 128u * uint(nwords);
+    uint payload_w = strip_w + 64u; // 256 B sv header = 64 u32 words
+    int rt = tid >> 4;
+    int r16 = tid & 15;
+    float acc = 0.0;
+
+    for (int b = 0; b < kb; b++) {
+        int col0 = b * 256;
+        uint xbase = uint(t * p.xs + col0);
+        float x0 = X.v[xbase + uint(tid)];
+        float x1 = X.v[xbase + uint(tid + 128)];
+        if (has_su) {
+            uint su0 = SU.v[uint(col0 + tid) >> 1];
+            uint su1 = SU.v[uint(col0 + tid + 128) >> 1];
+            x0 *= ((tid & 1) == 0) ? unpackHalf2x16(su0).x : unpackHalf2x16(su0).y;
+            x1 *= ((tid & 1) == 0) ? unpackHalf2x16(su1).x : unpackHalf2x16(su1).y;
+        }
+        s_xh[tid] = x0;
+        s_xh[tid + 128] = x1;
+        barrier();
+        fwht128_xh(0, tid);
+        fwht128_xh(128, tid);
+
+        uint bw = payload_w + uint(b) * blk_words;
+        for (int ct = 0; ct < 16; ct++) {
+            uint tw = bw + uint(rt * 16 + ct) * uint(nwords);
+            int c0 = ct * 16;
+            for (int pair = 0; pair < 8; pair++) {
+                int p_idx = r16 * 8 + pair;
+                uint st = ring16(W, tw, nwords, p_idx * p.k2);
+                float v0 = mul1_scalar(st);
+                float v1 = mul1_scalar((st * 0x517Cu + 0x9E37u) & 0xFFFFu);
+                acc += v0 * s_xh[c0 + pair * 2] + v1 * s_xh[c0 + pair * 2 + 1];
+            }
+        }
+        barrier();
+    }
+
+    s_y[tid] = acc;
+    barrier();
+    fwht128_y(tid);
+    if (s * 128 + tid < p.rows) Y.v[uint(t * p.ys + s * 128 + tid)] = s_y[tid] * sv;
+}

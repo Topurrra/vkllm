@@ -16,6 +16,56 @@ void decoder_layer(const DecoderWeights *m, Layer *L, const char *pre, int full)
 #define M(field, nm) snprintf(n, sizeof n, "%s%s", pre, nm); L->field = m->matrix(m->source, n, 1)
 #define F(field, nm) snprintf(n, sizeof n, "%s%s", pre, nm); L->field = m->vector(m->source, n)
 #define FO(field, nm) snprintf(n, sizeof n, "%s%s", pre, nm); L->field = m->has(m->source, n) ? m->vector(m->source, n) : NULL   /* optional */
+    if (m->nemochonk) {
+        F(in_norm, "input_layernorm.weight");
+        F(nc_ar, "nc.attn_read"); F(nc_aw, "nc.attn_write"); F(nc_am, "nc.attn_mix");
+        if (full) {
+            M(q, "self_attn.q_proj.weight"); M(k, "self_attn.k_proj.weight");
+            M(v, "self_attn.v_proj.weight"); M(o, "self_attn.o_proj.weight");
+            FO(q_norm, "self_attn.q_norm.weight"); FO(k_norm, "self_attn.k_norm.weight");
+            snprintf(n, sizeof n, "%sself_attn.indexer.index_qk_proj.weight", pre);
+            L->has_idx = m->has(m->source, n);
+            L->nc_dsa_reuse = !L->has_idx;
+            if (L->has_idx) {
+                M(idx_qk, "self_attn.indexer.index_qk_proj.weight");
+                M(nc_idx_head, "self_attn.indexer.head_weights.weight");
+                FO(idx_kn, "self_attn.indexer.k_layernorm.weight");
+                FO(idx_qn, "self_attn.indexer.k_layernorm.bias");
+            }
+        } else {
+            M(qkv, "linear_attn.in_proj_qkv.weight"); M(z, "linear_attn.in_proj_z.weight");
+            M(b, "linear_attn.in_proj_b.weight"); M(a, "linear_attn.in_proj_a.weight");
+            M(out, "linear_attn.out_proj.weight");
+            F(conv_w, "linear_attn.conv1d.weight"); F(A_log, "linear_attn.A_log");
+            F(dt_bias, "linear_attn.dt_bias"); F(gnorm, "linear_attn.norm.weight");
+        }
+        snprintf(n, sizeof n, "%smlp.gate.weight", pre);
+        if (m->has(m->source, n)) {
+            L->moe = 1; L->nc_has_ffn = 2;
+            F(post_norm, "post_attention_layernorm.weight");
+            F(nc_fr, "nc.ffn_read"); F(nc_fw, "nc.ffn_write"); F(nc_fm, "nc.ffn_mix");
+            FO(nc_sr, "nc.shared_read"); FO(nc_sh_norm, "mlp.shared_norm.weight");
+            M(router, "mlp.gate.weight");
+            FO(router_bias, "mlp.gate.e_score_correction_bias");
+            M(nc_lat_in, "mlp.latent_in.weight"); M(nc_lat_out, "mlp.latent_out.weight");
+            F(nc_lat_norm, "mlp.latent_norm.weight");
+            M(ex_gate_up, "mlp.experts.gate_up_proj"); M(ex_down, "mlp.experts.down_proj");
+            snprintf(n, sizeof n, "%smlp.shared_expert.up_proj.weight", pre);
+            if (m->has(m->source, n)) { M(sh_up, "mlp.shared_expert.up_proj.weight"); M(sh_down, "mlp.shared_expert.down_proj.weight"); }
+        } else {
+            snprintf(n, sizeof n, "%smlp.up_proj.weight", pre);
+            if (m->has(m->source, n)) {
+                L->moe = 0; L->nc_has_ffn = 1;
+                F(post_norm, "post_attention_layernorm.weight");
+                F(nc_fr, "nc.ffn_read"); F(nc_fw, "nc.ffn_write"); F(nc_fm, "nc.ffn_mix");
+                M(mlp_up, "mlp.up_proj.weight"); M(mlp_down, "mlp.down_proj.weight");
+                L->inter = (int)L->mlp_up.rows;
+            } else {
+                L->moe = 0; L->nc_has_ffn = 0;
+            }
+        }
+        return;
+    }
     if (m->HCn > 1) {
         snprintf(n, sizeof n, "%sattn_hyper_connection", pre); decoder_hc(m, &L->attn_hc, n, 1);
         snprintf(n, sizeof n, "%smlp_hyper_connection", pre); decoder_hc(m, &L->mlp_hc, n, 1);
@@ -40,7 +90,7 @@ void decoder_layer(const DecoderWeights *m, Layer *L, const char *pre, int full)
             M(mla_vb, "self_attn.v_b_proj.weight");
         } else {
             M(q, "self_attn.q_proj.weight"); M(o, "self_attn.o_proj.weight");
-            if (m->scalar_gate) { M(attn_gate, "self_attn.gate_proj.weight"); }
+            if (m->scalar_gate || m->muse) { M(attn_gate, "self_attn.gate_proj.weight"); }
             if (m->gemma) { snprintf(n, sizeof n, "%sself_attn.k_proj.weight", pre); L->k = m->matrix(m->source, n, 0); snprintf(n, sizeof n, "%sself_attn.v_proj.weight", pre); L->v = m->matrix(m->source, n, 0); }   /* none in layers that share KV; no v_proj with keys = values */
             else { M(k, "self_attn.k_proj.weight"); M(v, "self_attn.v_proj.weight"); }
             FO(q_b, "self_attn.q_proj.bias"); FO(k_b, "self_attn.k_proj.bias"); FO(v_b, "self_attn.v_proj.bias"); FO(o_b, "self_attn.o_proj.bias");
@@ -96,7 +146,7 @@ void decoder_layer(const DecoderWeights *m, Layer *L, const char *pre, int full)
         FO(gate_b, "mlp.gate_proj.bias"); FO(up_b, "mlp.up_proj.bias"); FO(down_b, "mlp.down_proj.bias");
         L->inter = (int)L->mlp_gate.rows;
     }
-    if (m->scalar_gate) {
+    if (m->scalar_gate || m->muse) {
         F(pa_norm, "post_attn_out_norm.weight"); F(pf_norm, "post_ffn_out_norm.weight");
     } else if (m->gemma) {
         FO(pa_norm, "post_attn_out_norm.weight"); FO(pf_norm, "post_ffn_out_norm.weight");

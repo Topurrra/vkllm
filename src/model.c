@@ -13,6 +13,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "model_internal.h"
+#include "ink.h"
 #ifdef VKLLM_METAL
 #include "backends/public/apple_compute.h"
 #endif
@@ -28,6 +29,7 @@
 #include <math.h>
 #include "operations/public/attention_exp.h"
 #include "operations/public/lut_plan.h"
+#include "core/public/exl3_trellis.h"
 #include "core/public/hadamard.h"
 #include "formats/public/lut_cache.h"
 #include "auto/public/auto_lut.h"
@@ -245,7 +247,7 @@ static void local_profile_print(const char *const *phase) {
     const ProjectionCoverage *c = active_projection_coverage();
     if (!c || !c->local) return;
     const Model *m = c->owner->target;
-    const char *fmt = m->kvt == KV_Q8 ? "q8" : m->kvt == KV_Q4 ? "q4" : "f16";
+    const char *fmt = m->kvt == KV_Q8 ? "q8" : m->kvt == KV_Q4 ? "q4" : m->kvt == KV_BIPHASIC ? "biphasic" : "f16";
     uint64_t per = 0;
     int owners = 0;
     for (int i = 0; i < m->c[C_LAYERS]; i++) {
@@ -1499,8 +1501,18 @@ static QMat get_mat(Model *m, const char *name, int required) {
     q.cols = (int)t->shape[t->ndim - 1];
     q.rows = 1;
     for (uint32_t d = 0; d + 1 < t->ndim; d++) q.rows *= (int64_t)t->shape[d];
-    q.row_bytes = qmat_row_bytes(q.type, q.cols);
-    if (q.type != WT_I64 && q.row_bytes * (uint64_t)q.rows != t->nbytes) {
+    q.row_bytes = (q.type == WT_EXL3 && q.rows > 0) ? (size_t)(t->nbytes / (uint64_t)q.rows) : qmat_row_bytes(q.type, q.cols);
+    if (q.type == WT_EXL3) {
+        if ((q.rows % 128) != 0 || exl3_k2_from_row_bytes(q.row_bytes, q.cols) <= 0 ||
+            q.row_bytes * (uint64_t)q.rows != t->nbytes) {
+            fprintf(stderr, "error: EXL3 tensor '%s' has invalid strip geometry\n", name); exit(1);
+        }
+        char su_name[120];
+        snprintf(su_name, sizeof su_name, "%s.su", name);
+        const VkllmTensor *tsu = find_tensor(m, su_name);
+        if (tsu && tsu->type == WT_F16 && tsu->nbytes == (uint64_t)q.cols * 2u)
+            q.aux_f16 = (const uint16_t *)(m->mf.base + tsu->offset);
+    } else if (q.type != WT_I64 && q.row_bytes * (uint64_t)q.rows != t->nbytes) {
         fprintf(stderr, "error: tensor '%s' has unexpected size\n", name); exit(1);
     }
     return q;
@@ -2345,7 +2357,37 @@ MM_INLINE void mm_task_impl(void *vctx, int task, int thread, int exact_nt1) {
                                   j->out, j->out_stride);
         return;
     }
-    if (!j->xq && j->W0.type != WT_F32 && j->W0.type != WT_GG_Q4_K && j->W0.type != WT_GG_Q6_K) return;
+    if (j->W0.type == WT_EXL3) {
+        int k2 = exl3_k2_from_row_bytes(j->W0.row_bytes, cols);
+        if (k2 <= 0 || !j->xf) return;
+        float *xh = (float *)malloc((size_t)j->T * (size_t)cols * sizeof(float));
+        if (!xh) return;
+        for (int t = 0; t < j->T; t++) {
+            const float *xt = j->xf + (size_t)t * (size_t)j->xf_stride;
+            float *dst = xh + (size_t)t * (size_t)cols;
+            if (j->W0.aux_f16) for (int ci = 0; ci < cols; ci++) dst[ci] = xt[ci] * exl3_f16_to_f32(j->W0.aux_f16[ci]);
+            else memcpy(dst, xt, (size_t)cols * sizeof(float));
+            for (int ci = 0; ci < cols; ci += 128) exl3_fwht128(dst + ci);
+        }
+        size_t strip_bytes = 128u * j->W0.row_bytes;
+        int64_t out_limit = (j->out_stride > 0 && j->out_stride < j->W.rows) ? j->out_stride : j->W.rows;
+        for (int64_t r = r0; r < r1 && r < out_limit; r += 128) {
+            const uint8_t *strip = j->W0.data + (size_t)(r / 128) * strip_bytes;
+            if (r + 128 <= out_limit) {
+                exl3_strip_gemv_xh(strip, cols, k2, j->T, xh, cols, j->out + r, j->out_stride);
+            } else {
+                float tmp_y[128];
+                int keep = (int)(out_limit - r);
+                for (int t = 0; t < j->T; t++) {
+                    exl3_strip_gemv_xh(strip, cols, k2, 1, xh + (size_t)t * (size_t)cols, cols, tmp_y, 128);
+                    memcpy(j->out + (size_t)t * (size_t)j->out_stride + r, tmp_y, (size_t)keep * sizeof(float));
+                }
+            }
+        }
+        free(xh);
+        return;
+    }
+    if (!j->xq && j->W0.type != WT_F32 && j->W0.type != WT_GG_Q4_K && j->W0.type != WT_GG_Q6_K && j->W0.type != WT_MXFP4) return;
     float res[4];
     size_t rb = j->W.row_bytes;
 #if KERNEL_RP4_Q4_PREFILL8
@@ -2892,6 +2934,7 @@ static void mm_run_mode(Model *m, MMJob *jobs, int njobs, int nrouted, int exact
         ch = ch < ROW_CHUNK ? ROW_CHUNK : ch > 1024 ? 1024 : ch;
         ch &= ~(int64_t)3;   /* Task 4.7.1: repacked views hold contiguous 4-row blocks - keep chunk starts 4-row aligned */
         if (m && m->lut_mode != LUT_MODE_OFF && !exact_nt1 && ch >= 16) ch &= ~(int64_t)15;
+        if (jobs[i].W0.type == WT_EXL3) ch = ch < 128 ? 128 : (ch & ~(int64_t)127);
         uint64_t tasks = 1 + (uint64_t)(jobs[i].W.rows - 1) / (unsigned)ch;
         if (UINT64_MAX - total < tasks) {
             mm_dispatch_lut(m, packed, n, first, chunk, total, exact_nt1); n = 0; total = 0;
@@ -3830,6 +3873,87 @@ static void att_head_task(void *v, int task, int th) {
     } else if (m->kv_base_lo > 0 && !sel && i0 < m->kv_base_lo) {
         i0 = m->kv_base_lo;
     }
+    if (m->kvt == KV_BIPHASIC && !c->fork_k && !sel) {
+        int w_front = m->kv_frontier > 0 ? m->kv_frontier : KV_BIPHASIC_DEFAULT_FRONTIER;
+        int sink_n = 4, ring_n = w_front > sink_n ? w_front - sink_n : 1;
+        int max_pos = m->slot0 + c->T - 1;
+        int arch_hi = max_pos - ring_n;
+        int s_hi = n < sink_n ? n : sink_n;
+        int f_lo = i0 > sink_n ? i0 : sink_n;
+        if (arch_hi + 1 > f_lo) f_lo = arch_hi + 1;
+        size_t front_off = (size_t)m->ctx * (size_t)nkv * (size_t)L->kv_row;
+        float m_f = -1e30f, l_f = 0.0f;
+        float *o = m->AO + (size_t)t * nh * hd + h * hd;
+        memset(o, 0, sizeof(float) * (size_t)hd);
+        /* Phase B: lossless FP16 sinks [i0..s_hi-1] + live frontier [f_lo..n-1] */
+        for (int i = i0; i < s_hi; i++) {
+            const uint8_t *kr = L->kc + front_off + ((size_t)i * nkv + kvh) * (size_t)(hd * 2);
+            sc[i] = dot_f32_f16(q, (const uint16_t *)kr, hd) * scale;
+            if (sc[i] > m_f) m_f = sc[i];
+        }
+        for (int i = f_lo; i < n; i++) {
+            int fslot = sink_n + ((i - sink_n) % ring_n);
+            const uint8_t *kr = L->kc + front_off + ((size_t)fslot * nkv + kvh) * (size_t)(hd * 2);
+            sc[i] = dot_f32_f16(q, (const uint16_t *)kr, hd) * scale;
+            if (sc[i] > m_f) m_f = sc[i];
+        }
+        if (i0 < s_hi || f_lo < n) {
+            for (int i = i0; i < s_hi; i++) {
+                float w = expf(sc[i] - m_f);
+                l_f += w;
+                const uint8_t *vr = L->vc + front_off + ((size_t)i * nkv + kvh) * (size_t)(hd * 2);
+                axpy_f16(o, w, (const uint16_t *)vr, hd);
+            }
+            for (int i = f_lo; i < n; i++) {
+                float w = expf(sc[i] - m_f);
+                l_f += w;
+                int fslot = sink_n + ((i - sink_n) % ring_n);
+                const uint8_t *vr = L->vc + front_off + ((size_t)fslot * nkv + kvh) * (size_t)(hd * 2);
+                axpy_f16(o, w, (const uint16_t *)vr, hd);
+            }
+        }
+        /* Phase A: HAD64 2-bit temp-equalized archive [max(i0, sink_n) .. min(n - 1, arch_hi)] */
+        int a_lo = i0 > sink_n ? i0 : sink_n;
+        int a_hi = (n - 1) < arch_hi ? (n - 1) : arch_hi;
+        if (a_lo <= a_hi) {
+            float q_had[1024], acc_a[1024];
+            float *qh = (hd <= 1024) ? q_had : (float *)malloc(sizeof(float) * (size_t)hd);
+            float *aa = (hd <= 1024) ? acc_a : (float *)malloc(sizeof(float) * (size_t)hd);
+            if (qh && aa) {
+                memcpy(qh, q, sizeof(float) * (size_t)hd);
+                uint32_t rseed = kv_biphasic_seed(kvh);
+                had_transform_row(qh, hd, 64, rseed);
+                float m_a = -1e30f, l_a = 0.0f;
+                for (int i = a_lo; i <= a_hi; i++) {
+                    sc[i] = kv_dot(KV_BIPHASIC, qh, L->kc + ((size_t)i * nkv + kvh) * L->kv_row, hd) * scale;
+                    if (sc[i] > m_a) m_a = sc[i];
+                }
+                memset(aa, 0, sizeof(float) * (size_t)hd);
+                for (int i = a_lo; i <= a_hi; i++) {
+                    float w = expf(sc[i] - m_a);
+                    l_a += w;
+                    kv_axpy(KV_BIPHASIC, aa, w, L->vc + ((size_t)i * nkv + kvh) * L->kv_row, hd);
+                }
+                had_inverse_row(aa, hd, 64, rseed);
+                /* Exact split-KV LSE merge of Archive (Phase A) + Frontier (Phase B) */
+                float m_all = m_a > m_f ? m_a : m_f;
+                float ea = l_a > 0.0f ? expf(m_a - m_all) : 0.0f;
+                float ef = l_f > 0.0f ? expf(m_f - m_all) : 0.0f;
+                float inv_l = (l_a * ea + l_f * ef) > 0.0f ? (1.0f / (l_a * ea + l_f * ef)) : 0.0f;
+                for (int d = 0; d < hd; d++) o[d] = (aa[d] * ea + o[d] * ef) * inv_l;
+            }
+            if (qh != q_had) free(qh);
+            if (aa != acc_a) free(aa);
+        } else if (l_f > 0.0f) {
+            float inv_l = 1.0f / l_f;
+            for (int d = 0; d < hd; d++) o[d] *= inv_l;
+        }
+        if (m->qgate) {
+            const float *gate = m->QP + (size_t)t * nh * hd * 2 + h * hd * 2 + hd;
+            for (int i = 0; i < hd; i++) o[i] *= sigmoidf(gate[i]);
+        }
+        return;
+    }
     if (c->fork_k) {
         for (int i=i0;i<n;++i) {
             int j=sel ? sel[i] : i;
@@ -4669,7 +4793,7 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
             if (L->v.data) j[nj++] = job(&L->v, T, m->X, D, m->qa, m->qad, m->VP, nkv * hd);
         }
         if (L->has_idx) j[nj++] = job(&L->idx_qk, T, m->X, D, m->qa, m->qad, m->IDX, IW);
-        if (L->attn_gate.data) j[nj++] = job(&L->attn_gate,T,m->X,D,m->qa,m->qad,m->Z,nh);
+        if (L->attn_gate.data) j[nj++] = job(&L->attn_gate,T,m->X,D,m->qa,m->qad,m->Z,(int)L->attn_gate.rows);
 #ifdef VKLLM_METAL
         if (phase==QVA_VERIFY || !direct_prompt_jobs(m,j,nj))
 #endif
@@ -4720,7 +4844,21 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
             const float *kr = m->KP + (size_t)t * nkv * hd + g * hd;
             if (L->k_norm) rmsnorm(tmp, kr, L->k_norm, hd, m->eps, !model_is_gguf(m)); else memcpy(tmp, kr, sizeof(float) * hd);
             rope_l(m, L, tmp, p3);
-            kv_store(m->kvt,write_k+(size_t)g*L->kv_row,tmp,hd);
+            if (m->kvt == KV_BIPHASIC) {
+                kv_store_biphasic(write_k + (size_t)g * L->kv_row, tmp, hd, g, 1);
+                if (!qv) {
+                    int wf = m->kv_frontier > 0 ? m->kv_frontier : KV_BIPHASIC_DEFAULT_FRONTIER;
+                    int sink_n = 4, ring_n = wf > sink_n ? wf - sink_n : 1;
+                    int max_p = m->batch_decode ? p : (m->slot0 + T - 1);
+                    if (p < sink_n || p > max_p - ring_n) {
+                        int fslot = p < sink_n ? p : (sink_n + ((p - sink_n) % ring_n));
+                        size_t foff = (size_t)m->ctx * (size_t)nkv * (size_t)L->kv_row + ((size_t)fslot * (size_t)nkv + (size_t)g) * (size_t)(hd * 2);
+                        store_f16((uint16_t *)(L->kc + foff), tmp, hd);
+                    }
+                }
+            } else {
+                kv_store(m->kvt,write_k+(size_t)g*L->kv_row,tmp,hd);
+            }
             if (!qv && L->qpb) {   /* Task 4.6.1: page envelope (before vnorm reuses tmp) and residency */
                 int pg = p / KV_PAGE_TOKENS, r = p - pg * KV_PAGE_TOKENS;
                 if (m->qsp > 0) {
@@ -4734,7 +4872,21 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
             }
             const float *vr = L->v.data ? m->VP + (size_t)t * nkv * hd + g * hd : kr;   /* Gemma 4 without v_proj: the value is the (un-normalised) key */
             if (L->vnorm) { rms_plain(tmp, vr, hd, m->eps); vr = tmp; }
-            kv_store(m->kvt,write_v+(size_t)g*L->kv_row,vr,hd);
+            if (m->kvt == KV_BIPHASIC) {
+                kv_store_biphasic(write_v + (size_t)g * L->kv_row, vr, hd, g, 0);
+                if (!qv) {
+                    int wf = m->kv_frontier > 0 ? m->kv_frontier : KV_BIPHASIC_DEFAULT_FRONTIER;
+                    int sink_n = 4, ring_n = wf > sink_n ? wf - sink_n : 1;
+                    int max_p = m->batch_decode ? p : (m->slot0 + T - 1);
+                    if (p < sink_n || p > max_p - ring_n) {
+                        int fslot = p < sink_n ? p : (sink_n + ((p - sink_n) % ring_n));
+                        size_t foff = (size_t)m->ctx * (size_t)nkv * (size_t)L->kv_row + ((size_t)fslot * (size_t)nkv + (size_t)g) * (size_t)(hd * 2);
+                        store_f16((uint16_t *)(L->vc + foff), vr, hd);
+                    }
+                }
+            } else {
+                kv_store(m->kvt,write_v+(size_t)g*L->kv_row,vr,hd);
+            }
         }
         for (int h = 0; h < nh; h++) {
             float *qh = m->QH + (size_t)t * nh * hd + h * hd;
@@ -4832,9 +4984,16 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
         }
     }
     if (L->attn_gate.data) {
-        for (size_t h=0; h<(size_t)T*nh; ++h) {
-            float gate=1.0f/(1.0f+expf(-m->Z[h]));
-            for (int d=0; d<hd; ++d) m->AO[h*hd+d]*=gate;
+        int gw = (int)L->attn_gate.rows;
+        if (gw == nh * hd) {
+            size_t tot = (size_t)T * (size_t)nh * (size_t)hd;
+            for (size_t i = 0; i < tot; ++i)
+                m->AO[i] *= 1.0f / (1.0f + expf(-m->Z[i]));
+        } else {
+            for (size_t h=0; h<(size_t)T*nh; ++h) {
+                float gate=1.0f/(1.0f+expf(-m->Z[h]));
+                for (int d=0; d<hd; ++d) m->AO[h*hd+d]*=gate;
+            }
         }
     }
     if (L->idx >= 0 && rm_view(m)->attn_sub_norm && rm_view(m)->attn_sub_norm[L->idx]) {
@@ -6018,7 +6177,97 @@ static void moe(Model *m, Layer *L, int T) {
    weights, cpu[i] != 0 (NULL = all) selects the assignments computed here. out = T x D: the
    weighted sum of those experts' outputs (the shared expert is added by the GPU). Same steps as
    moe() above, without the shared expert. */
+static inline float nc_clamped_sqrelu(float x, float cap) {
+    float inv = cap > 0.0f ? (1.0f / cap) : 0.0625f;
+    float t = cap * tanhf(x * inv);
+    if (t <= 0.0f) return 0.0f;
+    return t * t;
+}
+static void nc_wide_read(const float *H, const float *w, int ns, int D, int T, float *out) {
+    for (int t = 0; t < T; t++) {
+        float *dst = out + (size_t)t * D;
+        memset(dst, 0, sizeof(float) * (size_t)D);
+        for (int s = 0; s < ns; s++) {
+            float ws = w[s];
+            const float *src = H + ((size_t)t * ns + s) * D;
+            for (int i = 0; i < D; i++) dst[i] += ws * src[i];
+        }
+    }
+}
+static void nc_wide_update(float *H, const float *Y, const float *wm, const float *ww, int ns, int D, int T) {
+    for (int t = 0; t < T; t++) {
+        const float *y = Y + (size_t)t * D;
+        for (int s = 0; s < ns; s++) {
+            float ms = wm[s], ws = ww[s];
+            float *dst = H + ((size_t)t * ns + s) * D;
+            for (int i = 0; i < D; i++) dst[i] = ms * dst[i] + ws * y[i];
+        }
+    }
+}
+static void nc_moe_cpu(Model *m, const Layer *L, int T, const float *X_lat, const int *topi, const float *topw, const uint8_t *cpu, float *out_lat) {
+    int lat = m->nc_latent, E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER];
+    float cap = m->nc_sqrelu_cap > 0.0f ? m->nc_sqrelu_cap : 16.0f;
+    memset(out_lat, 0, sizeof(float) * (size_t)T * lat);
+    memset(m->ex_count, 0, sizeof(int) * E);
+    int NA = 0;
+    for (int i = 0; i < T * K; i++) if (!cpu || cpu[i]) { m->ex_count[topi[i]]++; NA++; }
+    if (!NA) return;
+    int acc = 0;
+    for (int e = 0; e < E; e++) { m->ex_start[e] = acc; acc += m->ex_count[e]; m->ex_count[e] = 0; }
+    for (int t = 0; t < T; t++) {
+        for (int k = 0; k < K; k++) {
+            if (cpu && !cpu[t * K + k]) continue;
+            int e = topi[t * K + k], s = m->ex_start[e] + m->ex_count[e]++;
+            m->slot_tok[s] = t; m->slot_w[s] = topw[t * K + k];
+        }
+    }
+    int sens = lut_is_sensitive(m);
+    int need_q1 = mm_needs_q8_input(m, &L->ex_gate_up, T, 0, sens);
+    if (need_q1) quant_rows(X_lat, T, lat, lat, m->qb, m->qbd);
+    MMJob *jobs = m->moe_jobs;
+    int nj = 0;
+    for (int e = 0; e < E; e++) {
+        int n = m->ex_count[e], s0 = m->ex_start[e];
+        if (!n) continue;
+        float *xe = m->Xs + (size_t)s0 * lat;
+        for (int j = 0; j < n; j++) memcpy(xe + (size_t)j * lat, X_lat + (size_t)m->slot_tok[s0 + j] * lat, sizeof(float) * lat);
+        QMat w1 = L->ex_gate_up;
+        w1.data += (size_t)((int64_t)e * MI) * w1.row_bytes;
+        w1.rows = MI;
+        jobs[nj++] = job(&w1, n, xe, lat, NULL, NULL, m->GU + (size_t)s0 * MI, MI);
+    }
+    if (need_q1) quant_rows(m->Xs, NA, lat, lat, m->qb, m->qbd);
+    for (int j = 0; j < nj; j++) {
+        int s0 = (int)((jobs[j].out - m->GU) / MI);
+        jobs[j].xq = m->qb + (size_t)s0 * lat;
+        jobs[j].xd = m->qbd + (size_t)s0 * XD_ROW(lat / QBLOCK);
+    }
+    mm_run(m, jobs, nj);
+    for (size_t i = 0; i < (size_t)NA * MI; i++) m->Hs[i] = nc_clamped_sqrelu(m->GU[i], cap);
+    int need_q2 = mm_needs_q8_input(m, &L->ex_down, NA, 0, sens);
+    if (need_q2) quant_rows(m->Hs, NA, MI, MI, m->qa, m->qad);
+    nj = 0;
+    for (int e = 0; e < E; e++) {
+        int n = m->ex_count[e], s0 = m->ex_start[e];
+        if (!n) continue;
+        QMat w2 = L->ex_down;
+        w2.data += (size_t)((int64_t)e * lat) * w2.row_bytes;
+        w2.rows = lat;
+        jobs[nj++] = job(&w2, n, m->Hs + (size_t)s0 * MI, MI,
+                         m->qa + (size_t)s0 * MI, m->qad + (size_t)s0 * XD_ROW(MI / QBLOCK),
+                         m->DS + (size_t)s0 * lat, lat);
+    }
+    mm_run(m, jobs, nj);
+    for (int s = 0; s < NA; s++) {
+        int t = m->slot_tok[s];
+        float wt = m->slot_w[s];
+        float *dst = out_lat + (size_t)t * lat;
+        const float *src = m->DS + (size_t)s * lat;
+        for (int i = 0; i < lat; i++) dst[i] += wt * src[i];
+    }
+}
 void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *topi, const float *topw, const uint8_t *cpu, float *out) {
+    if (m->nemochonk) { nc_moe_cpu(m, L, T, X, topi, topw, cpu, out); return; }
     int D = m->c[C_HIDDEN], E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], nb = D / QBLOCK;
     int sens = lut_is_sensitive(m);
     memset(out, 0, sizeof(float) * (size_t)T * D);
@@ -6214,13 +6463,16 @@ void model_prefetch_layer_experts(Model *m, int layer, int rows) {
 
 /* one decoder layer on the T rows in m->H (cache slots m->slot0 ...) */
 /* Gemma 4: the output of a block is normalised (post norm) before it joins the residual stream */
-static void post_norm_rows(Model *m, const float *w, int T) {
+static void post_norm_rows_eps(Model *m, const float *w, int T, float eps) {
     int D = m->c[C_HIDDEN];
     for (int t = 0; t < T; t++) {
         float *y = m->Y + (size_t)t * D;
-        rmsnorm(m->tmp, y, w, D, m->eps, !model_is_gguf(m));
+        rmsnorm(m->tmp, y, w, D, eps, !model_is_gguf(m));
         memcpy(y, m->tmp, sizeof(float) * D);
     }
+}
+static void post_norm_rows(Model *m, const float *w, int T) {
+    post_norm_rows_eps(m, w, T, m->eps);
 }
 /* Gemma 4 E-models: the per-layer inputs of the T new rows, (norm(proj(embedding) / sqrt(D)) + table row * sqrt(width)) / sqrt(2), for every layer */
 static void gple_prepare(Model *m, const int *tokens, int T) {
@@ -6267,7 +6519,287 @@ static void ple_block(Model *m, Layer *L, int T) {
     post_norm_rows(m, L->ple_norm, T);
     mix_out(m, T);
 }
+static void nc_layer_forward(Model *m, Layer *L, int T) {
+    int D = m->c[C_HIDDEN], ns = m->nc_streams, sens = lut_is_sensitive(m);
+    if (L->nc_has_ffn == 2 && m->nc_shortcut_pos1)
+        memcpy(m->NC_PRE, m->NC_H, sizeof(float) * (size_t)T * (size_t)ns * (size_t)D);
+    nc_wide_read(m->NC_H, L->nc_ar, ns, D, T, m->Y);
+    for (int t = 0; t < T; t++)
+        rmsnorm(m->X + (size_t)t * D, m->Y + (size_t)t * D, L->in_norm, D, m->eps, 1);
+
+    if (!L->full) {
+        /* 3-Householder Gated Delta Product (GDP) */
+        int nh = m->c[C_LIN_NK], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV], nupd = m->nc_gdp_nupd;
+        int CD = nh * (dk + nupd * dk + nupd * dv), VD = nh * dv, K = m->c[C_CONV_K];
+        int ba_stride = nh * (nupd + 1);
+        if (mm_needs_q8_input(m, &L->qkv, T, 0, sens) || mm_needs_q8_input(m, &L->z, T, 0, sens) ||
+            mm_needs_q8_input(m, &L->b, T, 0, sens) || mm_needs_q8_input(m, &L->a, T, 0, sens))
+            quant_rows(m->X, T, D, D, m->qa, m->qad);
+        MMJob jj[4] = {
+            job(&L->qkv, T, m->X, D, m->qa, m->qad, m->QKV, CD),
+            job(&L->z,   T, m->X, D, m->qa, m->qad, m->Z,   VD),
+            job(&L->b,   T, m->X, D, m->qa, m->qad, m->BA,  ba_stride),
+            job(&L->a,   T, m->X, D, m->qa, m->qad, m->BA + nh * nupd, ba_stride)
+        };
+        mm_run(m, jj, 4);
+        /* Depthwise causal conv1d (K) + SiLU on QKV */
+        int nslots = conv_slots(m);
+        for (int t = 0; t < T; t++) {
+            int pos = m->slot0 + t;
+            float *row = m->QKV + (size_t)t * CD;
+            memcpy(L->conv_ring + (size_t)(pos % nslots) * CD, row, sizeof(float) * (size_t)CD);
+            for (int c = 0; c < CD; c++) {
+                float acc = 0.0f;
+                const float *cw = L->conv_w + (size_t)c * K;
+                for (int k = 0; k < K; k++) {
+                    int p = pos - (K - 1 - k);
+                    if (p >= 0) acc += cw[k] * L->conv_ring[(size_t)(p % nslots) * CD + c];
+                }
+                row[c] = acc / (1.0f + expf(-acc));
+            }
+        }
+        /* 3-Householder state recurrence per head */
+        float qn[128], kn[128], oh[64];
+        float inv_sqdk = 1.0f / sqrtf((float)dk);
+        for (int h = 0; h < nh; h++) {
+            float *S = L->S + (size_t)h * (size_t)dk * (size_t)dv;
+            float a_neg = L->A_log[h], dtb = L->dt_bias[h];
+            int q_off = h * dk;
+            int k_base = nh * dk + h * nupd * dk;
+            int v_base = nh * dk + nh * nupd * dk + h * nupd * dv;
+            for (int t = 0; t < T; t++) {
+                const float *r = m->QKV + (size_t)t * CD;
+                const float *ba = m->BA + (size_t)t * ba_stride;
+                double sq = 0.0;
+                for (int i = 0; i < dk; i++) { qn[i] = r[q_off + i]; sq += (double)qn[i] * (double)qn[i]; }
+                float nq = (1.0f / sqrtf((float)sq + 1e-6f)) * inv_sqdk;
+                for (int i = 0; i < dk; i++) qn[i] *= nq;
+                float av = ba[nh * nupd + h] + dtb;
+                float sp = av > 20.0f ? av : log1pf(expf(av));
+                float decay = expf(a_neg * sp);
+                for (int u = 0; u < nupd; u++) {
+                    double sk = 0.0;
+                    const float *ku = r + k_base + u * dk;
+                    const float *vu = r + v_base + u * dv;
+                    for (int i = 0; i < dk; i++) { kn[i] = ku[i]; sk += (double)kn[i] * (double)kn[i]; }
+                    float nk = 1.0f / sqrtf((float)sk + 1e-6f);
+                    for (int i = 0; i < dk; i++) kn[i] *= nk;
+                    float beta = m->nc_beta_scale / (1.0f + expf(-ba[h * nupd + u]));
+                    if (u == 0) {
+                        for (int i = 0; i < dk * dv; i++) S[i] *= decay;
+                    }
+                    for (int j = 0; j < dv; j++) {
+                        float proj = 0.0f;
+                        for (int i = 0; i < dk; i++) proj += S[i * dv + j] * kn[i];
+                        float delta = beta * (vu[j] - proj);
+                        for (int i = 0; i < dk; i++) S[i * dv + j] += kn[i] * delta;
+                    }
+                }
+                for (int j = 0; j < dv; j++) {
+                    float acc = 0.0f;
+                    for (int i = 0; i < dk; i++) acc += S[i * dv + j] * qn[i];
+                    oh[j] = acc;
+                }
+                rmsnorm(oh, oh, L->gnorm, dv, m->eps, 1);
+                const float *zh = m->Z + (size_t)t * VD + h * dv;
+                float *dst = m->CORE + (size_t)t * VD + h * dv;
+                for (int j = 0; j < dv; j++) dst[j] = oh[j] * (zh[j] / (1.0f + expf(-zh[j])));
+            }
+        }
+        if (mm_needs_q8_input(m, &L->out, T, 0, sens)) quant_rows(m->CORE, T, VD, VD, m->qa, m->qad);
+        MMJob jo = job(&L->out, T, m->CORE, VD, m->qa, m->qad, m->Y, D);
+        mm_run(m, &jo, 1);
+    } else {
+        /* DSA Sparse MQA (nkv = 1, hd = 256, NoPE, top-k lightning indexer + dsa.sharing) */
+        int nh = m->c[C_HEADS], hd = L->hd, ih = m->c[C_IDX_HEADS], id = m->c[C_IDX_DIM];
+        int IW = (ih + 1) * id, topk = m->nc_dsa_topk > 0 ? m->nc_dsa_topk : 2048;
+        if (mm_needs_q8_input(m, &L->q, T, 0, sens) || mm_needs_q8_input(m, &L->k, T, 0, sens) ||
+            mm_needs_q8_input(m, &L->v, T, 0, sens) ||
+            (L->has_idx && (mm_needs_q8_input(m, &L->idx_qk, T, 0, sens) || mm_needs_q8_input(m, &L->nc_idx_head, T, 0, sens))))
+            quant_rows(m->X, T, D, D, m->qa, m->qad);
+        MMJob jj[5]; int nj = 0;
+        jj[nj++] = job(&L->q, T, m->X, D, m->qa, m->qad, m->QP, nh * hd);
+        jj[nj++] = job(&L->k, T, m->X, D, m->qa, m->qad, m->KP, hd);
+        jj[nj++] = job(&L->v, T, m->X, D, m->qa, m->qad, m->VP, hd);
+        if (L->has_idx) {
+            jj[nj++] = job(&L->idx_qk, T, m->X, D, m->qa, m->qad, m->IDX, IW);
+            jj[nj++] = job(&L->nc_idx_head, T, m->X, D, m->qa, m->qad, m->NC_IDX_W, ih);
+        }
+        mm_run(m, jj, nj);
+        /* Q/K norm (NoPE) and KV store */
+        for (int t = 0; t < T; t++) {
+            int pos = m->slot0 + t;
+            for (int h = 0; h < nh; h++) {
+                float *qh = m->QH + ((size_t)t * nh + h) * hd;
+                const float *qp = m->QP + ((size_t)t * nh + h) * hd;
+                if (L->q_norm) rmsnorm(qh, qp, L->q_norm, hd, m->eps, 1);
+                else memcpy(qh, qp, sizeof(float) * (size_t)hd);
+            }
+            float kh[512];
+            if (L->k_norm) rmsnorm(kh, m->KP + (size_t)t * hd, L->k_norm, hd, m->eps, 1);
+            else memcpy(kh, m->KP + (size_t)t * hd, sizeof(float) * (size_t)hd);
+            kv_store(m->kvt, L->kc + (size_t)pos * (size_t)L->kv_row, kh, hd);
+            kv_store(m->kvt, L->vc + (size_t)pos * (size_t)L->kv_row, m->VP + (size_t)t * hd, hd);
+        }
+        /* Lightning Indexer (skipped when L->nc_dsa_reuse is set: reuses previous DSA block's NC_DSA_SEL/NSEL!) */
+        if (L->has_idx) {
+            for (int t = 0; t < T; t++) {
+                int pos = m->slot0 + t;
+                const float *kr = m->IDX + (size_t)t * IW + (size_t)ih * id;
+                float *kd = L->idx_comp + (size_t)pos * id;
+                double mean = 0.0;
+                for (int i = 0; i < id; i++) mean += kr[i];
+                mean /= (double)id;
+                double var = 0.0;
+                for (int i = 0; i < id; i++) { double d = kr[i] - mean; var += d * d; }
+                float inv = (float)(1.0 / sqrt(var / (double)id + 1e-6));
+                for (int i = 0; i < id; i++) {
+                    float v = (float)(kr[i] - mean) * inv;
+                    if (L->idx_kn) v *= L->idx_kn[i];
+                    if (L->idx_qn) v += L->idx_qn[i];
+                    kd[i] = v;
+                }
+            }
+            for (int t = 0; t < T; t++) {
+                int lim = m->slot0 + t + 1;
+                int *sel = m->NC_DSA_SEL + (size_t)t * topk;
+                if (lim <= topk) {
+                    for (int p = 0; p < lim; p++) sel[p] = p;
+                    m->NC_DSA_NSEL[t] = lim;
+                } else {
+                    float *sc = m->NC_DSA_SC + (size_t)t * m->ctx;
+                    const float *wh = m->NC_IDX_W + (size_t)t * ih;
+                    for (int p = 0; p < lim; p++) {
+                        const float *kp = L->idx_comp + (size_t)p * id;
+                        float total = 0.0f;
+                        for (int h = 0; h < ih; h++) {
+                            const float *qh = m->IDX + (size_t)t * IW + (size_t)h * id;
+                            float dp = 0.0f;
+                            for (int i = 0; i < id; i++) dp += qh[i] * kp[i];
+                            if (dp > 0.0f) total += wh[h] * dp;
+                        }
+                        sc[p] = total;
+                    }
+                    m->NC_DSA_NSEL[t] = topk;
+                    for (int k = 0; k < topk; k++) {
+                        float bv = -3.4e38f; int bi = -1;
+                        for (int p = 0; p < lim; p++) {
+                            if (sc[p] > bv || (sc[p] == bv && (bi < 0 || p < bi))) { bv = sc[p]; bi = p; }
+                        }
+                        sel[k] = bi;
+                        sc[bi] = -3.4e38f;
+                    }
+                }
+            }
+        }
+        /* Sparse MQA attention over NC_DSA_SEL */
+        float ascale = 1.0f / sqrtf((float)hd);
+        for (int t = 0; t < T; t++) {
+            int nsel = m->NC_DSA_NSEL[t];
+            const int *sel = m->NC_DSA_SEL + (size_t)t * topk;
+            for (int h = 0; h < nh; h++) {
+                const float *qh = m->QH + ((size_t)t * nh + h) * hd;
+                float *ao = m->AO + ((size_t)t * nh + h) * hd;
+                memset(ao, 0, sizeof(float) * (size_t)hd);
+                float m_run = -3.4e38f, l_run = 0.0f;
+                for (int k = 0; k < nsel; k++) {
+                    int pos = sel[k];
+                    float sc = kv_dot(m->kvt, qh, L->kc + (size_t)pos * (size_t)L->kv_row, hd) * ascale;
+                    float m_new = sc > m_run ? sc : m_run;
+                    float alpha = (k == 0) ? 0.0f : expf(m_run - m_new);
+                    float w = expf(sc - m_new);
+                    if (k > 0) for (int d = 0; d < hd; d++) ao[d] *= alpha;
+                    kv_axpy(m->kvt, ao, w, L->vc + (size_t)pos * (size_t)L->kv_row, hd);
+                    l_run = l_run * alpha + w;
+                    m_run = m_new;
+                }
+                float inv_l = l_run > 0.0f ? (1.0f / l_run) : 0.0f;
+                for (int d = 0; d < hd; d++) ao[d] *= inv_l;
+            }
+        }
+        if (mm_needs_q8_input(m, &L->o, T, 0, sens)) quant_rows(m->AO, T, nh * hd, nh * hd, m->qa, m->qad);
+        MMJob jo = job(&L->o, T, m->AO, nh * hd, m->qa, m->qad, m->Y, D);
+        mm_run(m, &jo, 1);
+    }
+
+    nc_wide_update(m->NC_H, m->Y, L->nc_am, L->nc_aw, ns, D, T);
+
+    if (L->nc_has_ffn == 1) {
+        int I = L->inter;
+        float cap = m->nc_sqrelu_cap > 0.0f ? m->nc_sqrelu_cap : 16.0f;
+        nc_wide_read(m->NC_H, L->nc_fr, ns, D, T, m->Y);
+        for (int t = 0; t < T; t++)
+            rmsnorm(m->X + (size_t)t * D, m->Y + (size_t)t * D, L->post_norm, D, m->eps, 1);
+        if (mm_needs_q8_input(m, &L->mlp_up, T, 0, sens)) quant_rows(m->X, T, D, D, m->qa, m->qad);
+        MMJob j1 = job(&L->mlp_up, T, m->X, D, m->qa, m->qad, m->GU, I);
+        mm_run(m, &j1, 1);
+        for (size_t i = 0; i < (size_t)T * I; i++) m->Hs[i] = nc_clamped_sqrelu(m->GU[i], cap);
+        if (mm_needs_q8_input(m, &L->mlp_down, T, 0, sens)) quant_rows(m->Hs, T, I, I, m->qa, m->qad);
+        MMJob j2 = job(&L->mlp_down, T, m->Hs, I, m->qa, m->qad, m->Y, D);
+        mm_run(m, &j2, 1);
+        nc_wide_update(m->NC_H, m->Y, L->nc_fm, L->nc_fw, ns, D, T);
+    } else if (L->nc_has_ffn == 2) {
+        int E = m->c[C_EXPERTS], K = m->c[C_TOPK], lat = m->nc_latent;
+        float cap = m->nc_sqrelu_cap > 0.0f ? m->nc_sqrelu_cap : 16.0f;
+        const float *src_h = m->nc_shortcut_pos1 ? m->NC_PRE : m->NC_H;
+        nc_wide_read(src_h, L->nc_fr, ns, D, T, m->Y);
+        for (int t = 0; t < T; t++)
+            rmsnorm(m->X + (size_t)t * D, m->Y + (size_t)t * D, L->post_norm, D, m->eps, 1);
+        if (mm_needs_q8_input(m, &L->router, T, 0, sens) || mm_needs_q8_input(m, &L->nc_lat_in, T, 0, sens))
+            quant_rows(m->X, T, D, D, m->qa, m->qad);
+        MMJob jr[2] = {
+            job(&L->router, T, m->X, D, m->qa, m->qad, m->RL, E),
+            job(&L->nc_lat_in, T, m->X, D, m->qa, m->qad, m->NC_LAT, lat)
+        };
+        mm_run(m, jr, 2);
+        /* NORMALIZED_SIGMOID top-K router with score-space router_bias + routed_scale */
+        for (int t = 0; t < T; t++) {
+            const float *rl = m->RL + (size_t)t * E;
+            int *ti = m->topi + (size_t)t * K;
+            float *tw = m->topw + (size_t)t * K;
+            float sig[1024], sc[1024];
+            for (int e = 0; e < E; e++) {
+                float s = 1.0f / (1.0f + expf(-rl[e]));
+                sig[e] = s;
+                sc[e] = s + (L->router_bias ? L->router_bias[e] : 0.0f);
+            }
+            float sum = 0.0f;
+            for (int k = 0; k < K; k++) {
+                float bv = -3.4e38f; int bi = 0;
+                for (int e = 0; e < E; e++) {
+                    if (sc[e] > bv) { bv = sc[e]; bi = e; }
+                }
+                ti[k] = bi; tw[k] = sig[bi]; sum += sig[bi]; sc[bi] = -3.4e38f;
+            }
+            float mult = sum > 0.0f ? (m->nc_routed_scale / sum) : 0.0f;
+            for (int k = 0; k < K; k++) tw[k] *= mult;
+        }
+        float *lat_out = m->NC_LAT + (size_t)T * lat;
+        nc_moe_cpu(m, L, T, m->NC_LAT, m->topi, m->topw, NULL, lat_out);
+        for (int t = 0; t < T; t++)
+            rmsnorm(lat_out + (size_t)t * lat, lat_out + (size_t)t * lat, L->nc_lat_norm, lat, m->eps, 1);
+        if (mm_needs_q8_input(m, &L->nc_lat_out, T, 0, sens)) quant_rows(lat_out, T, lat, lat, m->qa, m->qad);
+        MMJob jlo = job(&L->nc_lat_out, T, lat_out, lat, m->qa, m->qad, m->Y, D);
+        mm_run(m, &jlo, 1);
+        if (L->sh_up.data) {
+            int SI = (int)L->sh_up.rows;
+            nc_wide_read(m->NC_H, L->nc_sr ? L->nc_sr : L->nc_fr, ns, D, T, m->Xs);
+            for (int t = 0; t < T; t++)
+                rmsnorm(m->X + (size_t)t * D, m->Xs + (size_t)t * D, L->nc_sh_norm ? L->nc_sh_norm : L->post_norm, D, m->eps, 1);
+            if (mm_needs_q8_input(m, &L->sh_up, T, 0, sens)) quant_rows(m->X, T, D, D, m->qa, m->qad);
+            MMJob js1 = job(&L->sh_up, T, m->X, D, m->qa, m->qad, m->GU, SI);
+            mm_run(m, &js1, 1);
+            for (size_t i = 0; i < (size_t)T * SI; i++) m->Hs[i] = nc_clamped_sqrelu(m->GU[i], cap);
+            if (mm_needs_q8_input(m, &L->sh_down, T, 0, sens)) quant_rows(m->Hs, T, SI, SI, m->qa, m->qad);
+            MMJob js2 = job(&L->sh_down, T, m->Hs, SI, m->qa, m->qad, m->Xs, D);
+            mm_run(m, &js2, 1);
+            for (size_t i = 0; i < (size_t)T * D; i++) m->Y[i] += m->Xs[i];
+        }
+        nc_wide_update(m->NC_H, m->Y, L->nc_fm, L->nc_fw, ns, D, T);
+    }
+}
 static int layer_forward_mode(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int phase) {
+    if (m->nemochonk) { nc_layer_forward(m, L, T); return 0; }
     const char *timing=T>1?getenv("VKLLM_PROMPT_TIMING"):NULL;
     int measure=timing && !strcmp(timing,"1");
     double start=measure?now_sec():0;
@@ -6296,7 +6828,7 @@ static int layer_forward_mode(Model *m, Layer *L, int T, int spill, QuestVerify 
         return 0;
     }
     if (tap) moe_stage(m,"output",T,m->c[C_HIDDEN],m->Y);
-    if (L->pa_norm) post_norm_rows(m, L->pa_norm, T);
+    if (L->pa_norm) post_norm_rows_eps(m, L->pa_norm, T, m->post_norm_eps);
     ProjectionCoverage *trace = profile ? local_target(m,L) : NULL;
     if (trace) {
         trace->mix_active = &trace->work[profile->phase];
@@ -6316,7 +6848,7 @@ static int layer_forward_mode(Model *m, Layer *L, int T, int spill, QuestVerify 
     double premlp=measure?now_sec():0;
     { MP_BEGIN; if (L->moe) moe(m, L, T); else dense_mlp(m,L,T,phase==QVA_VERIFY); MP_END(MP_MLP); }
     double postmlp=measure?now_sec():0;
-    if (L->pf_norm) post_norm_rows(m, L->pf_norm, T);
+    if (L->pf_norm) post_norm_rows_eps(m, L->pf_norm, T, m->post_norm_eps);
     mix_out(m, T);
     if (L->ple_gate.data) ple_block(m, L, T);
     if (L->scalar != 0.0f) {
@@ -8504,6 +9036,7 @@ static void gg_skip(GgufRd *r, uint32_t type) {
 }
 static void cvec_load(Model *m, const ModelOptions *opt) {
     int D = m->c[C_HIDDEN], NL = m->c[C_LAYERS];
+    int max_nl = m->ink ? m->ink->nvis : NL;
     MappedFile f;
     if (map_file(opt->control_vector, &f)) { fprintf(stderr, "error: cannot open control vector %s\n", opt->control_vector); exit(1); }
     GgufRd r = {f.base, f.base + f.size, 0};
@@ -8520,7 +9053,7 @@ static void cvec_load(Model *m, const ModelOptions *opt) {
     }
     typedef struct { int layer, k; uint64_t off; } TI;
     TI *ti = (TI *)calloc(nt ? nt : 1, sizeof(TI));
-    int n = 0;
+    int n = 0, per_visit = 0;
     for (uint64_t i = 0; i < nt && !r.bad; i++) {
         uint64_t nl; const uint8_t *name = gg_str(&r, &nl);
         uint32_t nd = (uint32_t)gg_u(&r, 4); uint64_t cnt = 1;
@@ -8541,26 +9074,28 @@ static void cvec_load(Model *m, const ModelOptions *opt) {
                     "(the vector was made for another model)\n", opt->control_vector, nm, (unsigned long long)cnt, type, D);
             exit(1);
         }
-        if (layer < 0 || layer >= NL) {
+        if (layer < 0 || layer >= max_nl) {
             fprintf(stderr, "error: %s: %s is for a layer this model does not have (it has %d; the vector was made for "
-                    "another model)\n", opt->control_vector, nm, NL);
+                    "another model)\n", opt->control_vector, nm, max_nl);
             exit(1);
         }
+        if (m->ink && layer >= NL) per_visit = 1;
         ti[n].layer = layer; ti[n].k = k; ti[n].off = off; n++;
     }
     uint64_t data = ((uint64_t)(r.p - f.base) + align - 1) / align * align;
     if (r.bad) { fprintf(stderr, "error: %s: damaged GGUF file\n", opt->control_vector); exit(1); }
-    m->cvec_buf = (float *)rm_aligned(m,RM_SCRATCH,sizeof(float) * (size_t)NL * CVEC_MAXK * D);
-    float *raw = (float *)calloc((size_t)NL * CVEC_MAXK * D, sizeof(float));
+    int slots = (m->ink && per_visit) ? max_nl : NL;
+    m->cvec_buf = (float *)rm_aligned(m,RM_SCRATCH,sizeof(float) * (size_t)slots * CVEC_MAXK * D);
+    float *raw = (float *)calloc((size_t)slots * CVEC_MAXK * D, sizeof(float));
     m->cvec_scale = opt->cvec_scale; m->cvec_mode = opt->cvec_mode; m->cvec_n = 0;
     int first = opt->cvec_first, last = opt->cvec_last;
-    if (first == 0 && last == 0) last = NL - 1;
+    if (first == 0 && last == 0) last = slots - 1;
     for (int i = 0; i < n; i++) {
         if (data + ti[i].off + (uint64_t)D * 4 > f.size) { fprintf(stderr, "error: %s: file is cut short\n", opt->control_vector); exit(1); }
         memcpy(raw + ((size_t)ti[i].layer * CVEC_MAXK + ti[i].k) * D, f.base + data + ti[i].off, sizeof(float) * D);
     }
     double *q = (double *)malloc(sizeof(double) * D);
-    for (int l = first < 0 ? 0 : first; l <= last && l < NL; l++) {
+    for (int l = first < 0 ? 0 : first; l <= last && l < slots; l++) {
         int K = 0;
         float *dst = m->cvec_buf + (size_t)l * CVEC_MAXK * D;
         for (int k = 0; k < CVEC_MAXK; k++) {
@@ -8584,7 +9119,8 @@ static void cvec_load(Model *m, const ModelOptions *opt) {
             K++;
         }
         if (!K) continue;
-        m->layers[l].cvec = dst; m->layers[l].cvec_k = K;
+        if (m->ink && per_visit) { m->ink->visit_cvec[l] = dst; m->ink->visit_cvec_k[l] = K; }
+        else { m->layers[l].cvec = dst; m->layers[l].cvec_k = K; }
         m->cvec_n++;
     }
     free(q); free(raw); free(ti);
@@ -8647,6 +9183,7 @@ static void lm_head_grammar(Model *m, const float *x, float *logits, const int *
         } else {
             dot_rows(&j.W0, row, 1, j.xf, j.xf_stride, j.xq, j.xd, D, &v);
         }
+        if (m->muse_out_mul > 0.0f && m->muse_out_mul != 1.0f && v > -1e30f) v *= m->muse_out_mul;
         if (m->softcap > 0 && v > -1e30f) v = m->softcap * tanhf(v / m->softcap);
         logits[row] = v;
     }
@@ -8681,13 +9218,24 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
         if (embeds && is_embed && is_embed[t]) memcpy(m->X + (size_t)t * D, embeds + (size_t)t * D, sizeof(float) * D);
         else {
             dequant_row(&m->embed, tokens[t], m->X + (size_t)t * D);
+            if (m->embed_rms_norm) {
+                float *xr = m->X + (size_t)t * D;
+                double ss = 0.0;
+                for (int i = 0; i < D; i++) ss += (double)xr[i] * (double)xr[i];
+                float inv = (float)(1.0 / sqrt(ss / (double)D + (double)m->eps));
+                for (int i = 0; i < D; i++) xr[i] *= inv;
+            }
             if (m->embed_scale > 0) for (int i = 0; i < D; i++) m->X[(size_t)t * D + i] *= m->embed_scale;   /* Gemma 4: embeddings times sqrt(hidden) */
         }
         for (int s = 0; s < HC; s++) memcpy(m->H + (size_t)t * W + s * D, m->X + (size_t)t * D, sizeof(float) * D);
+        if (m->nemochonk) {
+            for (int s = 0; s < m->nc_streams; s++)
+                memcpy(m->NC_H + ((size_t)t * m->nc_streams + s) * D, m->X + (size_t)t * D, sizeof(float) * D);
+        }
     }
     if (m->gple_dim) gple_prepare(m, tokens, T);
     /* the output head on the GPU: requested before the layers run, done in the same submit as the last one */
-    int t0 = (flags & FWD_ALL_LOGITS) ? 0 : T - 1, ghead = logits && !(flags & FWD_HIDDEN) && m->head_gpu && T - t0 <= SPEC_MAX + 1;
+    int t0 = (flags & FWD_ALL_LOGITS) ? 0 : T - 1, ghead = logits && !(flags & FWD_HIDDEN) && !m->hid_dump && m->head_gpu && T - t0 <= SPEC_MAX + 1;
     m->picked = m->drew = 0;
     if (ghead) {
         GpuHeadReq r = {0};
@@ -8715,6 +9263,19 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
             return -1;
         }
         if (l == m->gpu_first && m->gpu_last > m->gpu_first && gpo_gate) {
+            if (m->hid_dump) {
+                for (int gl = l; gl < m->gpu_last; gl++) {
+                    if (gl == m->c[C_PLE_LAYER]) {
+                        int rc = ple_forward(m, T);
+                        if (rc) { MP_END(MP_LAYERS); return rc; }
+                    }
+                    { MP_BEGIN; gpu_run_layers(m->gpu, session_graph(m), gl, gl + 1, T, (flags & FWD_SPEC) != 0); MP_END(MP_GPU_HOST); }
+                    if (gpu_failed(m->gpu)) { MP_END(MP_LAYERS); return -1; }
+                    hid_capture(m, gl, T);
+                }
+                l = m->gpu_last - 1;
+                continue;
+            }
             /* the Engram injection (CPU) sits before layer PLE: split the GPU run there */
             int a = l, b = m->gpu_last, ple = m->c[C_PLE_LAYER];
             if (ple >= a && ple < b) {
@@ -8769,6 +9330,8 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
         if (m->hid_dump) hid_capture(m, l, T);
         if (m->df.on && m->df.cap_after[l] >= 0) df_capture(m, m->df.cap_after[l], T, m->H);
     }
+    if (m->nemochonk && m->gpu_last < m->c[C_LAYERS])
+        nc_wide_read(m->NC_H, m->nc_head_read, m->nc_streams, D, T, m->H);
     if (trace_rows && T==1) trace_residual(m->H,D,m->pos,m->c[C_LAYERS]-1);
     m->cap_slot = -1;
     if (m->df.on && m->df.cap_final >= 0) {   /* the final mix/norm is the last capture slot */
@@ -8822,6 +9385,13 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
 #endif
                 if (!m->picked) head_scores(m, m->X, n, logits, drafting ? m->head_capacity : m->head_c);
                 MP_END(MP_TARGET_HEAD);
+                if (!m->picked && m->muse_out_mul > 0.0f && m->muse_out_mul != 1.0f) {
+                    int Vm = m->c[C_VOCAB];
+                    for (int ri = 0; ri < n; ri++) {
+                        float *lr = logits + (size_t)ri * Vm;
+                        for (int vi = 0; vi < Vm; vi++) if (lr[vi] > -1e30f) lr[vi] *= m->muse_out_mul;
+                    }
+                }
                 if (m->softcap > 0) softcap_rows(m, logits, n);
             }
         }
@@ -9242,7 +9812,8 @@ void model_reset(Model *m) {
     if (m->ss) { ss_runtime(m)->broken = ss_runtime(m)->drafting = ss_runtime(m)->verifying = 0; m->ss_on = 0; }
     m->pos = 0; m->snap_n = m->spec_rows = 0;
     memset(m->draft_mark, 0, sizeof m->draft_mark);
-    int CD = 2 * m->c[C_LIN_NK] * m->c[C_LIN_DK] + m->c[C_LIN_NV] * m->c[C_LIN_DV];
+    int CD = m->nemochonk ? (m->c[C_LIN_NK] * (m->c[C_LIN_DK] + m->nc_gdp_nupd * m->c[C_LIN_DK] + m->nc_gdp_nupd * m->c[C_LIN_DV]))
+                          : (2 * m->c[C_LIN_NK] * m->c[C_LIN_DK] + m->c[C_LIN_NV] * m->c[C_LIN_DV]);
     for (int l = 0; l < m->c[C_LAYERS]; l++) {
         Layer *L = &m->layers[l];
         if (L->full || L->gpu) continue;
@@ -9312,6 +9883,7 @@ void model_rescore(Model *m, int row, const int *ids, int n, float *logits_row) 
     for (int i = 0; i < n; i++) {
         float r;
         dot_rows(&m->lm_head, ids[i], 1, x, D, m->qa, m->qad, D, &r);
+        if (m->muse_out_mul > 0.0f && m->muse_out_mul != 1.0f) r *= m->muse_out_mul;
         logits_row[ids[i]] = m->softcap > 0 ? m->softcap * tanhf(r / m->softcap) : r;
     }
 }
@@ -9406,7 +9978,8 @@ typedef struct {
 static int state_io(Model *m, SIO *f, int wr, const StateHdr *h) {
 #define IO(ptr, bytes) do { if (sio_rw(f, (void *)(ptr), (size_t)(bytes), wr)) return -1; } while (0)
     int pos = h->pos, D = m->c[C_HIDDEN];
-    int CD = 2 * m->c[C_LIN_NK] * m->c[C_LIN_DK] + m->c[C_LIN_NV] * m->c[C_LIN_DV];
+    int CD = m->nemochonk ? (m->c[C_LIN_NK] * (m->c[C_LIN_DK] + m->nc_gdp_nupd * m->c[C_LIN_DK] + m->nc_gdp_nupd * m->c[C_LIN_DV]))
+                          : (2 * m->c[C_LIN_NK] * m->c[C_LIN_DK] + m->c[C_LIN_NV] * m->c[C_LIN_DV]);
     size_t ssz = (size_t)m->c[C_LIN_NV] * m->c[C_LIN_DK] * m->c[C_LIN_DV];
     IO(m->hist, sizeof(int) * pos);
     IO(m->rp, sizeof(int) * 3 * pos);
@@ -9437,6 +10010,12 @@ static int state_io(Model *m, SIO *f, int wr, const StateHdr *h) {
                 size_t row = (size_t)L->nkv * L->kv_row;
                 int kv_rows = (L->kv_ring > 0 && L->kv_ring < pos) ? L->kv_ring : pos;
                 if (sio_cpu_kv(f,L->kc,kv_rows,row,wr) || sio_cpu_kv(f,L->vc,kv_rows,row,wr)) return -1;
+                if (m->kvt == KV_BIPHASIC && m->kv_frontier > 0) {
+                    size_t foff = (size_t)m->ctx * row;
+                    size_t fbytes = kv_biphasic_front_bytes(L->nkv, L->hd, m->kv_frontier);
+                    IO(L->kc + foff, fbytes);
+                    IO(L->vc + foff, fbytes);
+                }
                 /* Sparse selection uses extrema from the original projection.
                    Dequantizing the stored keys would change the ranking. */
                 if (m->qsp && L->qpb) {
@@ -10125,7 +10704,8 @@ static int mem_head_type(const VkllmTensor *t) {
     if (!t || t->ndim!=2 || (t->shape[1]%4)) return 0;
     int bt = weight_rp_base((int)t->type);
     return bt==WT_F32 || bt==WT_Q8 || bt==WT_Q4 ||
-           bt==WT_IQ4NL || bt==WT_KF4 || bt==WT_Q3 || bt==WT_Q2A ||
+           bt==WT_IQ4NL || bt==WT_KF4 || bt==WT_Q3 || bt==WT_Q2A || bt==WT_MXFP4 ||
+           (bt==WT_EXL3 && !(t->shape[0]%128) && !(t->shape[1]%256)) ||
            ((bt==WT_GG_Q4_K || bt==WT_GG_Q6_K) && !(t->shape[1]%256));
 }
 static int mem_head_matrix(uint64_t *dst,const VkllmTensor *t,uint64_t rows) {
@@ -10133,6 +10713,12 @@ static int mem_head_matrix(uint64_t *dst,const VkllmTensor *t,uint64_t rows) {
     int bt = weight_rp_base((int)t->type);
     if (bt==WT_F32) {
         MADD(n,rows,cols,4); MADD(*dst,mem_align(n,256),1,1);
+    } else if (bt==WT_EXL3) {
+        uint64_t rb = t->shape[0] ? (t->nbytes / t->shape[0]) : 0;
+        MADD(n,rows,rb,1); MADD(*dst,mem_align(n,256),1,1);
+    } else if (bt==WT_MXFP4) {
+        MADD(n,rows,cols/2,1); MADD(*dst,mem_align(n,256),1,1);
+        n=4; MADD(n,rows,blocks,1); MADD(*dst,mem_align(n,256),1,1);
     } else if (bt==WT_GG_Q4_K || bt==WT_GG_Q6_K) {
         MADD(n,rows,qmat_row_bytes(bt,(int)cols),1);
         MADD(*dst,mem_align(n,256),1,1);
@@ -10239,6 +10825,11 @@ static int swa_ring_slots(int window, int has_idx, int qsp, int has_qssd, int lo
     return (r > 0 && r < ctx) ? (int)r : 0;
 }
 
+static int kv_frontier_env(int ctx) {
+    const char *e = getenv("VKLLM_KV_FRONTIER");
+    return kv_biphasic_clamp_frontier(e && *e ? atoi(e) : 0, ctx);
+}
+
 int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
                           int threads, int gpu_layers, int slots, int prefix,
                           int vision, ModelMemory *m) {
@@ -10246,7 +10837,7 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     const ModelFileInfo *info = model_meta_info(meta);
     if (!h || !info || !o || !m || o->ctx_len < 1 || o->ctx_len >= INT_MAX/3 ||
         o->batch < 0 || o->batch >= INT_MAX - 1 || threads < 1 || threads > 256 ||
-        slots < 1 || slots > 16 || o->kv_type < -1 || o->kv_type > 2) return -1;
+        slots < 1 || slots > 16 || o->kv_type < -1 || o->kv_type > KV_BIPHASIC) return -1;
     memset(m, 0, sizeof *m);
     const int32_t *c = h->cfg;
     const int nl = c[C_LAYERS];
@@ -10261,8 +10852,10 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     int gemma = c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 2);
     const int si = c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 8) != 0;
     const int mla = c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 32) != 0;
+    const int muse = c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & GFLAG_MUSE) != 0;
+    const int nemochonk = c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & GFLAG_NEMOCHONK) != 0;
     const int scalar_gate = (gg && gg->lfm3) || si;
-    if (c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 8) && gpu_layers > 0 && gpu_layers < nl) return -1;
+    if (c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & (8 | GFLAG_NEMOCHONK)) && gpu_layers > 0 && gpu_layers < nl) return -1;
     if (c[C_FAMILY] == FAMILY_LLAMA && (c[C_G_FLAGS] & 16) && gpu_layers > 0) return -1;
     int first_share = gemma && c[C_G_KVSHARE] > 0 ? nl - c[C_G_KVSHARE] : nl;
     if (first_share < 1) return -1;
@@ -10314,7 +10907,12 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     uint64_t nk = c[C_LIN_NK], nv = c[C_LIN_NV], dk = c[C_LIN_DK], dv = c[C_LIN_DV], VD = 0, CD = 0;
     MADD(VD,nv,dv,1); MADD(CD,nk,dk,2); MADD(CD,VD,1,1);
     if (gg && gg->lfm2) { CD=3*D; VD=D; }
+    if (nemochonk) {
+        uint64_t nupd = c[C_HC_RANK] > 0 ? (uint64_t)c[C_HC_RANK] : 3;
+        CD = nk * (dk + nupd * dk + nupd * dv);
+    }
     uint64_t ZD = (scalar_gate && nh > VD) ? nh : VD;
+    if (muse && nh * hd > ZD) ZD = nh * hd;
     int has_vres = 0, gemma_moe_layers = 0;
     uint64_t kvh[MAX_LAYERS], head[MAX_LAYERS], idx[MAX_LAYERS], DI = c[C_INTER];
     for (int l = 0; l < nl; ++l) {
@@ -10391,7 +10989,7 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     MADD(m->scratch,mem_max(W,4096),16,1);
     MADD(m->scratch,qa,2,1);
     MADD(m->scratch,XD_ROW(qa/QBLOCK)+64,8,1);
-    MADD(m->scratch,B,CD+ZD+VD+2*nv+4*nh*hd+(has_vres?3:2)*nkv*hd,4);
+    MADD(m->scratch,B,CD+ZD+VD+(nemochonk ? ((c[C_HC_RANK]>0?(uint64_t)c[C_HC_RANK]:3)+1)*nv : 2*nv)+4*nh*hd+(has_vres?3:2)*nkv*hd,4);
     MADD(m->scratch,B,((ih+1)+(ih?ih:1))*(id?id:1),4);
     MADD(m->scratch,B,(uint64_t)c[C_IDX_BUDGET]+rat+2,4);
     MADD(m->scratch,threads,ctx,8);
@@ -10435,6 +11033,17 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
         MADD(m->scratch, B * nh, kvr, 4);
         MADD(m->scratch, B * nh, vd, 4);
     }
+    if (nemochonk) {
+        const VkllmTensor *thr = model_meta_find(meta, "nc.head_read");
+        uint64_t ns = (thr && thr->ndim == 1 && thr->shape[0] > 0) ? thr->shape[0] : 3;
+        uint64_t lat = c[C_G_PLE] > 0 ? (uint64_t)c[C_G_PLE] : 768;
+        uint64_t topk = c[C_IDX_BUDGET] > 0 ? (uint64_t)c[C_IDX_BUDGET] : 2048;
+        MADD(m->scratch, B, 2 * ns * D, 4);
+        MADD(m->scratch, B, (K + 1) * lat, 4);
+        MADD(m->scratch, B, ih ? ih : 1, 4);
+        MADD(m->scratch, B, ctx, 4);
+        MADD(m->scratch, B, topk + 1, 4);
+    }
     {
         int eff_lut_mode = lut_resolve_mode(g_lut_mode);
         int eff_lut_prec = lut_resolve_prec(g_lut_prec);
@@ -10471,17 +11080,22 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
             uint64_t row = kv_row_bytes(m->kv_format,(int)dim);
             if (owned) {
                 int lwin = (l < nl && h->layer_types[l] == 2) ? c[C_WINDOW] : 0;
-                int lring = (l < nl && slots <= 1 && g_multi_slot <= 1) ? swa_ring_slots(lwin, (int)idx[l], qsp, qssd, o->loopres, (int)B, (int)ctx) : 0;
+                int lring = (m->kv_format != KV_BIPHASIC && l < nl && slots <= 1 && g_multi_slot <= 1) ? swa_ring_slots(lwin, (int)idx[l], qsp, qssd, o->loopres, (int)B, (int)ctx) : 0;
                 uint64_t lctx = lring > 0 ? (uint64_t)lring : ctx;
-                if (cpu) MADD(m->kv,lctx,heads,2*row);
+                uint64_t fbytes = (m->kv_format == KV_BIPHASIC && l < nl) ? (uint64_t)kv_biphasic_front_bytes((int)heads, (int)dim, kv_frontier_env((int)ctx)) : 0;
+                if (cpu) {
+                    MADD(m->kv,lctx,heads,2*row);
+                    if (fbytes) MADD(m->kv,fbytes,2,1);
+                }
                 if (dev) {
-                    uint64_t full_buf = mem_align(lctx*heads*row,256);
+                    uint64_t full_buf = mem_align(lctx*heads*row + fbytes,256);
                     uint64_t initial = o->kv_initial > 0 && o->kv_initial < (int)lctx ? (uint64_t)o->kv_initial : lctx;
                     MADD(m->device,full_buf,2,1);
-                    MADD(m->device_kv_initial,mem_align(initial*heads*row,256),2,1);
+                    MADD(m->device_kv_initial,mem_align(initial*heads*row + fbytes,256),2,1);
                     if (initial < lctx) upload_old = mem_max(upload_old,2*full_buf);
                 }
                 MADD(snap,lctx,heads,2*row); /* host snapshot owns a copy even for GPU layers */
+                if (fbytes) MADD(snap,fbytes,2,1);
             }
             if (l < nl && idx[l]) {
                 uint64_t elems = rat+RING_EXTRA+ctx/rat+1;
@@ -10795,14 +11409,17 @@ static void alloc_layer_state(Model *m, Layer *L, int spec) {
     int ctx = m->ctx, nkv = L->nkv;
     L->kv_row = kv_row_bytes(m->kvt, L->hd);
     int nk = m->c[C_LIN_NK], nv = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV];
-    int CD = 2 * nk * dk + nv * dv, id = m->c[C_IDX_DIM], ratio = m->c[C_IDX_RATIO];
+    int CD = m->nemochonk ? (nk * (dk + m->nc_gdp_nupd * dk + m->nc_gdp_nupd * dv)) : (2 * nk * dk + nv * dv);
+    int id = m->c[C_IDX_DIM], ratio = m->c[C_IDX_RATIO];
     if (L->gpu) return;   /* lives in GPU memory */
     if (L->full && L->kv_src >= 0) {   /* Gemma 4: the cache of an earlier layer */
         L->kc = m->layers[L->kv_src].kc; L->vc = m->layers[L->kv_src].vc;
     } else if (L->full) {
         int lctx = L->kv_ring > 0 ? L->kv_ring : ctx;
-        L->kc = (uint8_t *)rm_aligned(m,RM_KV,(size_t)lctx * nkv * L->kv_row);
-        L->vc = (uint8_t *)rm_aligned(m,RM_KV,(size_t)lctx * nkv * L->kv_row);
+        size_t half_b = (size_t)lctx * nkv * L->kv_row +
+                        (m->kvt == KV_BIPHASIC && m->kv_frontier > 0 ? kv_biphasic_front_bytes(nkv, L->hd, m->kv_frontier) : 0);
+        L->kc = (uint8_t *)rm_aligned(m,RM_KV,half_b);
+        L->vc = (uint8_t *)rm_aligned(m,RM_KV,half_b);
         if (L->has_idx) {
             /* Retained index and page envelopes follow the same KV ownership
                as model_memory_estimate. They are not reusable scratch. */
@@ -10838,7 +11455,8 @@ static void alloc_layer_state(Model *m, Layer *L, int spec) {
    free RAM without a GPU), so a long context does not push the dense weights and the hot-expert cache out of VRAM. gpu: the opened GPU or NULL. */
 static void kv_pick(Model *m, const ModelOptions *opt, const Gpu *gpu) {
     int nfull = 0, hd = m->c[C_HEAD_DIM], bad = 0;
-    double elems[3] = {0, 0, 0};   /* bytes of the cache at full context for f16 / q8 / q4 */
+    int wf = kv_frontier_env(m->ctx);
+    double elems[4] = {0, 0, 0, 0};   /* bytes of the cache at full context for f16 / q8 / q4 / biphasic */
     for (int l = 0; l < m->c[C_LAYERS]; l++) {
         const Layer *L = &m->layers[l];
         if (!L->full) continue;
@@ -10847,20 +11465,30 @@ static void kv_pick(Model *m, const ModelOptions *opt, const Gpu *gpu) {
         if (L->kv_src >= 0) continue;   /* shares the cache of an earlier layer */
         int lctx = L->kv_ring > 0 ? L->kv_ring : m->ctx;
         for (int t = 0; t < 3; t++) elems[t] += 2.0 * L->nkv * (double)lctx * kv_row_bytes(t, L->hd);
+        elems[3] += 2.0 * ((double)m->ctx * L->nkv * kv_row_bytes(KV_BIPHASIC, L->hd) +
+                           (double)kv_biphasic_front_bytes(L->nkv, L->hd, wf));
     }
-    m->kvt = KV_F16; m->kv_auto = 0;
+    m->kvt = KV_F16; m->kv_auto = 0; m->kv_frontier = 0;
+    int biph_ok = !m->ink && !m->mla && !m->qsp && !m->qssd && !opt->gpu_prefill_only && nfull > 0 && !bad;
     if (m->ink || !nfull || bad) {
         m->kv_row = kv_row_bytes(KV_F16, hd);
         for (int l = 0; l < m->c[C_LAYERS]; l++) m->layers[l].kv_row = kv_row_bytes(KV_F16, m->layers[l].hd);
         m->kv_gb = m->ink ? 0 : elems[0] / 1e9; m->kv_f16_gb = m->kv_gb;
-        if (opt->kv_type > 0) fprintf(stderr, "note: kv_type %s is not available for this model (%s); using f16\n", opt->kv_type == 1 ? "q8" : "q4",
+        if (opt->kv_type > 0) fprintf(stderr, "note: kv_type %s is not available for this model (%s); using f16\n",
+                                      opt->kv_type == 1 ? "q8" : opt->kv_type == 2 ? "q4" : "biphasic",
                                       m->ink ? "Inkling-2" : bad ? "head size not a multiple of 64" : "no attention layers");
         return;
     }
-    double gb[3];
-    for (int t = 0; t < 3; t++) gb[t] = elems[t] / 1e9;
-    if (opt->kv_type >= 0) m->kvt = opt->kv_type > 2 ? 2 : opt->kv_type;
-    else {
+    double gb[4];
+    for (int t = 0; t < 4; t++) gb[t] = elems[t] / 1e9;
+    if (opt->kv_type >= 0) {
+        int want = opt->kv_type > KV_BIPHASIC ? KV_BIPHASIC : opt->kv_type;
+        if (want == KV_BIPHASIC && !biph_ok) {
+            fprintf(stderr, "note: kv_type biphasic is not available for this model/mode; using f16\n");
+            want = KV_F16;
+        }
+        m->kvt = want;
+    } else {
         uint64_t usable = gpu ? gpu_usable_bytes(gpu) : 0;
         double limit = usable ? 0.30 * (double)usable : 0.25 * (double)(sys_ram_avail() ? sys_ram_avail() : sys_ram_total() / 2);
         m->kv_auto = 1;
@@ -10876,6 +11504,14 @@ static void kv_pick(Model *m, const ModelOptions *opt, const Gpu *gpu) {
                 m->kvt = KV_Q8;
             }
         }
+        if (biph_ok && env_bool_default("VKLLM_KV_BIPHASIC", 1) &&
+            (m->ctx >= 65536 || (limit > 0 && elems[1] > limit && elems[3] <= limit))) {
+            m->kvt = KV_BIPHASIC;
+        }
+    }
+    if (m->kvt == KV_BIPHASIC) {
+        m->kv_frontier = wf;
+        for (int l = 0; l < m->c[C_LAYERS]; l++) m->layers[l].kv_ring = 0;
     }
     m->kv_row = kv_row_bytes(m->kvt, hd); m->kv_gb = gb[m->kvt]; m->kv_f16_gb = gb[0];
     for (int l = 0; l < m->c[C_LAYERS]; l++) m->layers[l].kv_row = kv_row_bytes(m->kvt, m->layers[l].hd);
@@ -10901,18 +11537,22 @@ static int dp_by_offset(const void *a, const void *b) {
     return (ta->offset>tb->offset)-(ta->offset<tb->offset);
 }
 static int dp_row_extent(const VkllmTensor *t) {
-    if (t->ndim>4 || t->type>WT_TQ2 || t->type==WT_Q2) return 0;
+    if (t->ndim>4 || t->type>WT_MXFP4 || t->type==WT_Q2) return 0;
     if (t->type==WT_Q8A64 && t->ndim!=2) return 0;
     for (unsigned j=t->ndim;j<4;j++) if (t->shape[j]) return 0;
     uint64_t rows=1, cols=t->ndim ? t->shape[t->ndim-1] : 1;
     if (!cols || cols>INT_MAX || cols>SIZE_MAX/8) return 0;
     if (t->type!=WT_F32 && t->type!=WT_F16 && t->type!=WT_I64) {
         if (!t->ndim || cols%QBLOCK) return 0;
-        if ((t->type==WT_Q3 || t->type==WT_Q2A) && cols%(8*QBLOCK)) return 0;
+        if ((t->type==WT_Q3 || t->type==WT_Q2A || t->type==WT_EXL3) && cols%(8*QBLOCK)) return 0;
     }
     for (unsigned j=0;j+1<t->ndim;j++) {
         if (!t->shape[j] || t->shape[j]>(uint64_t)INT_MAX || t->shape[j]>(uint64_t)INT64_MAX/rows) return 0;
         rows*=t->shape[j];
+    }
+    if (t->type==WT_EXL3) {
+        if (!rows || (rows % 128) != 0 || (t->nbytes % rows) != 0) return 0;
+        return exl3_k2_from_row_bytes((size_t)(t->nbytes / rows), (int)cols) > 0;
     }
     uint64_t rb=qmat_row_bytes((int)t->type,(int)cols);
     return rb && rows<=UINT64_MAX/rb && rows*rb==t->nbytes;
@@ -11364,10 +12004,12 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         fprintf(stderr,"LoopRes LR01: %d stored layers, %d independent visits, raw CPU (parity unverified)\n",
                 hdr->cfg[C_LAYERS],m->c[C_LAYERS]);
     }
-    m->eps = hdr->rms_eps; m->theta = hdr->rope_theta;
+    m->eps = hdr->rms_eps; m->post_norm_eps = hdr->rms_eps; m->theta = hdr->rope_theta;
     m->gemma = m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 2) != 0;   /* Gemma 4 (text) */
     m->si = m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 8) != 0;      /* Superintelligence / reasoning_lm */
     m->mla = m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & 32) != 0;    /* DeepSeek-V2/V3/R1 MLA */
+    m->muse = m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & GFLAG_MUSE) != 0; /* Muse-Glimmer-1.5-30B */
+    m->nemochonk = m->c[C_FAMILY] == FAMILY_LLAMA && (m->c[C_G_FLAGS] & GFLAG_NEMOCHONK) != 0; /* Mistral-5 NemoChonk */
     m->ndir = (int)hdr->n_tensors;
     if (gg) {
         m->dir=model_meta_tensor(gg_meta,0);
@@ -11402,7 +12044,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     m->embed = get_mat(m, "embed_tokens.weight", 1);
     m->lm_head = get_mat(m, "lm_head.weight", 0);
     if (!m->lm_head.data) m->lm_head = m->embed;   /* tied embeddings (small models) */
-    DecoderWeights weights = {m, m->c, HC, m->gemma, m->lfm2, m->lfm3 || m->si, layer_matrix, layer_vector, layer_has};
+    DecoderWeights weights = {m, m->c, HC, m->gemma, m->lfm2, m->lfm3 || m->si, m->muse, m->nemochonk, layer_matrix, layer_vector, layer_has};
     if (HC > 1) decoder_hc(&weights, &m->final_hc, "hyper_connection_mixer", 0);
     else m->final_norm = get_f32(m, "norm.weight");
     char n[200];
@@ -11531,6 +12173,48 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         }
     } else if (m->si) {
         m->softcap = m->c[C_G_SOFTCAP] / 1000.0f;
+    } else if (m->muse) {
+        m->qgate = 0;
+        m->softcap = m->c[C_G_SOFTCAP] / 1000.0f;
+        m->post_norm_eps = 1e-8f;
+        m->muse_out_mul = 0.19611613513818404f;
+        m->embed_rms_norm = 1;
+        if (find_tensor(m, "muse.params")) {
+            const float *mp = get_f32(m, "muse.params");
+            if (mp[0] > 0.0f) m->post_norm_eps = mp[0];
+            if (mp[1] > 0.0f) m->muse_out_mul = mp[1];
+            m->embed_rms_norm = mp[2] > 0.5f ? 1 : 0;
+        }
+        if (find_tensor(m, "muse.layer_rope")) {
+            const float *lr = get_f32(m, "muse.layer_rope");
+            for (int l = 0; l < NL; l++)
+                if (lr[l] == 0.0f) m->layers[l].rot = 0;
+        }
+    } else if (m->nemochonk) {
+        m->qgate = 0;
+        m->nc_streams = 3;
+        m->nc_gdp_nupd = m->c[C_HC_RANK] > 0 ? m->c[C_HC_RANK] : 3;
+        m->nc_dsa_topk = m->c[C_IDX_BUDGET] > 0 ? m->c[C_IDX_BUDGET] : 2048;
+        m->nc_latent = m->c[C_G_PLE] > 0 ? m->c[C_G_PLE] : 768;
+        m->nc_routed_scale = 3.16f;
+        m->nc_shortcut_pos1 = 1;
+        m->nc_sqrelu_cap = 16.0f;
+        m->nc_beta_scale = 2.0f;
+        if (find_tensor(m, "nemochonk.params")) {
+            const float *np = get_f32(m, "nemochonk.params");
+            if (np[0] >= 1.0f) m->nc_streams = (int)np[0];
+            if (np[4] >= 1.0f) m->nc_gdp_nupd = (int)np[4];
+            if (np[10] >= 1.0f) m->nc_dsa_topk = (int)np[10];
+            if (np[11] >= 1.0f) m->nc_latent = (int)np[11];
+            if (np[12] > 0.0f) m->nc_routed_scale = np[12];
+            m->nc_shortcut_pos1 = np[13] > 0.5f ? 1 : 0;
+            if (np[15] > 0.0f) m->nc_sqrelu_cap = np[15];
+            if (np[14] > 0.0f) m->nc_beta_scale = np[14];
+        }
+        m->nc_head_read = get_f32(m, "nc.head_read");
+        for (int l = 0; l < NL; l++) {
+            if (m->layers[l].full) m->layers[l].rot = 0;
+        }
     } else if (m->mla) {
         const float *mp = get_f32(m, "mla.params");
         m->mla_q_rank = (int)mp[0];
@@ -11677,7 +12361,9 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     int nk = m->c[C_LIN_NK], nv = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV];
     int CD = 2 * nk * dk + nv * dv, VD = nv * dv, E = m->c[C_EXPERTS] > 0 ? m->c[C_EXPERTS] : 1, K = m->c[C_TOPK];
     if (m->lfm2) { CD=3*D; VD=D; }
+    if (m->nemochonk) { CD = nk * (dk + m->nc_gdp_nupd * dk + m->nc_gdp_nupd * dv); }
     int ZD = ((m->lfm3 || m->si) && nh > VD) ? nh : VD;
+    if (m->muse && nh * hd > ZD) ZD = nh * hd;
     int MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER], IM = MI > SI ? MI : SI, DI = m->imax;
     int ih = m->c[C_IDX_HEADS], id = m->c[C_IDX_DIM], ratio = m->c[C_IDX_RATIO] > 0 ? m->c[C_IDX_RATIO] : 1, budget = m->c[C_IDX_BUDGET];
     int PD = m->c[C_PLE_DIM], R = m->c[C_HC_RANK] > 0 ? m->c[C_HC_RANK] : 1;
@@ -11692,7 +12378,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     m->tmp = AF(4 * (W > 4096 ? W : 4096));
     m->qa = (int8_t *)rm_aligned(m,RM_SCRATCH,(size_t)B * qmax); m->qad = AF(XD_ROW(B * qmax / QBLOCK) + 64);
     m->qb = (int8_t *)rm_aligned(m,RM_SCRATCH,(size_t)B * qmax); m->qbd = AF(XD_ROW(B * qmax / QBLOCK) + 64);
-    m->QKV = AF(B * CD); m->Z = AF((size_t)B * ZD); m->BA = AF(B * 2 * nv); m->CORE = AF(B * VD);
+    m->QKV = AF(B * CD); m->Z = AF((size_t)B * ZD); m->BA = AF(B * (m->nemochonk ? (m->nc_gdp_nupd + 1) * nv : 2 * nv)); m->CORE = AF(B * VD);
     m->QP = AF(B * nh * hd * 2); m->KP = AF(B * nkv * hd); m->VP = AF(B * nkv * hd);
     if (m->vres) m->V0 = AF((size_t)B * nkv * hd);
     m->IDX = AF(B * (ih + 1) * (id > 0 ? id : 1)); m->QH = AF(B * nh * hd); m->IQ = AF(B * (ih > 0 ? ih : 1) * (id > 0 ? id : 1)); m->AO = AF(B * nh * hd);
@@ -11709,6 +12395,16 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         m->iobuf = (uint8_t *)aligned_alloc4k((size_t)m->nthreads * 65536);
     if (m->iobuf) rm_count(m,RM_SCRATCH,(size_t)m->nthreads * 65536);
     m->hist = (int *)rm_aligned(m,RM_SCRATCH,sizeof(int) * (ctx + 1));
+    if (m->nemochonk) {
+        int ns = m->nc_streams, lat = m->nc_latent, topk = m->nc_dsa_topk > 0 ? m->nc_dsa_topk : 2048;
+        m->NC_H = AF((size_t)B * ns * D);
+        m->NC_PRE = AF((size_t)B * ns * D);
+        m->NC_LAT = AF((size_t)B * (K + 1) * lat);
+        m->NC_IDX_W = AF((size_t)B * (ih > 0 ? ih : 1));
+        m->NC_DSA_SC = AF((size_t)B * ctx);
+        m->NC_DSA_SEL = (int *)rm_aligned(m, RM_SCRATCH, sizeof(int) * (size_t)B * topk);
+        m->NC_DSA_NSEL = (int *)rm_aligned(m, RM_SCRATCH, sizeof(int) * B);
+    }
     if (m->gple_dim) {   /* Gemma 4 E-models: per-layer inputs of a chunk, their projection, and a scratch row */
         size_t PW = (size_t)NL * m->gple_dim;
         m->PLI = AF((size_t)B * PW); m->PLP = AF((size_t)B * PW); m->PG = AF(PW > (size_t)B * m->gple_dim ? PW : (size_t)B * m->gple_dim);
@@ -12375,7 +13071,7 @@ int model_cfg(const Model *m, int key) { return key >= 0 && key < C_COUNT ? m->c
 const Tokenizer *model_tokenizer(const Model *m) { return &m->tok; }
 const uint8_t *model_file_base(const Model *m) { return m->mf.base; }
 
-static const char *tname(int t) { t = weight_rp_base(t); return t == WT_GG_Q4_K ? "q4_k" : t == WT_GG_Q6_K ? "q6_k" : t == WT_F32 ? "f32" : t == WT_Q8 ? "q8" : t == WT_Q8A64 ? "q8a64" : t == WT_Q4 ? "q4" : t == WT_IQ4NL ? "iq4_nl" : t == WT_KF4 ? "kf4" : t == WT_Q3 ? "q3" : t == WT_Q2A ? "q2" : t == WT_TQ2 ? "tq2" : "?"; }
+static const char *tname(int t) { t = weight_rp_base(t); return t == WT_GG_Q4_K ? "q4_k" : t == WT_GG_Q6_K ? "q6_k" : t == WT_F32 ? "f32" : t == WT_Q8 ? "q8" : t == WT_Q8A64 ? "q8a64" : t == WT_Q4 ? "q4" : t == WT_IQ4NL ? "iq4_nl" : t == WT_KF4 ? "kf4" : t == WT_Q3 ? "q3" : t == WT_Q2A ? "q2" : t == WT_TQ2 ? "tq2" : t == WT_EXL3 ? "exl3" : t == WT_MXFP4 ? "mxfp4" : "?"; }
 void model_print_info(const Model *m) {
     int nfull = 0;
     for (int l = 0; l < m->c[C_LAYERS]; l++) nfull += m->layers[l].full;
@@ -12401,8 +13097,8 @@ void model_print_info(const Model *m) {
                 m->engram_direct ? (m->raw.direct ? "direct file reads" : "buffered file reads") : "read through OS cache");
     fprintf(stderr, "\nfile: %.1f GB memory-mapped, context %d tokens", m->mf.size / 1e9, m->ctx);
     if (m->kv_gb > 0) {
-        static const char *kn[3] = {"f16", "q8", "q4"};
-        fprintf(stderr, ", kv: %s %.2f GB", kn[m->kvt], m->kv_gb);
+        static const char *kn[4] = {"f16", "q8", "q4", "biphasic"};
+        fprintf(stderr, ", kv: %s %.2f GB", kn[m->kvt >= 0 && m->kvt < 4 ? m->kvt : 0], m->kv_gb);
         if (m->kv_auto && m->kvt) fprintf(stderr, " (auto: f16 would take %.2f GB)", m->kv_f16_gb);
     }
     fprintf(stderr, ", %d CPU threads (%s)", m->nthreads, kernels_isa());
@@ -13063,6 +13759,94 @@ int model_lut_selftest(void) {
         }
     }
 
-    puts("LUT Phase L5 + P2.2 Hadamard self-test passed (LUT_F_ZERO_BITMAP, 4-tier planner, HAD64/HAD128 orthogonality & >3x 2-bit outlier MSE reduction).");
+    /* 9. Phase P2.5 self-test: Biphasic Working-Memory KV (HAD64 2-bit Lloyd-Max + 1/(1-NMSE_K) temp equalization + split-KV LSE). */
+    {
+        uint32_t brng = 0xB1FA51C0u;
+        const int hd = 128, n_tok = 48, wf = 16;
+        const int rb = kv_row_bytes(KV_BIPHASIC, hd);
+        if (rb != 40) { fputs("error: lut-check: KV_BIPHASIC row bytes != 40 at hd=128\n", stderr); return 1; }
+        float q[128], qh[128];
+        for (int d = 0; d < hd; d++) q[d] = lut_test_u(&brng, -1.5f, 1.5f);
+        uint32_t rseed = kv_biphasic_seed(0);
+        memcpy(qh, q, sizeof q);
+        had_transform_row(qh, hd, 64, rseed);
+
+        /* Verify Key temperature equalization: mean(<k_had, k_hat> / ||k||^2) ~ 1.00 +- 0.05 */
+        double ratio_sum = 0.0;
+        uint8_t k_arch[48 * 40], v_arch[48 * 40];
+        uint16_t k_front[16 * 128], v_front[16 * 128];
+        float k_raw[48][128], v_raw[48][128];
+        for (int p = 0; p < n_tok; p++) {
+            float k_had[128];
+            double kn2 = 0.0;
+            for (int d = 0; d < hd; d++) {
+                k_raw[p][d] = lut_test_u(&brng, -1.2f, 1.2f);
+                v_raw[p][d] = lut_test_u(&brng, -1.0f, 1.0f);
+                kn2 += (double)k_raw[p][d] * (double)k_raw[p][d];
+            }
+            if (p == 5) { k_raw[p][17] = 18.0f; k_raw[p][91] = -16.0f; kn2 = 0; for (int d = 0; d < hd; d++) kn2 += (double)k_raw[p][d] * (double)k_raw[p][d]; }
+            memcpy(k_had, k_raw[p], sizeof k_had);
+            had_transform_row(k_had, hd, 64, rseed);
+            kv_store_biphasic(k_arch + p * rb, k_raw[p], hd, 0, 1);
+            kv_store_biphasic(v_arch + p * rb, v_raw[p], hd, 0, 0);
+            store_f16(k_front + (p % wf) * hd, k_raw[p], hd);
+            store_f16(v_front + (p % wf) * hd, v_raw[p], hd);
+            double self_dot = (double)kv_dot(KV_BIPHASIC, k_had, k_arch + p * rb, hd);
+            ratio_sum += self_dot / kn2;
+        }
+        double mean_ratio = ratio_sum / (double)n_tok;
+        if (!(mean_ratio >= 0.95 && mean_ratio <= 1.05)) {
+            fprintf(stderr, "error: lut-check: Biphasic KV temp-equalization ratio out of range (%.4f)\n", mean_ratio);
+            return 1;
+        }
+
+        /* Compare split-KV LSE attention (archive [0..31] + FP16 frontier [32..47]) against exact FP32 attention */
+        float scale = 1.0f / sqrtf((float)hd);
+        float sc_ref[48], o_ref[128] = {0}, o_biph[128] = {0};
+        float mx_r = -1e30f;
+        for (int p = 0; p < n_tok; p++) {
+            float s = 0; for (int d = 0; d < hd; d++) s += q[d] * k_raw[p][d];
+            sc_ref[p] = s * scale; if (sc_ref[p] > mx_r) mx_r = sc_ref[p];
+        }
+        float l_r = 0;
+        for (int p = 0; p < n_tok; p++) { float w = expf(sc_ref[p] - mx_r); l_r += w; for (int d = 0; d < hd; d++) o_ref[d] += w * v_raw[p][d]; }
+        for (int d = 0; d < hd; d++) o_ref[d] /= l_r;
+
+        float m_f = -1e30f, l_f = 0.0f, acc_f[128] = {0}, sc_f[48];
+        for (int p = n_tok - wf; p < n_tok; p++) {
+            sc_f[p] = dot_f32_f16(q, k_front + (p % wf) * hd, hd) * scale;
+            if (sc_f[p] > m_f) m_f = sc_f[p];
+        }
+        for (int p = n_tok - wf; p < n_tok; p++) {
+            float w = expf(sc_f[p] - m_f); l_f += w;
+            axpy_f16(acc_f, w, v_front + (p % wf) * hd, hd);
+        }
+        float m_a = -1e30f, l_a = 0.0f, acc_a[128] = {0}, sc_a[48];
+        for (int p = 0; p < n_tok - wf; p++) {
+            sc_a[p] = kv_dot(KV_BIPHASIC, qh, k_arch + p * rb, hd) * scale;
+            if (sc_a[p] > m_a) m_a = sc_a[p];
+        }
+        for (int p = 0; p < n_tok - wf; p++) {
+            float w = expf(sc_a[p] - m_a); l_a += w;
+            kv_axpy(KV_BIPHASIC, acc_a, w, v_arch + p * rb, hd);
+        }
+        had_inverse_row(acc_a, hd, 64, rseed);
+        float m_all = m_a > m_f ? m_a : m_f;
+        float ea = expf(m_a - m_all), ef = expf(m_f - m_all), inv_l = 1.0f / (l_a * ea + l_f * ef);
+        double num = 0.0, na = 0.0, nb2 = 0.0;
+        for (int d = 0; d < hd; d++) {
+            o_biph[d] = (acc_a[d] * ea + acc_f[d] * ef) * inv_l;
+            num += (double)o_biph[d] * (double)o_ref[d];
+            na += (double)o_biph[d] * (double)o_biph[d];
+            nb2 += (double)o_ref[d] * (double)o_ref[d];
+        }
+        double cos_sim = num / sqrt(na * nb2 + 1e-24);
+        if (!(cos_sim > 0.94)) {
+            fprintf(stderr, "error: lut-check: Biphasic KV attention cosine similarity too low (%.4f)\n", cos_sim);
+            return 1;
+        }
+    }
+
+    puts("LUT Phase L5 + P2.2 Hadamard + P2.5 Biphasic KV self-test passed.");
     return 0;
 }

@@ -26,13 +26,13 @@ GpuGraph *session_graph(Model *m) {
     const DFlash *d = &m->df;
     *g = (GpuGraph){
         .c=m->c, .layers=m->layers, .ctx=m->ctx, .Bcap=m->Bcap, .W=m->W, .HCn=m->HCn,
-        .hdm=m->hdm, .nkvm=m->nkvm, .imax=m->imax, .gple_dim=m->gple_dim, .kvt=m->kvt,
+        .hdm=m->hdm, .nkvm=m->nkvm, .imax=m->imax, .gple_dim=m->gple_dim, .kvt=m->kvt, .kv_frontier=m->kv_frontier,
         .slot0=m->slot0, .pos=m->pos, .snap_n=m->snap_n, .gpu_first=m->gpu_first,
         .gpu_last=m->gpu_last, .head_gpu=m->head_gpu, .kv_base_lo=m->kv_base_lo,
         .batch_decode=m->batch_decode, .batch_max_slot=m->batch_max_slot,
         .batch_meta=m->batch_meta, .qgate=m->qgate, .gelu=m->gelu,
-        .cvec_mode=m->cvec_mode, .mtp_present=m->mtp.present, .eps=m->eps,
-        .attn_mul=m->attn_mul, .cvec_scale=m->cvec_scale, .softcap=m->softcap,
+        .cvec_mode=m->cvec_mode, .mtp_present=m->mtp.present, .eps=m->eps, .post_norm_eps=m->post_norm_eps,
+        .attn_mul=m->attn_mul, .cvec_scale=m->cvec_scale, .softcap=m->softcap, .muse_out_mul=m->muse_out_mul,
         .embed_scale=m->embed_scale, .inv_freq=m->inv_freq, .inv_freq_g=m->inv_freq_g,
         .final_norm=m->final_norm, .nrp=m->nrp, .rp=m->rp, .topi=m->topi, .hist=m->hist, .H=m->H,
         .X=m->X, .Y=m->Y, .PLI=m->PLI, .topw=m->topw, .embed=m->embed,
@@ -55,6 +55,20 @@ GpuGraph *session_graph(Model *m) {
     g->short_conv = m->lfm2;
     g->direct_gamma = model_is_gguf(m) != 0;
     g->scalar_gate = m->lfm3 || m->si;
+    g->muse = m->muse;
+    g->nemochonk = m->nemochonk;
+    g->nc_streams = m->nc_streams;
+    g->nc_gdp_nupd = m->nc_gdp_nupd;
+    g->nc_dsa_topk = m->nc_dsa_topk;
+    g->nc_latent = m->nc_latent;
+    g->nc_shortcut_pos1 = m->nc_shortcut_pos1;
+    g->nc_routed_scale = m->nc_routed_scale;
+    g->nc_sqrelu_cap = m->nc_sqrelu_cap;
+    g->nc_beta_scale = m->nc_beta_scale;
+    g->nc_head_read = m->nc_head_read;
+    g->nc_h = m->NC_H;
+    g->nc_dsa_sel = m->NC_DSA_SEL;
+    g->nc_dsa_nsel = m->NC_DSA_NSEL;
     g->post_norm = m->lfm3;
     g->separate_rope = m->gemma || m->lfm3 || m->si;
     g->vres = m->vres;
@@ -71,7 +85,7 @@ GpuGraph *session_graph(Model *m) {
     g->grouped_decode = g->short_conv;
     g->wide_decode = m->lfm3;
     g->residual_norm = g->short_conv || g->post_norm;
-    g->greedy_replay = g->short_conv || (!m->ink && m->HCn == 1 && !m->ple.ring && !m->mtp.on && !m->df.on &&
+    g->greedy_replay = g->short_conv || (!m->ink && !m->muse && !m->nemochonk && m->HCn == 1 && !m->ple.ring && !m->mtp.on && !m->df.on &&
                        (model_truncatable(m) || m->c[C_EXPERTS] == 0));
     g->lut_mode = m->lut_mode;
     g->lut_plan = model_lut_plan(m);
@@ -84,7 +98,8 @@ GpuGraph *session_graph(Model *m) {
             .D=k->D, .MI=k->MI, .K=k->K, .B=k->B, .E=k->E, .situ_b=k->situ_b,
             .situ_lb=k->situ_lb, .qk_clip=k->qk_clip, .rel_clip_max=k->rel_clip_max,
             .alpha=k->alpha, .softcap=k->softcap, .scale_w=k->scale_w, .L=k->L,
-            .embed_norm=k->embed_norm, .out_res=k->out_res, .out_norm=k->out_norm
+            .embed_norm=k->embed_norm, .out_res=k->out_res, .out_norm=k->out_norm,
+            .visit_cvec=k->visit_cvec, .visit_cvec_k=k->visit_cvec_k
         };
         g->ink = &g->loop;
     }

@@ -609,6 +609,26 @@ static void ink_layer(Model *m, int ip, int il, const float *cur, float *out, in
     ink_moe(m, IL, T);
     ink_conv(T, D, m->Y, IL->ffn_conv, NULL, 0, conv_f, k->Oc, snap_f, sn);
     for (size_t i = 0; i < (size_t)T * D; i++) out[i] += k->Oc[i];
+    const float *cv = k->visit_cvec[il] ? k->visit_cvec[il] : m->layers[ip].cvec;
+    int cvk = k->visit_cvec[il] ? k->visit_cvec_k[il] : m->layers[ip].cvec_k;
+    if (cv && cvk > 0) {
+        float sc = m->cvec_scale;
+        for (int t = 0; t < T; t++) {
+            float *xr = out + (size_t)t * D;
+            for (int ck = 0; ck < cvk; ck++) {
+                const float *dv = cv + (size_t)ck * D;
+                if (m->cvec_mode == CVEC_ADD) {
+                    for (int j = 0; j < D; j++) xr[j] += sc * dv[j];
+                } else {
+                    float dot = 0.0f;
+                    for (int j = 0; j < D; j++) dot += xr[j] * dv[j];
+                    dot *= sc;
+                    for (int j = 0; j < D; j++) xr[j] -= dot * dv[j];
+                }
+            }
+        }
+    }
+    if (m->hid_dump) memcpy(m->hid_dump + (size_t)ip * D, out + (size_t)(T - 1) * D, sizeof(float) * (size_t)D);
 }
 
 /* m->X holds the final hidden rows (n of them): debugging dump, scores, soft cap */
@@ -650,7 +670,7 @@ static void ink_forward(Model *m, const int *tokens, int T, float *logits, int f
         float v = (float)(m->pos + t + 1) / (float)k->log_floor;
         k->tau[t] = 1.0f + k->alpha * logf(v < 1.0f ? 1.0f : v);
     }
-    if (k->gpu_on) {   /* the visits run on the GPU */
+    if (k->gpu_on && !m->hid_dump) {   /* the visits run on the GPU */
         int tg = (flags & FWD_ALL_LOGITS) ? 0 : T - 1, ng = T - tg;
         int ghead = logits && !(flags & FWD_HIDDEN) && !k->stop_after && m->head_gpu &&
                     ng <= SPEC_MAX + 1 && !getenv("VKLLM_INK_HIDDEN") && env_bool_default("VKLLM_INK_GPU_HEAD", 1);

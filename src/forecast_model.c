@@ -261,7 +261,7 @@ FcModelStatus fc_forecast_model(const ModelMeta *meta,const FcModelPass *p,FcMod
     *out=(FcModelResult){0};
     const VkllmHeader *h=model_meta_header(meta);
     if(!h||!p||!p->rows||p->rows>65536||p->scored_rows>p->rows||
-       p->context<p->rows||p->context>INT_MAX||p->kv<FC_KV_F16||p->kv>FC_KV_Q4||
+       p->context<p->rows||p->context>INT_MAX||p->kv<FC_KV_F16||p->kv>FC_KV_BIPHASIC||
        (p->selected_kv && p->rows!=1))
         return failure(out,FC_MODEL_BAD_INPUT,"invalid metadata or target pass geometry");
     const int32_t *c=h->cfg;

@@ -17,6 +17,8 @@ struct Ink {
     int cur_il, dbg_margin; float *min_margin; int *min_visit;   /* debugging (VKLLM_INK_MARGIN): smallest router margin per token */
     int gpu_on;      /* the visits run on the GPU (gpu_vk.c); the CPU keeps the embedding, the output matrix and the experts the GPU does not hold */
     int stop_after;  /* debugging (VKLLM_INK_STOP=n): run only n visits and write the layer output instead of the logits */
+    const float *visit_cvec[INK_MAXV];
+    int visit_cvec_k[INK_MAXV];
 };
 
 

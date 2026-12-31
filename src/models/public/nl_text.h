@@ -85,9 +85,18 @@ typedef struct {
     NLMoeView moe[NL_VIEW_MOES];
     NLAttnView attn[NL_VIEW_ATTNS];
     NLNvfp4View head;
+    const float *cvec[NL_VIEW_LAYERS];
+    int cvec_k[NL_VIEW_LAYERS];
+    int cvec_mode;
+    float cvec_scale;
 } NLModelView;
 
 int nl_model_view(const NLModel *model, NLModelView *out);
+int nl_model_load_cvec(NLModel *model, const char *path, float scale, int mode,
+                       int first, int last, char *err, size_t cap);
+int nl_model_cvec_layers(const NLModel *model);
+uint64_t nl_model_cvec_bytes(const NLModel *model);
+void nl_model_set_hidden_dump(NLModel *model, float *buf);
 void nl_embed_token(const NLModel *model, int id, float *out_hidden);
 void nl_embed_tokens(const NLModel *model, const int *ids, int count, float *out_hidden);
 int nl_eval_experts_cpu(NLModel *model, int moe_idx, const float *x,

@@ -2,28 +2,27 @@
 
 [Website](https://topurrra.github.io/vkllm/) · [Full Guide](docs/FULL_GUIDE.md) · [Settings](docs/SETTINGS.md) · [Supported Models](SUPPORTED_MODELS.md) · [Roadmap](docs/INFERENCE_ROADMAP_M0_M6.md) · [LUT Engine](docs/LUT_EXECUTION_LAYER.md) · [TinyASR](docs/TINYASR.md) · [Releases](https://github.com/Topurrra/vkllm/releases)
 
-**vkllm** is a standalone native C23 + Vulkan LLM inference engine for Windows, Linux, and macOS (x64 & ARM64). It runs dense, hybrid Mamba/DeltaNet, and 30B–35B Mixture-of-Experts (MoE) models on consumer 8 GB GPUs by keeping dense layers and hot experts in VRAM while streaming cold experts on the CPU—with zero CUDA, Python, PyTorch, or ONNX Runtime dependencies. It ships as a single executable with a built-in Web Studio UI, OpenAI & Anthropic APIs, native tool calling, persistent disk sessions, and a zero-Python model converter.
+**vkllm** is a standalone native C23 + Vulkan LLM inference engine for Windows, Linux, and macOS (x64 & ARM64). It runs dense, hybrid Mamba/DeltaNet/GDP, 30B–35B MoE, 30B 2-bit trellis dense, and 95B–422B frontier MoE models on consumer 8 GB GPUs—with zero CUDA, Python, PyTorch, or ONNX Runtime dependencies. It ships as a single executable with a built-in Web Studio UI, OpenAI & Anthropic APIs, native tool calling, persistent disk sessions, 75-language offline speech recognition, and a zero-Python model converter.
 
-## What's new in v1.16.0, Wave M12 & Wave P2 (Model Surgery)
+## What's new in v1.17.0 (Wave M12 + Track P2 Model Surgery + Track P3 Frontier Hybrids)
 
-Read the full [v1.16.0 release notes](docs/releases/v1.16.0.md) (previous releases: [v1.15.0](docs/releases/v1.15.0.md), [v1.14.0](docs/releases/v1.14.0.md), [v1.13.0](docs/releases/v1.13.0.md), [v1.12.0](docs/releases/v1.12.0.md), [v1.11.0](docs/releases/v1.11.0.md), [v1.10.0](docs/releases/v1.10.0.md), [v1.9.0](docs/releases/v1.9.0.md)).
+Read the full [v1.17.0 release notes](docs/releases/v1.17.0.md) (previous releases: [v1.16.0](docs/releases/v1.16.0.md), [v1.15.0](docs/releases/v1.15.0.md), [v1.14.0](docs/releases/v1.14.0.md), [v1.13.0](docs/releases/v1.13.0.md), [v1.12.0](docs/releases/v1.12.0.md), [v1.11.0](docs/releases/v1.11.0.md), [v1.10.0](docs/releases/v1.10.0.md), [v1.9.0](docs/releases/v1.9.0.md)).
 
-- **Native Model Surgery & VRAM-Only Self-Speculation (`Wave P2`: `P2.1–P2.3`):**
-  - **Zero-VRAM GPU Self-Speculation (`P2.1`, default `VKLLM_SELF_SPEC=1`):** Drafts tokens purely on GPU using only resident VRAM hot experts (or 1 loop pass on `Inkling-2`) with zero CPU cold misses and zero extra VRAM, verified losslessly in one batched pass (`Qwen3-Coder-30B-A3B`: **`33.5 → 37.4 tok/s` (+11.6%, 78% accepted)** & **`37.1 → 39.8 tok/s` (+7.3%, 77% accepted)**; `Inkling-2-Mini`: **`19.9 → 20.9 tok/s` (+5.0%, 85% accepted)**; `accounting=valid`).
-  - **Hadamard Outlier Rotation + C23 `--requant` (`P2.2`):** Fast Walsh-Hadamard `HAD64`/`HAD128` weight + CPU/Vulkan runtime activation rotation (`--convert --hadamard` / `--requant --quant q2|q3|tq2 --hadamard`), shrinking `SmolLM2-135M` by **`-69.1%`** (`538.9 → 166.6 MB`) with `68/68` `--gpu-check` top-word CPU-vs-Vulkan parity.
-  - **Zipf MoE Cold-Tail Compression (`P2.3`, `--slim-moe`):** Keeps the hot `25%` experts byte-for-byte intact in the Vulkan VRAM pool while Hadamard-compressing the cold tail to 2-bit `Q2A` (`Qwen3-Coder-30B-A3B`: **`17.22 → 11.85 GB`, `-31.2%`**, coherent C23 code at `28.2 tok/s` CPU-only + verified Vulkan hot-pool `--gpu-check` `0.038` avg diff).
-
-- **Chained Vulkan Decode (`Wave M12.1`):** Full-step multi-token Vulkan command-buffer chaining (`gpu_chain_greedy` / `chain.comp`) across untied repacked dense models, DeltaNet hybrids (`Qwen3.5-4B` with 1-slot pre-chain state backup & mid-chain trim), Gemma 4 E2B/E4B on-GPU GPLE (`S_DYN[3]` token handoff), presence penalty (`seen` bitset on GPU), and `--serve` greedy HTTP (`Superintelligence-1`: **`484.5 → 521.2 tok/s` (+7.6%)**, `516.0 tok/s` over HTTP; 100% bit-identical parity across all 4 families).
-- **True Continuous Batching in `--serve` (`Wave M12.2`):** Run `2..8` concurrent OpenAI/Anthropic HTTP requests (JSON & streaming SSE) in a single `T > 1` batched decode step (`--serve --max-slots 4`) sharing one weight stream & hot-expert cache with per-slot LCP prefix reuse (`Qwen3-0.6B-q8`: **`190.5 → 301.5 agg tok/s` (1.58×)**, `4/4` exact; `Qwen3-Coder-30B-A3B` MoE: **`25.6 → 60.6 agg tok/s` (2.37×)**).
-- **DeepSeek-V2 / V3 / R1 Absorbed-Latent MLA MoE & Real-Weight `WT_TQ2` (`Wave M12.3`):** Zero-Python C23 `--convert` for HuggingFace `deepseek_v2`/`deepseek_v3`/`deepseek_r1` `.safetensors` and `deepseek2` `.gguf` (YaRN `mscale`, `kv_b_proj` split/transpose, grouped top-k sigmoid router with `e_score_correction_bias`, shared experts), CPU + Vulkan `mla_attn.comp` single-head FP16 latent KV cache (`--gpu-check` `0.013` avg diff, `accounting=valid`), and live real-weight `SmolLM2-135M` `WT_TQ2` ternary benchmark (`65.3 MB` vs `143.9 MB` Q8 `-54.6%`, `68/68` CPU-vs-GPU match, **`584.9 tok/s`** CPU `TL2` / **`461.5 tok/s`** Vulkan `FLUTE32`).
-- **Native C23 75-Language Speech Recognition (`Waves A1–A4`):** Pure zero-dependency C23 port of [TinyASR](docs/TINYASR.md) (`~30–38 MiB` `.tzf.gz` Zipformer2 & Zapformer v10 models, `55×` realtime on CPU, built-in Silero VAD, 78-language `tinylid` auto-detection, `tinypar` paragraphing, hotword context biasing, 320 ms live streaming + neural end-of-turn `eou`), replacing external `sherpa-onnx` DLLs completely and upgrading Web Studio **Mic** with live partial preview & auto-stop.
-- **Hardware-Adaptive LUT Execution Layer (`Phases L0–L5` + `M11.1`):** Default-on `--lut auto` activation-LUT and Vulkan FLUTE shared-memory shaders (`+17.3%` to `+23.1%` decode on `WT_KF4`, `+4.9%` to `+5.9%` on `WT_IQ4NL`, `0` extra VRAM), optional `.vklut` read-only `mmap` sidecar cache (`--lut-compile`, `+0.00 GB` private RAM), native lossless 1.58-bit ternary (`WT_TQ2` / BitNet), and roofline-calibrated Smart Auto planning (`--auto-explain`).
-- **Model Coverage, Zero-Python `--convert` & SWA KV Ring Buffer (`Wave M11`):** Verified **Nemotron-Cascade-3-30B-A3B** end-to-end; 100% Python-free C23 `--convert` (Nemotron Lightning/Cascade-3 v4 + `NLT1`, multi-shard Inkling-2 `IQ4_NL`, Gemma 4 dense & MoE `.safetensors`/`.gguf`); **Gemma 4 `26B-A4B (MoE)`** + direct `gemma4` `.gguf` (CPU & Vulkan); and **Sliding-Window KV Ring Buffer** (`VKLLM_SWA_RING=1`, cutting `16K` KV cache by `63%–88%`).
+- **Frontier Hybrid Architectures (`Track P3`: `P3.1–P3.2`):**
+  - **`Muse-Glimmer-1.5-30B` & Native `WT_EXL3` 2-Bit Trellis (`P3.1`):** Zero-Python C23 `--convert` + CPU/Vulkan `exl3_gemv.comp` (`mul1` trellis + `FWHT-128`, `~6.6 GB` for 30B dense — 100% VRAM-resident on 8 GB GPUs) + Harmony chat (`--gpu-check` `0.001` avg diff, `174/174` exact on Ora EXL3).
+  - **Mistral-5 `NemoChonk` (`Nano-95B-A7B` & `Flash-422B-A24B`) & Native `WT_MXFP4` (`P3.2`):** Streaming zero-Python C23 `--convert` (`params.json` + `tekken.json` 262K BPE + `WT_MXFP4` block-32 `UE8M0`/`E2M1`), 3-Householder `GDP` (`gdp_step.comp`), `DSA` sparse MQA (`nc_ops.comp`), 3-stream `wide_residual`, and 512-expert latent MoE with GPU/CPU-mmap hybrid offload (`5/5` `--gpu-check` modes pass, `0.003` GPU-vs-CPU `WT_MXFP4` diff).
+- **Native Model Surgery & 128K–512K Biphasic KV (`Track P2`: `P2.1–P2.5`):**
+  - **Zero-VRAM GPU Self-Speculation (`P2.1`, default `VKLLM_SELF_SPEC=1`):** Drafts purely from resident VRAM hot experts (`Qwen3-Coder-30B-A3B`: **`+7.3%` to `+11.6%`**, `77%–78%` accepted; `Inkling-2-Mini`: **`+5.0%`**, `85%` accepted; `0` extra VRAM).
+  - **Hadamard Rotation (`P2.2`, `--requant`) & Zipf MoE Compression (`P2.3`, `--slim-moe`):** `HAD64`/`HAD128` 2-bit/3-bit/ternary requantization (`SmolLM2-135M`: **`-69.1%`**) and hot/cold MoE tail compression (`Qwen3-Coder-30B-A3B`: **`17.22 → 11.85 GB`, `-31.2%`**).
+  - **1-Second Steering Vector Extractor (`P2.4`, `--extract-vector`):** Native C23 contrast-pair SVD extractor (`concise-think` / `refusal` / `coding`, `1.02 s` on `Qwen3-0.6B`, `-26.4%` `<think>` tokens, `0` extra weight RAM) + universal `--control-vector` on Qwen4 `HC`, Inkling-2, and Nemotron Lightning.
+  - **Biphasic Working-Memory KV (`P2.5`, `--kv-type biphasic`):** Lossless `FP16` sinks + live working frontier + `HAD64` 2-bit temperature-equalized archive merged via split-KV LSE — unlocks **128K (`131072`) context on 30B `Qwen3-Coder` in 8 GB VRAM** (`2.11 GB` vs `12.88 GB` FP16 = **`6.1×` smaller**).
+- **Chained Vulkan Decode, Continuous Batching & DeepSeek MLA (`Wave M12`):** `gpu_chain_greedy` (`Superintelligence-1` **`521.2 tok/s`**), `2..8`-way `--serve --max-slots 4` batching (`1.58×–2.37×` aggregate tok/s), DeepSeek-V2/V3/R1 absorbed-latent MLA MoE, and real-weight `WT_TQ2` ternary (`584.9 tok/s` CPU `TL2` / `461.5 tok/s` Vulkan `FLUTE32`).
+- **75-Language Offline Speech (`TinyASR`), Default `--lut auto` & Zero-Python `--convert`:** Pure C23 `TinyASR` (`55×` realtime CPU, live Web Studio Mic), default-on `--lut auto` (`+17%..+23%` decode on `KF4`, `0` extra VRAM), Gemma 4 `26B-A4B` + SWA KV ring (`-63%..-88%` KV), and 100% Python-free conversion.
 
 ## Quick start
 
 ### 1. Get `vkllm`
-- **Prebuilt binaries:** Download the asset for your OS from [Releases](https://github.com/Topurrra/vkllm/releases/tag/v1.16.0) and verify with `SHA256SUMS.txt`.
+- **Prebuilt binaries:** Download the asset for your OS from [Releases](https://github.com/Topurrra/vkllm/releases/tag/v1.17.0) and verify with `SHA256SUMS.txt`.
 - **Build from source:**
   - **Windows:** run `build.bat` (auto-detects LLVM Clang 19+ with C23 + ThinLTO; falls back to GCC / MSVC).
   - **Linux / macOS:** run `make` (Linux CPU + Vulkan) or `make CC=clang GPU=0` (macOS Apple Silicon CPU; see [macOS workflows](docs/MACOS_WORKFLOWS.md) for optional Metal/Vulkan).
@@ -61,6 +60,8 @@ Measured on **NVIDIA RTX 4060 8 GB + Intel i9-14900KF (16 threads, AVX2 + AVX-VN
 | **Llama 3 / Mistral / Mixtral / LFM2-3** | Dense & MoE (`.vklm` & direct `.gguf`) | Hardware-dependent | Direct `.gguf` Tensor-Core prefill, persistent sessions, `--draft` |
 | **BitNet / 1.58-bit Ternary** | Native `WT_TQ2` (`TQ1_0`/`TQ2_0`/`I2_S`) | **`584.9 tok/s`** CPU `TL2` · **`461.5 tok/s`** Vulkan FLUTE (`SmolLM2-135M TQ2`, `-54.6%` size) | Lossless ternary import via `--convert --quant tq2` or direct `.gguf`, `68/68` CPU==GPU parity |
 | **DeepSeek-V2 / V3 / R1 (MLA MoE)** | Absorbed-latent MLA (`GFLAG_MLA=32`, `.safetensors` & `deepseek2` `.gguf`) | CPU + Vulkan `mla_attn.comp` (`0.013` `--gpu-check` diff) | Single-head FP16 latent KV cache `[c_kv, k_pe]`, grouped top-k sigmoid router, C23 `--convert` |
+| **Muse-Glimmer-1.5-30B** | Dense + Native `WT_EXL3` 2-bit trellis (`~6.6 GB`) | CPU + Vulkan `exl3_gemv.comp` (`0.001` diff, `174/174` exact) | 100% VRAM-resident 30B dense on 8 GB GPUs, Ora `qtip_trellis` `mul1` + BF16 C23 `--convert`, Harmony chat |
+| **Mistral-5 NemoChonk** (`Nano-95B-A7B`, `Flash-422B-A24B`) | 3-Householder `GDP` + `DSA` + 3-stream `wide_residual` + 512E `WT_MXFP4` MoE | CPU + Vulkan `gdp_step`/`nc_ops` (`5/5` parity modes, `0.003` MoE diff) | `tekken.json` 262K BPE, streaming `<64 MB` C23 `--convert`, `Nano-95B` in 64 GB RAM + 8 GB VRAM, `Flash-422B` NVMe `mmap` |
 | **Superintelligence-1 (73M)** | Dense Value-Residual (`Q4`/`F16`) | **~440–982 tok/s** decode · **~14,377 tok/s** prefill | Full CPU & GPU support, Phi-3 effort control |
 | **JEV-9B** | Decision model (`--decide`) | **~122 ms** / short decision | Single-pass calibrated probabilities (yes/no, choice, score) |
 
@@ -78,6 +79,8 @@ See [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md) for the full matrix. Native 75-la
 | `vkllm -m FILE --lut auto` | Default-on roofline-calibrated CPU/Vulkan LUT kernels (`--lut off` disables; `--lut-compile` caches `.vklut`) |
 | `vkllm --requant IN.vklm OUT.vklm --quant q2 --hadamard` | Native C23 Hadamard-rotated 2-bit/3-bit/ternary requantization (`-69%` from F32, zero Python) |
 | `vkllm --slim-moe IN.vklm OUT.vklm --hot-ratio 0.25 --cold-quant q2 --hadamard` | Keep top 25% hot MoE experts at Q4 for VRAM cache and Hadamard-compress cold tail to 2-bit (`-31%` size) |
+| `vkllm --extract-vector -m FILE --preset concise-think --out vec.gguf` | Extract contrast-pair SVD steering vector in ~1 s (`0` extra weight RAM) to cut `<think>` bloat or steer style |
+| `vkllm -m FILE --kv-type biphasic -c 131072` | Biphasic Working-Memory KV (`FP16` frontier + `2-bit` Hadamard archive): `6.1×` smaller KV for 128K–512K+ in 8 GB VRAM |
 | `vkllm --lut-check` / `--asr-check` / `--gpu-check` | Run offline LUT + Hadamard, TinyASR, or CPU-vs-GPU numerical parity self-tests |
 | `vkllm --memory-report -m FILE` | Log exact host/VRAM memory accounting (`GPU_MEMORY`, `MEMORY_NATIVE`) |
 | `vkllm -m JEV.vklm --decide q.json` | Run single-pass JEV decision probabilities |
@@ -105,7 +108,7 @@ Copy `vkllm-example.ini` to `vkllm.ini` (untracked) or override any key via `--n
 | `model`, `models_dir` | – | Default `.vklm`/`.gguf` file and model library folder |
 | `context` | `16384` | Maximum conversation length in tokens |
 | `gpu_layers`, `gpu_expert_cache` | `-1`, `-1` | GPU layers (`0` = CPU only, `-1` = auto) and MoE hot-expert VRAM cache |
-| `kv_type` | `auto` | KV cache precision (`auto`, `f16`, `q8`, `q4`) |
+| `kv_type` | `auto` | KV cache precision (`auto`, `f16`, `q8`, `q4`, `biphasic`) |
 | `effort`, `temperature` | `auto`, `1.0` | Thinking effort (`off`/`auto`/`low`/`medium`/`high`/`xhigh`) and sampling |
 | `mtp`, `draft_model` | `on`, empty | Built-in MTP or external DFlash / small-model drafter |
 | `tools` | empty | MCP tools JSON file (`tools.example.json`) |

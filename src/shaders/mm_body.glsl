@@ -82,11 +82,12 @@ void main() {
             vec4 lo[NR][4], hi[NR][4]; float d[NR];   // bytes 4j..4j+3: low nibbles = weights 4j.., high nibbles = weights 16 + 4j..
             for (int r = 0; r < NR; r++) {
                 uvec4 q = W.v[wr[r] * nb + uint(b)];
-                d[r] = f16_at(S, wr[r] * nb + uint(b));
+                d[r] = q4_scale_at(S, wr[r] * nb + uint(b), p.type);
                 for (int j = 0; j < 4; j++) {
                     uint wd = q[j];
                     if (p.type == 8) { lo[r][j] = iq4_lo(wd); hi[r][j] = iq4_hi(wd); continue; }
                     if (p.type == 9) { lo[r][j] = kf4_lo(wd); hi[r][j] = kf4_hi(wd); continue; }
+                    if (p.type == 13) { lo[r][j] = mxfp4_lo(wd); hi[r][j] = mxfp4_hi(wd); continue; }
                     lo[r][j] = vec4(float(wd & 15u), float((wd >> 8) & 15u), float((wd >> 16) & 15u), float((wd >> 24) & 15u)) - 8.0;
                     hi[r][j] = vec4(float((wd >> 4) & 15u), float((wd >> 12) & 15u), float((wd >> 20) & 15u), float((wd >> 28) & 15u)) - 8.0;
                 }

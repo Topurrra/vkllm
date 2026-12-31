@@ -19,7 +19,7 @@ typedef enum { FC_BW_NONE, FC_BW_ASSUMED, FC_BW_MEASURED } FcEvidence;
 typedef struct { double bytes_s; FcEvidence source; } FcBandwidth;
 typedef enum { FC_HEAD_UNKNOWN, FC_FULL, FC_TIED_FULL, FC_SHORTLIST,
                FC_TIED_SHORTLIST } FcHead;
-typedef enum { FC_KV_F16, FC_KV_Q8, FC_KV_Q4 } FcKvFormat;
+typedef enum { FC_KV_F16, FC_KV_Q8, FC_KV_Q4, FC_KV_BIPHASIC } FcKvFormat;
 
 /* One physical attention consumer/group; visits includes repeats. positions
    is the SUM of actual positions read across target rows, after causal/window/

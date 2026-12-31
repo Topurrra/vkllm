@@ -62,6 +62,7 @@ FcStatus fc_kv_row_bytes(FcKvFormat fmt, uint32_t d, FcBytes *out) {
     else if (d % 32) return FC_INVALID;
     else if (fmt == FC_KV_Q8) *out = FC_BYTES((uint64_t)d + 2 * (d / 32));
     else if (fmt == FC_KV_Q4) *out = FC_BYTES((uint64_t)d / 2 + 4 * (d / 32));
+    else if (fmt == FC_KV_BIPHASIC) { if (d % 64) return FC_INVALID; *out = FC_BYTES((uint64_t)(d / 32) * 10); }
     else return FC_INVALID;
     return FC_OK;
 }

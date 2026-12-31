@@ -87,6 +87,7 @@ void deltanet_step_f32(float *S, int dk, int dv, float g, float beta,
 
 /* Key/value row storage is described in core/public/weight_layout.h. */
 void  kv_store(int type, uint8_t *row, const float *src, int hd);
+void  kv_store_biphasic(uint8_t *row, const float *src, int hd, int kvh, int is_key);
 float kv_dot(int type, const float *q, const uint8_t *row, int hd);
 void  kv_axpy(int type, float *y, float a, const uint8_t *row, int hd);
 

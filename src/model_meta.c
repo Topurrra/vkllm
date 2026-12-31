@@ -103,9 +103,13 @@ static int valid_shape(const VkllmTensor *t) {
         rows *= t->shape[j];
     }
     if (t->type != WT_F32 && t->type != WT_F16 && t->type != WT_I64 && cols % QBLOCK) return 0;
-    if ((t->type == WT_Q3 || t->type == WT_Q2A) && cols % (8 * QBLOCK)) return 0;
+    if ((t->type == WT_Q3 || t->type == WT_Q2A || t->type == WT_EXL3) && cols % (8 * QBLOCK)) return 0;
     if (weight_is_rp((int)t->type) && (cols < 8 * QBLOCK || cols % (8 * QBLOCK) || rows < 4 || rows % 4)) return 0;
     if (t->type == WT_Q8A64 && t->ndim != 2) return 0;
+    if (t->type == WT_EXL3) {
+        if (!rows || (rows % 128) != 0 || (t->nbytes % rows) != 0) return 0;
+        return exl3_k2_from_row_bytes((size_t)(t->nbytes / rows), (int)cols) > 0;
+    }
     uint64_t rb = weight_row_bytes((int)t->type, (int)cols);
     return rb && rb <= UINT64_MAX / rows && t->nbytes == rows * rb;
 }
@@ -169,7 +173,7 @@ ModelMetaStatus model_meta_open(const char *path, ModelMeta **out, char *err, si
         h.tok_offset < sizeof h || h.tok_size < 12 || !in_file(h.tok_offset, h.tok_size, extent) ||
         overlaps(h.dir_offset, dbytes, h.tok_offset, h.tok_size))
         FAIL(MODEL_META_MALFORMED, "invalid tokenizer or directory extent");
-    if (h.cfg[C_FAMILY] < FAMILY_QWEN4 || h.cfg[C_FAMILY] > FAMILY_LLAMA)
+    if (h.cfg[C_FAMILY] < FAMILY_QWEN4 || h.cfg[C_FAMILY] > FAMILY_NEMOCHONK)
         FAIL(MODEL_META_UNSUPPORTED, "unsupported model family");
     if (h.cfg[C_LAYERS] < 1 || (size_t)h.cfg[C_LAYERS] > sizeof h.layer_types ||
         h.cfg[C_HIDDEN] <= 0 || h.cfg[C_VOCAB] <= 0 || h.cfg[C_HEADS] <= 0 ||
@@ -199,7 +203,7 @@ ModelMetaStatus model_meta_open(const char *path, ModelMeta **out, char *err, si
         affine64 |= t->type == WT_Q8A64;
         other_encoding |= t->type != WT_Q8A64 && t->type != WT_F32 && t->type != WT_I64;
         if (!valid_name(t->name)) FAIL(MODEL_META_MALFORMED, "invalid tensor name");
-        if (t->type > WT_TQ2 && !weight_is_rp((int)t->type)) FAIL(MODEL_META_UNSUPPORTED, "unknown tensor encoding");
+        if (t->type > WT_MXFP4 && !weight_is_rp((int)t->type)) FAIL(MODEL_META_UNSUPPORTED, "unknown tensor encoding");
         if (!valid_shape(t) || t->offset < sizeof h || !in_file(t->offset, t->nbytes, extent) ||
             overlaps(t->offset, t->nbytes, h.dir_offset, dbytes) ||
             overlaps(t->offset, t->nbytes, h.tok_offset, h.tok_size))

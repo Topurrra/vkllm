@@ -58,7 +58,7 @@ PackageDecision package_decide(PackageIdentity id, PackageIntent intent) {
             else { d.disposition=PKG_DECISION_ALLOW; d.reason=PKG_REASON_NONE; d.allowed_modes=PKG_MODE_CPU|PKG_MODE_TEXT; }
         } else { d.reason=PKG_REASON_CAPABILITY; d.route="unsupported native text family"; }
         if (id.text_family==TP_LIGHTNING && d.disposition!=PKG_DECISION_REJECT) {
-            d.allowed_modes|=PKG_MODE_VULKAN|PKG_MODE_VOCAB_HEAD;
+            d.allowed_modes|=PKG_MODE_VULKAN|PKG_MODE_VOCAB_HEAD|PKG_MODE_CONTROL;
             if (!id.legacy) d.allowed_modes|=PKG_MODE_SOLOSPEC;
         }
         break;

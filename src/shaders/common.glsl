@@ -29,6 +29,18 @@ float kf4(uint n) { return float(bitfieldExtract(int(KF4W[n >> 2]), int(n & 3u) 
 vec4 kf4_lo(uint wd) { return vec4(kf4(wd & 15u), kf4((wd >> 8) & 15u), kf4((wd >> 16) & 15u), kf4((wd >> 24) & 15u)); }
 vec4 kf4_hi(uint wd) { return vec4(kf4((wd >> 4) & 15u), kf4((wd >> 12) & 15u), kf4((wd >> 20) & 15u), kf4((wd >> 28) & 15u)); }
 
+// MXFP4 (type 13, P3.2): 1-byte UE8M0 scale + 16-byte E2M1 nibbles per 32 weights
+const float E2M1_W[16] = float[16](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0);
+float ue8m0_at(U32 s, uint i) {
+    uint u = bitfieldExtract(s.v[i >> 2], int(i & 3u) * 8, 8);
+    if (u == 255u) return 0.0;
+    if (u == 0u) return exp2(-127.0);
+    return uintBitsToFloat(u << 23);
+}
+vec4 mxfp4_lo(uint wd) { return vec4(E2M1_W[wd & 15u], E2M1_W[(wd >> 8) & 15u], E2M1_W[(wd >> 16) & 15u], E2M1_W[(wd >> 24) & 15u]); }
+vec4 mxfp4_hi(uint wd) { return vec4(E2M1_W[(wd >> 4) & 15u], E2M1_W[(wd >> 12) & 15u], E2M1_W[(wd >> 20) & 15u], E2M1_W[(wd >> 28) & 15u]); }
+float q4_scale_at(U32 s, uint i, int t) { return t == 13 ? ue8m0_at(s, i) : f16_at(s, i); }
+
 // RoPE angle for frequency i at multimodal position p3 (interleaved sections)
 int rope_pos(ivec3 p3, int i, int sh, int sw) {
     if (i % 3 == 1 && i < 3 * sh) return p3.y;

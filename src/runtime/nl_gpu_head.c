@@ -289,6 +289,12 @@ int runtime_nl_gpu_full_enable(NLModel *model, const GpuCatalogDevice *device,
         desc->attn[i].v_lut = mv->attn[i].v_lut;
     }
     desc->head = (GpuNLNvfp4Mat){ mv->head.data, mv->head.blocks, mv->head.rows, mv->head.cols, mv->head.lut };
+    for (int i = 0; i < NL_VIEW_LAYERS; ++i) {
+        desc->cvec[i] = mv->cvec[i];
+        desc->cvec_k[i] = mv->cvec_k[i];
+    }
+    desc->cvec_mode = mv->cvec_mode;
+    desc->cvec_scale = mv->cvec_scale;
 
     ctx->model = model;
     ctx->embed_batch = (float *)malloc((size_t)NL_GPU_PREFILL_BRIDGE_MAX * 2688 * sizeof(float));

@@ -28,6 +28,58 @@ shared float pr[64];
 shared float red[64];
 float kv_h(U32 c, uint off) { vec2 v = unpackHalf2x16(c.v[off >> 2]); return (off & 2u) != 0u ? v.y : v.x; }
 uint kv_b(U32 c, uint off) { return bitfieldExtract(c.v[off >> 2], int(off & 3u) * 8, 8); }
+const float BIPH_C[4] = float[4](-1.5104176, -0.4527800, 0.4527800, 1.5104176);
+uint biph_mix32(uint x) {
+    x ^= x >> 16; x *= 0x85ebca6bu; x ^= x >> 13; x *= 0xc2b2ae35u; x ^= x >> 16;
+    return x;
+}
+void biph_had64_qv(int hd, int tid, uint rseed, bool inv) {
+    for (int c = 0; c < hd; c += 64) {
+        uint w = biph_mix32(rseed ^ uint((c + tid) >> 5));
+        if (!inv) {
+            if (((w >> (tid & 31)) & 1u) != 0u) qv[c + tid] = -qv[c + tid];
+            barrier();
+        }
+        for (int st = 1; st < 64; st <<= 1) {
+            float a = qv[c + tid];
+            float b = qv[c + (tid ^ st)];
+            float r = ((tid & st) == 0) ? (a + b) : (b - a);
+            barrier();
+            qv[c + tid] = r;
+            barrier();
+        }
+        float v = qv[c + tid] * 0.125;
+        if (inv && ((w >> (tid & 31)) & 1u) != 0u) v = -v;
+        qv[c + tid] = v;
+        barrier();
+    }
+}
+float kv_dot_f16(U32 c, uint ro, int hd) {
+    float s = 0.0;
+    for (int i = 0; i < hd / 2; i++) { vec2 k = unpackHalf2x16(c.v[(ro >> 2) + uint(i)]); s += qv[2 * i] * k.x + qv[2 * i + 1] * k.y; }
+    return s;
+}
+float kv_dot_biph(U32 c, uint ro, int hd) {
+    float s = 0.0;
+    int nb = hd / 32;
+    uint wd = (ro + uint(nb * 2)) >> 2;
+    for (int b = 0; b < nb; b++) {
+        float t = 0.0;
+        uint w0 = c.v[wd + uint(b * 2 + 0)];
+        uint w1 = c.v[wd + uint(b * 2 + 1)];
+        int o = b * 32;
+        for (int i = 0; i < 16; i++) t += qv[o + i] * BIPH_C[(w0 >> (2 * i)) & 3u];
+        for (int i = 0; i < 16; i++) t += qv[o + 16 + i] * BIPH_C[(w1 >> (2 * i)) & 3u];
+        s += kv_h(c, ro + uint(b * 2)) * t;
+    }
+    return s;
+}
+float kv_val_biph(U32 c, uint ro, int hd, int d) {
+    int nb = hd / 32, b = d >> 5, j = d & 31;
+    uint wd = (ro + uint(nb * 2)) >> 2;
+    uint w = c.v[wd + uint(b * 2 + (j >> 4))];
+    return kv_h(c, ro + uint(b * 2)) * BIPH_C[(w >> (2 * (j & 15))) & 3u];
+}
 // <q, key row at byte offset ro>
 float kv_dot(U32 c, uint ro, int hd) {
     float s = 0.0;
@@ -127,7 +179,147 @@ void main() {
     U32 KC = U32(p.kc), VC = U32(p.vc);
     float scale = inversesqrt(float(hd)) * p.smul, m = -1e30, l = 0.0;
     float acc[8] = float[8](0, 0, 0, 0, 0, 0, 0, 0);
-    for (int j0 = lo; j0 <= hi; j0 += 64) {
+    if (p.kvt == 3) {
+        // Biphasic KV (P2.5): lossless FP16 sinks [0..3] + live frontier [max_pos-ring_n+1..hi] + HAD64 2-bit archive merged via split-KV LSE
+        int w_front = p.ratio;
+        int sink_n = 4, ring_n = max(1, w_front - sink_n);
+        uint front_off = uint(p.gb) * uint(p.nkv) * uint(p.rowb);
+        int max_pos = slot0() + int(gl_NumWorkGroups.y) - 1;
+        int arch_hi_all = max_pos - ring_n;
+        int s_lo = lo, s_hi = min(hi, sink_n - 1);
+        if (s_lo <= s_hi) {
+            int j = s_lo + tid;
+            bool ok = j <= s_hi;
+            float s = -1e30;
+            if (ok) {
+                uint ro = front_off + (uint(j) * uint(p.nkv) + uint(kvh)) * uint(hd * 2);
+                s = kv_dot_f16(KC, ro, hd) * scale;
+            }
+            red[tid] = s;
+            barrier();
+            for (int st = 32; st > 0; st >>= 1) { if (tid < st) red[tid] = max(red[tid], red[tid + st]); barrier(); }
+            float mt = red[0];
+            barrier();
+            if (mt > -1e29) {
+                float mn = max(m, mt), corr = exp(m - mn);
+                pr[tid] = ok ? exp(s - mn) : 0.0;
+                barrier();
+                float ps = 0.0;
+                for (int k = 0; k < 64; k++) ps += pr[k];
+                l = l * corr + ps;
+                int nj = min(64, s_hi + 1 - s_lo);
+                for (int c = 0; c < 8; c++) { if (tid + c * 64 >= hd) break; acc[c] *= corr; }
+                for (int k = 0; k < nj; k++) {
+                    float pk = pr[k];
+                    if (pk == 0.0) continue;
+                    uint ro = front_off + (uint(s_lo + k) * uint(p.nkv) + uint(kvh)) * uint(hd * 2);
+                    for (int c = 0; c < 8; c++) {
+                        int d = tid + c * 64;
+                        if (d >= hd) break;
+                        acc[c] += pk * kv_h(VC, ro + uint(2 * d));
+                    }
+                }
+                m = mn;
+                barrier();
+            }
+        }
+        int f_lo = max(lo, max(sink_n, arch_hi_all + 1)), f_hi = hi;
+        for (int j0 = f_lo; j0 <= f_hi; j0 += 64) {
+            int j = j0 + tid;
+            bool ok = j <= f_hi;
+            float s = -1e30;
+            if (ok) {
+                uint fslot = uint(sink_n + ((j - sink_n) % ring_n));
+                uint ro = front_off + (fslot * uint(p.nkv) + uint(kvh)) * uint(hd * 2);
+                s = kv_dot_f16(KC, ro, hd) * scale;
+            }
+            red[tid] = s;
+            barrier();
+            for (int st = 32; st > 0; st >>= 1) { if (tid < st) red[tid] = max(red[tid], red[tid + st]); barrier(); }
+            float mt = red[0];
+            barrier();
+            if (mt <= -1e29) continue;
+            float mn = max(m, mt), corr = exp(m - mn);
+            pr[tid] = ok ? exp(s - mn) : 0.0;
+            barrier();
+            float ps = 0.0;
+            for (int k = 0; k < 64; k++) ps += pr[k];
+            l = l * corr + ps;
+            int nj = min(64, f_hi + 1 - j0);
+            for (int c = 0; c < 8; c++) { if (tid + c * 64 >= hd) break; acc[c] *= corr; }
+            for (int k = 0; k < nj; k++) {
+                float pk = pr[k];
+                if (pk == 0.0) continue;
+                uint fslot = uint(sink_n + (((j0 + k) - sink_n) % ring_n));
+                uint ro = front_off + (fslot * uint(p.nkv) + uint(kvh)) * uint(hd * 2);
+                for (int c = 0; c < 8; c++) {
+                    int d = tid + c * 64;
+                    if (d >= hd) break;
+                    acc[c] += pk * kv_h(VC, ro + uint(2 * d));
+                }
+            }
+            m = mn;
+            barrier();
+        }
+        int a_lo = max(lo, sink_n), a_hi = min(hi, arch_hi_all);
+        if (a_lo <= a_hi) {
+            float m_f = m, l_f = l;
+            float acc_f[8];
+            for (int c = 0; c < 8; c++) acc_f[c] = acc[c];
+            uint rseed = biph_mix32(0x564B4B56u ^ (uint(kvh) * 0x9e3779b9u));
+            biph_had64_qv(hd, tid, rseed, false);
+            m = -1e30; l = 0.0;
+            for (int c = 0; c < 8; c++) acc[c] = 0.0;
+            for (int j0 = a_lo; j0 <= a_hi; j0 += 64) {
+                int j = j0 + tid;
+                bool ok = j <= a_hi;
+                float s = -1e30;
+                if (ok) {
+                    uint ro = (uint(j) * uint(p.nkv) + uint(kvh)) * uint(p.rowb);
+                    s = kv_dot_biph(KC, ro, hd) * scale;
+                }
+                red[tid] = s;
+                barrier();
+                for (int st = 32; st > 0; st >>= 1) { if (tid < st) red[tid] = max(red[tid], red[tid + st]); barrier(); }
+                float mt = red[0];
+                barrier();
+                if (mt <= -1e29) continue;
+                float mn = max(m, mt), corr = exp(m - mn);
+                pr[tid] = ok ? exp(s - mn) : 0.0;
+                barrier();
+                float ps = 0.0;
+                for (int k = 0; k < 64; k++) ps += pr[k];
+                l = l * corr + ps;
+                int nj = min(64, a_hi + 1 - j0);
+                for (int c = 0; c < 8; c++) { if (tid + c * 64 >= hd) break; acc[c] *= corr; }
+                for (int k = 0; k < nj; k++) {
+                    float pk = pr[k];
+                    if (pk == 0.0) continue;
+                    uint ro = (uint(j0 + k) * uint(p.nkv) + uint(kvh)) * uint(p.rowb);
+                    for (int c = 0; c < 8; c++) {
+                        int d = tid + c * 64;
+                        if (d >= hd) break;
+                        acc[c] += pk * kv_val_biph(VC, ro, hd, d);
+                    }
+                }
+                m = mn;
+                barrier();
+            }
+            for (int c = 0; c < 8; c++) { int d = tid + c * 64; if (d < hd) qv[d] = acc[c]; }
+            barrier();
+            biph_had64_qv(hd, tid, rseed, true);
+            float m_all = max(m, m_f);
+            float ea = (l > 0.0) ? exp(m - m_all) : 0.0;
+            float ef = (l_f > 0.0) ? exp(m_f - m_all) : 0.0;
+            m = m_all;
+            l = l * ea + l_f * ef;
+            for (int c = 0; c < 8; c++) {
+                int d = tid + c * 64;
+                if (d >= hd) break;
+                acc[c] = qv[d] * ea + acc_f[c] * ef;
+            }
+        }
+    } else for (int j0 = lo; j0 <= hi; j0 += 64) {
         int j = j0 + tid;
         bool ok = j <= hi;
         if (ok && sparse && j < cg * p.ratio) ok = I32(p.fl).v[t * p.maxg + j / p.ratio] != 0;
@@ -183,7 +375,7 @@ void main() {
     for (int c = 0; c < 8; c++) {
         int d = tid + c * 64;
         if (d >= hd) break;
-        float o = acc[c] / l;
+        float o = l > 0.0 ? acc[c] / l : 0.0;
         if (p.gate != 0) o *= sigmoid(QP.v[(t * p.nh + h) * hd * 2 + hd + d]);
         AO.v[(t * p.nh + h) * hd + d] = o;
     }

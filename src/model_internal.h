@@ -148,15 +148,21 @@ struct Model {
     ModelStopFn weight_stop; void *weight_stop_user; /* borrowed only across forward_chunk */
     float *inv_freq;
     char *chat_system;                        /* default system prompt of the chat template ("chat.default_system" tensor; Llama-style models), or NULL */
-    int gemma, si, vres, gelu, hdm, nkvm, imax; /* Gemma 4 / Superintelligence-1: flags, GELU MLP, largest head / KV / MLP widths */
-    float embed_scale, softcap;               /* Gemma 4: embeddings times sqrt(hidden); final logits = softcap * tanh(logits / softcap) (0 = none) */
+    int gemma, si, muse, embed_rms_norm, nemochonk, vres, gelu, hdm, nkvm, imax; /* Gemma 4 / Superintelligence-1 / Muse-Glimmer / NemoChonk */
+    float embed_scale, softcap, post_norm_eps, muse_out_mul; /* Gemma 4 / Muse-Glimmer: embed scale, logit softcap, sandwich post-norm eps, logit output multiplier */
+    /* P3.2 Mistral-5 NemoChonk runtime parameters & scratch */
+    int nc_streams, nc_gdp_nupd, nc_dsa_topk, nc_latent, nc_shortcut_pos1;
+    float nc_routed_scale, nc_sqrelu_cap, nc_beta_scale;
+    const float *nc_head_read;
+    float *NC_H, *NC_PRE, *NC_LAT, *NC_IDX_W, *NC_DSA_SC;
+    int *NC_DSA_SEL, *NC_DSA_NSEL;
     const float *inv_freq_g;                  /* Gemma 4: RoPE table of the global layers (the model's inv_freq is the sliding layers') */
     int gple_dim;                             /* Gemma 4 E-models: width of the per-layer embeddings (0 = none) */
     QMat gple_embed, gple_proj; const float *gple_norm; float *PLI, *PLP, *PG;   /* their table (vocab x layers * width), projection, norm and the scratch rows */
     int qgate;                                /* q_proj also outputs the attention output gate (Qwen3.5 / Qwen4 / MiniCPM5-MoE: 2*hd per head); Llama: 0 */
     float attn_mul;                           /* multiplies the attention scores' 1/sqrt(hd) (YaRN's attention factor squared; 1 = none) */
     int ctx, B, Bcap, nthreads, HCn, W;
-    int kvt, kv_row; double kv_gb, kv_f16_gb; int kv_auto;   /* key/value cache format (KV_F16 / KV_Q8 / KV_Q4), bytes per row, its size at full context, and what f16 would take */
+    int kvt, kv_row, kv_frontier; double kv_gb, kv_f16_gb; int kv_auto;   /* key/value cache format (KV_F16 / KV_Q8 / KV_Q4 / KV_BIPHASIC), bytes per row, frontier ring slots, size at full context */
     /* Task 4.6.1: Quest page selection + SSD-backed paged KV (all off with the defaults) */
     int qsp, qnbl, qhot, qsel_w;             /* pages selected per decode, pages per layer (16 tokens), hot page budget, quest list width */
     int qssd;                                /* 1: cold pages spill to kfile */

@@ -855,7 +855,7 @@ button {
     </nav>
 
     <div class="header-actions">
-      <span class="ver-pill"><span class="ver-dot" aria-hidden="true"></span>v1.16 · Wave M12</span>
+      <span class="ver-pill"><span class="ver-dot" aria-hidden="true"></span>v1.16 · Wave P2</span>
       <a class="btn btn-primary btn-compact" href="https://github.com/Topurrra/vkllm/releases/latest">Download app</a>
     </div>
   </div>
@@ -1343,69 +1343,74 @@ button {
       <div class="section-head">
         <span class="eyebrow">04 · Milestones</span>
         <h2>Roadmap</h2>
-        <p>Core text, coding, multi-user serving, and 75-language voice input are shipped; four milestones remain.</p>
+        <p>Core text, coding, multi-user serving, 75-language voice, and built-in model shrinking are shipped; four milestones remain.</p>
       </div>
 
       <div class="panel">
         <span class="swipe-hint">Scroll sideways to view the full roadmap track.</span>
-        <div class="diagram-frame" tabindex="0" role="region" aria-label="Progress track showing 6 shipped stages and 4 planned stages">
-          <svg viewBox="0 0 1040 164" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="road-title road-desc">
+        <div class="diagram-frame" tabindex="0" role="region" aria-label="Progress track showing 7 shipped stages and 4 planned stages">
+          <svg viewBox="0 0 1120 164" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="road-title road-desc">
             <title id="road-title">vkllm roadmap progress</title>
-            <desc id="road-desc">Six stages are complete through v1.16 and Wave M12. Four future stages remain planned: multi-device tuning, vision polish, TTS and video, and 2-bit 30B dense models.</desc>
+            <desc id="road-desc">Seven stages are complete through Wave P2 Model Surgery. Four future stages remain planned: multi-device tuning, vision polish, TTS and video, and frontier 95B to 422B hybrids.</desc>
 
-            <line x1="56" y1="64" x2="600" y2="64" stroke="#10b981" stroke-width="2.5"/>
-            <line x1="600" y1="64" x2="984" y2="64" stroke="#8a6510" stroke-width="2" stroke-dasharray="6 5"/>
+            <line x1="56" y1="64" x2="674" y2="64" stroke="#10b981" stroke-width="2.5"/>
+            <line x1="674" y1="64" x2="1064" y2="64" stroke="#8a6510" stroke-width="2" stroke-dasharray="6 5"/>
 
-            <rect x="540" y="10" width="120" height="24" rx="12" fill="#0d1c16" stroke="#34d399" stroke-width="1"/>
-            <text x="600" y="26" text-anchor="middle" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="11" font-weight="650">WE ARE HERE</text>
-            <line x1="600" y1="34" x2="600" y2="49" stroke="#34d399" stroke-width="1.25"/>
+            <rect x="614" y="10" width="120" height="24" rx="12" fill="#0d1c16" stroke="#34d399" stroke-width="1"/>
+            <text x="674" y="26" text-anchor="middle" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="11" font-weight="650">WE ARE HERE</text>
+            <line x1="674" y1="34" x2="674" y2="49" stroke="#34d399" stroke-width="1.25"/>
 
             <g font-family="system-ui,-apple-system,sans-serif" text-anchor="middle">
               <circle cx="56" cy="64" r="11" fill="#10b981"/>
               <path d="M51.5 64.5l3 3 6-6.5" fill="none" stroke="#02120c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-              <text x="56" y="96" fill="#f4f4f5" font-size="12.5" font-weight="600">Core Engine</text>
-              <text x="56" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="11">M0–M2</text>
+              <text x="56" y="96" fill="#f4f4f5" font-size="12" font-weight="600">Core Engine</text>
+              <text x="56" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="10.5">M0–M2</text>
 
-              <circle cx="165" cy="64" r="11" fill="#10b981"/>
-              <path d="M160.5 64.5l3 3 6-6.5" fill="none" stroke="#02120c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-              <text x="165" y="96" fill="#f4f4f5" font-size="12.5" font-weight="600">8 GB 35B MoE</text>
-              <text x="165" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="11">M3–M5</text>
+              <circle cx="159" cy="64" r="11" fill="#10b981"/>
+              <path d="M154.5 64.5l3 3 6-6.5" fill="none" stroke="#02120c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              <text x="159" y="96" fill="#f4f4f5" font-size="12" font-weight="600">8 GB 35B MoE</text>
+              <text x="159" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="10.5">M3–M5</text>
 
-              <circle cx="274" cy="64" r="11" fill="#10b981"/>
-              <path d="M269.5 64.5l3 3 6-6.5" fill="none" stroke="#02120c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-              <text x="274" y="96" fill="#f4f4f5" font-size="12.5" font-weight="600">Chat Memory</text>
-              <text x="274" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="11">M6–M8</text>
+              <circle cx="262" cy="64" r="11" fill="#10b981"/>
+              <path d="M257.5 64.5l3 3 6-6.5" fill="none" stroke="#02120c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              <text x="262" y="96" fill="#f4f4f5" font-size="12" font-weight="600">Chat Memory</text>
+              <text x="262" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="10.5">M6–M8</text>
 
-              <circle cx="383" cy="64" r="11" fill="#10b981"/>
-              <path d="M378.5 64.5l3 3 6-6.5" fill="none" stroke="#02120c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-              <text x="383" y="96" fill="#f4f4f5" font-size="12.5" font-weight="600">LUT + Tools</text>
-              <text x="383" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="11">M9–M11 · L0–L5</text>
+              <circle cx="365" cy="64" r="11" fill="#10b981"/>
+              <path d="M360.5 64.5l3 3 6-6.5" fill="none" stroke="#02120c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              <text x="365" y="96" fill="#f4f4f5" font-size="12" font-weight="600">LUT + Tools</text>
+              <text x="365" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="10.5">M9–M11 · L0–L5</text>
 
-              <circle cx="492" cy="64" r="11" fill="#10b981"/>
-              <path d="M487.5 64.5l3 3 6-6.5" fill="none" stroke="#02120c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-              <text x="492" y="96" fill="#f4f4f5" font-size="12.5" font-weight="600">75-Lang Voice</text>
-              <text x="492" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="11">Wave A</text>
+              <circle cx="468" cy="64" r="11" fill="#10b981"/>
+              <path d="M463.5 64.5l3 3 6-6.5" fill="none" stroke="#02120c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              <text x="468" y="96" fill="#f4f4f5" font-size="12" font-weight="600">75-Lang Voice</text>
+              <text x="468" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Wave A</text>
 
-              <circle cx="600" cy="64" r="13" fill="#10b981" stroke="#34d399" stroke-width="2"/>
-              <path d="M594.5 64.5l3.5 3.5 7.5-8" fill="none" stroke="#02120c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
-              <text x="600" y="96" fill="#34d399" font-size="12.5" font-weight="700">Batch + MLA</text>
-              <text x="600" y="114" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="11">Wave M12</text>
+              <circle cx="571" cy="64" r="11" fill="#10b981"/>
+              <path d="M566.5 64.5l3 3 6-6.5" fill="none" stroke="#02120c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              <text x="571" y="96" fill="#f4f4f5" font-size="12" font-weight="600">Batch + MLA</text>
+              <text x="571" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Wave M12</text>
 
-              <circle cx="710" cy="64" r="10" fill="#09090b" stroke="#fbbf24" stroke-width="1.75" stroke-dasharray="3 2"/>
-              <text x="710" y="96" fill="#d4d4d8" font-size="12.5" font-weight="550">All Devices</text>
-              <text x="710" y="114" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="11">Next</text>
+              <circle cx="674" cy="64" r="13" fill="#10b981" stroke="#34d399" stroke-width="2"/>
+              <path d="M668.5 64.5l3.5 3.5 7.5-8" fill="none" stroke="#02120c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+              <text x="674" y="96" fill="#34d399" font-size="12" font-weight="700">Model Surgery</text>
+              <text x="674" y="114" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Wave P2</text>
 
-              <circle cx="802" cy="64" r="10" fill="#09090b" stroke="#fbbf24" stroke-width="1.75" stroke-dasharray="3 2"/>
-              <text x="802" y="96" fill="#d4d4d8" font-size="12.5" font-weight="550">Vision Polish</text>
-              <text x="802" y="114" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="11">Planned</text>
+              <circle cx="774" cy="64" r="10" fill="#09090b" stroke="#fbbf24" stroke-width="1.75" stroke-dasharray="3 2"/>
+              <text x="774" y="96" fill="#d4d4d8" font-size="12" font-weight="550">All Devices</text>
+              <text x="774" y="114" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Next</text>
 
-              <circle cx="894" cy="64" r="10" fill="#09090b" stroke="#fbbf24" stroke-width="1.75" stroke-dasharray="3 2"/>
-              <text x="894" y="96" fill="#d4d4d8" font-size="12.5" font-weight="550">TTS &amp; Video</text>
-              <text x="894" y="114" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="11">Planned</text>
+              <circle cx="870" cy="64" r="10" fill="#09090b" stroke="#fbbf24" stroke-width="1.75" stroke-dasharray="3 2"/>
+              <text x="870" y="96" fill="#d4d4d8" font-size="12" font-weight="550">Vision Polish</text>
+              <text x="870" y="114" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Planned</text>
 
-              <circle cx="984" cy="64" r="10" fill="#09090b" stroke="#fbbf24" stroke-width="1.75" stroke-dasharray="3 2"/>
-              <text x="984" y="96" fill="#d4d4d8" font-size="12.5" font-weight="550">2-Bit 30B</text>
-              <text x="984" y="114" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="11">Planned</text>
+              <circle cx="966" cy="64" r="10" fill="#09090b" stroke="#fbbf24" stroke-width="1.75" stroke-dasharray="3 2"/>
+              <text x="966" y="96" fill="#d4d4d8" font-size="12" font-weight="550">TTS &amp; Video</text>
+              <text x="966" y="114" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Planned</text>
+
+              <circle cx="1064" cy="64" r="10" fill="#09090b" stroke="#fbbf24" stroke-width="1.75" stroke-dasharray="3 2"/>
+              <text x="1064" y="96" fill="#d4d4d8" font-size="12" font-weight="550">95B+ Hybrids</text>
+              <text x="1064" y="114" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Planned</text>
             </g>
 
             <text x="56" y="150" fill="#868690" font-family="system-ui,-apple-system,sans-serif" font-size="12">Solid green = verified on RTX 4060 8 GB</text>
@@ -1417,7 +1422,7 @@ button {
         <div class="roadmap-col">
           <div class="col-header">
             <h3>Shipped today</h3>
-            <span class="status-badge status-done">6 / 6 verified</span>
+            <span class="status-badge status-done">7 / 7 verified</span>
           </div>
           <ul class="milestone-list">
             <li class="milestone-item">
@@ -1462,6 +1467,13 @@ button {
                 <p>521 tok/s chained GPU decode, 2–8 simultaneous chats (2.37×), and DeepSeek MLA.</p>
               </div>
             </li>
+            <li class="milestone-item">
+              <svg class="check-icon" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M6.8 10.3l2.2 2.2 4.4-4.8"/></svg>
+              <div>
+                <h3>Built-in model shrinking &amp; self-drafting <span class="milestone-wave">Wave P2</span></h3>
+                <p>Zero-VRAM GPU self-drafting (+11.6% on 30B MoE, 85% hit on Inkling-2), 2-bit outlier rotation (-69% size), and <code>--slim-moe</code> shrinking 30B models by 31%.</p>
+              </div>
+            </li>
           </ul>
         </div>
 
@@ -1495,8 +1507,8 @@ button {
             <li class="milestone-item">
               <svg style="color:var(--color-planned-text);margin-block-start:0.1rem;" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke-dasharray="3 2.5"/><path d="M10 6.5v4l2.5 1.5"/></svg>
               <div>
-                <h3>2-bit 30B dense &amp; 1M-word context</h3>
-                <p>Trellis 2-bit formats to fit non-MoE 30B models inside 8 GB VRAM, plus ultra-long document memory.</p>
+                <h3>Steering vectors, 1M-word memory &amp; 95B+ hybrids</h3>
+                <p>Built-in thinking-length controls, ultra-long 2-bit chat memory, and Mistral-5 NemoChonk (95B–422B) support.</p>
               </div>
             </li>
           </ul>

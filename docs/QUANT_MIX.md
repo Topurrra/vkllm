@@ -31,3 +31,19 @@ The Q4 and Q3 controls use their named types on eligible middle-layer MLP matric
 The embedded report records each source and final encoding, coverage, sample count, reason, packed bytes and additional rounding. It records the threshold and `weighted_sse.q2a` and `weighted_sse.q3` for every scored gate and up tensor. X-ray checks that the recorded decisions match the threshold, eligible roles and physical directory. It also reports the actual total, tensor payload, scale, tokenizer, directory and report bytes. Verifying the recorded scores requires the original source and calibration.
 
 Run the four arms with the same CPU binary, threads, CPU-only flags, context, KV type, prompt IDs and generation settings as described in the Wave 13 guide. Use held-out coding, prose, instruction-following and long-context retrieval prompts. Define acceptable quality drift before comparing the arms. Record actual file bytes, process peak working set and private bytes, prefill time and committed decode throughput for matched completed workloads. Quality, runtime memory and speed await owner measurements.
+
+## Native C23 Hadamard Rotation (`P2.2`) & Zipf `--slim-moe` (`P2.3`)
+
+Zero-Python C23 model-surgery commands operate directly on `.vklm` or HuggingFace checkpoints without altering the `.vklm` header version:
+
+- **Hadamard Outlier Rotation (`--convert --hadamard`, `--requant`):**
+  ```powershell
+  vkllm --requant input.vklm output-q2-had.vklm --quant q2 --hadamard [--hadamard-block 64|128]
+  vkllm --convert hf_folder output-q2-had.vklm --quant q2 --hadamard
+  ```
+  Applies deterministic Rademacher + Fast Walsh-Hadamard block rotation (`HAD64`/`HAD128`, `src/core/public/hadamard.h`) to weights prior to weighted least-squares `WT_Q2A`/`WT_Q3`/`WT_TQ2` quantization and stores per-layer role masks in a `hadamard.map` (`WT_I64 [NL, 3]`) metadata tensor. At runtime, CPU (AVX2/NEON/scalar) and Vulkan (`ew.comp` `op=19`) rotate activations identically so `<R(w), R(x)> = <w, x>`. Verified on `SmolLM2-135M`: `538.93 MB → 166.55 MB` (`-69.1%`), `--gpu-check` `0.033` avg diff (`68/68` top-word match), `accounting=valid`.
+- **Zipf Frequency-Guided MoE Cold-Tail Compression (`--slim-moe`):**
+  ```powershell
+  vkllm --slim-moe model.vklm model-slim.vklm --hot-ratio 0.25 --cold-quant q2 --hadamard [--imatrix stats.bin]
+  ```
+  Ranks routed experts per layer from `QIMAT01` imatrix + `ec_moe_*.bin` hot-expert frequency + router-norm fallback, keeps the top `hot_ratio` experts byte-for-byte untouched in `mlp.experts.{gate_up,down}_proj` (fitting cleanly into the Vulkan hot-expert VRAM pool, sized by `e_hot`), and compresses cold-tail experts into Hadamard-rotated `mlp.experts.cold_{gate_up,down}_proj` mapped via `moe.slim_map` (`WT_I64 [NL, E]`). Verified on `Qwen3-Coder-30B-A3B` (`17.22 GB → 11.85 GB`, `-31.2%`, `32/128` hot `Q4` + `96/128` cold Hadamard `Q2A`) and synthetic 4L 16E MoE Vulkan `--gpu-check` (`0.038` avg diff, `accounting=valid`).

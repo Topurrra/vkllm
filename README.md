@@ -4,9 +4,14 @@
 
 **vkllm** is a standalone native C23 + Vulkan LLM inference engine for Windows, Linux, and macOS (x64 & ARM64). It runs dense, hybrid Mamba/DeltaNet, and 30B–35B Mixture-of-Experts (MoE) models on consumer 8 GB GPUs by keeping dense layers and hot experts in VRAM while streaming cold experts on the CPU—with zero CUDA, Python, PyTorch, or ONNX Runtime dependencies. It ships as a single executable with a built-in Web Studio UI, OpenAI & Anthropic APIs, native tool calling, persistent disk sessions, and a zero-Python model converter.
 
-## What's new in v1.16.0 & Wave M12
+## What's new in v1.16.0, Wave M12 & Wave P2 (Model Surgery)
 
 Read the full [v1.16.0 release notes](docs/releases/v1.16.0.md) (previous releases: [v1.15.0](docs/releases/v1.15.0.md), [v1.14.0](docs/releases/v1.14.0.md), [v1.13.0](docs/releases/v1.13.0.md), [v1.12.0](docs/releases/v1.12.0.md), [v1.11.0](docs/releases/v1.11.0.md), [v1.10.0](docs/releases/v1.10.0.md), [v1.9.0](docs/releases/v1.9.0.md)).
+
+- **Native Model Surgery & VRAM-Only Self-Speculation (`Wave P2`: `P2.1–P2.3`):**
+  - **Zero-VRAM GPU Self-Speculation (`P2.1`, default `VKLLM_SELF_SPEC=1`):** Drafts tokens purely on GPU using only resident VRAM hot experts (or 1 loop pass on `Inkling-2`) with zero CPU cold misses and zero extra VRAM, verified losslessly in one batched pass (`Qwen3-Coder-30B-A3B`: **`33.5 → 37.4 tok/s` (+11.6%, 78% accepted)** & **`37.1 → 39.8 tok/s` (+7.3%, 77% accepted)**; `Inkling-2-Mini`: **`19.9 → 20.9 tok/s` (+5.0%, 85% accepted)**; `accounting=valid`).
+  - **Hadamard Outlier Rotation + C23 `--requant` (`P2.2`):** Fast Walsh-Hadamard `HAD64`/`HAD128` weight + CPU/Vulkan runtime activation rotation (`--convert --hadamard` / `--requant --quant q2|q3|tq2 --hadamard`), shrinking `SmolLM2-135M` by **`-69.1%`** (`538.9 → 166.6 MB`) with `68/68` `--gpu-check` top-word CPU-vs-Vulkan parity.
+  - **Zipf MoE Cold-Tail Compression (`P2.3`, `--slim-moe`):** Keeps the hot `25%` experts byte-for-byte intact in the Vulkan VRAM pool while Hadamard-compressing the cold tail to 2-bit `Q2A` (`Qwen3-Coder-30B-A3B`: **`17.22 → 11.85 GB`, `-31.2%`**, coherent C23 code at `28.2 tok/s` CPU-only + verified Vulkan hot-pool `--gpu-check` `0.038` avg diff).
 
 - **Chained Vulkan Decode (`Wave M12.1`):** Full-step multi-token Vulkan command-buffer chaining (`gpu_chain_greedy` / `chain.comp`) across untied repacked dense models, DeltaNet hybrids (`Qwen3.5-4B` with 1-slot pre-chain state backup & mid-chain trim), Gemma 4 E2B/E4B on-GPU GPLE (`S_DYN[3]` token handoff), presence penalty (`seen` bitset on GPU), and `--serve` greedy HTTP (`Superintelligence-1`: **`484.5 → 521.2 tok/s` (+7.6%)**, `516.0 tok/s` over HTTP; 100% bit-identical parity across all 4 families).
 - **True Continuous Batching in `--serve` (`Wave M12.2`):** Run `2..8` concurrent OpenAI/Anthropic HTTP requests (JSON & streaming SSE) in a single `T > 1` batched decode step (`--serve --max-slots 4`) sharing one weight stream & hot-expert cache with per-slot LCP prefix reuse (`Qwen3-0.6B-q8`: **`190.5 → 301.5 agg tok/s` (1.58×)**, `4/4` exact; `Qwen3-Coder-30B-A3B` MoE: **`25.6 → 60.6 agg tok/s` (2.37×)**).
@@ -71,7 +76,9 @@ See [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md) for the full matrix. Native 75-la
 | `vkllm -m FILE --solospec DIR` | Enable Nemotron Lightning native `SoloSpec` + `LiteTree` speculative decoding |
 | `vkllm -m FILE --draft DRAFT` | Attach a DFlash / DFlash2 or smaller `.vklm`/`.gguf` speculative drafter |
 | `vkllm -m FILE --lut auto` | Default-on roofline-calibrated CPU/Vulkan LUT kernels (`--lut off` disables; `--lut-compile` caches `.vklut`) |
-| `vkllm --lut-check` / `--asr-check` / `--gpu-check` | Run offline LUT, TinyASR, or CPU-vs-GPU numerical parity self-tests |
+| `vkllm --requant IN.vklm OUT.vklm --quant q2 --hadamard` | Native C23 Hadamard-rotated 2-bit/3-bit/ternary requantization (`-69%` from F32, zero Python) |
+| `vkllm --slim-moe IN.vklm OUT.vklm --hot-ratio 0.25 --cold-quant q2 --hadamard` | Keep top 25% hot MoE experts at Q4 for VRAM cache and Hadamard-compress cold tail to 2-bit (`-31%` size) |
+| `vkllm --lut-check` / `--asr-check` / `--gpu-check` | Run offline LUT + Hadamard, TinyASR, or CPU-vs-GPU numerical parity self-tests |
 | `vkllm --memory-report -m FILE` | Log exact host/VRAM memory accounting (`GPU_MEMORY`, `MEMORY_NATIVE`) |
 | `vkllm -m JEV.vklm --decide q.json` | Run single-pass JEV decision probabilities |
 | `vkllm --identify FILE` | Inspect `.vklm` package version and route (reads at most 16 bytes) |

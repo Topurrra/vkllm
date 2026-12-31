@@ -244,6 +244,8 @@ int gpu_chain_can_trim(const Gpu *g, const GpuGraph *m) {
 }
 int gpu_has_gple(const Gpu *g) { (void)g; return 0; }
 int gpu_vkv_enabled(const Gpu *g) { (void)g; return 0; }
+int gpu_self_draft_begin(Gpu *g, GpuGraph *m, int draft_k, int ink_passes) { (void)g; (void)m; (void)draft_k; (void)ink_passes; return -1; }
+void gpu_self_draft_end(Gpu *g, GpuGraph *m) { (void)g; (void)m; }
 void gpu_replay_stats(const Gpu *g, long *runs, long *replayed, long *recorded) { (void)g; *runs = *replayed = *recorded = 0; }
 int gpu_po(const Gpu *g) { (void)g; return 0; }
 void gpu_po_set(Gpu *g, int on) { (void)g; (void)on; }

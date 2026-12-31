@@ -82,6 +82,8 @@ void decoder_layer(const DecoderWeights *m, Layer *L, const char *pre, int full)
         snprintf(n, sizeof n, "%smlp.shared_expert.up_proj.weight", pre); L->sh_up = m->matrix(m->source, n, req_sh);
         snprintf(n, sizeof n, "%smlp.shared_expert.down_proj.weight", pre); L->sh_down = m->matrix(m->source, n, req_sh);
         M(ex_gate_up, "mlp.experts.gate_up_proj"); M(ex_down, "mlp.experts.down_proj");
+        snprintf(n, sizeof n, "%smlp.experts.cold_gate_up_proj", pre); L->ex_cold_gu = m->matrix(m->source, n, 0);
+        snprintf(n, sizeof n, "%smlp.experts.cold_down_proj", pre); L->ex_cold_dn = m->matrix(m->source, n, 0);
         if (m->gemma) {
             FO(router_scale, "mlp.router.scale");
             FO(per_expert_scale, "mlp.router.per_expert_scale");

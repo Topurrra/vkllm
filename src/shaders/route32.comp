@@ -10,7 +10,8 @@ layout(push_constant) uniform P {
     uvec2 logits, idx, w, bias;
     int E, K, norm, sig;
     float scale;
-    int n_group, topk_group;
+    int n_group, topk_group, draft_k;
+    uvec2 pool_map;
 } p;
 shared float pk[1024];
 shared float sc[1024];
@@ -47,6 +48,15 @@ void main() {
         }
         subgroupMemoryBarrierShared();
     }
+    if (p.pool_map != uvec2(0)) {
+        U32 PM = U32(p.pool_map);
+        for (int e = tid; e < p.E; e += 32) {
+            uint pm_pair = PM.v[e >> 1];
+            int pm_sl = bitfieldExtract(int(pm_pair), (e & 1) * 16, 16);
+            if (pm_sl < 0) pk[e] = -1e30;
+        }
+        subgroupMemoryBarrierShared();
+    }
     if (p.n_group > 1 && p.topk_group > 0 && p.topk_group < p.n_group && (p.E % p.n_group) == 0) {
         if (tid == 0) {
             int ng = p.n_group, kg = p.topk_group, gsz = p.E / ng;
@@ -73,8 +83,18 @@ void main() {
         }
         subgroupMemoryBarrierShared();
     }
+    bool use_pm = p.pool_map != uvec2(0);
+    int dk = (use_pm && p.draft_k > 0 && p.draft_k < p.K) ? p.draft_k : p.K;
     float ksum = p.sig != 0 ? 1e-20 : 0.0;
     for (int k = 0; k < p.K; k++) {
+        if (k >= dk) {
+            if (tid == 0) {
+                I32(p.idx).v[t * p.K + k] = -1;
+                F32(p.w).v[t * p.K + k] = 0.0;
+            }
+            subgroupMemoryBarrierShared();
+            continue;
+        }
         float best = -2e30;
         int besti = 1 << 30;
         for (int e = tid; e < p.E; e += 32) {
@@ -83,20 +103,37 @@ void main() {
         }
         float wmax = subgroupMax(best);
         int winner = subgroupMin(best == wmax ? besti : (1 << 30));
-        float wgt = sc[winner];
-        if (tid == 0) {
-            I32(p.idx).v[t * p.K + k] = winner;
-            F32(p.w).v[t * p.K + k] = wgt;
-            pk[winner] = -1e30;
+        if (use_pm && (winner >= p.E || wmax <= -1e29)) {
+            if (tid == 0) {
+                I32(p.idx).v[t * p.K + k] = -1;
+                F32(p.w).v[t * p.K + k] = 0.0;
+            }
+        } else {
+            float wgt = sc[winner];
+            if (tid == 0) {
+                if (use_pm) {
+                    uint pm_pair = U32(p.pool_map).v[winner >> 1];
+                    int pm_sl = bitfieldExtract(int(pm_pair), (winner & 1) * 16, 16);
+                    float ps = (p.sig == 0 && p.bias != uvec2(0)) ? F32(p.bias).v[winner] : 1.0;
+                    I32(p.idx).v[t * p.K + k] = pm_sl;
+                    F32(p.w).v[t * p.K + k] = wgt * ps;
+                } else {
+                    I32(p.idx).v[t * p.K + k] = winner;
+                    F32(p.w).v[t * p.K + k] = wgt;
+                }
+                pk[winner] = -1e30;
+            }
+            ksum += wgt;
         }
-        ksum += wgt;
         subgroupMemoryBarrierShared();
     }
     if (tid == 0) {
         for (int k = 0; k < p.K; k++) {
+            int id = I32(p.idx).v[t * p.K + k];
+            if (id < 0) { F32(p.w).v[t * p.K + k] = 0.0; continue; }
             float v = F32(p.w).v[t * p.K + k];
-            if (p.norm != 0) v /= ksum;
-            float ps = (p.sig == 0 && p.bias != uvec2(0)) ? F32(p.bias).v[I32(p.idx).v[t * p.K + k]] : 1.0;
+            if (p.norm != 0 && ksum > 0.0) v /= ksum;
+            float ps = (!use_pm && p.sig == 0 && p.bias != uvec2(0)) ? F32(p.bias).v[id] : 1.0;
             F32(p.w).v[t * p.K + k] = v * p.scale * ps;
         }
     }

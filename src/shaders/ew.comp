@@ -21,15 +21,48 @@
 // 16 vres lerp:   a[t*as + i] = (1 - f) * a[t*as + i] + f * b[t*bs + i]
 // 17 gather rows: a[t*as + i] = b[u16(c)[t] * bs + i]
 // 18 moe gather-combine: a[t*as + i] = sum_{k<K, o=i16(c+bs)[t*K+k]>=0} f32(c+hc)[t*K+k] * b[o*n + i] + shared(d, e)
+// 19 Hadamard+Rademacher: a[t*as + i] = (H_k * diag(s(hc)) * b[t*bs + ..])[i] * f   (k in {32,64,128,256}, f=1/sqrt(k))
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uvec2 a, b, c, d, e;
     int op, count, n, as_, bs, hc, es, k;
     float f, f2;
 } p;
+shared float hsh[256];
+uint had_mix32(uint x) {
+    x ^= x >> 16;
+    x *= 0x85ebca6bu;
+    x ^= x >> 13;
+    x *= 0xc2b2ae35u;
+    x ^= x >> 16;
+    return x;
+}
 float gelu_tanh(float x) { return 0.5 * x * (1.0 + tanh(clamp(0.7978845608028654 * (x + 0.044715 * x * x * x), -15.0, 15.0))); }
 void main() {
     int gi = int(gl_GlobalInvocationID.x);
+    if (p.op == 19) {
+        int lid = int(gl_LocalInvocationID.x);
+        bool is_act = gi < p.count;
+        int t = is_act ? (gi / p.n) : 0;
+        int col = is_act ? (gi % p.n) : 0;
+        float val = 0.0;
+        if (is_act) {
+            uint sw = had_mix32(uint(p.hc) ^ uint(col >> 5));
+            float sgn = ((sw >> (col & 31)) & 1u) != 0u ? -1.0 : 1.0;
+            val = F32(p.b).v[t * p.bs + col] * sgn;
+        }
+        hsh[lid] = val;
+        barrier();
+        for (int st = 1; st < p.k; st <<= 1) {
+            float mate = hsh[lid ^ st];
+            barrier();
+            val = ((lid & st) == 0) ? (val + mate) : (mate - val);
+            hsh[lid] = val;
+            barrier();
+        }
+        if (is_act) F32(p.a).v[t * p.as_ + col] = val * p.f;
+        return;
+    }
     if (gi >= p.count) return;
     F32 A = F32(p.a), B = F32(p.b);
     int t = gi / p.n, i = gi % p.n;

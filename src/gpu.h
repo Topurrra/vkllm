@@ -295,6 +295,9 @@ int gpu_chain_trim(Gpu *g, GpuGraph *m, int kept_n, const int *kept_ids);
 int gpu_chain_can_trim(const Gpu *g, const GpuGraph *m);
 int gpu_has_gple(const Gpu *g);
 int gpu_vkv_enabled(const Gpu *g);
+/* P2.1: zero-sync VRAM-only self-speculative drafting mode (0 extra VRAM). */
+int  gpu_self_draft_begin(Gpu *g, GpuGraph *m, int draft_k, int ink_passes);
+void gpu_self_draft_end(Gpu *g, GpuGraph *m);
 void  gpu_restore_state(Gpu *g, int layer, int snap);      /* undo for speculative decoding */
 void  gpu_reset(Gpu *g);
 /* Sticky failure. Discard the current request and close the context.

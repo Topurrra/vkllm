@@ -727,7 +727,7 @@ static const char WEBUI_SCRIPT_A[] =
 "if(mctx){var pt=typeof tim.prompt_tokens==='number'?tim.prompt_tokens:0,ct=typeof tim.completion_tokens==='number'?tim.completion_tokens:0,used=pt+ct;if(used>0){mctx.textContent=fmtK(used)+(cfgCtx>0?' / '+fmtK(cfgCtx):'');mctx.style.color=(cfgCtx>0&&used>=cfgCtx*0.8)?'#fbbf24':'';}}"
 "if(tim.spec_drafted>0){"
 "var pct=Math.round(100*tim.spec_accepted/tim.spec_drafted),name='';"
-"if(tim.spec_kind===1)name='MTP ';else if(tim.spec_kind===4)name='SoloSpec ';else if(tim.spec_kind===2)name='Copy ';else if(tim.spec_kind===3)name='Model ';else if(tim.spec_kind===5)name='DFlash ';else if(tim.spec_kind===6)name='Hybrid ';"
+"if(tim.spec_kind===1)name='MTP ';else if(tim.spec_kind===4)name='SoloSpec ';else if(tim.spec_kind===2)name='Copy ';else if(tim.spec_kind===3)name='Model ';else if(tim.spec_kind===5)name='DFlash ';else if(tim.spec_kind===6)name='Hybrid ';else if(tim.spec_kind===7)name='SelfSpec ';"
 "if(tim.spec_kind===4&&tim.spec_rounds>0)md.textContent=name+((tim.spec_accepted+tim.spec_rounds)/tim.spec_rounds).toFixed(1)+'/round';"
 "else md.textContent=name+pct+'%';"
 "}else md.textContent='--';"

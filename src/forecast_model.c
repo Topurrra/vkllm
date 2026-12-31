@@ -138,11 +138,20 @@ static void layer(Map *m,int l) {
     const VkllmTensor *router=c[C_EXPERTS]>0?lookup(m,l,"mlp.gate.weight",0,0):NULL;
     if(!router) {body_names(m,l,dense,1); body_names(m,l,dbias,0);return;}
     m->body=add(m,m->body,router->nbytes); body_names(m,l,shared,1);body_names(m,l,sopt,0);
+    const VkllmTensor *slim = model_meta_find(m->m, "moe.slim_map");
     for (const char *const *p=routed;*p;p++) {
         const VkllmTensor *t=lookup(m,l,*p,1,FC_MODEL_EXPERT_GAP);
-        if(!t || t->ndim<2 || t->shape[0]!=(uint64_t)c[C_EXPERTS] || t->nbytes%(uint32_t)c[C_EXPERTS])
+        if(!t || t->ndim<2 || (!slim && (t->shape[0]!=(uint64_t)c[C_EXPERTS] || t->nbytes%(uint32_t)c[C_EXPERTS])) ||
+           (slim && (t->shape[0]==0 || t->shape[0]>(uint64_t)c[C_EXPERTS] || t->nbytes%t->shape[0])))
             gap(m,FC_MODEL_EXPERT_GAP,*p);
         else m->experts=add(m,m->experts,t->nbytes);
+    }
+    if (slim) {
+        static const char *const cold[]={"mlp.experts.cold_gate_up_proj","mlp.experts.cold_down_proj",NULL};
+        for (const char *const *p=cold;*p;p++) {
+            const VkllmTensor *t=lookup(m,l,*p,0,FC_MODEL_EXPERT_GAP);
+            if (t) m->experts=add(m,m->experts,t->nbytes);
+        }
     }
 }
 static int ple_weights(Map *m) {
@@ -167,7 +176,8 @@ static int ple_weights(Map *m) {
 static int inactive(const char *s) {
     return starts(s,"visual.") || starts(s,"vision.") || starts(s,"mtp.") || starts(s,"dflash.")
         || starts(s,"draft.") || starts(s,"solospec.") || starts(s,"jev.") || starts(s,"chat.")
-        || starts(s,"rope.") || (starts(s,"layers.") && strstr(s,".cols.")!=NULL);
+        || starts(s,"rope.") || starts(s,"hadamard.") || starts(s,"moe.") || starts(s,"mla.")
+        || (starts(s,"layers.") && strstr(s,".cols.")!=NULL);
 }
 /* Group the at most 256 physical layers by shared geometry. Only the two
    supported families reach this point: unlike Gemma, each attention layer

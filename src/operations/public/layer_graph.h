@@ -27,6 +27,9 @@ typedef struct {
     const float *gate_b, *up_b, *down_b;         /* dense MLP biases (Llama mlp_bias; NULL = none) */
     /* MLP: experts or dense */
     QMat router, shared_gate, sh_gate, sh_up, sh_down, ex_gate_up, ex_down;
+    QMat ex_cold_gu, ex_cold_dn;              /* P2.3 --slim-moe cold-tier routed experts (NULL data when unslimmed) */
+    const int64_t *ex_tier;                   /* mmap-backed [E]: >=0 hot idx in ex_gate_up/down, <0 -(cold_idx+1) in ex_cold_* */
+    uint32_t had_mask, had_block, had_seed;   /* P2.2/P2.3 Hadamard rotation bitmask, block size (32/64/128/256), base seed */
     QMat mlp_gate, mlp_up, mlp_down;
     /* the same weights stored column by column, for input skipping (optional, made by
        tools/requant.py --columns): attention/DeltaNet input projections (fused), output
@@ -94,6 +97,9 @@ typedef struct {
     QMat wq, wk, wv, wo, wgate, wrel, wsink, kcp, vcp;
     const float *q_clip, *rel_clip, *rel_bias, *k_conv, *v_conv, *post_conv, *ffn_conv, *attn_res, *ffn_res;
     QMat router, ex_gate_up, ex_down; const float *router_bias;
+    QMat ex_cold_gu, ex_cold_dn;
+    const int64_t *ex_tier;
+    uint32_t had_mask, had_block, had_seed;
     int looped; const float *msg_query; QMat cdown[4], cgain[4], cforget[4];
 } InkLayer;
 #define INK_NCV 4

@@ -199,6 +199,9 @@ void model_auto_copy_reset(Model *m);
 int  model_auto_copy_draft(Model *m, int current_tok, int max_k, int *out);
 void model_auto_copy_feedback(Model *m, int drafted, int accepted);
 void model_auto_copy_tick(Model *m);
+/* P2.1: VRAM-only self-speculative MoE & looped drafting (0 training, 0 extra VRAM). */
+int  model_self_spec_ok(const Model *m);
+int  model_self_spec_draft(Model *m, int current_tok, int max_k, float *logits_scratch, int *out);
 int model_spec_limit(const Model *m); /* safe speculative guesses; 0 means ordinary only */
 /* Before FWD_SPEC with a non-MTP proposal: align an outstanding MTP row
    to the known current token, without scoring it. Return 0 or -1. */

@@ -136,6 +136,15 @@ The [coding harness](HARNESS_ARCHITECTURE.md#coding-edits-and-formatting) can re
 | L4 | Vulkan `lut_gemv32.comp` bank-conflict-free shared-memory LUT | Reusable GPU GEMV shader respecting Vulkan accounting and device limits |
 | L5 | Smart Auto roofline crossover | Feed owner-validated LUT routes into 2.8 using measured hardware roofline crossovers |
 
+### Phase 2 — Wave P2 Model Surgery & VRAM Self-Speculation (`P2.1–P2.3`, Verified on RTX 4060)
+
+Native C23 + Vulkan model-optimization and self-speculation features built on top of `FLUTE32` LUT kernels, persistent hot-expert pools, and zero-Python `--convert` (no training, no external Python/CUDA dependencies):
+
+- **`P2.1` VRAM-Only Self-Speculative MoE & Looped Drafting (`VKLLM_SELF_SPEC=1` default, `=0` kill-switch):** Dispatches GPU-only resident hot-expert routing (`route.comp`/`route32.comp` `pool_map` at `S_CPUP + D*4`, `0` extra VRAM) with 1-pass early-exit drafting on `Inkling-2` (`gpu_ink_restore_state` lossless rollback) and Hybrid `AutoCopy + SelfSpec` adaptive depth (`1..3`). Verified on RTX 4060 8 GB: `Qwen3-Coder-30B-A3B` **`33.5 → 37.4 tok/s`** (`+11.6%`, `78%` accepted) and **`37.1 → 39.8 tok/s`** (`+7.3%`, `77%` accepted); `Inkling-2-Mini` 1-pass **`19.9 → 20.9 tok/s`** (`+5.0%`, `85%` accepted; 3-pass `100%` accepted); `GPU_MEMORY accounting=valid`.
+- **`P2.2` Hadamard Outlier Rotation (`HAD64`/`HAD128`) + Native C23 `--requant` / `--convert`:** Deterministic Rademacher + Fast Walsh-Hadamard transform (`src/core/public/hadamard.h` AVX2/NEON/scalar + Vulkan `ew.comp` `op=19`, stored in `hadamard.map`) plus WLS `WT_Q2A`/`WT_Q3` and `WT_TQ2` C23 quantizers. Verified via `--lut-check` (CPU & Vulkan `HAD64`/`HAD128` parity + `>3×` outlier 2-bit MSE reduction) and real-weight `SmolLM2-135M` `--requant --quant q2 --hadamard` (`538.93 → 166.55 MB`, `-69.1%`, 210 rotated tensors, `--gpu-check` `0.033` avg diff `68/68` top-word match, `accounting=valid`).
+- **`P2.3` Zipf Frequency-Guided MoE Cold-Tail Compression (`--slim-moe`):** Keeps the hot `25%` (`--hot-ratio`) routed experts byte-for-byte untouched for the Vulkan hot-expert pool (`moe.slim_map`, sized by `e_hot`) while Hadamard-compressing the cold tail to `WT_Q2A`/`WT_TQ2`/`WT_Q3`. Verified on full 30B `Qwen3-Coder-30B-A3B` (`17.22 → 11.85 GB`, `-31.2%`, `32/128` hot `Q4` + `96/128` cold Hadamard `Q2A`, coherent C23 output at `28.2 tok/s` CPU-only) and synthetic 4-layer 16-expert MoE `--convert` → `--slim-moe` → `--gpu-check` (`0.038` avg diff, `32/32` hot slots in VRAM, `SelfSpec` active, `accounting=valid`).
+- **Remaining planned tracks:** `P2.4` (`--extract-vector`), `P2.5` (Biphasic KV), `P1.1–P1.2` (cross-device & multimodal polish), and `P3.1–P3.2` (`Muse-Glimmer-1.5-30B` & Mistral-5 `NemoChonk`).
+
 ### Phase 3 backlog — Lightning acceleration, deferred
 
 The PC assessment at d7a98d5 found only optional Vulkan output scoring. The 23 Mamba, six attention and 23 MoE layers run on CPU. Keep the CPU reference available at every step.

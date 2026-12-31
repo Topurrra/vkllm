@@ -114,7 +114,7 @@ static int summarize(ModelFileInfo *i, const VkllmTensor *t) {
     const char *s = t->name;
     if (!strncmp(s, "mtp.", 4)) i->has_mtp = 1;
     if (!strcmp(s, "jev.proj.weight")) i->has_jev = 1;
-    if (strstr(s, ".mlp.experts.")) return add_bytes(&i->expert_bytes, t->nbytes);
+    if (strstr(s, ".mlp.experts.") || !strncmp(s, "moe.", 4)) return add_bytes(&i->expert_bytes, t->nbytes);
     if (strstr(s, ".ple.engram")) return add_bytes(&i->engram_bytes, t->nbytes);
     if (!strncmp(s, "visual.", 7)) { i->has_vision = 1; return 1; }
     return add_bytes(&i->dense_bytes, t->nbytes) &&

@@ -117,6 +117,36 @@ Detailed guide: [TINYASR.md](TINYASR.md). Pure zero-dependency C23 port replacin
 
 ---
 
+## Planned Next Waves — Cross-Device, Model Surgery & Frontier Hybrids (`P1–P3`)
+
+### Track 1 — Cross-Device Verification & Multimodal Polish (`P1.1–P1.2`)
+
+| Item | Scope & Key Capabilities | Kill-Switches / Controls |
+| :--- | :--- | :--- |
+| **P1.1** | **Cross-Device & Paused Platform Verification:** Owner verification on 16 GB UMA laptop (`uma_16gb` / Intel UHD 620 / AMD iGPU), physical ARM64 NEON laptop, AVX-512 server, and macOS Apple Silicon Metal `V18` parity & speed runs. | `--memory-report`, `--auto-explain` |
+| **P1.2** | **Multimodal Polish:** End-to-end Vision verification (`Qwen3.5` / `OCC-4B` / `Qwen4`), native offline TTS (`OmniVoice`), and talking-portrait video (`SoulX-FlashHead`) everyday reliability polish. | `VKLLM_TTS_MODEL`, `--serve` |
+
+### Track 2 — Native Model-Optimization & Weight-Surgery Layer (`P2.1–P2.5`)
+
+Built directly on existing `vkllm` infrastructure — `model_imatrix_*` / `model_dense_imatrix_*` (`QDIMAT01` in `src/model.h`), `expert_profile.c` (`uint64_t *frequency` + persistent `ec_moe_*.bin` / `ec_nl_*.bin`), `control_vector` (`direction.N` projection in `src/model.c`), and default-on CPU/Vulkan `FLUTE32` LUT kernels (`Phases L0–L5`) — with zero training required.
+
+| Item | Scope & Key Capabilities | Kill-Switches / Controls |
+| :--- | :--- | :--- |
+| **P2.1** | **VRAM-Only Self-Speculative MoE & Looped Drafting *(Zero Training, Zero Extra VRAM)*:** Draft 3–4 tokens purely on GPU using only resident VRAM hot experts (`top-1..2`, zero CPU cold misses) or 1 loop pass on `Inkling-2`, then verify losslessly in one batched full `top-8` / 3-pass check. Highest immediate ROI across 30B–95B MoEs and looped models. | `VKLLM_SELF_SPEC=0` |
+| **P2.2** | **Hadamard Outlier Rotation (`HAD64`/`HAD128`) + `imatrix`-Guided 2-Bit Trellis/LUT Quantization:** Offline Fast Walsh-Hadamard transform (`FWHT`) spreading weight outliers prior to `Q2A`/`TQ2`/trellis packing + fast runtime activation `FWHT` (inspired by `Ora / Muse-Glimmer 1.9 bpw`), fitting 27B–30B *dense* models **100% inside 8 GB VRAM** on Vulkan `FLUTE32`. | `--convert --hadamard`, `--imatrix` |
+| **P2.3** | **Zipf Frequency-Guided MoE Cold-Tail Compression (`--slim-moe`):** Combine `expert_profile.c` (`ec_moe_*.bin`) hit frequencies with `QDIMAT01` `imatrix` importance to keep the hot 25%–35% routed experts + dense/router/shared weights at `Q4`/`KF4`/`NVFP4` while compressing cold-tail experts (`< 5%` traffic) to Hadamard `Q2A`/`TQ2` — `35%–45%` smaller 35B–95B MoEs and `~2×` lower cold CPU miss bandwidth at near-zero perplexity impact. | `--slim-moe`, `--imatrix` |
+| **P2.4** | **Native Weightless GLP Steering & Concise-Thinking Vector Extractor (`--extract-vector`):** Compute contrast-pair SVD `direction.N` `.gguf` steering vectors natively in C23 (`0` extra weight RAM) for refusal/style/coding steering and cutting `<think>` overthinking bloat by `2×–4×`; extend `--control-vector` (`src/model.c`) to Qwen4 4-stream `HC`, Inkling 48-visit, and Nemotron Lightning. | `--extract-vector`, `--control-vector` |
+| **P2.5** | **Biphasic Working-Memory KV (`FP16` Frontier + `2-bit` Temp-Equalized Archive):** Inspired by `PhaseAttn` / `TurboQuant` — keep a lossless `FP16` live frontier (`512–1024` tokens) paired with a Hadamard/E8 `2-bit` older archive scaled by `1/(1 - NMSE_K)` and merged via split-KV `LSE` to unlock `128K–512K+` contexts inside 8 GB VRAM. | `VKLLM_KV_BIPHASIC=0` |
+
+### Track 3 — Frontier Hybrid Architectures (`P3.1–P3.2`)
+
+| Item | Scope & Key Capabilities | Target Hardware Envelope |
+| :--- | :--- | :--- |
+| **P3.1** | **`Muse-Glimmer-1.5-30B` (`muse_glimmer`):** Native C23 loader/converter and Hadamard 2-bit trellis runtime weights (`~6.6 GB` on disk), proving 30B *dense* 100% VRAM-resident inference on 8 GB GPUs. | RTX 4060 8 GB (`100%` VRAM resident) |
+| **P3.2** | **Mistral-5 `NemoChonk` (`Nano-95B-A7B` & `Flash-422B-A24B`):** Shared 6-block native implementation: (1) `params.json` + `tekken.json` (`n4-v6` 262K BPE) + `consolidated-*.safetensors` C23 `--convert`; (2) block-32 `MXFP4` + `UE8M0`/`FP8_E4M3` CPU/Vulkan kernels (`PackMxfp4RoutedExperts`); (3) 3-Householder `GDP` (`Gated Delta Product`) recurrence; (4) `DSA` sparse attention (`topk=2048` `fp8_indexer`, `nkv=1`, `nope`, KV sharing); (5) latent-bottleneck `squared_relu` (clamped `16.0`) 512-expert MoE + `NORMALIZED_SIGMOID` router; (6) 3-stream `wide_residual`. | `Nano-95B-A7B` (`~53 GiB` text-only, `6.7B` active): fits ~100% in 64 GB DDR5 + 8 GB VRAM (`~12–20+ tok/s`). `Flash-422B-A24B` (`258.3 GB`, `24.1B` active): `mmap` NVMe streaming without OOM (`~0.3–0.5 tok/s`). |
+
+---
+
 ## Status
 
-All **`M0–M11.4`** milestones, the **Hardware-Adaptive LUT Execution Layer (`Phases L0–L5`, now default `--lut auto`)**, and **Waves `A1–A4` (Native C23 `TinyASR`)** are implemented and verified on the reference RTX 4060 + `i9-14900KF` desktop (`tools/architecture.py` `230 native files | 0 findings`, 4-target Clang `-Werror` `44/44` clean, `--lut-check` L3+L4+L5 clean, `--asr-check` clean, `Cascade-3` 6/6 live verified, SWA KV ring buffer bit-identical wrap-around parity + `/v1/sessions` reload verified, Gemma 4 MoE & direct `.gguf` CPU/Vulkan parity verified). Device-specific 16 GB UMA laptop (`uma_16gb` / UHD 620), physical ARM64 NEON laptop, AVX-512 server, and macOS Metal `V18` runs remain device-specific checks. The compiler stays Clang.
+All **`M0–M12.3`** milestones, **`PR #33`** (real-black GitHub Pages showcase + `OCC-4B` rank-5 `Conv3d` & direct `.gguf` fixes), the **Hardware-Adaptive LUT Execution Layer (`Phases L0–L5`, default `--lut auto`)**, and **Waves `A1–A4` (Native C23 `TinyASR`)** are implemented and verified on the reference RTX 4060 + `i9-14900KF` desktop (`tools/architecture.py` `0 findings`, 4-target Clang `-std=c23 -Werror`, `--lut-check` L3+L4+L5 clean, `--asr-check` clean, `Cascade-3` 6/6 live verified, SWA KV ring buffer + Gemma 4 MoE & direct `.gguf` verified, Chained Vulkan Decode `M12.1`, Continuous Batching `M12.2`, and DeepSeek MLA + real-weight `WT_TQ2` `M12.3` verified). Planned next tracks (`P1.1–P3.2`) are tracked above. Device-specific 16 GB UMA laptop (`uma_16gb` / UHD 620), physical ARM64 NEON laptop, AVX-512 server, and macOS Metal `V18` runs remain device-specific checks. The compiler stays Clang.

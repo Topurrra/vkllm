@@ -27,11 +27,13 @@ vec4 q4_hi(uint w) {
 vec4 unpack_lo(uint w, int type) {
     if (type == 8) return iq4_lo(w);
     if (type == 9) return kf4_lo(w);
+    if (type == 13) return mxfp4_lo(w);
     return q4_lo(w);
 }
 vec4 unpack_hi(uint w, int type) {
     if (type == 8) return iq4_hi(w);
     if (type == 9) return kf4_hi(w);
+    if (type == 13) return mxfp4_hi(w);
     return q4_hi(w);
 }
 
@@ -118,10 +120,10 @@ void main() {
                 uvec4 q2 = W.v[wr[2] * nb + uint(b)];
                 uvec4 q3 = W.v[wr[3] * nb + uint(b)];
                 vec4 d = vec4(
-                    f16_at(S, wr[0] * nb + uint(b)),
-                    f16_at(S, wr[1] * nb + uint(b)),
-                    f16_at(S, wr[2] * nb + uint(b)),
-                    f16_at(S, wr[3] * nb + uint(b))
+                    q4_scale_at(S, wr[0] * nb + uint(b), p.type),
+                    q4_scale_at(S, wr[1] * nb + uint(b), p.type),
+                    q4_scale_at(S, wr[2] * nb + uint(b), p.type),
+                    q4_scale_at(S, wr[3] * nb + uint(b), p.type)
                 );
                 uint xo = xbase + uint(b) * 8u;
                 vec4 sa = vec4(0.0);
@@ -241,10 +243,10 @@ void main() {
                 uvec4 q2 = W.v[wr[2] * nb + uint(b)];
                 uvec4 q3 = W.v[wr[3] * nb + uint(b)];
                 vec4 d = vec4(
-                    f16_at(S, wr[0] * nb + uint(b)),
-                    f16_at(S, wr[1] * nb + uint(b)),
-                    f16_at(S, wr[2] * nb + uint(b)),
-                    f16_at(S, wr[3] * nb + uint(b))
+                    q4_scale_at(S, wr[0] * nb + uint(b), p.type),
+                    q4_scale_at(S, wr[1] * nb + uint(b), p.type),
+                    q4_scale_at(S, wr[2] * nb + uint(b), p.type),
+                    q4_scale_at(S, wr[3] * nb + uint(b), p.type)
                 );
                 uint xo0 = xb0 + uint(b) * 8u, xo1 = xb1 + uint(b) * 8u;
                 vec4 s_0 = vec4(0.0), s_1 = vec4(0.0);
@@ -367,10 +369,10 @@ void main() {
                 uvec4 q2 = W.v[wr[2] * nb + uint(b)];
                 uvec4 q3 = W.v[wr[3] * nb + uint(b)];
                 vec4 d = vec4(
-                    f16_at(S, wr[0] * nb + uint(b)),
-                    f16_at(S, wr[1] * nb + uint(b)),
-                    f16_at(S, wr[2] * nb + uint(b)),
-                    f16_at(S, wr[3] * nb + uint(b))
+                    q4_scale_at(S, wr[0] * nb + uint(b), p.type),
+                    q4_scale_at(S, wr[1] * nb + uint(b), p.type),
+                    q4_scale_at(S, wr[2] * nb + uint(b), p.type),
+                    q4_scale_at(S, wr[3] * nb + uint(b), p.type)
                 );
                 for (int j = 0; j < 4; j++) {
                     uint w0 = q0[j], w1 = q1[j], w2 = q2[j], w3 = q3[j];

@@ -151,6 +151,13 @@ struct NLModel {
     int verify_active, verify_start, verify_count;
     float *batch_up, *batch_down;
     int batch_cap;
+    float *cvec_buf;
+    const float *cvec_layer[LAYERS];
+    int cvec_k[LAYERS];
+    int cvec_mode, cvec_n;
+    float cvec_scale;
+    uint64_t cvec_bytes;
+    float *hid_dump;
     const TextPack *pack;
     NLSoloSpec *ss;
     int head_checked, head_failed;
@@ -466,7 +473,200 @@ uint64_t nl_memory_for_context(int context)
 
 uint64_t nl_memory(const NLModel *m)
 {
-    return m ? nl_memory_for_context(m->context) + (m->ss ? sizeof(*m->ss) : 0) : 0;
+    return m ? nl_memory_for_context(m->context) + (m->ss ? sizeof(*m->ss) : 0) + m->cvec_bytes : 0;
+}
+
+uint64_t nl_model_cvec_bytes(const NLModel *m)
+{
+    return m ? m->cvec_bytes : 0;
+}
+
+int nl_model_cvec_layers(const NLModel *m)
+{
+    return m ? m->cvec_n : 0;
+}
+
+void nl_model_set_hidden_dump(NLModel *m, float *buf)
+{
+    if (m) m->hid_dump = buf;
+}
+
+static uint64_t nl_gg_u(const uint8_t **p, const uint8_t *end, int sz, int *bad) {
+    if (*bad || (size_t)(end - *p) < (size_t)sz) { *bad = 1; return 0; }
+    uint64_t v = 0;
+    for (int i = 0; i < sz; ++i) v |= (uint64_t)(*p)[i] << (8 * i);
+    *p += sz;
+    return v;
+}
+static const uint8_t *nl_gg_str(const uint8_t **p, const uint8_t *end, uint64_t *len, int *bad) {
+    uint64_t n = nl_gg_u(p, end, 8, bad);
+    if (*bad || (uint64_t)(end - *p) < n) { *bad = 1; *len = 0; return NULL; }
+    const uint8_t *s = *p;
+    *p += n;
+    *len = n;
+    return s;
+}
+static void nl_gg_skip(const uint8_t **p, const uint8_t *end, uint32_t t, int *bad) {
+    static const uint8_t sz[] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
+    if (*bad) return;
+    if (t == 8) { uint64_t l; nl_gg_str(p, end, &l, bad); return; }
+    if (t == 9) {
+        uint32_t et = (uint32_t)nl_gg_u(p, end, 4, bad);
+        uint64_t n = nl_gg_u(p, end, 8, bad);
+        for (uint64_t i = 0; i < n && !*bad; ++i) nl_gg_skip(p, end, et, bad);
+        return;
+    }
+    if (t >= sizeof(sz) || !sz[t]) { *bad = 1; return; }
+    (void)nl_gg_u(p, end, sz[t], bad);
+}
+
+int nl_model_load_cvec(NLModel *m, const char *path, float scale, int mode,
+                       int first, int last, char *err, size_t cap)
+{
+    if (!m || !path || !*path) return -1;
+    MappedFile f;
+    if (map_file(path, &f) != 0) {
+        if (err && cap) snprintf(err, cap, "cannot open control vector %s", path);
+        return -1;
+    }
+    const uint8_t *p = f.base, *end = f.base + f.size;
+    int bad = 0;
+    if (f.size < 24 || memcmp(f.base, "GGUF", 4) != 0) {
+        unmap_file(&f);
+        if (err && cap) snprintf(err, cap, "%s is not a GGUF file", path);
+        return -1;
+    }
+    p += 4;
+    uint32_t ver = (uint32_t)nl_gg_u(&p, end, 4, &bad);
+    uint64_t nt = nl_gg_u(&p, end, 8, &bad);
+    uint64_t nkv = nl_gg_u(&p, end, 8, &bad);
+    uint64_t align = 32;
+    if (bad || ver < 2) {
+        unmap_file(&f);
+        if (err && cap) snprintf(err, cap, "%s: unsupported GGUF version", path);
+        return -1;
+    }
+    for (uint64_t i = 0; i < nkv && !bad; ++i) {
+        uint64_t kl = 0;
+        const uint8_t *k = nl_gg_str(&p, end, &kl, &bad);
+        uint32_t type = (uint32_t)nl_gg_u(&p, end, 4, &bad);
+        if (k && kl == 17 && memcmp(k, "general.alignment", 17) == 0 && type == 4)
+            align = nl_gg_u(&p, end, 4, &bad);
+        else
+            nl_gg_skip(&p, end, type, &bad);
+    }
+    typedef struct { int layer, k; uint64_t off; } NLTi;
+    NLTi *ti = (NLTi *)calloc(nt ? (size_t)nt : 1u, sizeof(NLTi));
+    if (!ti) { unmap_file(&f); return -1; }
+    int n = 0;
+    for (uint64_t i = 0; i < nt && !bad; ++i) {
+        uint64_t nl = 0;
+        const uint8_t *name = nl_gg_str(&p, end, &nl, &bad);
+        uint32_t nd = (uint32_t)nl_gg_u(&p, end, 4, &bad);
+        uint64_t cnt = 1;
+        for (uint32_t d = 0; d < nd && d < 4; ++d) cnt *= nl_gg_u(&p, end, 8, &bad);
+        uint32_t type = (uint32_t)nl_gg_u(&p, end, 4, &bad);
+        uint64_t off = nl_gg_u(&p, end, 8, &bad);
+        char nm[64] = {0};
+        if (!name || nl >= sizeof(nm) || nd > 4) { bad = 1; break; }
+        memcpy(nm, name, (size_t)nl);
+        int k = 0;
+        const char *num = NULL;
+        if (strncmp(nm, "direction.", 10) == 0) num = nm + 10;
+        else if (strncmp(nm, "direction_", 10) == 0 && nm[10] >= '1' && nm[10] < '4' && nm[11] == '.') {
+            k = nm[10] - '0'; num = nm + 12;
+        } else continue;
+        int layer = atoi(num);
+        if (type != 0 || cnt != (uint64_t)NL_HIDDEN || layer < 0 || layer >= LAYERS) {
+            free(ti); unmap_file(&f);
+            if (err && cap) snprintf(err, cap, "%s: %s shape/layer incompatible with Nemotron Lightning (52 x %d f32)",
+                                     path, nm, NL_HIDDEN);
+            return -1;
+        }
+        ti[n].layer = layer; ti[n].k = k; ti[n].off = off; ++n;
+    }
+    if (!align) align = 32;
+    uint64_t data = ((uint64_t)(p - f.base) + align - 1) / align * align;
+    if (bad) {
+        free(ti); unmap_file(&f);
+        if (err && cap) snprintf(err, cap, "%s: damaged GGUF control vector", path);
+        return -1;
+    }
+    size_t buf_elems = (size_t)LAYERS * 4u * (size_t)NL_HIDDEN;
+    float *cb = (float *)calloc(buf_elems, sizeof(float));
+    float *raw = (float *)calloc(buf_elems, sizeof(float));
+    double *q = (double *)malloc(sizeof(double) * NL_HIDDEN);
+    if (!cb || !raw || !q) {
+        free(cb); free(raw); free(q); free(ti); unmap_file(&f);
+        if (err && cap) snprintf(err, cap, "out of memory loading control vector");
+        return -1;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (data + ti[i].off + (uint64_t)NL_HIDDEN * 4 > f.size) {
+            free(cb); free(raw); free(q); free(ti); unmap_file(&f);
+            if (err && cap) snprintf(err, cap, "%s: file truncated", path);
+            return -1;
+        }
+        memcpy(raw + ((size_t)ti[i].layer * 4u + (size_t)ti[i].k) * NL_HIDDEN,
+               f.base + data + ti[i].off, sizeof(float) * NL_HIDDEN);
+    }
+    free(m->cvec_buf);
+    m->cvec_buf = cb;
+    m->cvec_bytes = (uint64_t)(buf_elems * sizeof(float));
+    m->cvec_scale = scale;
+    m->cvec_mode = mode;
+    m->cvec_n = 0;
+    memset(m->cvec_layer, 0, sizeof(m->cvec_layer));
+    memset(m->cvec_k, 0, sizeof(m->cvec_k));
+    if (first == 0 && last == 0) last = LAYERS - 1;
+    for (int l = first < 0 ? 0 : first; l <= last && l < LAYERS; ++l) {
+        int K = 0;
+        float *dst = m->cvec_buf + (size_t)l * 4u * NL_HIDDEN;
+        for (int k = 0; k < 4; ++k) {
+            const float *src = raw + ((size_t)l * 4u + (size_t)k) * NL_HIDDEN;
+            double nn = 0.0;
+            for (int j = 0; j < NL_HIDDEN; ++j) { q[j] = src[j]; nn += q[j] * q[j]; }
+            if (nn == 0.0) continue;
+            if (mode == 0) {
+                double n0 = sqrt(nn);
+                for (int e = 0; e < K; ++e) {
+                    double dot = 0.0;
+                    for (int j = 0; j < NL_HIDDEN; ++j) dot += q[j] * dst[(size_t)e * NL_HIDDEN + j];
+                    for (int j = 0; j < NL_HIDDEN; ++j) q[j] -= dot * dst[(size_t)e * NL_HIDDEN + j];
+                }
+                nn = 0.0;
+                for (int j = 0; j < NL_HIDDEN; ++j) nn += q[j] * q[j];
+                if (sqrt(nn) < 1e-3 * n0) continue;
+                for (int j = 0; j < NL_HIDDEN; ++j) q[j] /= sqrt(nn);
+            }
+            for (int j = 0; j < NL_HIDDEN; ++j) dst[(size_t)K * NL_HIDDEN + j] = (float)q[j];
+            ++K;
+        }
+        if (K > 0) {
+            m->cvec_layer[l] = dst;
+            m->cvec_k[l] = K;
+            m->cvec_n++;
+        }
+    }
+    free(q); free(raw); free(ti); unmap_file(&f);
+    return 0;
+}
+
+static void nl_cvec_apply_row(const NLModel *m, int layer, float *x)
+{
+    if (!m || layer < 0 || layer >= LAYERS || !m->cvec_layer[layer] || m->cvec_k[layer] <= 0) return;
+    float sc = m->cvec_scale;
+    for (int k = 0; k < m->cvec_k[layer]; ++k) {
+        const float *d = m->cvec_layer[layer] + (size_t)k * NL_HIDDEN;
+        if (m->cvec_mode != 0) {
+            for (int j = 0; j < NL_HIDDEN; ++j) x[j] += sc * d[j];
+        } else {
+            double dot = 0.0;
+            for (int j = 0; j < NL_HIDDEN; ++j) dot += (double)x[j] * (double)d[j];
+            float f = (float)(dot * (double)sc);
+            for (int j = 0; j < NL_HIDDEN; ++j) x[j] -= f * d[j];
+        }
+    }
 }
 
 void nl_close(NLModel *m)
@@ -477,6 +677,7 @@ void nl_close(NLModel *m)
             unmap_file(&m->ss->adapter.scorer_map);
             free(m->ss);
         }
+        free(m->cvec_buf);
         free(m->kv);
         if (m->step_destroy) m->step_destroy(m->step_ctx);
         if (m->head_destroy) m->head_destroy(m->head_ctx);
@@ -1185,6 +1386,12 @@ int nl_model_view(const NLModel *m, NLModelView *out) {
         out->attn[i].v_lut = at->value;
     }
     out->head = (NLNvfp4View){m->head.data, m->head.blocks, m->head.rows, m->head.cols, m->head.value};
+    for (int i = 0; i < LAYERS; ++i) {
+        out->cvec[i] = m->cvec_layer[i];
+        out->cvec_k[i] = m->cvec_k[i];
+    }
+    out->cvec_mode = m->cvec_mode;
+    out->cvec_scale = m->cvec_scale;
     return 0;
 }
 
@@ -2195,6 +2402,8 @@ static int step(NLModel *m, int id, float *logits)
         default: return -1;
         }
         if (!add_residual(m->residual, m->y)) return -1;
+        if (m->cvec_k[i] > 0) nl_cvec_apply_row(m, i, m->residual);
+        if (m->hid_dump) memcpy(m->hid_dump + (size_t)i * NL_HIDDEN, m->residual, sizeof(float) * NL_HIDDEN);
     }
     if (logits && (!normalize_row(m->residual, m->final_gamma, m->x) ||
                    !output_head(m))) return -1;
@@ -2207,7 +2416,7 @@ static int step(NLModel *m, int id, float *logits)
 int nl_step(NLModel *m, int id, float *logits)
 {
     if (m && (m->verify_active || (m->ss && (m->ss->verify_count || m->ss->failed)))) return -1;
-    if (m && m->step_backend) {
+    if (m && m->step_backend && !m->hid_dump) {
         if (id < 0 || id >= VOCAB || m->pos >= m->context || ctrlc_pressed()) return -1;
         char err[192] = "";
         if (m->step_backend(m->step_ctx, id, m->pos, logits, err, sizeof err) != 0) {
@@ -2247,7 +2456,7 @@ int nl_prefill(NLModel *m, const int *ids, int count, float *logits) {
     if (m->verify_active || (m->ss && (m->ss->verify_count || m->ss->failed))) return -1;
     for (int i = 0; i < count; ++i)
         if (ids[i] < 0 || ids[i] >= VOCAB) return -1;
-    if (count > 1 && m->prefill_backend && nl_prefill_enabled()) {
+    if (count > 1 && m->prefill_backend && nl_prefill_enabled() && !m->hid_dump) {
         char err[192] = "";
         if (m->prefill_backend(m->step_ctx, ids, m->pos, count, logits, err, sizeof err) != 0) {
             fprintf(stderr, "Lightning Vulkan prefill failed: %s\n", *err ? err : "runtime error");

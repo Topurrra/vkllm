@@ -62,6 +62,11 @@ typedef struct {
     const float *pre_ffn_norm2, *pf_norm1, *pf_norm2;                /* Gemma 4 MoE: parallel dense/routed sandwich norms */
     float scalar;                             /* Gemma 4: the residual stream is multiplied by this after the layer (0 = none) */
     QMat ple_gate, ple_proj; const float *ple_norm;   /* Gemma 4 E-models: per-layer embedding gate / projection / norm */
+    /* P3.2 Mistral-5 NemoChonk (GFLAG_NEMOCHONK): 3-stream wide_residual, 3-Householder GDP, DSA, latent MoE */
+    int nc_has_ffn, nc_dsa_reuse; /* nc_has_ffn: 0=mixer-only, 1=dense clamped-sqrelu, 2=latent MoE + shared */
+    const float *nc_ar, *nc_aw, *nc_am, *nc_fr, *nc_fw, *nc_fm, *nc_sr; /* 3-stream read/write/mix vectors */
+    const float *nc_sh_norm, *nc_lat_norm;                              /* shared-expert pre-norm [D] & latent out norm [latent] */
+    QMat nc_idx_head, nc_lat_in, nc_lat_out;                            /* DSA indexer head weights [ih, D], latent bottleneck */
 } Layer;
 
 typedef struct {
@@ -110,6 +115,8 @@ typedef struct {
     float situ_b, situ_lb, qk_clip, rel_clip_max, alpha, softcap, scale_w;
     const float *embed_norm, *out_res, *out_norm;
     const InkLayer *L;
+    const float *const *visit_cvec;
+    const int *visit_cvec_k;
 } LoopGraph;
 
 enum { MOE_STAGE_ROWS=8, MOE_STAGE_WIDTH=65536 };

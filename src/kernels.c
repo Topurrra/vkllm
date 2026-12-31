@@ -1,6 +1,8 @@
 /* Kernels shared by all CPUs. The speed-critical ones are in kernels_x86.c (AVX2)
    and kernels_arm.c (NEON, for ARM64 / Snapdragon). */
 #include "kernels.h"
+#include "core/public/exl3_trellis.h"
+#include "core/public/hadamard.h"
 #include "platform.h"
 #include <math.h>
 #include <stdlib.h>
@@ -236,6 +238,29 @@ static void q8a64_row(const uint8_t *row, int cols, const float *x, int stride,
     }
 }
 
+static void mxfp4_dot_rows(const uint8_t *row, int cols, int nt, const float *xf, int xf_stride, float *res) {
+    int nb = cols / QBLOCK;
+    for (int t = 0; t < nt; t++) res[t] = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *bp = row + (size_t)b * 17u;
+        float sc = mxfp4_ue8m0_to_f32(bp[0]);
+        if (sc == 0.0f) continue;
+        float w[32];
+        for (int j = 0; j < 16; j++) {
+            uint8_t byte = bp[1 + j];
+            w[j]      = MXFP4_E2M1[byte & 15u];
+            w[16 + j] = MXFP4_E2M1[byte >> 4];
+        }
+        int base = b * 32;
+        for (int t = 0; t < nt; t++) {
+            const float *xt = xf + (size_t)t * (size_t)xf_stride + base;
+            float acc = 0.0f;
+            for (int j = 0; j < 32; j++) acc += w[j] * xt[j];
+            res[t] += sc * acc;
+        }
+    }
+}
+
 void dot_rows(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
               const int8_t *xq, const float *xd, int x_cols, float *res) {
     if (weight_is_rp(W->type)) {
@@ -274,6 +299,31 @@ void dot_rows(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,
     case WT_Q4: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 1); break;
     case WT_Q2: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 2); break;
     case WT_TQ2: kq_dot_quant(row, W->cols / QBLOCK, nt, xq, xd, x_cols, res, 10); break;
+    case WT_MXFP4: mxfp4_dot_rows(row, W->cols, nt, xf, xf_stride, res); break;
+    case WT_EXL3: {
+        int k2 = exl3_k2_from_row_bytes(W->row_bytes, W->cols);
+        if (k2 <= 0 || !xf) { for (int t = 0; t < nt; t++) res[t] = 0.0f; break; }
+        int64_t s = r / 128;
+        int lr = (int)(r & 127);
+        const uint8_t *strip = W->data + (size_t)s * 128u * W->row_bytes;
+        float *xh = (float *)malloc((size_t)nt * (size_t)W->cols * sizeof(float));
+        float *ys = (float *)malloc((size_t)nt * 128u * sizeof(float));
+        if (xh && ys) {
+            for (int t = 0; t < nt; t++) {
+                const float *xt = xf + (size_t)t * (size_t)xf_stride;
+                float *dst = xh + (size_t)t * (size_t)W->cols;
+                if (W->aux_f16) for (int c = 0; c < W->cols; c++) dst[c] = xt[c] * exl3_f16_to_f32(W->aux_f16[c]);
+                else memcpy(dst, xt, (size_t)W->cols * sizeof(float));
+                for (int c = 0; c < W->cols; c += 128) exl3_fwht128(dst + c);
+            }
+            exl3_strip_gemv_xh(strip, W->cols, k2, nt, xh, W->cols, ys, 128);
+            for (int t = 0; t < nt; t++) res[t] = ys[t * 128 + lr];
+        } else {
+            for (int t = 0; t < nt; t++) res[t] = 0.0f;
+        }
+        free(xh); free(ys);
+        break;
+    }
     default:
         for (int t = 0; t < nt; t++) res[t] = dot_f32((const float *)row, xf + (size_t)t * xf_stride, W->cols);
     }
@@ -431,6 +481,10 @@ void dequant_row_raw(int type, const uint8_t *row, int cols, float *out) {
         }
         return;
     }
+    if (type == WT_MXFP4) {
+        mxfp4_dequant_row_f32(row, cols, out);
+        return;
+    }
     if (type == WT_Q3 || type == WT_Q2A) {
         float dsc = f16_to_f32(((const uint16_t *)row)[0]), dmn = f16_to_f32(((const uint16_t *)row)[1]);
         for (int b = 0; b < nb; b++) {
@@ -488,13 +542,66 @@ void rmsnorm(float *out, const float *x, const float *w, int n, float eps, int o
 }
 
 /* ------------------------------------------------------------------ key / value cache rows (see kernels.h) */
+static const float KV_BIPH_C[4] = { -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f };
+
 int kv_row_bytes(int type, int hd) {
     int nb = hd / QBLOCK;
-    return type == KV_Q8 ? nb * 2 + hd : type == KV_Q4 ? nb * 4 + hd / 2 : hd * 2;
+    if (type == KV_Q8) return nb * 2 + hd;
+    if (type == KV_Q4) return nb * 4 + hd / 2;
+    if (type == KV_BIPHASIC) return nb * 10;
+    return hd * 2;
+}
+void kv_store_biphasic(uint8_t *row, const float *src, int hd, int kvh, int is_key) {
+    int nb = hd / QBLOCK;
+    float rot[1024];
+    float *buf = (hd <= 1024) ? rot : (float *)malloc(sizeof(float) * (size_t)hd);
+    if (!buf) return;
+    memcpy(buf, src, sizeof(float) * (size_t)hd);
+    had_transform_row(buf, hd, 64, kv_biphasic_seed(kvh));
+    uint16_t *sc = (uint16_t *)row;
+    uint32_t *qs = (uint32_t *)(row + (size_t)nb * 2);
+    for (int b = 0; b < nb; b++) {
+        const float *x = buf + b * QBLOCK;
+        float ss = 0.0f;
+        for (int i = 0; i < QBLOCK; i++) ss += x[i] * x[i];
+        float rms = sqrtf(ss * (1.0f / 32.0f));
+        if (rms < 1e-12f) {
+            sc[b] = 0;
+            qs[2 * b + 0] = 0;
+            qs[2 * b + 1] = 0;
+            continue;
+        }
+        float inv_rms = 1.0f / rms;
+        float xc = 0.0f, cc = 0.0f;
+        uint32_t w0 = 0, w1 = 0;
+        for (int i = 0; i < QBLOCK; i++) {
+            float u = x[i] * inv_rms;
+            uint32_t code = (u < -0.9815988f) ? 0u : (u < 0.0f) ? 1u : (u < 0.9815988f) ? 2u : 3u;
+            float ci = KV_BIPH_C[code];
+            xc += x[i] * ci;
+            cc += ci * ci;
+            if (i < 16) w0 |= code << (2 * i);
+            else        w1 |= code << (2 * (i - 16));
+        }
+        float raw_d;
+        if (is_key) {
+            /* Temperature equalization 1/(1 - NMSE_K) folded into f16 block scale */
+            raw_d = (xc > 1e-12f) ? (ss / xc) : rms;
+            if (raw_d < rms) raw_d = rms;
+            if (raw_d > 1.35f * rms) raw_d = 1.35f * rms;
+        } else {
+            raw_d = (cc > 1e-12f && xc > 0.0f) ? (xc / cc) : 0.0f;
+        }
+        sc[b] = f32_to_f16(raw_d);
+        qs[2 * b + 0] = w0;
+        qs[2 * b + 1] = w1;
+    }
+    if (buf != rot) free(buf);
 }
 void kv_store(int type, uint8_t *row, const float *src, int hd) {
     int nb = hd / QBLOCK;
     if (type == KV_F16) { store_f16((uint16_t *)row, src, hd); return; }
+    if (type == KV_BIPHASIC) { kv_store_biphasic(row, src, hd, 0, 1); return; }
     if (type == KV_Q8) {
         uint16_t *sc = (uint16_t *)row; int8_t *q = (int8_t *)(row + nb * 2);
         for (int b = 0; b < nb; b++) {
@@ -535,6 +642,20 @@ static void kv_dequant(int type, const uint8_t *row, int nb, int first, int coun
             uint16_t bits; memcpy(&bits, sc + 2*b, sizeof(bits));
             float d = f16_to_f32(bits);
             for (int i = 0; i < QBLOCK; i++) out[b * QBLOCK + i] = d * (float)q[b * QBLOCK + i];
+        }
+        return;
+    }
+    if (type == KV_BIPHASIC) {
+        const uint8_t *sc = row + (size_t)first * 2;
+        const uint8_t *qs = row + (size_t)nb * 2 + (size_t)first * 8;
+        for (int b = 0; b < count; b++) {
+            uint16_t bits; memcpy(&bits, sc + 2 * b, sizeof(bits));
+            float d = f16_to_f32(bits);
+            uint32_t w0, w1;
+            memcpy(&w0, qs + 8 * b + 0, 4);
+            memcpy(&w1, qs + 8 * b + 4, 4);
+            for (int i = 0; i < 16; i++) out[b * QBLOCK + i] = d * KV_BIPH_C[(w0 >> (2 * i)) & 3u];
+            for (int i = 0; i < 16; i++) out[b * QBLOCK + 16 + i] = d * KV_BIPH_C[(w1 >> (2 * i)) & 3u];
         }
         return;
     }

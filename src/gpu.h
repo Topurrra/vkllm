@@ -174,6 +174,10 @@ typedef struct {
     GpuNLMoeLayer moe[23];
     GpuNLAttnLayer attn[6];
     GpuNLNvfp4Mat head;
+    const float *cvec[52];
+    int cvec_k[52];
+    int cvec_mode;
+    float cvec_scale;
 } GpuNLModelDesc;
 typedef int (*gpu_nl_cold_experts_fn)(void *ud, int moe_idx, const float *x,
                                       const int *ids, const float *weights,

@@ -1,0 +1,295 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Mistral-5 NemoChonk auxiliary ops (P3.2):
+//  op=0: 3-stream wide_residual read:      a[t*D + i] = sum_{s<ns} c[s] * b[(t*ns + s)*D + i]
+//  op=1: 3-stream wide_residual mix+write: a[(t*ns + s)*D + i] = c[s]*a[...] + d[s]*b[t*D + i]
+//  op=2: clamped squared_relu:             t = max(0, s0 * tanh(a[gi] * s1)); a[gi] = t * t
+//  op=3: DSA k_idx LayerNorm + store:      a[(slot0 + t)*id + i] = LN(b[t*IW + ih*id ..], c=w, d=bias)
+//  op=4: DSA lightning indexer scores:     e[t*ctx + p] = sum_{h<ih} w_head[t*ih+h] * max(0, dot(q_idx[t,h], k_idx[p]))
+//  op=5: DSA deterministic top-k select:   a[t*topk + k] = pos, b[t] = nsel  (from scores c[t*ctx + p])
+//  op=6: DSA sparse MQA attention:         a[t*nh*hd + h*hd + d] from q=b, kc=c, vc=d, sel=e, nsel=f_ptr
+// Push constants: 88 bytes (<= 128 B limit).
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uvec2 a, b, c, d, e, f_ptr;
+    int op, count, n, m1, m2, m3, m4, m5;
+    float s0, s1;
+} p;
+
+shared float sh_a[256];
+shared float sh_b[256];
+shared float sh_red[128];
+
+float red128_sum(int tid, float v) {
+    sh_red[tid] = v;
+    barrier();
+    for (int s = 64; s > 0; s >>= 1) {
+        if (tid < s) sh_red[tid] += sh_red[tid + s];
+        barrier();
+    }
+    return sh_red[0];
+}
+
+float kv_elem_load(uvec2 base, int pos, int d, int kvt, int rowb) {
+    if (kvt == 0) {
+        uint off = uint(pos) * uint(rowb) + uint(d) * 2u;
+        uint w = U32(base).v[off >> 2];
+        return ((off & 2u) == 0u) ? unpackHalf2x16(w).x : unpackHalf2x16(w).y;
+    } else if (kvt == 1) {
+        uint rbase = uint(pos) * uint(rowb);
+        int blk = d >> 5;
+        uint nb = uint(p.m2) >> 5;
+        uint soff = rbase + uint(blk) * 2u;
+        uint sw = U32(base).v[soff >> 2];
+        float sc = ((soff & 2u) == 0u) ? unpackHalf2x16(sw).x : unpackHalf2x16(sw).y;
+        uint qoff = rbase + nb * 2u + uint(d);
+        uint qw = U32(base).v[qoff >> 2];
+        int qv = bitfieldExtract(int(qw), int((qoff & 3u) * 8u), 8);
+        return float(qv) * sc;
+    } else {
+        uint rbase = uint(pos) * uint(rowb);
+        int blk = d >> 5, j = d & 31;
+        uint nb = uint(p.m2) >> 5;
+        uint soff = rbase + uint(blk) * 2u;
+        uint sw = U32(base).v[soff >> 2];
+        float sc = ((soff & 2u) == 0u) ? unpackHalf2x16(sw).x : unpackHalf2x16(sw).y;
+        uint qoff = rbase + nb * 2u + uint(blk) * 16u + uint(j & 15);
+        uint qw = U32(base).v[qoff >> 2];
+        uint b8 = (qw >> ((qoff & 3u) * 8u)) & 0xFFu;
+        int nib = (j < 16) ? int(b8 & 15u) : int(b8 >> 4);
+        return float(nib - 8) * sc;
+    }
+}
+
+void main() {
+    int tid = int(gl_LocalInvocationID.x);
+    int gi = int(gl_GlobalInvocationID.x);
+
+    if (p.op == 0) {
+        if (gi >= p.count) return;
+        int D = p.n, ns = p.m1;
+        int t = gi / D, i = gi - t * D;
+        F32 B = F32(p.b), W = F32(p.c);
+        float acc = 0.0;
+        for (int s = 0; s < ns; s++) acc += W.v[s] * B.v[(t * ns + s) * D + i];
+        F32(p.a).v[gi] = acc;
+        return;
+    }
+    if (p.op == 1) {
+        if (gi >= p.count) return;
+        int D = p.n, ns = p.m1;
+        int t = gi / D, i = gi - t * D;
+        F32 A = F32(p.a), B = F32(p.b), CM = F32(p.c), CW = F32(p.d);
+        float y = B.v[t * D + i];
+        for (int s = 0; s < ns; s++) {
+            int o = (t * ns + s) * D + i;
+            A.v[o] = CM.v[s] * A.v[o] + CW.v[s] * y;
+        }
+        return;
+    }
+    if (p.op == 2) {
+        if (gi >= p.count) return;
+        F32 A = F32(p.a);
+        float v = p.s0 * tanh(A.v[gi] * p.s1);
+        v = max(0.0, v);
+        A.v[gi] = v * v;
+        return;
+    }
+    if (p.op == 3) {
+        // workgroup x = t (0..T-1); n = id (<= 256), m1 = IW, m2 = ih*id, m3 = slot0
+        int t = int(gl_WorkGroupID.x);
+        int id = p.n, IW = p.m1, koff = p.m2, pos = p.m3 + t;
+        F32 B = F32(p.b);
+        float sum = 0.0;
+        for (int i = tid; i < id; i += 128) {
+            float v = B.v[t * IW + koff + i];
+            sh_a[i] = v;
+            sum += v;
+        }
+        float mean = red128_sum(tid, sum) / float(id);
+        float var = 0.0;
+        for (int i = tid; i < id; i += 128) {
+            float d = sh_a[i] - mean;
+            sh_a[i] = d;
+            var += d * d;
+        }
+        float inv = inversesqrt(red128_sum(tid, var) / float(id) + p.s0);
+        bool has_w = (p.c != uvec2(0)), has_b = (p.d != uvec2(0));
+        F32 W = F32(has_w ? p.c : p.a), BI = F32(has_b ? p.d : p.a);
+        F32 A = F32(p.a);
+        for (int i = tid; i < id; i += 128) {
+            float v = sh_a[i] * inv;
+            if (has_w) v *= W.v[i];
+            if (has_b) v += BI.v[i];
+            A.v[pos * id + i] = v;
+        }
+        return;
+    }
+    if (p.op == 4) {
+        // DSA scores: wg.x = pos_blk, wg.y = t; a=k_idx_cache, b=idx_qk, c=w_head, e=scores
+        // n = id, m1 = ih, m2 = IW, m3 = slot0, m4 = ctx
+        int t = int(gl_WorkGroupID.y);
+        int pos = int(gl_WorkGroupID.x) * 128 + tid;
+        int lim = p.m3 + t + 1;
+        if (pos >= lim) return;
+        int id = p.n, ih = p.m1, IW = p.m2, ctx = p.m4;
+        F32 KC = F32(p.a), IQ = F32(p.b), WH = F32(p.c);
+        float total = 0.0;
+        for (int h = 0; h < ih; h++) {
+            float dotv = 0.0;
+            int qb = t * IW + h * id;
+            int kb = pos * id;
+            for (int i = 0; i < id; i++) dotv += IQ.v[qb + i] * KC.v[kb + i];
+            total += WH.v[t * ih + h] * max(0.0, dotv);
+        }
+        F32(p.e).v[t * ctx + pos] = total;
+        return;
+    }
+    if (p.op == 5) {
+        // DSA exact top-k selection: 1 workgroup per token t (wg.x = t)
+        // a=sel [T, topk], b=nsel [T], c=scores [T, ctx]; n=topk, m1=slot0, m2=ctx
+        int t = int(gl_WorkGroupID.x);
+        int topk = p.n, lim = p.m1 + t + 1, ctx = p.m2;
+        I32 SEL = I32(p.a), NSEL = I32(p.b);
+        F32 SC = F32(p.c);
+        if (lim <= topk) {
+            for (int i = tid; i < lim; i += 128) SEL.v[t * topk + i] = i;
+            if (tid == 0) NSEL.v[t] = lim;
+            return;
+        }
+        if (tid == 0) NSEL.v[t] = topk;
+        // Deterministic iterative argmax (topk passes, each 128-thread parallel reduction; fast for topk <= 2048)
+        for (int k = 0; k < topk; k++) {
+            float best_v = -3.4e38;
+            int best_i = -1;
+            for (int i = tid; i < lim; i += 128) {
+                float v = SC.v[t * ctx + i];
+                if (v > best_v || (v == best_v && (best_i < 0 || i < best_i))) { best_v = v; best_i = i; }
+            }
+            sh_a[tid] = best_v;
+            sh_b[tid] = intBitsToFloat(best_i);
+            barrier();
+            for (int s = 64; s > 0; s >>= 1) {
+                if (tid < s) {
+                    float ov = sh_a[tid + s];
+                    int oi = floatBitsToInt(sh_b[tid + s]);
+                    int ci = floatBitsToInt(sh_b[tid]);
+                    if (ov > sh_a[tid] || (ov == sh_a[tid] && oi >= 0 && (ci < 0 || oi < ci))) {
+                        sh_a[tid] = ov;
+                        sh_b[tid] = intBitsToFloat(oi);
+                    }
+                }
+                barrier();
+            }
+            if (tid == 0) {
+                int win = floatBitsToInt(sh_b[0]);
+                SEL.v[t * topk + k] = win;
+                SC.v[t * ctx + win] = -3.4e38; // mark taken
+            }
+            barrier();
+        }
+        return;
+    }
+    if (p.op == 6) {
+        // DSA sparse MQA attention: wg.x = h (0..nh-1), wg.y = t (0..T-1)
+        // a=AO, b=QH, c=kc, d=vc, e=sel, f_ptr=nsel; n=nh, m1=topk, m2=hd (<=256), m3=kvt, m4=rowb, s0=scale
+        int h = int(gl_WorkGroupID.x), t = int(gl_WorkGroupID.y);
+        int nh = p.n, topk = p.m1, hd = p.m2, kvt = p.m3, rowb = p.m4;
+        int nsel = I32(p.f_ptr).v[t];
+        F32 Q = F32(p.b);
+        int qb = (t * nh + h) * hd;
+        for (int i = tid; i < hd; i += 128) { sh_a[i] = Q.v[qb + i]; sh_b[i] = 0.0; }
+        barrier();
+
+        float m_run = -3.4e38, l_run = 0.0;
+        I32 SEL = I32(p.e);
+        for (int k = 0; k < nsel; k++) {
+            int pos = SEL.v[t * topk + k];
+            float dot_p = 0.0;
+            for (int i = tid; i < hd; i += 128) dot_p += sh_a[i] * kv_elem_load(p.c, pos, i, kvt, rowb);
+            float sc = red128_sum(tid, dot_p) * p.s0;
+            float m_new = max(m_run, sc);
+            float alpha = (k == 0) ? 0.0 : exp(m_run - m_new);
+            float w = exp(sc - m_new);
+            l_run = l_run * alpha + w;
+            m_run = m_new;
+            for (int i = tid; i < hd; i += 128) {
+                sh_b[i] = sh_b[i] * alpha + w * kv_elem_load(p.d, pos, i, kvt, rowb);
+            }
+            barrier();
+        }
+        float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;
+        F32 A = F32(p.a);
+        for (int i = tid; i < hd; i += 128) A.v[qb + i] = sh_b[i] * inv_l;
+        return;
+    }
+    if (p.op == 7) {
+        if (gi >= p.count) return;
+        int D = p.n, ns = p.m1;
+        int t = gi / D, i = gi - t * D;
+        float v = F32(p.b).v[gi];
+        F32 A = F32(p.a);
+        for (int s = 0; s < ns; s++) A.v[(t * ns + s) * D + i] = v;
+        return;
+    }
+    if (p.op == 8) {
+        int t = int(gl_WorkGroupID.x);
+        int E = p.n, K = p.m1;
+        bool has_b = (p.d != uvec2(0));
+        F32 RL = F32(p.c), BI = F32(has_b ? p.d : p.c), TW = F32(p.b);
+        I32 TI = I32(p.a);
+        float sum_sig = 0.0;
+        for (int k = 0; k < K; k++) {
+            float best_sc = -3.4e38;
+            int best_e = -1;
+            for (int e = tid; e < E; e += 128) {
+                bool taken = false;
+                for (int pk = 0; pk < k; pk++) if (TI.v[t * K + pk] == e) { taken = true; break; }
+                if (taken) continue;
+                float sig = 1.0 / (1.0 + exp(-RL.v[t * E + e]));
+                float sc = sig + (has_b ? BI.v[e] : 0.0);
+                if (sc > best_sc || (sc == best_sc && (best_e < 0 || e < best_e))) {
+                    best_sc = sc; best_e = e;
+                }
+            }
+            sh_a[tid] = best_sc;
+            sh_b[tid] = intBitsToFloat(best_e);
+            barrier();
+            for (int s = 64; s > 0; s >>= 1) {
+                if (tid < s) {
+                    float ov = sh_a[tid + s];
+                    int oe = floatBitsToInt(sh_b[tid + s]);
+                    int ce = floatBitsToInt(sh_b[tid]);
+                    if (ov > sh_a[tid] || (ov == sh_a[tid] && oe >= 0 && (ce < 0 || oe < ce))) {
+                        sh_a[tid] = ov; sh_b[tid] = intBitsToFloat(oe);
+                    }
+                }
+                barrier();
+            }
+            if (tid == 0) {
+                int win = floatBitsToInt(sh_b[0]);
+                float wsig = 1.0 / (1.0 + exp(-RL.v[t * E + win]));
+                TI.v[t * K + k] = win;
+                TW.v[t * K + k] = wsig;
+                sum_sig += wsig;
+            }
+            barrier();
+        }
+        if (tid == 0) {
+            float mult = (sum_sig > 0.0) ? (p.s0 / sum_sig) : 0.0;
+            for (int k = 0; k < K; k++) TW.v[t * K + k] *= mult;
+        }
+        return;
+    }
+    if (p.op == 9) {
+        if (gi >= p.count) return;
+        int lat = p.n, K = p.m1;
+        int t = gi / lat, i = gi - t * lat;
+        F32 B = F32(p.b), W = F32(p.c);
+        float acc = 0.0;
+        for (int k = 0; k < K; k++) acc += W.v[t * K + k] * B.v[(t * K + k) * lat + i];
+        F32(p.a).v[gi] = acc;
+        return;
+    }
+}

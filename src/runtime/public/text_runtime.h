@@ -11,6 +11,9 @@ typedef struct {
     const GpuCatalogDevice *head_device;
     int full_gpu, gpu_cache_mib;
     const char *solospec;
+    const char *control_vector;
+    float cvec_scale;
+    int cvec_mode, cvec_first, cvec_last;
 } TextRuntimeOptions;
 
 typedef struct {
@@ -98,3 +101,8 @@ int text_runtime_session_save(TextRuntime *rt, const char *path, uint64_t model_
                               char *err, size_t cap);
 int text_runtime_session_load(TextRuntime *rt, const char *path, uint64_t model_key,
                               int *out_tokens, char *err, size_t cap);
+
+/* P2.4: Per-layer hidden-state capture for native --extract-vector on Lightning/Cascade-3. */
+int text_runtime_hidden_dims(const TextRuntime *rt, int *out_layers, int *out_dim);
+int text_runtime_hidden_capture(TextRuntime *rt, const char *prompt, int raw, int thinking,
+                                float *out_hidden, char *err, size_t cap);

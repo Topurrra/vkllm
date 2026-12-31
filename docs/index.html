@@ -855,7 +855,7 @@ button {
     </nav>
 
     <div class="header-actions">
-      <span class="ver-pill"><span class="ver-dot" aria-hidden="true"></span>v1.16 · Wave P2</span>
+      <span class="ver-pill"><span class="ver-dot" aria-hidden="true"></span>v1.17 · Tracks P2 &amp; P3</span>
       <a class="btn btn-primary btn-compact" href="https://github.com/Topurrra/vkllm/releases/latest">Download app</a>
     </div>
   </div>
@@ -921,8 +921,8 @@ button {
           <span class="stat-label">35B replies ~4× faster than reading</span>
         </div>
         <div class="stat-cell" role="listitem">
-          <span class="stat-val">11 <em>families</em></span>
-          <span class="stat-label">Text, reasoning, speech &amp; decision models</span>
+          <span class="stat-val">13 <em>families</em></span>
+          <span class="stat-label">Dense, MoE, trellis, speech &amp; 95B–422B hybrids</span>
         </div>
       </div>
     </div>
@@ -1176,14 +1176,14 @@ button {
           <p>1 minute of audio transcribed in ~1.1 s on CPU across 75 languages.</p>
         </div>
         <div class="mini-card">
-          <span class="mini-card-val">0.03 s</span>
-          <h3>Instant session reload</h3>
-          <p>Saved long chats resume from disk in 30 ms—zero re-reading after restarts.</p>
+          <span class="mini-card-val">128K in 8 GB</span>
+          <h3>Biphasic chat memory</h3>
+          <p>Keeps recent text at full precision and compresses older history 6.1× to 2-bit—128K context on 30B inside 8 GB VRAM.</p>
         </div>
         <div class="mini-card">
-          <span class="mini-card-val">+17% to +23%</span>
-          <h3>Automatic LUT boost</h3>
-          <p>Lookup-table shaders speed up compressed models with 0 extra VRAM.</p>
+          <span class="mini-card-val">1.0 s steering</span>
+          <h3>Trim overthinking</h3>
+          <p>Extract a steering vector in one second with zero extra RAM to shorten rambling thought chains or tune tone.</p>
         </div>
       </div>
     </div>
@@ -1194,7 +1194,7 @@ button {
     <div class="container">
       <div class="section-head">
         <span class="eyebrow">03 · Supported families &amp; architectures</span>
-        <h2>11 model families, 9 native architectures</h2>
+        <h2>13 model families, 11 native architectures</h2>
         <p>Open standard <code>.gguf</code> files directly, pull ready-made <code>.vklm</code> packages, or convert Hugging Face models with zero Python.</p>
       </div>
 
@@ -1204,16 +1204,18 @@ button {
         <span class="arch-chip">DeepSeek MLA</span>
         <span class="arch-chip">DeltaNet Linear Attn</span>
         <span class="arch-chip">Mamba-2 Hybrid</span>
+        <span class="arch-chip">3-Householder GDP + DSA</span>
         <span class="arch-chip">ShortConv (LFM)</span>
         <span class="arch-chip">Sparse &amp; Looped MoE</span>
-        <span class="arch-chip">Sliding-Window Ring</span>
+        <span class="arch-chip">2-Bit EXL3 Trellis</span>
+        <span class="arch-chip">Biphasic &amp; SWA KV</span>
         <span class="arch-chip">1.58-Bit Ternary &amp; LUT</span>
         <span class="arch-chip">Zipformer Speech</span>
       </div>
 
       <div class="tab-bar" role="group" aria-label="Filter supported model families">
-        <button type="button" class="tab-btn" data-filter="all" aria-pressed="true">All families (11)</button>
-        <button type="button" class="tab-btn" data-filter="heavy" aria-pressed="false">30B–35B on 8 GB</button>
+        <button type="button" class="tab-btn" data-filter="all" aria-pressed="true">All families (13)</button>
+        <button type="button" class="tab-btn" data-filter="heavy" aria-pressed="false">30B–422B on consumer PCs</button>
         <button type="button" class="tab-btn" data-filter="fast" aria-pressed="false">Fast compact</button>
         <button type="button" class="tab-btn" data-filter="reason" aria-pressed="false">Reasoning &amp; math</button>
         <button type="button" class="tab-btn" data-filter="voice" aria-pressed="false">Voice &amp; decisions</button>
@@ -1320,6 +1322,26 @@ button {
           <div class="model-meta"><span>Convert any model: --quant tq2</span><span class="model-tag">TQ2 · TQ1_0 · I2_S</span></div>
         </article>
 
+        <article class="model-card" data-cats="heavy reason">
+          <div class="model-top">
+            <h3>Muse-Glimmer 1.5</h3>
+            <span class="model-size">30B dense · ~6.6 GB</span>
+          </div>
+          <span class="arch-badge">Native 2-Bit EXL3 Trellis + Harmony Chat</span>
+          <p class="model-desc">Packs a full 30B dense model into ~6.6 GB so all layers fit inside an 8 GB graphics card with zero CPU offload.</p>
+          <div class="model-meta"><span>BF16 &amp; Ora EXL3 converter</span><span class="model-tag">.vklm · WT_EXL3</span></div>
+        </article>
+
+        <article class="model-card" data-cats="heavy reason">
+          <div class="model-top">
+            <h3>Mistral-5 NemoChonk</h3>
+            <span class="model-size">95B-A7B · 422B-A24B</span>
+          </div>
+          <span class="arch-badge">3-Householder GDP + DSA + 512E MXFP4 MoE</span>
+          <p class="model-desc">Runs Nano-95B in 64 GB RAM + 8 GB VRAM and streams Flash-422B from NVMe without running out of memory.</p>
+          <div class="model-meta"><span>Tekken 262K &amp; streaming convert</span><span class="model-tag">MXFP4 · hybrid GPU/CPU</span></div>
+        </article>
+
         <article class="model-card" data-cats="voice reason">
           <div class="model-top">
             <h3>TinyASR Speech &amp; JEV Decisions</h3>
@@ -1343,22 +1365,22 @@ button {
       <div class="section-head">
         <span class="eyebrow">04 · Milestones</span>
         <h2>Roadmap</h2>
-        <p>Core text, coding, multi-user serving, 75-language voice, and built-in model shrinking are shipped; four milestones remain.</p>
+        <p>Core text, coding, multi-user serving, 75-language voice, model surgery, 128K Biphasic memory, and 95B–422B frontier hybrids are shipped in v1.17; three platform and media milestones remain.</p>
       </div>
 
       <div class="panel">
         <span class="swipe-hint">Scroll sideways to view the full roadmap track.</span>
-        <div class="diagram-frame" tabindex="0" role="region" aria-label="Progress track showing 7 shipped stages and 4 planned stages">
+        <div class="diagram-frame" tabindex="0" role="region" aria-label="Progress track showing 8 shipped stages and 3 planned stages">
           <svg viewBox="0 0 1120 164" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="road-title road-desc">
             <title id="road-title">vkllm roadmap progress</title>
-            <desc id="road-desc">Seven stages are complete through Wave P2 Model Surgery. Four future stages remain planned: multi-device tuning, vision polish, TTS and video, and frontier 95B to 422B hybrids.</desc>
+            <desc id="road-desc">Eight stages are complete through v1.17 Frontier Hybrids and Biphasic Memory. Three future stages remain planned: multi-device tuning, vision polish, and TTS plus video.</desc>
 
-            <line x1="56" y1="64" x2="674" y2="64" stroke="#10b981" stroke-width="2.5"/>
-            <line x1="674" y1="64" x2="1064" y2="64" stroke="#8a6510" stroke-width="2" stroke-dasharray="6 5"/>
+            <line x1="56" y1="64" x2="774" y2="64" stroke="#10b981" stroke-width="2.5"/>
+            <line x1="774" y1="64" x2="1064" y2="64" stroke="#8a6510" stroke-width="2" stroke-dasharray="6 5"/>
 
-            <rect x="614" y="10" width="120" height="24" rx="12" fill="#0d1c16" stroke="#34d399" stroke-width="1"/>
-            <text x="674" y="26" text-anchor="middle" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="11" font-weight="650">WE ARE HERE</text>
-            <line x1="674" y1="34" x2="674" y2="49" stroke="#34d399" stroke-width="1.25"/>
+            <rect x="714" y="10" width="120" height="24" rx="12" fill="#0d1c16" stroke="#34d399" stroke-width="1"/>
+            <text x="774" y="26" text-anchor="middle" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="11" font-weight="650">WE ARE HERE</text>
+            <line x1="774" y1="34" x2="774" y2="49" stroke="#34d399" stroke-width="1.25"/>
 
             <g font-family="system-ui,-apple-system,sans-serif" text-anchor="middle">
               <circle cx="56" cy="64" r="11" fill="#10b981"/>
@@ -1391,25 +1413,26 @@ button {
               <text x="571" y="96" fill="#f4f4f5" font-size="12" font-weight="600">Batch + MLA</text>
               <text x="571" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Wave M12</text>
 
-              <circle cx="674" cy="64" r="13" fill="#10b981" stroke="#34d399" stroke-width="2"/>
-              <path d="M668.5 64.5l3.5 3.5 7.5-8" fill="none" stroke="#02120c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
-              <text x="674" y="96" fill="#34d399" font-size="12" font-weight="700">Model Surgery</text>
-              <text x="674" y="114" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Wave P2</text>
+              <circle cx="674" cy="64" r="11" fill="#10b981"/>
+              <path d="M669.5 64.5l3 3 6-6.5" fill="none" stroke="#02120c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              <text x="674" y="96" fill="#f4f4f5" font-size="12" font-weight="600">Surgery + 128K</text>
+              <text x="674" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Track P2</text>
 
-              <circle cx="774" cy="64" r="10" fill="#09090b" stroke="#fbbf24" stroke-width="1.75" stroke-dasharray="3 2"/>
-              <text x="774" y="96" fill="#d4d4d8" font-size="12" font-weight="550">All Devices</text>
-              <text x="774" y="114" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Next</text>
+              <circle cx="774" cy="64" r="13" fill="#10b981" stroke="#34d399" stroke-width="2"/>
+              <path d="M768.5 64.5l3.5 3.5 7.5-8" fill="none" stroke="#02120c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+              <text x="774" y="96" fill="#34d399" font-size="12" font-weight="700">95B+ Hybrids</text>
+              <text x="774" y="114" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Track P3 · v1.17</text>
 
               <circle cx="870" cy="64" r="10" fill="#09090b" stroke="#fbbf24" stroke-width="1.75" stroke-dasharray="3 2"/>
-              <text x="870" y="96" fill="#d4d4d8" font-size="12" font-weight="550">Vision Polish</text>
-              <text x="870" y="114" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Planned</text>
+              <text x="870" y="96" fill="#d4d4d8" font-size="12" font-weight="550">All Devices</text>
+              <text x="870" y="114" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Next</text>
 
               <circle cx="966" cy="64" r="10" fill="#09090b" stroke="#fbbf24" stroke-width="1.75" stroke-dasharray="3 2"/>
-              <text x="966" y="96" fill="#d4d4d8" font-size="12" font-weight="550">TTS &amp; Video</text>
+              <text x="966" y="96" fill="#d4d4d8" font-size="12" font-weight="550">Vision Polish</text>
               <text x="966" y="114" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Planned</text>
 
               <circle cx="1064" cy="64" r="10" fill="#09090b" stroke="#fbbf24" stroke-width="1.75" stroke-dasharray="3 2"/>
-              <text x="1064" y="96" fill="#d4d4d8" font-size="12" font-weight="550">95B+ Hybrids</text>
+              <text x="1064" y="96" fill="#d4d4d8" font-size="12" font-weight="550">TTS &amp; Video</text>
               <text x="1064" y="114" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="10.5">Planned</text>
             </g>
 
@@ -1422,7 +1445,7 @@ button {
         <div class="roadmap-col">
           <div class="col-header">
             <h3>Shipped today</h3>
-            <span class="status-badge status-done">7 / 7 verified</span>
+            <span class="status-badge status-done">8 / 8 verified</span>
           </div>
           <ul class="milestone-list">
             <li class="milestone-item">
@@ -1470,8 +1493,15 @@ button {
             <li class="milestone-item">
               <svg class="check-icon" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M6.8 10.3l2.2 2.2 4.4-4.8"/></svg>
               <div>
-                <h3>Built-in model shrinking &amp; self-drafting <span class="milestone-wave">Wave P2</span></h3>
-                <p>Zero-VRAM GPU self-drafting (+11.6% on 30B MoE, 85% hit on Inkling-2), 2-bit outlier rotation (-69% size), and <code>--slim-moe</code> shrinking 30B models by 31%.</p>
+                <h3>Model surgery, steering &amp; 128K Biphasic memory <span class="milestone-wave">Track P2</span></h3>
+                <p>Zero-VRAM self-drafting (+11.6%), 2-bit outlier rotation (-69%), <code>--slim-moe</code> (-31%), 1-second steering extraction (<code>--extract-vector</code>), and 6.1× smaller 128K Biphasic KV inside 8 GB VRAM.</p>
+              </div>
+            </li>
+            <li class="milestone-item">
+              <svg class="check-icon" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M6.8 10.3l2.2 2.2 4.4-4.8"/></svg>
+              <div>
+                <h3>Muse-Glimmer 30B trellis &amp; Mistral-5 NemoChonk <span class="milestone-wave">Track P3 · v1.17</span></h3>
+                <p>Native 2-bit EXL3 trellis (~6.6 GB 30B dense in 8 GB VRAM) and Mistral-5 NemoChonk (95B-A7B &amp; 422B-A24B) with Tekken 262K BPE, 3-Householder GDP, DSA, and MXFP4 MoE.</p>
               </div>
             </li>
           </ul>
@@ -1480,7 +1510,7 @@ button {
         <div class="roadmap-col is-planned">
           <div class="col-header">
             <h3>What is left</h3>
-            <span class="status-badge status-next">4 upcoming</span>
+            <span class="status-badge status-next">3 upcoming</span>
           </div>
           <ul class="milestone-list">
             <li class="milestone-item">
@@ -1502,13 +1532,6 @@ button {
               <div>
                 <h3>Voice replies &amp; talking portraits</h3>
                 <p>Bring experimental offline TTS (OmniVoice) and portrait video (FlashHead) to everyday polish.</p>
-              </div>
-            </li>
-            <li class="milestone-item">
-              <svg style="color:var(--color-planned-text);margin-block-start:0.1rem;" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke-dasharray="3 2.5"/><path d="M10 6.5v4l2.5 1.5"/></svg>
-              <div>
-                <h3>Steering vectors, 1M-word memory &amp; 95B+ hybrids</h3>
-                <p>Built-in thinking-length controls, ultra-long 2-bit chat memory, and Mistral-5 NemoChonk (95B–422B) support.</p>
               </div>
             </li>
           </ul>

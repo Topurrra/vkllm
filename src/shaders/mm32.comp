@@ -27,11 +27,13 @@ vec4 q4_hi(uint w) {
 vec4 unpack_lo(uint w, int type) {
     if (type == 8) return iq4_lo(w);
     if (type == 9) return kf4_lo(w);
+    if (type == 13) return mxfp4_lo(w);
     return q4_lo(w);
 }
 vec4 unpack_hi(uint w, int type) {
     if (type == 8) return iq4_hi(w);
     if (type == 9) return kf4_hi(w);
+    if (type == 13) return mxfp4_hi(w);
     return q4_hi(w);
 }
 
@@ -103,7 +105,7 @@ void main() {
             uint xbase = uint(xrow0 * p.xs) >> 2;
             for (int b = lane + 32 * g0; b < int(nb); b += 32 * gs) {
                 uvec4 qa = W.v[wr0 * nb + uint(b)], qb = W.v[wr1 * nb + uint(b)];
-                float da = f16_at(S, wr0 * nb + uint(b)), db = f16_at(S, wr1 * nb + uint(b));
+                float da = q4_scale_at(S, wr0 * nb + uint(b), p.type), db = q4_scale_at(S, wr1 * nb + uint(b), p.type);
                 uint xo = xbase + uint(b) * 8u;
                 float sa = 0.0, sb = 0.0;
                 for (int j = 0; j < 4; j++) {
@@ -188,7 +190,7 @@ void main() {
             uint xbase1 = uint((xrow0 + 1) * p.xs) >> 2;
             for (int b = lane + 32 * g0; b < int(nb); b += 32 * gs) {
                 uvec4 qa = W.v[wr0 * nb + uint(b)], qb = W.v[wr1 * nb + uint(b)];
-                float da = f16_at(S, wr0 * nb + uint(b)), db = f16_at(S, wr1 * nb + uint(b));
+                float da = q4_scale_at(S, wr0 * nb + uint(b), p.type), db = q4_scale_at(S, wr1 * nb + uint(b), p.type);
                 uint xo0 = xbase0 + uint(b) * 8u, xo1 = xbase1 + uint(b) * 8u;
                 vec2 sa = vec2(0.0), sb = vec2(0.0);
                 for (int j = 0; j < 4; j++) {
@@ -279,7 +281,7 @@ void main() {
         UV4 W = UV4(p.w); U32 S = U32(p.sc);
         for (int b = lane + 32 * g0; b < int(nb); b += 32 * gs) {
             uvec4 qa = W.v[wr0 * nb + uint(b)], qb = W.v[wr1 * nb + uint(b)];
-            float da = f16_at(S, wr0 * nb + uint(b)), db = f16_at(S, wr1 * nb + uint(b));
+            float da = q4_scale_at(S, wr0 * nb + uint(b), p.type), db = q4_scale_at(S, wr1 * nb + uint(b), p.type);
             for (int j = 0; j < 4; j++) {
                 uint wa = qa[j], wb = qb[j];
                 vec4 la = unpack_lo(wa, p.type), ha = unpack_hi(wa, p.type);

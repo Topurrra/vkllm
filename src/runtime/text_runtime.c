@@ -598,6 +598,11 @@ static int text_runtime_bind(TextRuntime *rt,const TextRuntimeOptions *opts,char
             if (nl_solospec_enable(rt->nl, opts->solospec, full_hash, err, cap) != 0)
                 return 0;
         }
+        if (opts->control_vector && *opts->control_vector && opts->cvec_scale != 0.0f) {
+            if (nl_model_load_cvec(rt->nl, opts->control_vector, opts->cvec_scale,
+                                   opts->cvec_mode, opts->cvec_first, opts->cvec_last, err, cap) != 0)
+                return 0;
+        }
         rt->workspace+=nl_memory(rt->nl);
     } else {
         rt->dg=dg_open(rt->pack,rt->context,err,cap);
@@ -617,7 +622,7 @@ static int text_runtime_bind(TextRuntime *rt,const TextRuntimeOptions *opts,char
         TextPlanInfo planned = {0};
         uint64_t mapped_bytes = tp_mapped(rt->pack) + (rt->nl ? nl_solospec_mapped_bytes(rt->nl) : 0ull);
         uint64_t graph_bytes = rt->nl
-            ? (nl_memory_for_context(rt->context) + nl_solospec_workspace_bytes(rt->nl))
+            ? (nl_memory_for_context(rt->context) + nl_solospec_workspace_bytes(rt->nl) + nl_model_cvec_bytes(rt->nl))
             : dg_memory(rt->context);
         uint64_t token_bytes = rt->nl
             ? (2ull * (uint64_t)rt->context * sizeof(int) +
@@ -1757,4 +1762,33 @@ int text_session_execute(TextRuntime *rt,const TextRequest *q,TextOutputFn outpu
     if (status) text_runtime_reset(rt);
     *result=run.result;
     return status;
+}
+
+int text_runtime_hidden_dims(const TextRuntime *rt, int *out_layers, int *out_dim) {
+    if (!rt || !rt->nl) return -1;
+    if (out_layers) *out_layers = NL_VIEW_LAYERS;
+    if (out_dim) *out_dim = 2688;
+    return 0;
+}
+
+int text_runtime_hidden_capture(TextRuntime *rt, const char *prompt, int raw, int thinking,
+                                float *out_hidden, char *err, size_t cap) {
+    if (!rt || !rt->nl || !prompt || !out_hidden) {
+        if (err && cap) snprintf(err, cap, "invalid hidden capture arguments");
+        return -1;
+    }
+    int n = nl_encode_ex(rt->nl_token, prompt, NULL, raw, thinking, rt->ids, rt->context);
+    if (n < 1 || n > rt->context) {
+        if (err && cap) snprintf(err, cap, "failed to tokenize prompt for hidden capture");
+        return -1;
+    }
+    nl_reset(rt->nl);
+    nl_model_set_hidden_dump(rt->nl, out_hidden);
+    int rc = nl_prefill(rt->nl, rt->ids, n, NULL);
+    nl_model_set_hidden_dump(rt->nl, NULL);
+    if (rc != 0) {
+        if (err && cap) snprintf(err, cap, "Lightning forward failed during hidden capture");
+        return -1;
+    }
+    return 0;
 }

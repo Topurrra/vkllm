@@ -87,12 +87,13 @@ void main() {
         UV4 W = UV4(p.w); U32 S = U32(p.sc);
         for (int b = lane + 32 * g0; b < int(nb); b += 32 * gs) {   // one 32-weight block = 16 bytes per lane
             uvec4 qa = W.v[wr0 * nb + uint(b)], qb = W.v[wr1 * nb + uint(b)];
-            float da = f16_at(S, wr0 * nb + uint(b)), db = f16_at(S, wr1 * nb + uint(b));
+            float da = q4_scale_at(S, wr0 * nb + uint(b), p.type), db = q4_scale_at(S, wr1 * nb + uint(b), p.type);
             vec4 la[4], ha[4], lb[4], hb[4];   // bytes 4j..4j+3: low nibbles = weights 4j.., high nibbles = weights 16 + 4j..
             for (int j = 0; j < 4; j++) {
                 uint wa = qa[j], wb = qb[j];
                 if (p.type == 8) { la[j] = iq4_lo(wa); ha[j] = iq4_hi(wa); lb[j] = iq4_lo(wb); hb[j] = iq4_hi(wb); continue; }
                 if (p.type == 9) { la[j] = kf4_lo(wa); ha[j] = kf4_hi(wa); lb[j] = kf4_lo(wb); hb[j] = kf4_hi(wb); continue; }
+                if (p.type == 13) { la[j] = mxfp4_lo(wa); ha[j] = mxfp4_hi(wa); lb[j] = mxfp4_lo(wb); hb[j] = mxfp4_hi(wb); continue; }
                 la[j] = vec4(float(wa & 15u), float((wa >> 8) & 15u), float((wa >> 16) & 15u), float((wa >> 24) & 15u)) - 8.0;
                 ha[j] = vec4(float((wa >> 4) & 15u), float((wa >> 12) & 15u), float((wa >> 20) & 15u), float((wa >> 28) & 15u)) - 8.0;
                 lb[j] = vec4(float(wb & 15u), float((wb >> 8) & 15u), float((wb >> 16) & 15u), float((wb >> 24) & 15u)) - 8.0;

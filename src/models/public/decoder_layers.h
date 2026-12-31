@@ -7,7 +7,7 @@
 typedef struct {
     void *source;
     const int *c;
-    int HCn, gemma, short_conv, scalar_gate;
+    int HCn, gemma, short_conv, scalar_gate, muse, nemochonk;
     QMat (*matrix)(void *, const char *, int);
     const float *(*vector)(void *, const char *);
     int (*has)(void *, const char *);

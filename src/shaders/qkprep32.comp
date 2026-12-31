@@ -20,6 +20,41 @@ shared float buf[512];
 shared float vbuf[512];
 shared uint scb[32];
 float r16(float v) { return unpackHalf2x16(packHalf2x16(vec2(v, 0.0))).x; }
+uint biph_mix32(uint x) {
+    x ^= x >> 16; x *= 0x85ebca6bu; x ^= x >> 13; x *= 0xc2b2ae35u; x ^= x >> 16;
+    return x;
+}
+void biph_had64_buf32(int n, int tid, uint rseed, bool is_v) {
+    for (int c = 0; c < n; c += 64) {
+        uint w0 = biph_mix32(rseed ^ uint(c >> 5));
+        uint w1 = biph_mix32(rseed ^ uint((c >> 5) + 1));
+        float v0 = is_v ? vbuf[c + tid] : buf[c + tid];
+        float v1 = is_v ? vbuf[c + tid + 32] : buf[c + tid + 32];
+        if (((w0 >> tid) & 1u) != 0u) v0 = -v0;
+        if (((w1 >> tid) & 1u) != 0u) v1 = -v1;
+        if (is_v) { vbuf[c + tid] = v0; vbuf[c + tid + 32] = v1; }
+        else      { buf[c + tid] = v0; buf[c + tid + 32] = v1; }
+        barrier();
+        for (int st = 1; st < 32; st <<= 1) {
+            float a0 = is_v ? vbuf[c + tid] : buf[c + tid];
+            float b0 = is_v ? vbuf[c + (tid ^ st)] : buf[c + (tid ^ st)];
+            float a1 = is_v ? vbuf[c + 32 + tid] : buf[c + 32 + tid];
+            float b1 = is_v ? vbuf[c + 32 + (tid ^ st)] : buf[c + 32 + (tid ^ st)];
+            float r0 = ((tid & st) == 0) ? (a0 + b0) : (b0 - a0);
+            float r1 = ((tid & st) == 0) ? (a1 + b1) : (b1 - a1);
+            barrier();
+            if (is_v) { vbuf[c + tid] = r0; vbuf[c + 32 + tid] = r1; }
+            else      { buf[c + tid] = r0; buf[c + 32 + tid] = r1; }
+            barrier();
+        }
+        float x0 = is_v ? vbuf[c + tid] : buf[c + tid];
+        float x1 = is_v ? vbuf[c + 32 + tid] : buf[c + 32 + tid];
+        if (is_v) { vbuf[c + tid] = (x0 + x1) * 0.125; vbuf[c + 32 + tid] = (x0 - x1) * 0.125; }
+        else      { buf[c + tid] = (x0 + x1) * 0.125; buf[c + 32 + tid] = (x0 - x1) * 0.125; }
+        barrier();
+    }
+}
+const float BIPH_C[4] = float[4](-1.5104176, -0.4527800, 0.4527800, 1.5104176);
 void main() {
     int g = int(gl_WorkGroupID.x), t = int(gl_WorkGroupID.y), tid = int(gl_SubgroupInvocationID);
     bool batched = (p.slot0 == -2 && p.dyn == uvec2(0));
@@ -74,6 +109,64 @@ void main() {
     if (p.mode == 0) {
         int yo = t * p.ys + g * p.yg;
         for (int i = tid; i < n; i += 32) F32(p.y).v[yo + i] = buf[i];
+    } else if (p.kvt == 3) {
+        uint nkv_u = uint(p.yg / n);
+        int max_pos = batched ? pos : (slot0() + int(gl_NumWorkGroups.y) - 1);
+        int sink_n = 4, ring_n = max(1, p.ring - sink_n);
+        if (pos < sink_n || pos > max_pos - ring_n) {
+            uint front_base_w = (uint(p.ys) * nkv_u * uint(p.rowb)) >> 2;
+            uint fslot = (pos < sink_n) ? uint(pos) : uint(sink_n + ((pos - sink_n) % ring_n));
+            uint fbase = front_base_w + ((fslot * nkv_u + uint(g)) * uint(n)) / 2u;
+            U32 KC = U32(p.y), VC = U32(p.vc);
+            for (int i = tid; i < n / 2; i += 32) {
+                KC.v[fbase + uint(i)] = packHalf2x16(vec2(buf[2 * i], buf[2 * i + 1]));
+                VC.v[fbase + uint(i)] = packHalf2x16(vec2(vbuf[2 * i], vbuf[2 * i + 1]));
+            }
+        }
+        uint rseed = biph_mix32(0x564B4B56u ^ (uint(g) * 0x9e3779b9u));
+        biph_had64_buf32(n, tid, rseed, false);
+        biph_had64_buf32(n, tid, rseed, true);
+        int nb = n / 32;
+        uint ro = (uint(pos) * nkv_u + uint(g)) * uint(p.rowb);
+        uint wd = (ro + uint(nb * 2)) >> 2;
+        for (int kv = 0; kv < 2; kv++) {
+            U32 C = U32(kv == 0 ? p.y : p.vc);
+            if (tid < nb) {
+                float x[32];
+                float ss = 0.0;
+                for (int i = 0; i < 32; i++) {
+                    float a = kv == 0 ? buf[tid * 32 + i] : vbuf[tid * 32 + i];
+                    x[i] = a; ss += a * a;
+                }
+                float rms = sqrt(ss * (1.0 / 32.0));
+                float raw_d = 0.0;
+                uint w0 = 0u, w1 = 0u;
+                if (rms >= 1e-12) {
+                    float inv_rms = 1.0 / rms;
+                    float xc = 0.0, cc = 0.0;
+                    for (int i = 0; i < 32; i++) {
+                        float u = x[i] * inv_rms;
+                        uint code = (u < -0.9815988) ? 0u : (u < 0.0) ? 1u : (u < 0.9815988) ? 2u : 3u;
+                        float ci = BIPH_C[code];
+                        xc += x[i] * ci; cc += ci * ci;
+                        if (i < 16) w0 |= code << (2 * i);
+                        else        w1 |= code << (2 * (i - 16));
+                    }
+                    if (kv == 0) {
+                        raw_d = (xc > 1e-12) ? (ss / xc) : rms;
+                        raw_d = clamp(raw_d, rms, 1.35 * rms);
+                    } else {
+                        raw_d = (cc > 1e-12 && xc > 0.0) ? (xc / cc) : 0.0;
+                    }
+                }
+                C.v[wd + uint(tid * 2 + 0)] = w0;
+                C.v[wd + uint(tid * 2 + 1)] = w1;
+                scb[kv * 16 + tid] = packHalf2x16(vec2(raw_d, 0.0)) & 0xFFFFu;
+            }
+            barrier();
+            if (tid < nb / 2) C.v[(ro >> 2) + uint(tid)] = scb[kv * 16 + 2 * tid] | (scb[kv * 16 + 2 * tid + 1] << 16);
+            barrier();
+        }
     } else if (p.kvt != 0) {
         int nb = n / 32;
         int kpos = (p.ring < 0) ? (pos % (-p.ring)) : ((p.ring > 0 && pos >= 64) ? (p.ys + (pos % p.ring)) : pos);

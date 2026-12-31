@@ -9,12 +9,12 @@ struct LutPlan;
 typedef struct GpuGraph {
     const int *c;
     const Layer *layers;
-    int ctx, Bcap, W, HCn, hdm, nkvm, imax, gple_dim, kvt;
+    int ctx, Bcap, W, HCn, hdm, nkvm, imax, gple_dim, kvt, kv_frontier;
     int slot0, pos, snap_n, gpu_first, gpu_last, head_gpu;
     int kv_base_lo, batch_decode, batch_max_slot;
     const int *batch_meta;
     int qgate, gelu, cvec_mode, mtp_present;
-    float eps, attn_mul, cvec_scale, softcap, embed_scale;
+    float eps, post_norm_eps, attn_mul, cvec_scale, softcap, muse_out_mul, embed_scale;
     const float *inv_freq, *inv_freq_g, *final_norm;
     const int *nrp;
     int *rp, *topi, *hist;
@@ -28,7 +28,12 @@ typedef struct GpuGraph {
 
     /* Operator semantics and opt-in routes granted by the validated graph.
        A grant still requires each backend's geometry and resource checks. */
-    int short_conv, direct_gamma, scalar_gate, separate_rope, post_norm, vres;
+    int short_conv, direct_gamma, scalar_gate, muse, nemochonk, separate_rope, post_norm, vres;
+    int nc_streams, nc_gdp_nupd, nc_dsa_topk, nc_latent, nc_shortcut_pos1;
+    float nc_routed_scale, nc_sqrelu_cap, nc_beta_scale;
+    const float *nc_head_read;
+    float *nc_h;
+    int *nc_dsa_sel, *nc_dsa_nsel;
     int mla, mla_q_rank, mla_kv_rank, mla_nope, mla_rope, mla_v_dim, mla_n_group, mla_topk_group;
     float mla_scale;
     int packed_prompt, packed_gate, grouped_decode, wide_decode, residual_norm, greedy_replay;

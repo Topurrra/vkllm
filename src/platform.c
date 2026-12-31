@@ -1424,6 +1424,14 @@ int pool_idle_spin_set(int reduced) {
 void pool_active_begin(void) {
     at_inc(&g_pool_active);
 }
+void pool_set_server_interactive(int enabled) {
+    if (!enabled) return;
+#ifdef _WIN32
+    if (!getenv("VKLLM_POOL_PRIO")) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+#endif
+    if (!getenv("VKLLM_POOL_ACTIVE_SPIN") && !getenv("VKLLM_POOL_SPIN") && g_active_spin > 4000) g_active_spin = 4000;
+    if (!getenv("VKLLM_POOL_SPIN") && g_spin > 2000) g_spin = 2000;
+}
 void pool_active_end(void) {
     for (;;) {
         long cur = (long)at_load(&g_pool_active);

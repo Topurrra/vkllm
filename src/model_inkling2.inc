@@ -233,6 +233,17 @@ static void ink_moe(Model *m, const InkLayer *IL, int T) {
     int acc = 0;
     for (int e = 0; e < E; e++) { m->ex_start[e] = acc; acc += m->ex_count[e]; m->ex_count[e] = 0; }
     int NA = T * K;
+    int ip_id = (int)(IL - k->L);
+    int slim = (IL->ex_tier != NULL && IL->ex_cold_gu.data != NULL && IL->ex_cold_dn.data != NULL);
+    int had_hot_gu = !slim && (IL->had_mask & HAD_BIT_EX_HOT_GU) && IL->had_block && (D % (int)IL->had_block) == 0;
+    int had_hot_dn = !slim && (IL->had_mask & HAD_BIT_EX_HOT_DN) && IL->had_block && (MI % (int)IL->had_block) == 0;
+    int had_cold_gu = slim && (IL->had_mask & HAD_BIT_EX_COLD_GU) && IL->had_block && (D % (int)IL->had_block) == 0;
+    int had_cold_dn = slim && (IL->had_mask & HAD_BIT_EX_COLD_DN) && IL->had_block && (MI % (int)IL->had_block) == 0;
+    if (had_hot_gu) {
+        lut_hoist_end(m);
+        had_transform_rows(m->X, T, D, D, (int)IL->had_block, had_role_seed(IL->had_seed, ip_id, HAD_BIT_EX_HOT_GU));
+        lut_hoist_begin(m, m->X, D, D, T);
+    }
     int all_lut_ex = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
                      (lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_gate_up.type, D, 1, sens) == 1) &&
                      (T <= LUT_MAX_KERNEL_T || lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_gate_up.type, D, T, sens) == 1);
@@ -246,10 +257,11 @@ static void ink_moe(Model *m, const InkLayer *IL, int T) {
     int hoist_on = rm_view(m)->lut_hoist_active;
     MMJob jobs_stack[258];
     MMJob *jobs = (E + 1 <= 258) ? jobs_stack : (MMJob *)malloc(sizeof(MMJob) * (size_t)(E + 1));
-    int nj = 0;
+    int nj = 0, has_cold_act = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
         if (!n) continue;
+        if (slim && IL->ex_tier[e] < 0) { has_cold_act = 1; continue; }
         const float *xf_e;
         const int8_t *xq_e;
         const float *xd_e;
@@ -279,27 +291,65 @@ static void ink_moe(Model *m, const InkLayer *IL, int T) {
             xd_e = ex_need_q ? (m->qad + s0 * XD_ROW(nb)) : NULL;
             if (use_hoist_gather) tok_ids = m->slot_tok + s0;
         }
-        QMat w = sub_rows(&IL->ex_gate_up, (int64_t)e * 2 * MI, 2 * MI);
+        int64_t he = slim ? IL->ex_tier[e] : (int64_t)e;
+        QMat w = sub_rows(&IL->ex_gate_up, he * 2 * MI, 2 * MI);
         jobs[nj] = job(&w, n, xf_e, D, xq_e, xd_e, m->GU + (size_t)s0 * 2 * MI, 2 * MI);
         jobs[nj].lut_tok_ids = tok_ids;
         nj++;
     }
-    mm_run(m, jobs, nj);
+    if (nj) mm_run(m, jobs, nj);
     lut_hoist_end(m);
+    if (has_cold_act) {
+        uint32_t rseed_cgu = had_role_seed(IL->had_seed, ip_id, HAD_BIT_EX_COLD_GU);
+        int cold_need_q = needs_packed_input(&IL->ex_cold_gu);
+        int njc = 0;
+        for (int e = 0; e < E; e++) {
+            int n = m->ex_count[e], s0 = m->ex_start[e];
+            if (!n || IL->ex_tier[e] >= 0) continue;
+            for (int s = s0; s < s0 + n; s++)
+                memcpy(m->Xs + (size_t)s * D, m->X + (size_t)m->slot_tok[s] * D, sizeof(float) * (size_t)D);
+            if (had_cold_gu) had_transform_rows(m->Xs + (size_t)s0 * D, n, D, D, (int)IL->had_block, rseed_cgu);
+            int lut_c = (m->lut_mode != LUT_MODE_OFF) &&
+                        (lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_cold_gu.type, D, n, sens) == 1);
+            int q_c = !lut_c && cold_need_q;
+            if (q_c) quant_rows(m->Xs + (size_t)s0 * D, n, D, D, m->qa + (size_t)s0 * D, m->qad + s0 * XD_ROW(nb));
+            QMat w = sub_rows(&IL->ex_cold_gu, (-1 - IL->ex_tier[e]) * 2 * MI, 2 * MI);
+            jobs[njc] = job(&w, n, m->Xs + (size_t)s0 * D, D,
+                            q_c ? (m->qa + (size_t)s0 * D) : NULL,
+                            q_c ? (m->qad + s0 * XD_ROW(nb)) : NULL,
+                            m->GU + (size_t)s0 * 2 * MI, 2 * MI);
+            jobs[njc].lut_tok_ids = NULL;
+            njc++;
+        }
+        if (njc) mm_run(m, jobs, njc);
+    }
     ink_apply_situ(m->GU, m->Hs, NA, MI, k->situ_b, k->situ_lb);
-    int all_lut_dn = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
+    if (had_hot_dn) had_transform_rows(m->Hs, NA, MI, MI, (int)IL->had_block, had_role_seed(IL->had_seed, ip_id, HAD_BIT_EX_HOT_DN));
+    if (had_cold_dn) {
+        uint32_t rseed_cdn = had_role_seed(IL->had_seed, ip_id, HAD_BIT_EX_COLD_DN);
+        for (int e = 0; e < E; e++) {
+            int n = m->ex_count[e], s0 = m->ex_start[e];
+            if (n && IL->ex_tier[e] < 0)
+                had_transform_rows(m->Hs + (size_t)s0 * MI, n, MI, MI, (int)IL->had_block, rseed_cdn);
+        }
+    }
+    int all_lut_dn = !slim && (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
                      (lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_down.type, MI, 1, sens) == 1) &&
                      (T <= LUT_MAX_KERNEL_T || lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_down.type, MI, T, sens) == 1);
     int need_q_dn = !all_lut_dn && needs_packed_input(&IL->ex_down);
-    if (need_q_dn) quant_rows(m->Hs, NA, MI, MI, m->qb, m->qbd);
+    if (!slim && need_q_dn) quant_rows(m->Hs, NA, MI, MI, m->qb, m->qbd);
     nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
         if (!n) continue;
-        QMat w = sub_rows(&IL->ex_down, (int64_t)e * D, D);
+        int is_c = slim && IL->ex_tier[e] < 0;
+        QMat w = is_c ? sub_rows(&IL->ex_cold_dn, (-1 - IL->ex_tier[e]) * D, D)
+                      : sub_rows(&IL->ex_down, (slim ? IL->ex_tier[e] : (int64_t)e) * D, D);
+        int use_q = slim ? (needs_packed_input(&w) && !((m->lut_mode != LUT_MODE_OFF) && (lut_cpu_route_ex(m->lut_mode, m->lut_prec, w.type, MI, n, sens) == 1))) : need_q_dn;
+        if (slim && use_q) quant_rows(m->Hs + (size_t)s0 * MI, n, MI, MI, m->qb + (size_t)s0 * MI, m->qbd + s0 * XD_ROW(MI / QBLOCK));
         jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * MI, MI,
-                         need_q_dn ? (m->qb + (size_t)s0 * MI) : NULL,
-                         need_q_dn ? (m->qbd + s0 * XD_ROW(MI / QBLOCK)) : NULL,
+                         use_q ? (m->qb + (size_t)s0 * MI) : NULL,
+                         use_q ? (m->qbd + s0 * XD_ROW(MI / QBLOCK)) : NULL,
                          m->DS + (size_t)s0 * D, D);
     }
     mm_run(m, jobs, nj);
@@ -318,6 +368,10 @@ void model_ink_moe_cpu(Model *m, int ip, int T, const float *X, const int *topi,
     int NA = 0;
     for (int i = 0; i < T * K; i++) if (!cpu || cpu[i]) { m->ex_count[topi[i]]++; NA++; }
     if (!NA) return;
+    int slim = (IL->ex_tier != NULL && IL->ex_cold_gu.data != NULL && IL->ex_cold_dn.data != NULL);
+    int had_hot_dn = !slim && (IL->had_mask & HAD_BIT_EX_HOT_DN) && IL->had_block && (MI % (int)IL->had_block) == 0;
+    int had_cold_gu = slim && (IL->had_mask & HAD_BIT_EX_COLD_GU) && IL->had_block && (D % (int)IL->had_block) == 0;
+    int had_cold_dn = slim && (IL->had_mask & HAD_BIT_EX_COLD_DN) && IL->had_block && (MI % (int)IL->had_block) == 0;
     int acc = 0;
     for (int e = 0; e < E; e++) { m->ex_start[e] = acc; acc += m->ex_count[e]; m->ex_count[e] = 0; }
     int all_lut_ex = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
@@ -335,10 +389,11 @@ void model_ink_moe_cpu(Model *m, int ip, int T, const float *X, const int *topi,
     int hoist_on = rm_view(m)->lut_hoist_active;
     MMJob jobs_stack[258];
     MMJob *jobs = (E + 1 <= 258) ? jobs_stack : (MMJob *)malloc(sizeof(MMJob) * (size_t)(E + 1));
-    int nj = 0;
+    int nj = 0, has_cold_act = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
         if (!n) continue;
+        if (slim && IL->ex_tier[e] < 0) { has_cold_act = 1; continue; }
         const float *xf_e;
         const int8_t *xq_e;
         const float *xd_e;
@@ -368,27 +423,65 @@ void model_ink_moe_cpu(Model *m, int ip, int T, const float *X, const int *topi,
             xd_e = ex_need_q ? (m->qad + s0 * XD_ROW(nb)) : NULL;
             if (use_hoist_gather) tok_ids = m->slot_tok + s0;
         }
-        QMat w = sub_rows(&IL->ex_gate_up, (int64_t)e * 2 * MI, 2 * MI);
+        int64_t he = slim ? IL->ex_tier[e] : (int64_t)e;
+        QMat w = sub_rows(&IL->ex_gate_up, he * 2 * MI, 2 * MI);
         jobs[nj] = job(&w, n, xf_e, D, xq_e, xd_e, m->GU + (size_t)s0 * 2 * MI, 2 * MI);
         jobs[nj].lut_tok_ids = tok_ids;
         nj++;
     }
-    mm_run(m, jobs, nj);
+    if (nj) mm_run(m, jobs, nj);
     lut_hoist_end(m);
+    if (has_cold_act) {
+        uint32_t rseed_cgu = had_role_seed(IL->had_seed, ip, HAD_BIT_EX_COLD_GU);
+        int cold_need_q = needs_packed_input(&IL->ex_cold_gu);
+        int njc = 0;
+        for (int e = 0; e < E; e++) {
+            int n = m->ex_count[e], s0 = m->ex_start[e];
+            if (!n || IL->ex_tier[e] >= 0) continue;
+            for (int s = s0; s < s0 + n; s++)
+                memcpy(m->Xs + (size_t)s * D, X + (size_t)m->slot_tok[s] * D, sizeof(float) * (size_t)D);
+            if (had_cold_gu) had_transform_rows(m->Xs + (size_t)s0 * D, n, D, D, (int)IL->had_block, rseed_cgu);
+            int lut_c = (m->lut_mode != LUT_MODE_OFF) &&
+                        (lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_cold_gu.type, D, n, sens) == 1);
+            int q_c = !lut_c && cold_need_q;
+            if (q_c) quant_rows(m->Xs + (size_t)s0 * D, n, D, D, m->qa + (size_t)s0 * D, m->qad + s0 * XD_ROW(nb));
+            QMat w = sub_rows(&IL->ex_cold_gu, (-1 - IL->ex_tier[e]) * 2 * MI, 2 * MI);
+            jobs[njc] = job(&w, n, m->Xs + (size_t)s0 * D, D,
+                            q_c ? (m->qa + (size_t)s0 * D) : NULL,
+                            q_c ? (m->qad + s0 * XD_ROW(nb)) : NULL,
+                            m->GU + (size_t)s0 * 2 * MI, 2 * MI);
+            jobs[njc].lut_tok_ids = NULL;
+            njc++;
+        }
+        if (njc) mm_run(m, jobs, njc);
+    }
     ink_apply_situ(m->GU, m->Hs, NA, MI, k->situ_b, k->situ_lb);
-    int all_lut_dn = (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
+    if (had_hot_dn) had_transform_rows(m->Hs, NA, MI, MI, (int)IL->had_block, had_role_seed(IL->had_seed, ip, HAD_BIT_EX_HOT_DN));
+    if (had_cold_dn) {
+        uint32_t rseed_cdn = had_role_seed(IL->had_seed, ip, HAD_BIT_EX_COLD_DN);
+        for (int e = 0; e < E; e++) {
+            int n = m->ex_count[e], s0 = m->ex_start[e];
+            if (n && IL->ex_tier[e] < 0)
+                had_transform_rows(m->Hs + (size_t)s0 * MI, n, MI, MI, (int)IL->had_block, rseed_cdn);
+        }
+    }
+    int all_lut_dn = !slim && (m->lut_mode != LUT_MODE_OFF) && rm_view(m)->lut_scratch && (K <= 16) &&
                      (lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_down.type, MI, 1, sens) == 1) &&
                      (T <= LUT_MAX_KERNEL_T || lut_cpu_route_ex(m->lut_mode, m->lut_prec, IL->ex_down.type, MI, T, sens) == 1);
     int need_q_dn = !all_lut_dn && needs_packed_input(&IL->ex_down);
-    if (need_q_dn) quant_rows(m->Hs, NA, MI, MI, m->qb, m->qbd);
+    if (!slim && need_q_dn) quant_rows(m->Hs, NA, MI, MI, m->qb, m->qbd);
     nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
         if (!n) continue;
-        QMat w = sub_rows(&IL->ex_down, (int64_t)e * D, D);
+        int is_c = slim && IL->ex_tier[e] < 0;
+        QMat w = is_c ? sub_rows(&IL->ex_cold_dn, (-1 - IL->ex_tier[e]) * D, D)
+                      : sub_rows(&IL->ex_down, (slim ? IL->ex_tier[e] : (int64_t)e) * D, D);
+        int use_q = slim ? (needs_packed_input(&w) && !((m->lut_mode != LUT_MODE_OFF) && (lut_cpu_route_ex(m->lut_mode, m->lut_prec, w.type, MI, n, sens) == 1))) : need_q_dn;
+        if (slim && use_q) quant_rows(m->Hs + (size_t)s0 * MI, n, MI, MI, m->qb + (size_t)s0 * MI, m->qbd + s0 * XD_ROW(MI / QBLOCK));
         jobs[nj++] = job(&w, n, m->Hs + (size_t)s0 * MI, MI,
-                         need_q_dn ? (m->qb + (size_t)s0 * MI) : NULL,
-                         need_q_dn ? (m->qbd + s0 * XD_ROW(MI / QBLOCK)) : NULL,
+                         use_q ? (m->qb + (size_t)s0 * MI) : NULL,
+                         use_q ? (m->qbd + s0 * XD_ROW(MI / QBLOCK)) : NULL,
                          m->DS + (size_t)s0 * D, D);
     }
     mm_run(m, jobs, nj);

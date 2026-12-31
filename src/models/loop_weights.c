@@ -39,6 +39,8 @@ void decoder_loop_weights(const DecoderWeights *m, const VkllmHeader *hdr,
         IM_(router, "mlp.gate.weight"); IL->router_bias = NULL;
         snprintf(n, sizeof n, "layers.%d.mlp.gate.e_score_correction_bias", ip); if (m->has(m->source, n)) IL->router_bias = m->vector(m->source, n);
         IM_(ex_gate_up, "mlp.experts.gate_up_proj"); IM_(ex_down, "mlp.experts.down_proj");
+        snprintf(n, sizeof n, "layers.%d.mlp.experts.cold_gate_up_proj", ip); IL->ex_cold_gu = m->matrix(m->source, n, 0);
+        snprintf(n, sizeof n, "layers.%d.mlp.experts.cold_down_proj", ip); IL->ex_cold_dn = m->matrix(m->source, n, 0);
         if (ip >= k->start && ip < k->end) {
             static const char *cn[4] = {"q", "k", "v", "ffn"};
             IL->looped = 1; IF_(msg_query, "loop_msg_query.weight");
@@ -49,7 +51,9 @@ void decoder_loop_weights(const DecoderWeights *m, const VkllmHeader *hdr,
             }
         }
         Layer *L = &layers[ip];   /* what the generic code (info, GPU planning) looks at */
-        L->full = 1; L->moe = 1; L->router = IL->router; L->router_bias = IL->router_bias; L->ex_gate_up = IL->ex_gate_up; L->ex_down = IL->ex_down;
+        L->full = 1; L->moe = 1; L->router = IL->router; L->router_bias = IL->router_bias;
+        L->ex_gate_up = IL->ex_gate_up; L->ex_down = IL->ex_down;
+        L->ex_cold_gu = IL->ex_cold_gu; L->ex_cold_dn = IL->ex_cold_dn;
     }
 #undef IM_
 #undef IF_

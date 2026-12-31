@@ -1095,7 +1095,7 @@ static void grammar_report(const CallState *cs, int success, double start, const
 /* ================================================================ generation */
 
 enum { SPEC_KIND_NONE = 0, SPEC_KIND_MTP = 1, SPEC_KIND_COPY = 2, SPEC_KIND_DRAFT_MODEL = 3,
-       SPEC_KIND_SOLOSPEC = 4, SPEC_KIND_DFLASH = 5, SPEC_KIND_HYBRID = 6 };
+       SPEC_KIND_SOLOSPEC = 4, SPEC_KIND_DFLASH = 5, SPEC_KIND_HYBRID = 6, SPEC_KIND_SELFSPEC = 7 };
 typedef struct { long drafted, accepted, steps; int kind; } SpecStats;
 
 /* Generated-byte routing is scalar-complete even when a tokenizer splits a Unicode
@@ -2752,8 +2752,16 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         use_lm && s->copy_ahead && !indexed && !cost.on && !s->spec_cost && !qv && !trace_ids &&
         s->gpu_kv_max == 0 && copy_cap >= 2 && model_truncatable(m);
     if (use_copy || hybrid_copy) model_auto_copy_reset(m);
-    int round_from_copy = 0;
+    int self_cap = safe_width < 3 ? safe_width : 3;
+    const char *ss_env = getenv("VKLLM_SELF_SPEC");
+    int self_force_temp = ss_env && !strcmp(ss_env, "2");
+    int use_self = independent && !indexed && !s->spec_cost && !cost.on && !qv && !trace_ids && !trace_scores &&
+        !cs && s->gpu_kv_max == 0 && self_cap >= 1 && (self_force_temp || (s->temperature <= 0.0 && s->presence_penalty <= 0.0)) && model_self_spec_ok(m);
+    int self_k = self_cap >= 2 ? 2 : 1;
+    int self_cooldown = 0, self_partial_streak = 0, self_full_streak = 0;
+    int round_from_copy = 0, round_from_self = 0;
     long hyb_copy_drafted = 0, hyb_copy_accepted = 0, hyb_lm_drafted = 0, hyb_lm_accepted = 0;
+    long self_drafted = 0, self_accepted = 0;
     int queued[16], next_id=0, pending_ids=0;
     const char *chain_env = getenv("VKLLM_GPU_CHAIN");
     int chain_lim = session_features(m).chain_limit;
@@ -2769,7 +2777,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     int chain = chain_lim > 1 && !cs &&
         (!thinking || session_features(m).thinking_chain || model_truncatable(m) || session_chain_can_trim(m)) &&
         !im->n && !prompt->has_mm &&
-        !use_df && !use_ss && !use_mtp && !use_lm && !indexed && !qv && !cost.on &&
+        !use_df && !use_ss && !use_mtp && !use_lm && !use_self && !indexed && !qv && !cost.on &&
         !trace_scores && !pf && !sustain && s->temperature <= 0 &&
         s->gpu_sample && s->gpu_replay && !s->gpu_prefill_only ? chain_lim : 0;
     while (n_gen < s->max_tokens) {
@@ -3014,26 +3022,63 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
             }
             if (gen_stopped()) goto cancelled;
         }
-        if (use_copy) {
+        if (use_copy || use_self) {
             nd = 0;
+            round_from_copy = 0;
+            round_from_self = 0;
             int max_d = room - 1 < s->max_tokens - n_gen - 1 ? room - 1 : s->max_tokens - n_gen - 1;
-            if (max_d > copy_cap) max_d = copy_cap;
-            if (max_d >= 1 && !is_stop(tok_id)) {
-                ProfileProposal pp = profile_propose(pf);
-                int hit = model_auto_copy_draft(m, tok_id, max_d, drafts);
-                if (hit > 0 && !vl) {
-                    size_t bytes = (size_t)(copy_cap + 1) * (size_t)V * sizeof *vl;
-                    copy_logits = (float *)malloc(bytes);
-                    if (!copy_logits) { hit = 0; use_copy = 0; }
-                    else {
-                        vl = copy_logits;
-                        if (pf) pf->request_scratch += bytes;
+            if (use_copy) {
+                int mc = max_d > copy_cap ? copy_cap : max_d;
+                if (mc >= 1 && !is_stop(tok_id)) {
+                    ProfileProposal pp = profile_propose(pf);
+                    int hit = model_auto_copy_draft(m, tok_id, mc, drafts);
+                    if (hit > 0 && !vl) {
+                        int alloc_cap = copy_cap > self_cap ? copy_cap : self_cap;
+                        size_t bytes = (size_t)(alloc_cap + 1) * (size_t)V * sizeof *vl;
+                        copy_logits = (float *)malloc(bytes);
+                        if (!copy_logits) { hit = 0; use_copy = 0; }
+                        else {
+                            vl = copy_logits;
+                            if (pf) pf->request_scratch += bytes;
+                        }
+                    }
+                    if (hit > 0) {
+                        nd = hit;
+                        round_from_copy = 1;
+                        proposal = profile_proposed(pf, pp, MP_COPY, nd, 1);
                     }
                 }
-                nd = hit > 0 ? hit : 0;
-                proposal = profile_proposed(pf, pp, MP_COPY, nd, 1);
+                if (!round_from_copy) model_auto_copy_tick(m);
             }
-            if (!nd) model_auto_copy_tick(m);
+            if (use_self && !round_from_copy && max_d >= 1 && !is_stop(tok_id)) {
+                if (self_cooldown > 0) {
+                    self_cooldown--;
+                } else {
+                    int ms = self_k < max_d ? self_k : max_d;
+                    if (ms > self_cap) ms = self_cap;
+                    if (ms >= 1) {
+                        if (!vl) {
+                            int alloc_cap = copy_cap > self_cap ? copy_cap : self_cap;
+                            size_t bytes = (size_t)(alloc_cap + 1) * (size_t)V * sizeof *vl;
+                            copy_logits = (float *)malloc(bytes);
+                            if (!copy_logits) { use_self = 0; }
+                            else {
+                                vl = copy_logits;
+                                if (pf) pf->request_scratch += bytes;
+                            }
+                        }
+                        if (use_self && vl) {
+                            ProfileProposal pp = profile_propose(pf);
+                            int hit = model_self_spec_draft(m, tok_id, ms, logits, drafts);
+                            if (hit > 0) {
+                                nd = hit;
+                                round_from_self = 1;
+                                proposal = profile_proposed(pf, pp, MP_COPY, nd, 1);
+                            }
+                        }
+                    }
+                }
+            }
         }
         if (use_ss) {
             /* The target draws once for each consumed output row. A deterministic
@@ -3119,7 +3164,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
             nd = 0;
             continue;
         }
-        if ((!use_mtp && !use_df && !use_lm && !indexed && !(use_copy && nd > 0)) || (cost.on && (!cost.depth || !nd))) {
+        if ((!use_mtp && !use_df && !use_lm && !indexed && !((use_copy || use_self) && nd > 0)) || (cost.on && (!cost.depth || !nd))) {
             int pick = !trace_scores && pick_setup(m, s, cs);
 #ifdef VKLLM_METAL
             if (!pick && !trace_scores && !qv && !use_mtp && !use_df && !use_lm && !indexed &&
@@ -3369,11 +3414,29 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                 model_draft_words_round(m, complete, words_guarded ? -1 : words_phase, left < avail ? left : avail);
                 words_mixed = 0;
             }
-            int accept_rc = model_accept_checked(m, use_df, a, next, use_copy ? 0 : redraft, drafts, &nd);
+            int no_redraft = use_copy || use_self;
+            int accept_rc = model_accept_checked(m, use_df, a, next, no_redraft ? 0 : redraft, drafts, &nd);
             if (pf) pp.start += pf->time[MP_VERIFY][MP_COMMIT].seconds - commit_before;
-            proposal = profile_proposed(pf, pp, producer, nd, redraft > 0 && !use_copy);
+            proposal = profile_proposed(pf, pp, producer, nd, redraft > 0 && !no_redraft);
             if (accept_rc) goto forward_failed;
-            if (use_copy) model_auto_copy_feedback(m, words_offered, a);
+            if (round_from_copy) {
+                model_auto_copy_feedback(m, words_offered, a);
+                hyb_copy_drafted += words_offered; hyb_copy_accepted += a;
+            } else if (round_from_self) {
+                self_drafted += words_offered; self_accepted += a;
+                if (a >= words_offered && words_offered > 0) {
+                    self_partial_streak = 0;
+                    if (++self_full_streak >= 3 && self_k < self_cap) { self_k++; self_full_streak = 0; }
+                } else if (a > 0) {
+                    self_full_streak = 0;
+                    if (self_k > 1 && ++self_partial_streak >= 2) { self_k--; self_partial_streak = 0; }
+                } else {
+                    self_full_streak = 0;
+                    self_partial_streak = 0;
+                    if (self_k > 1) self_k = 1;
+                    else self_cooldown = (self_drafted >= 8 && self_accepted * 100 < self_drafted * 55) ? 16 : 8;
+                }
+            }
             profile_round_keep(pf, pr, verified_width, a);
         }
         tok_id = next;
@@ -3451,15 +3514,17 @@ gen_cleanup:
     if (st) {
         int kind = SPEC_KIND_NONE;
         if (use_lm && hyb_copy_drafted > 0 && hyb_lm_drafted > 0) kind = SPEC_KIND_HYBRID;
+        else if (use_self && self_drafted > 0 && hyb_copy_drafted > 0) kind = SPEC_KIND_HYBRID;
+        else if (use_self && self_drafted > 0) kind = SPEC_KIND_SELFSPEC;
         else if (use_copy || (use_lm && hyb_copy_drafted > 0)) kind = SPEC_KIND_COPY;
         else if (use_ss) kind = SPEC_KIND_SOLOSPEC;
         else if (use_lm) kind = SPEC_KIND_DRAFT_MODEL;
         else if (use_df) kind = SPEC_KIND_DFLASH;
         else if (use_mtp) kind = SPEC_KIND_MTP;
         st->kind = kind;
-        if (st->drafted == 0 && (hyb_lm_drafted > 0 || hyb_copy_drafted > 0)) {
-            st->drafted = hyb_lm_drafted + hyb_copy_drafted;
-            st->accepted = hyb_lm_accepted + hyb_copy_accepted;
+        if (st->drafted == 0 && (hyb_lm_drafted > 0 || hyb_copy_drafted > 0 || self_drafted > 0)) {
+            st->drafted = hyb_lm_drafted + hyb_copy_drafted + self_drafted;
+            st->accepted = hyb_lm_accepted + hyb_copy_accepted + self_accepted;
         }
     }
     if (!s->quiet && !g_hook && stop != GEN_KV_IO_ERROR) {
@@ -3472,6 +3537,13 @@ gen_cleanup:
             else
                 snprintf(extra, sizeof extra, " | copy draft: %ld/%ld accepted (%.0f%%)",
                          hyb_copy_accepted, hyb_copy_drafted, 100.0 * hyb_copy_accepted / hyb_copy_drafted);
+        } else if (use_self && self_drafted > 0 && hyb_copy_drafted > 0) {
+            snprintf(extra, sizeof extra, " | self draft: %.0f%% (%ld/%ld) + copy: %.0f%% (%ld/%ld)",
+                     100.0 * self_accepted / self_drafted, self_accepted, self_drafted,
+                     100.0 * hyb_copy_accepted / hyb_copy_drafted, hyb_copy_accepted, hyb_copy_drafted);
+        } else if (use_self && self_drafted > 0) {
+            snprintf(extra, sizeof extra, " | self draft: %ld/%ld accepted (%.0f%%)",
+                     self_accepted, self_drafted, 100.0 * self_accepted / self_drafted);
         } else if ((use_mtp || use_df || use_lm || use_ss) && st->drafted)
             snprintf(extra, sizeof extra, " | %s: %.0f%% of guesses right", use_lm ? "draft model" : use_ss ? "solospec" : "draft layer", 100.0 * st->accepted / st->drafted);
         else if (use_copy && st->drafted)
@@ -8990,6 +9062,12 @@ static int convert_parse_quant(const char *s, int *out_type, const char **out_la
         return 0;
     }
     if (!strcmp(low, "q8"))  { *out_type = WT_Q8;  if (out_label) *out_label = "q8";  return 0; }
+    if (!strcmp(low, "q3"))  { *out_type = WT_Q3;  if (out_label) *out_label = "q3";  return 0; }
+    if (!strcmp(low, "q2") || !strcmp(low, "q2a")) {
+        *out_type = WT_Q2A;
+        if (out_label) *out_label = "q2";
+        return 0;
+    }
     if (!strcmp(low, "tq2") || !strcmp(low, "ternary")) {
         *out_type = WT_TQ2;
         if (out_label) *out_label = "tq2";
@@ -9109,41 +9187,49 @@ static int run_convert_cli(int argc, char **argv) {
     int expert_type = WT_Q4, dense_type = WT_Q4;
     int dense_set = 0, experts_set = 0;
     int repack = 1, threads = s.threads, quiet = s.quiet;
+    int hadamard = 0, hadamard_block = 64;
 
     for (int i = 2; i < argc; ++i) {
         const char *a = argv[i];
         if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
-            fputs("usage: vkllm --convert <hf_folder_or_gguf> [out.vklm] [--quant q4|kf4|iq4nl|q8|tq2|f32]\n"
-                  "             [--dense q4|kf4|iq4nl|q8|tq2|f32] [--experts q4|kf4|iq4nl|q8|tq2|f32]\n"
-                  "             [--no-repack] [-t N] [-q]\n", stdout);
+            fputs("usage: vkllm --convert <hf_folder_or_gguf> [out.vklm] [--quant q4|kf4|iq4nl|q3|q2|tq2|q8|f32]\n"
+                  "             [--dense q4|kf4|iq4nl|q3|q2|tq2|q8|f32] [--experts q4|kf4|iq4nl|q3|q2|tq2|q8|f32]\n"
+                  "             [--hadamard|--no-hadamard] [--hadamard-block 64|128] [--no-repack] [-t N] [-q]\n", stdout);
             return 0;
         } else if (!strcmp(a, "--quant")) {
-            if (i + 1 >= argc) { fputs("error: --quant requires q4, kf4, iq4nl, q8, tq2, or f32\n", stderr); return 1; }
+            if (i + 1 >= argc) { fputs("error: --quant requires q4, kf4, iq4nl, q3, q2, tq2, q8, or f32\n", stderr); return 1; }
             int wt = WT_Q4;
             const char *lbl = "q4";
             if (convert_parse_quant(argv[++i], &wt, &lbl) != 0) {
-                fprintf(stderr, "error: unknown --quant '%s' (use q4, kf4, iq4nl, q8, tq2, or f32)\n", argv[i]);
+                fprintf(stderr, "error: unknown --quant '%s' (use q4, kf4, iq4nl, q3, q2, tq2, q8, or f32)\n", argv[i]);
                 return 1;
             }
             quant_label = lbl;
             if (!dense_set) dense_type = wt;
             if (!experts_set) expert_type = wt;
         } else if (!strcmp(a, "--dense")) {
-            if (i + 1 >= argc) { fputs("error: --dense requires q4, kf4, iq4nl, q8, tq2, or f32\n", stderr); return 1; }
+            if (i + 1 >= argc) { fputs("error: --dense requires q4, kf4, iq4nl, q3, q2, tq2, q8, or f32\n", stderr); return 1; }
             const char *lbl = NULL;
             if (convert_parse_quant(argv[++i], &dense_type, &lbl) != 0) {
-                fprintf(stderr, "error: unknown --dense '%s' (use q4, kf4, iq4nl, q8, tq2, or f32)\n", argv[i]);
+                fprintf(stderr, "error: unknown --dense '%s' (use q4, kf4, iq4nl, q3, q2, tq2, q8, or f32)\n", argv[i]);
                 return 1;
             }
             dense_set = 1;
             if (!experts_set) quant_label = lbl;
         } else if (!strcmp(a, "--experts")) {
-            if (i + 1 >= argc) { fputs("error: --experts requires q4, kf4, iq4nl, q8, tq2, or f32\n", stderr); return 1; }
+            if (i + 1 >= argc) { fputs("error: --experts requires q4, kf4, iq4nl, q3, q2, tq2, q8, or f32\n", stderr); return 1; }
             if (convert_parse_quant(argv[++i], &expert_type, NULL) != 0) {
-                fprintf(stderr, "error: unknown --experts '%s' (use q4, kf4, iq4nl, q8, tq2, or f32)\n", argv[i]);
+                fprintf(stderr, "error: unknown --experts '%s' (use q4, kf4, iq4nl, q3, q2, tq2, q8, or f32)\n", argv[i]);
                 return 1;
             }
             experts_set = 1;
+        } else if (!strcmp(a, "--hadamard")) {
+            hadamard = 1;
+        } else if (!strcmp(a, "--no-hadamard")) {
+            hadamard = 0;
+        } else if (!strcmp(a, "--hadamard-block")) {
+            if (i + 1 >= argc) { fputs("error: --hadamard-block requires 32, 64, 128, or 256\n", stderr); return 1; }
+            hadamard_block = atoi(argv[++i]);
         } else if (!strcmp(a, "--no-repack")) {
             repack = 0;
         } else if (!strcmp(a, "--repack")) {
@@ -9200,7 +9286,9 @@ static int run_convert_cli(int argc, char **argv) {
         .dense_type = dense_type,
         .repack = repack,
         .threads = threads,
-        .quiet = quiet
+        .quiet = quiet,
+        .hadamard = hadamard,
+        .hadamard_block = hadamard_block
     };
     char err[512] = "";
     console_init();
@@ -9216,6 +9304,133 @@ static int run_convert_cli(int argc, char **argv) {
     double gb = (double)bytes / 1e9;
     printf("Converted %s -> %s (%.2f GB)\n", src_dir, out_buf, gb);
     printf("Run with: vkllm -m \"%s\"\n", out_buf);
+    return 0;
+}
+
+static int run_requant_cli(int argc, char **argv) {
+    RequantOptions ropt = {0};
+    ropt.dense_type = WT_Q2A;
+    ropt.expert_type = -1;
+    ropt.keep_head = 1;
+    ropt.hadamard = 1;
+    ropt.hadamard_block = 64;
+    ropt.repack = 1;
+    int dense_set = 0, experts_set = 0;
+
+    for (int i = 2; i < argc; ++i) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+            fputs("usage: vkllm --requant <in.vklm> <out.vklm> [--quant q2|q3|tq2|q4|kf4|q8]\n"
+                  "             [--dense q2|q3|tq2|q4|kf4|q8] [--experts q2|q3|tq2|q4|kf4|q8]\n"
+                  "             [--hadamard|--no-hadamard] [--hadamard-block 64|128]\n"
+                  "             [--keep-head|--requant-head] [--no-repack] [-t N] [-q]\n", stdout);
+            return 0;
+        } else if (!strcmp(a, "--quant")) {
+            if (i + 1 >= argc) { fputs("error: --quant requires a type\n", stderr); return 1; }
+            int wt = WT_Q2A;
+            if (convert_parse_quant(argv[++i], &wt, NULL) != 0) {
+                fprintf(stderr, "error: unknown --quant '%s'\n", argv[i]); return 1;
+            }
+            if (!dense_set) ropt.dense_type = wt;
+            if (!experts_set) ropt.expert_type = wt;
+        } else if (!strcmp(a, "--dense")) {
+            if (i + 1 >= argc) { fputs("error: --dense requires a type\n", stderr); return 1; }
+            if (convert_parse_quant(argv[++i], &ropt.dense_type, NULL) != 0) {
+                fprintf(stderr, "error: unknown --dense '%s'\n", argv[i]); return 1;
+            }
+            dense_set = 1;
+        } else if (!strcmp(a, "--experts")) {
+            if (i + 1 >= argc) { fputs("error: --experts requires a type\n", stderr); return 1; }
+            if (convert_parse_quant(argv[++i], &ropt.expert_type, NULL) != 0) {
+                fprintf(stderr, "error: unknown --experts '%s'\n", argv[i]); return 1;
+            }
+            experts_set = 1;
+        } else if (!strcmp(a, "--hadamard")) { ropt.hadamard = 1; }
+        else if (!strcmp(a, "--no-hadamard")) { ropt.hadamard = 0; }
+        else if (!strcmp(a, "--hadamard-block")) {
+            if (i + 1 >= argc) { fputs("error: --hadamard-block requires 32, 64, 128, or 256\n", stderr); return 1; }
+            ropt.hadamard_block = atoi(argv[++i]);
+        } else if (!strcmp(a, "--keep-head")) { ropt.keep_head = 1; }
+        else if (!strcmp(a, "--requant-head")) { ropt.keep_head = 0; }
+        else if (!strcmp(a, "--no-repack")) { ropt.repack = 0; }
+        else if (!strcmp(a, "--dense-imatrix")) { if (i + 1 < argc) ropt.dense_imatrix = argv[++i]; }
+        else if (!strcmp(a, "--imatrix")) { if (i + 1 < argc) ropt.imatrix = argv[++i]; }
+        else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) { if (i + 1 < argc) ropt.threads = atoi(argv[++i]); }
+        else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) { ropt.quiet = 1; }
+        else if (a[0] == '-') { fprintf(stderr, "error: unknown --requant option '%s'\n", a); return 1; }
+        else if (!ropt.src_path) ropt.src_path = a;
+        else if (!ropt.out_path) ropt.out_path = a;
+        else { fprintf(stderr, "error: unexpected argument '%s'\n", a); return 1; }
+    }
+    if (!ropt.src_path || !ropt.out_path) {
+        fputs("usage: vkllm --requant <in.vklm> <out.vklm> [--quant q2|q3|tq2|q4|kf4|q8] [--hadamard|--no-hadamard]\n", stderr);
+        return 1;
+    }
+    char err[512] = "";
+    console_init();
+    if (vkllm_requant_vklm(&ropt, err, sizeof err) != 0) {
+        fprintf(stderr, "error: %s\n", err[0] ? err : "requant failed");
+        return 1;
+    }
+    return 0;
+}
+
+static int run_slim_moe_cli(int argc, char **argv) {
+    SlimMoeOptions sopt = {0};
+    sopt.hot_ratio = 0.25f;
+    sopt.cold_gu_type = WT_Q2A;
+    sopt.cold_dn_type = WT_Q2A;
+    sopt.hadamard = 1;
+    sopt.hadamard_block = 64;
+
+    for (int i = 2; i < argc; ++i) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+            fputs("usage: vkllm --slim-moe <in.vklm> <out.vklm> [--hot-ratio 0.25]\n"
+                  "             [--cold-quant q2|tq2|q3|q2_mix] [--hadamard|--no-hadamard]\n"
+                  "             [--hadamard-block 64|128] [--ecache FILE] [--imatrix FILE] [-t N] [-q]\n", stdout);
+            return 0;
+        } else if (!strcmp(a, "--hot-ratio")) {
+            if (i + 1 >= argc) { fputs("error: --hot-ratio requires a fraction (e.g. 0.25)\n", stderr); return 1; }
+            sopt.hot_ratio = (float)atof(argv[++i]);
+        } else if (!strcmp(a, "--cold-quant")) {
+            if (i + 1 >= argc) { fputs("error: --cold-quant requires q2, tq2, q3, or q2_mix\n", stderr); return 1; }
+            const char *v = argv[++i];
+            if (!strcmp(v, "q2_mix") || !strcmp(v, "iq2_mix")) {
+                sopt.cold_gu_type = WT_Q2A;
+                sopt.cold_dn_type = WT_Q3;
+            } else {
+                int wt = WT_Q2A;
+                if (convert_parse_quant(v, &wt, NULL) != 0) {
+                    fprintf(stderr, "error: unknown --cold-quant '%s'\n", v); return 1;
+                }
+                sopt.cold_gu_type = wt;
+                sopt.cold_dn_type = wt;
+            }
+        } else if (!strcmp(a, "--hadamard")) { sopt.hadamard = 1; }
+        else if (!strcmp(a, "--no-hadamard")) { sopt.hadamard = 0; }
+        else if (!strcmp(a, "--hadamard-block")) {
+            if (i + 1 >= argc) { fputs("error: --hadamard-block requires 32, 64, 128, or 256\n", stderr); return 1; }
+            sopt.hadamard_block = atoi(argv[++i]);
+        } else if (!strcmp(a, "--ecache")) { if (i + 1 < argc) sopt.ecache_path = argv[++i]; }
+        else if (!strcmp(a, "--imatrix")) { if (i + 1 < argc) sopt.imatrix_path = argv[++i]; }
+        else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) { if (i + 1 < argc) sopt.threads = atoi(argv[++i]); }
+        else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) { sopt.quiet = 1; }
+        else if (a[0] == '-') { fprintf(stderr, "error: unknown --slim-moe option '%s'\n", a); return 1; }
+        else if (!sopt.src_path) sopt.src_path = a;
+        else if (!sopt.out_path) sopt.out_path = a;
+        else { fprintf(stderr, "error: unexpected argument '%s'\n", a); return 1; }
+    }
+    if (!sopt.src_path || !sopt.out_path) {
+        fputs("usage: vkllm --slim-moe <in.vklm> <out.vklm> [--hot-ratio 0.25] [--cold-quant q2|tq2|q3|q2_mix]\n", stderr);
+        return 1;
+    }
+    char err[512] = "";
+    console_init();
+    if (vkllm_slim_moe_vklm(&sopt, err, sizeof err) != 0) {
+        fprintf(stderr, "error: %s\n", err[0] ? err : "slim-moe failed");
+        return 1;
+    }
     return 0;
 }
 
@@ -12438,6 +12653,7 @@ static int native_serve(const Settings *s,const TextRuntimeOptions *opts,const c
         .prefill_chat = srv_prefill_chat, .manage_sessions = srv_manage_sessions, .import_model = srv_import_model,
         .transcribe_audio = srv_transcribe_audio, .synthesize_speech = srv_synthesize_speech
     };
+    pool_set_server_interactive(1);
     int rc = server_run(host,port,&eng);
     srv_clear_img_cache(S);
     srv_close_speech(S);
@@ -12767,6 +12983,8 @@ int main(int argc, char **argv) {
     if (argc>1 && (!strcmp(argv[1],"--doctor") || !strcmp(argv[1],"--recommend"))) return advisor_cli(argc,argv);
     if (argc>1 && !strcmp(argv[1],"--text-cpu")) return text_cli(argc,argv);
     if (argc>1 && !strcmp(argv[1],"--convert")) return run_convert_cli(argc,argv);
+    if (argc>1 && !strcmp(argv[1],"--requant")) return run_requant_cli(argc,argv);
+    if (argc>1 && !strcmp(argv[1],"--slim-moe")) return run_slim_moe_cli(argc,argv);
     Settings s; defaults(&s);
     const char *prompt = NULL, *prompt_file = NULL, *cfg_arg = NULL;
     ModelConfig model_cfg_file={0};
@@ -13935,6 +14153,7 @@ int main(int argc, char **argv) {
         eng.import_model = srv_import_model;
         eng.transcribe_audio = srv_transcribe_audio;
         eng.synthesize_speech = srv_synthesize_speech;
+        pool_set_server_interactive(1);
         int rc = server_run(serve_host, serve_port, &eng);
         /* server_run only returns on startup failure, before worker creation. */
         srv_clear_img_cache(S);

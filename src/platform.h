@@ -140,6 +140,9 @@ int  pool_idle_spin_set(int reduced);
    immediately revert to the short idle spin (0% idle CPU) on pool_active_end(). */
 void pool_active_begin(void);
 void pool_active_end(void);
+/* Interactive server mode: keep normal OS thread priority and short worker spin
+   so desktop browsers and Web Studio stay responsive while generating. */
+void pool_set_server_interactive(int enabled);
 /* Runs fn(ctx, i, thread) for i in [0, ntasks) on all threads and waits. */
 void pool_run(task_fn fn, void *ctx, int ntasks);
 

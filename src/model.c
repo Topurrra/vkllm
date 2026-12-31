@@ -9949,7 +9949,7 @@ int model_truncate(Model *m, int pos) {
 int model_self_spec_ok(const Model *m) {
     const char *env = getenv("VKLLM_SELF_SPEC");
     if (env && !strcmp(env, "0")) return 0;
-    if (!m || !m->gpu || gpu_failed(m->gpu)) return 0;
+    if (!m || !m->gpu || gpu_failed(m->gpu) || !m->head_gpu) return 0;
     if (m->verify_cap < 1) return 0;
     if (m->qsp || m->qssd || m->loopres) return 0;
     if (m->ink) {
@@ -9998,7 +9998,7 @@ int model_self_spec_draft(Model *m, int current_tok, int max_k, float *logits_sc
     Pick saved_pick0 = m->picks[0];
     int V = m->c[C_VOCAB];
     int tp0 = saved_pos ? m->nrp[saved_pos - 1] : 0;
-    m->pick_K = 1; m->pick_nban = 0; m->pick_pen = 0.0f; m->samp_temp = 0.0f; m->samp_topp = 1.0f;
+    m->pick_K = 1; m->pick_nban = 0; m->pick_pen = saved_pick_pen; m->samp_temp = 0.0f; m->samp_topp = 1.0f;
     int nd = 0;
     for (int d = 0; d < max_k; d++) {
         int in_tok = (d == 0) ? current_tok : out[d - 1];

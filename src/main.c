@@ -2753,10 +2753,12 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         s->gpu_kv_max == 0 && copy_cap >= 2 && model_truncatable(m);
     if (use_copy || hybrid_copy) model_auto_copy_reset(m);
     int self_cap = safe_width < 3 ? safe_width : 3;
+    const char *ss_env = getenv("VKLLM_SELF_SPEC");
+    int self_force_temp = ss_env && !strcmp(ss_env, "2");
     int use_self = independent && !indexed && !s->spec_cost && !cost.on && !qv && !trace_ids && !trace_scores &&
-        !cs && s->gpu_kv_max == 0 && self_cap >= 1 && model_self_spec_ok(m);
+        !cs && s->gpu_kv_max == 0 && self_cap >= 1 && (self_force_temp || (s->temperature <= 0.0 && s->presence_penalty <= 0.0)) && model_self_spec_ok(m);
     int self_k = self_cap >= 2 ? 2 : 1;
-    int self_cooldown = 0, self_zero_streak = 0, self_full_streak = 0;
+    int self_cooldown = 0, self_partial_streak = 0, self_full_streak = 0;
     int round_from_copy = 0, round_from_self = 0;
     long hyb_copy_drafted = 0, hyb_copy_accepted = 0, hyb_lm_drafted = 0, hyb_lm_accepted = 0;
     long self_drafted = 0, self_accepted = 0;
@@ -3423,16 +3425,16 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
             } else if (round_from_self) {
                 self_drafted += words_offered; self_accepted += a;
                 if (a >= words_offered && words_offered > 0) {
-                    self_zero_streak = 0;
-                    if (++self_full_streak >= 2 && self_k < self_cap) { self_k++; self_full_streak = 0; }
+                    self_partial_streak = 0;
+                    if (++self_full_streak >= 3 && self_k < self_cap) { self_k++; self_full_streak = 0; }
                 } else if (a > 0) {
-                    self_zero_streak = 0; self_full_streak = 0;
+                    self_full_streak = 0;
+                    if (self_k > 1 && ++self_partial_streak >= 2) { self_k--; self_partial_streak = 0; }
                 } else {
                     self_full_streak = 0;
-                    if (++self_zero_streak >= 2) {
-                        if (self_k > 1) { self_k--; self_zero_streak = 0; }
-                        else { self_cooldown = 4; self_zero_streak = 0; }
-                    }
+                    self_partial_streak = 0;
+                    if (self_k > 1) self_k = 1;
+                    else self_cooldown = (self_drafted >= 8 && self_accepted * 100 < self_drafted * 55) ? 16 : 8;
                 }
             }
             profile_round_keep(pf, pr, verified_width, a);
@@ -12651,6 +12653,7 @@ static int native_serve(const Settings *s,const TextRuntimeOptions *opts,const c
         .prefill_chat = srv_prefill_chat, .manage_sessions = srv_manage_sessions, .import_model = srv_import_model,
         .transcribe_audio = srv_transcribe_audio, .synthesize_speech = srv_synthesize_speech
     };
+    pool_set_server_interactive(1);
     int rc = server_run(host,port,&eng);
     srv_clear_img_cache(S);
     srv_close_speech(S);
@@ -14150,6 +14153,7 @@ int main(int argc, char **argv) {
         eng.import_model = srv_import_model;
         eng.transcribe_audio = srv_transcribe_audio;
         eng.synthesize_speech = srv_synthesize_speech;
+        pool_set_server_interactive(1);
         int rc = server_run(serve_host, serve_port, &eng);
         /* server_run only returns on startup failure, before worker creation. */
         srv_clear_img_cache(S);

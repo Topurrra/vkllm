@@ -6046,11 +6046,16 @@ int gpu_ink_setup(Gpu *g, GpuGraph *m, int want_cache_mb) {
         VkPhysicalDeviceMemoryBudgetPropertiesEXT mb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
         VkPhysicalDeviceMemoryProperties2 mp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &mb};
         vkGetPhysicalDeviceMemoryProperties2(g->phys, &mp2);
-        VkDeviceSize best = 0;
+        VkDeviceSize best = 0, usage = 0;
         for (uint32_t i = 0; i < mp2.memoryProperties.memoryHeapCount; i++)
-            if ((mp2.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mb.heapBudget[i] > best) best = mb.heapBudget[i];
+            if ((mp2.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mb.heapBudget[i] > best) {
+                best = mb.heapBudget[i];
+                usage = mb.heapUsage[i];
+            }
         VkDeviceSize reserve = 384ull << 20;
-        if (best > reserve && best - reserve < budget) budget = best - reserve;
+        VkDeviceSize avail = best > usage ? best - usage : 0;
+        if (avail > reserve && avail - reserve < budget) budget = avail - reserve;
+        else if (best > 0 && avail <= reserve) budget = 0;
         fprintf(stderr, "gpu: %.1f GB of GPU memory, the system lets this program use %.1f GB\n", g->vram / 1e9, best / 1e9);
     }
     int host_unknown = 0;

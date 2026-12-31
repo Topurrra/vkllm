@@ -518,6 +518,8 @@ static void decode_row_to_f32(const uint8_t *src, int dtype, int cols, float *ds
     }
 }
 
+#define ST_MAX_DIMS 6
+
 typedef struct {
     char *raw_name;
     char *norm_name;
@@ -525,7 +527,7 @@ typedef struct {
     size_t elem_size;
     int ndim;
     int raw_ndim;
-    uint64_t shape[4];
+    uint64_t shape[ST_MAX_DIMS];
     const uint8_t *data;
     uint64_t nbytes;
     int consumed;
@@ -595,26 +597,26 @@ static int st_add_shard(StIndex *idx, const char *path, char *err, size_t err_ca
         const cJSON *jsh = cJSON_GetObjectItemCaseSensitive(it, "shape");
         const cJSON *jof = cJSON_GetObjectItemCaseSensitive(it, "data_offsets");
         if (!cJSON_IsString(jdt) || !cJSON_IsArray(jsh) || !cJSON_IsArray(jof) || cJSON_GetArraySize(jof) != 2) {
-            cJSON_Delete(root);
             set_err(err, err_cap, "Tensor '%s' in '%s' has missing or invalid metadata.", it->string, path);
+            cJSON_Delete(root);
             return -1;
         }
         size_t esz = 0;
         int dt = st_parse_dtype(jdt->valuestring, &esz);
         if (dt < 0) {
-            cJSON_Delete(root);
             set_err(err, err_cap, "Unsupported safetensors dtype '%s' for tensor '%s' in '%s'.",
                     jdt->valuestring, it->string, path);
+            cJSON_Delete(root);
             return -1;
         }
         int nd = cJSON_GetArraySize(jsh);
         int raw_nd = nd;
-        if (nd < 0 || nd > 4) {
-            cJSON_Delete(root);
+        if (nd < 0 || nd > ST_MAX_DIMS) {
             set_err(err, err_cap, "Unsupported tensor rank %d for '%s' in '%s'.", nd, it->string, path);
+            cJSON_Delete(root);
             return -1;
         }
-        uint64_t shape[4] = { 0, 0, 0, 0 };
+        uint64_t shape[ST_MAX_DIMS] = { 0 };
         uint64_t numel = 1;
         if (nd == 0) {
             nd = 1;
@@ -623,14 +625,14 @@ static int st_add_shard(StIndex *idx, const char *path, char *err, size_t err_ca
             for (int d = 0; d < nd; d++) {
                 const cJSON *sd = cJSON_GetArrayItem(jsh, d);
                 if (!cJSON_IsNumber(sd) || sd->valuedouble < 0) {
-                    cJSON_Delete(root);
                     set_err(err, err_cap, "Invalid shape dimension for '%s' in '%s'.", it->string, path);
+                    cJSON_Delete(root);
                     return -1;
                 }
                 shape[d] = (uint64_t)sd->valuedouble;
                 if (shape[d] > 0 && numel > UINT64_MAX / shape[d]) {
-                    cJSON_Delete(root);
                     set_err(err, err_cap, "Shape overflow for '%s' in '%s'.", it->string, path);
+                    cJSON_Delete(root);
                     return -1;
                 }
                 numel *= shape[d];
@@ -639,15 +641,15 @@ static int st_add_shard(StIndex *idx, const char *path, char *err, size_t err_ca
         const cJSON *jb = cJSON_GetArrayItem(jof, 0);
         const cJSON *je = cJSON_GetArrayItem(jof, 1);
         if (!cJSON_IsNumber(jb) || !cJSON_IsNumber(je) || jb->valuedouble < 0 || je->valuedouble < jb->valuedouble) {
-            cJSON_Delete(root);
             set_err(err, err_cap, "Invalid data_offsets for '%s' in '%s'.", it->string, path);
+            cJSON_Delete(root);
             return -1;
         }
         uint64_t begin = (uint64_t)jb->valuedouble;
         uint64_t end = (uint64_t)je->valuedouble;
         if (end > mf->size - data_base || (end - begin) != numel * (uint64_t)esz) {
-            cJSON_Delete(root);
             set_err(err, err_cap, "Data offsets out of bounds or size mismatch for '%s' in '%s'.", it->string, path);
+            cJSON_Delete(root);
             return -1;
         }
         if (idx->n_tensors == idx->cap_tensors) {
@@ -3958,14 +3960,18 @@ int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_c
         }
 
         int ndim = t->ndim;
-        uint64_t shape[4];
-        memcpy(shape, t->shape, sizeof shape);
+        uint64_t shape[4] = { 0, 0, 0, 0 };
         if (ndim > 2 && starts_with(name, "visual.")) {
             uint64_t flat = 1;
-            for (int d = 1; d < ndim; d++) flat *= shape[d];
+            for (int d = 1; d < ndim; d++) flat *= t->shape[d];
+            shape[0] = t->shape[0];
             shape[1] = flat;
-            shape[2] = shape[3] = 0;
             ndim = 2;
+        } else if (ndim <= 4) {
+            for (int d = 0; d < ndim; d++) shape[d] = t->shape[d];
+        } else {
+            set_err(err, err_cap, "Unsupported tensor rank %d for '%s'.", ndim, t->raw_name);
+            rc = -1; break;
         }
 
         int qt = select_qtype(name, ndim, shape, t->dtype, opt->dense_type, opt->expert_type);

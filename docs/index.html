@@ -1,0 +1,1744 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="vkllm is a single-file private AI engine that runs 30B to 35B models and 75-language offline speech on everyday 8 GB PCs — no Python, no CUDA, no cloud fees.">
+<meta name="color-scheme" content="dark">
+<title>vkllm — Run big AI models on the computer you already own</title>
+<style>
+:root {
+  color-scheme: dark;
+  --color-bg-canvas: #000000;
+  --color-bg-surface: #09090b;
+  --color-bg-elevated: #111113;
+  --color-bg-hover: #18181b;
+  --color-bg-bar-track: #141417;
+
+  --color-border-subtle: #1c1c1f;
+  --color-border-strong: #27272a;
+  --color-border-control: #63636b;
+
+  --color-text-primary: #f4f4f5;
+  --color-text-secondary: #a1a1aa;
+  --color-text-muted: #868690;
+
+  --color-accent-solid: #10b981;
+  --color-accent-solid-hover: #34d399;
+  --color-accent-ink: #02120c;
+  --color-accent-text: #34d399;
+  --color-accent-tint: rgba(16, 185, 129, 0.10);
+  --color-accent-border: rgba(52, 211, 153, 0.36);
+
+  --color-planned-text: #fbbf24;
+  --color-planned-tint: rgba(251, 191, 36, 0.09);
+  --color-planned-border: #8a6510;
+
+  --color-mem-core: #10b981;
+  --color-mem-hot: #e4e4e7;
+  --color-mem-kv: #71717a;
+
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'Cascadia Code', 'SFMono-Regular', Consolas, monospace;
+
+  --radius-outer: 16px;
+  --radius-inner: 10px;
+  --radius-pill: 999px;
+  --header-h: 4rem;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html {
+  background: var(--color-bg-canvas);
+  color: var(--color-text-primary);
+  font-family: var(--font-sans);
+  font-size: 100%;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  scroll-behavior: smooth;
+  scroll-padding-block-start: calc(var(--header-h) + 1rem);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+}
+
+body {
+  margin: 0;
+  width: 100%;
+  background: var(--color-bg-canvas);
+  color: var(--color-text-primary);
+  overflow-x: clip;
+}
+
+::selection {
+  background: var(--color-accent-solid);
+  color: var(--color-accent-ink);
+}
+
+.skip-link {
+  position: fixed;
+  inset-block-start: -4rem;
+  inset-inline-start: 1rem;
+  z-index: 100;
+  padding: 0.625rem 1rem;
+  border-radius: var(--radius-inner);
+  background: var(--color-accent-solid);
+  color: var(--color-accent-ink);
+  font-weight: 650;
+  text-decoration: none;
+}
+
+.skip-link:focus-visible { inset-block-start: 0.75rem; }
+
+:focus-visible {
+  outline: 2px solid var(--color-accent-text);
+  outline-offset: 2px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.container {
+  width: 100%;
+  max-width: 72rem;
+  margin-inline: auto;
+  padding-inline: clamp(1rem, 3vw, 2rem);
+}
+
+h1, h2, h3, p { margin: 0; }
+h1, h2, h3 { color: var(--color-text-primary); text-wrap: balance; }
+
+h1 {
+  font-size: clamp(2.25rem, 5vw, 3.85rem);
+  font-weight: 700;
+  line-height: 1.08;
+  letter-spacing: -0.03em;
+}
+
+h2 {
+  font-size: clamp(1.55rem, 2.8vw, 2.25rem);
+  font-weight: 680;
+  line-height: 1.18;
+  letter-spacing: -0.025em;
+}
+
+h3 {
+  font-size: 1.0625rem;
+  font-weight: 650;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+}
+
+p {
+  color: var(--color-text-secondary);
+  max-width: 62ch;
+  text-wrap: pretty;
+}
+
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-accent-text);
+}
+
+.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+a {
+  color: var(--color-accent-text);
+  text-underline-position: from-font;
+  text-decoration-thickness: from-font;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Header */
+.site-header {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 40;
+  min-height: var(--header-h);
+  background: var(--color-bg-canvas);
+  border-block-end: 1px solid var(--color-border-subtle);
+  display: flex;
+  align-items: center;
+}
+
+.header-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-block: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.625rem;
+  text-decoration: none;
+  color: var(--color-text-primary);
+  font-family: var(--font-mono);
+  font-size: 1.0625rem;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+}
+
+.brand svg { width: 26px; height: 26px; flex-shrink: 0; }
+
+.site-nav {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+  flex-wrap: wrap;
+}
+
+.site-nav a {
+  color: var(--color-text-secondary);
+  text-decoration: none;
+  font-size: 0.875rem;
+  font-weight: 500;
+  padding-block: 0.25rem;
+  transition: color 150ms ease-out;
+}
+
+@media (hover: hover) {
+  .site-nav a:hover { color: var(--color-text-primary); }
+}
+
+.header-actions { display: flex; align-items: center; gap: 0.75rem; }
+
+.ver-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.35rem 0.65rem;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-bg-surface);
+  color: var(--color-text-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+.ver-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--color-accent-solid); }
+
+/* Buttons */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-height: 2.5rem;
+  padding: 0.55rem 1.1rem;
+  border-radius: var(--radius-inner);
+  border: 1px solid transparent;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background-color 150ms ease-out, border-color 150ms ease-out, transform 150ms ease-out;
+}
+
+.btn svg { width: 17px; height: 17px; flex-shrink: 0; }
+
+.btn-primary {
+  background: var(--color-accent-solid);
+  color: var(--color-accent-ink);
+  border-color: var(--color-accent-solid);
+}
+
+.btn-secondary {
+  background: var(--color-bg-elevated);
+  color: var(--color-text-primary);
+  border-color: var(--color-border-control);
+}
+
+.btn-compact { min-height: 2.25rem; padding: 0.4rem 0.875rem; font-size: 0.875rem; }
+
+@media (hover: hover) {
+  .btn-primary:hover { background: var(--color-accent-solid-hover); border-color: var(--color-accent-solid-hover); }
+  .btn-secondary:hover { background: var(--color-bg-hover); border-color: var(--color-text-secondary); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .btn:active { transform: scale(0.96); }
+}
+
+/* Hero */
+.hero {
+  padding-block: clamp(2.75rem, 6vw, 4.75rem) clamp(2.25rem, 4.5vw, 3.5rem);
+  border-block-end: 1px solid var(--color-border-subtle);
+}
+
+.hero-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.85fr);
+  gap: clamp(1.75rem, 4vw, 3.25rem);
+  align-items: end;
+}
+
+.hero-copy { display: flex; flex-direction: column; gap: 1.1rem; }
+
+.hero-lead {
+  font-size: clamp(1.0625rem, 1.5vw, 1.1875rem);
+  line-height: 1.55;
+  color: var(--color-text-secondary);
+  max-width: 52ch;
+}
+
+.hero-cta { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; margin-block-start: 0.25rem; }
+
+.hero-aside {
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-outer);
+  padding: 1.15rem 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.aside-title {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--color-text-muted);
+}
+
+.check-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.65rem; }
+
+.check-list li {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 0.6rem;
+  align-items: start;
+  font-size: 0.9375rem;
+  color: var(--color-text-secondary);
+  line-height: 1.4;
+}
+
+.check-list strong { color: var(--color-text-primary); font-weight: 600; }
+.check-icon { color: var(--color-accent-text); margin-block-start: 0.15rem; }
+
+/* 4-Stat Strip */
+.stats-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1px;
+  margin-block-start: clamp(2rem, 3.5vw, 2.75rem);
+  background: var(--color-border-strong);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-outer);
+  overflow: hidden;
+}
+
+.stat-cell {
+  background: var(--color-bg-surface);
+  padding: 1.1rem 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.stat-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: clamp(1.35rem, 2.1vw, 1.8rem);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--color-text-primary);
+  line-height: 1.15;
+}
+
+.stat-val em { font-style: normal; color: var(--color-accent-text); }
+.stat-label { font-size: 0.875rem; color: var(--color-text-secondary); line-height: 1.38; }
+
+/* Sections */
+.section {
+  padding-block: clamp(2.75rem, 5.5vw, 4.5rem);
+  border-block-end: 1px solid var(--color-border-subtle);
+}
+
+.section-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin-block-end: clamp(1.5rem, 2.8vw, 2.15rem);
+}
+
+.section-head p { font-size: 1rem; }
+
+.panel {
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-outer);
+  padding: clamp(1rem, 2.2vw, 1.6rem);
+}
+
+/* Diagrams */
+.diagram-frame { width: 100%; overflow-x: auto; padding-block-end: 0.25rem; }
+.diagram-frame svg { display: block; width: 100%; min-width: 720px; height: auto; }
+.swipe-hint { display: none; font-size: 0.8125rem; color: var(--color-text-muted); margin-block-end: 0.5rem; }
+@media (max-width: 780px) { .swipe-hint { display: block; } }
+
+/* Tabs & pills */
+.tab-bar { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+
+.tab-btn {
+  min-height: 2.3rem;
+  padding: 0.42rem 0.85rem;
+  border-radius: var(--radius-inner);
+  border: 1px solid var(--color-border-control);
+  background: var(--color-bg-elevated);
+  color: var(--color-text-secondary);
+  font-size: 0.875rem;
+  font-weight: 550;
+  transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out;
+}
+
+@media (hover: hover) {
+  .tab-btn:hover { background: var(--color-bg-hover); color: var(--color-text-primary); }
+}
+
+.tab-btn[aria-pressed="true"],
+.tab-btn[aria-selected="true"] {
+  background: var(--color-accent-solid);
+  border-color: var(--color-accent-solid);
+  color: var(--color-accent-ink);
+  font-weight: 650;
+}
+
+/* Memory X-Ray */
+.xray-box {
+  margin-block-start: 1.35rem;
+  padding-block-start: 1.35rem;
+  border-block-start: 1px solid var(--color-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 1.1rem;
+}
+
+.xray-top { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+.vram-meter-wrap { display: flex; flex-direction: column; gap: 0.55rem; }
+.vram-scale { display: flex; justify-content: space-between; align-items: baseline; font-size: 0.8125rem; color: var(--color-text-muted); gap: 0.5rem; flex-wrap: wrap; }
+
+.vram-bar {
+  display: flex;
+  width: 100%;
+  height: 1.65rem;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-bg-bar-track);
+}
+
+.vram-seg { height: 100%; transition: flex-basis 260ms cubic-bezier(0.2, 0, 0, 1); }
+@media (prefers-reduced-motion: reduce) { .vram-seg { transition: none; } }
+
+.seg-core { background: var(--color-mem-core); }
+.seg-hot  { background: var(--color-mem-hot); }
+.seg-kv   { background: var(--color-mem-kv); }
+.seg-free { background: repeating-linear-gradient(-45deg, #111113, #111113 6px, #19191d 6px, #19191d 12px); }
+
+.vram-legend { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.7rem; }
+
+.legend-item {
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-inner);
+  padding: 0.7rem 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.legend-key { display: inline-flex; align-items: center; gap: 0.45rem; font-size: 0.8125rem; color: var(--color-text-secondary); }
+.swatch { width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; }
+.legend-val { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 0.96875rem; font-weight: 650; color: var(--color-text-primary); }
+
+.xray-summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 0.8fr);
+  gap: 1rem;
+  align-items: center;
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-inner);
+  padding: 0.95rem 1.1rem;
+}
+
+.xray-note { font-size: 0.9375rem; color: var(--color-text-secondary); line-height: 1.48; }
+.xray-note strong { color: var(--color-text-primary); }
+.xray-speed { text-align: end; display: flex; flex-direction: column; gap: 0.15rem; }
+.xray-speed-big { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 1.45rem; font-weight: 700; color: var(--color-accent-text); line-height: 1.15; }
+.xray-speed-sub { font-size: 0.8125rem; color: var(--color-text-muted); }
+
+/* Benchmarks */
+.bench-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; margin-block-end: 1.1rem; }
+
+.reading-key {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+  flex-wrap: wrap;
+  font-size: 0.8125rem;
+  color: var(--color-text-secondary);
+  padding: 0.6rem 0.85rem;
+  border-radius: var(--radius-inner);
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-subtle);
+  margin-block-end: 1.1rem;
+}
+
+.reading-key strong { color: var(--color-text-primary); }
+.bench-list { display: grid; gap: 0.78rem; }
+
+.bench-row {
+  display: grid;
+  grid-template-columns: minmax(0, 14.5rem) minmax(0, 1fr) minmax(0, 7.25rem);
+  gap: 0.85rem;
+  align-items: center;
+}
+
+.bench-name { display: flex; flex-direction: column; gap: 0.12rem; }
+.bench-name strong { font-size: 0.9375rem; font-weight: 600; color: var(--color-text-primary); }
+.bench-name span { font-size: 0.8125rem; color: var(--color-text-muted); }
+
+.bench-track {
+  position: relative;
+  height: 1.55rem;
+  border-radius: 7px;
+  background: var(--color-bg-bar-track);
+  border: 1px solid var(--color-border-subtle);
+  overflow: hidden;
+}
+
+.bench-fill { height: 100%; border-radius: 6px; background: var(--color-text-primary); }
+.bench-fill.is-hero { background: var(--color-accent-solid); }
+.bench-ref-line { position: absolute; inset-block: 0; border-inline-start: 1px dashed var(--color-planned-text); pointer-events: none; }
+.bench-val { text-align: end; font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 0.9375rem; font-weight: 650; color: var(--color-text-primary); white-space: nowrap; }
+.bench-val.is-hero { color: var(--color-accent-text); }
+
+.batch-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+
+.batch-card {
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-inner);
+  padding: 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.batch-head { display: flex; justify-content: space-between; align-items: baseline; gap: 0.75rem; }
+
+.mult-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.22rem 0.55rem;
+  border-radius: var(--radius-pill);
+  background: var(--color-accent-tint);
+  border: 1px solid var(--color-accent-border);
+  color: var(--color-accent-text);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.8125rem;
+  font-weight: 650;
+}
+
+.batch-bars { display: grid; gap: 0.7rem; }
+.batch-bar-row { display: grid; gap: 0.28rem; }
+.batch-bar-meta { display: flex; justify-content: space-between; font-size: 0.8125rem; color: var(--color-text-secondary); }
+.batch-bar-meta .num { color: var(--color-text-primary); font-weight: 650; }
+
+.bench-highlights { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; margin-block-start: 1.1rem; }
+
+.mini-card {
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-outer);
+  padding: 1.05rem 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.mini-card-val { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 1.3rem; font-weight: 700; color: var(--color-accent-text); }
+.mini-card p { font-size: 0.875rem; line-height: 1.45; }
+
+/* Architecture Building Blocks Strip */
+.arch-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.9rem 1rem;
+  border-radius: var(--radius-outer);
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border-strong);
+  margin-block-end: 1.15rem;
+  align-items: center;
+}
+
+.arch-strip-label {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--color-text-muted);
+  margin-inline-end: 0.4rem;
+}
+
+.arch-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.28rem 0.65rem;
+  border-radius: 6px;
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-strong);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--color-text-primary);
+  white-space: nowrap;
+}
+
+/* Supported Families & Architectures Grid */
+.models-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.95rem;
+  margin-block-start: 1.25rem;
+}
+
+.model-card {
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-outer);
+  padding: 1.15rem 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.model-card[hidden] { display: none; }
+
+.model-top { display: flex; justify-content: space-between; align-items: start; gap: 0.65rem; }
+
+.model-size {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.75rem;
+  color: var(--color-text-secondary);
+  padding: 0.2rem 0.5rem;
+  border-radius: 6px;
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-strong);
+  white-space: nowrap;
+}
+
+.arch-badge {
+  display: inline-flex;
+  align-self: flex-start;
+  padding: 0.22rem 0.55rem;
+  border-radius: 6px;
+  background: var(--color-accent-tint);
+  border: 1px solid var(--color-accent-border);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--color-accent-text);
+  line-height: 1.3;
+}
+
+.model-desc { font-size: 0.9rem; line-height: 1.48; color: var(--color-text-secondary); }
+
+.model-meta {
+  margin-block-start: auto;
+  padding-block-start: 0.65rem;
+  border-block-start: 1px solid var(--color-border-subtle);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  font-size: 0.8125rem;
+  color: var(--color-text-muted);
+}
+
+.model-tag { color: var(--color-text-primary); font-family: var(--font-mono); font-size: 0.75rem; }
+
+.exp-footnote {
+  margin-block-start: 1.15rem;
+  padding: 0.85rem 1.05rem;
+  border-radius: var(--radius-inner);
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border-subtle);
+  font-size: 0.875rem;
+  color: var(--color-text-muted);
+  max-width: none;
+}
+
+/* Roadmap */
+.roadmap-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 1.15rem;
+  margin-block-start: 1.25rem;
+}
+
+.roadmap-col {
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-outer);
+  padding: 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+.roadmap-col.is-planned { border-style: dashed; border-color: var(--color-planned-border); }
+
+.col-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding-block-end: 0.75rem;
+  border-block-end: 1px solid var(--color-border-subtle);
+}
+
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.22rem 0.55rem;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.status-done { background: var(--color-accent-tint); border: 1px solid var(--color-accent-border); color: var(--color-accent-text); }
+.status-next { background: var(--color-planned-tint); border: 1px solid var(--color-planned-border); color: var(--color-planned-text); }
+
+.milestone-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.8rem; }
+
+.milestone-item { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 0.7rem; align-items: start; }
+.milestone-item h3 { font-size: 0.95rem; margin-block-end: 0.15rem; }
+.milestone-item p { font-size: 0.875rem; line-height: 1.45; color: var(--color-text-secondary); }
+.milestone-wave { display: inline-block; margin-inline-start: 0.35rem; font-family: var(--font-mono); font-size: 0.75rem; font-weight: 500; color: var(--color-text-muted); }
+
+/* Quick Start */
+.steps-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; margin-block-start: 1.15rem; }
+
+.step-card {
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-outer);
+  padding: 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.step-num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 0.75rem; font-weight: 650; color: var(--color-accent-text); letter-spacing: 0.06em; text-transform: uppercase; }
+.step-card p { font-size: 0.875rem; line-height: 1.48; }
+
+.cmd-box {
+  margin-block-start: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: var(--radius-inner);
+  background: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-strong);
+}
+
+.cmd-box code { font-family: var(--font-mono); font-size: 0.8125rem; color: var(--color-text-primary); overflow-wrap: anywhere; }
+
+.copy-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  min-height: 2rem;
+  padding: 0.28rem 0.6rem;
+  border-radius: 6px;
+  border: 1px solid var(--color-border-control);
+  background: var(--color-bg-surface);
+  color: var(--color-text-primary);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+@media (hover: hover) { .copy-btn:hover { background: var(--color-bg-hover); } }
+
+/* Footer */
+.site-footer { padding-block: 2.25rem 3rem; }
+.footer-inner { display: flex; justify-content: space-between; align-items: center; gap: 1.25rem; flex-wrap: wrap; }
+.footer-note { font-size: 0.875rem; color: var(--color-text-muted); }
+.footer-links { display: flex; align-items: center; gap: 1.2rem; flex-wrap: wrap; font-size: 0.875rem; }
+.footer-links a { color: var(--color-text-secondary); text-decoration: none; }
+@media (hover: hover) { .footer-links a:hover { color: var(--color-text-primary); text-decoration: underline; } }
+
+@media (max-width: 960px) {
+  .hero-grid, .roadmap-columns, .xray-summary { grid-template-columns: minmax(0, 1fr); }
+  .xray-speed { text-align: start; }
+  .stats-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .steps-grid, .bench-highlights { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 760px) {
+  .models-grid, .batch-grid, .vram-legend { grid-template-columns: minmax(0, 1fr); }
+  .bench-row { grid-template-columns: minmax(0, 1fr); gap: 0.35rem; }
+  .bench-val { text-align: start; }
+  .site-nav { order: 3; width: 100%; padding-block-start: 0.4rem; border-block-start: 1px solid var(--color-border-subtle); }
+  .ver-pill { display: none; }
+  .site-header { position: static; }
+}
+
+@media (max-width: 480px) {
+  .stats-strip { grid-template-columns: minmax(0, 1fr); }
+}
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="container header-inner">
+    <a class="brand" href="#top" aria-label="vkllm home">
+      <svg viewBox="0 0 28 28" fill="none" aria-hidden="true">
+        <rect x="1" y="1" width="26" height="26" rx="6" stroke="currentColor" stroke-width="1.5"/>
+        <path d="M6.5 8.5L12.5 19.5H15.5L21.5 8.5H18.2L14 16.4L9.8 8.5H6.5Z" fill="currentColor"/>
+        <path d="M11.6 8.5H16.4L14 12.9L11.6 8.5Z" fill="#10b981"/>
+      </svg>
+      <span>vkllm</span>
+    </a>
+
+    <nav class="site-nav" aria-label="Primary sections">
+      <a href="#how-it-works">How it works</a>
+      <a href="#speed">Speed</a>
+      <a href="#models">Architectures</a>
+      <a href="#roadmap">Roadmap</a>
+      <a href="#try-it">Try it</a>
+    </nav>
+
+    <div class="header-actions">
+      <span class="ver-pill"><span class="ver-dot" aria-hidden="true"></span>v1.16 · Wave M12</span>
+      <a class="btn btn-primary btn-compact" href="https://github.com/Topurrra/vkllm/releases/latest">Download app</a>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+  <!-- HERO -->
+  <section class="hero" id="top">
+    <div class="container">
+      <div class="hero-grid">
+        <div class="hero-copy">
+          <span class="eyebrow">Private local AI engine · Windows · Linux · macOS</span>
+          <h1>Run big AI models on the computer you already own.</h1>
+          <p class="hero-lead">
+            Run 30B–35B language models and 75-language offline voice on an ordinary 8 GB computer. One ~3 MB app—no Python, no CUDA, no monthly cloud bills.
+          </p>
+          <div class="hero-cta">
+            <a class="btn btn-primary" href="https://github.com/Topurrra/vkllm/releases/latest">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3v10m0 0l-4-4m4 4l4-4M4 16.5h12"/></svg>
+              Download latest release
+            </a>
+            <a class="btn btn-secondary" href="https://github.com/Topurrra/vkllm">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.5 15.5c-3.3 1-3.3-1.7-4.6-2.1m9.2 4.2v-2.8a2.4 2.4 0 0 0-.7-1.9c2.3-.3 4.7-1.1 4.7-5a3.9 3.9 0 0 0-1-2.7 3.6 3.6 0 0 0-.1-2.7s-.9-.3-2.8 1a9.6 9.6 0 0 0-5.2 0C5 2.2 4.1 2.5 4.1 2.5a3.6 3.6 0 0 0-.1 2.7 3.9 3.9 0 0 0-1 2.7c0 3.9 2.4 4.7 4.7 5a2.4 2.4 0 0 0-.7 1.9v2.8"/></svg>
+              View on GitHub
+            </a>
+          </div>
+        </div>
+
+        <aside class="hero-aside" aria-label="Core benefits">
+          <span class="aside-title">Built for everyday PCs</span>
+          <ul class="check-list">
+            <li>
+              <svg class="check-icon" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 9.5l3.5 3.5L14.5 5.5"/></svg>
+              <span><strong>One file.</strong> No Python, CUDA, or background services.</span>
+            </li>
+            <li>
+              <svg class="check-icon" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 9.5l3.5 3.5L14.5 5.5"/></svg>
+              <span><strong>Any GPU brand.</strong> NVIDIA, AMD, Intel, and Apple via Vulkan.</span>
+            </li>
+            <li>
+              <svg class="check-icon" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 9.5l3.5 3.5L14.5 5.5"/></svg>
+              <span><strong>Private studio.</strong> Browser chat, voice mic, and OpenAI / Claude APIs.</span>
+            </li>
+            <li>
+              <svg class="check-icon" viewBox="0 0 18 18" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 9.5l3.5 3.5L14.5 5.5"/></svg>
+              <span><strong>100% offline.</strong> Your chats and audio never leave your machine.</span>
+            </li>
+          </ul>
+        </aside>
+      </div>
+
+      <div class="stats-strip" role="list" aria-label="Key engine numbers">
+        <div class="stat-cell" role="listitem">
+          <span class="stat-val">1 <em>file</em></span>
+          <span class="stat-label">Native C23 app, zero extra toolkits</span>
+        </div>
+        <div class="stat-cell" role="listitem">
+          <span class="stat-val">8 <em>GB</em></span>
+          <span class="stat-label">Runs 30B–35B models on consumer VRAM</span>
+        </div>
+        <div class="stat-cell" role="listitem">
+          <span class="stat-val">61–78 <em>tok/s</em></span>
+          <span class="stat-label">35B replies ~4× faster than reading</span>
+        </div>
+        <div class="stat-cell" role="listitem">
+          <span class="stat-val">11 <em>families</em></span>
+          <span class="stat-label">Text, reasoning, speech &amp; decision models</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- HOW IT WORKS -->
+  <section class="section" id="how-it-works">
+    <div class="container">
+      <div class="section-head">
+        <span class="eyebrow">01 · How it works</span>
+        <h2>How a 21 GB AI fits inside an 8 GB graphics card</h2>
+        <p>Large models only wake up a small slice of their brain per word—vkllm keeps the busy core in GPU memory and streams the rest from RAM.</p>
+      </div>
+
+      <div class="panel">
+        <span class="swipe-hint">Scroll sideways to view the full diagram.</span>
+        <div class="diagram-frame" tabindex="0" role="region" aria-label="Diagram showing how vkllm splits work between GPU and CPU">
+          <svg viewBox="0 0 1040 330" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="flow-title flow-desc">
+            <title id="flow-title">How vkllm runs large models on an 8 GB computer</title>
+            <desc id="flow-desc">Your text or voice prompt enters the smart router, keeping core layers and hot specialists in 8 GB GPU memory while streaming rare specialists on CPU. Both combine into a multi-word drafter for Web Studio, CLI, and API.</desc>
+            <defs>
+              <marker id="arrow-dim" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M0 1L8 5L0 9Z" fill="#71717a"/>
+              </marker>
+              <marker id="arrow-em" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M0 1L8 5L0 9Z" fill="#34d399"/>
+              </marker>
+            </defs>
+
+            <path d="M188 165 H232" stroke="#71717a" stroke-width="1.5" fill="none" marker-end="url(#arrow-dim)"/>
+            <path d="M388 140 C416 140 416 88 446 88" stroke="#34d399" stroke-width="1.75" fill="none" marker-end="url(#arrow-em)"/>
+            <path d="M388 190 C416 190 416 242 446 242" stroke="#71717a" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#arrow-dim)"/>
+            <path d="M766 88 C794 88 794 145 818 145" stroke="#34d399" stroke-width="1.75" fill="none" marker-end="url(#arrow-em)"/>
+            <path d="M766 242 C794 242 794 185 818 185" stroke="#71717a" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#arrow-dim)"/>
+
+            <rect x="16" y="108" width="172" height="114" rx="12" fill="#111113" stroke="#27272a" stroke-width="1.25"/>
+            <text x="34" y="136" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="11" font-weight="600" letter-spacing="1">INPUT</text>
+            <text x="34" y="164" fill="#f4f4f5" font-family="system-ui,-apple-system,sans-serif" font-size="16" font-weight="650">Your question</text>
+            <text x="34" y="187" fill="#a1a1aa" font-family="system-ui,-apple-system,sans-serif" font-size="13">Type a prompt or</text>
+            <text x="34" y="205" fill="#a1a1aa" font-family="system-ui,-apple-system,sans-serif" font-size="13">speak in 75 langs</text>
+
+            <rect x="240" y="108" width="148" height="114" rx="12" fill="#111113" stroke="#34d399" stroke-opacity="0.45" stroke-width="1.25"/>
+            <text x="258" y="136" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="11" font-weight="600" letter-spacing="1">SMART AUTO</text>
+            <text x="258" y="164" fill="#f4f4f5" font-family="system-ui,-apple-system,sans-serif" font-size="16" font-weight="650">vkllm router</text>
+            <text x="258" y="187" fill="#a1a1aa" font-family="system-ui,-apple-system,sans-serif" font-size="13">Measures your PC</text>
+            <text x="258" y="205" fill="#a1a1aa" font-family="system-ui,-apple-system,sans-serif" font-size="13">&amp; splits the work</text>
+
+            <rect x="454" y="24" width="312" height="128" rx="12" fill="#0d1411" stroke="#10b981" stroke-opacity="0.55" stroke-width="1.5"/>
+            <text x="474" y="52" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="11" font-weight="600" letter-spacing="1">FAST TRACK · GRAPHICS CARD (8 GB)</text>
+            <text x="474" y="80" fill="#f4f4f5" font-family="system-ui,-apple-system,sans-serif" font-size="16" font-weight="650">Core brain + favorite specialists</text>
+            <text x="474" y="104" fill="#a1a1aa" font-family="system-ui,-apple-system,sans-serif" font-size="13">Core layers stay inside fast GPU memory.</text>
+            <text x="474" y="124" fill="#a1a1aa" font-family="system-ui,-apple-system,sans-serif" font-size="13">Hot specialists stay warm across restarts.</text>
+
+            <rect x="454" y="178" width="312" height="128" rx="12" fill="#111113" stroke="#27272a" stroke-width="1.25"/>
+            <text x="474" y="206" fill="#a1a1aa" font-family="ui-monospace,Consolas,monospace" font-size="11" font-weight="600" letter-spacing="1">OVERFLOW TRACK · PROCESSOR &amp; RAM</text>
+            <text x="474" y="234" fill="#f4f4f5" font-family="system-ui,-apple-system,sans-serif" font-size="16" font-weight="650">Occasional specialists on demand</text>
+            <text x="474" y="258" fill="#a1a1aa" font-family="system-ui,-apple-system,sans-serif" font-size="13">Runs in parallel while the GPU works—</text>
+            <text x="474" y="278" fill="#a1a1aa" font-family="system-ui,-apple-system,sans-serif" font-size="13">boosted by lookup tables (0 extra VRAM).</text>
+
+            <rect x="826" y="96" width="198" height="138" rx="12" fill="#111113" stroke="#27272a" stroke-width="1.25"/>
+            <text x="844" y="124" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="11" font-weight="600" letter-spacing="1">MULTI-WORD OUTPUT</text>
+            <text x="844" y="152" fill="#f4f4f5" font-family="system-ui,-apple-system,sans-serif" font-size="16" font-weight="650">Instant replies</text>
+            <text x="844" y="175" fill="#a1a1aa" font-family="system-ui,-apple-system,sans-serif" font-size="13">Predicts 4–8 words ahead</text>
+            <text x="844" y="194" fill="#a1a1aa" font-family="system-ui,-apple-system,sans-serif" font-size="13">and checks them at once</text>
+            <text x="844" y="216" fill="#f4f4f5" font-family="ui-monospace,Consolas,monospace" font-size="12">Web Studio · CLI · API</text>
+          </svg>
+        </div>
+
+        <div class="xray-box">
+          <div class="xray-top">
+            <h3>8 GB GPU memory X-Ray</h3>
+            <div class="tab-bar" role="group" aria-label="Choose a model to inspect its 8 GB graphics memory split">
+              <button type="button" class="tab-btn" data-xray="qwen36" aria-pressed="true">Qwen 3.6 · 35B</button>
+              <button type="button" class="tab-btn" data-xray="qwen3coder" aria-pressed="false">Qwen3-Coder · 30B</button>
+              <button type="button" class="tab-btn" data-xray="nemotron" aria-pressed="false">Nemotron 3.5 · 30B</button>
+              <button type="button" class="tab-btn" data-xray="qwen4b" aria-pressed="false">Qwen 3.5 · 4B</button>
+            </div>
+          </div>
+
+          <div class="vram-meter-wrap">
+            <div class="vram-scale">
+              <span id="xray-file-label">File on disk: <strong style="color:var(--color-text-primary)">21.0 GB</strong></span>
+              <span class="num">0 GB ———— 7.5 GB usable of 8 GB GPU</span>
+            </div>
+            <div class="vram-bar" aria-hidden="true">
+              <div class="vram-seg seg-core" id="seg-core" style="flex-basis:27%"></div>
+              <div class="vram-seg seg-hot"  id="seg-hot"  style="flex-basis:39%"></div>
+              <div class="vram-seg seg-kv"   id="seg-kv"   style="flex-basis:5%"></div>
+              <div class="vram-seg seg-free" id="seg-free" style="flex-basis:29%"></div>
+            </div>
+          </div>
+
+          <div class="vram-legend">
+            <div class="legend-item">
+              <span class="legend-key"><span class="swatch seg-core" aria-hidden="true"></span>Core layers</span>
+              <span class="legend-val" id="val-core">2.04 GB</span>
+            </div>
+            <div class="legend-item">
+              <span class="legend-key"><span class="swatch seg-hot" aria-hidden="true"></span>Warm specialists</span>
+              <span class="legend-val" id="val-hot">2.90 GB (1,637)</span>
+            </div>
+            <div class="legend-item">
+              <span class="legend-key"><span class="swatch seg-kv" aria-hidden="true"></span>Chat memory (16K)</span>
+              <span class="legend-val" id="val-kv">0.34 GB</span>
+            </div>
+            <div class="legend-item">
+              <span class="legend-key"><span class="swatch seg-free" aria-hidden="true"></span>Free headroom</span>
+              <span class="legend-val" id="val-free">2.22 GB</span>
+            </div>
+          </div>
+
+          <div class="xray-summary">
+            <p class="xray-note" id="xray-desc">
+              <strong>All 40 core layers stay in VRAM.</strong> 1,637 warm specialists + 4-word MTP guessing (67% accuracy) keep 35B streaming smoothly.
+            </p>
+            <div class="xray-speed">
+              <span class="xray-speed-big" id="xray-speed">61–78 tok/s</span>
+              <span class="xray-speed-sub" id="xray-speed-sub">~4–5× reading speed</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- BENCHMARKS -->
+  <section class="section" id="speed">
+    <div class="container">
+      <div class="section-head">
+        <span class="eyebrow">02 · Real-world speed</span>
+        <h2>Faster than you can read</h2>
+        <p>Humans read comfortably at ~6 tokens/sec and skim at ~15 tokens/sec. Every measurement below ran on one 8 GB RTX 4060 PC.</p>
+      </div>
+
+      <div class="panel">
+        <div class="bench-toolbar">
+          <div class="tab-bar" role="group" aria-label="Choose benchmark view">
+            <button type="button" class="tab-btn" id="btn-bench-single" aria-pressed="true">Single chat</button>
+            <button type="button" class="tab-btn" id="btn-bench-batch" aria-pressed="false">4 chats at once (Batching)</button>
+          </div>
+          <span class="num" style="font-size:0.8125rem;color:var(--color-text-muted);">RTX 4060 8 GB · i9-14900KF · 64 GB RAM</span>
+        </div>
+
+        <div id="view-bench-single">
+          <div class="reading-key">
+            <span><strong>Reading:</strong> ~6 tok/s</span>
+            <span><strong>Fast skimming:</strong> ~15 tok/s (dashed amber line)</span>
+            <span><strong style="color:var(--color-accent-text);">Green:</strong> 26B–35B models on 8 GB VRAM</span>
+          </div>
+
+          <div class="bench-list" aria-label="Single-chat generation speed across supported models">
+            <div class="bench-row">
+              <div class="bench-name"><strong>Qwen 3.6 · 35B MoE</strong><span>21 GB · DeltaNet + MTP</span></div>
+              <div class="bench-track" aria-hidden="true"><div class="bench-fill is-hero" style="width:44%"></div><div class="bench-ref-line" style="inset-inline-start:8.5%"></div></div>
+              <span class="bench-val is-hero">61–78 tok/s</span>
+            </div>
+            <div class="bench-row">
+              <div class="bench-name"><strong>Nemotron 3.5 Lightning · 30B</strong><span>20 GB · SoloSpec tree draft</span></div>
+              <div class="bench-track" aria-hidden="true"><div class="bench-fill is-hero" style="width:35%"></div><div class="bench-ref-line" style="inset-inline-start:8.5%"></div></div>
+              <span class="bench-val is-hero">47–62 tok/s</span>
+            </div>
+            <div class="bench-row">
+              <div class="bench-name"><strong>Qwen3-Coder · 30B MoE</strong><span>17 GB · auto lookup-table boost</span></div>
+              <div class="bench-track" aria-hidden="true"><div class="bench-fill is-hero" style="width:28%"></div><div class="bench-ref-line" style="inset-inline-start:8.5%"></div></div>
+              <span class="bench-val is-hero">39–49 tok/s</span>
+            </div>
+            <div class="bench-row">
+              <div class="bench-name"><strong>Nemotron Cascade-3 · 30B</strong><span>19 GB · reasoning &amp; tools</span></div>
+              <div class="bench-track" aria-hidden="true"><div class="bench-fill is-hero" style="width:24%"></div><div class="bench-ref-line" style="inset-inline-start:8.5%"></div></div>
+              <span class="bench-val is-hero">40–43 tok/s</span>
+            </div>
+            <div class="bench-row">
+              <div class="bench-name"><strong>Inkling-2 · 26B Looped</strong><span>16 GB · 3× layer loop</span></div>
+              <div class="bench-track" aria-hidden="true"><div class="bench-fill is-hero" style="width:13%"></div><div class="bench-ref-line" style="inset-inline-start:8.5%"></div></div>
+              <span class="bench-val is-hero">21–22 tok/s</span>
+            </div>
+            <div class="bench-row">
+              <div class="bench-name"><strong>Qwen 3.5 · 4B</strong><span>100% inside 8 GB VRAM</span></div>
+              <div class="bench-track" aria-hidden="true"><div class="bench-fill" style="width:100%"></div><div class="bench-ref-line" style="inset-inline-start:8.5%"></div></div>
+              <span class="bench-val">up to 178 tok/s</span>
+            </div>
+            <div class="bench-row">
+              <div class="bench-name"><strong>Liquid LFM3 · 1.7B</strong><span>Direct .gguf · chained GPU</span></div>
+              <div class="bench-track" aria-hidden="true"><div class="bench-fill" style="width:61%"></div><div class="bench-ref-line" style="inset-inline-start:8.5%"></div></div>
+              <span class="bench-val">109 tok/s</span>
+            </div>
+            <div class="bench-row">
+              <div class="bench-name"><strong>Google Gemma 4 · E2B</strong><span>Chained GPU · SWA ring</span></div>
+              <div class="bench-track" aria-hidden="true"><div class="bench-fill" style="width:45%"></div><div class="bench-ref-line" style="inset-inline-start:8.5%"></div></div>
+              <span class="bench-val">80 tok/s</span>
+            </div>
+            <div class="bench-row">
+              <div class="bench-name"><strong>Google Gemma 4 · 12B Dense</strong><span>Auto 8-bit KV budgeting</span></div>
+              <div class="bench-track" aria-hidden="true"><div class="bench-fill" style="width:12.5%"></div><div class="bench-ref-line" style="inset-inline-start:8.5%"></div></div>
+              <span class="bench-val">22 tok/s</span>
+            </div>
+            <div class="bench-row">
+              <div class="bench-name"><strong>Superintelligence-1 · 73M</strong><span>Pocket model · chained GPU</span></div>
+              <div class="bench-track" aria-hidden="true"><div class="bench-fill" style="width:100%"></div><div class="bench-ref-line" style="inset-inline-start:8.5%"></div></div>
+              <span class="bench-val">521–982 tok/s</span>
+            </div>
+          </div>
+        </div>
+
+        <div id="view-bench-batch" hidden>
+          <p style="margin-block-end:1rem;font-size:0.9375rem;">
+            Wave M12 bundles 2–8 live chats into one GPU pass—sharing model weights instead of queuing users one by one.
+          </p>
+          <div class="batch-grid">
+            <article class="batch-card">
+              <div class="batch-head">
+                <h3>Qwen3-Coder · 30B (128 experts)</h3>
+                <span class="mult-badge">2.37× speed</span>
+              </div>
+              <div class="batch-bars">
+                <div class="batch-bar-row">
+                  <div class="batch-bar-meta"><span>1 request</span><span class="num">25.6 tok/s</span></div>
+                  <div class="bench-track" aria-hidden="true"><div class="bench-fill" style="width:42%"></div></div>
+                </div>
+                <div class="batch-bar-row">
+                  <div class="batch-bar-meta"><span>4 live requests (--max-slots 4)</span><span class="num" style="color:var(--color-accent-text);">60.6 total tok/s</span></div>
+                  <div class="bench-track" aria-hidden="true"><div class="bench-fill is-hero" style="width:100%"></div></div>
+                </div>
+              </div>
+            </article>
+
+            <article class="batch-card">
+              <div class="batch-head">
+                <h3>Qwen 3 · 0.6B (dense)</h3>
+                <span class="mult-badge">1.58× speed</span>
+              </div>
+              <div class="batch-bars">
+                <div class="batch-bar-row">
+                  <div class="batch-bar-meta"><span>1 request</span><span class="num">190.5 tok/s</span></div>
+                  <div class="bench-track" aria-hidden="true"><div class="bench-fill" style="width:63%"></div></div>
+                </div>
+                <div class="batch-bar-row">
+                  <div class="batch-bar-meta"><span>4 live requests (--max-slots 4)</span><span class="num" style="color:var(--color-accent-text);">301.5 total tok/s</span></div>
+                  <div class="bench-track" aria-hidden="true"><div class="bench-fill is-hero" style="width:100%"></div></div>
+                </div>
+              </div>
+            </article>
+          </div>
+        </div>
+      </div>
+
+      <div class="bench-highlights">
+        <div class="mini-card">
+          <span class="mini-card-val">55× real time</span>
+          <h3>Offline voice-to-text</h3>
+          <p>1 minute of audio transcribed in ~1.1 s on CPU across 75 languages.</p>
+        </div>
+        <div class="mini-card">
+          <span class="mini-card-val">0.03 s</span>
+          <h3>Instant session reload</h3>
+          <p>Saved long chats resume from disk in 30 ms—zero re-reading after restarts.</p>
+        </div>
+        <div class="mini-card">
+          <span class="mini-card-val">+17% to +23%</span>
+          <h3>Automatic LUT boost</h3>
+          <p>Lookup-table shaders speed up compressed models with 0 extra VRAM.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SUPPORTED FAMILIES & ARCHITECTURES -->
+  <section class="section" id="models">
+    <div class="container">
+      <div class="section-head">
+        <span class="eyebrow">03 · Supported families &amp; architectures</span>
+        <h2>11 model families, 9 native architectures</h2>
+        <p>Open standard <code>.gguf</code> files directly, pull ready-made <code>.vklm</code> packages, or convert Hugging Face models with zero Python.</p>
+      </div>
+
+      <div class="arch-strip" aria-label="Native neural architectures supported by vkllm">
+        <span class="arch-strip-label">Built-in architectures</span>
+        <span class="arch-chip">GQA Transformer</span>
+        <span class="arch-chip">DeepSeek MLA</span>
+        <span class="arch-chip">DeltaNet Linear Attn</span>
+        <span class="arch-chip">Mamba-2 Hybrid</span>
+        <span class="arch-chip">ShortConv (LFM)</span>
+        <span class="arch-chip">Sparse &amp; Looped MoE</span>
+        <span class="arch-chip">Sliding-Window Ring</span>
+        <span class="arch-chip">1.58-Bit Ternary &amp; LUT</span>
+        <span class="arch-chip">Zipformer Speech</span>
+      </div>
+
+      <div class="tab-bar" role="group" aria-label="Filter supported model families">
+        <button type="button" class="tab-btn" data-filter="all" aria-pressed="true">All families (11)</button>
+        <button type="button" class="tab-btn" data-filter="heavy" aria-pressed="false">30B–35B on 8 GB</button>
+        <button type="button" class="tab-btn" data-filter="fast" aria-pressed="false">Fast compact</button>
+        <button type="button" class="tab-btn" data-filter="reason" aria-pressed="false">Reasoning &amp; math</button>
+        <button type="button" class="tab-btn" data-filter="voice" aria-pressed="false">Voice &amp; decisions</button>
+      </div>
+
+      <div class="models-grid" id="models-grid">
+        <article class="model-card" data-cats="heavy fast reason">
+          <div class="model-top">
+            <h3>Qwen 3.5, 3.6, 3.8 &amp; Qwen 4</h3>
+            <span class="model-size">0.8B – 35B</span>
+          </div>
+          <span class="arch-badge">DeltaNet + GQA Hybrid · Dense &amp; MoE + Engram</span>
+          <p class="model-desc">30 memory-free linear layers + 10 attention layers; 35B runs at 61–78 tok/s on 8 GB with MTP.</p>
+          <div class="model-meta"><span>Pre-converted &amp; C23 --convert</span><span class="model-tag">.vklm · .gguf</span></div>
+        </article>
+
+        <article class="model-card" data-cats="heavy fast">
+          <div class="model-top">
+            <h3>Qwen 2.5 / Qwen 3 &amp; Qwen3-Coder</h3>
+            <span class="model-size">0.6B – 30B</span>
+          </div>
+          <span class="arch-badge">GQA Transformer · Dense &amp; 128-Expert MoE</span>
+          <p class="model-desc">Only 8 of 128 specialists wake up per word; auto lookup-table boost and 4-way server batching.</p>
+          <div class="model-meta"><span>Claude Code &amp; IDE ready</span><span class="model-tag">.vklm · .gguf</span></div>
+        </article>
+
+        <article class="model-card" data-cats="heavy reason">
+          <div class="model-top">
+            <h3>NVIDIA Nemotron 3.5 &amp; Cascade-3</h3>
+            <span class="model-size">30B-A3B</span>
+          </div>
+          <span class="arch-badge">Nemotron-H · Mamba-2 + GQA + NVFP4 MoE</span>
+          <p class="model-desc">52-layer hybrid with SoloSpec 8-word tree drafting, thinking effort, tools, and 30 ms disk sessions.</p>
+          <div class="model-meta"><span>Zero-Python v4 converter</span><span class="model-tag">.vklm v4 · SoloSpec</span></div>
+        </article>
+
+        <article class="model-card" data-cats="heavy reason">
+          <div class="model-top">
+            <h3>DeepSeek V2, V3 &amp; R1</h3>
+            <span class="model-size">MLA MoE</span>
+          </div>
+          <span class="arch-badge">Absorbed-Latent MLA + Grouped Top-K MoE</span>
+          <p class="model-desc">Compresses conversation memory into one tiny latent vector; full CPU + Vulkan support via C23 --convert.</p>
+          <div class="model-meta"><span>Added in Wave M12</span><span class="model-tag">.safetensors · .gguf</span></div>
+        </article>
+
+        <article class="model-card" data-cats="fast heavy">
+          <div class="model-top">
+            <h3>Google Gemma 4</h3>
+            <span class="model-size">E2B · 12B · 26B · 31B</span>
+          </div>
+          <span class="arch-badge">SWA Ring + GPLE + GeGLU (Dense &amp; 26B MoE)</span>
+          <p class="model-desc">Sliding-window ring cuts chat memory by 63%–88%; includes native tool calling and direct .gguf loading.</p>
+          <div class="model-meta"><span>Zero-Python convert or direct</span><span class="model-tag">.vklm · direct .gguf</span></div>
+        </article>
+
+        <article class="model-card" data-cats="heavy reason">
+          <div class="model-top">
+            <h3>Inkling-2</h3>
+            <span class="model-size">26B · 3× loop</span>
+          </div>
+          <span class="arch-badge">Looped-Depth MoE · Recurrent 48-Visit Core</span>
+          <p class="model-desc">Loops through its middle 12 layers three times per word for deeper reasoning, with saved sessions.</p>
+          <div class="model-meta"><span>Multi-shard IQ4_NL converter</span><span class="model-tag">.vklm · IQ4_NL</span></div>
+        </article>
+
+        <article class="model-card" data-cats="fast">
+          <div class="model-top">
+            <h3>Liquid LFM2 &amp; LFM3</h3>
+            <span class="model-size">350M – 1.7B</span>
+          </div>
+          <span class="arch-badge">Gated ShortConv + GQA Hybrid</span>
+          <p class="model-desc">Blends lightweight short convolutions with grouped attention; runs straight from .gguf at 109 tok/s.</p>
+          <div class="model-meta"><span>No conversion needed</span><span class="model-tag">direct .gguf</span></div>
+        </article>
+
+        <article class="model-card" data-cats="fast">
+          <div class="model-top">
+            <h3>Llama 3, Mistral, Mixtral, MiniCPM5 &amp; SmolLM2</h3>
+            <span class="model-size">135M – 15B</span>
+          </div>
+          <span class="arch-badge">GQA / SWA Transformer · Dense &amp; MoE</span>
+          <p class="model-desc">Standard open-weight models run straight from .gguf or .vklm with Tensor-Core prefill and sessions.</p>
+          <div class="model-meta"><span>100% GPU-resident on 8 GB</span><span class="model-tag">direct .gguf · .vklm</span></div>
+        </article>
+
+        <article class="model-card" data-cats="fast">
+          <div class="model-top">
+            <h3>Superintelligence-1</h3>
+            <span class="model-size">73M</span>
+          </div>
+          <span class="arch-badge">Value-Residual (V0) + Sandwich-Norm Transformer</span>
+          <p class="model-desc">Pocket reasoning model with chained Vulkan execution hitting 521–982 tok/s on RTX 4060.</p>
+          <div class="model-meta"><span>Phi-3 effort levels supported</span><span class="model-tag">.vklm · .gguf</span></div>
+        </article>
+
+        <article class="model-card" data-cats="fast">
+          <div class="model-top">
+            <h3>BitNet &amp; 1.58-Bit Ternary</h3>
+            <span class="model-size">-55% file size</span>
+          </div>
+          <span class="arch-badge">Ternary Sub-Norm · WT_TQ2 (-1, 0, +1)</span>
+          <p class="model-desc">Cuts model size over 50%; accelerated by native CPU TL1/TL2 and Vulkan FLUTE lookup shaders.</p>
+          <div class="model-meta"><span>Convert any model: --quant tq2</span><span class="model-tag">TQ2 · TQ1_0 · I2_S</span></div>
+        </article>
+
+        <article class="model-card" data-cats="voice reason">
+          <div class="model-top">
+            <h3>TinyASR Speech &amp; JEV Decisions</h3>
+            <span class="model-size">~35 MB · 9B</span>
+          </div>
+          <span class="arch-badge">INT4 Zipformer2 / Zapformer + VAD · JEV Head</span>
+          <p class="model-desc">75-language offline speech-to-text at 55× real time (.tzf) plus 0.12 s calibrated decision scoring (--decide).</p>
+          <div class="model-meta"><span>Built into Web Studio &amp; CLI</span><span class="model-tag">.tzf · .vklm</span></div>
+        </article>
+      </div>
+
+      <p class="exp-footnote">
+        Also includes experimental native support for <strong>DiffusionGemma</strong> (block diffusion), <strong>Sabi-Noema LoopRes</strong>, <strong>FastConformer / GigaAM</strong> speech, <strong>OmniVoice</strong> TTS, and <strong>SoulX-FlashHead</strong> talking portraits. See <a href="https://github.com/Topurrra/vkllm/blob/main/SUPPORTED_MODELS.md">SUPPORTED_MODELS.md</a> for the complete matrix.
+      </p>
+    </div>
+  </section>
+
+  <!-- ROADMAP -->
+  <section class="section" id="roadmap">
+    <div class="container">
+      <div class="section-head">
+        <span class="eyebrow">04 · Milestones</span>
+        <h2>Roadmap</h2>
+        <p>Core text, coding, multi-user serving, and 75-language voice input are shipped; four milestones remain.</p>
+      </div>
+
+      <div class="panel">
+        <span class="swipe-hint">Scroll sideways to view the full roadmap track.</span>
+        <div class="diagram-frame" tabindex="0" role="region" aria-label="Progress track showing 6 shipped stages and 4 planned stages">
+          <svg viewBox="0 0 1040 164" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="road-title road-desc">
+            <title id="road-title">vkllm roadmap progress</title>
+            <desc id="road-desc">Six stages are complete through v1.16 and Wave M12. Four future stages remain planned: multi-device tuning, vision polish, TTS and video, and 2-bit 30B dense models.</desc>
+
+            <line x1="56" y1="64" x2="600" y2="64" stroke="#10b981" stroke-width="2.5"/>
+            <line x1="600" y1="64" x2="984" y2="64" stroke="#8a6510" stroke-width="2" stroke-dasharray="6 5"/>
+
+            <rect x="540" y="10" width="120" height="24" rx="12" fill="#0d1c16" stroke="#34d399" stroke-width="1"/>
+            <text x="600" y="26" text-anchor="middle" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="11" font-weight="650">WE ARE HERE</text>
+            <line x1="600" y1="34" x2="600" y2="49" stroke="#34d399" stroke-width="1.25"/>
+
+            <g font-family="system-ui,-apple-system,sans-serif" text-anchor="middle">
+              <circle cx="56" cy="64" r="11" fill="#10b981"/>
+              <path d="M51.5 64.5l3 3 6-6.5" fill="none" stroke="#02120c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              <text x="56" y="96" fill="#f4f4f5" font-size="12.5" font-weight="600">Core Engine</text>
+              <text x="56" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="11">M0–M2</text>
+
+              <circle cx="165" cy="64" r="11" fill="#10b981"/>
+              <path d="M160.5 64.5l3 3 6-6.5" fill="none" stroke="#02120c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              <text x="165" y="96" fill="#f4f4f5" font-size="12.5" font-weight="600">8 GB 35B MoE</text>
+              <text x="165" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="11">M3–M5</text>
+
+              <circle cx="274" cy="64" r="11" fill="#10b981"/>
+              <path d="M269.5 64.5l3 3 6-6.5" fill="none" stroke="#02120c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              <text x="274" y="96" fill="#f4f4f5" font-size="12.5" font-weight="600">Chat Memory</text>
+              <text x="274" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="11">M6–M8</text>
+
+              <circle cx="383" cy="64" r="11" fill="#10b981"/>
+              <path d="M378.5 64.5l3 3 6-6.5" fill="none" stroke="#02120c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              <text x="383" y="96" fill="#f4f4f5" font-size="12.5" font-weight="600">LUT + Tools</text>
+              <text x="383" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="11">M9–M11 · L0–L5</text>
+
+              <circle cx="492" cy="64" r="11" fill="#10b981"/>
+              <path d="M487.5 64.5l3 3 6-6.5" fill="none" stroke="#02120c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              <text x="492" y="96" fill="#f4f4f5" font-size="12.5" font-weight="600">75-Lang Voice</text>
+              <text x="492" y="114" fill="#868690" font-family="ui-monospace,Consolas,monospace" font-size="11">Wave A</text>
+
+              <circle cx="600" cy="64" r="13" fill="#10b981" stroke="#34d399" stroke-width="2"/>
+              <path d="M594.5 64.5l3.5 3.5 7.5-8" fill="none" stroke="#02120c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+              <text x="600" y="96" fill="#34d399" font-size="12.5" font-weight="700">Batch + MLA</text>
+              <text x="600" y="114" fill="#34d399" font-family="ui-monospace,Consolas,monospace" font-size="11">Wave M12</text>
+
+              <circle cx="710" cy="64" r="10" fill="#09090b" stroke="#fbbf24" stroke-width="1.75" stroke-dasharray="3 2"/>
+              <text x="710" y="96" fill="#d4d4d8" font-size="12.5" font-weight="550">All Devices</text>
+              <text x="710" y="114" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="11">Next</text>
+
+              <circle cx="802" cy="64" r="10" fill="#09090b" stroke="#fbbf24" stroke-width="1.75" stroke-dasharray="3 2"/>
+              <text x="802" y="96" fill="#d4d4d8" font-size="12.5" font-weight="550">Vision Polish</text>
+              <text x="802" y="114" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="11">Planned</text>
+
+              <circle cx="894" cy="64" r="10" fill="#09090b" stroke="#fbbf24" stroke-width="1.75" stroke-dasharray="3 2"/>
+              <text x="894" y="96" fill="#d4d4d8" font-size="12.5" font-weight="550">TTS &amp; Video</text>
+              <text x="894" y="114" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="11">Planned</text>
+
+              <circle cx="984" cy="64" r="10" fill="#09090b" stroke="#fbbf24" stroke-width="1.75" stroke-dasharray="3 2"/>
+              <text x="984" y="96" fill="#d4d4d8" font-size="12.5" font-weight="550">2-Bit 30B</text>
+              <text x="984" y="114" fill="#fbbf24" font-family="ui-monospace,Consolas,monospace" font-size="11">Planned</text>
+            </g>
+
+            <text x="56" y="150" fill="#868690" font-family="system-ui,-apple-system,sans-serif" font-size="12">Solid green = verified on RTX 4060 8 GB</text>
+          </svg>
+        </div>
+      </div>
+
+      <div class="roadmap-columns">
+        <div class="roadmap-col">
+          <div class="col-header">
+            <h3>Shipped today</h3>
+            <span class="status-badge status-done">6 / 6 verified</span>
+          </div>
+          <ul class="milestone-list">
+            <li class="milestone-item">
+              <svg class="check-icon" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M6.8 10.3l2.2 2.2 4.4-4.8"/></svg>
+              <div>
+                <h3>One-file engine &amp; Web Studio <span class="milestone-wave">M0–M2</span></h3>
+                <p>Dark browser studio, 1-click Hugging Face downloads, zero-Python converter, and OpenAI / Anthropic APIs.</p>
+              </div>
+            </li>
+            <li class="milestone-item">
+              <svg class="check-icon" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M6.8 10.3l2.2 2.2 4.4-4.8"/></svg>
+              <div>
+                <h3>30B–35B models on 8 GB GPUs <span class="milestone-wave">M3–M5</span></h3>
+                <p>GPU + CPU specialist sharing, persistent warm caches, and Tensor-Core prompt reading.</p>
+              </div>
+            </li>
+            <li class="milestone-item">
+              <svg class="check-icon" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M6.8 10.3l2.2 2.2 4.4-4.8"/></svg>
+              <div>
+                <h3>Instant memory &amp; disk sessions <span class="milestone-wave">M6–M8</span></h3>
+                <p>0.05 s follow-up turns via prefix trees and 0.03 s session resume across restarts.</p>
+              </div>
+            </li>
+            <li class="milestone-item">
+              <svg class="check-icon" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M6.8 10.3l2.2 2.2 4.4-4.8"/></svg>
+              <div>
+                <h3>Lookup tables, tools &amp; SWA ring <span class="milestone-wave">M9–M11 · L0–L5</span></h3>
+                <p>Default-on LUT boost (+17%–23%, 0 extra VRAM), native tool use, and -63% to -88% KV rings.</p>
+              </div>
+            </li>
+            <li class="milestone-item">
+              <svg class="check-icon" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M6.8 10.3l2.2 2.2 4.4-4.8"/></svg>
+              <div>
+                <h3>75-language offline voice <span class="milestone-wave">Wave A · v1.15</span></h3>
+                <p>Pure C23 TinyASR (55× real time) with live browser mic—zero external speech DLLs.</p>
+              </div>
+            </li>
+            <li class="milestone-item">
+              <svg class="check-icon" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M6.8 10.3l2.2 2.2 4.4-4.8"/></svg>
+              <div>
+                <h3>Chained GPU, batching &amp; DeepSeek <span class="milestone-wave">Wave M12</span></h3>
+                <p>521 tok/s chained GPU decode, 2–8 simultaneous chats (2.37×), and DeepSeek MLA.</p>
+              </div>
+            </li>
+          </ul>
+        </div>
+
+        <div class="roadmap-col is-planned">
+          <div class="col-header">
+            <h3>What is left</h3>
+            <span class="status-badge status-next">4 upcoming</span>
+          </div>
+          <ul class="milestone-list">
+            <li class="milestone-item">
+              <svg style="color:var(--color-planned-text);margin-block-start:0.1rem;" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke-dasharray="3 2.5"/><path d="M10 6.5v4l2.5 1.5"/></svg>
+              <div>
+                <h3>Laptops, integrated GPUs &amp; Macs</h3>
+                <p>Hands-on tuning on 16 GB shared-memory laptops, Apple Silicon Metal, ARM64, and servers.</p>
+              </div>
+            </li>
+            <li class="milestone-item">
+              <svg style="color:var(--color-planned-text);margin-block-start:0.1rem;" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke-dasharray="3 2.5"/><path d="M10 6.5v4l2.5 1.5"/></svg>
+              <div>
+                <h3>Photo &amp; screenshot chat (Vision)</h3>
+                <p>End-to-end verification and polish for dropping images straight into chat.</p>
+              </div>
+            </li>
+            <li class="milestone-item">
+              <svg style="color:var(--color-planned-text);margin-block-start:0.1rem;" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke-dasharray="3 2.5"/><path d="M10 6.5v4l2.5 1.5"/></svg>
+              <div>
+                <h3>Voice replies &amp; talking portraits</h3>
+                <p>Bring experimental offline TTS (OmniVoice) and portrait video (FlashHead) to everyday polish.</p>
+              </div>
+            </li>
+            <li class="milestone-item">
+              <svg style="color:var(--color-planned-text);margin-block-start:0.1rem;" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="8" stroke-dasharray="3 2.5"/><path d="M10 6.5v4l2.5 1.5"/></svg>
+              <div>
+                <h3>2-bit 30B dense &amp; 1M-word context</h3>
+                <p>Trellis 2-bit formats to fit non-MoE 30B models inside 8 GB VRAM, plus ultra-long document memory.</p>
+              </div>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TRY IT -->
+  <section class="section" id="try-it">
+    <div class="container">
+      <div class="section-head">
+        <span class="eyebrow">05 · Get started</span>
+        <h2>Up and running in three steps</h2>
+        <p>Pick your OS—no accounts, no API keys, and no Python required.</p>
+      </div>
+
+      <div class="tab-bar" role="tablist" aria-label="Choose your operating system">
+        <button type="button" class="tab-btn" role="tab" id="tab-win" aria-selected="true" tabindex="0" data-os="win">Windows</button>
+        <button type="button" class="tab-btn" role="tab" id="tab-linux" aria-selected="false" tabindex="-1" data-os="linux">Linux</button>
+        <button type="button" class="tab-btn" role="tab" id="tab-mac" aria-selected="false" tabindex="-1" data-os="mac">macOS</button>
+      </div>
+
+      <div class="steps-grid" role="tabpanel" id="os-panel" aria-labelledby="tab-win">
+        <article class="step-card">
+          <span class="step-num">Step 1 · Download</span>
+          <h3>Grab the single app</h3>
+          <p id="step1-desc">Download the Windows zip and extract <code>vkllm.exe</code>.</p>
+          <div class="cmd-box">
+            <code id="cmd-1">github.com/Topurrra/vkllm/releases</code>
+            <a class="copy-btn" href="https://github.com/Topurrra/vkllm/releases/latest" style="text-decoration:none;">Open</a>
+          </div>
+        </article>
+
+        <article class="step-card">
+          <span class="step-num">Step 2 · Model</span>
+          <h3>Pull &amp; auto-tune</h3>
+          <p id="step2-desc">Download a starter model and auto-tune for your GPU.</p>
+          <div class="cmd-box">
+            <code id="cmd-2">.\vkllm.exe --pull Topurrra/Qwen3.5-4B-VKLM --auto</code>
+            <button type="button" class="copy-btn" data-copy="cmd-2">Copy</button>
+          </div>
+        </article>
+
+        <article class="step-card">
+          <span class="step-num">Step 3 · Chat</span>
+          <h3>Open Web Studio</h3>
+          <p id="step3-desc">Start the server and visit <code>http://127.0.0.1:8080</code>.</p>
+          <div class="cmd-box">
+            <code id="cmd-3">.\vkllm.exe --serve</code>
+            <button type="button" class="copy-btn" data-copy="cmd-3">Copy</button>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="container footer-inner">
+    <p class="footer-note">vkllm · Standalone C23 + Vulkan local AI engine.</p>
+    <nav class="footer-links" aria-label="Documentation links">
+      <a href="https://github.com/Topurrra/vkllm/releases/latest">Latest release</a>
+      <a href="https://github.com/Topurrra/vkllm/blob/main/docs/FULL_GUIDE.md">Full guide</a>
+      <a href="https://github.com/Topurrra/vkllm/blob/main/SUPPORTED_MODELS.md">Supported models</a>
+      <a href="https://github.com/Topurrra/vkllm/blob/main/docs/INFERENCE_ROADMAP_M0_M6.md">Roadmap</a>
+      <a href="https://github.com/Topurrra/vkllm">GitHub</a>
+    </nav>
+  </div>
+</footer>
+
+<div class="sr-only" role="status" aria-live="polite" id="live-status"></div>
+
+<script>
+(function () {
+  var live = document.getElementById('live-status');
+  function announce(msg) {
+    if (!live) return;
+    live.textContent = '';
+    window.requestAnimationFrame(function () { live.textContent = msg; });
+  }
+
+  var XRAY = {
+    qwen36: {
+      file: '21.0 GB', pct: [27, 39, 5, 29],
+      core: '2.04 GB', hot: '2.90 GB (1,637)', kv: '0.34 GB', free: '2.22 GB',
+      desc: '<strong>All 40 core layers stay in VRAM.</strong> 1,637 warm specialists + 4-word MTP guessing (67% accuracy) keep 35B streaming smoothly.',
+      speed: '61–78 tok/s', sub: '~4–5× reading speed'
+    },
+    qwen3coder: {
+      file: '17.2 GB', pct: [9, 57, 11, 23],
+      core: '0.68 GB', hot: '4.26 GB (1,604)', kv: '0.86 GB (auto q8)', free: '1.70 GB',
+      desc: '<strong>Smart 8-bit KV leaves room for 1,604 warm coding experts.</strong> Lookup tables add +17%–23% speed with 0 extra VRAM.',
+      speed: '39–49 tok/s', sub: '60.6 total tok/s at 4 chats'
+    },
+    nemotron: {
+      file: '20.1 GB', pct: [22, 47, 12, 19],
+      core: '1.64 GB (52 layers)', hot: '3.50 GB (562 NVFP4)', kv: '0.90 GB', free: '1.46 GB',
+      desc: '<strong>52-layer Mamba + Attention backbone runs 100% on GPU.</strong> SoloSpec drafts up to 8 words ahead (4.7 accepted/step).',
+      speed: '47–62 tok/s', sub: 'up to 10× faster than CPU'
+    },
+    qwen4b: {
+      file: '2.6 GB', pct: [35, 0, 5, 60],
+      core: '2.60 GB (100% GPU)', hot: '0 GB (all resident)', kv: '0.35 GB', free: '4.55 GB',
+      desc: '<strong>Fits 100% inside 8 GB with 4.55 GB still free.</strong> Chained Vulkan steps deliver instant everyday replies.',
+      speed: 'up to 178 tok/s', sub: 'fast even on modest laptops'
+    }
+  };
+
+  var xrayBtns = document.querySelectorAll('[data-xray]');
+  xrayBtns.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var d = XRAY[btn.getAttribute('data-xray')];
+      if (!d) return;
+      xrayBtns.forEach(function (b) { b.setAttribute('aria-pressed', b === btn ? 'true' : 'false'); });
+      document.getElementById('xray-file-label').innerHTML = 'File on disk: <strong style="color:var(--color-text-primary)">' + d.file + '</strong>';
+      document.getElementById('seg-core').style.flexBasis = d.pct[0] + '%';
+      document.getElementById('seg-hot').style.flexBasis = d.pct[1] + '%';
+      document.getElementById('seg-kv').style.flexBasis = d.pct[2] + '%';
+      document.getElementById('seg-free').style.flexBasis = d.pct[3] + '%';
+      document.getElementById('val-core').textContent = d.core;
+      document.getElementById('val-hot').textContent = d.hot;
+      document.getElementById('val-kv').textContent = d.kv;
+      document.getElementById('val-free').textContent = d.free;
+      document.getElementById('xray-desc').innerHTML = d.desc;
+      document.getElementById('xray-speed').textContent = d.speed;
+      document.getElementById('xray-speed-sub').textContent = d.sub;
+      announce('Memory breakdown for ' + btn.textContent + ': ' + d.speed);
+    });
+  });
+
+  var btnSingle = document.getElementById('btn-bench-single');
+  var btnBatch = document.getElementById('btn-bench-batch');
+  var viewSingle = document.getElementById('view-bench-single');
+  var viewBatch = document.getElementById('view-bench-batch');
+  function setBenchMode(mode) {
+    var isSingle = mode === 'single';
+    btnSingle.setAttribute('aria-pressed', isSingle ? 'true' : 'false');
+    btnBatch.setAttribute('aria-pressed', isSingle ? 'false' : 'true');
+    viewSingle.hidden = !isSingle;
+    viewBatch.hidden = isSingle;
+    announce(isSingle ? 'Showing single chat speed' : 'Showing 4-way batching speed');
+  }
+  btnSingle.addEventListener('click', function () { setBenchMode('single'); });
+  btnBatch.addEventListener('click', function () { setBenchMode('batch'); });
+
+  var filterBtns = document.querySelectorAll('[data-filter]');
+  var modelCards = document.querySelectorAll('#models-grid .model-card');
+  filterBtns.forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var f = btn.getAttribute('data-filter');
+      var shown = 0;
+      filterBtns.forEach(function (b) { b.setAttribute('aria-pressed', b === btn ? 'true' : 'false'); });
+      modelCards.forEach(function (card) {
+        var cats = (card.getAttribute('data-cats') || '').split(' ');
+        var match = f === 'all' || cats.indexOf(f) !== -1;
+        card.hidden = !match;
+        if (match) shown++;
+      });
+      announce('Showing ' + shown + ' model families');
+    });
+  });
+
+  var OS_DATA = {
+    win: {
+      tabId: 'tab-win',
+      s1: 'Download the Windows zip and extract <code>vkllm.exe</code>.',
+      s2: 'Download a starter model and auto-tune for your GPU.',
+      s3: 'Start the server and visit <code>http://127.0.0.1:8080</code>.',
+      c2: '.\\vkllm.exe --pull Topurrra/Qwen3.5-4B-VKLM --auto',
+      c3: '.\\vkllm.exe --serve'
+    },
+    linux: {
+      tabId: 'tab-linux',
+      s1: 'Download the Linux binary (x64 or ARM64) and run <code>chmod +x vkllm</code>.',
+      s2: 'Pull a starter model and auto-detect your Vulkan GPU.',
+      s3: 'Start Web Studio and open <code>http://127.0.0.1:8080</code>.',
+      c2: './vkllm --pull Topurrra/Qwen3.5-4B-VKLM --auto',
+      c3: './vkllm --serve'
+    },
+    mac: {
+      tabId: 'tab-mac',
+      s1: 'Download the Apple Silicon binary (or build via <code>make CC=clang GPU=0</code>).',
+      s2: 'Pull a starter model or pass any local <code>.gguf</code>.',
+      s3: 'Open Web Studio at <code>http://127.0.0.1:8080</code>.',
+      c2: './vkllm --pull Topurrra/Qwen3.5-4B-VKLM --auto',
+      c3: './vkllm --serve'
+    }
+  };
+
+  var osTabs = Array.prototype.slice.call(document.querySelectorAll('[data-os]'));
+  var osPanel = document.getElementById('os-panel');
+  function selectOs(osKey, focusTab) {
+    var d = OS_DATA[osKey];
+    if (!d) return;
+    osTabs.forEach(function (t) {
+      var active = t.getAttribute('data-os') === osKey;
+      t.setAttribute('aria-selected', active ? 'true' : 'false');
+      t.setAttribute('tabindex', active ? '0' : '-1');
+      if (active && focusTab) t.focus();
+    });
+    osPanel.setAttribute('aria-labelledby', d.tabId);
+    document.getElementById('step1-desc').innerHTML = d.s1;
+    document.getElementById('step2-desc').innerHTML = d.s2;
+    document.getElementById('step3-desc').innerHTML = d.s3;
+    document.getElementById('cmd-2').textContent = d.c2;
+    document.getElementById('cmd-3').textContent = d.c3;
+    announce('Showing quick-start commands for ' + osKey);
+  }
+
+  osTabs.forEach(function (tab, idx) {
+    tab.addEventListener('click', function () { selectOs(tab.getAttribute('data-os'), false); });
+    tab.addEventListener('keydown', function (e) {
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        var next = (idx + (e.key === 'ArrowRight' ? 1 : osTabs.length - 1)) % osTabs.length;
+        selectOs(osTabs[next].getAttribute('data-os'), true);
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        selectOs(osTabs[0].getAttribute('data-os'), true);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        selectOs(osTabs[osTabs.length - 1].getAttribute('data-os'), true);
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-copy]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var target = document.getElementById(btn.getAttribute('data-copy'));
+      if (!target) return;
+      var txt = target.textContent;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(function () {
+          btn.textContent = 'Copied';
+          announce('Command copied to clipboard');
+          window.setTimeout(function () { btn.textContent = 'Copy'; }, 1800);
+        });
+      }
+    });
+  });
+})();
+</script>
+</body>
+</html>

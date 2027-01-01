@@ -4,7 +4,8 @@ from pathlib import Path
 import sys
 
 
-THIRD = Path(__file__).resolve().parents[1] / "src" / "third_party"
+ROOT = Path(__file__).resolve().parents[1]
+THIRD = ROOT / "src" / "third_party"
 
 
 def component_licenses():
@@ -16,6 +17,7 @@ def component_licenses():
         "licenses/Apache-2.0.txt": (THIRD / "Apache-2.0.txt").read_bytes(),
         "licenses/cJSON.txt": (THIRD / "cJSON_LICENSE").read_bytes(),
         "licenses/stb_image.txt": (mit + "\n").encode(),
+        "licenses/preact.txt": (ROOT / "ui" / "preact_LICENSE").read_bytes(),
     }
 
 
@@ -35,7 +37,7 @@ https://github.com/Soul-AILab/SoulX-FlashHead/tree/95eb6daa3fef29601cd72ac57b5db
 The hardware-adaptive LUT execution layer and .vklut cache follow ideas from
 Neuron.ttf (https://github.com/M4cs/Neuron.ttf), T-MAC, FLUTE, LUT-GEMM and bitnet.cpp.
 No model weights, FFmpeg, CUDA or Python interpreter are distributed here.
-See the cJSON and stb_image notices below for their MIT terms.""")
+The embedded Web Studio UI bundles Preact (MIT); see the cJSON, stb_image, and Preact notices below for their MIT terms.""")
     for name, data in component_licenses().items():
         print("\n---", name, "---\n")
         print(data.decode("utf-8").rstrip())

@@ -57,3 +57,7 @@ __pycache__/
 # raikiri workspace data
 .raikiri/
 /raikiri.json
+
+# Web Studio v2 frontend dependencies and intermediate build artifacts
+/ui/node_modules/
+/ui/dist/

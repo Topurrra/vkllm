@@ -17,6 +17,7 @@ Before building anything new, `vkllm` already ships several production C23 build
 | **Model Lab Eval Gate (`ML0`)** | `--eval` deterministic sliding-window FP64 PPL, coding/JSON/tool micro-suite, `<think>` meter, over-refusal probe, and `--eval-baseline` delta card | **Shipped (`ML0`)** |
 | **Weight-Space Surgery & Abliteration (`ML1`)** | `--abliterate` (auto Cohen's `d` layer selection + post-norm-compensated orthogonalization) & `--bake-vector` (`--mode add\|project\|scale`, exact FP32 residual bias or matrix bake) | **Shipped (`ML1`)** |
 | **Universal Runtime LoRA & Streaming Bake (`ML2`)** | `--lora PATH[:SCALE]` (up to 4 stacked PEFT `.safetensors` / GGUF adapters on CPU & Vulkan GPU + `/v1/settings` live hot-swap) & `--merge-lora` streaming `.vklm` fusion | **Shipped (`ML2`)** |
+| **Streaming Model Merging & Franken-Models (`ML3`)** | `--merge RECIPE.json -o OUT.vklm` (or direct `--method linear\|slerp\|task\|ties\|dare-ties\|dare-linear\|passthrough`, Franken-layer stacking, MoE `expert_splices`, `lab.provenance`) | **Shipped (`ML3`)** |
 | **Web Studio Control Plane** | `--serve` interactive Preact UI (`ui/src/*`) with library scanning, download/convert modals, live SSE streaming, and `/v1/settings` | Shipped (`v1.19.0`) |
 
 ---
@@ -113,17 +114,18 @@ Recommended execution order: **`ML0` -> `ML1` -> `ML2` -> `ML3` -> `ML4` -> `ML5
 
 ---
 
-### Wave ML3 — Streaming C23 Model Merging / "Franken-Models" (`#6`)
-**Why:** Standard Python merge tools (`mergekit`) frequently require 64–128 GB RAM to hold multiple FP16 checkpoints. `vkllm` can stream tensors one layer at a time directly from mmap'd `.safetensors` or `.vklm` shards into a quantized `.vklm`.
+### Wave ML3 — Streaming C23 Model Merging / "Franken-Models" (`#6`) (Shipped)
+**Why:** Standard Python merge tools (`mergekit`) frequently require 64–128 GB RAM to hold multiple FP16 checkpoints. `vkllm` streams tensors one chunk/layer at a time directly from mmap'd `.vklm` or HuggingFace `.safetensors` shards into a quantized `.vklm` with `< 256 MB` scratch RAM.
 
-- **CLI Surface:**
-  - `vkllm --merge RECIPE.json -o OUT.vklm [--quant q4|kf4|q2 --hadamard] [--imatrix CAL.imat]`
+- **CLI Surface (Shipped):**
+  - Recipe mode: `vkllm --merge RECIPE.json -o OUT.vklm [--quant q4|kf4|iq4nl|q3|q2|tq2|q8|f32] [--hadamard] [--imatrix CAL.imat]`
+  - Direct CLI shorthand: `vkllm --merge --method linear|slerp|task|ties|dare-ties|dare-linear|passthrough [-b BASE.vklm] MODEL_A[:W] MODEL_B[:W] [...] -o OUT.vklm [--slerp-t 0.5] [--density 0.5] [--seed 42]`
 - **Supported Merge Algorithms:**
   - **Linear / Weighted Average** (`sum(w_i * T_i)`)
-  - **SLERP** (Spherical Linear Interpolation per tensor with configurable `t` curve across layer depth)
-  - **Task Arithmetic** (`base + sum(w_i * (M_i - base))`)
-  - **TIES & DARE-TIES** (Trim low-magnitude deltas, elect consensus sign, disjoint merge, optional deterministic Bernoulli drop + rescale)
-  - **Passthrough Layer Stacking ("Franken-Dense" / "Franken-MoE"):** Slice and re-index layer ranges from compatible checkpoints (and optionally splice domain-specialist MoE experts) with automatic metadata updates.
+  - **SLERP** (Spherical Linear Interpolation per row with scalar `t`, layer-depth `t_curve`, and `filter_overrides`)
+  - **Task Arithmetic** (`base + lambda * sum(w_i * (M_i - base))`)
+  - **TIES, DARE-TIES & DARE-Linear** (Quickselect magnitude trimming, stateless SplitMix64 Bernoulli drop + rescale, consensus sign election, disjoint merge — bit-exact across thread counts)
+  - **Passthrough Layer Stacking ("Franken-Dense" / "Franken-MoE") & `expert_splices`:** Slice and re-index layer ranges from compatible checkpoints (updating `C_LAYERS` and per-layer `layer_types`), optionally splice domain-specialist MoE experts + router rows, un-rotate Hadamard inputs cleanly, and embed UTF-8 JSON provenance (`lab.provenance`).
 - **Acceptance Criteria:**
   - Merges two 30B models into a quantized `.vklm` within `< 12 GB` peak RAM.
   - Deterministic output checksum for identical recipe + seed, verified by `--eval`.

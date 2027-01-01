@@ -3730,7 +3730,10 @@ static void deltanet(Model *m, Layer *L, int T, int *finished) {
         mm_run(m, j, 4);
 #endif
     }
-    if (m->lora_active && L->idx >= 0) lora_apply_cpu(m, L->idx, LORA_ROLE_LIN_IN, m->X, D, m->QKV, CD, CD, T);
+    if (m->lora_active && L->idx >= 0) {
+        lora_apply_cpu(m, L->idx, LORA_ROLE_LIN_IN, m->X, D, m->QKV, CD, CD, T);
+        lora_apply_cpu(m, L->idx, LORA_ROLE_LIN_Z,  m->X, D, m->Z,   VD, VD, T);
+    }
     const char *inspect=(!m->slot0 && L==m->layers && T>1 && T<=256)?getenv("VKLLM_RESIDUAL_TRACE"):NULL;
     int stages=inspect && !strcmp(inspect,"1");
     if (stages) {
@@ -8404,6 +8407,7 @@ static const QMat *lora_layer_qmat(const Model *m, int layer, int role) {
     case LORA_ROLE_SH_DOWN:  return L->moe ? &L->sh_down : NULL;
     case LORA_ROLE_LIN_IN:   return !L->full ? (m->lfm2 ? &L->short_in : &L->qkv) : NULL;
     case LORA_ROLE_LIN_OUT:  return !L->full ? (m->lfm2 ? &L->short_out : &L->out) : NULL;
+    case LORA_ROLE_LIN_Z:    return (!L->full && !m->lfm2) ? &L->z : NULL;
     default: return NULL;
     }
 }

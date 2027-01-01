@@ -141,6 +141,7 @@ typedef struct {
     int aliased;                  /* 1: aliases another Buf's VkDeviceMemory (never account or free mem) */
 } Buf;
 typedef struct { Addr d, s, m; int type, cols, rowb; int64_t rows; } GMat;   /* m: minimums of Q3 / Q2A; rowb: EXL3 row bytes */
+#define GPU_LORA_ROLES 13
 typedef struct { GMat A, B; int r_pad, rows, cols; } GLoraMod;
 typedef struct { GMat down, up, inj; Addr norm; } GHc;
 typedef struct {
@@ -228,7 +229,7 @@ struct Gpu {
     int lora_n, lora_active;
     uint32_t lora_gen;
     float lora_scale[4];
-    GLoraMod *lora_slot;         /* [4 * MAX_LAYERS * 12] when lora_n > 0 */
+    GLoraMod *lora_slot;         /* [4 * MAX_LAYERS * GPU_LORA_ROLES] when lora_n > 0 */
     /* M1.2b: workspace-to-expert-cache lending (prefill scratch + xg aliased over top of pool_gu) */
     int ws_lend, ws_perm, ws_mode, ws_dirty;
     Buf scratch_dec, scratch_pre;
@@ -4397,19 +4398,19 @@ static void add_bias(Gpu *g, Addr y, int stride, Addr bias, int n, int T) {
     ew(g, e);
 }
 static int gpu_has_lora_role(const Gpu *g, int layer, int role) {
-    if (!g || !g->lora_active || !g->lora_slot || layer < 0 || layer >= MAX_LAYERS || role < 0 || role >= 12) return 0;
+    if (!g || !g->lora_active || !g->lora_slot || layer < 0 || layer >= MAX_LAYERS || role < 0 || role >= GPU_LORA_ROLES) return 0;
     for (int a = 0; a < g->lora_n; a++) {
         if (fabsf(g->lora_scale[a]) <= 1e-8f) continue;
-        if (g->lora_slot[(a * MAX_LAYERS + layer) * 12 + role].A.d) return 1;
+        if (g->lora_slot[(a * MAX_LAYERS + layer) * GPU_LORA_ROLES + role].A.d) return 1;
     }
     return 0;
 }
 static void gpu_lora_apply(Gpu *g, int layer, int role, Addr x, int xs, Addr y, int ys, int nout, int T) {
-    if (!g || !g->lora_active || !g->lora_slot || layer < 0 || layer >= MAX_LAYERS || role < 0 || role >= 12) return;
+    if (!g || !g->lora_active || !g->lora_slot || layer < 0 || layer >= MAX_LAYERS || role < 0 || role >= GPU_LORA_ROLES) return;
     for (int a = 0; a < g->lora_n; a++) {
         float sc_v = g->lora_scale[a];
         if (fabsf(sc_v) <= 1e-8f) continue;
-        const GLoraMod *mod = &g->lora_slot[(a * MAX_LAYERS + layer) * 12 + role];
+        const GLoraMod *mod = &g->lora_slot[(a * MAX_LAYERS + layer) * GPU_LORA_ROLES + role];
         if (!mod->A.d || !mod->B.d || mod->rows != nout || mod->cols != xs) continue;
         mm(g, &mod->A, x, xs, g->lora_r, mod->r_pad, T, 0, 0, 1);
         if (fabsf(sc_v - 1.0f) > 1e-7f) {
@@ -4458,7 +4459,7 @@ int gpu_lora_upload(Gpu *g, int n_adapters, const float *scales,
     for (int a = 0; a < n_adapters; a++) {
         for (int i = 0; i < n_mods[a]; i++) {
             const GpuLoraModDesc *d = &mods[a][i];
-            if (d->layer < g->first || d->layer >= g->last || d->role < 0 || d->role >= 12) continue;
+            if (d->layer < g->first || d->layer >= g->last || d->role < 0 || d->role >= GPU_LORA_ROLES) continue;
             if (d->r_pad <= 0 || (d->r_pad & 3) || d->cols <= 0 || (d->cols & 3) || d->rows <= 0) continue;
             wbytes += ALIGN((VkDeviceSize)d->r_pad * (VkDeviceSize)d->cols * 4u);
             wbytes += ALIGN((VkDeviceSize)d->rows * (VkDeviceSize)d->r_pad * 4u);
@@ -4472,7 +4473,7 @@ int gpu_lora_upload(Gpu *g, int n_adapters, const float *scales,
     int Bc = g->m->Bcap > 0 ? g->m->Bcap : 256;
     VkDeviceSize r_sz = VEC((size_t)Bc * (size_t)max_r);
     VkDeviceSize y_sz = VEC((size_t)Bc * (size_t)max_out);
-    g->lora_slot = (GLoraMod *)calloc((size_t)4 * MAX_LAYERS * 12u, sizeof(GLoraMod));
+    g->lora_slot = (GLoraMod *)calloc((size_t)4 * MAX_LAYERS * (size_t)GPU_LORA_ROLES, sizeof(GLoraMod));
     if (!g->lora_slot ||
         buf_create(g, GPU_MEM_WEIGHTS, &g->lora_wbuf, wbytes, g->uma) ||
         buf_create(g, GPU_MEM_WORKSPACE, &g->lora_sbuf, r_sz + y_sz, 0)) {
@@ -4498,7 +4499,7 @@ int gpu_lora_upload(Gpu *g, int n_adapters, const float *scales,
         g->lora_scale[a] = scales[a];
         for (int i = 0; i < n_mods[a]; i++) {
             const GpuLoraModDesc *d = &mods[a][i];
-            if (d->layer < g->first || d->layer >= g->last || d->role < 0 || d->role >= 12) continue;
+            if (d->layer < g->first || d->layer >= g->last || d->role < 0 || d->role >= GPU_LORA_ROLES) continue;
             if (d->r_pad <= 0 || (d->r_pad & 3) || d->cols <= 0 || (d->cols & 3) || d->rows <= 0) continue;
             size_t abytes = (size_t)d->r_pad * (size_t)d->cols * 4u;
             size_t bbytes = (size_t)d->rows * (size_t)d->r_pad * 4u;
@@ -4518,7 +4519,7 @@ int gpu_lora_upload(Gpu *g, int n_adapters, const float *scales,
             }
             Addr b_addr = g->lora_wbuf.addr + off;
             off += ALIGN(bbytes);
-            GLoraMod *slot = &g->lora_slot[(a * MAX_LAYERS + d->layer) * 12 + d->role];
+            GLoraMod *slot = &g->lora_slot[(a * MAX_LAYERS + d->layer) * GPU_LORA_ROLES + d->role];
             slot->A = (GMat){ a_addr, 0, 0, WT_F32, d->cols, 0, d->r_pad };
             slot->B = (GMat){ b_addr, 0, 0, WT_F32, d->r_pad, 0, d->rows };
             slot->r_pad = d->r_pad; slot->rows = d->rows; slot->cols = d->cols;
@@ -4680,6 +4681,7 @@ static void deltanet(Gpu *g, GpuGraph *m, GLayer *G, int T) {
     mm(g, &G->a, s[S_X], D, s[S_BA] + 4 * (Addr)nv, 2 * nv, T, 0, 0, 1);
     group(g, 0);
     gpu_lora_apply(g, (int)(G - g->L), 10, s[S_X], D, s[S_QKV], CD, CD, T);
+    gpu_lora_apply(g, (int)(G - g->L), 12, s[S_X], D, s[S_Z], VD, VD, T);
     int tap=m->moe_stages && !m->slot0 && G==g->L;
     if (tap) {
         stage_copy(g,"qkv",s[S_QKV],T,CD);

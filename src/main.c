@@ -487,6 +487,7 @@ static void usage(void) {
         "  --bake-vector VEC.gguf[:SCALE] -m IN.vklm -o OUT.vklm  bake steering vector(s) permanently (--mode add|project|scale)\n"
         "  --lora PATH[:SCALE]             attach runtime LoRA adapter (PEFT dir, .safetensors, or .gguf; repeatable up to 4)\n"
         "  --merge-lora -m BASE.vklm ADAPTER[:SCALE] [...] -o OUT.vklm  stream-merge LoRA adapter(s) permanently into .vklm\n"
+        "  --merge RECIPE.json -o OUT.vklm stream-merge models (linear, slerp, task, ties, dare-ties, passthrough Franken-models)\n"
         "  --bench-ram     measure how fast this computer reads RAM (the speed limit for writing)\n"
         "  --profile       after each answer, show where the time went\n"
         "  --decide FILE   JEV decision model: answer the typed questions in FILE.json (- = stdin) in one pass each and print\n"
@@ -14916,6 +14917,7 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--abliterate")) return run_abliterate_cli(argc, argv);
         if (!strcmp(a, "--bake-vector")) return run_bake_vector_cli(argc, argv);
         if (!strcmp(a, "--merge-lora")) return run_merge_lora_cli(argc, argv);
+        if (!strcmp(a, "--merge")) return run_merge_cli(argc, argv);
     }
     Settings s; defaults(&s);
     const char *prompt = NULL, *prompt_file = NULL, *cfg_arg = NULL;

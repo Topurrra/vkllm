@@ -9616,3 +9616,1232 @@ int vkllm_merge_lora_vklm(const MergeLoraOptions *opt, char *err, size_t err_cap
     unmap_file(&mf);
     return rc;
 }
+
+/* ============================================================================
+ * Wave ML3: Streaming C23 Model Merging / "Franken-Models" (--merge)
+ * ============================================================================ */
+
+#define MERGE_MAX_SOURCES 32
+
+static uint64_t merge_fnv1a64(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    if (!s) return h;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static inline float merge_dare_uniform01(uint64_t seed, uint64_t thash, uint32_t midx, uint64_t eidx) {
+    uint64_t z = seed ^ (thash * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)midx * 0xBF58476D1CE4E5B9ULL);
+    z += eidx * 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    return (float)(z >> 40) * (1.0f / 16777216.0f);
+}
+
+static float merge_quickselect_f32(float *a, size_t n, size_t k) {
+    if (n == 0) return 0.0f;
+    if (k >= n) k = n - 1;
+    size_t lo = 0, hi = n - 1;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        float p0 = a[lo], p1 = a[mid], p2 = a[hi];
+        /* Median-of-three pivot */
+        size_t piv_i = (p0 < p1) ? ((p1 < p2) ? mid : ((p0 < p2) ? hi : lo))
+                                 : ((p0 < p2) ? lo  : ((p1 < p2) ? hi : mid));
+        float piv = a[piv_i];
+        a[piv_i] = a[hi]; a[hi] = piv;
+        size_t lt = lo, gt = hi, i = lo;
+        while (i <= gt) {
+            if (a[i] < piv) {
+                float tmp = a[lt]; a[lt] = a[i]; a[i] = tmp;
+                lt++; i++;
+            } else if (a[i] > piv) {
+                float tmp = a[i]; a[i] = a[gt]; a[gt] = tmp;
+                if (gt == 0) break;
+                gt--;
+            } else {
+                i++;
+            }
+        }
+        if (k < lt) {
+            if (lt == 0) break;
+            hi = lt - 1;
+        } else if (k > gt) {
+            lo = gt + 1;
+        } else {
+            return piv;
+        }
+    }
+    return a[lo];
+}
+
+typedef struct {
+    char path[1024];
+    int is_vklm;
+    /* .vklm fields */
+    MappedFile mf;
+    const VkllmHeader *hdr;
+    const VkllmTensor *dir;
+    const int64_t *hm;     /* optional hadamard.map [nl * 3] */
+    int nl;
+    /* .safetensors directory fields */
+    StIndex st;
+    char **st_vklm_names;  /* [st.n_tensors] mapped canonical .vklm names */
+    ModelCfg st_mc;
+} MergeSource;
+
+static void merge_source_close(MergeSource *s) {
+    if (!s) return;
+    if (s->is_vklm) {
+        unmap_file(&s->mf);
+    } else {
+        if (s->st_vklm_names) {
+            for (int i = 0; i < s->st.n_tensors; i++) free(s->st_vklm_names[i]);
+            free(s->st_vklm_names);
+        }
+        st_index_free(&s->st);
+    }
+    memset(s, 0, sizeof *s);
+}
+
+static int merge_path_is_vklm(const char *path) {
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f) return 0;
+    char magic[8] = {0};
+    size_t nr = fread(magic, 1, 8, f);
+    fclose(f);
+    return nr == 8 && (memcmp(magic, VKLLM_MAGIC, 8) == 0 || memcmp(magic, Q4PC_MAGIC, 8) == 0);
+}
+
+static int merge_source_open(MergeSource *s, const char *path, const VkllmHeader *anchor_hdr, char *err, size_t err_cap) {
+    memset(s, 0, sizeof *s);
+    snprintf(s->path, sizeof s->path, "%s", path);
+    if (merge_path_is_vklm(path)) {
+        if (map_file(path, &s->mf) != 0 || s->mf.size < sizeof(VkllmHeader)) {
+            set_err(err, err_cap, "Cannot open .vklm file '%s'.", path);
+            return -1;
+        }
+        s->hdr = (const VkllmHeader *)s->mf.base;
+        if ((memcmp(s->hdr->magic, VKLLM_MAGIC, 8) != 0 && memcmp(s->hdr->magic, Q4PC_MAGIC, 8) != 0) ||
+            s->hdr->version < 1 || s->hdr->version > VKLLM_VERSION || s->hdr->n_tensors == 0 ||
+            s->hdr->dir_offset + (uint64_t)s->hdr->n_tensors * sizeof(VkllmTensor) > s->mf.size ||
+            s->hdr->tok_offset + s->hdr->tok_size > s->mf.size) {
+            unmap_file(&s->mf);
+            set_err(err, err_cap, "Unsupported or malformed .vklm header in '%s'.", path);
+            return -1;
+        }
+        s->dir = (const VkllmTensor *)(s->mf.base + s->hdr->dir_offset);
+        if (vklm_dir_find(s->dir, s->hdr->n_tensors, "moe.slim_map") != NULL) {
+            unmap_file(&s->mf);
+            set_err(err, err_cap, "Cannot merge split-tier --slim-moe .vklm '%s'; merge full models first, then run --slim-moe.", path);
+            return -1;
+        }
+        s->nl = s->hdr->cfg[C_LAYERS];
+        const VkllmTensor *hmt = vklm_dir_find(s->dir, s->hdr->n_tensors, "hadamard.map");
+        if (hmt && hmt->type == WT_I64 && hmt->nbytes >= (uint64_t)s->nl * 3u * 8u)
+            s->hm = (const int64_t *)(s->mf.base + hmt->offset);
+        s->is_vklm = 1;
+        return 0;
+    }
+    if (!anchor_hdr) {
+        set_err(err, err_cap, "Anchor model '%s' must be a .vklm checkpoint (run vkllm --convert first).", path);
+        return -1;
+    }
+    if (st_load_dir(&s->st, path, err, err_cap) != 0) return -1;
+    memset(&s->st_mc, 0, sizeof s->st_mc);
+    memcpy(s->st_mc.cfg, anchor_hdr->cfg, sizeof s->st_mc.cfg);
+    int gflags = anchor_hdr->cfg[C_G_FLAGS];
+    s->st_mc.is_gemma = (gflags & 2) != 0;
+    s->st_mc.is_si = (gflags & 8) != 0;
+    s->st_mc.is_muse = (gflags & GFLAG_MUSE) != 0;
+    s->nl = anchor_hdr->cfg[C_LAYERS];
+    s->st_vklm_names = (char **)calloc((size_t)(s->st.n_tensors > 0 ? s->st.n_tensors : 1), sizeof(char *));
+    if (!s->st_vklm_names) {
+        st_index_free(&s->st);
+        set_err(err, err_cap, "Out of memory mapping safetensors names for '%s'.", path);
+        return -1;
+    }
+    for (int i = 0; i < s->st.n_tensors; i++) {
+        char mapped[160];
+        map_tensor_name(&s->st_mc, s->st.tensors[i].norm_name, mapped, sizeof mapped);
+        s->st_vklm_names[i] = xstrdup(mapped);
+    }
+    s->is_vklm = 0;
+    return 0;
+}
+
+static int merge_find_or_open_source(MergeSource *srcs, int *n_srcs, const char *path,
+                                     const VkllmHeader *anchor_hdr, char *err, size_t err_cap) {
+    for (int i = 0; i < *n_srcs; i++) {
+        if (bake_same_path(srcs[i].path, path)) return i;
+    }
+    if (*n_srcs >= MERGE_MAX_SOURCES) {
+        set_err(err, err_cap, "Too many distinct input models (max %d).", MERGE_MAX_SOURCES);
+        return -1;
+    }
+    if (merge_source_open(&srcs[*n_srcs], path, anchor_hdr, err, err_cap) != 0) return -1;
+    return (*n_srcs)++;
+}
+
+static const StTensor *merge_st_find(const MergeSource *s, const char *vklm_name) {
+    if (!s || s->is_vklm || !s->st_vklm_names) return NULL;
+    for (int i = 0; i < s->st.n_tensors; i++) {
+        if (s->st_vklm_names[i] && !strcmp(s->st_vklm_names[i], vklm_name))
+            return &s->st.tensors[i];
+    }
+    return NULL;
+}
+
+static int merge_source_has_hadamard_on(const MergeSource *s, const char *tname, int *out_hb, uint32_t *out_rseed) {
+    if (out_hb) *out_hb = 0;
+    if (out_rseed) *out_rseed = 0;
+    if (!s || !s->is_vklm || !s->hm || !tname) return 0;
+    const char *tail = NULL;
+    int lid = parse_layer_tail(tname, s->nl < 256 ? s->nl : 256, &tail);
+    if (lid < 0 || !tail) return 0;
+    uint32_t hbit = merge_lora_tensor_had_bit(tail);
+    if (!hbit) return 0;
+    uint32_t mask = (uint32_t)s->hm[lid * 3 + 0];
+    int hb = (int)s->hm[lid * 3 + 1];
+    uint32_t seed = (uint32_t)s->hm[lid * 3 + 2];
+    if ((mask & hbit) && had_valid_block(hb)) {
+        if (out_hb) *out_hb = hb;
+        if (out_rseed) *out_rseed = had_role_seed(seed, lid, hbit);
+        return 1;
+    }
+    return 0;
+}
+
+static int merge_source_read_row(const MergeSource *s, const char *tname, int ndim, const uint64_t shape[4],
+                                 int64_t row_idx, int cols, uint8_t *unrp_tmp, float *out_f32) {
+    if (s->is_vklm) {
+        const VkllmTensor *t = vklm_dir_find(s->dir, s->hdr->n_tensors, tname);
+        if (!t) return -1;
+        if ((int)t->ndim != ndim) return -1;
+        for (int d = 0; d < ndim; d++) if (t->shape[d] != shape[d]) return -1;
+        conv_dequant_vklm_row((int)t->type, s->mf.base + t->offset, row_idx, cols, unrp_tmp, out_f32);
+        int hb = 0; uint32_t rseed = 0;
+        if (merge_source_has_hadamard_on(s, tname, &hb, &rseed) && (cols % hb) == 0)
+            had_inverse_row(out_f32, cols, hb, rseed);
+        return 0;
+    }
+    int norm_shift = needs_norm_shift(&s->st_mc, tname);
+    const StTensor *st = merge_st_find(s, tname);
+    if (st) {
+        if (st->ndim == ndim) {
+            int ok = 1;
+            for (int d = 0; d < ndim; d++) if (st->shape[d] != shape[d]) { ok = 0; break; }
+            if (ok) {
+                decode_row_to_f32(st->data + (size_t)row_idx * (size_t)cols * st->elem_size,
+                                  st->dtype, cols, out_f32, norm_shift);
+                return 0;
+            }
+        }
+    }
+    /* Fallback for HF per-expert 2D tensors mapped into 3D MoE tensors */
+    if (ndim == 3) {
+        const char *tail = NULL;
+        int lid = parse_layer_tail(tname, 256, &tail);
+        if (lid >= 0 && tail) {
+            int64_t rps = (int64_t)shape[1];
+            int e = (int)(row_idx / rps);
+            int lr = (int)(row_idx % rps);
+            char ename[160];
+            if (!strcmp(tail, "mlp.experts.gate_up_proj")) {
+                int half = (int)(rps / 2);
+                if (lr < half) {
+                    snprintf(ename, sizeof ename, "layers.%d.mlp.experts.%d.gate_proj.weight", lid, e);
+                    const StTensor *te = merge_st_find(s, ename);
+                    if (te && te->ndim == 2 && (int)te->shape[0] == half && (int)te->shape[1] == cols) {
+                        decode_row_to_f32(te->data + (size_t)lr * (size_t)cols * te->elem_size, te->dtype, cols, out_f32, 0);
+                        return 0;
+                    }
+                } else {
+                    snprintf(ename, sizeof ename, "layers.%d.mlp.experts.%d.up_proj.weight", lid, e);
+                    const StTensor *te = merge_st_find(s, ename);
+                    if (te && te->ndim == 2 && (int)te->shape[0] == half && (int)te->shape[1] == cols) {
+                        decode_row_to_f32(te->data + (size_t)(lr - half) * (size_t)cols * te->elem_size, te->dtype, cols, out_f32, 0);
+                        return 0;
+                    }
+                }
+            } else if (!strcmp(tail, "mlp.experts.down_proj")) {
+                snprintf(ename, sizeof ename, "layers.%d.mlp.experts.%d.down_proj.weight", lid, e);
+                const StTensor *te = merge_st_find(s, ename);
+                if (te && te->ndim == 2 && (int)te->shape[0] == (int)rps && (int)te->shape[1] == cols) {
+                    decode_row_to_f32(te->data + (size_t)lr * (size_t)cols * te->elem_size, te->dtype, cols, out_f32, 0);
+                    return 0;
+                }
+            }
+        }
+    }
+    return -1;
+}
+
+static float merge_resolve_slerp_t(const MergeModelsOptions *opt, const char *out_name, int out_layer, int out_nl) {
+    float t = opt->t;
+    if (out_layer >= 0 && opt->t_curve && opt->n_t_curve >= 2) {
+        float u = (out_nl > 1) ? ((float)out_layer / (float)(out_nl - 1)) : 0.0f;
+        if (u < 0.0f) u = 0.0f;
+        if (u > 1.0f) u = 1.0f;
+        float pos = u * (float)(opt->n_t_curve - 1);
+        int i0 = (int)pos;
+        if (i0 >= opt->n_t_curve - 1) i0 = opt->n_t_curve - 2;
+        float frac = pos - (float)i0;
+        t = opt->t_curve[i0] * (1.0f - frac) + opt->t_curve[i0 + 1] * frac;
+    } else if (out_layer < 0 && opt->t_curve && opt->n_t_curve >= 2 && opt->t < 0.0f) {
+        t = 0.5f * (opt->t_curve[0] + opt->t_curve[opt->n_t_curve - 1]);
+    }
+    for (int i = 0; i < opt->n_overrides; i++) {
+        if (opt->overrides[i].filter && opt->overrides[i].filter[0] && strstr(out_name, opt->overrides[i].filter))
+            t = opt->overrides[i].t;
+    }
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return t;
+}
+
+static void merge_slerp_row(const float *a, const float *b, int cols, float t, float *out) {
+    if (t <= 1e-7f) { memcpy(out, a, (size_t)cols * 4u); return; }
+    if (t >= 1.0f - 1e-7f) { memcpy(out, b, (size_t)cols * 4u); return; }
+    double na2 = 0.0, nb2 = 0.0, ab = 0.0;
+    for (int c = 0; c < cols; c++) {
+        double av = (double)a[c], bv = (double)b[c];
+        na2 += av * av; nb2 += bv * bv; ab += av * bv;
+    }
+    double na = sqrt(na2), nb = sqrt(nb2);
+    if (na < 1e-12 || nb < 1e-12) {
+        double omt = 1.0 - (double)t;
+        for (int c = 0; c < cols; c++) out[c] = (float)(omt * (double)a[c] + (double)t * (double)b[c]);
+        return;
+    }
+    double dot = ab / (na * nb);
+    if (dot > 1.0) dot = 1.0;
+    if (dot < -1.0) dot = -1.0;
+    if (fabs(dot) > 0.9995) {
+        double omt = 1.0 - (double)t;
+        for (int c = 0; c < cols; c++) out[c] = (float)(omt * (double)a[c] + (double)t * (double)b[c]);
+        return;
+    }
+    double theta = acos(dot);
+    double sin_th = sin(theta);
+    double ca = sin((1.0 - (double)t) * theta) / sin_th;
+    double cb = sin((double)t * theta) / sin_th;
+    double mag = (1.0 - (double)t) * na + (double)t * nb;
+    double sa = mag * ca / na;
+    double sb = mag * cb / nb;
+    for (int c = 0; c < cols; c++)
+        out[c] = (float)(sa * (double)a[c] + sb * (double)b[c]);
+}
+
+static int merge_is_residual_writer_tail(const char *tail) {
+    if (!tail) return 0;
+    return !strcmp(tail, "self_attn.o_proj.weight") ||
+           !strcmp(tail, "linear_attn.out_proj.weight") ||
+           !strcmp(tail, "shortconv.out_proj.weight") ||
+           !strcmp(tail, "mlp.down_proj.weight") ||
+           !strcmp(tail, "mlp.experts.down_proj") ||
+           !strcmp(tail, "mlp.shared_expert.down_proj.weight");
+}
+
+static const char *merge_method_name(int method) {
+    switch (method) {
+    case MERGE_METHOD_LINEAR:      return "linear";
+    case MERGE_METHOD_SLERP:       return "slerp";
+    case MERGE_METHOD_TASK_ARITH:  return "task_arithmetic";
+    case MERGE_METHOD_TIES:        return "ties";
+    case MERGE_METHOD_DARE_TIES:   return "dare_ties";
+    case MERGE_METHOD_DARE_LINEAR: return "dare_linear";
+    case MERGE_METHOD_PASSTHROUGH: return "passthrough";
+    default:                       return "unknown";
+    }
+}
+
+typedef struct {
+    const MergeSource *srcs;
+    int base_idx;
+    const int *model_idx;
+    const float *weights;
+    int n_models;
+    int method;
+    float slerp_t;
+    float lambda;
+    float slice_scale;
+    const char *src_tname;
+    int ndim;
+    uint64_t shape[4];
+    int64_t row_off, n_rows;
+    int cols;
+    int out_layer;
+    const char *out_tail;
+    int is_moe_ex; /* 1 = gate_up_proj, 2 = down_proj, 3 = mlp.gate.weight, 4 = e_score_correction_bias */
+    int64_t rows_per_ex;
+    const MergeExpertSplice *splices;
+    const int *splice_src_idx;
+    int n_splices;
+    int dst_qtype, do_repack;
+    int had_block;
+    uint32_t had_rseed;
+    const QimatData *qim;
+    size_t dst_rb, max_src_rb;
+    uint8_t *dst_buf;
+    float *thread_f32;     /* [max_threads * (n_bufs * cols)] */
+    uint8_t *thread_unrp;  /* [max_threads * max_src_rb] */
+    uint8_t *thread_tmp4;  /* [max_threads * 4 * dst_rb] */
+    int max_threads;
+    int rows_per_task;
+    volatile int err_flag;
+} MergeStreamCtx;
+
+static int merge_find_expert_splice(const MergeStreamCtx *c, int expert_idx, int *out_src_layer, int *out_src_expert, int *out_src_idx) {
+    if (!c->splices || c->n_splices <= 0 || c->out_layer < 0 || expert_idx < 0) return 0;
+    for (int i = c->n_splices - 1; i >= 0; i--) {
+        const MergeExpertSplice *sp = &c->splices[i];
+        if (c->out_layer < sp->layer_start || c->out_layer >= sp->layer_end) continue;
+        if (sp->dst_expert != expert_idx) continue;
+        if ((c->is_moe_ex == 3 || c->is_moe_ex == 4) && !sp->copy_router) continue;
+        *out_src_layer = (sp->src_layer >= 0) ? sp->src_layer : c->out_layer;
+        *out_src_expert = sp->src_expert;
+        *out_src_idx = c->splice_src_idx[i];
+        return 1;
+    }
+    return 0;
+}
+
+static int merge_compute_simple_row(const MergeStreamCtx *c, int64_t gr, float *acc, float *tmp_a, float *tmp_b, uint8_t *unrp) {
+    /* Check expert splice override for 3D MoE or router row */
+    if (c->is_moe_ex == 1 || c->is_moe_ex == 2) {
+        int e = (int)(gr / c->rows_per_ex);
+        int lr = (int)(gr % c->rows_per_ex);
+        int sl = 0, se = 0, si = -1;
+        if (merge_find_expert_splice(c, e, &sl, &se, &si)) {
+            char sname[160];
+            snprintf(sname, sizeof sname, "layers.%d.%s", sl, c->out_tail);
+            int64_t srow = (int64_t)se * c->rows_per_ex + (int64_t)lr;
+            return merge_source_read_row(&c->srcs[si], sname, c->ndim, c->shape, srow, c->cols, unrp, acc);
+        }
+    } else if (c->is_moe_ex == 3) {
+        int e = (int)gr;
+        int sl = 0, se = 0, si = -1;
+        if (merge_find_expert_splice(c, e, &sl, &se, &si)) {
+            char sname[160];
+            snprintf(sname, sizeof sname, "layers.%d.%s", sl, c->out_tail);
+            return merge_source_read_row(&c->srcs[si], sname, c->ndim, c->shape, (int64_t)se, c->cols, unrp, acc);
+        }
+    }
+
+    if (c->method == MERGE_METHOD_PASSTHROUGH) {
+        if (merge_source_read_row(&c->srcs[c->model_idx[0]], c->src_tname, c->ndim, c->shape, gr, c->cols, unrp, acc) != 0)
+            return -1;
+        if (c->slice_scale > 0.0f && fabsf(c->slice_scale - 1.0f) > 1e-7f) {
+            for (int j = 0; j < c->cols; j++) acc[j] *= c->slice_scale;
+        }
+    } else if (c->method == MERGE_METHOD_LINEAR) {
+        memset(acc, 0, (size_t)c->cols * 4u);
+        for (int i = 0; i < c->n_models; i++) {
+            float w = c->weights[i];
+            if (fabsf(w) <= 1e-9f) continue;
+            if (merge_source_read_row(&c->srcs[c->model_idx[i]], c->src_tname, c->ndim, c->shape, gr, c->cols, unrp, tmp_a) != 0)
+                return -1;
+            for (int j = 0; j < c->cols; j++) acc[j] += w * tmp_a[j];
+        }
+    } else if (c->method == MERGE_METHOD_SLERP) {
+        if (merge_source_read_row(&c->srcs[c->model_idx[0]], c->src_tname, c->ndim, c->shape, gr, c->cols, unrp, tmp_a) != 0)
+            return -1;
+        if (merge_source_read_row(&c->srcs[c->model_idx[1]], c->src_tname, c->ndim, c->shape, gr, c->cols, unrp, tmp_b) != 0)
+            return -1;
+        merge_slerp_row(tmp_a, tmp_b, c->cols, c->slerp_t, acc);
+    } else if (c->method == MERGE_METHOD_TASK_ARITH) {
+        if (merge_source_read_row(&c->srcs[c->base_idx], c->src_tname, c->ndim, c->shape, gr, c->cols, unrp, tmp_b) != 0)
+            return -1;
+        memcpy(acc, tmp_b, (size_t)c->cols * 4u);
+        for (int i = 0; i < c->n_models; i++) {
+            float w = c->lambda * c->weights[i];
+            if (fabsf(w) <= 1e-9f) continue;
+            if (merge_source_read_row(&c->srcs[c->model_idx[i]], c->src_tname, c->ndim, c->shape, gr, c->cols, unrp, tmp_a) != 0)
+                return -1;
+            for (int j = 0; j < c->cols; j++) acc[j] += w * (tmp_a[j] - tmp_b[j]);
+        }
+    }
+
+    /* Handle 1D router correction bias splices */
+    if (c->is_moe_ex == 4 && c->splices && c->n_splices > 0) {
+        for (int e = 0; e < c->cols; e++) {
+            int sl = 0, se = 0, si = -1;
+            if (merge_find_expert_splice(c, e, &sl, &se, &si)) {
+                char sname[160];
+                snprintf(sname, sizeof sname, "layers.%d.%s", sl, c->out_tail);
+                if (merge_source_read_row(&c->srcs[si], sname, c->ndim, c->shape, 0, c->cols, unrp, tmp_a) == 0 && se >= 0 && se < c->cols)
+                    acc[e] = tmp_a[se];
+            }
+        }
+    }
+    return 0;
+}
+
+static void merge_simple_worker(void *vctx, int task, int thread) {
+    MergeStreamCtx *c = (MergeStreamCtx *)vctx;
+    int tid = (thread >= 0 && thread < c->max_threads) ? thread : 0;
+    float *acc = c->thread_f32 + (size_t)tid * 3u * (size_t)c->cols;
+    float *tmp_a = acc + c->cols;
+    float *tmp_b = tmp_a + c->cols;
+    uint8_t *unrp = c->thread_unrp + (size_t)tid * c->max_src_rb;
+    uint8_t *tmp4 = c->thread_tmp4 ? (c->thread_tmp4 + (size_t)tid * 4u * c->dst_rb) : NULL;
+    int64_t r0 = (int64_t)task * c->rows_per_task;
+    int64_t r1 = r0 + c->rows_per_task;
+    if (r1 > c->n_rows) r1 = c->n_rows;
+    if (c->do_repack) {
+        for (int64_t r = r0; r < r1; r += 4) {
+            for (int i = 0; i < 4; i++) {
+                if (merge_compute_simple_row(c, c->row_off + r + i, acc, tmp_a, tmp_b, unrp) != 0) {
+                    c->err_flag = 1; return;
+                }
+                if (c->had_block) had_transform_row(acc, c->cols, c->had_block, c->had_rseed);
+                quant_row_dispatch_imp(c->dst_qtype, acc, c->cols, NULL, tmp4 + (size_t)i * c->dst_rb);
+            }
+            weight_repack_tile(c->dst_qtype, tmp4, c->cols, c->dst_buf + (size_t)r * c->dst_rb);
+        }
+    } else {
+        for (int64_t r = r0; r < r1; r++) {
+            if (merge_compute_simple_row(c, c->row_off + r, acc, tmp_a, tmp_b, unrp) != 0) {
+                c->err_flag = 1; return;
+            }
+            if (c->had_block) had_transform_row(acc, c->cols, c->had_block, c->had_rseed);
+            quant_row_dispatch_imp(c->dst_qtype, acc, c->cols, NULL, c->dst_buf + (size_t)r * c->dst_rb);
+        }
+    }
+}
+
+typedef struct {
+    const float *out_f32;
+    int cols, dst_qtype, do_repack, had_block;
+    uint32_t had_rseed;
+    size_t dst_rb;
+    uint8_t *dst_buf;
+    float *thread_f32;
+    uint8_t *thread_tmp4;
+    int max_threads;
+    int64_t n_rows;
+    int rows_per_task;
+} MergeQuantBufCtx;
+
+static void merge_quant_buf_worker(void *vctx, int task, int thread) {
+    const MergeQuantBufCtx *c = (const MergeQuantBufCtx *)vctx;
+    int tid = (thread >= 0 && thread < c->max_threads) ? thread : 0;
+    float *fbuf = c->thread_f32 + (size_t)tid * (size_t)c->cols;
+    uint8_t *tmp4 = c->thread_tmp4 ? (c->thread_tmp4 + (size_t)tid * 4u * c->dst_rb) : NULL;
+    int64_t r0 = (int64_t)task * c->rows_per_task;
+    int64_t r1 = r0 + c->rows_per_task;
+    if (r1 > c->n_rows) r1 = c->n_rows;
+    if (c->do_repack) {
+        for (int64_t r = r0; r < r1; r += 4) {
+            for (int i = 0; i < 4; i++) {
+                const float *src = c->out_f32 + (size_t)(r + i) * (size_t)c->cols;
+                if (c->had_block) {
+                    memcpy(fbuf, src, (size_t)c->cols * 4u);
+                    had_transform_row(fbuf, c->cols, c->had_block, c->had_rseed);
+                    quant_row_dispatch_imp(c->dst_qtype, fbuf, c->cols, NULL, tmp4 + (size_t)i * c->dst_rb);
+                } else {
+                    quant_row_dispatch_imp(c->dst_qtype, src, c->cols, NULL, tmp4 + (size_t)i * c->dst_rb);
+                }
+            }
+            weight_repack_tile(c->dst_qtype, tmp4, c->cols, c->dst_buf + (size_t)r * c->dst_rb);
+        }
+    } else {
+        for (int64_t r = r0; r < r1; r++) {
+            const float *src = c->out_f32 + (size_t)r * (size_t)c->cols;
+            if (c->had_block) {
+                memcpy(fbuf, src, (size_t)c->cols * 4u);
+                had_transform_row(fbuf, c->cols, c->had_block, c->had_rseed);
+                quant_row_dispatch_imp(c->dst_qtype, fbuf, c->cols, NULL, c->dst_buf + (size_t)r * c->dst_rb);
+            } else {
+                quant_row_dispatch_imp(c->dst_qtype, src, c->cols, NULL, c->dst_buf + (size_t)r * c->dst_rb);
+            }
+        }
+    }
+}
+
+static int merge_stream_ties_tensor(VklmWriter *w, const MergeModelsOptions *opt,
+                                    const MergeSource *srcs, int base_idx, const int *model_idx,
+                                    const float *weights, const float *densities, int n_models, int do_norm,
+                                    const char *out_name, const char *src_tname, int ndim, const uint64_t shape[4],
+                                    int64_t total_rows, int cols, int dst_q, int do_rp,
+                                    int had_block, uint32_t had_rseed,
+                                    int out_layer, const char *out_tail, int is_moe_ex, int64_t rows_per_ex,
+                                    const MergeExpertSplice *splices, const int *splice_src_idx, int n_splices,
+                                    size_t max_src_rb, int max_threads, char *err, size_t err_cap) {
+    size_t dst_rb = weight_row_bytes(dst_q, cols);
+    if (!dst_rb) { set_err(err, err_cap, "Unsupported output type %d for '%s'.", dst_q, out_name); return -1; }
+    int64_t slice_rows = (ndim == 3 && rows_per_ex > 0) ? rows_per_ex : total_rows;
+    int64_t max_chunk = (cols > 0) ? ((int64_t)(16 * 1024 * 1024) / (int64_t)cols) : 256;
+    if (max_chunk < 256) max_chunk = 256;
+    if (do_rp) max_chunk = (max_chunk / 4) * 4;
+    if (max_chunk < 4) max_chunk = 4;
+    int64_t chunk_rows = slice_rows < max_chunk ? slice_rows : max_chunk;
+    if (do_rp && chunk_rows >= 4 && chunk_rows < slice_rows) chunk_rows = (chunk_rows / 4) * 4;
+
+    size_t max_elems = (size_t)chunk_rows * (size_t)cols;
+    float *base_buf = (float *)malloc(max_elems * sizeof(float));
+    float *out_buf = (float *)malloc(max_elems * sizeof(float));
+    float **deltas = (float **)calloc((size_t)n_models, sizeof(float *));
+    float *mag_buf = (opt->method == MERGE_METHOD_TIES) ? (float *)malloc(max_elems * sizeof(float)) : NULL;
+    uint8_t *unrp = (uint8_t *)malloc(max_src_rb > 0 ? max_src_rb : 64u);
+    uint8_t *dst_buf = (uint8_t *)malloc((size_t)chunk_rows * dst_rb);
+    float *thread_f32 = (float *)malloc((size_t)max_threads * (size_t)cols * sizeof(float));
+    uint8_t *thread_tmp4 = do_rp ? (uint8_t *)malloc((size_t)max_threads * 4u * dst_rb) : NULL;
+    int oom = (!base_buf || !out_buf || !deltas || (opt->method == MERGE_METHOD_TIES && !mag_buf) ||
+               !unrp || !dst_buf || !thread_f32 || (do_rp && !thread_tmp4));
+    for (int i = 0; i < n_models && !oom; i++) {
+        deltas[i] = (float *)malloc(max_elems * sizeof(float));
+        if (!deltas[i]) oom = 1;
+    }
+    if (oom) {
+        for (int i = 0; i < n_models; i++) free(deltas ? deltas[i] : NULL);
+        free(deltas); free(base_buf); free(out_buf); free(mag_buf);
+        free(unrp); free(dst_buf); free(thread_f32); free(thread_tmp4);
+        set_err(err, err_cap, "Out of memory allocating TIES/DARE chunk buffers for '%s'.", out_name);
+        return -1;
+    }
+
+    uint64_t thash = merge_fnv1a64(out_name);
+    int rc = 0;
+    int n_slices = (ndim == 3 && rows_per_ex > 0) ? (int)shape[0] : 1;
+    for (int sl_idx = 0; sl_idx < n_slices && rc == 0; sl_idx++) {
+        int64_t slice_base_r = (int64_t)sl_idx * slice_rows;
+        for (int64_t off = 0; off < slice_rows && rc == 0; off += chunk_rows) {
+            int64_t nr = slice_rows - off;
+            if (nr > chunk_rows) nr = chunk_rows;
+            size_t elems = (size_t)nr * (size_t)cols;
+
+            /* Check if entire MoE expert slice is replaced by an expert_splice */
+            int sp_sl = 0, sp_se = 0, sp_si = -1;
+            int spliced = 0;
+            if ((is_moe_ex == 1 || is_moe_ex == 2) && splices && n_splices > 0 && out_layer >= 0) {
+                for (int si = n_splices - 1; si >= 0; si--) {
+                    if (out_layer >= splices[si].layer_start && out_layer < splices[si].layer_end &&
+                        splices[si].dst_expert == sl_idx) {
+                        sp_sl = (splices[si].src_layer >= 0) ? splices[si].src_layer : out_layer;
+                        sp_se = splices[si].src_expert;
+                        sp_si = splice_src_idx[si];
+                        spliced = 1;
+                        break;
+                    }
+                }
+            }
+
+            if (spliced) {
+                char sname[160];
+                snprintf(sname, sizeof sname, "layers.%d.%s", sp_sl, out_tail);
+                for (int64_t r = 0; r < nr; r++) {
+                    if (merge_source_read_row(&srcs[sp_si], sname, ndim, shape,
+                                              (int64_t)sp_se * rows_per_ex + off + r, cols,
+                                              unrp, out_buf + (size_t)r * (size_t)cols) != 0) {
+                        set_err(err, err_cap, "Failed reading spliced expert tensor '%s'.", sname);
+                        rc = -1; break;
+                    }
+                }
+            } else {
+                for (int64_t r = 0; r < nr; r++) {
+                    if (merge_source_read_row(&srcs[base_idx], src_tname, ndim, shape,
+                                              slice_base_r + off + r, cols,
+                                              unrp, base_buf + (size_t)r * (size_t)cols) != 0) {
+                        set_err(err, err_cap, "Missing base tensor '%s' during TIES/DARE merge.", src_tname);
+                        rc = -1; break;
+                    }
+                }
+                for (int i = 0; i < n_models && rc == 0; i++) {
+                    float *di = deltas[i];
+                    float p = densities[i];
+                    if (p <= 0.0f) p = opt->density > 0.0f ? opt->density : 0.5f;
+                    if (p > 1.0f) p = 1.0f;
+                    for (int64_t r = 0; r < nr; r++) {
+                        float *row_d = di + (size_t)r * (size_t)cols;
+                        const float *row_b = base_buf + (size_t)r * (size_t)cols;
+                        if (merge_source_read_row(&srcs[model_idx[i]], src_tname, ndim, shape,
+                                                  slice_base_r + off + r, cols, unrp, row_d) != 0) {
+                            set_err(err, err_cap, "Missing tensor '%s' in model '%s'.", src_tname, srcs[model_idx[i]].path);
+                            rc = -1; break;
+                        }
+                        for (int c = 0; c < cols; c++) row_d[c] -= row_b[c];
+                    }
+                    if (rc != 0) break;
+                    if (opt->method == MERGE_METHOD_DARE_TIES || opt->method == MERGE_METHOD_DARE_LINEAR) {
+                        if (p < 1.0f) {
+                            float inv_p = 1.0f / p;
+                            uint64_t gbase = (uint64_t)(slice_base_r + off) * (uint64_t)cols;
+                            for (size_t j = 0; j < elems; j++) {
+                                if (merge_dare_uniform01(opt->seed, thash, (uint32_t)i, gbase + (uint64_t)j) >= p)
+                                    di[j] = 0.0f;
+                                else
+                                    di[j] *= inv_p;
+                            }
+                        }
+                    } else if (opt->method == MERGE_METHOD_TIES && p < 1.0f && elems > 1) {
+                        for (size_t j = 0; j < elems; j++) mag_buf[j] = fabsf(di[j]);
+                        size_t keep = (size_t)ceil((double)p * (double)elems);
+                        if (keep < 1) keep = 1;
+                        if (keep < elems) {
+                            size_t drop = elems - keep;
+                            float tau = merge_quickselect_f32(mag_buf, elems, drop);
+                            for (size_t j = 0; j < elems; j++) {
+                                if (fabsf(di[j]) < tau) di[j] = 0.0f;
+                            }
+                        }
+                    }
+                }
+                if (rc == 0) {
+                    if (opt->method == MERGE_METHOD_DARE_LINEAR) {
+                        for (size_t j = 0; j < elems; j++) {
+                            float acc = 0.0f;
+                            for (int i = 0; i < n_models; i++) acc += weights[i] * deltas[i][j];
+                            out_buf[j] = base_buf[j] + opt->lambda * acc;
+                        }
+                    } else {
+                        for (size_t j = 0; j < elems; j++) {
+                            float mass = 0.0f;
+                            for (int i = 0; i < n_models; i++) mass += weights[i] * deltas[i][j];
+                            int sgn = (mass >= 0.0f) ? 1 : -1;
+                            float acc = 0.0f, wsum = 0.0f;
+                            for (int i = 0; i < n_models; i++) {
+                                float dv = deltas[i][j];
+                                if (dv == 0.0f) continue;
+                                int ds = (dv > 0.0f) ? 1 : -1;
+                                if (ds == sgn) {
+                                    acc += weights[i] * dv;
+                                    wsum += fabsf(weights[i]);
+                                }
+                            }
+                            float delta = do_norm ? (wsum > 0.0f ? (acc / wsum) : 0.0f) : acc;
+                            out_buf[j] = base_buf[j] + opt->lambda * delta;
+                        }
+                    }
+                }
+            }
+
+            if (rc == 0) {
+                int rpt = do_rp ? 4 : 16;
+                MergeQuantBufCtx qctx = {
+                    out_buf, cols, dst_q, do_rp, had_block, had_rseed,
+                    dst_rb, dst_buf, thread_f32, thread_tmp4, max_threads, nr, rpt
+                };
+                int ntasks = (int)((nr + rpt - 1) / rpt);
+                if (max_threads > 1 && ntasks > 1) pool_run(merge_quant_buf_worker, &qctx, ntasks);
+                else for (int tt = 0; tt < ntasks; tt++) merge_quant_buf_worker(&qctx, tt, 0);
+                if (writer_write_chunk(w, dst_buf, (size_t)nr * dst_rb, err, err_cap) != 0) rc = -1;
+            }
+        }
+    }
+
+    for (int i = 0; i < n_models; i++) free(deltas[i]);
+    free(deltas); free(base_buf); free(out_buf); free(mag_buf);
+    free(unrp); free(dst_buf); free(thread_f32); free(thread_tmp4);
+    return rc;
+}
+
+typedef struct {
+    char out_name[96];
+    char src_name[96];
+    int anchor_src;     /* index into srcs[] supplying shape/type/passthrough data */
+    int out_layer;      /* -1 for non-layer tensors */
+    float slice_scale;  /* 1.0 unless passthrough slice scales residual writer */
+    const VkllmTensor *ref_t;
+} MergeEmitItem;
+
+static int merge_select_dst_qtype(const MergeModelsOptions *opt, const char *out_name, const VkllmTensor *ref_t,
+                                  int *out_do_rp) {
+    int src_bt = weight_rp_base((int)ref_t->type);
+    int is_head = (!strcmp(out_name, "embed_tokens.weight") || !strcmp(out_name, "lm_head.weight"));
+    int is_expert = (strstr(out_name, ".mlp.experts.") != NULL);
+    int cols = ref_t->ndim > 0 ? (int)ref_t->shape[ref_t->ndim - 1] : 0;
+
+    if (opt->dense_type <= 0 && opt->expert_type <= 0) {
+        int do_rp = weight_is_rp((int)ref_t->type) && opt->repack &&
+                    is_repack_eligible(out_name, src_bt, (int)ref_t->ndim, ref_t->shape, 1);
+        *out_do_rp = do_rp;
+        return src_bt;
+    }
+
+    int keep_orig = (ref_t->ndim < 2 || src_bt == WT_I64 || src_bt == WT_F16 || is_f32_key(out_name) ||
+                     is_scalar_attn_gate(out_name, (int)ref_t->ndim, ref_t->shape) ||
+                     starts_with(out_name, "visual.") || strstr(out_name, ".ple.") != NULL ||
+                     strstr(out_name, "hyper_connection") != NULL || starts_with(out_name, "mtp."));
+    int target_q = is_expert ? opt->expert_type : opt->dense_type;
+    if (keep_orig || target_q <= 0) {
+        int do_rp = weight_is_rp((int)ref_t->type) && opt->repack &&
+                    is_repack_eligible(out_name, src_bt, (int)ref_t->ndim, ref_t->shape, 1);
+        *out_do_rp = do_rp;
+        return src_bt;
+    }
+    if ((target_q == WT_Q2A || target_q == WT_Q3) && is_head)
+        target_q = (cols % QBLOCK == 0) ? ((cols <= 1024) ? WT_Q8 : WT_Q4) : WT_F32;
+    if (target_q == WT_Q2A && !is_expert) {
+        if (ends_with(out_name, ".self_attn.k_proj.weight") || ends_with(out_name, ".self_attn.v_proj.weight") ||
+            strstr(out_name, ".linear_attn.in_proj") != NULL)
+            target_q = (cols % QBLOCK == 0) ? WT_Q4 : WT_F32;
+        else if (strstr(out_name, ".self_attn.") != NULL || ends_with(out_name, ".linear_attn.out_proj.weight") ||
+                 ends_with(out_name, ".mlp.down_proj.weight") || cols <= 1024)
+            target_q = (cols % 256 == 0) ? WT_Q3 : ((cols % QBLOCK == 0) ? WT_Q4 : WT_F32);
+    }
+    if ((target_q == WT_Q2A || target_q == WT_Q3) && (cols % 256) != 0)
+        target_q = (cols % QBLOCK == 0) ? WT_Q4 : WT_F32;
+    if (target_q != WT_F32 && (cols % QBLOCK) != 0) target_q = src_bt;
+
+    *out_do_rp = is_repack_eligible(out_name, target_q, (int)ref_t->ndim, ref_t->shape, opt->repack);
+    return target_q;
+}
+
+int vkllm_merge_models_vklm(const MergeModelsOptions *opt, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!opt || !opt->out_path || !opt->out_path[0]) {
+        set_err(err, err_cap, "Invalid --merge options: missing output path.");
+        return -1;
+    }
+    int method = opt->method;
+    if (method == MERGE_METHOD_PASSTHROUGH) {
+        if (opt->n_slices <= 0 || !opt->slices) {
+            set_err(err, err_cap, "Passthrough merge requires at least one layer slice.");
+            return -1;
+        }
+    } else {
+        if (opt->n_models <= 0 || !opt->models) {
+            set_err(err, err_cap, "Merge method '%s' requires at least one input model.", merge_method_name(method));
+            return -1;
+        }
+        if (method == MERGE_METHOD_SLERP && opt->n_models != 2) {
+            set_err(err, err_cap, "SLERP merge requires exactly 2 input models (got %d).", opt->n_models);
+            return -1;
+        }
+        if ((method == MERGE_METHOD_TASK_ARITH || method == MERGE_METHOD_TIES ||
+             method == MERGE_METHOD_DARE_TIES || method == MERGE_METHOD_DARE_LINEAR) &&
+            (!opt->base_path || !opt->base_path[0])) {
+            set_err(err, err_cap, "Merge method '%s' requires a base_model (-b / base_model).", merge_method_name(method));
+            return -1;
+        }
+    }
+
+    MergeSource srcs[MERGE_MAX_SOURCES];
+    int n_srcs = 0;
+    memset(srcs, 0, sizeof srcs);
+
+    /* Open anchor .vklm first so safetensors secondary sources inherit its header metadata */
+    const char *anchor_path = NULL;
+    if (opt->base_path && opt->base_path[0] && merge_path_is_vklm(opt->base_path)) anchor_path = opt->base_path;
+    else if (method == MERGE_METHOD_PASSTHROUGH) anchor_path = opt->slices[0].path;
+    else anchor_path = opt->models[0].path;
+
+    int anchor_idx = merge_find_or_open_source(srcs, &n_srcs, anchor_path, NULL, err, err_cap);
+    if (anchor_idx < 0) return -1;
+    const VkllmHeader *anchor_hdr = srcs[anchor_idx].hdr;
+
+    int base_idx = -1;
+    if (opt->base_path && opt->base_path[0]) {
+        base_idx = merge_find_or_open_source(srcs, &n_srcs, opt->base_path, anchor_hdr, err, err_cap);
+        if (base_idx < 0) goto fail_srcs;
+    }
+
+    int model_idx[MERGE_MAX_SOURCES] = {0};
+    float eff_w[MERGE_MAX_SOURCES] = {0};
+    float eff_d[MERGE_MAX_SOURCES] = {0};
+    int n_models = opt->n_models;
+    if (n_models > MERGE_MAX_SOURCES) {
+        set_err(err, err_cap, "Too many input models (max %d).", MERGE_MAX_SOURCES);
+        goto fail_srcs;
+    }
+    double wsum_lin = 0.0;
+    for (int i = 0; i < n_models; i++) {
+        model_idx[i] = merge_find_or_open_source(srcs, &n_srcs, opt->models[i].path, anchor_hdr, err, err_cap);
+        if (model_idx[i] < 0) goto fail_srcs;
+        eff_w[i] = opt->models[i].weight;
+        eff_d[i] = opt->models[i].density > 0.0f ? opt->models[i].density : (opt->density > 0.0f ? opt->density : 0.5f);
+        wsum_lin += (double)eff_w[i];
+    }
+    int do_norm = (opt->normalize >= 0) ? opt->normalize
+                : (method == MERGE_METHOD_TIES || method == MERGE_METHOD_DARE_TIES ? 1 : 0);
+    if (method == MERGE_METHOD_LINEAR && do_norm && fabs(wsum_lin) > 1e-12) {
+        for (int i = 0; i < n_models; i++) eff_w[i] = (float)((double)eff_w[i] / wsum_lin);
+    }
+
+    int slice_src_idx[256] = {0};
+    if (opt->n_slices > 256) { set_err(err, err_cap, "Too many layer slices (max 256)."); goto fail_srcs; }
+    for (int i = 0; i < opt->n_slices; i++) {
+        slice_src_idx[i] = merge_find_or_open_source(srcs, &n_srcs, opt->slices[i].path, anchor_hdr, err, err_cap);
+        if (slice_src_idx[i] < 0) goto fail_srcs;
+        if (!srcs[slice_src_idx[i]].is_vklm) {
+            set_err(err, err_cap, "Passthrough slice '%s' must be a .vklm checkpoint.", opt->slices[i].path);
+            goto fail_srcs;
+        }
+    }
+
+    int splice_src_idx[256] = {0};
+    if (opt->n_splices > 256) { set_err(err, err_cap, "Too many expert splices (max 256)."); goto fail_srcs; }
+    for (int i = 0; i < opt->n_splices; i++) {
+        splice_src_idx[i] = merge_find_or_open_source(srcs, &n_srcs, opt->splices[i].path, anchor_hdr, err, err_cap);
+        if (splice_src_idx[i] < 0) goto fail_srcs;
+    }
+
+    /* Safety guard: refuse in-place overwrite of any input model */
+    for (int i = 0; i < n_srcs; i++) {
+        if (bake_same_path(opt->out_path, srcs[i].path)) {
+            set_err(err, err_cap, "Refusing to overwrite input model '%s' in place; choose a distinct -o path.", srcs[i].path);
+            goto fail_srcs;
+        }
+    }
+
+    /* Architectural compatibility validation across all .vklm inputs */
+    for (int i = 0; i < n_srcs; i++) {
+        if (!srcs[i].is_vklm) continue;
+        const VkllmHeader *h = srcs[i].hdr;
+        if (h->cfg[C_FAMILY] != anchor_hdr->cfg[C_FAMILY] ||
+            h->cfg[C_HIDDEN] != anchor_hdr->cfg[C_HIDDEN] ||
+            h->cfg[C_VOCAB] != anchor_hdr->cfg[C_VOCAB] ||
+            h->cfg[C_HEADS] != anchor_hdr->cfg[C_HEADS] ||
+            h->cfg[C_KV_HEADS] != anchor_hdr->cfg[C_KV_HEADS] ||
+            h->cfg[C_EXPERTS] != anchor_hdr->cfg[C_EXPERTS]) {
+            set_err(err, err_cap, "Incompatible model architecture between '%s' and '%s' (family/hidden/vocab/heads/experts mismatch).",
+                    srcs[anchor_idx].path, srcs[i].path);
+            goto fail_srcs;
+        }
+        if (method != MERGE_METHOD_PASSTHROUGH && h->cfg[C_LAYERS] != anchor_hdr->cfg[C_LAYERS]) {
+            set_err(err, err_cap, "Layer count mismatch (%d vs %d) between '%s' and '%s'; use passthrough slices for Franken-layer stacking.",
+                    anchor_hdr->cfg[C_LAYERS], h->cfg[C_LAYERS], srcs[anchor_idx].path, srcs[i].path);
+            goto fail_srcs;
+        }
+    }
+
+    /* Build output header ModelCfg + emission list */
+    ModelCfg out_mc;
+    memset(&out_mc, 0, sizeof out_mc);
+    memcpy(out_mc.cfg, anchor_hdr->cfg, sizeof out_mc.cfg);
+    out_mc.rms_eps = anchor_hdr->rms_eps;
+    out_mc.rope_theta = anchor_hdr->rope_theta;
+    memcpy(out_mc.layer_types, anchor_hdr->layer_types, sizeof out_mc.layer_types);
+
+    MergeEmitItem *items = NULL;
+    int n_items = 0, cap_items = 0;
+    int out_nl = anchor_hdr->cfg[C_LAYERS];
+
+    if (method == MERGE_METHOD_PASSTHROUGH) {
+        int total_l = 0;
+        for (int s = 0; s < opt->n_slices; s++) {
+            const MergeLayerSlice *sl = &opt->slices[s];
+            const MergeSource *ms = &srcs[slice_src_idx[s]];
+            if (sl->layer_start < 0 || sl->layer_end <= sl->layer_start || sl->layer_end > ms->nl) {
+                set_err(err, err_cap, "Invalid layer_range [%d, %d) for '%s' (has %d layers).",
+                        sl->layer_start, sl->layer_end, ms->path, ms->nl);
+                free(items); goto fail_srcs;
+            }
+            if (total_l + (sl->layer_end - sl->layer_start) > 256) {
+                set_err(err, err_cap, "Stacked Franken-model exceeds 256 layers.");
+                free(items); goto fail_srcs;
+            }
+            total_l += (sl->layer_end - sl->layer_start);
+        }
+        out_nl = total_l;
+        out_mc.cfg[C_LAYERS] = out_nl;
+        memset(out_mc.layer_types, 0, sizeof out_mc.layer_types);
+
+        int head_src = (base_idx >= 0 && srcs[base_idx].is_vklm) ? base_idx : slice_src_idx[0];
+        int tail_src = (base_idx >= 0 && srcs[base_idx].is_vklm) ? base_idx : slice_src_idx[opt->n_slices - 1];
+        /* 1. Pre-layer tensors (embed_tokens, visual, etc.) */
+        for (uint32_t i = 0; i < srcs[head_src].hdr->n_tensors; i++) {
+            const VkllmTensor *t = &srcs[head_src].dir[i];
+            if (!strcmp(t->name, "hadamard.map") || !strcmp(t->name, "lab.provenance")) continue;
+            if (parse_layer_tail(t->name, 256, NULL) >= 0) continue;
+            if (!strcmp(t->name, "norm.weight") || !strcmp(t->name, "lm_head.weight") || starts_with(t->name, "mtp.")) continue;
+            if (n_items == cap_items) {
+                int nc = cap_items ? cap_items * 2 : 512;
+                MergeEmitItem *ni = (MergeEmitItem *)realloc(items, (size_t)nc * sizeof(MergeEmitItem));
+                if (!ni) { free(items); set_err(err, err_cap, "Out of memory."); goto fail_srcs; }
+                items = ni; cap_items = nc;
+            }
+            MergeEmitItem *it = &items[n_items++];
+            snprintf(it->out_name, sizeof it->out_name, "%s", t->name);
+            snprintf(it->src_name, sizeof it->src_name, "%s", t->name);
+            it->anchor_src = head_src; it->out_layer = -1; it->slice_scale = 1.0f; it->ref_t = t;
+        }
+        /* 2. Re-indexed layer slices */
+        int cur_l = 0;
+        for (int s = 0; s < opt->n_slices; s++) {
+            const MergeLayerSlice *sl = &opt->slices[s];
+            int si = slice_src_idx[s];
+            const MergeSource *ms = &srcs[si];
+            for (int src_l = sl->layer_start; src_l < sl->layer_end; src_l++, cur_l++) {
+                out_mc.layer_types[cur_l] = ms->hdr->layer_types[src_l];
+                for (uint32_t i = 0; i < ms->hdr->n_tensors; i++) {
+                    const VkllmTensor *t = &ms->dir[i];
+                    const char *tail = NULL;
+                    int lid = parse_layer_tail(t->name, 256, &tail);
+                    if (lid != src_l || !tail) continue;
+                    if (n_items == cap_items) {
+                        int nc = cap_items ? cap_items * 2 : 512;
+                        MergeEmitItem *ni = (MergeEmitItem *)realloc(items, (size_t)nc * sizeof(MergeEmitItem));
+                        if (!ni) { free(items); set_err(err, err_cap, "Out of memory."); goto fail_srcs; }
+                        items = ni; cap_items = nc;
+                    }
+                    MergeEmitItem *it = &items[n_items++];
+                    snprintf(it->out_name, sizeof it->out_name, "layers.%d.%s", cur_l, tail);
+                    snprintf(it->src_name, sizeof it->src_name, "%s", t->name);
+                    it->anchor_src = si; it->out_layer = cur_l;
+                    it->slice_scale = (sl->scale > 0.0f && merge_is_residual_writer_tail(tail)) ? sl->scale : 1.0f;
+                    it->ref_t = t;
+                }
+            }
+        }
+        /* 3. Post-layer tensors (norm.weight, lm_head.weight, optional mtp.* if layer count unchanged) */
+        int keep_mtp = (out_nl == srcs[tail_src].nl);
+        for (uint32_t i = 0; i < srcs[tail_src].hdr->n_tensors; i++) {
+            const VkllmTensor *t = &srcs[tail_src].dir[i];
+            if (!strcmp(t->name, "hadamard.map") || !strcmp(t->name, "lab.provenance")) continue;
+            if (parse_layer_tail(t->name, 256, NULL) >= 0) continue;
+            if (!strcmp(t->name, "norm.weight") || !strcmp(t->name, "lm_head.weight") ||
+                (keep_mtp && starts_with(t->name, "mtp."))) {
+                if (n_items == cap_items) {
+                    int nc = cap_items ? cap_items * 2 : 512;
+                    MergeEmitItem *ni = (MergeEmitItem *)realloc(items, (size_t)nc * sizeof(MergeEmitItem));
+                    if (!ni) { free(items); set_err(err, err_cap, "Out of memory."); goto fail_srcs; }
+                    items = ni; cap_items = nc;
+                }
+                MergeEmitItem *it = &items[n_items++];
+                snprintf(it->out_name, sizeof it->out_name, "%s", t->name);
+                snprintf(it->src_name, sizeof it->src_name, "%s", t->name);
+                it->anchor_src = tail_src; it->out_layer = -1; it->slice_scale = 1.0f; it->ref_t = t;
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < anchor_hdr->n_tensors; i++) {
+            const VkllmTensor *t = &srcs[anchor_idx].dir[i];
+            if (!strcmp(t->name, "hadamard.map") || !strcmp(t->name, "lab.provenance")) continue;
+            if (n_items == cap_items) {
+                int nc = cap_items ? cap_items * 2 : 512;
+                MergeEmitItem *ni = (MergeEmitItem *)realloc(items, (size_t)nc * sizeof(MergeEmitItem));
+                if (!ni) { free(items); set_err(err, err_cap, "Out of memory."); goto fail_srcs; }
+                items = ni; cap_items = nc;
+            }
+            MergeEmitItem *it = &items[n_items++];
+            snprintf(it->out_name, sizeof it->out_name, "%s", t->name);
+            snprintf(it->src_name, sizeof it->src_name, "%s", t->name);
+            it->anchor_src = anchor_idx;
+            it->out_layer = parse_layer_tail(t->name, 256, NULL);
+            it->slice_scale = 1.0f;
+            it->ref_t = t;
+        }
+    }
+
+    /* Optional output Hadamard masks */
+    int hb = opt->hadamard ? (had_valid_block(opt->hadamard_block) ? opt->hadamard_block : HAD_DEFAULT_BLOCK) : 0;
+    uint32_t had_masks[256] = {0};
+    if (hb > 0) {
+        for (int i = 0; i < n_items; i++) {
+            const MergeEmitItem *it = &items[i];
+            if (it->out_layer < 0 || it->out_layer >= 256 || it->ref_t->ndim < 2) continue;
+            int cols = (int)it->ref_t->shape[it->ref_t->ndim - 1];
+            if ((cols % hb) != 0) continue;
+            const char *tail = NULL;
+            if (parse_layer_tail(it->out_name, 256, &tail) >= 0 && tail) {
+                uint32_t rbit = merge_lora_tensor_had_bit(tail);
+                if (rbit) had_masks[it->out_layer] |= rbit;
+            }
+        }
+    }
+
+    int max_threads = opt->threads > 0 ? opt->threads : pool_size();
+    if (max_threads < 1) max_threads = 1;
+
+    VklmWriter w;
+    if (writer_open(&w, opt->out_path, 0, err, err_cap) != 0) { free(items); goto fail_srcs; }
+
+    int rc = 0, merged_count = 0, rotated_count = 0;
+    for (int idx = 0; idx < n_items && rc == 0; idx++) {
+        const MergeEmitItem *it = &items[idx];
+        const VkllmTensor *rt = it->ref_t;
+        const char *tail = NULL;
+        (void)parse_layer_tail(it->out_name, 256, &tail);
+        int is_moe_ex = 0;
+        if (tail) {
+            if (!strcmp(tail, "mlp.experts.gate_up_proj")) is_moe_ex = 1;
+            else if (!strcmp(tail, "mlp.experts.down_proj")) is_moe_ex = 2;
+            else if (!strcmp(tail, "mlp.gate.weight")) is_moe_ex = 3;
+            else if (!strcmp(tail, "mlp.gate.e_score_correction_bias")) is_moe_ex = 4;
+        }
+        int has_splice_here = 0;
+        if (is_moe_ex && it->out_layer >= 0 && opt->n_splices > 0) {
+            for (int s = 0; s < opt->n_splices; s++) {
+                if (it->out_layer >= opt->splices[s].layer_start && it->out_layer < opt->splices[s].layer_end) {
+                    if (is_moe_ex <= 2 || opt->splices[s].copy_router) { has_splice_here = 1; break; }
+                }
+            }
+        }
+
+        int do_rp = 0;
+        int dst_q = merge_select_dst_qtype(opt, it->out_name, rt, &do_rp);
+        uint32_t out_stored_qt = (uint32_t)(do_rp ? weight_to_rp(dst_q) : dst_q);
+
+        /* Non-float integer/index metadata tensors are copied raw from anchor */
+        if (weight_rp_base((int)rt->type) == WT_I64 || (int)rt->type == WT_EXL3) {
+            if (writer_add_blob(&w, it->out_name, rt->type, (int)rt->ndim, rt->shape,
+                                srcs[it->anchor_src].mf.base + rt->offset, (size_t)rt->nbytes, err, err_cap) != 0)
+                rc = -1;
+            else merged_count++;
+            continue;
+        }
+
+        uint32_t rbit = (hb > 0 && it->out_layer >= 0 && tail) ? merge_lora_tensor_had_bit(tail) : 0u;
+        int use_hb = (rbit && (had_masks[it->out_layer] & rbit) && rt->ndim >= 2 &&
+                      (rt->shape[rt->ndim - 1] % (uint64_t)hb) == 0 && dst_q != WT_F32 && dst_q != WT_F16) ? hb : 0;
+        uint32_t had_rseed = use_hb ? had_role_seed(HAD_DEFAULT_SEED, it->out_layer, rbit) : 0u;
+        if (use_hb) rotated_count++;
+
+        /* Zero-loss raw copy fast path for passthrough / single-source identity */
+        int raw_src = -1;
+        if (!has_splice_here && !use_hb) {
+            if (method == MERGE_METHOD_PASSTHROUGH && fabsf(it->slice_scale - 1.0f) <= 1e-7f)
+                raw_src = it->anchor_src;
+            else if (method == MERGE_METHOD_SLERP) {
+                float te = merge_resolve_slerp_t(opt, it->out_name, it->out_layer, out_nl);
+                if (te <= 1e-7f && srcs[model_idx[0]].is_vklm) raw_src = model_idx[0];
+                else if (te >= 1.0f - 1e-7f && srcs[model_idx[1]].is_vklm) raw_src = model_idx[1];
+            } else if (method == MERGE_METHOD_LINEAR && n_models == 1 && fabsf(eff_w[0] - 1.0f) <= 1e-7f && srcs[model_idx[0]].is_vklm) {
+                raw_src = model_idx[0];
+            }
+        }
+        if (raw_src >= 0 && srcs[raw_src].is_vklm && !merge_source_has_hadamard_on(&srcs[raw_src], it->src_name, NULL, NULL)) {
+            const VkllmTensor *st_raw = vklm_dir_find(srcs[raw_src].dir, srcs[raw_src].hdr->n_tensors, it->src_name);
+            if (st_raw && st_raw->type == out_stored_qt && st_raw->nbytes == rt->nbytes) {
+                if (writer_add_blob(&w, it->out_name, st_raw->type, (int)st_raw->ndim, st_raw->shape,
+                                    srcs[raw_src].mf.base + st_raw->offset, (size_t)st_raw->nbytes, err, err_cap) != 0)
+                    rc = -1;
+                else merged_count++;
+                continue;
+            }
+        }
+
+        int cols = rt->ndim > 0 ? (int)rt->shape[rt->ndim - 1] : 1;
+        int64_t total_rows = 1;
+        for (uint32_t d = 0; d + 1 < rt->ndim; d++) total_rows *= (int64_t)rt->shape[d];
+        int64_t rows_per_ex = (rt->ndim == 3) ? (int64_t)rt->shape[1] : total_rows;
+        size_t dst_rb = weight_row_bytes(dst_q, cols);
+        size_t max_src_rb = weight_row_bytes(WT_F32, cols);
+        if (!dst_rb) { set_err(err, err_cap, "Unsupported quantization %d for '%s'.", dst_q, it->out_name); rc = -1; break; }
+
+        uint64_t start_off = 0;
+        if (writer_begin_tensor(&w, &start_off, err, err_cap) != 0) { rc = -1; break; }
+
+        int use_ties_path = (method == MERGE_METHOD_TIES || method == MERGE_METHOD_DARE_TIES || method == MERGE_METHOD_DARE_LINEAR) &&
+                            (rt->ndim >= 2);
+        if (use_ties_path) {
+            rc = merge_stream_ties_tensor(&w, opt, srcs, base_idx, model_idx, eff_w, eff_d, n_models, do_norm,
+                                          it->out_name, it->src_name, (int)rt->ndim, rt->shape,
+                                          total_rows, cols, dst_q, do_rp, use_hb, had_rseed,
+                                          it->out_layer, tail, is_moe_ex, rows_per_ex,
+                                          opt->splices, splice_src_idx, opt->n_splices,
+                                          max_src_rb, max_threads, err, err_cap);
+        } else {
+            int eff_method = (method == MERGE_METHOD_TIES || method == MERGE_METHOD_DARE_TIES || method == MERGE_METHOD_DARE_LINEAR)
+                           ? MERGE_METHOD_TASK_ARITH : method;
+            int local_mi[MERGE_MAX_SOURCES];
+            if (eff_method == MERGE_METHOD_PASSTHROUGH) local_mi[0] = it->anchor_src;
+            else memcpy(local_mi, model_idx, (size_t)n_models * sizeof(int));
+
+            int64_t chunk_rows = 256;
+            if (chunk_rows > total_rows) chunk_rows = total_rows;
+            if (do_rp && chunk_rows >= 4) chunk_rows = (chunk_rows / 4) * 4;
+
+            uint8_t *dst_buf = (uint8_t *)malloc((size_t)chunk_rows * dst_rb);
+            float *thread_f32 = (float *)malloc((size_t)max_threads * 3u * (size_t)cols * sizeof(float));
+            uint8_t *thread_unrp = (uint8_t *)malloc((size_t)max_threads * max_src_rb);
+            uint8_t *thread_tmp4 = do_rp ? (uint8_t *)malloc((size_t)max_threads * 4u * dst_rb) : NULL;
+            if (!dst_buf || !thread_f32 || !thread_unrp || (do_rp && !thread_tmp4)) {
+                free(dst_buf); free(thread_f32); free(thread_unrp); free(thread_tmp4);
+                set_err(err, err_cap, "Out of memory allocating merge stream buffers for '%s'.", it->out_name);
+                rc = -1; break;
+            }
+            float slerp_t = (eff_method == MERGE_METHOD_SLERP) ? merge_resolve_slerp_t(opt, it->out_name, it->out_layer, out_nl) : 0.5f;
+            int rpt = do_rp ? 4 : 16;
+            for (int64_t r0 = 0; r0 < total_rows && rc == 0; r0 += chunk_rows) {
+                int64_t nr = total_rows - r0;
+                if (nr > chunk_rows) nr = chunk_rows;
+                MergeStreamCtx mctx = {
+                    srcs, base_idx, local_mi, eff_w,
+                    eff_method == MERGE_METHOD_PASSTHROUGH ? 1 : n_models,
+                    eff_method, slerp_t, opt->lambda, it->slice_scale,
+                    it->src_name, (int)rt->ndim, {rt->shape[0], rt->shape[1], rt->shape[2], rt->shape[3]},
+                    r0, nr, cols, it->out_layer, tail, is_moe_ex, rows_per_ex,
+                    opt->splices, splice_src_idx, opt->n_splices,
+                    dst_q, do_rp, use_hb, had_rseed, NULL,
+                    dst_rb, max_src_rb, dst_buf, thread_f32, thread_unrp, thread_tmp4,
+                    max_threads, rpt, 0
+                };
+                int ntasks = (int)((nr + rpt - 1) / rpt);
+                if (max_threads > 1 && ntasks > 1) pool_run(merge_simple_worker, &mctx, ntasks);
+                else for (int tt = 0; tt < ntasks; tt++) merge_simple_worker(&mctx, tt, 0);
+                if (mctx.err_flag) {
+                    set_err(err, err_cap, "Failed reading matching tensor '%s' across input models.", it->src_name);
+                    rc = -1; break;
+                }
+                if (writer_write_chunk(&w, dst_buf, (size_t)nr * dst_rb, err, err_cap) != 0) rc = -1;
+            }
+            free(dst_buf); free(thread_f32); free(thread_unrp); free(thread_tmp4);
+        }
+
+        if (rc == 0) {
+            if (writer_add_dir(&w, it->out_name, out_stored_qt, (int)rt->ndim, rt->shape, start_off, w.end - start_off) != 0) {
+                set_err(err, err_cap, "Out of memory recording merged tensor '%s'.", it->out_name);
+                rc = -1;
+            } else {
+                merged_count++;
+            }
+        }
+        if (!opt->quiet && rc == 0 && ((idx + 1) % 24 == 0 || idx + 1 == n_items)) {
+            fprintf(stderr, "\rmerge(%s): %d/%d tensors (%.2f GB)   ",
+                    merge_method_name(method), idx + 1, n_items, (double)w.end / 1e9);
+            fflush(stderr);
+        }
+    }
+
+    if (rc == 0 && hb > 0 && rotated_count > 0) {
+        int64_t *hm_out = (int64_t *)calloc((size_t)out_nl * 3u, sizeof(int64_t));
+        if (!hm_out) { set_err(err, err_cap, "Out of memory writing hadamard.map."); rc = -1; }
+        else {
+            for (int l = 0; l < out_nl && l < 256; l++) {
+                hm_out[l * 3 + 0] = (int64_t)had_masks[l];
+                hm_out[l * 3 + 1] = (int64_t)hb;
+                hm_out[l * 3 + 2] = (int64_t)HAD_DEFAULT_SEED;
+            }
+            uint64_t sh[4] = { (uint64_t)out_nl, 3u, 0, 0 };
+            if (writer_add_blob(&w, "hadamard.map", WT_I64, 2, sh, hm_out, (size_t)out_nl * 3u * 8u, err, err_cap) != 0) rc = -1;
+            free(hm_out);
+        }
+    }
+
+    /* Emit compact UTF-8 JSON provenance metadata as valid WT_I64 tensor ("lab.provenance") */
+    if (rc == 0) {
+        char prov[2048];
+        memset(prov, 0, sizeof prov);
+        int plen = snprintf(prov, sizeof prov - 8,
+                            "{\"schema\":\"vkllm.provenance/v1\",\"op\":\"merge\",\"method\":\"%s\","
+                            "\"recipe_fnv1a64\":\"%016" PRIx64 "\",\"seed\":%" PRIu64 ",\"layers\":%d,\"sources\":%d}",
+                            merge_method_name(method), opt->recipe_hash, opt->seed, out_nl, n_srcs);
+        if (plen > 0) {
+            size_t padded = (((size_t)plen + 1u) + 7u) & ~(size_t)7u;
+            uint64_t psh[4] = { (uint64_t)(padded / 8u), 0, 0, 0 };
+            if (writer_add_blob(&w, "lab.provenance", WT_I64, 1, psh, prov, padded, err, err_cap) != 0) rc = -1;
+        }
+    }
+
+    if (rc == 0) {
+        ByteBuf tok = { (uint8_t *)(srcs[anchor_idx].mf.base + anchor_hdr->tok_offset),
+                        (size_t)anchor_hdr->tok_size, (size_t)anchor_hdr->tok_size };
+        rc = writer_finish(&w, opt->out_path, &out_mc, &tok, err, err_cap);
+    }
+    if (rc != 0) writer_abort(&w);
+    if (opt->out_merged_tensors) *opt->out_merged_tensors = merged_count;
+    if (opt->out_total_layers) *opt->out_total_layers = out_nl;
+
+    free(items);
+fail_srcs:
+    for (int i = 0; i < n_srcs; i++) merge_source_close(&srcs[i]);
+    return rc;
+}

@@ -1198,6 +1198,79 @@ int run_bake_vector_cli(int argc, char **argv) {
     return rc == 0 ? 0 : 1;
 }
 
+int run_merge_lora_cli(int argc, char **argv) {
+    const char *base_path = NULL, *out_path = NULL, *imatrix = NULL;
+    const char *adapters[16];
+    int n_adapters = 0, repack = 1, threads = 0, quiet = 0;
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--merge-lora")) continue;
+        if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+            fputs("usage: vkllm --merge-lora -m <base.vklm> <adapter[:scale]> [...] -o <out.vklm> [options]\n"
+                  "  Supports HuggingFace PEFT folders, .safetensors adapters, and llama.cpp .gguf LoRA files.\n"
+                  "  --lora PATH[:SCALE]   add LoRA adapter (repeatable; positional adapter args also accepted)\n"
+                  "  --imatrix FILE        optional QIMAT01 calibration file\n"
+                  "  --no-repack           do not preserve WT_RP_* tiles on modified matrices\n"
+                  "  -t THREADS            CPU threads (default: auto)\n"
+                  "  -q                    quiet\n", stdout);
+            return 0;
+        } else if ((!strcmp(a, "-m") || !strcmp(a, "--model")) && i + 1 < argc) base_path = argv[++i];
+        else if ((!strcmp(a, "-o") || !strcmp(a, "--output")) && i + 1 < argc) out_path = argv[++i];
+        else if (!strcmp(a, "--lora") && i + 1 < argc) { if (n_adapters < 16) adapters[n_adapters++] = argv[++i]; }
+        else if (!strcmp(a, "--imatrix") && i + 1 < argc) imatrix = argv[++i];
+        else if (!strcmp(a, "--no-repack")) repack = 0;
+        else if ((!strcmp(a, "-t") || !strcmp(a, "--threads")) && i + 1 < argc) threads = atoi(argv[++i]);
+        else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) quiet = 1;
+        else if (a[0] != '-') {
+            if (!base_path) base_path = a;
+            else if (n_adapters < 16) adapters[n_adapters++] = a;
+        } else {
+            fprintf(stderr, "error: unknown --merge-lora option '%s'\n", a);
+            return 1;
+        }
+    }
+    /* Allow positional <base.vklm> <adapter> <out.vklm> when -o omitted and last arg ends in .vklm */
+    if (!out_path && n_adapters >= 2) {
+        const char *last = adapters[n_adapters - 1];
+        size_t ll = strlen(last);
+        if (ll > 5 && !strcmp(last + ll - 5, ".vklm")) {
+            out_path = last;
+            n_adapters--;
+        }
+    }
+    if (!base_path || !out_path || n_adapters == 0) {
+        fputs("usage: vkllm --merge-lora -m <base.vklm> <adapter[:scale]> [...] -o <out.vklm>\n", stderr);
+        return 1;
+    }
+
+    if (!pool_size()) {
+        int nt = threads > 0 ? threads : cpu_count();
+        if (nt > 256) nt = 256;
+        if (nt < 1) nt = 1;
+        pool_init(nt);
+    }
+
+    double t0 = now_sec();
+    int mod_tensors = 0, matched_mods = 0;
+    char err[512] = "";
+    MergeLoraOptions opt = {
+        .src_path = base_path, .out_path = out_path, .imatrix_path = imatrix,
+        .adapter_specs = adapters, .n_adapters = n_adapters,
+        .repack = repack, .threads = threads, .quiet = quiet,
+        .out_modified_tensors = &mod_tensors, .out_matched_modules = &matched_mods
+    };
+    int rc = vkllm_merge_lora_vklm(&opt, err, sizeof err);
+    if (rc != 0) {
+        fprintf(stderr, "error: %s\n", err[0] ? err : "merge-lora failed");
+        return 1;
+    }
+    if (!quiet)
+        fprintf(stderr, "\rmerge-lora: wrote %s (%d adapter(s), %d modules -> %d tensors) in %.2f s\n",
+                out_path, n_adapters, matched_mods, mod_tensors, now_sec() - t0);
+    return 0;
+}
+
 /* ============================================================================
  * Wave ML0: Deterministic --eval Quality & Speed Gate
  * ============================================================================ */
@@ -1373,6 +1446,8 @@ int run_eval_cli(int argc, char **argv) {
     const char *out_path = NULL;
     const char *cvec_spec = NULL;
     const char *cvec_mode_str = "project";
+    const char *lora_specs[VKLLM_LORA_MAX_ADAPTERS];
+    int n_lora = 0;
     int eval_window = 512, gpu_layers = 99, threads = 0, quiet = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -1387,6 +1462,7 @@ int run_eval_cli(int argc, char **argv) {
                   "  --eval-out FILE.json              write machine-readable vkllm.eval/v1 JSON report\n"
                   "  --control-vector FILE[:SCALE]     optional runtime steering vector for A/B testing\n"
                   "  --control-vector-mode project|add steering mode (default: project)\n"
+                  "  --lora PATH[:SCALE]               optional runtime LoRA adapter (repeatable up to 4)\n"
                   "  --gpu N                           GPU layers (default: 99; 0 = CPU)\n"
                   "  -t THREADS                        CPU threads (default: auto)\n"
                   "  -q                                quiet\n", stdout);
@@ -1399,6 +1475,7 @@ int run_eval_cli(int argc, char **argv) {
         else if (!strcmp(a, "--eval-out") && i + 1 < argc) out_path = argv[++i];
         else if (!strcmp(a, "--control-vector") && i + 1 < argc) cvec_spec = argv[++i];
         else if (!strcmp(a, "--control-vector-mode") && i + 1 < argc) cvec_mode_str = argv[++i];
+        else if (!strcmp(a, "--lora") && i + 1 < argc) { if (n_lora < VKLLM_LORA_MAX_ADAPTERS) lora_specs[n_lora++] = argv[++i]; }
         else if ((!strcmp(a, "--gpu") || !strcmp(a, "--gpu-layers")) && i + 1 < argc) gpu_layers = atoi(argv[++i]);
         else if ((!strcmp(a, "-t") || !strcmp(a, "--threads")) && i + 1 < argc) threads = atoi(argv[++i]);
         else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) quiet = 1;
@@ -1450,6 +1527,14 @@ int run_eval_cli(int argc, char **argv) {
     if (!m) {
         fprintf(stderr, "error: cannot load model '%s' for --eval\n", model_path);
         return 1;
+    }
+    if (n_lora > 0) {
+        char lerr[512] = "";
+        if (model_lora_set(m, n_lora, lora_specs, lerr, sizeof lerr) != 0) {
+            fprintf(stderr, "error: %s\n", lerr[0] ? lerr : "failed to attach --lora adapter");
+            model_free(m);
+            return 1;
+        }
     }
     int V = model_cfg(m, C_VOCAB);
     const Tokenizer *tok = model_tokenizer(m);

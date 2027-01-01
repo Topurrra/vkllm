@@ -16,6 +16,7 @@ Before building anything new, `vkllm` already ships several production C23 build
 | **Streaming `.safetensors` / `.vklm` I/O** | Memory-mapped shard reader/writer (`src/convert.c`) converting 30B–422B models without FP16 RAM blowups | Shipped (`P3.2`) |
 | **Model Lab Eval Gate (`ML0`)** | `--eval` deterministic sliding-window FP64 PPL, coding/JSON/tool micro-suite, `<think>` meter, over-refusal probe, and `--eval-baseline` delta card | **Shipped (`ML0`)** |
 | **Weight-Space Surgery & Abliteration (`ML1`)** | `--abliterate` (auto Cohen's `d` layer selection + post-norm-compensated orthogonalization) & `--bake-vector` (`--mode add\|project\|scale`, exact FP32 residual bias or matrix bake) | **Shipped (`ML1`)** |
+| **Universal Runtime LoRA & Streaming Bake (`ML2`)** | `--lora PATH[:SCALE]` (up to 4 stacked PEFT `.safetensors` / GGUF adapters on CPU & Vulkan GPU + `/v1/settings` live hot-swap) & `--merge-lora` streaming `.vklm` fusion | **Shipped (`ML2`)** |
 | **Web Studio Control Plane** | `--serve` interactive Preact UI (`ui/src/*`) with library scanning, download/convert modals, live SSE streaming, and `/v1/settings` | Shipped (`v1.19.0`) |
 
 ---
@@ -94,12 +95,14 @@ Recommended execution order: **`ML0` -> `ML1` -> `ML2` -> `ML3` -> `ML4` -> `ML5
 
 ---
 
-### Wave ML2 — Universal Runtime LoRA & Streaming LoRA Baking (`#5`)
+### Wave ML2 — Universal Runtime LoRA & Streaming LoRA Baking (`#5`) (Shipped)
 **Why:** Unlocks the entire ecosystem of community and user-trained HuggingFace PEFT / GGUF LoRA adapters on both dense and MoE models — either hot-swapped live in `--serve` or baked permanently into `.vklm`.
 
-- **CLI Surface:**
-  - Runtime: `vkllm -m MODEL.vklm --lora ADAPTER_DIR[:SCALE] [--lora ADAPTER2.gguf[:SCALE]]`
-  - Permanent bake: `vkllm --merge-lora BASE.vklm ADAPTER_DIR[:SCALE] [...] -o OUT.vklm [--imatrix CAL.imat]`
+- **CLI & Server Surface (Shipped):**
+  - Runtime (repeatable up to 4): `vkllm -m MODEL.vklm --lora ADAPTER_DIR[:SCALE] [--lora ADAPTER2.gguf[:SCALE]]`
+  - Eval with LoRA: `vkllm --eval -m MODEL.vklm --lora ADAPTER_DIR[:SCALE] --eval-baseline base.json`
+  - Permanent streaming bake: `vkllm --merge-lora -m BASE.vklm ADAPTER_DIR[:SCALE] [...] -o OUT.vklm [--imatrix CAL.imat]`
+  - Live `--serve` hot-swap: `POST /v1/settings` with `{"lora": "ADAPTER_DIR:1.0"}` or `{"lora_scales": [0.5]}` (zero base-model reload)
 - **Core Capabilities:**
   - **PEFT `.safetensors` + GGUF LoRA Loader:** Parses `adapter_config.json` (`r`, `lora_alpha`, `target_modules`) and `adapter_model.safetensors`, mapping `q/k/v/o_proj` and `gate/up/down_proj` onto `vkllm` layer layouts (generalizing the existing `SoloSpec` low-rank delta path).
   - **Multi-Adapter Hot-Swap in `--serve`:** Attach, toggle, or adjust adapter scales via `/v1/settings` without reloading base weights.

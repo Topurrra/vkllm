@@ -197,6 +197,11 @@ void gpu_run_layers(Gpu *g, GpuGraph *m, int first, int last, int T, int verify)
 void gpu_restore_state(Gpu *g, int layer, int snap) { (void)g; (void)layer; (void)snap; }
 void gpu_reset(Gpu *g) { (void)g; }
 void gpu_close(Gpu *g) { (void)g; }
+int  gpu_lora_upload(Gpu *g, int n_adapters, const float *scales, const GpuLoraModDesc *const *mods, const int *n_mods) {
+    (void)g; (void)n_adapters; (void)scales; (void)mods; (void)n_mods; return -1;
+}
+void gpu_lora_set_scales(Gpu *g, int n_adapters, const float *scales) { (void)g; (void)n_adapters; (void)scales; }
+void gpu_lora_clear(Gpu *g) { (void)g; }
 int gpu_list(void) { return 0; }
 int gpu_catalog(GpuCatalog *out) { if (out) out->count = 0; return GPU_CATALOG_NO_BACKEND; }
 int gpu_selftest_identified(const GpuCatalogDevice *d, int n, double *g, char *err, int sz) {

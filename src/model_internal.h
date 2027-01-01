@@ -106,6 +106,7 @@ struct Model {
     uint64_t hc_projections;
     struct LoopRes *loopres;          /* graph scratch only; state lives in layers[visit] */
     struct Solospec *ss; int ss_on;   /* the adapter delta is applied while ss_on (the draft pass only) */
+    struct LoraRuntime *lora; int lora_active; /* Wave ML2: universal runtime LoRA adapters (CPU + Vulkan GPU) */
     float eps, theta;
     MappedFile mf;
     const VkllmTensor *dir; int ndir;

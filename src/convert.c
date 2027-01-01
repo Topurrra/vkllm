@@ -5,6 +5,7 @@
 
 #include "convert.h"
 #include "cli/cvec_extract.h"
+#include "model_meta.h"
 #include "formats/public/vklm_format.h"
 #include "core/public/hadamard.h"
 #include "core/public/exl3_trellis.h"
@@ -9319,6 +9320,299 @@ int vkllm_bake_vklm(const BakeOptions *opt, char *err, size_t err_cap) {
 
     free(u_tmp); free(alpha_tmp); free(bias_tmp); free(add_vecs);
     qimat_free(&qim);
+    unmap_file(&mf);
+    return rc;
+}
+
+/* ============================================================================
+ * Wave ML2: Streaming Low-RAM LoRA Merging (vkllm_merge_lora_vklm)
+ * ============================================================================ */
+
+typedef struct {
+    const VkllmLoraModule *mod;
+    float user_scale;
+} MergeLoraHit;
+
+typedef struct {
+    const uint8_t *src_base;
+    int src_qtype, dst_qtype, do_repack;
+    int64_t row_off, n_rows;
+    int cols, rows_per_slice, is_3d, max_threads;
+    size_t src_rb, dst_rb;
+    uint8_t *dst_buf;
+    float *thread_f32;
+    uint8_t *thread_unrp;
+    uint8_t *thread_tmp4;
+    const MergeLoraHit *hits;
+    int n_hits;
+    const QimatData *qim;
+    int lid, is_ex_gu, is_ex_dn;
+    int rows_per_task;
+} MergeLoraCtx;
+
+static void merge_lora_apply_row(const MergeLoraCtx *c, int64_t global_row, float *fbuf) {
+    int slice_e = c->is_3d ? (int)(global_row / (int64_t)c->rows_per_slice) : -1;
+    int local_r = c->is_3d ? (int)(global_row % (int64_t)c->rows_per_slice) : (int)global_row;
+    for (int h = 0; h < c->n_hits; h++) {
+        const VkllmLoraModule *m = c->hits[h].mod;
+        float usc = c->hits[h].user_scale;
+        if (fabsf(usc) <= 1e-8f) continue;
+        if (c->is_3d && m->expert >= 0 && m->expert != slice_e) continue;
+        int mr = local_r;
+        if (m->row_sub == 1) {
+            if (local_r >= m->rows) continue;
+        } else if (m->row_sub == 2) {
+            if (local_r < m->rows || local_r >= 2 * m->rows) continue;
+            mr = local_r - m->rows;
+        } else if (mr < 0 || mr >= m->rows) {
+            continue;
+        }
+        const float *brow = m->B + (size_t)mr * (size_t)m->rank;
+        for (int k = 0; k < m->rank; k++) {
+            float bk = usc * brow[k];
+            if (bk == 0.0f) continue;
+            const float *arow = m->A + (size_t)k * (size_t)c->cols;
+            for (int col = 0; col < c->cols; col++)
+                fbuf[col] += bk * arow[col];
+        }
+    }
+}
+
+static void merge_lora_worker(void *vctx, int task, int thread) {
+    const MergeLoraCtx *c = (const MergeLoraCtx *)vctx;
+    int tid = (thread >= 0 && thread < c->max_threads) ? thread : 0;
+    float *fbuf = c->thread_f32 + (size_t)tid * (size_t)c->cols;
+    uint8_t *unrp = c->thread_unrp + (size_t)tid * c->src_rb;
+    uint8_t *tmp4 = c->thread_tmp4 ? (c->thread_tmp4 + (size_t)tid * 4u * c->dst_rb) : NULL;
+    int64_t r0 = (int64_t)task * c->rows_per_task;
+    int64_t r1 = r0 + c->rows_per_task;
+    if (r1 > c->n_rows) r1 = c->n_rows;
+    if (c->do_repack) {
+        for (int64_t r = r0; r < r1; r += 4) {
+            for (int i = 0; i < 4; i++) {
+                int64_t gr = c->row_off + r + i;
+                conv_dequant_vklm_row(c->src_qtype, c->src_base, gr, c->cols, unrp, fbuf);
+                merge_lora_apply_row(c, gr, fbuf);
+                quant_row_dispatch_imp(c->dst_qtype, fbuf, c->cols, NULL, tmp4 + (size_t)i * c->dst_rb);
+            }
+            weight_repack_tile(c->dst_qtype, tmp4, c->cols, c->dst_buf + (size_t)r * c->dst_rb);
+        }
+    } else {
+        for (int64_t r = r0; r < r1; r++) {
+            int64_t gr = c->row_off + r;
+            conv_dequant_vklm_row(c->src_qtype, c->src_base, gr, c->cols, unrp, fbuf);
+            merge_lora_apply_row(c, gr, fbuf);
+            quant_row_dispatch_imp(c->dst_qtype, fbuf, c->cols, NULL, c->dst_buf + (size_t)r * c->dst_rb);
+        }
+    }
+}
+
+static uint32_t merge_lora_tensor_had_bit(const char *tail) {
+    if (!tail) return 0u;
+    if (!strcmp(tail, "self_attn.q_proj.weight") || !strcmp(tail, "self_attn.k_proj.weight") ||
+        !strcmp(tail, "self_attn.v_proj.weight") || !strcmp(tail, "self_attn.gate_proj.weight"))
+        return HAD_BIT_ATTN_IN;
+    if (!strcmp(tail, "self_attn.o_proj.weight") || !strcmp(tail, "linear_attn.out_proj.weight"))
+        return HAD_BIT_ATTN_OUT;
+    if (!strcmp(tail, "mlp.gate_proj.weight") || !strcmp(tail, "mlp.up_proj.weight"))
+        return HAD_BIT_MLP_IN;
+    if (!strcmp(tail, "mlp.down_proj.weight")) return HAD_BIT_MLP_DOWN;
+    if (!strcmp(tail, "mlp.experts.gate_up_proj")) return HAD_BIT_EX_HOT_GU;
+    if (!strcmp(tail, "mlp.experts.down_proj")) return HAD_BIT_EX_HOT_DN;
+    return 0u;
+}
+
+int vkllm_merge_lora_vklm(const MergeLoraOptions *opt, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!opt || !opt->src_path || !opt->out_path || !opt->adapter_specs || opt->n_adapters <= 0) {
+        set_err(err, err_cap, "Invalid --merge-lora options.");
+        return -1;
+    }
+    if (bake_same_path(opt->src_path, opt->out_path)) {
+        set_err(err, err_cap, "Refusing to overwrite base .vklm in place; choose a distinct -o output path.");
+        return -1;
+    }
+    MappedFile mf;
+    if (map_file(opt->src_path, &mf) != 0 || mf.size < sizeof(VkllmHeader)) {
+        set_err(err, err_cap, "Cannot open base .vklm file '%s'.", opt->src_path);
+        return -1;
+    }
+    const VkllmHeader *hdr = (const VkllmHeader *)mf.base;
+    if ((memcmp(hdr->magic, VKLLM_MAGIC, 8) != 0 && memcmp(hdr->magic, Q4PC_MAGIC, 8) != 0) ||
+        hdr->version < 1 || hdr->version > VKLLM_VERSION || hdr->n_tensors == 0 ||
+        hdr->dir_offset + (uint64_t)hdr->n_tensors * sizeof(VkllmTensor) > mf.size ||
+        hdr->tok_offset + hdr->tok_size > mf.size) {
+        unmap_file(&mf);
+        set_err(err, err_cap, "Unsupported or malformed .vklm header in '%s'.", opt->src_path);
+        return -1;
+    }
+    const VkllmTensor *dir = (const VkllmTensor *)(mf.base + hdr->dir_offset);
+    int nl = hdr->cfg[C_LAYERS];
+    int max_threads = opt->threads > 0 ? opt->threads : pool_size();
+    if (max_threads < 1) max_threads = 1;
+
+    VkllmLoraAdapter *ads = (VkllmLoraAdapter *)calloc((size_t)opt->n_adapters, sizeof(VkllmLoraAdapter));
+    if (!ads) { unmap_file(&mf); set_err(err, err_cap, "Out of memory."); return -1; }
+    for (int a = 0; a < opt->n_adapters; a++) {
+        char apath[1024];
+        float usc = 1.0f;
+        vkllm_lora_parse_spec(opt->adapter_specs[a], apath, sizeof apath, &usc, 1.0f);
+        if (vkllm_lora_load(apath, usc, &ads[a], err, err_cap) != 0) {
+            for (int k = 0; k < a; k++) vkllm_lora_free(&ads[k]);
+            free(ads); unmap_file(&mf);
+            return -1;
+        }
+    }
+
+    /* Check if base .vklm has hadamard.map and pre-rotate matching A rows once so (W + B*A)*H^T = W*H^T + B*(A*H^T). */
+    const VkllmTensor *hm_t = vklm_dir_find(dir, hdr->n_tensors, "hadamard.map");
+    const int64_t *hm = (hm_t && hm_t->type == WT_I64 && hm_t->nbytes >= (uint64_t)nl * 3u * 8u)
+                      ? (const int64_t *)(mf.base + hm_t->offset) : NULL;
+    if (hm) {
+        for (int a = 0; a < opt->n_adapters; a++) {
+            for (int i = 0; i < ads[a].n_mods; i++) {
+                VkllmLoraModule *m = &ads[a].mods[i];
+                const char *tail = NULL;
+                int lid = parse_layer_tail(m->target_name, nl < 256 ? nl : 256, &tail);
+                if (lid < 0 || !tail) continue;
+                uint32_t hbit = merge_lora_tensor_had_bit(tail);
+                uint32_t mask = (uint32_t)hm[lid * 3 + 0];
+                int hb = (int)hm[lid * 3 + 1];
+                uint32_t seed = (uint32_t)hm[lid * 3 + 2];
+                if (hbit && (mask & hbit) && hb > 0 && (m->cols % hb) == 0) {
+                    uint32_t rseed = had_role_seed(seed, lid, hbit);
+                    for (int k = 0; k < m->rank; k++)
+                        had_transform_row(m->A + (size_t)k * (size_t)m->cols, m->cols, hb, rseed);
+                }
+            }
+        }
+    }
+
+    VklmWriter w;
+    if (writer_open(&w, opt->out_path, 0, err, err_cap) != 0) {
+        for (int a = 0; a < opt->n_adapters; a++) vkllm_lora_free(&ads[a]);
+        free(ads); unmap_file(&mf);
+        return -1;
+    }
+
+    int rc = 0, mod_tensors = 0, matched_mods = 0;
+    MergeLoraHit *hits = NULL;
+    int cap_hits = 0;
+
+    for (uint32_t i = 0; i < hdr->n_tensors && rc == 0; i++) {
+        const VkllmTensor *t = &dir[i];
+        int nh = 0;
+        if (t->ndim == 2 || t->ndim == 3) {
+            int cols = (int)t->shape[t->ndim - 1];
+            int rows_per_slice = (t->ndim == 3) ? (int)t->shape[1] : (int)t->shape[0];
+            for (int a = 0; a < opt->n_adapters; a++) {
+                for (int k = 0; k < ads[a].n_mods; k++) {
+                    const VkllmLoraModule *m = &ads[a].mods[k];
+                    if (strcmp(m->target_name, t->name) != 0) continue;
+                    if (m->cols != cols) continue;
+                    int expect_rows = (m->row_sub == 1 || m->row_sub == 2) ? (rows_per_slice / 2) : rows_per_slice;
+                    if (m->rows != expect_rows) continue;
+                    if (nh == cap_hits) {
+                        int nc = cap_hits ? cap_hits * 2 : 16;
+                        MergeLoraHit *nhits = (MergeLoraHit *)realloc(hits, (size_t)nc * sizeof(MergeLoraHit));
+                        if (!nhits) { rc = -1; break; }
+                        hits = nhits; cap_hits = nc;
+                    }
+                    hits[nh++] = (MergeLoraHit){ m, ads[a].user_scale };
+                }
+            }
+        }
+        if (rc != 0) { set_err(err, err_cap, "Out of memory collecting LoRA hits."); break; }
+
+        if (nh == 0) {
+            if (writer_add_blob(&w, t->name, t->type, (int)t->ndim, t->shape,
+                                mf.base + t->offset, (size_t)t->nbytes, err, err_cap) != 0) rc = -1;
+            continue;
+        }
+        if ((int)t->type == WT_EXL3) {
+            set_err(err, err_cap, "Cannot merge LoRA directly into WT_EXL3 tensor '%s'; merge into Q4/KF4/Q8 first.", t->name);
+            rc = -1; break;
+        }
+
+        int dst_q = weight_rp_base((int)t->type);
+        int cols = (int)t->shape[t->ndim - 1];
+        int rows_per_slice = (t->ndim == 3) ? (int)t->shape[1] : (int)t->shape[0];
+        int64_t total_rows = (t->ndim == 3) ? ((int64_t)t->shape[0] * (int64_t)t->shape[1]) : (int64_t)t->shape[0];
+        int do_rp = weight_is_rp((int)t->type) && opt->repack && ((total_rows % 4) == 0) && ((cols % 256) == 0);
+        size_t dst_rb = weight_row_bytes(dst_q, cols);
+        if (!dst_rb) { set_err(err, err_cap, "Unsupported tensor type %u for '%s'.", t->type, t->name); rc = -1; break; }
+
+        int64_t chunk_rows = 256;
+        if (chunk_rows > total_rows) chunk_rows = total_rows;
+        if (do_rp && chunk_rows >= 4) chunk_rows = (chunk_rows / 4) * 4;
+
+        uint8_t *dst_buf = (uint8_t *)malloc((size_t)chunk_rows * dst_rb);
+        float *thread_f32 = (float *)malloc((size_t)max_threads * (size_t)cols * sizeof(float));
+        uint8_t *thread_unrp = (uint8_t *)malloc((size_t)max_threads * dst_rb);
+        uint8_t *thread_tmp4 = do_rp ? (uint8_t *)malloc((size_t)max_threads * 4u * dst_rb) : NULL;
+        if (!dst_buf || !thread_f32 || !thread_unrp || (do_rp && !thread_tmp4)) {
+            free(dst_buf); free(thread_f32); free(thread_unrp); free(thread_tmp4);
+            set_err(err, err_cap, "Out of memory allocating merge-lora stream buffers.");
+            rc = -1; break;
+        }
+
+        uint64_t start_off = 0;
+        if (writer_begin_tensor(&w, &start_off, err, err_cap) != 0) rc = -1;
+        int rpt = do_rp ? 4 : 16;
+        for (int64_t r0 = 0; r0 < total_rows && rc == 0; r0 += chunk_rows) {
+            int64_t nr = total_rows - r0;
+            if (nr > chunk_rows) nr = chunk_rows;
+            MergeLoraCtx ctx = {
+                mf.base + t->offset, (int)t->type, dst_q, do_rp, r0, nr,
+                cols, rows_per_slice, t->ndim == 3, max_threads,
+                dst_rb, dst_rb, dst_buf, thread_f32, thread_unrp, thread_tmp4,
+                hits, nh, NULL, -1, 0, 0, rpt
+            };
+            int ntasks = (int)((nr + rpt - 1) / rpt);
+            if (max_threads > 1 && ntasks > 1) pool_run(merge_lora_worker, &ctx, ntasks);
+            else for (int tt = 0; tt < ntasks; tt++) merge_lora_worker(&ctx, tt, 0);
+            if (writer_write_chunk(&w, dst_buf, (size_t)nr * dst_rb, err, err_cap) != 0) rc = -1;
+        }
+        free(dst_buf); free(thread_f32); free(thread_unrp); free(thread_tmp4);
+
+        if (rc == 0) {
+            uint32_t out_qt = (uint32_t)(do_rp ? (int)t->type : dst_q);
+            if (writer_add_dir(&w, t->name, out_qt, (int)t->ndim, t->shape, start_off, w.end - start_off) != 0) {
+                set_err(err, err_cap, "Out of memory recording merged tensor '%s'.", t->name);
+                rc = -1;
+            } else {
+                mod_tensors++;
+                matched_mods += nh;
+            }
+        }
+        if (!opt->quiet && rc == 0) {
+            fprintf(stderr, "\rmerge-lora: %u/%u tensors (%d merged, %.2f GB)   ",
+                    i + 1, hdr->n_tensors, mod_tensors, (double)w.end / 1e9);
+            fflush(stderr);
+        }
+    }
+
+    if (rc == 0 && mod_tensors == 0) {
+        set_err(err, err_cap, "No LoRA adapter tensors matched any tensor name and shape in '%s'.", opt->src_path);
+        rc = -1;
+    }
+    if (rc == 0) {
+        ModelCfg mc;
+        memset(&mc, 0, sizeof mc);
+        memcpy(mc.cfg, hdr->cfg, sizeof mc.cfg);
+        mc.rms_eps = hdr->rms_eps;
+        mc.rope_theta = hdr->rope_theta;
+        memcpy(mc.layer_types, hdr->layer_types, sizeof mc.layer_types);
+        ByteBuf tok = { (uint8_t *)(mf.base + hdr->tok_offset), (size_t)hdr->tok_size, (size_t)hdr->tok_size };
+        rc = writer_finish(&w, opt->out_path, &mc, &tok, err, err_cap);
+    }
+    if (rc != 0) writer_abort(&w);
+    if (opt->out_modified_tensors) *opt->out_modified_tensors = mod_tensors;
+    if (opt->out_matched_modules) *opt->out_matched_modules = matched_mods;
+
+    free(hits);
+    for (int a = 0; a < opt->n_adapters; a++) vkllm_lora_free(&ads[a]);
+    free(ads);
     unmap_file(&mf);
     return rc;
 }

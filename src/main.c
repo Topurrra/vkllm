@@ -737,6 +737,9 @@ static const char *si_effort_level(const char *e) {
 }
 static const char *g_sys_hold, *g_role = "";
 static int g_gemma_think;   /* Gemma 4 (CHAT_KIND_GEMMA4): the system turn starts with <|think|> (enable_thinking) */
+static int g_tek_sys = -1, g_tek_sys_end = -1, g_tek_ms = -1, g_tek_ms_end = -1;
+static int g_tek_first_user, g_tek_skip_think;
+static const char *g_tek_effort;
 static int g_keep_lead;   /* Llama 2: the template strips (system block + question) as a whole, so a question after a system block keeps its leading spaces */
 static void kind_turn_start(Toks *t, const Tokenizer *tok, const char *role) {
     int user = !strcmp(role, "user"), asst = !strcmp(role, "assistant");
@@ -745,6 +748,23 @@ static void kind_turn_start(Toks *t, const Tokenizer *tok, const char *role) {
     case CHAT_KIND_MISTRAL3:   /* [INST] system\n\n question[/INST] answer</s> */
         if (user) { tk_push(t, g_inst); tk_text(t, tok, " "); if (g_sys_hold) { tk_text(t, tok, g_sys_hold); tk_text(t, tok, "\n\n"); g_sys_hold = NULL; } }
         else if (asst) tk_text(t, tok, " ");
+        break;
+    case CHAT_KIND_TEKKEN:     /* <s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT][MODEL_SETTINGS]...[/MODEL_SETTINGS][INST]...[/INST]...</s> */
+        if (user) {
+            if (g_tek_first_user) {
+                g_tek_first_user = 0;
+                if (g_tek_effort && g_tek_effort[0] && g_tek_ms >= 0 && g_tek_ms_end >= 0) {
+                    char ms[96];
+                    snprintf(ms, sizeof ms, "{\"reasoning_effort\": \"%s\"}", g_tek_effort);
+                    tk_push(t, g_tek_ms);
+                    tk_text(t, tok, ms);
+                    tk_push(t, g_tek_ms_end);
+                }
+            }
+            tk_push(t, g_inst);
+        } else if (!asst && g_tek_sys >= 0) {
+            tk_push(t, g_tek_sys);
+        }
         break;
     case CHAT_KIND_MISTRAL1:   /* [INST] question [/INST]answer</s> (no system prompt in this template: it goes in front of the first question) */
         if (user) { tk_text(t, tok, "[INST] "); if (g_sys_hold) { tk_text(t, tok, g_sys_hold); tk_text(t, tok, "\n\n"); g_sys_hold = NULL; } }
@@ -766,6 +786,9 @@ static void kind_turn_start(Toks *t, const Tokenizer *tok, const char *role) {
         tk_push(t, g_inst); tk_text(t, tok, g_role);
         if (!asst) tk_push(t, g_phi_sys); /* g_phi_sys holds <|message|> for CHAT_KIND_MUSE */
         break;
+    case CHAT_KIND_BITNET:     /* <|begin_of_text|>System: ...<|eot_id|>User: ...<|eot_id|>Assistant: ...<|eot_id|> */
+        tk_text(t, tok, user ? "User: " : asst ? "Assistant: " : "System: ");
+        break;
     case CHAT_KIND_ZEPHYR: {   /* <|user|>\nquestion</s><|assistant|>\nanswer</s> */
         char h[32]; snprintf(h, sizeof h, "<|%s|>\n", g_role); tk_text(t, tok, h);
         break;
@@ -776,11 +799,13 @@ static void kind_turn_end(Toks *t, const Tokenizer *tok) {
     int user = !strcmp(g_role, "user");
     switch (g_kind) {
     case CHAT_KIND_MISTRAL3: tk_push(t, user ? g_inst_end : g_eos_id); break;
+    case CHAT_KIND_TEKKEN:   tk_push(t, user ? g_inst_end : (!strcmp(g_role, "system") && g_tek_sys_end >= 0) ? g_tek_sys_end : g_eos_id); break;
     case CHAT_KIND_MISTRAL1: if (user) tk_text(t, tok, " [/INST]"); else tk_push(t, g_eos_id); break;
     case CHAT_KIND_LLAMA2:   if (user) tk_text(t, tok, " [/INST]"); else { tk_text(t, tok, " "); tk_push(t, g_eos_id); } break;
     case CHAT_KIND_GEMMA4:   tk_push(t, g_inst_end); tk_text(t, tok, "\n"); break;
     case CHAT_KIND_PHI3:     tk_push(t, g_eos_id); break;
     case CHAT_KIND_MUSE:     tk_push(t, g_inst_end); break;
+    case CHAT_KIND_BITNET:   tk_push(t, g_eos_id); break;
     default:                 tk_push(t, g_eos_id); tk_text(t, tok, "\n"); break;   /* Zephyr: <|user|>\nquestion</s>\n */
     }
 }
@@ -813,7 +838,7 @@ static void tk_content(Toks *t, const Tokenizer *tok, const char *s) {
         tk_text(t, tok, s);
         return;
     }
-    if (!g_llama3 && g_kind != CHAT_KIND_LLAMA2 && g_kind != CHAT_KIND_GEMMA4) { tk_text(t, tok, s); return; }   /* (the Llama-2 and Gemma 4 templates strip it as well) */
+    if (!g_llama3 && g_kind != CHAT_KIND_LLAMA2 && g_kind != CHAT_KIND_GEMMA4 && g_kind != CHAT_KIND_BITNET) { tk_text(t, tok, s); return; }   /* (the Llama-2, Gemma 4 and BitNet templates strip it as well) */
     if (!(g_kind == CHAT_KIND_LLAMA2 && g_keep_lead)) while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
     g_keep_lead = 0;
     size_t n = strlen(s);
@@ -4300,7 +4325,11 @@ static void assistant_start_(Toks *p, const Tokenizer *tok, int family, int thin
     if (g_kind) {   /* the answer follows [/INST]; Zephyr asks for it with <|assistant|> */
         g_role = "assistant";
         if (g_kind == CHAT_KIND_ZEPHYR) tk_text(p, tok, "<|assistant|>\n");
-        if (g_kind == CHAT_KIND_GEMMA4 || g_kind == CHAT_KIND_PHI3 || g_kind == CHAT_KIND_MUSE) turn_start(p, tok, "assistant");
+        if (g_kind == CHAT_KIND_GEMMA4 || g_kind == CHAT_KIND_PHI3 || g_kind == CHAT_KIND_MUSE || g_kind == CHAT_KIND_BITNET) turn_start(p, tok, "assistant");
+        if (g_kind == CHAT_KIND_TEKKEN && g_tek_skip_think && SP.think >= 0 && SP.think_end >= 0) {
+            tk_push(p, SP.think);
+            tk_push(p, SP.think_end);
+        }
         return;
     }
     turn_start(p, tok, "assistant");
@@ -4480,6 +4509,17 @@ static void chat_start(Toks *p, const Tokenizer *tok, int family, const char *sy
     if (family == FAMILY_LLAMA && g_kind) {
         g_sys_hold = system[0] ? system : NULL;
         if (g_kind == CHAT_KIND_MISTRAL3 || g_kind == CHAT_KIND_MISTRAL1) tk_push(p, g_bos_id);   /* once; Llama 2 starts every question with it */
+        if (g_kind == CHAT_KIND_TEKKEN) {
+            g_sys_hold = NULL;
+            g_tek_first_user = 1;
+            if (g_bos_id >= 0) tk_push(p, g_bos_id);
+            if (system[0] && g_tek_sys >= 0 && g_tek_sys_end >= 0) {
+                turn_start(p, tok, "system");
+                tk_text(p, tok, system);
+                turn_end(p, tok);
+            }
+            return;
+        }
         if (g_kind == CHAT_KIND_PHI3) {
             g_sys_hold = NULL;
             if (g_si_effort && g_phi_sys >= 0) {
@@ -4514,6 +4554,15 @@ static void chat_start(Toks *p, const Tokenizer *tok, int family, const char *sy
                 tk_text(p, tok, "Reasoning strength: "); tk_text(p, tok, strength); tk_text(p, tok, ".\n\n");
             }
             tk_text(p, tok, "# Valid recipients: \"self\", \"commentary\", \"user\".");
+            turn_end(p, tok);
+            return;
+        }
+        if (g_kind == CHAT_KIND_BITNET) {
+            g_sys_hold = NULL;
+            if (g_bos_id >= 0) tk_push(p, g_bos_id);
+            const char *bsys = system[0] ? system : "You are a helpful AI assistant.";
+            turn_start(p, tok, "system");
+            tk_content(p, tok, bsys);
             turn_end(p, tok);
             return;
         }
@@ -5138,7 +5187,7 @@ static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinkin
                     if (g_kind == CHAT_KIND_PHI3) while (*a == ' ' || *a == '\t' || *a == '\n' || *a == '\r') a++;
                     n=strlen(a);
                 }
-                if (S->family != FAMILY_LLAMA || g_llama3 || g_lfm3 || g_kind == CHAT_KIND_MISTRAL3 || g_kind == CHAT_KIND_LLAMA2 || g_kind == CHAT_KIND_GEMMA4) {
+                if (S->family != FAMILY_LLAMA || g_llama3 || g_lfm3 || g_kind == CHAT_KIND_MISTRAL3 || g_kind == CHAT_KIND_TEKKEN || g_kind == CHAT_KIND_LLAMA2 || g_kind == CHAT_KIND_GEMMA4 || g_kind == CHAT_KIND_BITNET) {
                     while (srv_ws((unsigned char)*a)) a++;
                     n = strlen(a); while (n && srv_ws((unsigned char)a[n - 1])) n--;
                 }
@@ -5738,6 +5787,12 @@ static void srv_effort(Srv *S, const ChatRequest *rq, int *thinking_on, char *ms
     if (rq->tool_choice > 0 && !rq->effort[0]) { off = 1; g_think_unset = 0; }
     *thinking_on = !off && !g_ink && (S->family != FAMILY_LLAMA || g_llama_think);
     if (g_kind == CHAT_KIND_GEMMA4) { g_gemma_think = !off; *thinking_on = 0; }   /* Gemma 4: <|think|> in the system turn; the answer itself starts outside the thought (it opens <|channel>thought itself) */
+    if (g_kind == CHAT_KIND_TEKKEN) {
+        g_tek_skip_think = off;
+        g_tek_effort = off ? NULL : (!strcmp(e, "low") ? "low" : !strcmp(e, "max") ? "max" : "high");
+        *thinking_on = 0;
+        g_think_unset = 1;
+    }
     if (g_si_effort) snprintf(msg, n, "Reasoning effort: %s", si_effort_level(e));
     else snprintf(msg, n, "Reasoning effort is set to %s.", !strcmp(e, "on") || !strcmp(e, "medium") ? "high" : off ? "off" : e);
 }
@@ -7390,6 +7445,8 @@ static int init_chat_model_globals(Model *m, const Settings *s, Vision **vis_ptr
     g_kind = 0; g_bos_id = -1; g_eos_id = -1; g_inst = -1; g_inst_end = -1;
     g_phi_sys = -1; g_phi_user = -1; g_phi_asst = -1; g_si_effort = 0;
     g_sys_hold = NULL; g_role = ""; g_gemma_think = 0; g_keep_lead = 0;
+    g_tek_sys = g_tek_sys_end = g_tek_ms = g_tek_ms_end = -1;
+    g_tek_first_user = 0; g_tek_skip_think = 0; g_tek_effort = NULL;
     g_joint = 0; g_accum = 0;
     g_nadded = 0;
 
@@ -7450,6 +7507,41 @@ static int init_chat_model_globals(Model *m, const Settings *s, Vision **vis_ptr
             SP.eot = tok_special(tok, "<|eos|>");
             if (SP.eot < 0) SP.eot = g_eos_id;
             SP.think = SP.think_end = -1;
+            g_accum = 1; g_low_special = 1;
+        } else if (style == 3 && ((g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK) == CHAT_KIND_BITNET) {
+            g_kind = CHAT_KIND_BITNET;
+            g_bos_id = g_chat_bos >= 0 ? g_chat_bos : tok_special(tok, "<|begin_of_text|>");
+            if (model_is_gguf(m) && g_bos_id < 0) g_bos_id = tok_gguf_llama3_special(tok, "<|begin_of_text|>");
+            int eot = tok_special(tok, "<|eot_id|>");
+            if (model_is_gguf(m) && eot < 0) eot = tok_gguf_llama3_special(tok, "<|eot_id|>");
+            int end_txt = tok_special(tok, "<|end_of_text|>");
+            if (model_is_gguf(m) && end_txt < 0) end_txt = tok_gguf_llama3_special(tok, "<|end_of_text|>");
+            if (eot < 0) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks the BitNet <|eot_id|> chat token");
+                return -1;
+            }
+            g_inst_end = eot; g_eos_id = eot;
+            SP.im_start = -1; SP.im_end = eot;
+            SP.eot = end_txt >= 0 ? end_txt : model_cfg(m, C_EOS);
+            SP.think = SP.think_end = -1;
+            g_accum = 1; g_low_special = 1;
+        } else if (style == 3 && ((g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK) == CHAT_KIND_TEKKEN) {
+            g_kind = CHAT_KIND_TEKKEN;
+            g_bos_id = g_chat_bos >= 0 ? g_chat_bos : tok_special(tok, "<s>");
+            g_eos_id = tok_special(tok, "</s>");
+            g_inst = tok_special(tok, "[INST]");
+            g_inst_end = tok_special(tok, "[/INST]");
+            g_tek_sys = tok_special(tok, "[SYSTEM_PROMPT]");
+            g_tek_sys_end = tok_special(tok, "[/SYSTEM_PROMPT]");
+            g_tek_ms = tok_special(tok, "[MODEL_SETTINGS]");
+            g_tek_ms_end = tok_special(tok, "[/MODEL_SETTINGS]");
+            if (g_eos_id < 0 || g_bos_id < 0 || g_inst < 0 || g_inst_end < 0) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "tokenizer lacks Tekken chat tokens (<s>, </s>, [INST], [/INST])");
+                return -1;
+            }
+            SP.im_start = -1; SP.im_end = g_eos_id; SP.eot = g_eos_id;
+            SP.think = tok_special(tok, "[THINK]");
+            SP.think_end = tok_special(tok, "[/THINK]");
             g_accum = 1; g_low_special = 1;
         } else if (style == 3) {
             g_kind = (g_chat_flags >> CHAT_KIND_SHIFT) & CHAT_KIND_MASK;
@@ -7556,6 +7648,12 @@ static int init_chat_model_globals(Model *m, const Settings *s, Vision **vis_ptr
     g_think_unset = llama_auto;
     if (g_kind == CHAT_KIND_GEMMA4) {
         g_gemma_think = strcmp(e, "off") && strcmp(e, "auto") && strcmp(e, "none");
+        thinking_on = 0; g_think_unset = 1;
+    } else if (g_kind == CHAT_KIND_TEKKEN) {
+        const char *req_e = s->effort[0] ? s->effort : "auto";
+        int off = !strcmp(req_e, "off") || !strcmp(req_e, "none") || !strcmp(req_e, "minimal");
+        g_tek_skip_think = off;
+        g_tek_effort = off ? NULL : (!strcmp(req_e, "low") ? "low" : !strcmp(req_e, "max") ? "max" : "high");
         thinking_on = 0; g_think_unset = 1;
     }
     if (out_family) *out_family = family;
@@ -13568,14 +13666,47 @@ int main(int argc, char **argv) {
             fputs("direct GGUF: base model has no chat template; use --raw -p TEXT (or use a chat-tuned model)\n", stderr);
             model_meta_free(gguf_plan); return 1;
         }
+        {
+            static const char *const ini_gguf_skip[] = {
+                "draft_model", "control_vector", "kv_ssd", "kv_sparse_pages",
+                "skip_inputs", "tools", "gpu_experts", "gpu_expert_cache"
+            };
+            int ignored_ini = 0;
+            for (size_t k = 0; k < sizeof ini_gguf_skip / sizeof *ini_gguf_skip; ++k) {
+                int oi = find_opt(ini_gguf_skip[k]);
+                if (oi < 0 || (g_set[oi] != AUTO_SRC_INI && g_set[oi] != AUTO_SRC_SAVED)) continue;
+                int had_val = 0;
+                if (!strcmp(ini_gguf_skip[k], "draft_model") && s.draft_model[0]) { s.draft_model[0] = 0; had_val = 1; }
+                else if (!strcmp(ini_gguf_skip[k], "control_vector") && s.control_vector[0]) { s.control_vector[0] = 0; had_val = 1; }
+                else if (!strcmp(ini_gguf_skip[k], "kv_ssd") && s.kv_ssd[0]) { s.kv_ssd[0] = 0; had_val = 1; }
+                else if (!strcmp(ini_gguf_skip[k], "kv_sparse_pages") && s.kv_sparse_pages) { s.kv_sparse_pages = 0; had_val = 1; }
+                else if (!strcmp(ini_gguf_skip[k], "skip_inputs") && s.skip_inputs != 0) { s.skip_inputs = 0; had_val = 1; }
+                else if (!strcmp(ini_gguf_skip[k], "tools") && s.tools[0]) { s.tools[0] = 0; had_val = 1; }
+                else if (!strcmp(ini_gguf_skip[k], "gpu_experts") && s.gpu_experts > 0) { s.gpu_experts = -1; had_val = 1; }
+                else if (!strcmp(ini_gguf_skip[k], "gpu_expert_cache") && s.gpu_expert_cache > 0) { s.gpu_expert_cache = -1; had_val = 1; }
+                if (had_val) { g_set[oi] = AUTO_SRC_BUILTIN; ignored_ini = 1; }
+            }
+            if (ignored_ini && !s.quiet)
+                fputs("note: ignoring unsupported INI sidecar/sparse settings for direct GGUF\n", stderr);
+        }
         if (gguf_setting_conflict(&s,lfm2) || (pins.draft_layers.pinned && pins.draft_layers.value)) {
             fputs("direct GGUF: use text only, no draft, adapter, sparse KV or tools\n", stderr);
             model_meta_free(gguf_plan); return 1;
         }
         s.draft_gpu_layers=0;
         s.mtp=s.vision=s.tool_cache=0;s.copy_ahead=0;
-        if (!opt_is_set(find_opt("context")) && (unsigned)s.context>model_meta_gguf_info(gguf_plan)->context)
-            s.context=(int)model_meta_gguf_info(gguf_plan)->context;
+        {
+            int ctx_opt = find_opt("context");
+            uint32_t gg_ctx = model_meta_gguf_info(gguf_plan)->context;
+            if (ctx_opt >= 0 && g_set[ctx_opt] != AUTO_SRC_CLI && (unsigned)s.context > gg_ctx) {
+                if ((g_set[ctx_opt] == AUTO_SRC_INI || g_set[ctx_opt] == AUTO_SRC_SAVED) && !s.quiet)
+                    fprintf(stderr, "note: clamping INI context %d to GGUF declared limit %u\n", s.context, gg_ctx);
+                s.context = (int)gg_ctx;
+            } else if ((unsigned)s.context > gg_ctx) {
+                fprintf(stderr, "direct GGUF: requested context %d exceeds model declared limit %u\n", s.context, gg_ctx);
+                model_meta_free(gguf_plan); return 1;
+            }
+        }
     }
     AutoGpuCollection collection;
     ModelGpuAdmission admission = {0};
@@ -13906,9 +14037,11 @@ int main(int argc, char **argv) {
     }
     int total_layers = model_cfg(m, C_LAYERS);
     int want_gpu_layers = (total_layers > 0 && mo.gpu_layers > total_layers) ? total_layers : mo.gpu_layers;
+    int bitnet_cpu_ini = model_gpu_layers(m) == 0 && model_cfg(m, C_FAMILY) == FAMILY_LLAMA &&
+                         (model_cfg(m, C_G_FLAGS) & 16) && g_set[find_opt("gpu_layers")] != AUTO_SRC_CLI;
     if ((mo.gpu_head > 0 && opt_is_set(find_opt("gpu_head")) && !model_gpu_head(m)) ||
         (mo.gpu_prefill_only && opt_is_set(find_opt("gpu_prefill_only")) && !model_gpu_prefill_only(m)) ||
-        (want_gpu_layers > 0 && opt_is_set(find_opt("gpu_layers")) && model_gpu_layers(m) < want_gpu_layers)) {
+        (want_gpu_layers > 0 && opt_is_set(find_opt("gpu_layers")) && model_gpu_layers(m) < want_gpu_layers && !bitnet_cpu_ini)) {
         fputs("gpu: explicit placement unavailable. Reduce the requested layers or remove the head/prefill pin.\n",stderr);
         model_gpu_evidence(m,NULL,"placement-rejected");
         model_free(m);

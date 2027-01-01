@@ -288,8 +288,35 @@ void main() {
         int t = gi / lat, i = gi - t * lat;
         F32 B = F32(p.b), W = F32(p.c);
         float acc = 0.0;
-        for (int k = 0; k < K; k++) acc += W.v[t * K + k] * B.v[(t * K + k) * lat + i];
+        for (int k = 0; k < K; k++) {
+            float wk = W.v[t * K + k];
+            if (wk != 0.0) acc += wk * B.v[(t * K + k) * lat + i];
+        }
         F32(p.a).v[gi] = acc;
+        return;
+    }
+    if (p.op == 10) {
+        // Arbitrary-width row LayerNorm: wg.x = t (0..T-1); a = dst [T, D], b = src [T, D], c = w [D], d = bias [D]; n = D, s0 = eps
+        int t = int(gl_WorkGroupID.x);
+        int D = p.n;
+        F32 B = F32(p.b), A = F32(p.a);
+        float sum = 0.0;
+        for (int i = tid; i < D; i += 128) sum += B.v[t * D + i];
+        float mean = red128_sum(tid, sum) / float(D);
+        float var = 0.0;
+        for (int i = tid; i < D; i += 128) {
+            float df = B.v[t * D + i] - mean;
+            var += df * df;
+        }
+        float inv = inversesqrt(red128_sum(tid, var) / float(D) + p.s0);
+        bool has_w = (p.c != uvec2(0)), has_b = (p.d != uvec2(0));
+        F32 W = F32(has_w ? p.c : p.a), BI = F32(has_b ? p.d : p.a);
+        for (int i = tid; i < D; i += 128) {
+            float v = (B.v[t * D + i] - mean) * inv;
+            if (has_w) v *= W.v[i];
+            if (has_b) v += BI.v[i];
+            A.v[t * D + i] = v;
+        }
         return;
     }
 }

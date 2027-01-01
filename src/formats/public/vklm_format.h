@@ -31,7 +31,7 @@ enum { FAMILY_QWEN4 = 0, FAMILY_QWEN35 = 1, FAMILY_MINICPM5 = 2, FAMILY_INKLING2
    its chat settings reuse two of the Inkling-2 slots (that family never reads them there). */
 #define C_CHAT C_INK_LOOP_START   /* chat template: bits 0-1 style (0 = ChatML, 1 = Llama-3 headers, 2 = none: --raw only), CHAT_* flags below */
 /* style 3 = the [INST] / Zephyr family (SentencePiece-style models): the template kind is in bits CHAT_KIND_SHIFT.. */
-enum { CHAT_KIND_SHIFT = 8, CHAT_KIND_MASK = 15, CHAT_KIND_MISTRAL3 = 1, CHAT_KIND_MISTRAL1 = 2, CHAT_KIND_LLAMA2 = 3, CHAT_KIND_ZEPHYR = 4, CHAT_KIND_GEMMA4 = 5, CHAT_KIND_PHI3 = 6, CHAT_KIND_MUSE = 7 };
+enum { CHAT_KIND_SHIFT = 8, CHAT_KIND_MASK = 15, CHAT_KIND_MISTRAL3 = 1, CHAT_KIND_MISTRAL1 = 2, CHAT_KIND_LLAMA2 = 3, CHAT_KIND_ZEPHYR = 4, CHAT_KIND_GEMMA4 = 5, CHAT_KIND_PHI3 = 6, CHAT_KIND_MUSE = 7, CHAT_KIND_BITNET = 8, CHAT_KIND_TEKKEN = 9 };
 /* Gemma 4 / Muse-Glimmer / NemoChonk flags (reuse Inkling-2 config slots when FAMILY_LLAMA / FAMILY_NEMOCHONK) */
 #define C_G_FLAGS   C_INK_PASSES      /* bit 0: k_eq_v, bit 1: Gemma 4, bit 2: double-wide MLP, bit 3: Superintelligence, bit 4: BitNet ReLU^2, bit 5: DeepSeek MLA, bit 6: Muse-Glimmer, bit 7: Mistral-5 NemoChonk */
 enum { GFLAG_MUSE = 64, GFLAG_NEMOCHONK = 128 };

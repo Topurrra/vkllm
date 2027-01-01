@@ -238,8 +238,75 @@ static void q8a64_row(const uint8_t *row, int cols, const float *x, int stride,
     }
 }
 
+#if defined(__AVX2__)
+static inline float mxfp4_hsum256(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+    return _mm_cvtss_f32(lo);
+}
+#endif
+
 static void mxfp4_dot_rows(const uint8_t *row, int cols, int nt, const float *xf, int xf_stride, float *res) {
     int nb = cols / QBLOCK;
+#if defined(__AVX2__)
+    static const int8_t MXFP4_2X[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+    const __m128i lut = _mm_loadu_si128((const __m128i *)MXFP4_2X);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    if (nt == 1) {
+        __m256 vacc = _mm256_setzero_ps();
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *bp = row + (size_t)b * 17u;
+            float sc = mxfp4_ue8m0_to_f32(bp[0]) * 0.5f;
+            if (sc == 0.0f) continue;
+            __m128i raw = _mm_loadu_si128((const __m128i *)(bp + 1));
+            __m128i lo8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw, mask0f));
+            __m128i hi8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), mask0f));
+            __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo8));
+            __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo8, 8)));
+            __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi8));
+            __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi8, 8)));
+            const float *xt = xf + b * 32;
+            __m256 acc = _mm256_mul_ps(w0, _mm256_loadu_ps(xt));
+            acc = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xt + 8), acc);
+            acc = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xt + 16), acc);
+            acc = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xt + 24), acc);
+            vacc = _mm256_fmadd_ps(_mm256_set1_ps(sc), acc, vacc);
+        }
+        res[0] = mxfp4_hsum256(vacc);
+        return;
+    }
+    for (int t = 0; t < nt; t++) res[t] = 0.0f;
+    for (int t0 = 0; t0 < nt; t0 += 4) {
+        int tn = (nt - t0 < 4) ? (nt - t0) : 4;
+        __m256 va[4] = { _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps() };
+        for (int b = 0; b < nb; b++) {
+            const uint8_t *bp = row + (size_t)b * 17u;
+            float sc = mxfp4_ue8m0_to_f32(bp[0]) * 0.5f;
+            if (sc == 0.0f) continue;
+            __m128i raw = _mm_loadu_si128((const __m128i *)(bp + 1));
+            __m128i lo8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw, mask0f));
+            __m128i hi8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), mask0f));
+            __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo8));
+            __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo8, 8)));
+            __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi8));
+            __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi8, 8)));
+            __m256 vsc = _mm256_set1_ps(sc);
+            int base = b * 32;
+            for (int k = 0; k < tn; k++) {
+                const float *xt = xf + (size_t)(t0 + k) * (size_t)xf_stride + base;
+                __m256 acc = _mm256_mul_ps(w0, _mm256_loadu_ps(xt));
+                acc = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xt + 8), acc);
+                acc = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xt + 16), acc);
+                acc = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xt + 24), acc);
+                va[k] = _mm256_fmadd_ps(vsc, acc, va[k]);
+            }
+        }
+        for (int k = 0; k < tn; k++) res[t0 + k] = mxfp4_hsum256(va[k]);
+    }
+#else
     for (int t = 0; t < nt; t++) res[t] = 0.0f;
     for (int b = 0; b < nb; b++) {
         const uint8_t *bp = row + (size_t)b * 17u;
@@ -259,6 +326,7 @@ static void mxfp4_dot_rows(const uint8_t *row, int cols, int nt, const float *xf
             res[t] += sc * acc;
         }
     }
+#endif
 }
 
 void dot_rows(const QMat *W, int64_t r, int nt, const float *xf, int xf_stride,

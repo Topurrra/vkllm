@@ -6223,26 +6223,33 @@ static void nc_moe_cpu(Model *m, const Layer *L, int T, const float *X_lat, cons
     }
     int sens = lut_is_sensitive(m);
     int need_q1 = mm_needs_q8_input(m, &L->ex_gate_up, T, 0, sens);
-    if (need_q1) quant_rows(X_lat, T, lat, lat, m->qb, m->qbd);
     MMJob *jobs = m->moe_jobs;
     int nj = 0;
     for (int e = 0; e < E; e++) {
         int n = m->ex_count[e], s0 = m->ex_start[e];
         if (!n) continue;
-        float *xe = m->Xs + (size_t)s0 * lat;
-        for (int j = 0; j < n; j++) memcpy(xe + (size_t)j * lat, X_lat + (size_t)m->slot_tok[s0 + j] * lat, sizeof(float) * lat);
+        const float *xe;
+        if (n == 1 && !need_q1) {
+            xe = X_lat + (size_t)m->slot_tok[s0] * lat;
+        } else {
+            float *xdst = m->Xs + (size_t)s0 * lat;
+            for (int j = 0; j < n; j++) memcpy(xdst + (size_t)j * lat, X_lat + (size_t)m->slot_tok[s0 + j] * lat, sizeof(float) * lat);
+            xe = xdst;
+        }
         QMat w1 = L->ex_gate_up;
         w1.data += (size_t)((int64_t)e * MI) * w1.row_bytes;
         w1.rows = MI;
         jobs[nj++] = job(&w1, n, xe, lat, NULL, NULL, m->GU + (size_t)s0 * MI, MI);
     }
-    if (need_q1) quant_rows(m->Xs, NA, lat, lat, m->qb, m->qbd);
-    for (int j = 0; j < nj; j++) {
-        int s0 = (int)((jobs[j].out - m->GU) / MI);
-        jobs[j].xq = m->qb + (size_t)s0 * lat;
-        jobs[j].xd = m->qbd + (size_t)s0 * XD_ROW(lat / QBLOCK);
+    if (need_q1) {
+        quant_rows(m->Xs, NA, lat, lat, m->qb, m->qbd);
+        for (int j = 0; j < nj; j++) {
+            int s0 = (int)((jobs[j].out - m->GU) / MI);
+            jobs[j].xq = m->qb + (size_t)s0 * lat;
+            jobs[j].xd = m->qbd + (size_t)s0 * XD_ROW(lat / QBLOCK);
+        }
     }
-    mm_run(m, jobs, nj);
+    mm_run_ex(m, jobs, nj, nj);
     for (size_t i = 0; i < (size_t)NA * MI; i++) m->Hs[i] = nc_clamped_sqrelu(m->GU[i], cap);
     int need_q2 = mm_needs_q8_input(m, &L->ex_down, NA, 0, sens);
     if (need_q2) quant_rows(m->Hs, NA, MI, MI, m->qa, m->qad);
@@ -6254,10 +6261,11 @@ static void nc_moe_cpu(Model *m, const Layer *L, int T, const float *X_lat, cons
         w2.data += (size_t)((int64_t)e * lat) * w2.row_bytes;
         w2.rows = lat;
         jobs[nj++] = job(&w2, n, m->Hs + (size_t)s0 * MI, MI,
-                         m->qa + (size_t)s0 * MI, m->qad + (size_t)s0 * XD_ROW(MI / QBLOCK),
+                         need_q2 ? (m->qa + (size_t)s0 * MI) : NULL,
+                         need_q2 ? (m->qad + (size_t)s0 * XD_ROW(MI / QBLOCK)) : NULL,
                          m->DS + (size_t)s0 * lat, lat);
     }
-    mm_run(m, jobs, nj);
+    mm_run_ex(m, jobs, nj, nj);
     for (int s = 0; s < NA; s++) {
         int t = m->slot_tok[s];
         float wt = m->slot_w[s];
@@ -6600,10 +6608,10 @@ static void nc_layer_forward(Model *m, Layer *L, int T) {
                     for (int i = 0; i < dk; i++) acc += S[i * dv + j] * qn[i];
                     oh[j] = acc;
                 }
-                rmsnorm(oh, oh, L->gnorm, dv, m->eps, 1);
                 const float *zh = m->Z + (size_t)t * VD + h * dv;
+                for (int j = 0; j < dv; j++) oh[j] *= (zh[j] / (1.0f + expf(-zh[j])));
                 float *dst = m->CORE + (size_t)t * VD + h * dv;
-                for (int j = 0; j < dv; j++) dst[j] = oh[j] * (zh[j] / (1.0f + expf(-zh[j])));
+                rmsnorm(dst, oh, L->gnorm + (size_t)h * (size_t)dv, dv, m->eps, 1);
             }
         }
         if (mm_needs_q8_input(m, &L->out, T, 0, sens)) quant_rows(m->CORE, T, VD, VD, m->qa, m->qad);
@@ -6612,20 +6620,47 @@ static void nc_layer_forward(Model *m, Layer *L, int T) {
     } else {
         /* DSA Sparse MQA (nkv = 1, hd = 256, NoPE, top-k lightning indexer + dsa.sharing) */
         int nh = m->c[C_HEADS], hd = L->hd, ih = m->c[C_IDX_HEADS], id = m->c[C_IDX_DIM];
+        int split_idx = (L->has_idx && L->nc_idx_wk.data != NULL);
         int IW = (ih + 1) * id, topk = m->nc_dsa_topk > 0 ? m->nc_dsa_topk : 2048;
         if (mm_needs_q8_input(m, &L->q, T, 0, sens) || mm_needs_q8_input(m, &L->k, T, 0, sens) ||
             mm_needs_q8_input(m, &L->v, T, 0, sens) ||
-            (L->has_idx && (mm_needs_q8_input(m, &L->idx_qk, T, 0, sens) || mm_needs_q8_input(m, &L->nc_idx_head, T, 0, sens))))
+            (L->has_idx && (mm_needs_q8_input(m, &L->nc_idx_head, T, 0, sens) ||
+                            (split_idx ? mm_needs_q8_input(m, &L->nc_idx_wk, T, 0, sens) : mm_needs_q8_input(m, &L->idx_qk, T, 0, sens)))))
             quant_rows(m->X, T, D, D, m->qa, m->qad);
         MMJob jj[5]; int nj = 0;
         jj[nj++] = job(&L->q, T, m->X, D, m->qa, m->qad, m->QP, nh * hd);
         jj[nj++] = job(&L->k, T, m->X, D, m->qa, m->qad, m->KP, hd);
         jj[nj++] = job(&L->v, T, m->X, D, m->qa, m->qad, m->VP, hd);
         if (L->has_idx) {
-            jj[nj++] = job(&L->idx_qk, T, m->X, D, m->qa, m->qad, m->IDX, IW);
+            if (split_idx) jj[nj++] = job(&L->nc_idx_wk, T, m->X, D, m->qa, m->qad, m->IDX, id);
+            else jj[nj++] = job(&L->idx_qk, T, m->X, D, m->qa, m->qad, m->IDX, IW);
             jj[nj++] = job(&L->nc_idx_head, T, m->X, D, m->qa, m->qad, m->NC_IDX_W, ih);
         }
         mm_run(m, jj, nj);
+        if (split_idx) {
+            const float *qin = m->X;
+            if (L->nc_idx_qin_w) {
+                for (int t = 0; t < T; t++) {
+                    const float *src = m->X + (size_t)t * D;
+                    float *dst = m->normed + (size_t)t * D;
+                    double mean = 0.0;
+                    for (int i = 0; i < D; i++) mean += src[i];
+                    mean /= (double)D;
+                    double var = 0.0;
+                    for (int i = 0; i < D; i++) { double df = src[i] - mean; var += df * df; }
+                    float inv = (float)(1.0 / sqrt(var / (double)D + 1e-6));
+                    for (int i = 0; i < D; i++) {
+                        float v = (float)(src[i] - mean) * inv * L->nc_idx_qin_w[i];
+                        if (L->nc_idx_qin_b) v += L->nc_idx_qin_b[i];
+                        dst[i] = v;
+                    }
+                }
+                qin = m->normed;
+            }
+            if (mm_needs_q8_input(m, &L->idx_qk, T, 0, sens)) quant_rows(qin, T, D, D, m->qb, m->qbd);
+            MMJob jq = job(&L->idx_qk, T, qin, D, m->qb, m->qbd, m->IQ, ih * id);
+            mm_run(m, &jq, 1);
+        }
         /* Q/K norm (NoPE) and KV store */
         for (int t = 0; t < T; t++) {
             int pos = m->slot0 + t;
@@ -6643,9 +6678,11 @@ static void nc_layer_forward(Model *m, Layer *L, int T) {
         }
         /* Lightning Indexer (skipped when L->nc_dsa_reuse is set: reuses previous DSA block's NC_DSA_SEL/NSEL!) */
         if (L->has_idx) {
+            const float *q_base = split_idx ? m->IQ : m->IDX;
+            int q_stride = split_idx ? (ih * id) : IW;
             for (int t = 0; t < T; t++) {
                 int pos = m->slot0 + t;
-                const float *kr = m->IDX + (size_t)t * IW + (size_t)ih * id;
+                const float *kr = split_idx ? (m->IDX + (size_t)t * id) : (m->IDX + (size_t)t * IW + (size_t)ih * id);
                 float *kd = L->idx_comp + (size_t)pos * id;
                 double mean = 0.0;
                 for (int i = 0; i < id; i++) mean += kr[i];
@@ -6673,7 +6710,7 @@ static void nc_layer_forward(Model *m, Layer *L, int T) {
                         const float *kp = L->idx_comp + (size_t)p * id;
                         float total = 0.0f;
                         for (int h = 0; h < ih; h++) {
-                            const float *qh = m->IDX + (size_t)t * IW + (size_t)h * id;
+                            const float *qh = q_base + (size_t)t * q_stride + (size_t)h * id;
                             float dp = 0.0f;
                             for (int i = 0; i < id; i++) dp += qh[i] * kp[i];
                             if (dp > 0.0f) total += wh[h] * dp;
@@ -6917,7 +6954,7 @@ static void head2_task(void *v, int task, int th) {
 static void build_head2(Model *m, int force) {
     int V = m->c[C_VOCAB], D = m->c[C_HIDDEN];
     int bt = weight_rp_base(m->lm_head.type);
-    if ((V < 32768 && !force) || (bt != WT_Q8 && bt != WT_Q4 && bt != WT_Q3 && bt != WT_IQ4NL && bt != WT_KF4 && bt != WT_TQ2 && bt != WT_GG_Q4_K && bt != WT_GG_Q6_K) || m->lm_head.rows < V) return;
+    if ((V < 32768 && !force) || (D % QBLOCK) != 0 || (bt != WT_F32 && bt != WT_Q8 && bt != WT_Q4 && bt != WT_Q3 && bt != WT_IQ4NL && bt != WT_KF4 && bt != WT_TQ2 && bt != WT_GG_Q4_K && bt != WT_GG_Q6_K) || m->lm_head.rows < V) return;
     QMat *h = &m->head2;
     h->type = WT_Q2; h->rows = V; h->cols = D; h->row_bytes = qmat_row_bytes(WT_Q2, D);
     int ntask = (V + H2_ROWS - 1) / H2_ROWS;
@@ -7321,6 +7358,9 @@ static void draft_note(Model *m, int base, const int *tok, const uint8_t *is_emb
         DraftWordsPilot *w = m->words_pilot;
         if (w && w->active) words_note_one(t, w->alt, w->seen, w->dx, &w->ndx, &w->total, &w->novel);
     }
+}
+void model_draft_note_one(Model *m, int pos, int token) {
+    draft_note(m, pos, &token, NULL, 1);
 }
 static int argmax(const float *x, int n) {
     int b = 0; for (int i = 1; i < n; i++) if (x[i] > x[b]) b = i; return b;
@@ -11169,9 +11209,9 @@ int model_memory_estimate(const ModelMeta *meta, const ModelOptions *o,
     if (!head_t) head_t = model_meta_find(meta,"embed_tokens.weight");
     if (!head_t) return -1;
     int head_bt = weight_rp_base((int)head_t->type);
-    if (o->fast_scores && (V >= 32768 || o->fast_scores == 2) && head_t->shape[0] >= V &&
-        (head_bt == WT_Q8 || head_bt == WT_Q4 || head_bt == WT_Q3 ||
-         head_bt == WT_IQ4NL || head_bt == WT_KF4 ||
+    if (o->fast_scores && (V >= 32768 || o->fast_scores == 2) && (D % QBLOCK) == 0 && head_t->shape[0] >= V &&
+        (head_bt == WT_F32 || head_bt == WT_Q8 || head_bt == WT_Q4 || head_bt == WT_Q3 ||
+         head_bt == WT_IQ4NL || head_bt == WT_KF4 || head_bt == WT_TQ2 ||
          head_bt == WT_GG_Q4_K || head_bt == WT_GG_Q6_K)) {
         uint64_t nt = (V+H2_ROWS-1)/H2_ROWS+1, C = V>=4096 ? 1024 : V/8;
         MADD(m->head_index,V,qmat_row_bytes(WT_Q2,(int)D),1);
@@ -12199,7 +12239,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
         m->nc_routed_scale = 3.16f;
         m->nc_shortcut_pos1 = 1;
         m->nc_sqrelu_cap = 16.0f;
-        m->nc_beta_scale = 2.0f;
+        m->nc_beta_scale = 1.0f;
         if (find_tensor(m, "nemochonk.params")) {
             const float *np = get_f32(m, "nemochonk.params");
             if (np[0] >= 1.0f) m->nc_streams = (int)np[0];
@@ -12799,6 +12839,16 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
                 budget = gb - reserve - 1.0;
                 if (budget < 2.0) budget = 2.0;
             } else budget = (double)(m->mf.size / 1e9);   /* the RAM size is unknown: preload everything, as before */
+            uint64_t avail = sys_ram_avail();
+            if (avail > 0) {
+                double agb = (double)avail / 1e9;
+                double ahead = total ? ((double)total / 1e9) * 0.06 : 3.0;
+                if (ahead < 3.0) ahead = 3.0;
+                if (ahead > 6.0) ahead = 6.0;
+                double abudget = agb - ahead;
+                if (abudget < 1.0) abudget = 1.0;
+                if (abudget < budget) budget = abudget;
+            }
         }
         uint64_t cap = budget >= (double)UINT64_MAX/1e9 ? UINT64_MAX : (uint64_t)(budget * 1e9);
         int ex_policy=m->weight_io && m->weight_io->mode;
@@ -12806,8 +12856,9 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             uint64_t owned=m->weight_io->owned;
             cap=cap>owned ? cap-owned : 0;
         }
+        int demand_routed = ex_policy || (opt->ram_budget <= 0 && m->c[C_EXPERTS] > 0 && (m->mf.size - esz) > cap);
         int has_rp_cache = rm_store(m)->rp_mf.base != NULL;
-        if (!ex_policy && !has_rp_cache && (cap >= m->mf.size - esz || m->ndir < 1)) {   /* unchanged directory control */
+        if (!demand_routed && !has_rp_cache && (cap >= m->mf.size - esz || m->ndir < 1)) {   /* unchanged directory control */
             if (esz) { rm_prefetch(m,m->mf.base, eoff); rm_prefetch(m,m->mf.base + eoff + esz, m->mf.size - eoff - esz); }
             else rm_prefetch(m,m->mf.base, m->mf.size);
         } else {
@@ -12819,7 +12870,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
                     int is_x = strstr(t->name, ".mlp.experts.") != NULL;
                     if (is_x != pass) continue;
                     if (esz && t->offset >= eoff && t->offset < eoff + esz) continue;   /* the Engram table has its own plan */
-                    if (is_x && ex_policy) { disk+=extent;disk_x++;continue; }
+                    if (is_x && demand_routed) { disk+=extent;disk_x++;continue; }
                     const void *p_addr = m->mf.base + t->offset;
                     uint64_t p_ext = extent;
 #if defined(__x86_64__) || defined(_M_X64)
@@ -12837,7 +12888,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             if (dense_in < dense_all)
                 fprintf(stderr, "host RAM pressure guard: the dense weights (%.1f GB) also do not fit the %.2f GB ram_budget behind the OS/desktop headroom (%.1f preloaded); raise ram_budget if you have the memory\n",
                         dense_all / 1e9, budget, dense_in / 1e9);
-            else if (ex_policy)
+            else if (demand_routed)
                 fprintf(stderr,"host RAM plan: %.2f GB budget, %.2f GB dense prefetch requested, %.1f GB routed tensors left to demand policy\n",
                         budget,tier/1e9,disk/1e9);
             else
@@ -13086,10 +13137,15 @@ void model_print_info(const Model *m) {
     const Layer *L0 = &m->layers[m->c[C_LAYERS] - 1];   /* the last: MiniCPM5's first layer is dense */
     {   /* experts: the types of the middle layer (a mixed file has other ones at its ends) */
         const Layer *Lm = &m->layers[m->c[C_LAYERS] / 2];
+        for (int l = m->c[C_LAYERS] / 2; !Lm->moe && l < m->c[C_LAYERS]; l++) if (m->layers[l].moe) Lm = &m->layers[l];
+        for (int l = 0; !Lm->moe && l < m->c[C_LAYERS]; l++) if (m->layers[l].moe) Lm = &m->layers[l];
+        int dense_mlp_t = L0->mlp_gate.data ? L0->mlp_gate.type : L0->mlp_up.type;
         if (Lm->moe && Lm->ex_gate_up.type != Lm->ex_down.type)
             fprintf(stderr, "weights: experts gate/up %s + down %s, dense %s", tname(Lm->ex_gate_up.type), tname(Lm->ex_down.type), tname(m->lm_head.type));
+        else if (Lm->moe)
+            fprintf(stderr, "weights: experts %s, dense %s", tname(Lm->ex_gate_up.type), tname(m->lm_head.type));
         else
-            fprintf(stderr, "weights: %s %s, dense %s", L0->moe ? "experts" : "mlp", tname(L0->moe ? L0->ex_gate_up.type : L0->mlp_gate.type), tname(m->lm_head.type));
+            fprintf(stderr, "weights: mlp %s, dense %s", tname(dense_mlp_t), tname(m->lm_head.type));
     }
     if (m->ple.table.data)
         fprintf(stderr, ", engram %s (%.1f GB, %s)", tname(m->ple.table.type),

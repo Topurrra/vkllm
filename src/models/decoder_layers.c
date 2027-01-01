@@ -28,7 +28,11 @@ void decoder_layer(const DecoderWeights *m, Layer *L, const char *pre, int full)
             L->nc_dsa_reuse = !L->has_idx;
             if (L->has_idx) {
                 M(idx_qk, "self_attn.indexer.index_qk_proj.weight");
+                snprintf(n, sizeof n, "%sself_attn.indexer.wk.weight", pre);
+                L->nc_idx_wk = m->matrix(m->source, n, 0);
                 M(nc_idx_head, "self_attn.indexer.head_weights.weight");
+                FO(nc_idx_qin_w, "self_attn.indexer.q_input_norm.weight");
+                FO(nc_idx_qin_b, "self_attn.indexer.q_input_norm.bias");
                 FO(idx_kn, "self_attn.indexer.k_layernorm.weight");
                 FO(idx_qn, "self_attn.indexer.k_layernorm.bias");
             }

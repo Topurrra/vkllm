@@ -27,6 +27,7 @@ typedef struct {
     int fb[256]; int16_t *fbv; uint8_t fbtab[256];   /* spm: <0xXX> token of every byte; for every token the byte it stands for (-1: none) */
     int unk;
     int digits1;            /* every digit is its own piece (a Digits(individual_digits) pre-tokenizer in front of the regex: SmolLM) */
+    int tekken;             /* Mistral Tekken v15: GPT-4o regex without contractions, right-aligned 3-digit groups, rank-ordered BPE */
     int n_user_defined;     /* literal input matches that still decode as ordinary output */
     int user_defined[2];    /* LFM2's user-defined BPE pieces */
 } Tokenizer;

@@ -66,7 +66,8 @@ typedef struct {
     int nc_has_ffn, nc_dsa_reuse; /* nc_has_ffn: 0=mixer-only, 1=dense clamped-sqrelu, 2=latent MoE + shared */
     const float *nc_ar, *nc_aw, *nc_am, *nc_fr, *nc_fw, *nc_fm, *nc_sr; /* 3-stream read/write/mix vectors */
     const float *nc_sh_norm, *nc_lat_norm;                              /* shared-expert pre-norm [D] & latent out norm [latent] */
-    QMat nc_idx_head, nc_lat_in, nc_lat_out;                            /* DSA indexer head weights [ih, D], latent bottleneck */
+    const float *nc_idx_qin_w, *nc_idx_qin_b;                           /* DSA indexer q_input_norm [D] weight & bias */
+    QMat nc_idx_wk, nc_idx_head, nc_lat_in, nc_lat_out;                 /* DSA indexer wk [id, D], head weights [ih, D], latent bottleneck */
 } Layer;
 
 typedef struct {

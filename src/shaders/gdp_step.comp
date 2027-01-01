@@ -42,7 +42,7 @@ void main() {
     F32 QKV = F32(p.qkv), BA = F32(p.ba), Z = F32(p.z), O = F32(p.core), S = F32(p.S);
     float a_neg = F32(p.a_neg).v[h];
     float dtb = F32(p.dtb).v[h];
-    float gn = (tid < dv) ? F32(p.gnorm).v[tid] : 0.0;
+    float gn = (tid < dv) ? F32(p.gnorm).v[h * dv + tid] : 0.0;
 
     uint sbase = uint(h) * uint(dk * dv);
     float st[128];
@@ -95,17 +95,18 @@ void main() {
             barrier();
         }
 
-        // Read S^T q -> per-head RMSNorm_dv * silu(z)
+        // Read S^T q -> gate before per-head RMSNorm (output_gate="mamba2", norm_before_gate=False)
         float acc = 0.0;
+        float gated = 0.0;
         if (tid < dv) {
             for (int i = 0; i < dk; i++) acc += st[i] * sh_q[i];
-            sh_o[tid] = acc;
+            gated = acc * silu(Z.v[t * p.nh * dv + h * dv + tid]);
+            sh_o[tid] = gated;
         }
-        float ss = (tid < dv) ? (acc * acc) : 0.0;
+        float ss = (tid < dv) ? (gated * gated) : 0.0;
         float inv_rms = inversesqrt(red64_sum(tid, ss) / float(dv) + p.eps);
         if (tid < dv) {
-            float g = silu(Z.v[t * p.nh * dv + h * dv + tid]);
-            O.v[t * p.nh * dv + h * dv + tid] = sh_o[tid] * inv_rms * (1.0 + gn) * g;
+            O.v[t * p.nh * dv + h * dv + tid] = sh_o[tid] * inv_rms * (1.0 + gn);
         }
         barrier();
     }

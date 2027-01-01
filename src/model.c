@@ -9477,6 +9477,30 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
 #undef PROF_END
 #undef PROF_START
 
+static int prefill_chunk_cap(const Model *m, int rem) {
+    int T = rem < m->B ? rem : m->B;
+    if (m->kvt == KV_BIPHASIC) {
+        /* Keep each prefill wave strictly inside half the circular FP16 live frontier
+           so qkprep.comp never wraps and overwrites in-flight rows of the same chunk,
+           and cap PL_ATTN + HAD64 per-submit work on deep full-attention Vulkan models
+           well below Windows WDDM TDR timeouts. */
+        int ring_cap = m->kv_frontier > 16 ? (m->kv_frontier - 4) / 2 : 128;
+        if (ring_cap < 32) ring_cap = 32;
+        if (T > ring_cap) T = ring_cap;
+        if (m->gpu_last > m->gpu_first) {
+            int n_full = 0;
+            for (int l = m->gpu_first; l < m->gpu_last; ++l) n_full += m->layers[l].full;
+            if (n_full >= 24) {
+                if (m->pos >= 16384 && T > 64) T = 64;
+                else if (m->pos >= 8192 && T > 128) T = 128;
+                else if (T > 256) T = 256;
+            } else if (m->pos >= 16384 && T > 256) {
+                T = 256;
+            }
+        }
+    }
+    return T;
+}
 static int forward_mm_body(Model *m, const int *tokens, int n, const float *embeds, const uint8_t *is_embed,
                            const int *pos3, float *logits, int flags, ModelStopFn stop, void *user,
                            const int *score_ids, int score_n) {
@@ -9517,9 +9541,11 @@ static int forward_mm_body(Model *m, const int *tokens, int n, const float *embe
         for (int d = 0; d < 3; d++) if (p3[d] + 1 > tp) tp = p3[d] + 1;
         m->nrp[m->pos + i] = tp;
     }
+    int prev_bms = m->batch_max_slot;
+    if (!m->batch_decode) m->batch_max_slot = m->pos + n <= m->ctx ? m->pos + n : m->ctx;
     for (int i = 0; i < n;) {
-        if (stop && stop(user)) goto cancelled;
-        int T = n - i < m->B ? n - i : m->B;
+        if (stop && stop(user)) { m->batch_max_slot = prev_bms; goto cancelled; }
+        int T = prefill_chunk_cap(m, n - i);
         int last = i + T == n;
         float *lg = NULL;
         if (logits && (flags & FWD_ALL_LOGITS)) lg = logits + (size_t)i * m->c[C_VOCAB];
@@ -9530,7 +9556,7 @@ static int forward_mm_body(Model *m, const int *tokens, int n, const float *embe
         model_profile_forward(m, flags, T, 0);
         if (m->ink) {
             ink_forward(m, tokens + i, T, lg, flags);
-            if (gpu_failed(m->gpu)) { model_reset(m); return -1; }
+            if (gpu_failed(m->gpu)) { m->batch_max_slot = prev_bms; model_reset(m); return -1; }
         }
         else {
             if (m->weight_io) { m->weight_stop=stop;m->weight_stop_user=user; }
@@ -9540,6 +9566,7 @@ static int forward_mm_body(Model *m, const int *tokens, int n, const float *embe
             if (rc) {
                 /* Earlier layers and prompt batches already changed state. Reset
                    everything; old logit/hidden results must not be consumed. */
+                m->batch_max_slot = prev_bms;
                 if (m->gpu) { GpuHeadReq disabled={0};gpu_head_request(m->gpu,&disabled); }
                 m->cap_slot=-1;
                 model_reset(m);
@@ -9550,6 +9577,7 @@ static int forward_mm_body(Model *m, const int *tokens, int n, const float *embe
         model_profile_forward(m, flags, T, 1);
         i += T;
     }
+    m->batch_max_slot = prev_bms;
     if (stop && stop(user)) goto cancelled;
     return 0;
 cancelled:
@@ -13078,11 +13106,12 @@ int model_prefill_seq(Model *m, int kv_base, int seq_pos, const int *tokens, int
     pool_active_begin();
     m->kv_base_lo = kv_base;
     m->batch_decode = 0;
+    m->batch_max_slot = kv_base + seq_pos + n;
     int rc = 0;
     for (int i = 0; i < n;) {
-        int T = n - i < m->B ? n - i : m->B;
         int base = kv_base + seq_pos + i;
         m->pos = base;
+        int T = prefill_chunk_cap(m, n - i);
         for (int t = 0; t < T; t++) {
             int *p3 = m->rp + 3 * (base + t);
             p3[0] = p3[1] = p3[2] = seq_pos + i + t;
@@ -13094,6 +13123,7 @@ int model_prefill_seq(Model *m, int kv_base, int seq_pos, const int *tokens, int
         i += T;
     }
     m->kv_base_lo = 0;
+    m->batch_max_slot = 0;
     pool_active_end();
     return rc;
 }

@@ -1057,7 +1057,7 @@ static int parse_anthropic(const cJSON *j, ChatRequest *rq, char *err, size_t en
 /* ------------------------------------------------------------------ writing an answer */
 typedef struct {
     sock_t s; int anthropic, stream, headers, dead, include_usage, want_reasoning;
-    double last_check;
+    double last_check, last_ping;
     /* do_chat entry to first callback, including the lock wait once; negative means not seen. */
     double request_start, first_answer_s, first_tool_s;
     const char *model; char id[48]; long created;
@@ -1591,9 +1591,19 @@ static int cb_alive(void *u) {
     Out *o = (Out *)u;
     if (o->dead) return 0;
     double t = now_sec();
+    if (o->stream && !o->headers) {
+        if (o->anthropic) an_begin(o);
+        else oa_role(o);
+        o->last_ping = t;
+        if (o->dead) return 0;
+    }
     if (t - o->last_check < 0.25) return 1;
     o->last_check = t;
-    if (peer_failed(o->s)) o->dead = 1;
+    if (peer_failed(o->s)) { o->dead = 1; return 0; }
+    if (o->stream && o->headers && t - o->last_ping >= 2.0) {
+        o->last_ping = t;
+        write_raw(o, ": prefill\n\n", 11);
+    }
     return !o->dead;
 }
 

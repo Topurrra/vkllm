@@ -8346,6 +8346,7 @@ void gpu_run_layers(Gpu *g, GpuGraph *m, int first, int last, int T, int verify)
     if (gpu_failed(g)) return;
     int head = g->hd && last == m->c[C_LAYERS];
     int kv_need = m->batch_decode ? m->batch_max_slot : (m->slot0 + T);
+    if (!m->batch_decode && m->batch_max_slot > kv_need) kv_need = m->batch_max_slot;
     if (kv_need > g->kv_cap) kv_grow(g, m, kv_need);
     if (gpu_failed(g)) return;
     if (!m->snap_n && T > 8) pq_flush(g, m);   /* a prompt chunk (grouped prefill) works with settled cache slots */

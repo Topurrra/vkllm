@@ -1,0 +1,13 @@
+{
+  "name": "vkllm-web-studio",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "python ../tools/build_webui.py",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "preact": "^10.26.4"
+  }
+}

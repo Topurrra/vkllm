@@ -8438,16 +8438,17 @@ static const VkllmTensor *df_find(const DFlash *df, const char *name) {
     for (int i = 0; i < df->ndir; i++) if (strncmp(df->dir[i].name, name, 96) == 0) return &df->dir[i];
     return NULL;
 }
-static QMat df_mat(DFlash *df, const char *name, int required) {
+static int df_mat(DFlash *df, const char *name, int required, QMat *out) {
     QMat q; memset(&q, 0, sizeof q);
+    if (out) *out = q;
     const VkllmTensor *t = df_find(df, name);
     if (!t) {
-        if (required) { fprintf(stderr, "error: tensor '%s' missing from draft file\n", name); exit(1); }
-        return q;
+        if (required) { fprintf(stderr, "error: tensor '%s' missing from draft file\n", name); return -1; }
+        return 0;
     }
     if ((t->type!=WT_F32 && t->type!=WT_Q8 && t->type!=WT_Q4) || t->ndim<1 || t->ndim>4 || t->offset > df->mf.size ||
         t->nbytes > df->mf.size - t->offset || !t->nbytes) {
-        fprintf(stderr, "error: invalid draft tensor extent or rank for '%s'\n", name); exit(1);
+        fprintf(stderr, "error: invalid draft tensor extent or rank for '%s'\n", name); return -1;
     }
     q.data = df->mf.base + t->offset;
     q.type = (int)t->type;
@@ -8455,25 +8456,29 @@ static QMat df_mat(DFlash *df, const char *name, int required) {
     for (uint32_t d=0; d<t->ndim; d++) {
         uint64_t n=t->shape[d];
         if (!n || n>INT_MAX || (d+1<t->ndim && q.rows>INT_MAX/(int64_t)n)) {
-            fprintf(stderr,"error: invalid draft tensor shape for '%s'\n",name); exit(1);
+            fprintf(stderr,"error: invalid draft tensor shape for '%s'\n",name); return -1;
         }
         if (d+1<t->ndim) q.rows *= (int64_t)n;
         else q.cols = (int)n;
     }
     if (q.type!=WT_F32 && q.cols%QBLOCK) {
-        fprintf(stderr,"error: unaligned draft tensor width for '%s'\n",name); exit(1);
+        fprintf(stderr,"error: unaligned draft tensor width for '%s'\n",name); return -1;
     }
     q.row_bytes = qmat_row_bytes(q.type, q.cols);
     if (!q.row_bytes || q.row_bytes>UINT64_MAX/(uint64_t)q.rows ||
         q.row_bytes * (uint64_t)q.rows != t->nbytes) {
-        fprintf(stderr, "error: draft tensor '%s' has unexpected size\n", name); exit(1);
+        fprintf(stderr, "error: draft tensor '%s' has unexpected size\n", name); return -1;
     }
-    return q;
+    if (out) *out = q;
+    return 0;
 }
-static const float *df_f32(DFlash *df, const char *name) {
-    QMat q = df_mat(df, name, 1);
-    if (q.type != WT_F32) { fprintf(stderr, "error: draft tensor '%s' must be f32\n", name); exit(1); }
-    return (const float *)q.data;
+static int df_f32(DFlash *df, const char *name, const float **out) {
+    if (out) *out = NULL;
+    QMat q;
+    if (df_mat(df, name, 1, &q) != 0) return -1;
+    if (q.type != WT_F32) { fprintf(stderr, "error: draft tensor '%s' must be f32\n", name); return -1; }
+    if (out) *out = (const float *)q.data;
+    return 0;
 }
 
 /* RoPE of the draft: rotate-half over the first rot dims, one text position (no multimodal). */
@@ -8564,16 +8569,16 @@ static int df_header_check(const int32_t *target, const VkllmHeader *h, uint64_t
     return 0;
 }
 
-static void df_load(Model *m, const char *path, int cpu_ring) {
+static int df_load(Model *m, const char *path, int cpu_ring) {
     DFlash *df = &m->df;
-    if (map_file(path, &df->mf)) { fprintf(stderr, "error: cannot open draft file '%s'\n", path); exit(1); }
+    if (map_file(path, &df->mf)) { fprintf(stderr, "error: cannot open draft file '%s'\n", path); goto fail; }
     const VkllmHeader *h = (const VkllmHeader *)df->mf.base;
     if (df->mf.size < sizeof(VkllmHeader) || memcmp(h->magic, "DFLASH1\0", 8) != 0 || h->version < 1 || h->version > VKLLM_VERSION) {
-        fprintf(stderr, "error: '%s' is not a DFlash draft file (run tools/convert.py --draft-model ...)\n", path); exit(1);
+        fprintf(stderr, "error: '%s' is not a DFlash draft file (run tools/convert.py --draft-model ...)\n", path); goto fail;
     }
     if (df_header_check(m->c,h,df->mf.size)) {
         fprintf(stderr,"error: incompatible DFlash dimensions, capture slots or directory for '%s'\n",path);
-        exit(1);
+        goto fail;
     }
     const int32_t *c = h->cfg;
     df->H = c[0]; df->NL = c[1]; df->nh = c[2]; df->nkv = c[3]; df->hd = c[4]; df->I = c[5];
@@ -8584,16 +8589,16 @@ static void df_load(Model *m, const char *path, int cpu_ring) {
     df->eps = h->rms_eps; df->theta = h->rope_theta;
     df->dir = (const VkllmTensor *)(df->mf.base + h->dir_offset); df->ndir = (int)h->n_tensors;
     int D = m->c[C_HIDDEN], NL = m->c[C_LAYERS], V = m->c[C_VOCAB];
-    df->fc = df_mat(df, "fc.weight", 1);
-    if (df->fc.cols != df->ncap * D || df->fc.rows != df->H) { fprintf(stderr, "error: draft fc has the wrong shape\n"); exit(1); }
-    df->hidden_norm = df_f32(df, "hidden_norm.weight");
-    df->norm = df_f32(df, "norm.weight");
+    if (df_mat(df, "fc.weight", 1, &df->fc) != 0) goto fail;
+    if (df->fc.cols != df->ncap * D || df->fc.rows != df->H) { fprintf(stderr, "error: draft fc has the wrong shape\n"); goto fail; }
+    if (df_f32(df, "hidden_norm.weight", &df->hidden_norm) != 0) goto fail;
+    if (df_f32(df, "norm.weight", &df->norm) != 0) goto fail;
     char n[200];
     for (int l = 0; l < df->NL; l++) {
         DLayer *L = &df->L[l];
         L->full = h->layer_types[l] == 1;
-#define DM(f, nm) snprintf(n, sizeof n, "layers.%d.%s", l, nm); L->f = df_mat(df, n, 1)
-#define DF(f, nm) snprintf(n, sizeof n, "layers.%d.%s", l, nm); L->f = df_f32(df, n)
+#define DM(f, nm) do { snprintf(n, sizeof n, "layers.%d.%s", l, nm); if (df_mat(df, n, 1, &L->f) != 0) goto fail; } while (0)
+#define DF(f, nm) do { snprintf(n, sizeof n, "layers.%d.%s", l, nm); if (df_f32(df, n, &L->f) != 0) goto fail; } while (0)
         DF(in_norm, "input_layernorm.weight"); DF(post_norm, "post_attention_layernorm.weight");
         DM(q, "self_attn.q_proj.weight"); DM(k, "self_attn.k_proj.weight"); DM(v, "self_attn.v_proj.weight");
         DM(o, "self_attn.o_proj.weight");
@@ -8607,12 +8612,12 @@ static void df_load(Model *m, const char *path, int cpu_ring) {
 #undef DF
     }
     if (df->v2) {
-        df->sel_proj = df_mat(df, "candidate_selector.hidden_projection.weight", 1);
-        df->pred_cb = df_mat(df, "candidate_selector.predecessor_codebook.weight", 1);
-        df->succ_cb = df_mat(df, "candidate_selector.successor_codebook.weight", 1);
+        if (df_mat(df, "candidate_selector.hidden_projection.weight", 1, &df->sel_proj) != 0) goto fail;
+        if (df_mat(df, "candidate_selector.predecessor_codebook.weight", 1, &df->pred_cb) != 0) goto fail;
+        if (df_mat(df, "candidate_selector.successor_codebook.weight", 1, &df->succ_cb) != 0) goto fail;
         if (df->sel_rank < 1 || df->sel_topk < 1 || df->sel_topk > 64 || df->conv_k < 1 ||
             df->H % df->conv_group || df->pred_cb.rows < V || df->succ_cb.rows < V) {
-            fprintf(stderr, "error: bad DFlash2 selector/conv config\n"); exit(1);
+            fprintf(stderr, "error: bad DFlash2 selector/conv config\n"); goto fail;
         }
     }
     /* which target layer feeds which capture slot */
@@ -8677,6 +8682,11 @@ static void df_load(Model *m, const char *path, int cpu_ring) {
     if (m->spec_cap < df->block - 1) m->spec_cap = df->block - 1;   /* undo snapshots for the whole block */
     df->present = df->on = 1;
     m->mtp.on = 0;   /* the DFlash draft replaces MTP drafting */
+    return 0;
+fail:
+    if (df->mf.base) unmap_file(&df->mf);
+    memset(df, 0, sizeof *df);
+    return -1;
 }
 /* v2 grouped dynamic causal conv. prepare: y = conv(x) with base[0] + dynamic[0], and keeps
    dynamic[1] for finish (applied to the block output before the residual add). The conv sees
@@ -12584,7 +12594,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             fputs("DFLASH_RING inactive: pin CPU target and draft, disable GPU prefill\n",stderr);
             ring = 0;
         }
-        df_load(m, opt->draft_model, ring);   /* before the GPU plan: undo snapshots */
+        if (df_load(m, opt->draft_model, ring) != 0) { model_free(m); return NULL; }   /* before the GPU plan: undo snapshots */
     }
     m->copy_max = opt->copy_max > 0 ? opt->copy_max : 16;
     if (m->copy_max > SPEC_MAX) m->copy_max = SPEC_MAX;

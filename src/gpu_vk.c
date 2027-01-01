@@ -157,8 +157,8 @@ typedef struct {
     GMat router, shared_gate, sh_gate, sh_up, sh_down, ex_gate_up, ex_down, mlp_gate, mlp_up, mlp_down;
     Addr router_bias;             /* MiniCPM5: e_score_correction_bias (0 = none) */
     /* P3.2 Mistral-5 NemoChonk layer tensors */
-    Addr nc_ar, nc_aw, nc_am, nc_fr, nc_fw, nc_fm, nc_sr, nc_sh_norm, nc_lat_norm;
-    GMat nc_idx_head, nc_lat_in, nc_lat_out;
+    Addr nc_ar, nc_aw, nc_am, nc_fr, nc_fw, nc_fm, nc_sr, nc_sh_norm, nc_lat_norm, nc_idx_qin_w, nc_idx_qin_b;
+    GMat nc_idx_wk, nc_idx_head, nc_lat_in, nc_lat_out;
     Buf wbuf, sbuf;
     Addr ring, S, snap, kc, vc, iraw, icomp;
     Addr chain_ring_bak, chain_S_bak;
@@ -2068,12 +2068,14 @@ static int layer_refs(const GpuGraph *m, const Layer *L, GLayer *G, MatRef *mr, 
             VR(L->q_norm, hd, G->q_norm); VR(L->k_norm, hd, G->k_norm);
             if (L->has_idx) {
                 MR(idx_qk); MR(nc_idx_head);
+                if (L->nc_idx_wk.data) MR(nc_idx_wk);
+                VR(L->nc_idx_qin_w, D, G->nc_idx_qin_w); VR(L->nc_idx_qin_b, D, G->nc_idx_qin_b);
                 VR(L->idx_kn, id, G->idx_kn); VR(L->idx_qn, id, G->idx_qn);
             }
         } else {
             MR(qkv); MR(z); MR(b); MR(a); MR(out);
             VR(L->conv_w, (size_t)CD * K, G->conv_w); VR(L->A_log, nvh, G->A_log);
-            VR(L->dt_bias, nvh, G->dt_bias); VR(L->gnorm, dv, G->gnorm);
+            VR(L->dt_bias, nvh, G->dt_bias); VR(L->gnorm, (size_t)nvh * (size_t)dv, G->gnorm);
         }
         if (L->nc_has_ffn == 2) {
             MR(router); MR(nc_lat_in); MR(nc_lat_out);
@@ -2215,7 +2217,9 @@ static VkDeviceSize scratch_layout_n(const GpuGraph *m, int Bc, Addr base, Addr 
     int E = m->c[C_EXPERTS], K = m->c[C_TOPK] > 0 ? m->c[C_TOPK] : 1, MI = m->c[C_MOE_INTER], SI = m->c[C_SHARED_INTER];
     int I = m->imax;
     /* MoE layers write K expert rows per token, a dense MLP (also MiniCPM5's first layer, in a MoE model) one row of 2*I / I */
-    size_t gu = (size_t)Bc * (E > 0 && (size_t)K * 2 * MI > (size_t)2 * I ? (size_t)K * 2 * MI : (size_t)2 * I);
+    size_t gu = m->nemochonk
+        ? (size_t)Bc * (E > 0 && (size_t)K * MI > (size_t)I ? (size_t)K * MI : (size_t)I)
+        : (size_t)Bc * (E > 0 && (size_t)K * 2 * MI > (size_t)2 * I ? (size_t)K * 2 * MI : (size_t)2 * I);
     size_t hs = (size_t)Bc * (E > 0 && (size_t)K * MI > (size_t)I ? (size_t)K * MI : (size_t)I);
     size_t n[S_N] = {0};
     n[S_H] = (size_t)Bc * W; n[S_X] = (size_t)Bc * D; n[S_NRM] = (size_t)Bc * W; n[S_MID] = (size_t)Bc * R;
@@ -2230,7 +2234,7 @@ static VkDeviceSize scratch_layout_n(const GpuGraph *m, int Bc, Addr base, Addr 
     n[S_IDX] = (size_t)Bc * IW; n[S_IQ] = (size_t)Bc * ih * id; n[S_ISC] = (size_t)Bc * maxg; n[S_IFL] = (size_t)Bc * maxg;
     n[S_RL] = (size_t)Bc * (E > 0 ? E : 1); n[S_SG] = Bc; n[S_TOPI] = (size_t)Bc * K; n[S_TOPW] = (size_t)Bc * K;
     n[S_GU] = gu; n[S_GUS] = (size_t)Bc * 2 * SI; n[S_HS] = hs; n[S_HSS] = (size_t)Bc * SI;
-    n[S_DS] = (size_t)Bc * K * D; n[S_DSS] = (size_t)Bc * D; n[S_CPUP] = (size_t)Bc * D; n[S_IDX2] = (size_t)Bc * K; n[S_W2] = (size_t)Bc * K;
+    n[S_DS] = (size_t)Bc * K * (m->nemochonk ? (size_t)(m->nc_latent > 0 ? m->nc_latent : 768) : (size_t)D); n[S_DSS] = (size_t)Bc * D; n[S_CPUP] = (size_t)Bc * D; n[S_IDX2] = (size_t)Bc * K; n[S_W2] = (size_t)Bc * K;
     n[S_ATP] = (size_t)ATT_SPLIT_T * nh * ATT_SPLIT_MAX * (hd + 2);   /* softmax state of the position splits of a decode step (see attention) */
     n[S_RP] = (size_t)(m->ctx + 1) * 3; n[S_INVF] = (size_t)m->c[C_ROT_DIM] / 2 + 1; n[S_DYN] = 4;
     if (m->separate_rope) {   /* separate global RoPE table */
@@ -2278,6 +2282,8 @@ static VkDeviceSize scratch_layout_n(const GpuGraph *m, int Bc, Addr base, Addr 
 }
 static VkDeviceSize scratch_layout(const GpuGraph *m, Addr base, Addr *s) { return scratch_layout_n(m, m->Bcap, base, s); }
 
+static inline int pool_ex_d(const GpuGraph *m) { return (m->nemochonk && m->nc_latent > 0) ? m->nc_latent : m->c[C_HIDDEN]; }
+static inline int pool_gu_rows(const GpuGraph *m) { return m->nemochonk ? m->c[C_MOE_INTER] : 2 * m->c[C_MOE_INTER]; }
 static VkDeviceSize expert_bytes(const Layer *L) { return mat_bytes(&L->ex_gate_up) + mat_bytes(&L->ex_down); }
 /* bytes per row of the GPU layout's parts: quantized data, scales, minimums (Q3 / Q2A only) */
 typedef struct { VkDeviceSize d, s, m; } RowSz;
@@ -2466,7 +2472,7 @@ int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint
         }
     }
     VkDeviceSize pre_ssz = scratch_layout(m, 0, NULL);
-    VkDeviceSize xg_sz = (g->xp_on && m->c[C_EXPERTS] > 0) ? (VkDeviceSize)m->Bcap * m->c[C_TOPK] * m->c[C_HIDDEN] * 4 : 0;
+    VkDeviceSize xg_sz = (!m->nemochonk && g->xp_on && m->c[C_EXPERTS] > 0) ? (VkDeviceSize)m->Bcap * m->c[C_TOPK] * m->c[C_HIDDEN] * 4 : 0;
     VkDeviceSize used0 = pre_ssz + 64 * 1024 * 1024 + xg_sz, used = used0;  /* + staging + grouped prefill rows (xp_setup) */
     int spec = m->mtp_present || m->df.present, n = 0;
     g->df_fit = 0;
@@ -2517,7 +2523,7 @@ int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint
     }
 #define CACHE_TYPE_BASE(t) ((t) == WT_Q4 || (t) == WT_Q8 || (t) == WT_Q3 || (t) == WT_Q2A || (t) == WT_IQ4NL || (t) == WT_KF4 || (t) == WT_TQ2 || (t) == WT_MXFP4)
 #define CACHE_TYPE(t) CACHE_TYPE_BASE(weight_rp_base(t))
-    int cache_ok = !m->nemochonk && LM && E > 0 && CACHE_TYPE(LM->ex_gate_up.type) && CACHE_TYPE(LM->ex_down.type) && want_cache_mb != 0;
+    int cache_ok = LM && E > 0 && CACHE_TYPE(LM->ex_gate_up.type) && CACHE_TYPE(LM->ex_down.type) && want_cache_mb != 0;
     /* the hot-expert cache takes the memory that whole layers of experts would (unless gpu_experts asks for some) */
     if (want_ex < 0 && cache_ok) want_ex = 0;
     for (int l = NL - 1; l >= NL - n && want_ex != 0; l--) {
@@ -2565,7 +2571,7 @@ int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint
         if (!auto_cache_base && !LM->ex_tier) eligible = (VkDeviceSize)E * n;
         /* M1.2b: workspace-to-expert-cache lending discounts the borrowed prefill workspace from used when sizing pool_n */
         VkDeviceSize ws_saved = 0, pre_need = 0, slot_d = 0;
-        int ws_want = g->xp_on && !m->ink && m->Bcap > SPEC_MAX + 1 &&
+        int ws_want = g->xp_on && !m->ink && !m->nemochonk && m->Bcap > SPEC_MAX + 1 &&
                       !(env_get("GPU_WS_LEND") && !strcmp(env_get("GPU_WS_LEND"), "0"));
         if (ws_want) {
             const char *xpt_e = env_get("XP_T");
@@ -2587,6 +2593,19 @@ int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint
             used_eff = ws_pass && used > ws_saved ? used - ws_saved : used;
             VkDeviceSize cap = (VkDeviceSize)(g->vram * 0.60);   /* automatic: 60% avoids WDDM PCIe eviction when desktop apps hold VRAM */
             cap = cap > used_eff ? cap - used_eff : 0;
+            if (m->nemochonk && g->has_budget && want_cache_mb < 0) {
+                /* On <=10 GB GPUs (budget - used_eff <= 3 GiB), CPU two-step word scoring (<0.5 ms/tok)
+                   is far cheaper than losing ~215 hot MXFP4 expert slots; reserve GPU lm_head on >=12 GB GPUs. */
+                VkDeviceSize hres = spare + (640ull << 20);
+                if (n == NL && m->lm_head.data && budget > used_eff + (3ull << 30)) {
+                    QMat lh = m->lm_head; lh.rows = m->c[C_VOCAB];
+                    hres += (640ull << 20) + mat_bytes(&lh) + VEC((size_t)(SPEC_MAX + 1) * (size_t)m->c[C_VOCAB]);
+                }
+                VkDeviceSize lim = (VkDeviceSize)(g->vram * 0.78);
+                if (budget > hres && budget - hres < lim) lim = budget - hres;
+                else if (budget <= hres) lim = 0;
+                if (lim > used_eff && lim - used_eff > cap) cap = lim - used_eff;
+            }
             if (want_cache_mb > 0) cap = (VkDeviceSize)want_cache_mb << 20;
             if (used_eff + cap > budget) cap = budget > used_eff ? budget - used_eff : 0;
             if (auto_cache_base && cap > live_cache) cap = live_cache;
@@ -2898,9 +2917,9 @@ static VkDeviceSize pool_slot_bytes(const Gpu *g) {
     return g->pool_n ? (gu + g->pool_dn.size) / (VkDeviceSize)(g->pool_n + 1) : 0;
 }
 static int pool_bufs(Gpu *g, GpuGraph *m) {
-    int D = m->c[C_HIDDEN], MI = m->c[C_MOE_INTER];
+    int D = m->c[C_HIDDEN], ex_d = pool_ex_d(m), gu_r = pool_gu_rows(m), MI = m->c[C_MOE_INTER];
     int P = g->pool_n + 1;      /* the last slot stays zero: it takes the uses that miss */
-    struct { Buf *b; GMat *gm; int rows, cols, type; } mat[2] = {{&g->pool_gu, &g->pgu, P * 2 * MI, D, g->pool_tg}, {&g->pool_dn, &g->pdn, P * D, MI, g->pool_td}};
+    struct { Buf *b; GMat *gm; int rows, cols, type; } mat[2] = {{&g->pool_gu, &g->pgu, P * gu_r, ex_d, g->pool_tg}, {&g->pool_dn, &g->pdn, P * ex_d, MI, g->pool_td}};
     for (int i = 0; i < 2; i++) {
         int type = mat[i].type, nbi = mat[i].cols / QBLOCK;
         VkDeviceSize dbytes, sbytes, mbytes = 0, total;
@@ -3005,7 +3024,7 @@ static int pool_bufs(Gpu *g, GpuGraph *m) {
     return cmd_submit_wait(g) ? -1 : 0;
 }
 static int pool_create(Gpu *g, GpuGraph *m) {
-    int NL = m->c[C_LAYERS], E = m->c[C_EXPERTS], D = m->c[C_HIDDEN], MI = m->c[C_MOE_INTER];
+    int NL = m->c[C_LAYERS], E = m->c[C_EXPERTS], ex_d = pool_ex_d(m), gu_r = pool_gu_rows(m), MI = m->c[C_MOE_INTER];
     int result = pool_bufs(g, m);
     if (result == 1 && g->optional_pool_bytes) {
         g->vram_used -= g->optional_pool_bytes;
@@ -3025,7 +3044,7 @@ static int pool_create(Gpu *g, GpuGraph *m) {
     g->pool_seen = (uint8_t *)calloc(nk, 1);
     g->cand = (int *)malloc(sizeof(int) * 8192);
     g->cpuflag = (uint8_t *)malloc((size_t)m->Bcap * m->c[C_TOPK] + 8);
-    g->ptmp = (uint8_t *)malloc((size_t)(2 * MI > D ? 2 * MI : D) * ((size_t)(D > MI ? D : MI) * 17 / 16 + 64));
+    g->ptmp = (uint8_t *)malloc((size_t)(gu_r > ex_d ? gu_r : ex_d) * ((size_t)(ex_d > MI ? ex_d : MI) * 17 / 16 + 64));
     return 0;
 }
 /* The side queue (when there is a copy queue and xstage) and the replacement policy: the new one comes with the side
@@ -3089,7 +3108,7 @@ static inline int layer_ex_hot(const Layer *L, int e) {
    async: only picks them; the side queue (pq_*) copies them in during the next step. */
 static void pool_promote(Gpu *g, GpuGraph *m, int async) {
     if (!g->pool_n) return;
-    int E = m->c[C_EXPERTS], MI = m->c[C_MOE_INTER], D = m->c[C_HIDDEN];
+    int E = m->c[C_EXPERTS], gu_r = pool_gu_rows(m), ex_d = pool_ex_d(m);
     g->steps++;
     if (g->ncand > 1) { cmp_heat = g->pool_heat; qsort(g->cand, (size_t)g->ncand, sizeof(int), cmp_cand); }
     async = async && g->ec_async;
@@ -3122,7 +3141,7 @@ static void pool_promote(Gpu *g, GpuGraph *m, int async) {
         const Layer *L = &m->layers[key / E];
         int he = layer_ex_hot(L, key % E);
         if (he < 0) continue;
-        if (pool_put(g, &g->pool_gu, &g->pgu, &L->ex_gate_up, he, 2 * MI, slot) || pool_put(g, &g->pool_dn, &g->pdn, &L->ex_down, he, D, slot)) {
+        if (pool_put(g, &g->pool_gu, &g->pgu, &L->ex_gate_up, he, gu_r, slot) || pool_put(g, &g->pool_dn, &g->pdn, &L->ex_down, he, ex_d, slot)) {
             fprintf(stderr, "gpu: expert cache upload failed; the cache is switched off\n"); g->pool_n = 0; return;
         }
         g->pool_key[slot] = key; g->pool_where[key] = (int16_t)slot; done++; g->promos++;
@@ -3144,7 +3163,7 @@ static void fill_task(void *ctx, int j, int thread) {
     const QMat *q[2] = {&L->ex_gate_up, &L->ex_down};
     const Buf *pb[2] = {&g->pool_gu, &g->pool_dn};
     const GMat *pm[2] = {&g->pgu, &g->pdn};
-    int rows[2] = {2 * m->c[C_MOE_INTER], m->c[C_HIDDEN]};
+    int rows[2] = {pool_gu_rows(m), pool_ex_d(m)};
     (void)thread;
     for (int i = 0; i < 2; i++) {
         RowSz z = row_sz(q[i]->type, q[i]->cols);
@@ -3170,7 +3189,7 @@ static void fill_copies(Gpu *g, GpuGraph *m, const int *slots, int n, int sbase,
     if (g->uma || !n) return;
     const Buf *pb[2] = {&g->pool_gu, &g->pool_dn};
     const GMat *pm[2] = {&g->pgu, &g->pdn};
-    int rows[2] = {2 * m->c[C_MOE_INTER], m->c[C_HIDDEN]}, types[2] = {g->pool_tg, g->pool_td}, cols[2] = {m->c[C_HIDDEN], m->c[C_MOE_INTER]};
+    int rows[2] = {pool_gu_rows(m), pool_ex_d(m)}, types[2] = {g->pool_tg, g->pool_td}, cols[2] = {pool_ex_d(m), m->c[C_MOE_INTER]};
     for (int i = 0; i < 2; i++) {
         RowSz z = row_sz(types[i], cols[i]);
         VkDeviceSize sz[3] = {z.d, z.s, z.m}, base[3] = {pm[i]->d - pb[i]->addr, pm[i]->s - pb[i]->addr, pm[i]->m - pb[i]->addr};
@@ -3194,13 +3213,13 @@ static void fill_copies(Gpu *g, GpuGraph *m, const int *slots, int n, int sbase,
 static int pool_fill(Gpu *g, GpuGraph *m, const int *keys, const int *slots, int n) {
     if (!n) return 0;
     if (!pool_can_fill(g)) {
-        int E = m->c[C_EXPERTS], MI = m->c[C_MOE_INTER], D = m->c[C_HIDDEN];
+        int E = m->c[C_EXPERTS], gu_r = pool_gu_rows(m), ex_d = pool_ex_d(m);
         for (int j = 0; j < n; j++) {
             const Layer *L = &m->layers[keys[j] / E];
             int he = layer_ex_hot(L, keys[j] % E);
             if (he < 0) continue;
-            if (pool_put(g, &g->pool_gu, &g->pgu, &L->ex_gate_up, he, 2 * MI, slots[j]) ||
-                pool_put(g, &g->pool_dn, &g->pdn, &L->ex_down, he, D, slots[j])) return -1;
+            if (pool_put(g, &g->pool_gu, &g->pgu, &L->ex_gate_up, he, gu_r, slots[j]) ||
+                pool_put(g, &g->pool_dn, &g->pdn, &L->ex_down, he, ex_d, slots[j])) return -1;
         }
         return stage_flush(g);
     }
@@ -3622,8 +3641,9 @@ static void ecache_save_moe(const Gpu *g) {
 static int xp_setup(Gpu *g, GpuGraph *m) {
     int NL = m->c[C_LAYERS], E = m->c[C_EXPERTS], K = m->c[C_TOPK], D = m->c[C_HIDDEN], MI = m->c[C_MOE_INTER];
     const char *e;
+    if (m->nemochonk) g->xp_on = 0;
     if (g->refill_max >= 0) g->pc = (uint32_t *)calloc((size_t)NL * E, 4);
-    int rows[2] = {2 * MI, D}, types[2] = {g->pool_tg, g->pool_td}, cols[2] = {D, MI};
+    int rows[2] = {pool_gu_rows(m), pool_ex_d(m)}, types[2] = {g->pool_tg, g->pool_td}, cols[2] = {pool_ex_d(m), MI};
     const GMat *pm[2] = {&g->pgu, &g->pdn};
     for (int i = 0; i < 2 && g->xp_on; i++) {   /* the matrix kernels read 16-byte words: an expert's parts must start on one */
         RowSz z = row_sz(types[i], cols[i]);
@@ -3889,14 +3909,14 @@ int gpu_upload(Gpu *g, GpuGraph *m, int first, int last) {
     if (g->pool_n) ec_setup(g, m);
     if (g->pool_n) ecache_load_moe(g, m);
     if (g->pool_n && env_get("CACHE_PRELOAD")) {   /* test hook: fill the cache with experts 0, 1, 2... of every layer, so short runs use it */
-        int E = m->c[C_EXPERTS], MI = m->c[C_MOE_INTER], D = m->c[C_HIDDEN];
+        int E = m->c[C_EXPERTS], gu_r = pool_gu_rows(m), ex_d = pool_ex_d(m);
         for (int e = 0; e < E && g->pool_used < g->pool_n; e++)
             for (int l = first; l < last && g->pool_used < g->pool_n; l++) {
                 if (!g->L[l].cacheable) continue;
                 int he = layer_ex_hot(&m->layers[l], e);
                 if (he < 0) continue;
                 int slot = g->pool_used++, key = l * E + e;
-                if (pool_put(g, &g->pool_gu, &g->pgu, &m->layers[l].ex_gate_up, he, 2 * MI, slot) || pool_put(g, &g->pool_dn, &g->pdn, &m->layers[l].ex_down, he, D, slot)) return -1;
+                if (pool_put(g, &g->pool_gu, &g->pgu, &m->layers[l].ex_gate_up, he, gu_r, slot) || pool_put(g, &g->pool_dn, &g->pdn, &m->layers[l].ex_down, he, ex_d, slot)) return -1;
                 g->pool_key[slot] = key; g->pool_where[key] = (int16_t)slot;
             }
     }
@@ -6009,7 +6029,7 @@ static void nc_op(Gpu *g, PcNc p, uint32_t gx, uint32_t gy) {
     dispatch(g, PL_NC_OPS, &p, sizeof p, gx, gy);
 }
 
-static void nc_layer_gpu(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T) {
+static void nc_layer_gpu(Gpu *g, GpuGraph *m, int layer, const Layer *L, GLayer *G, int T) {
     int D = m->c[C_HIDDEN], ns = m->nc_streams > 0 ? m->nc_streams : 3;
     float cap = m->nc_sqrelu_cap > 0.0f ? m->nc_sqrelu_cap : 16.0f;
     float inv_cap = cap > 0.0f ? (1.0f / cap) : 0.0625f;
@@ -6046,16 +6066,27 @@ static void nc_layer_gpu(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T) 
     } else {
         /* DSA Sparse MQA (nkv = 1, NoPE) */
         int nh = m->c[C_HEADS], hd = L->hd, ih = m->c[C_IDX_HEADS], id = m->c[C_IDX_DIM];
+        int split_idx = (L->has_idx && G->nc_idx_wk.rows > 0);
         int IW = (ih + 1) * id, topk = m->nc_dsa_topk > 0 ? m->nc_dsa_topk : 2048;
         group(g, 1);
         mm(g, &G->q, s[S_X], D, s[S_QP], nh * hd, T, 0, 0, 1);
         mm(g, &G->k, s[S_X], D, s[S_KP], hd, T, 0, 0, 1);
         mm(g, &G->v, s[S_X], D, s[S_VP], hd, T, 0, 0, 1);
         if (L->has_idx) {
-            mm(g, &G->idx_qk, s[S_X], D, s[S_IDX], IW, T, 0, 0, 1);
+            if (split_idx) mm(g, &G->nc_idx_wk, s[S_X], D, s[S_IDX], id, T, 0, 0, 1);
+            else mm(g, &G->idx_qk, s[S_X], D, s[S_IDX], IW, T, 0, 0, 1);
             mm(g, &G->nc_idx_head, s[S_X], D, s[S_NC_IDXW], ih, T, 0, 0, 1);
         }
         group(g, 0);
+        if (split_idx) {
+            Addr qin = s[S_X];
+            if (G->nc_idx_qin_w) {
+                PcNc qln = {s[S_NRM], s[S_X], G->nc_idx_qin_w, G->nc_idx_qin_b, 0, 0, 10, 0, D, 0, 0, 0, 0, 0, 1e-6f, 0.0f};
+                nc_op(g, qln, (uint32_t)T, 1);
+                qin = s[S_NRM];
+            }
+            mm(g, &G->idx_qk, qin, D, s[S_IQ], ih * id, T, 0, 0, 1);
+        }
         group(g, 1);
         PcQk q = {s[S_QP], s[S_QH], G->q_norm, s[S_RP], s[S_INVF], 0, 0, hd, nh * hd, hd, nh * hd, hd, 0, 0, 0,
                   m->slot0, 0, 0, m->eps};
@@ -6066,11 +6097,11 @@ static void nc_layer_gpu(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T) 
         dispatch(g, PL_QKPREP, &k, sizeof k, 1u, (uint32_t)T);
         group(g, 0);
         if (L->has_idx) {
-            PcNc ln = {G->icomp, s[S_IDX], G->idx_kn, G->idx_qn, 0, 0, 3, 0, id, IW, ih * id, m->slot0, 0, 0, 1e-6f, 0.0f};
+            PcNc ln = {G->icomp, s[S_IDX], G->idx_kn, G->idx_qn, 0, 0, 3, 0, id, split_idx ? id : IW, split_idx ? 0 : ih * id, m->slot0, 0, 0, 1e-6f, 0.0f};
             nc_op(g, ln, (uint32_t)T, 1);
             int max_lim = m->slot0 + T;
             if (max_lim > topk) {
-                PcNc sc = {G->icomp, s[S_IDX], s[S_NC_IDXW], 0, s[S_NC_SC], 0, 4, 0, id, ih, IW, m->slot0, m->ctx, 0, 0.0f, 0.0f};
+                PcNc sc = {G->icomp, split_idx ? s[S_IQ] : s[S_IDX], s[S_NC_IDXW], 0, s[S_NC_SC], 0, 4, 0, id, ih, split_idx ? ih * id : IW, m->slot0, m->ctx, 0, 0.0f, 0.0f};
                 nc_op(g, sc, (uint32_t)((max_lim + 127) / 128), (uint32_t)T);
             }
             PcNc sl = {s[S_NC_SEL], s[S_NC_NSEL], s[S_NC_SC], 0, 0, 0, 5, 0, topk, m->slot0, m->ctx, 0, 0, 0, 0.0f, 0.0f};
@@ -6120,20 +6151,86 @@ static void nc_layer_gpu(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T) 
             PcNc cb = {lat_out_addr, s[S_DS], s[S_TOPW], 0, 0, 0, 9, T * lat, lat, K, 0, 0, 0, 0, 0.0f, 0.0f};
             nc_op(g, cb, (uint32_t)((T * lat + 127) / 128), 1);
         } else {
-            /* Hybrid GPU + CPU/mmap fallback for offloaded 95B/422B WT_MXFP4 latent experts */
+            /* Hybrid GPU hot-expert cache + CPU/mmap fallback for offloaded 95B/422B WT_MXFP4 latent experts */
+            int NA = T * K, pre = !m->snap_n && T > 8;
+            int use_pool = g->pool_n > 0 && G->cacheable;
             copy_out(g, s[S_NCLAT], g->io_x_off, sizeof(float) * (size_t)T * lat);
-            copy_out(g, s[S_TOPI], g->io_topi_off, sizeof(int) * (size_t)T * K);
-            copy_out(g, s[S_TOPW], g->io_topw_off, sizeof(float) * (size_t)T * K);
-            if (cmd_submit_wait(g)) return;
-            const float *x_lat = (const float *)(g->io.map + g->io_x_off);
-            const int *ti = (const int *)(g->io.map + g->io_topi_off);
-            const float *tw = (const float *)(g->io.map + g->io_topw_off);
-            float *y_lat = (float *)(g->io.map + g->io_cp_off);
-            m->experts(m->user, L, T, x_lat, ti, tw, NULL, y_lat);
+            copy_out(g, s[S_TOPI], g->io_topi_off, sizeof(int) * (size_t)NA);
+            copy_out(g, s[S_TOPW], g->io_topw_off, sizeof(float) * (size_t)NA);
+            if (use_pool && g->pq_n > g->pq_sub && !pre) {
+                if (cmd_submit(g)) return;
+                pq_stage(g, m);
+                if (gpu_failed(g)) return;
+                double tb = now_sec();
+                if (cmd_wait(g)) return;
+                g->t_wait += now_sec() - tb; g->nsync++;
+            } else {
+                if (cmd_submit_wait(g)) return;
+            }
+            double t0 = now_sec();
+            memcpy(m->X, g->io.map + g->io_x_off, sizeof(float) * (size_t)T * lat);
+            memcpy(m->topi, g->io.map + g->io_topi_off, sizeof(int) * (size_t)NA);
+            memcpy(m->topw, g->io.map + g->io_topw_off, sizeof(float) * (size_t)NA);
+            if (pre && g->pc && use_pool) for (int i = 0; i < NA; i++) g->pc[layer * E + m->topi[i]]++;
+            if (g->pq_tc) pq_settle(g);
+            if (gpu_failed(g)) return;
+            int *idx2 = (int *)(g->io.map + g->io_idx_off + (size_t)layer * g->io_layer_stride);
+            float *w2 = (float *)(g->io.map + g->io_w2_off + (size_t)layer * g->io_layer_stride);
+            uint8_t *cpu = g->cpuflag;
+            int nhit = 0, nmiss = 0;
+            for (int i = 0; i < NA; i++) {
+                int key = layer * E + m->topi[i], sl = use_pool ? g->pool_where[key] : -1;
+                if (use_pool && T <= 8) g->pool_heat[key]++;
+                if (sl >= 0) {
+                    idx2[i] = sl; w2[i] = m->topw[i]; if (cpu) cpu[i] = 0; nhit++;
+                } else {
+                    idx2[i] = -1; w2[i] = 0.0f; if (cpu) cpu[i] = 1; nmiss++;
+                    if (use_pool && T <= 8 && layer_ex_hot(L, m->topi[i]) >= 0 && !g->pool_seen[key] && g->ncand < 8192) {
+                        g->pool_seen[key] = 1; g->cand[g->ncand++] = key;
+                    }
+                }
+            }
+            if (use_pool) { g->uses += NA; g->hits += nhit; }
+            g->t_cpu += now_sec() - t0;
             if (cmd_begin(g)) return;
-            VkBufferCopy cbk = {g->io_cp_off, lat_out_addr - g->scratch.addr, sizeof(float) * (VkDeviceSize)T * lat};
-            record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &cbk);
-            barrier(g);
+            if (nhit) {
+                VkBufferCopy c1 = {g->io_idx_off + (size_t)layer * g->io_layer_stride, s[S_IDX2] - g->scratch.addr, sizeof(int) * (VkDeviceSize)NA};
+                VkBufferCopy c2 = {g->io_w2_off + (size_t)layer * g->io_layer_stride, s[S_W2] - g->scratch.addr, sizeof(float) * (VkDeviceSize)NA};
+                record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &c1);
+                record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &c2);
+                barrier(g);
+                mm(g, &g->pgu, s[S_NCLAT], lat, s[S_GU], MI, NA, s[S_IDX2], MI, K);
+                PcNc sq = {s[S_GU], 0, 0, 0, 0, 0, 2, NA * MI, MI, 0, 0, 0, 0, 0, cap, inv_cap};
+                nc_op(g, sq, (uint32_t)((NA * MI + 127) / 128), 1);
+                mm(g, &g->pdn, s[S_GU], MI, s[S_DS], lat, NA, s[S_IDX2], lat, 1);
+                PcNc cb = {lat_out_addr, s[S_DS], s[S_W2], 0, 0, 0, 9, T * lat, lat, K, 0, 0, 0, 0, 0.0f, 0.0f};
+                nc_op(g, cb, (uint32_t)((T * lat + 127) / 128), 1);
+            }
+            if (nmiss) {
+                float *y_lat = (float *)(g->io.map + g->io_cp_off);
+                if (nhit) {
+                    if (cmd_submit(g)) return;
+                    t0 = now_sec();
+                    m->experts(m->user, L, T, m->X, m->topi, m->topw, cpu, y_lat);
+                    double t1 = now_sec();
+                    g->t_cpu += t1 - t0;
+                    if (cmd_wait(g)) return;
+                    g->t_wait += now_sec() - t1;
+                    if (cmd_begin(g)) return;
+                    VkBufferCopy cp = {g->io_cp_off, s[S_CPUP] - g->scratch.addr, sizeof(float) * (VkDeviceSize)T * lat};
+                    record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &cp);
+                    barrier(g);
+                    PcEw ad = {0}; ad.op = 1; ad.a = lat_out_addr; ad.b = s[S_CPUP]; ad.count = T * lat; ad.n = lat; ad.as = lat; ad.bs = lat; ad.hc = 1;
+                    ew(g, ad);
+                } else {
+                    t0 = now_sec();
+                    m->experts(m->user, L, T, m->X, m->topi, m->topw, NULL, y_lat);
+                    g->t_cpu += now_sec() - t0;
+                    VkBufferCopy cbk = {g->io_cp_off, lat_out_addr - g->scratch.addr, sizeof(float) * (VkDeviceSize)T * lat};
+                    record_io_copy(g, 1, g->io.buf, g->scratch.buf, 1, &cbk);
+                    barrier(g);
+                }
+            }
         }
         norm(g, lat_out_addr, lat, 0, lat_out_addr, lat, 0, G->nc_lat_norm, 0, lat, 1, T, m->eps);
         mm(g, &G->nc_lat_out, lat_out_addr, lat, s[S_Y], D, T, 0, 0, 1);
@@ -6166,7 +6263,7 @@ static void run_body(Gpu *g, GpuGraph *m, int first, int last, int T, int verify
         int ns = m->nc_streams > 0 ? m->nc_streams : 3;
         int topk = m->nc_dsa_topk > 0 ? m->nc_dsa_topk : 2048;
         for (int l = first; l < last; l++) {
-            nc_layer_gpu(g, m, &m->layers[l], &g->L[l], T);
+            nc_layer_gpu(g, m, l, &m->layers[l], &g->L[l], T);
             if (gpu_failed(g)) return;
         }
         if (last == m->c[C_LAYERS]) {
@@ -8282,7 +8379,7 @@ void gpu_run_layers(Gpu *g, GpuGraph *m, int first, int last, int T, int verify)
 }
 
 int gpu_self_draft_begin(Gpu *g, GpuGraph *m, int draft_k, int ink_passes) {
-    if (!g || gpu_failed(g) || !m || !g->pool_n || !g->pool_where) return -1;
+    if (!g || gpu_failed(g) || !m || m->nemochonk || !g->pool_n || !g->pool_where) return -1;
     if (g->pc_pending || g->xp_lent) pool_refill(g, m);
     pq_settle_mode(g, 1);
     if (gpu_failed(g)) return -1;

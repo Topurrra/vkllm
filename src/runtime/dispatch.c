@@ -132,6 +132,7 @@ int model_chain_greedy(Model *m, int token, int *ids, int limit) {
         m->hist[p]=i ? ids[i-1] : token;
         m->nrp[p]=p+1;
         for (int d=0; d<3; ++d) m->rp[3*p+d]=p;
+        model_draft_note_one(m, p, m->hist[p]);
     }
     m->pos+=n;
     m->nlastx=m->picked=m->drew=0;

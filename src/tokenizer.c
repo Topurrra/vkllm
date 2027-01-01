@@ -174,7 +174,7 @@ static size_t g4_core(const uint8_t *s, size_t n, size_t p, int alt) {
     while (q < n) { uint32_t c = utf8_at(s, n, q, &l); if (!g4_lo(c)) break; q += (size_t)l; }
     return q;
 }
-static size_t next_piece_g4(const uint8_t *s, size_t n, size_t i) {
+static size_t next_piece_g4_mode(const uint8_t *s, size_t n, size_t i, int tekken) {
     int l0, l1;
     uint32_t c0 = utf8_at(s, n, i, &l0);
     int prefix = !is_NL(c0) && !is_L(c0) && !is_N(c0);
@@ -182,9 +182,17 @@ static size_t next_piece_g4(const uint8_t *s, size_t n, size_t i) {
         size_t e = (size_t)-1;
         if (prefix && i + l0 < n) e = g4_core(s, n, i + l0, alt);
         if (e == (size_t)-1) e = g4_core(s, n, i, alt);
-        if (e != (size_t)-1) return e + g4_contraction(s, n, e);
+        if (e != (size_t)-1) return tekken ? e : (e + g4_contraction(s, n, e));
     }
-    if (is_N(c0)) {   /* up to three digits */
+    if (is_N(c0)) {   /* up to three digits (Tekken: right-aligned thousands grouping) */
+        if (tekken) {
+            size_t end_d = i; int rem = 0;
+            while (end_d < n) { uint32_t c = utf8_at(s, n, end_d, &l1); if (!is_N(c)) break; end_d += (size_t)l1; rem++; }
+            int take = ((rem - 1) % 3) + 1;
+            size_t j = i;
+            for (int k = 0; k < take && j < n; k++) { utf8_at(s, n, j, &l1); j += (size_t)l1; }
+            return j;
+        }
         size_t j = i; int k = 0;
         while (j < n && k < 3) { uint32_t c = utf8_at(s, n, j, &l1); if (!is_N(c)) break; j += (size_t)l1; k++; }
         return j;
@@ -424,6 +432,7 @@ int tok_load(Tokenizer *t, const uint8_t *data, size_t size) {
     t->ignore_merges = (int)(flags & 1); t->nfc = (int)((flags >> 1) & 1); t->digits3 = (int)((flags >> 2) & 1); t->gpt4o = (int)((flags >> 3) & 1);
     t->gpt2 = (int)((flags >> 4) & 1); t->digits1 = (int)((flags >> 5) & 1); t->llama3 = (int)((flags >> 6) & 1);
     t->spm = (int)((flags >> 7) & 1); t->spm_prefix = (int)((flags >> 8) & 3);
+    t->tekken = (int)((flags >> 10) & 1);
 
     for (int i = 0; i < t->n_vocab; i++) {
         if (t->is_special[i] || t->tok_len[i] == 0) continue;
@@ -811,6 +820,39 @@ int tok_encode_spm(const Tokenizer *t, const char *text, size_t len, int *out, i
 
 /* BPE on one piece */
 static int bpe_piece(const Tokenizer *t, const uint8_t *s, int n, int *out, int cap) {
+    if (t->tekken) {
+        if (n <= 0) return 0;
+        if (n == 1) {
+            int id = t->byte_tok[s[0]];
+            if (id < 0 || cap < 1) return -1;
+            out[0] = id;
+            return 1;
+        }
+        int stack_pos[128];
+        int *pos = (n + 1 <= 128) ? stack_pos : (int *)malloc(sizeof(int) * (size_t)(n + 1));
+        if (!pos) return -1;
+        for (int i = 0; i <= n; i++) pos[i] = i;
+        int m = n;
+        for (;;) {
+            int best = -1, best_rank = 0x7fffffff;
+            for (int i = 0; i + 1 < m; i++) {
+                int r = vocab_find(t, s + pos[i], pos[i + 2] - pos[i]);
+                if (r >= 0 && r < best_rank) { best_rank = r; best = i; }
+            }
+            if (best < 0) break;
+            memmove(pos + best + 1, pos + best + 2, sizeof(int) * (size_t)(m - best - 1));
+            m--;
+        }
+        if (m > cap) { if (pos != stack_pos) free(pos); return -1; }
+        for (int i = 0; i < m; i++) {
+            int len = pos[i + 1] - pos[i];
+            int id = (len == 1) ? t->byte_tok[s[pos[i]]] : vocab_find(t, s + pos[i], len);
+            if (id < 0) { if (pos != stack_pos) free(pos); return -1; }
+            out[i] = id;
+        }
+        if (pos != stack_pos) free(pos);
+        return m;
+    }
     int whole = t->ignore_merges ? vocab_find(t, s, n) : -1;
     if (whole >= 0) { if (cap < 1) return -1; out[0] = whole; return 1; }
     if (n <= 0 || (size_t)n > SIZE_MAX / sizeof(int)) return -1;
@@ -857,7 +899,7 @@ static int encode_bpe_text(const Tokenizer *t, const uint8_t *s, size_t len, int
             }
         }
         while (i < seg) {
-            size_t e = t->gpt4o ? next_piece_g4(s, seg, i) : t->gpt2 ? next_piece_gpt2(s, seg, i) :
+            size_t e = (t->gpt4o || t->tekken) ? next_piece_g4_mode(s, seg, i, t->tekken) : t->gpt2 ? next_piece_gpt2(s, seg, i) :
                 next_piece(s, seg, i, marks, ngroup);
             if (e - i > INT_MAX) return -1;
             int k = bpe_piece(t, s + i, (int)(e - i), out + count, cap - count);

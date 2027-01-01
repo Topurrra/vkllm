@@ -89,6 +89,7 @@ void moe_trace_rows(Model *m, int layer, int rows, const float *residual, int al
 int moe_trace_end(Model *m);
 int model_hc_precision(Model *m,int full);
 void model_gple_prepare_one(Model *m, int token);
+void model_draft_note_one(Model *m, int pos, int token);
 
 struct Model {
 #ifdef VKLLM_METAL

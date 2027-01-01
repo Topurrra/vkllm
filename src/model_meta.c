@@ -334,6 +334,14 @@ static int gg_match(const GgKey *k, const char *str) {
     size_t n=strlen(str);
     return k && k->type==GG_STRING && k->bytes==n && !memcmp(k->data,str,n);
 }
+static int gg_str_has(const GgKey *k, const char *sub) {
+    if (!k || k->type!=GG_STRING || !sub) return 0;
+    size_t n=strlen(sub);
+    if (!n || n>k->bytes) return 0;
+    for (size_t i=0;i+n<=k->bytes;++i)
+        if (!memcmp(k->data+i,sub,n)) return 1;
+    return 0;
+}
 static int gg_uint(const GgKey *k, unsigned min, unsigned max, int *out) {
     if (!k || (k->type!=GG_U32 && k->type!=GG_I32)) return 0;
     uint32_t v=(uint32_t)gg_le(k->data,4);
@@ -734,6 +742,10 @@ static int gg_tok_load_general(Tokenizer *t, uint8_t **text, uint64_t *owned,
         if (!t->is_special[i] && len>0) gg_tok_vput(t,i,t->tok[i],len);
     }
     if (p!=end) goto fail;
+    if (!is_spm && !pre_key && vocab>=128000 &&
+        gg_tok_find_any(t,"<|start_header_id|>")>=0 && gg_tok_find_any(t,"<|eot_id|>")>=0) {
+        t->gpt2=0; t->llama3=1; t->ignore_merges=1;
+    }
     if (is_spm) {
         t->fbv=malloc((size_t)vocab*sizeof *t->fbv);
         if (!t->fbv) goto fail;
@@ -931,7 +943,7 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
     m->gguf.lfm2=lfm2;
     m->gguf.lfm3=lfm3;
     m->gguf.gemma4=gemma4;
-    m->gguf.rope_neox=qwen2 || qwen3 || lfm2 || gemma4;
+    m->gguf.rope_neox=qwen2 || qwen3 || lfm2 || gemma4 || is_bitnet;
     snprintf(m->gguf.arch,sizeof m->gguf.arch,"%s",arch_name);
     qsort(keys,(size_t)nk,sizeof *keys,gg_key_cmp);
     size_t template_bytes=0;
@@ -1378,8 +1390,14 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
             inst_e=gg_tok_find_any(&m->gg_tok,"[/INST]");
         int g4_turn=gg_tok_find_any(&m->gg_tok,"<|turn>");
         int chat_flags=bos_white?CHAT_RAW_BOS:0;
+        const GgKey *tmpl_k=GG_KEY("tokenizer.chat_template");
         if (gemma4 || g4_turn>=0) {
             c[C_CHAT]=3 | (CHAT_KIND_GEMMA4<<CHAT_KIND_SHIFT) | CHAT_BOS | chat_flags;
+            m->gguf.chat_ok=1;
+        } else if ((is_bitnet && eot_id>=0 && !gg_str_has(tmpl_k,"<|start_header_id|>") && !gg_str_has(tmpl_k,"<|im_start|>")) ||
+                   (eot_id>=0 && (gg_str_has(tmpl_k,"BITNETAssistant:") ||
+                                  (gg_str_has(tmpl_k,"capitalize + ': '") && gg_str_has(tmpl_k,"Assistant: "))))) {
+            c[C_CHAT]=3 | (CHAT_KIND_BITNET<<CHAT_KIND_SHIFT) | CHAT_BOS | chat_flags;
             m->gguf.chat_ok=1;
         } else if (im_s>=0 && im_e>=0) {
             int has_think=gg_tok_find_any(&m->gg_tok,"<think>")>=0 &&

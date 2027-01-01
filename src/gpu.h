@@ -347,7 +347,7 @@ void  gpu_df_pick(Gpu *g, int *ids);   /* the next gpu_df_run also writes the be
 /* Wave ML2: Hot-swappable Vulkan runtime LoRA adapters (separate weight + scratch buffers, zero base reload). */
 typedef struct {
     int layer;          /* 0..MAX_LAYERS-1 */
-    int role;           /* 0..11 (LORA_ROLE_*) */
+    int role;           /* 0..12 (LORA_ROLE_*) */
     int r_pad;          /* rank padded up to multiple of 4 */
     int rows, cols;     /* target projection dims (cols % 4 == 0) */
     const float *A;     /* [r_pad * cols] FP32 (alpha_scale & Hadamard already applied) */

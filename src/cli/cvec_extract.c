@@ -1272,6 +1272,402 @@ int run_merge_lora_cli(int argc, char **argv) {
 }
 
 /* ============================================================================
+ * Wave ML3: Streaming C23 Model Merging / "Franken-Models" (--merge)
+ * ============================================================================ */
+
+static int merge_parse_method_str(const char *s) {
+    if (!s || !*s) return -1;
+    if (!strcmp(s, "linear") || !strcmp(s, "avg") || !strcmp(s, "average")) return MERGE_METHOD_LINEAR;
+    if (!strcmp(s, "slerp")) return MERGE_METHOD_SLERP;
+    if (!strcmp(s, "task") || !strcmp(s, "task_arithmetic") || !strcmp(s, "task-arithmetic")) return MERGE_METHOD_TASK_ARITH;
+    if (!strcmp(s, "ties")) return MERGE_METHOD_TIES;
+    if (!strcmp(s, "dare_ties") || !strcmp(s, "dare-ties") || !strcmp(s, "dare")) return MERGE_METHOD_DARE_TIES;
+    if (!strcmp(s, "dare_linear") || !strcmp(s, "dare-linear")) return MERGE_METHOD_DARE_LINEAR;
+    if (!strcmp(s, "passthrough") || !strcmp(s, "franken") || !strcmp(s, "stack")) return MERGE_METHOD_PASSTHROUGH;
+    return -1;
+}
+
+static int merge_parse_quant_str(const char *s) {
+    if (!s || !*s) return -1;
+    if (!strcmp(s, "q4") || !strcmp(s, "q4_0")) return WT_Q4;
+    if (!strcmp(s, "kf4")) return WT_KF4;
+    if (!strcmp(s, "iq4nl") || !strcmp(s, "iq4_nl")) return WT_IQ4NL;
+    if (!strcmp(s, "q3")) return WT_Q3;
+    if (!strcmp(s, "q2") || !strcmp(s, "q2a")) return WT_Q2A;
+    if (!strcmp(s, "tq2")) return WT_TQ2;
+    if (!strcmp(s, "q8") || !strcmp(s, "q8_0")) return WT_Q8;
+    if (!strcmp(s, "f32") || !strcmp(s, "fp32")) return WT_F32;
+    return -1;
+}
+
+static uint64_t merge_cli_fnv1a64(const uint8_t *p, size_t n, uint64_t h) {
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int merge_parse_slice_spec(const char *spec, char *path_out, size_t path_cap,
+                                  int *s_out, int *e_out, float *sc_out) {
+    /* Format: PATH:START-END or PATH:START-END:SCALE (safe for Windows drive letters like C:\...) */
+    if (!spec || !*spec) return -1;
+    *sc_out = 1.0f;
+    const char *p = spec;
+    const char *c1 = strrchr(p, ':');
+    if (!c1 || c1 <= p + 2) return -1;
+    int a = 0, b = 0;
+    if (sscanf(c1 + 1, "%d-%d", &a, &b) == 2) {
+        size_t len = (size_t)(c1 - p);
+        if (len >= path_cap) len = path_cap - 1;
+        memcpy(path_out, p, len); path_out[len] = 0;
+        *s_out = a; *e_out = b;
+        return 0;
+    }
+    /* Try trailing :SCALE before :START-END */
+    char *ep = NULL;
+    double sc = strtod(c1 + 1, &ep);
+    if (!ep || *ep != '\0') return -1;
+    const char *c0 = c1 - 1;
+    while (c0 > p + 2 && *c0 != ':') c0--;
+    if (*c0 != ':') return -1;
+    if (sscanf(c0 + 1, "%d-%d", &a, &b) != 2) return -1;
+    size_t len = (size_t)(c0 - p);
+    if (len >= path_cap) len = path_cap - 1;
+    memcpy(path_out, p, len); path_out[len] = 0;
+    *s_out = a; *e_out = b; *sc_out = (float)sc;
+    return 0;
+}
+
+int run_merge_cli(int argc, char **argv) {
+    const char *recipe_path = NULL;
+    const char *base_path = NULL;
+    const char *out_path = NULL;
+    const char *imatrix = NULL;
+    int method = -1;
+    float slerp_t = 0.5f;
+    int slerp_t_set = 0;
+    float density = 0.5f;
+    int density_set = 0;
+    float lambda = 1.0f;
+    int lambda_set = 0;
+    int normalize = -1;
+    uint64_t seed = 42ULL;
+    int seed_set = 0;
+    int dense_type = 0, expert_type = 0;
+    int hadamard = 0, hadamard_block = 64, repack = 1;
+    int threads = 0, quiet = 0;
+
+    MergeModelInput models[32];
+    char model_paths[32][1024];
+    int n_models = 0, explicit_weights = 0;
+
+    MergeLayerSlice slices[256];
+    char slice_paths[256][1024];
+    int n_slices = 0;
+
+    MergeExpertSplice splices[256];
+    char splice_paths[256][1024];
+    int n_splices = 0;
+
+    MergeFilterOverride overrides[64];
+    char override_filters[64][128];
+    int n_overrides = 0;
+
+    float t_curve[64];
+    int n_t_curve = 0;
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--merge")) continue;
+        if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+            fputs("usage:\n"
+                  "  vkllm --merge RECIPE.json [-o OUT.vklm] [--quant q4|kf4|iq4nl|q3|q2|tq2|q8|f32] [--hadamard] [--imatrix FILE] [-t N] [-q]\n"
+                  "  vkllm --merge --method linear|slerp|task|ties|dare-ties|dare-linear|passthrough\n"
+                  "                [-b BASE.vklm] MODEL[:WEIGHT] [...] -o OUT.vklm [options]\n"
+                  "options:\n"
+                  "  --method NAME         linear, slerp, task, ties, dare-ties, dare-linear, passthrough\n"
+                  "  -b, --base FILE       base/anchor .vklm (required for task, ties, dare-ties, dare-linear)\n"
+                  "  -o, --output FILE     output .vklm path (refuses in-place overwrite)\n"
+                  "  --slerp-t, --alpha F  SLERP interpolation factor in [0, 1] (default: 0.5)\n"
+                  "  --density F           TIES / DARE keep density in (0, 1] (default: 0.5)\n"
+                  "  --lambda F            global task-delta multiplier (default: 1.0)\n"
+                  "  --normalize           normalize weights / disjoint sums\n"
+                  "  --no-normalize        disable weight normalization\n"
+                  "  --seed N              deterministic DARE seed (default: 42)\n"
+                  "  --slice FILE:A-B[:S]  passthrough Franken-layer slice [A, B) with optional writer scale S\n"
+                  "  --quant TYPE          re-quantize merged output (q4|kf4|iq4nl|q3|q2|tq2|q8|f32)\n"
+                  "  --dense TYPE          override dense projection quant type\n"
+                  "  --experts TYPE        override MoE expert quant type\n"
+                  "  --hadamard            apply HAD64/HAD128 outlier rotation to merged output\n"
+                  "  --hadamard-block N    Hadamard block size (32|64|128|256, default: 64)\n"
+                  "  --imatrix FILE        optional QIMAT01 calibration file\n"
+                  "  --no-repack           do not emit WT_RP_* repacked tiles\n"
+                  "  -t, --threads N       CPU threads (default: auto)\n"
+                  "  -q, --quiet           suppress progress output\n", stdout);
+            return 0;
+        } else if (!strcmp(a, "--method") && i + 1 < argc) {
+            method = merge_parse_method_str(argv[++i]);
+            if (method < 0) { fprintf(stderr, "error: unknown --method '%s'\n", argv[i]); return 1; }
+        } else if ((!strcmp(a, "-b") || !strcmp(a, "--base")) && i + 1 < argc) base_path = argv[++i];
+        else if ((!strcmp(a, "-o") || !strcmp(a, "--output")) && i + 1 < argc) out_path = argv[++i];
+        else if ((!strcmp(a, "--slerp-t") || !strcmp(a, "--alpha")) && i + 1 < argc) { slerp_t = (float)atof(argv[++i]); slerp_t_set = 1; }
+        else if (!strcmp(a, "--density") && i + 1 < argc) { density = (float)atof(argv[++i]); density_set = 1; }
+        else if (!strcmp(a, "--lambda") && i + 1 < argc) { lambda = (float)atof(argv[++i]); lambda_set = 1; }
+        else if (!strcmp(a, "--normalize")) normalize = 1;
+        else if (!strcmp(a, "--no-normalize")) normalize = 0;
+        else if (!strcmp(a, "--seed") && i + 1 < argc) { seed = (uint64_t)strtoull(argv[++i], NULL, 10); seed_set = 1; }
+        else if (!strcmp(a, "--slice") && i + 1 < argc) {
+            if (n_slices >= 256) { fputs("error: too many --slice arguments (max 256)\n", stderr); return 1; }
+            int s0 = 0, e0 = 0; float sc = 1.0f;
+            if (merge_parse_slice_spec(argv[++i], slice_paths[n_slices], sizeof slice_paths[n_slices], &s0, &e0, &sc) != 0) {
+                fprintf(stderr, "error: invalid --slice '%s' (expected FILE:START-END[:SCALE])\n", argv[i]);
+                return 1;
+            }
+            slices[n_slices] = (MergeLayerSlice){ slice_paths[n_slices], s0, e0, sc };
+            n_slices++;
+        } else if (!strcmp(a, "--quant") && i + 1 < argc) {
+            int q = merge_parse_quant_str(argv[++i]);
+            if (q < 0) { fprintf(stderr, "error: unknown --quant '%s'\n", argv[i]); return 1; }
+            if (!dense_type) dense_type = q;
+            if (!expert_type) expert_type = q;
+        } else if (!strcmp(a, "--dense") && i + 1 < argc) {
+            dense_type = merge_parse_quant_str(argv[++i]);
+            if (dense_type < 0) { fprintf(stderr, "error: unknown --dense '%s'\n", argv[i]); return 1; }
+        } else if (!strcmp(a, "--experts") && i + 1 < argc) {
+            expert_type = merge_parse_quant_str(argv[++i]);
+            if (expert_type < 0) { fprintf(stderr, "error: unknown --experts '%s'\n", argv[i]); return 1; }
+        } else if (!strcmp(a, "--hadamard")) hadamard = 1;
+        else if (!strcmp(a, "--hadamard-block") && i + 1 < argc) hadamard_block = atoi(argv[++i]);
+        else if (!strcmp(a, "--imatrix") && i + 1 < argc) imatrix = argv[++i];
+        else if (!strcmp(a, "--no-repack")) repack = 0;
+        else if ((!strcmp(a, "-t") || !strcmp(a, "--threads")) && i + 1 < argc) threads = atoi(argv[++i]);
+        else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) quiet = 1;
+        else if (a[0] != '-') {
+            size_t al = strlen(a);
+            if (!recipe_path && al > 5 && !strcmp(a + al - 5, ".json")) {
+                recipe_path = a;
+            } else if (n_models < 32) {
+                float w = -1.0f;
+                vkllm_lora_parse_spec(a, model_paths[n_models], sizeof model_paths[n_models], &w, -1.0f);
+                if (w >= 0.0f) explicit_weights = 1;
+                models[n_models] = (MergeModelInput){ model_paths[n_models], w >= 0.0f ? w : 1.0f, -1.0f };
+                n_models++;
+            }
+        } else {
+            fprintf(stderr, "error: unknown --merge option '%s'\n", a);
+            return 1;
+        }
+    }
+
+    uint64_t recipe_hash = 14695981039346656037ULL;
+    cJSON *root = NULL;
+    char rec_base[1024] = "", rec_out[1024] = "", rec_imat[1024] = "";
+
+    if (recipe_path) {
+        size_t rlen = 0;
+        char *rtxt = cv_slurp_file(recipe_path, 4u * 1024u * 1024u, &rlen);
+        if (!rtxt) { fprintf(stderr, "error: cannot read merge recipe '%s'\n", recipe_path); return 1; }
+        recipe_hash = merge_cli_fnv1a64((const uint8_t *)rtxt, rlen, recipe_hash);
+        root = cJSON_ParseWithLength(rtxt, rlen);
+        free(rtxt);
+        if (!root || !cJSON_IsObject(root)) {
+            cJSON_Delete(root);
+            fprintf(stderr, "error: malformed JSON in merge recipe '%s'\n", recipe_path);
+            return 1;
+        }
+        const cJSON *jm = cJSON_GetObjectItemCaseSensitive(root, "merge_method");
+        if (!jm) jm = cJSON_GetObjectItemCaseSensitive(root, "method");
+        if (method < 0 && cJSON_IsString(jm)) method = merge_parse_method_str(jm->valuestring);
+
+        const cJSON *jb = cJSON_GetObjectItemCaseSensitive(root, "base_model");
+        if (!base_path && cJSON_IsString(jb) && jb->valuestring[0]) {
+            snprintf(rec_base, sizeof rec_base, "%s", jb->valuestring);
+            base_path = rec_base;
+        }
+        const cJSON *jo = cJSON_GetObjectItemCaseSensitive(root, "output");
+        if (!jo) jo = cJSON_GetObjectItemCaseSensitive(root, "out_path");
+        if (!out_path && cJSON_IsString(jo) && jo->valuestring[0]) {
+            snprintf(rec_out, sizeof rec_out, "%s", jo->valuestring);
+            out_path = rec_out;
+        }
+        const cJSON *ji = cJSON_GetObjectItemCaseSensitive(root, "imatrix");
+        if (!imatrix && cJSON_IsString(ji) && ji->valuestring[0]) {
+            snprintf(rec_imat, sizeof rec_imat, "%s", ji->valuestring);
+            imatrix = rec_imat;
+        }
+        const cJSON *jt = cJSON_GetObjectItemCaseSensitive(root, "t");
+        if (!slerp_t_set && cJSON_IsNumber(jt)) slerp_t = (float)jt->valuedouble;
+        const cJSON *jtc = cJSON_GetObjectItemCaseSensitive(root, "t_curve");
+        if (cJSON_IsArray(jtc)) {
+            for (const cJSON *it = jtc->child; it && n_t_curve < 64; it = it->next)
+                if (cJSON_IsNumber(it)) t_curve[n_t_curve++] = (float)it->valuedouble;
+        }
+        const cJSON *jd = cJSON_GetObjectItemCaseSensitive(root, "density");
+        if (!density_set && cJSON_IsNumber(jd)) density = (float)jd->valuedouble;
+        const cJSON *jl = cJSON_GetObjectItemCaseSensitive(root, "lambda");
+        if (!jl) jl = cJSON_GetObjectItemCaseSensitive(root, "scaling");
+        if (!lambda_set && cJSON_IsNumber(jl)) lambda = (float)jl->valuedouble;
+        const cJSON *jn = cJSON_GetObjectItemCaseSensitive(root, "normalize");
+        if (normalize < 0 && cJSON_IsBool(jn)) normalize = cJSON_IsTrue(jn) ? 1 : 0;
+        const cJSON *js = cJSON_GetObjectItemCaseSensitive(root, "seed");
+        if (!seed_set && cJSON_IsNumber(js) && js->valuedouble >= 0) seed = (uint64_t)js->valuedouble;
+
+        const cJSON *jq = cJSON_GetObjectItemCaseSensitive(root, "quant");
+        if (cJSON_IsString(jq)) {
+            int q = merge_parse_quant_str(jq->valuestring);
+            if (q > 0) { if (!dense_type) dense_type = q; if (!expert_type) expert_type = q; }
+        }
+        const cJSON *jdq = cJSON_GetObjectItemCaseSensitive(root, "dense_quant");
+        if (!dense_type && cJSON_IsString(jdq)) { int q = merge_parse_quant_str(jdq->valuestring); if (q > 0) dense_type = q; }
+        const cJSON *jeq = cJSON_GetObjectItemCaseSensitive(root, "expert_quant");
+        if (!expert_type && cJSON_IsString(jeq)) { int q = merge_parse_quant_str(jeq->valuestring); if (q > 0) expert_type = q; }
+        const cJSON *jhad = cJSON_GetObjectItemCaseSensitive(root, "hadamard");
+        if (!hadamard && cJSON_IsTrue(jhad)) hadamard = 1;
+
+        const cJSON *jmods = cJSON_GetObjectItemCaseSensitive(root, "models");
+        if (n_models == 0 && cJSON_IsArray(jmods)) {
+            for (const cJSON *it = jmods->child; it && n_models < 32; it = it->next) {
+                if (cJSON_IsString(it)) {
+                    snprintf(model_paths[n_models], sizeof model_paths[n_models], "%s", it->valuestring);
+                    models[n_models] = (MergeModelInput){ model_paths[n_models], 1.0f, -1.0f };
+                    n_models++;
+                } else if (cJSON_IsObject(it)) {
+                    const cJSON *mp = cJSON_GetObjectItemCaseSensitive(it, "model");
+                    if (!mp) mp = cJSON_GetObjectItemCaseSensitive(it, "path");
+                    if (!cJSON_IsString(mp) || !mp->valuestring[0]) continue;
+                    const cJSON *mw = cJSON_GetObjectItemCaseSensitive(it, "weight");
+                    const cJSON *md = cJSON_GetObjectItemCaseSensitive(it, "density");
+                    if (cJSON_IsNumber(mw)) explicit_weights = 1;
+                    snprintf(model_paths[n_models], sizeof model_paths[n_models], "%s", mp->valuestring);
+                    models[n_models] = (MergeModelInput){
+                        model_paths[n_models],
+                        cJSON_IsNumber(mw) ? (float)mw->valuedouble : 1.0f,
+                        cJSON_IsNumber(md) ? (float)md->valuedouble : -1.0f
+                    };
+                    n_models++;
+                }
+            }
+        }
+        const cJSON *jsl = cJSON_GetObjectItemCaseSensitive(root, "slices");
+        if (n_slices == 0 && cJSON_IsArray(jsl)) {
+            for (const cJSON *it = jsl->child; it && n_slices < 256; it = it->next) {
+                if (!cJSON_IsObject(it)) continue;
+                const cJSON *mp = cJSON_GetObjectItemCaseSensitive(it, "model");
+                if (!mp) mp = cJSON_GetObjectItemCaseSensitive(it, "path");
+                const cJSON *lr = cJSON_GetObjectItemCaseSensitive(it, "layer_range");
+                if (!cJSON_IsString(mp) || !cJSON_IsArray(lr) || cJSON_GetArraySize(lr) != 2) continue;
+                const cJSON *sc = cJSON_GetObjectItemCaseSensitive(it, "scale");
+                snprintf(slice_paths[n_slices], sizeof slice_paths[n_slices], "%s", mp->valuestring);
+                slices[n_slices] = (MergeLayerSlice){
+                    slice_paths[n_slices],
+                    (int)cJSON_GetArrayItem(lr, 0)->valuedouble,
+                    (int)cJSON_GetArrayItem(lr, 1)->valuedouble,
+                    cJSON_IsNumber(sc) ? (float)sc->valuedouble : 1.0f
+                };
+                n_slices++;
+            }
+        }
+        const cJSON *jsp = cJSON_GetObjectItemCaseSensitive(root, "expert_splices");
+        if (cJSON_IsArray(jsp)) {
+            for (const cJSON *it = jsp->child; it && n_splices < 256; it = it->next) {
+                if (!cJSON_IsObject(it)) continue;
+                const cJSON *mp = cJSON_GetObjectItemCaseSensitive(it, "model");
+                if (!mp) mp = cJSON_GetObjectItemCaseSensitive(it, "path");
+                const cJSON *de = cJSON_GetObjectItemCaseSensitive(it, "dst_expert");
+                const cJSON *se = cJSON_GetObjectItemCaseSensitive(it, "src_expert");
+                if (!cJSON_IsString(mp) || !cJSON_IsNumber(de) || !cJSON_IsNumber(se)) continue;
+                int ls = 0, le = 256;
+                const cJSON *jls = cJSON_GetObjectItemCaseSensitive(it, "layers");
+                const cJSON *jl1 = cJSON_GetObjectItemCaseSensitive(it, "layer");
+                if (cJSON_IsArray(jls) && cJSON_GetArraySize(jls) == 2) {
+                    ls = (int)cJSON_GetArrayItem(jls, 0)->valuedouble;
+                    le = (int)cJSON_GetArrayItem(jls, 1)->valuedouble;
+                } else if (cJSON_IsNumber(jl1)) {
+                    ls = (int)jl1->valuedouble; le = ls + 1;
+                }
+                const cJSON *jsl_idx = cJSON_GetObjectItemCaseSensitive(it, "src_layer");
+                const cJSON *jcr = cJSON_GetObjectItemCaseSensitive(it, "copy_router");
+                snprintf(splice_paths[n_splices], sizeof splice_paths[n_splices], "%s", mp->valuestring);
+                splices[n_splices] = (MergeExpertSplice){
+                    ls, le, (int)de->valuedouble, splice_paths[n_splices],
+                    cJSON_IsNumber(jsl_idx) ? (int)jsl_idx->valuedouble : -1,
+                    (int)se->valuedouble,
+                    cJSON_IsBool(jcr) ? (cJSON_IsTrue(jcr) ? 1 : 0) : 1
+                };
+                n_splices++;
+            }
+        }
+        const cJSON *jov = cJSON_GetObjectItemCaseSensitive(root, "filter_overrides");
+        if (cJSON_IsArray(jov)) {
+            for (const cJSON *it = jov->child; it && n_overrides < 64; it = it->next) {
+                if (!cJSON_IsObject(it)) continue;
+                const cJSON *jf = cJSON_GetObjectItemCaseSensitive(it, "filter");
+                const cJSON *jft = cJSON_GetObjectItemCaseSensitive(it, "t");
+                if (!cJSON_IsString(jf) || !cJSON_IsNumber(jft)) continue;
+                snprintf(override_filters[n_overrides], sizeof override_filters[n_overrides], "%s", jf->valuestring);
+                overrides[n_overrides] = (MergeFilterOverride){ override_filters[n_overrides], (float)jft->valuedouble };
+                n_overrides++;
+            }
+        }
+    } else {
+        for (int i = 1; i < argc; i++) {
+            const char *a = argv[i];
+            if (!strcmp(a, "-o") || !strcmp(a, "--output") || !strcmp(a, "-t") || !strcmp(a, "--threads")) { i++; continue; }
+            if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) continue;
+            recipe_hash = merge_cli_fnv1a64((const uint8_t *)a, strlen(a) + 1u, recipe_hash);
+        }
+    }
+
+    if (method < 0) method = (n_slices > 0) ? MERGE_METHOD_PASSTHROUGH : MERGE_METHOD_LINEAR;
+    if (method == MERGE_METHOD_LINEAR && !explicit_weights && n_models > 1 && normalize < 0) {
+        for (int i = 0; i < n_models; i++) models[i].weight = 1.0f / (float)n_models;
+    }
+    if (!out_path || !out_path[0]) {
+        cJSON_Delete(root);
+        fputs("usage: vkllm --merge RECIPE.json -o OUT.vklm  (or --merge --method ... -o OUT.vklm)\n", stderr);
+        return 1;
+    }
+
+    if (!pool_size()) {
+        int nt = threads > 0 ? threads : cpu_count();
+        if (nt > 256) nt = 256;
+        if (nt < 1) nt = 1;
+        pool_init(nt);
+    }
+
+    double t0 = now_sec();
+    int merged_tensors = 0, total_layers = 0;
+    char err[512] = "";
+    MergeModelsOptions opt = {
+        .method = method, .base_path = base_path, .out_path = out_path, .imatrix_path = imatrix,
+        .models = models, .n_models = n_models,
+        .slices = slices, .n_slices = n_slices,
+        .splices = splices, .n_splices = n_splices,
+        .overrides = overrides, .n_overrides = n_overrides,
+        .t = slerp_t, .t_curve = n_t_curve ? t_curve : NULL, .n_t_curve = n_t_curve,
+        .density = density, .lambda = lambda, .normalize = normalize, .seed = seed,
+        .dense_type = dense_type, .expert_type = expert_type,
+        .hadamard = hadamard, .hadamard_block = hadamard_block, .repack = repack,
+        .threads = threads, .quiet = quiet, .recipe_hash = recipe_hash,
+        .out_merged_tensors = &merged_tensors, .out_total_layers = &total_layers
+    };
+    int rc = vkllm_merge_models_vklm(&opt, err, sizeof err);
+    cJSON_Delete(root);
+    if (rc != 0) {
+        fprintf(stderr, "error: %s\n", err[0] ? err : "merge failed");
+        return 1;
+    }
+    if (!quiet) {
+        static const char *const MN[] = {"linear","slerp","task_arithmetic","ties","dare_ties","dare_linear","passthrough"};
+        const char *mname = (method >= 0 && method <= 6) ? MN[method] : "merge";
+        fprintf(stderr, "\rmerge(%s): wrote %s (%d tensors, %d layers) in %.2f s\n",
+                mname, out_path, merged_tensors, total_layers, now_sec() - t0);
+    }
+    return 0;
+}
+
+/* ============================================================================
  * Wave ML0: Deterministic --eval Quality & Speed Gate
  * ============================================================================ */
 

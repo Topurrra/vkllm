@@ -1609,7 +1609,8 @@ static int lora_map_target(const char *raw_name, int *is_b, char *canon_out, siz
         { "linear_attn.out_proj",           "linear_attn.out_proj.weight",           LORA_ROLE_LIN_OUT },
         { "ssm_out",                        "linear_attn.out_proj.weight",           LORA_ROLE_LIN_OUT },
         { "shortconv.out_proj",             "shortconv.out_proj.weight",             LORA_ROLE_LIN_OUT },
-        { "linear_attn.in_proj_z",          "linear_attn.in_proj_z.weight",          LORA_ROLE_OTHER },
+        { "linear_attn.in_proj_z",          "linear_attn.in_proj_z.weight",          LORA_ROLE_LIN_Z },
+        { "ssm_z",                          "linear_attn.in_proj_z.weight",          LORA_ROLE_LIN_Z },
         { "mlp.latent_in",                  "mlp.latent_in.weight",                  LORA_ROLE_OTHER },
         { "mlp.latent_out",                 "mlp.latent_out.weight",                 LORA_ROLE_OTHER },
     };

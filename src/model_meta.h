@@ -87,7 +87,8 @@ enum {
     LORA_ROLE_SH_DOWN = 9,
     LORA_ROLE_LIN_IN = 10,
     LORA_ROLE_LIN_OUT = 11,
-    LORA_ROLE_COUNT = 12
+    LORA_ROLE_LIN_Z = 12,
+    LORA_ROLE_COUNT = 13
 };
 
 typedef struct {

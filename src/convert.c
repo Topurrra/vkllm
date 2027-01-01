@@ -4,6 +4,7 @@
    tile pre-transposition and atomic .part -> final rename. */
 
 #include "convert.h"
+#include "cli/cvec_extract.h"
 #include "formats/public/vklm_format.h"
 #include "core/public/hadamard.h"
 #include "core/public/exl3_trellis.h"
@@ -8107,6 +8108,9 @@ static void conv_dequant_vklm_row(int qtype, const uint8_t *base, int64_t row_id
     case WT_TQ2:
         conv_dequant_tq2_row(row, cols, out);
         return;
+    case WT_MXFP4:
+        mxfp4_dequant_row_f32(row, cols, out);
+        return;
     case WT_Q3:
     case WT_Q2A: {
         int bits = (bt == WT_Q3) ? 3 : 2;
@@ -8857,6 +8861,464 @@ int vkllm_slim_moe_vklm(const SlimMoeOptions *opt, char *err, size_t err_cap) {
     free(imp_buf);
     qimat_free(&qim);
     free(slim_map); free(hot_lists); free(cold_lists);
+    unmap_file(&mf);
+    return rc;
+}
+
+/* ============================================================================
+ * Wave ML1: Native Weight-Space Baking & Orthogonalization (vkllm_bake_vklm)
+ * ============================================================================ */
+
+static int bake_same_path(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        char ca = (*a == '\\') ? '/' : *a;
+        char cb = (*b == '\\') ? '/' : *b;
+#ifdef _WIN32
+        ca = (char)tolower((unsigned char)ca);
+        cb = (char)tolower((unsigned char)cb);
+#endif
+        if (ca != cb) return 0;
+        a++; b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static int bake_prepare_layer_dirs(const float *dirs_l, const float *scales_l, int K, int D,
+                                   const float *norm_w, int mode, float *out_u, float *out_alpha) {
+    double *q = (double *)malloc((size_t)D * sizeof(double));
+    if (!q) return 0;
+    int ke = 0;
+    for (int k = 0; k < K; k++) {
+        const float *src = dirs_l + (size_t)k * (size_t)D;
+        float sc = scales_l[k];
+        if (fabsf(sc) < 1e-8f) continue;
+        double nn = 0.0;
+        for (int j = 0; j < D; j++) {
+            double v = (double)src[j] * (norm_w ? (double)norm_w[j] : 1.0);
+            q[j] = v;
+            nn += v * v;
+        }
+        if (nn <= 1e-24) continue;
+        double n0 = sqrt(nn);
+        if (mode == BAKE_MODE_PROJECT) {
+            for (int e = 0; e < ke; e++) {
+                const float *ue = out_u + (size_t)e * (size_t)D;
+                double dot = 0.0;
+                for (int j = 0; j < D; j++) dot += q[j] * (double)ue[j];
+                for (int j = 0; j < D; j++) q[j] -= dot * (double)ue[j];
+            }
+            nn = 0.0;
+            for (int j = 0; j < D; j++) nn += q[j] * q[j];
+            if (sqrt(nn) < 1e-3 * n0) continue;
+        }
+        double inv = 1.0 / sqrt(nn);
+        float *dst = out_u + (size_t)ke * (size_t)D;
+        for (int j = 0; j < D; j++) dst[j] = (float)(q[j] * inv);
+        out_alpha[ke] = (mode == BAKE_MODE_PROJECT) ? -sc : sc;
+        ke++;
+    }
+    free(q);
+    return ke;
+}
+
+typedef struct {
+    const uint8_t *src_base;
+    int src_qtype, dst_qtype, do_repack;
+    int64_t row_off;
+    int D, cols, max_threads;
+    size_t src_rb, dst_rb;
+    float *slice_f32;
+    uint8_t *dst_buf;
+    uint8_t *thread_unrp;
+    uint8_t *thread_tmp4;
+    const float *imp;
+    const float *u;
+    float alpha;
+    double *proj;
+    int rows_per_task, cols_per_task;
+} BakeSliceCtx;
+
+static void bake_dequant_worker(void *vctx, int task, int thread) {
+    const BakeSliceCtx *c = (const BakeSliceCtx *)vctx;
+    int tid = (thread >= 0 && thread < c->max_threads) ? thread : 0;
+    uint8_t *unrp = c->thread_unrp + (size_t)tid * c->src_rb;
+    int r0 = task * c->rows_per_task;
+    int r1 = r0 + c->rows_per_task;
+    if (r1 > c->D) r1 = c->D;
+    for (int r = r0; r < r1; r++) {
+        conv_dequant_vklm_row(c->src_qtype, c->src_base, c->row_off + r, c->cols, unrp,
+                              c->slice_f32 + (size_t)r * (size_t)c->cols);
+    }
+}
+
+static void bake_proj_worker(void *vctx, int task, int thread) {
+    (void)thread;
+    const BakeSliceCtx *c = (const BakeSliceCtx *)vctx;
+    int c0 = task * c->cols_per_task;
+    int c1 = c0 + c->cols_per_task;
+    if (c1 > c->cols) c1 = c->cols;
+    for (int col = c0; col < c1; col++) c->proj[col] = 0.0;
+    for (int r = 0; r < c->D; r++) {
+        double ur = (double)c->u[r];
+        if (ur == 0.0) continue;
+        const float *wrow = c->slice_f32 + (size_t)r * (size_t)c->cols;
+        for (int col = c0; col < c1; col++)
+            c->proj[col] += ur * (double)wrow[col];
+    }
+}
+
+static void bake_update_worker(void *vctx, int task, int thread) {
+    (void)thread;
+    const BakeSliceCtx *c = (const BakeSliceCtx *)vctx;
+    int r0 = task * c->rows_per_task;
+    int r1 = r0 + c->rows_per_task;
+    if (r1 > c->D) r1 = c->D;
+    for (int r = r0; r < r1; r++) {
+        double scale = (double)c->alpha * (double)c->u[r];
+        if (scale == 0.0) continue;
+        float *wrow = c->slice_f32 + (size_t)r * (size_t)c->cols;
+        for (int col = 0; col < c->cols; col++)
+            wrow[col] = (float)((double)wrow[col] + scale * c->proj[col]);
+    }
+}
+
+static void bake_quant_worker(void *vctx, int task, int thread) {
+    const BakeSliceCtx *c = (const BakeSliceCtx *)vctx;
+    int tid = (thread >= 0 && thread < c->max_threads) ? thread : 0;
+    uint8_t *tmp4 = c->thread_tmp4 ? (c->thread_tmp4 + (size_t)tid * 4u * c->dst_rb) : NULL;
+    int r0 = task * c->rows_per_task;
+    int r1 = r0 + c->rows_per_task;
+    if (r1 > c->D) r1 = c->D;
+    if (c->do_repack) {
+        for (int r = r0; r < r1; r += 4) {
+            for (int i = 0; i < 4; i++)
+                quant_row_dispatch_imp(c->dst_qtype, c->slice_f32 + (size_t)(r + i) * (size_t)c->cols,
+                                       c->cols, c->imp, tmp4 + (size_t)i * c->dst_rb);
+            weight_repack_tile(c->dst_qtype, tmp4, c->cols, c->dst_buf + (size_t)r * c->dst_rb);
+        }
+    } else {
+        for (int r = r0; r < r1; r++)
+            quant_row_dispatch_imp(c->dst_qtype, c->slice_f32 + (size_t)r * (size_t)c->cols,
+                                   c->cols, c->imp, c->dst_buf + (size_t)r * c->dst_rb);
+    }
+}
+
+static int bake_stream_matrix(VklmWriter *w, const uint8_t *src_base, int src_qtype,
+                              int n_slices, int D, int cols,
+                              const float *u_arr, const float *alpha_arr, int K_eff,
+                              int do_repack, const QimatData *qim, int lid,
+                              int max_threads, char *err, size_t err_cap) {
+    int dst_q = weight_rp_base(src_qtype);
+    size_t src_rb = weight_row_bytes(dst_q, cols);
+    size_t dst_rb = src_rb;
+    if (!src_rb) {
+        set_err(err, err_cap, "Unsupported weight type %d (cols=%d) for weight-space baking.", src_qtype, cols);
+        return -1;
+    }
+    if (do_repack && ((D % 4) != 0 || (cols % 256) != 0)) do_repack = 0;
+
+    float *slice_f32 = (float *)malloc((size_t)D * (size_t)cols * sizeof(float));
+    uint8_t *dst_buf = (uint8_t *)malloc((size_t)D * dst_rb);
+    uint8_t *thread_unrp = (uint8_t *)malloc((size_t)max_threads * src_rb);
+    uint8_t *thread_tmp4 = do_repack ? (uint8_t *)malloc((size_t)max_threads * 4u * dst_rb) : NULL;
+    double *proj = (double *)malloc((size_t)cols * sizeof(double));
+    float *imp_buf = (qim && qim->dn && n_slices > 1 && cols == qim->mi)
+                   ? (float *)malloc((size_t)cols * sizeof(float)) : NULL;
+    if (!slice_f32 || !dst_buf || !thread_unrp || (do_repack && !thread_tmp4) || !proj) {
+        free(slice_f32); free(dst_buf); free(thread_unrp); free(thread_tmp4); free(proj); free(imp_buf);
+        set_err(err, err_cap, "Out of memory allocating weight-space bake scratch (%d x %d).", D, cols);
+        return -1;
+    }
+
+    int rc = 0;
+    int rpt_dq = 16;
+    int rpt_q = do_repack ? 4 : 16;
+    int cpt = 64;
+    for (int s = 0; s < n_slices && rc == 0; s++) {
+        const float *imp = NULL;
+        if (imp_buf && qim && lid >= 0 && lid < qim->nl && s < qim->ne) {
+            const float *raw = qim->dn + ((size_t)lid * (size_t)qim->ne + (size_t)s) * (size_t)qim->mi;
+            normalize_imp(raw, cols, 0, imp_buf);
+            imp = imp_buf;
+        }
+        BakeSliceCtx ctx = {
+            src_base, src_qtype, dst_q, do_repack,
+            (int64_t)s * (int64_t)D, D, cols, max_threads,
+            src_rb, dst_rb, slice_f32, dst_buf, thread_unrp, thread_tmp4,
+            imp, NULL, 0.0f, proj, rpt_dq, cpt
+        };
+        int nt_dq = (D + rpt_dq - 1) / rpt_dq;
+        if (max_threads > 1 && nt_dq > 1) pool_run(bake_dequant_worker, &ctx, nt_dq);
+        else for (int t = 0; t < nt_dq; t++) bake_dequant_worker(&ctx, t, 0);
+
+        int nt_p = (cols + cpt - 1) / cpt;
+        for (int e = 0; e < K_eff; e++) {
+            ctx.u = u_arr + (size_t)e * (size_t)D;
+            ctx.alpha = alpha_arr[e];
+            if (max_threads > 1 && nt_p > 1) pool_run(bake_proj_worker, &ctx, nt_p);
+            else for (int t = 0; t < nt_p; t++) bake_proj_worker(&ctx, t, 0);
+            if (max_threads > 1 && nt_dq > 1) pool_run(bake_update_worker, &ctx, nt_dq);
+            else for (int t = 0; t < nt_dq; t++) bake_update_worker(&ctx, t, 0);
+        }
+
+        ctx.rows_per_task = rpt_q;
+        int nt_q = (D + rpt_q - 1) / rpt_q;
+        if (max_threads > 1 && nt_q > 1) pool_run(bake_quant_worker, &ctx, nt_q);
+        else for (int t = 0; t < nt_q; t++) bake_quant_worker(&ctx, t, 0);
+
+        if (writer_write_chunk(w, dst_buf, (size_t)D * dst_rb, err, err_cap) != 0) rc = -1;
+    }
+
+    free(slice_f32); free(dst_buf); free(thread_unrp); free(thread_tmp4); free(proj); free(imp_buf);
+    return rc;
+}
+
+int vkllm_bake_vklm(const BakeOptions *opt, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!opt || !opt->src_path || !opt->out_path || !opt->dirs || !opt->scales || !opt->k_per_layer ||
+        opt->nl <= 0 || opt->max_k <= 0 || opt->d <= 0) {
+        set_err(err, err_cap, "Invalid weight-space bake options.");
+        return -1;
+    }
+    if (bake_same_path(opt->src_path, opt->out_path)) {
+        set_err(err, err_cap, "Refusing to overwrite input .vklm in place; choose a distinct -o output path.");
+        return -1;
+    }
+    MappedFile mf;
+    if (map_file(opt->src_path, &mf) != 0 || mf.size < sizeof(VkllmHeader)) {
+        set_err(err, err_cap, "Cannot open input .vklm file '%s'.", opt->src_path);
+        return -1;
+    }
+    const VkllmHeader *hdr = (const VkllmHeader *)mf.base;
+    if ((memcmp(hdr->magic, VKLLM_MAGIC, 8) != 0 && memcmp(hdr->magic, Q4PC_MAGIC, 8) != 0) ||
+        hdr->version < 1 || hdr->version > VKLLM_VERSION || hdr->n_tensors == 0 ||
+        hdr->dir_offset + (uint64_t)hdr->n_tensors * sizeof(VkllmTensor) > mf.size ||
+        hdr->tok_offset + hdr->tok_size > mf.size) {
+        unmap_file(&mf);
+        set_err(err, err_cap, "Unsupported or malformed .vklm header in '%s'.", opt->src_path);
+        return -1;
+    }
+    int nl = hdr->cfg[C_LAYERS], D = hdr->cfg[C_HIDDEN];
+    if (nl != opt->nl || D != opt->d || nl > 256) {
+        unmap_file(&mf);
+        set_err(err, err_cap, "Model dimensions (%d layers x %d hidden) do not match steering vectors (%d x %d).",
+                nl, D, opt->nl, opt->d);
+        return -1;
+    }
+    const VkllmTensor *dir = (const VkllmTensor *)(mf.base + hdr->dir_offset);
+    int max_threads = opt->threads > 0 ? opt->threads : pool_size();
+    if (max_threads < 1) max_threads = 1;
+
+    QimatData qim;
+    memset(&qim, 0, sizeof qim);
+    int has_qim = (opt->imatrix_path && opt->imatrix_path[0] && hdr->cfg[C_EXPERTS] > 0 &&
+                   qimat_load(opt->imatrix_path, nl, hdr->cfg[C_EXPERTS], D, hdr->cfg[C_MOE_INTER], &qim) == 0);
+    (void)has_qim;
+
+    const float *pa_w[256] = {0}, *pf_w[256] = {0};
+    int bias_target[256] = {0};  /* 0 = none, 1 = mlp.down_proj.bias, 2 = self_attn.o_proj.bias */
+    int bias_emitted[256] = {0};
+    int eff_mode[256];
+    float *add_vecs = (float *)calloc((size_t)nl * (size_t)D, sizeof(float));
+    if (!add_vecs) {
+        qimat_free(&qim); unmap_file(&mf);
+        set_err(err, err_cap, "Out of memory allocating additive steering buffers.");
+        return -1;
+    }
+
+    int bias_layers = 0, matrix_layers = 0;
+    for (int l = 0; l < nl; l++) {
+        eff_mode[l] = -1;
+        int K = opt->k_per_layer[l];
+        if (K <= 0) continue;
+        if (K > opt->max_k) K = opt->max_k;
+        char nm[160];
+        snprintf(nm, sizeof nm, "layers.%d.post_attn_out_norm.weight", l);
+        const VkllmTensor *tpa = vklm_dir_find(dir, hdr->n_tensors, nm);
+        if (tpa && tpa->type == WT_F32 && tpa->nbytes == (uint64_t)D * 4u)
+            pa_w[l] = (const float *)(mf.base + tpa->offset);
+
+        snprintf(nm, sizeof nm, "layers.%d.post_ffn_out_norm.weight", l);
+        const VkllmTensor *tpf = vklm_dir_find(dir, hdr->n_tensors, nm);
+        if (!tpf) {
+            snprintf(nm, sizeof nm, "layers.%d.post_feedforward_layernorm_2.weight", l);
+            tpf = vklm_dir_find(dir, hdr->n_tensors, nm);
+        }
+        if (tpf && tpf->type == WT_F32 && tpf->nbytes == (uint64_t)D * 4u)
+            pf_w[l] = (const float *)(mf.base + tpf->offset);
+
+        snprintf(nm, sizeof nm, "layers.%d.attn_hyper_connection.hc_norm.weight", l);
+        int has_hc = vklm_dir_find(dir, hdr->n_tensors, nm) != NULL;
+        snprintf(nm, sizeof nm, "layers.%d.nc.attn_read", l);
+        int has_nc = vklm_dir_find(dir, hdr->n_tensors, nm) != NULL;
+        snprintf(nm, sizeof nm, "layers.%d.layer_scalar", l);
+        int has_scalar = vklm_dir_find(dir, hdr->n_tensors, nm) != NULL;
+        snprintf(nm, sizeof nm, "layers.%d.mlp.gate.weight", l);
+        int is_moe = vklm_dir_find(dir, hdr->n_tensors, nm) != NULL;
+        snprintf(nm, sizeof nm, "layers.%d.self_attn.kv_a_proj_with_mqa.weight", l);
+        int is_mla = vklm_dir_find(dir, hdr->n_tensors, nm) != NULL;
+        snprintf(nm, sizeof nm, "layers.%d.mlp.down_proj.weight", l);
+        int has_down_w = vklm_dir_find(dir, hdr->n_tensors, nm) != NULL;
+        snprintf(nm, sizeof nm, "layers.%d.self_attn.o_proj.weight", l);
+        int has_o_w = vklm_dir_find(dir, hdr->n_tensors, nm) != NULL;
+
+        if (opt->mode == BAKE_MODE_ADD) {
+            float *av = add_vecs + (size_t)l * (size_t)D;
+            for (int k = 0; k < K; k++) {
+                float sc = opt->scales[(size_t)l * (size_t)opt->max_k + (size_t)k];
+                const float *dv = opt->dirs + ((size_t)l * (size_t)opt->max_k + (size_t)k) * (size_t)D;
+                for (int j = 0; j < D; j++) av[j] += sc * dv[j];
+            }
+            if (!has_hc && !has_nc && !has_scalar && !opt->attn_only && !is_moe && has_down_w && !pf_w[l]) {
+                bias_target[l] = 1;
+                bias_layers++;
+            } else if (!has_hc && !has_nc && !has_scalar && !opt->mlp_only && has_o_w && !is_mla && !pa_w[l]) {
+                bias_target[l] = 2;
+                bias_layers++;
+            } else {
+                eff_mode[l] = BAKE_MODE_SCALE;
+                matrix_layers++;
+            }
+        } else {
+            eff_mode[l] = opt->mode;
+            matrix_layers++;
+        }
+    }
+
+    VklmWriter w;
+    if (writer_open(&w, opt->out_path, 0, err, err_cap) != 0) {
+        free(add_vecs); qimat_free(&qim); unmap_file(&mf);
+        return -1;
+    }
+
+    float *u_tmp = (float *)malloc((size_t)opt->max_k * (size_t)D * sizeof(float));
+    float *alpha_tmp = (float *)malloc((size_t)opt->max_k * sizeof(float));
+    float *bias_tmp = (float *)malloc((size_t)D * sizeof(float));
+    int rc = (u_tmp && alpha_tmp && bias_tmp) ? 0 : -1;
+    if (rc != 0) set_err(err, err_cap, "Out of memory allocating bake working buffers.");
+
+    int modified_tensors = 0;
+    for (uint32_t i = 0; i < hdr->n_tensors && rc == 0; i++) {
+        const VkllmTensor *t = &dir[i];
+        const char *tail = NULL;
+        int lid = parse_layer_tail(t->name, nl, &tail);
+
+        if (lid >= 0 && tail && bias_target[lid] == 1 && !strcmp(tail, "mlp.down_proj.bias") &&
+            t->type == WT_F32 && t->nbytes == (uint64_t)D * 4u) {
+            const float *src_b = (const float *)(mf.base + t->offset);
+            const float *av = add_vecs + (size_t)lid * (size_t)D;
+            for (int j = 0; j < D; j++) bias_tmp[j] = src_b[j] + av[j];
+            if (writer_add_blob(&w, t->name, WT_F32, (int)t->ndim, t->shape, bias_tmp, (size_t)D * 4u, err, err_cap) != 0)
+                rc = -1;
+            else { bias_emitted[lid] = 1; modified_tensors++; }
+            continue;
+        }
+        if (lid >= 0 && tail && bias_target[lid] == 2 && !strcmp(tail, "self_attn.o_proj.bias") &&
+            t->type == WT_F32 && t->nbytes == (uint64_t)D * 4u) {
+            const float *src_b = (const float *)(mf.base + t->offset);
+            const float *av = add_vecs + (size_t)lid * (size_t)D;
+            for (int j = 0; j < D; j++) bias_tmp[j] = src_b[j] + av[j];
+            if (writer_add_blob(&w, t->name, WT_F32, (int)t->ndim, t->shape, bias_tmp, (size_t)D * 4u, err, err_cap) != 0)
+                rc = -1;
+            else { bias_emitted[lid] = 1; modified_tensors++; }
+            continue;
+        }
+
+        int role = 0; /* 1 = attn writer, 2 = mlp writer */
+        int n_slices = 1, cols = 0;
+        if (lid >= 0 && tail && eff_mode[lid] >= 0) {
+            if (!opt->mlp_only && t->ndim == 2 && (int)t->shape[0] == D &&
+                (!strcmp(tail, "self_attn.o_proj.weight") ||
+                 !strcmp(tail, "linear_attn.out_proj.weight") ||
+                 !strcmp(tail, "shortconv.out_proj.weight"))) {
+                role = 1; n_slices = 1; cols = (int)t->shape[1];
+            } else if (!opt->attn_only && t->ndim == 2 && (int)t->shape[0] == D &&
+                       (!strcmp(tail, "mlp.down_proj.weight") ||
+                        !strcmp(tail, "mlp.shared_expert.down_proj.weight") ||
+                        !strcmp(tail, "mlp.latent_out.weight"))) {
+                role = 2; n_slices = 1; cols = (int)t->shape[1];
+            } else if (!opt->attn_only && t->ndim == 3 && (int)t->shape[1] == D &&
+                       (!strcmp(tail, "mlp.experts.down_proj") ||
+                        !strcmp(tail, "mlp.experts.cold_down_proj"))) {
+                role = 2; n_slices = (int)t->shape[0]; cols = (int)t->shape[2];
+            }
+        }
+
+        if (role != 0) {
+            if ((int)t->type == WT_EXL3) {
+                set_err(err, err_cap, "WT_EXL3 trellis tensor '%s' cannot be modified in place; abliterate/bake from Q4/KF4/Q8/safetensors first.", t->name);
+                rc = -1;
+                break;
+            }
+            const float *norm_w = (role == 1) ? pa_w[lid] : pf_w[lid];
+            int K = opt->k_per_layer[lid];
+            if (K > opt->max_k) K = opt->max_k;
+            int ke = bake_prepare_layer_dirs(
+                opt->dirs + (size_t)lid * (size_t)opt->max_k * (size_t)D,
+                opt->scales + (size_t)lid * (size_t)opt->max_k,
+                K, D, norm_w, eff_mode[lid], u_tmp, alpha_tmp);
+            if (ke > 0) {
+                int do_rp = weight_is_rp((int)t->type) && opt->repack;
+                uint64_t start_off = 0;
+                if (writer_begin_tensor(&w, &start_off, err, err_cap) != 0 ||
+                    bake_stream_matrix(&w, mf.base + t->offset, (int)t->type, n_slices, D, cols,
+                                       u_tmp, alpha_tmp, ke, do_rp, &qim, lid, max_threads, err, err_cap) != 0) {
+                    rc = -1;
+                } else {
+                    uint32_t out_qt = (uint32_t)(do_rp ? (int)t->type : weight_rp_base((int)t->type));
+                    if (writer_add_dir(&w, t->name, out_qt, (int)t->ndim, t->shape, start_off, w.end - start_off) != 0) {
+                        set_err(err, err_cap, "Out of memory recording baked tensor '%s'.", t->name);
+                        rc = -1;
+                    } else {
+                        modified_tensors++;
+                    }
+                }
+                if (!opt->quiet && rc == 0) {
+                    fprintf(stderr, "\rbake: %u/%u tensors (%d modified, %.2f GB)   ",
+                            i + 1, hdr->n_tensors, modified_tensors, (double)w.end / 1e9);
+                    fflush(stderr);
+                }
+                continue;
+            }
+        }
+
+        if (writer_add_blob(&w, t->name, t->type, (int)t->ndim, t->shape,
+                            mf.base + t->offset, (size_t)t->nbytes, err, err_cap) != 0) {
+            rc = -1;
+        }
+    }
+
+    for (int l = 0; l < nl && rc == 0; l++) {
+        if (bias_target[l] == 0 || bias_emitted[l]) continue;
+        char bname[160];
+        snprintf(bname, sizeof bname, "layers.%d.%s", l,
+                 bias_target[l] == 1 ? "mlp.down_proj.bias" : "self_attn.o_proj.bias");
+        uint64_t sh[4] = { (uint64_t)D, 0, 0, 0 };
+        const float *av = add_vecs + (size_t)l * (size_t)D;
+        if (writer_add_blob(&w, bname, WT_F32, 1, sh, av, (size_t)D * 4u, err, err_cap) != 0)
+            rc = -1;
+        else
+            modified_tensors++;
+    }
+
+    if (rc == 0) {
+        ModelCfg mc;
+        memset(&mc, 0, sizeof mc);
+        memcpy(mc.cfg, hdr->cfg, sizeof mc.cfg);
+        mc.rms_eps = hdr->rms_eps;
+        mc.rope_theta = hdr->rope_theta;
+        memcpy(mc.layer_types, hdr->layer_types, sizeof mc.layer_types);
+        ByteBuf tok = { (uint8_t *)(mf.base + hdr->tok_offset), (size_t)hdr->tok_size, (size_t)hdr->tok_size };
+        rc = writer_finish(&w, opt->out_path, &mc, &tok, err, err_cap);
+    }
+    if (rc != 0) writer_abort(&w);
+    if (opt->out_modified_tensors) *opt->out_modified_tensors = modified_tensors;
+    if (opt->out_bias_layers) *opt->out_bias_layers = bias_layers;
+    if (opt->out_matrix_layers) *opt->out_matrix_layers = matrix_layers;
+
+    free(u_tmp); free(alpha_tmp); free(bias_tmp); free(add_vecs);
+    qimat_free(&qim);
     unmap_file(&mf);
     return rc;
 }

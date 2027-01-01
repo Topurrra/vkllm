@@ -1,0 +1,164 @@
+# vkllm Model Lab Roadmap (`ML0`–`ML5`)
+
+> **Goal:** Turn `vkllm` from a fast local inference engine into a complete, zero-Python-overhead **Model Lab** for measuring, steering, abliterating, merging, adapting, quantizing, and post-training local LLMs — combining native C23 weight surgery on your workstation with a clean Google Colab GPU bridge for QLoRA fine-tuning and RL (`DPO` / `GRPO`).
+
+---
+
+## 1. Existing Primitives Already in `vkllm` (`v1.19.0`)
+
+Before building anything new, `vkllm` already ships several production C23 building blocks that Model Lab builds directly on top of:
+
+| Capability | Existing CLI / Engine Surface | Status in `v1.19.0` |
+|---|---|---|
+| **Activation Steering (Control Vectors)** | `--extract-vector` (0-extra-RAM contrast-pair SVD direction extractor -> `.gguf` / `.cvec`) & `--control-vector PATH[:SCALE]` across dense, MoE, Qwen4 Hyper-Connections, Inkling-2, and Nemotron Lightning | Shipped (`P2.1`, `P2.4`) |
+| **Calibration & Quantization / Requantization** | `--imatrix-out`, `--dense-imatrix-out`, `--convert --quant q2|tq2|q3|q4|kf4|q8 --hadamard`, `--requant`, Hadamard 2-bit trellis (`WT_Q2_HAD`), MXFP4 (`WT_MXFP4`) | Shipped (`P2.2`, `P2.3`, `P3.1`) |
+| **Low-Rank Adapter Plumbing** | `SoloSpec` rank-decomposed delta projection machinery in `src/model.c` & `src/gpu_vk.c` | Shipped (Nemotron-scoped) |
+| **Streaming `.safetensors` / `.vklm` I/O** | Memory-mapped shard reader/writer (`src/convert.c`) converting 30B–422B models without FP16 RAM blowups | Shipped (`P3.2`) |
+| **Model Lab Eval Gate (`ML0`)** | `--eval` deterministic sliding-window FP64 PPL, coding/JSON/tool micro-suite, `<think>` meter, over-refusal probe, and `--eval-baseline` delta card | **Shipped (`ML0`)** |
+| **Weight-Space Surgery & Abliteration (`ML1`)** | `--abliterate` (auto Cohen's `d` layer selection + post-norm-compensated orthogonalization) & `--bake-vector` (`--mode add\|project\|scale`, exact FP32 residual bias or matrix bake) | **Shipped (`ML1`)** |
+| **Web Studio Control Plane** | `--serve` interactive Preact UI (`ui/src/*`) with library scanning, download/convert modals, live SSE streaming, and `/v1/settings` | Shipped (`v1.19.0`) |
+
+---
+
+## 2. Mapping All 8 Model-Improvement Techniques to Waves `ML0`–`ML5`
+
+| # | Technique | Target Wave | Where It Runs | Core Deliverable |
+|---|---|---|---|---|
+| 1 | **Fine-Tuning (SFT / QLoRA)** | `ML5` | Google Colab GPU + local `vkllm` | `tools/colab/vkllm_model_lab.ipynb` (Unsloth QLoRA) -> `.safetensors` / LoRA / `.vklm` |
+| 2 | **Weight-Space Programming** | `ML1` | Native C23 (`vkllm`) | `--bake-vector` permanent rank-1 weight folding with `0` runtime overhead |
+| 3 | **Abliteration** | `ML1` | Native C23 (`vkllm`) | `--abliterate` automated multi-layer orthogonalization (`W' = W - (W r) r^T`) |
+| 4 | **Quantization & Requantization** | `ML4` | Native C23 (`vkllm`) | `--convert --vram-target 8G --imatrix CAL.imat` Hessian-guided mixed-bit allocation |
+| 5 | **LoRA (Runtime + Merged)** | `ML2` | Native C23 (`vkllm`) | `--lora PATH[:SCALE]` (PEFT `.safetensors` / GGUF) + `--merge-lora` streaming bake |
+| 6 | **Model Merging ("Franken-Models")** | `ML3` | Native C23 (`vkllm`) | `--merge RECIPE.json` streaming Linear / SLERP / TIES / DARE-TIES / layer-stacking |
+| 7 | **Activation Steering (Control Vectors)** | `ML1` + `ML4` | Native C23 + Web Studio | Already shipped (`--extract-vector`, `--control-vector`); add baking (`ML1`) + live UI sliders (`ML4`) |
+| 8 | **Reinforcement Learning (GRPO / DPO)** | `ML5` | Local `vkllm` rollouts + Colab GPU | `vkllm --rollout` local candidate + deterministic test/judge scorer -> Colab DPO/GRPO |
+
+---
+
+## 3. Dependency Graph
+
+```mermaid
+flowchart LR
+    ML0["ML0: --eval Quality & Speed Gate"]
+    ML1["ML1: Weight-Space Programming & --abliterate"]
+    ML2["ML2: Universal --lora & --merge-lora"]
+    ML3["ML3: Streaming --merge (Franken-Models)"]
+    ML4["ML4: Auto Mixed-Bit Quant & Web Studio Lab"]
+    ML5["ML5: --rollout + Colab QLoRA / DPO / GRPO"]
+
+    ML0 --> ML1
+    ML0 --> ML2
+    ML0 --> ML3
+    ML1 --> ML4
+    ML2 --> ML4
+    ML3 --> ML4
+    ML2 --> ML5
+    ML0 --> ML5
+```
+
+Recommended execution order: **`ML0` -> `ML1` -> `ML2` -> `ML3` -> `ML4` -> `ML5`**.
+
+---
+
+## 4. Phased Roadmap & Acceptance Criteria
+
+### Wave ML0 — Deterministic `--eval` Quality & Safety Gate (Shipped)
+**Why first:** Without an automated, reproducible before/after measurement gate, weight surgery, abliteration, merges, and aggressive 2/3-bit quants can silently degrade reasoning or tool calling.
+
+- **CLI Surface (Shipped):**
+  - `vkllm --eval -m MODEL.vklm [--eval-ppl CORPUS.txt] [--eval-window 512] [--eval-suite all|ppl,coding,json,think,refusal] [--eval-baseline BASE.json] [--eval-out REPORT.json]`
+- **Core Capabilities:**
+  - **Sliding-Window Perplexity (`PPL`):** Deterministic chunked NLL/PPL over a compact bundled or user-supplied text/code corpus with exact token count and `tok/s` timing.
+  - **Coding & Tool-Call Micro-Suite:** Fixed-seed (`--seed 42 --temp 0`) prompts checking JSON schema validity, tool-call syntax, and concise code correctness.
+  - **`<think>` Budget & Refusal Meter:** Measures average reasoning token count and benign vs. over-refusal rate so steering and abliteration changes are quantified directly.
+  - **Delta Report:** Compares `--eval-baseline` vs. candidate and emits a compact JSON + Markdown delta table (`PPL delta`, `tool pass %`, `avg think tokens`, `refusal %`, `decode tok/s`, `VRAM GB`).
+- **Acceptance Criteria:**
+  - Runs deterministically across dense, MoE, and hybrid attention/DeltaNet models with `0` Python dependencies.
+  - Produces repeatable PPL within `< 0.001` across consecutive runs on the same hardware.
+
+---
+
+### Wave ML1 — Weight-Space Programming & Native Abliteration (`#2`, `#3`, `#7`) (Shipped)
+**Why next:** Builds directly on the shipped `--extract-vector` (`P2.4`) contrast-pair SVD pipeline and gives immediate, zero-overhead permanent model edits on local `.vklm` files.
+
+- **CLI Surface (Shipped):**
+  - `vkllm --abliterate -m MODEL.vklm -o OUT.vklm [--preset refusal|concise-think] [--pos POS.txt --neg NEG.txt] [--layers auto|10-28] [--strength 1.0] [--save-cvec VEC.gguf] [--imatrix CAL.imat]`
+  - `vkllm --bake-vector VEC.gguf[:SCALE] [...] -m MODEL.vklm -o OUT.vklm [--mode add|project|scale] [--layers FIRST-LAST] [--imatrix CAL.imat]`
+- **Core Capabilities:**
+  - **Automated Multi-Layer Direction Selection:** Scores each layer's contrast-pair separation (refusal, sycophancy, overthinking, verbosity) and selects optimal layer ranges automatically unless `--layers` is pinned.
+  - **Residual-Writing Orthogonalization (`--abliterate`):** Projects out the target unit direction `r` from residual-writing matrices (`self_attn.o_proj` and `mlp.down_proj` / MoE expert `down_proj`) via `W' = W - strength * (W r) r^T`.
+  - **Permanent Steering Baking (`--bake-vector`):** Folds one or more `--control-vector` directions into `.vklm` weights (dequantize block -> apply directional update -> imatrix-aware re-pack) across `WT_Q4`, `WT_KF4`, `WT_Q8`, `WT_Q2_HAD`, and `WT_MXFP4`.
+- **Acceptance Criteria:**
+  - Output `.vklm` runs with **0% runtime latency overhead** and `0` extra VRAM compared to the unedited base model.
+  - `--eval` confirms target behavior shift (e.g., refusal drop or `<think>` token reduction) while keeping `PPL` drift within `< 0.15` on the calibration corpus.
+
+---
+
+### Wave ML2 — Universal Runtime LoRA & Streaming LoRA Baking (`#5`)
+**Why:** Unlocks the entire ecosystem of community and user-trained HuggingFace PEFT / GGUF LoRA adapters on both dense and MoE models — either hot-swapped live in `--serve` or baked permanently into `.vklm`.
+
+- **CLI Surface:**
+  - Runtime: `vkllm -m MODEL.vklm --lora ADAPTER_DIR[:SCALE] [--lora ADAPTER2.gguf[:SCALE]]`
+  - Permanent bake: `vkllm --merge-lora BASE.vklm ADAPTER_DIR[:SCALE] [...] -o OUT.vklm [--imatrix CAL.imat]`
+- **Core Capabilities:**
+  - **PEFT `.safetensors` + GGUF LoRA Loader:** Parses `adapter_config.json` (`r`, `lora_alpha`, `target_modules`) and `adapter_model.safetensors`, mapping `q/k/v/o_proj` and `gate/up/down_proj` onto `vkllm` layer layouts (generalizing the existing `SoloSpec` low-rank delta path).
+  - **Multi-Adapter Hot-Swap in `--serve`:** Attach, toggle, or adjust adapter scales via `/v1/settings` without reloading base weights.
+  - **Streaming C23 `--merge-lora`:** Fuses `W + (alpha / r) * scale * (B @ A)` tensor-by-tensor directly into `.vklm` blocks with bounded RAM (`< 2 GB` scratch even for 30B–95B models).
+- **Acceptance Criteria:**
+  - Runtime `--lora` and baked `--merge-lora` match within expected quantization tolerance on `--eval` logits/PPL.
+  - Supports stacking at least 2 simultaneous LoRA adapters with independent scales.
+
+---
+
+### Wave ML3 — Streaming C23 Model Merging / "Franken-Models" (`#6`)
+**Why:** Standard Python merge tools (`mergekit`) frequently require 64–128 GB RAM to hold multiple FP16 checkpoints. `vkllm` can stream tensors one layer at a time directly from mmap'd `.safetensors` or `.vklm` shards into a quantized `.vklm`.
+
+- **CLI Surface:**
+  - `vkllm --merge RECIPE.json -o OUT.vklm [--quant q4|kf4|q2 --hadamard] [--imatrix CAL.imat]`
+- **Supported Merge Algorithms:**
+  - **Linear / Weighted Average** (`sum(w_i * T_i)`)
+  - **SLERP** (Spherical Linear Interpolation per tensor with configurable `t` curve across layer depth)
+  - **Task Arithmetic** (`base + sum(w_i * (M_i - base))`)
+  - **TIES & DARE-TIES** (Trim low-magnitude deltas, elect consensus sign, disjoint merge, optional deterministic Bernoulli drop + rescale)
+  - **Passthrough Layer Stacking ("Franken-Dense" / "Franken-MoE"):** Slice and re-index layer ranges from compatible checkpoints (and optionally splice domain-specialist MoE experts) with automatic metadata updates.
+- **Acceptance Criteria:**
+  - Merges two 30B models into a quantized `.vklm` within `< 12 GB` peak RAM.
+  - Deterministic output checksum for identical recipe + seed, verified by `--eval`.
+
+---
+
+### Wave ML4 — Auto Mixed-Bit Quantization & Web Studio Model Lab UI (`#4`, `#7`)
+**Why:** Makes advanced quantization and model surgery effortless to drive visually without memorizing long CLI flags.
+
+- **Engine Capability (`--vram-target` Auto Mixed-Bit Quant):**
+  - `vkllm --convert SRC_DIR OUT.vklm --vram-target 8G --imatrix CAL.imat`
+  - Uses per-tensor sensitivity scores from `--imatrix-out` / `--dense-imatrix-out` to solve a simple greedy knapsack under the target VRAM/file budget — keeping sensitive attention, router, shared-expert, and `lm_head` tensors at `Q8`/`KF4`/`Q4` while compressing insensitive FFN/expert blocks to `Q3`/`Q2_HAD`.
+- **Web Studio (`--serve`) Model Lab Tab:**
+  - **Live Steering Sliders:** Adjust active `--control-vector` and `--lora` scales live and immediately A/B test replies in chat.
+  - **1-Click Surgery Jobs:** Launch `--extract-vector`, `--abliterate`, `--bake-vector`, `--merge-lora`, `--merge`, and `--eval` in background jobs with live SSE progress bars.
+  - **Before/After Eval Cards:** Visual diff of `PPL`, coding/tool accuracy, `<think>` token savings, and `tok/s` stored per model variant.
+- **Acceptance Criteria:**
+  - `--vram-target 8G` produces a valid `.vklm` that fits within the requested VRAM budget and beats uniform lower-bit quantization on `--eval` PPL at the same byte size.
+  - Web Studio Model Lab tab completes an end-to-end steering + `--eval` workflow without leaving the browser.
+
+---
+
+### Wave ML5 — Local Rollout Engine + Google Colab Fine-Tuning & RL Bridge (`#1`, `#8`)
+**Why:** Training gradients (QLoRA SFT, DPO, GRPO) need 16–80 GB GPU VRAM best offloaded to Google Colab, while generating thousands of rollouts and running local unit-test / compiler verifiers is fast and free on your workstation with `vkllm`.
+
+- **Local Side (`vkllm --rollout`):**
+  - `vkllm -m MODEL.vklm --rollout PROMPTS.jsonl -o ROLLOUTS.jsonl --n 8 --temp 0.8 [--verify-cmd "python grade.py"]`
+  - Leverages `vkllm`'s continuous batching (`--max-slots`) and prefix caching (`SrvRadix`) to sample `N` completions per prompt rapidly, score them via deterministic verifiers (compiler exit code, unit tests, JSON schema, or rubric judge), and emit clean **DPO** (`chosen`/`rejected`) or **GRPO** (`group_rewards`) JSONL datasets.
+- **Colab Side (`tools/colab/vkllm_model_lab.ipynb`):**
+  - Single-click Google Colab notebook supporting **Unsloth 4-bit QLoRA SFT**, **TRL DPO**, and **TRL GRPO** on T4 / L4 / A100 GPUs.
+  - Exports directly to HuggingFace PEFT LoRA (`adapter_model.safetensors` for `ML2` `--lora` / `--merge-lora`) or merged `.safetensors` ready for `vkllm --convert`.
+- **Acceptance Criteria:**
+  - Full closed loop verified on a small coding/tool-calling task: local `vkllm --rollout` -> Colab QLoRA/DPO/GRPO -> download adapter -> local `vkllm --lora` / `--merge-lora` -> `--eval` confirms measurable improvement.
+
+---
+
+## 5. Safety & Quality Guardrails
+
+1. **Never overwrite base models in place:** All surgery commands (`--abliterate`, `--bake-vector`, `--merge-lora`, `--merge`) require an explicit `-o OUT.vklm` output path.
+2. **Embedded provenance metadata:** Every modified `.vklm` records its parent model hash, operation type, recipe/vector checksum, and `--eval` summary in `.vklm` metadata so variants stay traceable.
+3. **Zero protected-file sprawl:** Keep Model Lab modules cleanly isolated behind narrow C23 interfaces (`src/eval.*`, `src/lab.*`, `tools/colab/*`) while preserving `vkllm`'s single-compiler C23 build and zero-Python core inference guarantee.

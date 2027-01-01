@@ -479,6 +479,10 @@ static void usage(void) {
         "                  e.g. --pull Topurrra/Qwen3.5-4B-VKLM; --pull-dir DIR, --pull-only (download, then exit), --pull-dry (show the plan)\n"
         "  --convert DIR [OUT.vklm]  convert a local Hugging Face safetensors folder to .vklm (no Python needed);\n"
         "                  options: --quant q4|kf4|q8|tq2|f32, --dense, --experts, --no-repack, -t N, -q\n"
+        "  --eval -m MODEL run deterministic Model Lab quality/speed gate (PPL, coding, JSON/tools, <think>, refusal)\n"
+        "  --extract-vector OUT.gguf -m MODEL  extract contrast-pair SVD steering vector (--preset concise-think|refusal)\n"
+        "  --abliterate -m IN.vklm -o OUT.vklm permanently orthogonalize refusal/steering directions in weight space\n"
+        "  --bake-vector VEC.gguf[:SCALE] -m IN.vklm -o OUT.vklm  bake steering vector(s) permanently (--mode add|project|scale)\n"
         "  --bench-ram     measure how fast this computer reads RAM (the speed limit for writing)\n"
         "  --profile       after each answer, show where the time went\n"
         "  --decide FILE   JEV decision model: answer the typed questions in FILE.json (- = stdin) in one pass each and print\n"
@@ -14815,6 +14819,15 @@ int main(int argc, char **argv) {
     if (argc>1 && !strcmp(argv[1],"--requant")) return run_requant_cli(argc,argv);
     if (argc>1 && !strcmp(argv[1],"--slim-moe")) return run_slim_moe_cli(argc,argv);
     if (argc>1 && !strcmp(argv[1],"--extract-vector")) return run_extract_vector_cli(argc,argv);
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-p") || !strcmp(a, "-f") || !strcmp(a, "-s") || !strcmp(a, "-m") || !strcmp(a, "--model") || !strcmp(a, "--config")) {
+            i++; continue;
+        }
+        if (!strcmp(a, "--eval")) return run_eval_cli(argc, argv);
+        if (!strcmp(a, "--abliterate")) return run_abliterate_cli(argc, argv);
+        if (!strcmp(a, "--bake-vector")) return run_bake_vector_cli(argc, argv);
+    }
     Settings s; defaults(&s);
     const char *prompt = NULL, *prompt_file = NULL, *cfg_arg = NULL;
     ModelConfig model_cfg_file={0};

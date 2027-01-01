@@ -9,6 +9,9 @@
 #include "model_meta.h"
 #include "package_identity.h"
 #include "platform.h"
+#include "core/public/exl3_trellis.h"
+#include "cJSON.h"
+#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -1464,4 +1467,531 @@ const VkllmTensor *model_meta_find(const ModelMeta *m, const char *name) {
         if (c < 0) hi = mid; else lo = mid + 1;
     }
     return NULL;
+}
+
+/* ============================================================================
+ * Wave ML2: Universal LoRA Loader (PEFT dir / .safetensors & llama.cpp .gguf)
+ * ============================================================================ */
+
+static int lora_starts_with(const char *s, const char *p) {
+    return strncmp(s, p, strlen(p)) == 0;
+}
+static int lora_ends_with(const char *s, const char *suf) {
+    size_t sl = strlen(s), fl = strlen(suf);
+    return sl >= fl && strcmp(s + sl - fl, suf) == 0;
+}
+static float lora_bf16_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &u, sizeof f);
+    return f;
+}
+
+int vkllm_lora_parse_spec(const char *spec, char *path_out, size_t path_cap, float *scale_out, float def_scale) {
+    if (!spec || !*spec || !path_out || path_cap == 0) return -1;
+    if (scale_out) *scale_out = def_scale;
+    const char *col = strrchr(spec, ':');
+    if (col && col > spec + 2 && col[1] != '\0' && col[1] != '\\' && col[1] != '/') {
+        char *ep = NULL;
+        double v = strtod(col + 1, &ep);
+        if (ep && *ep == '\0' && isfinite(v)) {
+            size_t len = (size_t)(col - spec);
+            if (len >= path_cap) len = path_cap - 1;
+            memcpy(path_out, spec, len);
+            path_out[len] = 0;
+            if (scale_out) *scale_out = (float)v;
+            return 0;
+        }
+    }
+    snprintf(path_out, path_cap, "%s", spec);
+    return 0;
+}
+
+void vkllm_lora_free(VkllmLoraAdapter *ad) {
+    if (!ad) return;
+    for (int i = 0; i < ad->n_mods; i++) {
+        free(ad->mods[i].A);
+        free(ad->mods[i].B);
+    }
+    free(ad->mods);
+    memset(ad, 0, sizeof *ad);
+}
+
+static int lora_map_target(const char *raw_name, int *is_b, char *canon_out, size_t canon_cap,
+                           int *out_layer, int *out_role, int *out_expert, int *out_row_sub) {
+    *is_b = -1; *out_layer = -1; *out_role = LORA_ROLE_OTHER; *out_expert = -1; *out_row_sub = 0;
+    char base[256];
+    snprintf(base, sizeof base, "%s", raw_name);
+
+    static const struct { const char *suf; int b; } SUFS[] = {
+        { ".lora_A.default.weight", 0 }, { ".lora_B.default.weight", 1 },
+        { ".lora_A.weight",         0 }, { ".lora_B.weight",         1 },
+        { ".lora_a.weight",         0 }, { ".lora_b.weight",         1 },
+        { ".weight.lora_a",         0 }, { ".weight.lora_b",         1 },
+        { ".lora_A",                0 }, { ".lora_B",                1 },
+        { ".lora_a",                0 }, { ".lora_b",                1 },
+    };
+    for (size_t i = 0; i < sizeof(SUFS) / sizeof(SUFS[0]); i++) {
+        if (lora_ends_with(base, SUFS[i].suf)) {
+            base[strlen(base) - strlen(SUFS[i].suf)] = 0;
+            *is_b = SUFS[i].b;
+            break;
+        }
+    }
+    if (*is_b < 0) return -1;
+
+    const char *s = base;
+    if (lora_starts_with(s, "base_model.model.")) s += 17;
+    else if (lora_starts_with(s, "base_model.")) s += 11;
+    if (lora_starts_with(s, "model.language_model.model.")) s += 27;
+    else if (lora_starts_with(s, "model.language_model.")) s += 21;
+    else if (lora_starts_with(s, "language_model.model.")) s += 21;
+    else if (lora_starts_with(s, "language_model.")) s += 15;
+    else if (lora_starts_with(s, "model.")) s += 6;
+    else if (lora_starts_with(s, "transformer.")) s += 12;
+
+    if (!strcmp(s, "embed_tokens") || !strcmp(s, "token_embd")) {
+        snprintf(canon_out, canon_cap, "embed_tokens.weight");
+        return 0;
+    }
+    if (!strcmp(s, "lm_head") || !strcmp(s, "output")) {
+        snprintf(canon_out, canon_cap, "lm_head.weight");
+        return 0;
+    }
+
+    int layer = -1;
+    const char *tail = NULL;
+    if (lora_starts_with(s, "layers.") || lora_starts_with(s, "blk.") || lora_starts_with(s, "h.")) {
+        const char *num = strchr(s, '.') + 1;
+        char *ep = NULL;
+        long lv = strtol(num, &ep, 10);
+        if (!ep || *ep != '.' || lv < 0 || lv >= MAX_LAYERS) return -1;
+        layer = (int)lv;
+        tail = ep + 1;
+    } else {
+        return -1;
+    }
+    *out_layer = layer;
+
+    /* Strip optional trailing ".weight" from intermediate name */
+    char tbuf[192];
+    snprintf(tbuf, sizeof tbuf, "%s", tail);
+    if (lora_ends_with(tbuf, ".weight")) tbuf[strlen(tbuf) - 7] = 0;
+
+    static const struct { const char *src; const char *dst; int role; } MAP[] = {
+        { "self_attn.q_proj",               "self_attn.q_proj.weight",               LORA_ROLE_ATTN_Q },
+        { "attn_q",                         "self_attn.q_proj.weight",               LORA_ROLE_ATTN_Q },
+        { "self_attn.k_proj",               "self_attn.k_proj.weight",               LORA_ROLE_ATTN_K },
+        { "attn_k",                         "self_attn.k_proj.weight",               LORA_ROLE_ATTN_K },
+        { "self_attn.v_proj",               "self_attn.v_proj.weight",               LORA_ROLE_ATTN_V },
+        { "attn_v",                         "self_attn.v_proj.weight",               LORA_ROLE_ATTN_V },
+        { "self_attn.o_proj",               "self_attn.o_proj.weight",               LORA_ROLE_ATTN_O },
+        { "attn_output",                    "self_attn.o_proj.weight",               LORA_ROLE_ATTN_O },
+        { "self_attn.gate_proj",            "self_attn.gate_proj.weight",            LORA_ROLE_OTHER  },
+        { "mlp.gate_proj",                  "mlp.gate_proj.weight",                  LORA_ROLE_MLP_GATE },
+        { "ffn_gate",                       "mlp.gate_proj.weight",                  LORA_ROLE_MLP_GATE },
+        { "mlp.up_proj",                    "mlp.up_proj.weight",                    LORA_ROLE_MLP_UP },
+        { "ffn_up",                         "mlp.up_proj.weight",                    LORA_ROLE_MLP_UP },
+        { "mlp.down_proj",                  "mlp.down_proj.weight",                  LORA_ROLE_MLP_DOWN },
+        { "ffn_down",                       "mlp.down_proj.weight",                  LORA_ROLE_MLP_DOWN },
+        { "mlp.shared_expert.gate_proj",    "mlp.shared_expert.gate_proj.weight",    LORA_ROLE_SH_GATE },
+        { "mlp.shared_experts.gate_proj",   "mlp.shared_expert.gate_proj.weight",    LORA_ROLE_SH_GATE },
+        { "ffn_gate_shexp",                 "mlp.shared_expert.gate_proj.weight",    LORA_ROLE_SH_GATE },
+        { "mlp.shared_expert.up_proj",      "mlp.shared_expert.up_proj.weight",      LORA_ROLE_SH_UP },
+        { "mlp.shared_experts.up_proj",     "mlp.shared_expert.up_proj.weight",      LORA_ROLE_SH_UP },
+        { "ffn_up_shexp",                   "mlp.shared_expert.up_proj.weight",      LORA_ROLE_SH_UP },
+        { "mlp.shared_expert.down_proj",    "mlp.shared_expert.down_proj.weight",    LORA_ROLE_SH_DOWN },
+        { "mlp.shared_experts.down_proj",   "mlp.shared_expert.down_proj.weight",    LORA_ROLE_SH_DOWN },
+        { "ffn_down_shexp",                 "mlp.shared_expert.down_proj.weight",    LORA_ROLE_SH_DOWN },
+        { "linear_attn.in_proj_qkv",        "linear_attn.in_proj_qkv.weight",        LORA_ROLE_LIN_IN },
+        { "ssm_in",                         "linear_attn.in_proj_qkv.weight",        LORA_ROLE_LIN_IN },
+        { "shortconv.in_proj",              "shortconv.in_proj.weight",              LORA_ROLE_LIN_IN },
+        { "linear_attn.out_proj",           "linear_attn.out_proj.weight",           LORA_ROLE_LIN_OUT },
+        { "ssm_out",                        "linear_attn.out_proj.weight",           LORA_ROLE_LIN_OUT },
+        { "shortconv.out_proj",             "shortconv.out_proj.weight",             LORA_ROLE_LIN_OUT },
+        { "linear_attn.in_proj_z",          "linear_attn.in_proj_z.weight",          LORA_ROLE_OTHER },
+        { "mlp.latent_in",                  "mlp.latent_in.weight",                  LORA_ROLE_OTHER },
+        { "mlp.latent_out",                 "mlp.latent_out.weight",                 LORA_ROLE_OTHER },
+    };
+    for (size_t i = 0; i < sizeof(MAP) / sizeof(MAP[0]); i++) {
+        if (!strcmp(tbuf, MAP[i].src)) {
+            snprintf(canon_out, canon_cap, "layers.%d.%s", layer, MAP[i].dst);
+            *out_role = MAP[i].role;
+            return 0;
+        }
+    }
+
+    /* Per-expert MoE LoRA: mlp.experts.<E>.{gate_proj|up_proj|down_proj|w1|w3|w2} */
+    if (lora_starts_with(tbuf, "mlp.experts.")) {
+        char *ep = NULL;
+        long ev = strtol(tbuf + 12, &ep, 10);
+        if (ep && *ep == '.' && ev >= 0 && ev < 2048) {
+            const char *et = ep + 1;
+            *out_expert = (int)ev;
+            if (!strcmp(et, "gate_proj") || !strcmp(et, "w1")) {
+                snprintf(canon_out, canon_cap, "layers.%d.mlp.experts.gate_up_proj", layer);
+                *out_row_sub = 1;
+                return 0;
+            }
+            if (!strcmp(et, "up_proj") || !strcmp(et, "w3")) {
+                snprintf(canon_out, canon_cap, "layers.%d.mlp.experts.gate_up_proj", layer);
+                *out_row_sub = 2;
+                return 0;
+            }
+            if (!strcmp(et, "down_proj") || !strcmp(et, "w2")) {
+                snprintf(canon_out, canon_cap, "layers.%d.mlp.experts.down_proj", layer);
+                *out_row_sub = 0;
+                return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+typedef struct {
+    char target_name[128];
+    int layer, role, expert, row_sub;
+    int has_a, has_b;
+    int a_d0, a_d1, a_dt; /* d0 = rows in file, d1 = cols in file; dt: 0=F32, 1=F16, 2=BF16 */
+    int b_d0, b_d1, b_dt;
+    const uint8_t *a_ptr, *b_ptr;
+    float alpha_override;
+    int has_alpha_override;
+} LoraPairTmp;
+
+static LoraPairTmp *lora_find_or_add(LoraPairTmp **arr, int *n, int *cap,
+                                     const char *canon, int layer, int role, int expert, int row_sub) {
+    for (int i = 0; i < *n; i++) {
+        if ((*arr)[i].layer == layer && (*arr)[i].role == role &&
+            (*arr)[i].expert == expert && (*arr)[i].row_sub == row_sub &&
+            !strcmp((*arr)[i].target_name, canon))
+            return &(*arr)[i];
+    }
+    if (*n == *cap) {
+        int ncap = *cap ? *cap * 2 : 64;
+        LoraPairTmp *na = (LoraPairTmp *)realloc(*arr, (size_t)ncap * sizeof(LoraPairTmp));
+        if (!na) return NULL;
+        *arr = na;
+        *cap = ncap;
+    }
+    LoraPairTmp *p = &(*arr)[(*n)++];
+    memset(p, 0, sizeof *p);
+    snprintf(p->target_name, sizeof p->target_name, "%s", canon);
+    p->layer = layer; p->role = role; p->expert = expert; p->row_sub = row_sub;
+    return p;
+}
+
+static void lora_decode_mat_f32(const uint8_t *src, int dt, int d0, int d1, int transpose, float scale, float *dst) {
+    for (int r = 0; r < d0; r++) {
+        for (int c = 0; c < d1; c++) {
+            size_t si = (size_t)r * (size_t)d1 + (size_t)c;
+            float v = 0.0f;
+            if (dt == 0) { memcpy(&v, src + si * 4u, 4u); }
+            else if (dt == 1) { uint16_t h; memcpy(&h, src + si * 2u, 2u); v = exl3_f16_to_f32(h); }
+            else if (dt == 2) { uint16_t b; memcpy(&b, src + si * 2u, 2u); v = lora_bf16_to_f32(b); }
+            size_t di = transpose ? ((size_t)c * (size_t)d0 + (size_t)r) : si;
+            dst[di] = v * scale;
+        }
+    }
+}
+
+static int lora_finalize_pairs(LoraPairTmp *pairs, int np, float default_alpha, int has_default_alpha,
+                               int use_rslora, VkllmLoraAdapter *out, char *err, size_t err_cap) {
+    out->mods = (VkllmLoraModule *)calloc(np > 0 ? (size_t)np : 1u, sizeof(VkllmLoraModule));
+    if (!out->mods) {
+        if (err && err_cap) snprintf(err, err_cap, "Out of memory allocating LoRA module table.");
+        return -1;
+    }
+    out->cap_mods = np > 0 ? np : 1;
+    out->n_mods = 0;
+    out->max_rank = 0;
+    out->use_rslora = use_rslora;
+    out->base_alpha = default_alpha;
+
+    for (int i = 0; i < np; i++) {
+        const LoraPairTmp *p = &pairs[i];
+        if (!p->has_a || !p->has_b) continue;
+        /* Determine rank r and whether A/B need transpose:
+           Standard PEFT & GGUF row-major: A is [r, cols], B is [rows, r]. */
+        int a_tr = 0, b_tr = 0, rank = 0, cols = 0, rows = 0;
+        if (p->a_d0 == p->b_d1 && p->a_d0 <= 256) {
+            rank = p->a_d0; cols = p->a_d1; rows = p->b_d0;
+        } else if (p->a_d1 == p->b_d0 && p->a_d1 <= 256) {
+            rank = p->a_d1; cols = p->a_d0; rows = p->b_d1; a_tr = 1; b_tr = 1;
+        } else if (p->a_d0 == p->b_d0 && p->a_d0 <= 256) {
+            rank = p->a_d0; cols = p->a_d1; rows = p->b_d1; b_tr = 1;
+        } else if (p->a_d1 == p->b_d1 && p->a_d1 <= 256) {
+            rank = p->a_d1; cols = p->a_d0; rows = p->b_d0; a_tr = 1;
+        } else {
+            continue;
+        }
+        if (rank < 1 || rank > 256 || rows < 1 || cols < 1) continue;
+        float alpha = p->has_alpha_override ? p->alpha_override : (has_default_alpha ? default_alpha : (float)rank);
+        float ascale = use_rslora ? (alpha / sqrtf((float)rank)) : (alpha / (float)rank);
+
+        float *A = (float *)malloc((size_t)rank * (size_t)cols * sizeof(float));
+        float *B = (float *)malloc((size_t)rows * (size_t)rank * sizeof(float));
+        if (!A || !B) {
+            free(A); free(B);
+            if (err && err_cap) snprintf(err, err_cap, "Out of memory decoding LoRA module '%s'.", p->target_name);
+            return -1;
+        }
+        lora_decode_mat_f32(p->a_ptr, p->a_dt, p->a_d0, p->a_d1, a_tr, ascale, A);
+        lora_decode_mat_f32(p->b_ptr, p->b_dt, p->b_d0, p->b_d1, b_tr, 1.0f, B);
+
+        VkllmLoraModule *m = &out->mods[out->n_mods++];
+        memset(m, 0, sizeof *m);
+        snprintf(m->target_name, sizeof m->target_name, "%s", p->target_name);
+        m->layer = p->layer; m->role = p->role; m->expert = p->expert; m->row_sub = p->row_sub;
+        m->rank = rank; m->rows = rows; m->cols = cols; m->alpha_scale = ascale;
+        m->A = A; m->B = B;
+        if (rank > out->max_rank) out->max_rank = rank;
+    }
+    if (out->n_mods == 0) {
+        if (err && err_cap) snprintf(err, err_cap, "No valid LoRA A/B tensor pairs found in '%s'.", out->path);
+        return -1;
+    }
+    return 0;
+}
+
+static int lora_load_gguf_file(const char *path, VkllmLoraAdapter *out, char *err, size_t err_cap) {
+    MappedFile mf;
+    if (map_file(path, &mf) != 0) {
+        if (err && err_cap) snprintf(err, err_cap, "Cannot open GGUF LoRA '%s'.", path);
+        return -1;
+    }
+    if (mf.size < 24 || memcmp(mf.base, "GGUF", 4) != 0) {
+        unmap_file(&mf);
+        if (err && err_cap) snprintf(err, err_cap, "'%s' is not a valid GGUF file.", path);
+        return -1;
+    }
+    const uint8_t *p = mf.base + 4, *end = mf.base + mf.size;
+    int bad = 0;
+#define LGU(nb) ({ uint64_t _v = 0; if (p + (nb) > end) { bad = 1; } else { for (int _i = 0; _i < (nb); _i++) _v |= (uint64_t)p[_i] << (8 * _i); p += (nb); } _v; })
+    uint32_t ver = (uint32_t)LGU(4);
+    uint64_t nt = LGU(8), nkv = LGU(8), align = 32;
+    if (bad || ver < 2 || nt == 0 || nt > 65536) {
+        unmap_file(&mf);
+        if (err && err_cap) snprintf(err, err_cap, "'%s': invalid GGUF LoRA header.", path);
+        return -1;
+    }
+    float alpha = 0.0f;
+    int has_alpha = 0;
+    for (uint64_t i = 0; i < nkv && !bad; i++) {
+        uint64_t kl = LGU(8);
+        if (bad || kl > (uint64_t)(end - p)) { bad = 1; break; }
+        const char *ks = (const char *)p; p += kl;
+        uint32_t kt = (uint32_t)LGU(4);
+        if (kt == 4 && kl == 17 && !memcmp(ks, "general.alignment", 17)) { align = LGU(4); continue; }
+        if (kt == 6 && kl == 18 && !memcmp(ks, "adapter.lora.alpha", 18)) {
+            uint32_t raw = (uint32_t)LGU(4);
+            memcpy(&alpha, &raw, 4);
+            has_alpha = isfinite(alpha) && alpha > 0.0f;
+            continue;
+        }
+        /* Skip KV value */
+        if (kt == 8) { uint64_t sl = LGU(8); if (!bad && sl <= (uint64_t)(end - p)) p += sl; else bad = 1; }
+        else if (kt == 9) {
+            uint32_t et = (uint32_t)LGU(4); uint64_t cnt = LGU(8);
+            static const int esz[13] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
+            for (uint64_t j = 0; j < cnt && !bad; j++) {
+                if (et == 8) { uint64_t sl = LGU(8); if (!bad && sl <= (uint64_t)(end - p)) p += sl; else bad = 1; }
+                else if (et <= 12 && esz[et] > 0) (void)LGU(esz[et]);
+                else bad = 1;
+            }
+        } else {
+            static const int ksz[13] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
+            if (kt <= 12 && ksz[kt] > 0) (void)LGU(ksz[kt]); else bad = 1;
+        }
+    }
+
+    typedef struct { char name[192]; int d0, d1, dt; uint64_t off; } GgT;
+    GgT *ts = (GgT *)calloc((size_t)nt, sizeof(GgT));
+    int n_ts = 0;
+    for (uint64_t i = 0; i < nt && !bad && ts; i++) {
+        uint64_t nl = LGU(8);
+        if (bad || nl > (uint64_t)(end - p)) { bad = 1; break; }
+        char nm[192];
+        size_t cl = nl < sizeof(nm) - 1 ? (size_t)nl : sizeof(nm) - 1;
+        memcpy(nm, p, cl); nm[cl] = 0; p += nl;
+        uint32_t nd = (uint32_t)LGU(4);
+        uint64_t ne[4] = {1, 1, 1, 1};
+        for (uint32_t d = 0; d < nd && d < 4; d++) ne[d] = LGU(8);
+        uint32_t gtype = (uint32_t)LGU(4);
+        uint64_t off = LGU(8);
+        if (bad || nd != 2) continue;
+        int dt = (gtype == 0) ? 0 : (gtype == 1) ? 1 : (gtype == 30) ? 2 : -1;
+        if (dt < 0) continue;
+        snprintf(ts[n_ts].name, sizeof ts[n_ts].name, "%s", nm);
+        /* GGUF stores ne[0] contiguously -> row-major shape is [ne[1], ne[0]]. */
+        ts[n_ts].d0 = (int)ne[1];
+        ts[n_ts].d1 = (int)ne[0];
+        ts[n_ts].dt = dt;
+        ts[n_ts].off = off;
+        n_ts++;
+    }
+    uint64_t data_base = ((uint64_t)(p - mf.base) + align - 1) / align * align;
+#undef LGU
+
+    LoraPairTmp *pairs = NULL;
+    int np = 0, cap_p = 0;
+    for (int i = 0; i < n_ts && !bad; i++) {
+        int is_b = -1, layer = -1, role = LORA_ROLE_OTHER, expert = -1, row_sub = 0;
+        char canon[128];
+        if (lora_map_target(ts[i].name, &is_b, canon, sizeof canon, &layer, &role, &expert, &row_sub) != 0)
+            continue;
+        size_t esz = ts[i].dt == 0 ? 4u : 2u;
+        uint64_t nbytes = (uint64_t)ts[i].d0 * (uint64_t)ts[i].d1 * (uint64_t)esz;
+        if (data_base + ts[i].off + nbytes > mf.size) continue;
+        LoraPairTmp *pr = lora_find_or_add(&pairs, &np, &cap_p, canon, layer, role, expert, row_sub);
+        if (!pr) { bad = 1; break; }
+        if (is_b) { pr->has_b = 1; pr->b_d0 = ts[i].d0; pr->b_d1 = ts[i].d1; pr->b_dt = ts[i].dt; pr->b_ptr = mf.base + data_base + ts[i].off; }
+        else      { pr->has_a = 1; pr->a_d0 = ts[i].d0; pr->a_d1 = ts[i].d1; pr->a_dt = ts[i].dt; pr->a_ptr = mf.base + data_base + ts[i].off; }
+    }
+
+    int rc = bad ? -1 : lora_finalize_pairs(pairs, np, alpha, has_alpha, 0, out, err, err_cap);
+    if (bad && err && err_cap && !err[0]) snprintf(err, err_cap, "'%s': malformed GGUF LoRA file.", path);
+    free(pairs); free(ts); unmap_file(&mf);
+    return rc;
+}
+
+static int lora_load_safetensors_file(const char *st_path, const char *cfg_path,
+                                      VkllmLoraAdapter *out, char *err, size_t err_cap) {
+    float default_alpha = 0.0f;
+    int has_alpha = 0, use_rslora = 0;
+    cJSON *cfg_root = NULL;
+    if (cfg_path && *cfg_path) {
+        FILE *cf = fopen_utf8(cfg_path, "rb");
+        if (cf) {
+            if (fseek(cf, 0, SEEK_END) == 0) {
+                long sz = ftell(cf);
+                if (sz > 0 && sz < (4L << 20)) {
+                    rewind(cf);
+                    char *buf = (char *)malloc((size_t)sz + 1u);
+                    if (buf) {
+                        size_t nr = fread(buf, 1, (size_t)sz, cf);
+                        buf[nr] = 0;
+                        cfg_root = cJSON_Parse(buf);
+                        free(buf);
+                    }
+                }
+            }
+            fclose(cf);
+        }
+    }
+    const cJSON *alpha_pat = NULL;
+    if (cfg_root && cJSON_IsObject(cfg_root)) {
+        const cJSON *ja = cJSON_GetObjectItemCaseSensitive(cfg_root, "lora_alpha");
+        if (cJSON_IsNumber(ja) && ja->valuedouble > 0.0) { default_alpha = (float)ja->valuedouble; has_alpha = 1; }
+        const cJSON *jrs = cJSON_GetObjectItemCaseSensitive(cfg_root, "use_rslora");
+        if (cJSON_IsTrue(jrs)) use_rslora = 1;
+        alpha_pat = cJSON_GetObjectItemCaseSensitive(cfg_root, "alpha_pattern");
+        if (!cJSON_IsObject(alpha_pat)) alpha_pat = NULL;
+    }
+
+    MappedFile mf;
+    if (map_file(st_path, &mf) != 0 || mf.size < 8) {
+        cJSON_Delete(cfg_root);
+        if (err && err_cap) snprintf(err, err_cap, "Cannot open PEFT safetensors file '%s'.", st_path);
+        return -1;
+    }
+    uint64_t hdr_len = 0;
+    memcpy(&hdr_len, mf.base, 8);
+    if (hdr_len == 0 || hdr_len > mf.size - 8 || hdr_len > (64ull << 20)) {
+        unmap_file(&mf); cJSON_Delete(cfg_root);
+        if (err && err_cap) snprintf(err, err_cap, "Invalid safetensors header in '%s'.", st_path);
+        return -1;
+    }
+    cJSON *root = cJSON_ParseWithLength((const char *)(mf.base + 8), (size_t)hdr_len);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root); unmap_file(&mf); cJSON_Delete(cfg_root);
+        if (err && err_cap) snprintf(err, err_cap, "Malformed safetensors JSON header in '%s'.", st_path);
+        return -1;
+    }
+    uint64_t data_base = 8 + hdr_len;
+    LoraPairTmp *pairs = NULL;
+    int np = 0, cap_p = 0;
+
+    for (cJSON *it = root->child; it; it = it->next) {
+        if (!it->string || !strcmp(it->string, "__metadata__") || !cJSON_IsObject(it)) continue;
+        const cJSON *jdt = cJSON_GetObjectItemCaseSensitive(it, "dtype");
+        const cJSON *jsh = cJSON_GetObjectItemCaseSensitive(it, "shape");
+        const cJSON *jof = cJSON_GetObjectItemCaseSensitive(it, "data_offsets");
+        if (!cJSON_IsString(jdt) || !cJSON_IsArray(jsh) || !cJSON_IsArray(jof) ||
+            cJSON_GetArraySize(jsh) != 2 || cJSON_GetArraySize(jof) != 2) continue;
+        int dt = !strcmp(jdt->valuestring, "F32") ? 0 : !strcmp(jdt->valuestring, "F16") ? 1 :
+                 !strcmp(jdt->valuestring, "BF16") ? 2 : -1;
+        if (dt < 0) continue;
+        int d0 = (int)cJSON_GetArrayItem(jsh, 0)->valuedouble;
+        int d1 = (int)cJSON_GetArrayItem(jsh, 1)->valuedouble;
+        uint64_t off0 = (uint64_t)cJSON_GetArrayItem(jof, 0)->valuedouble;
+        uint64_t off1 = (uint64_t)cJSON_GetArrayItem(jof, 1)->valuedouble;
+        size_t esz = dt == 0 ? 4u : 2u;
+        if (d0 <= 0 || d1 <= 0 || off1 < off0 || off1 - off0 < (uint64_t)d0 * (uint64_t)d1 * esz ||
+            data_base + off1 > mf.size) continue;
+
+        int is_b = -1, layer = -1, role = LORA_ROLE_OTHER, expert = -1, row_sub = 0;
+        char canon[128];
+        if (lora_map_target(it->string, &is_b, canon, sizeof canon, &layer, &role, &expert, &row_sub) != 0)
+            continue;
+        LoraPairTmp *pr = lora_find_or_add(&pairs, &np, &cap_p, canon, layer, role, expert, row_sub);
+        if (!pr) break;
+        if (alpha_pat && !pr->has_alpha_override) {
+            for (const cJSON *ap = alpha_pat->child; ap; ap = ap->next) {
+                if (ap->string && cJSON_IsNumber(ap) && strstr(it->string, ap->string)) {
+                    pr->alpha_override = (float)ap->valuedouble;
+                    pr->has_alpha_override = 1;
+                    break;
+                }
+            }
+        }
+        if (is_b) { pr->has_b = 1; pr->b_d0 = d0; pr->b_d1 = d1; pr->b_dt = dt; pr->b_ptr = mf.base + data_base + off0; }
+        else      { pr->has_a = 1; pr->a_d0 = d0; pr->a_d1 = d1; pr->a_dt = dt; pr->a_ptr = mf.base + data_base + off0; }
+    }
+
+    int rc = lora_finalize_pairs(pairs, np, default_alpha, has_alpha, use_rslora, out, err, err_cap);
+    free(pairs);
+    cJSON_Delete(root);
+    unmap_file(&mf);
+    cJSON_Delete(cfg_root);
+    return rc;
+}
+
+int vkllm_lora_load(const char *path, float user_scale, VkllmLoraAdapter *out, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!path || !*path || !out) {
+        if (err && err_cap) snprintf(err, err_cap, "Invalid LoRA adapter path.");
+        return -1;
+    }
+    memset(out, 0, sizeof *out);
+    snprintf(out->path, sizeof out->path, "%s", path);
+    out->user_scale = user_scale;
+
+    /* Check if path is a PEFT directory containing adapter_model.safetensors */
+    char st_cand[1152], cfg_cand[1152];
+    size_t plen = strlen(path);
+    while (plen > 1 && (path[plen - 1] == '/' || path[plen - 1] == '\\')) plen--;
+    snprintf(st_cand, sizeof st_cand, "%.*s/adapter_model.safetensors", (int)plen, path);
+    snprintf(cfg_cand, sizeof cfg_cand, "%.*s/adapter_config.json", (int)plen, path);
+    if (file_size_utf8(st_cand) > 0) {
+        int rc = lora_load_safetensors_file(st_cand, file_size_utf8(cfg_cand) > 0 ? cfg_cand : NULL, out, err, err_cap);
+        if (rc != 0) vkllm_lora_free(out);
+        return rc;
+    }
+
+    /* Check GGUF magic */
+    if (model_path_has_gguf_magic(path)) {
+        int rc = lora_load_gguf_file(path, out, err, err_cap);
+        if (rc != 0) vkllm_lora_free(out);
+        return rc;
+    }
+
+    /* Otherwise treat as standalone .safetensors file (look for sibling adapter_config.json) */
+    const char *sl1 = strrchr(path, '/'), *sl2 = strrchr(path, '\\');
+    const char *sl = (sl2 && (!sl1 || sl2 > sl1)) ? sl2 : sl1;
+    if (sl) snprintf(cfg_cand, sizeof cfg_cand, "%.*s/adapter_config.json", (int)(sl - path), path);
+    else snprintf(cfg_cand, sizeof cfg_cand, "adapter_config.json");
+    int rc = lora_load_safetensors_file(path, file_size_utf8(cfg_cand) > 0 ? cfg_cand : NULL, out, err, err_cap);
+    if (rc != 0) vkllm_lora_free(out);
+    return rc;
 }

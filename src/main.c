@@ -69,6 +69,7 @@ typedef struct {
     char model[1024], system[4096], effort[16], prompt_file[1024], tools[1024], tool_approval[16], tool_log[1024], draft_model[1024], solospec[1024];
     char models_dir[1024];
     char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16], kv_ssd[1024], lut[16];
+    char lora[2048];
     int threads, context, batch, max_tokens, top_k, preload, repack, repack_experts, repack_cache, lut_precision, lut_compile, lut_cache_max_mb, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache, latency_history, sustained_policy, grammar_head, shared_prefix_pages, server_queue;
     int metal_compute, metal_q8, metal_head;
@@ -158,6 +159,7 @@ static const Opt OPTS[] = {
     {"control_vector_scale", S_DBL(control_vector_scale), "how strongly the control vector acts (1 = fully, 0 = off)"},
     {"control_vector_mode", S_STR(control_vector_mode), "project (remove the direction: for refusal vectors) or add (push along it)"},
     {"control_vector_layers", S_STR(control_vector_layers), "only these layers, e.g. 1-39 (empty = every layer the file has)"},
+    {"lora", S_STR(lora), "runtime LoRA adapter(s) (.safetensors, PEFT folder, or .gguf): PATH[:SCALE], repeatable or ';'-separated"},
     {"tools", S_STR(tools), "tools file (JSON: MCP servers and commands the model may call); empty = no tools"},
     {"tool_approval", S_STR(tool_approval), "ask (before every tool call) or allow (run them without asking)"},
     {"tool_max_calls", S_INT(tool_max_calls), "most tool calls per message"},
@@ -483,6 +485,8 @@ static void usage(void) {
         "  --extract-vector OUT.gguf -m MODEL  extract contrast-pair SVD steering vector (--preset concise-think|refusal)\n"
         "  --abliterate -m IN.vklm -o OUT.vklm permanently orthogonalize refusal/steering directions in weight space\n"
         "  --bake-vector VEC.gguf[:SCALE] -m IN.vklm -o OUT.vklm  bake steering vector(s) permanently (--mode add|project|scale)\n"
+        "  --lora PATH[:SCALE]             attach runtime LoRA adapter (PEFT dir, .safetensors, or .gguf; repeatable up to 4)\n"
+        "  --merge-lora -m BASE.vklm ADAPTER[:SCALE] [...] -o OUT.vklm  stream-merge LoRA adapter(s) permanently into .vklm\n"
         "  --bench-ram     measure how fast this computer reads RAM (the speed limit for writing)\n"
         "  --profile       after each answer, show where the time went\n"
         "  --decide FILE   JEV decision model: answer the typed questions in FILE.json (- = stdin) in one pass each and print\n"
@@ -8950,6 +8954,32 @@ static TextRuntime *srv_open_text_model(const char *path, const Settings *s, int
     return text_runtime_open(path, &opts, err, err_cap);
 }
 
+static int apply_settings_lora(Model *m, const char *lora_list, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!m) return 0;
+    if (!lora_list || !*lora_list || !strcmp(lora_list, "none")) {
+        model_lora_clear(m);
+        return 0;
+    }
+    char copy[2048];
+    snprintf(copy, sizeof copy, "%s", lora_list);
+    const char *specs[VKLLM_LORA_MAX_ADAPTERS];
+    int n = 0;
+    char *p = copy;
+    while (*p && n < VKLLM_LORA_MAX_ADAPTERS) {
+        while (*p == ';' || *p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        char *start = p;
+        while (*p && *p != ';') p++;
+        char *end = p;
+        if (*p == ';') *p++ = 0;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+        if (*start) specs[n++] = start;
+    }
+    if (n == 0) { model_lora_clear(m); return 0; }
+    return model_lora_set(m, n, specs, err, err_cap);
+}
+
 static Model *srv_load_one_model(const char *path, const ModelOptions *mo) {
     PackageIdentity id = package_identify(path);
     if (id.status == PKG_RECOGNIZED && id.kind == PKG_GGUF) {
@@ -9054,6 +9084,13 @@ static int srv_activate_path(Srv *S, const char *target_path, char *err, size_t 
     if (!S->base.quiet) {
         model_print_info(S->m);
         if (S->vis) fprintf(stderr, "vision: enabled for %s\n", S->model_id);
+    }
+    if (S->base.lora[0]) {
+        char lerr[256] = "";
+        if (apply_settings_lora(S->m, S->base.lora, lerr, sizeof lerr) != 0) {
+            if (!S->base.quiet) fprintf(stderr, "warning: lora: %s\n", lerr[0] ? lerr : "attach failed");
+            S->base.lora[0] = 0;
+        }
     }
     return 0;
 }
@@ -9332,6 +9369,22 @@ static char *srv_build_config_json(const Srv *S, int is_post, int saved, int rel
         cJSON_AddBoolToObject(res, "solospec_available", solo_avail);
         cJSON_AddStringToObject(res, "solospec", solo_on ? S->base.solospec : "");
         cJSON_AddStringToObject(res, "solospec_detected", lightning ? (detected[0] ? detected : S->base.solospec) : "");
+        cJSON_AddStringToObject(res, "lora", S->base.lora);
+        cJSON *larr = cJSON_AddArrayToObject(res, "lora_adapters");
+        if (larr && S->m) {
+            int nlora = model_lora_count(S->m);
+            for (int li = 0; li < nlora; li++) {
+                ModelLoraInfo info;
+                if (model_lora_info(S->m, li, &info) == 0) {
+                    cJSON *lo = cJSON_CreateObject();
+                    cJSON_AddStringToObject(lo, "path", info.path);
+                    cJSON_AddNumberToObject(lo, "scale", info.scale);
+                    cJSON_AddNumberToObject(lo, "rank", info.max_rank);
+                    cJSON_AddNumberToObject(lo, "modules", info.matched_modules);
+                    cJSON_AddItemToArray(larr, lo);
+                }
+            }
+        }
 
         cJSON *spec = cJSON_AddObjectToObject(res, "speculation");
         if (spec) {
@@ -9647,6 +9700,41 @@ static char *srv_manage_config(void *user, cJSON *body, int is_post, int *status
 
     if (S->base.gpu_expert_cache != old_gpu_cache || S->base.gpu_kv_max != old_gpu_kv_max || S->base.threads != old_threads)
         hw_changed = 1;
+
+    cJSON *jlora = cJSON_GetObjectItemCaseSensitive(body, "lora");
+    if (jlora && cJSON_IsString(jlora) && jlora->valuestring) {
+        const char *lv = jlora->valuestring;
+        if (!S->m) return srv_json_err(status, 400, "Runtime LoRA hot-swap requires a classic loaded model.");
+        char lerr[256] = "";
+        if (!lv[0] || !strcmp(lv, "none")) {
+            model_lora_clear(S->m);
+            S->base.lora[0] = 0;
+            srv_radix_clear(S);
+            model_reset(S->m);
+            srv_add_changed(changed, &nchanged, 32, "lora");
+        } else {
+            if (apply_settings_lora(S->m, lv, lerr, sizeof lerr) != 0)
+                return srv_json_err(status, 400, lerr[0] ? lerr : "Failed to attach LoRA adapter.");
+            snprintf(S->base.lora, sizeof S->base.lora, "%s", lv);
+            srv_radix_clear(S);
+            model_reset(S->m);
+            srv_add_changed(changed, &nchanged, 32, "lora");
+        }
+    }
+    cJSON *jlsc = cJSON_GetObjectItemCaseSensitive(body, "lora_scales");
+    if (jlsc && cJSON_IsArray(jlsc) && S->m) {
+        int ns = cJSON_GetArraySize(jlsc);
+        if (ns > VKLLM_LORA_MAX_ADAPTERS) ns = VKLLM_LORA_MAX_ADAPTERS;
+        float scs[VKLLM_LORA_MAX_ADAPTERS] = {0};
+        for (int i = 0; i < ns; i++) {
+            const cJSON *it = cJSON_GetArrayItem(jlsc, i);
+            scs[i] = cJSON_IsNumber(it) ? (float)it->valuedouble : 1.0f;
+        }
+        if (ns > 0 && model_lora_set_scales(S->m, ns, scs) == 0) {
+            srv_radix_clear(S);
+            model_reset(S->m);
+        }
+    }
 
     cJSON *japply = cJSON_GetObjectItemCaseSensitive(body, "apply_hardware");
     int reloaded = draft_reloaded;
@@ -14827,6 +14915,7 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--eval")) return run_eval_cli(argc, argv);
         if (!strcmp(a, "--abliterate")) return run_abliterate_cli(argc, argv);
         if (!strcmp(a, "--bake-vector")) return run_bake_vector_cli(argc, argv);
+        if (!strcmp(a, "--merge-lora")) return run_merge_lora_cli(argc, argv);
     }
     Settings s; defaults(&s);
     const char *prompt = NULL, *prompt_file = NULL, *cfg_arg = NULL;
@@ -14871,6 +14960,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-b")) SETS("batch", NEXT);
         else if (!strcmp(a, "--temp")) SETS("temperature", NEXT);
         else if (!strcmp(a, "--gpu")) SETS("gpu_layers", NEXT);
+        else if (!strcmp(a, "--lora")) {
+            const char *lv = NEXT;
+            if (s.lora[0]) {
+                size_t cur = strlen(s.lora);
+                if (cur + 1 + strlen(lv) < sizeof s.lora) snprintf(s.lora + cur, sizeof s.lora - cur, ";%s", lv);
+            } else {
+                SETS("lora", lv);
+            }
+        }
         else if (!strcmp(a, "--image")) { if (n_images < 16) images[n_images++] = NEXT; else NEXT; }
         else if (!strcmp(a, "--raw")) raw = 1;
         else if (!strcmp(a, "--loopres")) loopres = 1;
@@ -15773,6 +15871,22 @@ int main(int argc, char **argv) {
                 model_gpu_layers(m),pool_size(),session_batch(m),tuning.choice.repack_active,model_kv_type(m),model_gpu_head(m),tuning.choice.cache_slots);
     }
     if (!m) { auto_latency_release(load_book); return 1; }
+    if (s.lora[0]) {
+        char lerr[512] = "";
+        if (apply_settings_lora(m, s.lora, lerr, sizeof lerr) != 0) {
+            fprintf(stderr, "error: lora: %s\n", lerr[0] ? lerr : "failed to attach LoRA adapter");
+            model_free(m); auto_latency_release(load_book); return 1;
+        }
+        if (!s.quiet) {
+            int nl = model_lora_count(m);
+            for (int li = 0; li < nl; li++) {
+                ModelLoraInfo info;
+                if (model_lora_info(m, li, &info) == 0)
+                    fprintf(stderr, "lora[%d]: %s (rank<=%d, %d modules, scale=%.2f)\n",
+                            li, info.path, info.max_rank, info.matched_modules, info.scale);
+            }
+        }
+    }
 #ifdef VKLLM_METAL
     if (metal_compute && model_enable_apple_compute(m,s.metal_q8,s.metal_head)) {
         fputs("Metal setup failed or unsupported package. Omit --metal for CPU.\n",stderr);

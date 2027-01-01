@@ -3660,7 +3660,7 @@ static void prompt_stage(const char *name,const float *x,int rows,int width) {
    state, so failure resumes at its projection, never at the recurrence. */
 static int prompt_tail(Model *m,Layer *l,int tokens,const float *input,int cols,float *trace) {
     if (!m->apple || m->apple_head_only || tokens<8 || profile || m->HCn!=1 ||
-        !dense_run_common(l) || l->o_b || m->gelu || m->ss_on || m->skip || m->moe_stages ||
+        !dense_run_common(l) || l->o_b || m->gelu || m->ss_on || m->lora_active || m->skip || m->moe_stages ||
         m->df.on || m->snap_n || m->spec_rows || rm_store(m)->dense_imatrix) return 0;
     ApplePromptTail tail={l->full?&l->o:&l->out,l->post_norm,trace,cols,!model_is_gguf(m),m->eps};
     return apple_compute_prompt_mlp(m->apple,&l->mlp_gate,&l->mlp_up,&l->mlp_down,
@@ -3686,6 +3686,7 @@ static void independent_rates(void *ctx) {
     mm_run(NULL,jobs,2);
 }
 #endif
+static void lora_apply_cpu(Model *m, int layer, int role, const float *x, int xs, float *y, int ys, int nout, int T);
 static void deltanet(Model *m, Layer *L, int T, int *finished) {
     (void)finished;
     int D = m->c[C_HIDDEN], nk = m->c[C_LIN_NK], nv = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV];
@@ -3729,6 +3730,7 @@ static void deltanet(Model *m, Layer *L, int T, int *finished) {
         mm_run(m, j, 4);
 #endif
     }
+    if (m->lora_active && L->idx >= 0) lora_apply_cpu(m, L->idx, LORA_ROLE_LIN_IN, m->X, D, m->QKV, CD, CD, T);
     const char *inspect=(!m->slot0 && L==m->layers && T>1 && T<=256)?getenv("VKLLM_RESIDUAL_TRACE"):NULL;
     int stages=inspect && !strcmp(inspect,"1");
     if (stages) {
@@ -3771,6 +3773,7 @@ static void deltanet(Model *m, Layer *L, int T, int *finished) {
             quant_rows(m->CORE, T, VD, VD, m->qa, m->qad);
         mm_run(m, j, 1);
     }
+    if (m->lora_active && L->idx >= 0) lora_apply_cpu(m, L->idx, LORA_ROLE_LIN_OUT, m->CORE, VD, m->Y, D, D, T);
     if (stages) prompt_stage("delta_out",m->Y,T,D);
 }
 
@@ -4814,6 +4817,13 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
                 if (L->v.data) ss_apply(m, sl[2], m->X, D, m->VP, nkv * hd, nkv * hd, T);
             }
         }
+        if (m->lora_active && L->idx >= 0) {
+            lora_apply_cpu(m, L->idx, LORA_ROLE_ATTN_Q, m->X, D, m->QP, nh * hd * qm, nh * hd * qm, T);
+            if (own) {
+                lora_apply_cpu(m, L->idx, LORA_ROLE_ATTN_K, m->X, D, m->KP, nkv * hd, nkv * hd, T);
+                if (L->v.data) lora_apply_cpu(m, L->idx, LORA_ROLE_ATTN_V, m->X, D, m->VP, nkv * hd, nkv * hd, T);
+            }
+        }
     }
     if (m->moe_stages && !m->slot0 && L==m->layers) {
         moe_stage(m,"q",T,nh*hd*qm,m->QP);
@@ -5021,6 +5031,7 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
         mm_run_mode(m, j,1,-1,phase==QVA_VERIFY);
     }
     if (m->ss_on && m->ss && L->idx >= 0) ss_apply(m, m->ss->slot[L->idx * 7 + 3], m->AO, nh * hd, m->Y, D, D, T);
+    if (m->lora_active && L->idx >= 0) lora_apply_cpu(m, L->idx, LORA_ROLE_ATTN_O, m->AO, nh * hd, m->Y, D, D, T);
     bias_rows(m->Y, D, L->o_b, D, T);
     return 0;
 }
@@ -5350,7 +5361,7 @@ static void dense_mlp(Model *m, Layer *L, int T, int exact_nt1) {
     MMJob j[2];
     const float *pair=m->GU, *down_input=m->Hs;
 #ifdef VKLLM_METAL
-    if (m->apple && !m->apple_head_only && T>=8 && !exact_nt1 && !profile && !m->ss_on &&
+    if (m->apple && !m->apple_head_only && T>=8 && !exact_nt1 && !profile && !m->ss_on && !m->lora_active &&
         !m->gelu && !relu2 && !ffn_sn && !L->gate_b && !L->up_b && !L->down_b && !rm_store(m)->dense_imatrix &&
         !skip_on(m,&L->c_gu,T,0.5f*m->skip) && !skip_on(m,&L->c_down,T,m->skip) &&
         apple_compute_prompt_mlp(m->apple,&L->mlp_gate,&L->mlp_up,&L->mlp_down,m->X,m->Y,T,D,I,NULL)) return;
@@ -5366,7 +5377,7 @@ static void dense_mlp(Model *m, Layer *L, int T, int exact_nt1) {
 #ifdef VKLLM_METAL
         /* Consume borrowed outputs before the next Metal dispatch. Bypass
            consumers that require writable, persistent or instrumented GU. */
-        if (m->apple && !exact_nt1 && !m->ss_on && !relu2 && !ffn_sn && !L->gate_b && !L->up_b &&
+        if (m->apple && !exact_nt1 && !m->ss_on && !m->lora_active && !relu2 && !ffn_sn && !L->gate_b && !L->up_b &&
             !rm_store(m)->dense_imatrix && weight_is_q8(L->mlp_gate.type) && weight_is_q8(L->mlp_up.type)) {
             int silu=!m->gelu;
             const float *shared=apple_compute_pair(m->apple,&L->mlp_gate,&L->mlp_up,
@@ -5383,6 +5394,10 @@ static void dense_mlp(Model *m, Layer *L, int T, int exact_nt1) {
                 int *sl = m->ss->slot + L->idx * 7;
                 ss_apply(m, sl[4], m->X, D, m->GU, 2 * I, I, T);
                 ss_apply(m, sl[5], m->X, D, m->GU + I, 2 * I, I, T);
+            }
+            if (m->lora_active && L->idx >= 0) {
+                lora_apply_cpu(m, L->idx, LORA_ROLE_MLP_GATE, m->X, D, m->GU, 2 * I, I, T);
+                lora_apply_cpu(m, L->idx, LORA_ROLE_MLP_UP, m->X, D, m->GU + I, 2 * I, I, T);
             }
         }
     }
@@ -5428,6 +5443,7 @@ static void dense_mlp(Model *m, Layer *L, int T, int exact_nt1) {
     j[0] = job(&L->mlp_down, T, down_input==m->Hs ? m->Hs : NULL, I, m->qb, m->qbd, m->Y, D);
     mm_run_mode(m, j,1,-1,exact_nt1);
     if (m->ss_on && m->ss && L->idx >= 0) ss_apply(m, m->ss->slot[L->idx * 7 + 6], m->Hs, I, m->Y, D, D, T);
+    if (m->lora_active && L->idx >= 0) lora_apply_cpu(m, L->idx, LORA_ROLE_MLP_DOWN, m->Hs, I, m->Y, D, D, T);
     bias_rows(m->Y, D, L->down_b, D, T);
 }
 /* ---- imatrix: squared expert inputs, per layer and expert */
@@ -5852,6 +5868,10 @@ static void moe(Model *m, Layer *L, int T) {
             js[0] = job(&L->sh_gate, T, m->X, D, sh_need_q ? m->qb : NULL, sh_need_q ? m->qbd : NULL, m->GU + (size_t)NA * 2 * IM, 2 * IM);
             js[1] = job(&L->sh_up,   T, m->X, D, sh_need_q ? m->qb : NULL, sh_need_q ? m->qbd : NULL, m->GU + (size_t)NA * 2 * IM + SI, 2 * IM);
             mm_run(m, js, 2);
+            if (m->lora_active && L->idx >= 0) {
+                lora_apply_cpu(m, L->idx, LORA_ROLE_SH_GATE, m->X, D, m->GU + (size_t)NA * 2 * IM, 2 * IM, SI, T);
+                lora_apply_cpu(m, L->idx, LORA_ROLE_SH_UP,   m->X, D, m->GU + (size_t)NA * 2 * IM + SI, 2 * IM, SI, T);
+            }
             for (int t = 0; t < T; t++) {
                 const float *g = m->GU + (size_t)(NA + t) * 2 * IM;
                 float *h = m->Hs + (size_t)(NA + t) * IM;
@@ -5861,6 +5881,8 @@ static void moe(Model *m, Layer *L, int T) {
             if (dn_q) quant_rows(m->Hs + (size_t)NA * IM, T, SI, IM, m->qb, m->qbd);
             MMJob jd = job(&L->sh_down, T, m->Hs + (size_t)NA * IM, IM, dn_q ? m->qb : NULL, dn_q ? m->qbd : NULL, m->DS + (size_t)NA * D, D);
             mm_run(m, &jd, 1);
+            if (m->lora_active && L->idx >= 0)
+                lora_apply_cpu(m, L->idx, LORA_ROLE_SH_DOWN, m->Hs + (size_t)NA * IM, IM, m->DS + (size_t)NA * D, D, D, T);
             if (L->pf_norm1) {
                 for (int t = 0; t < T; t++) {
                     float *y = m->DS + (size_t)(NA + t) * D;
@@ -6094,10 +6116,14 @@ static void moe(Model *m, Layer *L, int T) {
         moe_swiglu_quant(m->GU, NA, MI, 2 * IM, need_hs_ex ? m->Hs : NULL, IM,
                          need_q_ex ? qe : NULL, need_q_ex ? de : NULL);
         if (run_sh) {
+            if (m->lora_active && L->idx >= 0) {
+                lora_apply_cpu(m, L->idx, LORA_ROLE_SH_GATE, m->X, D, m->GU + (size_t)NA * 2 * IM, 2 * IM, SI, T);
+                lora_apply_cpu(m, L->idx, LORA_ROLE_SH_UP,   m->X, D, m->GU + (size_t)NA * 2 * IM + SI, 2 * IM, SI, T);
+            }
             int lut_dn_sh = (m->lut_mode != LUT_MODE_OFF) &&
                             model_lut_cpu_route(m, L->sh_down.type, D, SI, T, sens) == 1;
             moe_swiglu_quant(m->GU + (size_t)NA * 2 * IM, T, SI, 2 * IM,
-                             (L->sh_down.type == WT_F32 || lut_dn_sh) ? m->Hs + (size_t)NA * IM : NULL, IM,
+                             (L->sh_down.type == WT_F32 || lut_dn_sh || m->lora_active) ? m->Hs + (size_t)NA * IM : NULL, IM,
                              need_q_sh ? qs : NULL, need_q_sh ? ds : NULL);
         }
         if (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32) imatrix_add(m, L, NA, IM);
@@ -6155,6 +6181,8 @@ static void moe(Model *m, Layer *L, int T) {
                                  need_q_sh ? qs : NULL, need_q_sh ? ds : NULL,
                                  m->DS + (size_t)NA * D, D);
     mm_run_ex(m, jobs, nj, nrouted);
+    if (run_sh && m->lora_active && L->idx >= 0)
+        lora_apply_cpu(m, L->idx, LORA_ROLE_SH_DOWN, m->Hs + (size_t)NA * IM, IM, m->DS + (size_t)NA * D, D, D, T);
     /* combine */
     memset(m->Y, 0, sizeof(float) * T * D);
     for (int s = 0; s < NA; s++) axpy_f32(m->Y + (size_t)m->slot_tok[s] * D, m->slot_w[s], m->DS + (size_t)s * D, D);
@@ -8318,6 +8346,293 @@ static void ss_apply(Model *m, int mod, const float *x, int xs, float *y, int ys
     SSCtx c = {m, mod, x, xs, y, ys, nout};
     pool_run(ss_task, &c, T);
 }
+
+/* ------------------------------------------------------------------ Wave ML2: Universal Runtime LoRA */
+typedef struct {
+    int r_pad, rows, cols;
+    float *A_pad;   /* [r_pad * cols] FP32 (alpha_scale & optional Hadamard already folded) */
+    float *B_pad;   /* [rows * r_pad] FP32 */
+} LoraCpuMod;
+
+typedef struct {
+    char path[1024];
+    float scale;
+    int max_rank;
+    int matched;
+    LoraCpuMod *mods;          /* [n_mods] */
+    int n_mods;
+    int *slot;                 /* [NL * LORA_ROLE_COUNT] index into mods, or -1 */
+    GpuLoraModDesc *gpu_desc;  /* [n_mods] descriptors for gpu_lora_upload */
+} LoraRuntimeAdapter;
+
+struct LoraRuntime {
+    int n_adapters;
+    int nl;
+    int max_r_pad;
+    LoraRuntimeAdapter ad[VKLLM_LORA_MAX_ADAPTERS];
+    float *scratch;            /* [pool_size() * max_r_pad] */
+};
+
+static void lora_runtime_free(struct LoraRuntime *lr) {
+    if (!lr) return;
+    for (int a = 0; a < lr->n_adapters; a++) {
+        for (int i = 0; i < lr->ad[a].n_mods; i++) {
+            free(lr->ad[a].mods[i].A_pad);
+            free(lr->ad[a].mods[i].B_pad);
+        }
+        free(lr->ad[a].mods);
+        free(lr->ad[a].slot);
+        free(lr->ad[a].gpu_desc);
+    }
+    free(lr->scratch);
+    free(lr);
+}
+
+static const QMat *lora_layer_qmat(const Model *m, int layer, int role) {
+    if (layer < 0 || layer >= m->c[C_LAYERS]) return NULL;
+    const Layer *L = &m->layers[layer];
+    switch (role) {
+    case LORA_ROLE_ATTN_Q:   return L->full ? &L->q : NULL;
+    case LORA_ROLE_ATTN_K:   return L->full ? &L->k : NULL;
+    case LORA_ROLE_ATTN_V:   return L->full ? &L->v : NULL;
+    case LORA_ROLE_ATTN_O:   return L->full ? &L->o : NULL;
+    case LORA_ROLE_MLP_GATE: return !L->moe ? &L->mlp_gate : NULL;
+    case LORA_ROLE_MLP_UP:   return !L->moe ? &L->mlp_up : NULL;
+    case LORA_ROLE_MLP_DOWN: return !L->moe ? &L->mlp_down : NULL;
+    case LORA_ROLE_SH_GATE:  return L->moe ? &L->sh_gate : NULL;
+    case LORA_ROLE_SH_UP:    return L->moe ? &L->sh_up : NULL;
+    case LORA_ROLE_SH_DOWN:  return L->moe ? &L->sh_down : NULL;
+    case LORA_ROLE_LIN_IN:   return !L->full ? (m->lfm2 ? &L->short_in : &L->qkv) : NULL;
+    case LORA_ROLE_LIN_OUT:  return !L->full ? (m->lfm2 ? &L->short_out : &L->out) : NULL;
+    default: return NULL;
+    }
+}
+
+static uint32_t lora_role_had_bit(int role) {
+    switch (role) {
+    case LORA_ROLE_ATTN_Q: case LORA_ROLE_ATTN_K: case LORA_ROLE_ATTN_V: return HAD_BIT_ATTN_IN;
+    case LORA_ROLE_ATTN_O: case LORA_ROLE_LIN_OUT: return HAD_BIT_ATTN_OUT;
+    case LORA_ROLE_MLP_GATE: case LORA_ROLE_MLP_UP: return HAD_BIT_MLP_IN;
+    case LORA_ROLE_MLP_DOWN: return HAD_BIT_MLP_DOWN;
+    default: return 0u;
+    }
+}
+
+typedef struct {
+    const LoraCpuMod *mod;
+    const float *x;
+    float *y;
+    float *t0;
+    int xs, ys, nout, r_pad;
+    float scale;
+    int rows_per_task;
+} LoraCpuCtx;
+
+static void lora_cpu_t1_b_task(void *v, int task, int th) {
+    (void)th;
+    const LoraCpuCtx *c = (const LoraCpuCtx *)v;
+    int r0 = task * c->rows_per_task;
+    int r1 = r0 + c->rows_per_task;
+    if (r1 > c->nout) r1 = c->nout;
+    const float *B = c->mod->B_pad;
+    const float *t0 = c->t0;
+    int rp = c->r_pad;
+    for (int r = r0; r < r1; r++)
+        c->y[r] += dot_f32(B + (size_t)r * (size_t)rp, t0, rp);
+}
+
+static void lora_cpu_batch_task(void *v, int t, int th) {
+    const LoraCpuCtx *c = (const LoraCpuCtx *)v;
+    const LoraCpuMod *mod = c->mod;
+    int rp = c->r_pad, cols = mod->cols, nout = c->nout;
+    float *t0 = c->t0 + (size_t)th * (size_t)rp;
+    const float *x = c->x + (size_t)t * (size_t)c->xs;
+    for (int i = 0; i < rp; i++)
+        t0[i] = dot_f32(mod->A_pad + (size_t)i * (size_t)cols, x, cols) * c->scale;
+    float *y = c->y + (size_t)t * (size_t)c->ys;
+    for (int r = 0; r < nout; r++)
+        y[r] += dot_f32(mod->B_pad + (size_t)r * (size_t)rp, t0, rp);
+}
+
+static void lora_apply_cpu(Model *m, int layer, int role, const float *x, int xs, float *y, int ys, int nout, int T) {
+    if (!m->lora_active || !m->lora || layer < 0 || layer >= m->lora->nl || role < 0 || role >= LORA_ROLE_COUNT) return;
+    struct LoraRuntime *lr = m->lora;
+    for (int a = 0; a < lr->n_adapters; a++) {
+        const LoraRuntimeAdapter *ad = &lr->ad[a];
+        if (fabsf(ad->scale) <= 1e-8f) continue;
+        int idx = ad->slot[layer * LORA_ROLE_COUNT + role];
+        if (idx < 0) continue;
+        const LoraCpuMod *mod = &ad->mods[idx];
+        if (mod->rows != nout || mod->cols != xs) continue;
+        if (T == 1) {
+            float *t0 = lr->scratch;
+            int rp = mod->r_pad;
+            for (int i = 0; i < rp; i++)
+                t0[i] = dot_f32(mod->A_pad + (size_t)i * (size_t)xs, x, xs) * ad->scale;
+            if (nout <= 256 || pool_size() <= 1) {
+                for (int r = 0; r < nout; r++)
+                    y[r] += dot_f32(mod->B_pad + (size_t)r * (size_t)rp, t0, rp);
+            } else {
+                LoraCpuCtx ctx = { mod, x, y, t0, xs, ys, nout, rp, ad->scale, 128 };
+                pool_run(lora_cpu_t1_b_task, &ctx, (nout + 127) / 128);
+            }
+        } else {
+            LoraCpuCtx ctx = { mod, x, y, lr->scratch, xs, ys, nout, mod->r_pad, ad->scale, 0 };
+            pool_run(lora_cpu_batch_task, &ctx, T);
+        }
+    }
+}
+
+void model_lora_clear(Model *m) {
+    if (!m) return;
+    if (m->gpu) gpu_lora_clear(m->gpu);
+    lora_runtime_free(m->lora);
+    m->lora = NULL;
+    m->lora_active = 0;
+}
+
+int model_lora_count(const Model *m) {
+    return (m && m->lora) ? m->lora->n_adapters : 0;
+}
+
+int model_lora_info(const Model *m, int idx, ModelLoraInfo *out) {
+    if (!m || !m->lora || idx < 0 || idx >= m->lora->n_adapters || !out) return -1;
+    const LoraRuntimeAdapter *ad = &m->lora->ad[idx];
+    snprintf(out->path, sizeof out->path, "%s", ad->path);
+    out->scale = ad->scale;
+    out->max_rank = ad->max_rank;
+    out->matched_modules = ad->matched;
+    return 0;
+}
+
+int model_lora_set_scales(Model *m, int n_scales, const float *scales) {
+    if (!m || !m->lora || !scales || n_scales <= 0) return -1;
+    struct LoraRuntime *lr = m->lora;
+    int n = n_scales < lr->n_adapters ? n_scales : lr->n_adapters;
+    float all_sc[VKLLM_LORA_MAX_ADAPTERS] = {0};
+    int any = 0;
+    for (int a = 0; a < lr->n_adapters; a++) {
+        if (a < n) lr->ad[a].scale = scales[a];
+        all_sc[a] = lr->ad[a].scale;
+        if (fabsf(all_sc[a]) > 1e-8f) any = 1;
+    }
+    m->lora_active = any;
+    if (m->gpu) gpu_lora_set_scales(m->gpu, lr->n_adapters, all_sc);
+    return 0;
+}
+
+int model_lora_set(Model *m, int n_specs, const char *const *specs, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!m) { if (err && err_cap) snprintf(err, err_cap, "No active model loaded."); return -1; }
+    if (n_specs <= 0 || !specs) { model_lora_clear(m); return 0; }
+    if (n_specs > VKLLM_LORA_MAX_ADAPTERS) {
+        if (err && err_cap) snprintf(err, err_cap, "At most %d simultaneous LoRA adapters are supported.", VKLLM_LORA_MAX_ADAPTERS);
+        return -1;
+    }
+    if (m->ink || m->nemochonk) {
+        if (err && err_cap) snprintf(err, err_cap, "Runtime --lora is not yet wired for Inkling-2 or NemoChonk; use --merge-lora instead.");
+        return -1;
+    }
+    int NL = m->c[C_LAYERS];
+    struct LoraRuntime *lr = (struct LoraRuntime *)calloc(1, sizeof *lr);
+    if (!lr) { if (err && err_cap) snprintf(err, err_cap, "Out of memory allocating LoRA runtime."); return -1; }
+    lr->nl = NL;
+
+    const GpuLoraModDesc *gpu_lists[VKLLM_LORA_MAX_ADAPTERS] = {0};
+    int gpu_counts[VKLLM_LORA_MAX_ADAPTERS] = {0};
+    float scales[VKLLM_LORA_MAX_ADAPTERS] = {0};
+
+    for (int a = 0; a < n_specs; a++) {
+        char path[1024];
+        float usc = 1.0f;
+        vkllm_lora_parse_spec(specs[a], path, sizeof path, &usc, 1.0f);
+        VkllmLoraAdapter raw;
+        if (vkllm_lora_load(path, usc, &raw, err, err_cap) != 0) {
+            lora_runtime_free(lr);
+            return -1;
+        }
+        LoraRuntimeAdapter *dst = &lr->ad[lr->n_adapters++];
+        snprintf(dst->path, sizeof dst->path, "%s", raw.path);
+        dst->scale = usc;
+        dst->max_rank = raw.max_rank;
+        dst->slot = (int *)malloc((size_t)NL * LORA_ROLE_COUNT * sizeof(int));
+        dst->mods = (LoraCpuMod *)calloc((size_t)raw.n_mods, sizeof(LoraCpuMod));
+        dst->gpu_desc = (GpuLoraModDesc *)calloc((size_t)raw.n_mods, sizeof(GpuLoraModDesc));
+        if (!dst->slot || !dst->mods || !dst->gpu_desc) {
+            vkllm_lora_free(&raw); lora_runtime_free(lr);
+            if (err && err_cap) snprintf(err, err_cap, "Out of memory preparing LoRA runtime tensors.");
+            return -1;
+        }
+        for (int i = 0; i < NL * LORA_ROLE_COUNT; i++) dst->slot[i] = -1;
+
+        for (int i = 0; i < raw.n_mods; i++) {
+            const VkllmLoraModule *rm = &raw.mods[i];
+            if (rm->layer < 0 || rm->layer >= NL || rm->role < 0 || rm->role >= LORA_ROLE_COUNT || rm->expert >= 0)
+                continue;
+            const QMat *target = lora_layer_qmat(m, rm->layer, rm->role);
+            if (!target || !target->data || (int)target->rows != rm->rows || target->cols != rm->cols)
+                continue;
+            int r_pad = (rm->rank + 3) & ~3;
+            if (r_pad > lr->max_r_pad) lr->max_r_pad = r_pad;
+            float *Ap = (float *)calloc((size_t)r_pad * (size_t)rm->cols, sizeof(float));
+            float *Bp = (float *)calloc((size_t)rm->rows * (size_t)r_pad, sizeof(float));
+            if (!Ap || !Bp) {
+                free(Ap); free(Bp); vkllm_lora_free(&raw); lora_runtime_free(lr);
+                if (err && err_cap) snprintf(err, err_cap, "Out of memory padding LoRA tensors.");
+                return -1;
+            }
+            memcpy(Ap, rm->A, (size_t)rm->rank * (size_t)rm->cols * sizeof(float));
+            for (int r = 0; r < rm->rows; r++)
+                memcpy(Bp + (size_t)r * (size_t)r_pad, rm->B + (size_t)r * (size_t)rm->rank, (size_t)rm->rank * sizeof(float));
+
+            const Layer *L = &m->layers[rm->layer];
+            uint32_t hbit = lora_role_had_bit(rm->role);
+            if (hbit && (L->had_mask & hbit) && L->had_block && (rm->cols % (int)L->had_block) == 0) {
+                uint32_t rseed = had_role_seed(L->had_seed, rm->layer, hbit);
+                for (int k = 0; k < rm->rank; k++)
+                    had_transform_row(Ap + (size_t)k * (size_t)rm->cols, rm->cols, (int)L->had_block, rseed);
+            }
+
+            int mi = dst->n_mods++;
+            dst->mods[mi] = (LoraCpuMod){ r_pad, rm->rows, rm->cols, Ap, Bp };
+            dst->slot[rm->layer * LORA_ROLE_COUNT + rm->role] = mi;
+            dst->gpu_desc[mi] = (GpuLoraModDesc){ rm->layer, rm->role, r_pad, rm->rows, rm->cols, Ap, Bp };
+            dst->matched++;
+        }
+        vkllm_lora_free(&raw);
+        if (dst->matched == 0) {
+            if (err && err_cap) snprintf(err, err_cap, "LoRA adapter '%s' has no projections matching this model's layer dimensions.", path);
+            lora_runtime_free(lr);
+            return -1;
+        }
+        gpu_lists[a] = dst->gpu_desc;
+        gpu_counts[a] = dst->n_mods;
+        scales[a] = usc;
+    }
+
+    int nt = pool_size() > 0 ? pool_size() : 1;
+    lr->scratch = (float *)calloc((size_t)nt * (size_t)(lr->max_r_pad > 0 ? lr->max_r_pad : 4), sizeof(float));
+    if (!lr->scratch) {
+        lora_runtime_free(lr);
+        if (err && err_cap) snprintf(err, err_cap, "Out of memory allocating LoRA thread scratch.");
+        return -1;
+    }
+
+    if (m->gpu && m->gpu_last > m->gpu_first) {
+        if (gpu_lora_upload(m->gpu, lr->n_adapters, scales, gpu_lists, gpu_counts) != 0) {
+            lora_runtime_free(lr);
+            if (err && err_cap) snprintf(err, err_cap, "Failed to upload LoRA adapter weights to GPU VRAM.");
+            return -1;
+        }
+    }
+
+    lora_runtime_free(m->lora);
+    m->lora = lr;
+    int any = 0;
+    for (int a = 0; a < lr->n_adapters; a++) if (fabsf(lr->ad[a].scale) > 1e-8f) any = 1;
+    m->lora_active = any;
+    return 0;
+}
 int model_ss_ok(const Model *m) { return m && m->ss && !ss_runtime(m)->broken; }
 static int ss_cpu_draft(void *ctx,int token,int limit,int *drafts,int *count) {
     return model_ss_draft_checked(ctx,token,limit,drafts,count);
@@ -9343,7 +9658,7 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
 #ifdef VKLLM_METAL
         if (T==1 && apple_compute_stack_enabled(m->apple) && !profile &&
             !(flags & (FWD_SPEC|FWD_QUEST_FULL)) && !m->snap_n && !m->spec_rows &&
-            m->HCn==1 && !m->loopres && !m->df.on && !m->ss_on && !m->gelu &&
+            m->HCn==1 && !m->loopres && !m->df.on && !m->ss_on && !m->lora_active && !m->gelu &&
             !m->hid_dump && !m->moe_stages && !m->skip && !rm_store(m)->dense_imatrix) {
             int count=0;
             int join=apple_compute_chain_enabled(m->apple) && m->qgate==1 && !model_is_gguf(m) &&
@@ -13077,6 +13392,9 @@ void model_free(Model *m) {
     free(rm_store(m)->attn_sub_norm);
     free(rm_store(m)->ffn_sub_norm);
     ss_free(m->ss);
+    lora_runtime_free(m->lora);
+    m->lora = NULL;
+    m->lora_active = 0;
     if (model_is_gguf(m)) {
         ModelStorage *r=rm_store(m);
         free(r->gguf_allocation);

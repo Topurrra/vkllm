@@ -69,3 +69,50 @@ const Tokenizer *model_meta_gguf_tokenizer(const ModelMeta *m);
 static inline uint64_t gguf_arena_bytes(const ModelGgufInfo *g) {
     return g->converted_bytes ? g->converted_bytes+63u : 0;
 }
+
+/* Wave ML2: Universal LoRA adapter loader (HuggingFace PEFT dir / .safetensors & llama.cpp .gguf). */
+#define VKLLM_LORA_MAX_ADAPTERS 4
+
+enum {
+    LORA_ROLE_OTHER = -1,
+    LORA_ROLE_ATTN_Q = 0,
+    LORA_ROLE_ATTN_K = 1,
+    LORA_ROLE_ATTN_V = 2,
+    LORA_ROLE_ATTN_O = 3,
+    LORA_ROLE_MLP_GATE = 4,
+    LORA_ROLE_MLP_UP = 5,
+    LORA_ROLE_MLP_DOWN = 6,
+    LORA_ROLE_SH_GATE = 7,
+    LORA_ROLE_SH_UP = 8,
+    LORA_ROLE_SH_DOWN = 9,
+    LORA_ROLE_LIN_IN = 10,
+    LORA_ROLE_LIN_OUT = 11,
+    LORA_ROLE_COUNT = 12
+};
+
+typedef struct {
+    char target_name[128];   /* canonical .vklm tensor name, e.g. "layers.0.self_attn.q_proj.weight" */
+    int layer;               /* 0..MAX_LAYERS-1, or -1 for non-layer tensors (embed_tokens / lm_head) */
+    int role;                /* LORA_ROLE_* (0..11 runtime, LORA_ROLE_OTHER merge-only) */
+    int expert;              /* -1 for 2D matrix, >= 0 for per-expert slice in 3D MoE tensor */
+    int row_sub;             /* 0 = full rows, 1 = first half of gate_up_proj, 2 = second half */
+    int rank;                /* adapter rank r (1..256) */
+    int rows, cols;          /* target slice dims: B is [rows, rank], A is [rank, cols] */
+    float alpha_scale;       /* use_rslora ? alpha / sqrt(r) : alpha / r */
+    float *A;                /* owned FP32 [rank * cols], already scaled by alpha_scale */
+    float *B;                /* owned FP32 [rows * rank] */
+} VkllmLoraModule;
+
+typedef struct {
+    char path[1024];
+    float user_scale;
+    float base_alpha;
+    int max_rank;
+    int use_rslora;
+    VkllmLoraModule *mods;
+    int n_mods, cap_mods;
+} VkllmLoraAdapter;
+
+int  vkllm_lora_parse_spec(const char *spec, char *path_out, size_t path_cap, float *scale_out, float def_scale);
+int  vkllm_lora_load(const char *path, float user_scale, VkllmLoraAdapter *out, char *err, size_t err_cap);
+void vkllm_lora_free(VkllmLoraAdapter *ad);

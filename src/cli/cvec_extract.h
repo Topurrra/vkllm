@@ -21,7 +21,22 @@ typedef struct {
 } BakeOptions;
 
 int vkllm_bake_vklm(const BakeOptions *opt, char *err, size_t err_cap);
+
+typedef struct {
+    const char *src_path;
+    const char *out_path;
+    const char *imatrix_path;
+    const char *const *adapter_specs; /* [n_adapters] PATH[:SCALE] */
+    int n_adapters;
+    int repack;
+    int threads, quiet;
+    int *out_modified_tensors;
+    int *out_matched_modules;
+} MergeLoraOptions;
+
+int vkllm_merge_lora_vklm(const MergeLoraOptions *opt, char *err, size_t err_cap);
 int run_extract_vector_cli(int argc, char **argv);
 int run_eval_cli(int argc, char **argv);
 int run_abliterate_cli(int argc, char **argv);
 int run_bake_vector_cli(int argc, char **argv);
+int run_merge_lora_cli(int argc, char **argv);

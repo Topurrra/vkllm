@@ -343,6 +343,21 @@ void  gpu_head_free(Gpu *g);
 void  gpu_set_replay(Gpu *g, int on);   /* record a decode step once and submit it again for the next tokens (see run_replay) */
 void  gpu_replay_stats(const Gpu *g, long *runs, long *replayed, long *recorded);
 void  gpu_df_pick(Gpu *g, int *ids);   /* the next gpu_df_run also writes the best word of each draft row to ids (the head on the GPU) */
+
+/* Wave ML2: Hot-swappable Vulkan runtime LoRA adapters (separate weight + scratch buffers, zero base reload). */
+typedef struct {
+    int layer;          /* 0..MAX_LAYERS-1 */
+    int role;           /* 0..11 (LORA_ROLE_*) */
+    int r_pad;          /* rank padded up to multiple of 4 */
+    int rows, cols;     /* target projection dims (cols % 4 == 0) */
+    const float *A;     /* [r_pad * cols] FP32 (alpha_scale & Hadamard already applied) */
+    const float *B;     /* [rows * r_pad] FP32 */
+} GpuLoraModDesc;
+
+int  gpu_lora_upload(Gpu *g, int n_adapters, const float *scales,
+                     const GpuLoraModDesc *const *mods, const int *n_mods);
+void gpu_lora_set_scales(Gpu *g, int n_adapters, const float *scales);
+void gpu_lora_clear(Gpu *g);
 void  gpu_df_pick_topk(Gpu *g, int K, Pick *out);
 /* --auto's lean, one-token Q4 matvec probe; nmats is clamped to 1..64 (NOT a certificate for other GPU kernels).
    On success: checked output, positive weight GB/s (median of three passes, one on slow GPUs).

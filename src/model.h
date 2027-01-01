@@ -355,3 +355,17 @@ int    model_truncate(Model *m, int pos);
 /* Does the .vklm file at path store a tensor called name? (reads only the directory) */
 int    model_file_has_tensor(const char *path, const char *name);
 int    model_file_info(const char *path, ModelFileInfo *fi);   /* 1 if it is a model file */
+
+/* Wave ML2: Universal runtime LoRA adapters (up to 4 stacked, hot-swappable on CPU & Vulkan GPU). */
+typedef struct {
+    char path[1024];
+    float scale;
+    int max_rank;
+    int matched_modules;
+} ModelLoraInfo;
+
+int  model_lora_set(Model *m, int n_specs, const char *const *specs, char *err, size_t err_cap);
+int  model_lora_set_scales(Model *m, int n_scales, const float *scales);
+void model_lora_clear(Model *m);
+int  model_lora_count(const Model *m);
+int  model_lora_info(const Model *m, int idx, ModelLoraInfo *out);

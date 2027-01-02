@@ -1,6 +1,11 @@
 # Supported Models in `vkllm`
 
-Use the [Phase 1.7 validation matrix](docs/PHASE_1_VALIDATION.md) for backend scope, actual device evidence and outstanding comparisons. A “Yes” in this inventory describes an available implementation. It does not certify every variant, driver or production workload.
+Use the [Phase 1.7 validation matrix](docs/PHASE_1_VALIDATION.md) for backend scope, actual device evidence and outstanding comparisons.
+
+**Verification Tiers:**
+- **Owner-Verified (RTX 4060):** Real weights downloaded, converted/loaded, and benchmarked end-to-end on the reference RTX 4060 8 GB + i9-14900KF desktop.
+- **Parity-Tested (Synthetic):** Full CPU-vs-Vulkan kernel math (`--gpu-check`) and converter verified on synthetic architecture fixtures; full real-weight certification pending.
+- **Experimental / Unverified:** Code path exists in-tree, not yet certified end-to-end on real production weights.
 
 **Experimental v4 models.** [Nemotron 3.5 Lightning 30B A3B NVFP4](docs/NEMOTRON_LIGHTNING.md) and **Nemotron-Cascade-3-30B-A3B** *(BF16 -> NVFP4 v4, owner-verified RTX 4060 `M11.2`: `effort=none/high`, forced `tool_choice`, AutoCopy `42.6 tok/s`, `NlRadix` `267/290` cached, `/v1/sessions` `59.8 ms`, `MEMORY_NATIVE match=1`)* plus [DiffusionGemma 26B A4B it](docs/DIFFUSIONGEMMA.md) use unified version 4 `.vklm` files and the standard `-m MODEL.vklm` workflow. Lightning supports chat, interactive history, full 52-layer Vulkan acceleration with `16×16×16` Tensor-Core prefill, end-to-end native `--solospec DIR` + 19-tensor `LiteTree` speculative decoding (greedy & lossless sampled), `NlRadix` multi-branch HTTP prefix caching + typing prefill, `<think>` effort streaming, and `< 30 ms` `/v1/sessions` persistent disk sessions across cold server restarts *(owner-verified RTX 4060 `M8.1`–`M8.4`: `562` warm NVFP4 slots, 4.2K Tensor-Core prefill `305.1–346.8 tok/s`, SoloSpec `4..8`-node tree up to `47.1 tok/s` greedy / `46.6 tok/s` sampled, `9.5 ms` `NlRadix` restore, `29.86 ms` cold-restart session load with bit-exact parity; `--gpu 0` for CPU, `--gpu 0 --gpu-head 1` for head-only)*. DiffusionGemma accepts one user turn with a fixed block schedule. Legacy `.vktxt` packages remain readable with `--text-cpu`. Decision and Fast-dLLM are separate models.
 
@@ -70,7 +75,7 @@ See the [Wave 14 owner guide](docs/FULL_GUIDE.md#wave-14-direct-gguf-and-archite
 
 ## Roadmap & Remaining Kernel Tuning
 
-All **`M0–M7.5`** milestones have shipped in `v1.9.0`–`v1.12.0`, and **`Wave M8` (`M8.1–M8.4`)** + **`Wave M9` (`M9.1–M9.4`)** are owner-verified on RTX 4060 (`5/5`, `0` failures across 6 local models). See the [M0–M9 inference roadmap](docs/INFERENCE_ROADMAP_M0_M6.md) for the full milestone table and RTX 4060 measurements.
+All **`M0–M12.3`** milestones, **LUT Execution Layer (`L0–L5`)**, **TinyASR (`A1–A4`)**, **Tracks `P2–P3`**, **Web Studio v2 (`v1.19.0`)**, and **Model Lab (`ML0–ML5`, `v1.20.0`)** have shipped and are owner-verified on RTX 4060 8 GB. See [INFERENCE_ROADMAP_M0_M6.md](docs/INFERENCE_ROADMAP_M0_M6.md), [MODEL_LAB_ROADMAP.md](docs/MODEL_LAB_ROADMAP.md), and [COMPETITIVE_ROADMAP.md](docs/COMPETITIVE_ROADMAP.md) for the full milestone and upcoming `Waves C0–C4` engineering plan.
 
 | Model | Architecture | Status |
 | :--- | :--- | :--- |

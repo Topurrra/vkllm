@@ -488,6 +488,8 @@ static void usage(void) {
         "  --lora PATH[:SCALE]             attach runtime LoRA adapter (PEFT dir, .safetensors, or .gguf; repeatable up to 4)\n"
         "  --merge-lora -m BASE.vklm ADAPTER[:SCALE] [...] -o OUT.vklm  stream-merge LoRA adapter(s) permanently into .vklm\n"
         "  --merge RECIPE.json -o OUT.vklm stream-merge models (linear, slerp, task, ties, dare-ties, passthrough Franken-models)\n"
+        "  --bench         run reproducible pp/tg benchmark (options: --pp N, --tg N, --reps N, --warmup N, --bench-json, --bench-out FILE)\n"
+        "  --vram-limit N  cap usable Vulkan GPU VRAM to N MiB (sets VKLLM_VRAM_LIMIT_MIB) for reproducible low-VRAM testing\n"
         "  --bench-ram     measure how fast this computer reads RAM (the speed limit for writing)\n"
         "  --profile       after each answer, show where the time went\n"
         "  --decide FILE   JEV decision model: answer the typed questions in FILE.json (- = stdin) in one pass each and print\n"
@@ -717,7 +719,8 @@ static void tk_chat(Toks *t, const Tokenizer *tok, const char *s) {
 typedef struct { int im_start, im_end, eot, think, think_end, img, vstart, vend, tc, tc_end, tr, tr_end, added0; } Special;
 static Special SP;
 static int g_eom = -1;   /* Llama 3.1+: <|eom_id|> ends a message that expects a tool answer (a tool call) */
-static int is_stop(int id) { return id == SP.im_end || id == SP.eot || id == g_eom; }
+static int g_bench_no_eos = 0;
+static int is_stop(int id) { if (g_bench_no_eos) return 0; return id == SP.im_end || id == SP.eot || id == g_eom; }
 
 /* An image inside the prompt: rows*cols vectors that replace <|image_pad|> tokens. */
 typedef struct { int at, rows, cols; float *emb; } ImgSpan;
@@ -3877,6 +3880,224 @@ static void bench_task(void *vc, int task, int thread) {
     const uint64_t *p = c->buf + (size_t)task * c->n_per;
     c->sum[thread & 255] += auto_stream_sum(p,c->n_per);
 }
+static void bench_sink_tok(void *u, int id) { (void)u; (void)id; }
+static int bench_sink_stop(void *u) { (void)u; return ctrlc_pressed(); }
+
+static int cmp_double_asc(const void *a, const void *b) {
+    double da = *(const double *)a, db = *(const double *)b;
+    return (da > db) - (da < db);
+}
+
+static void bench_stats(const double *vals, int n, double *out_med, double *out_mean, double *out_std, double *out_min, double *out_max) {
+    double tmp[32];
+    if (n > 32) n = 32;
+    if (n <= 0) { *out_med = *out_mean = *out_std = *out_min = *out_max = 0.0; return; }
+    double sum = 0.0;
+    for (int i = 0; i < n; i++) { tmp[i] = vals[i]; sum += vals[i]; }
+    qsort(tmp, (size_t)n, sizeof(double), cmp_double_asc);
+    *out_mean = sum / (double)n;
+    *out_med = (n & 1) ? tmp[n / 2] : 0.5 * (tmp[n / 2 - 1] + tmp[n / 2]);
+    *out_min = tmp[0];
+    *out_max = tmp[n - 1];
+    double var = 0.0;
+    for (int i = 0; i < n; i++) { double d = tmp[i] - *out_mean; var += d * d; }
+    *out_std = (n > 1) ? sqrt(var / (double)(n - 1)) : 0.0;
+}
+
+static int run_bench_model(Model *m, const Settings *s_in, int pp, int tg, int reps, int warmup,
+                           int json_stdout, const char *json_out_path) {
+    if (pp < 0) pp = 512;
+    if (tg < 0) tg = 128;
+    if (pp == 0 && tg == 0) { fprintf(stderr, "error: --bench requires --pp > 0 or --tg > 0\n"); return 1; }
+    if (reps < 1) reps = 1;
+    if (reps > 25) reps = 25;
+    if (warmup < 0) warmup = 0;
+    if (warmup > 5) warmup = 5;
+
+    int ctx = model_ctx(m);
+    if (pp + 16 > ctx || tg + 32 > ctx) {
+        fprintf(stderr, "error: --bench pp=%d tg=%d exceeds model context %d (pass -c %d)\n",
+                pp, tg, ctx, (pp > tg ? pp : tg) + 64);
+        return 1;
+    }
+
+    const Tokenizer *tok = model_tokenizer(m);
+    int V = model_vocab(m);
+    float *logits = (float *)malloc((size_t)V * sizeof(float));
+    if (!logits) { fprintf(stderr, "error: --bench out of memory\n"); return 1; }
+
+    /* Realistic multi-sentence technical seed so BPE & MoE routers see authentic Zipf distributions. */
+    static const char *BENCH_SEED =
+        "Modern processor performance is governed by the balance between arithmetic throughput and "
+        "memory hierarchy bandwidth across L1, L2, L3 caches and main DRAM. When matrix-vector "
+        "multiplication streams quantized weights one token at a time, effective bytes moved per "
+        "second sets the decode ceiling, whereas batched prefill amortizes weight reads across "
+        "many tokens and saturates tensor cores. Explain step by step with concrete numbers how "
+        "virtual memory paging, SIMD vector registers, and sparse expert caching interact: 1. ";
+    int seed_ids[512];
+    int n_seed = tok_encode(tok, BENCH_SEED, strlen(BENCH_SEED), seed_ids, 512);
+    if (n_seed < 8) {
+        n_seed = 32;
+        for (int i = 0; i < n_seed; i++) seed_ids[i] = 100 + (i % (V > 200 ? 100 : 1));
+    }
+
+    int *pp_ids = NULL;
+    if (pp > 0) {
+        pp_ids = (int *)malloc((size_t)pp * sizeof(int));
+        if (!pp_ids) { free(logits); return 1; }
+        for (int i = 0; i < pp; i++) pp_ids[i] = seed_ids[i % n_seed];
+    }
+
+    int tg_seed_n = n_seed < 24 ? n_seed : 24;
+    Settings sb = *s_in;
+    sb.quiet = 1;
+    sb.max_tokens = tg;
+    if (!opt_is_set(find_opt("temperature"))) sb.temperature = 0.0;
+
+    GenHook sink = { bench_sink_tok, bench_sink_stop, NULL };
+    GenHook *prev_hook = g_hook;
+    g_hook = &sink;
+
+    double pp_tps[32] = {0}, tg_tps[32] = {0};
+    long total_drafted = 0, total_accepted = 0;
+    int last_spec_kind = SPEC_KIND_NONE;
+    int actual_tg = 0;
+
+    for (int r = -warmup; r < reps; r++) {
+        if (ctrlc_pressed()) break;
+        if (pp > 0) {
+            model_reset(m);
+            double t0 = now_sec();
+            int rc = model_forward(m, pp_ids, pp, logits, 0);
+            double dt = now_sec() - t0;
+            if (rc != 0) {
+                fprintf(stderr, "error: --bench prefill failed (rc=%d)\n", rc);
+                g_hook = prev_hook; free(pp_ids); free(logits); return 1;
+            }
+            if (r >= 0) pp_tps[r] = (double)pp / (dt > 1e-9 ? dt : 1e-9);
+        }
+        if (tg > 0) {
+            model_reset(m);
+            Toks pr = {0};
+            for (int i = 0; i < tg_seed_n; i++) tk_push(&pr, seed_ids[i]);
+            Images im = {0};
+            SpecStats st = {0};
+            g_bench_no_eos = 1;
+            (void)generate_core(m, &sb, &pr, &im, logits, 0, &st, NULL, NULL);
+            g_bench_no_eos = 0;
+            free(pr.v);
+            if (r >= 0) {
+                double dt = g_gt.decode_s > 1e-9 ? g_gt.decode_s : 1e-9;
+                tg_tps[r] = (double)g_gt.n_gen / dt;
+                actual_tg = g_gt.n_gen;
+                total_drafted += st.drafted;
+                total_accepted += st.accepted;
+                if (st.kind != SPEC_KIND_NONE) last_spec_kind = st.kind;
+            }
+        }
+    }
+    g_hook = prev_hook;
+    free(pp_ids);
+    free(logits);
+
+    double pp_med = 0, pp_mean = 0, pp_std = 0, pp_min = 0, pp_max = 0;
+    double tg_med = 0, tg_mean = 0, tg_std = 0, tg_min = 0, tg_max = 0;
+    if (pp > 0) bench_stats(pp_tps, reps, &pp_med, &pp_mean, &pp_std, &pp_min, &pp_max);
+    if (tg > 0) bench_stats(tg_tps, reps, &tg_med, &tg_mean, &tg_std, &tg_min, &tg_max);
+
+    /* Active bytes per token & file size via ModelMeta */
+    uint64_t file_bytes = 0, active_bytes = 0;
+    ModelMeta *meta = NULL;
+    char mdet[128] = "";
+    if (model_meta_open(s_in->model, &meta, mdet, sizeof mdet) == MODEL_META_OK && meta) {
+        const ModelFileInfo *fi = model_meta_info(meta);
+        file_bytes = fi->file_bytes;
+        active_bytes = fi->dense_bytes;
+        if (fi->experts > 0 && fi->expert_bytes > 0) {
+            int topk = model_cfg(m, C_TOPK);
+            if (topk <= 0) topk = 1;
+            active_bytes += (uint64_t)((double)fi->expert_bytes * (double)topk / (double)fi->experts);
+        }
+        model_meta_free(meta);
+    }
+    double eff_gbps = (active_bytes > 0 && tg_med > 0.0) ? ((double)active_bytes * tg_med / 1e9) : 0.0;
+    double accept_pct = (total_drafted > 0) ? (100.0 * (double)total_accepted / (double)total_drafted) : -1.0;
+
+    const char *mbase = s_in->model;
+    const char *sl = strrchr(mbase, '/'), *bs = strrchr(mbase, '\\');
+    if (bs && (!sl || bs > sl)) sl = bs;
+    if (sl) mbase = sl + 1;
+
+    char backend[96];
+    int gl = model_gpu_layers(m), nl = model_cfg(m, C_LAYERS);
+    if (gl > 0) snprintf(backend, sizeof backend, "Vulkan %d/%dL + %dt", gl, nl, pool_size());
+    else snprintf(backend, sizeof backend, "CPU %dt", pool_size());
+
+    char notes[128] = "";
+    if (accept_pct >= 0.0)
+        snprintf(notes, sizeof notes, "spec(%d) %.1f%% (%ld/%ld)", last_spec_kind, accept_pct, total_accepted, total_drafted);
+    else
+        snprintf(notes, sizeof notes, "reps=%d warmup=%d", reps, warmup);
+
+    if (!json_stdout) {
+        printf("\n| model | size | active/tok | backend | test | t/s (median +/- std) | eff GB/s | notes |\n");
+        printf("| --- | ---: | ---: | --- | --- | ---: | ---: | --- |\n");
+        if (pp > 0) {
+            printf("| %s | %.2f GB | %.2f GB | %s | pp%d | %.1f +/- %.1f | — | reps=%d warmup=%d |\n",
+                   mbase, file_bytes / 1e9, active_bytes / 1e9, backend, pp, pp_med, pp_std, reps, warmup);
+        }
+        if (tg > 0) {
+            printf("| %s | %.2f GB | %.2f GB | %s | tg%d | %.1f +/- %.1f | %.1f | %s |\n",
+                   mbase, file_bytes / 1e9, active_bytes / 1e9, backend, actual_tg > 0 ? actual_tg : tg,
+                   tg_med, tg_std, eff_gbps, notes);
+        }
+        fflush(stdout);
+    }
+
+    if (json_stdout || (json_out_path && json_out_path[0])) {
+        cJSON *root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "schema", "vkllm.bench/v1");
+        cJSON_AddStringToObject(root, "model", mbase);
+        cJSON_AddStringToObject(root, "backend", backend);
+        cJSON_AddNumberToObject(root, "file_gb", file_bytes / 1e9);
+        cJSON_AddNumberToObject(root, "active_gb_per_tok", active_bytes / 1e9);
+        cJSON_AddNumberToObject(root, "gpu_layers", gl);
+        cJSON_AddNumberToObject(root, "total_layers", nl);
+        cJSON_AddNumberToObject(root, "threads", pool_size());
+        cJSON_AddNumberToObject(root, "reps", reps);
+        cJSON_AddNumberToObject(root, "warmup", warmup);
+        if (pp > 0) {
+            cJSON_AddNumberToObject(root, "pp_tokens", pp);
+            cJSON_AddNumberToObject(root, "pp_median_tok_s", pp_med);
+            cJSON_AddNumberToObject(root, "pp_std_tok_s", pp_std);
+        }
+        if (tg > 0) {
+            cJSON_AddNumberToObject(root, "tg_tokens", actual_tg > 0 ? actual_tg : tg);
+            cJSON_AddNumberToObject(root, "tg_median_tok_s", tg_med);
+            cJSON_AddNumberToObject(root, "tg_std_tok_s", tg_std);
+            cJSON_AddNumberToObject(root, "effective_decode_gbps", eff_gbps);
+        }
+        if (accept_pct >= 0.0) {
+            cJSON_AddNumberToObject(root, "spec_kind", last_spec_kind);
+            cJSON_AddNumberToObject(root, "spec_accept_pct", accept_pct);
+            cJSON_AddNumberToObject(root, "spec_accepted", (double)total_accepted);
+            cJSON_AddNumberToObject(root, "spec_drafted", (double)total_drafted);
+        }
+        char *js = json_stdout ? cJSON_PrintUnformatted(root) : cJSON_Print(root);
+        cJSON_Delete(root);
+        if (js) {
+            if (json_stdout) { puts(js); fflush(stdout); }
+            if (json_out_path && json_out_path[0]) {
+                FILE *f = fopen_utf8(json_out_path, "wb");
+                if (f) { fwrite(js, 1, strlen(js), f); fputc('\n', f); fclose(f); }
+                else fprintf(stderr, "warning: cannot write --bench-out '%s'\n", json_out_path);
+            }
+            free(js);
+        }
+    }
+    return 0;
+}
+
 static int run_bench_ram(const char *model_path) {
     size_t bytes = (size_t)1 << 30, tasks = 256;
     uint64_t *buf = (uint64_t *)aligned_alloc64(bytes);
@@ -15757,6 +15978,25 @@ int main(int argc, char **argv) {
         memmove(argv+1,argv+2,(size_t)(argc-2)*sizeof *argv);
         argv[--argc]=NULL;
     }
+    /* Apply --vram-limit <MiB> early so gpu_probe, Smart Auto, --bench, --eval, and --serve all honor it. */
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-p") || !strcmp(a, "-f") || !strcmp(a, "-s") || !strcmp(a, "-m") || !strcmp(a, "--model") || !strcmp(a, "--config")) {
+            i++; continue;
+        }
+        if (!strcmp(a, "--vram-limit")) {
+            if (i + 1 >= argc) { fputs("--vram-limit needs a value in MiB (e.g. --vram-limit 4096)\n", stderr); return 2; }
+            long long mib = strtoll(argv[++i], NULL, 10);
+            if (mib < 64 || mib > 1048576LL) { fputs("--vram-limit expects 64..1048576 MiB\n", stderr); return 2; }
+            char buf[32];
+            snprintf(buf, sizeof buf, "%lld", mib);
+#ifdef _WIN32
+            _putenv_s("VKLLM_VRAM_LIMIT_MIB", buf);
+#else
+            setenv("VKLLM_VRAM_LIMIT_MIB", buf, 1);
+#endif
+        }
+    }
     if (argc > 1 && !strcmp(argv[1], "--solospec-check")) {
         if (argc!=4) { fputs("usage: vkllm --solospec-check BASE.vklm DIR\n",stderr); return 2; }
         char err[512]={0};
@@ -15833,7 +16073,8 @@ int main(int argc, char **argv) {
     const char *prompt = NULL, *prompt_file = NULL, *cfg_arg = NULL;
     ModelConfig model_cfg_file={0};
     const char *images[16]; int n_images = 0;
-    int raw = 0, loopres = 0, list_gpus = 0, show_cfg = 0, gpu_check = 0, bench_ram = 0, fast_always = 0, list_columns = 0, skip_all = 0;
+    int raw = 0, loopres = 0, list_gpus = 0, show_cfg = 0, gpu_check = 0, bench_ram = 0, bench_mode = 0, bench_pp = 512, bench_tg = 128, bench_reps = 3, bench_warmup = 1, bench_json = 0, fast_always = 0, list_columns = 0, skip_all = 0;
+    const char *bench_out = NULL;
     const char *logits_test = NULL, *logits_out = NULL, *tokenize_file = NULL, *mtp_out = NULL, *prompt_ids = NULL, *tools_dump = NULL, *prompt_dump = NULL, *dflash_out = NULL, *hidden_dump = NULL;
     const char *vis_test[4] = {0};
     const char *decide_file = NULL; int decide_max_state = 1024, decide_debug = 0;
@@ -15958,6 +16199,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--pull-only")) pull_only = 1;
         else if (!strcmp(a, "--pull-dry")) pull_dry = 1;
         else if (!strcmp(a, "--bench-ram")) bench_ram = 1;
+        else if (!strcmp(a, "--bench")) bench_mode = 1;
+        else if (!strcmp(a, "--pp")) bench_pp = atoi(NEXT);
+        else if (!strcmp(a, "--tg")) bench_tg = atoi(NEXT);
+        else if (!strcmp(a, "--reps")) bench_reps = atoi(NEXT);
+        else if (!strcmp(a, "--warmup")) bench_warmup = atoi(NEXT);
+        else if (!strcmp(a, "--bench-json")) { bench_mode = 1; bench_json = 1; }
+        else if (!strcmp(a, "--bench-out")) { bench_mode = 1; bench_out = NEXT; }
+        else if (!strcmp(a, "--vram-limit")) { (void)NEXT; }
         else if (!strcmp(a, "--show-config")) show_cfg = 1;
         else if (!strcmp(a, "--logits-test")) { logits_test = NEXT; logits_out = NEXT; }
         else if (!strcmp(a, "--prompt-ids")) prompt_ids = NEXT;   /* test: prompt as token ids, answer as ids */
@@ -17045,6 +17294,14 @@ int main(int argc, char **argv) {
                                 effort_default, sizeof effort_default, chat_err, sizeof chat_err) != 0) {
         fprintf(stderr, "error: %s\n", chat_err[0] ? chat_err : "tokenizer lacks chat tokens");
         return 1;
+    }
+    if (bench_mode) {
+        if (opt_is_set(find_opt("max_tokens")) && bench_tg == 128 && s.max_tokens > 0) bench_tg = s.max_tokens;
+        if (prompt && prompt[0] && strspn(prompt, "0123456789") == strlen(prompt)) bench_pp = atoi(prompt);
+        int brc = run_bench_model(m, &s, bench_pp, bench_tg, bench_reps, bench_warmup, bench_json, bench_out);
+        dlm_close_global();
+        model_free(m);
+        return brc;
     }
 
     /* tools */

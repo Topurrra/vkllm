@@ -18,12 +18,15 @@ Grounded in the `v1.20.0` codebase and side-by-side comparisons against `llama.c
 
 ---
 
-## Wave C1 — Structured Output Grammar & Agent Protocol Parity *(Next)*
-- **C1.1 Native C23 GBNF & JSON-Schema Masker (`--grammar`, `--json-schema`, `response_format`):** Zero-dependency pushdown automaton masking invalid token logits before CPU/GPU sampling on `/v1/chat/completions` and `/v1/messages`.
-- **C1.2 Table-Driven Chat/Tool Parsers + Mistral `[TOOL_CALLS]`:** Load model chat templates and unify tool parsing across Qwen, Gemma, Llama, Nemotron, and Mistral.
-- **C1.3 `/v1/embeddings` & `/v1/responses`:** Co-resident compact embedding model under one memory budget alongside chat + JEV + TinyASR, plus OpenAI Responses API adapter.
+## Wave C1 — Structured Output Grammar & Agent Protocol Parity *(Shipped)*
 
-## Wave C2 — Matrix-Core Decode, Fused MoE & Multi-Vendor Vulkan
+| Item | Deliverable | Status |
+|---|---|---|
+| **C1.1** | Native C23 GBNF & JSON-Schema PDA masker (`--grammar`, `--grammar-file`, `--json-schema`, `--grammar-check`, OpenAI `response_format`, Anthropic `output_config.format`, top-level `grammar`, zero-malloc per-step masking with UTF-8 multi-byte split safety) | **Shipped** |
+| **C1.2** | Table-driven `ToolFormatSpec` chat/tool registry + Mistral v3 / Tekken `[AVAILABLE_TOOLS]` / `[TOOL_CALLS]` / `[TOOL_RESULTS]` multi-call parsing & `tool_choice` forcing | **Shipped** |
+| **C1.3** | `POST /v1/embeddings` (`float` & `base64`, `mean`/`last` pooling, `dimensions`, unit L2 norm, co-resident `--embed-model` / `VKLLM_EMBED_MODEL`) & stateful `POST/GET/DELETE /v1/responses` (OpenAI Responses API + SSE + `previous_response_id` radix continuation) | **Shipped** |
+
+## Wave C2 — Matrix-Core Decode, Fused MoE & Multi-Vendor Vulkan *(Next)*
 - **C2.1 AMD RDNA & Intel Arc Subgroup-Control + Dynamic `coopmat` Tiles:** Honor `VK_EXT_subgroup_size_control` (`min <= 32 <= max`) across `dp4a`, `nl_sub32`, and `subgroup_k` in `src/gpu_vk.c`, and query driver `VkCooperativeMatrixPropertiesKHR` tile sizes dynamically.
 - **C2.2 Small-Batch Matrix-Core Verify/Decode (`T = 2..8`) + Fused MoE (`-fmoe`):** Accelerate MTP/DFlash/tree verify and `--max-slots` decode on Tensor Cores / WMMA / XMX, plus fused `Gate+Up+SwiGLU+Down` MoE kernels on AVX2/AVX-512/NEON and Vulkan.
 - **C2.3 Class-LRU Expert Cache + Spec Depth Autotune + Sampled GPU Chaining:** Report `expert_hit_pct`, auto-tune draft depth from rolling acceptance rate, and extend `gpu_chain` to sampled decode via GPU Gumbel sampling.

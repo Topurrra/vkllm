@@ -50,6 +50,7 @@
 #include "pull.h"
 #include "convert.h"
 #include "cli/cvec_extract.h"
+#include "cli/gbnf_grammar.h"
 #include "forecast_model.h"
 #include <inttypes.h>
 #include <time.h>
@@ -66,7 +67,7 @@
 
 /* ================================================================ settings */
 typedef struct {
-    char model[1024], system[4096], effort[16], prompt_file[1024], tools[1024], tool_approval[16], tool_log[1024], draft_model[1024], solospec[1024];
+    char model[1024], embed_model[1024], system[4096], effort[16], prompt_file[1024], tools[1024], tool_approval[16], tool_log[1024], draft_model[1024], solospec[1024];
     char models_dir[1024];
     char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16], kv_ssd[1024], lut[16];
     char lora[2048];
@@ -89,6 +90,7 @@ typedef struct { const char *name; int type; size_t off, size; const char *help;
 #define S_DBL(f) T_DBL, offsetof(Settings, f), 0
 static const Opt OPTS[] = {
     {"model", S_STR(model), "model file made by tools/convert.py"},
+    {"embed_model", S_STR(embed_model), "optional co-resident embedding model (.vklm or .gguf) for POST /v1/embeddings"},
     {"models_dir", S_STR(models_dir), "local model library (search subfolders by unique filename)"},
     {"system", S_STR(system), "system prompt (instructions for the assistant)"},
     {"effort", S_STR(effort), "thinking: auto (the model's default), off, none, on, low, medium, high, xhigh"},
@@ -741,6 +743,8 @@ static int g_think_unset;   /* ... and effort = auto: write no <think> tag at al
 /* The [INST] / Zephyr templates (Mistral, Llama 2, TinyLlama). g_sys_hold: the system prompt that goes into a user turn (the first one; Mistral v0.3's template
    puts it into the last one, the server arranges that). */
 static int g_kind, g_bos_id = -1, g_eos_id = -1, g_inst = -1, g_inst_end = -1;
+static ToolFormatKind g_tool_fmt = TOOL_FMT_NONE;
+static int g_mis_at = -1, g_mis_at_end = -1, g_mis_tc = -1, g_mis_tr = -1, g_mis_tr_end = -1;
 static int g_phi_sys = -1, g_phi_user = -1, g_phi_asst = -1, g_si_effort = 0;
 static const char *si_effort_level(const char *e) {
     if (!e || !e[0] || !strcmp(e, "auto") || !strcmp(e, "on") || !strcmp(e, "medium")) return "medium";
@@ -880,6 +884,8 @@ typedef struct {
     char *buf; size_t n, cap;            /* the call being written */
     char tail[24]; int ntail;            /* the last bytes outside calls (to spot a bare <function=) */
     char *calls[16]; int ncalls;         /* finished calls of this answer */
+    GbnfSampler *gbnf;                   /* Wave C1.1: optional GBNF / JSON-Schema PDA masker */
+    int eos_ids[6], n_eos;               /* stop token IDs allowed only when gbnf->can_end */
     struct {
         int report;
         const char *state;
@@ -954,10 +960,23 @@ static void cs_put(CallState *cs, const char *b, size_t n) {
     if (cs->n + n + 1 > cs->cap) { cs->cap = (cs->n + n + 1) * 2 + 256; cs->buf = (char *)realloc(cs->buf, cs->cap); }
     memcpy(cs->buf + cs->n, b, n); cs->n += n; cs->buf[cs->n] = 0;
 }
+static void cs_init_eos(CallState *cs) {
+    if (!cs) return;
+    cs->n_eos = 0;
+    int cands[5] = { SP.im_end, SP.eot, g_eos_id, g_eom,
+                     (g_kind == CHAT_KIND_GEMMA4 || g_kind == CHAT_KIND_MUSE) ? g_inst_end : -1 };
+    for (int i = 0; i < 5 && cs->n_eos < 6; i++) {
+        if (cands[i] < 0) continue;
+        int dup = 0;
+        for (int j = 0; j < cs->n_eos; j++) if (cs->eos_ids[j] == cands[i]) { dup = 1; break; }
+        if (!dup) cs->eos_ids[cs->n_eos++] = cands[i];
+    }
+}
 static void cs_start(CallState *cs, int thinking) {
     for (int i = 0; i < cs->ncalls; i++) free(cs->calls[i]);
     cs->ncalls = 0; cs->in_call = 0; cs->thinking = thinking; cs->bare = 0; cs->started = 0;
     cs->tail[0] = '\n'; cs->ntail = 1;
+    if (cs->gbnf) gbnf_sampler_reset(cs->gbnf);
 }
 static void cs_begin(CallState *cs, int bare) {
     cs->in_call = 1; cs->bare = bare; cs->n = 0;
@@ -967,12 +986,18 @@ static void cs_begin(CallState *cs, int bare) {
 static void cs_end(CallState *cs) {
     if (cs->in_call && cs->ncalls < 16) {
         cs_put(cs, "", 0);
-        char *c = cs->bare == 2 ? xml_call_to_qwen(cs->buf) : cs->bare == 3 ? json_call_to_qwen(cs->buf) : str_dup(cs->buf);
-        if (cs->bare == 3 && !c[0]) free(c);   /* JSON that is not a call */
-        else {
-            if (cs->grammar.report)
-                cs->grammar.closed[cs->ncalls] = cs->bare <= 1 && cf_done(&cs->f) ? now_sec() : -1.0;
-            cs->calls[cs->ncalls++] = c;
+        if (cs->bare == 4) {
+            char *mcalls[16] = {0};
+            int nm = mistral_calls_to_qwen(cs->buf, mcalls, 16 - cs->ncalls);
+            for (int i = 0; i < nm; i++) cs->calls[cs->ncalls++] = mcalls[i];
+        } else {
+            char *c = cs->bare == 2 ? xml_call_to_qwen(cs->buf) : cs->bare == 3 ? json_call_to_qwen(cs->buf) : str_dup(cs->buf);
+            if (cs->bare == 3 && !c[0]) free(c);   /* JSON that is not a call */
+            else {
+                if (cs->grammar.report)
+                    cs->grammar.closed[cs->ncalls] = cs->bare <= 1 && cf_done(&cs->f) ? now_sec() : -1.0;
+                cs->calls[cs->ncalls++] = c;
+            }
         }
     }
     cs->in_call = 0; cs->tail[0] = '\n'; cs->ntail = 1;
@@ -982,6 +1007,14 @@ static void cs_feed(CallState *cs, const Tokenizer *tok, int id) {
     if (!cs) return;
     if (id == SP.think) { cs->thinking = 1; return; }
     if (id == SP.think_end) { cs->thinking = 0; cs->tail[0] = '\n'; cs->ntail = 1; return; }
+    if (cs->gbnf && !cs->thinking && id >= 0 && id < SP.added0 && !(g_low_special && tok->is_special[id])) {
+        int is_e = 0;
+        for (int e = 0; e < cs->n_eos; e++) if (cs->eos_ids[e] == id) { is_e = 1; break; }
+        if (!is_e) {
+            int glen = 0; const uint8_t *gb = tok_bytes(tok, id, &glen);
+            if (glen > 0) gbnf_accept_bytes(cs->gbnf, gb, glen);
+        }
+    }
     if (!cs->thinking && cs->force_pfx_pos < cs->force_pfx_len && id >= 0 && id < SP.added0) {
         int flen = 0; tok_bytes(tok, id, &flen);
         if (flen > 0) {
@@ -991,6 +1024,10 @@ static void cs_feed(CallState *cs, const Tokenizer *tok, int id) {
     }
     if (!cs->in_call) {
         if (cs->thinking) return;
+        if (g_tool_fmt == TOOL_FMT_MISTRAL && g_mis_tc >= 0 && id == g_mis_tc) {
+            if (!cs->no_calls) { cs->in_call = 1; cs->bare = 4; cs->n = 0; cf_init(&cs->f); cs->f.st = -1; }
+            return;
+        }
         if (id == SP.tc) { if (!cs->no_calls) cs_begin(cs, 0); return; }
         if (id >= SP.added0) { cs->ntail = 0; return; }
         int len; const uint8_t *b = tok_bytes(tok, id, &len);
@@ -1006,6 +1043,10 @@ static void cs_feed(CallState *cs, const Tokenizer *tok, int id) {
             if (cs->ntail == (int)sizeof cs->tail) { memmove(cs->tail, cs->tail + 1, sizeof cs->tail - 1); cs->ntail--; }
             cs->tail[cs->ntail++] = (char)b[i];
         }
+        if (g_tool_fmt == TOOL_FMT_MISTRAL && cs->ntail >= 12 && !memcmp(cs->tail + cs->ntail - 12, "[TOOL_CALLS]", 12) && !cs->no_calls) {
+            cs->in_call = 1; cs->bare = 4; cs->n = 0; cf_init(&cs->f); cs->f.st = -1;
+            return;
+        }
         if (cs->ntail >= 11 && !memcmp(cs->tail + cs->ntail - 11, "\n<function=", 11) && !cs->no_calls) cs_begin(cs, 1);
         if (g_tools_xml && cs->ntail >= 16 && !memcmp(cs->tail + cs->ntail - 16, XML_OPEN, 16) && !cs->no_calls) {   /* <function name=" */
             cs->in_call = 1; cs->bare = 2; cs->n = 0; cf_init(&cs->f); cs->f.st = -1;
@@ -1017,7 +1058,7 @@ static void cs_feed(CallState *cs, const Tokenizer *tok, int id) {
     int len; const uint8_t *b = tok_bytes(tok, id, &len);
     if (id >= SP.added0) len = 0;
     cs_put(cs, (const char *)b, (size_t)len);
-    if (cs->bare == 3) return;   /* the call is the rest of the answer */
+    if (cs->bare == 3 || cs->bare == 4) return;   /* the call is the rest of the answer */
     if (cs->bare == 2) {   /* the call ends with </function> */
         if (cs->n >= 11 && !memcmp(cs->buf + cs->n - 11, "</function>", 11)) cs_end(cs);
         return;
@@ -1041,8 +1082,21 @@ static int cs_allows(CallState *cs, const Tokenizer *tok, int id) {
    before checking legality: admissible low-rank words can carry nucleus mass. */
 static void cs_mask(CallState *cs, const Tokenizer *tok, float *lg) {
     if (!cs) return;
+    if (cs->gbnf && !cs->thinking) {
+        gbnf_mask_logits(cs->gbnf, tok, model_vocab(cs->m), SP.added0, g_low_special, cs->eos_ids, cs->n_eos, lg);
+        return;
+    }
     if (cs->no_calls && !cs->in_call && SP.tc >= 0) lg[SP.tc] = -INFINITY;
     if (cs->force_call && cs->ncalls == 0 && !cs->thinking) {
+        if (g_tool_fmt == TOOL_FMT_MISTRAL && g_mis_tc >= 0 && !cs->in_call) {
+            int V = model_vocab(cs->m);
+            if (g_mis_tc < V) {
+                if (!isfinite(lg[g_mis_tc])) lg[g_mis_tc] = 0.0f;
+                for (int i = 0; i < V; ++i)
+                    if (i != g_mis_tc) lg[i] = -INFINITY;
+                return;
+            }
+        }
         if (SP.tc >= 0 && !cs->in_call && cs->force_pfx_len == 0) {
             int V = model_vocab(cs->m);
             if (SP.tc < V) {
@@ -2146,7 +2200,7 @@ static float gpu_top_p(const Settings *s) {   /* the GPU compares a float sum wi
 /* A bounded GPU pick is valid only if it can represent the requested K and
    no per-token CPU legality mask can change between verification rows. */
 static int pick_setup(Model *m, const Settings *s, CallState *cs) {
-    if (!model_gpu_head(m) || (cs && (cs->filter || cs->no_calls || cs->force_call))) return 0;
+    if (!model_gpu_head(m) || (cs && (cs->filter || cs->no_calls || cs->force_call || cs->gbnf))) return 0;
     int full_vocab_gpu = s->temperature > 0 && s->top_k == 0 && s->top_p >= 0.9999 && s->gpu_sample;
     if (s->temperature > 0 && ((float)s->temperature == 0.0f || s->temperature > FLT_MAX)) return 0;
     if (s->temperature > 0 && !full_vocab_gpu && (s->top_k < 1 || s->top_k > PICK_MAX)) return 0;
@@ -2166,7 +2220,7 @@ static void gpu_rand(Model *m, const Settings *s, int n) {
 }
 static void gpu_take(int k) { while (k-- > 0) rng_float(); }
 static int in_filtered_call(const CallState *cs) {
-    return cs && ((cs->filter && cs->in_call) || (cs->force_call && cs->ncalls == 0 && !cs->thinking));
+    return cs && ((cs->filter && cs->in_call) || (cs->force_call && cs->ncalls == 0 && !cs->thinking) || (cs->gbnf && !cs->thinking));
 }
 /* the distribution for row a of the last forward: from the picked words, or from the logits (cs_mask first). A row whose call
    state changed into a filtered call after the forward gets its full logits from the CPU (model_row_logits). */
@@ -2636,7 +2690,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         !trusted_floor && !use_df && !use_lm && !use_ss && !use_mtp)
         qv=model_quest_begin(m,s->quest_pages,s->quest_recent,s->max_tokens,&qv_reason);
     const char *grammar_inactive = !s->grammar_head ? "off" :
-        !cs || !cs->filter || cs->no_calls ? "no-filtered-qwen-tools" :
+        !cs || !cs->filter || cs->no_calls || cs->gbnf ? "no-filtered-qwen-tools" :
         use_mtp || use_df || use_lm || use_ss || s->copy_index || s->spec_cost ? "competing-draft" :
         s->memory_pressure || s->sustained_policy || session_features(m).weight_io ? "competing-runtime-pilot" :
         !model_grammar_head_available(m) ? "unsupported-model-or-device" :
@@ -3213,7 +3267,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
 #ifdef VKLLM_METAL
             if (!pick && !trace_scores && !qv && !use_mtp && !use_df && !use_lm && !indexed &&
                 !use_ss && !s->fast_scores && s->gpu_sample && s->temperature<=0 &&
-                !(cs && (cs->filter || cs->no_calls || cs->force_call || cs->in_call)))
+                !(cs && (cs->filter || cs->no_calls || cs->force_call || cs->in_call || cs->gbnf)))
                 pick=model_apple_greedy(m,(float)s->presence_penalty);
 #endif
             if (chain && pick && (!td || session_features(m).thinking_chain || model_truncatable(m) || session_chain_can_trim(m))) {
@@ -3693,7 +3747,7 @@ static int generate_core(Model *m, const Settings *s, Toks *prompt, Images *im, 
         model_runtime_set(m,MODEL_RT_SCORING,tracked);
     }
     if (d.c && seen && (!spec || vl)) {
-        int approx = s->fast_scores && !(cs && (cs->filter || cs->no_calls || cs->force_call)) && s->presence_penalty >= 0.0 &&
+        int approx = s->fast_scores && !(cs && (cs->filter || cs->no_calls || cs->force_call || cs->gbnf)) && s->presence_penalty >= 0.0 &&
                      (s->temperature <= 0 || (s->top_k >= 1 && s->top_k <= 40 && s->top_k < V));
         int prev = model_target_shortlist(m, approx);
         if (!g_hook) cli_begin();
@@ -4580,6 +4634,20 @@ static void assistant_start(Toks *p, const Tokenizer *tok, int family, int think
    the calls. The answers stay plain text (a tool cannot fake the template's words). */
 static void tool_results_tokens(Toks *p, const Tokenizer *tok, char **res, int n, int family, int close_prev) {
     if (close_prev) turn_end(p, tok);
+    if (g_tool_fmt == TOOL_FMT_MISTRAL) {
+        for (int i = 0; i < n; i++) {
+            if (g_mis_tr >= 0) tk_push(p, g_mis_tr); else tk_text(p, tok, "[TOOL_RESULTS]");
+            cJSON *obj = cJSON_CreateObject();
+            cJSON *parsed = server_json_parse(res[i]);
+            if (parsed) cJSON_AddItemToObject(obj, "content", parsed);
+            else cJSON_AddStringToObject(obj, "content", res[i]);
+            char *js = cJSON_PrintUnformatted(obj);
+            cJSON_Delete(obj);
+            if (js) { tk_text(p, tok, js); free(js); }
+            if (g_mis_tr_end >= 0) tk_push(p, g_mis_tr_end); else tk_text(p, tok, "[/TOOL_RESULTS]");
+        }
+        return;
+    }
     if (g_tools_json) {   /* Llama 3.1+: one ipython turn per answer, the answer as a JSON string */
         for (int i = 0; i < n; i++) {
             turn_start(p, tok, "ipython");
@@ -4673,6 +4741,22 @@ static void tools_system_tokens_json(Toks *t, const Tokenizer *tok, Tools *tools
     free(g_tools_hold); g_tools_hold = b.s;
 }
 static void tools_system_tokens(Toks *t, const Tokenizer *tok, Tools *tools, const char *system, int family, const char *effort_msg) {
+    if (g_tool_fmt == TOOL_FMT_MISTRAL) {
+        chat_start(t, tok, family, system, effort_msg);
+        if (g_mis_at >= 0) tk_push(t, g_mis_at); else tk_text(t, tok, "[AVAILABLE_TOOLS]");
+        tk_text(t, tok, "[");
+        for (int i = 0; i < tools_count(tools); i++) {
+            if (i) tk_text(t, tok, ", ");
+            char *j = tools_json(tools, i);
+            tk_text(t, tok, "{\"type\": \"function\", \"function\": ");
+            tk_text(t, tok, j ? j : "{}");
+            tk_text(t, tok, "}");
+            free(j);
+        }
+        tk_text(t, tok, "]");
+        if (g_mis_at_end >= 0) tk_push(t, g_mis_at_end); else tk_text(t, tok, "[/AVAILABLE_TOOLS]");
+        return;
+    }
     if (g_tools_xml) { tools_system_tokens_xml(t, tok, tools, system); return; }
     if (g_tools_json) { tools_system_tokens_json(t, tok, tools, system); return; }
     if (g_kind == CHAT_KIND_GEMMA4) {
@@ -5023,8 +5107,321 @@ typedef struct {
     char ini_path[1100];
     SpeechSession *asr_sess, *tts_sess;
     char asr_path[1024], asr_lang[32], tts_path[1024];
+    Model *embed_m;
+    char embed_loaded_path[1024];
     struct SrvContBatch *cb;
 } Srv;
+
+/* ---- Wave C1.1: Thread-local HTTP request grammar bridge (avoids modifying protected src/server.h) */
+typedef struct {
+    char *gbnf;
+    char *schema;
+    int json_obj;
+    int active;
+} SrvReqGrammar;
+
+#if defined(_MSC_VER)
+static __declspec(thread) SrvReqGrammar g_tls_req_gram;
+#else
+static _Thread_local SrvReqGrammar g_tls_req_gram;
+#endif
+
+void vkllm_srv_set_req_grammar(const char *gbnf_src, const char *schema_json, int json_obj) {
+    free(g_tls_req_gram.gbnf); g_tls_req_gram.gbnf = NULL;
+    free(g_tls_req_gram.schema); g_tls_req_gram.schema = NULL;
+    g_tls_req_gram.json_obj = 0;
+    g_tls_req_gram.active = 0;
+    if (gbnf_src && gbnf_src[0]) {
+        g_tls_req_gram.gbnf = str_dup(gbnf_src);
+        g_tls_req_gram.active = 1;
+    } else if (schema_json && schema_json[0]) {
+        g_tls_req_gram.schema = str_dup(schema_json);
+        g_tls_req_gram.active = 1;
+    } else if (json_obj) {
+        g_tls_req_gram.json_obj = 1;
+        g_tls_req_gram.active = 1;
+    }
+}
+
+static GbnfGrammar *srv_compile_req_grammar(const char *gbnf_src, const char *schema_json, int json_obj,
+                                            char *err, size_t err_cap) {
+    if (gbnf_src && gbnf_src[0]) return gbnf_compile(gbnf_src, err, err_cap);
+    if (schema_json && schema_json[0]) {
+        server_json_enter();
+        cJSON *sc = cJSON_Parse(schema_json);
+        server_json_leave();
+        if (!sc) {
+            if (err && err_cap) snprintf(err, err_cap, "JSON Schema is not valid JSON");
+            return NULL;
+        }
+        GbnfGrammar *g = gbnf_compile_json_schema(sc, err, err_cap);
+        cJSON_Delete(sc);
+        return g;
+    }
+    if (json_obj) return gbnf_compile_json_object(err, err_cap);
+    return NULL;
+}
+
+int vkllm_srv_validate_grammar(const char *gbnf_src, const char *schema_json, int json_obj,
+                               char *err, size_t err_cap) {
+    if ((!gbnf_src || !gbnf_src[0]) && (!schema_json || !schema_json[0]) && !json_obj) return 0;
+    GbnfGrammar *g = srv_compile_req_grammar(gbnf_src, schema_json, json_obj, err, err_cap);
+    if (!g) return -1;
+    gbnf_grammar_free(g);
+    return 0;
+}
+
+static int srv_path_equal(const char *a, const char *b);
+static void srv_discard_live(Srv *S);
+static void srv_stem(const char *path, char *out, size_t cap);
+
+/* ---- Wave C1.3: Co-resident /v1/embeddings engine (called by src/server.c via extern) */
+static char *srv_b64_encode_bytes(const uint8_t *src, size_t len) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t out_len = ((len + 2) / 3) * 4;
+    char *out = (char *)malloc(out_len + 1);
+    if (!out) return NULL;
+    size_t w = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = ((uint32_t)src[i] << 16);
+        if (i + 1 < len) v |= ((uint32_t)src[i + 1] << 8);
+        if (i + 2 < len) v |= (uint32_t)src[i + 2];
+        out[w++] = tbl[(v >> 18) & 63];
+        out[w++] = tbl[(v >> 12) & 63];
+        out[w++] = (i + 1 < len) ? tbl[(v >> 6) & 63] : '=';
+        out[w++] = (i + 2 < len) ? tbl[v & 63] : '=';
+    }
+    out[w] = 0;
+    return out;
+}
+
+static Model *srv_get_embed_model(Srv *S, int *is_dedicated, char *model_name, size_t name_cap,
+                                  char *err, size_t err_cap) {
+    *is_dedicated = 0;
+    const char *ep = S->base.embed_model;
+    if (ep && ep[0] && !srv_path_equal(ep, S->base.model)) {
+        if (S->embed_m && !srv_path_equal(ep, S->embed_loaded_path)) {
+            model_free(S->embed_m);
+            S->embed_m = NULL;
+            S->embed_loaded_path[0] = 0;
+        }
+        if (!S->embed_m) {
+            ModelOptions eo = {0};
+            eo.ctx_len = S->base.context > 8192 ? 8192 : (S->base.context < 512 ? 512 : S->base.context);
+            eo.batch = 256;
+            eo.preload = 1;
+            eo.repack = 1;
+            eo.gpu_layers = -1;
+            eo.gpu_device = S->base.gpu_device;
+            eo.gpu_head = 0;
+            eo.kv_type = KV_F16;
+            eo.ram_budget = S->base.ram_budget;
+            S->embed_m = model_load(ep, &eo);
+            if (!S->embed_m) {
+                /* Co-resident fallback: keep chat model's VRAM untouched by loading embedder on CPU */
+                eo.gpu_layers = 0;
+                S->embed_m = model_load(ep, &eo);
+            }
+            if (!S->embed_m) {
+                snprintf(err, err_cap, "cannot load co-resident embed_model '%s'", ep);
+                return NULL;
+            }
+            snprintf(S->embed_loaded_path, sizeof S->embed_loaded_path, "%s", ep);
+        }
+        *is_dedicated = 1;
+        srv_stem(ep, model_name, name_cap);
+        return S->embed_m;
+    }
+    if (S->m) {
+        snprintf(model_name, name_cap, "%s", S->model_id);
+        return S->m;
+    }
+    snprintf(err, err_cap, "no embedding-capable model loaded: pass --embed-model <file.vklm|file.gguf> to serve /v1/embeddings alongside this runtime");
+    return NULL;
+}
+
+static int srv_embed_tokenize_item(const Tokenizer *tok, const cJSON *item, Toks *out, char *err, size_t err_cap) {
+    out->n = 0;
+    if (cJSON_IsString(item) && item->valuestring) {
+        if (g_bos_id >= 0 && (g_chat_flags & CHAT_RAW_BOS)) tk_push(out, g_bos_id);
+        tk_text_n(out, tok, item->valuestring, strlen(item->valuestring));
+        if (out->n == 0) tk_push(out, g_bos_id >= 0 ? g_bos_id : 0);
+        return 0;
+    }
+    if (cJSON_IsArray(item) && cJSON_GetArraySize(item) > 0) {
+        for (const cJSON *t = item->child; t; t = t->next) {
+            if (!cJSON_IsNumber(t)) { snprintf(err, err_cap, "token array input must contain integers"); return -1; }
+            int id = (int)t->valuedouble;
+            if (id < 0 || id >= tok->n_vocab) { snprintf(err, err_cap, "token id %d out of range", id); return -1; }
+            tk_push(out, id);
+        }
+        return 0;
+    }
+    snprintf(err, err_cap, "'input' items must be strings or non-empty integer token arrays");
+    return -1;
+}
+
+char *vkllm_srv_embeddings(void *user, const cJSON *body, int (*alive)(void *), void *client, int *status) {
+    Srv *S = (Srv *)user;
+    *status = 200;
+    if (!S || !cJSON_IsObject(body)) { *status = 400; return NULL; }
+    const cJSON *inp = cJSON_GetObjectItemCaseSensitive(body, "input");
+    if (!inp) { *status = 400; return NULL; }
+
+    /* Normalize input into an array of items (string | int-array) */
+    const cJSON *items[256];
+    int n_items = 0;
+    if (cJSON_IsString(inp)) {
+        items[n_items++] = inp;
+    } else if (cJSON_IsArray(inp)) {
+        int sz = cJSON_GetArraySize(inp);
+        if (sz <= 0) { *status = 400; return NULL; }
+        if (cJSON_IsNumber(inp->child)) {
+            items[n_items++] = inp; /* single token-id array */
+        } else {
+            if (sz > 256) sz = 256;
+            for (const cJSON *it = inp->child; it && n_items < sz; it = it->next) items[n_items++] = it;
+        }
+    } else {
+        *status = 400;
+        return NULL;
+    }
+
+    const cJSON *ef = cJSON_GetObjectItemCaseSensitive(body, "encoding_format");
+    int as_b64 = (cJSON_IsString(ef) && ef->valuestring && !strcmp(ef->valuestring, "base64"));
+    const cJSON *jpool = cJSON_GetObjectItemCaseSensitive(body, "pooling");
+    int pool_last = (cJSON_IsString(jpool) && jpool->valuestring &&
+                     (!strcmp(jpool->valuestring, "last") || !strcmp(jpool->valuestring, "eos")));
+    const cJSON *jnorm = cJSON_GetObjectItemCaseSensitive(body, "normalize");
+    int do_norm = !(jnorm && cJSON_IsFalse(jnorm));
+    const cJSON *jdim = cJSON_GetObjectItemCaseSensitive(body, "dimensions");
+    int req_dims = cJSON_IsNumber(jdim) ? (int)jdim->valuedouble : 0;
+
+    int is_dedicated = 0;
+    char mname[256] = "", err[256] = "";
+    Model *em = srv_get_embed_model(S, &is_dedicated, mname, sizeof mname, err, sizeof err);
+    if (!em) {
+        *status = 400;
+        cJSON *er = cJSON_CreateObject(), *eo = cJSON_CreateObject();
+        cJSON_AddStringToObject(eo, "message", err);
+        cJSON_AddStringToObject(eo, "type", "invalid_request_error");
+        cJSON_AddItemToObject(er, "error", eo);
+        char *js = cJSON_PrintUnformatted(er); cJSON_Delete(er);
+        return js;
+    }
+
+    int D = model_cfg(em, C_HIDDEN);
+    int ctx = model_ctx(em);
+    int B = is_dedicated ? 256 : (S->base.batch > 0 && S->base.batch <= 512 ? S->base.batch : 64);
+    if (B > ctx) B = ctx;
+    int out_dim = (req_dims > 0 && req_dims < D) ? req_dims : D;
+    const Tokenizer *tok = model_tokenizer(em);
+
+    float *chunk_h = (float *)malloc(sizeof(float) * (size_t)B * (size_t)D);
+    double *accum = (double *)malloc(sizeof(double) * (size_t)D);
+    float *vec = (float *)malloc(sizeof(float) * (size_t)out_dim);
+    if (!chunk_h || !accum || !vec) {
+        free(chunk_h); free(accum); free(vec);
+        *status = 500;
+        return NULL;
+    }
+
+    cJSON *data = cJSON_CreateArray();
+    Toks tks = {0};
+    int total_toks = 0;
+    int failed = 0;
+
+    for (int idx = 0; idx < n_items; idx++) {
+        if (alive && !alive(client)) { *status = 499; failed = 1; break; }
+        if (srv_embed_tokenize_item(tok, items[idx], &tks, err, sizeof err) != 0) {
+            *status = 400; failed = 1; break;
+        }
+        if (tks.n >= ctx) {
+            snprintf(err, sizeof err, "embedding input %d has %d tokens, exceeding context %d", idx, tks.n, ctx);
+            *status = 400; failed = 1; break;
+        }
+        total_toks += tks.n;
+        if (!is_dedicated) srv_discard_live(S);
+        else model_reset(em);
+
+        memset(accum, 0, sizeof(double) * (size_t)D);
+        for (int pos = 0; pos < tks.n; pos += B) {
+            if (alive && !alive(client)) { *status = 499; failed = 1; break; }
+            int n = tks.n - pos;
+            if (n > B) n = B;
+            int is_last_chunk = (pos + n == tks.n);
+            int flags = pool_last ? (is_last_chunk ? FWD_HIDDEN : 0) : (FWD_HIDDEN | FWD_ALL_LOGITS);
+            float *out_ptr = flags ? chunk_h : NULL;
+            if (model_forward(em, tks.v + pos, n, out_ptr, flags) != 0) {
+                snprintf(err, sizeof err, "embedding forward pass failed");
+                *status = 500; failed = 1; break;
+            }
+            if (!pool_last) {
+                for (int r = 0; r < n; r++) {
+                    const float *row = chunk_h + (size_t)r * (size_t)D;
+                    for (int j = 0; j < D; j++) accum[j] += (double)row[j];
+                }
+            } else if (is_last_chunk) {
+                for (int j = 0; j < D; j++) accum[j] = (double)chunk_h[j];
+            }
+        }
+        model_reset(em);
+        if (failed) break;
+
+        double inv_cnt = pool_last ? 1.0 : (1.0 / (double)tks.n);
+        double norm2 = 0.0;
+        for (int j = 0; j < out_dim; j++) {
+            double v = accum[j] * inv_cnt;
+            vec[j] = (float)v;
+            norm2 += v * v;
+        }
+        if (do_norm) {
+            double inv_n = 1.0 / sqrt(norm2 + 1e-24);
+            for (int j = 0; j < out_dim; j++) vec[j] = (float)((double)vec[j] * inv_n);
+        }
+
+        cJSON *entry = cJSON_CreateObject();
+        cJSON_AddStringToObject(entry, "object", "embedding");
+        cJSON_AddNumberToObject(entry, "index", idx);
+        if (as_b64) {
+            char *b64 = srv_b64_encode_bytes((const uint8_t *)vec, (size_t)out_dim * sizeof(float));
+            cJSON_AddStringToObject(entry, "embedding", b64 ? b64 : "");
+            free(b64);
+        } else {
+            cJSON *arr = cJSON_CreateFloatArray(vec, out_dim);
+            cJSON_AddItemToObject(entry, "embedding", arr);
+        }
+        cJSON_AddItemToArray(data, entry);
+    }
+
+    free(tks.v);
+    free(chunk_h);
+    free(accum);
+    free(vec);
+
+    if (failed) {
+        cJSON_Delete(data);
+        if (*status == 499) return NULL;
+        cJSON *er = cJSON_CreateObject(), *eo = cJSON_CreateObject();
+        cJSON_AddStringToObject(eo, "message", err[0] ? err : "embedding request failed");
+        cJSON_AddStringToObject(eo, "type", *status == 400 ? "invalid_request_error" : "server_error");
+        cJSON_AddItemToObject(er, "error", eo);
+        char *js = cJSON_PrintUnformatted(er); cJSON_Delete(er);
+        return js;
+    }
+
+    cJSON *resp = cJSON_CreateObject();
+    cJSON_AddStringToObject(resp, "object", "list");
+    cJSON_AddItemToObject(resp, "data", data);
+    cJSON_AddStringToObject(resp, "model", mname);
+    cJSON *usage = cJSON_CreateObject();
+    cJSON_AddNumberToObject(usage, "prompt_tokens", total_toks);
+    cJSON_AddNumberToObject(usage, "total_tokens", total_toks);
+    cJSON_AddItemToObject(resp, "usage", usage);
+    char *js = cJSON_PrintUnformatted(resp);
+    cJSON_Delete(resp);
+    return js;
+}
 
 static void srv_img_free(Images *im) {
     if (!im) return;
@@ -5394,7 +5791,7 @@ static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinkin
         } else if (!strcmp(role, "assistant")) {
             const cJSON *calls = cJSON_GetObjectItemCaseSensitive(msg, "tool_calls");
             int nc = cJSON_IsArray(calls) ? cJSON_GetArraySize(calls) : 0;
-            if (nc && SP.tc < 0 && !g_tools_json && g_kind != CHAT_KIND_GEMMA4) { snprintf(err, errn, "this model cannot write tool calls"); free(sys.s); return -1; }
+            if (nc && SP.tc < 0 && !g_tools_json && g_kind != CHAT_KIND_GEMMA4 && g_tool_fmt != TOOL_FMT_MISTRAL) { snprintf(err, errn, "this model cannot write tool calls"); free(sys.s); return -1; }
             /* A history text match is not authorization to replay hidden
                reasoning. The scoped pilot never probes or publishes spans. */
             char *key = S->base.shared_prefix_pages || !S->prefix_cache ? NULL : srv_key(content, calls);
@@ -5426,6 +5823,20 @@ static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinkin
                 for (int k = 0; k < nc; k++) {
                     const cJSON *c = cJSON_GetArrayItem(calls, k), *nm = cJSON_GetObjectItemCaseSensitive(c, "name"), *ar = cJSON_GetObjectItemCaseSensitive(c, "arguments");
                     cJSON *args = cJSON_IsString(ar) ? server_json_parse(ar->valuestring) : NULL;
+                    if (g_tool_fmt == TOOL_FMT_MISTRAL) {
+                        if (k == 0) {
+                            if (g_mis_tc >= 0) tk_push(P, g_mis_tc); else tk_text(P, tok, "[TOOL_CALLS]");
+                            tk_text(P, tok, "[");
+                        } else tk_text(P, tok, ", ");
+                        cJSON *obj = cJSON_CreateObject();
+                        cJSON_AddStringToObject(obj, "name", cJSON_IsString(nm) ? nm->valuestring : "");
+                        cJSON_AddItemToObject(obj, "arguments", args ? args : cJSON_CreateObject());
+                        char *js = cJSON_PrintUnformatted(obj);
+                        cJSON_Delete(obj);
+                        if (js) { tk_text(P, tok, js); free(js); }
+                        if (k + 1 == nc) tk_text(P, tok, "]");
+                        continue;
+                    }
                     if (g_tools_json) {   /* Llama 3.1+: {"name": "...", "parameters": {...}}, one call per message */
                         if (k == 0) {
                             Sb t = {0};
@@ -5462,7 +5873,7 @@ static int srv_render_core(Srv *S, const ChatRequest *rq, Tools *tl, int thinkin
             }
             free(key);
         } else if (!strcmp(role, "tool")) {
-            if (SP.tr < 0 && S->family != FAMILY_QWEN4 && !g_tools_json && g_kind != CHAT_KIND_GEMMA4) { snprintf(err, errn, "this model has no tool results"); free(sys.s); return -1; }
+            if (SP.tr < 0 && S->family != FAMILY_QWEN4 && !g_tools_json && g_kind != CHAT_KIND_GEMMA4 && g_tool_fmt != TOOL_FMT_MISTRAL) { snprintf(err, errn, "this model has no tool results"); free(sys.s); return -1; }
             int j = i; char **res = NULL; int nr = 0;
             for (; j < nmsg; j++) {
                 const cJSON *mj = cJSON_GetArrayItem(rq->messages, j), *rj = cJSON_GetObjectItemCaseSensitive(mj, "role"), *cj = cJSON_GetObjectItemCaseSensitive(mj, "content");
@@ -5896,7 +6307,7 @@ typedef struct {
     const Tokenizer *tok; const ChatSink *sk; const char (*stop)[64]; int nstop;
     int mode, stopped, started_text, started_reason, has_reasoning;     /* mode: 0 thinking, 1 answer, 2 inside a tool call */
     int skip;                                            /* Gemma 4: bytes of "thought\n" still to drop from the start of the thought */
-    int xml, tc_text; char mh[32]; size_t nmh;           /* MiniCPM5 / Gemma 4 text tool calls: hold potential opening tag */
+    int xml, tc_text, mistral_tc; char mh[32]; size_t nmh; /* MiniCPM5 / Gemma 4 / Mistral text tool calls: hold potential opening tag */
     int jsonf, jstate;                                   /* Llama 3.1+: an answer that starts with {"name" is a tool call (jstate: 0 undecided, 1 call, 2 text) */
     double t_first, t_answer;
     ModelProfile *profile; double profile_start;
@@ -5957,8 +6368,8 @@ static void st_xml(Stream *x, const char *s, size_t n) {
         free(all);
         return;
     }
-    if (!x->xml && !x->tc_text) { st_text(x, s, n); return; }
-    const char *open_tag = x->xml ? XML_OPEN : "<tool_call>";
+    if (!x->xml && !x->tc_text && !x->mistral_tc) { st_text(x, s, n); return; }
+    const char *open_tag = x->xml ? XML_OPEN : x->mistral_tc ? "[TOOL_CALLS]" : "<tool_call>";
     size_t h = x->nmh, len = h + n;
     char *all = (char *)malloc(len + 1);
     memcpy(all, x->mh, h); memcpy(all + h, s, n); all[len] = 0;
@@ -5988,7 +6399,7 @@ static int st_route(void *u, const char *s, size_t n) {
 }
 static void st_end(Stream *x) {
     utf_boundary(&x->utf, x->mode);
-    if ((x->xml || x->tc_text || (x->jsonf && x->jstate == 0)) && x->mode == 1 && x->nmh) { st_text(x, x->mh, x->nmh); x->nmh = 0; }
+    if ((x->xml || x->tc_text || x->mistral_tc || (x->jsonf && x->jstate == 0)) && x->mode == 1 && x->nmh) { st_text(x, x->mh, x->nmh); x->nmh = 0; }
     if (x->nhold && !x->stopped) { st_answer(x, x->hold, x->nhold); }
     x->nhold = 0;
 }
@@ -5999,6 +6410,7 @@ static void srv_tok(void *u, int id) {
     if (x->t_first < 0) x->t_first = now_sec();
     if (id == SP.think && id >= 0) { utf_boundary(&x->utf, x->mode); x->mode = 0; if (g_kind == CHAT_KIND_GEMMA4) x->skip = 8; return; }   /* Gemma 4: <|channel>thought\n */
     if (id == SP.think_end && id >= 0) { utf_boundary(&x->utf, x->mode); x->mode = 1; return; }
+    if (x->mistral_tc && g_mis_tc >= 0 && id == g_mis_tc) { utf_boundary(&x->utf, x->mode); x->mode = 2; return; }
     if (id == SP.tc && id >= 0) { utf_boundary(&x->utf, x->mode); x->mode = 2; return; }
     if (id == SP.tc_end && id >= 0) { utf_boundary(&x->utf, x->mode); x->mode = 1; return; }
     if (id >= SP.added0 || (g_low_special && x->tok->is_special[id])) return;
@@ -6031,7 +6443,7 @@ static int srv_tools_ok(Srv *S, const ChatRequest *rq, ChatResult *res) {
     if (!rq->tools || !cJSON_GetArraySize(rq->tools)) return 1;
     if (S->text_rt && text_runtime_family(S->text_rt) == TP_LIGHTNING) return 1;
     if (S->tools_ok) return 1;
-    res->status = 400; snprintf(res->error, sizeof res->error, "this model does not use the Qwen3.5 / Qwen4 tool format, so tools are not supported");
+    res->status = 400; snprintf(res->error, sizeof res->error, "this model does not declare a supported tool format (Qwen, Gemma 4, Llama 3.1+, MiniCPM5, Nemotron, or Mistral)");
     return 0;
 }
 
@@ -6384,14 +6796,33 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     for (int i = from; i < P.n; i++) tk_push(&suffix, P.v[i]);
     CallState cs; memset(&cs, 0, sizeof cs);
     cs.tools = tl; cs.m = m; cs.thinking = thinking_on != 0;
-    cs.filter = (g_tools_xml || g_tools_json || (g_kind == CHAT_KIND_GEMMA4 && SP.tc < 0)) ? 0 : ss.tool_filter; cs.no_calls = 0;   /* (the call filter knows only the Qwen formats) */
+    cs_init_eos(&cs);
+    GbnfGrammar *req_gram = NULL;
+    if (g_tls_req_gram.active) {
+        char gerr[256] = "";
+        req_gram = srv_compile_req_grammar(g_tls_req_gram.gbnf, g_tls_req_gram.schema, g_tls_req_gram.json_obj, gerr, sizeof gerr);
+        if (!req_gram) {
+            res->status = 400;
+            snprintf(res->error, sizeof res->error, "%s", gerr[0] ? gerr : "invalid structured output grammar");
+            free(suffix.v); srv_img_free(&im); free(P.v); tools_free(tl);
+            return -1;
+        }
+        cs.gbnf = gbnf_sampler_new(req_gram);
+    }
+    cs.filter = (g_tools_xml || g_tools_json || g_tool_fmt == TOOL_FMT_MISTRAL || (g_kind == CHAT_KIND_GEMMA4 && SP.tc < 0)) ? 0 : ss.tool_filter; cs.no_calls = 0;
     if (tl && rq->tool_choice > 0) {
         cs.force_call = rq->tool_choice;
         cs.allow_gemma_think = (g_kind == CHAT_KIND_GEMMA4 && g_gemma_think && SP.think >= 0);
-        if (!g_tools_xml && !g_tools_json && !(g_kind == CHAT_KIND_GEMMA4 && SP.tc < 0)) {
+        if (!g_tools_xml && !g_tools_json && g_tool_fmt != TOOL_FMT_MISTRAL && !(g_kind == CHAT_KIND_GEMMA4 && SP.tc < 0)) {
             cs.filter = 1;
         } else {
-            if (g_tools_json) {
+            if (g_tool_fmt == TOOL_FMT_MISTRAL) {
+                const char *mtc = g_mis_tc >= 0 ? "" : "[TOOL_CALLS]";
+                if (rq->tool_choice == 2 && rq->tool_choice_name[0])
+                    snprintf(cs.force_pfx, sizeof cs.force_pfx, "%s[{\"name\": \"%s\", \"arguments\": ", mtc, rq->tool_choice_name);
+                else
+                    snprintf(cs.force_pfx, sizeof cs.force_pfx, "%s[{\"name\": \"", mtc);
+            } else if (g_tools_json) {
                 if (rq->tool_choice == 2 && rq->tool_choice_name[0])
                     snprintf(cs.force_pfx, sizeof cs.force_pfx, "{\"name\": \"%s\", \"parameters\": ", rq->tool_choice_name);
                 else
@@ -6413,6 +6844,7 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     Stream x; memset(&x, 0, sizeof x);
     x.tok = tok; x.sk = sk; x.stop = (const char (*)[64])rq->stop; x.nstop = rq->nstop; x.mode = thinking_on ? 0 : 1; x.t_first = x.t_answer = -1;
     x.xml = g_tools_xml && tl != NULL; x.tc_text = (g_kind == CHAT_KIND_GEMMA4 && SP.tc < 0 && tl != NULL); x.jsonf = g_tools_json && tl != NULL;
+    x.mistral_tc = (g_tool_fmt == TOOL_FMT_MISTRAL && tl != NULL);
     x.profile = pf; x.profile_start = t_start;
     GenHook hook = {srv_tok, srv_stop, &x};
     Images suffix_im; memset(&suffix_im, 0, sizeof suffix_im);
@@ -6451,7 +6883,9 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
     g_turn_user_text = last_user_text;
     g_turn_effort = rq->effort[0] ? rq->effort : S->effort_default;
     g_hook = &hook;
-    int stop = generate(m, &ss, &suffix, &suffix_im, S->logits, thinking_on, &S->st, tl ? &cs : NULL);
+    int stop = generate(m, &ss, &suffix, &suffix_im, S->logits, thinking_on, &S->st, (tl || cs.gbnf) ? &cs : NULL);
+    gbnf_sampler_free(cs.gbnf); cs.gbnf = NULL;
+    gbnf_grammar_free(req_gram); req_gram = NULL;
     res->spec_drafted = (int)S->st.drafted;
     res->spec_accepted = (int)S->st.accepted;
     res->spec_rounds = (int)S->st.steps;
@@ -6957,6 +7391,7 @@ static int srv_chat_parallel(void *user, const ChatRequest *rq, const ChatSink *
     Srv *S = (Srv *)user;
     if (!S || !S->cb || !S->m || S->text_rt || S->max_slots < 2 || !model_cont_batch_ok(S->m)) return 2;
     if (srv_has_images(rq) || (rq->tools && cJSON_GetArraySize(rq->tools) > 0) || rq->nstop > 0 ||
+        g_tls_req_gram.active ||
         S->base.shared_prefix_pages || S->base.latency_history || S->base.profile) return 2;
     SrvContBatch *cb = S->cb;
     Model *m = S->m;
@@ -7837,6 +8272,26 @@ static int init_chat_model_globals(Model *m, const Settings *s, Vision **vis_ptr
     }
     g_tools_json = family == FAMILY_LLAMA && g_llama3 && (g_chat_flags & CHAT_TOOLS_JSON) && (g_chat_flags & CHAT_PREAMBLE);
     g_tools_xml = family == FAMILY_LLAMA && (g_chat_flags & CHAT_TOOLS_XML) && SP.tr >= 0 && SP.tr_end >= 0;
+    g_mis_at = tok_special(tok, "[AVAILABLE_TOOLS]");
+    g_mis_at_end = tok_special(tok, "[/AVAILABLE_TOOLS]");
+    g_mis_tc = tok_special(tok, "[TOOL_CALLS]");
+    g_mis_tr = tok_special(tok, "[TOOL_RESULTS]");
+    g_mis_tr_end = tok_special(tok, "[/TOOL_RESULTS]");
+    if (g_kind == CHAT_KIND_MISTRAL3 || g_kind == CHAT_KIND_TEKKEN || g_kind == CHAT_KIND_MISTRAL1)
+        g_tool_fmt = TOOL_FMT_MISTRAL;
+    else if (g_kind == CHAT_KIND_GEMMA4)
+        g_tool_fmt = TOOL_FMT_GEMMA4;
+    else if (g_tools_json)
+        g_tool_fmt = TOOL_FMT_LLAMA_JSON;
+    else if (g_tools_xml)
+        g_tool_fmt = TOOL_FMT_MINICPM_XML;
+    else if ((family == FAMILY_QWEN35 && SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0) ||
+             (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0) ||
+             (family == FAMILY_LLAMA && (g_chat_flags & CHAT_TOOLS_QWEN) &&
+              SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0))
+        g_tool_fmt = TOOL_FMT_QWEN_XML;
+    else
+        g_tool_fmt = TOOL_FMT_NONE;
     SP.added0 = model_is_gguf(m) ? g_chat_bos : SP.im_start >= 0 ? SP.im_start : tok->n_vocab;
     if (session_features(m).liquid_thinking_template) SP.added0 = tok_special(tok, "<|pad|>");
     if (SP.eot >= 0 && SP.eot < SP.added0) SP.added0 = SP.eot;
@@ -7889,12 +8344,7 @@ static int init_chat_model_globals(Model *m, const Settings *s, Vision **vis_ptr
     }
     if (out_family) *out_family = family;
     if (out_tools_ok)
-        *out_tools_ok = (family == FAMILY_QWEN35 && SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0) ||
-                        (family == FAMILY_QWEN4 && SP.tc >= 0 && SP.tc_end >= 0) ||
-                        (family == FAMILY_LLAMA && (g_chat_flags & CHAT_TOOLS_QWEN) &&
-                         SP.tc >= 0 && SP.tc_end >= 0 && SP.tr >= 0 && SP.tr_end >= 0) ||
-                        g_kind == CHAT_KIND_GEMMA4 ||
-                        g_tools_xml || g_tools_json;
+        *out_tools_ok = (g_tool_fmt != TOOL_FMT_NONE);
     if (out_thinking_on) *out_thinking_on = thinking_on;
     if (out_effort_default && eff_cap)
         snprintf(out_effort_default, eff_cap, "%s", llama_auto ? "auto" : e);
@@ -15550,6 +16000,12 @@ static int native_chat(void *user,const ChatRequest *rq,const ChatSink *sk,ChatR
     if (tl && !tools_count(tl)) { tools_free(tl); tl = NULL; }
     memset(res,0,sizeof *res);
     res->first_model_answer_s=res->first_internal_s=-1;
+    if (g_tls_req_gram.gbnf || g_tls_req_gram.schema) {
+        tools_free(tl);
+        res->status = 400;
+        snprintf(res->error, sizeof res->error, "strict GBNF / json_schema token masking requires a v1/v2/v3 or GGUF model runtime (json_object is supported here)");
+        return -1;
+    }
     if (native_messages(server,rq,&q,messages,turn_flags,2048,tl,&mbuf)) {
         native_msg_buf_free(&mbuf);
         tools_free(tl);
@@ -15706,6 +16162,7 @@ static int native_serve(const Settings *s,const TextRuntimeOptions *opts,const c
     if (S->slots) for (int k = 0; k < S->max_slots; k++) srv_drop_slot(&S->slots[k]);
     free(S->slots);
     if (S->text_rt) text_runtime_close(S->text_rt);
+    if (S->embed_m) model_free(S->embed_m);
     if (S->m) model_free(S->m);
     free(S->logits);
     free(S);
@@ -16057,6 +16514,7 @@ int main(int argc, char **argv) {
     if (argc>1 && !strcmp(argv[1],"--requant")) return run_requant_cli(argc,argv);
     if (argc>1 && !strcmp(argv[1],"--slim-moe")) return run_slim_moe_cli(argc,argv);
     if (argc>1 && !strcmp(argv[1],"--extract-vector")) return run_extract_vector_cli(argc,argv);
+    if (argc>1 && !strcmp(argv[1],"--grammar-check")) return gbnf_selftest();
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "-p") || !strcmp(a, "-f") || !strcmp(a, "-s") || !strcmp(a, "-m") || !strcmp(a, "--model") || !strcmp(a, "--config")) {
@@ -16075,6 +16533,7 @@ int main(int argc, char **argv) {
     const char *images[16]; int n_images = 0;
     int raw = 0, loopres = 0, list_gpus = 0, show_cfg = 0, gpu_check = 0, bench_ram = 0, bench_mode = 0, bench_pp = 512, bench_tg = 128, bench_reps = 3, bench_warmup = 1, bench_json = 0, fast_always = 0, list_columns = 0, skip_all = 0;
     const char *bench_out = NULL;
+    const char *cli_grammar = NULL, *cli_grammar_file = NULL, *cli_json_schema = NULL;
     const char *logits_test = NULL, *logits_out = NULL, *tokenize_file = NULL, *mtp_out = NULL, *prompt_ids = NULL, *tools_dump = NULL, *prompt_dump = NULL, *dflash_out = NULL, *hidden_dump = NULL;
     const char *vis_test[4] = {0};
     const char *decide_file = NULL; int decide_max_state = 1024, decide_debug = 0;
@@ -16206,6 +16665,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--warmup")) bench_warmup = atoi(NEXT);
         else if (!strcmp(a, "--bench-json")) { bench_mode = 1; bench_json = 1; }
         else if (!strcmp(a, "--bench-out")) { bench_mode = 1; bench_out = NEXT; }
+        else if (!strcmp(a, "--grammar")) cli_grammar = NEXT;
+        else if (!strcmp(a, "--grammar-file")) cli_grammar_file = NEXT;
+        else if (!strcmp(a, "--json-schema")) cli_json_schema = NEXT;
+        else if (!strcmp(a, "--grammar-check")) return gbnf_selftest();
         else if (!strcmp(a, "--vram-limit")) { (void)NEXT; }
         else if (!strcmp(a, "--show-config")) show_cfg = 1;
         else if (!strcmp(a, "--logits-test")) { logits_test = NEXT; logits_out = NEXT; }
@@ -17304,25 +17767,66 @@ int main(int argc, char **argv) {
         return brc;
     }
 
+    if (!s.embed_model[0]) {
+        const char *em_env = env_get("EMBED_MODEL");
+        if (em_env && em_env[0]) snprintf(s.embed_model, sizeof s.embed_model, "%s", em_env);
+    }
     /* tools */
     Tools *tools = NULL;
     CallState cs; memset(&cs, 0, sizeof cs);
+    cs.m = m;
+    cs_init_eos(&cs);
+    GbnfGrammar *cli_gram_compiled = NULL;
+    if ((cli_grammar || cli_grammar_file || cli_json_schema) && !serve) {
+        char gerr[256] = "";
+        if (cli_grammar_file) {
+            char *gtxt = NULL; size_t glen = 0;
+            if (read_file(cli_grammar_file, &gtxt, &glen)) {
+                fprintf(stderr, "error: cannot read --grammar-file '%s'\n", cli_grammar_file);
+                return 1;
+            }
+            cli_gram_compiled = gbnf_compile(gtxt, gerr, sizeof gerr);
+            free(gtxt);
+        } else if (cli_grammar) {
+            cli_gram_compiled = gbnf_compile(cli_grammar, gerr, sizeof gerr);
+        } else if (cli_json_schema) {
+            char *stxt = NULL; size_t slen = 0;
+            const char *src = cli_json_schema;
+            while (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n') src++;
+            if (*src != '{' && strcmp(src, "true") && strcmp(src, "false")) {
+                if (!read_file(cli_json_schema, &stxt, &slen)) src = stxt;
+            }
+            cJSON *sc = cJSON_Parse(src);
+            free(stxt);
+            if (!sc) {
+                fprintf(stderr, "error: --json-schema is not valid JSON\n");
+                return 1;
+            }
+            cli_gram_compiled = gbnf_compile_json_schema(sc, gerr, sizeof gerr);
+            cJSON_Delete(sc);
+        }
+        if (!cli_gram_compiled) {
+            fprintf(stderr, "error: %s\n", gerr[0] ? gerr : "invalid grammar");
+            return 1;
+        }
+        cs.gbnf = gbnf_sampler_new(cli_gram_compiled);
+    }
     char state_path[1200] = "";
     if (s.tools[0] && !raw && !prompt_ids) {
         if (!tools_ok)
-            fprintf(stderr, "[tools: this model does not use the Qwen3.5 / Qwen4 tool format, so tools are off]\n");
+            fprintf(stderr, "[tools: this model does not declare a supported tool format, so tools are off]\n");
         else {
             ToolsOptions to = {s.tools, s.tool_timeout, s.tool_result_max, s.tool_log, s.quiet};
             tools = tools_load(&to);
             if (!tools) return 1;
             if (!tools_count(tools)) { tools_free(tools); tools = NULL; }
             else {
-                cs.tools = tools; cs.m = m; cs.filter = (g_tools_xml || g_tools_json) ? 0 : s.tool_filter;
+                cs.tools = tools; cs.m = m; cs.filter = (g_tools_xml || g_tools_json || g_tool_fmt == TOOL_FMT_MISTRAL) ? 0 : s.tool_filter;
                 snprintf(state_path, sizeof state_path, "%s.state", s.tools);
             }
         }
     }
-    CallState *csp = tools ? &cs : NULL;
+    CallState *csp = (tools || cs.gbnf) ? &cs : NULL;
     uint8_t *always = (uint8_t *)calloc((size_t)tools_count(tools) + 1, 1);
 
     float *logits = (float *)malloc(sizeof(float) * model_vocab(m));
@@ -17375,6 +17879,7 @@ int main(int argc, char **argv) {
         srv_drop_root(S);
         srv_radix_clear(S);
         srv_cb_free(S);
+        if (S->embed_m) model_free(S->embed_m);
         if (S->slots) for (int k = 0; k < S->max_slots; k++) srv_drop_slot(&S->slots[k]);
         free(S->slots); free(S);
         return rc;

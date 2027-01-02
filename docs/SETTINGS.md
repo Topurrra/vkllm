@@ -406,3 +406,14 @@ A step of the CPU thread pool ends when its tasks are done (it used to wait for 
 | `VKLLM_MIMALLOC_DIR` | Build-time path to optional mimalloc source. Produces a separate scoring allocator executable. |
 | `VKLLM_GPU_DEBUG=1` | GPU debug output. |
 | `VKLLM_CHECK_CACHE=file` | Keep the CPU scores of `--gpu-check`, so repeated checks skip the CPU pass. |
+
+### Structured output, embeddings & Responses API (`Wave C1`)
+
+| Option / Endpoint | Default | Effect |
+|---|---|---|
+| `--grammar "<GBNF>"` / `--grammar-file PATH` | off | Enforce a zero-dependency C23 GBNF pushdown automaton before sampling (CLI or HTTP `"grammar"` field). |
+| `--json-schema "<JSON\|PATH>"` | off | Compile a JSON Schema (`properties`, `required`, `additionalProperties`, `enum`, `const`, `anyOf`/`oneOf`/`allOf`, `$defs`/`$ref`, `items`/`minItems`/`maxItems`, `format`) into a GBNF token mask. |
+| `--grammar-check` | — | Run the offline GBNF, JSON-Schema, UTF-8 boundary, and Mistral `[TOOL_CALLS]` self-test suite. |
+| `embed_model` / `--embed-model PATH` / `VKLLM_EMBED_MODEL` | empty | Optional co-resident embedding model (`.vklm` or `.gguf`) for `POST /v1/embeddings` alongside the active chat model (falls back to active model hidden-state pooling when unset). |
+| `POST /v1/embeddings` | — | OpenAI-compatible embeddings (`float` & `base64`, `mean` / `last` pooling, optional `dimensions` truncation, unit L2 norm). |
+| `POST/GET/DELETE /v1/responses` | — | OpenAI Responses API adapter supporting `instructions`, `input` items, `tools`, `text.format` (`json_object`/`json_schema`), `previous_response_id` stateful continuation, and SSE streaming. |

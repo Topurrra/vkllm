@@ -1,6 +1,6 @@
 # vkllm
 
-[Website](https://topurrra.github.io/vkllm/) · [Full Guide](docs/FULL_GUIDE.md) · [Settings](docs/SETTINGS.md) · [Supported Models](SUPPORTED_MODELS.md) · [Roadmap](docs/INFERENCE_ROADMAP_M0_M6.md) · [LUT Engine](docs/LUT_EXECUTION_LAYER.md) · [TinyASR](docs/TINYASR.md) · [Releases](https://github.com/Topurrra/vkllm/releases)
+[Website](https://topurrra.github.io/vkllm/) · [Full Guide](docs/FULL_GUIDE.md) · [Model Lab](docs/MODEL_LAB_ROADMAP.md) · [Settings](docs/SETTINGS.md) · [Supported Models](SUPPORTED_MODELS.md) · [Roadmap](docs/INFERENCE_ROADMAP_M0_M6.md) · [LUT Engine](docs/LUT_EXECUTION_LAYER.md) · [TinyASR](docs/TINYASR.md) · [Releases](https://github.com/Topurrra/vkllm/releases)
 
 **vkllm** is a standalone native C23 + Vulkan LLM inference engine for Windows, Linux, and macOS (x64 & ARM64). It runs dense, hybrid Mamba/DeltaNet/GDP, 30B–35B MoE, 30B 2-bit trellis dense, and 95B–422B frontier MoE models on consumer 8 GB GPUs—with zero CUDA, Python, PyTorch, or ONNX Runtime dependencies. It ships as a single executable with a built-in Web Studio UI, OpenAI & Anthropic APIs, native tool calling, persistent disk sessions, 75-language offline speech recognition, and a zero-Python model converter.
 
@@ -74,6 +74,12 @@ See [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md) for the full matrix. Native 75-la
 | `vkllm --requant IN.vklm OUT.vklm --quant q2 --hadamard` | Native C23 Hadamard-rotated 2-bit/3-bit/ternary requantization (`-69%` from F32, zero Python) |
 | `vkllm --slim-moe IN.vklm OUT.vklm --hot-ratio 0.25 --cold-quant q2 --hadamard` | Keep top 25% hot MoE experts at Q4 for VRAM cache and Hadamard-compress cold tail to 2-bit (`-31%` size) |
 | `vkllm --extract-vector -m FILE --preset concise-think --out vec.gguf` | Extract contrast-pair SVD steering vector in ~1 s (`0` extra weight RAM) to cut `<think>` bloat or steer style |
+| `vkllm --eval -m FILE --eval-baseline base.json` | Deterministic PPL, coding, JSON/tool, `<think>` budget, and over-refusal gate (`ML0`) |
+| `vkllm --abliterate -m IN.vklm -o OUT.vklm` / `--bake-vector` | Permanent weight-space orthogonalization and control-vector baking with `0%` runtime overhead (`ML1`) |
+| `vkllm -m FILE --lora ADAPTER:1.0` / `--merge-lora` | Universal PEFT `.safetensors` & GGUF runtime LoRA (CPU & Vulkan GPU, live `--serve` hot-swap) and streaming bake (`ML2`) |
+| `vkllm --merge --method slerp\|ties\|dare-ties\|passthrough ... -o OUT.vklm` | Low-RAM streaming C23 model merging, Franken-layer stacking, and MoE expert splicing (`ML3`) |
+| `vkllm --requant IN.vklm OUT.vklm --vram-target 8G` | Sensitivity-guided auto mixed-bit quantization (`Q8`/`KF4`/`Q3`/`Q2` + `HAD64`) for a target VRAM or file budget (`ML4`) |
+| `vkllm -m FILE --rollout PROMPTS.jsonl -o OUT.jsonl --n 8 --format grpo\|dpo\|sft` | Batched local rollout & verifier engine paired with [tools/colab/vkllm_model_lab.ipynb](tools/colab/vkllm_model_lab.ipynb) (`ML5`) |
 | `vkllm -m FILE --kv-type biphasic -c 131072` | Biphasic Working-Memory KV (`FP16` frontier + `2-bit` Hadamard archive): `6.1×` smaller KV for 128K–512K+ in 8 GB VRAM |
 | `vkllm --lut-check` / `--asr-check` / `--gpu-check` | Run offline LUT + Hadamard, TinyASR, or CPU-vs-GPU numerical parity self-tests |
 | `vkllm --memory-report -m FILE` | Log exact host/VRAM memory accounting (`GPU_MEMORY`, `MEMORY_NATIVE`) |

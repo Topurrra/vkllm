@@ -13235,6 +13235,97 @@ static char *srv_import_model(void *user, const char *action, cJSON *body, const
             return out;
         }
 
+        if (!strcmp(op, "rollout")) {
+            if (!target_path[0] || !file_exists(target_path))
+                return srv_json_err(status, 400, "Select a valid model file for rollout generation.");
+            cJSON *jvcmd = cJSON_GetObjectItemCaseSensitive(body, "verify_cmd");
+            if (jvcmd && cJSON_IsString(jvcmd) && jvcmd->valuestring && jvcmd->valuestring[0])
+                return srv_json_err(status, 400, "External verify_cmd is CLI-only for security; use built-in verifiers in Web Studio.");
+
+            const char *fmt = "grpo";
+            cJSON *jf = cJSON_GetObjectItemCaseSensitive(body, "format");
+            if (jf && cJSON_IsString(jf) && jf->valuestring && jf->valuestring[0]) fmt = jf->valuestring;
+            const char *ver = "auto";
+            cJSON *jv = cJSON_GetObjectItemCaseSensitive(body, "verifier");
+            if (jv && cJSON_IsString(jv) && jv->valuestring && jv->valuestring[0]) ver = jv->valuestring;
+            int n_ro = 4, max_tok = 192, no_think = 1;
+            float temp = 0.8f;
+            cJSON *jn = cJSON_GetObjectItemCaseSensitive(body, "n");
+            if (jn && cJSON_IsNumber(jn)) n_ro = (int)jn->valuedouble;
+            if (n_ro < 1) n_ro = 1; else if (n_ro > 16) n_ro = 16;
+            cJSON *jmt = cJSON_GetObjectItemCaseSensitive(body, "max_tokens");
+            if (jmt && cJSON_IsNumber(jmt)) max_tok = (int)jmt->valuedouble;
+            if (max_tok < 16) max_tok = 16; else if (max_tok > 1024) max_tok = 1024;
+            cJSON *jtp = cJSON_GetObjectItemCaseSensitive(body, "temperature");
+            if (jtp && cJSON_IsNumber(jtp)) temp = (float)jtp->valuedouble;
+            cJSON *jnt = cJSON_GetObjectItemCaseSensitive(body, "no_think");
+            if (jnt && cJSON_IsBool(jnt)) no_think = cJSON_IsTrue(jnt) ? 1 : 0;
+
+            char stem[200], out_nm[200], out_path[1200], pfile[1200];
+            srv_stem(target_path, stem, sizeof stem);
+            cJSON *jon = cJSON_GetObjectItemCaseSensitive(body, "out_name");
+            if (jon && cJSON_IsString(jon) && jon->valuestring && jon->valuestring[0])
+                srv_sanitize_filename(jon->valuestring, out_nm, sizeof out_nm);
+            else
+                snprintf(out_nm, sizeof out_nm, "%s-%s-%llu", stem, fmt, (unsigned long long)time(NULL));
+            if (srv_ends_with_ci(out_nm, ".jsonl")) snprintf(out_path, sizeof out_path, "%s/%s", lab_dir, out_nm);
+            else snprintf(out_path, sizeof out_path, "%s/%s.jsonl", lab_dir, out_nm);
+
+            cJSON *jpp = cJSON_GetObjectItemCaseSensitive(body, "prompts_path");
+            cJSON *jpj = cJSON_GetObjectItemCaseSensitive(body, "prompts_jsonl");
+            if (jpp && cJSON_IsString(jpp) && jpp->valuestring && jpp->valuestring[0]) {
+                snprintf(pfile, sizeof pfile, "%s", jpp->valuestring);
+            } else if (jpj && cJSON_IsString(jpj) && jpj->valuestring && jpj->valuestring[0]) {
+                snprintf(pfile, sizeof pfile, "%s/%s.prompts.jsonl", lab_dir, out_nm);
+                FILE *pf = fopen_utf8(pfile, "wb");
+                if (!pf) return srv_json_err(status, 500, "Cannot create temporary prompts file.");
+                fwrite(jpj->valuestring, 1, strlen(jpj->valuestring), pf);
+                fputc('\n', pf);
+                fclose(pf);
+            } else {
+                return srv_json_err(status, 400, "Provide prompts_jsonl or prompts_path.");
+            }
+
+            if (sink && sink->enter_compute && sink->enter_compute(sink->u) != 0)
+                return srv_json_err(status, (sink->cancelled && sink->cancelled(sink->u)) ? 499 : 503, "Server is busy.");
+            int use_active = (S->m != NULL && srv_path_equal(target_path, S->base.model));
+            SrvConvProgCtx pctx = { sink, out_nm };
+            LabRolloutOptions ro = {
+                .model_path = target_path, .prompts_path = pfile, .out_path = out_path,
+                .format = fmt, .verifier = ver, .verify_cmd = NULL,
+                .n_rollouts = n_ro, .max_tokens = max_tok, .temperature = temp, .top_p = 0.95f, .top_k = 40,
+                .no_think = no_think, .seed = 42ULL,
+                .gpu_layers = (S->m && model_gpu_layers(S->m) > 0) ? 0 : 99,
+                .threads = lab_threads, .quiet = 1,
+                .progress_cb = sink ? srv_lab_progress_cb : NULL,
+                .progress_user = sink ? &pctx : NULL
+            };
+            LabRolloutResult rr;
+            char err[512] = "";
+            int rc = vkllm_lab_rollout(use_active ? S->m : NULL, &ro, &rr, err, sizeof err);
+            if (use_active) srv_radix_clear(S);
+            if (sink && sink->leave_compute) sink->leave_compute(sink->u);
+            if (rc != 0) return srv_json_err(status, (sink && sink->cancelled && sink->cancelled(sink->u)) ? 499 : 500, err[0] ? err : "Rollout generation failed.");
+
+            server_json_enter();
+            cJSON *res = cJSON_CreateObject();
+            cJSON_AddBoolToObject(res, "ok", 1);
+            cJSON_AddStringToObject(res, "op", "rollout");
+            cJSON_AddStringToObject(res, "path", out_path);
+            cJSON_AddStringToObject(res, "format", fmt);
+            cJSON_AddNumberToObject(res, "prompts", rr.n_prompts);
+            cJSON_AddNumberToObject(res, "total_rollouts", rr.total_rollouts);
+            cJSON_AddNumberToObject(res, "emitted_records", rr.emitted_records);
+            cJSON_AddNumberToObject(res, "mean_reward", floor(rr.mean_reward * 1000.0 + 0.5) / 1000.0);
+            cJSON_AddNumberToObject(res, "pass_rate_pct", floor(rr.pass_rate_pct * 10.0 + 0.5) / 10.0);
+            cJSON_AddNumberToObject(res, "decode_tok_per_s", floor(rr.decode_tok_per_s * 10.0 + 0.5) / 10.0);
+            char *out = cJSON_PrintUnformatted(res);
+            cJSON_Delete(res);
+            server_json_leave();
+            *status = out ? 200 : 500;
+            return out;
+        }
+
         return srv_json_err(status, 400, "Unknown Model Lab operation.");
     }
 
@@ -15736,6 +15827,7 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--bake-vector")) return run_bake_vector_cli(argc, argv);
         if (!strcmp(a, "--merge-lora")) return run_merge_lora_cli(argc, argv);
         if (!strcmp(a, "--merge")) return run_merge_cli(argc, argv);
+        if (!strcmp(a, "--rollout")) return run_rollout_cli(argc, argv);
     }
     Settings s; defaults(&s);
     const char *prompt = NULL, *prompt_file = NULL, *cfg_arg = NULL;

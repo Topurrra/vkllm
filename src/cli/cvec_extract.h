@@ -183,9 +183,54 @@ int vkllm_lab_extract_vector(struct Model *borrowed_m, const LabExtractOptions *
 int vkllm_lab_abliterate(struct Model *borrowed_m, const LabAbliterateOptions *opt, int *out_layers, int *out_tensors, char *err, size_t err_cap);
 int vkllm_lab_bake_vector(const LabBakeOptions *opt, int *out_tensors, char *err, size_t err_cap);
 
+/* Wave ML5: Local batched rollout & deterministic verifier engine (GRPO / DPO / SFT JSONL). */
+typedef struct {
+    const char *model_path;
+    const char *prompts_path;   /* JSONL or plain-text file (1 prompt per line) */
+    const char *out_path;       /* output JSONL path */
+    const char *format;         /* "grpo" (default), "dpo", "sft" */
+    const char *verifier;       /* "auto" (default), "json", "number", "contains", "none" */
+    const char *verify_cmd;     /* CLI-only external command (MUST be NULL in --serve!) */
+    const char *system_prompt;  /* optional system prompt override */
+    const char *cvec_spec;      /* optional runtime steering PATH[:SCALE] */
+    const char *cvec_mode;      /* "project" | "add" */
+    const char *const *lora_specs;
+    int n_lora;
+    int n_rollouts;             /* --n (default 4, 1..32) */
+    int max_tokens;             /* default 256 */
+    float temperature;          /* default 0.8 */
+    float top_p;                /* default 0.95 */
+    int top_k;                  /* default 40 */
+    float min_gap;              /* DPO min (best - worst) gap or SFT min reward */
+    int min_gap_set;
+    int no_think;               /* 1 = prefill empty <think></think> prefix */
+    int verify_timeout_ms;      /* default 15000 */
+    uint64_t seed;              /* default 42 */
+    int gpu_layers;             /* default 99 */
+    int threads;
+    int quiet;
+    LabProgressFn progress_cb;
+    void *progress_user;
+} LabRolloutOptions;
+
+typedef struct {
+    int n_prompts;
+    int total_rollouts;
+    int emitted_records;
+    int passed_rollouts;        /* reward >= 0.5 */
+    double mean_reward;
+    double pass_rate_pct;
+    double decode_tok_per_s;
+    double elapsed_s;
+} LabRolloutResult;
+
+int vkllm_lab_rollout(struct Model *borrowed_m, const LabRolloutOptions *opt,
+                      LabRolloutResult *out, char *err, size_t err_cap);
+
 int run_extract_vector_cli(int argc, char **argv);
 int run_eval_cli(int argc, char **argv);
 int run_abliterate_cli(int argc, char **argv);
 int run_bake_vector_cli(int argc, char **argv);
 int run_merge_lora_cli(int argc, char **argv);
 int run_merge_cli(int argc, char **argv);
+int run_rollout_cli(int argc, char **argv);

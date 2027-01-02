@@ -4,11 +4,11 @@
 
 ---
 
-## 1. Existing Primitives Already in `vkllm` (`v1.19.0`)
+## 1. Existing Primitives & Shipped Model Lab Stack (`v1.20.0`)
 
-Before building anything new, `vkllm` already ships several production C23 building blocks that Model Lab builds directly on top of:
+All six Model Lab waves (`ML0`–`ML5`) are now implemented and verified in `v1.20.0`, built directly on top of `vkllm`'s native C23 + Vulkan engine:
 
-| Capability | Existing CLI / Engine Surface | Status in `v1.19.0` |
+| Capability | Existing CLI / Engine Surface | Status in `v1.20.0` |
 |---|---|---|
 | **Activation Steering (Control Vectors)** | `--extract-vector` (0-extra-RAM contrast-pair SVD direction extractor -> `.gguf` / `.cvec`) & `--control-vector PATH[:SCALE]` across dense, MoE, Qwen4 Hyper-Connections, Inkling-2, and Nemotron Lightning | Shipped (`P2.1`, `P2.4`) |
 | **Calibration & Quantization / Requantization** | `--imatrix-out`, `--dense-imatrix-out`, `--convert --quant q2|tq2|q3|q4|kf4|q8 --hadamard`, `--requant`, Hadamard 2-bit trellis (`WT_Q2_HAD`), MXFP4 (`WT_MXFP4`) | Shipped (`P2.2`, `P2.3`, `P3.1`) |
@@ -20,7 +20,7 @@ Before building anything new, `vkllm` already ships several production C23 build
 | **Streaming Model Merging & Franken-Models (`ML3`)** | `--merge RECIPE.json -o OUT.vklm` (or direct `--method linear\|slerp\|task\|ties\|dare-ties\|dare-linear\|passthrough`, Franken-layer stacking, MoE `expert_splices`, `lab.provenance`) | **Shipped (`ML3`)** |
 | **Auto Mixed-Bit Quant & Web Studio Model Lab (`ML4`)** | `--convert` / `--requant` `--vram-target 8G` / `--size-target` sensitivity-guided knapsack (`QDIMAT01`/`QIMAT01` + auto `HAD64`), live CPU/GPU `--control-vector` & `--lora` sliders (`/v1/settings`), `/v1/models/lab` SSE workflows, and Before/After Eval Scorecards | **Shipped (`ML4`)** |
 | **Local Rollout Engine & Colab QLoRA / RL Bridge (`ML5`)** | `--rollout PROMPTS.jsonl -o OUT.jsonl --n 4 --format grpo\|dpo\|sft [--verify-cmd CMD]` (continuous-batched `T <= 8` + prefix-snapshot decode), Web Studio **Rollouts** tab, and `tools/colab/vkllm_model_lab.ipynb` (Unsloth 4-bit QLoRA SFT / TRL DPO / GRPO -> PEFT LoRA) | **Shipped (`ML5`)** |
-| **Web Studio Control Plane** | `--serve` interactive Preact UI (`ui/src/*`) with library scanning, download/convert modals, Model Lab tab, live SSE streaming, and `/v1/settings` | Shipped (`v1.19.0`, updated `ML4`) |
+| **Web Studio Control Plane** | `--serve` interactive Preact UI (`ui/src/*`) with library scanning, download/convert modals, 5-tab Model Lab, live SSE streaming, and `/v1/settings` | Shipped (`v1.20.0`, `ML4` + `ML5`) |
 
 ---
 

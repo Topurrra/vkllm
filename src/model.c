@@ -58,9 +58,30 @@ static void snap_pool_release(SnapPool *p) { if (p && !--p->refs) free(p); }
 
 enum { RM_KV, RM_CONV, RM_STATE, RM_UNDO, RM_SCRATCH, RM_MOE, RM_DFLASH, RM_HEAD, RM_WEIGHT_IO, RM_GGUF, RM_COUNT };
 typedef struct DenseImatrix DenseImatrix;
+#ifndef KV_Q8_HAD
+#define KV_Q8_HAD 4
+#endif
+extern void kv_store_q8_had(uint8_t *row, const float *src, int hd, int kvh);
 extern void gpu_expert_stats(const Gpu *g, uint64_t *hits, uint64_t *uses, uint64_t *promos, int *used_slots, int *cap_slots);
 extern void gpu_set_fmoe(Gpu *g, int on);
+extern void gpu_vkv_set_tier_config(Gpu *g, int ram_mb, const char *nvme_dir, int async_nvme);
+extern void gpu_vkv_stats(const Gpu *g, uint64_t *spills, uint64_t *ram_hits, uint64_t *nvme_hits, uint64_t *async_writes, uint64_t *ram_bytes);
+extern int  gpu_vkv_truncate(Gpu *g, GpuGraph *m, int pos);
+extern int  gpu_copy_kv_prefix(Gpu *g, const GpuGraph *m, int src_base, int dst_base, int n_tokens);
 static int g_fmoe_enabled = 1;
+static int g_kv_ram_mb = 1024;
+void model_set_kv_ram_mb(int ram_mb) { g_kv_ram_mb = ram_mb < 0 ? 0 : ram_mb; }
+void model_vkv_stats(const Model *m, uint64_t *spills, uint64_t *ram_hits, uint64_t *nvme_hits, uint64_t *async_writes, uint64_t *ram_bytes) {
+    if (!m || !m->gpu) {
+        if (spills) *spills = 0;
+        if (ram_hits) *ram_hits = 0;
+        if (nvme_hits) *nvme_hits = 0;
+        if (async_writes) *async_writes = 0;
+        if (ram_bytes) *ram_bytes = 0;
+        return;
+    }
+    gpu_vkv_stats(m->gpu, spills, ram_hits, nvme_hits, async_writes, ram_bytes);
+}
 void model_set_fmoe(int on) {
     const char *e = getenv("VKLLM_FMOE");
     if (e && *e) g_fmoe_enabled = atoi(e) != 0;
@@ -266,7 +287,7 @@ static void local_profile_print(const char *const *phase) {
     const ProjectionCoverage *c = active_projection_coverage();
     if (!c || !c->local) return;
     const Model *m = c->owner->target;
-    const char *fmt = m->kvt == KV_Q8 ? "q8" : m->kvt == KV_Q4 ? "q4" : m->kvt == KV_BIPHASIC ? "biphasic" : "f16";
+    const char *fmt = m->kvt == KV_Q8 ? "q8" : m->kvt == KV_Q4 ? "q4" : m->kvt == KV_BIPHASIC ? "biphasic" : m->kvt == KV_Q8_HAD ? "q8_had" : "f16";
     uint64_t per = 0;
     int owners = 0;
     for (int i = 0; i < m->c[C_LAYERS]; i++) {
@@ -3979,6 +4000,48 @@ static void att_head_task(void *v, int task, int th) {
         }
         return;
     }
+    if (m->kvt == KV_Q8_HAD) {
+        float q_had[1024];
+        float *qh = (hd <= 1024) ? q_had : (float *)malloc(sizeof(float) * (size_t)hd);
+        if (qh) {
+            memcpy(qh, q, sizeof(float) * (size_t)hd);
+            uint32_t rseed = kv_biphasic_seed(kvh);
+            had_transform_row(qh, hd, 64, rseed);
+            if (c->fork_k) {
+                for (int i = i0; i < n; ++i) {
+                    int j = sel ? sel[i] : i;
+                    sc[i] = kv_dot(KV_Q8, qh, att_fork_row(c, L->kc, c->fork_k, j, kvh), hd) * scale;
+                    if (sc[i] > mx) mx = sc[i];
+                }
+            } else for (int i = i0; i < n; i++) {
+                int j = sel ? sel[i] : i;
+                int jp = ring > 0 ? (j % ring) : j;
+                sc[i] = kv_dot(KV_Q8, qh, L->kc + ((size_t)jp * nkv + kvh) * L->kv_row, hd) * scale;
+                if (sc[i] > mx) mx = sc[i];
+            }
+            float sum = 0;
+            for (int i = i0; i < n; i++) { sc[i] = c->shared_exp ? attention_exp_shared(sc[i] - mx) : expf(sc[i] - mx); sum += sc[i]; }
+            float *o = m->AO + (size_t)t * nh * hd + h * hd;
+            memset(o, 0, sizeof(float) * (size_t)hd);
+            if (c->fork_v) {
+                for (int i = i0; i < n; ++i) {
+                    int j = sel ? sel[i] : i;
+                    kv_axpy(KV_Q8, o, sc[i] / sum, att_fork_row(c, L->vc, c->fork_v, j, kvh), hd);
+                }
+            } else for (int i = i0; i < n; i++) {
+                int j = sel ? sel[i] : i;
+                int jp = ring > 0 ? (j % ring) : j;
+                kv_axpy(KV_Q8, o, sc[i] / sum, L->vc + ((size_t)jp * nkv + kvh) * L->kv_row, hd);
+            }
+            had_inverse_row(o, hd, 64, rseed);
+            if (m->qgate) {
+                const float *gate = m->QP + (size_t)t * nh * hd * 2 + h * hd * 2 + hd;
+                for (int i = 0; i < hd; i++) o[i] *= sigmoidf(gate[i]);
+            }
+            if (qh != q_had) free(qh);
+            return;
+        }
+    }
     if (c->fork_k) {
         for (int i=i0;i<n;++i) {
             int j=sel ? sel[i] : i;
@@ -4888,6 +4951,8 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
                         store_f16((uint16_t *)(L->kc + foff), tmp, hd);
                     }
                 }
+            } else if (m->kvt == KV_Q8_HAD) {
+                kv_store_q8_had(write_k + (size_t)g * L->kv_row, tmp, hd, g);
             } else {
                 kv_store(m->kvt,write_k+(size_t)g*L->kv_row,tmp,hd);
             }
@@ -4916,6 +4981,8 @@ static int attention(Model *m, Layer *L, int T, int spill, QuestVerify *qv, int 
                         store_f16((uint16_t *)(L->vc + foff), vr, hd);
                     }
                 }
+            } else if (m->kvt == KV_Q8_HAD) {
+                kv_store_q8_had(write_v + (size_t)g * L->kv_row, vr, hd, g);
             } else {
                 kv_store(m->kvt,write_v+(size_t)g*L->kv_row,vr,hd);
             }
@@ -11136,6 +11203,9 @@ int model_truncate(Model *m, int pos) {
     memset(rm_store(m)->qcache_hi, 0, sizeof rm_store(m)->qcache_hi);
     memset(rm_store(m)->qcache_n, 0, sizeof rm_store(m)->qcache_n);
     m->pos = pos; m->snap_n = 0;
+    if (m->gpu && gpu_vkv_enabled(m->gpu)) {
+        if (gpu_vkv_truncate(m->gpu, session_graph(m), pos) != 0) return -1;
+    }
     if (m->gpu && gpu_po(m->gpu)) gpu_po_set(m->gpu, 1);   /* invalidate GPU watermark so next prefill re-syncs from CPU */
     return 0;
 }
@@ -12090,16 +12160,21 @@ static void kv_pick(Model *m, const ModelOptions *opt, const Gpu *gpu) {
         for (int l = 0; l < m->c[C_LAYERS]; l++) m->layers[l].kv_row = kv_row_bytes(KV_F16, m->layers[l].hd);
         m->kv_gb = m->ink ? 0 : elems[0] / 1e9; m->kv_f16_gb = m->kv_gb;
         if (opt->kv_type > 0) fprintf(stderr, "note: kv_type %s is not available for this model (%s); using f16\n",
-                                      opt->kv_type == 1 ? "q8" : opt->kv_type == 2 ? "q4" : "biphasic",
+                                      opt->kv_type == 1 ? "q8" : opt->kv_type == 2 ? "q4" : opt->kv_type == KV_Q8_HAD ? "q8_had" : "biphasic",
                                       m->ink ? "Inkling-2" : bad ? "head size not a multiple of 64" : "no attention layers");
         return;
     }
-    double gb[4];
+    double gb[5];
     for (int t = 0; t < 4; t++) gb[t] = elems[t] / 1e9;
+    gb[KV_Q8_HAD] = gb[KV_Q8];
     if (opt->kv_type >= 0) {
-        int want = opt->kv_type > KV_BIPHASIC ? KV_BIPHASIC : opt->kv_type;
+        int want = opt->kv_type > KV_Q8_HAD ? KV_Q8_HAD : opt->kv_type;
         if (want == KV_BIPHASIC && !biph_ok) {
             fprintf(stderr, "note: kv_type biphasic is not available for this model/mode; using f16\n");
+            want = KV_F16;
+        }
+        if (want == KV_Q8_HAD && (m->ink || m->mla || opt->gpu_prefill_only || bad)) {
+            fprintf(stderr, "note: kv_type q8_had is not available for this model/mode; using f16\n");
             want = KV_F16;
         }
         m->kvt = want;
@@ -12931,11 +13006,13 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
     if (m->qsp > 256) m->qsp = 256;   /* qsel width and the score heap are sized for this */
     m->qhot = m->qnbl / 8;   /* hot page budget: the newest eighth of the context, at least 64 pages (1024 tokens) */
     if (m->qhot < 64) m->qhot = m->qnbl < 64 ? m->qnbl : 64;
+    int gpu_tiered_ssd = (opt->kv_ssd && opt->kv_ssd[0]) && !m->ink && !m->qsp &&
+                         (opt->gpu_layers != 0 && !opt->gpu_prefill_only);
     if (m->ink) {
         if (m->qsp > 0 || (opt->kv_ssd && opt->kv_ssd[0]))
             fprintf(stderr, "note: kv_sparse_pages / kv_ssd are not available for Inkling-2; ignored\n");
         m->qsp = 0;
-    } else if (opt->kv_ssd && opt->kv_ssd[0]) {
+    } else if (opt->kv_ssd && opt->kv_ssd[0] && !gpu_tiered_ssd) {
         m->qssd = 1;
         m->qpath = (char *)malloc(strlen(opt->kv_ssd) + 1);
         if (m->qpath) strcpy(m->qpath, opt->kv_ssd); else { m->qssd = 0; fprintf(stderr, "note: kv_ssd could not be kept in memory; ignored\n"); }
@@ -13237,9 +13314,26 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             gpu_moe_min(m->gpu, opt->moe_prefill_min);
             {
                 char vkv_dir[1024] = "";
-                if (rp_local_cache_dir(vkv_dir, sizeof vkv_dir) != 0) vkv_dir[0] = 0;
+                if (gpu_tiered_ssd && opt->kv_ssd && opt->kv_ssd[0]) {
+                    /* Strip filename if user passed a .bin file path, keep directory for per-layer NVMe spill */
+                    snprintf(vkv_dir, sizeof vkv_dir, "%s", opt->kv_ssd);
+                    size_t slen = strlen(vkv_dir);
+                    if (slen > 4 && !strcmp(vkv_dir + slen - 4, ".bin")) {
+                        char *sep = strrchr(vkv_dir, '/'), *bs = strrchr(vkv_dir, '\\');
+                        if (bs && (!sep || bs > sep)) sep = bs;
+                        if (sep) *sep = 0;
+                    }
+                } else if (rp_local_cache_dir(vkv_dir, sizeof vkv_dir) != 0) {
+                    vkv_dir[0] = 0;
+                }
                 int vkv_tok = g_gpu_kv_max < 0 ? (m->ctx > 8192 ? 4096 : 0) : g_gpu_kv_max;
+                if (gpu_tiered_ssd && vkv_tok <= 0 && m->ctx > 512) vkv_tok = m->ctx > 4096 ? 4096 : 256;
+                gpu_vkv_set_tier_config(m->gpu, g_kv_ram_mb, vkv_dir, 1);
                 gpu_kv_virtual(m->gpu, vkv_tok, vkv_dir);
+                if (vkv_tok > 0 && m->ctx > vkv_tok) {
+                    fprintf(stderr, "gpu: 3-tier composable block KV: VRAM %d tok -> RAM %d MB -> async NVMe (%s)\n",
+                            vkv_tok, g_kv_ram_mb, vkv_dir[0] ? vkv_dir : "temp");
+                }
             }
             kv_pick(m, opt, m->gpu);   /* before the plan: the caches of the full-attention layers are part of what it fits into VRAM */
             if (gpo && m->kvt != KV_F16) {   /* both sides share the cache bytes, so both must store them the same: exact f16 only */
@@ -13630,6 +13724,25 @@ void model_free(Model *m) {
 }
 
 int model_pos(const Model *m) { return m->pos; }
+int model_copy_seq_prefix(Model *m, int src_kv_base, int dst_kv_base, int n_tokens) {
+    if (!m || n_tokens <= 0 || src_kv_base < 0 || dst_kv_base < 0 || src_kv_base == dst_kv_base) return -1;
+    if (src_kv_base + n_tokens > m->ctx || dst_kv_base + n_tokens > m->ctx) return -1;
+    if (gpu_failed(m->gpu)) return -1;
+    if (m->gpu && m->gpu_last > m->gpu_first) {
+        if (gpu_copy_kv_prefix(m->gpu, session_graph(m), src_kv_base, dst_kv_base, n_tokens) != 0) return -1;
+    }
+    for (int l = 0; l < m->c[C_LAYERS]; l++) {
+        Layer *L = &m->layers[l];
+        if (!L->full || L->kv_src >= 0 || L->gpu || !L->kc || !L->vc) continue;
+        size_t row = (size_t)L->nkv * (size_t)L->kv_row;
+        size_t nbytes = (size_t)n_tokens * row;
+        memcpy(L->kc + (size_t)dst_kv_base * row, L->kc + (size_t)src_kv_base * row, nbytes);
+        memcpy(L->vc + (size_t)dst_kv_base * row, L->vc + (size_t)src_kv_base * row, nbytes);
+    }
+    if (m->rp) memcpy(m->rp + 3 * dst_kv_base, m->rp + 3 * src_kv_base, sizeof(int) * 3u * (size_t)n_tokens);
+    if (m->nrp) memcpy(m->nrp + dst_kv_base, m->nrp + src_kv_base, sizeof(int) * (size_t)n_tokens);
+    return 0;
+}
 int model_cont_batch_ok(const Model *m) {
     if (!m || m->ink || m->mla || m->loopres || m->qsp || m->qssd || m->gple_dim || m->ple.ring ||
         m->vres || m->HCn != 1 || m->df.on || m->mtp.on || m->ss || m->ctx < 64)
@@ -13736,8 +13849,8 @@ void model_print_info(const Model *m) {
                 m->engram_direct ? (m->raw.direct ? "direct file reads" : "buffered file reads") : "read through OS cache");
     fprintf(stderr, "\nfile: %.1f GB memory-mapped, context %d tokens", m->mf.size / 1e9, m->ctx);
     if (m->kv_gb > 0) {
-        static const char *kn[4] = {"f16", "q8", "q4", "biphasic"};
-        fprintf(stderr, ", kv: %s %.2f GB", kn[m->kvt >= 0 && m->kvt < 4 ? m->kvt : 0], m->kv_gb);
+        static const char *kn[5] = {"f16", "q8", "q4", "biphasic", "q8_had"};
+        fprintf(stderr, ", kv: %s %.2f GB", kn[m->kvt >= 0 && m->kvt < 5 ? m->kvt : 0], m->kv_gb);
         if (m->kv_auto && m->kvt) fprintf(stderr, " (auto: f16 would take %.2f GB)", m->kv_f16_gb);
     }
     fprintf(stderr, ", %d CPU threads (%s)", m->nthreads, kernels_isa());

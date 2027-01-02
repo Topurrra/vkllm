@@ -71,7 +71,7 @@ See [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md) for the full matrix. Native 75-la
 | `vkllm -m FILE --draft DRAFT` | Attach a DFlash / DFlash2 or smaller `.vklm`/`.gguf` speculative drafter |
 | `vkllm -m FILE --lut auto` | Default-on roofline-calibrated CPU/Vulkan LUT kernels (`--lut off` disables; `--lut-compile` caches `.vklut`) |
 | `vkllm --requant IN.vklm OUT.vklm --quant q2 --hadamard` | Native C23 Hadamard-rotated 2-bit/3-bit/ternary requantization (`-69%` from F32, zero Python) |
-| `vkllm --slim-moe IN.vklm OUT.vklm --hot-ratio 0.25 --cold-quant q2 --hadamard` | Keep top 25% hot MoE experts at Q4 for VRAM cache and Hadamard-compress cold tail to 2-bit (`-31%` size) |
+| `vkllm --slim-moe IN.vklm OUT.vklm --hot-ratio 0.25 --cold-quant exl3\|q2` | Keep top 25% hot MoE experts at Q4 for VRAM cache and compress cold tail to `WT_EXL3` 2/3-bit trellis (`C3.3`) or Hadamard 2-bit (`-31%` size) |
 | `vkllm --extract-vector -m FILE --preset concise-think --out vec.gguf` | Extract contrast-pair SVD steering vector in ~1 s (`0` extra weight RAM) to cut `<think>` bloat or steer style |
 | `vkllm --eval -m FILE --eval-baseline base.json` | Deterministic PPL, coding, JSON/tool, `<think>` budget, and over-refusal gate (`ML0`) |
 | `vkllm --abliterate -m IN.vklm -o OUT.vklm` / `--bake-vector` | Permanent weight-space orthogonalization and control-vector baking with `0%` runtime overhead (`ML1`) |
@@ -81,7 +81,7 @@ See [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md) for the full matrix. Native 75-la
 | `vkllm -m FILE --json-schema SCHEMA -p "..."` | Strict C23 GBNF / JSON-Schema token masking (`--grammar`, `--grammar-file`, OpenAI `response_format`, Anthropic `output_config.format`, `--grammar-check`) (`C1.1`) |
 | `vkllm -m FILE --serve --embed-model EMB.vklm` | Serve OpenAI `/v1/chat/completions`, `/v1/responses` (stateful `previous_response_id` + SSE), `/v1/embeddings` (`float` & `base64`), and Anthropic `/v1/messages` (`C1.3`) |
 | `vkllm -m FILE --rollout PROMPTS.jsonl -o OUT.jsonl --n 8 --format grpo\|dpo\|sft` | Batched local rollout & verifier engine paired with [tools/colab/vkllm_model_lab.ipynb](tools/colab/vkllm_model_lab.ipynb) (`ML5`) |
-| `vkllm -m FILE --kv-type biphasic -c 131072` | Biphasic Working-Memory KV (`FP16` frontier + `2-bit` Hadamard archive): `6.1×` smaller KV for 128K–512K+ in 8 GB VRAM |
+| `vkllm -m FILE --kv-type q8_had\|biphasic -c 131072` | Hadamard-rotated 8-bit KV (`q8_had`, `KL < 0.001` at half `f16` size, `C3.3`) or Biphasic Working-Memory KV (`6.1×` smaller); combine with `--gpu-kv-max 4096 --kv-ram-mb 1024 --kv-ssd auto` for composable 3-tier `VRAM -> RAM -> Async NVMe` paging (`C3.1`) |
 | `vkllm --bench -m FILE [--pp 512 --tg 128 --reps 3]` | Run reproducible `pp`/`tg` benchmark (`median ± std`, effective `GB/s`, draft accept `%`, MoE `expert_hit_pct`, optional `--bench-json` / `--vram-limit MiB`) (`C0.2`/`C2.3`) |
 | `vkllm -m FILE -fmoe` | Fused Vulkan `SwiGLU/GeGLU+Q8Act` & CPU single-barrier L1-fused MoE (default `on`; `--no-fmoe` disables) + dynamic `coopmat` tiles + sampled `gpu_chain` (`C2.1`–`C2.3`) |
 | `vkllm --lut-check` / `--asr-check` / `--gpu-check` | Run offline LUT + Hadamard, TinyASR, or CPU-vs-GPU numerical parity self-tests |

@@ -14,6 +14,9 @@
 #include "core/public/lut_layout.h"
 #include "core/public/exl3_trellis.h"
 #include "core/public/hadamard.h"
+#ifndef KV_Q8_HAD
+#define KV_Q8_HAD 4
+#endif
 #include "operations/public/lut_plan.h"
 #include "operations/public/quant_math.h"
 #include "tensor_projection.h"
@@ -176,6 +179,8 @@ typedef struct {
     KVFile vkv_file;
     uint16_t *vkv_box;            /* DC-Box [pg_idx * 2 * nkv * hd]: kmin (f16), kmax (f16) */
     int vkv_box_cap;
+    int *vkv_ram_idx;             /* Wave C3.1: Tier-2 RAM slot index for cold page (pg - 4), -1 = NVMe */
+    int vkv_ram_idx_cap;
     int *vkv_ret_pgs, vkv_nret_pgs;
     VkDeviceSize vkv_stage_off;   /* byte offset in g->vkv_stage for pending cold upload */
     int vkv_upload_n;             /* tokens staged for upload into [64 .. 64 + vkv_upload_n) */
@@ -241,11 +246,17 @@ struct Gpu {
     size_t qx_cap_dec, qx_cap_pre;
     VkDeviceSize pool_gu_bytes;   /* logical pool_gu bytes excluding aliased workspace tail */
     size_t io_pli_off, io_rp_off, io_x_off, io_topi_off, io_topw_off, io_cp_off, io_cap_off, io_idx_off, io_w2_off, io_layer_stride;
-    /* M1.1: virtual / NVMe-paged O(1) 3-zone GPU KV cache */
+    /* M1.1 / C3.1: 3-tier composable virtual KV (VRAM -> Tier-2 RAM -> Tier-3 Async NVMe) */
     int vkv_max, vkv_on, vkv_active, vkv_ret_cap, vkv_hot_cap, vkv_hot_base, vkv_refresh, vkv_upload_pending;
     char vkv_dir[1024];
     size_t io_vkv_q_off, io_vkv_q_stride, io_vkv_fl_off, io_vkv_fl_stride;
     Buf vkv_stage;
+    uint64_t vkv_ram_cap_bytes, vkv_ram_used_bytes, vkv_ram_clock;
+    uint64_t vkv_spills, vkv_ram_hits, vkv_nvme_hits, vkv_async_writes;
+    int vkv_async_on;
+    void *vkv_ram_slots;          /* VkvRamSlot* */
+    int vkv_ram_n, vkv_ram_cap;
+    void *vkv_io_mgr;             /* VkvAsyncMgr* */
     /* hot-expert cache: a pool of expert slots (gate+up and down of one routed expert of any layer) in GPU memory.
        The matrix kernel finds an expert's rows by slot number, so a pool behaves like a "virtual layer" of experts. */
     int pool_n, pool_used;               /* slots (one more, zero-filled, absorbs the uses that miss), slots in use */
@@ -2059,10 +2070,12 @@ void gpu_close(Gpu *g) {
         gpu_cvec_clear(g);
         free(g->rep); g->rep = NULL;   /* (its command buffers go with the pool) */
         free(g->xpred); free(g->xs_used); g->xpred = NULL; g->xs_used = NULL;
+        { extern void vkv_tier_free_impl(Gpu *g); vkv_tier_free_impl(g); }
         for (int l = 0; l < MAX_LAYERS; l++) {
             buf_free(g, &g->L[l].wbuf); buf_free(g, &g->L[l].sbuf); buf_free(g, &g->L[l].kvbuf);
             if (g->L[l].vkv_file_open) { kv_file_close(&g->L[l].vkv_file); g->L[l].vkv_file_open = 0; }
             free(g->L[l].vkv_box); g->L[l].vkv_box = NULL;
+            free(g->L[l].vkv_ram_idx); g->L[l].vkv_ram_idx = NULL;
             free(g->L[l].vkv_ret_pgs); g->L[l].vkv_ret_pgs = NULL;
         }
         buf_free(g, &g->vkv_stage);
@@ -2554,7 +2567,7 @@ int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint
             const char *ov = env_get("GPU_KV_MAX");
             if (ov && atoi(ov) > 0) gpu_kv_virtual(g, atoi(ov), NULL);
         }
-        if (g->vkv_max >= 512 && m->ctx > g->vkv_max && !g->po && !m->ink && !m->gple_dim) {
+        if (g->vkv_max >= 256 && m->ctx > g->vkv_max && !g->po && !m->ink && !m->gple_dim) {
             int any_vkv = 0;
             for (int l = 0; l < NL; l++)
                 if (m->layers[l].full && m->layers[l].kv_src < 0 && !m->layers[l].window) any_vkv = 1;
@@ -2749,16 +2762,40 @@ void gpu_kv_virtual(Gpu *g, int max_tokens, const char *cache_dir) {
     const char *ov = env_get("GPU_KV_MAX");
     if (ov && atoi(ov) > 0) max_tokens = atoi(ov);
     if (max_tokens <= 0) { g->vkv_max = 0; return; }
-    if (max_tokens < 512) max_tokens = 512;
+    if (max_tokens < 256) max_tokens = 256;
     max_tokens = (max_tokens + 63) & ~63;
     g->vkv_max = max_tokens;
     g->vkv_ret_cap = ((max_tokens - 64) / 2) & ~15;
+    if (g->vkv_ret_cap < 32) g->vkv_ret_cap = 32;
     g->vkv_hot_cap = (max_tokens - 64 - g->vkv_ret_cap) & ~15;
+    if (g->vkv_hot_cap < 64) g->vkv_hot_cap = 64;
     g->vkv_hot_base = 64 + g->vkv_ret_cap;
     const char *rf = env_get("KV_REFRESH");
     g->vkv_refresh = (rf && atoi(rf) > 0) ? atoi(rf) : 8;
-    if (cache_dir && *cache_dir) snprintf(g->vkv_dir, sizeof g->vkv_dir, "%s", cache_dir);
-    else g->vkv_dir[0] = 0;
+    if (cache_dir && *cache_dir && !g->vkv_dir[0]) snprintf(g->vkv_dir, sizeof g->vkv_dir, "%s", cache_dir);
+    if (g->vkv_ram_cap_bytes == 0 && !g->vkv_async_on) {
+        const char *rm = env_get("KV_RAM_MB");
+        int mb = (rm && *rm) ? atoi(rm) : 1024;
+        if (mb < 0) mb = 0;
+        g->vkv_ram_cap_bytes = (uint64_t)mb * (1024ull * 1024ull);
+        g->vkv_async_on = 1;
+    }
+}
+void gpu_vkv_set_tier_config(Gpu *g, int ram_mb, const char *nvme_dir, int async_nvme) {
+    if (!g) return;
+    const char *rm = env_get("KV_RAM_MB");
+    if (rm && *rm) ram_mb = atoi(rm);
+    if (ram_mb < 0) ram_mb = 0;
+    g->vkv_ram_cap_bytes = (uint64_t)ram_mb * (1024ull * 1024ull);
+    g->vkv_async_on = async_nvme ? 1 : 0;
+    if (nvme_dir && nvme_dir[0]) snprintf(g->vkv_dir, sizeof g->vkv_dir, "%s", nvme_dir);
+}
+void gpu_vkv_stats(const Gpu *g, uint64_t *spills, uint64_t *ram_hits, uint64_t *nvme_hits, uint64_t *async_writes, uint64_t *ram_bytes) {
+    if (spills) *spills = g ? g->vkv_spills : 0;
+    if (ram_hits) *ram_hits = g ? g->vkv_ram_hits : 0;
+    if (nvme_hits) *nvme_hits = g ? g->vkv_nvme_hits : 0;
+    if (async_writes) *async_writes = g ? g->vkv_async_writes : 0;
+    if (ram_bytes) *ram_bytes = g ? g->vkv_ram_used_bytes : 0;
 }
 #define XP_MIN_DEFAULT 32   /* grouped prefill: stream an uncached expert when this many rows of a chunk chose it */
 /* VKLLM_XP_BAL=N (an experiment, off by default): per layer and chunk, the uncached experts are streamed most chosen first
@@ -4125,6 +4162,12 @@ void gpu_restore_state(Gpu *g, int layer, int snap) {
     else gpu_fault(g, VK_ERROR_UNKNOWN, "speculative rollback capacity");
 }
 
+static void vkv_tier_reset_layer(Gpu *g, int l);
+static int  vkv_tier_store(Gpu *g, GLayer *G, int l, int pg, const uint8_t *pbuf, size_t page_bytes);
+static int  vkv_tier_read_half(Gpu *g, GLayer *G, int l, int pg, int kv, uint8_t *dst, size_t half);
+static int  vkv_compute_box(GLayer *G, const Layer *L, int kvt, int pg, const uint8_t *k_half);
+static int  vkv_open_file(Gpu *g, GLayer *G, int l);
+
 /* What the planner may put in GPU memory: 85% of the card, or what the OS lets this program have now minus 384 MB. */
 uint64_t gpu_usable_bytes(const Gpu *g) {
     if (!g) return 0;
@@ -4167,11 +4210,87 @@ int gpu_state_layer(Gpu *g, GpuGraph *m, int l, int wr, int pos, gpu_io_fn io, v
         pos < 0 || pos > m->ctx || (wr && pos && g->reset_pending)) return -1;
     GLayer *G = &g->L[l]; const Layer *L = &m->layers[l];
     if (!G->on) return -1;
-    if (G->vkv_on && (G->vkv_evicted_pg > 4 || pos > 64 + g->vkv_hot_cap)) return -1;
     if (!wr && L->full && !G->vkv_on && pos > g->kv_cap) kv_grow(g, m, pos);
     if (gpu_failed(g)) return -1;
     int nvh = m->c[C_LIN_NV], dk = m->c[C_LIN_DK], dv = m->c[C_LIN_DV], CD = conv_channels_g(m);
     size_t id = (size_t)m->c[C_IDX_DIM];
+    /* Wave C3.1: composable 3-tier block KV snapshot save/restore (works even after VRAM eviction!) */
+    if (L->full && L->kv_src < 0 && G->vkv_on && ((wr && G->vkv_evicted_pg > 4) || (!wr && pos > 64 + g->vkv_hot_cap))) {
+        size_t rowb = (size_t)L->nkv * L->kv_row;
+        size_t half = 16 * rowb;
+        int hbase = g->vkv_hot_base, hcap = g->vkv_hot_cap;
+        size_t need_st = (size_t)(64 > hcap ? 64 : hcap) * rowb;
+        if (need_st < half) need_st = half;
+        Buf tb = {0}, *st = NULL;
+        if (g->stage.buf && g->stage.map && g->stage.size >= need_st && !g->ncopies) st = &g->stage;
+        else {
+            if (buf_create(g, GPU_MEM_STAGING, &tb, need_st, 1)) return -1;
+            st = &tb;
+        }
+        int bad = 0;
+        if (wr) {
+            uint8_t *ptmp = (uint8_t *)malloc(half);
+            if (!ptmp) bad = 1;
+            for (int kv = 0; kv < 2 && !bad; kv++) {
+                Addr base = kv == 0 ? G->kc : G->vc;
+                bad = state_region(g, &G->kvbuf, st, base, (size_t)64 * rowb, 1, io, ud);
+                for (int pg = 4; pg < G->vkv_evicted_pg && !bad; pg++) {
+                    if (vkv_tier_read_half(g, G, l, pg, kv, ptmp, half) != 0 || io(ud, ptmp, half, 1) != 0) bad = 1;
+                }
+                int rem = pos - G->vkv_hot_start;
+                if (rem > 0 && !bad) {
+                    int p0 = G->vkv_hot_start % hcap;
+                    int n1 = rem < hcap - p0 ? rem : hcap - p0, n2 = rem - n1;
+                    if (n1 > 0) bad = state_region(g, &G->kvbuf, st, base + (Addr)(hbase + p0) * rowb, (size_t)n1 * rowb, 1, io, ud);
+                    if (n2 > 0 && !bad) bad = state_region(g, &G->kvbuf, st, base + (Addr)hbase * rowb, (size_t)n2 * rowb, 1, io, ud);
+                }
+            }
+            free(ptmp);
+        } else {
+            vkv_tier_reset_layer(g, l);
+            int hot_start = ((pos - hcap + 15) / 16) * 16;
+            if (hot_start < 64) hot_start = 64;
+            int ev_pg = hot_start / 16;
+            int ncold = ev_pg - 4;
+            uint8_t *cold_k = ncold > 0 ? (uint8_t *)malloc((size_t)ncold * half) : NULL;
+            uint8_t *full_pg = ncold > 0 ? (uint8_t *)malloc(2 * half) : NULL;
+            if (ncold > 0 && (!cold_k || !full_pg)) bad = 1;
+            for (int kv = 0; kv < 2 && !bad; kv++) {
+                Addr base = kv == 0 ? G->kc : G->vc;
+                bad = state_region(g, &G->kvbuf, st, base, (size_t)64 * rowb, 0, io, ud);
+                for (int c = 0; c < ncold && !bad; c++) {
+                    if (kv == 0) {
+                        if (io(ud, cold_k + (size_t)c * half, half, 0) != 0 ||
+                            vkv_compute_box(G, L, m->kvt, 4 + c, cold_k + (size_t)c * half) != 0) bad = 1;
+                    } else {
+                        memcpy(full_pg, cold_k + (size_t)c * half, half);
+                        if (io(ud, full_pg + half, half, 0) != 0 ||
+                            vkv_tier_store(g, G, l, 4 + c, full_pg, 2 * half) != 0) bad = 1;
+                    }
+                }
+                int rem = pos - hot_start;
+                if (rem > 0 && !bad) {
+                    int p0 = hot_start % hcap;
+                    int n1 = rem < hcap - p0 ? rem : hcap - p0, n2 = rem - n1;
+                    if (n1 > 0) bad = state_region(g, &G->kvbuf, st, base + (Addr)(hbase + p0) * rowb, (size_t)n1 * rowb, 0, io, ud);
+                    if (n2 > 0 && !bad) bad = state_region(g, &G->kvbuf, st, base + (Addr)hbase * rowb, (size_t)n2 * rowb, 0, io, ud);
+                }
+            }
+            free(cold_k); free(full_pg);
+            if (!bad) {
+                G->vkv_evicted_pg = ev_pg; G->vkv_hot_start = hot_start;
+                G->vkv_ret_n = 0; G->vkv_ret_valid = 0; G->vkv_ret_age = 0; G->vkv_q_captured = 0;
+                g->vkv_active = 1;
+                rep_clear(g);
+            }
+        }
+        if (L->has_idx && !bad) {
+            bad = state_region(g, &G->sbuf, st, G->iraw, (size_t)idx_slots_g(m) * id * 4, wr, io, ud);
+            if (!bad) bad = state_region(g, &G->sbuf, st, G->icomp, (m->nemochonk ? (size_t)pos : ((size_t)pos / m->c[C_IDX_RATIO] + 1)) * id * 4, wr, io, ud);
+        }
+        if (st == &tb) buf_free(g, &tb);
+        return bad ? -1 : 0;
+    }
     struct { const Buf *b; Addr a; size_t n; } r[8]; int nr = 0;
     if (L->full) {
         if (L->kv_src < 0) {   /* a layer that shares a cache has none of its own */
@@ -4198,6 +4317,7 @@ int gpu_state_layer(Gpu *g, GpuGraph *m, int l, int wr, int pos, gpu_io_fn io, v
                 }
             }
             if (!wr && G->vkv_on) {
+                vkv_tier_reset_layer(g, l);
                 G->vkv_evicted_pg = 4; G->vkv_hot_start = 64; G->vkv_ret_n = 0;
                 G->vkv_ret_valid = 0; G->vkv_ret_age = 0; G->vkv_q_captured = 0;
             }
@@ -4236,6 +4356,39 @@ int gpu_state_layer(Gpu *g, GpuGraph *m, int l, int wr, int pos, gpu_io_fn io, v
     return bad ? -1 : 0;
 }
 void gpu_state_done(Gpu *g) { if (g && !gpu_failed(g)) { g->reset_pending = 0; g->nrestore = 0; g->po_sync = 0; rep_clear(g); } }
+
+/* Wave C3.2: device-local cross-slot KV prefix clone for --max-slots continuous batching */
+int gpu_copy_kv_prefix(Gpu *g, const GpuGraph *m, int src_base, int dst_base, int n_tokens) {
+    if (!g || !m || gpu_failed(g) || n_tokens <= 0 || src_base < 0 || dst_base < 0 || src_base == dst_base) return -1;
+    int need = (src_base > dst_base ? src_base : dst_base) + n_tokens;
+    if (need > g->kv_cap) kv_grow(g, (GpuGraph *)m, need);
+    if (gpu_failed(g) || need > g->kv_cap) return -1;
+    int any = 0;
+    for (int l = g->first; l < g->last; l++) {
+        const Layer *L = &m->layers[l];
+        const GLayer *G = &g->L[l];
+        if (!G->on || !L->full || L->kv_src >= 0 || G->vkv_on || !G->kvbuf.buf) continue;
+        any = 1;
+    }
+    if (!any) return 0;
+    if (cmd_begin(g)) return -1;
+    for (int l = g->first; l < g->last; l++) {
+        const Layer *L = &m->layers[l];
+        const GLayer *G = &g->L[l];
+        if (!G->on || !L->full || L->kv_src >= 0 || G->vkv_on || !G->kvbuf.buf) continue;
+        VkDeviceSize row = (VkDeviceSize)L->nkv * (VkDeviceSize)L->kv_row;
+        VkDeviceSize nbytes = (VkDeviceSize)n_tokens * row;
+        VkDeviceSize vc_off = G->vc - G->kvbuf.addr;
+        VkBufferCopy cp[2] = {
+            {(VkDeviceSize)src_base * row, (VkDeviceSize)dst_base * row, nbytes},
+            {vc_off + (VkDeviceSize)src_base * row, vc_off + (VkDeviceSize)dst_base * row, nbytes}
+        };
+        vkCmdCopyBuffer(g->cmd, G->kvbuf.buf, G->kvbuf.buf, 2, cp);
+    }
+    if (cmd_submit_wait(g)) return -1;
+    rep_clear(g);
+    return 0;
+}
 
 /* ------------------------------------------------------------------ gpu_prefill_only: state handoff
    With gpu_prefill_only the CPU owns every layer's conversation state (its key/value caches, DeltaNet memories
@@ -6067,11 +6220,11 @@ static void head_host(Gpu *g, int replay);
 static void head_cmds(Gpu *g, GpuGraph *m, int T);
 static void head_collect(Gpu *g, GpuGraph *m);
 /* ------------------------------------------------------------------ M1.1: O(1) 3-zone Virtual / NVMe-Paged KV Cache */
-static void vkv_decode_k(int kvt, const uint8_t *row, int hd, float *out) {
+static void vkv_decode_k(int kvt, const uint8_t *row, int hd, int kvh, float *out) {
     if (kvt == 0) {
         const uint16_t *h = (const uint16_t *)row;
         for (int d = 0; d < hd; d++) out[d] = f16_to_f32(h[d]);
-    } else if (kvt == 1) {
+    } else if (kvt == 1 || kvt == KV_Q8_HAD) {
         int nb = hd / 32;
         const uint16_t *sc = (const uint16_t *)row;
         const int8_t *q = (const int8_t *)(row + (size_t)nb * 2);
@@ -6079,6 +6232,7 @@ static void vkv_decode_k(int kvt, const uint8_t *row, int hd, float *out) {
             float s = f16_to_f32(sc[b]);
             for (int i = 0; i < 32; i++) out[b * 32 + i] = s * (float)q[b * 32 + i];
         }
+        if (kvt == KV_Q8_HAD) had_inverse_row(out, hd, 64, kv_biphasic_seed(kvh));
     } else {
         int nb = hd / 32;
         const uint16_t *dm = (const uint16_t *)row;
@@ -6120,6 +6274,413 @@ static int vkv_open_file(Gpu *g, GLayer *G, int l) {
     G->vkv_file_open = 1;
     return 0;
 }
+
+/* ---- Wave C3.1: Tier-2 Host RAM Block Pool + Tier-3 Async NVMe Background Writer ---- */
+typedef struct {
+    int layer, pg;
+    uint64_t tick;
+    size_t bytes;
+    uint8_t *data;
+    int dirty, on_nvme;
+} VkvRamSlot;
+
+#define VKV_ASYNC_QCAP 256
+typedef struct {
+    int layer, pg;
+    uint64_t foff;
+    size_t bytes;
+    uint8_t *buf;
+} VkvIoJob;
+
+typedef struct {
+    Gpu *g;
+    VkvIoJob q[VKV_ASYNC_QCAP];
+    int head, tail, count, busy, stop, started, io_err;
+#ifdef _WIN32
+    CRITICAL_SECTION mu;
+    CONDITION_VARIABLE cv_work, cv_idle;
+    HANDLE th;
+#else
+    pthread_mutex_t mu;
+    pthread_cond_t cv_work, cv_idle;
+    pthread_t th;
+#endif
+} VkvAsyncMgr;
+
+#ifdef _WIN32
+static DWORD WINAPI vkv_async_thread(LPVOID arg)
+#else
+static void *vkv_async_thread(void *arg)
+#endif
+{
+    VkvAsyncMgr *m = (VkvAsyncMgr *)arg;
+    for (;;) {
+#ifdef _WIN32
+        EnterCriticalSection(&m->mu);
+        while (m->count == 0 && !m->stop) SleepConditionVariableCS(&m->cv_work, &m->mu, INFINITE);
+        if (m->count == 0 && m->stop) { LeaveCriticalSection(&m->mu); break; }
+        VkvIoJob job = m->q[m->head];
+        m->head = (m->head + 1) % VKV_ASYNC_QCAP;
+        m->count--;
+        m->busy = 1;
+        LeaveCriticalSection(&m->mu);
+#else
+        pthread_mutex_lock(&m->mu);
+        while (m->count == 0 && !m->stop) pthread_cond_wait(&m->cv_work, &m->mu);
+        if (m->count == 0 && m->stop) { pthread_mutex_unlock(&m->mu); break; }
+        VkvIoJob job = m->q[m->head];
+        m->head = (m->head + 1) % VKV_ASYNC_QCAP;
+        m->count--;
+        m->busy = 1;
+        pthread_mutex_unlock(&m->mu);
+#endif
+        int err = 0;
+        if (job.layer >= 0 && job.layer < MAX_LAYERS && m->g->L[job.layer].vkv_file_open && job.buf) {
+            err = kv_file_write(&m->g->L[job.layer].vkv_file, job.buf, job.foff, job.bytes);
+        }
+        free(job.buf);
+#ifdef _WIN32
+        EnterCriticalSection(&m->mu);
+        if (err) m->io_err = 1;
+        else m->g->vkv_async_writes++;
+        m->busy = 0;
+        if (m->count == 0) WakeAllConditionVariable(&m->cv_idle);
+        LeaveCriticalSection(&m->mu);
+#else
+        pthread_mutex_lock(&m->mu);
+        if (err) m->io_err = 1;
+        else m->g->vkv_async_writes++;
+        m->busy = 0;
+        if (m->count == 0) pthread_cond_broadcast(&m->cv_idle);
+        pthread_mutex_unlock(&m->mu);
+#endif
+    }
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+static VkvAsyncMgr *vkv_async_ensure(Gpu *g) {
+    if (!g || !g->vkv_async_on) return NULL;
+    if (g->vkv_io_mgr) return (VkvAsyncMgr *)g->vkv_io_mgr;
+    VkvAsyncMgr *m = (VkvAsyncMgr *)calloc(1, sizeof *m);
+    if (!m) return NULL;
+    m->g = g;
+#ifdef _WIN32
+    InitializeCriticalSection(&m->mu);
+    InitializeConditionVariable(&m->cv_work);
+    InitializeConditionVariable(&m->cv_idle);
+    m->th = CreateThread(NULL, 0, vkv_async_thread, m, 0, NULL);
+    if (!m->th) { DeleteCriticalSection(&m->mu); free(m); return NULL; }
+#else
+    pthread_mutex_init(&m->mu, NULL);
+    pthread_cond_init(&m->cv_work, NULL);
+    pthread_cond_init(&m->cv_idle, NULL);
+    if (pthread_create(&m->th, NULL, vkv_async_thread, m) != 0) {
+        pthread_mutex_destroy(&m->mu); pthread_cond_destroy(&m->cv_work); pthread_cond_destroy(&m->cv_idle);
+        free(m); return NULL;
+    }
+#endif
+    m->started = 1;
+    g->vkv_io_mgr = m;
+    return m;
+}
+
+static int vkv_nvme_flush(Gpu *g) {
+    VkvAsyncMgr *m = g ? (VkvAsyncMgr *)g->vkv_io_mgr : NULL;
+    if (!m || !m->started) return 0;
+    int err = 0;
+#ifdef _WIN32
+    EnterCriticalSection(&m->mu);
+    while (m->count > 0 || m->busy) SleepConditionVariableCS(&m->cv_idle, &m->mu, INFINITE);
+    err = m->io_err;
+    LeaveCriticalSection(&m->mu);
+#else
+    pthread_mutex_lock(&m->mu);
+    while (m->count > 0 || m->busy) pthread_cond_wait(&m->cv_idle, &m->mu);
+    err = m->io_err;
+    pthread_mutex_unlock(&m->mu);
+#endif
+    VkvRamSlot *slots = (VkvRamSlot *)g->vkv_ram_slots;
+    for (int i = 0; i < g->vkv_ram_n; i++) {
+        if (slots[i].pg >= 4 && slots[i].dirty) { slots[i].dirty = 0; slots[i].on_nvme = 1; }
+    }
+    return err ? -1 : 0;
+}
+
+static int vkv_nvme_enqueue(Gpu *g, GLayer *G, int l, int pg, const uint8_t *pbuf, size_t page_bytes) {
+    if (vkv_open_file(g, G, l) != 0) return -1;
+    uint64_t foff = (uint64_t)(pg - 4) * (uint64_t)page_bytes;
+    VkvAsyncMgr *m = vkv_async_ensure(g);
+    if (!m) {
+        if (kv_file_write(&G->vkv_file, pbuf, foff, page_bytes) != 0) return -1;
+        g->vkv_async_writes++;
+        return 0;
+    }
+    uint8_t *copy = (uint8_t *)malloc(page_bytes);
+    if (!copy) {
+        if (vkv_nvme_flush(g) != 0) return -1;
+        if (kv_file_write(&G->vkv_file, pbuf, foff, page_bytes) != 0) return -1;
+        g->vkv_async_writes++;
+        return 0;
+    }
+    memcpy(copy, pbuf, page_bytes);
+#ifdef _WIN32
+    EnterCriticalSection(&m->mu);
+    while (m->count >= VKV_ASYNC_QCAP) SleepConditionVariableCS(&m->cv_idle, &m->mu, INFINITE);
+    m->q[m->tail] = (VkvIoJob){ l, pg, foff, page_bytes, copy };
+    m->tail = (m->tail + 1) % VKV_ASYNC_QCAP;
+    m->count++;
+    WakeConditionVariable(&m->cv_work);
+    LeaveCriticalSection(&m->mu);
+#else
+    pthread_mutex_lock(&m->mu);
+    while (m->count >= VKV_ASYNC_QCAP) pthread_cond_wait(&m->cv_idle, &m->mu);
+    m->q[m->tail] = (VkvIoJob){ l, pg, foff, page_bytes, copy };
+    m->tail = (m->tail + 1) % VKV_ASYNC_QCAP;
+    m->count++;
+    pthread_cond_signal(&m->cv_work);
+    pthread_mutex_unlock(&m->mu);
+#endif
+    return 0;
+}
+
+void vkv_tier_free_impl(Gpu *g) {
+    if (!g) return;
+    VkvAsyncMgr *m = (VkvAsyncMgr *)g->vkv_io_mgr;
+    if (m) {
+        if (m->started) {
+#ifdef _WIN32
+            EnterCriticalSection(&m->mu);
+            m->stop = 1;
+            WakeAllConditionVariable(&m->cv_work);
+            LeaveCriticalSection(&m->mu);
+            WaitForSingleObject(m->th, INFINITE);
+            CloseHandle(m->th);
+            DeleteCriticalSection(&m->mu);
+#else
+            pthread_mutex_lock(&m->mu);
+            m->stop = 1;
+            pthread_cond_broadcast(&m->cv_work);
+            pthread_mutex_unlock(&m->mu);
+            pthread_join(m->th, NULL);
+            pthread_mutex_destroy(&m->mu);
+            pthread_cond_destroy(&m->cv_work);
+            pthread_cond_destroy(&m->cv_idle);
+#endif
+        }
+        free(m);
+        g->vkv_io_mgr = NULL;
+    }
+    VkvRamSlot *slots = (VkvRamSlot *)g->vkv_ram_slots;
+    if (slots) {
+        for (int i = 0; i < g->vkv_ram_n; i++) free(slots[i].data);
+        free(slots);
+        g->vkv_ram_slots = NULL;
+    }
+    g->vkv_ram_n = g->vkv_ram_cap = 0;
+    g->vkv_ram_used_bytes = 0;
+}
+
+static void vkv_tier_reset_layer(Gpu *g, int l) {
+    if (!g || l < 0 || l >= MAX_LAYERS) return;
+    vkv_nvme_flush(g);
+    GLayer *G = &g->L[l];
+    VkvRamSlot *slots = (VkvRamSlot *)g->vkv_ram_slots;
+    if (G->vkv_ram_idx) {
+        for (int i = 0; i < G->vkv_ram_idx_cap; i++) {
+            int si = G->vkv_ram_idx[i];
+            if (si >= 0 && si < g->vkv_ram_n && slots) {
+                slots[si].layer = -1; slots[si].pg = -1; slots[si].dirty = 0; slots[si].on_nvme = 0;
+            }
+            G->vkv_ram_idx[i] = -1;
+        }
+    }
+    if (G->vkv_file_open) kv_file_reset(&G->vkv_file);
+}
+
+static int vkv_ensure_ram_idx(GLayer *G, int idx) {
+    if (idx < G->vkv_ram_idx_cap) return 0;
+    int ncap = G->vkv_ram_idx_cap ? G->vkv_ram_idx_cap * 2 : 256;
+    while (ncap <= idx) ncap *= 2;
+    int *ni = (int *)realloc(G->vkv_ram_idx, (size_t)ncap * sizeof(int));
+    if (!ni) return -1;
+    for (int i = G->vkv_ram_idx_cap; i < ncap; i++) ni[i] = -1;
+    G->vkv_ram_idx = ni;
+    G->vkv_ram_idx_cap = ncap;
+    return 0;
+}
+
+static int vkv_compute_box(GLayer *G, const Layer *L, int kvt, int pg, const uint8_t *k_half) {
+    int nkv = L->nkv, hd = L->hd;
+    size_t row = (size_t)nkv * (size_t)L->kv_row;
+    int need_cap = pg - 4 + 1;
+    if (need_cap > G->vkv_box_cap) {
+        int ncap = G->vkv_box_cap ? G->vkv_box_cap * 2 : 256;
+        while (ncap < need_cap) ncap *= 2;
+        uint16_t *nb = (uint16_t *)realloc(G->vkv_box, (size_t)ncap * 2 * (size_t)nkv * (size_t)hd * sizeof(uint16_t));
+        if (!nb) return -1;
+        G->vkv_box = nb; G->vkv_box_cap = ncap;
+    }
+    float kdec[512];
+    uint16_t *bmin = G->vkv_box + (size_t)(pg - 4) * 2 * (size_t)nkv * (size_t)hd;
+    uint16_t *bmax = bmin + (size_t)nkv * (size_t)hd;
+    for (int h = 0; h < nkv; h++) {
+        float mn[512], mx[512];
+        for (int d = 0; d < hd; d++) { mn[d] = 1e30f; mx[d] = -1e30f; }
+        for (int t = 0; t < 16; t++) {
+            vkv_decode_k(kvt, k_half + (size_t)t * row + (size_t)h * (size_t)L->kv_row, hd, h, kdec);
+            for (int d = 0; d < hd; d++) {
+                if (kdec[d] < mn[d]) mn[d] = kdec[d];
+                if (kdec[d] > mx[d]) mx[d] = kdec[d];
+            }
+        }
+        for (int d = 0; d < hd; d++) {
+            bmin[(size_t)h * (size_t)hd + (size_t)d] = f32_to_f16(mn[d]);
+            bmax[(size_t)h * (size_t)hd + (size_t)d] = f32_to_f16(mx[d]);
+        }
+    }
+    return 0;
+}
+
+static int vkv_tier_store(Gpu *g, GLayer *G, int l, int pg, const uint8_t *pbuf, size_t page_bytes) {
+    g->vkv_spills++;
+    if (g->vkv_ram_cap_bytes < page_bytes) {
+        if (vkv_open_file(g, G, l) != 0) return -1;
+        uint64_t foff = (uint64_t)(pg - 4) * (uint64_t)page_bytes;
+        if (kv_file_write(&G->vkv_file, pbuf, foff, page_bytes) != 0) return -1;
+        g->vkv_async_writes++;
+        return 0;
+    }
+    int cidx = pg - 4;
+    if (vkv_ensure_ram_idx(G, cidx) != 0) return -1;
+    VkvRamSlot *slots = (VkvRamSlot *)g->vkv_ram_slots;
+    int si = G->vkv_ram_idx[cidx];
+    if (si < 0) {
+        for (int i = 0; i < g->vkv_ram_n; i++) {
+            if (slots[i].pg < 0 && slots[i].bytes == page_bytes) { si = i; break; }
+        }
+    }
+    if (si < 0 && g->vkv_ram_used_bytes + page_bytes <= g->vkv_ram_cap_bytes) {
+        if (g->vkv_ram_n >= g->vkv_ram_cap) {
+            int ncap = g->vkv_ram_cap ? g->vkv_ram_cap * 2 : 128;
+            VkvRamSlot *ns = (VkvRamSlot *)realloc(slots, (size_t)ncap * sizeof(VkvRamSlot));
+            if (!ns) return -1;
+            slots = ns; g->vkv_ram_slots = slots; g->vkv_ram_cap = ncap;
+        }
+        uint8_t *buf = (uint8_t *)malloc(page_bytes);
+        if (!buf) return -1;
+        si = g->vkv_ram_n++;
+        slots[si] = (VkvRamSlot){ -1, -1, 0, page_bytes, buf, 0, 0 };
+        g->vkv_ram_used_bytes += page_bytes;
+    }
+    if (si < 0) {
+        /* Evict LRU clean Tier-2 RAM slot; flush async NVMe queue if all slots are still dirty */
+        for (int pass = 0; pass < 2 && si < 0; pass++) {
+            if (pass == 1 && vkv_nvme_flush(g) != 0) return -1;
+            for (int i = 0; i < g->vkv_ram_n; i++) {
+                if (slots[i].pg >= 4 && slots[i].dirty && pass == 0) continue;
+                if (si < 0 || slots[i].tick < slots[si].tick) si = i;
+            }
+        }
+        if (si < 0) return -1;
+        if (slots[si].layer >= 0 && slots[si].pg >= 4) {
+            GLayer *OV = &g->L[slots[si].layer];
+            int oc = slots[si].pg - 4;
+            if (oc >= 0 && oc < OV->vkv_ram_idx_cap && OV->vkv_ram_idx[oc] == si) OV->vkv_ram_idx[oc] = -1;
+        }
+        if (slots[si].bytes != page_bytes) {
+            uint8_t *nb = (uint8_t *)realloc(slots[si].data, page_bytes);
+            if (!nb) return -1;
+            g->vkv_ram_used_bytes = g->vkv_ram_used_bytes - slots[si].bytes + page_bytes;
+            slots[si].data = nb; slots[si].bytes = page_bytes;
+        }
+    }
+    memcpy(slots[si].data, pbuf, page_bytes);
+    slots[si].layer = l; slots[si].pg = pg;
+    slots[si].tick = ++g->vkv_ram_clock;
+    slots[si].dirty = 1; slots[si].on_nvme = 0;
+    G->vkv_ram_idx[cidx] = si;
+    if (vkv_nvme_enqueue(g, G, l, pg, pbuf, page_bytes) != 0) return -1;
+    return 0;
+}
+
+static int vkv_tier_read_half(Gpu *g, GLayer *G, int l, int pg, int kv, uint8_t *dst, size_t half) {
+    int cidx = pg - 4;
+    if (cidx >= 0 && cidx < G->vkv_ram_idx_cap && G->vkv_ram_idx[cidx] >= 0) {
+        VkvRamSlot *slots = (VkvRamSlot *)g->vkv_ram_slots;
+        int si = G->vkv_ram_idx[cidx];
+        if (slots && si < g->vkv_ram_n && slots[si].layer == l && slots[si].pg == pg && slots[si].bytes >= 2 * half) {
+            memcpy(dst, slots[si].data + (kv ? half : 0), half);
+            slots[si].tick = ++g->vkv_ram_clock;
+            g->vkv_ram_hits++;
+            return 0;
+        }
+    }
+    if (vkv_nvme_flush(g) != 0) return -1;
+    if (!G->vkv_file_open) return -1;
+    uint64_t foff = (uint64_t)(pg - 4) * (uint64_t)(2 * half) + (kv ? (uint64_t)half : 0ull);
+    if (kv_file_read(&G->vkv_file, dst, foff, half) != 0) return -1;
+    g->vkv_nvme_hits++;
+    return 0;
+}
+
+/* Wave C3.1: composable truncation / speculative rollback across 3-tier virtual KV */
+int gpu_vkv_truncate(Gpu *g, GpuGraph *m, int pos) {
+    if (!g || !m || !g->vkv_on || gpu_failed(g)) return 0;
+    int any_active = 0;
+    int hbase = g->vkv_hot_base, hcap = g->vkv_hot_cap;
+    for (int l = g->first; l < g->last; l++) {
+        GLayer *G = &g->L[l];
+        const Layer *L = &m->layers[l];
+        if (!G->on || !G->vkv_on) continue;
+        G->vkv_ret_valid = 0;
+        G->vkv_ret_n = 0;
+        G->vkv_nret_pgs = 0;
+        if (G->vkv_evicted_pg > 4 && pos < G->vkv_hot_start) {
+            int new_hot_start = (pos <= 64 + hcap) ? 64 : (((pos - hcap + 15) / 16) * 16);
+            if (new_hot_start < 64) new_hot_start = 64;
+            int new_pg = new_hot_start / 16;
+            int max_pg = (pos + 15) / 16;
+            if (max_pg > G->vkv_evicted_pg) max_pg = G->vkv_evicted_pg;
+            int nrel = max_pg > new_pg ? (max_pg - new_pg) : 0;
+            if (nrel > 0) {
+                VkDeviceSize row = (VkDeviceSize)L->nkv * (VkDeviceSize)L->kv_row;
+                VkDeviceSize half = 16 * row;
+                VkDeviceSize need = (VkDeviceSize)nrel * 2 * half;
+                if (vkv_ensure_stage(g, need)) return -1;
+                VkDeviceSize off = 0;
+                for (int pg = new_pg; pg < max_pg; pg++) {
+                    if (vkv_tier_read_half(g, G, l, pg, 0, g->vkv_stage.map + off, (size_t)half) != 0 ||
+                        vkv_tier_read_half(g, G, l, pg, 1, g->vkv_stage.map + off + half, (size_t)half) != 0)
+                        return -1;
+                    off += 2 * half;
+                }
+                if (cmd_begin(g)) return -1;
+                VkDeviceSize vc_off = G->vc - G->kvbuf.addr;
+                off = 0;
+                for (int pg = new_pg; pg < max_pg; pg++) {
+                    int phys_p0 = hbase + ((16 * pg) % hcap);
+                    VkBufferCopy cp[2] = {
+                        {off, (VkDeviceSize)phys_p0 * row, half},
+                        {off + half, vc_off + (VkDeviceSize)phys_p0 * row, half}
+                    };
+                    record_io_copy(g, 1, g->vkv_stage.buf, G->kvbuf.buf, 2, cp);
+                    off += 2 * half;
+                }
+                if (cmd_submit_wait(g)) return -1;
+            }
+            G->vkv_evicted_pg = new_pg;
+            G->vkv_hot_start = new_hot_start;
+        }
+        if (G->vkv_evicted_pg > 4) any_active = 1;
+    }
+    g->vkv_active = any_active;
+    rep_clear(g);
+    return 0;
+}
 typedef struct { int pg; float sc; } VkvCand;
 static int cmp_vkv_cand_desc(const void *a, const void *b) {
     float x = ((const VkvCand *)a)->sc, y = ((const VkvCand *)b)->sc;
@@ -6139,7 +6700,7 @@ static void vkv_step_prepare(Gpu *g, GpuGraph *m, int first, int last, int T) {
             G->vkv_evicted_pg = 4; G->vkv_hot_start = 64; G->vkv_ret_n = 0;
             G->vkv_ret_valid = 0; G->vkv_ret_age = 0; G->vkv_nret_pgs = 0;
             G->vkv_q_captured = 0; G->vkv_upload_n = 0;
-            if (G->vkv_file_open) kv_file_reset(&G->vkv_file);
+            vkv_tier_reset_layer(g, l);
         }
         g->vkv_active = 0;
     }
@@ -6178,44 +6739,18 @@ static void vkv_step_prepare(Gpu *g, GpuGraph *m, int first, int last, int T) {
             }
             if (cmd_submit_wait(g)) return;
             off = 0;
-            float kdec[512];
             for (int l = first; l < last; l++) {
                 GLayer *G = &g->L[l]; const Layer *L = &m->layers[l];
                 if (!G->on || !G->vkv_on || G->vkv_evicted_pg >= target_pg) continue;
-                if (vkv_open_file(g, G, l)) { gpu_fault(g, VK_ERROR_UNKNOWN, "virtual KV spill file"); return; }
-                int nkv = L->nkv, hd = L->hd;
-                VkDeviceSize row = (VkDeviceSize)nkv * (VkDeviceSize)L->kv_row;
+                VkDeviceSize row = (VkDeviceSize)L->nkv * (VkDeviceSize)L->kv_row;
                 VkDeviceSize half = 16 * row;
-                int need_cap = target_pg - 4;
-                if (need_cap > G->vkv_box_cap) {
-                    int ncap = G->vkv_box_cap ? G->vkv_box_cap * 2 : 256;
-                    while (ncap < need_cap) ncap *= 2;
-                    uint16_t *nb = (uint16_t *)realloc(G->vkv_box, (size_t)ncap * 2 * (size_t)nkv * (size_t)hd * sizeof(uint16_t));
-                    if (!nb) { gpu_fault(g, VK_ERROR_OUT_OF_HOST_MEMORY, "virtual KV DC-Box"); return; }
-                    G->vkv_box = nb; G->vkv_box_cap = ncap;
-                }
                 for (int pg = G->vkv_evicted_pg; pg < target_pg; pg++) {
                     const uint8_t *pbuf = g->vkv_stage.map + off;
-                    uint64_t foff = (uint64_t)(pg - 4) * (uint64_t)(2 * half);
-                    if (kv_file_write(&G->vkv_file, pbuf, foff, (size_t)(2 * half))) {
-                        gpu_fault(g, VK_ERROR_UNKNOWN, "virtual KV spill write"); return;
+                    if (vkv_tier_store(g, G, l, pg, pbuf, (size_t)(2 * half)) != 0) {
+                        gpu_fault(g, VK_ERROR_UNKNOWN, "virtual KV 3-tier spill"); return;
                     }
-                    uint16_t *bmin = G->vkv_box + (size_t)(pg - 4) * 2 * (size_t)nkv * (size_t)hd;
-                    uint16_t *bmax = bmin + (size_t)nkv * (size_t)hd;
-                    for (int h = 0; h < nkv; h++) {
-                        float mn[512], mx[512];
-                        for (int d = 0; d < hd; d++) { mn[d] = 1e30f; mx[d] = -1e30f; }
-                        for (int t = 0; t < 16; t++) {
-                            vkv_decode_k(m->kvt, pbuf + (size_t)t * (size_t)row + (size_t)h * (size_t)L->kv_row, hd, kdec);
-                            for (int d = 0; d < hd; d++) {
-                                if (kdec[d] < mn[d]) mn[d] = kdec[d];
-                                if (kdec[d] > mx[d]) mx[d] = kdec[d];
-                            }
-                        }
-                        for (int d = 0; d < hd; d++) {
-                            bmin[(size_t)h * (size_t)hd + (size_t)d] = f32_to_f16(mn[d]);
-                            bmax[(size_t)h * (size_t)hd + (size_t)d] = f32_to_f16(mx[d]);
-                        }
+                    if (vkv_compute_box(G, L, m->kvt, pg, pbuf) != 0) {
+                        gpu_fault(g, VK_ERROR_OUT_OF_HOST_MEMORY, "virtual KV DC-Box"); return;
                     }
                     off += 2 * half;
                 }
@@ -6332,10 +6867,10 @@ static void vkv_step_prepare(Gpu *g, GpuGraph *m, int first, int last, int T) {
         uint8_t *kdst = g->vkv_stage.map + off;
         uint8_t *vdst = kdst + kbytes;
         for (int i = 0; i < nsel; i++) {
-            uint64_t foff = (uint64_t)(G->vkv_ret_pgs[i] - 4) * (uint64_t)(2 * half);
-            if (kv_file_read(&G->vkv_file, kdst + (size_t)i * (size_t)half, foff, (size_t)half) ||
-                kv_file_read(&G->vkv_file, vdst + (size_t)i * (size_t)half, foff + (uint64_t)half, (size_t)half)) {
-                gpu_fault(g, VK_ERROR_UNKNOWN, "virtual KV retrieve read"); return;
+            int pg = G->vkv_ret_pgs[i];
+            if (vkv_tier_read_half(g, G, l, pg, 0, kdst + (size_t)i * (size_t)half, (size_t)half) != 0 ||
+                vkv_tier_read_half(g, G, l, pg, 1, vdst + (size_t)i * (size_t)half, (size_t)half) != 0) {
+                gpu_fault(g, VK_ERROR_UNKNOWN, "virtual KV 3-tier retrieve read"); return;
             }
         }
         G->vkv_nret_pgs = nsel;

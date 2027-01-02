@@ -610,14 +610,26 @@ void rmsnorm(float *out, const float *x, const float *w, int n, float eps, int o
 }
 
 /* ------------------------------------------------------------------ key / value cache rows (see kernels.h) */
+#ifndef KV_Q8_HAD
+#define KV_Q8_HAD 4
+#endif
 static const float KV_BIPH_C[4] = { -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f };
 
 int kv_row_bytes(int type, int hd) {
     int nb = hd / QBLOCK;
-    if (type == KV_Q8) return nb * 2 + hd;
+    if (type == KV_Q8 || type == KV_Q8_HAD) return nb * 2 + hd;
     if (type == KV_Q4) return nb * 4 + hd / 2;
     if (type == KV_BIPHASIC) return nb * 10;
     return hd * 2;
+}
+void kv_store_q8_had(uint8_t *row, const float *src, int hd, int kvh) {
+    float rot[1024];
+    float *buf = (hd <= 1024) ? rot : (float *)malloc(sizeof(float) * (size_t)hd);
+    if (!buf) return;
+    memcpy(buf, src, sizeof(float) * (size_t)hd);
+    had_transform_row(buf, hd, 64, kv_biphasic_seed(kvh));
+    kv_store(KV_Q8, row, buf, hd);
+    if (buf != rot) free(buf);
 }
 void kv_store_biphasic(uint8_t *row, const float *src, int hd, int kvh, int is_key) {
     int nb = hd / QBLOCK;
@@ -670,6 +682,7 @@ void kv_store(int type, uint8_t *row, const float *src, int hd) {
     int nb = hd / QBLOCK;
     if (type == KV_F16) { store_f16((uint16_t *)row, src, hd); return; }
     if (type == KV_BIPHASIC) { kv_store_biphasic(row, src, hd, 0, 1); return; }
+    if (type == KV_Q8_HAD) { kv_store_q8_had(row, src, hd, 0); return; }
     if (type == KV_Q8) {
         uint16_t *sc = (uint16_t *)row; int8_t *q = (int8_t *)(row + nb * 2);
         for (int b = 0; b < nb; b++) {
@@ -703,7 +716,7 @@ void kv_store(int type, uint8_t *row, const float *src, int hd) {
 /* Reference path. Decode a bounded slice of the row; first and count are
    measured in whole blocks, and nb describes the *whole* scale prefix. */
 static void kv_dequant(int type, const uint8_t *row, int nb, int first, int count, float *out) {
-    if (type == KV_Q8) {
+    if (type == KV_Q8 || type == KV_Q8_HAD) {
         const uint8_t *sc = row + (size_t)first * 2;
         const int8_t *q = (const int8_t *)(row + (size_t)nb * 2 + (size_t)first * QBLOCK);
         for (int b = 0; b < count; b++) {
@@ -763,14 +776,14 @@ static void kv_axpy_ref(int type, float *y, float a, const uint8_t *row, int nb)
 float kv_dot(int type, const float *q, const uint8_t *row, int hd) {
     if (type == KV_F16) return dot_f32_f16(q, (const uint16_t *)row, hd);
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(VKLLM_KV_Q8_REFERENCE)
-    if (type == KV_Q8 && hd > 0 && hd % 64 == 0) return kv_q8_dot_x86(q, row, hd / QBLOCK);
+    if ((type == KV_Q8 || type == KV_Q8_HAD) && hd > 0 && hd % 64 == 0) return kv_q8_dot_x86(q, row, hd / QBLOCK);
 #endif
     return kv_dot_ref(type, q, row, hd / QBLOCK);
 }
 void kv_axpy(int type, float *y, float a, const uint8_t *row, int hd) {
     if (type == KV_F16) { axpy_f16(y, a, (const uint16_t *)row, hd); return; }
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(VKLLM_KV_Q8_REFERENCE)
-    if (type == KV_Q8 && hd > 0 && hd % 64 == 0) { kv_q8_axpy_x86(y, a, row, hd / QBLOCK); return; }
+    if ((type == KV_Q8 || type == KV_Q8_HAD) && hd > 0 && hd % 64 == 0) { kv_q8_axpy_x86(y, a, row, hd / QBLOCK); return; }
 #endif
     kv_axpy_ref(type, y, a, row, hd / QBLOCK);
 }

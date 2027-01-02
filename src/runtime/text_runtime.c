@@ -19,7 +19,7 @@
 #include <string.h>
 enum { TEXT_MAX_CONTEXT=1048576, TEXT_MAX_PROMPT_BYTES=65536,
        LIGHTNING_CLOSE_TOKENS=2, NL_VERIFY_MAX=4,
-       NL_RADIX_NODES=16, NL_RADIX_DEFAULT_MB=512 };
+       NL_RADIX_NODES=32, NL_RADIX_DEFAULT_MB=512 };
 
 /* Already formatted token IDs for reference comparisons. Refuse trailing
    garbage, oversized inputs and out-of-vocabulary IDs. */

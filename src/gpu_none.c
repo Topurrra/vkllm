@@ -262,6 +262,19 @@ int gpu_chain_can_trim(const Gpu *g, const GpuGraph *m) {
 }
 int gpu_has_gple(const Gpu *g) { (void)g; return 0; }
 int gpu_vkv_enabled(const Gpu *g) { (void)g; return 0; }
+void gpu_vkv_set_tier_config(Gpu *g, int ram_mb, const char *nvme_dir, int async_nvme) { (void)g; (void)ram_mb; (void)nvme_dir; (void)async_nvme; }
+void gpu_vkv_stats(const Gpu *g, uint64_t *spills, uint64_t *ram_hits, uint64_t *nvme_hits, uint64_t *async_writes, uint64_t *ram_bytes) {
+    (void)g;
+    if (spills) *spills = 0;
+    if (ram_hits) *ram_hits = 0;
+    if (nvme_hits) *nvme_hits = 0;
+    if (async_writes) *async_writes = 0;
+    if (ram_bytes) *ram_bytes = 0;
+}
+int gpu_vkv_truncate(Gpu *g, GpuGraph *m, int pos) { (void)g; (void)m; (void)pos; return 0; }
+int gpu_copy_kv_prefix(Gpu *g, const GpuGraph *m, int src_base, int dst_base, int n_tokens) {
+    (void)g; (void)m; (void)src_base; (void)dst_base; (void)n_tokens; return -1;
+}
 int gpu_self_draft_begin(Gpu *g, GpuGraph *m, int draft_k, int ink_passes) { (void)g; (void)m; (void)draft_k; (void)ink_passes; return -1; }
 void gpu_self_draft_end(Gpu *g, GpuGraph *m) { (void)g; (void)m; }
 void gpu_replay_stats(const Gpu *g, long *runs, long *replayed, long *recorded) { (void)g; *runs = *replayed = *recorded = 0; }

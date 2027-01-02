@@ -797,12 +797,22 @@ static const char *dev_kind(VkPhysicalDeviceType t) {
     default: return "other";
     }
 }
+static VkDeviceSize vram_limit_bytes(void) {
+    const char *e = env_get("VRAM_LIMIT_MIB");
+    if (!e || !*e) return 0;
+    long long mib = strtoll(e, NULL, 10);
+    if (mib < 64) return 0;
+    if (mib > 1048576LL) mib = 1048576LL;
+    return (VkDeviceSize)((uint64_t)mib << 20);
+}
 static VkDeviceSize vram_of(VkPhysicalDevice pd) {
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(pd, &mp);
     VkDeviceSize best = 0;
     for (uint32_t i = 0; i < mp.memoryHeapCount; i++)
         if ((mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mp.memoryHeaps[i].size > best) best = mp.memoryHeaps[i].size;
+    VkDeviceSize lim = vram_limit_bytes();
+    if (lim && best > lim) best = lim;
     return best;
 }
 
@@ -897,6 +907,7 @@ static int catalog_device(VkPhysicalDevice p, GpuCatalogDevice *d, int *ordinal)
     for (uint32_t j = 0; j < mp.memoryHeapCount; ++j)
         if ((mp.memoryHeaps[j].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mp.memoryHeaps[j].size > d->vram)
             d->vram = mp.memoryHeaps[j].size;
+    { VkDeviceSize lim = vram_limit_bytes(); if (lim && d->vram > lim) d->vram = lim; }
     if (pr.apiVersion < VK_API_VERSION_1_1) return GPU_CATALOG_OK;
     uint32_t n = 0;
     VkResult vr = vkEnumerateDeviceExtensionProperties(p, NULL, &n, NULL);
@@ -940,6 +951,7 @@ static int catalog_device(VkPhysicalDevice p, GpuCatalogDevice *d, int *ordinal)
         for (uint32_t j = 0; j < mp2.memoryProperties.memoryHeapCount; ++j)
             if ((mp2.memoryProperties.memoryHeaps[j].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mb.heapBudget[j] > d->budget)
                 d->budget = mb.heapBudget[j];
+        { VkDeviceSize lim = vram_limit_bytes(); if (lim && d->budget > lim) d->budget = lim; }
     }
     if (coop) {
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
@@ -1062,6 +1074,7 @@ int gpu_probe(int device, GpuInfo *out) {
         vkGetPhysicalDeviceMemoryProperties2(p, &mp2);
         for (uint32_t i = 0; i < mp2.memoryProperties.memoryHeapCount; i++)
             if ((mp2.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mb.heapBudget[i] > out->budget) out->budget = mb.heapBudget[i];
+        { VkDeviceSize lim = vram_limit_bytes(); if (lim && out->budget > lim) out->budget = lim; }
     }
     if (has_coop && vkGetPhysicalDeviceFeatures2) {
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR qcm = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
@@ -2458,13 +2471,18 @@ int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint
                 best = mb.heapBudget[i];
                 usage = mb.heapUsage[i];
             }
+        VkDeviceSize lim = vram_limit_bytes();
+        if (lim && best > lim) best = lim;
         proc_usage = usage;
         VkDeviceSize reserve = 384ull << 20;
         VkDeviceSize avail = best > usage ? best - usage : 0;
+        if (lim && avail > lim) avail = lim;
         if (avail > reserve && avail - reserve < budget) budget = avail - reserve;
         else if (best > 0 && avail <= reserve) budget = 0;
         if (auto_cache_base) live_cache = gpu_auto_cache_room(g->vram, best, usage, auto_cache_base);
-        fprintf(stderr, "gpu: %.1f GB of GPU memory, the system lets this program use %.1f GB\n", g->vram / 1e9, best / 1e9);
+        fprintf(stderr, "gpu: %.1f GB of GPU memory, the system lets this program use %.1f GB", g->vram / 1e9, best / 1e9);
+        if (lim) fprintf(stderr, " [capped by --vram-limit %llu MiB]", (unsigned long long)(lim >> 20));
+        fprintf(stderr, "\n");
     }
     int host_unknown = 0;
     budget = uma_budget(g, budget, &host_unknown);
@@ -3971,6 +3989,21 @@ int gpu_upload(Gpu *g, GpuGraph *m, int first, int last) {
     }
     if (g->vkv_on) fprintf(stderr, "; virtual-kv: %d slots (64 sink + %d cold + %d hot)", g->vkv_max, g->vkv_ret_cap, g->vkv_hot_cap);
     fprintf(stderr, "\n");
+    {
+        int dp4a_on = g->has_dp4a && g->pipe[PL_Q8ACT] && g->pipe[PL_MMDP4A];
+        int lut_on = g->pipe[PL_LUT_GEMV] && m->lut_mode != LUT_MODE_OFF;
+        char dec[96] = "";
+        if (dp4a_on) snprintf(dec, sizeof dec, "dp4a%s", lut_on ? (g->lut_sub32 ? "+lut-flute32" : "+lut-flute") : "");
+        else if (g->mm_sub32) snprintf(dec, sizeof dec, "mm32%s", lut_on ? "+lut-flute32" : "");
+        else snprintf(dec, sizeof dec, "mm-portable%s", lut_on ? "+lut-flute" : "");
+        fprintf(stderr, "gpu: kernels: prefill=%s, decode=%s, subgroup=%u",
+                g->has_coop ? "coopmat-fp16 (16x16x16)" : "f32-mm (coopmat off)",
+                dec, (unsigned)g->subgroup_size);
+        if (g->coop_rss) fprintf(stderr, " (required-32 via subgroup_size_control)");
+        else if (g->subgroup_min && g->subgroup_max && (g->subgroup_min != g->subgroup_size || g->subgroup_max != g->subgroup_size))
+            fprintf(stderr, " (ctrl %u-%u)", (unsigned)g->subgroup_min, (unsigned)g->subgroup_max);
+        fprintf(stderr, "\n");
+    }
     return 0;
 }
 
@@ -4001,6 +4034,8 @@ uint64_t gpu_usable_bytes(const Gpu *g) {
         VkDeviceSize best = 0;
         for (uint32_t i = 0; i < mp2.memoryProperties.memoryHeapCount; i++)
             if ((mp2.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mb.heapBudget[i] > best) best = mb.heapBudget[i];
+        VkDeviceSize lim = vram_limit_bytes();
+        if (lim && best > lim) best = lim;
         VkDeviceSize reserve = 384ull << 20;
         if (best > reserve && best - reserve < budget) budget = best - reserve;
     }
@@ -6785,11 +6820,16 @@ int gpu_ink_setup(Gpu *g, GpuGraph *m, int want_cache_mb) {
                 best = mb.heapBudget[i];
                 usage = mb.heapUsage[i];
             }
+        VkDeviceSize lim = vram_limit_bytes();
+        if (lim && best > lim) best = lim;
         VkDeviceSize reserve = 384ull << 20;
         VkDeviceSize avail = best > usage ? best - usage : 0;
+        if (lim && avail > lim) avail = lim;
         if (avail > reserve && avail - reserve < budget) budget = avail - reserve;
         else if (best > 0 && avail <= reserve) budget = 0;
-        fprintf(stderr, "gpu: %.1f GB of GPU memory, the system lets this program use %.1f GB\n", g->vram / 1e9, best / 1e9);
+        fprintf(stderr, "gpu: %.1f GB of GPU memory, the system lets this program use %.1f GB", g->vram / 1e9, best / 1e9);
+        if (lim) fprintf(stderr, " [capped by --vram-limit %llu MiB]", (unsigned long long)(lim >> 20));
+        fprintf(stderr, "\n");
     }
     int host_unknown = 0;
     budget = uma_budget(g, budget, &host_unknown);
@@ -6948,6 +6988,15 @@ int gpu_ink_setup(Gpu *g, GpuGraph *m, int want_cache_mb) {
         if (g->ec_restored > 0) fprintf(stderr, ", %d warm", g->ec_restored);
     }
     fprintf(stderr, "\n");
+    {
+        int dp4a_on = g->has_dp4a && g->pipe[PL_Q8ACT] && g->pipe[PL_MMDP4A];
+        int lut_on = g->pipe[PL_LUT_GEMV] && m->lut_mode != LUT_MODE_OFF;
+        fprintf(stderr, "gpu: kernels: prefill=%s, decode=%s%s, subgroup=%u\n",
+                g->has_coop ? "coopmat-fp16 (16x16x16)" : "f32-mm (coopmat off)",
+                dp4a_on ? "dp4a" : (g->mm_sub32 ? "mm32" : "mm-portable"),
+                lut_on ? (g->lut_sub32 ? "+lut-flute32" : "+lut-flute") : "",
+                (unsigned)g->subgroup_size);
+    }
     return 0;
 }
 
@@ -10544,6 +10593,15 @@ int gpu_nl_full_setup(Gpu *g, const GpuNLModelDesc *desc, int context, int want_
     if (out_cache_slots) *out_cache_slots = slots;
     if (nl->ec_restored > 0)
         fprintf(stderr, "Lightning: restored %d/%d hot NVFP4 expert slots from warm cache\n", nl->ec_restored, slots);
+    {
+        VkDeviceSize lim = vram_limit_bytes();
+        fprintf(stderr, "gpu: kernels: prefill=%s, decode=%s, subgroup=%u",
+                (g->has_coop && g->pipe[PL_NL_COOP]) ? "nl-coopmat-fp16 (16x16x16)" : "nl-gemv (coopmat off)",
+                g->nl_sub32 ? "nl-gemv32" : "nl-gemv-portable",
+                (unsigned)g->subgroup_size);
+        if (lim) fprintf(stderr, " [vram-limit %llu MiB]", (unsigned long long)(lim >> 20));
+        fprintf(stderr, "\n");
+    }
     return GPU_PROBE_OK;
 }
 

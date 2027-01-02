@@ -19,6 +19,7 @@ layout(push_constant) uniform P {
     int V, K, chunk, nchunk, mode, spec, nban, per;
     float pen, cap, temp, topp;
     int ban0, ban1, ban2, ban3;
+    uvec2 dyn;
 } p;
 #define LOC 32
 shared float sv[256];
@@ -80,11 +81,16 @@ int sample_except(int cut, int except, float u, out int used) {
 
 void draw_row(int r, int got) {
     U32 dr = U32(p.draw);
+    int st = (p.dyn != uvec2(0)) ? I32(p.dyn).v[2] : r;
     int g = p.spec != 0 && r + 1 < int(gl_NumWorkGroups.x) ? I32(p.tok).v[r + 1] : -1;
     int o = 64 + 4 * r;
     if (p.temp < 0.0 || got == 0) {
         int best = got > 0 ? ki[0] : 0;
         dr.v[o] = uint(best); dr.v[o + 1] = g == best ? 1u : 0u; dr.v[o + 2] = uint(best); dr.v[o + 3] = 0u;
+        if (p.dyn != uvec2(0)) {
+            U32 op = U32(p.outp);
+            op.v[0] = got > 0 ? 1u : 0u; op.v[1] = 0u; op.v[2] = uint(best);
+        }
         return;
     }
     float mx = kv[0], sum = 0.0;
@@ -92,14 +98,19 @@ void draw_row(int r, int got) {
     float cum = 0.0; int cut = got;
     for (int i = 0; i < got; i++) { pr[i] /= sum; cum += pr[i]; if (cum >= p.topp) { cut = i + 1; break; } }
     for (int i = 0; i < cut; i++) pr[i] /= cum;
-    float u0 = uintBitsToFloat(dr.v[r]);
+    float u0 = uintBitsToFloat(dr.v[st]);
     int used;
-    dr.v[o] = uint(sample_except(cut, -1, u0, used));
+    uint drawn = uint(sample_except(cut, -1, u0, used));
+    dr.v[o] = drawn;
     float pg = 0.0;
     for (int i = 0; i < cut; i++) if (ki[i] == g) pg = pr[i];
     dr.v[o + 1] = g >= 0 && u0 < pg ? 1u : 0u;
-    dr.v[o + 2] = g >= 0 ? uint(sample_except(cut, g, uintBitsToFloat(dr.v[r + 1]), used)) : 0u;
+    dr.v[o + 2] = g >= 0 ? uint(sample_except(cut, g, uintBitsToFloat(dr.v[st + 1]), used)) : 0u;
     dr.v[o + 3] = g >= 0 ? uint(used) : 0u;
+    if (p.dyn != uvec2(0)) {
+        U32 op = U32(p.outp);
+        op.v[0] = 1u; op.v[1] = 0u; op.v[2] = drawn;
+    }
 }
 
 void main() {
@@ -109,7 +120,8 @@ void main() {
         int c = int(gl_WorkGroupID.x), r = int(gl_WorkGroupID.y);
         F32 L = F32(p.logits); U32 seen = U32(p.seen); I32 tok = I32(p.tok);
         int g = p.spec != 0 && r + 1 < int(gl_NumWorkGroups.y) ? tok.v[r + 1] : -1;
-        uint seed = U32(p.draw).v[32 + r];
+        int st = (p.dyn != uvec2(0)) ? I32(p.dyn).v[2] : r;
+        uint seed = U32(p.draw).v[32 + st];
         int w0 = c * p.chunk;
         float y1 = NEG; int i1 = 0x7fffffff;
         float y2 = NEG; int i2 = 0x7fffffff;
@@ -201,12 +213,14 @@ void main() {
         reduce_lse(tid, ml, sl);
         if (tid == 0) {
             U32 dr = U32(p.draw);
+            int st = (p.dyn != uvec2(0)) ? I32(p.dyn).v[2] : r;
             int o = 64 + 4 * r;
             float m_row = sm[0], s_row = ss[0];
             if (!(ry1 > NEG) || s_row <= 0.0) {
                 dr.v[o] = 0u; dr.v[o + 1] = 0u; dr.v[o + 2] = 0u; dr.v[o + 3] = 0u;
+                if (p.dyn != uvec2(0)) { U32 op = U32(p.outp); op.v[0] = 0u; op.v[1] = 0u; op.v[2] = 0u; }
             } else {
-                float u0 = uintBitsToFloat(dr.v[r]);
+                float u0 = uintBitsToFloat(dr.v[st]);
                 float pg = (g >= 0 && rzg > NEG) ? (exp(rzg - m_row) / s_row) : 0.0;
                 uint pass = (g >= 0 && u0 < pg) ? 1u : 0u;
                 bool has_alt = (g >= 0 && ry2 > NEG && ri2 >= 0 && ri2 < p.V);
@@ -217,6 +231,7 @@ void main() {
                 dr.v[o + 1] = pass;
                 dr.v[o + 2] = alt;
                 dr.v[o + 3] = used;
+                if (p.dyn != uvec2(0)) { U32 op = U32(p.outp); op.v[0] = 1u; op.v[1] = 0u; op.v[2] = drawn; }
             }
         }
         return;

@@ -55,6 +55,9 @@
 #include <inttypes.h>
 #include <time.h>
 
+extern void model_set_fmoe(int on);
+extern void model_expert_stats(const Model *m, uint64_t *hits, uint64_t *uses, uint64_t *promos, int *used_slots, int *cap_slots);
+
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -77,7 +80,7 @@ typedef struct {
     int quest_pages, quest_recent;  /* raw CLI only, zero off */
     int auto_df_pilot;  /* one CLI request, never an INI key or learned preference */
     int auto_draft;     /* CLI workload hint, resolved once before loading */
-    int mtp, mtp_adapt, spec_cost, copy_index, memory_pressure, draft_tokens, draft_words, draft_words_strict, draft_words_adapt, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, gpu_prefill_only, moe_prefill_gpu, moe_prefill_min, prompt_refill, kv_initial, gpu_kv_max, kv_sparse_pages, vision, image_max_pixels, dflash_block, dflash_adapt, loop_guard, thinking_budget, ink_passes, max_slots, prefix_cache;
+    int mtp, mtp_adapt, spec_cost, copy_index, memory_pressure, draft_tokens, draft_words, draft_words_strict, draft_words_adapt, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, gpu_prefill_only, moe_prefill_gpu, moe_prefill_min, fmoe, prompt_refill, kv_initial, gpu_kv_max, kv_sparse_pages, vision, image_max_pixels, dflash_block, dflash_adapt, loop_guard, thinking_budget, ink_passes, max_slots, prefix_cache;
     double temperature, top_p, presence_penalty, skip_inputs, control_vector_scale, ram_budget;
     long long seed;
 } Settings;
@@ -152,6 +155,7 @@ static const Opt OPTS[] = {
     {"gpu_sample", S_INT(gpu_sample), "with the output head on the GPU: temperature, top_p and the draw there too, so only the word comes back (0 = on the CPU)"},
     {"moe_prefill_gpu", S_INT(moe_prefill_gpu), "MoE models on the GPU: run a prompt's experts on the GPU, grouped by expert (those not in the hot-expert cache are copied in for it); 0 = on the CPU as while answering"},
     {"moe_prefill_min", S_INT(moe_prefill_min), "MoE grouped prefill: an expert the hot-expert cache lacks is copied to the GPU when at least this many tokens of a prompt chunk chose it, otherwise the CPU runs it (-1 = tune it from timings: can be faster, but the same prompt can then give a different answer each run)"},
+    {"fmoe", S_BOOL(fmoe), "fused MoE SwiGLU/GeGLU + Q8 activation quantization on GPU and single-barrier L1-fused MoE on CPU (default on; -fmoe / --no-fmoe)"},
     {"prompt_refill", S_INT(prompt_refill), "MoE models on the GPU: before answering, fill the hot-expert cache with the experts the prompt used most (0 = off)"},
     {"kv_initial", S_INT(kv_initial), "GPU: the key/value cache starts with this many positions and grows with the conversation; until then the memory serves the hot-expert cache (0 = the whole context from the start)"},
     {"gpu_kv_max", S_INT(gpu_kv_max), "GPU long-context O(1) virtual KV cap in tokens (0 = off, -1 = auto 4096 for >8K context, >=512 = fixed cap paged to C: cache)"},
@@ -191,7 +195,7 @@ static void defaults(Settings *s) {
     s->temperature = 1.0; s->top_p = 0.95; s->presence_penalty = 1.5;
     s->mtp = 1; s->mtp_adapt = 0; s->draft_tokens = 2; s->draft_words = 98304; s->draft_words_strict = 0; s->copy_ahead = 1; s->copy_max = 16; s->copy_strong = 8; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
     s->gpu_device = -1; s->gpu_layers = -1;   /* the GPU by default (5-9x faster prompts on an RTX 4060); no usable GPU: the CPU, with one line saying so */ s->gpu_experts = -1; s->gpu_expert_cache = -1; s->gpu_head = -1; s->gpu_sample = 1; s->gpu_replay = 1; s->gpu_prefill_only = 0;
-    s->moe_prefill_gpu = 1; s->moe_prefill_min = 32; s->prompt_refill = 1; s->kv_initial = 8192; s->loop_guard = 1; s->thinking_budget = 0; s->max_slots = 1; s->prefix_cache = 1; s->repack_cache = 1;
+    s->moe_prefill_gpu = 1; s->moe_prefill_min = 32; s->fmoe = 1; s->prompt_refill = 1; s->kv_initial = 8192; s->loop_guard = 1; s->thinking_budget = 0; s->max_slots = 1; s->prefix_cache = 1; s->repack_cache = 1;
     s->control_vector_scale = 1.0; strcpy(s->control_vector_mode, "project");
     strcpy(s->tool_approval, "ask");
     s->tool_max_calls = 10; s->tool_result_max = 6000; s->tool_timeout = 120; s->tool_filter = 1; s->tool_cache = 1;
@@ -2681,6 +2685,8 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         g_gt.first_internal = now_sec();
     }
     int use_df = model_dflash_available(m);   /* a DFlash draft replaces MTP drafting */
+    uint64_t eh0 = 0, eu0 = 0;
+    model_expert_stats(m, &eh0, &eu0, NULL, NULL, NULL);
     int use_lm = !use_df && g_dlm != NULL;   /* a draft .vklm model */
     int use_ss = !use_df && !use_lm && model_ss_ok(m);   /* SoloSpec: the model drafts with its own weights + LoRA */
     int use_mtp = !use_df && !use_lm && !use_ss && s->mtp && model_mtp_available(m);
@@ -2710,7 +2716,9 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         int vb = s->dflash_block > 1 ? s->dflash_block : 4;
         if (vb > SPEC_MAX + 1) vb = SPEC_MAX + 1;
         K = vb - 1;
-        adapt = s->dflash_adapt || s->auto_df_pilot;
+        int df_auto = !opt_is_set(find_opt("dflash_adapt")) && !opt_is_set(find_opt("dflash_block")) &&
+                      !(env_get("DFLASH_ADAPT") && !strcmp(env_get("DFLASH_ADAPT"), "0"));
+        adapt = s->dflash_adapt || s->auto_df_pilot || df_auto;
         if (adapt) {   /* never above the block the draft model supports (model_dflash_block) */
             int mk = model_dflash_block(m) - 1;
             if (mk > K) mk = K;
@@ -2741,6 +2749,14 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
     SpecCost cost = {0};
     cost.producer = producer;
     int safe_width = model_spec_limit(m);
+    if (use_mtp && !mtp_adapt && !opt_is_set(find_opt("mtp_adapt")) &&
+        !opt_is_set(find_opt("draft_tokens")) &&
+        !(env_get("MTP_ADAPT") && !strcmp(env_get("MTP_ADAPT"), "0")) && safe_width >= 2) {
+        mtp_adapt = 1;
+        adapt_kmin = 1;
+        adapt_kmax = safe_width < 4 ? safe_width : 4;
+        if (K > adapt_kmax) K = adapt_kmax;
+    }
     if (use_lm && !opt_is_set(find_opt("draft_tokens")) &&
         !(env_get("LM_ADAPT") && !strcmp(env_get("LM_ADAPT"), "0")) && safe_width >= 2) {
         lm_adapt = 1;
@@ -2872,11 +2888,13 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         chain_lim = 8;
     }
     if (chain_lim > 16) chain_lim = 16;
+    const char *cs_env = env_get("GPU_CHAIN_SAMPLE");
+    int chain_sample_ok = s->temperature <= 0 || !(cs_env && !strcmp(cs_env, "0"));
     int chain = chain_lim > 1 && !cs &&
         (!thinking || session_features(m).thinking_chain || model_truncatable(m) || session_chain_can_trim(m)) &&
         !im->n && !prompt->has_mm &&
         !use_df && !use_ss && !use_mtp && !use_lm && !use_self && !indexed && !qv && !cost.on &&
-        !trace_scores && !pf && !sustain && s->temperature <= 0 &&
+        !trace_scores && !pf && !sustain && chain_sample_ok &&
         s->gpu_sample && s->gpu_replay && !s->gpu_prefill_only ? chain_lim : 0;
     while (n_gen < s->max_tokens) {
         if (gen_stopped()) goto cancelled;
@@ -3280,6 +3298,7 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                     else if (count > rem) count = rem;
                 }
                 if (count >= 2) {
+                    if (s->temperature > 0) gpu_rand(m, s, count);
                     pending_ids=model_chain_greedy(m,tok_id,queued,count);
                     if (pending_ids<0) { forward_rc=-1; goto forward_failed; }
                     /* Output i was predicted by input i. Commit through that
@@ -3294,7 +3313,10 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
                         pending_ids=i+1;
                         break;
                     }
-                    if (pending_ids) { tok_id=queued[0]; next_id=1; continue; }
+                    if (pending_ids) {
+                        if (s->temperature > 0) gpu_take(pending_ids);
+                        tok_id=queued[0]; next_id=1; continue;
+                    }
                 }
             }
             if (pick) gpu_rand(m, s, 1);
@@ -3649,6 +3671,9 @@ gen_cleanup:
         if (mtp_adapt) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | adaptive mtp: %d", K);
         if (lm_adapt && hyb_lm_drafted > 0) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | adaptive draft: %d", K);
         if (adapt) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | adaptive block: %d (last steps: %.0f%% right)", K + 1, 100.0 * adapt_rate);
+        uint64_t eh1 = 0, eu1 = 0;
+        model_expert_stats(m, &eh1, &eu1, NULL, NULL, NULL);
+        if (eu1 > eu0) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | experts: %.1f%% hit", 100.0 * (double)(eh1 - eh0) / (double)(eu1 - eu0));
         fprintf(stderr, GRAY "[prompt: %d tokens, %.1f tok/s | answer: %d tokens, %.1f tok/s%s | context %d/%d]" RESET "\n",
                 prompt->n, prompt->n / (t1 - t0 + 1e-9), n_gen, n_gen / (t2 - t1 + 1e-9), extra, model_pos(m), model_ctx(m));
     }
@@ -4016,9 +4041,13 @@ static int run_bench_model(Model *m, const Settings *s_in, int pp, int tg, int r
     long total_drafted = 0, total_accepted = 0;
     int last_spec_kind = SPEC_KIND_NONE;
     int actual_tg = 0;
+    uint64_t bench_eh0 = 0, bench_eu0 = 0, bench_ep0 = 0;
+    uint64_t bench_eh1 = 0, bench_eu1 = 0, bench_ep1 = 0;
+    int bench_ec_used = 0, bench_ec_cap = 0;
 
     for (int r = -warmup; r < reps; r++) {
         if (ctrlc_pressed()) break;
+        if (r == 0) model_expert_stats(m, &bench_eh0, &bench_eu0, &bench_ep0, NULL, NULL);
         if (pp > 0) {
             model_reset(m);
             double t0 = now_sec();
@@ -4051,6 +4080,7 @@ static int run_bench_model(Model *m, const Settings *s_in, int pp, int tg, int r
         }
     }
     g_hook = prev_hook;
+    model_expert_stats(m, &bench_eh1, &bench_eu1, &bench_ep1, &bench_ec_used, &bench_ec_cap);
     free(pp_ids);
     free(logits);
 
@@ -4076,6 +4106,10 @@ static int run_bench_model(Model *m, const Settings *s_in, int pp, int tg, int r
     }
     double eff_gbps = (active_bytes > 0 && tg_med > 0.0) ? ((double)active_bytes * tg_med / 1e9) : 0.0;
     double accept_pct = (total_drafted > 0) ? (100.0 * (double)total_accepted / (double)total_drafted) : -1.0;
+    uint64_t d_eh = bench_eh1 >= bench_eh0 ? (bench_eh1 - bench_eh0) : 0;
+    uint64_t d_eu = bench_eu1 >= bench_eu0 ? (bench_eu1 - bench_eu0) : 0;
+    uint64_t d_ep = bench_ep1 >= bench_ep0 ? (bench_ep1 - bench_ep0) : 0;
+    double expert_hit_pct = (d_eu > 0) ? (100.0 * (double)d_eh / (double)d_eu) : -1.0;
 
     const char *mbase = s_in->model;
     const char *sl = strrchr(mbase, '/'), *bs = strrchr(mbase, '\\');
@@ -4087,11 +4121,13 @@ static int run_bench_model(Model *m, const Settings *s_in, int pp, int tg, int r
     if (gl > 0) snprintf(backend, sizeof backend, "Vulkan %d/%dL + %dt", gl, nl, pool_size());
     else snprintf(backend, sizeof backend, "CPU %dt", pool_size());
 
-    char notes[128] = "";
+    char notes[192] = "";
     if (accept_pct >= 0.0)
         snprintf(notes, sizeof notes, "spec(%d) %.1f%% (%ld/%ld)", last_spec_kind, accept_pct, total_accepted, total_drafted);
     else
         snprintf(notes, sizeof notes, "reps=%d warmup=%d", reps, warmup);
+    if (expert_hit_pct >= 0.0)
+        snprintf(notes + strlen(notes), sizeof notes - strlen(notes), " experts=%.1f%%", expert_hit_pct);
 
     if (!json_stdout) {
         printf("\n| model | size | active/tok | backend | test | t/s (median +/- std) | eff GB/s | notes |\n");
@@ -4136,6 +4172,13 @@ static int run_bench_model(Model *m, const Settings *s_in, int pp, int tg, int r
             cJSON_AddNumberToObject(root, "spec_accept_pct", accept_pct);
             cJSON_AddNumberToObject(root, "spec_accepted", (double)total_accepted);
             cJSON_AddNumberToObject(root, "spec_drafted", (double)total_drafted);
+        }
+        if (expert_hit_pct >= 0.0) {
+            cJSON_AddNumberToObject(root, "expert_hit_pct", expert_hit_pct);
+            cJSON_AddNumberToObject(root, "expert_hits", (double)d_eh);
+            cJSON_AddNumberToObject(root, "expert_uses", (double)d_eu);
+            cJSON_AddNumberToObject(root, "expert_promotions", (double)d_ep);
+            cJSON_AddNumberToObject(root, "expert_cache_slots", bench_ec_cap);
         }
         char *js = json_stdout ? cJSON_PrintUnformatted(root) : cJSON_Print(root);
         cJSON_Delete(root);
@@ -8071,6 +8114,7 @@ static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
     mo.gpu_experts=s->gpu_experts; mo.gpu_expert_cache=s->gpu_expert_cache; mo.gpu_head=s->gpu_head;
     mo.gpu_replay=s->gpu_replay; mo.gpu_prefill_only=s->gpu_prefill_only;
     mo.moe_prefill_gpu=s->moe_prefill_gpu; mo.moe_prefill_min=s->moe_prefill_min;
+    model_set_fmoe(s->fmoe);
     mo.prompt_refill=s->prompt_refill; mo.kv_initial=s->kv_initial; mo.ink_passes=s->ink_passes;
     model_set_gpu_kv_max(s->gpu_kv_max);
     model_set_multi_slot(serve ? s->max_slots : 1);
@@ -16689,6 +16733,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--tools-dump")) tools_dump = NEXT;   /* test: the prompt words of a chat with tools */
         else if (!strcmp(a, "--vision-test")) { vis_test[0] = NEXT; vis_test[1] = NEXT; vis_test[2] = NEXT; vis_test[3] = NEXT; }
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(); return 0; }
+        else if (!strcmp(a, "-fmoe")) SETS("fmoe", "on");
+        else if (!strcmp(a, "-no-fmoe")) SETS("fmoe", "off");
         else if (!strncmp(a, "--no-", 5) && (idx = find_opt(a + 5)) >= 0 && OPTS[idx].type == T_BOOL) SET_AT(idx, "off");
         else if (!strncmp(a, "--", 2) && (idx = find_opt(a + 2)) >= 0) {
             /* on/off settings may be given without a value: --preload */

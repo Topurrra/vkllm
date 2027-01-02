@@ -26,12 +26,15 @@ Grounded in the `v1.20.0` codebase and side-by-side comparisons against `llama.c
 | **C1.2** | Table-driven `ToolFormatSpec` chat/tool registry + Mistral v3 / Tekken `[AVAILABLE_TOOLS]` / `[TOOL_CALLS]` / `[TOOL_RESULTS]` multi-call parsing & `tool_choice` forcing | **Shipped** |
 | **C1.3** | `POST /v1/embeddings` (`float` & `base64`, `mean`/`last` pooling, `dimensions`, unit L2 norm, co-resident `--embed-model` / `VKLLM_EMBED_MODEL`) & stateful `POST/GET/DELETE /v1/responses` (OpenAI Responses API + SSE + `previous_response_id` radix continuation) | **Shipped** |
 
-## Wave C2 — Matrix-Core Decode, Fused MoE & Multi-Vendor Vulkan *(Next)*
-- **C2.1 AMD RDNA & Intel Arc Subgroup-Control + Dynamic `coopmat` Tiles:** Honor `VK_EXT_subgroup_size_control` (`min <= 32 <= max`) across `dp4a`, `nl_sub32`, and `subgroup_k` in `src/gpu_vk.c`, and query driver `VkCooperativeMatrixPropertiesKHR` tile sizes dynamically.
-- **C2.2 Small-Batch Matrix-Core Verify/Decode (`T = 2..8`) + Fused MoE (`-fmoe`):** Accelerate MTP/DFlash/tree verify and `--max-slots` decode on Tensor Cores / WMMA / XMX, plus fused `Gate+Up+SwiGLU+Down` MoE kernels on AVX2/AVX-512/NEON and Vulkan.
-- **C2.3 Class-LRU Expert Cache + Spec Depth Autotune + Sampled GPU Chaining:** Report `expert_hit_pct`, auto-tune draft depth from rolling acceptance rate, and extend `gpu_chain` to sampled decode via GPU Gumbel sampling.
+## Wave C2 — Matrix-Core Decode, Fused MoE & Multi-Vendor Vulkan *(Shipped)*
 
-## Wave C3 — Unified Composable Memory & Cross-Client Prefix Cache
+| Item | Deliverable | Status |
+|---|---|---|
+| **C2.1** | AMD RDNA & Intel Arc `VK_EXT_subgroup_size_control` (`min <= 32 <= max`, `VkPhysicalDeviceSubgroupSizeControlFeaturesEXT` + `pci.stage.flags`) across `has_coop`, `dp4a`, `nl_sub32`, `subgroup_k`, `PL_KFAST`/`PL_GQAFAST`/`PL_KPREFILL`, and `delta_wy`, plus dynamic `VkCooperativeMatrixPropertiesKHR` tile selection (`CM×CN×CK` specialization constants in `mm_coop.comp`, `VKLLM_COOP_TILE` override) | **Shipped** |
+| **C2.2** | Small-batch Matrix-Core verify/decode (`coop_min = 4`, `2` for non-`dp4a` `IQ4_NL`/`KF4`/`Q4_K`/`Q6_K`), fused Vulkan `SwiGLU/GeGLU + Q8Act` (`q8act.comp`), and single-barrier L1-fused CPU MoE (`-fmoe` / `--fmoe` / `--no-fmoe`, `VKLLM_FMOE=0\|1`, default `on`) | **Shipped** |
+| **C2.3** | 2-class Class-LRU expert cache (`ec_pol = 3`: probation vs protected specialists with stale demotion), `expert_hit_pct` in CLI stats & `--bench` JSON/Markdown, default-on MTP/DFlash depth autotuning, and sampled `gpu_chain` decode (GPU Top-K/Top-P & GPU Gumbel-Max chaining) | **Shipped** |
+
+## Wave C3 — Unified Composable Memory & Cross-Client Prefix Cache *(Next)*
 - **C3.1 Composable 3-Tier Block KV (`VRAM -> RAM -> Async NVMe`):** Replace CPU-only `kv_ssd` with a composable block manager that keeps GPU execution, prefix caching, sessions, and speculation active.
 - **C3.2 Cross-Client Content-Hashed Radix:** Share identical system/tool prompt blocks across concurrent HTTP clients while preserving DeltaNet/Mamba recurrent checkpoints.
 - **C3.3 Hadamard `q8_had` KV + `WT_EXL3` Cold Tail in `--slim-moe`:** Outlier-rotated 8-bit KV (`KL < 0.001`) and 2-bit trellis cold experts paired with Q4 hot VRAM experts.

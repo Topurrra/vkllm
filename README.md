@@ -82,7 +82,8 @@ See [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md) for the full matrix. Native 75-la
 | `vkllm -m FILE --serve --embed-model EMB.vklm` | Serve OpenAI `/v1/chat/completions`, `/v1/responses` (stateful `previous_response_id` + SSE), `/v1/embeddings` (`float` & `base64`), and Anthropic `/v1/messages` (`C1.3`) |
 | `vkllm -m FILE --rollout PROMPTS.jsonl -o OUT.jsonl --n 8 --format grpo\|dpo\|sft` | Batched local rollout & verifier engine paired with [tools/colab/vkllm_model_lab.ipynb](tools/colab/vkllm_model_lab.ipynb) (`ML5`) |
 | `vkllm -m FILE --kv-type biphasic -c 131072` | Biphasic Working-Memory KV (`FP16` frontier + `2-bit` Hadamard archive): `6.1×` smaller KV for 128K–512K+ in 8 GB VRAM |
-| `vkllm --bench -m FILE [--pp 512 --tg 128 --reps 3]` | Run reproducible `pp`/`tg` benchmark (`median ± std`, effective `GB/s`, draft accept `%`, optional `--bench-json` / `--vram-limit MiB`) |
+| `vkllm --bench -m FILE [--pp 512 --tg 128 --reps 3]` | Run reproducible `pp`/`tg` benchmark (`median ± std`, effective `GB/s`, draft accept `%`, MoE `expert_hit_pct`, optional `--bench-json` / `--vram-limit MiB`) (`C0.2`/`C2.3`) |
+| `vkllm -m FILE -fmoe` | Fused Vulkan `SwiGLU/GeGLU+Q8Act` & CPU single-barrier L1-fused MoE (default `on`; `--no-fmoe` disables) + dynamic `coopmat` tiles + sampled `gpu_chain` (`C2.1`–`C2.3`) |
 | `vkllm --lut-check` / `--asr-check` / `--gpu-check` | Run offline LUT + Hadamard, TinyASR, or CPU-vs-GPU numerical parity self-tests |
 | `vkllm --memory-report -m FILE` | Log exact host/VRAM memory accounting (`GPU_MEMORY`, `MEMORY_NATIVE`) |
 | `vkllm -m JEV.vklm --decide q.json` | Run single-pass JEV decision probabilities |

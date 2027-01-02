@@ -75,7 +75,7 @@ See the [Wave 14 owner guide](docs/FULL_GUIDE.md#wave-14-direct-gguf-and-archite
 
 ## Roadmap & Remaining Kernel Tuning
 
-All **`M0–M12.3`** milestones, **LUT Execution Layer (`L0–L5`)**, **TinyASR (`A1–A4`)**, **Tracks `P2–P3`**, **Web Studio v2 (`v1.19.0`)**, **Model Lab (`ML0–ML5`, `v1.20.0`)**, and **Competitive Waves `C0–C1`** (AGPL-3.0, `--bench`, `--vram-limit`, GBNF/JSON-Schema PDA masking, Mistral `[TOOL_CALLS]`, `/v1/embeddings`, `/v1/responses`) have shipped and are owner-verified on RTX 4060 8 GB. See [INFERENCE_ROADMAP_M0_M6.md](docs/INFERENCE_ROADMAP_M0_M6.md), [MODEL_LAB_ROADMAP.md](docs/MODEL_LAB_ROADMAP.md), and [COMPETITIVE_ROADMAP.md](docs/COMPETITIVE_ROADMAP.md) for the full milestone and upcoming `Waves C2–C4` engineering plan.
+All **`M0–M12.3`** milestones, **LUT Execution Layer (`L0–L5`)**, **TinyASR (`A1–A4`)**, **Tracks `P2–P3`**, **Web Studio v2 (`v1.19.0`)**, **Model Lab (`ML0–ML5`, `v1.20.0`)**, and **Competitive Waves `C0–C2`** (AGPL-3.0, `--bench`, `--vram-limit`, GBNF/JSON-Schema PDA masking, Mistral `[TOOL_CALLS]`, `/v1/embeddings`, `/v1/responses`, multi-vendor `subgroup_size_control` + dynamic `coopmat` tiles, `-fmoe`, Class-LRU `expert_hit_pct`, MTP/DFlash depth autotune, and sampled `gpu_chain`) have shipped and are owner-verified on RTX 4060 8 GB. See [INFERENCE_ROADMAP_M0_M6.md](docs/INFERENCE_ROADMAP_M0_M6.md), [MODEL_LAB_ROADMAP.md](docs/MODEL_LAB_ROADMAP.md), and [COMPETITIVE_ROADMAP.md](docs/COMPETITIVE_ROADMAP.md) for the full milestone and upcoming `Waves C3–C4` engineering plan.
 
 | Model | Architecture | Status |
 | :--- | :--- | :--- |

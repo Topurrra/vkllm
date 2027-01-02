@@ -58,6 +58,25 @@ static void snap_pool_release(SnapPool *p) { if (p && !--p->refs) free(p); }
 
 enum { RM_KV, RM_CONV, RM_STATE, RM_UNDO, RM_SCRATCH, RM_MOE, RM_DFLASH, RM_HEAD, RM_WEIGHT_IO, RM_GGUF, RM_COUNT };
 typedef struct DenseImatrix DenseImatrix;
+extern void gpu_expert_stats(const Gpu *g, uint64_t *hits, uint64_t *uses, uint64_t *promos, int *used_slots, int *cap_slots);
+extern void gpu_set_fmoe(Gpu *g, int on);
+static int g_fmoe_enabled = 1;
+void model_set_fmoe(int on) {
+    const char *e = getenv("VKLLM_FMOE");
+    if (e && *e) g_fmoe_enabled = atoi(e) != 0;
+    else g_fmoe_enabled = on ? 1 : 0;
+}
+void model_expert_stats(const Model *m, uint64_t *hits, uint64_t *uses, uint64_t *promos, int *used_slots, int *cap_slots) {
+    if (!m || !m->gpu) {
+        if (hits) *hits = 0;
+        if (uses) *uses = 0;
+        if (promos) *promos = 0;
+        if (used_slots) *used_slots = 0;
+        if (cap_slots) *cap_slots = 0;
+        return;
+    }
+    gpu_expert_stats(m->gpu, hits, uses, promos, used_slots, cap_slots);
+}
 typedef struct {
     Model model;
     uint64_t load[RM_COUNT], prefetch, generation, io_peak, snap_peak;
@@ -6305,6 +6324,75 @@ static void nc_moe_cpu(Model *m, const Layer *L, int T, const float *X_lat, cons
         for (int i = 0; i < lat; i++) dst[i] += wt * src[i];
     }
 }
+typedef struct {
+    Model *m;
+    const Layer *L;
+    const float *X;
+    const int *act_e;
+    int D, MI, nb, ex_need_q, dn_need_q, prefill8;
+} FmoeCpuCtx;
+
+static void fmoe_expert_task(void *vctx, int task, int thread) {
+    FmoeCpuCtx *fc = (FmoeCpuCtx *)vctx;
+    Model *m = fc->m;
+    const Layer *L = fc->L;
+    int e = fc->act_e[task];
+    int n = m->ex_count[e], s0 = m->ex_start[e];
+    int D = fc->D, MI = fc->MI, nb = fc->nb;
+    const float *xf_e = NULL;
+    const int8_t *xq_e = NULL;
+    const float *xd_e = NULL;
+    if (n == 1) {
+        int t = m->slot_tok[s0];
+        xf_e = fc->X + (size_t)t * D;
+        xq_e = fc->ex_need_q ? (m->qb + (size_t)t * D) : NULL;
+        xd_e = fc->ex_need_q ? (m->qbd + t * XD_ROW(nb)) : NULL;
+    } else {
+        int need_xs = (L->ex_gate_up.type == WT_F32);
+        if (fc->ex_need_q || need_xs) {
+            for (int s = s0; s < s0 + n; s++) {
+                int t = m->slot_tok[s];
+                if (fc->ex_need_q) {
+                    memcpy(m->qa + (size_t)s * D, m->qb + (size_t)t * D, (size_t)D);
+                    memcpy(m->qad + s * XD_ROW(nb), m->qbd + t * XD_ROW(nb), sizeof(float) * (size_t)XD_ROW(nb));
+                }
+                if (need_xs) memcpy(m->Xs + (size_t)s * D, fc->X + (size_t)t * D, sizeof(float) * (size_t)D);
+            }
+        }
+        xf_e = need_xs ? (m->Xs + (size_t)s0 * D) : NULL;
+        xq_e = fc->ex_need_q ? (m->qa + (size_t)s0 * D) : NULL;
+        xd_e = fc->ex_need_q ? (m->qad + s0 * XD_ROW(nb)) : NULL;
+    }
+    QMat w_gu = expert_rows(m, L, e, 0, (int64_t)2 * MI);
+    MMJob j_gu = job(&w_gu, n, xf_e, D, xq_e, xd_e, m->GU + (size_t)s0 * 2 * MI, 2 * MI);
+    uint64_t f0 = 0;
+    int ch_gu = (int)w_gu.rows;
+    MMCtx c_gu = { .jobs = &j_gu, .njobs = 1, .first = &f0, .chunk = &ch_gu, .base = 0 };
+#if KERNEL_RP4_Q4_PREFILL8
+    c_gu.prefill8 = fc->prefill8;
+#endif
+    mm_task_impl(&c_gu, 0, thread, 0);
+
+    int8_t qe_loc[8 * 2048];
+    float de_loc[8 * 128];
+    int need_hs = (L->ex_down.type == WT_F32);
+    swiglu_quant_q8_rows(m->GU + (size_t)s0 * 2 * MI, n, MI, 2 * MI,
+                         need_hs ? (m->Hs + (size_t)s0 * MI) : NULL, MI,
+                         fc->dn_need_q ? qe_loc : NULL,
+                         fc->dn_need_q ? de_loc : NULL);
+
+    QMat w_dn = expert_rows(m, L, e, 1, D);
+    MMJob j_dn = job(&w_dn, n, need_hs ? (m->Hs + (size_t)s0 * MI) : NULL, MI,
+                     fc->dn_need_q ? qe_loc : NULL, fc->dn_need_q ? de_loc : NULL,
+                     m->DS + (size_t)s0 * D, D);
+    int ch_dn = (int)w_dn.rows;
+    MMCtx c_dn = { .jobs = &j_dn, .njobs = 1, .first = &f0, .chunk = &ch_dn, .base = 0 };
+#if KERNEL_RP4_Q4_PREFILL8
+    c_dn.prefill8 = fc->prefill8;
+#endif
+    mm_task_impl(&c_dn, 0, thread, 0);
+}
+
 void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *topi, const float *topw, const uint8_t *cpu, float *out) {
     if (m->nemochonk) { nc_moe_cpu(m, L, T, X, topi, topw, cpu, out); return; }
     int D = m->c[C_HIDDEN], E = m->c[C_EXPERTS], K = m->c[C_TOPK], MI = m->c[C_MOE_INTER], nb = D / QBLOCK;
@@ -6333,6 +6421,42 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
             int e = topi[t * K + k], s = m->ex_start[e] + m->ex_count[e]++;
             m->slot_tok[s] = t; m->slot_w[s] = topw[t * K + k];
         }
+    /* C2.2 (-fmoe): single-barrier L1-fused CPU MoE (Gate+Up -> SwiGLU+Q8 -> Down per expert)
+       when active experts saturate all threads (typically T = 2..8 verify / batching). */
+    if (g_fmoe_enabled && T >= 2 && T <= 8 && !slim && !had_hot_dn && !m->gelu &&
+        !all_lut_ex && !m->lora_active && fused_swiglu_enabled() && MI <= 2048 &&
+        (L->ex_gate_up.type != WT_EXL3) && (L->ex_down.type != WT_EXL3) &&
+        !(m->lut_mode != LUT_MODE_OFF &&
+          (model_lut_cpu_route(m, L->ex_gate_up.type, (int64_t)2 * MI, D, 1, sens) == 1 ||
+           model_lut_cpu_route(m, L->ex_down.type, D, MI, 1, sens) == 1))) {
+        int act_e[512], n_act = 0, max_n = 0;
+        for (int e = 0; e < E && n_act < 512; e++) {
+            int n = m->ex_count[e];
+            if (n > 0) { act_e[n_act++] = e; if (n > max_n) max_n = n; }
+        }
+        if (n_act >= pool_size() && n_act <= 512 && max_n <= 8 && XD_ROW(MI / QBLOCK) <= 128) {
+            if (layer >= 0 && layer < MAX_LAYERS) {
+                int cn = n_act < 8 ? n_act : 8;
+                for (int i = 0; i < cn; i++) m->last_cpu_ex[layer][i] = (uint16_t)act_e[i];
+                m->last_cpu_ex_n[layer] = (uint8_t)cn;
+            }
+            if (spec_meter) spec_meter->cpu_expert_sets += (unsigned)n_act;
+            FmoeCpuCtx fc = {
+                .m = m, .L = L, .X = X, .act_e = act_e,
+                .D = D, .MI = MI, .nb = nb,
+                .ex_need_q = ex_need_q,
+                .dn_need_q = needs_packed_input(&L->ex_down),
+                .prefill8 = 0
+            };
+#if KERNEL_RP4_Q4_PREFILL8
+            fc.prefill8 = kernels_rp4_q4_prefill8_available();
+#endif
+            pool_run(fmoe_expert_task, &fc, n_act);
+            for (int s = 0; s < NA; s++) axpy_f32(out + (size_t)m->slot_tok[s] * D, m->slot_w[s], m->DS + (size_t)s * D, D);
+            expert_prepare(m, L);
+            return;
+        }
+    }
     lut_hoist_begin(m, X, D, D, T);
     int hoist_on = rm_view(m)->lut_hoist_active;
     MMJob *jobs = m->moe_jobs;
@@ -13089,6 +13213,7 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
             }
         }
         rm_store(m)->route_reason=m->gpu?"opened":gate && gate->failed?"admission-failed":"open-failed";
+        if (m->gpu) gpu_set_fmoe(m->gpu, g_fmoe_enabled);
         if (gate && gate->failed && (require_target || require_draft || gate->explicit_device)) { model_free(m); return NULL; }
     }
     if (ink_open) {

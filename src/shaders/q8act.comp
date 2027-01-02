@@ -21,7 +21,19 @@ void main() {
     if (b >= nb || t >= uint(p.T)) return;
 
     uint lane = gl_SubgroupInvocationID;
-    float v = F32(p.x).v[t * uint(p.xs) + b * 32u + lane];
+    uint col = b * 32u + lane;
+    float v;
+    if (p.pad == 1) {
+        float g = F32(p.x).v[t * uint(p.xs) + col];
+        float u = F32(p.x).v[t * uint(p.xs) + uint(p.cols) + col];
+        v = silu(g) * u;
+    } else if (p.pad == 2) {
+        float g = F32(p.x).v[t * uint(p.xs) + col];
+        float u = F32(p.x).v[t * uint(p.xs) + uint(p.cols) + col];
+        v = 0.5 * g * (1.0 + tanh(clamp(0.7978845608028654 * (g + 0.044715 * g * g * g), -15.0, 15.0))) * u;
+    } else {
+        v = F32(p.x).v[t * uint(p.xs) + col];
+    }
     float amax = subgroupMax(abs(v));
     float d = amax / 127.0;
     int q = d > 0.0 ? clamp(int(roundEven(v / d)), -127, 127) : 0;

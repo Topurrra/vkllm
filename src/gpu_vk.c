@@ -215,7 +215,9 @@ struct Gpu {
     int coop_wide;               /* the smallest token count that uses the wide-tile tensor-core kernel (mm_coopw) */
     int ex_mm4, hc_fuse, res_fuse, spin_wait, mm_sub32, norm_sub32, route_sub32, nl_sub32, qkprep_sub32, delta_sub32, attngqa_sub32, inkattn_sub32, lut_sub32, vk_lut_gemm;   /* subgroup-32 + kernel toggles */
     uint32_t subgroup_size, subgroup_min, subgroup_max;   /* Task 4.6.3 audit: the subgroup size the shaders get, and the VK_EXT_subgroup_size_control range */
-    int coop_rss;                /* has_coop enabled through required 32-lane full subgroups (VK_EXT_subgroup_size_control) */
+    int coop_rss, sub32_rss;     /* required 32-lane full subgroups (VK_EXT_subgroup_size_control) */
+    uint16_t coop_m, coop_n, coop_k; /* Wave C2.1: dynamically queried VkCooperativeMatrixPropertiesKHR tile */
+    int fmoe_on;                 /* Wave C2.2: fused SwiGLU/GeGLU + Q8Act MoE & MLP path */
     VkDeviceSize vram;
     GLayer L[MAX_LAYERS];
     struct { const char *name; int width; size_t off; } trace_taps[16];
@@ -249,6 +251,7 @@ struct Gpu {
     int pool_n, pool_used;               /* slots (one more, zero-filled, absorbs the uses that miss), slots in use */
     Buf pool_gu, pool_dn; GMat pgu, pdn; int pool_tg, pool_td;   /* the types of the cached gate_up and down matrices */
     int16_t *pool_where; int32_t *pool_key; uint32_t *pool_heat; uint8_t *pool_seen;   /* (layer*E+e) -> slot; slot -> key; uses; seen */
+    uint32_t *pool_last; uint8_t *pool_class; /* Wave C2.3: Class-LRU (0=probation, 1=protected) & last hit step */
     int *cand, ncand; long steps, hits, uses, promos; uint8_t *ptmp; uint8_t *cpuflag;
     uint64_t ec_hash; int ec_nl, ec_ne, ec_restored, ec_active;
     /* replacement policy of the decoding steps (VKLLM_EC_POLICY=0: the old one, ec_pol 0): a missed expert takes the
@@ -1392,12 +1395,14 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
     vkGetPhysicalDeviceMemoryProperties(g->phys, &g->mp);
     g->uma = g->props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     g->vram = vram_of(g->phys);
-    if (mode == VK_OPEN_FULL) {   /* Task 4.6.3 subgroup audit: what the shaders get, and what VK_EXT_subgroup_size_control could make them */
+    if (mode == VK_OPEN_FULL || mode == VK_OPEN_NL_FULL || mode == VK_OPEN_PROJECTION) {
         char drv[VK_MAX_DRIVER_NAME_SIZE];
         drv[0] = 0;
         sg_query(g->phys, &g->subgroup_size, &g->subgroup_min, &g->subgroup_max, drv, sizeof drv);
-        g_caps.set = 1; g_caps.vendor = g->props.vendorID; g_caps.sg = g->subgroup_size; g_caps.sgmin = g->subgroup_min; g_caps.sgmax = g->subgroup_max;
-        snprintf(g_caps.driver, sizeof g_caps.driver, "%s", drv);
+        if (mode == VK_OPEN_FULL) {
+            g_caps.set = 1; g_caps.vendor = g->props.vendorID; g_caps.sg = g->subgroup_size; g_caps.sgmin = g->subgroup_min; g_caps.sgmax = g->subgroup_max;
+            snprintf(g_caps.driver, sizeof g_caps.driver, "%s", drv);
+        }
     }
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
@@ -1453,7 +1458,28 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
 #endif
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
     VkPhysicalDeviceShaderIntegerDotProductFeatures dpf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES};
-    int has_dp4a_ext = 0;
+    VkPhysicalDeviceSubgroupSizeControlFeaturesEXT sgcf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
+    int has_dp4a_ext = 0, has_sgc_ext = 0, can_rss32 = 0;
+    if (mode == VK_OPEN_FULL || mode == VK_OPEN_NL_FULL || mode == VK_OPEN_PROJECTION) {
+        uint32_t ne = 0;
+        vkEnumerateDeviceExtensionProperties(g->phys, NULL, &ne, NULL);
+        VkExtensionProperties *ep = (VkExtensionProperties *)calloc(ne ? ne : 1, sizeof *ep);
+        vkEnumerateDeviceExtensionProperties(g->phys, NULL, &ne, ep);
+        for (uint32_t i = 0; i < ne; i++) {
+            if (!strcmp(ep[i].extensionName, dp4a_ext)) has_dp4a_ext = 1;
+            if (!strcmp(ep[i].extensionName, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)) has_sgc_ext = 1;
+        }
+        free(ep);
+        const char *sgc_env = env_get("SUBGROUP_CTRL");
+        if (!(sgc_env && !strcmp(sgc_env, "0")) && g->subgroup_size != 32 &&
+            g->subgroup_min && g->subgroup_min <= 32 && 32 <= g->subgroup_max &&
+            (has_sgc_ext || g->props.apiVersion >= VK_API_VERSION_1_3) && vkGetPhysicalDeviceFeatures2) {
+            VkPhysicalDeviceSubgroupSizeControlFeaturesEXT qsgc = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
+            VkPhysicalDeviceFeatures2 qf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &qsgc};
+            vkGetPhysicalDeviceFeatures2(g->phys, &qf);
+            if (qsgc.subgroupSizeControl && qsgc.computeFullSubgroups) can_rss32 = 1;
+        }
+    }
     if (mode == VK_OPEN_FULL || mode == VK_OPEN_NL_FULL) {
         const char *env = env_get("COOP");
         int want = !(env && env[0] == '0'), have_ext = 0;
@@ -1463,7 +1489,6 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
         vkEnumerateDeviceExtensionProperties(g->phys, NULL, &ne, ep);
         for (uint32_t i = 0; i < ne; i++) {
             if (!strcmp(ep[i].extensionName, coop_ext)) have_ext = 1;
-            if (!strcmp(ep[i].extensionName, dp4a_ext)) has_dp4a_ext = 1;
         }
         free(ep);
         if (want && have_ext && vkGetPhysicalDeviceProperties2 && vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR) {
@@ -1480,40 +1505,53 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             VkCooperativeMatrixPropertiesKHR *cp = (VkCooperativeMatrixPropertiesKHR *)calloc(np ? np : 1, sizeof *cp);
             for (uint32_t i = 0; i < np; i++) cp[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
             vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(g->phys, &np, cp);
-            int shape = 0;
-            for (uint32_t i = 0; i < np; i++)
-                if (cp[i].MSize == 16 && cp[i].NSize == 16 && cp[i].KSize == 16 && cp[i].AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
-                    cp[i].BType == VK_COMPONENT_TYPE_FLOAT16_KHR && cp[i].CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
-                    cp[i].ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR && cp[i].scope == VK_SCOPE_SUBGROUP_KHR) shape = 1;
+            int want_m = 0, want_n = 0, want_k = 0;
+            const char *ct_env = env_get("COOP_TILE");
+            if (ct_env) (void)sscanf(ct_env, "%dx%dx%d", &want_m, &want_n, &want_k);
+            int best_score = 0;
+            uint16_t best_m = 0, best_n = 0, best_k = 0;
+            for (uint32_t i = 0; i < np; i++) {
+                if (cp[i].scope != VK_SCOPE_SUBGROUP_KHR ||
+                    cp[i].AType != VK_COMPONENT_TYPE_FLOAT16_KHR || cp[i].BType != VK_COMPONENT_TYPE_FLOAT16_KHR ||
+                    cp[i].CType != VK_COMPONENT_TYPE_FLOAT32_KHR || cp[i].ResultType != VK_COMPONENT_TYPE_FLOAT32_KHR)
+                    continue;
+                uint32_t M = cp[i].MSize, N = cp[i].NSize, K = cp[i].KSize;
+                if ((M != 16 && M != 8) || (N != 16 && N != 8) || (K != 16 && K != 8 && K != 32) || (32u % K) != 0u)
+                    continue;
+                if (want_m > 0 && ((int)M != want_m || (int)N != want_n || (int)K != want_k)) continue;
+                int sc = (M == 16 && N == 16 && K == 16) ? 100 :
+                         (M == 8  && N == 16 && K == 16) ? 90 :
+                         (M == 16 && N == 8  && K == 16) ? 85 :
+                         (M == 16 && N == 8  && K == 8)  ? 75 : 70;
+                if (sc > best_score) { best_score = sc; best_m = (uint16_t)M; best_n = (uint16_t)N; best_k = (uint16_t)K; }
+            }
             free(cp);
-            if (qcm.cooperativeMatrix && q12.shaderFloat16 && shape) {
-                /* Task 4.6.3 (subgroup audit): mm_coop.comp / mm_coopw.comp / attn_coop.comp assume
-                   4x 32-lane subgroups per 128-thread workgroup, so the tensor cores need 32: native
-                   (NVIDIA, AMD wave32), or requested through VK_EXT_subgroup_size_control on compute
-                   with 32 inside [min, max] (AMD wave64 in 32-wave mode, Intel GEN 8/16/32; the
-                   pipeline below then requires full 32-lane subgroups). Plain mm.comp / mm4.comp /
-                   attn.comp have no subgroup operation, so they run on any subgroup size. */
-                int sg32 = sp.subgroupSize == 32;
+            if (qcm.cooperativeMatrix && q12.shaderFloat16 && best_score > 0) {
+                int sg32 = (sp.subgroupSize == 32) || can_rss32;
                 g->coop_rss = 0;
-                if (!sg32 && g->subgroup_min && g->subgroup_min <= 32 && 32 <= g->subgroup_max) {
-                    sg32 = 1; g->coop_rss = 1;
+                if (sg32 && sp.subgroupSize != 32) {
+                    g->coop_rss = 1; g->sub32_rss = 1;
                 }
                 if (sg32) {
-                    g->has_coop = 1; cmf.cooperativeMatrix = VK_TRUE; f12.shaderFloat16 = VK_TRUE; f12.vulkanMemoryModel = q12.vulkanMemoryModel;
+                    g->has_coop = 1;
+                    g->coop_m = best_m; g->coop_n = best_n; g->coop_k = best_k;
+                    cmf.cooperativeMatrix = VK_TRUE; f12.shaderFloat16 = VK_TRUE; f12.vulkanMemoryModel = q12.vulkanMemoryModel;
                     f12.vulkanMemoryModelDeviceScope = q12.vulkanMemoryModelDeviceScope;
                     f12.pNext = &cmf;
                     if (g->coop_rss)
-                        fprintf(stderr, "gpu: %s (%u-lane subgroups): the tensor-core path is on with required 32-lane subgroups (VK_EXT_subgroup_size_control)\n",
-                                g->props.deviceName, g->subgroup_size);
+                        fprintf(stderr, "gpu: %s (%u-lane subgroups): tensor-core %ux%ux%u on with required 32-lane subgroups (VK_EXT_subgroup_size_control)\n",
+                                g->props.deviceName, g->subgroup_size, (unsigned)best_m, (unsigned)best_n, (unsigned)best_k);
                 } else
-                    fprintf(stderr, "gpu: %s has cooperative matrix support but %u-lane subgroups (the tensor-core shaders assume 32) and 32 cannot be required; the tensor-core path stays off (mm.comp reads the weights as usual)\n",
-                            g->props.deviceName, (unsigned)g->subgroup_size);
+                    fprintf(stderr, "gpu: %s has cooperative matrix support (%ux%ux%u) but %u-lane subgroups and 32 cannot be required; the tensor-core path stays off\n",
+                            g->props.deviceName, (unsigned)best_m, (unsigned)best_n, (unsigned)best_k, (unsigned)g->subgroup_size);
             }
         }
     }
     {
         const char *rf_env = env_get("GPU_RESFUSE");
         g->res_fuse = !(rf_env && !strcmp(rf_env, "0"));
+        const char *fm_env = env_get("FMOE");
+        g->fmoe_on = !(fm_env && !strcmp(fm_env, "0"));
     }
     g->mm_sub32 = 0; g->norm_sub32 = 0; g->route_sub32 = 0; g->nl_sub32 = 0;
     g->qkprep_sub32 = 0; g->delta_sub32 = 0; g->attngqa_sub32 = 0; g->inkattn_sub32 = 0;
@@ -1528,7 +1566,7 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
         vkGetPhysicalDeviceProperties2(g->phys, &props);
         unsigned need = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
         int ok_ops = (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (sg.supportedOperations & need) == need;
-        int ok32 = ok_ops && (sg.subgroupSize == 32 || g->coop_rss);
+        int ok32 = ok_ops && (sg.subgroupSize == 32 || can_rss32);
         if (mode == VK_OPEN_FULL && ok32) {
             const char *mm32_env = env_get("GPU_MM32");
             const char *n32_env = env_get("GPU_NORM32");
@@ -1545,9 +1583,13 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             if (!(ia32_env && !strcmp(ia32_env, "0"))) g->inkattn_sub32 = 1;
             if ((sg.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) &&
                 !(ag32_env && !strcmp(ag32_env, "0"))) g->attngqa_sub32 = 1;
-        } else if ((mode == VK_OPEN_NL_FULL || mode == VK_OPEN_PROJECTION) && ok_ops && sg.subgroupSize == 32) {
+            if (sg.subgroupSize != 32 && can_rss32) g->sub32_rss = 1;
+        } else if ((mode == VK_OPEN_NL_FULL || mode == VK_OPEN_PROJECTION) && ok32) {
             const char *nl32_env = env_get("GPU_NL32");
-            if (!(nl32_env && !strcmp(nl32_env, "0"))) g->nl_sub32 = 1;
+            if (!(nl32_env && !strcmp(nl32_env, "0"))) {
+                g->nl_sub32 = 1;
+                if (sg.subgroupSize != 32 && can_rss32) g->sub32_rss = 1;
+            }
         }
     }
     g->has_dp4a = 0;
@@ -1565,17 +1607,25 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             unsigned need = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
             if (qdp.shaderIntegerDotProduct &&
                 qdpp.integerDotProduct4x8BitPackedSignedAccelerated &&
-                sg.subgroupSize == 32 &&
+                (sg.subgroupSize == 32 || can_rss32) &&
                 (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
                 (sg.supportedOperations & need) == need) {
                 g->has_dp4a = 1;
+                if (sg.subgroupSize != 32 && can_rss32) g->sub32_rss = 1;
                 dpf.shaderIntegerDotProduct = VK_TRUE;
                 dpf.pNext = f12.pNext;
                 f12.pNext = &dpf;
             }
         }
     }
-    g->coop_min = env_get("COOP_MIN") ? atoi(env_get("COOP_MIN")) : 16;
+    if (can_rss32) g->sub32_rss = 1;
+    if (g->sub32_rss) {
+        sgcf.subgroupSizeControl = VK_TRUE;
+        sgcf.computeFullSubgroups = VK_TRUE;
+        sgcf.pNext = f12.pNext;
+        f12.pNext = &sgcf;
+    }
+    g->coop_min = env_get("COOP_MIN") ? atoi(env_get("COOP_MIN")) : 4;
     g->coop_wide = env_get("COOP_WIDE") ? atoi(env_get("COOP_WIDE")) : 32;   /* VKLLM_COOP_WIDE; 0 or less = never. RTX 4060: even at 16-31 tokens, 2.8x faster at 32-63 */
     g->ex_mm4 = env_get("GPU_EX_MM4") ? atoi(env_get("GPU_EX_MM4")) != 0 : g->mm_sub32;
     g->hc_fuse = env_get("GPU_HC_FUSE") ? atoi(env_get("GPU_HC_FUSE")) != 0 : 1;
@@ -1586,7 +1636,7 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
     }
     if (g->has_budget) exts[nexts++] = budget_ext;
     if (g->has_coop) exts[nexts++] = coop_ext;
-    if (g->coop_rss) exts[nexts++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;   /* Task 4.6.3: the coop pipelines require 32-lane full subgroups */
+    if (g->sub32_rss && has_sgc_ext) exts[nexts++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
     if (g->has_dp4a && has_dp4a_ext) exts[nexts++] = dp4a_ext;
     dci.enabledExtensionCount = nexts; dci.ppEnabledExtensionNames = exts;
     vr = vkCreateDevice(g->phys, &dci, NULL, &g->dev);
@@ -1636,7 +1686,7 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
                 vkGetPhysicalDeviceProperties2(g->phys,&props);
                 unsigned need=VK_SUBGROUP_FEATURE_BASIC_BIT|VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
                 if (i==PL_GQAFAST) need|=VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
-                if (sg.subgroupSize!=32 || !(sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ||
+                if ((sg.subgroupSize!=32 && !g->sub32_rss) || !(sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ||
                     (sg.supportedOperations & need)!=need) continue;
             }
             optional=1;
@@ -1654,7 +1704,7 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
                     VkPhysicalDeviceProperties2 props={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&sg};
                     vkGetPhysicalDeviceProperties2(g->phys,&props);
                     unsigned need=VK_SUBGROUP_FEATURE_BASIC_BIT|VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-                    g->subgroup_k=(!v || strcmp(v,"portable")) && sg.subgroupSize==32 &&
+                    g->subgroup_k=(!v || strcmp(v,"portable")) && (sg.subgroupSize==32 || g->sub32_rss) &&
                         (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (sg.supportedOperations & need)==need;
                 } else {
                     g->subgroup_k = 0;
@@ -1666,6 +1716,7 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
             optional = (mode == VK_OPEN_PROJECTION) ? 1 : 0;
         } else if (optional ? !(requested_ops & optional) : (mode != VK_OPEN_FULL && (mode == VK_OPEN_NL_FULL || i != PL_MM))) continue;
         if ((i == PL_MMC || i == PL_MMCW || i == PL_ATTNC || i == PL_NL_COOP) && !g->has_coop) continue;   /* their SPIR-V needs the tensor-core features */
+        if ((i == PL_MMCW || i == PL_ATTNC || i == PL_NL_COOP) && (g->coop_m != 16 || g->coop_n != 16 || g->coop_k != 16)) continue;
         int use_mm32 = (i == PL_MM || i == PL_MM4) && g->mm_sub32;
         int use_norm32 = (i == PL_NORM) && g->norm_sub32;
         int use_route32 = (i == PL_ROUTE) && g->route_sub32;
@@ -1731,15 +1782,22 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
         pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; pci.stage.module = sm; pci.stage.pName = "main";
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT rssi = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT};
-        if ((i == PL_MMC || i == PL_MMCW || i == PL_ATTNC) && g->coop_rss) {   /* Task 4.6.3: the tensor cores run 32-lane waves */
-            rssi.requiredSubgroupSize = 32;
-            pci.stage.pNext = &rssi;
-            pci.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
-        } else if ((i == PL_NL_COOP || use_sub32) && g->coop_rss) {
+        int need_rss32 = (i == PL_MMC || i == PL_MMCW || i == PL_ATTNC || i == PL_NL_COOP || use_sub32 ||
+                          i == PL_Q8ACT || i == PL_MMDP4A || (i == PL_KDECODE && g->subgroup_k) ||
+                          i == PL_KFAST || i == PL_GQAFAST || i == PL_KPREFILL);
+        if (need_rss32 && g->sub32_rss) {
             rssi.requiredSubgroupSize = 32;
             pci.stage.pNext = &rssi;
             pci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
         }
+        int32_t spec_vals[3] = { (int32_t)(g->coop_m ? g->coop_m : 16), (int32_t)(g->coop_n ? g->coop_n : 16), (int32_t)(g->coop_k ? g->coop_k : 16) };
+        VkSpecializationMapEntry spec_map[3] = {
+            {0, 0, sizeof(int32_t)},
+            {1, sizeof(int32_t), sizeof(int32_t)},
+            {2, 2 * sizeof(int32_t), sizeof(int32_t)}
+        };
+        VkSpecializationInfo spec_info = { 3, spec_map, sizeof(spec_vals), spec_vals };
+        if (i == PL_MMC && g->has_coop) pci.stage.pSpecializationInfo = &spec_info;
         pci.layout = g->layout;
         VkResult r = vkCreateComputePipelines(g->dev, pcache, 1, &pci, NULL, &g->pipe[i]);
         vkDestroyShaderModule(g->dev, sm, NULL);
@@ -1790,7 +1848,7 @@ static Gpu *gpu_open_impl(int device, int mode, const GpuCatalogDevice *expected
                 pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
                 pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; pci.stage.module = sm; pci.stage.pName = "main";
                 VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT rssi = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT};
-                if (g->coop_rss) {
+                if (g->sub32_rss) {
                     rssi.requiredSubgroupSize = 32;
                     pci.stage.pNext = &rssi;
                     pci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
@@ -2031,6 +2089,7 @@ void gpu_close(Gpu *g) {
         if (g->pool) vkDestroyCommandPool(g->dev, g->pool, NULL);
         vkDestroyDevice(g->dev, NULL);
         free(g->pool_where); free(g->pool_key); free(g->pool_heat); free(g->pool_seen);
+        free(g->pool_last); free(g->pool_class);
         free(g->cand); free(g->cpuflag); free(g->ptmp); free(g->pc);
         free(g->xcnt); free(g->xperm); free(g->xkeys); free(g->xreg); free(g->xp_kept);
         free(g->heat); free(g->ec_lhit);
@@ -3071,6 +3130,8 @@ static int pool_create(Gpu *g, GpuGraph *m) {
     g->pool_where = (int16_t *)malloc(nk * sizeof(int16_t));
     for (size_t i = 0; i < nk; i++) g->pool_where[i] = -1;
     g->pool_key = (int32_t *)calloc((size_t)g->pool_n, 4);
+    g->pool_last = (uint32_t *)calloc((size_t)g->pool_n, 4);
+    g->pool_class = (uint8_t *)calloc((size_t)g->pool_n, 1);
     g->pool_heat = (uint32_t *)calloc(nk, 4);
     g->pool_seen = (uint8_t *)calloc(nk, 1);
     g->cand = (int *)malloc(sizeof(int) * 8192);
@@ -3092,8 +3153,8 @@ static void ec_setup(Gpu *g, GpuGraph *m) {
        of copy timings. VKLLM_EC_NONBLOCK=1 is still opt-in; mlp_hybrid then settles
        before the next lookup. */
     g->ec_nb = g->ec_async && (e = env_get("EC_NONBLOCK")) && atoi(e) != 0;
-    g->ec_pol = (e = env_get("EC_POLICY")) ? atoi(e) : (g->ec_async ? 2 : 0);
-    if (g->ec_pol == 2) {
+    g->ec_pol = (e = env_get("EC_POLICY")) ? atoi(e) : (g->ec_async ? 3 : 0);
+    if (g->ec_pol == 2 || g->ec_pol == 3) {
         g->ec_hmul = 3; g->ec_hadd = 6; g->ec_bud = 2; g->ec_halve = 512; g->ec_rw = 64.0;
     } else {
         g->ec_hmul = g->ec_pol ? 1 : 2; g->ec_hadd = g->ec_pol ? 1 : 2; g->ec_bud = g->ec_pol ? 16 : 4;
@@ -3121,6 +3182,26 @@ static int pool_lim(const Gpu *g) { return g->xp_lent ? g->xp_lent_lo : g->pool_
 static int pool_coldest(const Gpu *g, uint32_t *heat) {
     int lim = pool_lim(g), n = g->pool_used < lim ? g->pool_used : lim, slot = -1;
     uint32_t mn = 0xffffffffu;
+    if (g->ec_pol == 3 && g->pool_class && g->pool_last) {
+        int best_cls = 2;
+        uint32_t best_last = 0xffffffffu;
+        uint32_t now_st = (uint32_t)g->steps;
+        uint32_t stale_age = (uint32_t)(g->ec_halve > 0 ? g->ec_halve : 512);
+        for (int sl = 0; sl < n; sl++) {
+            int k = g->pool_key[sl];
+            if (g->pool_where[k] == -2) continue;
+            uint32_t h = g->pool_heat[k];
+            uint32_t ls = g->pool_last[sl];
+            int cls = g->pool_class[sl] ? 1 : 0;
+            if (cls == 1 && now_st > ls && (now_st - ls) >= stale_age) cls = 0; /* demote stale specialist on topic switch */
+            if (cls < best_cls ||
+                (cls == best_cls && (h < mn || (h == mn && ls < best_last)))) {
+                best_cls = cls; mn = h; best_last = ls; slot = sl;
+            }
+        }
+        *heat = mn;
+        return slot;
+    }
     for (int sl = 0; sl < n; sl++) {
         int k = g->pool_key[sl];
         uint32_t h = g->pool_heat[k];
@@ -3128,6 +3209,18 @@ static int pool_coldest(const Gpu *g, uint32_t *heat) {
     }
     *heat = mn;
     return slot;
+}
+void gpu_expert_stats(const Gpu *g, uint64_t *hits, uint64_t *uses, uint64_t *promos, int *used_slots, int *cap_slots) {
+    if (hits) *hits = g ? (uint64_t)g->hits : 0;
+    if (uses) *uses = g ? (uint64_t)g->uses : 0;
+    if (promos) *promos = g ? (uint64_t)g->promos : 0;
+    if (used_slots) *used_slots = g ? g->pool_used : 0;
+    if (cap_slots) *cap_slots = g ? g->pool_n : 0;
+}
+void gpu_set_fmoe(Gpu *g, int on) {
+    if (!g) return;
+    if (env_get("FMOE")) return;
+    g->fmoe_on = on ? 1 : 0;
 }
 static inline int layer_ex_hot(const Layer *L, int e) {
     if (!L || !L->ex_tier) return e;
@@ -3153,16 +3246,20 @@ static void pool_promote(Gpu *g, GpuGraph *m, int async) {
     for (int c = 0; c < g->ncand; c++) {
         int key = g->cand[c];
         g->pool_seen[key] = 0;
-        uint32_t min_heat = (g->ec_pol == 2 && g->pool_used < pool_lim(g)) ? 2u : 3u;
+        uint32_t min_heat = ((g->ec_pol == 2 || g->ec_pol == 3) && g->pool_used < pool_lim(g)) ? 2u : 3u;
         if (done >= budget || g->pool_where[key] != -1 || g->pool_heat[key] < min_heat) continue;
         int slot;
         if (g->pool_used < pool_lim(g)) slot = g->pool_used++;
         else {
             uint32_t mn;
             slot = pool_coldest(g, &mn);
-            if (slot < 0 || g->pool_heat[key] <= (uint32_t)g->ec_hmul * mn + (uint32_t)g->ec_hadd) continue;   /* hysteresis: a swap costs a 1.7 MB copy */
+            int probation_victim = (g->ec_pol == 3 && g->pool_class && slot >= 0 && g->pool_class[slot] == 0);
+            uint32_t thresh = probation_victim ? (mn + 1u) : ((uint32_t)g->ec_hmul * mn + (uint32_t)g->ec_hadd);
+            if (slot < 0 || g->pool_heat[key] <= thresh) continue;   /* hysteresis: a swap costs a 1.7 MB copy */
             g->pool_where[g->pool_key[slot]] = -1;
         }
+        if (g->pool_class) g->pool_class[slot] = 0;
+        if (g->pool_last) g->pool_last[slot] = (uint32_t)g->steps;
         if (async) {
             g->pool_key[slot] = key; g->pool_where[key] = -2;
             g->pq_key[g->pq_n] = key; g->pq_slot[g->pq_n] = slot; g->pq_n++;
@@ -3996,10 +4093,15 @@ int gpu_upload(Gpu *g, GpuGraph *m, int first, int last) {
         if (dp4a_on) snprintf(dec, sizeof dec, "dp4a%s", lut_on ? (g->lut_sub32 ? "+lut-flute32" : "+lut-flute") : "");
         else if (g->mm_sub32) snprintf(dec, sizeof dec, "mm32%s", lut_on ? "+lut-flute32" : "");
         else snprintf(dec, sizeof dec, "mm-portable%s", lut_on ? "+lut-flute" : "");
-        fprintf(stderr, "gpu: kernels: prefill=%s, decode=%s, subgroup=%u",
-                g->has_coop ? "coopmat-fp16 (16x16x16)" : "f32-mm (coopmat off)",
-                dec, (unsigned)g->subgroup_size);
-        if (g->coop_rss) fprintf(stderr, " (required-32 via subgroup_size_control)");
+        char pf[64] = "";
+        if (g->has_coop) snprintf(pf, sizeof pf, "coopmat-fp16 (%ux%ux%u, T>=%d)",
+                                  (unsigned)(g->coop_m ? g->coop_m : 16),
+                                  (unsigned)(g->coop_n ? g->coop_n : 16),
+                                  (unsigned)(g->coop_k ? g->coop_k : 16), g->coop_min);
+        else snprintf(pf, sizeof pf, "f32-mm (coopmat off)");
+        fprintf(stderr, "gpu: kernels: prefill=%s, decode=%s%s, subgroup=%u",
+                pf, dec, g->fmoe_on ? "+fmoe" : "", (unsigned)g->subgroup_size);
+        if (g->sub32_rss || g->coop_rss) fprintf(stderr, " (required-32 via subgroup_size_control)");
         else if (g->subgroup_min && g->subgroup_max && (g->subgroup_min != g->subgroup_size || g->subgroup_max != g->subgroup_size))
             fprintf(stderr, " (ctrl %u-%u)", (unsigned)g->subgroup_min, (unsigned)g->subgroup_max);
         fprintf(stderr, "\n");
@@ -4317,6 +4419,20 @@ static int q8act_prep_add(Gpu *g, Addr x, int cols, int x_rows, int xs) {
     g->qx_used += elems;
     return 1;
 }
+static int q8act_prep_glu(Gpu *g, Addr gu_src, int gu_stride, Addr hs_key, int cols, int x_rows, int act_op) {
+    if (!g->fmoe_on || !dp4a_active(g) || cols < 256 || (cols & 31) || x_rows <= 0 || g->qx_n >= QX_SLOTS) return 0;
+    Addr qa, da;
+    if (qx_find(g, hs_key, cols, x_rows, cols, &qa, &da)) return 1;
+    size_t elems = ((size_t)x_rows * (size_t)cols + 31u) & ~(size_t)31u;
+    if (g->qx_used + elems > g->qx_cap) return 0;
+    qa = g->s[S_QX] + (Addr)g->qx_used;
+    da = g->s[S_QXD] + (Addr)((g->qx_used >> 5) * 4u);
+    PcQ8Act qp = {gu_src, qa, da, cols, x_rows, gu_stride, (act_op == 11) ? 2 : 1};
+    dispatch(g, PL_Q8ACT, &qp, sizeof qp, (uint32_t)(cols >> 5), (uint32_t)x_rows);
+    g->qx_tab[g->qx_n++] = (QxEntry){hs_key, qa, da, cols, x_rows, cols};
+    g->qx_used += elems;
+    return 1;
+}
 static void q8act_prep_end(Gpu *g) {
     if (!dp4a_active(g)) return;
     if (!g->qx_n) { g->defer = 0; return; }
@@ -4334,7 +4450,10 @@ static void mm(Gpu *g, const GMat *W, Addr x, int xs, Addr y, int ys, int T, Add
         return;
     }
     PcMM p = {W->d, W->s, x, y, idx, W->m, W->type, idx ? rows_per_expert : (int)W->rows, W->cols, T, xs, ys, xdiv, 0};
-    int gguf_coop = g->has_coop && !idx && T >= g->coop_min && gguf_k_type(W->type) &&
+    int eff_cmin = g->coop_min;
+    if (!env_get("COOP_MIN") && (!dp4a_active(g) || W->type == WT_IQ4NL || W->type == WT_KF4 || gguf_k_type(W->type)))
+        eff_cmin = 2;
+    int gguf_coop = g->has_coop && !idx && T >= eff_cmin && gguf_k_type(W->type) &&
         !(W->cols % 256) && !(env_get("GGUF_COOP") && !strcmp(env_get("GGUF_COOP"), "0")) &&
         (uint64_t)W->rows * W->cols / 256 * (W->type == WT_GG_Q4_K ? 144 : 210) <= UINT32_MAX;
     if (T>1 && !idx && !gguf_coop && g->pipe[PL_KPREFILL] && g->m && g->m->packed_prompt &&
@@ -4352,11 +4471,13 @@ static void mm(Gpu *g, const GMat *W, Addr x, int xs, Addr y, int ys, int T, Add
         dispatch(g,fast?PL_KFAST:PL_KDECODE,&p,sizeof p,(uint32_t)(p.rows+7)/8,1);
         return;
     }
-    if (g->has_coop && !idx && T >= g->coop_min && (W->type == WT_Q8 || W->type == WT_Q4 || W->type == WT_IQ4NL || W->type == WT_KF4 || gguf_coop)) {   /* prefill: tensor cores, 64 rows x 16 tokens per workgroup */
-        if (g->coop_wide > 0 && T >= g->coop_wide)   /* 32+ tokens: MMCW_ROWS rows x 64 tokens, the same sums (see mm_coopw.comp) */
+    if (g->has_coop && !idx && T >= eff_cmin && (W->type == WT_Q8 || W->type == WT_Q4 || W->type == WT_IQ4NL || W->type == WT_KF4 || gguf_coop)) {
+        int cm = g->coop_m ? (int)g->coop_m : 16;
+        int cn = g->coop_n ? (int)g->coop_n : 16;
+        if (cm == 16 && cn == 16 && g->coop_k == 16 && g->coop_wide > 0 && T >= g->coop_wide && g->pipe[PL_MMCW])
             dispatch(g, PL_MMCW, &p, sizeof p, (uint32_t)((p.rows + MMCW_ROWS - 1) / MMCW_ROWS), (uint32_t)((T + 63) / 64));
         else
-            dispatch(g, PL_MMC, &p, sizeof p, (uint32_t)((p.rows + 63) / 64), (uint32_t)((T + 15) / 16));
+            dispatch(g, PL_MMC, &p, sizeof p, (uint32_t)((p.rows + 4 * cm - 1) / (4 * cm)), (uint32_t)((T + cn - 1) / cn));
         return;
     }
     if (vk_lut_should_dispatch(g, W, T, idx)) {
@@ -5177,7 +5298,18 @@ static void mlp(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T) {
             gpu_lora_apply(g, lid, 5, s[S_X], D, s[S_GU] + 4 * (Addr)I, 2 * I, I, T);
             add_bias(g, s[S_GU], 2 * I, G->gate_b, I, T);
             add_bias(g, s[S_GU] + 4 * (Addr)I, 2 * I, G->up_b, I, T);
-            PcEw e = {0}; e.op = m->gelu ? 11 : 0; e.a = s[S_HS]; e.b = s[S_GU]; e.count = T * I; e.n = I; e.as = I; e.bs = 2 * I; ew(g, e);
+            int had_dn = (L->had_mask & HAD_BIT_MLP_DOWN) && L->had_block && (I % (int)L->had_block) == 0;
+            int fuse_dn = g->fmoe_on && dp4a_active(g) && !had_dn && !gpu_has_lora_role(g, lid, 6) &&
+                          (T < g->coop_min || !g->has_coop) && D >= 512 && !(D & 15) && I >= 256 && !(I & 31) &&
+                          dp4a_mat_ok_t(&G->mlp_down, T, 0);
+            if (fuse_dn) {
+                q8act_prep_begin(g);
+                if (!q8act_prep_glu(g, s[S_GU], 2 * I, s[S_HS], I, T, m->gelu ? 11 : 0)) fuse_dn = 0;
+                q8act_prep_end(g);
+            }
+            if (!fuse_dn) {
+                PcEw e = {0}; e.op = m->gelu ? 11 : 0; e.a = s[S_HS]; e.b = s[S_GU]; e.count = T * I; e.n = I; e.as = I; e.bs = 2 * I; ew(g, e);
+            }
         }
         if ((L->had_mask & HAD_BIT_MLP_DOWN) && L->had_block && (I % (int)L->had_block) == 0) {
             PcEw he = {0}; he.op = 19; he.a = s[S_HS]; he.b = s[S_HS]; he.count = T * I; he.n = he.as = he.bs = I;
@@ -5186,6 +5318,7 @@ static void mlp(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T) {
             ew(g, he);
         }
         mm(g, &G->mlp_down, s[S_HS], I, s[S_Y], D, T, 0, 0, 1);
+        g->qx_n = 0; g->qx_used = 0;
         gpu_lora_apply(g, lid, 6, s[S_HS], I, s[S_Y], D, D, T);
         add_bias(g, s[S_Y], D, G->down_b, D, T);
         return;
@@ -5221,19 +5354,31 @@ static void mlp(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T) {
         ew(g, he);
     }
     mm(g, &G->ex_gate_up, s[S_X], D, s[S_GU], 2 * MI, NA, s[S_TOPI], 2 * MI, K);
-    PcEw e = {0}; e.op = act_op; e.a = s[S_HS]; e.b = s[S_GU]; e.count = NA * MI; e.n = MI; e.as = MI; e.bs = 2 * MI; ew(g, e);
-    if (!L->ex_tier && (L->had_mask & HAD_BIT_EX_HOT_DN) && L->had_block && (MI % (int)L->had_block) == 0) {
-        PcEw he = {0}; he.op = 19; he.a = s[S_HS]; he.b = s[S_HS]; he.count = NA * MI; he.n = he.as = he.bs = MI;
-        he.k = (int)L->had_block; he.hc = (int)had_role_seed(L->had_seed, L->idx >= 0 ? L->idx : 0, HAD_BIT_EX_HOT_DN);
-        he.f = had_scale_for_block((int)L->had_block);
-        ew(g, he);
-    }
-    if (dp4a_active(g) && run_sh && (T < g->coop_min || !g->has_coop) &&
-        dp4a_mat_ok_t(&G->ex_down, NA, s[S_TOPI]) && dp4a_mat_ok_t(&G->sh_down, T, 0) && D >= 512 && !(D & 15)) {
+    int had_ex_dn = !L->ex_tier && (L->had_mask & HAD_BIT_EX_HOT_DN) && L->had_block && (MI % (int)L->had_block) == 0;
+    int fuse_ex_dn = g->fmoe_on && dp4a_active(g) && !had_ex_dn && D >= 512 && !(D & 15) && MI >= 256 && !(MI & 31) &&
+                     dp4a_mat_ok_t(&G->ex_down, NA, s[S_TOPI]);
+    if (fuse_ex_dn) {
         q8act_prep_begin(g);
-        q8act_prep_add(g, s[S_HS], MI, NA, MI);
-        q8act_prep_add(g, s[S_HSS], SI, T, SI);
+        if (!q8act_prep_glu(g, s[S_GU], 2 * MI, s[S_HS], MI, NA, act_op)) fuse_ex_dn = 0;
+        if (run_sh && (T < g->coop_min || !g->has_coop) && dp4a_mat_ok_t(&G->sh_down, T, 0))
+            q8act_prep_add(g, s[S_HSS], SI, T, SI);
         q8act_prep_end(g);
+    }
+    if (!fuse_ex_dn) {
+        PcEw e = {0}; e.op = act_op; e.a = s[S_HS]; e.b = s[S_GU]; e.count = NA * MI; e.n = MI; e.as = MI; e.bs = 2 * MI; ew(g, e);
+        if (had_ex_dn) {
+            PcEw he = {0}; he.op = 19; he.a = s[S_HS]; he.b = s[S_HS]; he.count = NA * MI; he.n = he.as = he.bs = MI;
+            he.k = (int)L->had_block; he.hc = (int)had_role_seed(L->had_seed, L->idx >= 0 ? L->idx : 0, HAD_BIT_EX_HOT_DN);
+            he.f = had_scale_for_block((int)L->had_block);
+            ew(g, he);
+        }
+        if (dp4a_active(g) && run_sh && (T < g->coop_min || !g->has_coop) &&
+            dp4a_mat_ok_t(&G->ex_down, NA, s[S_TOPI]) && dp4a_mat_ok_t(&G->sh_down, T, 0) && D >= 512 && !(D & 15)) {
+            q8act_prep_begin(g);
+            q8act_prep_add(g, s[S_HS], MI, NA, MI);
+            q8act_prep_add(g, s[S_HSS], SI, T, SI);
+            q8act_prep_end(g);
+        }
     }
     group(g, 1);
     mm(g, &G->ex_down, s[S_HS], MI, s[S_DS], D, NA, s[S_TOPI], D, 1);
@@ -5825,7 +5970,16 @@ static void mlp_hybrid(Gpu *g, GpuGraph *m, const Layer *L, GLayer *G, int T) {
             if (!g->heat) g->heat = (uint32_t *)calloc((size_t)m->c[C_LAYERS] * E, 4);
             g->heat[key]++; g->heat_total++;
         }
-        if (sl >= 0) { idx2[i] = sl; w2[i] = m->topw[i]; if (cpu) cpu[i] = 0; nhit++; }
+        if (sl >= 0) {
+            idx2[i] = sl; w2[i] = m->topw[i]; if (cpu) cpu[i] = 0; nhit++;
+            if (g->ec_pol == 3 && g->pool_class && g->pool_last && T <= 8) {
+                uint32_t cur_st = (uint32_t)g->steps;
+                if (g->pool_last[sl] != cur_st) {
+                    if (g->pool_last[sl] > 0) g->pool_class[sl] = 1; /* 2nd distinct step -> Protected Specialist */
+                    g->pool_last[sl] = cur_st;
+                }
+            }
+        }
         else {
             idx2[i] = -1; w2[i] = 0.0f;   /* -1: the expert matrix kernel skips this use (the CPU computes it) */ if (cpu) cpu[i] = 1; nmiss++;
             if (g->pool_n && G->cacheable && T <= 8 && layer_ex_hot(L, m->topi[i]) >= 0 && !g->pool_seen[key] && g->ncand < 8192) { g->pool_seen[key] = 1; g->cand[g->ncand++] = key; }
@@ -7116,7 +7270,16 @@ static void ink_moe_gpu(Gpu *g, GpuGraph *m, int ip, int il, int T) {
     for (int i = 0; i < NA; i++) {
         int key = ip * E + m->topi[i], sl = usep ? g->pool_where[key] : -1;
         if (usep && T <= 8) g->pool_heat[key]++;
-        if (sl >= 0) { idx2[i] = sl; w2[i] = m->topw[i]; if (cpu) cpu[i] = 0; nhit++; }
+        if (sl >= 0) {
+            idx2[i] = sl; w2[i] = m->topw[i]; if (cpu) cpu[i] = 0; nhit++;
+            if (g->ec_pol == 3 && g->pool_class && g->pool_last && T <= 8) {
+                uint32_t cur_st = (uint32_t)g->steps;
+                if (g->pool_last[sl] != cur_st) {
+                    if (g->pool_last[sl] > 0) g->pool_class[sl] = 1; /* 2nd distinct step -> Protected Specialist */
+                    g->pool_last[sl] = cur_st;
+                }
+            }
+        }
         else {
             idx2[i] = -1; w2[i] = 0.0f; if (cpu) cpu[i] = 1; nmiss++;
             if (usep && T <= 8 && layer_ex_hot(&m->layers[ip], m->topi[i]) >= 0 && !g->pool_seen[key] && g->ncand < 8192) { g->pool_seen[key] = 1; g->cand[g->ncand++] = key; }
@@ -7996,7 +8159,7 @@ int gpu_df_state(Gpu *g, GpuGraph *m, int wr, int rows, gpu_io_fn io, void *ud) 
 #define HEAD_ROWS (SPEC_MAX + 1)
 #define HEAD_MARGIN GPU_HEAD_MARGIN
 #define DRAW_N (64 + 4 * HEAD_ROWS)   /* pick.comp's draw area: u[0..31], Gumbel seeds[32..63], then 4 results per row */
-typedef struct { Addr logits, part, seen, tok, outp, draw; int32_t V, K, chunk, nchunk, mode, spec, nban, per; float pen, cap, temp, topp; int32_t ban[4]; } PcPick;
+typedef struct { Addr logits, part, seen, tok, outp, draw; int32_t V, K, chunk, nchunk, mode, spec, nban, per; float pen, cap, temp, topp; int32_t ban[4]; Addr dyn; } PcPick;
 struct GHead {
     Buf wb, st, io;              /* lm_head + final norm (device), logits + pick scratch (device), exchange area (host) */
     GMat mat; Addr norm; GHc hc;
@@ -8145,7 +8308,7 @@ void gpu_head_seen(Gpu *g, int id) {
 }
 static void pick(Gpu *g, struct GHead *h, int n, const GpuHeadReq *r, float cap) {
     PcPick p = {h->logits, h->part, h->seen, h->tok, h->outp, h->draw, h->V, r->K, h->chunk, h->nchunk, 0, r->spec, r->nban, h->per0,
-                r->pen, cap, r->temp, r->topp, {0}};
+                r->pen, cap, r->temp, r->topp, {0}, g->chain_n ? g->dyn : 0};
     for (int i = 0; i < 4; i++) p.ban[i] = i < r->nban ? r->ban[i] : -1;
     if (r->K == 0) {
         p.mode = 2;
@@ -8178,10 +8341,12 @@ static void head_host(Gpu *g, int replay) {
     if (r->mode != 2) return;
     if (r->spec) memcpy(h->io.map + h->io_tok, r->tok, sizeof(int) * (size_t)r->n);
     if (r->temp != 0 && r->u) {
+        int nr = g->chain_n > r->n ? g->chain_n : r->n;
+        if (nr > 16) nr = 16;
         uint32_t *d = (uint32_t *)(h->io.map + h->io_draw);
-        memcpy(d, r->u, sizeof(float) * (size_t)r->n);
-        for (int i = 0; i < r->n; i++) {
-            uint32_t src = (r->spec && i + 1 < r->n) ? d[i + 1] : d[i];
+        memcpy(d, r->u, sizeof(float) * (size_t)nr);
+        for (int i = 0; i < nr; i++) {
+            uint32_t src = (r->spec && i + 1 < nr) ? d[i + 1] : d[i];
             uint32_t s = (src * 2654435761u) ^ ((uint32_t)(i + 1) * 2246822519u) ^ 0x9e3779b9u;
             s ^= s >> 16; s *= 0x7feb352du; s ^= s >> 15;
             d[32 + i] = s ? s : 0x9e3779b9u;
@@ -8477,12 +8642,18 @@ static void run_replay(Gpu *g, GpuGraph *m, int first, int last, int T, int veri
     g->skip_pli = 0;
     if (g->hd && last == m->c[C_LAYERS]) {
         int copy_seen = g->chain_n && g->hd->req.pen != 0.0f && g->hd->seen_dirty;
+        int copy_draw = g->chain_n && g->hd->req.temp > 0.0f;
         head_host(g, 1);
         if (copy_seen) {
             struct GHead *h = g->hd;
             VkBufferCopy cs = {h->io_seen, h->seen - h->st.addr, sizeof(uint32_t) * (VkDeviceSize)(h->V / 32 + 1)};
             record_io_copy(g, 1, h->io.buf, h->st.buf, 1, &cs);
             h->seen_dirty = 0;
+        }
+        if (copy_draw) {
+            struct GHead *h = g->hd;
+            VkBufferCopy cd = {h->io_draw, h->draw - h->st.addr, sizeof(uint32_t) * 64};
+            record_io_copy(g, 1, h->io.buf, h->st.buf, 1, &cd);
         }
     }
     if (g->chain_n) {
@@ -8616,12 +8787,15 @@ int gpu_chain_greedy(Gpu *g,GpuGraph *m,int token,int *ids,int limit) {
     if (m->hist) m->hist[base] = token;
     for (int d=0;d<3;++d) m->rp[3*base+d]=base;
     GpuHeadReq r={0};
-    if (h->req.mode == 2 && h->req.K == 1 && h->req.temp == 0.0f && !h->req.spec) {
+    if (h->req.mode == 2 && !h->req.spec &&
+        ((h->req.temp <= 0.0f && h->req.K == 1) || (h->req.temp > 0.0f && h->req.u != NULL))) {
         r = h->req; r.t0 = 0; r.n = 1;
     } else {
         r.mode = 2; r.K = 1; r.n = 1;
     }
     gpu_head_request(g,&r);
+    head_check(g, m, 1);
+    if (!h->req.mode) return 0;
     g->chain_start_pos = base;
     g->chain_first_tok = token;
     g->chain_n=n;

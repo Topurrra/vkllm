@@ -118,6 +118,15 @@ int gpu_nl_full_commit(Gpu *g, int accepted, char *err, int errn) {
     if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");
     return GPU_PROBE_UNSUPPORTED;
 }
+void gpu_expert_stats(const Gpu *g, uint64_t *hits, uint64_t *uses, uint64_t *promos, int *used_slots, int *cap_slots) {
+    (void)g;
+    if (hits) *hits = 0;
+    if (uses) *uses = 0;
+    if (promos) *promos = 0;
+    if (used_slots) *used_slots = 0;
+    if (cap_slots) *cap_slots = 0;
+}
+void gpu_set_fmoe(Gpu *g, int on) { (void)g; (void)on; }
 int gpu_nl_full_solospec_setup(Gpu *g, const GpuNLSoloSpecDesc *desc, char *err, int errn) {
     (void)g; (void)desc;
     if (err && errn > 0) snprintf(err, (size_t)errn, "unsupported: built without a GPU backend");

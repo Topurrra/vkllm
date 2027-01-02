@@ -118,7 +118,15 @@ int model_chain_greedy(Model *m, int token, int *ids, int limit) {
     pool_active_begin();
     if (m->gple_dim > 0 && !gpu_has_gple(m->gpu)) model_gple_prepare_one(m, token);
     GpuHeadReq r = {0};
-    r.mode = 2; r.K = 1; r.n = 1;
+    r.mode = 2; r.n = 1;
+    if (m->samp_temp > 0.0f) {
+        r.K = m->pick_K;
+        r.temp = m->samp_temp;
+        r.topp = m->samp_topp;
+        r.u = m->samp_u;
+    } else {
+        r.K = 1;
+    }
     r.pen = m->pick_pen; r.nban = m->pick_nban;
     memcpy(r.ban, m->pick_ban, sizeof r.ban);
     gpu_head_request(m->gpu, &r);

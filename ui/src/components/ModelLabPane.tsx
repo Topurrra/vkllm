@@ -23,9 +23,15 @@ interface ModelLabPaneProps {
   onToast: (msg: string, isError?: boolean) => void;
 }
 
-type LabTool = 'eval' | 'steer' | 'merge' | 'quant';
+type LabTool = 'eval' | 'steer' | 'merge' | 'quant' | 'rollout';
 type SteerOp = 'extract_vector' | 'abliterate' | 'bake_vector';
 type MergeOp = 'merge_lora' | 'merge' | 'passthrough';
+
+const STARTER_ROLLOUT_PROMPTS = [
+  '{"id":"math1","prompt":"What is the exact value of (1 << 10) - 24? Reply with the number only.","expected":"1000"}',
+  '{"id":"json1","prompt":"Output ONLY a JSON object with keys \\"host\\" (\\"127.0.0.1\\") and \\"port\\" (8080).","required_keys":["host","port"]}',
+  '{"id":"code1","prompt":"Write a C function int add_ints(int a, int b) that returns a + b. Output code only.","must_contain":["add_ints","return"]}',
+].join('\n');
 
 function fmtDelta(v: number | undefined, suffix: string, digits: number, lowerIsBetter: boolean): { text: string; cls: string } | null {
   if (v === undefined || !Number.isFinite(v)) return null;
@@ -125,13 +131,34 @@ export function ModelLabPane({
   const [quantImat, setQuantImat] = useState('');
   const [quantOut, setQuantOut] = useState('');
 
+  /* Workflow 5: Rollouts & Colab Bridge */
+  const [roModel, setRoModel] = useState(activeModel?.full_path || activeModel?.path || '');
+  const [roPrompts, setRoPrompts] = useState(STARTER_ROLLOUT_PROMPTS);
+  const [roFormat, setRoFormat] = useState<'grpo' | 'dpo' | 'sft'>('grpo');
+  const [roN, setRoN] = useState(4);
+  const [roTemp, setRoTemp] = useState(0.8);
+  const [roVerifier, setRoVerifier] = useState<'auto' | 'json' | 'number' | 'contains'>('auto');
+  const [roNoThink, setRoNoThink] = useState(true);
+  const [roOut, setRoOut] = useState('');
+  const [roSummary, setRoSummary] = useState<{
+    path: string;
+    format: string;
+    prompts: number;
+    total_rollouts: number;
+    emitted_records: number;
+    mean_reward: number;
+    pass_rate_pct: number;
+    decode_tok_per_s: number;
+  } | null>(null);
+
   useEffect(() => {
     const defPath = activeModel?.full_path || activeModel?.path || '';
     if (!defPath) return;
     if (!steerModel) setSteerModel(defPath);
     if (!mergeModelA) setMergeModelA(defPath);
     if (!quantModel) setQuantModel(defPath);
-  }, [activeModel, steerModel, mergeModelA, quantModel]);
+    if (!roModel) setRoModel(defPath);
+  }, [activeModel, steerModel, mergeModelA, quantModel, roModel]);
 
   async function runLabJob(payload: Record<string, unknown>) {
     if (jobActive) return;
@@ -172,6 +199,19 @@ export function ModelLabPane({
               setCurrentDelta(ev.delta && typeof ev.delta === 'object' ? (ev.delta as EvalDelta) : null);
               setJobDetail(`Evaluation complete (${rep.elapsed_s?.toFixed(2) || '0'}s)`);
               onToast('Evaluation complete');
+            } else if (ev.op === 'rollout' && typeof ev.path === 'string') {
+              setRoSummary({
+                path: ev.path,
+                format: String(ev.format || 'grpo'),
+                prompts: Number(ev.prompts || 0),
+                total_rollouts: Number(ev.total_rollouts || 0),
+                emitted_records: Number(ev.emitted_records || 0),
+                mean_reward: Number(ev.mean_reward || 0),
+                pass_rate_pct: Number(ev.pass_rate_pct || 0),
+                decode_tok_per_s: Number(ev.decode_tok_per_s || 0),
+              });
+              setJobDetail(`Saved ${Number(ev.emitted_records || 0)} ${String(ev.format || 'grpo').toUpperCase()} records to ${ev.path}`);
+              onToast('Rollout dataset generated');
             } else if (ev.op === 'extract_vector' && typeof ev.path === 'string') {
               setLastOutputPath(ev.path);
               setLastOutputKind('cvec');
@@ -316,6 +356,26 @@ export function ModelLabPane({
       ...(isExact ? { size_target: targetVal } : { vram_target: targetVal }),
       dense_imatrix: quantImat.trim() || undefined,
       out_name: quantOut.trim() || undefined,
+    });
+  }
+
+  function handleRunRollout(e: Event) {
+    e.preventDefault();
+    if (!roPrompts.trim()) {
+      onToast('Enter at least one prompt or JSONL line.', true);
+      return;
+    }
+    setRoSummary(null);
+    runLabJob({
+      op: 'rollout',
+      model: roModel,
+      prompts_jsonl: roPrompts,
+      format: roFormat,
+      n: roN,
+      temperature: roTemp,
+      verifier: roVerifier,
+      no_think: roNoThink,
+      out_name: roOut.trim() || undefined,
     });
   }
 
@@ -525,13 +585,14 @@ export function ModelLabPane({
       <div class="lab-grid">
         {/* Left: Workflow forms */}
         <div class="lab-col">
-          <div class="seg-4" role="tablist" aria-label="Model Lab workflows">
+          <div class="seg-5" role="tablist" aria-label="Model Lab workflows">
             {(
               [
                 ['eval', 'Evaluate'],
-                ['steer', 'Steer & Abliterate'],
-                ['merge', 'LoRA & Merge'],
+                ['steer', 'Steer'],
+                ['merge', 'Merge'],
                 ['quant', 'Auto-Quant'],
+                ['rollout', 'Rollouts'],
               ] as const
             ).map(([k, lbl]) => (
               <button
@@ -841,6 +902,97 @@ export function ModelLabPane({
               <button type="submit" class="btn-primary" disabled={jobActive}>
                 <span>Run auto mixed-bit quant</span>
               </button>
+            </form>
+          ) : null}
+
+          {tool === 'rollout' ? (
+            <form class="lab-form" onSubmit={handleRunRollout}>
+              <label class="lab-field">
+                <span>Generator model</span>
+                <select value={roModel} onChange={(e) => setRoModel((e.target as HTMLSelectElement).value)}>
+                  {models.map((m) => (
+                    <option key={m.full_path || m.path} value={m.full_path || m.path}>
+                      {m.name} {m.active ? '(active)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label class="lab-field">
+                <span>Prompts JSONL (or plain lines)</span>
+                <textarea
+                  rows={4}
+                  value={roPrompts}
+                  onInput={(e) => setRoPrompts((e.target as HTMLTextAreaElement).value)}
+                  placeholder='{"id":"p1","prompt":"...","expected":"..."}'
+                />
+              </label>
+
+              <div class="lab-row-2">
+                <label class="lab-field">
+                  <span>Dataset format</span>
+                  <select value={roFormat} onChange={(e) => setRoFormat((e.target as HTMLSelectElement).value as 'grpo' | 'dpo' | 'sft')}>
+                    <option value="grpo">GRPO (group rollouts + advantages)</option>
+                    <option value="dpo">DPO (chosen / rejected pairs)</option>
+                    <option value="sft">SFT (top-reward filtered)</option>
+                  </select>
+                </label>
+                <label class="lab-field">
+                  <span>Built-in verifier</span>
+                  <select value={roVerifier} onChange={(e) => setRoVerifier((e.target as HTMLSelectElement).value as 'auto' | 'json' | 'number' | 'contains')}>
+                    <option value="auto">Auto (rubric fields)</option>
+                    <option value="json">JSON schema</option>
+                    <option value="number">Exact number</option>
+                    <option value="contains">Substring match</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="lab-row-2">
+                <label class="lab-field">
+                  <span>Rollouts per prompt (N)</span>
+                  <input type="number" min="1" max="16" value={roN} onInput={(e) => setRoN(Number((e.target as HTMLInputElement).value))} />
+                </label>
+                <label class="lab-field">
+                  <span>Temperature ({roTemp.toFixed(2)})</span>
+                  <input type="range" min="0" max="1.5" step="0.05" value={roTemp} onInput={(e) => setRoTemp(Number((e.target as HTMLInputElement).value))} />
+                </label>
+              </div>
+
+              <div class="lab-row-2">
+                <label class="lab-field">
+                  <span>Output .jsonl name (optional)</span>
+                  <input type="text" value={roOut} onInput={(e) => setRoOut((e.target as HTMLInputElement).value)} placeholder="my-rollouts.jsonl" />
+                </label>
+                <label class="chk-inline lab-chk-end">
+                  <input type="checkbox" checked={roNoThink} onChange={(e) => setRoNoThink((e.target as HTMLInputElement).checked)} />
+                  <span>Direct answer (--no-think)</span>
+                </label>
+              </div>
+
+              <button type="submit" class="btn-primary" disabled={jobActive}>
+                <IconSpark size={14} />
+                <span>{jobActive ? 'Generating rollouts…' : 'Generate rollouts'}</span>
+              </button>
+
+              {roSummary ? (
+                <div class="lab-ro-summary" role="status" aria-live="polite">
+                  <div class="lab-ro-grid num">
+                    <div><span class="stat-k">Records</span><strong>{roSummary.emitted_records} ({roSummary.format.toUpperCase()})</strong></div>
+                    <div><span class="stat-k">Mean reward</span><strong>{roSummary.mean_reward.toFixed(3)}</strong></div>
+                    <div><span class="stat-k">Pass rate</span><strong>{roSummary.pass_rate_pct.toFixed(1)}%</strong></div>
+                    <div><span class="stat-k">Speed</span><strong>{roSummary.decode_tok_per_s.toFixed(1)} t/s</strong></div>
+                  </div>
+                  <p class="lab-hint num">Saved: {roSummary.path}</p>
+                </div>
+              ) : null}
+
+              <div class="lab-colab-box">
+                <span class="ins-lbl">Google Colab QLoRA / DPO / GRPO Bridge</span>
+                <p class="lab-hint">
+                  Upload the generated <code>.jsonl</code> to <code>tools/colab/vkllm_model_lab.ipynb</code> on a free Colab GPU, download <code>vkllm_lora_adapter.zip</code>, then attach it live above or bake with <code>vkllm --merge-lora</code>.
+                </p>
+              </div>
             </form>
           ) : null}
         </div>

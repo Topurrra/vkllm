@@ -1836,6 +1836,52 @@ input::placeholder, textarea::placeholder { color: var(--color-text-muted); }
 .lab-mt-xs {
   margin-block-start: 6px;
 }
+.seg-5 {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  background: var(--color-bg-panel);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+}
+.lab-chk-end {
+  align-self: end;
+  padding-block-end: 6px;
+}
+.lab-ro-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--color-bg-panel);
+  border: 1px solid var(--color-accent-border);
+  border-radius: var(--radius-sm);
+}
+.lab-ro-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.lab-ro-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.lab-colab-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  background: var(--color-bg-panel);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+}
+.lab-colab-box code {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--color-text-primary);
+}
 
 .lab-cards-col {
   padding: 14px;

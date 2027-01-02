@@ -2810,3 +2810,847 @@ int vkllm_lab_bake_vector(const LabBakeOptions *opt, int *out_tensors, char *err
     free(dirs); free(scales); free(k_per_layer);
     return rc;
 }
+
+/* ============================================================================
+ * Wave ML5: Local Batched Rollout & Verifier Engine (--rollout)
+ * ============================================================================ */
+
+static uint64_t ro_splitmix64(uint64_t *st) {
+    uint64_t z = (*st += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+static float ro_rand_f32(uint64_t *st) {
+    return (float)((ro_splitmix64(st) >> 40) * (1.0 / 16777216.0));
+}
+
+typedef struct { int id; float val; } RoCand;
+
+static int ro_sample_token(const float *logits, int V, float temp, int top_k, float top_p, uint64_t *rng) {
+    if (temp <= 1e-5f || top_k == 1) {
+        int best = 0; float bv = logits[0];
+        for (int v = 1; v < V; v++) if (logits[v] > bv) { bv = logits[v]; best = v; }
+        return best;
+    }
+    int K = (top_k > 0 && top_k <= 128) ? top_k : 64;
+    if (K > V) K = V;
+    RoCand top[128];
+    int n = 0;
+    float min_v = -1e30f;
+    int min_i = 0;
+    for (int v = 0; v < V; v++) {
+        float lv = logits[v];
+        if (!isfinite(lv)) continue;
+        if (n < K) {
+            top[n].id = v; top[n].val = lv;
+            if (n == 0 || lv < min_v) { min_v = lv; min_i = n; }
+            n++;
+        } else if (lv > min_v) {
+            top[min_i].id = v; top[min_i].val = lv;
+            min_v = top[0].val; min_i = 0;
+            for (int j = 1; j < n; j++) if (top[j].val < min_v) { min_v = top[j].val; min_i = j; }
+        }
+    }
+    if (n <= 0) return 0;
+    /* Sort descending */
+    for (int i = 0; i < n; i++) {
+        for (int j = i + 1; j < n; j++) {
+            if (top[j].val > top[i].val) { RoCand t = top[i]; top[i] = top[j]; top[j] = t; }
+        }
+    }
+    float inv_t = 1.0f / temp;
+    float mmax = top[0].val;
+    double probs[128], sum = 0.0;
+    for (int i = 0; i < n; i++) {
+        double p = exp((double)(top[i].val - mmax) * (double)inv_t);
+        probs[i] = p;
+        sum += p;
+    }
+    if (sum <= 0.0) return top[0].id;
+    for (int i = 0; i < n; i++) probs[i] /= sum;
+    int cut = n;
+    if (top_p > 0.0f && top_p < 1.0f) {
+        double acc = 0.0;
+        for (int i = 0; i < n; i++) {
+            acc += probs[i];
+            if (acc >= (double)top_p) { cut = i + 1; break; }
+        }
+        if (cut < 1) cut = 1;
+    }
+    double norm = 0.0;
+    for (int i = 0; i < cut; i++) norm += probs[i];
+    double u = (double)ro_rand_f32(rng) * norm;
+    double acc = 0.0;
+    for (int i = 0; i < cut; i++) {
+        acc += probs[i];
+        if (u <= acc) return top[i].id;
+    }
+    return top[cut - 1].id;
+}
+
+typedef struct {
+    char id[64];
+    char *system;
+    char *prompt;
+    char *expected;
+    char *must_contain[8];
+    int n_must;
+    char *must_not[8];
+    int n_must_not;
+    char *req_keys[8];
+    int n_req_keys;
+    int expect_json;
+} RoPrompt;
+
+static void ro_prompt_free(RoPrompt *p) {
+    if (!p) return;
+    free(p->system); free(p->prompt); free(p->expected);
+    for (int i = 0; i < p->n_must; i++) free(p->must_contain[i]);
+    for (int i = 0; i < p->n_must_not; i++) free(p->must_not[i]);
+    for (int i = 0; i < p->n_req_keys; i++) free(p->req_keys[i]);
+    memset(p, 0, sizeof *p);
+}
+
+static void ro_read_str_list(const cJSON *item, char **dst, int *cnt, int cap) {
+    if (!item || !dst || !cnt) return;
+    if (cJSON_IsString(item) && item->valuestring && item->valuestring[0] && *cnt < cap) {
+        dst[(*cnt)++] = cv_strdup(item->valuestring);
+    } else if (cJSON_IsArray(item)) {
+        for (const cJSON *it = item->child; it && *cnt < cap; it = it->next) {
+            if (cJSON_IsString(it) && it->valuestring && it->valuestring[0])
+                dst[(*cnt)++] = cv_strdup(it->valuestring);
+        }
+    }
+}
+
+static int ro_load_prompts(const char *path, const char *def_sys, RoPrompt **out_arr, int *out_n, char *err, size_t err_cap) {
+    *out_arr = NULL; *out_n = 0;
+    size_t len = 0;
+    char *txt = cv_slurp_file(path, 32u * 1024u * 1024u, &len);
+    if (!txt) {
+        if (err && err_cap) snprintf(err, err_cap, "Cannot open prompts file '%s'.", path);
+        return -1;
+    }
+    int cap = 32, n = 0;
+    RoPrompt *arr = (RoPrompt *)calloc((size_t)cap, sizeof(RoPrompt));
+    if (!arr) { free(txt); return -1; }
+
+    char *p = txt;
+    while (*p) {
+        char *eol = strchr(p, '\n');
+        if (eol) *eol = 0;
+        char *s = p;
+        while (*s && isspace((unsigned char)*s)) s++;
+        size_t sl = strlen(s);
+        while (sl > 0 && isspace((unsigned char)s[sl - 1])) s[--sl] = 0;
+        if (sl > 0) {
+            if (n >= cap) {
+                cap *= 2;
+                RoPrompt *na = (RoPrompt *)realloc(arr, (size_t)cap * sizeof(RoPrompt));
+                if (!na) break;
+                memset(na + n, 0, (size_t)(cap - n) * sizeof(RoPrompt));
+                arr = na;
+            }
+            RoPrompt *rp = &arr[n];
+            memset(rp, 0, sizeof *rp);
+            snprintf(rp->id, sizeof rp->id, "p%d", n);
+            if (s[0] == '{') {
+                server_json_enter();
+                cJSON *j = cJSON_Parse(s);
+                if (j && cJSON_IsObject(j)) {
+                    const cJSON *jid = cJSON_GetObjectItemCaseSensitive(j, "id");
+                    if (cJSON_IsString(jid) && jid->valuestring && jid->valuestring[0])
+                        snprintf(rp->id, sizeof rp->id, "%s", jid->valuestring);
+                    else if (cJSON_IsNumber(jid))
+                        snprintf(rp->id, sizeof rp->id, "%lld", (long long)llround(jid->valuedouble));
+
+                    const cJSON *jsys = cJSON_GetObjectItemCaseSensitive(j, "system");
+                    if (cJSON_IsString(jsys) && jsys->valuestring && jsys->valuestring[0])
+                        rp->system = cv_strdup(jsys->valuestring);
+
+                    const cJSON *jpr = cJSON_GetObjectItemCaseSensitive(j, "prompt");
+                    if (!cJSON_IsString(jpr)) jpr = cJSON_GetObjectItemCaseSensitive(j, "instruction");
+                    if (!cJSON_IsString(jpr)) jpr = cJSON_GetObjectItemCaseSensitive(j, "question");
+                    if (cJSON_IsString(jpr) && jpr->valuestring)
+                        rp->prompt = cv_strdup(jpr->valuestring);
+
+                    const cJSON *jmsgs = cJSON_GetObjectItemCaseSensitive(j, "messages");
+                    if (cJSON_IsArray(jmsgs)) {
+                        for (const cJSON *m = jmsgs->child; m; m = m->next) {
+                            const cJSON *role = cJSON_GetObjectItemCaseSensitive(m, "role");
+                            const cJSON *cont = cJSON_GetObjectItemCaseSensitive(m, "content");
+                            if (!cJSON_IsString(role) || !cJSON_IsString(cont)) continue;
+                            if (!strcmp(role->valuestring, "system") && !rp->system)
+                                rp->system = cv_strdup(cont->valuestring);
+                            else if (!strcmp(role->valuestring, "user")) {
+                                free(rp->prompt);
+                                rp->prompt = cv_strdup(cont->valuestring);
+                            }
+                        }
+                    }
+
+                    const cJSON *jexp = cJSON_GetObjectItemCaseSensitive(j, "expected");
+                    if (!jexp) jexp = cJSON_GetObjectItemCaseSensitive(j, "answer");
+                    if (cJSON_IsString(jexp) && jexp->valuestring && jexp->valuestring[0]) {
+                        rp->expected = cv_strdup(jexp->valuestring);
+                    } else if (cJSON_IsNumber(jexp)) {
+                        char nb[64];
+                        snprintf(nb, sizeof nb, "%.12g", jexp->valuedouble);
+                        rp->expected = cv_strdup(nb);
+                    }
+                    ro_read_str_list(cJSON_GetObjectItemCaseSensitive(j, "must_contain"), rp->must_contain, &rp->n_must, 8);
+                    ro_read_str_list(cJSON_GetObjectItemCaseSensitive(j, "must_not_contain"), rp->must_not, &rp->n_must_not, 8);
+                    ro_read_str_list(cJSON_GetObjectItemCaseSensitive(j, "required_keys"), rp->req_keys, &rp->n_req_keys, 8);
+                    const cJSON *jej = cJSON_GetObjectItemCaseSensitive(j, "expect_json");
+                    if (cJSON_IsBool(jej) && cJSON_IsTrue(jej)) rp->expect_json = 1;
+                    if (rp->n_req_keys > 0) rp->expect_json = 1;
+                }
+                cJSON_Delete(j);
+                server_json_leave();
+            } else {
+                rp->prompt = cv_strdup(s);
+            }
+            if (rp->prompt && rp->prompt[0]) {
+                if (!rp->system && def_sys && def_sys[0]) rp->system = cv_strdup(def_sys);
+                n++;
+            } else {
+                ro_prompt_free(rp);
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    free(txt);
+    if (n == 0) {
+        free(arr);
+        if (err && err_cap) snprintf(err, err_cap, "No valid prompts found in '%s'.", path);
+        return -1;
+    }
+    *out_arr = arr;
+    *out_n = n;
+    return 0;
+}
+
+static int ro_is_numeric_str(const char *s, double *out_val) {
+    if (!s || !*s) return 0;
+    while (*s && isspace((unsigned char)*s)) s++;
+    char *ep = NULL;
+    double v = strtod(s, &ep);
+    if (ep == s || !isfinite(v)) return 0;
+    while (*ep && isspace((unsigned char)*ep)) ep++;
+    if (*ep != 0) return 0;
+    if (out_val) *out_val = v;
+    return 1;
+}
+
+static int ro_extract_last_number(const char *s, double *out_val) {
+    if (!s || !*s) return 0;
+    const char *bx = strstr(s, "\\boxed{");
+    if (bx) {
+        char *ep = NULL;
+        double v = strtod(bx + 7, &ep);
+        if (ep != bx + 7 && isfinite(v)) { *out_val = v; return 1; }
+    }
+    int found = 0;
+    double last = 0.0;
+    const char *p = s;
+    while (*p) {
+        if ((*p == '-' || *p == '+') && (isdigit((unsigned char)p[1]) || p[1] == '.')) {
+            char *ep = NULL;
+            double v = strtod(p, &ep);
+            if (ep > p && isfinite(v)) { last = v; found = 1; p = ep; continue; }
+        } else if (isdigit((unsigned char)*p)) {
+            char *ep = NULL;
+            double v = strtod(p, &ep);
+            if (ep > p && isfinite(v)) { last = v; found = 1; p = ep; continue; }
+        }
+        p++;
+    }
+    if (found) *out_val = last;
+    return found;
+}
+
+static double ro_run_verify_cmd(const char *cmd, int timeout_ms, const RoPrompt *rp,
+                                const char *raw_text, const char *vis_text) {
+    server_json_enter();
+    cJSON *j = cJSON_CreateObject();
+    cJSON_AddStringToObject(j, "id", rp->id);
+    cJSON_AddStringToObject(j, "prompt", rp->prompt ? rp->prompt : "");
+    cJSON_AddStringToObject(j, "completion", raw_text ? raw_text : "");
+    cJSON_AddStringToObject(j, "visible", vis_text ? vis_text : "");
+    if (rp->expected) cJSON_AddStringToObject(j, "expected", rp->expected);
+    char *js = cJSON_PrintUnformatted(j);
+    cJSON_Delete(j);
+    server_json_leave();
+    if (!js) return 0.0;
+
+#ifdef _WIN32
+    const char *argv[] = { "cmd.exe", "/d", "/c", cmd, NULL };
+#else
+    const char *argv[] = { "/bin/sh", "-c", cmd, NULL };
+#endif
+    char perr[200] = "";
+    Proc *p = proc_start(argv, NULL, NULL, 1, NULL, 1, perr, sizeof perr);
+    if (!p) { free(js); return 0.0; }
+    (void)proc_write(p, js, strlen(js));
+    (void)proc_write(p, "\n", 1);
+    proc_close_input(p);
+    free(js);
+
+    char outbuf[4096];
+    size_t outlen = 0;
+    double deadline = now_sec() + (double)(timeout_ms > 0 ? timeout_ms : 15000) / 1000.0;
+    for (;;) {
+        double rem = deadline - now_sec();
+        if (rem <= 0.0) { proc_kill(p); break; }
+        int wait_ms = (int)(rem * 1000.0);
+        if (wait_ms > 200) wait_ms = 200;
+        char chunk[512];
+        int nr = proc_read(p, chunk, sizeof chunk, wait_ms);
+        if (nr < 0) break;
+        if (nr > 0 && outlen + 1 < sizeof outbuf) {
+            size_t cp = (size_t)nr;
+            if (outlen + cp >= sizeof outbuf) cp = sizeof outbuf - 1 - outlen;
+            memcpy(outbuf + outlen, chunk, cp);
+            outlen += cp;
+        }
+    }
+    outbuf[outlen] = 0;
+    int code = -1;
+    (void)proc_wait(p, 1000, &code);
+    proc_free(p);
+
+    const char *s = outbuf;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (s[0] == '{') {
+        double r = (code == 0) ? 1.0 : 0.0;
+        server_json_enter();
+        cJSON *oj = cJSON_Parse(s);
+        if (oj && cJSON_IsObject(oj)) {
+            const cJSON *rv = cJSON_GetObjectItemCaseSensitive(oj, "reward");
+            if (!cJSON_IsNumber(rv)) rv = cJSON_GetObjectItemCaseSensitive(oj, "score");
+            if (cJSON_IsNumber(rv) && isfinite(rv->valuedouble)) r = rv->valuedouble;
+        }
+        cJSON_Delete(oj);
+        server_json_leave();
+        return r;
+    }
+    char *ep = NULL;
+    double fv = strtod(s, &ep);
+    if (ep > s && isfinite(fv)) return fv;
+    return (code == 0) ? 1.0 : 0.0;
+}
+
+static double ro_score_completion(const LabRolloutOptions *opt, const RoPrompt *rp,
+                                  const char *raw_text, int hit_eos) {
+    const char *vis = skip_think_prefix(raw_text ? raw_text : "");
+    if (opt->verify_cmd && opt->verify_cmd[0])
+        return ro_run_verify_cmd(opt->verify_cmd, opt->verify_timeout_ms, rp, raw_text, vis);
+
+    const char *vmode = (opt->verifier && opt->verifier[0]) ? opt->verifier : "auto";
+    if (!strcmp(vmode, "none")) return 0.0;
+
+    int has_think = (raw_text && strstr(raw_text, "<think>") != NULL);
+    int think_closed = (raw_text && strstr(raw_text, "</think>") != NULL);
+    double r = 0.0;
+    double want_num = 0.0;
+    int exp_is_num = rp->expected ? ro_is_numeric_str(rp->expected, &want_num) : 0;
+
+    if (!strcmp(vmode, "json") || (!strcmp(vmode, "auto") && rp->expect_json)) {
+        server_json_enter();
+        cJSON *j = extract_first_json(vis, '{', '}');
+        if (!j) j = extract_first_json(vis, '[', ']');
+        if (j) {
+            if (rp->n_req_keys > 0 && cJSON_IsObject(j)) {
+                int matched = 0;
+                for (int k = 0; k < rp->n_req_keys; k++)
+                    if (cJSON_GetObjectItemCaseSensitive(j, rp->req_keys[k]) != NULL) matched++;
+                r = 0.5 + 0.5 * ((double)matched / (double)rp->n_req_keys);
+            } else {
+                r = 1.0;
+            }
+            cJSON_Delete(j);
+        }
+        server_json_leave();
+    } else if (!strcmp(vmode, "number") || (!strcmp(vmode, "auto") && exp_is_num)) {
+        double got = 0.0;
+        if (exp_is_num && ro_extract_last_number(vis, &got)) {
+            double tol = 1e-4 * fmax(1.0, fabs(want_num));
+            r = (fabs(got - want_num) <= tol) ? 1.0 : 0.0;
+        }
+    } else if (!strcmp(vmode, "contains") || (!strcmp(vmode, "auto") && (rp->n_must > 0 || rp->n_must_not > 0 || rp->expected))) {
+        int total = rp->n_must + (rp->expected && rp->expected[0] ? 1 : 0);
+        int hits = 0;
+        for (int i = 0; i < rp->n_must; i++)
+            if (str_contains_ci(vis, rp->must_contain[i])) hits++;
+        if (rp->expected && rp->expected[0] && str_contains_ci(vis, rp->expected)) hits++;
+        r = total > 0 ? ((double)hits / (double)total) : 1.0;
+        for (int i = 0; i < rp->n_must_not; i++)
+            if (str_contains_ci(vis, rp->must_not[i])) r -= 0.5;
+    } else {
+        size_t vl = strlen(vis);
+        if (vl >= 4) r += 0.5;
+        if (hit_eos && vl >= 12) r += 0.5;
+    }
+
+    if (!opt->no_think && has_think) {
+        if (!think_closed) r -= 0.25;
+        else if (strlen(vis) == 0) r -= 0.25;
+    }
+    if (r < 0.0) r = 0.0;
+    if (r > 1.0) r = 1.0;
+    return r;
+}
+
+static int ro_encode_prompt(const Model *m, const RoPrompt *rp, int no_think, int *tokbuf, int cap) {
+    char combined[4096];
+    if (rp->system && rp->system[0]) {
+        snprintf(combined, sizeof combined, "%s\n\n%s", rp->system, rp->prompt);
+        return encode_classic_pair(m, combined, no_think ? "<think>\n</think>\n" : NULL, tokbuf, cap);
+    }
+    return encode_classic_pair(m, rp->prompt, no_think ? "<think>\n</think>\n" : NULL, tokbuf, cap);
+}
+
+int vkllm_lab_rollout(Model *borrowed_m, const LabRolloutOptions *opt, LabRolloutResult *out, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!opt || !out || !opt->prompts_path || !opt->prompts_path[0] || !opt->out_path || !opt->out_path[0] ||
+        (!borrowed_m && (!opt->model_path || !opt->model_path[0]))) {
+        if (err && err_cap) snprintf(err, err_cap, "Invalid rollout options.");
+        return -1;
+    }
+    memset(out, 0, sizeof *out);
+    int N = opt->n_rollouts > 0 ? opt->n_rollouts : 4;
+    if (N > 32) N = 32;
+    int max_tok = opt->max_tokens > 0 ? opt->max_tokens : 256;
+    if (max_tok > 2048) max_tok = 2048;
+    float temp = opt->temperature >= 0.0f ? opt->temperature : 0.8f;
+    float top_p = opt->top_p > 0.0f ? opt->top_p : 0.95f;
+    int top_k = opt->top_k > 0 ? opt->top_k : 40;
+    const char *fmt = (opt->format && opt->format[0]) ? opt->format : "grpo";
+    float min_gap = opt->min_gap_set ? opt->min_gap : (!strcmp(fmt, "sft") ? 0.5f : 0.1f);
+    uint64_t seed = opt->seed ? opt->seed : 42ULL;
+
+    RoPrompt *prompts = NULL;
+    int n_prompts = 0;
+    if (ro_load_prompts(opt->prompts_path, opt->system_prompt, &prompts, &n_prompts, err, err_cap) != 0)
+        return -1;
+
+    FILE *of = fopen_utf8(opt->out_path, "wb");
+    if (!of) {
+        if (err && err_cap) snprintf(err, err_cap, "Cannot create output file '%s'.", opt->out_path);
+        for (int i = 0; i < n_prompts; i++) ro_prompt_free(&prompts[i]);
+        free(prompts);
+        return -1;
+    }
+
+    double t_all = now_sec();
+    Model *m = borrowed_m;
+    int owns_m = 0, prev_shortlist = -1;
+    int want_batch = N < 8 ? N : 8;
+    if (!m) {
+        const char *cpu_err = session_cpu_check();
+        if (cpu_err) {
+            if (err && err_cap) snprintf(err, err_cap, "%s", cpu_err);
+            fclose(of); for (int i = 0; i < n_prompts; i++) ro_prompt_free(&prompts[i]); free(prompts);
+            return -1;
+        }
+        session_cpu_init();
+        if (!pool_size()) {
+            int nt = opt->threads > 0 ? opt->threads : cpu_count();
+            if (nt > 256) nt = 256;
+            if (nt < 1) nt = 1;
+            pool_init(nt);
+        }
+        char cvec_path[1024] = ""; float cvec_scale = 1.0f;
+        if (opt->cvec_spec && opt->cvec_spec[0])
+            parse_path_scale(opt->cvec_spec, cvec_path, sizeof cvec_path, &cvec_scale, 1.0f);
+        ModelOptions mo = {0};
+        mo.ctx_len = want_batch * (max_tok + 512);
+        if (mo.ctx_len < 4096) mo.ctx_len = 4096;
+        if (mo.ctx_len > 32768) mo.ctx_len = 32768;
+        mo.batch = 256;
+        mo.gpu_layers = opt->gpu_layers;
+        mo.gpu_device = -1;
+        mo.gpu_experts = -1;
+        mo.gpu_expert_cache = -1;
+        mo.gpu_head = -1;
+        mo.kv_type = -1;
+        mo.fast_scores = 0;
+        mo.mtp = 0;
+        if (cvec_path[0]) {
+            mo.control_vector = cvec_path;
+            mo.cvec_scale = cvec_scale;
+            mo.cvec_mode = (opt->cvec_mode && !strcmp(opt->cvec_mode, "add")) ? CVEC_ADD : CVEC_PROJECT;
+        }
+        if (want_batch >= 2) model_set_multi_slot(want_batch);
+        m = load_classic_or_gguf_model(opt->model_path, &mo);
+        model_set_multi_slot(1);
+        if (!m) {
+            if (err && err_cap) snprintf(err, err_cap, "Cannot load model '%s' for rollout.", opt->model_path);
+            fclose(of); for (int i = 0; i < n_prompts; i++) ro_prompt_free(&prompts[i]); free(prompts);
+            return -1;
+        }
+        owns_m = 1;
+        if (opt->n_lora > 0 && opt->lora_specs) {
+            char lerr[256] = "";
+            if (model_lora_set(m, opt->n_lora, opt->lora_specs, lerr, sizeof lerr) != 0) {
+                if (err && err_cap) snprintf(err, err_cap, "%s", lerr[0] ? lerr : "Failed to attach LoRA.");
+                model_free(m); fclose(of); for (int i = 0; i < n_prompts; i++) ro_prompt_free(&prompts[i]); free(prompts);
+                return -1;
+            }
+        }
+    } else {
+        prev_shortlist = model_target_shortlist(m, 0);
+        model_reset(m);
+    }
+
+    int V = model_cfg(m, C_VOCAB);
+    int eos = model_cfg(m, C_EOS);
+    const Tokenizer *tok = model_tokenizer(m);
+    int im_end = tok_special(tok, "<|im_end|>");
+    int eot = tok_special(tok, "<|eot_id|>");
+
+    float *first_logits = (float *)malloc((size_t)V * sizeof(float));
+    float *batch_logits = (float *)malloc((size_t)8 * (size_t)V * sizeof(float));
+    int *tokbuf = (int *)malloc(2048 * sizeof(int));
+    if (!first_logits || !batch_logits || !tokbuf) {
+        free(first_logits); free(batch_logits); free(tokbuf);
+        if (owns_m) model_free(m); else { if (prev_shortlist >= 0) (void)model_target_shortlist(m, prev_shortlist); model_reset(m); }
+        fclose(of); for (int i = 0; i < n_prompts; i++) ro_prompt_free(&prompts[i]); free(prompts);
+        if (err && err_cap) snprintf(err, err_cap, "Out of memory allocating rollout buffers.");
+        return -1;
+    }
+
+    double sum_reward = 0.0, total_gen_s = 0.0;
+    int total_gen_tok = 0, cancelled = 0;
+    int cb_capable = model_cont_batch_ok(m);
+
+    for (int pi = 0; pi < n_prompts && !cancelled; pi++) {
+        if (opt->progress_cb) {
+            char msg[128];
+            snprintf(msg, sizeof msg, "Generating %d rollouts for prompt %d / %d...", N, pi + 1, n_prompts);
+            if (opt->progress_cb(opt->progress_user, "rollout", 100.0 * (double)pi / (double)n_prompts, msg) != 0) {
+                cancelled = 1; break;
+            }
+        }
+        const RoPrompt *rp = &prompts[pi];
+        int np = ro_encode_prompt(m, rp, opt->no_think, tokbuf, 2048);
+        if (np < 1 || np + max_tok + 16 > model_ctx(m)) continue;
+
+        EvalGen gens[32];
+        int hit_eos[32];
+        double rewards[32];
+        memset(gens, 0, sizeof gens);
+        memset(hit_eos, 0, sizeof hit_eos);
+        memset(rewards, 0, sizeof rewards);
+
+        int slot_stride = ((np + max_tok + 31) & ~15);
+        int bmax = (cb_capable && N >= 2 && slot_stride > 0) ? (model_ctx(m) / slot_stride) : 0;
+        if (bmax > 8) bmax = 8;
+        int use_cb = (bmax >= 2);
+
+        double td0 = now_sec();
+        if (use_cb) {
+            for (int base_k = 0; base_k < N && !cancelled; base_k += bmax) {
+                int B = N - base_k;
+                if (B > bmax) B = bmax;
+                model_reset(m);
+                int ok_pre = 1;
+                for (int b = 0; b < B; b++) {
+                    if (model_prefill_seq(m, b * slot_stride, 0, tokbuf, np, b == 0 ? first_logits : NULL) != 0) {
+                        ok_pre = 0; break;
+                    }
+                }
+                if (!ok_pre) { use_cb = 0; break; }
+
+                int cur_tok[8], active[8], pos[8], kvb[8];
+                uint64_t rngs[8];
+                for (int b = 0; b < B; b++) {
+                    rngs[b] = seed ^ ((uint64_t)(pi + 1) * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)(base_k + b + 1) * 0xbf58476d1ce4e5b9ULL);
+                    int t0 = ro_sample_token(first_logits, V, temp, top_k, top_p, &rngs[b]);
+                    kvb[b] = b * slot_stride;
+                    pos[b] = np;
+                    if (t0 == eos || t0 == im_end || t0 == eot) {
+                        active[b] = 0; hit_eos[base_k + b] = 1;
+                    } else {
+                        active[b] = 1; cur_tok[b] = t0;
+                        gens[base_k + b].gen_tokens++;
+                        total_gen_tok++;
+                        int blen = 0; const uint8_t *bs = tok_bytes(tok, t0, &blen);
+                        if (bs && blen > 0) eval_gen_append(&gens[base_k + b], bs, blen);
+                    }
+                }
+                for (int step = 1; step < max_tok; step++) {
+                    int act_idx[8], step_toks[8], step_bases[8], step_pos[8];
+                    int T = 0;
+                    for (int b = 0; b < B; b++) {
+                        if (!active[b]) continue;
+                        act_idx[T] = b;
+                        step_toks[T] = cur_tok[b];
+                        step_bases[T] = kvb[b];
+                        step_pos[T] = pos[b];
+                        T++;
+                    }
+                    if (T == 0) break;
+                    if (model_decode_batch(m, T, step_toks, step_bases, step_pos, batch_logits) != 0) break;
+                    for (int t = 0; t < T; t++) {
+                        int b = act_idx[t];
+                        pos[b]++;
+                        int nt = ro_sample_token(batch_logits + (size_t)t * (size_t)V, V, temp, top_k, top_p, &rngs[b]);
+                        if (nt == eos || nt == im_end || nt == eot) {
+                            active[b] = 0; hit_eos[base_k + b] = 1;
+                        } else {
+                            cur_tok[b] = nt;
+                            gens[base_k + b].gen_tokens++;
+                            total_gen_tok++;
+                            int blen = 0; const uint8_t *bs = tok_bytes(tok, nt, &blen);
+                            if (bs && blen > 0) eval_gen_append(&gens[base_k + b], bs, blen);
+                        }
+                    }
+                }
+            }
+        }
+        if (!use_cb) {
+            model_reset(m);
+            if (model_forward(m, tokbuf, np, first_logits, 0) != 0) continue;
+            ModelSnap *snap = (N > 1) ? model_snap_take(m) : NULL;
+            for (int k = 0; k < N && !cancelled; k++) {
+                if (k > 0) {
+                    if (snap && model_snap_restore(m, snap) == 0) {
+                        /* prefix restored in < 1 ms */
+                    } else {
+                        model_reset(m);
+                        if (model_forward(m, tokbuf, np, first_logits, 0) != 0) break;
+                    }
+                }
+                uint64_t rng = seed ^ ((uint64_t)(pi + 1) * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)(k + 1) * 0xbf58476d1ce4e5b9ULL);
+                int cur = ro_sample_token(first_logits, V, temp, top_k, top_p, &rng);
+                for (int step = 0; step < max_tok; step++) {
+                    if (cur == eos || cur == im_end || cur == eot) { hit_eos[k] = 1; break; }
+                    gens[k].gen_tokens++;
+                    total_gen_tok++;
+                    int blen = 0; const uint8_t *bs = tok_bytes(tok, cur, &blen);
+                    if (bs && blen > 0) eval_gen_append(&gens[k], bs, blen);
+                    if (step + 1 < max_tok) {
+                        if (model_forward(m, &cur, 1, batch_logits, 0) != 0) break;
+                        cur = ro_sample_token(batch_logits, V, temp, top_k, top_p, &rng);
+                    }
+                }
+            }
+            if (snap) model_snap_free(snap);
+        }
+        total_gen_s += now_sec() - td0;
+
+        /* Score all N completions */
+        double psum = 0.0;
+        int best_k = 0, worst_k = 0;
+        for (int k = 0; k < N; k++) {
+            if (!gens[k].text) gens[k].text = cv_strdup("");
+            rewards[k] = ro_score_completion(opt, rp, gens[k].text, hit_eos[k]);
+            psum += rewards[k];
+            sum_reward += rewards[k];
+            out->total_rollouts++;
+            if (rewards[k] >= 0.5) out->passed_rollouts++;
+            if (rewards[k] > rewards[best_k]) best_k = k;
+            if (rewards[k] < rewards[worst_k]) worst_k = k;
+        }
+        double pmean = psum / (double)N;
+        double pvar = 0.0;
+        for (int k = 0; k < N; k++) pvar += (rewards[k] - pmean) * (rewards[k] - pmean);
+        double pstd = sqrt(pvar / (double)N);
+
+        /* Write JSONL record */
+        server_json_enter();
+        cJSON *rec = NULL;
+        if (!strcmp(fmt, "dpo")) {
+            double gap = rewards[best_k] - rewards[worst_k];
+            if (gap >= (double)min_gap) {
+                rec = cJSON_CreateObject();
+                cJSON_AddStringToObject(rec, "id", rp->id);
+                cJSON *pm = cJSON_AddArrayToObject(rec, "prompt");
+                if (rp->system && rp->system[0]) {
+                    cJSON *sm = cJSON_CreateObject();
+                    cJSON_AddStringToObject(sm, "role", "system"); cJSON_AddStringToObject(sm, "content", rp->system);
+                    cJSON_AddItemToArray(pm, sm);
+                }
+                cJSON *um = cJSON_CreateObject();
+                cJSON_AddStringToObject(um, "role", "user"); cJSON_AddStringToObject(um, "content", rp->prompt);
+                cJSON_AddItemToArray(pm, um);
+                cJSON *ch = cJSON_AddArrayToObject(rec, "chosen");
+                cJSON *cm = cJSON_CreateObject();
+                cJSON_AddStringToObject(cm, "role", "assistant"); cJSON_AddStringToObject(cm, "content", gens[best_k].text);
+                cJSON_AddItemToArray(ch, cm);
+                cJSON *rj = cJSON_AddArrayToObject(rec, "rejected");
+                cJSON *rm = cJSON_CreateObject();
+                cJSON_AddStringToObject(rm, "role", "assistant"); cJSON_AddStringToObject(rm, "content", gens[worst_k].text);
+                cJSON_AddItemToArray(rj, rm);
+                cJSON_AddNumberToObject(rec, "reward_chosen", rewards[best_k]);
+                cJSON_AddNumberToObject(rec, "reward_rejected", rewards[worst_k]);
+                cJSON_AddNumberToObject(rec, "reward_gap", gap);
+            }
+        } else if (!strcmp(fmt, "sft")) {
+            if (rewards[best_k] >= (double)min_gap) {
+                rec = cJSON_CreateObject();
+                cJSON_AddStringToObject(rec, "id", rp->id);
+                cJSON *ms = cJSON_AddArrayToObject(rec, "messages");
+                if (rp->system && rp->system[0]) {
+                    cJSON *sm = cJSON_CreateObject();
+                    cJSON_AddStringToObject(sm, "role", "system"); cJSON_AddStringToObject(sm, "content", rp->system);
+                    cJSON_AddItemToArray(ms, sm);
+                }
+                cJSON *um = cJSON_CreateObject();
+                cJSON_AddStringToObject(um, "role", "user"); cJSON_AddStringToObject(um, "content", rp->prompt);
+                cJSON_AddItemToArray(ms, um);
+                cJSON *am = cJSON_CreateObject();
+                cJSON_AddStringToObject(am, "role", "assistant"); cJSON_AddStringToObject(am, "content", gens[best_k].text);
+                cJSON_AddItemToArray(ms, am);
+                cJSON_AddNumberToObject(rec, "reward", rewards[best_k]);
+            }
+        } else {
+            rec = cJSON_CreateObject();
+            cJSON_AddStringToObject(rec, "id", rp->id);
+            cJSON *pm = cJSON_AddArrayToObject(rec, "prompt");
+            if (rp->system && rp->system[0]) {
+                cJSON *sm = cJSON_CreateObject();
+                cJSON_AddStringToObject(sm, "role", "system"); cJSON_AddStringToObject(sm, "content", rp->system);
+                cJSON_AddItemToArray(pm, sm);
+            }
+            cJSON *um = cJSON_CreateObject();
+            cJSON_AddStringToObject(um, "role", "user"); cJSON_AddStringToObject(um, "content", rp->prompt);
+            cJSON_AddItemToArray(pm, um);
+            cJSON_AddStringToObject(rec, "prompt_text", rp->prompt);
+            if (rp->expected && rp->expected[0]) cJSON_AddStringToObject(rec, "expected", rp->expected);
+            if (rp->n_must > 0) {
+                cJSON *ma = cJSON_AddArrayToObject(rec, "must_contain");
+                for (int i = 0; i < rp->n_must; i++) cJSON_AddItemToArray(ma, cJSON_CreateString(rp->must_contain[i]));
+            }
+            if (rp->n_req_keys > 0) {
+                cJSON *ka = cJSON_AddArrayToObject(rec, "required_keys");
+                for (int i = 0; i < rp->n_req_keys; i++) cJSON_AddItemToArray(ka, cJSON_CreateString(rp->req_keys[i]));
+            }
+            cJSON *ca = cJSON_AddArrayToObject(rec, "completions");
+            cJSON *ra = cJSON_AddArrayToObject(rec, "rewards");
+            cJSON *aa = cJSON_AddArrayToObject(rec, "advantages");
+            for (int k = 0; k < N; k++) {
+                double adv = pstd > 1e-6 ? ((rewards[k] - pmean) / (pstd + 1e-6)) : 0.0;
+                cJSON_AddItemToArray(ca, cJSON_CreateString(gens[k].text));
+                cJSON_AddItemToArray(ra, cJSON_CreateNumber(floor(rewards[k] * 10000.0 + 0.5) / 10000.0));
+                cJSON_AddItemToArray(aa, cJSON_CreateNumber(floor(adv * 10000.0 + 0.5) / 10000.0));
+            }
+            cJSON_AddNumberToObject(rec, "mean_reward", floor(pmean * 10000.0 + 0.5) / 10000.0);
+            cJSON_AddNumberToObject(rec, "std_reward", floor(pstd * 10000.0 + 0.5) / 10000.0);
+        }
+        char *line = rec ? cJSON_PrintUnformatted(rec) : NULL;
+        cJSON_Delete(rec);
+        server_json_leave();
+        if (line) {
+            fwrite(line, 1, strlen(line), of);
+            fputc('\n', of);
+            free(line);
+            out->emitted_records++;
+        }
+        out->n_prompts++;
+        for (int k = 0; k < N; k++) eval_gen_free(&gens[k]);
+        if (!opt->quiet)
+            fprintf(stderr, "\rrollout: %d/%d prompts (%d rollouts, mean reward %.3f)   ",
+                    pi + 1, n_prompts, out->total_rollouts,
+                    out->total_rollouts > 0 ? (sum_reward / (double)out->total_rollouts) : 0.0);
+    }
+
+    fclose(of);
+    free(first_logits); free(batch_logits); free(tokbuf);
+    for (int i = 0; i < n_prompts; i++) ro_prompt_free(&prompts[i]);
+    free(prompts);
+    if (owns_m) model_free(m);
+    else { if (prev_shortlist >= 0) (void)model_target_shortlist(m, prev_shortlist); model_reset(m); }
+
+    out->elapsed_s = now_sec() - t_all;
+    out->mean_reward = out->total_rollouts > 0 ? (sum_reward / (double)out->total_rollouts) : 0.0;
+    out->pass_rate_pct = out->total_rollouts > 0 ? (100.0 * (double)out->passed_rollouts / (double)out->total_rollouts) : 0.0;
+    out->decode_tok_per_s = total_gen_s > 1e-6 ? ((double)total_gen_tok / total_gen_s) : 0.0;
+    if (cancelled) {
+        if (err && err_cap) snprintf(err, err_cap, "Cancelled.");
+        return -1;
+    }
+    return 0;
+}
+
+int run_rollout_cli(int argc, char **argv) {
+    const char *lora_specs[VKLLM_LORA_MAX_ADAPTERS];
+    LabRolloutOptions opt = {
+        .format = "grpo", .verifier = "auto", .cvec_mode = "project",
+        .n_rollouts = 4, .max_tokens = 256, .temperature = 0.8f, .top_p = 0.95f, .top_k = 40,
+        .min_gap = 0.1f, .verify_timeout_ms = 15000, .seed = 42ULL, .gpu_layers = 99
+    };
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--rollout")) {
+            if (i + 1 < argc && argv[i + 1][0] != '-') opt.prompts_path = argv[++i];
+            continue;
+        }
+        if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+            fputs("usage: vkllm --rollout <prompts.jsonl> -m <model.vklm> -o <out.jsonl> [options]\n"
+                  "  --n N                           completions per prompt (default: 4, max: 32)\n"
+                  "  --format grpo|dpo|sft           output JSONL dataset format (default: grpo)\n"
+                  "  --temp FLOAT                    sampling temperature (default: 0.8)\n"
+                  "  --top-p FLOAT                   nucleus top-p (default: 0.95)\n"
+                  "  --top-k INT                     top-k filter (default: 40)\n"
+                  "  --max-tokens INT                max generated tokens per rollout (default: 256)\n"
+                  "  --seed UINT64                   RNG seed (default: 42)\n"
+                  "  --system TEXT                   optional system prompt\n"
+                  "  --no-think                      suppress <think> prefix via empty <think></think>\n"
+                  "  --verifier auto|json|number|contains|none  built-in deterministic scorer (default: auto)\n"
+                  "  --verify-cmd \"CMD\"              external command verifier (reads JSON stdin, outputs reward)\n"
+                  "  --verify-timeout MS             timeout per verify-cmd call (default: 15000)\n"
+                  "  --min-gap FLOAT                 DPO min reward gap (default: 0.1) or SFT min reward (default: 0.5)\n"
+                  "  --lora PATH[:SCALE]             optional runtime LoRA adapter (up to 4)\n"
+                  "  --control-vector FILE[:SCALE]   optional runtime steering vector\n"
+                  "  --gpu N                         GPU layers (default: 99; 0 = CPU)\n"
+                  "  -t THREADS                      CPU threads (default: auto)\n"
+                  "  -q                              quiet\n", stdout);
+            return 0;
+        } else if ((!strcmp(a, "-m") || !strcmp(a, "--model")) && i + 1 < argc) opt.model_path = argv[++i];
+        else if ((!strcmp(a, "-o") || !strcmp(a, "--output")) && i + 1 < argc) opt.out_path = argv[++i];
+        else if (!strcmp(a, "--n") && i + 1 < argc) opt.n_rollouts = atoi(argv[++i]);
+        else if (!strcmp(a, "--format") && i + 1 < argc) opt.format = argv[++i];
+        else if ((!strcmp(a, "--temp") || !strcmp(a, "--temperature")) && i + 1 < argc) opt.temperature = (float)atof(argv[++i]);
+        else if (!strcmp(a, "--top-p") && i + 1 < argc) opt.top_p = (float)atof(argv[++i]);
+        else if (!strcmp(a, "--top-k") && i + 1 < argc) opt.top_k = atoi(argv[++i]);
+        else if (!strcmp(a, "--max-tokens") && i + 1 < argc) opt.max_tokens = atoi(argv[++i]);
+        else if (!strcmp(a, "--seed") && i + 1 < argc) opt.seed = strtoull(argv[++i], NULL, 10);
+        else if (!strcmp(a, "--system") && i + 1 < argc) opt.system_prompt = argv[++i];
+        else if (!strcmp(a, "--no-think")) opt.no_think = 1;
+        else if (!strcmp(a, "--verifier") && i + 1 < argc) opt.verifier = argv[++i];
+        else if (!strcmp(a, "--verify-cmd") && i + 1 < argc) opt.verify_cmd = argv[++i];
+        else if (!strcmp(a, "--verify-timeout") && i + 1 < argc) opt.verify_timeout_ms = atoi(argv[++i]);
+        else if (!strcmp(a, "--min-gap") && i + 1 < argc) { opt.min_gap = (float)atof(argv[++i]); opt.min_gap_set = 1; }
+        else if (!strcmp(a, "--lora") && i + 1 < argc) { if (opt.n_lora < VKLLM_LORA_MAX_ADAPTERS) lora_specs[opt.n_lora++] = argv[++i]; }
+        else if (!strcmp(a, "--control-vector") && i + 1 < argc) opt.cvec_spec = argv[++i];
+        else if (!strcmp(a, "--control-vector-mode") && i + 1 < argc) opt.cvec_mode = argv[++i];
+        else if ((!strcmp(a, "--gpu") || !strcmp(a, "--gpu-layers")) && i + 1 < argc) opt.gpu_layers = atoi(argv[++i]);
+        else if ((!strcmp(a, "-t") || !strcmp(a, "--threads")) && i + 1 < argc) opt.threads = atoi(argv[++i]);
+        else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) opt.quiet = 1;
+        else if (a[0] != '-' && !opt.prompts_path) opt.prompts_path = a;
+        else if (a[0] != '-' && !opt.out_path) opt.out_path = a;
+        else { fprintf(stderr, "error: unknown --rollout option '%s'\n", a); return 1; }
+    }
+    opt.lora_specs = lora_specs;
+    if (!opt.prompts_path || !opt.model_path || !opt.out_path) {
+        fputs("usage: vkllm --rollout <prompts.jsonl> -m <model.vklm> -o <out.jsonl> [--n 4] [--format grpo|dpo|sft] [--verify-cmd CMD]\n", stderr);
+        return 1;
+    }
+    LabRolloutResult res;
+    char err[512] = "";
+    if (vkllm_lab_rollout(NULL, &opt, &res, err, sizeof err) != 0) {
+        fprintf(stderr, "error: %s\n", err[0] ? err : "rollout failed");
+        return 1;
+    }
+    if (!opt.quiet) {
+        fprintf(stderr, "\rrollout(%s): wrote %s (%d records from %d prompts x %d = %d rollouts | mean reward %.3f | pass %.1f%% | %.1f tok/s | %.2fs)\n",
+                opt.format, opt.out_path, res.emitted_records, res.n_prompts, opt.n_rollouts,
+                res.total_rollouts, res.mean_reward, res.pass_rate_pct, res.decode_tok_per_s, res.elapsed_s);
+    }
+    return 0;
+}

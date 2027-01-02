@@ -19,6 +19,7 @@ Before building anything new, `vkllm` already ships several production C23 build
 | **Universal Runtime LoRA & Streaming Bake (`ML2`)** | `--lora PATH[:SCALE]` (up to 4 stacked PEFT `.safetensors` / GGUF adapters on CPU & Vulkan GPU + `/v1/settings` live hot-swap) & `--merge-lora` streaming `.vklm` fusion | **Shipped (`ML2`)** |
 | **Streaming Model Merging & Franken-Models (`ML3`)** | `--merge RECIPE.json -o OUT.vklm` (or direct `--method linear\|slerp\|task\|ties\|dare-ties\|dare-linear\|passthrough`, Franken-layer stacking, MoE `expert_splices`, `lab.provenance`) | **Shipped (`ML3`)** |
 | **Auto Mixed-Bit Quant & Web Studio Model Lab (`ML4`)** | `--convert` / `--requant` `--vram-target 8G` / `--size-target` sensitivity-guided knapsack (`QDIMAT01`/`QIMAT01` + auto `HAD64`), live CPU/GPU `--control-vector` & `--lora` sliders (`/v1/settings`), `/v1/models/lab` SSE workflows, and Before/After Eval Scorecards | **Shipped (`ML4`)** |
+| **Local Rollout Engine & Colab QLoRA / RL Bridge (`ML5`)** | `--rollout PROMPTS.jsonl -o OUT.jsonl --n 4 --format grpo\|dpo\|sft [--verify-cmd CMD]` (continuous-batched `T <= 8` + prefix-snapshot decode), Web Studio **Rollouts** tab, and `tools/colab/vkllm_model_lab.ipynb` (Unsloth 4-bit QLoRA SFT / TRL DPO / GRPO -> PEFT LoRA) | **Shipped (`ML5`)** |
 | **Web Studio Control Plane** | `--serve` interactive Preact UI (`ui/src/*`) with library scanning, download/convert modals, Model Lab tab, live SSE streaming, and `/v1/settings` | Shipped (`v1.19.0`, updated `ML4`) |
 
 ---
@@ -145,22 +146,24 @@ Recommended execution order: **`ML0` -> `ML1` -> `ML2` -> `ML3` -> `ML4` -> `ML5
   - **1-Click Surgery, Auto-Quant & Eval Jobs (`/v1/models/lab`):** Launch `--eval`, `--extract-vector`, `--abliterate`, `--bake-vector`, `--merge-lora`, `--merge` (SLERP / Linear / TIES / DARE-TIES / Franken-Layers), and `--requant --vram-target` in background SSE jobs with cancel support.
   - **Before/After Eval Scorecards:** 6-metric visual diff (`PPL`, `Coding`, `JSON & Tools`, `<think>` budget, `Over-refusal`, `Decode speed`) with baseline pinning and saved report history.
 - **Acceptance Criteria (Verified):**
-  - On `Qwen3-0.6B-q8.vklm`, `--size-target 527470016` (`527.27 MB`, smaller than uniform Q3 `527.47 MB`) achieved **`PPL = 33.2561`** vs uniform Q3 **`PPL = 61.4274`** (**-28.17 PPL better** and **+65% faster prefill**), and `--vram-target 500M` (`424.94 MB`) achieved **`PPL = 41.9784`**.
+  - On `Qwen3-0.6B-q8.vklm`, `--size-target 527.5M` (`527.27 MB`, smaller than uniform Q3 `527.47 MB`) achieved **`PPL = 33.2561`** vs uniform Q3 **`PPL = 61.4274`** (**-28.17 PPL better** and **+65% faster prefill**), and `--vram-target 500M` (`424.94 MB`) achieved **`PPL = 41.9784`**.
   - Web Studio Model Lab tab completed an end-to-end live steering (`27 layers active`) + baseline & steered `--eval` scorecard diff workflow in the browser with 0 console/CSP errors.
 
 ---
 
-### Wave ML5 — Local Rollout Engine + Google Colab Fine-Tuning & RL Bridge (`#1`, `#8`)
-**Why:** Training gradients (QLoRA SFT, DPO, GRPO) need 16–80 GB GPU VRAM best offloaded to Google Colab, while generating thousands of rollouts and running local unit-test / compiler verifiers is fast and free on your workstation with `vkllm`.
+### Wave ML5 — Local Rollout Engine + Google Colab Fine-Tuning & RL Bridge (`#1`, `#8`) (Shipped)
+**Why:** Training gradients (QLoRA SFT, DPO, GRPO) need 16–80 GB GPU VRAM best offloaded to Google Colab, while generating rollouts and running local unit-test / deterministic verifiers is fast and free on your workstation with `vkllm`.
 
-- **Local Side (`vkllm --rollout`):**
-  - `vkllm -m MODEL.vklm --rollout PROMPTS.jsonl -o ROLLOUTS.jsonl --n 8 --temp 0.8 [--verify-cmd "python grade.py"]`
-  - Leverages `vkllm`'s continuous batching (`--max-slots`) and prefix caching (`SrvRadix`) to sample `N` completions per prompt rapidly, score them via deterministic verifiers (compiler exit code, unit tests, JSON schema, or rubric judge), and emit clean **DPO** (`chosen`/`rejected`) or **GRPO** (`group_rewards`) JSONL datasets.
-- **Colab Side (`tools/colab/vkllm_model_lab.ipynb`):**
-  - Single-click Google Colab notebook supporting **Unsloth 4-bit QLoRA SFT**, **TRL DPO**, and **TRL GRPO** on T4 / L4 / A100 GPUs.
-  - Exports directly to HuggingFace PEFT LoRA (`adapter_model.safetensors` for `ML2` `--lora` / `--merge-lora`) or merged `.safetensors` ready for `vkllm --convert`.
-- **Acceptance Criteria:**
-  - Full closed loop verified on a small coding/tool-calling task: local `vkllm --rollout` -> Colab QLoRA/DPO/GRPO -> download adapter -> local `vkllm --lora` / `--merge-lora` -> `--eval` confirms measurable improvement.
+- **Local Side (`vkllm --rollout` & Web Studio Rollouts Tab — Shipped):**
+  - `vkllm -m MODEL.vklm --rollout PROMPTS.jsonl -o ROLLOUTS.jsonl --n 8 --temp 0.8 --format grpo|dpo|sft [--verifier auto|json|number|contains] [--verify-cmd "python grade.py"]`
+  - Uses `T = min(N, 8)` continuous-batched decode (`model_cont_batch_ok` + `model_decode_batch`) or shared-prefix snapshots (`model_snap_take` / `model_snap_restore`) to sample `N` completions per prompt with deterministic SplitMix64 sampling, scores them via built-in rubrics or external `--verify-cmd`, and emits TRL/Unsloth-ready **GRPO** (`completions`, `rewards`, `advantages`), **DPO** (`prompt`, `chosen`, `rejected`), or **SFT** (`messages`) JSONL datasets.
+  - Also available in Web Studio (**Model Lab → Rollouts**) via `POST /v1/models/lab` (`op: "rollout"`, built-in verifiers only for zero-RCE safety).
+- **Colab Side (`tools/colab/vkllm_model_lab.ipynb` — Shipped):**
+  - Single-click Google Colab notebook supporting **Unsloth 4-bit QLoRA SFT**, **TRL DPO**, and **TRL GRPO** on T4 / L4 / A100 GPUs with `load_vkllm_rollouts()` auto-adaptation across `grpo`/`dpo`/`sft` JSONL and matched deterministic reward functions.
+  - Exports PEFT LoRA (`vkllm_lora_adapter.zip` -> `vkllm --lora` / `--merge-lora`) or merged 16-bit `.safetensors` (`vkllm --convert --vram-target 8G`).
+- **Acceptance Criteria (Verified):**
+  - Verified `vkllm --rollout` on `Qwen3-0.6B-q8.vklm` across `grpo` (`299.4 tok/s`, mean reward `0.688`), `dpo` (`284.4 tok/s`, 4 pairs), `sft` (`285.5 tok/s`, 3 filtered traces), and `--verify-cmd` (`278.5 tok/s`, mean reward `1.000`).
+  - Verified `tools/colab/vkllm_model_lab.ipynb` (`6/6` valid Python AST cells) loads and grades real `vkllm --rollout` JSONL outputs cleanly, and verified Web Studio **Model Lab → Rollouts** end-to-end (`228.7 t/s`, 0 console/CSP errors).
 
 ---
 

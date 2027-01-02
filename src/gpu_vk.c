@@ -423,6 +423,31 @@ static VkResult allocation_result(Gpu *g, VkResult r) {
     if (r == VK_ERROR_DEVICE_LOST) gpu_fault(g, r, "buffer allocation");
     return r;
 }
+static uint64_t g_vk_live_allocs = 0;
+static uint64_t g_vk_live_bytes  = 0;
+
+int gpu_live_alloc_stats(uint64_t *live_allocs, uint64_t *live_bytes, uint64_t *driver_usage_bytes, int device_idx) {
+    if (live_allocs) *live_allocs = __atomic_load_n(&g_vk_live_allocs, __ATOMIC_SEQ_CST);
+    if (live_bytes)  *live_bytes  = __atomic_load_n(&g_vk_live_bytes,  __ATOMIC_SEQ_CST);
+    if (driver_usage_bytes) {
+        *driver_usage_bytes = 0;
+        Gpu *tmp = gpu_open(device_idx);
+        if (tmp) {
+            GpuSnapshot sn;
+            if (gpu_snapshot(tmp, &sn) == GPU_SNAPSHOT_OK) {
+                uint64_t best = 0;
+                for (uint32_t i = 0; i < sn.heap_count && i < GPU_MAX_HEAPS; i++) {
+                    if (sn.heaps[i].classification == GPU_HEAP_DEDICATED && sn.heaps[i].usage > best)
+                        best = sn.heaps[i].usage;
+                }
+                *driver_usage_bytes = best;
+            }
+            gpu_close(tmp);
+        }
+    }
+    return 0;
+}
+
 static int buf_create_impl(Gpu *g, GpuMemoryRole role, Buf *b, VkDeviceSize size, int host) {
     if (gpu_failed(g)) return -1;
     memset(b, 0, sizeof *b);
@@ -453,6 +478,8 @@ static int buf_create_impl(Gpu *g, GpuMemoryRole role, Buf *b, VkDeviceSize size
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &fi};
     ai.allocationSize = req.size; ai.memoryTypeIndex = (uint32_t)ti;
     if (allocation_result(g, vkAllocateMemory(g->dev, &ai, NULL, &b->mem)) != VK_SUCCESS) { vkDestroyBuffer(g->dev, b->buf, NULL); b->buf = VK_NULL_HANDLE; return -1; }
+    __atomic_fetch_add(&g_vk_live_allocs, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_vk_live_bytes, (uint64_t)ai.allocationSize, __ATOMIC_RELAXED);
     b->size = size;
     b->reserved = ai.allocationSize;
     b->type_index = ai.memoryTypeIndex;
@@ -475,6 +502,8 @@ fail:
     g->dev_alloc -= b->dl;
     vkDestroyBuffer(g->dev, b->buf, NULL);
     vkFreeMemory(g->dev, b->mem, NULL);
+    __atomic_fetch_sub(&g_vk_live_allocs, 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_sub(&g_vk_live_bytes, (uint64_t)b->reserved, __ATOMIC_RELAXED);
     memset(b, 0, sizeof *b);
     return -1;
 }
@@ -489,7 +518,11 @@ static void buf_free(Gpu *g, Buf *b) {
     if (b->mem && !b->aliased) account_buffer(g, b, 0);
     if (!b->aliased) g->dev_alloc -= b->dl;
     if (b->buf) vkDestroyBuffer(g->dev, b->buf, NULL);
-    if (b->mem && !b->aliased) vkFreeMemory(g->dev, b->mem, NULL);
+    if (b->mem && !b->aliased) {
+        vkFreeMemory(g->dev, b->mem, NULL);
+        __atomic_fetch_sub(&g_vk_live_allocs, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_sub(&g_vk_live_bytes, (uint64_t)b->reserved, __ATOMIC_RELAXED);
+    }
     memset(b, 0, sizeof *b);
 }
 static int buf_alias(Gpu *g, const Buf *owner, VkDeviceSize offset, VkDeviceSize size, Buf *out) {
@@ -2201,7 +2234,7 @@ static int layer_refs(const GpuGraph *m, const Layer *L, GLayer *G, MatRef *mr, 
             MR(o); MR(mla_kva); MR(mla_kb); MR(mla_vb);
             if (L->mla_qa.data) { MR(mla_qa); MR(mla_qb); VR(L->mla_qa_norm, m->mla_q_rank, G->mla_qa_norm); }
             else { MR(q); }
-            VR(L->mla_kva_norm, m->mla_kv_rank, G->mla_kva_norm);
+            if (L->mla_kva_norm) VR(L->mla_kva_norm, m->mla_kv_rank, G->mla_kva_norm);
         } else {
             MR(q); MR(k); MR(v); MR(o);
             if (L->attn_gate.data) MR(attn_gate);
@@ -2501,15 +2534,16 @@ int gpu_layer_experts(const Gpu *g, int layer) {
 }
 int gpu_expert_slots(const Gpu *g) { return g ? g->pool_n : 0; }
 
-int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint64_t auto_cache_base) {
+int gpu_plan_range(Gpu *g, GpuGraph *m, int range_end, int want, int want_ex, int want_cache_mb, uint64_t auto_cache_base) {
     g->evidence.plan_known = 0;
     g->evidence.requested_layers = want;
     g->evidence.requested_expert_layers = want_ex;
     g->evidence.requested_cache_mib = want_cache_mb;
     g->evidence.model_layers = m->c[C_LAYERS];
-    int NL = m->c[C_LAYERS];
+    int total_NL = m->c[C_LAYERS];
+    int NL = (range_end > 0 && range_end <= total_NL) ? range_end : total_NL;
     int maxn = NL;
-    if (m->hdm > 512 || m->c[C_LIN_DK] > 512 || m->c[C_LIN_DV] > 256 || m->c[C_IDX_DIM] > 512 ||
+    if ((!m->mla && m->hdm > 512) || (m->mla && m->hdm > 1024) || m->c[C_LIN_DK] > 512 || m->c[C_LIN_DV] > 256 || m->c[C_IDX_DIM] > 512 ||
         m->c[C_EXPERTS] > 1024 || m->HCn > 8) {
         fprintf(stderr, "gpu: this model's layer sizes are not supported by the GPU code; using the CPU\n");
         return 0;
@@ -2602,8 +2636,8 @@ int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint
     }
     if (want > 0 && n < want && n < maxn)
         fprintf(stderr, "gpu: only %d of the %d requested layers fit in %.1f GB of GPU memory\n", n, want, g->vram / 1e9);
-    if (m->vres && n > 0 && n < NL) {
-        if (want > 0) fprintf(stderr, "gpu: value-residual models require all %d layers in GPU memory; using the CPU\n", NL);
+    if (m->vres && n > 0 && n < total_NL) {
+        if (want > 0) fprintf(stderr, "gpu: value-residual models require all %d layers in GPU memory; using the CPU\n", total_NL);
         n = 0;
     }
     /* automatic: the DFlash draft after the dense layers (it runs every step), before the routed experts and their cache */
@@ -2746,6 +2780,9 @@ int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint
     memory_audit(g, "classic", (uint64_t)budget, g->uma ? MEM_AUDIT_RESERVE : 0,
                  n > 0, host_unknown ? "host_unknown" : (n > 0 ? "fit" : "budget"));
     return n;
+}
+int gpu_plan(Gpu *g, GpuGraph *m, int want, int want_ex, int want_cache_mb, uint64_t auto_cache_base) {
+    return gpu_plan_range(g, m, m ? m->c[C_LAYERS] : 0, want, want_ex, want_cache_mb, auto_cache_base);
 }
 void gpu_moe_options(Gpu *g, int prefill, int refill, int kv_initial) {
     if (!g) return;

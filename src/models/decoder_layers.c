@@ -89,7 +89,7 @@ void decoder_layer(const DecoderWeights *m, Layer *L, const char *pre, int full)
                 M(q, "self_attn.q_proj.weight");
             }
             M(mla_kva, "self_attn.kv_a_proj_with_mqa.weight");
-            F(mla_kva_norm, "self_attn.kv_a_layernorm.weight");
+            FO(mla_kva_norm, "self_attn.kv_a_layernorm.weight");
             M(mla_kb, "self_attn.k_b_proj.weight");
             M(mla_vb, "self_attn.v_b_proj.weight");
         } else {

@@ -78,11 +78,21 @@ struct AppleCompute {
     id<MTLBuffer> arena, weights;
     uintptr_t base;
     size_t length;
-    uint64_t submissions, q8_jobs, q8_batches, streamed_weights;
+    uint64_t submissions, q8_jobs, q8_batches, streamed_weights, replayHits;
     bool q8_only, legacy, gpu_gate, gpu_scan, gpu_float;
     uint64_t pairs, borrowed, fused_silu;
     uint64_t completed, fallback, uploads, downloads, scans, gates;
     bool failed;
+    /* Wave C4.3: Single-buffer decode replay cache (skips per-token O(L*regions) re-planning). */
+    const Layer *replayLayers;
+    int replayCount, replayD, replayRingSlots, replayHeads;
+    int replayMaxWidth, replayAttWidth, replayFull;
+    const QMat *replayHeadWeight;
+    size_t replayOffBad, replayOffHidden, replayOffY, replayOffX;
+    size_t replayOffQ, replayOffScales, replayOffZ, replayOffBa, replayOffMid;
+    size_t replayOffQp, replayOffKp, replayOffVp, replayOffQh, replayOffAo, replayOffScores;
+    uint32_t replayHeadGamma;
+    void *replayPlans; /* DeltaPlan[128] heap buffer, owned by AppleCompute */
 };
 
 // The input layout below is the ARM quantize_row_q8 layout. Keep the ABI
@@ -716,7 +726,8 @@ AppleCompute *apple_compute_create(uint64_t limit,const uint8_t *mapping,size_t 
                         s->state8=true;
                     }
                 }
-                s->overlap8=!v9 && strcmp(mode,"no-overlap") && !s->profileFirst;
+                const char *splitEnv=getenv("VKLLM_METAL_SPLIT_SUBMIT");
+                s->overlap8=(!strcmp(mode,"overlap8") || (splitEnv && atoi(splitEnv)!=0)) && !s->profileFirst;
                 s->extendFloat=s->floatInput && strcmp(mode,"no-float");
             }
             s->fuseHead=strcmp(mode,"no-fusion") && !s->profileFirst;
@@ -820,8 +831,9 @@ void apple_compute_report(const AppleCompute *s, const char *boundary) {
         boundary,s->v7,s->caps.lanes,s->caps.min_rows,s->simdJobs,s->floatJobs,s->matrixJobs,s->simdSteps,s->finalPicks);
     fprintf(stderr,"METAL_TIME boundary=%s timed=%llu wait_ms=%.3f gpu_ms_by_command projection=%.3f scan=%.3f gate=%.3f prefill=%.3f stack=%.3f pick=%.3f joined_attention=%llu picks=%llu four_rows=%llu four_tokens=%llu\n",
         boundary,s->timed,s->waitMs,s->gpuMs[0],s->gpuMs[1],s->gpuMs[2],s->gpuMs[3],s->gpuMs[4],s->gpuMs[5],s->joined,s->picks,s->wide,s->prompt4);
-    fprintf(stderr,"METAL_DECODE boundary=%s enabled=%d delta_layers=%llu runs=%llu dispatches=%llu rejected=%llu kv_direct=%llu ring_direct=%llu shared_bytes=%llu state_extra=%llu tiled_jobs=%llu paired_rows=%llu\n",
-        boundary,s->stack,s->steps,s->runs,s->chained,s->rejects,s->resident_scans,s->direct_history,s->bound,s->extra,s->tiled,s->row_pairs);
+    fprintf(stderr,"METAL_DECODE boundary=%s enabled=%d delta_layers=%llu runs=%llu dispatches=%llu rejected=%llu kv_direct=%llu ring_direct=%llu shared_bytes=%llu state_extra=%llu tiled_jobs=%llu paired_rows=%llu replay_hits=%llu submits_per_run=%.2f\n",
+        boundary,s->stack,s->steps,s->runs,s->chained,s->rejects,s->resident_scans,s->direct_history,s->bound,s->extra,s->tiled,s->row_pairs,
+        (unsigned long long)s->replayHits, s->runs ? (double)s->submissions/(double)s->runs : 0.0);
     fprintf(stderr,"METAL_PAIR boundary=%s fused=%llu fused_silu=%llu borrowed_bytes=%llu legacy=%d gpu_gate=%d gpu_attention=%d gpu_float=%d\n",
         boundary,(unsigned long long)s->pairs,(unsigned long long)s->fused_silu,(unsigned long long)s->borrowed,
         s->legacy,s->gpu_gate,s->gpu_scan,s->gpu_float);
@@ -843,6 +855,7 @@ void apple_compute_destroy(AppleCompute *s) {
             *r.slot=(float *)r.base;
         }
     }
+    if (s->replayPlans) { free(s->replayPlans); s->replayPlans=nullptr; }
     delete s;
 }
 
@@ -1609,8 +1622,9 @@ static void encode_best(AppleCompute *s,id<MTLComputeCommandEncoder> enc,uint32_
 
 // Diagnostic only. Separate sampled compute passes on one ordered command
 // buffer. No CPU fence between stages. Use relative GPU ticks, not CPU ns.
+enum { METAL_DECODE_LAYERS_MAX = 128 };
 struct DecodeTimeline {
-    enum { Input, Attention, Recurrent, Gate, Down, Head, Kinds, Capacity=4*DENSE_RUN_MAX+1 };
+    enum { Input, Attention, Recurrent, Gate, Down, Head, Kinds, Capacity=4*METAL_DECODE_LAYERS_MAX+1 };
     id<MTLCounterSampleBuffer> buffer;
     unsigned count,kind[Capacity];
 
@@ -1671,10 +1685,10 @@ struct DecodeTimeline {
 
 int apple_compute_delta(AppleCompute *s,const DeltaDecodeRun *run,AppleFinalPick *last) {
     if (!apple_compute_stack_enabled(s) || !run || !run->layers || !run->hidden ||
-        run->count<1 || run->count>DENSE_RUN_MAX || run->position<0 || run->hidden_size<64 || run->hidden_size>32768 ||
+        run->count<1 || run->count>METAL_DECODE_LAYERS_MAX || run->position<0 || run->hidden_size<64 || run->hidden_size>32768 ||
         run->hidden_size%64 || !(run->epsilon>0) || !isfinite(run->epsilon)) return 0;
     const DeltaDecodeRun &r=*run;
-    DeltaPlan plans[DENSE_RUN_MAX]={};
+    DeltaPlan plans[METAL_DECODE_LAYERS_MAX]={};
     bool recurrent=r.ring_slots>=3 && r.ring_slots<=65535 && r.taps==4 &&
         r.key_width==128 && r.value_width==128 && r.key_heads>0 && r.value_heads>0 &&
         r.value_heads<=256 && !(r.value_heads%r.key_heads);
@@ -1682,34 +1696,81 @@ int apple_compute_delta(AppleCompute *s,const DeltaDecodeRun *run,AppleFinalPick
     if ((uint64_t)c*r.ring_slots>UINT32_MAX) recurrent=false;
     int maxWidth=d>v?d:v;
     int attWidth=0,full=0;
-    for (;count<r.count;count++) {
-        if (r.layers[count].full) {
-            if (!plan_attention(s,r,r.layers[count],plans[count])) break;
-            ++full;
-            int width=r.heads*r.layers[count].hd;
-            if (width>attWidth) attWidth=width;
-            if (width>maxWidth) maxWidth=width;
-        } else if (!recurrent || !plan_delta(s,r,r.layers[count],plans[count])) break;
-        if (plans[count].inter>maxWidth) maxWidth=plans[count].inter;
-    }
-    if (!count) { ++s->rejects; return 0; }
     size_t used=0;
     auto reserve=[&](size_t bytes) { size_t off=used; used+=aligned(bytes); return off; };
-    size_t bad=reserve(4), hidden=reserve(d*4), y=reserve(d*4), x=reserve(d*4);
-    size_t q=reserve(maxWidth*(s->floatInput?4:1)), scales=reserve(maxWidth/32*4), z=reserve(v*4);
-    size_t ba=reserve(recurrent?r.value_heads*8:0), mid=reserve(maxWidth*4);
-    for (int l=0;l<count;l++) {
-        if (r.layers[l].full) {
-            plans[l].tail=reserve(4*r.layers[l].nkv*r.layers[l].hd);
-            plans[l].rotary=reserve(4*r.layers[l].rot);
-            continue;
+    size_t bad=0, hidden=0, y=0, x=0, q=0, scales=0, z=0, ba=0, mid=0;
+    size_t qp=0, kp=0, vp=0, qh=0, ao=0;
+    bool cacheHit=s->replayPlans && s->replayLayers==r.layers && s->replayCount==r.count &&
+        s->replayD==d && s->replayRingSlots==r.ring_slots && s->replayHeads==r.heads;
+    if (cacheHit) {
+        const DeltaPlan *cached=(const DeltaPlan *)s->replayPlans;
+        count=s->replayCount;
+        maxWidth=s->replayMaxWidth; attWidth=s->replayAttWidth; full=s->replayFull;
+        for (int l=0;l<count;l++) {
+            plans[l]=cached[l];
+            if (r.layers[l].full) {
+                const int *pos=r.layers[l].rp+3*(size_t)r.position;
+                size_t bytes=((size_t)r.position+1)*(size_t)r.layers[l].nkv*(size_t)r.layers[l].hd*2u;
+                if (pos[0]!=pos[1] || pos[0]!=pos[2] || bytes>UINT32_MAX ||
+                    !plans[l].keys || !plans[l].values ||
+                    plans[l].ko+bytes>plans[l].keys.length || plans[l].vo+bytes>plans[l].values.length) {
+                    cacheHit=false; break;
+                }
+            } else {
+                plans[l].shape.valid=r.position<3?r.position:3;
+                plans[l].inRing=false;
+                plans[l].ratesJoined=false;
+            }
         }
-        plans[l].ring=shared_view(s,r.layers[l].conv_ring,(size_t)r.ring_slots*c*4,plans[l].history);
-        if (!plans[l].ring) plans[l].history=reserve(3*c*4);
-        plans[l].raw=reserve(c*4);
     }
-    size_t qp=reserve(8*attWidth),kp=reserve(4*attWidth),vp=reserve(4*attWidth);
-    size_t qh=reserve(4*attWidth),ao=reserve(4*attWidth);
+    if (cacheHit) {
+        bad=s->replayOffBad; hidden=s->replayOffHidden; y=s->replayOffY; x=s->replayOffX;
+        q=s->replayOffQ; scales=s->replayOffScales; z=s->replayOffZ; ba=s->replayOffBa; mid=s->replayOffMid;
+        qp=s->replayOffQp; kp=s->replayOffKp; vp=s->replayOffVp; qh=s->replayOffQh; ao=s->replayOffAo;
+        used=s->replayOffScores;
+        ++s->replayHits;
+    } else {
+        count=0; maxWidth=d>v?d:v; attWidth=0; full=0;
+        for (;count<r.count;count++) {
+            if (r.layers[count].full) {
+                if (!plan_attention(s,r,r.layers[count],plans[count])) break;
+                ++full;
+                int width=r.heads*r.layers[count].hd;
+                if (width>attWidth) attWidth=width;
+                if (width>maxWidth) maxWidth=width;
+            } else if (!recurrent || !plan_delta(s,r,r.layers[count],plans[count])) break;
+            if (plans[count].inter>maxWidth) maxWidth=plans[count].inter;
+        }
+        if (!count) { ++s->rejects; return 0; }
+        bad=reserve(4); hidden=reserve(d*4); y=reserve(d*4); x=reserve(d*4);
+        q=reserve(maxWidth*(s->floatInput?4:1)); scales=reserve(maxWidth/32*4); z=reserve(v*4);
+        ba=reserve(recurrent?r.value_heads*8:0); mid=reserve(maxWidth*4);
+        for (int l=0;l<count;l++) {
+            if (r.layers[l].full) {
+                plans[l].tail=reserve(4*r.layers[l].nkv*r.layers[l].hd);
+                plans[l].rotary=reserve(4*r.layers[l].rot);
+                continue;
+            }
+            plans[l].ring=shared_view(s,r.layers[l].conv_ring,(size_t)r.ring_slots*c*4,plans[l].history);
+            if (!plans[l].ring) plans[l].history=reserve(3*c*4);
+            plans[l].raw=reserve(c*4);
+        }
+        qp=reserve(8*attWidth); kp=reserve(4*attWidth); vp=reserve(4*attWidth);
+        qh=reserve(4*attWidth); ao=reserve(4*attWidth);
+        if (count==r.count) {
+            if (!s->replayPlans) s->replayPlans=malloc(sizeof(DeltaPlan)*METAL_DECODE_LAYERS_MAX);
+            if (s->replayPlans) {
+                memcpy(s->replayPlans,plans,sizeof(DeltaPlan)*(size_t)count);
+                s->replayLayers=r.layers; s->replayCount=count; s->replayD=d;
+                s->replayRingSlots=r.ring_slots; s->replayHeads=r.heads;
+                s->replayMaxWidth=maxWidth; s->replayAttWidth=attWidth; s->replayFull=full;
+                s->replayOffBad=bad; s->replayOffHidden=hidden; s->replayOffY=y; s->replayOffX=x;
+                s->replayOffQ=q; s->replayOffScales=scales; s->replayOffZ=z; s->replayOffBa=ba; s->replayOffMid=mid;
+                s->replayOffQp=qp; s->replayOffKp=kp; s->replayOffVp=vp; s->replayOffQh=qh; s->replayOffAo=ao;
+                s->replayOffScores=used;
+            }
+        }
+    }
     size_t scores=reserve(full?4ull*r.heads*((size_t)r.position+1):0);
     uint32_t gamma=0;
     size_t logits=0,partial=0,winner=0,referenceWinner=0;
@@ -2101,7 +2162,7 @@ int apple_compute_delta(AppleCompute *s,const DeltaDecodeRun *run,AppleFinalPick
             [cmd commit];
         }
         // Resolve commit destinations while the command buffer is executing.
-        float *history[DENSE_RUN_MAX], *next[DENSE_RUN_MAX];
+        float *history[METAL_DECODE_LAYERS_MAX], *next[METAL_DECODE_LAYERS_MAX];
         for (int l=0;l<count;l++) {
             if (r.layers[l].full) continue;
             SharedRegion &bank=*plans[l].state;

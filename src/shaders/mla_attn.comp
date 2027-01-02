@@ -33,23 +33,29 @@ void main() {
         int lat = kvr + dr;
         int base = t * lat;
         F32 In = F32(p.a);
-        F32 Nw = F32(p.b);
-        float ss = 0.0;
-        for (int i = int(lane); i < kvr; i += 128) {
-            float v = In.v[base + i];
-            s_buf[i] = v;
-            ss += v * v;
-        }
-        s_red[lane] = ss;
-        barrier();
-        for (uint s = 64u; s > 0u; s >>= 1u) {
-            if (lane < s) s_red[lane] += s_red[lane + s];
+        if ((p.b.x | p.b.y) != 0u) {
+            F32 Nw = F32(p.b);
+            float ss = 0.0;
+            for (int i = int(lane); i < kvr; i += 128) {
+                float v = In.v[base + i];
+                s_buf[i] = v;
+                ss += v * v;
+            }
+            s_red[lane] = ss;
             barrier();
-        }
-        float inv = inversesqrt(s_red[0] / float(kvr) + p.eps);
-        for (int i = int(lane); i < kvr; i += 128) {
-            float w = Nw.v[i];
-            s_buf[i] = s_buf[i] * inv * (p.direct_gamma != 0 ? w : (1.0 + w));
+            for (uint s = 64u; s > 0u; s >>= 1u) {
+                if (lane < s) s_red[lane] += s_red[lane + s];
+                barrier();
+            }
+            float inv = inversesqrt(s_red[0] / float(kvr) + p.eps);
+            for (int i = int(lane); i < kvr; i += 128) {
+                float w = Nw.v[i];
+                s_buf[i] = s_buf[i] * inv * (p.direct_gamma != 0 ? w : (1.0 + w));
+            }
+        } else {
+            for (int i = int(lane); i < kvr; i += 128) {
+                s_buf[i] = In.v[base + i];
+            }
         }
         for (int i = int(lane); i < dr / 2; i += 128) {
             float f = float(rpos) * F32(p.invf).v[i];

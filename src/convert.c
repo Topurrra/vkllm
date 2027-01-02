@@ -4996,6 +4996,438 @@ static int convert_nemochonk_dir(const ConvertOptions *opt, double t0, char *err
     return rc;
 }
 
+/* ============================================================================
+ * Wave ML4: Byte-size parser, QDIMAT01 loader & Sensitivity-Guided Mixed-Bit Knapsack
+ * ============================================================================ */
+
+int vkllm_parse_byte_size(const char *s, uint64_t *out_bytes) {
+    if (!s || !*s || !out_bytes) return -1;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (!*s || *s == '-') return -1;
+    char *end = NULL;
+    double val = strtod(s, &end);
+    if (end == s || !isfinite(val) || val <= 0.0) return -1;
+    while (*end && isspace((unsigned char)*end)) end++;
+    double mult = 1.0;
+    if (*end == '\0' || !strcmp(end, "B") || !strcmp(end, "b")) {
+        mult = 1.0;
+    } else if (!strcmp(end, "K") || !strcmp(end, "k") || !strcmp(end, "KB") || !strcmp(end, "kb")) {
+        mult = 1e3;
+    } else if (!strcmp(end, "KiB") || !strcmp(end, "kib")) {
+        mult = 1024.0;
+    } else if (!strcmp(end, "M") || !strcmp(end, "m") || !strcmp(end, "MB") || !strcmp(end, "mb")) {
+        mult = 1e6;
+    } else if (!strcmp(end, "MiB") || !strcmp(end, "mib")) {
+        mult = 1024.0 * 1024.0;
+    } else if (!strcmp(end, "G") || !strcmp(end, "g") || !strcmp(end, "GB") || !strcmp(end, "gb")) {
+        mult = 1e9;
+    } else if (!strcmp(end, "GiB") || !strcmp(end, "gib")) {
+        mult = 1024.0 * 1024.0 * 1024.0;
+    } else if (!strcmp(end, "T") || !strcmp(end, "t") || !strcmp(end, "TB") || !strcmp(end, "tb")) {
+        mult = 1e12;
+    } else if (!strcmp(end, "TiB") || !strcmp(end, "tib")) {
+        mult = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+    } else {
+        return -1;
+    }
+    double bytes = val * mult;
+    if (!isfinite(bytes) || bytes < 1024.0 || bytes > 1e15) return -1;
+    *out_bytes = (uint64_t)llround(bytes);
+    return 0;
+}
+
+static uint64_t mixed_weight_budget_bytes(uint64_t vram_target_bytes, uint64_t size_target_bytes) {
+    if (size_target_bytes > 0) return size_target_bytes;
+    if (vram_target_bytes == 0) return 0;
+    if (vram_target_bytes >= 2000000000ULL) {
+        uint64_t reserve = vram_target_bytes / 5ULL; /* 20% headroom for WDDM + KV + workspace */
+        if (reserve < 384000000ULL) reserve = 384000000ULL;
+        if (reserve > 1600000000ULL) reserve = 1600000000ULL;
+        return vram_target_bytes > reserve ? (vram_target_bytes - reserve) : (vram_target_bytes / 2ULL);
+    }
+    return (uint64_t)((double)vram_target_bytes * 0.85);
+}
+
+typedef struct {
+    char name[96];
+    uint32_t rows, cols;
+    uint64_t count;
+    double mean_x2;
+    float *col_imp; /* [cols] raw mean squared activation per column */
+} QdimatRec;
+
+typedef struct {
+    QdimatRec *recs;
+    int n_recs;
+} QdimatData;
+
+static void qdimat_free(QdimatData *qd) {
+    if (!qd) return;
+    for (int i = 0; i < qd->n_recs; i++) free(qd->recs[i].col_imp);
+    free(qd->recs);
+    memset(qd, 0, sizeof *qd);
+}
+
+static uint32_t rd_le32_u(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t rd_le64_u(const uint8_t *p) {
+    return (uint64_t)rd_le32_u(p) | ((uint64_t)rd_le32_u(p + 4) << 32);
+}
+
+static int qdimat_load(const char *path, QdimatData *out) {
+    memset(out, 0, sizeof *out);
+    if (!path || !*path) return -1;
+    FILE *f = fopen_utf8(path, "rb");
+    if (!f) return -1;
+    uint8_t hdr[64];
+    if (fread(hdr, 1, sizeof hdr, f) != sizeof hdr || memcmp(hdr, "QDIMAT01", 8) != 0) {
+        fclose(f); return -1;
+    }
+    uint32_t ver = rd_le32_u(hdr + 8);
+    uint32_t nrec = rd_le32_u(hdr + 12);
+    if (ver != 1u || nrec == 0u || nrec > 65536u) { fclose(f); return -1; }
+    out->recs = (QdimatRec *)calloc(nrec, sizeof(QdimatRec));
+    if (!out->recs) { fclose(f); return -1; }
+    for (uint32_t i = 0; i < nrec; i++) {
+        uint8_t rh[120];
+        if (fread(rh, 1, sizeof rh, f) != sizeof rh) { qdimat_free(out); fclose(f); return -1; }
+        QdimatRec *r = &out->recs[out->n_recs];
+        memcpy(r->name, rh, 95);
+        r->name[95] = 0;
+        r->rows  = rd_le32_u(rh + 96);
+        r->cols  = rd_le32_u(rh + 100);
+        r->count = rd_le64_u(rh + 112);
+        if (r->cols == 0u || r->cols > 262144u) { qdimat_free(out); fclose(f); return -1; }
+        double *vals = (double *)malloc((size_t)r->cols * sizeof(double));
+        r->col_imp = (float *)malloc((size_t)r->cols * sizeof(float));
+        if (!vals || !r->col_imp) { free(vals); qdimat_free(out); fclose(f); return -1; }
+        if (fread(vals, sizeof(double), r->cols, f) != r->cols) {
+            free(vals); qdimat_free(out); fclose(f); return -1;
+        }
+        double inv_c = r->count > 0 ? (1.0 / (double)r->count) : 1.0;
+        double sum = 0.0;
+        for (uint32_t c = 0; c < r->cols; c++) {
+            double v = (isfinite(vals[c]) && vals[c] > 0.0) ? (vals[c] * inv_c) : 0.0;
+            r->col_imp[c] = (float)v;
+            sum += v;
+        }
+        r->mean_x2 = sum / (double)r->cols;
+        free(vals);
+        out->n_recs++;
+    }
+    fclose(f);
+    return 0;
+}
+
+static const QdimatRec *qdimat_find(const QdimatData *qd, const char *name, int cols) {
+    if (!qd || !qd->recs || !name || !*name) return NULL;
+    const char *norm = name;
+    if (starts_with(norm, "language_model.model.")) norm += 21;
+    else if (starts_with(norm, "model.")) norm += 6;
+    for (int i = 0; i < qd->n_recs; i++) {
+        if ((int)qd->recs[i].cols == cols &&
+            (!strcmp(qd->recs[i].name, name) || !strcmp(qd->recs[i].name, norm)))
+            return &qd->recs[i];
+    }
+    return NULL;
+}
+
+static void mixed_normalize_imp(const float *raw, int cols, int had_block, float *dst) {
+    double sum = 0.0;
+    for (int i = 0; i < cols; i++) sum += (raw[i] > 0.0f && isfinite(raw[i])) ? (double)raw[i] : 0.0;
+    double mean = (cols > 0 && sum > 0.0) ? (sum / (double)cols) : 1.0;
+    for (int i = 0; i < cols; i++) {
+        double v = (sum > 0.0 && raw[i] > 0.0f && isfinite(raw[i])) ? ((double)raw[i] / mean) : 1.0;
+        if (v < 0.01) v = 0.01; else if (v > 50.0) v = 50.0;
+        dst[i] = (float)v;
+    }
+    if (had_block > 0 && (cols % had_block) == 0) {
+        for (int c = 0; c < cols; c += had_block) {
+            double bs = 0.0;
+            for (int j = 0; j < had_block; j++) bs += (double)dst[c + j];
+            float bm = (float)(bs / (double)had_block);
+            for (int j = 0; j < had_block; j++) dst[c + j] = bm;
+        }
+    }
+}
+
+static int mixed_parse_layer_tail(const char *name, int max_layers, const char **out_tail) {
+    if (!starts_with(name, "layers.")) return -1;
+    char *ep = NULL;
+    long v = strtol(name + 7, &ep, 10);
+    if (!ep || *ep != '.' || v < 0 || v >= max_layers) return -1;
+    if (out_tail) *out_tail = ep + 1;
+    return (int)v;
+}
+
+static uint64_t mixed_tensor_bytes(int wt, int64_t rows, int cols) {
+    size_t rb = weight_row_bytes(wt, cols);
+    uint64_t nb = (uint64_t)rows * (uint64_t)rb;
+    return (nb + 63ULL) & ~63ULL;
+}
+
+static double mixed_mse_factor(int wt) {
+    switch (weight_rp_base(wt)) {
+    case WT_F32:   return 0.0;
+    case WT_Q8:    return 0.00025;
+    case WT_KF4:   return 0.0050;
+    case WT_Q4:    return 0.0054;
+    case WT_IQ4NL: return 0.0049;
+    case WT_Q3:    return 0.0220;
+    case WT_Q2A:   return 0.1800;
+    case WT_TQ2:   return 0.2400;
+    default:       return 0.0052;
+    }
+}
+
+typedef struct {
+    int index;
+    char name[160];
+    int64_t rows;
+    int cols;
+    int layer_id;
+    int tiers[4];         /* descending precision: e.g. {WT_Q8, WT_KF4, WT_Q3, WT_Q2A} */
+    int n_tiers;
+    int step;             /* current index in tiers[] */
+    int pass1_max_step;   /* soft role floor */
+    int hard_max_step;    /* pass-2 floor */
+    double sensitivity;   /* role * depth * act * weight_energy */
+    double raw_act;       /* > 0 if from imatrix */
+    double raw_wenergy;   /* > 0 if sampled */
+} MixedQuantItem;
+
+typedef struct {
+    uint64_t budget_bytes;
+    uint64_t planned_bytes;
+    int cnt_q8, cnt_kf4, cnt_q4, cnt_q3, cnt_q2, cnt_other;
+} MixedQuantSummary;
+
+static int cmp_double_asc(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static void mixed_init_item(MixedQuantItem *it, int idx, const char *name, int64_t rows, int cols,
+                            int src_bt, int nl, int keep_head, double raw_act, double raw_wenergy) {
+    memset(it, 0, sizeof *it);
+    it->index = idx;
+    snprintf(it->name, sizeof it->name, "%s", name);
+    it->rows = rows;
+    it->cols = cols;
+    const char *tail = NULL;
+    it->layer_id = mixed_parse_layer_tail(name, nl > 0 ? nl : 256, &tail);
+    it->raw_act = raw_act;
+    it->raw_wenergy = raw_wenergy;
+
+    int is_head = (!strcmp(name, "embed_tokens.weight") || !strcmp(name, "lm_head.weight"));
+    int is_router = (ends_with(name, ".mlp.gate.weight") || ends_with(name, ".block_sparse_moe.gate.weight"));
+    int is_kv = (ends_with(name, ".self_attn.k_proj.weight") || ends_with(name, ".self_attn.v_proj.weight") ||
+                 strstr(name, ".linear_attn.in_proj") != NULL);
+    int is_attn = (strstr(name, ".self_attn.") != NULL || ends_with(name, ".linear_attn.out_proj.weight"));
+    int is_shared = (strstr(name, ".shared_expert") != NULL);
+    int is_ex_dn = (ends_with(name, ".mlp.experts.down_proj"));
+    int is_ex_gu = (ends_with(name, ".mlp.experts.gate_up_proj"));
+    int is_down = (ends_with(name, ".mlp.down_proj.weight"));
+
+    /* Build descending candidate tier ladder */
+    int allow_sub4 = (cols % 256) == 0;
+    int cap_bpw = 32;
+    if (src_bt == WT_Q8) cap_bpw = 8;
+    else if (src_bt == WT_Q4 || src_bt == WT_KF4 || src_bt == WT_IQ4NL) cap_bpw = 4;
+    else if (src_bt == WT_Q3) cap_bpw = 3;
+    else if (src_bt == WT_Q2A || src_bt == WT_TQ2) cap_bpw = 2;
+
+    int nt = 0;
+    if (cap_bpw >= 8) it->tiers[nt++] = WT_Q8;
+    if (cap_bpw >= 4) it->tiers[nt++] = (src_bt == WT_Q4) ? WT_Q4 : WT_KF4;
+    if (allow_sub4 && cap_bpw >= 3) it->tiers[nt++] = WT_Q3;
+    if (allow_sub4 && cap_bpw >= 2) it->tiers[nt++] = WT_Q2A;
+    if (nt == 0) it->tiers[nt++] = (src_bt > 0 ? src_bt : WT_Q4);
+    it->n_tiers = nt;
+    it->step = 0;
+
+    /* Role floors: never crush transformer layers to 2-bit while embed_tokens sits at Q8 */
+    int is_embed = !strcmp(name, "embed_tokens.weight");
+    int is_lmhead = !strcmp(name, "lm_head.weight");
+    int soft_floor_wt = WT_Q2A;
+    int hard_floor_wt = WT_Q2A;
+    if (is_router) {
+        soft_floor_wt = WT_Q8; hard_floor_wt = WT_KF4;
+    } else if (is_lmhead) {
+        soft_floor_wt = keep_head ? WT_Q8 : WT_KF4;
+        hard_floor_wt = WT_KF4;
+    } else if (is_embed) {
+        soft_floor_wt = keep_head ? WT_Q8 : WT_KF4;
+        hard_floor_wt = WT_Q3;
+    } else if (is_kv) {
+        soft_floor_wt = WT_KF4; hard_floor_wt = WT_Q3;
+    } else if (is_attn || is_shared) {
+        soft_floor_wt = WT_Q3; hard_floor_wt = WT_Q2A;
+    }
+    int p1 = 0, p2 = 0;
+    for (int k = 0; k < nt; k++) {
+        double m = mixed_mse_factor(it->tiers[k]);
+        if (m <= mixed_mse_factor(soft_floor_wt) + 1e-9) p1 = k;
+        if (m <= mixed_mse_factor(hard_floor_wt) + 1e-9) p2 = k;
+    }
+    it->pass1_max_step = p1;
+    it->hard_max_step = p2 < p1 ? p1 : p2;
+
+    double role_mult = 1.0;
+    if (is_router) role_mult = 8.0;
+    else if (is_lmhead) role_mult = 3.2;
+    else if (is_embed) role_mult = 1.35;
+    else if (is_kv) role_mult = 2.8;
+    else if (is_attn) role_mult = 2.1;
+    else if (is_shared) role_mult = 2.0;
+    else if (is_down) role_mult = 1.85;
+    else if (is_ex_dn) role_mult = 1.25;
+    else if (is_ex_gu) role_mult = 0.75;
+
+    double depth_mult = 1.0;
+    if (it->layer_id >= 0 && nl > 0) {
+        if (it->layer_id <= 1 || it->layer_id >= nl - 2) depth_mult = 1.65;
+        else if (it->layer_id == 2 || it->layer_id == nl - 3) depth_mult = 1.25;
+    }
+    it->sensitivity = role_mult * depth_mult;
+}
+
+static void solve_mixed_bit_plan(MixedQuantItem *items, int n_items, uint64_t fixed_bytes,
+                                 uint64_t budget_bytes, MixedQuantSummary *out_sum) {
+    /* Normalize activation energy and weight energy by median across items */
+    double *tmp = (double *)malloc((size_t)(n_items > 0 ? n_items : 1) * sizeof(double));
+    if (tmp && n_items > 0) {
+        int na = 0, nw = 0;
+        for (int i = 0; i < n_items; i++) if (items[i].raw_act > 0.0) tmp[na++] = items[i].raw_act;
+        double med_act = 1.0;
+        if (na > 0) { qsort(tmp, (size_t)na, sizeof(double), cmp_double_asc); med_act = tmp[na / 2]; }
+        if (med_act <= 1e-12) med_act = 1.0;
+        for (int i = 0; i < n_items; i++) if (items[i].raw_wenergy > 0.0) tmp[nw++] = items[i].raw_wenergy;
+        double med_w = 1.0;
+        if (nw > 0) { qsort(tmp, (size_t)nw, sizeof(double), cmp_double_asc); med_w = tmp[nw / 2]; }
+        if (med_w <= 1e-12) med_w = 1.0;
+        for (int i = 0; i < n_items; i++) {
+            double am = items[i].raw_act > 0.0 ? (items[i].raw_act / med_act) : 1.0;
+            if (am < 0.25) am = 0.25; else if (am > 8.0) am = 8.0;
+            double wm = items[i].raw_wenergy > 0.0 ? (items[i].raw_wenergy / med_w) : 1.0;
+            if (wm < 0.40) wm = 0.40; else if (wm > 4.0) wm = 4.0;
+            items[i].sensitivity *= am * wm;
+        }
+    }
+    free(tmp);
+
+    uint64_t cur_bytes = fixed_bytes;
+    for (int i = 0; i < n_items; i++)
+        cur_bytes += mixed_tensor_bytes(items[i].tiers[items[i].step], items[i].rows, items[i].cols);
+
+    /* Pass 1 (soft floors) then Pass 2 (hard floors) */
+    for (int pass = 0; pass < 2 && cur_bytes > budget_bytes; pass++) {
+        for (;;) {
+            if (cur_bytes <= budget_bytes) break;
+            int best = -1;
+            double best_slope = 1e300;
+            for (int i = 0; i < n_items; i++) {
+                int lim = (pass == 0) ? items[i].pass1_max_step : items[i].hard_max_step;
+                if (items[i].step >= lim || items[i].step + 1 >= items[i].n_tiers) continue;
+                int wt0 = items[i].tiers[items[i].step];
+                int wt1 = items[i].tiers[items[i].step + 1];
+                uint64_t b0 = mixed_tensor_bytes(wt0, items[i].rows, items[i].cols);
+                uint64_t b1 = mixed_tensor_bytes(wt1, items[i].rows, items[i].cols);
+                if (b1 >= b0) continue;
+                double d_dist = items[i].sensitivity * (double)(items[i].rows * (int64_t)items[i].cols) *
+                                (mixed_mse_factor(wt1) - mixed_mse_factor(wt0));
+                double slope = d_dist / (double)(b0 - b1);
+                if (slope < best_slope) { best_slope = slope; best = i; }
+            }
+            if (best < 0) break;
+            uint64_t b0 = mixed_tensor_bytes(items[best].tiers[items[best].step], items[best].rows, items[best].cols);
+            items[best].step++;
+            uint64_t b1 = mixed_tensor_bytes(items[best].tiers[items[best].step], items[best].rows, items[best].cols);
+            cur_bytes = cur_bytes - b0 + b1;
+        }
+    }
+
+    /* Greedy upgrade sweep: use remaining slack for highest distortion-saved per extra byte */
+    for (;;) {
+        int best = -1;
+        double best_gain = 0.0;
+        for (int i = 0; i < n_items; i++) {
+            if (items[i].step <= 0) continue;
+            int wt_cur = items[i].tiers[items[i].step];
+            int wt_up  = items[i].tiers[items[i].step - 1];
+            uint64_t b_cur = mixed_tensor_bytes(wt_cur, items[i].rows, items[i].cols);
+            uint64_t b_up  = mixed_tensor_bytes(wt_up, items[i].rows, items[i].cols);
+            if (b_up <= b_cur || cur_bytes - b_cur + b_up > budget_bytes) continue;
+            double d_save = items[i].sensitivity * (double)(items[i].rows * (int64_t)items[i].cols) *
+                            (mixed_mse_factor(wt_cur) - mixed_mse_factor(wt_up));
+            double gain = d_save / (double)(b_up - b_cur);
+            if (gain > best_gain) { best_gain = gain; best = i; }
+        }
+        if (best < 0) break;
+        uint64_t b_cur = mixed_tensor_bytes(items[best].tiers[items[best].step], items[best].rows, items[best].cols);
+        items[best].step--;
+        uint64_t b_up = mixed_tensor_bytes(items[best].tiers[items[best].step], items[best].rows, items[best].cols);
+        cur_bytes = cur_bytes - b_cur + b_up;
+    }
+
+    if (out_sum) {
+        memset(out_sum, 0, sizeof *out_sum);
+        out_sum->budget_bytes = budget_bytes;
+        out_sum->planned_bytes = cur_bytes;
+        for (int i = 0; i < n_items; i++) {
+            int wt = items[i].tiers[items[i].step];
+            if (wt == WT_Q8) out_sum->cnt_q8++;
+            else if (wt == WT_KF4) out_sum->cnt_kf4++;
+            else if (wt == WT_Q4) out_sum->cnt_q4++;
+            else if (wt == WT_Q3) out_sum->cnt_q3++;
+            else if (wt == WT_Q2A) out_sum->cnt_q2++;
+            else out_sum->cnt_other++;
+        }
+    }
+}
+
+static double mixed_sample_st_energy(const StTensor *t, int64_t rows, int cols) {
+    if (!t || !t->data || rows <= 0 || cols <= 0) return 1.0;
+    float *buf = (float *)malloc((size_t)cols * sizeof(float));
+    if (!buf) return 1.0;
+    int samples = rows < 16 ? (int)rows : 16;
+    double sum2 = 0.0, max2 = 0.0;
+    for (int s = 0; s < samples; s++) {
+        int64_t r = (samples > 1) ? (s * (rows - 1)) / (samples - 1) : 0;
+        decode_row_to_f32(t->data + (size_t)r * (size_t)cols * t->elem_size, t->dtype, cols, buf, 0);
+        for (int c = 0; c < cols; c++) {
+            double v2 = (double)buf[c] * (double)buf[c];
+            sum2 += v2;
+            if (v2 > max2) max2 = v2;
+        }
+    }
+    free(buf);
+    double rms2 = sum2 / ((double)samples * (double)cols + 1e-12);
+    double ratio = max2 / (rms2 + 1e-12);
+    if (ratio < 1.0) ratio = 1.0; else if (ratio > 64.0) ratio = 64.0;
+    return rms2 * sqrt(ratio);
+}
+
+static int writer_add_mixed_provenance(VklmWriter *w, const MixedQuantSummary *ms,
+                                       uint64_t vram_target, uint64_t size_target,
+                                       char *err, size_t err_cap) {
+    char prov[520];
+    memset(prov, 0, sizeof prov);
+    int n = snprintf(prov, sizeof prov - 8u,
+                     "{\"schema\":\"vkllm.provenance/v1\",\"op\":\"auto_mixed_quant\","
+                     "\"vram_target_bytes\":%llu,\"size_target_bytes\":%llu,"
+                     "\"budget_bytes\":%llu,\"planned_bytes\":%llu,"
+                     "\"counts\":{\"q8\":%d,\"kf4\":%d,\"q4\":%d,\"q3\":%d,\"q2\":%d}}",
+                     (unsigned long long)vram_target, (unsigned long long)size_target,
+                     (unsigned long long)ms->budget_bytes, (unsigned long long)ms->planned_bytes,
+                     ms->cnt_q8, ms->cnt_kf4, ms->cnt_q4, ms->cnt_q3, ms->cnt_q2);
+    if (n <= 0 || (size_t)n >= sizeof prov - 8u) return 0;
+    size_t padded = ((size_t)n + 7u) & ~7u;
+    uint64_t sh[4] = { (uint64_t)(padded / 8u), 0, 0, 0 };
+    return writer_add_blob(w, "lab.provenance", WT_I64, 1, sh, prov, padded, err, err_cap);
+}
+
 int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_cap) {
     if (!opt || !opt->src_dir || !opt->src_dir[0] || !opt->out_path || !opt->out_path[0]) {
         set_err(err, err_cap, "ConvertOptions requires non-empty src_dir and out_path.");
@@ -5133,6 +5565,80 @@ int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_c
     double last_prog = 0.0;
     for (int i = 0; i < st.n_tensors; i++)
         if (!should_skip_tensor(&mc, st.tensors[i].norm_name)) total_src += st.tensors[i].nbytes;
+
+    /* Wave ML4: Optional QDIMAT01 dense calibration & auto mixed-bit budget plan */
+    QdimatData qdim;
+    int has_qdim = (opt->dense_imatrix_path && opt->dense_imatrix_path[0] &&
+                    qdimat_load(opt->dense_imatrix_path, &qdim) == 0);
+    int *st_mixed_qt = NULL;
+    int use_mixed = (opt->vram_target_bytes > 0 || opt->size_target_bytes > 0);
+    uint64_t mixed_budget = mixed_weight_budget_bytes(opt->vram_target_bytes, opt->size_target_bytes);
+    MixedQuantSummary mixed_sum;
+    memset(&mixed_sum, 0, sizeof mixed_sum);
+    if (use_mixed && st.n_tensors > 0) {
+        st_mixed_qt = (int *)calloc((size_t)st.n_tensors, sizeof(int));
+        MixedQuantItem *mitems = (MixedQuantItem *)calloc((size_t)st.n_tensors, sizeof(MixedQuantItem));
+        int n_mitems = 0;
+        uint64_t fixed_bytes = (uint64_t)sizeof(VkllmHeader) +
+                               (uint64_t)(st.n_tensors + 8) * (uint64_t)sizeof(VkllmTensor) +
+                               (uint64_t)tok_blob.len + 16384ULL;
+        if (st_mixed_qt && mitems) {
+            for (int i = 0; i < st.n_tensors; i++) {
+                StTensor *t = &st.tensors[i];
+                if (should_skip_tensor(&mc, t->norm_name)) continue;
+                char nm[160];
+                map_tensor_name(&mc, t->norm_name, nm, sizeof nm);
+                int cols = t->ndim > 0 ? (int)t->shape[t->ndim - 1] : 0;
+                int64_t rows = 1;
+                for (int d = 0; d + 1 < t->ndim; d++) rows *= (int64_t)t->shape[d];
+                int eligible = (t->ndim >= 2 && t->ndim <= 3 && (cols % QBLOCK) == 0 &&
+                                t->dtype != ST_I64 && t->dtype != ST_I32 &&
+                                !is_f32_key(nm) && !is_scalar_attn_gate(nm, t->ndim, t->shape) &&
+                                !starts_with(nm, "visual.") && strstr(nm, ".ple.") == NULL &&
+                                strstr(nm, "hyper_connection") == NULL && !starts_with(nm, "mtp."));
+                if (!eligible) {
+                    fixed_bytes += ((uint64_t)t->nbytes + 63ULL) & ~63ULL;
+                    continue;
+                }
+                const QdimatRec *qr = has_qdim ? qdimat_find(&qdim, nm, cols) : NULL;
+                double w_e = mixed_sample_st_energy(t, rows, cols);
+                mixed_init_item(&mitems[n_mitems], i, nm, rows, cols, WT_F32,
+                                mc.cfg[C_LAYERS], 0, qr ? qr->mean_x2 : 0.0, w_e);
+                n_mitems++;
+            }
+            solve_mixed_bit_plan(mitems, n_mitems, fixed_bytes, mixed_budget, &mixed_sum);
+            for (int k = 0; k < n_mitems; k++)
+                st_mixed_qt[mitems[k].index] = mitems[k].tiers[mitems[k].step];
+            /* Pre-scan shared-input Hadamard groups so siblings are always rotated consistently */
+            if (!opt->no_hadamard) {
+                int hb = had_valid_block(opt->hadamard_block) ? opt->hadamard_block : HAD_DEFAULT_BLOCK;
+                for (int k = 0; k < n_mitems; k++) {
+                    int qt_k = mitems[k].tiers[mitems[k].step];
+                    if (qt_k != WT_Q2A && qt_k != WT_Q3 && qt_k != WT_TQ2) continue;
+                    const char *tail = NULL;
+                    int lid = mixed_parse_layer_tail(mitems[k].name, mc.cfg[C_LAYERS] < 256 ? mc.cfg[C_LAYERS] : 256, &tail);
+                    if (lid < 0 || !tail || (mitems[k].cols % hb) != 0) continue;
+                    uint32_t rbit = 0u;
+                    if (!mc.is_mla && mc.cfg[C_IDX_HEADS] <= 0 && mitems[k].cols == mc.cfg[C_HIDDEN] &&
+                        (!strcmp(tail, "self_attn.q_proj.weight") || !strcmp(tail, "self_attn.k_proj.weight") ||
+                         !strcmp(tail, "self_attn.v_proj.weight") || !strcmp(tail, "self_attn.gate_proj.weight"))) rbit = HAD_BIT_ATTN_IN;
+                    else if (!strcmp(tail, "self_attn.o_proj.weight") || !strcmp(tail, "linear_attn.out_proj.weight")) rbit = HAD_BIT_ATTN_OUT;
+                    else if (!strcmp(tail, "mlp.gate_proj.weight") || !strcmp(tail, "mlp.up_proj.weight")) rbit = HAD_BIT_MLP_IN;
+                    else if (!strcmp(tail, "mlp.down_proj.weight")) rbit = HAD_BIT_MLP_DOWN;
+                    else if (!strcmp(tail, "mlp.experts.gate_up_proj")) rbit = HAD_BIT_EX_HOT_GU;
+                    else if (!strcmp(tail, "mlp.experts.down_proj")) rbit = HAD_BIT_EX_HOT_DN;
+                    if (rbit) { mc.had_masks[lid] |= rbit; mc.had_block = hb; }
+                }
+            }
+            if (!opt->quiet) {
+                fprintf(stderr, "mixed-quant: budget %.1f MB -> planned %.1f MB (Q8: %d, KF4: %d, Q4: %d, Q3: %d, Q2: %d)\n",
+                        (double)mixed_sum.budget_bytes / 1e6, (double)mixed_sum.planned_bytes / 1e6,
+                        mixed_sum.cnt_q8, mixed_sum.cnt_kf4, mixed_sum.cnt_q4, mixed_sum.cnt_q3, mixed_sum.cnt_q2);
+            }
+        }
+        free(mitems);
+    }
+
     int rc = conv_report_progress(opt, t0, &last_prog, 0, total_src, w.end, "Starting conversion...", 1, err, err_cap);
 
     /* 5. Pass A: stream per-expert split MoE groups (zero extra RAM copy!) */
@@ -5482,7 +5988,9 @@ int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_c
             rc = -1; break;
         }
 
-        int qt = select_qtype(name, ndim, shape, t->dtype, opt->dense_type, opt->expert_type);
+        int qt = (st_mixed_qt && st_mixed_qt[i] > 0)
+                     ? st_mixed_qt[i]
+                     : select_qtype(name, ndim, shape, t->dtype, opt->dense_type, opt->expert_type);
         if (qt == WT_I64) {
             if (t->dtype == ST_I64) {
                 if (writer_add_blob(&w, name, WT_I64, ndim, shape, t->data, (size_t)t->nbytes, err, err_cap) != 0) {
@@ -5508,8 +6016,11 @@ int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_c
         for (int d = 0; d < ndim - 1; d++) rows *= (int64_t)shape[d];
         int had_blk = 0;
         uint32_t had_rseed = 0u;
-        int base_qt = (strstr(name, ".mlp.experts.") != NULL) ? opt->expert_type : opt->dense_type;
-        if (opt->hadamard && (base_qt == WT_Q2A || base_qt == WT_Q3 || base_qt == WT_TQ2)) {
+        int base_qt = (st_mixed_qt && st_mixed_qt[i] > 0) ? qt :
+                      ((strstr(name, ".mlp.experts.") != NULL) ? opt->expert_type : opt->dense_type);
+        int want_had = (opt->hadamard && (base_qt == WT_Q2A || base_qt == WT_Q3 || base_qt == WT_TQ2)) ||
+                       (use_mixed && !opt->no_hadamard && mc.had_block > 0);
+        if (want_had) {
             int hb = had_valid_block(opt->hadamard_block) ? opt->hadamard_block : HAD_DEFAULT_BLOCK;
             int lid = -1;
             const char *tail = NULL;
@@ -5528,7 +6039,7 @@ int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_c
                 else if (!strcmp(tail, "mlp.down_proj.weight")) rbit = HAD_BIT_MLP_DOWN;
                 else if (!strcmp(tail, "mlp.experts.gate_up_proj")) rbit = HAD_BIT_EX_HOT_GU;
                 else if (!strcmp(tail, "mlp.experts.down_proj")) rbit = HAD_BIT_EX_HOT_DN;
-                if (rbit) {
+                if (rbit && (!use_mixed || (mc.had_masks[lid] & rbit))) {
                     had_blk = hb;
                     had_rseed = had_role_seed(HAD_DEFAULT_SEED, lid, rbit);
                     mc.had_masks[lid] |= rbit;
@@ -5537,13 +6048,22 @@ int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_c
             }
         }
 
-        uint64_t start_off = 0;
-        if (writer_begin_tensor(&w, &start_off, err, err_cap) != 0) { rc = -1; break; }
-        if (stream_quantize_rows_had(&w, t->data, t->dtype, t->elem_size, rows, cols,
-                                     qt, do_rp, norm_shift, had_blk, had_rseed, NULL,
-                                     max_threads, err, err_cap) != 0) {
-            rc = -1; break;
+        float *imp_buf = NULL;
+        if (has_qdim) {
+            const QdimatRec *qr = qdimat_find(&qdim, name, cols);
+            if (qr && qr->col_imp) {
+                imp_buf = (float *)malloc((size_t)cols * sizeof(float));
+                if (imp_buf) mixed_normalize_imp(qr->col_imp, cols, had_blk, imp_buf);
+            }
         }
+        uint64_t start_off = 0;
+        if (writer_begin_tensor(&w, &start_off, err, err_cap) != 0) { free(imp_buf); rc = -1; break; }
+        if (stream_quantize_rows_had(&w, t->data, t->dtype, t->elem_size, rows, cols,
+                                     qt, do_rp, norm_shift, had_blk, had_rseed, imp_buf,
+                                     max_threads, err, err_cap) != 0) {
+            free(imp_buf); rc = -1; break;
+        }
+        free(imp_buf);
         uint32_t stored_qt = (uint32_t)(do_rp ? weight_to_rp(qt) : qt);
         if (writer_add_dir(&w, name, stored_qt, ndim, shape, start_off, w.end - start_off) != 0) {
             set_err(err, err_cap, "Out of memory recording tensor '%s'.", name);
@@ -5672,6 +6192,11 @@ int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_c
         }
     }
 
+    if (rc == 0 && use_mixed) {
+        if (writer_add_mixed_provenance(&w, &mixed_sum, opt->vram_target_bytes, opt->size_target_bytes,
+                                        err, err_cap) != 0) rc = -1;
+    }
+
     if (rc == 0) {
         uint64_t final_bytes = w.end;
         rc = writer_finish(&w, opt->out_path, &mc, &tok_blob, err, err_cap);
@@ -5683,6 +6208,8 @@ int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_c
     }
     if (rc != 0) writer_abort(&w);
 
+    free(st_mixed_qt);
+    if (has_qdim) qdimat_free(&qdim);
     st_index_free(&st);
     free(tok_blob.data);
     model_cfg_free(&mc);
@@ -8404,6 +8931,32 @@ static int slim_autodiscover_ecache(int nl, int ne, double *scores, char *found_
 #endif
 }
 
+static double mixed_sample_vklm_energy(const uint8_t *base, int qtype, int64_t rows, int cols) {
+    if (!base || rows <= 0 || cols <= 0) return 1.0;
+    int bt = weight_rp_base(qtype);
+    size_t rb = weight_row_bytes(bt, cols);
+    uint8_t *unrp = weight_is_rp(qtype) ? (uint8_t *)malloc(rb) : NULL;
+    float *buf = (float *)malloc((size_t)cols * sizeof(float));
+    if (!buf || (weight_is_rp(qtype) && !unrp)) { free(unrp); free(buf); return 1.0; }
+    int samples = rows < 16 ? (int)rows : 16;
+    double sum2 = 0.0, max2 = 0.0;
+    for (int s = 0; s < samples; s++) {
+        int64_t r = (samples > 1) ? (s * (rows - 1)) / (samples - 1) : 0;
+        conv_dequant_vklm_row(qtype, base, r, cols, unrp, buf);
+        for (int c = 0; c < cols; c++) {
+            double v2 = (double)buf[c] * (double)buf[c];
+            sum2 += v2;
+            if (v2 > max2) max2 = v2;
+        }
+    }
+    free(unrp);
+    free(buf);
+    double rms2 = sum2 / ((double)samples * (double)cols + 1e-12);
+    double ratio = max2 / (rms2 + 1e-12);
+    if (ratio < 1.0) ratio = 1.0; else if (ratio > 64.0) ratio = 64.0;
+    return rms2 * sqrt(ratio);
+}
+
 int vkllm_requant_vklm(const RequantOptions *opt, char *err, size_t err_cap) {
     if (err && err_cap) err[0] = 0;
     if (!opt || !opt->src_path || !opt->out_path) {
@@ -8432,17 +8985,111 @@ int vkllm_requant_vklm(const RequantOptions *opt, char *err, size_t err_cap) {
         return -1;
     }
     int nl = hdr->cfg[C_LAYERS];
-    int hb = opt->hadamard ? (had_valid_block(opt->hadamard_block) ? opt->hadamard_block : HAD_DEFAULT_BLOCK) : 0;
+    int use_mixed = (opt->vram_target_bytes > 0 || opt->size_target_bytes > 0);
+    int want_had = opt->hadamard || (use_mixed && !opt->no_hadamard);
+    int hb = want_had ? (had_valid_block(opt->hadamard_block) ? opt->hadamard_block : HAD_DEFAULT_BLOCK) : 0;
     int max_threads = opt->threads > 0 ? opt->threads : pool_size();
-    if (max_threads < 1) max_threads = 1;
+    if (max_threads < 1) {
+        max_threads = cpu_count();
+        if (max_threads > 64) max_threads = 64;
+        if (max_threads < 1) max_threads = 1;
+        if (pool_size() <= 0) pool_init(max_threads);
+    }
+
+    /* Optional QDIMAT01 dense imatrix & QIMAT01 MoE imatrix */
+    QdimatData qdim;
+    int has_qdim = (opt->dense_imatrix && opt->dense_imatrix[0] && qdimat_load(opt->dense_imatrix, &qdim) == 0);
+    QimatData qim;
+    int has_qim = (opt->imatrix && opt->imatrix[0] && hdr->cfg[C_EXPERTS] > 0 &&
+                   qimat_load(opt->imatrix, nl, hdr->cfg[C_EXPERTS], hdr->cfg[C_HIDDEN], hdr->cfg[C_MOE_INTER], &qim) == 0);
+
+    /* Wave ML4: Sensitivity-guided mixed-bit knapsack plan */
+    int *mixed_qt = NULL;
+    MixedQuantSummary mixed_sum;
+    memset(&mixed_sum, 0, sizeof mixed_sum);
+    if (use_mixed) {
+        uint64_t budget = mixed_weight_budget_bytes(opt->vram_target_bytes, opt->size_target_bytes);
+        mixed_qt = (int *)calloc(hdr->n_tensors, sizeof(int));
+        MixedQuantItem *mitems = (MixedQuantItem *)calloc(hdr->n_tensors, sizeof(MixedQuantItem));
+        int n_mitems = 0;
+        uint64_t fixed_bytes = (uint64_t)sizeof(VkllmHeader) +
+                               (uint64_t)(hdr->n_tensors + 4u) * (uint64_t)sizeof(VkllmTensor) +
+                               hdr->tok_size + (uint64_t)nl * 24ULL + 8192ULL;
+        if (!mixed_qt || !mitems) {
+            free(mixed_qt); free(mitems);
+            if (has_qdim) qdimat_free(&qdim);
+            if (has_qim) qimat_free(&qim);
+            unmap_file(&mf);
+            set_err(err, err_cap, "Out of memory initializing mixed-bit quantizer.");
+            return -1;
+        }
+        for (uint32_t i = 0; i < hdr->n_tensors; i++) {
+            const VkllmTensor *t = &dir[i];
+            int src_bt = weight_rp_base((int)t->type);
+            int cols = t->ndim > 0 ? (int)t->shape[t->ndim - 1] : 0;
+            int eligible = (t->ndim >= 2 && src_bt != WT_I64 && src_bt != WT_F16 &&
+                            (cols % QBLOCK) == 0 && !is_f32_key(t->name) &&
+                            !is_scalar_attn_gate(t->name, (int)t->ndim, t->shape) &&
+                            !starts_with(t->name, "visual.") && strstr(t->name, ".ple.") == NULL &&
+                            strstr(t->name, "hyper_connection") == NULL && !starts_with(t->name, "mtp."));
+            if (!eligible) {
+                fixed_bytes += (t->nbytes + 63ULL) & ~63ULL;
+                continue;
+            }
+            int64_t rows = 1;
+            for (uint32_t d = 0; d + 1 < t->ndim; d++) rows *= (int64_t)t->shape[d];
+            double raw_act = 0.0;
+            if (has_qdim) {
+                const QdimatRec *qr = qdimat_find(&qdim, t->name, cols);
+                if (qr) raw_act = qr->mean_x2;
+            }
+            if (has_qim && raw_act <= 0.0 && strstr(t->name, ".mlp.experts.") != NULL) {
+                const char *etail = NULL;
+                int elid = parse_layer_tail(t->name, qim.nl, &etail);
+                if (elid >= 0 && etail) {
+                    int is_gu = !strcmp(etail, "mlp.experts.gate_up_proj") && cols == qim.d;
+                    int is_dn = !strcmp(etail, "mlp.experts.down_proj") && cols == qim.mi;
+                    if (is_gu || is_dn) {
+                        double wsum = 0.0, esum = 0.0;
+                        for (int e = 0; e < qim.ne; e++) {
+                            size_t ei = (size_t)elid * (size_t)qim.ne + (size_t)e;
+                            double wgt = qim.cnt[ei] > 0 ? (double)qim.cnt[ei] : 1.0;
+                            const float *vp = is_gu ? (qim.gu + ei * (size_t)qim.d) : (qim.dn + ei * (size_t)qim.mi);
+                            double s = 0.0;
+                            for (int c = 0; c < cols; c++) s += (double)vp[c];
+                            esum += wgt * (s / (double)cols);
+                            wsum += wgt;
+                        }
+                        if (wsum > 0.0) raw_act = esum / wsum;
+                    }
+                }
+            }
+            double w_e = mixed_sample_vklm_energy(mf.base + t->offset, (int)t->type, rows, cols);
+            mixed_init_item(&mitems[n_mitems], (int)i, t->name, rows, cols, src_bt, nl,
+                            opt->keep_head, raw_act, w_e);
+            n_mitems++;
+        }
+        solve_mixed_bit_plan(mitems, n_mitems, fixed_bytes, budget, &mixed_sum);
+        for (int k = 0; k < n_mitems; k++)
+            mixed_qt[mitems[k].index] = mitems[k].tiers[mitems[k].step];
+        free(mitems);
+        if (!opt->quiet) {
+            fprintf(stderr, "mixed-quant: %s %.1f MB -> weight budget %.1f MB -> planned %.1f MB "
+                    "(Q8: %d, KF4: %d, Q4: %d, Q3: %d, Q2: %d)\n",
+                    opt->size_target_bytes ? "size-target" : "vram-target",
+                    (double)(opt->size_target_bytes ? opt->size_target_bytes : opt->vram_target_bytes) / 1e6,
+                    (double)mixed_sum.budget_bytes / 1e6, (double)mixed_sum.planned_bytes / 1e6,
+                    mixed_sum.cnt_q8, mixed_sum.cnt_kf4, mixed_sum.cnt_q4, mixed_sum.cnt_q3, mixed_sum.cnt_q2);
+        }
+    }
 
     /* Pre-scan layers to compute safe per-layer had_mask (only rotate shared-input roles when all siblings qualify). */
     uint32_t had_masks[256];
     memset(had_masks, 0, sizeof had_masks);
     if (hb > 0) {
         int d_q = opt->dense_type, e_q = opt->expert_type > 0 ? opt->expert_type : -1;
-        int want_dense_had = (d_q == WT_Q2A || d_q == WT_Q3 || d_q == WT_TQ2 || d_q == WT_Q4 || d_q == WT_KF4);
-        int want_ex_had = (e_q == WT_Q2A || e_q == WT_Q3 || e_q == WT_TQ2);
+        int want_dense_had = !use_mixed && (d_q == WT_Q2A || d_q == WT_Q3 || d_q == WT_TQ2 || d_q == WT_Q4 || d_q == WT_KF4);
+        int want_ex_had = !use_mixed && (e_q == WT_Q2A || e_q == WT_Q3 || e_q == WT_TQ2);
         for (int l = 0; l < nl && l < 256; l++) {
             char nm[160];
             snprintf(nm, sizeof nm, "layers.%d.self_attn.q_proj.weight", l); const VkllmTensor *tq = vklm_dir_find(dir, hdr->n_tensors, nm);
@@ -8459,7 +9106,20 @@ int vkllm_requant_vklm(const RequantOptions *opt, char *err, size_t err_cap) {
             snprintf(nm, sizeof nm, "layers.%d.mlp.experts.gate_up_proj", l); const VkllmTensor *tegu = vklm_dir_find(dir, hdr->n_tensors, nm);
             snprintf(nm, sizeof nm, "layers.%d.mlp.experts.down_proj", l); const VkllmTensor *tedn = vklm_dir_find(dir, hdr->n_tensors, nm);
 
-            if (want_dense_had && tq && tk && tv &&
+            int m_ai = want_dense_had, m_ao = want_dense_had, m_mi = want_dense_had, m_md = want_dense_had;
+            int m_eg = want_ex_had, m_ed = want_ex_had;
+            if (use_mixed && mixed_qt) {
+                #define MIX_IS_LOW(tp) ((tp) && (mixed_qt[(tp) - dir] == WT_Q3 || mixed_qt[(tp) - dir] == WT_Q2A))
+                m_ai = MIX_IS_LOW(tq) || MIX_IS_LOW(tk) || MIX_IS_LOW(tv) || MIX_IS_LOW(tag);
+                m_ao = MIX_IS_LOW(to) || MIX_IS_LOW(tlo);
+                m_mi = MIX_IS_LOW(tmg) || MIX_IS_LOW(tmu);
+                m_md = MIX_IS_LOW(tmd);
+                m_eg = MIX_IS_LOW(tegu);
+                m_ed = MIX_IS_LOW(tedn);
+                #undef MIX_IS_LOW
+            }
+
+            if (m_ai && tq && tk && tv &&
                 (!tag || (!is_scalar_attn_gate(tag->name, (int)tag->ndim, tag->shape) && tag->ndim == 2 && tag->shape[1] == tq->shape[1])) &&
                 !tix && !tmla &&
                 tq->ndim == 2 && (tq->shape[1] % (uint64_t)hb) == 0 &&
@@ -8467,24 +9127,30 @@ int vkllm_requant_vklm(const RequantOptions *opt, char *err, size_t err_cap) {
                 tv->ndim == 2 && tv->shape[1] == tq->shape[1]) {
                 had_masks[l] |= HAD_BIT_ATTN_IN;
             }
-            if (want_dense_had && to && to->ndim == 2 && (to->shape[1] % (uint64_t)hb) == 0)
+            if (m_ao && to && to->ndim == 2 && (to->shape[1] % (uint64_t)hb) == 0)
                 had_masks[l] |= HAD_BIT_ATTN_OUT;
-            if (want_dense_had && tlo && tlo->ndim == 2 && (tlo->shape[1] % (uint64_t)hb) == 0)
+            if (m_ao && tlo && tlo->ndim == 2 && (tlo->shape[1] % (uint64_t)hb) == 0)
                 had_masks[l] |= HAD_BIT_ATTN_OUT;
-            if (want_dense_had && tmg && tmu && tmg->ndim == 2 && tmu->ndim == 2 &&
+            if (m_mi && tmg && tmu && tmg->ndim == 2 && tmu->ndim == 2 &&
                 (tmg->shape[1] % (uint64_t)hb) == 0 && tmu->shape[1] == tmg->shape[1])
                 had_masks[l] |= HAD_BIT_MLP_IN;
-            if (want_dense_had && tmd && tmd->ndim == 2 && (tmd->shape[1] % (uint64_t)hb) == 0)
+            if (m_md && tmd && tmd->ndim == 2 && (tmd->shape[1] % (uint64_t)hb) == 0)
                 had_masks[l] |= HAD_BIT_MLP_DOWN;
-            if (want_ex_had && tegu && tegu->ndim >= 2 && (tegu->shape[tegu->ndim - 1] % (uint64_t)hb) == 0)
+            if (m_eg && tegu && tegu->ndim >= 2 && (tegu->shape[tegu->ndim - 1] % (uint64_t)hb) == 0)
                 had_masks[l] |= HAD_BIT_EX_HOT_GU;
-            if (want_ex_had && tedn && tedn->ndim >= 2 && (tedn->shape[tedn->ndim - 1] % (uint64_t)hb) == 0)
+            if (m_ed && tedn && tedn->ndim >= 2 && (tedn->shape[tedn->ndim - 1] % (uint64_t)hb) == 0)
                 had_masks[l] |= HAD_BIT_EX_HOT_DN;
         }
     }
 
     VklmWriter w;
-    if (writer_open(&w, opt->out_path, 0, err, err_cap) != 0) { unmap_file(&mf); return -1; }
+    if (writer_open(&w, opt->out_path, 0, err, err_cap) != 0) {
+        free(mixed_qt);
+        if (has_qdim) qdimat_free(&qdim);
+        if (has_qim) qimat_free(&qim);
+        unmap_file(&mf);
+        return -1;
+    }
     int rc = 0;
     uint32_t rotated_tensors = 0;
 
@@ -8493,33 +9159,14 @@ int vkllm_requant_vklm(const RequantOptions *opt, char *err, size_t err_cap) {
         int src_bt = weight_rp_base((int)t->type);
         int is_head = (!strcmp(t->name, "embed_tokens.weight") || !strcmp(t->name, "lm_head.weight"));
         int is_expert = (strstr(t->name, ".mlp.experts.") != NULL);
-        int keep = (t->ndim < 2 || src_bt == WT_I64 || src_bt == WT_F16 || is_f32_key(t->name) ||
-                    is_scalar_attn_gate(t->name, (int)t->ndim, t->shape) ||
-                    starts_with(t->name, "visual.") || strstr(t->name, ".ple.") != NULL ||
-                    strstr(t->name, "hyper_connection") != NULL || starts_with(t->name, "mtp.") ||
-                    (is_head && opt->keep_head) || (is_expert && opt->expert_type <= 0));
-        int target_q = is_expert ? opt->expert_type : opt->dense_type;
-        if (!keep && target_q <= 0) keep = 1;
+        int keep = 0;
+        int target_q = 0;
         int cols = t->ndim > 0 ? (int)t->shape[t->ndim - 1] : 0;
-        if (!keep) {
-            if ((target_q == WT_Q2A || target_q == WT_Q3) && is_head)
-                target_q = (cols % QBLOCK == 0) ? ((cols <= 1024) ? WT_Q8 : WT_Q4) : WT_F32;
-            if (target_q == WT_Q2A && !is_expert) {
-                if (ends_with(t->name, ".self_attn.k_proj.weight") || ends_with(t->name, ".self_attn.v_proj.weight") ||
-                    strstr(t->name, ".linear_attn.in_proj") != NULL)
-                    target_q = (cols % QBLOCK == 0) ? WT_Q4 : WT_F32;
-                else if (strstr(t->name, ".self_attn.") != NULL || ends_with(t->name, ".linear_attn.out_proj.weight") ||
-                         ends_with(t->name, ".mlp.down_proj.weight") || cols <= 1024)
-                    target_q = (cols % 256 == 0) ? WT_Q3 : ((cols % QBLOCK == 0) ? WT_Q4 : WT_F32);
-            }
-            if ((target_q == WT_Q2A || target_q == WT_Q3) && (cols % 256) != 0)
-                target_q = (cols % QBLOCK == 0) ? WT_Q4 : WT_F32;
-            if (target_q != WT_F32 && (cols % QBLOCK) != 0) keep = 1;
-        }
+
         const char *tail = NULL;
         int lid = parse_layer_tail(t->name, nl < 256 ? nl : 256, &tail);
         uint32_t rbit = 0u;
-        if (!keep && hb > 0 && lid >= 0 && tail) {
+        if (hb > 0 && lid >= 0 && tail) {
             if ((!strcmp(tail, "self_attn.q_proj.weight") || !strcmp(tail, "self_attn.k_proj.weight") ||
                  !strcmp(tail, "self_attn.v_proj.weight") || !strcmp(tail, "self_attn.gate_proj.weight")) &&
                 (had_masks[lid] & HAD_BIT_ATTN_IN)) rbit = HAD_BIT_ATTN_IN;
@@ -8531,6 +9178,34 @@ int vkllm_requant_vklm(const RequantOptions *opt, char *err, size_t err_cap) {
             else if (!strcmp(tail, "mlp.experts.gate_up_proj") && (had_masks[lid] & HAD_BIT_EX_HOT_GU)) rbit = HAD_BIT_EX_HOT_GU;
             else if (!strcmp(tail, "mlp.experts.down_proj") && (had_masks[lid] & HAD_BIT_EX_HOT_DN)) rbit = HAD_BIT_EX_HOT_DN;
         }
+
+        if (use_mixed && mixed_qt) {
+            target_q = mixed_qt[i];
+            if (target_q <= 0 || (target_q == src_bt && rbit == 0u)) keep = 1;
+        } else {
+            keep = (t->ndim < 2 || src_bt == WT_I64 || src_bt == WT_F16 || is_f32_key(t->name) ||
+                    is_scalar_attn_gate(t->name, (int)t->ndim, t->shape) ||
+                    starts_with(t->name, "visual.") || strstr(t->name, ".ple.") != NULL ||
+                    strstr(t->name, "hyper_connection") != NULL || starts_with(t->name, "mtp.") ||
+                    (is_head && opt->keep_head) || (is_expert && opt->expert_type <= 0));
+            target_q = is_expert ? opt->expert_type : opt->dense_type;
+            if (!keep && target_q <= 0) keep = 1;
+            if (!keep) {
+                if ((target_q == WT_Q2A || target_q == WT_Q3) && is_head)
+                    target_q = (cols % QBLOCK == 0) ? ((cols <= 1024) ? WT_Q8 : WT_Q4) : WT_F32;
+                if (target_q == WT_Q2A && !is_expert) {
+                    if (ends_with(t->name, ".self_attn.k_proj.weight") || ends_with(t->name, ".self_attn.v_proj.weight") ||
+                        strstr(t->name, ".linear_attn.in_proj") != NULL)
+                        target_q = (cols % QBLOCK == 0) ? WT_Q4 : WT_F32;
+                    else if (strstr(t->name, ".self_attn.") != NULL || ends_with(t->name, ".linear_attn.out_proj.weight") ||
+                             ends_with(t->name, ".mlp.down_proj.weight") || cols <= 1024)
+                        target_q = (cols % 256 == 0) ? WT_Q3 : ((cols % QBLOCK == 0) ? WT_Q4 : WT_F32);
+                }
+                if ((target_q == WT_Q2A || target_q == WT_Q3) && (cols % 256) != 0)
+                    target_q = (cols % QBLOCK == 0) ? WT_Q4 : WT_F32;
+                if (target_q != WT_F32 && (cols % QBLOCK) != 0) keep = 1;
+            }
+        }
         if (keep) {
             if (writer_add_blob(&w, t->name, t->type, (int)t->ndim, t->shape,
                                 mf.base + t->offset, (size_t)t->nbytes, err, err_cap) != 0) rc = -1;
@@ -8541,10 +9216,39 @@ int vkllm_requant_vklm(const RequantOptions *opt, char *err, size_t err_cap) {
             int use_hb = (rbit != 0u) ? hb : 0;
             uint32_t rseed = (rbit != 0u) ? had_role_seed(HAD_DEFAULT_SEED, lid, rbit) : 0u;
             if (use_hb) rotated_tensors++;
+            float *imp_buf = NULL;
+            if (has_qdim && !is_expert) {
+                const QdimatRec *qr = qdimat_find(&qdim, t->name, cols);
+                if (qr && qr->col_imp) {
+                    imp_buf = (float *)malloc((size_t)cols * sizeof(float));
+                    if (imp_buf) normalize_imp(qr->col_imp, cols, use_hb, imp_buf);
+                }
+            } else if (has_qim && is_expert && lid >= 0 && lid < qim.nl && tail) {
+                int is_gu = !strcmp(tail, "mlp.experts.gate_up_proj") && cols == qim.d;
+                int is_dn = !strcmp(tail, "mlp.experts.down_proj") && cols == qim.mi;
+                if (is_gu || is_dn) {
+                    float *avg_imp = (float *)calloc((size_t)cols, sizeof(float));
+                    if (avg_imp) {
+                        double wsum = 0.0;
+                        for (int e = 0; e < qim.ne; e++) {
+                            size_t ei = (size_t)lid * (size_t)qim.ne + (size_t)e;
+                            double wgt = qim.cnt[ei] > 0 ? (double)qim.cnt[ei] : 1.0;
+                            const float *vp = is_gu ? (qim.gu + ei * (size_t)qim.d) : (qim.dn + ei * (size_t)qim.mi);
+                            for (int c = 0; c < cols; c++) avg_imp[c] += (float)(wgt * (double)vp[c]);
+                            wsum += wgt;
+                        }
+                        if (wsum > 0.0) {
+                            imp_buf = (float *)malloc((size_t)cols * sizeof(float));
+                            if (imp_buf) normalize_imp(avg_imp, cols, use_hb, imp_buf);
+                        }
+                        free(avg_imp);
+                    }
+                }
+            }
             uint64_t start_off = 0;
             if (writer_begin_tensor(&w, &start_off, err, err_cap) != 0 ||
                 stream_requant_vklm_rows(&w, mf.base + t->offset, (int)t->type, 0, rows, cols,
-                                         target_q, do_rp, use_hb, rseed, NULL, max_threads, err, err_cap) != 0) {
+                                         target_q, do_rp, use_hb, rseed, imp_buf, max_threads, err, err_cap) != 0) {
                 rc = -1;
             } else {
                 uint32_t sqt = (uint32_t)(do_rp ? weight_to_rp(target_q) : target_q);
@@ -8552,6 +9256,16 @@ int vkllm_requant_vklm(const RequantOptions *opt, char *err, size_t err_cap) {
                     set_err(err, err_cap, "Out of memory recording tensor '%s'.", t->name);
                     rc = -1;
                 }
+            }
+            free(imp_buf);
+        }
+        if (opt->progress_cb && ((i & 7u) == 7u || i + 1 == hdr->n_tensors)) {
+            char msg[128];
+            snprintf(msg, sizeof msg, "Requantizing tensor %u / %u", i + 1, hdr->n_tensors);
+            double pct = 100.0 * (double)(i + 1) / (double)hdr->n_tensors;
+            if (opt->progress_cb(opt->progress_user, pct, w.end, msg, -1.0) != 0) {
+                set_err(err, err_cap, "Cancelled.");
+                rc = -1;
             }
         }
         if (!opt->quiet && ((i + 1) % 32 == 0 || i + 1 == hdr->n_tensors)) {
@@ -8574,6 +9288,10 @@ int vkllm_requant_vklm(const RequantOptions *opt, char *err, size_t err_cap) {
             free(hm);
         }
     }
+    if (rc == 0 && use_mixed) {
+        if (writer_add_mixed_provenance(&w, &mixed_sum, opt->vram_target_bytes, opt->size_target_bytes,
+                                        err, err_cap) != 0) rc = -1;
+    }
 
     if (rc == 0) {
         ModelCfg mc;
@@ -8593,6 +9311,9 @@ int vkllm_requant_vklm(const RequantOptions *opt, char *err, size_t err_cap) {
         }
     }
     if (rc != 0) writer_abort(&w);
+    free(mixed_qt);
+    if (has_qdim) qdimat_free(&qdim);
+    if (has_qim) qimat_free(&qim);
     unmap_file(&mf);
     return rc;
 }

@@ -9403,17 +9403,50 @@ static void gg_skip(GgufRd *r, uint32_t type) {
     if (type > 12) { r->bad = 1; return; }
     gg_u(r, sz[type]);
 }
-static void cvec_load(Model *m, const ModelOptions *opt) {
+void model_cvec_clear(Model *m) {
+    if (!m) return;
+    int NL = m->c[C_LAYERS];
+    for (int l = 0; l < NL && l < MAX_LAYERS; l++) {
+        m->layers[l].cvec = NULL;
+        m->layers[l].cvec_k = 0;
+    }
+    if (m->ink) {
+        for (int l = 0; l < m->ink->nvis; l++) {
+            m->ink->visit_cvec[l] = NULL;
+            m->ink->visit_cvec_k[l] = 0;
+        }
+    }
+    free(m->cvec_dyn);
+    m->cvec_dyn = NULL;
+    m->cvec_buf = NULL;
+    m->cvec_n = 0;
+    if (m->gpu) gpu_cvec_clear(m->gpu);
+}
+
+static int cvec_load_checked(Model *m, const char *path, float scale, int mode, int first, int last,
+                             int runtime_dyn, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
     int D = m->c[C_HIDDEN], NL = m->c[C_LAYERS];
     int max_nl = m->ink ? m->ink->nvis : NL;
     MappedFile f;
-    if (map_file(opt->control_vector, &f)) { fprintf(stderr, "error: cannot open control vector %s\n", opt->control_vector); exit(1); }
+    if (map_file(path, &f)) {
+        if (err && err_cap) snprintf(err, err_cap, "cannot open control vector '%s'", path);
+        return -1;
+    }
     GgufRd r = {f.base, f.base + f.size, 0};
-    if (f.size < 24 || memcmp(f.base, "GGUF", 4)) { fprintf(stderr, "error: %s is not a GGUF file\n", opt->control_vector); exit(1); }
+    if (f.size < 24 || memcmp(f.base, "GGUF", 4)) {
+        unmap_file(&f);
+        if (err && err_cap) snprintf(err, err_cap, "'%s' is not a valid GGUF control vector file", path);
+        return -1;
+    }
     r.p += 4;
     uint32_t ver = (uint32_t)gg_u(&r, 4);
     uint64_t nt = gg_u(&r, 8), nkv = gg_u(&r, 8), align = 32;
-    if (ver < 2) { fprintf(stderr, "error: %s: GGUF version %u is too old\n", opt->control_vector, ver); exit(1); }
+    if (ver < 2) {
+        unmap_file(&f);
+        if (err && err_cap) snprintf(err, err_cap, "'%s': GGUF version %u is too old", path, ver);
+        return -1;
+    }
     for (uint64_t i = 0; i < nkv && !r.bad; i++) {
         uint64_t kl; const uint8_t *k = gg_str(&r, &kl);
         uint32_t type = (uint32_t)gg_u(&r, 4);
@@ -9422,6 +9455,7 @@ static void cvec_load(Model *m, const ModelOptions *opt) {
     }
     typedef struct { int layer, k; uint64_t off; } TI;
     TI *ti = (TI *)calloc(nt ? nt : 1, sizeof(TI));
+    if (!ti) { unmap_file(&f); if (err && err_cap) snprintf(err, err_cap, "out of memory"); return -1; }
     int n = 0, per_visit = 0;
     for (uint64_t i = 0; i < nt && !r.bad; i++) {
         uint64_t nl; const uint8_t *name = gg_str(&r, &nl);
@@ -9431,7 +9465,6 @@ static void cvec_load(Model *m, const ModelOptions *opt) {
         char nm[64] = {0};
         if (!name || nl >= sizeof nm || nd > 4) { r.bad = 1; break; }
         memcpy(nm, name, nl);
-        /* direction.N (llama.cpp), and vkllm's extra directions for the same layer: direction_K.N (K = 1..3) */
         int k = 0;
         const char *num;
         if (!strncmp(nm, "direction.", 10)) num = nm + 10;
@@ -9439,40 +9472,63 @@ static void cvec_load(Model *m, const ModelOptions *opt) {
         else continue;
         int layer = atoi(num);
         if (type != 0 || cnt != (uint64_t)D) {
-            fprintf(stderr, "error: %s: %s has %llu values (type %u); this model needs %d float32 values per layer "
-                    "(the vector was made for another model)\n", opt->control_vector, nm, (unsigned long long)cnt, type, D);
-            exit(1);
+            if (err && err_cap) snprintf(err, err_cap, "%s has %llu values; this model needs %d float32 values per layer (vector was made for another model)", nm, (unsigned long long)cnt, D);
+            free(ti); unmap_file(&f); return -1;
         }
         if (layer < 0 || layer >= max_nl) {
-            fprintf(stderr, "error: %s: %s is for a layer this model does not have (it has %d; the vector was made for "
-                    "another model)\n", opt->control_vector, nm, max_nl);
-            exit(1);
+            if (err && err_cap) snprintf(err, err_cap, "%s targets layer %d but this model has %d layers", nm, layer, max_nl);
+            free(ti); unmap_file(&f); return -1;
         }
         if (m->ink && layer >= NL) per_visit = 1;
         ti[n].layer = layer; ti[n].k = k; ti[n].off = off; n++;
     }
     uint64_t data = ((uint64_t)(r.p - f.base) + align - 1) / align * align;
-    if (r.bad) { fprintf(stderr, "error: %s: damaged GGUF file\n", opt->control_vector); exit(1); }
-    int slots = (m->ink && per_visit) ? max_nl : NL;
-    m->cvec_buf = (float *)rm_aligned(m,RM_SCRATCH,sizeof(float) * (size_t)slots * CVEC_MAXK * D);
-    float *raw = (float *)calloc((size_t)slots * CVEC_MAXK * D, sizeof(float));
-    m->cvec_scale = opt->cvec_scale; m->cvec_mode = opt->cvec_mode; m->cvec_n = 0;
-    int first = opt->cvec_first, last = opt->cvec_last;
-    if (first == 0 && last == 0) last = slots - 1;
-    for (int i = 0; i < n; i++) {
-        if (data + ti[i].off + (uint64_t)D * 4 > f.size) { fprintf(stderr, "error: %s: file is cut short\n", opt->control_vector); exit(1); }
-        memcpy(raw + ((size_t)ti[i].layer * CVEC_MAXK + ti[i].k) * D, f.base + data + ti[i].off, sizeof(float) * D);
+    if (r.bad) {
+        free(ti); unmap_file(&f);
+        if (err && err_cap) snprintf(err, err_cap, "'%s': damaged GGUF file", path);
+        return -1;
     }
-    double *q = (double *)malloc(sizeof(double) * D);
+    int slots = (m->ink && per_visit) ? max_nl : NL;
+    float *buf = NULL;
+    if (runtime_dyn) {
+        buf = (float *)calloc((size_t)slots * CVEC_MAXK * (size_t)D, sizeof(float));
+        if (!buf) { free(ti); unmap_file(&f); if (err && err_cap) snprintf(err, err_cap, "out of memory"); return -1; }
+    } else {
+        buf = (float *)rm_aligned(m, RM_SCRATCH, sizeof(float) * (size_t)slots * CVEC_MAXK * (size_t)D);
+    }
+    float *raw = (float *)calloc((size_t)slots * CVEC_MAXK * (size_t)D, sizeof(float));
+    double *q = (double *)malloc(sizeof(double) * (size_t)D);
+    if (!raw || !q) {
+        if (runtime_dyn) free(buf);
+        free(raw); free(q); free(ti); unmap_file(&f);
+        if (err && err_cap) snprintf(err, err_cap, "out of memory");
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        if (data + ti[i].off + (uint64_t)D * 4 > f.size) {
+            if (runtime_dyn) free(buf);
+            free(raw); free(q); free(ti); unmap_file(&f);
+            if (err && err_cap) snprintf(err, err_cap, "'%s': file is cut short", path);
+            return -1;
+        }
+        memcpy(raw + ((size_t)ti[i].layer * CVEC_MAXK + (size_t)ti[i].k) * (size_t)D, f.base + data + ti[i].off, sizeof(float) * (size_t)D);
+    }
+    if (runtime_dyn) model_cvec_clear(m);
+    if (runtime_dyn) m->cvec_dyn = buf;
+    m->cvec_buf = buf;
+    m->cvec_scale = scale;
+    m->cvec_mode = mode;
+    m->cvec_n = 0;
+    if (first == 0 && last == 0) last = slots - 1;
     for (int l = first < 0 ? 0 : first; l <= last && l < slots; l++) {
         int K = 0;
-        float *dst = m->cvec_buf + (size_t)l * CVEC_MAXK * D;
+        float *dst = buf + (size_t)l * CVEC_MAXK * (size_t)D;
         for (int k = 0; k < CVEC_MAXK; k++) {
-            const float *src = raw + ((size_t)l * CVEC_MAXK + k) * D;
+            const float *src = raw + ((size_t)l * CVEC_MAXK + (size_t)k) * (size_t)D;
             double nn = 0;
             for (int j = 0; j < D; j++) { q[j] = src[j]; nn += q[j] * q[j]; }
             if (nn == 0) continue;
-            if (m->cvec_mode == CVEC_PROJECT) {   /* orthonormal set (Gram-Schmidt), so the directions are removed together */
+            if (m->cvec_mode == CVEC_PROJECT) {
                 double n0 = sqrt(nn);
                 for (int e = 0; e < K; e++) {
                     double dot = 0;
@@ -9481,7 +9537,7 @@ static void cvec_load(Model *m, const ModelOptions *opt) {
                 }
                 nn = 0;
                 for (int j = 0; j < D; j++) nn += q[j] * q[j];
-                if (sqrt(nn) < 1e-3 * n0) continue;   /* (nearly) the same as an earlier one */
+                if (sqrt(nn) < 1e-3 * n0) continue;
                 for (int j = 0; j < D; j++) q[j] /= sqrt(nn);
             }
             for (int j = 0; j < D; j++) dst[(size_t)K * D + j] = (float)q[j];
@@ -9494,7 +9550,45 @@ static void cvec_load(Model *m, const ModelOptions *opt) {
     }
     free(q); free(raw); free(ti);
     unmap_file(&f);
-    if (!m->cvec_n) fprintf(stderr, "warning: the control vector has no directions for layers %d-%d\n", first, last);
+    if (runtime_dyn && m->gpu && !m->ink) {
+        const float *lvecs[MAX_LAYERS] = {0};
+        int lks[MAX_LAYERS] = {0};
+        for (int l = 0; l < NL && l < MAX_LAYERS; l++) {
+            lvecs[l] = m->layers[l].cvec;
+            lks[l] = m->layers[l].cvec_k;
+        }
+        if (gpu_cvec_upload(m->gpu, NL, D, lvecs, lks) != 0) {
+            model_cvec_clear(m);
+            if (err && err_cap) snprintf(err, err_cap, "failed to upload control vector to Vulkan GPU");
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int model_cvec_set(Model *m, const char *path, float scale, int mode, int first, int last, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!m) { if (err && err_cap) snprintf(err, err_cap, "no active model"); return -1; }
+    if (!path || !*path) { model_cvec_clear(m); return 0; }
+    return cvec_load_checked(m, path, scale, mode, first, last, 1, err, err_cap);
+}
+
+int model_cvec_set_params(Model *m, float scale, int mode) {
+    if (!m) return -1;
+    m->cvec_scale = scale;
+    m->cvec_mode = (mode == CVEC_ADD) ? CVEC_ADD : CVEC_PROJECT;
+    return 0;
+}
+
+static void cvec_load(Model *m, const ModelOptions *opt) {
+    char err[512] = "";
+    if (cvec_load_checked(m, opt->control_vector, opt->cvec_scale, opt->cvec_mode,
+                          opt->cvec_first, opt->cvec_last, 0, err, sizeof err) != 0) {
+        fprintf(stderr, "error: %s\n", err[0] ? err : "failed to load control vector");
+        exit(1);
+    }
+    if (!m->cvec_n) fprintf(stderr, "warning: the control vector has no directions for layers %d-%d\n",
+                            opt->cvec_first, opt->cvec_last);
 }
 static void cvec_apply(Model *m, const Layer *L, int T) {
     int D = m->c[C_HIDDEN], HC = m->HCn, W = m->W;
@@ -13396,6 +13490,8 @@ void model_free(Model *m) {
     free(rm_store(m)->attn_sub_norm);
     free(rm_store(m)->ffn_sub_norm);
     ss_free(m->ss);
+    free(m->cvec_dyn);
+    m->cvec_dyn = NULL;
     lora_runtime_free(m->lora);
     m->lora = NULL;
     m->lora_active = 0;

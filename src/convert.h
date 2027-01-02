@@ -12,6 +12,12 @@ typedef struct {
     int quiet;                /* 1 = suppress stderr progress */
     int hadamard;             /* P2.2: 1 = apply offline Rademacher + Hadamard outlier rotation before low-bit quant */
     int hadamard_block;       /* 32, 64 (default), 128, or 256 */
+    /* Wave ML4: Auto mixed-bit quantization under a VRAM or exact file-size budget */
+    uint64_t vram_target_bytes;
+    uint64_t size_target_bytes;
+    const char *imatrix_path;       /* optional QIMAT01 calibration file */
+    const char *dense_imatrix_path; /* optional QDIMAT01 calibration file */
+    int no_hadamard;                /* 1 = user explicitly passed --no-hadamard */
     /* Optional live progress / cancellation callback (pct in 0..100, eta_s < 0 if unknown).
        Return non-zero to cancel conversion cleanly (deletes .part output). */
     int (*progress_cb)(void *user, double pct, uint64_t written_bytes, const char *detail, double eta_s);
@@ -29,9 +35,17 @@ typedef struct {
     int repack;                 /* 1 = emit WT_RP_* tiles where eligible (default 1) */
     const char *dense_imatrix;  /* optional QDIMAT01 file path */
     const char *imatrix;        /* optional QIMAT01 file path */
+    uint64_t vram_target_bytes; /* Wave ML4: GPU VRAM target (reserves KV + workspace headroom) */
+    uint64_t size_target_bytes; /* Wave ML4: exact .vklm output byte target */
+    int no_hadamard;            /* 1 = user explicitly passed --no-hadamard */
     int threads;
     int quiet;
+    int (*progress_cb)(void *user, double pct, uint64_t written_bytes, const char *detail, double eta_s);
+    void *progress_user;
 } RequantOptions;
+
+/* Wave ML4: parse human byte size strings like "8G", "6.5GB", "512MiB", "450M", "400000000". Returns 0 on success. */
+int vkllm_parse_byte_size(const char *s, uint64_t *out_bytes);
 
 typedef struct {
     const char *src_path;       /* input MoE .vklm file */

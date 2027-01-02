@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type {
+  AdapterItem,
   Capabilities,
   ChatMessage,
   ConvertibleSource,
   DraftSidecar,
   DriveInfo,
+  EvalReportItem,
   HardwareInfo,
   ImportProgress,
   LibraryModel,
@@ -13,6 +15,7 @@ import type {
   SessionSummary,
   SettingsState,
   TurnTimings,
+  VectorItem,
 } from './types';
 import {
   ApiError,
@@ -69,6 +72,9 @@ export function App() {
   const [models, setModels] = useState<LibraryModel[]>([]);
   const [drafts, setDrafts] = useState<DraftSidecar[]>([]);
   const [convertible, setConvertible] = useState<ConvertibleSource[]>([]);
+  const [adapters, setAdapters] = useState<AdapterItem[]>([]);
+  const [vectors, setVectors] = useState<VectorItem[]>([]);
+  const [evalReports, setEvalReports] = useState<EvalReportItem[]>([]);
   const [roots, setRoots] = useState<ScanRoot[]>([]);
   const [drives, setDrives] = useState<DriveInfo[]>([]);
   const [defaultDestDir, setDefaultDestDir] = useState('');
@@ -111,6 +117,9 @@ export function App() {
       setModels(lib.models || []);
       setDrafts(lib.drafts || []);
       setConvertible(lib.convertible || []);
+      setAdapters(lib.adapters || []);
+      setVectors(lib.vectors || []);
+      setEvalReports(lib.eval_reports || []);
       setRoots(lib.roots || []);
       setDefaultDestDir(lib.default_dest_dir || lib.models_dir || '');
       setCapabilities(lib.capabilities || { vision: false, asr: false, tts: false });
@@ -871,6 +880,8 @@ export function App() {
         onClose={() => setInspectorOpen(false)}
         settings={settings}
         hardware={hardware}
+        adapters={adapters}
+        vectors={vectors}
         lastTimings={lastTimings}
         saving={savingSettings}
         attachingDraft={attachingDraft}
@@ -879,6 +890,11 @@ export function App() {
           setHubTab('drafts');
           setHubOpen(true);
           refreshDrives();
+        }}
+        onOpenLab={() => {
+          setHubTab('lab');
+          setHubOpen(true);
+          refreshLibrary();
         }}
         onDetachDraft={handleDetachDraft}
       />
@@ -891,16 +907,21 @@ export function App() {
         models={models}
         drafts={drafts}
         convertible={convertible}
+        adapters={adapters}
+        vectors={vectors}
+        evalReports={evalReports}
         roots={roots}
         drives={drives}
         defaultDestDir={defaultDestDir}
         hardware={hardware}
+        settings={settings}
         speculation={settings?.speculation}
         loadingModel={loadingModel}
         attachingDraft={attachingDraft}
         scanProg={scanProg}
         importJob={importJob}
         onLoadModel={handleLoadModel}
+        onApplySettings={handleApplySettings}
         onAttachDraft={handleAttachDraft}
         onDetachDraft={handleDetachDraft}
         onStartScan={handleStartScan}

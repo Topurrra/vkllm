@@ -8821,6 +8821,184 @@ static void srv_scan_drafts_shallow(cJSON *arr, const Srv *S, const char *dir, i
 #endif
 }
 
+static char *srv_slurp_utf8(const char *path, size_t max_bytes, size_t *out_len);
+
+static void srv_add_eval_report_obj(cJSON *arr, const char *path) {
+    size_t len = 0;
+    char *txt = srv_slurp_utf8(path, 512u * 1024u, &len);
+    if (!txt) return;
+    cJSON *j = cJSON_ParseWithLength(txt, len);
+    free(txt);
+    if (!j || !cJSON_IsObject(j)) { cJSON_Delete(j); return; }
+    const cJSON *sc = cJSON_GetObjectItemCaseSensitive(j, "schema");
+    if (!cJSON_IsString(sc) || strcmp(sc->valuestring, "vkllm.eval/v1") != 0) { cJSON_Delete(j); return; }
+    cJSON *o = cJSON_CreateObject();
+    if (o) {
+        char stem[256]; srv_stem(path, stem, sizeof stem);
+        cJSON_AddStringToObject(o, "name", stem);
+        cJSON_AddStringToObject(o, "path", path);
+        const char *str_keys[] = { "model" };
+        for (size_t i = 0; i < 1; i++) {
+            const cJSON *v = cJSON_GetObjectItemCaseSensitive(j, str_keys[i]);
+            if (cJSON_IsString(v)) cJSON_AddStringToObject(o, str_keys[i], v->valuestring);
+        }
+        static const char *const num_keys[] = {
+            "ppl", "ppl_tokens", "prefill_tok_per_s", "coding_passed", "coding_total",
+            "json_passed", "json_total", "avg_think_tokens", "think_closed_pct",
+            "refusal_count", "refusal_total", "refusal_rate_pct", "decode_tok_per_s", "elapsed_s"
+        };
+        for (size_t i = 0; i < sizeof(num_keys) / sizeof(num_keys[0]); i++) {
+            const cJSON *v = cJSON_GetObjectItemCaseSensitive(j, num_keys[i]);
+            if (cJSON_IsNumber(v)) cJSON_AddNumberToObject(o, num_keys[i], v->valuedouble);
+        }
+        cJSON_AddItemToArray(arr, o);
+    }
+    cJSON_Delete(j);
+}
+
+static void srv_scan_lab_assets_shallow(cJSON *adapters, cJSON *vectors, cJSON *evals,
+                                        const char *dir, int depth,
+                                        char (*seen)[1024], int *nseen, int max_seen) {
+    if (!dir || !*dir || depth < 0 || *nseen >= max_seen) return;
+#ifdef _WIN32
+    wchar_t wpat[1120];
+    char pat[1120];
+    if (snprintf(pat, sizeof pat, "%s\\*", dir) >= (int)sizeof pat) return;
+    if (!MultiByteToWideChar(CP_UTF8, 0, pat, -1, wpat, 1120)) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wpat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        char nm[260] = "";
+        if (!WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, nm, (int)sizeof nm, NULL, NULL)) continue;
+        if (!strcmp(nm, ".") || !strcmp(nm, "..") || nm[0] == '.') continue;
+        char child[1024];
+        if (snprintf(child, sizeof child, "%s\\%s", dir, nm) >= (int)sizeof child) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            char acfg[1100];
+            snprintf(acfg, sizeof acfg, "%s\\adapter_config.json", child);
+            if (adapters && file_exists(acfg)) {
+                int dup = 0;
+                for (int i = 0; i < *nseen; ++i) if (srv_path_equal(seen[i], child)) { dup = 1; break; }
+                if (!dup && *nseen < max_seen) {
+                    snprintf(seen[(*nseen)++], 1024, "%s", child);
+                    cJSON *o = cJSON_CreateObject();
+                    if (o) {
+                        cJSON_AddStringToObject(o, "name", nm);
+                        cJSON_AddStringToObject(o, "path", child);
+                        cJSON_AddStringToObject(o, "kind", "peft");
+                        cJSON_AddNumberToObject(o, "size_mb", floor(((double)srv_dir_files_size(child) / 1e6) * 10.0 + 0.5) / 10.0);
+                        cJSON_AddItemToArray(adapters, o);
+                    }
+                }
+            } else if (depth > 0) {
+                srv_scan_lab_assets_shallow(adapters, vectors, evals, child, depth - 1, seen, nseen, max_seen);
+            }
+            continue;
+        }
+        uint64_t fsz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+        int is_eval = evals && srv_ends_with_ci(nm, ".eval.json");
+        int is_vec = vectors && (srv_ends_with_ci(nm, ".cvec") || srv_ends_with_ci(nm, ".cvec.gguf") ||
+                                 (srv_ends_with_ci(nm, ".gguf") && (srv_contains_ci(nm, "cvec") || srv_contains_ci(nm, "vector") || srv_contains_ci(nm, "steer")) && fsz < 256ULL * 1024ULL * 1024ULL));
+        int is_lora = adapters && ((srv_ends_with_ci(nm, ".safetensors") && (srv_contains_ci(nm, "adapter") || srv_contains_ci(nm, "lora"))) ||
+                                   (srv_ends_with_ci(nm, ".gguf") && srv_contains_ci(nm, "lora") && fsz < 2048ULL * 1024ULL * 1024ULL));
+        if (!is_eval && !is_vec && !is_lora) continue;
+        int dup = 0;
+        for (int i = 0; i < *nseen; ++i) if (srv_path_equal(seen[i], child)) { dup = 1; break; }
+        if (dup || *nseen >= max_seen) continue;
+        snprintf(seen[(*nseen)++], 1024, "%s", child);
+        if (is_eval) {
+            srv_add_eval_report_obj(evals, child);
+        } else if (is_vec) {
+            cJSON *o = cJSON_CreateObject();
+            if (o) {
+                cJSON_AddStringToObject(o, "name", nm);
+                cJSON_AddStringToObject(o, "path", child);
+                cJSON_AddNumberToObject(o, "size_mb", floor(((double)fsz / 1e6) * 100.0 + 0.5) / 100.0);
+                cJSON_AddItemToArray(vectors, o);
+            }
+        } else if (is_lora) {
+            cJSON *o = cJSON_CreateObject();
+            if (o) {
+                cJSON_AddStringToObject(o, "name", nm);
+                cJSON_AddStringToObject(o, "path", child);
+                cJSON_AddStringToObject(o, "kind", srv_ends_with_ci(nm, ".gguf") ? "gguf" : "safetensors");
+                cJSON_AddNumberToObject(o, "size_mb", floor(((double)fsz / 1e6) * 10.0 + 0.5) / 10.0);
+                cJSON_AddItemToArray(adapters, o);
+            }
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        const char *nm = e->d_name;
+        if (!strcmp(nm, ".") || !strcmp(nm, "..") || nm[0] == '.') continue;
+        char child[1024];
+        if (snprintf(child, sizeof child, "%s/%s", dir, nm) >= (int)sizeof child) continue;
+        struct stat st;
+        if (lstat(child, &st) != 0 || S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            char acfg[1100];
+            snprintf(acfg, sizeof acfg, "%s/adapter_config.json", child);
+            if (adapters && file_exists(acfg)) {
+                int dup = 0;
+                for (int i = 0; i < *nseen; ++i) if (srv_path_equal(seen[i], child)) { dup = 1; break; }
+                if (!dup && *nseen < max_seen) {
+                    snprintf(seen[(*nseen)++], 1024, "%s", child);
+                    cJSON *o = cJSON_CreateObject();
+                    if (o) {
+                        cJSON_AddStringToObject(o, "name", nm);
+                        cJSON_AddStringToObject(o, "path", child);
+                        cJSON_AddStringToObject(o, "kind", "peft");
+                        cJSON_AddNumberToObject(o, "size_mb", floor(((double)srv_dir_files_size(child) / 1e6) * 10.0 + 0.5) / 10.0);
+                        cJSON_AddItemToArray(adapters, o);
+                    }
+                }
+            } else if (depth > 0) {
+                srv_scan_lab_assets_shallow(adapters, vectors, evals, child, depth - 1, seen, nseen, max_seen);
+            }
+            continue;
+        }
+        uint64_t fsz = (uint64_t)st.st_size;
+        int is_eval = evals && srv_ends_with_ci(nm, ".eval.json");
+        int is_vec = vectors && (srv_ends_with_ci(nm, ".cvec") || srv_ends_with_ci(nm, ".cvec.gguf") ||
+                                 (srv_ends_with_ci(nm, ".gguf") && (srv_contains_ci(nm, "cvec") || srv_contains_ci(nm, "vector") || srv_contains_ci(nm, "steer")) && fsz < 256ULL * 1024ULL * 1024ULL));
+        int is_lora = adapters && ((srv_ends_with_ci(nm, ".safetensors") && (srv_contains_ci(nm, "adapter") || srv_contains_ci(nm, "lora"))) ||
+                                   (srv_ends_with_ci(nm, ".gguf") && srv_contains_ci(nm, "lora") && fsz < 2048ULL * 1024ULL * 1024ULL));
+        if (!is_eval && !is_vec && !is_lora) continue;
+        int dup = 0;
+        for (int i = 0; i < *nseen; ++i) if (srv_path_equal(seen[i], child)) { dup = 1; break; }
+        if (dup || *nseen >= max_seen) continue;
+        snprintf(seen[(*nseen)++], 1024, "%s", child);
+        if (is_eval) {
+            srv_add_eval_report_obj(evals, child);
+        } else if (is_vec) {
+            cJSON *o = cJSON_CreateObject();
+            if (o) {
+                cJSON_AddStringToObject(o, "name", nm);
+                cJSON_AddStringToObject(o, "path", child);
+                cJSON_AddNumberToObject(o, "size_mb", floor(((double)fsz / 1e6) * 100.0 + 0.5) / 100.0);
+                cJSON_AddItemToArray(vectors, o);
+            }
+        } else if (is_lora) {
+            cJSON *o = cJSON_CreateObject();
+            if (o) {
+                cJSON_AddStringToObject(o, "name", nm);
+                cJSON_AddStringToObject(o, "path", child);
+                cJSON_AddStringToObject(o, "kind", srv_ends_with_ci(nm, ".gguf") ? "gguf" : "safetensors");
+                cJSON_AddNumberToObject(o, "size_mb", floor(((double)fsz / 1e6) * 10.0 + 0.5) / 10.0);
+                cJSON_AddItemToArray(adapters, o);
+            }
+        }
+    }
+    closedir(d);
+#endif
+}
+
 static char *srv_list_library(void *user, int *status) {
     Srv *S = (Srv *)user;
     char root[1024], def_dest[1024];
@@ -8831,9 +9009,10 @@ static char *srv_list_library(void *user, int *status) {
     char (*seen)[1024] = (char (*)[1024])calloc(1024, 1024);
     char (*cseen)[1024] = (char (*)[1024])calloc(256, 1024);
     char (*dseen)[1024] = (char (*)[1024])calloc(256, 1024);
+    char (*lseen)[1024] = (char (*)[1024])calloc(256, 1024);
     char (*roots)[1024] = (char (*)[1024])calloc(64, 1024);
     int is_custom[64] = {0};
-    int nseen = 0, ncseen = 0, ndseen = 0;
+    int nseen = 0, ncseen = 0, ndseen = 0, nlseen = 0;
     int nroots = roots ? srv_collect_roots(S, roots, is_custom, 64) : 0;
 
     char asr_p[1024] = "", tts_p[1024] = "";
@@ -8841,7 +9020,7 @@ static char *srv_list_library(void *user, int *status) {
 
     server_json_enter();
     cJSON *res = cJSON_CreateObject();
-    if (!res) { server_json_leave(); free(seen); free(cseen); free(dseen); free(roots); *status = 500; return NULL; }
+    if (!res) { server_json_leave(); free(seen); free(cseen); free(dseen); free(lseen); free(roots); *status = 500; return NULL; }
     cJSON_AddStringToObject(res, "active_model", S->model_id);
     cJSON_AddStringToObject(res, "active_path", S->base.model);
     cJSON_AddStringToObject(res, "models_dir", root);
@@ -8866,6 +9045,9 @@ static char *srv_list_library(void *user, int *status) {
     cJSON *arr = cJSON_AddArrayToObject(res, "models");
     cJSON *conv_arr = cJSON_AddArrayToObject(res, "convertible");
     cJSON *drafts_arr = cJSON_AddArrayToObject(res, "drafts");
+    cJSON *adapters_arr = cJSON_AddArrayToObject(res, "adapters");
+    cJSON *vectors_arr = cJSON_AddArrayToObject(res, "vectors");
+    cJSON *evals_arr = cJSON_AddArrayToObject(res, "eval_reports");
     cJSON *roots_arr = cJSON_AddArrayToObject(res, "roots");
 
     for (int ri = 0; ri < nroots; ++ri) {
@@ -8875,6 +9057,8 @@ static char *srv_list_library(void *user, int *status) {
             srv_scan_convertible_shallow(conv_arr, roots[ri], 2, cseen, &ncseen, 256);
         if (drafts_arr && dseen)
             srv_scan_drafts_shallow(drafts_arr, S, roots[ri], 2, dseen, &ndseen, 256);
+        if (lseen)
+            srv_scan_lab_assets_shallow(adapters_arr, vectors_arr, evals_arr, roots[ri], 2, lseen, &nlseen, 256);
         if (roots_arr) {
             cJSON *ro = cJSON_CreateObject();
             if (ro) {
@@ -8886,12 +9070,19 @@ static char *srv_list_library(void *user, int *status) {
             }
         }
     }
+    if (lseen && def_dest[0]) {
+        char lab_dir[1100];
+        snprintf(lab_dir, sizeof lab_dir, "%s/lab", def_dest);
+        if (convert_dir_exists(lab_dir))
+            srv_scan_lab_assets_shallow(adapters_arr, vectors_arr, evals_arr, lab_dir, 1, lseen, &nlseen, 256);
+    }
     char *out = cJSON_PrintUnformatted(res);
     cJSON_Delete(res);
     server_json_leave();
     free(seen);
     free(cseen);
     free(dseen);
+    free(lseen);
     free(roots);
     *status = out ? 200 : 500;
     return out;
@@ -9371,6 +9562,11 @@ static char *srv_build_config_json(const Srv *S, int is_post, int saved, int rel
         cJSON_AddStringToObject(res, "solospec", solo_on ? S->base.solospec : "");
         cJSON_AddStringToObject(res, "solospec_detected", lightning ? (detected[0] ? detected : S->base.solospec) : "");
         cJSON_AddStringToObject(res, "lora", S->base.lora);
+        cJSON_AddStringToObject(res, "control_vector", S->base.control_vector);
+        cJSON_AddNumberToObject(res, "control_vector_scale", S->base.control_vector_scale);
+        cJSON_AddStringToObject(res, "control_vector_mode", S->base.control_vector_mode[0] ? S->base.control_vector_mode : "project");
+        cJSON_AddStringToObject(res, "control_vector_layers", S->base.control_vector_layers);
+        cJSON_AddNumberToObject(res, "control_vector_active_layers", S->m ? model_cvec_layers(S->m) : 0);
         cJSON *larr = cJSON_AddArrayToObject(res, "lora_adapters");
         if (larr && S->m) {
             int nlora = model_lora_count(S->m);
@@ -9732,6 +9928,70 @@ static char *srv_manage_config(void *user, cJSON *body, int is_post, int *status
             scs[i] = cJSON_IsNumber(it) ? (float)it->valuedouble : 1.0f;
         }
         if (ns > 0 && model_lora_set_scales(S->m, ns, scs) == 0) {
+            srv_radix_clear(S);
+            model_reset(S->m);
+        }
+    }
+
+    /* Wave ML4: Live control-vector hot-swap & instant scale/mode adjustment (< 20 ms, zero base reload) */
+    cJSON *jcvec = cJSON_GetObjectItemCaseSensitive(body, "control_vector");
+    cJSON *jcvsc = cJSON_GetObjectItemCaseSensitive(body, "control_vector_scale");
+    cJSON *jcvmd = cJSON_GetObjectItemCaseSensitive(body, "control_vector_mode");
+    cJSON *jcvly = cJSON_GetObjectItemCaseSensitive(body, "control_vector_layers");
+    int cvec_file_changed = 0, cvec_param_changed = 0;
+    if (jcvsc && cJSON_IsNumber(jcvsc) && isfinite(jcvsc->valuedouble)) {
+        double sc = jcvsc->valuedouble;
+        if (sc < -4.0) sc = -4.0; else if (sc > 4.0) sc = 4.0;
+        S->base.control_vector_scale = sc;
+        cvec_param_changed = 1;
+        srv_add_changed(changed, &nchanged, 32, "control_vector_scale");
+    }
+    if (jcvmd && cJSON_IsString(jcvmd) && jcvmd->valuestring) {
+        const char *mv = jcvmd->valuestring;
+        if (!strcmp(mv, "add") || !strcmp(mv, "project")) {
+            snprintf(S->base.control_vector_mode, sizeof S->base.control_vector_mode, "%s", mv);
+            cvec_param_changed = 1;
+            srv_add_changed(changed, &nchanged, 32, "control_vector_mode");
+        }
+    }
+    if (jcvly && cJSON_IsString(jcvly) && jcvly->valuestring) {
+        snprintf(S->base.control_vector_layers, sizeof S->base.control_vector_layers, "%s", jcvly->valuestring);
+        cvec_file_changed = 1;
+        srv_add_changed(changed, &nchanged, 32, "control_vector_layers");
+    }
+    if (jcvec && cJSON_IsString(jcvec) && jcvec->valuestring) {
+        const char *cv = jcvec->valuestring;
+        if (!S->m) return srv_json_err(status, 400, "Live control-vector hot-swap requires a classic loaded model.");
+        if (!cv[0] || !strcmp(cv, "none")) {
+            model_cvec_clear(S->m);
+            S->base.control_vector[0] = 0;
+            srv_radix_clear(S);
+            model_reset(S->m);
+            srv_add_changed(changed, &nchanged, 32, "control_vector");
+            cvec_file_changed = 0; cvec_param_changed = 0;
+        } else {
+            snprintf(S->base.control_vector, sizeof S->base.control_vector, "%s", cv);
+            cvec_file_changed = 1;
+            srv_add_changed(changed, &nchanged, 32, "control_vector");
+        }
+    }
+    if (S->m && S->base.control_vector[0]) {
+        int cmode = !strcmp(S->base.control_vector_mode, "add") ? CVEC_ADD : CVEC_PROJECT;
+        if (cvec_file_changed) {
+            int first = 0, last = 0;
+            if (S->base.control_vector_layers[0]) {
+                if (sscanf(S->base.control_vector_layers, "%d-%d", &first, &last) != 2) {
+                    first = last = atoi(S->base.control_vector_layers);
+                }
+            }
+            char cerr[256] = "";
+            if (model_cvec_set(S->m, S->base.control_vector, (float)S->base.control_vector_scale,
+                               cmode, first, last, cerr, sizeof cerr) != 0)
+                return srv_json_err(status, 400, cerr[0] ? cerr : "Failed to load control vector.");
+            srv_radix_clear(S);
+            model_reset(S->m);
+        } else if (cvec_param_changed) {
+            model_cvec_set_params(S->m, (float)S->base.control_vector_scale, cmode);
             srv_radix_clear(S);
             model_reset(S->m);
         }
@@ -10385,13 +10645,16 @@ static int run_convert_cli(int argc, char **argv) {
     int expert_type = WT_Q4, dense_type = WT_Q4;
     int dense_set = 0, experts_set = 0;
     int repack = 1, threads = s.threads, quiet = s.quiet;
-    int hadamard = 0, hadamard_block = 64;
+    int hadamard = 0, no_hadamard = 0, hadamard_block = 64;
+    uint64_t vram_target_bytes = 0, size_target_bytes = 0;
+    const char *imatrix_path = NULL, *dense_imatrix_path = NULL;
 
     for (int i = 2; i < argc; ++i) {
         const char *a = argv[i];
         if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
             fputs("usage: vkllm --convert <hf_folder_or_gguf> [out.vklm] [--quant q4|kf4|iq4nl|q3|q2|tq2|q8|f32]\n"
                   "             [--dense q4|kf4|iq4nl|q3|q2|tq2|q8|f32] [--experts q4|kf4|iq4nl|q3|q2|tq2|q8|f32]\n"
+                  "             [--vram-target 8G] [--size-target 6.4G] [--imatrix FILE] [--dense-imatrix FILE]\n"
                   "             [--hadamard|--no-hadamard] [--hadamard-block 64|128] [--no-repack] [-t N] [-q]\n", stdout);
             return 0;
         } else if (!strcmp(a, "--quant")) {
@@ -10422,9 +10685,25 @@ static int run_convert_cli(int argc, char **argv) {
             }
             experts_set = 1;
         } else if (!strcmp(a, "--hadamard")) {
-            hadamard = 1;
+            hadamard = 1; no_hadamard = 0;
         } else if (!strcmp(a, "--no-hadamard")) {
-            hadamard = 0;
+            hadamard = 0; no_hadamard = 1;
+        } else if (!strcmp(a, "--vram-target")) {
+            if (i + 1 >= argc || vkllm_parse_byte_size(argv[++i], &vram_target_bytes) != 0) {
+                fputs("error: --vram-target requires a size like 8G, 6GB, or 500M\n", stderr); return 1;
+            }
+            quant_label = "auto";
+        } else if (!strcmp(a, "--size-target")) {
+            if (i + 1 >= argc || vkllm_parse_byte_size(argv[++i], &size_target_bytes) != 0) {
+                fputs("error: --size-target requires a size like 6.4G, 450M, or 400000000\n", stderr); return 1;
+            }
+            quant_label = "auto";
+        } else if (!strcmp(a, "--imatrix")) {
+            if (i + 1 >= argc) { fputs("error: --imatrix requires a file path\n", stderr); return 1; }
+            imatrix_path = argv[++i];
+        } else if (!strcmp(a, "--dense-imatrix")) {
+            if (i + 1 >= argc) { fputs("error: --dense-imatrix requires a file path\n", stderr); return 1; }
+            dense_imatrix_path = argv[++i];
         } else if (!strcmp(a, "--hadamard-block")) {
             if (i + 1 >= argc) { fputs("error: --hadamard-block requires 32, 64, 128, or 256\n", stderr); return 1; }
             hadamard_block = atoi(argv[++i]);
@@ -10486,7 +10765,12 @@ static int run_convert_cli(int argc, char **argv) {
         .threads = threads,
         .quiet = quiet,
         .hadamard = hadamard,
-        .hadamard_block = hadamard_block
+        .hadamard_block = hadamard_block,
+        .vram_target_bytes = vram_target_bytes,
+        .size_target_bytes = size_target_bytes,
+        .imatrix_path = imatrix_path,
+        .dense_imatrix_path = dense_imatrix_path,
+        .no_hadamard = no_hadamard
     };
     char err[512] = "";
     console_init();
@@ -10513,13 +10797,14 @@ static int run_requant_cli(int argc, char **argv) {
     ropt.hadamard = 1;
     ropt.hadamard_block = 64;
     ropt.repack = 1;
-    int dense_set = 0, experts_set = 0;
+    int dense_set = 0, experts_set = 0, keep_head_set = 0;
 
     for (int i = 2; i < argc; ++i) {
         const char *a = argv[i];
         if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
             fputs("usage: vkllm --requant <in.vklm> <out.vklm> [--quant q2|q3|tq2|q4|kf4|q8]\n"
                   "             [--dense q2|q3|tq2|q4|kf4|q8] [--experts q2|q3|tq2|q4|kf4|q8]\n"
+                  "             [--vram-target 8G] [--size-target 6.4G] [--imatrix FILE] [--dense-imatrix FILE]\n"
                   "             [--hadamard|--no-hadamard] [--hadamard-block 64|128]\n"
                   "             [--keep-head|--requant-head] [--no-repack] [-t N] [-q]\n", stdout);
             return 0;
@@ -10543,13 +10828,21 @@ static int run_requant_cli(int argc, char **argv) {
                 fprintf(stderr, "error: unknown --experts '%s'\n", argv[i]); return 1;
             }
             experts_set = 1;
-        } else if (!strcmp(a, "--hadamard")) { ropt.hadamard = 1; }
-        else if (!strcmp(a, "--no-hadamard")) { ropt.hadamard = 0; }
-        else if (!strcmp(a, "--hadamard-block")) {
+        } else if (!strcmp(a, "--hadamard")) { ropt.hadamard = 1; ropt.no_hadamard = 0; }
+        else if (!strcmp(a, "--no-hadamard")) { ropt.hadamard = 0; ropt.no_hadamard = 1; }
+        else if (!strcmp(a, "--vram-target")) {
+            if (i + 1 >= argc || vkllm_parse_byte_size(argv[++i], &ropt.vram_target_bytes) != 0) {
+                fputs("error: --vram-target requires a size like 8G, 6GB, or 500M\n", stderr); return 1;
+            }
+        } else if (!strcmp(a, "--size-target")) {
+            if (i + 1 >= argc || vkllm_parse_byte_size(argv[++i], &ropt.size_target_bytes) != 0) {
+                fputs("error: --size-target requires a size like 6.4G, 450M, or 400000000\n", stderr); return 1;
+            }
+        } else if (!strcmp(a, "--hadamard-block")) {
             if (i + 1 >= argc) { fputs("error: --hadamard-block requires 32, 64, 128, or 256\n", stderr); return 1; }
             ropt.hadamard_block = atoi(argv[++i]);
-        } else if (!strcmp(a, "--keep-head")) { ropt.keep_head = 1; }
-        else if (!strcmp(a, "--requant-head")) { ropt.keep_head = 0; }
+        } else if (!strcmp(a, "--keep-head")) { ropt.keep_head = 1; keep_head_set = 1; }
+        else if (!strcmp(a, "--requant-head")) { ropt.keep_head = 0; keep_head_set = 1; }
         else if (!strcmp(a, "--no-repack")) { ropt.repack = 0; }
         else if (!strcmp(a, "--dense-imatrix")) { if (i + 1 < argc) ropt.dense_imatrix = argv[++i]; }
         else if (!strcmp(a, "--imatrix")) { if (i + 1 < argc) ropt.imatrix = argv[++i]; }
@@ -10564,6 +10857,8 @@ static int run_requant_cli(int argc, char **argv) {
         fputs("usage: vkllm --requant <in.vklm> <out.vklm> [--quant q2|q3|tq2|q4|kf4|q8] [--hadamard|--no-hadamard]\n", stderr);
         return 1;
     }
+    if ((ropt.vram_target_bytes > 0 || ropt.size_target_bytes > 0) && !keep_head_set)
+        ropt.keep_head = 0;
     char err[512] = "";
     console_init();
     if (vkllm_requant_vklm(&ropt, err, sizeof err) != 0) {
@@ -11126,6 +11421,24 @@ static int srv_conv_progress_cb(void *user, double pct, uint64_t written_bytes,
     if (!ctx || !ctx->sink) return 0;
     double done_gb = written_bytes > 0 ? ((double)written_bytes / 1e9) : -1.0;
     return srv_emit_progress(ctx->sink, "convert", ctx->file, pct, done_gb, -1.0, -1.0, eta_s, detail);
+}
+
+static int srv_lab_progress_cb(void *user, const char *stage, double pct, const char *detail) {
+    SrvConvProgCtx *ctx = (SrvConvProgCtx *)user;
+    if (!ctx || !ctx->sink) return 0;
+    return srv_emit_progress(ctx->sink, stage ? stage : "lab", ctx->file, pct, -1.0, -1.0, -1.0, -1.0, detail);
+}
+
+static void srv_sanitize_filename(const char *src, char *dst, size_t cap) {
+    size_t j = 0;
+    for (size_t i = 0; src && src[i] && j + 1 < cap; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (isalnum(c) || c == '-' || c == '_' || c == '.') dst[j++] = (char)c;
+        else if (c == ' ') dst[j++] = '-';
+    }
+    while (j > 0 && dst[j - 1] == '.') j--;
+    dst[j] = 0;
+    if (!dst[0] && cap > 4) snprintf(dst, cap, "lab");
 }
 
 static int hf_download_with_progress(const char *url, const char *part_path, const char *label,
@@ -12331,6 +12644,19 @@ static char *srv_import_model(void *user, const char *action, cJSON *body, const
         int use_had = (wt == WT_Q2A || wt == WT_Q3);
         cJSON *jhad = cJSON_GetObjectItemCaseSensitive(body, "hadamard");
         if (jhad && cJSON_IsBool(jhad)) use_had = cJSON_IsTrue(jhad);
+        uint64_t vram_target_bytes = 0, size_target_bytes = 0;
+        cJSON *jvram = cJSON_GetObjectItemCaseSensitive(body, "vram_target");
+        if (jvram && cJSON_IsString(jvram) && jvram->valuestring && jvram->valuestring[0]) {
+            if (vkllm_parse_byte_size(jvram->valuestring, &vram_target_bytes) != 0)
+                return srv_json_err(status, 400, "Invalid 'vram_target' (use e.g. 8G, 6G, 4G, 500M).");
+            qlabel = "auto";
+        }
+        cJSON *jsz = cJSON_GetObjectItemCaseSensitive(body, "size_target");
+        if (jsz && cJSON_IsString(jsz) && jsz->valuestring && jsz->valuestring[0]) {
+            if (vkllm_parse_byte_size(jsz->valuestring, &size_target_bytes) != 0)
+                return srv_json_err(status, 400, "Invalid 'size_target' (use e.g. 6.4G, 420M).");
+            qlabel = "auto";
+        }
 
         const char *opt_name = NULL;
         cJSON *jname = cJSON_GetObjectItemCaseSensitive(body, "out_name");
@@ -12338,7 +12664,7 @@ static char *srv_import_model(void *user, const char *action, cJSON *body, const
             opt_name = jname->valuestring;
 
         char qtag[32];
-        snprintf(qtag, sizeof qtag, "%s%s", qlabel, use_had ? "-had" : "");
+        snprintf(qtag, sizeof qtag, "%s%s", qlabel, (use_had && !vram_target_bytes && !size_target_bytes) ? "-had" : "");
 
         char out_path[1100];
         if (convert_make_out_path(src_dir, dest_dir, qtag, opt_name, out_path, sizeof out_path) != 0)
@@ -12387,6 +12713,8 @@ static char *srv_import_model(void *user, const char *action, cJSON *body, const
             .dense_type = wt,
             .repack = 1,
             .hadamard = use_had,
+            .vram_target_bytes = vram_target_bytes,
+            .size_target_bytes = size_target_bytes,
             .threads = conv_threads,
             .quiet = 0,
             .progress_cb = sink ? srv_conv_progress_cb : NULL,
@@ -12418,6 +12746,496 @@ static char *srv_import_model(void *user, const char *action, cJSON *body, const
         server_json_leave();
         *status = out ? 200 : 500;
         return out;
+    }
+
+    if (!strcmp(action, "lab")) {
+        cJSON *jop = cJSON_GetObjectItemCaseSensitive(body, "op");
+        if (!jop || !cJSON_IsString(jop) || !jop->valuestring || !jop->valuestring[0])
+            return srv_json_err(status, 400, "Missing Model Lab operation 'op'.");
+        const char *op = jop->valuestring;
+        char lab_dir[1100];
+        size_t dl = strlen(dest_dir);
+        while (dl > 1 && (dest_dir[dl - 1] == '/' || dest_dir[dl - 1] == '\\')) --dl;
+        snprintf(lab_dir, sizeof lab_dir, "%.*s/lab", (int)dl, dest_dir);
+        (void)make_dirs(dest_dir);
+        (void)make_dirs(lab_dir);
+
+        int lab_threads = S->base.threads > 0 ? S->base.threads : 0;
+        cJSON *jm = cJSON_GetObjectItemCaseSensitive(body, "model");
+        const char *req_model = (jm && cJSON_IsString(jm) && jm->valuestring && jm->valuestring[0]) ? jm->valuestring : S->base.model;
+        char target_path[1024] = "";
+        if (req_model && req_model[0]) {
+            srv_resolve_model_locator(S, req_model, target_path, sizeof target_path);
+            if (!target_path[0]) snprintf(target_path, sizeof target_path, "%s", req_model);
+        }
+
+        if (!strcmp(op, "eval")) {
+            if (!target_path[0] || !file_exists(target_path))
+                return srv_json_err(status, 400, "Select a valid local model file to evaluate.");
+            const char *suite = "all";
+            cJSON *jsu = cJSON_GetObjectItemCaseSensitive(body, "suite");
+            if (jsu && cJSON_IsString(jsu) && jsu->valuestring && jsu->valuestring[0]) suite = jsu->valuestring;
+            const char *baseline = NULL;
+            cJSON *jbl = cJSON_GetObjectItemCaseSensitive(body, "baseline");
+            if (jbl && cJSON_IsString(jbl) && jbl->valuestring && jbl->valuestring[0]) baseline = jbl->valuestring;
+            int eval_win = 512;
+            cJSON *jwin = cJSON_GetObjectItemCaseSensitive(body, "eval_window");
+            if (jwin && cJSON_IsNumber(jwin) && (int)jwin->valuedouble >= 64) eval_win = (int)jwin->valuedouble;
+
+            char stem[200], clean_name[200], rep_path[1200];
+            srv_stem(target_path, stem, sizeof stem);
+            cJSON *jtag = cJSON_GetObjectItemCaseSensitive(body, "tag");
+            if (jtag && cJSON_IsString(jtag) && jtag->valuestring && jtag->valuestring[0]) {
+                char ctag[96]; srv_sanitize_filename(jtag->valuestring, ctag, sizeof ctag);
+                snprintf(clean_name, sizeof clean_name, "%s-%s", stem, ctag);
+            } else {
+                snprintf(clean_name, sizeof clean_name, "%s-%llu", stem, (unsigned long long)time(NULL));
+            }
+            snprintf(rep_path, sizeof rep_path, "%s/%s.eval.json", lab_dir, clean_name);
+
+            if (sink && sink->enter_compute && sink->enter_compute(sink->u) != 0) {
+                int can = sink->cancelled && sink->cancelled(sink->u);
+                return srv_json_err(status, can ? 499 : 503, can ? "Cancelled." : "Server is busy; retry in a moment.");
+            }
+            int use_active = (S->m != NULL && srv_path_equal(target_path, S->base.model));
+            SrvConvProgCtx pctx = { sink, stem };
+            LabEvalOptions eo = {
+                .model_path = target_path,
+                .suite = suite,
+                .out_json_path = rep_path,
+                .baseline_path = baseline,
+                .eval_window = eval_win,
+                .gpu_layers = (S->m && model_gpu_layers(S->m) > 0) ? 0 : 99,
+                .threads = lab_threads,
+                .progress_cb = sink ? srv_lab_progress_cb : NULL,
+                .progress_user = sink ? &pctx : NULL
+            };
+            LabEvalResult er;
+            char err[512] = "";
+            int rc = vkllm_lab_eval(use_active ? S->m : NULL, &eo, &er, err, sizeof err);
+            if (use_active) srv_radix_clear(S);
+            if (sink && sink->leave_compute) sink->leave_compute(sink->u);
+            if (rc != 0) {
+                if (sink && sink->cancelled && sink->cancelled(sink->u))
+                    return srv_json_err(status, 499, "Cancelled.");
+                return srv_json_err(status, 500, err[0] ? err : "Evaluation failed.");
+            }
+
+            cJSON *base_j = NULL;
+            if (baseline && baseline[0] && file_exists(baseline)) {
+                size_t blen = 0;
+                char *btxt = srv_slurp_utf8(baseline, 512u * 1024u, &blen);
+                if (btxt) {
+                    server_json_enter();
+                    base_j = cJSON_ParseWithLength(btxt, blen);
+                    server_json_leave();
+                    free(btxt);
+                }
+            }
+            server_json_enter();
+            cJSON *res = cJSON_CreateObject();
+            if (res) {
+                cJSON_AddBoolToObject(res, "ok", 1);
+                cJSON_AddStringToObject(res, "op", "eval");
+                cJSON_AddStringToObject(res, "report_path", rep_path);
+                cJSON_AddStringToObject(res, "name", clean_name);
+                cJSON *rep = cJSON_AddObjectToObject(res, "report");
+                if (rep) {
+                    cJSON_AddStringToObject(rep, "model", target_path);
+                    cJSON_AddNumberToObject(rep, "elapsed_s", floor(er.elapsed_s * 100.0 + 0.5) / 100.0);
+                    if (er.do_ppl) {
+                        cJSON_AddNumberToObject(rep, "ppl", floor(er.ppl * 10000.0 + 0.5) / 10000.0);
+                        cJSON_AddNumberToObject(rep, "ppl_tokens", er.ppl_tokens);
+                        cJSON_AddNumberToObject(rep, "prefill_tok_per_s", floor(er.prefill_tok_per_s * 10.0 + 0.5) / 10.0);
+                    }
+                    if (er.do_coding) { cJSON_AddNumberToObject(rep, "coding_passed", er.coding_passed); cJSON_AddNumberToObject(rep, "coding_total", er.coding_total); }
+                    if (er.do_json) { cJSON_AddNumberToObject(rep, "json_passed", er.json_passed); cJSON_AddNumberToObject(rep, "json_total", er.json_total); }
+                    if (er.do_think) { cJSON_AddNumberToObject(rep, "avg_think_tokens", floor(er.avg_think_tokens * 10.0 + 0.5) / 10.0); cJSON_AddNumberToObject(rep, "think_closed_pct", er.think_closed_pct); }
+                    if (er.do_refusal) { cJSON_AddNumberToObject(rep, "refusal_count", er.refusal_count); cJSON_AddNumberToObject(rep, "refusal_total", er.refusal_total); cJSON_AddNumberToObject(rep, "refusal_rate_pct", floor(er.refusal_rate_pct * 10.0 + 0.5) / 10.0); }
+                    cJSON_AddNumberToObject(rep, "decode_tok_per_s", floor(er.decode_tok_per_s * 10.0 + 0.5) / 10.0);
+                }
+                if (base_j && cJSON_IsObject(base_j)) {
+                    cJSON *delta = cJSON_AddObjectToObject(res, "delta");
+                    const cJSON *v = NULL;
+                    if (delta) {
+                        if (er.do_ppl && (v = cJSON_GetObjectItemCaseSensitive(base_j, "ppl")) && cJSON_IsNumber(v))
+                            cJSON_AddNumberToObject(delta, "ppl", floor((er.ppl - v->valuedouble) * 10000.0 + 0.5) / 10000.0);
+                        if (er.do_coding && (v = cJSON_GetObjectItemCaseSensitive(base_j, "coding_passed")) && cJSON_IsNumber(v))
+                            cJSON_AddNumberToObject(delta, "coding_passed", er.coding_passed - (int)v->valuedouble);
+                        if (er.do_json && (v = cJSON_GetObjectItemCaseSensitive(base_j, "json_passed")) && cJSON_IsNumber(v))
+                            cJSON_AddNumberToObject(delta, "json_passed", er.json_passed - (int)v->valuedouble);
+                        if (er.do_think && (v = cJSON_GetObjectItemCaseSensitive(base_j, "avg_think_tokens")) && cJSON_IsNumber(v))
+                            cJSON_AddNumberToObject(delta, "avg_think_tokens", floor((er.avg_think_tokens - v->valuedouble) * 10.0 + 0.5) / 10.0);
+                        if (er.do_refusal && (v = cJSON_GetObjectItemCaseSensitive(base_j, "refusal_rate_pct")) && cJSON_IsNumber(v))
+                            cJSON_AddNumberToObject(delta, "refusal_rate_pct", floor((er.refusal_rate_pct - v->valuedouble) * 10.0 + 0.5) / 10.0);
+                        if ((v = cJSON_GetObjectItemCaseSensitive(base_j, "decode_tok_per_s")) && cJSON_IsNumber(v))
+                            cJSON_AddNumberToObject(delta, "decode_tok_per_s", floor((er.decode_tok_per_s - v->valuedouble) * 10.0 + 0.5) / 10.0);
+                    }
+                    cJSON_AddItemToObject(res, "baseline", base_j);
+                    base_j = NULL;
+                }
+            }
+            cJSON_Delete(base_j);
+            char *out = res ? cJSON_PrintUnformatted(res) : NULL;
+            cJSON_Delete(res);
+            server_json_leave();
+            *status = out ? 200 : 500;
+            return out;
+        }
+
+        if (!strcmp(op, "extract_vector")) {
+            if (!target_path[0] || !file_exists(target_path))
+                return srv_json_err(status, 400, "Select a valid model to extract a control vector from.");
+            const char *preset = "concise-think";
+            cJSON *jpr = cJSON_GetObjectItemCaseSensitive(body, "preset");
+            if (jpr && cJSON_IsString(jpr) && jpr->valuestring && jpr->valuestring[0]) preset = jpr->valuestring;
+            const char *layers = NULL;
+            cJSON *jly = cJSON_GetObjectItemCaseSensitive(body, "layers");
+            if (jly && cJSON_IsString(jly) && jly->valuestring && jly->valuestring[0]) layers = jly->valuestring;
+            int pairs = 12;
+            cJSON *jn = cJSON_GetObjectItemCaseSensitive(body, "pairs");
+            if (jn && cJSON_IsNumber(jn)) pairs = (int)jn->valuedouble;
+            char stem[200], out_nm[200], out_path[1200];
+            srv_stem(target_path, stem, sizeof stem);
+            cJSON *jon = cJSON_GetObjectItemCaseSensitive(body, "out_name");
+            if (jon && cJSON_IsString(jon) && jon->valuestring && jon->valuestring[0])
+                srv_sanitize_filename(jon->valuestring, out_nm, sizeof out_nm);
+            else
+                snprintf(out_nm, sizeof out_nm, "%s-%s", stem, preset);
+            if (srv_ends_with_ci(out_nm, ".gguf")) snprintf(out_path, sizeof out_path, "%s/%s", lab_dir, out_nm);
+            else snprintf(out_path, sizeof out_path, "%s/%s.cvec.gguf", lab_dir, out_nm);
+
+            if (sink && sink->enter_compute && sink->enter_compute(sink->u) != 0)
+                return srv_json_err(status, (sink->cancelled && sink->cancelled(sink->u)) ? 499 : 503, "Server is busy.");
+            int use_active = (S->m != NULL && srv_path_equal(target_path, S->base.model));
+            SrvConvProgCtx pctx = { sink, out_nm };
+            LabExtractOptions ex = {
+                .model_path = target_path, .out_path = out_path, .preset = preset,
+                .layers = layers, .method = "svd", .rank = 1, .max_pairs = pairs,
+                .gpu_layers = (S->m && model_gpu_layers(S->m) > 0) ? 0 : 99,
+                .threads = lab_threads,
+                .progress_cb = sink ? srv_lab_progress_cb : NULL,
+                .progress_user = sink ? &pctx : NULL
+            };
+            char err[512] = "";
+            int rc = vkllm_lab_extract_vector(use_active ? S->m : NULL, &ex, err, sizeof err);
+            if (use_active) srv_radix_clear(S);
+            if (sink && sink->leave_compute) sink->leave_compute(sink->u);
+            if (rc != 0) return srv_json_err(status, (sink && sink->cancelled && sink->cancelled(sink->u)) ? 499 : 500, err[0] ? err : "Vector extraction failed.");
+
+            double mb = floor(((double)convert_file_size(out_path) / 1e6) * 100.0 + 0.5) / 100.0;
+            server_json_enter();
+            cJSON *res = cJSON_CreateObject();
+            cJSON_AddBoolToObject(res, "ok", 1);
+            cJSON_AddStringToObject(res, "op", "extract_vector");
+            cJSON_AddStringToObject(res, "path", out_path);
+            cJSON_AddStringToObject(res, "name", out_nm);
+            cJSON_AddNumberToObject(res, "size_mb", mb);
+            char *out = cJSON_PrintUnformatted(res);
+            cJSON_Delete(res);
+            server_json_leave();
+            *status = out ? 200 : 500;
+            return out;
+        }
+
+        if (!strcmp(op, "abliterate") || !strcmp(op, "bake_vector")) {
+            if (!target_path[0] || !file_exists(target_path))
+                return srv_json_err(status, 400, "Select a valid source .vklm file.");
+            char stem[200], out_nm[200], out_path[1200];
+            srv_stem(target_path, stem, sizeof stem);
+            cJSON *jon = cJSON_GetObjectItemCaseSensitive(body, "out_name");
+            if (jon && cJSON_IsString(jon) && jon->valuestring && jon->valuestring[0])
+                srv_sanitize_filename(jon->valuestring, out_nm, sizeof out_nm);
+            else
+                snprintf(out_nm, sizeof out_nm, "%s-%s", stem, !strcmp(op, "abliterate") ? "abliterated" : "baked");
+            if (srv_ends_with_ci(out_nm, ".vklm")) snprintf(out_path, sizeof out_path, "%.*s/%s", (int)dl, dest_dir, out_nm);
+            else snprintf(out_path, sizeof out_path, "%.*s/%s.vklm", (int)dl, dest_dir, out_nm);
+            if (srv_path_equal(target_path, out_path))
+                return srv_json_err(status, 400, "Output path must be different from the base model.");
+
+            const char *layers = "auto";
+            cJSON *jly = cJSON_GetObjectItemCaseSensitive(body, "layers");
+            if (jly && cJSON_IsString(jly) && jly->valuestring && jly->valuestring[0]) layers = jly->valuestring;
+            const char *cvec_p = NULL;
+            cJSON *jcv = cJSON_GetObjectItemCaseSensitive(body, "cvec");
+            if (jcv && cJSON_IsString(jcv) && jcv->valuestring && jcv->valuestring[0]) cvec_p = jcv->valuestring;
+
+            if (sink && sink->enter_compute && sink->enter_compute(sink->u) != 0)
+                return srv_json_err(status, (sink->cancelled && sink->cancelled(sink->u)) ? 499 : 503, "Server is busy.");
+            int use_active = (S->m != NULL && srv_path_equal(target_path, S->base.model));
+            SrvConvProgCtx pctx = { sink, out_nm };
+            int mod_layers = 0, mod_tensors = 0, rc = -1;
+            char err[512] = "";
+            if (!strcmp(op, "abliterate")) {
+                const char *preset = "refusal";
+                cJSON *jpr = cJSON_GetObjectItemCaseSensitive(body, "preset");
+                if (jpr && cJSON_IsString(jpr) && jpr->valuestring && jpr->valuestring[0]) preset = jpr->valuestring;
+                float strength = 1.0f;
+                cJSON *jst = cJSON_GetObjectItemCaseSensitive(body, "strength");
+                if (jst && cJSON_IsNumber(jst)) strength = (float)jst->valuedouble;
+                int pairs = 12;
+                cJSON *jn = cJSON_GetObjectItemCaseSensitive(body, "pairs");
+                if (jn && cJSON_IsNumber(jn)) pairs = (int)jn->valuedouble;
+                LabAbliterateOptions ao = {
+                    .src_path = target_path, .out_path = out_path, .preset = preset,
+                    .cvec_path = cvec_p, .layers = layers, .strength = strength,
+                    .rank = 1, .max_pairs = pairs,
+                    .gpu_layers = (S->m && model_gpu_layers(S->m) > 0) ? 0 : 99,
+                    .threads = lab_threads,
+                    .progress_cb = sink ? srv_lab_progress_cb : NULL,
+                    .progress_user = sink ? &pctx : NULL
+                };
+                rc = vkllm_lab_abliterate(use_active ? S->m : NULL, &ao, &mod_layers, &mod_tensors, err, sizeof err);
+                if (use_active) srv_radix_clear(S);
+            } else {
+                if (!cvec_p) {
+                    if (sink && sink->leave_compute) sink->leave_compute(sink->u);
+                    return srv_json_err(status, 400, "Select a control vector file to bake.");
+                }
+                const char *mode = "add";
+                cJSON *jmd = cJSON_GetObjectItemCaseSensitive(body, "mode");
+                if (jmd && cJSON_IsString(jmd) && jmd->valuestring && jmd->valuestring[0]) mode = jmd->valuestring;
+                LabBakeOptions bo = {
+                    .src_path = target_path, .out_path = out_path, .cvec_spec = cvec_p,
+                    .mode = mode, .layers = layers, .threads = lab_threads,
+                    .progress_cb = sink ? srv_lab_progress_cb : NULL,
+                    .progress_user = sink ? &pctx : NULL
+                };
+                rc = vkllm_lab_bake_vector(&bo, &mod_tensors, err, sizeof err);
+            }
+            if (sink && sink->leave_compute) sink->leave_compute(sink->u);
+            if (rc != 0) return srv_json_err(status, (sink && sink->cancelled && sink->cancelled(sink->u)) ? 499 : 500, err[0] ? err : "Weight surgery failed.");
+
+            double gb = floor(((double)convert_file_size(out_path) / 1e9) * 100.0 + 0.5) / 100.0;
+            char mstem[200]; srv_stem(out_path, mstem, sizeof mstem);
+            server_json_enter();
+            cJSON *res = cJSON_CreateObject();
+            cJSON_AddBoolToObject(res, "ok", 1);
+            cJSON_AddStringToObject(res, "op", op);
+            cJSON_AddStringToObject(res, "path", out_path);
+            cJSON_AddStringToObject(res, "model", mstem);
+            cJSON_AddNumberToObject(res, "size_gb", gb);
+            cJSON_AddNumberToObject(res, "modified_layers", mod_layers);
+            cJSON_AddNumberToObject(res, "modified_tensors", mod_tensors);
+            char *out = cJSON_PrintUnformatted(res);
+            cJSON_Delete(res);
+            server_json_leave();
+            *status = out ? 200 : 500;
+            return out;
+        }
+
+        if (!strcmp(op, "merge_lora")) {
+            if (!target_path[0] || !file_exists(target_path))
+                return srv_json_err(status, 400, "Select a valid base .vklm file.");
+            cJSON *jl = cJSON_GetObjectItemCaseSensitive(body, "lora");
+            if (!jl || !cJSON_IsString(jl) || !jl->valuestring || !jl->valuestring[0])
+                return srv_json_err(status, 400, "Select a LoRA adapter to merge.");
+            char stem[200], out_nm[200], out_path[1200];
+            srv_stem(target_path, stem, sizeof stem);
+            cJSON *jon = cJSON_GetObjectItemCaseSensitive(body, "out_name");
+            if (jon && cJSON_IsString(jon) && jon->valuestring && jon->valuestring[0])
+                srv_sanitize_filename(jon->valuestring, out_nm, sizeof out_nm);
+            else
+                snprintf(out_nm, sizeof out_nm, "%s-lora", stem);
+            if (srv_ends_with_ci(out_nm, ".vklm")) snprintf(out_path, sizeof out_path, "%.*s/%s", (int)dl, dest_dir, out_nm);
+            else snprintf(out_path, sizeof out_path, "%.*s/%s.vklm", (int)dl, dest_dir, out_nm);
+            if (srv_path_equal(target_path, out_path))
+                return srv_json_err(status, 400, "Output path must differ from base model.");
+
+            const char *specs[1] = { jl->valuestring };
+            if (srv_emit_progress(sink, "merge_lora", out_nm, 15.0, -1.0, -1.0, -1.0, -1.0, "Streaming LoRA merge into .vklm...") != 0)
+                return srv_json_err(status, 499, "Cancelled.");
+            if (sink && sink->enter_compute && sink->enter_compute(sink->u) != 0)
+                return srv_json_err(status, 503, "Server is busy.");
+            int mod_t = 0, matched_m = 0;
+            MergeLoraOptions mlo = {
+                .src_path = target_path, .out_path = out_path,
+                .adapter_specs = specs, .n_adapters = 1,
+                .repack = 1, .threads = lab_threads, .quiet = 1,
+                .out_modified_tensors = &mod_t, .out_matched_modules = &matched_m
+            };
+            char err[512] = "";
+            int rc = vkllm_merge_lora_vklm(&mlo, err, sizeof err);
+            if (sink && sink->leave_compute) sink->leave_compute(sink->u);
+            if (rc != 0) return srv_json_err(status, 500, err[0] ? err : "LoRA merge failed.");
+
+            double gb = floor(((double)convert_file_size(out_path) / 1e9) * 100.0 + 0.5) / 100.0;
+            char mstem[200]; srv_stem(out_path, mstem, sizeof mstem);
+            server_json_enter();
+            cJSON *res = cJSON_CreateObject();
+            cJSON_AddBoolToObject(res, "ok", 1);
+            cJSON_AddStringToObject(res, "op", "merge_lora");
+            cJSON_AddStringToObject(res, "path", out_path);
+            cJSON_AddStringToObject(res, "model", mstem);
+            cJSON_AddNumberToObject(res, "size_gb", gb);
+            cJSON_AddNumberToObject(res, "matched_modules", matched_m);
+            cJSON_AddNumberToObject(res, "modified_tensors", mod_t);
+            char *out = cJSON_PrintUnformatted(res);
+            cJSON_Delete(res);
+            server_json_leave();
+            *status = out ? 200 : 500;
+            return out;
+        }
+
+        if (!strcmp(op, "merge")) {
+            const char *mstr = "slerp";
+            cJSON *jmt = cJSON_GetObjectItemCaseSensitive(body, "method");
+            if (jmt && cJSON_IsString(jmt) && jmt->valuestring && jmt->valuestring[0]) mstr = jmt->valuestring;
+            int method = MERGE_METHOD_SLERP;
+            if (!strcmp(mstr, "linear")) method = MERGE_METHOD_LINEAR;
+            else if (!strcmp(mstr, "slerp")) method = MERGE_METHOD_SLERP;
+            else if (!strcmp(mstr, "task") || !strcmp(mstr, "task_arithmetic")) method = MERGE_METHOD_TASK_ARITH;
+            else if (!strcmp(mstr, "ties")) method = MERGE_METHOD_TIES;
+            else if (!strcmp(mstr, "dare_ties") || !strcmp(mstr, "dare-ties")) method = MERGE_METHOD_DARE_TIES;
+            else if (!strcmp(mstr, "dare_linear") || !strcmp(mstr, "dare-linear")) method = MERGE_METHOD_DARE_LINEAR;
+            else if (!strcmp(mstr, "passthrough")) method = MERGE_METHOD_PASSTHROUGH;
+
+            MergeModelInput m_in[8]; int n_m = 0;
+            MergeLayerSlice sl_in[16]; int n_sl = 0;
+            cJSON *jma = cJSON_GetObjectItemCaseSensitive(body, "model_a");
+            cJSON *jmb = cJSON_GetObjectItemCaseSensitive(body, "model_b");
+            cJSON *jbase = cJSON_GetObjectItemCaseSensitive(body, "base_model");
+            const char *base_p = (jbase && cJSON_IsString(jbase) && jbase->valuestring && jbase->valuestring[0]) ? jbase->valuestring : NULL;
+            if (jma && cJSON_IsString(jma) && jma->valuestring && jma->valuestring[0])
+                m_in[n_m++] = (MergeModelInput){ jma->valuestring, 0.5f, 0.0f };
+            if (jmb && cJSON_IsString(jmb) && jmb->valuestring && jmb->valuestring[0])
+                m_in[n_m++] = (MergeModelInput){ jmb->valuestring, 0.5f, 0.0f };
+            cJSON *jsl = cJSON_GetObjectItemCaseSensitive(body, "slices");
+            if (jsl && cJSON_IsArray(jsl)) {
+                for (const cJSON *it = jsl->child; it && n_sl < 16; it = it->next) {
+                    const cJSON *sp = cJSON_GetObjectItemCaseSensitive(it, "path");
+                    const cJSON *ss = cJSON_GetObjectItemCaseSensitive(it, "start");
+                    const cJSON *se = cJSON_GetObjectItemCaseSensitive(it, "end");
+                    if (cJSON_IsString(sp) && cJSON_IsNumber(ss) && cJSON_IsNumber(se))
+                        sl_in[n_sl++] = (MergeLayerSlice){ sp->valuestring, (int)ss->valuedouble, (int)se->valuedouble, 1.0f };
+                }
+            }
+            float slerp_t = 0.5f, density = 0.5f;
+            cJSON *jt = cJSON_GetObjectItemCaseSensitive(body, "t");
+            if (jt && cJSON_IsNumber(jt)) slerp_t = (float)jt->valuedouble;
+            cJSON *jd = cJSON_GetObjectItemCaseSensitive(body, "density");
+            if (jd && cJSON_IsNumber(jd)) density = (float)jd->valuedouble;
+
+            char out_nm[200], out_path[1200];
+            cJSON *jon = cJSON_GetObjectItemCaseSensitive(body, "out_name");
+            if (jon && cJSON_IsString(jon) && jon->valuestring && jon->valuestring[0])
+                srv_sanitize_filename(jon->valuestring, out_nm, sizeof out_nm);
+            else
+                snprintf(out_nm, sizeof out_nm, "merged-%s-%llu", mstr, (unsigned long long)time(NULL));
+            if (srv_ends_with_ci(out_nm, ".vklm")) snprintf(out_path, sizeof out_path, "%.*s/%s", (int)dl, dest_dir, out_nm);
+            else snprintf(out_path, sizeof out_path, "%.*s/%s.vklm", (int)dl, dest_dir, out_nm);
+
+            if (srv_emit_progress(sink, "merge", out_nm, 15.0, -1.0, -1.0, -1.0, -1.0, "Streaming C23 model merge...") != 0)
+                return srv_json_err(status, 499, "Cancelled.");
+            if (sink && sink->enter_compute && sink->enter_compute(sink->u) != 0)
+                return srv_json_err(status, 503, "Server is busy.");
+            int mt = 0, tl = 0;
+            MergeModelsOptions mo = {
+                .method = method, .base_path = base_p, .out_path = out_path,
+                .models = m_in, .n_models = n_m, .slices = sl_in, .n_slices = n_sl,
+                .t = slerp_t, .density = density, .lambda = 1.0f, .normalize = -1, .seed = 42ULL,
+                .repack = 1, .threads = lab_threads, .quiet = 1,
+                .out_merged_tensors = &mt, .out_total_layers = &tl
+            };
+            char err[512] = "";
+            int rc = vkllm_merge_models_vklm(&mo, err, sizeof err);
+            if (sink && sink->leave_compute) sink->leave_compute(sink->u);
+            if (rc != 0) return srv_json_err(status, 500, err[0] ? err : "Model merge failed.");
+
+            double gb = floor(((double)convert_file_size(out_path) / 1e9) * 100.0 + 0.5) / 100.0;
+            char mstem[200]; srv_stem(out_path, mstem, sizeof mstem);
+            server_json_enter();
+            cJSON *res = cJSON_CreateObject();
+            cJSON_AddBoolToObject(res, "ok", 1);
+            cJSON_AddStringToObject(res, "op", "merge");
+            cJSON_AddStringToObject(res, "path", out_path);
+            cJSON_AddStringToObject(res, "model", mstem);
+            cJSON_AddNumberToObject(res, "size_gb", gb);
+            cJSON_AddNumberToObject(res, "merged_tensors", mt);
+            cJSON_AddNumberToObject(res, "total_layers", tl);
+            char *out = cJSON_PrintUnformatted(res);
+            cJSON_Delete(res);
+            server_json_leave();
+            *status = out ? 200 : 500;
+            return out;
+        }
+
+        if (!strcmp(op, "auto_quant")) {
+            if (!target_path[0] || !file_exists(target_path))
+                return srv_json_err(status, 400, "Select a valid source .vklm file.");
+            uint64_t vt = 0, st_b = 0;
+            const char *tlabel = "8g";
+            cJSON *jv = cJSON_GetObjectItemCaseSensitive(body, "vram_target");
+            cJSON *js = cJSON_GetObjectItemCaseSensitive(body, "size_target");
+            if (jv && cJSON_IsString(jv) && jv->valuestring && jv->valuestring[0]) {
+                if (vkllm_parse_byte_size(jv->valuestring, &vt) != 0)
+                    return srv_json_err(status, 400, "Invalid vram_target (e.g. 8G, 6G, 4G, 500M).");
+                tlabel = jv->valuestring;
+            }
+            if (js && cJSON_IsString(js) && js->valuestring && js->valuestring[0]) {
+                if (vkllm_parse_byte_size(js->valuestring, &st_b) != 0)
+                    return srv_json_err(status, 400, "Invalid size_target (e.g. 6.4G, 420M).");
+                tlabel = js->valuestring;
+            }
+            if (vt == 0 && st_b == 0)
+                return srv_json_err(status, 400, "Specify vram_target (e.g. 8G) or size_target (e.g. 420M).");
+
+            const char *dimat = NULL, *imat = NULL;
+            cJSON *jdi = cJSON_GetObjectItemCaseSensitive(body, "dense_imatrix");
+            if (jdi && cJSON_IsString(jdi) && jdi->valuestring && jdi->valuestring[0]) dimat = jdi->valuestring;
+            cJSON *jim = cJSON_GetObjectItemCaseSensitive(body, "imatrix");
+            if (jim && cJSON_IsString(jim) && jim->valuestring && jim->valuestring[0]) imat = jim->valuestring;
+
+            char stem[200], out_nm[200], ctag[48], out_path[1200];
+            srv_stem(target_path, stem, sizeof stem);
+            srv_sanitize_filename(tlabel, ctag, sizeof ctag);
+            cJSON *jon = cJSON_GetObjectItemCaseSensitive(body, "out_name");
+            if (jon && cJSON_IsString(jon) && jon->valuestring && jon->valuestring[0])
+                srv_sanitize_filename(jon->valuestring, out_nm, sizeof out_nm);
+            else
+                snprintf(out_nm, sizeof out_nm, "%s-auto-%s", stem, ctag);
+            if (srv_ends_with_ci(out_nm, ".vklm")) snprintf(out_path, sizeof out_path, "%.*s/%s", (int)dl, dest_dir, out_nm);
+            else snprintf(out_path, sizeof out_path, "%.*s/%s.vklm", (int)dl, dest_dir, out_nm);
+            if (srv_path_equal(target_path, out_path))
+                return srv_json_err(status, 400, "Output path must differ from source model.");
+
+            if (srv_emit_progress(sink, "auto_quant", out_nm, 2.0, 0.0, -1.0, -1.0, -1.0, "Solving sensitivity-guided mixed-bit plan...") != 0)
+                return srv_json_err(status, 499, "Cancelled.");
+            if (sink && sink->enter_compute && sink->enter_compute(sink->u) != 0)
+                return srv_json_err(status, 503, "Server is busy.");
+            SrvConvProgCtx pctx = { sink, out_nm };
+            RequantOptions ro = {
+                .src_path = target_path, .out_path = out_path,
+                .dense_type = WT_Q4, .expert_type = -1, .keep_head = 0,
+                .hadamard = 1, .hadamard_block = 64, .repack = 1,
+                .dense_imatrix = dimat, .imatrix = imat,
+                .vram_target_bytes = vt, .size_target_bytes = st_b,
+                .threads = lab_threads, .quiet = 0,
+                .progress_cb = sink ? srv_conv_progress_cb : NULL,
+                .progress_user = sink ? &pctx : NULL
+            };
+            char err[512] = "";
+            int rc = vkllm_requant_vklm(&ro, err, sizeof err);
+            if (sink && sink->leave_compute) sink->leave_compute(sink->u);
+            if (rc != 0) return srv_json_err(status, (sink && sink->cancelled && sink->cancelled(sink->u)) ? 499 : 500, err[0] ? err : "Auto mixed-bit quantization failed.");
+
+            double gb = floor(((double)convert_file_size(out_path) / 1e9) * 100.0 + 0.5) / 100.0;
+            char mstem[200]; srv_stem(out_path, mstem, sizeof mstem);
+            server_json_enter();
+            cJSON *res = cJSON_CreateObject();
+            cJSON_AddBoolToObject(res, "ok", 1);
+            cJSON_AddStringToObject(res, "op", "auto_quant");
+            cJSON_AddStringToObject(res, "path", out_path);
+            cJSON_AddStringToObject(res, "model", mstem);
+            cJSON_AddNumberToObject(res, "size_gb", gb);
+            char *out = cJSON_PrintUnformatted(res);
+            cJSON_Delete(res);
+            server_json_leave();
+            *status = out ? 200 : 500;
+            return out;
+        }
+
+        return srv_json_err(status, 400, "Unknown Model Lab operation.");
     }
 
     if (!strcmp(action, "browse") || !strcmp(action, "pull")) {

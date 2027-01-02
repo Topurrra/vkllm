@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type {
+  AdapterItem,
   ConvertibleSource,
   DraftSidecar,
   DriveInfo,
+  EvalReportItem,
   HardwareInfo,
   HfSearchResult,
   HfVariant,
@@ -10,8 +12,11 @@ import type {
   LibraryModel,
   ScanProgress,
   ScanRoot,
+  SettingsState,
   SpeculationInfo,
+  VectorItem,
 } from '../types';
+import { ModelLabPane } from './ModelLabPane';
 import {
   browseHfRepo,
   searchHfHub,
@@ -32,7 +37,7 @@ import {
   IconStop,
 } from '../icons';
 
-export type HubTab = 'models' | 'drafts' | 'convert' | 'download';
+export type HubTab = 'models' | 'drafts' | 'convert' | 'download' | 'lab';
 
 interface ModelHubModalProps {
   open: boolean;
@@ -42,16 +47,21 @@ interface ModelHubModalProps {
   models: LibraryModel[];
   drafts: DraftSidecar[];
   convertible: ConvertibleSource[];
+  adapters: AdapterItem[];
+  vectors: VectorItem[];
+  evalReports: EvalReportItem[];
   roots: ScanRoot[];
   drives: DriveInfo[];
   defaultDestDir: string;
   hardware?: HardwareInfo;
+  settings: SettingsState | null;
   speculation?: SpeculationInfo;
   loadingModel: boolean;
   attachingDraft: boolean;
   scanProg: ScanProgress;
   importJob: ImportProgress;
   onLoadModel: (path: string, saveDefault: boolean) => void;
+  onApplySettings: (payload: Record<string, unknown>) => void;
   onAttachDraft: (path: string, gpuLayers: number, saveDefault: boolean) => void;
   onDetachDraft: (saveDefault: boolean) => void;
   onStartScan: (paths: string[], maxDepth: number) => void;
@@ -62,6 +72,7 @@ interface ModelHubModalProps {
     dest_dir: string;
     quant: string;
     hadamard: boolean;
+    vram_target?: string;
     expert_quant?: string;
     out_name?: string;
   }) => void;
@@ -121,16 +132,21 @@ export function ModelHubModal({
   models,
   drafts,
   convertible,
+  adapters,
+  vectors,
+  evalReports,
   roots,
   drives,
   defaultDestDir,
   hardware,
+  settings,
   speculation,
   loadingModel,
   attachingDraft,
   scanProg,
   importJob,
   onLoadModel,
+  onApplySettings,
   onAttachDraft,
   onDetachDraft,
   onStartScan,
@@ -169,6 +185,7 @@ export function ModelHubModal({
   const [convSrc, setConvSrc] = useState('');
   const [convQuant, setConvQuant] = useState('q4');
   const [convHad, setConvHad] = useState(false);
+  const [convVramTarget, setConvVramTarget] = useState('');
   const [convExpertQuant, setConvExpertQuant] = useState('');
   const [convDest, setConvDest] = useState('');
   const [convOutName, setConvOutName] = useState('');
@@ -569,6 +586,16 @@ export function ModelHubModal({
             >
               <IconDownload size={15} />
               <span>Download</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'lab'}
+              class={`hub-tab ${tab === 'lab' ? 'active' : ''}`}
+              onClick={() => onTabChange('lab')}
+            >
+              <IconSpark size={15} />
+              <span>Model Lab</span>
             </button>
           </div>
           <button
@@ -1185,6 +1212,7 @@ export function ModelHubModal({
                   dest_dir: (convDest || defaultDestDir).trim(),
                   quant: convQuant,
                   hadamard: convHad,
+                  vram_target: convVramTarget || undefined,
                   expert_quant: convExpertQuant || undefined,
                   out_name: convOutName.trim() || undefined,
                 });
@@ -1270,6 +1298,22 @@ export function ModelHubModal({
                     <small>Recommended for Q2 and Q3 to preserve coherence without extra VRAM.</small>
                   </span>
                 </label>
+
+                <div class="form-sec compact">
+                  <label class="form-lbl" for="conv-vram-t">Auto mixed-bit VRAM target (optional)</label>
+                  <select
+                    id="conv-vram-t"
+                    value={convVramTarget}
+                    onChange={(e) => setConvVramTarget((e.target as HTMLSelectElement).value)}
+                  >
+                    <option value="">Off — use uniform preset above</option>
+                    <option value="4G">Fit 4 GB GPU (auto mixed-bit)</option>
+                    <option value="6G">Fit 6 GB GPU (auto mixed-bit)</option>
+                    <option value="8G">Fit 8 GB GPU (auto mixed-bit)</option>
+                    <option value="12G">Fit 12 GB GPU (auto mixed-bit)</option>
+                    <option value="16G">Fit 16 GB GPU (auto mixed-bit)</option>
+                  </select>
+                </div>
 
                 <div class="form-sec compact">
                   <label class="form-lbl" for="conv-exp-q">MoE expert quantization (optional)</label>
@@ -1490,6 +1534,23 @@ export function ModelHubModal({
                   </div>
                 </section>
               ) : null}
+            </div>
+          ) : null}
+
+          {tab === 'lab' ? (
+            <div class="hub-pane">
+              <ModelLabPane
+                models={models}
+                adapters={adapters}
+                vectors={vectors}
+                evalReports={evalReports}
+                defaultDestDir={defaultDestDir}
+                settings={settings}
+                onApplySettings={onApplySettings}
+                onRefreshLibrary={onRefreshLibrary}
+                onLoadModel={onLoadModel}
+                onToast={onToast}
+              />
             </div>
           ) : null}
         </div>

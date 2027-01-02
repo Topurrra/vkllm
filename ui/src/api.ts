@@ -116,6 +116,12 @@ export const browseHfRepo = (repo: string, dest_dir?: string, signal?: AbortSign
 
 export const cancelImportJob = () => apiPost<{ ok: boolean; cancelling: boolean }>('/v1/models/cancel', {});
 
+export const streamModelLab = (
+  body: Record<string, unknown>,
+  onData: (payload: Record<string, unknown>) => void,
+  signal?: AbortSignal,
+) => streamSseJson('/v1/models/lab', body, onData, signal);
+
 export async function streamSseJson(
   path: string,
   body: Record<string, unknown>,

@@ -230,6 +230,8 @@ struct Gpu {
     uint32_t lora_gen;
     float lora_scale[4];
     GLoraMod *lora_slot;         /* [4 * MAX_LAYERS * GPU_LORA_ROLES] when lora_n > 0 */
+    /* Wave ML4: Hot-swappable runtime control vector buffer */
+    Buf cvec_dyn;
     /* M1.2b: workspace-to-expert-cache lending (prefill scratch + xg aliased over top of pool_gu) */
     int ws_lend, ws_perm, ws_mode, ws_dirty;
     Buf scratch_dec, scratch_pre;
@@ -1983,6 +1985,7 @@ void gpu_close(Gpu *g) {
         df_free(g);
         gpu_head_free(g);
         gpu_lora_clear(g);
+        gpu_cvec_clear(g);
         free(g->rep); g->rep = NULL;   /* (its command buffers go with the pool) */
         free(g->xpred); free(g->xs_used); g->xpred = NULL; g->xs_used = NULL;
         for (int l = 0; l < MAX_LAYERS; l++) {
@@ -4537,6 +4540,60 @@ int gpu_lora_upload(Gpu *g, int n_adapters, const float *scales,
     for (int a = 0; a < n_adapters; a++) if (fabsf(g->lora_scale[a]) > 1e-8f) any = 1;
     g->lora_active = any;
     g->lora_gen++;
+    rep_clear(g);
+    return 0;
+}
+void gpu_cvec_clear(Gpu *g) {
+    if (!g) return;
+    if (g->dev) buf_free(g, &g->cvec_dyn);
+    for (int l = 0; l < MAX_LAYERS; l++) g->L[l].cvec = 0;
+    rep_clear(g);
+}
+int gpu_cvec_upload(Gpu *g, int nl, int d, const float *const *layer_cvecs, const int *layer_ks) {
+    if (!g || !g->dev || !g->m) return -1;
+    gpu_cvec_clear(g);
+    if (nl <= 0 || d <= 0 || !layer_cvecs || !layer_ks) return 0;
+    if (nl > MAX_LAYERS) nl = MAX_LAYERS;
+    VkDeviceSize total = 0;
+    for (int l = g->first; l < g->last && l < nl; l++) {
+        if (layer_cvecs[l] && layer_ks[l] > 0)
+            total += ALIGN((VkDeviceSize)layer_ks[l] * (VkDeviceSize)d * 4u);
+    }
+    if (total == 0) return 0;
+    if (buf_create(g, GPU_MEM_WEIGHTS, &g->cvec_dyn, total, g->uma)) {
+        gpu_cvec_clear(g);
+        return -1;
+    }
+    int made_stage = 0;
+    if (!g->uma && !g->stage.buf) {
+        VkDeviceSize st_sz = total < STAGE_SIZE ? ALIGN(total) : STAGE_SIZE;
+        if (st_sz < 65536) st_sz = 65536;
+        if (buf_create(g, GPU_MEM_STAGING, &g->stage, st_sz, 1)) {
+            gpu_cvec_clear(g);
+            return -1;
+        }
+        made_stage = 1;
+    }
+    VkDeviceSize off = 0;
+    for (int l = g->first; l < g->last && l < nl; l++) {
+        if (!layer_cvecs[l] || layer_ks[l] <= 0) continue;
+        size_t nb = (size_t)layer_ks[l] * (size_t)d * 4u;
+        if (upload(g, &g->cvec_dyn, off, layer_cvecs[l], nb)) {
+            if (made_stage && g->stage.buf) buf_free(g, &g->stage);
+            g->ncopies = 0; g->stage_used = 0;
+            gpu_cvec_clear(g);
+            return -1;
+        }
+        g->L[l].cvec = g->cvec_dyn.addr + off;
+        off += ALIGN(nb);
+    }
+    if (stage_flush(g)) {
+        if (made_stage && g->stage.buf) buf_free(g, &g->stage);
+        g->ncopies = 0; g->stage_used = 0;
+        gpu_cvec_clear(g);
+        return -1;
+    }
+    if (made_stage && g->stage.buf) buf_free(g, &g->stage);
     rep_clear(g);
     return 0;
 }

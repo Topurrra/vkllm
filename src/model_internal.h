@@ -143,7 +143,7 @@ struct Model {
     Ple ple;
     Mtp mtp;
     DFlash df; int cap_slot, spec_cap; float *df_dump;
-    float *cvec_buf; float cvec_scale; int cvec_mode, cvec_n;   /* control vector (see model_open) */
+    float *cvec_buf; float *cvec_dyn; float cvec_scale; int cvec_mode, cvec_n;   /* control vector (see model_open / model_cvec_set) */
     float *hid_dump;                          /* test/tool hook: last row of every layer's output (NL x D) */
     RawFile raw; int engram_direct;
     struct WeightIO *weight_io;              /* immutable CPU weight cache + current-window Engram telemetry, never snapshotted */

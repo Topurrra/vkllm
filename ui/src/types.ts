@@ -71,6 +71,55 @@ export interface Capabilities {
   tts: boolean;
 }
 
+export interface AdapterItem {
+  name: string;
+  path: string;
+  kind: 'peft' | 'safetensors' | 'gguf';
+  size_mb: number;
+}
+
+export interface VectorItem {
+  name: string;
+  path: string;
+  size_mb: number;
+}
+
+export interface EvalReportItem {
+  name: string;
+  path: string;
+  model?: string;
+  ppl?: number;
+  ppl_tokens?: number;
+  prefill_tok_per_s?: number;
+  coding_passed?: number;
+  coding_total?: number;
+  json_passed?: number;
+  json_total?: number;
+  avg_think_tokens?: number;
+  think_closed_pct?: number;
+  refusal_count?: number;
+  refusal_total?: number;
+  refusal_rate_pct?: number;
+  decode_tok_per_s?: number;
+  elapsed_s?: number;
+}
+
+export interface EvalDelta {
+  ppl?: number;
+  coding_passed?: number;
+  json_passed?: number;
+  avg_think_tokens?: number;
+  refusal_rate_pct?: number;
+  decode_tok_per_s?: number;
+}
+
+export interface LoraAdapterInfo {
+  path: string;
+  scale: number;
+  rank: number;
+  modules: number;
+}
+
 export interface LibraryResponse {
   active_model: string;
   active_path: string;
@@ -82,6 +131,9 @@ export interface LibraryResponse {
   models: LibraryModel[];
   drafts?: DraftSidecar[];
   convertible?: ConvertibleSource[];
+  adapters?: AdapterItem[];
+  vectors?: VectorItem[];
+  eval_reports?: EvalReportItem[];
   roots?: ScanRoot[];
 }
 
@@ -134,6 +186,13 @@ export interface SettingsState {
   solospec_available: boolean;
   solospec: string;
   solospec_detected: string;
+  lora?: string;
+  lora_adapters?: LoraAdapterInfo[];
+  control_vector?: string;
+  control_vector_scale?: number;
+  control_vector_mode?: 'project' | 'add';
+  control_vector_layers?: string;
+  control_vector_active_layers?: number;
   speculation?: SpeculationInfo;
   system: string;
   ini_path: string;

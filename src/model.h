@@ -369,3 +369,8 @@ int  model_lora_set_scales(Model *m, int n_scales, const float *scales);
 void model_lora_clear(Model *m);
 int  model_lora_count(const Model *m);
 int  model_lora_info(const Model *m, int idx, ModelLoraInfo *out);
+
+/* Wave ML4: Runtime hot-swappable control vectors on CPU & Vulkan GPU (zero base reload). */
+int  model_cvec_set(Model *m, const char *path, float scale, int mode, int first, int last, char *err, size_t err_cap);
+int  model_cvec_set_params(Model *m, float scale, int mode);
+void model_cvec_clear(Model *m);

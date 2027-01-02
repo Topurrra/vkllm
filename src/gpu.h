@@ -358,6 +358,9 @@ int  gpu_lora_upload(Gpu *g, int n_adapters, const float *scales,
                      const GpuLoraModDesc *const *mods, const int *n_mods);
 void gpu_lora_set_scales(Gpu *g, int n_adapters, const float *scales);
 void gpu_lora_clear(Gpu *g);
+/* Wave ML4: Hot-swappable Vulkan runtime control vectors (zero base-model reload). */
+int  gpu_cvec_upload(Gpu *g, int nl, int d, const float *const *layer_cvecs, const int *layer_ks);
+void gpu_cvec_clear(Gpu *g);
 void  gpu_df_pick_topk(Gpu *g, int K, Pick *out);
 /* --auto's lean, one-token Q4 matvec probe; nmats is clamped to 1..64 (NOT a certificate for other GPU kernels).
    On success: checked output, positive weight GB/s (median of three passes, one on slow GPUs).

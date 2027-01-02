@@ -27,7 +27,7 @@ interface SidebarProps {
   busy: boolean;
   importJob: ImportProgress;
   onNewChat: () => void;
-  onOpenHub: (tab: 'models' | 'drafts' | 'convert' | 'download') => void;
+  onOpenHub: (tab: 'models' | 'drafts' | 'convert' | 'download' | 'lab') => void;
   onSaveSession: (title: string, updateExisting: boolean) => void;
   onLoadSession: (id: string) => void;
   onDeleteSession: (id: string) => void;
@@ -159,6 +159,10 @@ export function Sidebar({
           <button type="button" class="sb-nav-btn" onClick={() => onOpenHub('download')}>
             <IconDownload size={15} />
             <span>Download</span>
+          </button>
+          <button type="button" class="sb-nav-btn" onClick={() => onOpenHub('lab')}>
+            <IconSpark size={15} />
+            <span>Model Lab</span>
           </button>
         </div>
 

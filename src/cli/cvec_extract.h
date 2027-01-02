@@ -109,6 +109,80 @@ typedef struct {
 
 int vkllm_merge_models_vklm(const MergeModelsOptions *opt, char *err, size_t err_cap);
 
+/* Wave ML4: In-process Model Lab helpers for --serve (/v1/models/lab) with progress & cancellation. */
+struct Model;
+typedef int (*LabProgressFn)(void *user, const char *stage, double pct, const char *detail);
+
+typedef struct {
+    const char *model_path;
+    const char *suite;          /* "all" or comma-subset of ppl,coding,json,think,refusal */
+    const char *ppl_file;       /* optional custom corpus path */
+    const char *out_json_path;  /* optional path to write vkllm.eval/v1 JSON */
+    const char *baseline_path;  /* optional baseline vkllm.eval/v1 JSON */
+    int eval_window;            /* default 512 */
+    int gpu_layers;             /* used only when borrowed_m == NULL */
+    int threads;
+    LabProgressFn progress_cb;
+    void *progress_user;
+} LabEvalOptions;
+
+typedef struct {
+    int do_ppl, do_coding, do_json, do_think, do_refusal;
+    double ppl, prefill_tok_per_s, decode_tok_per_s, elapsed_s;
+    int ppl_tokens;
+    int coding_passed, coding_total;
+    int json_passed, json_total;
+    double avg_think_tokens, think_closed_pct;
+    int refusal_count, refusal_total;
+    double refusal_rate_pct;
+} LabEvalResult;
+
+typedef struct {
+    const char *model_path;
+    const char *out_path;
+    const char *preset;         /* "concise-think" | "refusal" */
+    const char *layers;         /* NULL or "FIRST-LAST" */
+    const char *method;         /* "svd" | "mean" */
+    int rank;                   /* 1..4 */
+    int max_pairs;              /* 2..256 */
+    int gpu_layers;
+    int threads;
+    LabProgressFn progress_cb;
+    void *progress_user;
+} LabExtractOptions;
+
+typedef struct {
+    const char *src_path;
+    const char *out_path;
+    const char *preset;         /* "refusal" | "concise-think" */
+    const char *cvec_path;      /* optional pre-extracted vector */
+    const char *save_cvec_path; /* optional output vector path */
+    const char *layers;         /* "auto" or "FIRST-LAST" */
+    float strength;             /* default 1.0 */
+    int rank;                   /* default 1 */
+    int max_pairs;              /* default 16 */
+    int attn_only, mlp_only;
+    int gpu_layers, threads;
+    LabProgressFn progress_cb;
+    void *progress_user;
+} LabAbliterateOptions;
+
+typedef struct {
+    const char *src_path;
+    const char *out_path;
+    const char *cvec_spec;      /* PATH[:SCALE] */
+    const char *mode;           /* "add" | "project" | "scale" */
+    const char *layers;         /* NULL or "FIRST-LAST" */
+    int threads;
+    LabProgressFn progress_cb;
+    void *progress_user;
+} LabBakeOptions;
+
+int vkllm_lab_eval(struct Model *borrowed_m, const LabEvalOptions *opt, LabEvalResult *out, char *err, size_t err_cap);
+int vkllm_lab_extract_vector(struct Model *borrowed_m, const LabExtractOptions *opt, char *err, size_t err_cap);
+int vkllm_lab_abliterate(struct Model *borrowed_m, const LabAbliterateOptions *opt, int *out_layers, int *out_tensors, char *err, size_t err_cap);
+int vkllm_lab_bake_vector(const LabBakeOptions *opt, int *out_tensors, char *err, size_t err_cap);
+
 int run_extract_vector_cli(int argc, char **argv);
 int run_eval_cli(int argc, char **argv);
 int run_abliterate_cli(int argc, char **argv);

@@ -294,6 +294,7 @@ static int is_mgmt_route(const char *p) {
            !strcmp(p, "/v1/drives") ||
            !strcmp(p, "/v1/models/load") || !strcmp(p, "/v1/models/convert") ||
            !strcmp(p, "/v1/models/pull") || !strcmp(p, "/v1/models/browse") ||
+           !strcmp(p, "/v1/models/lab") ||
            !strcmp(p, "/v1/models/hf_search") || !strcmp(p, "/v1/models/cancel") ||
            !strcmp(p, "/v1/settings") ||
            !strcmp(p, "/v1/sessions") || !strncmp(p, "/v1/sessions/", 13);
@@ -2087,9 +2088,11 @@ static void handle(sock_t s, const ServerEngine *eng, Req *rq, long n) {
         cJSON_AddBoolToObject(res, "cancelling", was_busy);
         respond_json_mgmt(s, 200, res);
         log_request(n, rq, 200, NULL, now_sec() - t0);
-    } else if ((!strcmp(p, "/v1/models/convert") || !strcmp(p, "/v1/models/pull") || !strcmp(p, "/v1/models/browse")) && is_post) {
+    } else if ((!strcmp(p, "/v1/models/convert") || !strcmp(p, "/v1/models/pull") ||
+                !strcmp(p, "/v1/models/browse") || !strcmp(p, "/v1/models/lab")) && is_post) {
         if (!eng->import_model) { respond_error(s, 501, 0, "model import is not enabled on this server"); log_request(n, rq, 501, NULL, now_sec() - t0); return; }
         const char *action = !strcmp(p, "/v1/models/convert") ? "convert"
+                           : !strcmp(p, "/v1/models/lab") ? "lab"
                            : !strcmp(p, "/v1/models/browse") ? "browse" : "pull";
         cJSON *j = parse_request_json(rq);
         if (!j) { respond_error(s, 400, 0, "the request body is not valid JSON"); log_request(n, rq, 400, NULL, now_sec() - t0); return; }

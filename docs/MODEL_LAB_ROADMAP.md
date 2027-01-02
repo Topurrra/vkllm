@@ -18,7 +18,8 @@ Before building anything new, `vkllm` already ships several production C23 build
 | **Weight-Space Surgery & Abliteration (`ML1`)** | `--abliterate` (auto Cohen's `d` layer selection + post-norm-compensated orthogonalization) & `--bake-vector` (`--mode add\|project\|scale`, exact FP32 residual bias or matrix bake) | **Shipped (`ML1`)** |
 | **Universal Runtime LoRA & Streaming Bake (`ML2`)** | `--lora PATH[:SCALE]` (up to 4 stacked PEFT `.safetensors` / GGUF adapters on CPU & Vulkan GPU + `/v1/settings` live hot-swap) & `--merge-lora` streaming `.vklm` fusion | **Shipped (`ML2`)** |
 | **Streaming Model Merging & Franken-Models (`ML3`)** | `--merge RECIPE.json -o OUT.vklm` (or direct `--method linear\|slerp\|task\|ties\|dare-ties\|dare-linear\|passthrough`, Franken-layer stacking, MoE `expert_splices`, `lab.provenance`) | **Shipped (`ML3`)** |
-| **Web Studio Control Plane** | `--serve` interactive Preact UI (`ui/src/*`) with library scanning, download/convert modals, live SSE streaming, and `/v1/settings` | Shipped (`v1.19.0`) |
+| **Auto Mixed-Bit Quant & Web Studio Model Lab (`ML4`)** | `--convert` / `--requant` `--vram-target 8G` / `--size-target` sensitivity-guided knapsack (`QDIMAT01`/`QIMAT01` + auto `HAD64`), live CPU/GPU `--control-vector` & `--lora` sliders (`/v1/settings`), `/v1/models/lab` SSE workflows, and Before/After Eval Scorecards | **Shipped (`ML4`)** |
+| **Web Studio Control Plane** | `--serve` interactive Preact UI (`ui/src/*`) with library scanning, download/convert modals, Model Lab tab, live SSE streaming, and `/v1/settings` | Shipped (`v1.19.0`, updated `ML4`) |
 
 ---
 
@@ -132,19 +133,20 @@ Recommended execution order: **`ML0` -> `ML1` -> `ML2` -> `ML3` -> `ML4` -> `ML5
 
 ---
 
-### Wave ML4 — Auto Mixed-Bit Quantization & Web Studio Model Lab UI (`#4`, `#7`)
+### Wave ML4 — Auto Mixed-Bit Quantization & Web Studio Model Lab UI (`#4`, `#7`) (Shipped)
 **Why:** Makes advanced quantization and model surgery effortless to drive visually without memorizing long CLI flags.
 
-- **Engine Capability (`--vram-target` Auto Mixed-Bit Quant):**
-  - `vkllm --convert SRC_DIR OUT.vklm --vram-target 8G --imatrix CAL.imat`
-  - Uses per-tensor sensitivity scores from `--imatrix-out` / `--dense-imatrix-out` to solve a simple greedy knapsack under the target VRAM/file budget — keeping sensitive attention, router, shared-expert, and `lm_head` tensors at `Q8`/`KF4`/`Q4` while compressing insensitive FFN/expert blocks to `Q3`/`Q2_HAD`.
-- **Web Studio (`--serve`) Model Lab Tab:**
-  - **Live Steering Sliders:** Adjust active `--control-vector` and `--lora` scales live and immediately A/B test replies in chat.
-  - **1-Click Surgery Jobs:** Launch `--extract-vector`, `--abliterate`, `--bake-vector`, `--merge-lora`, `--merge`, and `--eval` in background jobs with live SSE progress bars.
-  - **Before/After Eval Cards:** Visual diff of `PPL`, coding/tool accuracy, `<think>` token savings, and `tok/s` stored per model variant.
-- **Acceptance Criteria:**
-  - `--vram-target 8G` produces a valid `.vklm` that fits within the requested VRAM budget and beats uniform lower-bit quantization on `--eval` PPL at the same byte size.
-  - Web Studio Model Lab tab completes an end-to-end steering + `--eval` workflow without leaving the browser.
+- **Engine Capability (`--vram-target` / `--size-target` Auto Mixed-Bit Quant — Shipped):**
+  - `vkllm --convert SRC_DIR OUT.vklm --vram-target 8G [--size-target 6.4G] [--imatrix CAL.imat] [--dense-imatrix DCAL.dimat]`
+  - `vkllm --requant IN.vklm OUT.vklm --vram-target 8G [--size-target 6.4G] [--imatrix CAL.imat] [--dense-imatrix DCAL.dimat]`
+  - Uses per-tensor sensitivity scores from `QDIMAT01` (`--dense-imatrix-out`), `QIMAT01` (`--imatrix-out`), sampled weight RMS/crest outlier energy, and architectural role priors to solve a greedy marginal-distortion/byte knapsack under the target VRAM/file budget — keeping sensitive attention, router, shared-expert, and `lm_head` tensors at `Q8`/`KF4`/`Q4` while compressing insensitive FFN/expert blocks to `Q3`/`Q2A` (+ automatic `HAD64` outlier rotation and `lab.provenance` metadata).
+- **Web Studio (`--serve`) Model Lab Tab & Live Steering Controls (Shipped):**
+  - **Live Steering & LoRA Sliders:** Attach, detach, and adjust `--control-vector` (scale `-2.5..+2.5`, `project` vs `add`) and `--lora` scales live on CPU and Vulkan GPU via `/v1/settings` with zero base-model reload (`< 20 ms`).
+  - **1-Click Surgery, Auto-Quant & Eval Jobs (`/v1/models/lab`):** Launch `--eval`, `--extract-vector`, `--abliterate`, `--bake-vector`, `--merge-lora`, `--merge` (SLERP / Linear / TIES / DARE-TIES / Franken-Layers), and `--requant --vram-target` in background SSE jobs with cancel support.
+  - **Before/After Eval Scorecards:** 6-metric visual diff (`PPL`, `Coding`, `JSON & Tools`, `<think>` budget, `Over-refusal`, `Decode speed`) with baseline pinning and saved report history.
+- **Acceptance Criteria (Verified):**
+  - On `Qwen3-0.6B-q8.vklm`, `--size-target 527470016` (`527.27 MB`, smaller than uniform Q3 `527.47 MB`) achieved **`PPL = 33.2561`** vs uniform Q3 **`PPL = 61.4274`** (**-28.17 PPL better** and **+65% faster prefill**), and `--vram-target 500M` (`424.94 MB`) achieved **`PPL = 41.9784`**.
+  - Web Studio Model Lab tab completed an end-to-end live steering (`27 layers active`) + baseline & steered `--eval` scorecard diff workflow in the browser with 0 console/CSP errors.
 
 ---
 

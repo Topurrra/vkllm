@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import type { HardwareInfo, SettingsState, TurnTimings } from '../types';
+import type { AdapterItem, HardwareInfo, SettingsState, TurnTimings, VectorItem } from '../types';
 import { IconClose, IconSpark } from '../icons';
 
 interface InspectorDrawerProps {
@@ -7,11 +7,14 @@ interface InspectorDrawerProps {
   onClose: () => void;
   settings: SettingsState | null;
   hardware?: HardwareInfo;
+  adapters: AdapterItem[];
+  vectors: VectorItem[];
   lastTimings: TurnTimings | null;
   saving: boolean;
   attachingDraft: boolean;
   onApplySettings: (payload: Record<string, unknown>) => void;
   onOpenDrafts: () => void;
+  onOpenLab: () => void;
   onDetachDraft: (saveDefault: boolean) => void;
 }
 
@@ -20,11 +23,14 @@ export function InspectorDrawer({
   onClose,
   settings,
   hardware,
+  adapters,
+  vectors,
   lastTimings,
   saving,
   attachingDraft,
   onApplySettings,
   onOpenDrafts,
+  onOpenLab,
   onDetachDraft,
 }: InspectorDrawerProps) {
   const [style, setStyle] = useState<'balanced' | 'coding' | 'creative'>('balanced');
@@ -46,6 +52,11 @@ export function InspectorDrawer({
   const [thinkBud, setThinkBud] = useState(-1);
   const [gpuCache, setGpuCache] = useState(-1);
   const [threads, setThreads] = useState(0);
+  const [cvecPath, setCvecPath] = useState('');
+  const [cvecScale, setCvecScale] = useState(1.0);
+  const [cvecMode, setCvecMode] = useState<'project' | 'add'>('project');
+  const [loraPath, setLoraPath] = useState('');
+  const [loraScale, setLoraScale] = useState(1.0);
 
   useEffect(() => {
     if (!settings) return;
@@ -54,6 +65,13 @@ export function InspectorDrawer({
     setLength(settings.length);
     setPcMode(settings.pc_mode);
     setSystem(settings.system || '');
+    setCvecPath(settings.control_vector || '');
+    setCvecScale(settings.control_vector_scale ?? 1.0);
+    setCvecMode(settings.control_vector_mode || 'project');
+    setLoraPath(settings.lora || '');
+    if (settings.lora_adapters && settings.lora_adapters.length > 0) {
+      setLoraScale(settings.lora_adapters[0].scale);
+    }
     if (settings.speculation) {
       setCopyAhead(settings.speculation.copy_ahead);
       setMtpOn(settings.speculation.mtp_enabled);
@@ -348,6 +366,170 @@ export function InspectorDrawer({
                   </button>
                 ))}
               </div>
+            </div>
+          </section>
+
+          {/* Wave ML4: Live Activation Steering & Runtime LoRA Sliders */}
+          <section class="spec-card" aria-label="Live steering and LoRA">
+            <div class="spec-hd">
+              <span class="ins-lbl">Live steering &amp; LoRA</span>
+              <button type="button" class="btn-sec-xs" onClick={onOpenLab}>
+                Open Lab…
+              </button>
+            </div>
+
+            <div class="steer-group">
+              <div class="steer-hd">
+                <label class="stat-k" for="ins-cvec">Control vector</label>
+                {settings?.control_vector_active_layers ? (
+                  <span class="chip chip-accent num">{settings.control_vector_active_layers}L active</span>
+                ) : null}
+              </div>
+              <div class="steer-row">
+                <input
+                  id="ins-cvec"
+                  type="text"
+                  list="ins-cvec-list"
+                  value={cvecPath}
+                  onInput={(e) => setCvecPath((e.target as HTMLInputElement).value)}
+                  placeholder="Path to .cvec.gguf"
+                />
+                <datalist id="ins-cvec-list">
+                  {vectors.map((v) => (
+                    <option key={v.path} value={v.path}>{v.name}</option>
+                  ))}
+                </datalist>
+                <button
+                  type="button"
+                  class="btn-sec-xs"
+                  onClick={() =>
+                    onApplySettings({
+                      control_vector: cvecPath.trim() || 'none',
+                      control_vector_scale: cvecScale,
+                      control_vector_mode: cvecMode,
+                    })
+                  }
+                >
+                  Apply
+                </button>
+                {settings?.control_vector ? (
+                  <button
+                    type="button"
+                    class="btn-danger-xs"
+                    onClick={() => {
+                      setCvecPath('');
+                      onApplySettings({ control_vector: 'none' });
+                    }}
+                  >
+                    Off
+                  </button>
+                ) : null}
+              </div>
+              <div class="steer-slider">
+                <label class="stat-k num" for="ins-cvec-scale">Scale {cvecScale.toFixed(2)}</label>
+                <input
+                  id="ins-cvec-scale"
+                  type="range"
+                  min="-2.5"
+                  max="2.5"
+                  step="0.05"
+                  value={cvecScale}
+                  onInput={(e) => setCvecScale(Number((e.target as HTMLInputElement).value))}
+                  onChange={(e) => {
+                    const v = Number((e.target as HTMLInputElement).value);
+                    setCvecScale(v);
+                    if (settings?.control_vector) onApplySettings({ control_vector_scale: v, control_vector_mode: cvecMode });
+                  }}
+                />
+              </div>
+              <div class="seg-2">
+                <button
+                  type="button"
+                  class={`seg-btn ${cvecMode === 'project' ? 'active' : ''}`}
+                  aria-pressed={cvecMode === 'project'}
+                  onClick={() => {
+                    setCvecMode('project');
+                    if (settings?.control_vector) onApplySettings({ control_vector_mode: 'project' });
+                  }}
+                >
+                  Project out
+                </button>
+                <button
+                  type="button"
+                  class={`seg-btn ${cvecMode === 'add' ? 'active' : ''}`}
+                  aria-pressed={cvecMode === 'add'}
+                  onClick={() => {
+                    setCvecMode('add');
+                    if (settings?.control_vector) onApplySettings({ control_vector_mode: 'add' });
+                  }}
+                >
+                  Add
+                </button>
+              </div>
+            </div>
+
+            <div class="steer-group">
+              <div class="steer-hd">
+                <label class="stat-k" for="ins-lora">Runtime LoRA</label>
+                {settings?.lora_adapters && settings.lora_adapters.length > 0 ? (
+                  <span class="chip chip-accent num">
+                    {settings.lora_adapters[0].modules} mod · r={settings.lora_adapters[0].rank}
+                  </span>
+                ) : null}
+              </div>
+              <div class="steer-row">
+                <input
+                  id="ins-lora"
+                  type="text"
+                  list="ins-lora-list"
+                  value={loraPath}
+                  onInput={(e) => setLoraPath((e.target as HTMLInputElement).value)}
+                  placeholder="PEFT dir or .safetensors"
+                />
+                <datalist id="ins-lora-list">
+                  {adapters.map((a) => (
+                    <option key={a.path} value={a.path}>{a.name}</option>
+                  ))}
+                </datalist>
+                <button
+                  type="button"
+                  class="btn-sec-xs"
+                  onClick={() => onApplySettings({ lora: loraPath.trim() || 'none' })}
+                >
+                  Attach
+                </button>
+                {settings?.lora ? (
+                  <button
+                    type="button"
+                    class="btn-danger-xs"
+                    onClick={() => {
+                      setLoraPath('');
+                      onApplySettings({ lora: 'none' });
+                    }}
+                  >
+                    Off
+                  </button>
+                ) : null}
+              </div>
+              {settings?.lora_adapters && settings.lora_adapters.length > 0 ? (
+                <div class="steer-slider">
+                  <label class="stat-k num" for="ins-lora-scale">Adapter scale {loraScale.toFixed(2)}</label>
+                  <input
+                    id="ins-lora-scale"
+                    type="range"
+                    min="-1.0"
+                    max="2.0"
+                    step="0.05"
+                    value={loraScale}
+                    onInput={(e) => setLoraScale(Number((e.target as HTMLInputElement).value))}
+                    onChange={(e) => {
+                      const v = Number((e.target as HTMLInputElement).value);
+                      setLoraScale(v);
+                      onApplySettings({ lora_scales: [v] });
+                    }}
+                  />
+                </div>
+              ) : null}
             </div>
           </section>
 

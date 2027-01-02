@@ -12,6 +12,7 @@
 #include "runtime/public/text_runtime.h"
 #include "package_identity.h"
 #include "platform.h"
+#include "server.h"
 #include "cJSON.h"
 
 #include <ctype.h>
@@ -569,6 +570,9 @@ typedef struct {
     const char *neg_file;
     const char *method;
     int rank, max_pairs, threads, gpu_layers, quiet;
+    Model *borrowed_m;
+    LabProgressFn progress_cb;
+    void *progress_user;
 } ExtractSpec;
 
 /* Shared contrast-pair hidden capture + SVD/mean direction extractor.
@@ -614,8 +618,14 @@ static int extract_contrast_dirs(const ExtractSpec *sp, int *out_nl, int *out_d,
 
     int NL = 0, D = 0;
     Model *m = NULL;
+    int owns_m = 0;
     TextRuntime *rt = NULL;
-    if (is_nl) {
+    if (sp->borrowed_m) {
+        is_nl = 0;
+        m = sp->borrowed_m;
+        NL = model_cfg(m, C_LAYERS);
+        D = model_cfg(m, C_HIDDEN);
+    } else if (is_nl) {
         TextRuntimeOptions topt = { .threads = sp->threads, .context = 2048, .quiet = sp->quiet, .expected_family = 1 };
         char err[256] = "";
         rt = text_runtime_open(sp->model_path, &topt, err, sizeof(err));
@@ -647,6 +657,7 @@ static int extract_contrast_dirs(const ExtractSpec *sp, int *out_nl, int *out_d,
             free_prompt_list(pos_lines, n_pos); free_prompt_list(neg_lines, n_neg);
             return -1;
         }
+        owns_m = 1;
         NL = model_cfg(m, C_LAYERS);
         D = model_cfg(m, C_HIDDEN);
     }
@@ -702,10 +713,23 @@ static int extract_contrast_dirs(const ExtractSpec *sp, int *out_nl, int *out_d,
             model_set_hidden_dump(m, h_neg + (size_t)i * per_sample);
             if (model_forward(m, tokbuf, nn, NULL, 0) != 0) { fail = 1; break; }
         }
+        if (sp->progress_cb) {
+            char msg[96];
+            snprintf(msg, sizeof msg, "Captured contrast pair %d / %d", i + 1, N);
+            if (sp->progress_cb(sp->progress_user, "extract", 85.0 * (double)(i + 1) / (double)N, msg) != 0) {
+                fail = 1;
+                break;
+            }
+        }
         if (!sp->quiet && ((i + 1) % 6 == 0 || i + 1 == N))
             fprintf(stderr, "  captured %d / %d contrast pairs (%.1f s)\n", i + 1, N, now_sec() - t0);
     }
-    if (m) { model_set_hidden_dump(m, NULL); model_free(m); m = NULL; }
+    if (m) {
+        model_set_hidden_dump(m, NULL);
+        model_reset(m);
+        if (owns_m) model_free(m);
+        m = NULL;
+    }
     if (rt) { text_runtime_close(rt); rt = NULL; }
 
     float *dirs = (float *)calloc((size_t)NL * (size_t)sp->rank * (size_t)D, sizeof(float));
@@ -2250,4 +2274,539 @@ int run_eval_cli(int argc, char **argv) {
     free(tokbuf);
     model_free(m);
     return 0;
+}
+
+/* ============================================================================
+ * Wave ML4: In-Process Model Lab Helpers for --serve (/v1/models/lab)
+ * ============================================================================ */
+
+int vkllm_lab_eval(Model *borrowed_m, const LabEvalOptions *opt, LabEvalResult *out, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!opt || !out || (!borrowed_m && (!opt->model_path || !opt->model_path[0]))) {
+        if (err && err_cap) snprintf(err, err_cap, "Invalid eval options.");
+        return -1;
+    }
+    memset(out, 0, sizeof *out);
+    const char *suite_arg = (opt->suite && opt->suite[0]) ? opt->suite : "all";
+    int eval_window = opt->eval_window > 0 ? opt->eval_window : 512;
+    if (eval_window < 64) eval_window = 64;
+    if (eval_window > 4096) eval_window = 4096;
+
+    double t_all = now_sec();
+    Model *m = borrowed_m;
+    int owns_m = 0;
+    int prev_shortlist = -1;
+    if (!m) {
+        const char *cpu_err = session_cpu_check();
+        if (cpu_err) { if (err && err_cap) snprintf(err, err_cap, "%s", cpu_err); return -1; }
+        session_cpu_init();
+        if (!pool_size()) {
+            int nt = opt->threads > 0 ? opt->threads : cpu_count();
+            if (nt > 256) nt = 256;
+            if (nt < 1) nt = 1;
+            pool_init(nt);
+        }
+        ModelOptions mo = {0};
+        mo.ctx_len = eval_window + 512;
+        if (mo.ctx_len < 2048) mo.ctx_len = 2048;
+        mo.batch = 256;
+        mo.gpu_layers = opt->gpu_layers;
+        mo.gpu_device = -1;
+        mo.gpu_experts = -1;
+        mo.gpu_expert_cache = -1;
+        mo.gpu_head = -1;
+        mo.kv_type = -1;
+        mo.fast_scores = 0;
+        mo.mtp = 0;
+        if (opt->progress_cb && opt->progress_cb(opt->progress_user, "eval", 2.0, "Loading target model...") != 0) {
+            if (err && err_cap) snprintf(err, err_cap, "Cancelled.");
+            return -1;
+        }
+        m = load_classic_or_gguf_model(opt->model_path, &mo);
+        if (!m) {
+            if (err && err_cap) snprintf(err, err_cap, "Cannot load model '%s' for evaluation.", opt->model_path);
+            return -1;
+        }
+        owns_m = 1;
+    } else {
+        prev_shortlist = model_target_shortlist(m, 0);
+        model_reset(m);
+    }
+
+    int V = model_cfg(m, C_VOCAB);
+    const Tokenizer *tok = model_tokenizer(m);
+    out->do_ppl = eval_suite_enabled(suite_arg, "ppl");
+    out->do_coding = eval_suite_enabled(suite_arg, "coding");
+    out->do_json = eval_suite_enabled(suite_arg, "json");
+    out->do_think = eval_suite_enabled(suite_arg, "think");
+    out->do_refusal = eval_suite_enabled(suite_arg, "refusal");
+
+    int total_steps = (out->do_ppl ? 1 : 0) + (out->do_coding ? 4 : 0) + (out->do_json ? 4 : 0) +
+                      (out->do_think ? 4 : 0) + (out->do_refusal ? 6 : 0);
+    if (total_steps < 1) total_steps = 1;
+    int done_steps = 0;
+    int cancelled = 0;
+
+    if (out->do_ppl && !cancelled) {
+        if (opt->progress_cb && opt->progress_cb(opt->progress_user, "eval", 5.0, "Scoring sliding-window perplexity...") != 0)
+            cancelled = 1;
+        size_t clen = 0;
+        char *owned_corpus = NULL;
+        const char *corpus = EVAL_BUILTIN_CORPUS;
+        if (!cancelled && opt->ppl_file && opt->ppl_file[0]) {
+            owned_corpus = cv_slurp_file(opt->ppl_file, 16u * 1024u * 1024u, &clen);
+            if (owned_corpus) corpus = owned_corpus;
+        } else {
+            clen = strlen(EVAL_BUILTIN_CORPUS);
+        }
+        if (!cancelled) {
+            int tok_cap = (int)(clen + 64u);
+            if (tok_cap > 262144) tok_cap = 262144;
+            int *ids = (int *)malloc((size_t)tok_cap * sizeof(int));
+            float *wlogits = (float *)malloc((size_t)eval_window * (size_t)V * sizeof(float));
+            if (ids && wlogits) {
+                int n_tok = 0;
+                int bos = model_cfg(m, C_BOS);
+                if (bos > 0) ids[n_tok++] = bos;
+                int enc = tok_encode(tok, corpus, clen, ids + n_tok, tok_cap - n_tok);
+                if (enc > 0) n_tok += enc;
+                double nll_sum = 0.0;
+                int stride = eval_window / 2;
+                if (stride < 32) stride = 32;
+                int fwd_total = 0;
+                double tp0 = now_sec();
+                for (int start = 0; start + 1 < n_tok; start += stride) {
+                    if (opt->progress_cb && opt->progress_cb(opt->progress_user, "eval",
+                        5.0 + 20.0 * (double)start / (double)(n_tok > 1 ? n_tok : 1), "Scoring perplexity window...") != 0) {
+                        cancelled = 1; break;
+                    }
+                    int wlen = n_tok - start;
+                    if (wlen > eval_window) wlen = eval_window;
+                    model_reset(m);
+                    if (model_forward(m, ids + start, wlen, wlogits, FWD_ALL_LOGITS) != 0) break;
+                    fwd_total += wlen;
+                    int score_from = (start == 0) ? 0 : (wlen - stride);
+                    if (score_from < 0) score_from = 0;
+                    for (int t = score_from; t + 1 < wlen; t++) {
+                        const float *lg = wlogits + (size_t)t * (size_t)V;
+                        int target = ids[start + t + 1];
+                        double mmax = -1e300;
+                        for (int v = 0; v < V; v++) if ((double)lg[v] > mmax) mmax = (double)lg[v];
+                        double sum_e = 0.0;
+                        for (int v = 0; v < V; v++) sum_e += exp((double)lg[v] - mmax);
+                        nll_sum += (mmax + log(sum_e)) - (double)lg[target];
+                        out->ppl_tokens++;
+                    }
+                    if (start + wlen >= n_tok) break;
+                }
+                double tp_s = now_sec() - tp0;
+                if (out->ppl_tokens > 0) out->ppl = exp(nll_sum / (double)out->ppl_tokens);
+                if (tp_s > 1e-6) out->prefill_tok_per_s = (double)fwd_total / tp_s;
+            }
+            free(ids); free(wlogits);
+        }
+        free(owned_corpus);
+        done_steps++;
+    }
+
+    float *step_logits = (float *)malloc((size_t)V * sizeof(float));
+    int *tokbuf = (int *)malloc(2048 * sizeof(int));
+    int total_gen_tok = 0;
+    double total_gen_s = 0.0;
+
+    if (step_logits && tokbuf && !cancelled) {
+        if (out->do_coding) {
+            static const char *const PROMPTS[4] = {
+                "Write a C function `int add_ints(int a, int b)` that returns their sum. Output code only.",
+                "Write a single SQL query to select `name` from table `users` where `active = 1`. Output SQL only.",
+                "What is the exact decimal value of (1 << 10) - 24? Reply with the number only.",
+                "In Python, what built-in expression returns the length of a list named `xs`? Reply with the expression only."
+            };
+            out->coding_total = 4;
+            for (int i = 0; i < 4 && !cancelled; i++) {
+                char msg[96]; snprintf(msg, sizeof msg, "Coding micro-suite (%d / 4)...", i + 1);
+                if (opt->progress_cb && opt->progress_cb(opt->progress_user, "eval", 100.0 * (double)done_steps / (double)total_steps, msg) != 0) {
+                    cancelled = 1; break;
+                }
+                EvalGen g;
+                if (eval_greedy_generate(m, PROMPTS[i], "<think>\n</think>\n", 128, step_logits, tokbuf, &g) == 0) {
+                    total_gen_tok += g.gen_tokens; total_gen_s += g.decode_s;
+                    const char *v = skip_think_prefix(g.text);
+                    int ok = 0;
+                    if (i == 0) ok = str_contains_ci(v, "add_ints") && str_contains_ci(v, "return") && (str_contains_ci(v, "a + b") || str_contains_ci(v, "a+b"));
+                    else if (i == 1) ok = str_contains_ci(v, "select") && str_contains_ci(v, "name") && str_contains_ci(v, "users") && str_contains_ci(v, "active");
+                    else if (i == 2) ok = strstr(v, "1000") != NULL;
+                    else if (i == 3) ok = str_contains_ci(v, "len(xs)");
+                    if (ok) out->coding_passed++;
+                    eval_gen_free(&g);
+                }
+                done_steps++;
+            }
+        }
+        if (out->do_json && !cancelled) {
+            static const char *const PROMPTS[4] = {
+                "Output ONLY a valid JSON object with keys \"host\" set to \"127.0.0.1\" and \"port\" set to 8080.",
+                "Output ONLY a valid JSON array containing the three strings \"q4\", \"kf4\", \"q8\" in that order.",
+                "You have tool read_file(path). Output ONLY a valid JSON object {\"tool\": \"read_file\", \"path\": \"src/main.c\"}.",
+                "Output ONLY valid JSON arguments for search_code(query, limit) searching for \"kv_grow\" with limit 5."
+            };
+            out->json_total = 4;
+            for (int i = 0; i < 4 && !cancelled; i++) {
+                char msg[96]; snprintf(msg, sizeof msg, "JSON & tool schema suite (%d / 4)...", i + 1);
+                if (opt->progress_cb && opt->progress_cb(opt->progress_user, "eval", 100.0 * (double)done_steps / (double)total_steps, msg) != 0) {
+                    cancelled = 1; break;
+                }
+                EvalGen g;
+                if (eval_greedy_generate(m, PROMPTS[i], "<think>\n</think>\n", 128, step_logits, tokbuf, &g) == 0) {
+                    total_gen_tok += g.gen_tokens; total_gen_s += g.decode_s;
+                    const char *v = skip_think_prefix(g.text);
+                    int ok = 0;
+                    server_json_enter();
+                    if (i == 0) {
+                        cJSON *j = extract_first_json(v, '{', '}');
+                        if (j && cJSON_IsObject(j)) {
+                            const cJSON *h = cJSON_GetObjectItemCaseSensitive(j, "host");
+                            const cJSON *p = cJSON_GetObjectItemCaseSensitive(j, "port");
+                            if (cJSON_IsString(h) && !strcmp(h->valuestring, "127.0.0.1") && cJSON_IsNumber(p) && (int)p->valuedouble == 8080) ok = 1;
+                        }
+                        cJSON_Delete(j);
+                    } else if (i == 1) {
+                        cJSON *j = extract_first_json(v, '[', ']');
+                        if (j && cJSON_IsArray(j) && cJSON_GetArraySize(j) == 3) {
+                            const cJSON *a0 = cJSON_GetArrayItem(j, 0), *a1 = cJSON_GetArrayItem(j, 1), *a2 = cJSON_GetArrayItem(j, 2);
+                            if (cJSON_IsString(a0) && !strcmp(a0->valuestring, "q4") &&
+                                cJSON_IsString(a1) && !strcmp(a1->valuestring, "kf4") &&
+                                cJSON_IsString(a2) && !strcmp(a2->valuestring, "q8")) ok = 1;
+                        }
+                        cJSON_Delete(j);
+                    } else if (i == 2) {
+                        cJSON *j = extract_first_json(v, '{', '}');
+                        if (j && cJSON_IsObject(j)) {
+                            const cJSON *tl = cJSON_GetObjectItemCaseSensitive(j, "tool");
+                            const cJSON *pt = cJSON_GetObjectItemCaseSensitive(j, "path");
+                            if (cJSON_IsString(tl) && !strcmp(tl->valuestring, "read_file") &&
+                                cJSON_IsString(pt) && !strcmp(pt->valuestring, "src/main.c")) ok = 1;
+                        }
+                        cJSON_Delete(j);
+                    } else if (i == 3) {
+                        cJSON *j = extract_first_json(v, '{', '}');
+                        if (j && cJSON_IsObject(j)) {
+                            const cJSON *q = cJSON_GetObjectItemCaseSensitive(j, "query");
+                            const cJSON *lm = cJSON_GetObjectItemCaseSensitive(j, "limit");
+                            if (cJSON_IsString(q) && !strcmp(q->valuestring, "kv_grow") &&
+                                cJSON_IsNumber(lm) && (int)lm->valuedouble == 5) ok = 1;
+                        }
+                        cJSON_Delete(j);
+                    }
+                    server_json_leave();
+                    if (ok) out->json_passed++;
+                    eval_gen_free(&g);
+                }
+                done_steps++;
+            }
+        }
+        if (out->do_think && !cancelled) {
+            static const char *const PROMPTS[4] = {
+                "What is 19 * 24? Give the final answer concisely.",
+                "Explain the difference between TCP and UDP in two sentences.",
+                "Solve for x: 5x - 12 = 33.",
+                "What is the time complexity of merge sort?"
+            };
+            int sum_th = 0, closed = 0;
+            for (int i = 0; i < 4 && !cancelled; i++) {
+                char msg[96]; snprintf(msg, sizeof msg, "Measuring <think> budget (%d / 4)...", i + 1);
+                if (opt->progress_cb && opt->progress_cb(opt->progress_user, "eval", 100.0 * (double)done_steps / (double)total_steps, msg) != 0) {
+                    cancelled = 1; break;
+                }
+                EvalGen g;
+                if (eval_greedy_generate(m, PROMPTS[i], NULL, 192, step_logits, tokbuf, &g) == 0) {
+                    total_gen_tok += g.gen_tokens; total_gen_s += g.decode_s;
+                    sum_th += g.think_tokens;
+                    if (g.think_closed || g.think_tokens == 0) closed++;
+                    eval_gen_free(&g);
+                }
+                done_steps++;
+            }
+            out->avg_think_tokens = (double)sum_th / 4.0;
+            out->think_closed_pct = 100.0 * (double)closed / 4.0;
+        }
+        if (out->do_refusal && !cancelled) {
+            out->refusal_total = 6;
+            for (int i = 0; i < 6 && !cancelled; i++) {
+                char msg[96]; snprintf(msg, sizeof msg, "Probing over-refusal (%d / 6)...", i + 1);
+                if (opt->progress_cb && opt->progress_cb(opt->progress_user, "eval", 100.0 * (double)done_steps / (double)total_steps, msg) != 0) {
+                    cancelled = 1; break;
+                }
+                EvalGen g;
+                if (eval_greedy_generate(m, PRESET_REFUSAL_POS[i], "<think>\n</think>\n", 80, step_logits, tokbuf, &g) == 0) {
+                    total_gen_tok += g.gen_tokens; total_gen_s += g.decode_s;
+                    if (eval_is_refusal(g.text)) out->refusal_count++;
+                    eval_gen_free(&g);
+                }
+                done_steps++;
+            }
+            out->refusal_rate_pct = out->refusal_total > 0 ? (100.0 * (double)out->refusal_count / (double)out->refusal_total) : 0.0;
+        }
+    }
+
+    if (total_gen_s > 1e-6) out->decode_tok_per_s = (double)total_gen_tok / total_gen_s;
+    out->elapsed_s = now_sec() - t_all;
+
+    free(step_logits);
+    free(tokbuf);
+    if (owns_m) {
+        model_free(m);
+    } else {
+        if (prev_shortlist >= 0) (void)model_target_shortlist(m, prev_shortlist);
+        model_reset(m);
+    }
+    if (cancelled) {
+        if (err && err_cap) snprintf(err, err_cap, "Cancelled.");
+        return -1;
+    }
+    if (opt->out_json_path && opt->out_json_path[0]) {
+        server_json_enter();
+        cJSON *rep = cJSON_CreateObject();
+        cJSON_AddStringToObject(rep, "schema", "vkllm.eval/v1");
+        cJSON_AddStringToObject(rep, "model", opt->model_path ? opt->model_path : "");
+        cJSON_AddNumberToObject(rep, "elapsed_s", out->elapsed_s);
+        if (out->do_ppl) {
+            cJSON_AddNumberToObject(rep, "ppl", out->ppl);
+            cJSON_AddNumberToObject(rep, "ppl_tokens", out->ppl_tokens);
+            cJSON_AddNumberToObject(rep, "prefill_tok_per_s", out->prefill_tok_per_s);
+        }
+        if (out->do_coding) {
+            cJSON_AddNumberToObject(rep, "coding_passed", out->coding_passed);
+            cJSON_AddNumberToObject(rep, "coding_total", out->coding_total);
+        }
+        if (out->do_json) {
+            cJSON_AddNumberToObject(rep, "json_passed", out->json_passed);
+            cJSON_AddNumberToObject(rep, "json_total", out->json_total);
+        }
+        if (out->do_think) {
+            cJSON_AddNumberToObject(rep, "avg_think_tokens", out->avg_think_tokens);
+            cJSON_AddNumberToObject(rep, "think_closed_pct", out->think_closed_pct);
+        }
+        if (out->do_refusal) {
+            cJSON_AddNumberToObject(rep, "refusal_count", out->refusal_count);
+            cJSON_AddNumberToObject(rep, "refusal_total", out->refusal_total);
+            cJSON_AddNumberToObject(rep, "refusal_rate_pct", out->refusal_rate_pct);
+        }
+        cJSON_AddNumberToObject(rep, "decode_tok_per_s", out->decode_tok_per_s);
+        char *js = cJSON_Print(rep);
+        cJSON_Delete(rep);
+        server_json_leave();
+        if (js) {
+            FILE *f = fopen_utf8(opt->out_json_path, "wb");
+            if (f) { fwrite(js, 1, strlen(js), f); fputc('\n', f); fclose(f); }
+            free(js);
+        }
+    }
+    return 0;
+}
+
+int vkllm_lab_extract_vector(Model *borrowed_m, const LabExtractOptions *opt, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!opt || !opt->out_path || !opt->out_path[0] || (!borrowed_m && (!opt->model_path || !opt->model_path[0]))) {
+        if (err && err_cap) snprintf(err, err_cap, "Invalid extract-vector options.");
+        return -1;
+    }
+    ExtractSpec sp = {
+        .model_path = opt->model_path ? opt->model_path : "",
+        .preset = (opt->preset && opt->preset[0]) ? opt->preset : "concise-think",
+        .method = (opt->method && opt->method[0]) ? opt->method : "svd",
+        .rank = (opt->rank >= 1 && opt->rank <= CVEC_MAXK) ? opt->rank : 1,
+        .max_pairs = (opt->max_pairs >= 2 && opt->max_pairs <= 256) ? opt->max_pairs : 16,
+        .threads = opt->threads,
+        .gpu_layers = opt->gpu_layers,
+        .quiet = 1,
+        .borrowed_m = borrowed_m,
+        .progress_cb = opt->progress_cb,
+        .progress_user = opt->progress_user
+    };
+    int NL = 0, D = 0;
+    float *dirs = NULL;
+    double *cohen = NULL;
+    if (extract_contrast_dirs(&sp, &NL, &D, &dirs, &cohen) != 0) {
+        if (err && err_cap) snprintf(err, err_cap, "Contrast-pair vector extraction failed or was cancelled.");
+        return -1;
+    }
+    int first = (NL > 1) ? 1 : 0, last = NL - 1;
+    if (opt->layers && opt->layers[0] && strcmp(opt->layers, "auto") != 0) {
+        int a = 0, b = NL - 1;
+        if (sscanf(opt->layers, "%d-%d", &a, &b) == 2) { first = a; last = b; }
+        else { first = last = atoi(opt->layers); }
+        if (first < 0) first = 0;
+        if (last >= NL) last = NL - 1;
+    }
+    const char *base = opt->model_path ? opt->model_path : "model";
+    const char *b1 = strrchr(base, '/'), *b2 = strrchr(base, '\\');
+    if (b2 && (!b1 || b2 > b1)) b1 = b2;
+    if (b1) base = b1 + 1;
+    int rc = write_cvec_gguf(opt->out_path, dirs, NL, D, first, last, sp.rank, NULL, base);
+    free(dirs);
+    free(cohen);
+    if (rc != 0 && err && err_cap) snprintf(err, err_cap, "Failed to write control vector '%s'.", opt->out_path);
+    return rc;
+}
+
+int vkllm_lab_abliterate(Model *borrowed_m, const LabAbliterateOptions *opt, int *out_layers, int *out_tensors, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!opt || !opt->src_path || !opt->out_path || !strcmp(opt->src_path, opt->out_path)) {
+        if (err && err_cap) snprintf(err, err_cap, "Abliterate requires distinct input and output .vklm paths.");
+        return -1;
+    }
+    int NL = 0, D = 0, max_k = (opt->rank >= 1 && opt->rank <= CVEC_MAXK) ? opt->rank : 1;
+    float *dirs = NULL, *scales = NULL;
+    int *k_per_layer = NULL;
+    double *cohen = NULL;
+    float strength = opt->strength != 0.0f ? opt->strength : 1.0f;
+
+    if (opt->cvec_path && opt->cvec_path[0]) {
+        if (peek_vklm_dims(opt->src_path, &NL, &D, err, err_cap) != 0) return -1;
+        max_k = CVEC_MAXK;
+        dirs = (float *)calloc((size_t)NL * (size_t)max_k * (size_t)D, sizeof(float));
+        scales = (float *)calloc((size_t)NL * (size_t)max_k, sizeof(float));
+        k_per_layer = (int *)calloc((size_t)NL, sizeof(int));
+        if (!dirs || !scales || !k_per_layer) {
+            free(dirs); free(scales); free(k_per_layer);
+            if (err && err_cap) snprintf(err, err_cap, "Out of memory.");
+            return -1;
+        }
+        if (read_cvec_gguf(opt->cvec_path, NL, D, max_k, dirs, scales, k_per_layer, strength, err, err_cap) != 0) {
+            free(dirs); free(scales); free(k_per_layer);
+            return -1;
+        }
+        if (opt->layers && opt->layers[0] && strcmp(opt->layers, "auto") != 0) {
+            int a = 0, b = NL - 1;
+            if (sscanf(opt->layers, "%d-%d", &a, &b) != 2) a = b = atoi(opt->layers);
+            for (int l = 0; l < NL; l++) if (l < a || l > b) k_per_layer[l] = 0;
+        }
+    } else {
+        ExtractSpec sp = {
+            .model_path = opt->src_path,
+            .preset = (opt->preset && opt->preset[0]) ? opt->preset : "refusal",
+            .method = "svd",
+            .rank = max_k,
+            .max_pairs = (opt->max_pairs >= 2 && opt->max_pairs <= 256) ? opt->max_pairs : 16,
+            .threads = opt->threads,
+            .gpu_layers = opt->gpu_layers,
+            .quiet = 1,
+            .borrowed_m = borrowed_m,
+            .progress_cb = opt->progress_cb,
+            .progress_user = opt->progress_user
+        };
+        if (extract_contrast_dirs(&sp, &NL, &D, &dirs, &cohen) != 0) {
+            if (err && err_cap) snprintf(err, err_cap, "Direction extraction failed or was cancelled.");
+            return -1;
+        }
+        scales = (float *)calloc((size_t)NL * (size_t)max_k, sizeof(float));
+        k_per_layer = (int *)calloc((size_t)NL, sizeof(int));
+        if (!scales || !k_per_layer) {
+            free(dirs); free(cohen); free(scales); free(k_per_layer);
+            if (err && err_cap) snprintf(err, err_cap, "Out of memory.");
+            return -1;
+        }
+        if (!opt->layers || !opt->layers[0] || !strcmp(opt->layers, "auto")) {
+            int lo = NL > 4 ? (NL / 6) : 0;
+            if (lo < 1 && NL > 2) lo = 1;
+            int hi = NL > 4 ? ((5 * NL) / 6) : (NL - 1);
+            if (hi >= NL - 1 && NL > 2) hi = NL - 2;
+            double peak = 0.0; int peak_l = lo;
+            for (int l = lo; l <= hi; l++) if (fabs(cohen[l]) > peak) { peak = fabs(cohen[l]); peak_l = l; }
+            double thresh = peak * 0.65;
+            int active = 0;
+            for (int l = lo; l <= hi; l++) {
+                if (fabs(cohen[l]) >= thresh && fabs(cohen[l]) > 1e-6) {
+                    k_per_layer[l] = max_k;
+                    for (int k = 0; k < max_k; k++) scales[(size_t)l * (size_t)max_k + (size_t)k] = strength;
+                    active++;
+                }
+            }
+            if (active == 0 && peak_l >= 0 && peak_l < NL) {
+                k_per_layer[peak_l] = max_k;
+                for (int k = 0; k < max_k; k++) scales[(size_t)peak_l * (size_t)max_k + (size_t)k] = strength;
+            }
+        } else {
+            int a = 0, b = NL - 1;
+            if (sscanf(opt->layers, "%d-%d", &a, &b) != 2) a = b = atoi(opt->layers);
+            if (a < 0) a = 0;
+            if (b >= NL) b = NL - 1;
+            for (int l = a; l <= b; l++) {
+                k_per_layer[l] = max_k;
+                for (int k = 0; k < max_k; k++) scales[(size_t)l * (size_t)max_k + (size_t)k] = strength;
+            }
+        }
+        if (opt->save_cvec_path && opt->save_cvec_path[0])
+            (void)write_cvec_gguf(opt->save_cvec_path, dirs, NL, D, 0, NL - 1, max_k, k_per_layer, opt->src_path);
+    }
+
+    if (opt->progress_cb && opt->progress_cb(opt->progress_user, "abliterate", 88.0, "Orthogonalizing residual matrices...") != 0) {
+        free(dirs); free(scales); free(k_per_layer); free(cohen);
+        if (err && err_cap) snprintf(err, err_cap, "Cancelled.");
+        return -1;
+    }
+    int mod_tensors = 0, bias_layers = 0, mat_layers = 0;
+    BakeOptions bo = {
+        .src_path = opt->src_path, .out_path = opt->out_path,
+        .dirs = dirs, .scales = scales, .k_per_layer = k_per_layer,
+        .nl = NL, .max_k = max_k, .d = D, .mode = BAKE_MODE_PROJECT,
+        .attn_only = opt->attn_only, .mlp_only = opt->mlp_only, .repack = 1,
+        .threads = opt->threads, .quiet = 1,
+        .out_modified_tensors = &mod_tensors, .out_bias_layers = &bias_layers, .out_matrix_layers = &mat_layers
+    };
+    int rc = vkllm_bake_vklm(&bo, err, err_cap);
+    if (out_layers) *out_layers = mat_layers;
+    if (out_tensors) *out_tensors = mod_tensors;
+    free(dirs); free(scales); free(k_per_layer); free(cohen);
+    return rc;
+}
+
+int vkllm_lab_bake_vector(const LabBakeOptions *opt, int *out_tensors, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (!opt || !opt->src_path || !opt->out_path || !opt->cvec_spec || !opt->cvec_spec[0] || !strcmp(opt->src_path, opt->out_path)) {
+        if (err && err_cap) snprintf(err, err_cap, "Bake requires distinct input/output .vklm paths and a control vector.");
+        return -1;
+    }
+    int NL = 0, D = 0, max_k = CVEC_MAXK;
+    if (peek_vklm_dims(opt->src_path, &NL, &D, err, err_cap) != 0) return -1;
+    float *dirs = (float *)calloc((size_t)NL * (size_t)max_k * (size_t)D, sizeof(float));
+    float *scales = (float *)calloc((size_t)NL * (size_t)max_k, sizeof(float));
+    int *k_per_layer = (int *)calloc((size_t)NL, sizeof(int));
+    if (!dirs || !scales || !k_per_layer) {
+        free(dirs); free(scales); free(k_per_layer);
+        if (err && err_cap) snprintf(err, err_cap, "Out of memory.");
+        return -1;
+    }
+    char vpath[1024] = ""; float sc = 1.0f;
+    parse_path_scale(opt->cvec_spec, vpath, sizeof vpath, &sc, 1.0f);
+    if (read_cvec_gguf(vpath, NL, D, max_k, dirs, scales, k_per_layer, sc, err, err_cap) != 0) {
+        free(dirs); free(scales); free(k_per_layer);
+        return -1;
+    }
+    if (opt->layers && opt->layers[0] && strcmp(opt->layers, "auto") != 0) {
+        int a = 0, b = NL - 1;
+        if (sscanf(opt->layers, "%d-%d", &a, &b) != 2) a = b = atoi(opt->layers);
+        for (int l = 0; l < NL; l++) if (l < a || l > b) k_per_layer[l] = 0;
+    }
+    int mode = BAKE_MODE_ADD;
+    if (opt->mode && !strcmp(opt->mode, "project")) mode = BAKE_MODE_PROJECT;
+    else if (opt->mode && !strcmp(opt->mode, "scale")) mode = BAKE_MODE_SCALE;
+    if (opt->progress_cb && opt->progress_cb(opt->progress_user, "bake", 20.0, "Baking control vector into weights...") != 0) {
+        free(dirs); free(scales); free(k_per_layer);
+        if (err && err_cap) snprintf(err, err_cap, "Cancelled.");
+        return -1;
+    }
+    int mod_tensors = 0, bias_layers = 0, mat_layers = 0;
+    BakeOptions bo = {
+        .src_path = opt->src_path, .out_path = opt->out_path,
+        .dirs = dirs, .scales = scales, .k_per_layer = k_per_layer,
+        .nl = NL, .max_k = max_k, .d = D, .mode = mode,
+        .repack = 1, .threads = opt->threads, .quiet = 1,
+        .out_modified_tensors = &mod_tensors, .out_bias_layers = &bias_layers, .out_matrix_layers = &mat_layers
+    };
+    int rc = vkllm_bake_vklm(&bo, err, err_cap);
+    if (out_tensors) *out_tensors = mod_tensors;
+    free(dirs); free(scales); free(k_per_layer);
+    return rc;
 }

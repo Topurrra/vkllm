@@ -1868,7 +1868,7 @@ int run_eval_cli(int argc, char **argv) {
     const char *cvec_mode_str = "project";
     const char *lora_specs[VKLLM_LORA_MAX_ADAPTERS];
     int n_lora = 0;
-    int eval_window = 512, gpu_layers = 99, threads = 0, quiet = 0;
+    int eval_window = 512, gpu_layers = 99, threads = 0, quiet = 0, kv_type = -1;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -1897,6 +1897,13 @@ int run_eval_cli(int argc, char **argv) {
         else if (!strcmp(a, "--control-vector-mode") && i + 1 < argc) cvec_mode_str = argv[++i];
         else if (!strcmp(a, "--lora") && i + 1 < argc) { if (n_lora < VKLLM_LORA_MAX_ADAPTERS) lora_specs[n_lora++] = argv[++i]; }
         else if ((!strcmp(a, "--gpu") || !strcmp(a, "--gpu-layers")) && i + 1 < argc) gpu_layers = atoi(argv[++i]);
+        else if (!strcmp(a, "--kv-type") && i + 1 < argc) {
+            const char *kv = argv[++i];
+            kv_type = !strcmp(kv, "auto") ? -1 : !strcmp(kv, "f16") ? 0 : !strcmp(kv, "q8") ? 1 :
+                      !strcmp(kv, "q4") ? 2 : !strcmp(kv, "biphasic") ? 3 :
+                      (!strcmp(kv, "q8_had") || !strcmp(kv, "q8-had")) ? 4 : -2;
+            if (kv_type < -1) { fprintf(stderr, "error: invalid --kv-type '%s'\n", kv); return 1; }
+        }
         else if ((!strcmp(a, "-t") || !strcmp(a, "--threads")) && i + 1 < argc) threads = atoi(argv[++i]);
         else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) quiet = 1;
         else if (a[0] != '-' && !model_path) model_path = a;
@@ -1929,6 +1936,7 @@ int run_eval_cli(int argc, char **argv) {
     if (mo.ctx_len < 2048) mo.ctx_len = 2048;
     mo.batch = 256;
     mo.gpu_layers = gpu_layers;
+    mo.kv_type = kv_type;
     mo.gpu_device = -1;
     mo.gpu_experts = -1;
     mo.gpu_expert_cache = -1;

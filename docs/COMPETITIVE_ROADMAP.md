@@ -34,12 +34,15 @@ Grounded in the `v1.20.0` codebase and side-by-side comparisons against `llama.c
 | **C2.2** | Small-batch Matrix-Core verify/decode (`coop_min = 4`, `2` for non-`dp4a` `IQ4_NL`/`KF4`/`Q4_K`/`Q6_K`), fused Vulkan `SwiGLU/GeGLU + Q8Act` (`q8act.comp`), and single-barrier L1-fused CPU MoE (`-fmoe` / `--fmoe` / `--no-fmoe`, `VKLLM_FMOE=0\|1`, default `on`) | **Shipped** |
 | **C2.3** | 2-class Class-LRU expert cache (`ec_pol = 3`: probation vs protected specialists with stale demotion), `expert_hit_pct` in CLI stats & `--bench` JSON/Markdown, default-on MTP/DFlash depth autotuning, and sampled `gpu_chain` decode (GPU Top-K/Top-P & GPU Gumbel-Max chaining) | **Shipped** |
 
-## Wave C3 — Unified Composable Memory & Cross-Client Prefix Cache *(Next)*
-- **C3.1 Composable 3-Tier Block KV (`VRAM -> RAM -> Async NVMe`):** Replace CPU-only `kv_ssd` with a composable block manager that keeps GPU execution, prefix caching, sessions, and speculation active.
-- **C3.2 Cross-Client Content-Hashed Radix:** Share identical system/tool prompt blocks across concurrent HTTP clients while preserving DeltaNet/Mamba recurrent checkpoints.
-- **C3.3 Hadamard `q8_had` KV + `WT_EXL3` Cold Tail in `--slim-moe`:** Outlier-rotated 8-bit KV (`KL < 0.001`) and 2-bit trellis cold experts paired with Q4 hot VRAM experts.
+## Wave C3 — Unified Composable Memory & Cross-Client Prefix Cache *(Shipped)*
 
-## Wave C4 — Direct GGUF Fast-Path, Real-Weight Certs, Metal & 2-GPU Split
+| Item | Deliverable | Status |
+|---|---|---|
+| **C3.1** | Composable 3-Tier Block KV (`VRAM -> Tier-2 Host RAM (--kv-ram-mb) -> Tier-3 Async NVMe worker`): `--kv-ssd` now keeps Vulkan GPU execution active, supports byte-exact `gpu_state_layer` snapshot save/restore (`SrvRadix`, `/v1/sessions`), and supports `gpu_vkv_truncate` speculative rollback (`AutoCopy` / `self_spec`) | **Shipped** |
+| **C3.2** | Cross-Client Content-Hashed Radix (`SRV_RADIX_NODES = 32`, `NL_RADIX_NODES = 32`, 256-token chained block hashing, `base_end` + 4K recurrent interior checkpoints preserving DeltaNet/Mamba/GDP state, and GPU device-to-device `model_copy_seq_prefix` cross-slot KV cloning in `--max-slots` continuous batching; telemetry in `/health`) | **Shipped** |
+| **C3.3** | Hadamard outlier-rotated 8-bit KV cache (`--kv-type q8_had`, `HAD64` on `Q/K/V` in `qkprep`/`qkprep32`/`attn` + CPU AVX2/NEON `KV_Q8` kernels, `KL < 0.001` at half the size of `f16`) & `WT_EXL3` 2-bit/3-bit trellis cold experts in `--slim-moe` (`--cold-quant exl3\|exl3_3b\|exl3_mix`) | **Shipped** |
+
+## Wave C4 — Direct GGUF Fast-Path, Real-Weight Certs, Metal & 2-GPU Split *(Next)*
 - **C4.1 Full Direct GGUF Fast-Path:** Direct loading for `Q2_K`–`Q6_K`, `IQ2`–`IQ4_XS`, `MXFP4`, `NVFP4`, and MoE GGUF with hot-expert cache.
 - **C4.2 Real-Weight Certifications:** Certify real DeepSeek MLA weights, 1 end-to-end Vision tower (`Qwen3.5-VL` / `OCC-4B`), and automated model load/unload zero-VRAM-leak tests.
 - **C4.3 macOS Metal Single-Buffer Replay (`~1` submit/tok) & 2-GPU Vulkan Layer Split (`--gpu-split`).**

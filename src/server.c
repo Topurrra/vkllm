@@ -49,6 +49,8 @@ typedef int sock_t;
 #define MAX_HEADER (64 * 1024)
 #define MAX_BODY ((size_t)128 << 20)
 
+extern void vkllm_srv_health_extra(void *user, cJSON *j);
+
 /* ------------------------------------------------------------------ small helpers */
 typedef struct { char *s; size_t n, cap; int failed; } Buf;
 static void buf_add(Buf *b, const char *s, size_t n) {
@@ -2630,6 +2632,7 @@ static void handle(sock_t s, const ServerEngine *eng, Req *rq, long n) {
         model_state_get(cur_model, sizeof cur_model, &cur_jev);
         cJSON *j = cJSON_CreateObject();
         cJSON_AddStringToObject(j, "status", "ok"); cJSON_AddStringToObject(j, "model", cur_model); cJSON_AddStringToObject(j, "mode", cur_jev ? "decide" : "chat");
+        vkllm_srv_health_extra(eng->user, j);
         respond_json(s, 200, j);
     } else if (!strcmp(p, "/v1/drives") && is_get) {
         if (!eng->import_model) { respond_error(s, 501, 0, "drive discovery is not enabled on this server"); log_request(n, rq, 501, NULL, now_sec() - t0); return; }

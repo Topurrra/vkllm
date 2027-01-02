@@ -86,7 +86,7 @@ float kv_dot(U32 c, uint ro, int hd) {
     int nb = hd / 32;
     if (p.kvt == 0) {
         for (int i = 0; i < hd / 2; i++) { vec2 k = unpackHalf2x16(c.v[(ro >> 2) + uint(i)]); s += qv[2 * i] * k.x + qv[2 * i + 1] * k.y; }
-    } else if (p.kvt == 1) {
+    } else if (p.kvt == 1 || p.kvt == 4) {
         uint wd = (ro + uint(nb * 2)) >> 2;
         for (int b = 0; b < nb; b++) {
             float t = 0.0;
@@ -120,7 +120,7 @@ float kv_dot(U32 c, uint ro, int hd) {
 float kv_val(U32 c, uint ro, int hd, int d) {
     int nb = hd / 32, b = d >> 5;
     if (p.kvt == 0) return kv_h(c, ro + uint(2 * d));
-    if (p.kvt == 1) return kv_h(c, ro + uint(2 * b)) * float(bitfieldExtract(int(kv_b(c, ro + uint(nb * 2 + d))), 0, 8) << 24 >> 24);
+    if (p.kvt == 1 || p.kvt == 4) return kv_h(c, ro + uint(2 * b)) * float(bitfieldExtract(int(kv_b(c, ro + uint(nb * 2 + d))), 0, 8) << 24 >> 24);
     vec2 dm = unpackHalf2x16(c.v[(ro >> 2) + uint(b)]);
     uint by = kv_b(c, ro + uint(nb * 4 + b * 16 + (d & 15)));
     return float((d & 16) != 0 ? by >> 4 : by & 15u) * dm.x + dm.y;
@@ -147,8 +147,22 @@ void main() {
             float a = 0.0;
             for (int s = 0; s < p.nsplit; s++) a += PT.v[base0 + s * (hd + 2) + d] * exp(PT.v[base0 + s * (hd + 2) + hd] - M);
             float o = a / L;
-            if (p.gate != 0) o *= sigmoid(QP2.v[(t * p.nh + h) * hd * 2 + hd + d]);
-            AO2.v[(t * p.nh + h) * hd + d] = o;
+            if (p.kvt == 4) {
+                qv[d] = o;
+            } else {
+                if (p.gate != 0) o *= sigmoid(QP2.v[(t * p.nh + h) * hd * 2 + hd + d]);
+                AO2.v[(t * p.nh + h) * hd + d] = o;
+            }
+        }
+        if (p.kvt == 4) {
+            barrier();
+            uint rseed = biph_mix32(0x564B4B56u ^ (uint(kvh) * 0x9e3779b9u));
+            biph_had64_qv(hd, tid, rseed, true);
+            for (int d = tid; d < hd; d += 64) {
+                float o = qv[d];
+                if (p.gate != 0) o *= sigmoid(QP2.v[(t * p.nh + h) * hd * 2 + hd + d]);
+                AO2.v[(t * p.nh + h) * hd + d] = o;
+            }
         }
         return;
     }
@@ -319,7 +333,12 @@ void main() {
                 acc[c] = qv[d] * ea + acc_f[c] * ef;
             }
         }
-    } else for (int j0 = lo; j0 <= hi; j0 += 64) {
+    } else {
+        if (p.kvt == 4) {
+            uint rseed = biph_mix32(0x564B4B56u ^ (uint(kvh) * 0x9e3779b9u));
+            biph_had64_qv(hd, tid, rseed, false);
+        }
+        for (int j0 = lo; j0 <= hi; j0 += 64) {
         int j = j0 + tid;
         bool ok = j <= hi;
         if (ok && sparse && j < cg * p.ratio) ok = I32(p.fl).v[t * p.maxg + j / p.ratio] != 0;
@@ -360,6 +379,7 @@ void main() {
         m = mn;
         barrier();
     }
+    }
     if (p.mode == 1) {   // this split's softmax state
         F32 PT = F32(p.part);
         int base = ((t * p.nh + h) * p.nsplit + sp) * (hd + 2);
@@ -372,11 +392,29 @@ void main() {
         return;
     }
     F32 QP = F32(p.qp), AO = F32(p.ao);
-    for (int c = 0; c < 8; c++) {
-        int d = tid + c * 64;
-        if (d >= hd) break;
-        float o = l > 0.0 ? acc[c] / l : 0.0;
-        if (p.gate != 0) o *= sigmoid(QP.v[(t * p.nh + h) * hd * 2 + hd + d]);
-        AO.v[(t * p.nh + h) * hd + d] = o;
+    if (p.kvt == 4) {
+        for (int c = 0; c < 8; c++) {
+            int d = tid + c * 64;
+            if (d >= hd) break;
+            qv[d] = l > 0.0 ? acc[c] / l : 0.0;
+        }
+        barrier();
+        uint rseed = biph_mix32(0x564B4B56u ^ (uint(kvh) * 0x9e3779b9u));
+        biph_had64_qv(hd, tid, rseed, true);
+        for (int c = 0; c < 8; c++) {
+            int d = tid + c * 64;
+            if (d >= hd) break;
+            float o = qv[d];
+            if (p.gate != 0) o *= sigmoid(QP.v[(t * p.nh + h) * hd * 2 + hd + d]);
+            AO.v[(t * p.nh + h) * hd + d] = o;
+        }
+    } else {
+        for (int c = 0; c < 8; c++) {
+            int d = tid + c * 64;
+            if (d >= hd) break;
+            float o = l > 0.0 ? acc[c] / l : 0.0;
+            if (p.gate != 0) o *= sigmoid(QP.v[(t * p.nh + h) * hd * 2 + hd + d]);
+            AO.v[(t * p.nh + h) * hd + d] = o;
+        }
     }
 }

@@ -168,6 +168,11 @@ void main() {
             barrier();
         }
     } else if (p.kvt != 0) {
+        if (p.kvt == 4) {
+            uint rseed = biph_mix32(0x564B4B56u ^ (uint(g) * 0x9e3779b9u));
+            biph_had64_buf32(n, tid, rseed, false);
+            biph_had64_buf32(n, tid, rseed, true);
+        }
         int nb = n / 32;
         int kpos = (p.ring < 0) ? (pos % (-p.ring)) : ((p.ring > 0 && pos >= 64) ? (p.ys + (pos % p.ring)) : pos);
         uint ro = (uint(kpos) * uint(p.yg / n) + uint(g)) * uint(p.rowb);
@@ -180,7 +185,7 @@ void main() {
                     float a = kv == 0 ? buf[tid * 32 + i] : vbuf[tid * 32 + i];
                     x[i] = a; amax = max(amax, abs(a)); mn = min(mn, a); mx = max(mx, a);
                 }
-                if (p.kvt == 1) {
+                if (p.kvt == 1 || p.kvt == 4) {
                     float d = r16(amax / 127.0), inv = d > 0.0 ? 1.0 / d : 0.0;
                     uint wd = (ro + uint(nb * 2)) >> 2;
                     for (int w = 0; w < 8; w++) {
@@ -204,7 +209,7 @@ void main() {
                     }
                 }
             }
-            if (p.kvt == 1) {
+            if (p.kvt == 1 || p.kvt == 4) {
                 barrier();
                 if (tid < nb / 2) C.v[(ro >> 2) + uint(tid)] = scb[kv * 16 + 2 * tid] | (scb[kv * 16 + 2 * tid + 1] << 16);
                 barrier();

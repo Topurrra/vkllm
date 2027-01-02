@@ -8773,6 +8773,60 @@ static int stream_requant_vklm_rows(VklmWriter *w, const uint8_t *src_base, int 
     return 0;
 }
 
+/* Wave C3.3: parallel 128-row WT_EXL3 trellis strip requantizer for --slim-moe cold experts */
+#define SLIM_EXL3_3B_SENTINEL (-303)
+typedef struct {
+    const uint8_t *src_base;
+    int src_qtype, cols, k2, max_threads;
+    size_t src_rb, strip_bytes;
+    int64_t row_start;
+    uint8_t *dst_buf;
+    float *thread_f32;
+    uint8_t *thread_unrp;
+} VklmExl3StripCtx;
+
+static void vklm_exl3_strip_worker(void *vctx, int task, int thread) {
+    VklmExl3StripCtx *c = (VklmExl3StripCtx *)vctx;
+    int tid = (thread >= 0 && thread < c->max_threads) ? thread : 0;
+    float *fbuf = c->thread_f32 + (size_t)tid * 128u * (size_t)c->cols;
+    uint8_t *unrp = c->thread_unrp + (size_t)tid * c->src_rb;
+    int64_t r0 = c->row_start + (int64_t)task * 128;
+    for (int r = 0; r < 128; r++) {
+        conv_dequant_vklm_row(c->src_qtype, c->src_base, r0 + r, c->cols, unrp, fbuf + (size_t)r * (size_t)c->cols);
+    }
+    exl3_encode_strip_f32(fbuf, c->cols, c->k2, NULL, c->dst_buf + (size_t)task * c->strip_bytes);
+}
+
+static int stream_requant_exl3_strips(VklmWriter *w, const uint8_t *src_base, int src_qtype,
+                                      int64_t row_start, int64_t total_rows, int cols,
+                                      int k2, int max_threads, char *err, size_t err_cap) {
+    if ((total_rows % 128) != 0 || (cols % 256) != 0 || k2 < 2 || k2 > 6) {
+        set_err(err, err_cap, "WT_EXL3 requires rows%%128==0 and cols%%256==0 (got %lldx%d).",
+                (long long)total_rows, cols);
+        return -1;
+    }
+    int n_strips = (int)(total_rows / 128);
+    size_t strip_bytes = 128u * exl3_row_bytes(cols, k2);
+    size_t src_rb = weight_row_bytes(weight_rp_base(src_qtype), cols);
+    uint8_t *dst_buf = (uint8_t *)malloc((size_t)n_strips * strip_bytes);
+    float *thread_f32 = (float *)malloc((size_t)max_threads * 128u * (size_t)cols * sizeof(float));
+    uint8_t *thread_unrp = (uint8_t *)malloc((size_t)max_threads * src_rb);
+    if (!dst_buf || !thread_f32 || !thread_unrp) {
+        free(dst_buf); free(thread_f32); free(thread_unrp);
+        set_err(err, err_cap, "Out of memory allocating EXL3 strip buffers.");
+        return -1;
+    }
+    VklmExl3StripCtx ctx = {
+        src_base, src_qtype, cols, k2, max_threads, src_rb, strip_bytes,
+        row_start, dst_buf, thread_f32, thread_unrp
+    };
+    if (max_threads > 1 && n_strips > 1) pool_run(vklm_exl3_strip_worker, &ctx, n_strips);
+    else for (int s = 0; s < n_strips; s++) vklm_exl3_strip_worker(&ctx, s, 0);
+    int rc = writer_write_chunk(w, dst_buf, (size_t)n_strips * strip_bytes, err, err_cap);
+    free(dst_buf); free(thread_f32); free(thread_unrp);
+    return rc;
+}
+
 static int parse_layer_tail(const char *name, int max_layers, const char **out_tail) {
     if (!starts_with(name, "layers.")) return -1;
     char *ep = NULL;
@@ -9367,8 +9421,20 @@ int vkllm_slim_moe_vklm(const SlimMoeOptions *opt, char *err, size_t err_cap) {
     if (e_hot >= ne) e_hot = ne - 1;
     int e_cold = ne - e_hot;
 
-    int cold_gu_q = opt->cold_gu_type > 0 ? opt->cold_gu_type : WT_Q2A;
-    int cold_dn_q = opt->cold_dn_type > 0 ? opt->cold_dn_type : WT_Q2A;
+    int cold_gu_q = opt->cold_gu_type != 0 ? opt->cold_gu_type : WT_Q2A;
+    int cold_dn_q = opt->cold_dn_type != 0 ? opt->cold_dn_type : WT_Q2A;
+    int cold_gu_k2 = (cold_gu_q == SLIM_EXL3_3B_SENTINEL) ? 3 : 2;
+    int cold_dn_k2 = (cold_dn_q == SLIM_EXL3_3B_SENTINEL) ? 3 : 2;
+    if (cold_gu_q == SLIM_EXL3_3B_SENTINEL) cold_gu_q = WT_EXL3;
+    if (cold_dn_q == SLIM_EXL3_3B_SENTINEL) cold_dn_q = WT_EXL3;
+    if (cold_gu_q == WT_EXL3 && (((2 * MI) % 128) != 0 || (D % 256) != 0)) {
+        if (!opt->quiet) fprintf(stderr, "slim-moe: cold gate_up %dx%d not 128x256-aligned for EXL3; falling back to q2/tq2\n", 2 * MI, D);
+        cold_gu_q = (D % 256) == 0 ? WT_Q2A : WT_TQ2;
+    }
+    if (cold_dn_q == WT_EXL3 && ((D % 128) != 0 || (MI % 256) != 0)) {
+        if (!opt->quiet) fprintf(stderr, "slim-moe: cold down %dx%d not 128x256-aligned for EXL3; falling back to q2/tq2\n", D, MI);
+        cold_dn_q = (MI % 256) == 0 ? WT_Q2A : WT_TQ2;
+    }
     if ((cold_gu_q == WT_Q2A || cold_gu_q == WT_Q3) && (D % 256) != 0) cold_gu_q = WT_TQ2;
     if ((cold_dn_q == WT_Q2A || cold_dn_q == WT_Q3) && (MI % 256) != 0) cold_dn_q = WT_TQ2;
     int hb = opt->hadamard ? (had_valid_block(opt->hadamard_block) ? opt->hadamard_block : HAD_DEFAULT_BLOCK) : 0;
@@ -9508,11 +9574,13 @@ int vkllm_slim_moe_vklm(const SlimMoeOptions *opt, char *err, size_t err_cap) {
             set_err(err, err_cap, "Out of memory recording hot expert tensor."); rc = -1; break;
         }
 
-        /* 2. Compress cold-tail experts with optional Hadamard rotation + optimal 2/3-bit packing. */
+        /* 2. Compress cold-tail experts with optional Hadamard rotation + optimal 2/3-bit or WT_EXL3 trellis packing. */
         int cqt = is_gu ? cold_gu_q : cold_dn_q;
+        int ck2 = is_gu ? cold_gu_k2 : cold_dn_k2;
         uint32_t rbit = is_gu ? HAD_BIT_EX_COLD_GU : HAD_BIT_EX_COLD_DN;
-        uint32_t rseed = hb > 0 ? had_role_seed(HAD_DEFAULT_SEED, lid, rbit) : 0u;
-        if (hb > 0) {
+        int use_had = (cqt != WT_EXL3) && (hb > 0);
+        uint32_t rseed = use_had ? had_role_seed(HAD_DEFAULT_SEED, lid, rbit) : 0u;
+        if (use_had) {
             had_rows[lid * 3 + 0] |= (int64_t)rbit;
             had_rows[lid * 3 + 1] = (int64_t)hb;
             had_rows[lid * 3 + 2] = (int64_t)HAD_DEFAULT_SEED;
@@ -9521,6 +9589,13 @@ int vkllm_slim_moe_vklm(const SlimMoeOptions *opt, char *err, size_t err_cap) {
         if (writer_begin_tensor(&w, &cold_off, err, err_cap) != 0) { rc = -1; break; }
         for (int j = 0; j < e_cold && rc == 0; j++) {
             int e = cold_lists[(size_t)lid * (size_t)e_cold + (size_t)j];
+            if (cqt == WT_EXL3) {
+                if (stream_requant_exl3_strips(&w, src_base, (int)t->type, (int64_t)e * (int64_t)rows_per_ex,
+                                               rows_per_ex, cols, ck2, max_threads, err, err_cap) != 0) {
+                    rc = -1;
+                }
+                continue;
+            }
             const float *imp_use = NULL;
             if (has_qim) {
                 size_t idx = (size_t)lid * (size_t)ne + (size_t)e;
@@ -9529,7 +9604,7 @@ int vkllm_slim_moe_vklm(const SlimMoeOptions *opt, char *err, size_t err_cap) {
                 imp_use = imp_buf;
             }
             if (stream_requant_vklm_rows(&w, src_base, (int)t->type, (int64_t)e * (int64_t)rows_per_ex,
-                                         rows_per_ex, cols, cqt, 0, hb, rseed, imp_use,
+                                         rows_per_ex, cols, cqt, 0, use_had ? hb : 0, rseed, imp_use,
                                          max_threads, err, err_cap) != 0) {
                 rc = -1;
             }

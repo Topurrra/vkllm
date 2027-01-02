@@ -55,8 +55,14 @@
 #include <inttypes.h>
 #include <time.h>
 
+#ifndef KV_Q8_HAD
+#define KV_Q8_HAD 4
+#endif
 extern void model_set_fmoe(int on);
 extern void model_expert_stats(const Model *m, uint64_t *hits, uint64_t *uses, uint64_t *promos, int *used_slots, int *cap_slots);
+extern void model_set_kv_ram_mb(int ram_mb);
+extern void model_vkv_stats(const Model *m, uint64_t *spills, uint64_t *ram_hits, uint64_t *nvme_hits, uint64_t *async_writes, uint64_t *ram_bytes);
+extern int  model_copy_seq_prefix(Model *m, int src_kv_base, int dst_kv_base, int n_tokens);
 
 #ifdef _WIN32
 #include <windows.h>
@@ -80,7 +86,7 @@ typedef struct {
     int quest_pages, quest_recent;  /* raw CLI only, zero off */
     int auto_df_pilot;  /* one CLI request, never an INI key or learned preference */
     int auto_draft;     /* CLI workload hint, resolved once before loading */
-    int mtp, mtp_adapt, spec_cost, copy_index, memory_pressure, draft_tokens, draft_words, draft_words_strict, draft_words_adapt, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, gpu_prefill_only, moe_prefill_gpu, moe_prefill_min, fmoe, prompt_refill, kv_initial, gpu_kv_max, kv_sparse_pages, vision, image_max_pixels, dflash_block, dflash_adapt, loop_guard, thinking_budget, ink_passes, max_slots, prefix_cache;
+    int mtp, mtp_adapt, spec_cost, copy_index, memory_pressure, draft_tokens, draft_words, draft_words_strict, draft_words_adapt, copy_ahead, copy_max, copy_strong, draft_gpu_layers, gpu_layers, gpu_device, gpu_experts, gpu_expert_cache, gpu_head, gpu_sample, gpu_replay, gpu_prefill_only, moe_prefill_gpu, moe_prefill_min, fmoe, prompt_refill, kv_initial, gpu_kv_max, kv_ram_mb, kv_sparse_pages, vision, image_max_pixels, dflash_block, dflash_adapt, loop_guard, thinking_budget, ink_passes, max_slots, prefix_cache;
     double temperature, top_p, presence_penalty, skip_inputs, control_vector_scale, ram_budget;
     long long seed;
 } Settings;
@@ -116,7 +122,7 @@ static const Opt OPTS[] = {
     {"lut_compile", S_BOOL(lut_compile), "compile and cache a pre-transposed bit-plane LUT sidecar (.vklut) in local cache dir"},
     {"lut_cache_max_mb", S_INT(lut_cache_max_mb), "maximum disk space for .vklut sidecar caches in MB (default 16384; LRU eviction, 0 = disable cache)"},
     {"engram_cache", S_BOOL(engram_cache), "read the Engram table through the OS file cache"},
-    {"kv_type", S_STR(kv_type), "key/value cache of the attention layers: auto (the most precise that fits: f16, then q8, then q4), f16, q8 (half the size), q4 (a third)"},
+    {"kv_type", S_STR(kv_type), "key/value cache of the attention layers: auto (the most precise that fits), f16, q8 (half the size), q8_had (Hadamard-rotated 8-bit, KL < 0.001), q4, biphasic (FP16 frontier + 2-bit archive)"},
     {"kv_sparse_pages", S_INT(kv_sparse_pages), "Quest sparse attention while writing: decode attends to the first 64 tokens, the last 64 and the top kv_sparse_pages 16-token pages between them (0 = full attention, unchanged)"},
     {"kv_ssd", S_STR(kv_ssd), "temporary file the coldest 16-token key/value pages spill to ('auto'/'on' = C:-only local cache; empty = whole cache in RAM); pages attention touches are read back on demand"},
     {"mtp", S_BOOL(mtp), "faster writing with the built-in draft layer (MTP)"},
@@ -158,7 +164,8 @@ static const Opt OPTS[] = {
     {"fmoe", S_BOOL(fmoe), "fused MoE SwiGLU/GeGLU + Q8 activation quantization on GPU and single-barrier L1-fused MoE on CPU (default on; -fmoe / --no-fmoe)"},
     {"prompt_refill", S_INT(prompt_refill), "MoE models on the GPU: before answering, fill the hot-expert cache with the experts the prompt used most (0 = off)"},
     {"kv_initial", S_INT(kv_initial), "GPU: the key/value cache starts with this many positions and grows with the conversation; until then the memory serves the hot-expert cache (0 = the whole context from the start)"},
-    {"gpu_kv_max", S_INT(gpu_kv_max), "GPU long-context O(1) virtual KV cap in tokens (0 = off, -1 = auto 4096 for >8K context, >=512 = fixed cap paged to C: cache)"},
+    {"gpu_kv_max", S_INT(gpu_kv_max), "GPU long-context O(1) 3-tier virtual KV cap in tokens (0 = off, -1 = auto 4096 for >8K context, >=256 = fixed VRAM cap paged via Tier-2 RAM -> async NVMe)"},
+    {"kv_ram_mb", S_INT(kv_ram_mb), "3-tier virtual KV host RAM block cache in MB between VRAM and async NVMe (default 1024; 0 = direct NVMe, VKLLM_KV_RAM_MB overrides)"},
     {"vision", S_BOOL(vision), "load the image encoder (if the model has one)"},
     {"image_max_pixels", S_INT(image_max_pixels), "bigger pictures are scaled down to this"},
     {"control_vector", S_STR(control_vector), "control vector file (.gguf) that steers the model, e.g. one that removes refusals; empty = none"},
@@ -195,7 +202,7 @@ static void defaults(Settings *s) {
     s->temperature = 1.0; s->top_p = 0.95; s->presence_penalty = 1.5;
     s->mtp = 1; s->mtp_adapt = 0; s->draft_tokens = 2; s->draft_words = 98304; s->draft_words_strict = 0; s->copy_ahead = 1; s->copy_max = 16; s->copy_strong = 8; s->fast_scores = 1; s->vision = 1; s->image_max_pixels = 1024 * 1024;
     s->gpu_device = -1; s->gpu_layers = -1;   /* the GPU by default (5-9x faster prompts on an RTX 4060); no usable GPU: the CPU, with one line saying so */ s->gpu_experts = -1; s->gpu_expert_cache = -1; s->gpu_head = -1; s->gpu_sample = 1; s->gpu_replay = 1; s->gpu_prefill_only = 0;
-    s->moe_prefill_gpu = 1; s->moe_prefill_min = 32; s->fmoe = 1; s->prompt_refill = 1; s->kv_initial = 8192; s->loop_guard = 1; s->thinking_budget = 0; s->max_slots = 1; s->prefix_cache = 1; s->repack_cache = 1;
+    s->moe_prefill_gpu = 1; s->moe_prefill_min = 32; s->fmoe = 1; s->prompt_refill = 1; s->kv_initial = 8192; s->kv_ram_mb = 1024; s->loop_guard = 1; s->thinking_budget = 0; s->max_slots = 1; s->prefix_cache = 1; s->repack_cache = 1;
     s->control_vector_scale = 1.0; strcpy(s->control_vector_mode, "project");
     strcpy(s->tool_approval, "ask");
     s->tool_max_calls = 10; s->tool_result_max = 6000; s->tool_timeout = 120; s->tool_filter = 1; s->tool_cache = 1;
@@ -1910,7 +1917,7 @@ static void pressure_model(const char *role,const ModelRuntimeMemory *m) {
 /* Opt-in load boundary only. Do not start the pressure controller or infer
    residency from a mapping, prefetch request, or the driver's heap use. */
 static const char *memory_kv_name(int k) {
-    return k==KV_BIPHASIC?"biphasic":k==KV_Q4?"q4":k==KV_Q8?"q8":k==KV_F16?"f16":"unknown";
+    return k==KV_Q8_HAD?"q8_had":k==KV_BIPHASIC?"biphasic":k==KV_Q4?"q4":k==KV_Q8?"q8":k==KV_F16?"f16":"unknown";
 }
 static void explain_memory_plan(const AutoCosts *c) {
     if (c->context<=0 || c->fit==AUTO_FIT_UNSUPPORTED) return;
@@ -2860,17 +2867,17 @@ static int generate_scoped(Model *m, const Settings *s, Toks *prompt, Images *im
         (model_cfg(m, C_FAMILY) == FAMILY_INKLING2 && (model_session_caps(m) & SESSION_COMMIT) != 0);
     int use_copy = !(ac_env && !strcmp(ac_env, "0")) &&
         s->copy_ahead && independent && !indexed && !s->spec_cost && !qv && !trace_ids &&
-        s->gpu_kv_max == 0 && copy_cap >= 1 && copy_commit_ok;
+        copy_cap >= 1 && copy_commit_ok;
     const char *hc_copy_env = env_get("HYBRID_COPY");
     int hybrid_copy = !(ac_env && !strcmp(ac_env, "0")) && !(hc_copy_env && !strcmp(hc_copy_env, "0")) &&
         use_lm && s->copy_ahead && !indexed && !cost.on && !s->spec_cost && !qv && !trace_ids &&
-        s->gpu_kv_max == 0 && copy_cap >= 2 && model_truncatable(m);
+        copy_cap >= 2 && model_truncatable(m);
     if (use_copy || hybrid_copy) model_auto_copy_reset(m);
     int self_cap = safe_width < 3 ? safe_width : 3;
     const char *ss_env = getenv("VKLLM_SELF_SPEC");
     int self_force_temp = ss_env && !strcmp(ss_env, "2");
     int use_self = independent && !indexed && !s->spec_cost && !cost.on && !qv && !trace_ids && !trace_scores &&
-        !cs && s->gpu_kv_max == 0 && self_cap >= 1 && (self_force_temp || (s->temperature <= 0.0 && s->presence_penalty <= 0.0)) && model_self_spec_ok(m);
+        !cs && self_cap >= 1 && (self_force_temp || (s->temperature <= 0.0 && s->presence_penalty <= 0.0)) && model_self_spec_ok(m);
     int self_k = self_cap >= 2 ? 2 : 1;
     int self_cooldown = 0, self_partial_streak = 0, self_full_streak = 0;
     int round_from_copy = 0, round_from_self = 0;
@@ -3674,6 +3681,9 @@ gen_cleanup:
         uint64_t eh1 = 0, eu1 = 0;
         model_expert_stats(m, &eh1, &eu1, NULL, NULL, NULL);
         if (eu1 > eu0) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | experts: %.1f%% hit", 100.0 * (double)(eh1 - eh0) / (double)(eu1 - eu0));
+        uint64_t vs = 0, vrh = 0, vnh = 0;
+        model_vkv_stats(m, &vs, &vrh, &vnh, NULL, NULL);
+        if (vs > 0) snprintf(extra + strlen(extra), sizeof extra - strlen(extra), " | vkv: %" PRIu64 " spill (%" PRIu64 " ram / %" PRIu64 " nvme)", vs, vrh, vnh);
         fprintf(stderr, GRAY "[prompt: %d tokens, %.1f tok/s | answer: %d tokens, %.1f tok/s%s | context %d/%d]" RESET "\n",
                 prompt->n, prompt->n / (t1 - t0 + 1e-9), n_gen, n_gen / (t2 - t1 + 1e-9), extra, model_pos(m), model_ctx(m));
     }
@@ -4331,7 +4341,7 @@ static int run_gpu_check(const Settings *s, const ModelOptions *mo0, ModelMeta *
     if (gem) { lim = (kvt == 2 || kvt == 3) ? 5.0 : lim * 2.5; if (kvt == 2 || kvt == 3) need = n * 6 / 10; }
     int ok = avg < lim && same >= need;
     printf("\n%d positions on %d GPU layers: average difference %.3f (normal: below %.2f%s), largest %.2f, same top word at %d/%d\n",
-           n, ngpu, avg, lim, kvt == 2 ? ", with the 4-bit key/value cache" : kvt == 3 ? ", with the biphasic key/value cache" : "", worst, same, n);
+           n, ngpu, avg, lim, kvt == 2 ? ", with the 4-bit key/value cache" : kvt == 3 ? ", with the biphasic key/value cache" : kvt == KV_Q8_HAD ? ", with the Hadamard 8-bit key/value cache" : "", worst, same, n);
     printf(ok ? "OK: the GPU gives the same results as the CPU.\n"
               : "PROBLEM: the GPU results differ from the CPU. Please report this, and use gpu_layers = 0 for now.\n");
     return ok ? 0 : 2;
@@ -5114,7 +5124,8 @@ static void cli_delivery_report(const Model *m, const Settings *s, const CallSta
    reuses what the model has already read (prefix cache), generates, and splits the words into thinking, answer and tool calls. */
 #define SRV_SHARED_CAP (UINT64_C(256) * 1024 * 1024)
 #define SRV_IMG_CACHE 4
-#define SRV_RADIX_NODES 16
+#define SRV_RADIX_NODES 32
+#define SRV_RADIX_BLOCK 256
 #define SRV_RADIX_DEFAULT_MB 512
 typedef struct { char *key; int *tok; int n, prefix, route; size_t bytes; } Span;
 typedef struct { const unsigned char *key; int route; } SrvScope;
@@ -5124,6 +5135,7 @@ typedef struct { int at; uint64_t hash; } SrvImgTag;
 typedef struct { int *tok; int n; uint64_t last; ModelSnap *snap; uint64_t pfx; int pfx_n; SrvScopeKey scope; SrvImgTag imgs[16]; int nimgs; } SrvSlot;
 typedef struct {
     int *tok; int n; uint64_t pfx64;
+    uint64_t *blk_hash; int n_blks; /* Wave C3.2: chained 256-token content-hashed blocks */
     ModelSnap *snap; uint64_t bytes, last_hit;
     int hits, is_branch;
     SrvImgTag imgs[16]; int nimgs;
@@ -5664,6 +5676,7 @@ static uint64_t srv_radix_drop_node(Srv *s, int k) {
     uint64_t freed = nd->bytes;
     model_snap_free(nd->snap);
     free(nd->tok);
+    free(nd->blk_hash);
     if (s->radix_bytes >= nd->bytes) s->radix_bytes -= nd->bytes;
     else s->radix_bytes = 0;
     memset(nd, 0, sizeof *nd);
@@ -6144,6 +6157,27 @@ static int srv_radix_evict_for(Srv *S, uint64_t need) {
         srv_radix_drop_node(S, victim);
     }
 }
+static uint64_t srv_radix_chain_hash(uint64_t prev, const int *tok, int n) {
+    uint64_t h = prev ? prev : 0xCBF29CE484222325ULL;
+    for (int i = 0; i < n; i++) {
+        h ^= (uint64_t)(uint32_t)tok[i] + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+static int srv_radix_lcp_blocks(const SrvRadixNode *nd, const int *tok, int n,
+                                const uint64_t *p_blks, int np_blks) {
+    int b = 0, mb = nd->n_blks < np_blks ? nd->n_blks : np_blks;
+    if (nd->blk_hash && p_blks) {
+        while (b < mb && nd->blk_hash[b] == p_blks[b]) b++;
+    }
+    int base = b * SRV_RADIX_BLOCK;
+    if (base > 0 && memcmp(nd->tok, tok, (size_t)base * sizeof(int)) != 0) return srv_lcp(nd->tok, nd->n, tok, n);
+    int lim = nd->n < n ? nd->n : n;
+    int pos = base;
+    while (pos < lim && nd->tok[pos] == tok[pos]) pos++;
+    return pos;
+}
 static int srv_radix_put(Srv *S, ModelSnap *snap, const int *tok, int n,
                          const SrvImgTag *imgs, int nimgs, int is_branch) {
     if (!S || !snap || !tok || n <= 0) { model_snap_free(snap); return -1; }
@@ -6158,15 +6192,23 @@ static int srv_radix_put(Srv *S, ModelSnap *snap, const int *tok, int n,
             return k;
         }
     }
-    uint64_t bytes = (uint64_t)model_snap_bytes(snap) + (uint64_t)n * sizeof(int);
+    int n_blks = n / SRV_RADIX_BLOCK;
+    uint64_t bytes = (uint64_t)model_snap_bytes(snap) + (uint64_t)n * sizeof(int) + (uint64_t)n_blks * sizeof(uint64_t);
     int slot = srv_radix_evict_for(S, bytes);
     if (slot < 0) { model_snap_free(snap); return -1; }
     int *copy = (int *)malloc((size_t)n * sizeof(int));
-    if (!copy) { model_snap_free(snap); return -1; }
+    uint64_t *bhash = n_blks > 0 ? (uint64_t *)malloc((size_t)n_blks * sizeof(uint64_t)) : NULL;
+    if (!copy || (n_blks > 0 && !bhash)) { free(copy); free(bhash); model_snap_free(snap); return -1; }
     memcpy(copy, tok, (size_t)n * sizeof(int));
+    uint64_t ch = 0;
+    for (int b = 0; b < n_blks; b++) {
+        ch = srv_radix_chain_hash(ch, tok + b * SRV_RADIX_BLOCK, SRV_RADIX_BLOCK);
+        bhash[b] = ch;
+    }
     SrvRadixNode *nd = &S->radix[slot];
     memset(nd, 0, sizeof *nd);
     nd->tok = copy; nd->n = n; nd->pfx64 = pfx64;
+    nd->blk_hash = bhash; nd->n_blks = n_blks;
     nd->snap = snap; nd->bytes = bytes;
     nd->last_hit = ++S->srv_clock; nd->hits = 1; nd->is_branch = is_branch;
     if (imgs && nimgs > 0) {
@@ -6228,10 +6270,20 @@ static int srv_prepare_ex(Srv *S, const Toks *P, LatencyCache *h, int *out_split
         if (model_pos(m) != S->nlive) { model_reset(m); S->nlive = 0; S->nlive_img = 0; }
         int best_idx = -1, best_restore = 0;
         int best_branch_lcp = 0, best_branch_src = -1;
+        int np_blks = P->n / SRV_RADIX_BLOCK;
+        uint64_t p_blks_stack[512];
+        uint64_t *p_blks = np_blks <= 512 ? p_blks_stack : (uint64_t *)malloc((size_t)np_blks * sizeof(uint64_t));
+        if (p_blks && np_blks > 0) {
+            uint64_t ch = 0;
+            for (int b = 0; b < np_blks; b++) {
+                ch = srv_radix_chain_hash(ch, P->v + b * SRV_RADIX_BLOCK, SRV_RADIX_BLOCK);
+                p_blks[b] = ch;
+            }
+        }
         for (int k = 0; k < SRV_RADIX_NODES; k++) {
             const SrvRadixNode *nd = &S->radix[k];
             if (!nd->snap || nd->n <= 0) continue;
-            int L = srv_lcp(nd->tok, nd->n, P->v, P->n);
+            int L = srv_radix_lcp_blocks(nd, P->v, P->n, p_blks, np_blks);
             if (L > P->n - 1) L = P->n - 1;
             if (L >= min_toks && L < nd->n && L > best_branch_lcp) {
                 best_branch_lcp = L; best_branch_src = k;
@@ -6241,6 +6293,7 @@ static int srv_prepare_ex(Srv *S, const Toks *P, LatencyCache *h, int *out_split
                 best_restore = eff; best_idx = k;
             }
         }
+        if (p_blks && p_blks != p_blks_stack) free(p_blks);
         int ckpt_ok = S->ckpt && S->ckpt_n >= min_toks && S->ckpt_n < P->n &&
                       srv_lcp(S->ckpt_tok, S->ckpt_n, P->v, P->n) == S->ckpt_n;
         int ckpt_lcp = ckpt_ok ? S->ckpt_n : 0;
@@ -6812,26 +6865,55 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
             }
         }
     }
-    /* M6.2: auto-materialize a shared interior Radix branch checkpoint on detected prefix fork (helps non-truncatable DeltaNet too). */
-    if (!scoped && srv_radix_enabled(S) && split_pos >= from + snap_min && split_pos < P.n &&
-        !(im.n > 0 && im.s[0].at < split_pos) &&
-        !(pressure_ckpt_optional(S) && observed_pressure.state == SYS_PRESSURE_LOW)) {
-        double pf1 = now_sec();
-        if (pf) pf->phase = MP_PROMPT;
-        int pref = model_prefill_mm(m, P.v + from, split_pos - from, NULL, NULL, NULL, NULL, sink_gone, (void *)sk);
-        fresh_prefix_s += now_sec() - pf1;
-        if (pf) pf->prompt_s = fresh_prefix_s;
-        if (pref || sink_gone((void *)sk)) {
-            model_snap_free(candidate);
-            res->status = pref == MODEL_PREFILL_CANCELLED || sink_gone((void *)sk) ? 499 : 500;
-            snprintf(res->error, sizeof res->error, "%s",
-                     pref == MODEL_KV_IO_ERROR ? kv_io_error : "prefix prefill interrupted or failed");
-            srv_discard_live(S); srv_img_free(&im); free(P.v); tools_free(tl); return -1;
+    /* M6.2 / C3.2: cross-client content-hashed interior Radix checkpoints (base_end + split_pos + 4K block anchors for recurrent models). */
+    if (!scoped && srv_radix_enabled(S) && !(pressure_ckpt_optional(S) && observed_pressure.state == SYS_PRESSURE_LOW)) {
+        int anchors[10], na = 0;
+        if (base_end >= from + snap_min && base_end < P.n && !(im.n > 0 && im.s[0].at < base_end))
+            anchors[na++] = base_end;
+        if (split_pos >= from + snap_min && split_pos < P.n && split_pos != base_end && !(im.n > 0 && im.s[0].at < split_pos))
+            anchors[na++] = split_pos;
+        if (!model_truncatable(m) && P.n - from >= 2048) {
+            int stride = 4096;
+            for (int ap = ((from / stride) + 1) * stride; ap < P.n - snap_min && na < 10; ap += stride) {
+                if (im.n > 0 && im.s[0].at < ap) break;
+                int dup = 0;
+                for (int j = 0; j < na; j++) if (anchors[j] == ap) dup = 1;
+                if (!dup) anchors[na++] = ap;
+            }
         }
-        from = split_pos;
-        if (pf) pf->phase = MP_CACHE;
-        branch_cand = model_snap_take(m);
-        if (branch_cand) { branch_pos = split_pos; S->radix_branches++; }
+        for (int i = 1; i < na; i++) {
+            int key = anchors[i], j = i - 1;
+            while (j >= 0 && anchors[j] > key) { anchors[j + 1] = anchors[j]; j--; }
+            anchors[j + 1] = key;
+        }
+        for (int ai = 0; ai < na; ai++) {
+            int ap = anchors[ai];
+            if (ap <= from) continue;
+            double pf1 = now_sec();
+            if (pf) pf->phase = MP_PROMPT;
+            int pref = model_prefill_mm(m, P.v + from, ap - from, NULL, NULL, NULL, NULL, sink_gone, (void *)sk);
+            fresh_prefix_s += now_sec() - pf1;
+            if (pf) pf->prompt_s = fresh_prefix_s;
+            if (pref || sink_gone((void *)sk)) {
+                model_snap_free(candidate);
+                model_snap_free(branch_cand);
+                res->status = pref == MODEL_PREFILL_CANCELLED || sink_gone((void *)sk) ? 499 : 500;
+                snprintf(res->error, sizeof res->error, "%s",
+                         pref == MODEL_KV_IO_ERROR ? kv_io_error : "prefix prefill interrupted or failed");
+                srv_discard_live(S); srv_img_free(&im); free(P.v); tools_free(tl); return -1;
+            }
+            from = ap;
+            if (pf) pf->phase = MP_CACHE;
+            ModelSnap *asnap = model_snap_take(m);
+            if (asnap) {
+                if (ap == split_pos && !branch_cand) {
+                    branch_cand = asnap; branch_pos = ap; S->radix_branches++;
+                } else {
+                    srv_radix_put(S, asnap, P.v, ap, NULL, 0, 1);
+                    S->radix_branches++;
+                }
+            }
+        }
     }
     double pre_s = now_sec() - tp0;
 
@@ -7267,6 +7349,7 @@ typedef struct {
     int state, busy;
     int *hist; int nhist, hcap;
     int *prompt; int n_prompt, lcp;
+    int donor_slot, donor_lcp;
     int seq_pos, next_tok, n_gen, max_tokens, slot_cap;
     int in_think, want_reasoning, has_visible, has_reasoning, stopped, cancelled, err_rc;
     Settings ss;
@@ -7288,6 +7371,7 @@ typedef struct SrvContBatch {
     pthread_cond_t cv;
 #endif
     int n_slots, slot_cap, vocab, stepping, announced;
+    long prefix_clones, cloned_tokens;
     float *logits;
     Dist dist;
     SrvCbSlot slots[CB_MAX_SLOTS];
@@ -7356,6 +7440,31 @@ static void srv_cb_free(Srv *S) {
     pthread_cond_destroy(&S->cb->cv);
 #endif
     free(S->cb); S->cb = NULL;
+}
+void vkllm_srv_health_extra(void *user, cJSON *j) {
+    Srv *S = (Srv *)user;
+    if (!S || !j) return;
+    int rnodes = 0;
+    for (int k = 0; k < SRV_RADIX_NODES; k++) if (S->radix[k].snap) rnodes++;
+    cJSON_AddNumberToObject(j, "radix_nodes", rnodes);
+    cJSON_AddNumberToObject(j, "radix_hits", (double)S->radix_hits);
+    cJSON_AddNumberToObject(j, "radix_branches", (double)S->radix_branches);
+    cJSON_AddNumberToObject(j, "radix_bytes", (double)S->radix_bytes);
+    if (S->cb) {
+        cJSON_AddNumberToObject(j, "cb_prefix_clones", (double)S->cb->prefix_clones);
+        cJSON_AddNumberToObject(j, "cb_cloned_tokens", (double)S->cb->cloned_tokens);
+    }
+    if (S->m) {
+        uint64_t vs = 0, vrh = 0, vnh = 0, vaw = 0, vrb = 0;
+        model_vkv_stats(S->m, &vs, &vrh, &vnh, &vaw, &vrb);
+        if (vs > 0 || vrh > 0 || vnh > 0) {
+            cJSON_AddNumberToObject(j, "vkv_spills", (double)vs);
+            cJSON_AddNumberToObject(j, "vkv_ram_hits", (double)vrh);
+            cJSON_AddNumberToObject(j, "vkv_nvme_hits", (double)vnh);
+            cJSON_AddNumberToObject(j, "vkv_async_writes", (double)vaw);
+            cJSON_AddNumberToObject(j, "vkv_ram_bytes", (double)vrb);
+        }
+    }
 }
 static void cb_hist_set(SrvCbSlot *sl, int pos, int tok) {
     if (pos < 0) return;
@@ -7477,6 +7586,20 @@ static int srv_chat_parallel(void *user, const ChatRequest *rq, const ChatSink *
         if (pick < 0 || lcp > best_lcp) { pick = i; best_lcp = lcp; }
     }
     if (pick < 0) { cb_unlock(cb); free(P.v); return 2; }
+    /* Wave C3.2: Cross-client / cross-slot KV prefix clone if another slot has a deeper shared prefix */
+    int donor = -1, donor_lcp = best_lcp;
+    if (S->prefix_cache) {
+        for (int i = 0; i < cb->n_slots; i++) {
+            if (i == pick) continue;
+            if (cb->slots[i].busy && cb->slots[i].state == CB_PREFILL) continue;
+            int lim = P.n - 1;
+            if (cb->slots[i].nhist < lim) lim = cb->slots[i].nhist;
+            if (lim <= donor_lcp) continue;
+            int lcp = 0;
+            while (lcp < lim && cb->slots[i].hist[lcp] == P.v[lcp]) lcp++;
+            if (lcp >= best_lcp + 64 && lcp > donor_lcp) { donor = i; donor_lcp = lcp; }
+        }
+    }
     if (!cb->announced) {
         cb->announced = 1;
         fprintf(stderr, "server: continuous batching active (%d slots x %d tokens/slot)\n", cb->n_slots, cb->slot_cap);
@@ -7485,6 +7608,7 @@ static int srv_chat_parallel(void *user, const ChatRequest *rq, const ChatSink *
     sl->busy = 1;
     sl->state = CB_PREFILL;
     sl->prompt = P.v; sl->n_prompt = P.n; sl->lcp = best_lcp;
+    sl->donor_slot = donor; sl->donor_lcp = donor >= 0 ? donor_lcp : 0;
     sl->seq_pos = P.n; sl->n_gen = 0; sl->slot_cap = cb->slot_cap;
     sl->ss = S->base;
     if (rq->temperature >= 0) sl->ss.temperature = rq->temperature;
@@ -7519,13 +7643,22 @@ static int srv_chat_parallel(void *user, const ChatRequest *rq, const ChatSink *
                     did_prefill = 1;
                     int kv_base = j * cb->slot_cap;
                     int *ptoks = sj->prompt; int np = sj->n_prompt; int lcp = sj->lcp;
+                    int dslot = sj->donor_slot, dlcp = sj->donor_lcp;
+                    sj->donor_slot = -1; sj->donor_lcp = 0;
+                    int did_clone = 0;
                     cb_unlock(cb);
                     if (sj->sk->alive && !sj->sk->alive(sj->sk->u)) {
                         cb_lock(cb); sj->cancelled = 1; sj->state = CB_DONE; continue;
                     }
+                    if (dslot >= 0 && dlcp > lcp) {
+                        if (model_copy_seq_prefix(m, dslot * cb->slot_cap, kv_base, dlcp) == 0) {
+                            lcp = dlcp; did_clone = 1;
+                        }
+                    }
                     int prc = model_prefill_seq(m, kv_base, lcp, ptoks + lcp, np - lcp, cb->logits);
                     double now = now_sec();
                     cb_lock(cb);
+                    if (did_clone) { cb->prefix_clones++; cb->cloned_tokens += dlcp; }
                     if (prc != 0) { sj->err_rc = prc; sj->nhist = 0; sj->state = CB_DONE; continue; }
                     sj->nhist = 0;
                     for (int k = 0; k < np; k++) cb_hist_set(sj, k, ptoks[k]);
@@ -8060,7 +8193,8 @@ static int bind_gpu_plan(AutoPlan *p, const AutoGpuPins *pins, const AutoGpuDeci
 
 static int loader_kv(const char *s) {
     return !strcmp(s,"auto") ? -1 : !strcmp(s,"f16") ? 0 :
-           !strcmp(s,"q8") ? 1 : !strcmp(s,"q4") ? 2 : !strcmp(s,"biphasic") ? 3 : -2;
+           !strcmp(s,"q8") ? 1 : !strcmp(s,"q4") ? 2 : !strcmp(s,"biphasic") ? 3 :
+           (!strcmp(s,"q8_had") || !strcmp(s,"q8-had")) ? KV_Q8_HAD : -2;
 }
 static const char *resolve_kv_ssd_path(const char *cfg) {
     if (!cfg || !cfg[0]) return cfg;
@@ -8117,6 +8251,7 @@ static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
     model_set_fmoe(s->fmoe);
     mo.prompt_refill=s->prompt_refill; mo.kv_initial=s->kv_initial; mo.ink_passes=s->ink_passes;
     model_set_gpu_kv_max(s->gpu_kv_max);
+    model_set_kv_ram_mb(s->kv_ram_mb);
     model_set_multi_slot(serve ? s->max_slots : 1);
     int lut_mode = settings_lut_mode(s);
     int lut_prec = settings_lut_prec(s);
@@ -11595,18 +11730,27 @@ static int run_slim_moe_cli(int argc, char **argv) {
         const char *a = argv[i];
         if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
             fputs("usage: vkllm --slim-moe <in.vklm> <out.vklm> [--hot-ratio 0.25]\n"
-                  "             [--cold-quant q2|tq2|q3|q2_mix] [--hadamard|--no-hadamard]\n"
+                  "             [--cold-quant q2|tq2|q3|q2_mix|exl3|exl3_3b|exl3_mix] [--hadamard|--no-hadamard]\n"
                   "             [--hadamard-block 64|128] [--ecache FILE] [--imatrix FILE] [-t N] [-q]\n", stdout);
             return 0;
         } else if (!strcmp(a, "--hot-ratio")) {
             if (i + 1 >= argc) { fputs("error: --hot-ratio requires a fraction (e.g. 0.25)\n", stderr); return 1; }
             sopt.hot_ratio = (float)atof(argv[++i]);
         } else if (!strcmp(a, "--cold-quant")) {
-            if (i + 1 >= argc) { fputs("error: --cold-quant requires q2, tq2, q3, or q2_mix\n", stderr); return 1; }
+            if (i + 1 >= argc) { fputs("error: --cold-quant requires q2, tq2, q3, q2_mix, exl3, exl3_3b, or exl3_mix\n", stderr); return 1; }
             const char *v = argv[++i];
             if (!strcmp(v, "q2_mix") || !strcmp(v, "iq2_mix")) {
                 sopt.cold_gu_type = WT_Q2A;
                 sopt.cold_dn_type = WT_Q3;
+            } else if (!strcmp(v, "exl3") || !strcmp(v, "exl3_2b")) {
+                sopt.cold_gu_type = WT_EXL3;
+                sopt.cold_dn_type = WT_EXL3;
+            } else if (!strcmp(v, "exl3_3b")) {
+                sopt.cold_gu_type = -303;
+                sopt.cold_dn_type = -303;
+            } else if (!strcmp(v, "exl3_mix")) {
+                sopt.cold_gu_type = WT_EXL3;
+                sopt.cold_dn_type = -303;
             } else {
                 int wt = WT_Q2A;
                 if (convert_parse_quant(v, &wt, NULL) != 0) {
@@ -11630,7 +11774,7 @@ static int run_slim_moe_cli(int argc, char **argv) {
         else { fprintf(stderr, "error: unexpected argument '%s'\n", a); return 1; }
     }
     if (!sopt.src_path || !sopt.out_path) {
-        fputs("usage: vkllm --slim-moe <in.vklm> <out.vklm> [--hot-ratio 0.25] [--cold-quant q2|tq2|q3|q2_mix]\n", stderr);
+        fputs("usage: vkllm --slim-moe <in.vklm> <out.vklm> [--hot-ratio 0.25] [--cold-quant q2|tq2|q3|q2_mix|exl3|exl3_3b|exl3_mix]\n", stderr);
         return 1;
     }
     char err[512] = "";
@@ -17464,7 +17608,7 @@ int main(int argc, char **argv) {
 
     ModelOptions mo=loader_options(&s,serve,logits_test!=NULL,fast_always,mtp_out!=NULL);
     mo.loopres=loopres;
-    if (!dense_imat_out && mo.kv_type < -1) { fprintf(stderr,"kv_type must be auto, f16, q8, q4 or biphasic\n"); return 1; }
+    if (!dense_imat_out && mo.kv_type < -1) { fprintf(stderr,"kv_type must be auto, f16, q8, q8_had, q4 or biphasic\n"); return 1; }
     mo.gpu_device=managed&&admission.expected?collection.result.selected:s.gpu_device;
     mo.auto_gpu_limit=auto_layer_limit;
     mo.auto_cache_base=auto_cache_base;

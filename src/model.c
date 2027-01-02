@@ -68,9 +68,17 @@ extern void gpu_vkv_set_tier_config(Gpu *g, int ram_mb, const char *nvme_dir, in
 extern void gpu_vkv_stats(const Gpu *g, uint64_t *spills, uint64_t *ram_hits, uint64_t *nvme_hits, uint64_t *async_writes, uint64_t *ram_bytes);
 extern int  gpu_vkv_truncate(Gpu *g, GpuGraph *m, int pos);
 extern int  gpu_copy_kv_prefix(Gpu *g, const GpuGraph *m, int src_base, int dst_base, int n_tokens);
+extern int  gpu_plan_range(Gpu *g, GpuGraph *m, int range_end, int want, int want_ex, int want_cache_mb, uint64_t auto_cache_base);
+extern int  gg_transcode_row(uint32_t ggml_type, int dst_wt, const uint8_t *src, int cols, uint8_t *dst, float *tmp_f32);
 static int g_fmoe_enabled = 1;
 static int g_kv_ram_mb = 1024;
+static char g_gpu_split_spec[64] = "";
 void model_set_kv_ram_mb(int ram_mb) { g_kv_ram_mb = ram_mb < 0 ? 0 : ram_mb; }
+void model_set_gpu_split(const char *spec) {
+    const char *e = getenv("VKLLM_GPU_SPLIT");
+    const char *src = (spec && *spec) ? spec : (e && *e ? e : "");
+    snprintf(g_gpu_split_spec, sizeof g_gpu_split_spec, "%s", src);
+}
 void model_vkv_stats(const Model *m, uint64_t *spills, uint64_t *ram_hits, uint64_t *nvme_hits, uint64_t *async_writes, uint64_t *ram_bytes) {
     if (!m || !m->gpu) {
         if (spills) *spills = 0;
@@ -127,10 +135,19 @@ typedef struct {
     int qcache_hi[MAX_LAYERS];
     int qcache_n[MAX_LAYERS];
     int *qcache_pages;
+    Gpu *gpu_aux;
+    int gpu_split_mid;
+    int gpu_aux_dev, gpu_main_dev;
 } ModelStorage;
 
 static ModelStorage *rm_store(Model *m) { return (ModelStorage *)m; }
 static const ModelStorage *rm_view(const Model *m) { return (const ModelStorage *)m; }
+Gpu *model_gpu_aux(const Model *m, int *mid_out) {
+    if (!m) { if (mid_out) *mid_out = 0; return NULL; }
+    const ModelStorage *r = rm_view(m);
+    if (mid_out) *mid_out = r->gpu_split_mid;
+    return r->gpu_aux;
+}
 const struct LutPlan *model_lut_plan(const Model *m) { return m ? &rm_view(m)->lut_plan : NULL; }
 int model_is_gguf(const Model *m) { return m && rm_view(m)->gguf_meta!=NULL; }
 static uint64_t rm_add(uint64_t a, uint64_t b, unsigned *overflow) {
@@ -1694,6 +1711,78 @@ static void i2_s_row_to_tq2(const uint8_t *src, int cols, float i2_scale, uint8_
     }
 }
 
+typedef struct {
+    const uint8_t *src;
+    uint8_t *dst;
+    uint64_t rows;
+    uint64_t cols;
+    size_t src_rb, dst_rb;
+    uint32_t ggml_type;
+    int dst_wt;
+    int unperm, hd, rot;
+    int paired_mode; /* 0 = linear, 1 = gate_exps half [0..MI), 2 = up_exps half [MI..2*MI) */
+    uint64_t mi;
+    volatile int err;
+} GgTranscodeJob;
+
+static void gg_transcode_worker(void *arg, int tid, int nth) {
+    GgTranscodeJob *job = (GgTranscodeJob *)arg;
+    uint64_t total = job->rows;
+    uint64_t r0 = (total * (uint64_t)tid) / (uint64_t)nth;
+    uint64_t r1 = (total * (uint64_t)(tid + 1)) / (uint64_t)nth;
+    if (r0 >= r1) return;
+    float *tmp = (float *)malloc((size_t)job->cols * sizeof(float));
+    if (!tmp) { job->err = 1; return; }
+    for (uint64_t row = r0; row < r1; ++row) {
+        if (job->err) break;
+        uint64_t srow = job->unperm ? gg_unperm_index(row, job->hd, job->rot) : row;
+        uint64_t drow = row;
+        if (job->paired_mode == 1) {
+            uint64_t e = row / job->mi, r = row % job->mi;
+            drow = e * (2u * job->mi) + r;
+        } else if (job->paired_mode == 2) {
+            uint64_t e = row / job->mi, r = row % job->mi;
+            drow = e * (2u * job->mi) + job->mi + r;
+        }
+        if (gg_transcode_row(job->ggml_type, job->dst_wt,
+                             job->src + (size_t)srow * job->src_rb,
+                             (int)job->cols,
+                             job->dst + (size_t)drow * job->dst_rb, tmp) != 0) {
+            job->err = 1;
+            break;
+        }
+    }
+    free(tmp);
+}
+
+static size_t gg_src_row_bytes(uint32_t ggml_type, uint64_t cols) {
+    switch (ggml_type) {
+    case 0:  return (size_t)cols * 4u;
+    case 1: case 30: return (size_t)cols * 2u;
+    case 2: case 20: return (size_t)(cols / 32u) * 18u;
+    case 3:  return (size_t)(cols / 32u) * 20u;
+    case 6:  return (size_t)(cols / 32u) * 22u;
+    case 7:  return (size_t)(cols / 32u) * 24u;
+    case 8:  return (size_t)(cols / 32u) * 34u;
+    case 10: return (size_t)(cols / 256u) * 84u;
+    case 11: return (size_t)(cols / 256u) * 110u;
+    case 12: return (size_t)(cols / 256u) * 144u;
+    case 13: return (size_t)(cols / 256u) * 176u;
+    case 14: return (size_t)(cols / 256u) * 210u;
+    case 16: return (size_t)(cols / 256u) * 66u;
+    case 17: return (size_t)(cols / 256u) * 74u;
+    case 18: return (size_t)(cols / 256u) * 98u;
+    case 19: return (size_t)(cols / 256u) * 50u;
+    case 21: return (size_t)(cols / 256u) * 110u;
+    case 22: return (size_t)(cols / 256u) * 82u;
+    case 23: return (size_t)(cols / 256u) * 136u;
+    case 29: return (size_t)(cols / 256u) * 56u;
+    case 39: return (size_t)(cols / 32u) * 17u;
+    case 40: return (size_t)(cols / 32u) * 18u;
+    default: return 0;
+    }
+}
+
 static int gg_load_weights(Model *m) {
     ModelStorage *r=rm_store(m);
     const ModelMeta *meta=r->gguf_meta;
@@ -1752,6 +1841,16 @@ static int gg_load_weights(Model *m) {
             continue;
         }
         if (g->converted_offset==UINT64_MAX) {
+            if (a->type==WT_MXFP4) {
+                size_t nblk = (size_t)(rows * (cols / 32u));
+                for (size_t b = 0; b < nblk; ++b) {
+                    if (src[b * 17u] == 0xFFu) {
+                        fprintf(stderr,"error: nonfinite GGUF MXFP4 scale in %s block %zu\n",a->name,b);
+                        return -1;
+                    }
+                }
+                continue;
+            }
             const float *p=(const float *)src;
             for (uint64_t j=0;j<a->nbytes/4;++j) if (!isfinite(p[j])) {
                 fprintf(stderr,"error: nonfinite GGUF value in %s at %zu\n",a->name,(size_t)j);
@@ -1760,6 +1859,44 @@ static int gg_load_weights(Model *m) {
             continue;
         }
         uint8_t *dst=r->gguf_weights+g->converted_offset;
+        int is_up_exps = !strncmp(a->name, "gguf.up_exps.", 13);
+        int paired_mode = 0;
+        uint64_t src_rows = rows, pair_mi = 0;
+        size_t srb_chk = gg_src_row_bytes(g->ggml_type, cols);
+        if (is_up_exps && a->ndim == 3) {
+            paired_mode = 2;
+            pair_mi = a->shape[1];
+            src_rows = a->shape[0] * a->shape[1];
+        } else if (a->ndim == 3 && strstr(a->name, ".gate_up_proj") &&
+                   srb_chk > 0 && (a->shape[1] & 1u) == 0 &&
+                   g->source_bytes == a->shape[0] * (a->shape[1] / 2u) * (uint64_t)srb_chk) {
+            paired_mode = 1;
+            pair_mi = a->shape[1] / 2u;
+            src_rows = a->shape[0] * pair_mi;
+        }
+        if (paired_mode ||
+            (g->ggml_type!=0 && g->ggml_type!=1 && g->ggml_type!=2 && g->ggml_type!=8 &&
+             g->ggml_type!=20 && g->ggml_type!=30 && g->ggml_type!=34 && g->ggml_type!=35 && g->ggml_type!=36)) {
+            if (!srb_chk) {
+                fprintf(stderr,"error: unsupported GGUF row stride for %s (type %u)\n",a->name,g->ggml_type);
+                return -1;
+            }
+            GgTranscodeJob job = {
+                .src = src, .dst = dst, .rows = src_rows, .cols = cols,
+                .src_rb = srb_chk, .dst_rb = (size_t)weight_row_bytes((int)a->type, (int)cols),
+                .ggml_type = g->ggml_type, .dst_wt = (int)a->type,
+                .unperm = unperm, .hd = hd, .rot = rot,
+                .paired_mode = paired_mode, .mi = pair_mi, .err = 0
+            };
+            int nth = m->nthreads > 1 && src_rows >= 64 ? m->nthreads : 1;
+            if (nth > 1) pool_run(gg_transcode_worker, &job, nth);
+            else gg_transcode_worker(&job, 0, 1);
+            if (job.err) {
+                fprintf(stderr,"error: nonfinite GGUF value while transcoding %s (type %u)\n",a->name,g->ggml_type);
+                return -1;
+            }
+            continue;
+        }
         if (g->ggml_type==0) {
             for (uint64_t row=0;row<rows;++row) {
                 uint64_t srow=(unperm && a->ndim==2)?gg_unperm_index(row,hd,rot):row;
@@ -4773,7 +4910,8 @@ static int mla_attention(Model *m, Layer *L, int T) {
         int pos = m->slot0 + t;
         int rpos = L->rp[3 * pos];
         float *row = m->mla_kva + (size_t)t * lat;
-        rmsnorm(m->tmp, row, L->mla_kva_norm, kvr, m->eps, plus1);
+        if (L->mla_kva_norm) rmsnorm(m->tmp, row, L->mla_kva_norm, kvr, m->eps, plus1);
+        else memcpy(m->tmp, row, sizeof(float) * (size_t)kvr);
         for (int i = 0; i < dr / 2; i++) {
             float f = (float)rpos * invf[i], cs = cosf(f), sn = sinf(f);
             float x0 = row[kvr + 2 * i], x1 = row[kvr + 2 * i + 1];
@@ -6135,7 +6273,7 @@ static void moe(Model *m, Layer *L, int T) {
             int lut_e = (m->lut_mode != LUT_MODE_OFF) &&
                         (model_lut_cpu_route(m, L->ex_gate_up.type, (int64_t)2 * MI, D, n, sens) == 1);
             int use_hoist_gather = lut_e && hoist_on && (n <= LUT_MAX_KERNEL_T);
-            int need_xs = (L->ex_gate_up.type == WT_F32) || (lut_e && !use_hoist_gather);
+            int need_xs = (L->ex_gate_up.type == WT_F32 || L->ex_gate_up.type == WT_MXFP4) || (lut_e && !use_hoist_gather);
             if (ex_need_q || need_xs) {
                 for (int s = s0; s < s0 + n; s++) {
                     int t = m->slot_tok[s];
@@ -6201,7 +6339,7 @@ static void moe(Model *m, Layer *L, int T) {
         int lut_dn_ex = (m->lut_mode != LUT_MODE_OFF) &&
                         (model_lut_cpu_route(m, L->ex_down.type, D, MI, T, sens) == 1 ||
                          (T > 1 && model_lut_cpu_route(m, L->ex_down.type, D, MI, 1, sens) == 1));
-        int need_hs_ex = (L->ex_down.type == WT_F32 || lut_dn_ex || (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32));
+        int need_hs_ex = (L->ex_down.type == WT_F32 || L->ex_down.type == WT_MXFP4 || lut_dn_ex || (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32));
         moe_swiglu_quant(m->GU, NA, MI, 2 * IM, need_hs_ex ? m->Hs : NULL, IM,
                          need_q_ex ? qe : NULL, need_q_ex ? de : NULL);
         if (run_sh) {
@@ -6212,7 +6350,7 @@ static void moe(Model *m, Layer *L, int T) {
             int lut_dn_sh = (m->lut_mode != LUT_MODE_OFF) &&
                             model_lut_cpu_route(m, L->sh_down.type, D, SI, T, sens) == 1;
             moe_swiglu_quant(m->GU + (size_t)NA * 2 * IM, T, SI, 2 * IM,
-                             (L->sh_down.type == WT_F32 || lut_dn_sh || m->lora_active) ? m->Hs + (size_t)NA * IM : NULL, IM,
+                             (L->sh_down.type == WT_F32 || L->sh_down.type == WT_MXFP4 || lut_dn_sh || m->lora_active) ? m->Hs + (size_t)NA * IM : NULL, IM,
                              need_q_sh ? qs : NULL, need_q_sh ? ds : NULL);
         }
         if (g_im.on && m->HCn >= 1 && L->ex_gate_up.type != WT_F32) imatrix_add(m, L, NA, IM);
@@ -6545,7 +6683,7 @@ void model_moe_cpu(Model *m, const Layer *L, int T, const float *X, const int *t
             int lut_e = (m->lut_mode != LUT_MODE_OFF) &&
                         (model_lut_cpu_route(m, L->ex_gate_up.type, (int64_t)2 * MI, D, n, sens) == 1);
             int use_hoist_gather = lut_e && hoist_on && (n <= LUT_MAX_KERNEL_T);
-            int need_xs = (L->ex_gate_up.type == WT_F32) || (lut_e && !use_hoist_gather);
+            int need_xs = (L->ex_gate_up.type == WT_F32 || L->ex_gate_up.type == WT_MXFP4) || (lut_e && !use_hoist_gather);
             if (ex_need_q || need_xs) {
                 for (int s = s0; s < s0 + n; s++) {
                     int t = m->slot_tok[s];
@@ -8355,7 +8493,8 @@ static int commit_verified(Model *m, int accepted) {
                 Layer *L = &m->layers[l];
                 if (L->full) continue;
                 if (L->gpu) {
-                    gpu_restore_state(m->gpu, l, keep - 1);
+                    Gpu *tg = (rm_store(m)->gpu_aux && l < rm_store(m)->gpu_split_mid) ? rm_store(m)->gpu_aux : m->gpu;
+                    gpu_restore_state(tg, l, keep - 1);
                     if (profile) ++profile->gpu_restore_requests;
                 } else {
                     size_t row = m->df_replay ? 0 : (size_t)(keep - 1);
@@ -8681,6 +8820,7 @@ static void lora_apply_cpu(Model *m, int layer, int role, const float *x, int xs
 void model_lora_clear(Model *m) {
     if (!m) return;
     if (m->gpu) gpu_lora_clear(m->gpu);
+    if (rm_store(m)->gpu_aux) gpu_lora_clear(rm_store(m)->gpu_aux);
     lora_runtime_free(m->lora);
     m->lora = NULL;
     m->lora_active = 0;
@@ -8713,6 +8853,7 @@ int model_lora_set_scales(Model *m, int n_scales, const float *scales) {
     }
     m->lora_active = any;
     if (m->gpu) gpu_lora_set_scales(m->gpu, lr->n_adapters, all_sc);
+    if (rm_store(m)->gpu_aux) gpu_lora_set_scales(rm_store(m)->gpu_aux, lr->n_adapters, all_sc);
     return 0;
 }
 
@@ -8814,7 +8955,8 @@ int model_lora_set(Model *m, int n_specs, const char *const *specs, char *err, s
     }
 
     if (m->gpu && m->gpu_last > m->gpu_first) {
-        if (gpu_lora_upload(m->gpu, lr->n_adapters, scales, gpu_lists, gpu_counts) != 0) {
+        if (gpu_lora_upload(m->gpu, lr->n_adapters, scales, gpu_lists, gpu_counts) != 0 ||
+            (rm_store(m)->gpu_aux && gpu_lora_upload(rm_store(m)->gpu_aux, lr->n_adapters, scales, gpu_lists, gpu_counts) != 0)) {
             lora_runtime_free(lr);
             if (err && err_cap) snprintf(err, err_cap, "Failed to upload LoRA adapter weights to GPU VRAM.");
             return -1;
@@ -9612,6 +9754,7 @@ void model_cvec_clear(Model *m) {
     m->cvec_buf = NULL;
     m->cvec_n = 0;
     if (m->gpu) gpu_cvec_clear(m->gpu);
+    if (rm_store(m)->gpu_aux) gpu_cvec_clear(rm_store(m)->gpu_aux);
 }
 
 static int cvec_load_checked(Model *m, const char *path, float scale, int mode, int first, int last,
@@ -9748,7 +9891,8 @@ static int cvec_load_checked(Model *m, const char *path, float scale, int mode, 
             lvecs[l] = m->layers[l].cvec;
             lks[l] = m->layers[l].cvec_k;
         }
-        if (gpu_cvec_upload(m->gpu, NL, D, lvecs, lks) != 0) {
+        if (gpu_cvec_upload(m->gpu, NL, D, lvecs, lks) != 0 ||
+            (rm_store(m)->gpu_aux && gpu_cvec_upload(rm_store(m)->gpu_aux, NL, D, lvecs, lks) != 0)) {
             model_cvec_clear(m);
             if (err && err_cap) snprintf(err, err_cap, "failed to upload control vector to Vulkan GPU");
             return -1;
@@ -9917,31 +10061,41 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
             return -1;
         }
         if (l == m->gpu_first && m->gpu_last > m->gpu_first && gpo_gate) {
+            Gpu *aux = rm_store(m)->gpu_aux;
+            int mid = aux ? rm_store(m)->gpu_split_mid : m->gpu_first;
             if (m->hid_dump) {
                 for (int gl = l; gl < m->gpu_last; gl++) {
                     if (gl == m->c[C_PLE_LAYER]) {
                         int rc = ple_forward(m, T);
                         if (rc) { MP_END(MP_LAYERS); return rc; }
                     }
-                    { MP_BEGIN; gpu_run_layers(m->gpu, session_graph(m), gl, gl + 1, T, (flags & FWD_SPEC) != 0); MP_END(MP_GPU_HOST); }
-                    if (gpu_failed(m->gpu)) { MP_END(MP_LAYERS); return -1; }
+                    Gpu *tg = (aux && gl < mid) ? aux : m->gpu;
+                    { MP_BEGIN; gpu_run_layers(tg, session_graph(m), gl, gl + 1, T, (flags & FWD_SPEC) != 0); MP_END(MP_GPU_HOST); }
+                    if (gpu_failed(tg)) { MP_END(MP_LAYERS); return -1; }
                     hid_capture(m, gl, T);
                 }
                 l = m->gpu_last - 1;
                 continue;
             }
-            /* the Engram injection (CPU) sits before layer PLE: split the GPU run there */
-            int a = l, b = m->gpu_last, ple = m->c[C_PLE_LAYER];
-            if (ple >= a && ple < b) {
-                if (ple > a) { MP_BEGIN; gpu_run_layers(m->gpu, session_graph(m), a, ple, T, (flags & FWD_SPEC) != 0); MP_END(MP_GPU_HOST); }
-                if (gpu_failed(m->gpu)) { MP_END(MP_LAYERS); return -1; }
-                int rc=ple_forward(m,T);
-                if (rc) { MP_END(MP_LAYERS); return rc; }
-                a = ple;
+            /* Run up to 2 GPU stages: [gpu_first, mid) on gpu_aux, then [mid, gpu_last) on m->gpu. */
+            int stages[2][2] = { {l, mid}, {mid, m->gpu_last} };
+            Gpu *handles[2] = { aux, m->gpu };
+            int ple = m->c[C_PLE_LAYER];
+            for (int st = 0; st < 2; st++) {
+                int a = stages[st][0], b = stages[st][1];
+                Gpu *tg = handles[st];
+                if (!tg || b <= a) continue;
+                if (ple >= a && ple < b) {
+                    if (ple > a) { MP_BEGIN; gpu_run_layers(tg, session_graph(m), a, ple, T, (flags & FWD_SPEC) != 0); MP_END(MP_GPU_HOST); }
+                    if (gpu_failed(tg)) { MP_END(MP_LAYERS); return -1; }
+                    int rc = ple_forward(m, T);
+                    if (rc) { MP_END(MP_LAYERS); return rc; }
+                    a = ple;
+                }
+                { MP_BEGIN; gpu_run_layers(tg, session_graph(m), a, b, T, (flags & FWD_SPEC) != 0); MP_END(MP_GPU_HOST); }
+                if (gpu_failed(tg)) { MP_END(MP_LAYERS); return -1; }
             }
-            { MP_BEGIN; gpu_run_layers(m->gpu, session_graph(m), a, b, T, (flags & FWD_SPEC) != 0); MP_END(MP_GPU_HOST); }
-            if (gpu_failed(m->gpu)) { MP_END(MP_LAYERS); return -1; }
-            l = b - 1;
+            l = m->gpu_last - 1;
             continue;
         }
 #ifdef VKLLM_METAL
@@ -9952,7 +10106,7 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
             int count=0;
             int join=apple_compute_chain_enabled(m->apple) && m->qgate==1 && !model_is_gguf(m) &&
                 m->kvt==KV_F16 && !m->qssd && !m->qsp && !m->ci_active;
-            while (count<(join?DENSE_RUN_MAX:APPLE_BATCH_MAX) && l+count<m->c[C_LAYERS] &&
+            while (count<(join?128:APPLE_BATCH_MAX) && l+count<m->c[C_LAYERS] &&
                    l+count!=m->c[C_PLE_LAYER] && (delta_dense_block(L+count) ||
                    (join && gated_attention_block(L+count)))) ++count;
             if (count) {
@@ -10519,6 +10673,7 @@ void model_reset(Model *m) {
     if (m->dseen) { memset(m->dseen, 0, (size_t)m->c[C_VOCAB] / 8 + 1); m->ndx = m->dn_tot = m->dn_new = 0; }
     if (m->ink) ink_reset(m);
     if (m->gpu) gpu_reset(m->gpu);
+    if (rm_store(m)->gpu_aux) gpu_reset(rm_store(m)->gpu_aux);
 }
 
 /* ------------------------------------------------------------------ JEV decisions */
@@ -10686,7 +10841,11 @@ static int state_io(Model *m, SIO *f, int wr, const StateHdr *h) {
     } else for (int l = 0; l <= nl; l++) {
         Layer *L = l < nl ? &m->layers[l] : (P->on ? &P->L : NULL);
         if (!L) break;
-        if (l < nl && L->gpu) { if (gpu_state_layer(m->gpu, session_graph(m), l, wr, pos, sio_gpu, f)) return -1; continue; }
+        if (l < nl && L->gpu) {
+            Gpu *tg = (rm_store(m)->gpu_aux && l < rm_store(m)->gpu_split_mid) ? rm_store(m)->gpu_aux : m->gpu;
+            if (gpu_state_layer(tg, session_graph(m), l, wr, pos, sio_gpu, f)) return -1;
+            continue;
+        }
         if (L->full) {
             if (L->kv_src < 0) {
                 size_t row = (size_t)L->nkv * L->kv_row;
@@ -10775,6 +10934,7 @@ static void publish_state(Model *m,const StateHdr *h) {
     m->mtp.pos=h->mtp_pos; m->mtp.have_pend=h->have_pend; m->df.pos=h->df_pos;
     if (m->dseen) { m->ndx=h->ndx; m->dn_tot=h->dn_tot; m->dn_new=h->dn_new; }
     if (m->gpu) gpu_state_done(m->gpu);
+    if (rm_store(m)->gpu_aux) gpu_state_done(rm_store(m)->gpu_aux);
 }
 typedef struct {
     const Model *model;
@@ -11205,6 +11365,7 @@ int model_truncate(Model *m, int pos) {
     m->pos = pos; m->snap_n = 0;
     if (m->gpu && gpu_vkv_enabled(m->gpu)) {
         if (gpu_vkv_truncate(m->gpu, session_graph(m), pos) != 0) return -1;
+        if (rm_store(m)->gpu_aux && gpu_vkv_truncate(rm_store(m)->gpu_aux, session_graph(m), pos) != 0) return -1;
     }
     if (m->gpu && gpu_po(m->gpu)) gpu_po_set(m->gpu, 1);   /* invalidate GPU watermark so next prefill re-syncs from CPU */
     return 0;
@@ -12539,6 +12700,11 @@ void model_gpu_evidence(const Model *target,const Model *draft,const char *bound
 static void abandon_gpu(Model *m,const char *reason) {
     rm_store(m)->route_reason=reason;
     report_device(m,"abandon");
+    if (rm_store(m)->gpu_aux) {
+        gpu_close(rm_store(m)->gpu_aux);
+        rm_store(m)->gpu_aux = NULL;
+        rm_store(m)->gpu_split_mid = 0;
+    }
     gpu_close(m->gpu);
     m->gpu=NULL;
 }
@@ -13343,7 +13509,74 @@ static Model *model_load_impl(const char *path, const ModelOptions *opt, ModelGp
                 for (int l = 0; l < NL; l++) m->layers[l].kv_row = kv_row_bytes(KV_F16, m->layers[l].hd);
             }
             int layers_wanted = opt->gpu_layers < 0 && opt->auto_gpu_limit > 0 ? opt->auto_gpu_limit : opt->gpu_layers;
-            int n_gpu = gpu_plan(m->gpu, session_graph(m), gpo ? -1 : layers_wanted, opt->gpu_experts, opt->gpu_expert_cache, opt->auto_cache_base);
+            int split_ok = 0, split_dev0 = -1, split_dev1 = -1;
+            double split_r0 = 0.0, split_r1 = 0.0;
+            if (g_gpu_split_spec[0] && !gpo && !m->ink && NL >= 2) {
+                int d0 = -1, d1 = -1;
+                double r0 = 0.0, r1 = 0.0;
+                if (sscanf(g_gpu_split_spec, "%d:%lf,%d:%lf", &d0, &r0, &d1, &r1) == 4 && d0 >= 0 && d1 >= 0 && r0 > 0 && r1 > 0) {
+                    split_dev0 = d0; split_dev1 = d1; split_r0 = r0; split_r1 = r1; split_ok = 1;
+                } else if (sscanf(g_gpu_split_spec, "%lf,%lf", &r0, &r1) == 2 && r0 > 0 && r1 > 0) {
+                    GpuCatalog cat;
+                    if (gpu_catalog(&cat) == GPU_CATALOG_OK) {
+                        int found[2] = {-1, -1}, nf = 0;
+                        for (int ci = 0; ci < cat.count && nf < 2; ci++) {
+                            if (cat.dev[ci].usable_index >= 0 && cat.dev[ci].kind != 4)
+                                found[nf++] = cat.dev[ci].raw_index;
+                        }
+                        if (nf == 2) { split_dev0 = found[0]; split_dev1 = found[1]; split_r0 = r0; split_r1 = r1; split_ok = 1; }
+                        else fprintf(stderr, "note: --gpu-split %s needs 2 Vulkan GPUs (found %d); using single GPU (pass DEV0:R0,DEV1:R1 to split across explicit indices)\n", g_gpu_split_spec, nf);
+                    }
+                } else {
+                    fprintf(stderr, "note: ignoring invalid --gpu-split '%s' (expected R0,R1 or DEV0:R0,DEV1:R1)\n", g_gpu_split_spec);
+                }
+            }
+            int n_gpu = 0;
+            if (split_ok) {
+                int tot_want = layers_wanted > 0 && layers_wanted < NL ? layers_wanted : NL;
+                int want0 = (int)llround((double)tot_want * split_r0 / (split_r0 + split_r1));
+                if (want0 < 1) want0 = 1;
+                if (want0 >= tot_want) want0 = tot_want - 1;
+                int want1 = tot_want - want0;
+                if (!gate && split_dev1 != opt->gpu_device) {
+                    gpu_close(m->gpu);
+                    m->gpu = gpu_open(split_dev1);
+                    if (m->gpu) {
+                        gpu_set_fmoe(m->gpu, g_fmoe_enabled);
+                        gpu_moe_options(m->gpu, opt->moe_prefill_gpu, opt->prompt_refill, opt->kv_initial);
+                        gpu_moe_min(m->gpu, opt->moe_prefill_min);
+                    }
+                }
+                int n1 = m->gpu ? gpu_plan_range(m->gpu, session_graph(m), NL, want1, opt->gpu_experts, opt->gpu_expert_cache, opt->auto_cache_base) : 0;
+                int mid = NL - n1;
+                for (int l = mid; m->gemma && l < NL; l++)
+                    if (m->layers[l].kv_src >= 0 && m->layers[l].kv_src < mid) { mid = m->layers[l].kv_src; l = mid; }
+                n1 = NL - mid;
+                int n0 = 0;
+                if (n1 > 0 && mid > 0) {
+                    Gpu *aux = gpu_open(split_dev0);
+                    if (aux) {
+                        gpu_set_fmoe(aux, g_fmoe_enabled);
+                        gpu_moe_options(aux, opt->moe_prefill_gpu, opt->prompt_refill, opt->kv_initial);
+                        gpu_moe_min(aux, opt->moe_prefill_min);
+                        n0 = gpu_plan_range(aux, session_graph(m), mid, want0, opt->gpu_experts, opt->gpu_expert_cache, opt->auto_cache_base);
+                        if (n0 > 0) {
+                            rm_store(m)->gpu_aux = aux;
+                            rm_store(m)->gpu_split_mid = mid;
+                            rm_store(m)->gpu_aux_dev = split_dev0;
+                            rm_store(m)->gpu_main_dev = split_dev1;
+                            fprintf(stderr, "gpu: split [dev %d: layers %d-%d (%s)] -> [dev %d: layers %d-%d (%s)]\n",
+                                    split_dev0, mid - n0, mid - 1, gpu_name(aux),
+                                    split_dev1, mid, NL - 1, gpu_name(m->gpu));
+                        } else {
+                            gpu_close(aux);
+                        }
+                    }
+                }
+                n_gpu = n0 + n1;
+            } else {
+                n_gpu = gpu_plan(m->gpu, session_graph(m), gpo ? -1 : layers_wanted, opt->gpu_experts, opt->gpu_expert_cache, opt->auto_cache_base);
+            }
             if (n_gpu<=0) rm_store(m)->route_reason="no-layers-fit";
             if (gpo && n_gpu != NL) {   /* a chunk rests whole on the GPU or whole on the CPU: a partial fit cannot hand the state over */
                 fprintf(stderr, "gpu: gpu_prefill_only needs every layer in GPU memory (%d of %d fit); prefill stays on the CPU\n", n_gpu, NL);
@@ -13690,6 +13923,7 @@ void model_free(Model *m) {
 #ifdef VKLLM_METAL
     apple_compute_destroy(m->apple);
 #endif
+    if (rm_store(m)->gpu_aux) { gpu_close(rm_store(m)->gpu_aux); rm_store(m)->gpu_aux = NULL; }
     if (m->gpu) gpu_close(m->gpu);
     if (m->ink) ink_free_cpu(m);
     raw_close(&m->raw);
@@ -13727,8 +13961,9 @@ int model_pos(const Model *m) { return m->pos; }
 int model_copy_seq_prefix(Model *m, int src_kv_base, int dst_kv_base, int n_tokens) {
     if (!m || n_tokens <= 0 || src_kv_base < 0 || dst_kv_base < 0 || src_kv_base == dst_kv_base) return -1;
     if (src_kv_base + n_tokens > m->ctx || dst_kv_base + n_tokens > m->ctx) return -1;
-    if (gpu_failed(m->gpu)) return -1;
+    if (gpu_failed(m->gpu) || (rm_store(m)->gpu_aux && gpu_failed(rm_store(m)->gpu_aux))) return -1;
     if (m->gpu && m->gpu_last > m->gpu_first) {
+        if (rm_store(m)->gpu_aux && gpu_copy_kv_prefix(rm_store(m)->gpu_aux, session_graph(m), src_kv_base, dst_kv_base, n_tokens) != 0) return -1;
         if (gpu_copy_kv_prefix(m->gpu, session_graph(m), src_kv_base, dst_kv_base, n_tokens) != 0) return -1;
     }
     for (int l = 0; l < m->c[C_LAYERS]; l++) {

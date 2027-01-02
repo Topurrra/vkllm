@@ -1,6 +1,7 @@
 /* Session-to-backend binding. Refresh views at submission, including after
    CPU fallback, draft toggles and snapshot restore. No new weight storage. */
 #include "model_internal.h"
+extern Gpu *model_gpu_aux(const Model *m, int *mid_out);
 #include "ink.h"
 
 static void host_experts(void *u, const Layer *l, int n, const float *x, const int *ids,
@@ -85,8 +86,8 @@ GpuGraph *session_graph(Model *m) {
     g->grouped_decode = g->short_conv;
     g->wide_decode = m->lfm3;
     g->residual_norm = g->short_conv || g->post_norm;
-    g->greedy_replay = g->short_conv || (!m->ink && !m->muse && !m->nemochonk && m->HCn == 1 && !m->ple.ring && !m->mtp.on && !m->df.on &&
-                       (model_truncatable(m) || m->c[C_EXPERTS] == 0));
+    g->greedy_replay = !model_gpu_aux(m, NULL) && (g->short_conv || (!m->ink && !m->muse && !m->nemochonk && m->HCn == 1 && !m->ple.ring && !m->mtp.on && !m->df.on &&
+                       (model_truncatable(m) || m->c[C_EXPERTS] == 0)));
     g->lut_mode = m->lut_mode;
     g->lut_plan = model_lut_plan(m);
     if (m->ink) {
@@ -107,6 +108,17 @@ GpuGraph *session_graph(Model *m) {
 }
 
 int session_upload(Model *m) {
+    int mid = 0;
+    Gpu *aux = model_gpu_aux(m, &mid);
+    if (aux && mid > m->gpu_first && mid < m->gpu_last) {
+        if (gpu_upload(aux, session_graph(m), m->gpu_first, mid)) return -1;
+        if (gpu_upload(m->gpu, session_graph(m), mid, m->gpu_last)) return -1;
+        for (int i = m->gpu_first; i < mid; ++i)
+            m->layers[i].gpu_experts = m->layers[i].moe && gpu_layer_experts(aux, i);
+        for (int i = mid; i < m->gpu_last; ++i)
+            m->layers[i].gpu_experts = m->layers[i].moe && gpu_layer_experts(m->gpu, i);
+        return 0;
+    }
     if (gpu_upload(m->gpu, session_graph(m), m->gpu_first, m->gpu_last)) return -1;
     for (int i=m->gpu_first; i<m->gpu_last; ++i)
         m->layers[i].gpu_experts=m->layers[i].moe && gpu_layer_experts(m->gpu,i);

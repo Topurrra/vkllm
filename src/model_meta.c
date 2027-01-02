@@ -246,13 +246,16 @@ done:
    accident. Every offset below is bounded before a pointer is formed. */
 enum { GG_U8=0, GG_I8, GG_U16, GG_I16, GG_U32, GG_I32, GG_F32, GG_BOOL,
        GG_STRING, GG_ARRAY, GG_U64, GG_I64, GG_F64 };
-enum { GG_T_F32=0, GG_T_F16=1, GG_T_Q4_0=2, GG_T_Q8_0=8, GG_T_Q4_K=12, GG_T_Q6_K=14,
-       GG_T_IQ4_NL=20, GG_T_BF16=30, GG_T_TQ1_0=34, GG_T_TQ2_0=35, GG_T_I2_S=36 };
+enum { GG_T_F32=0, GG_T_F16=1, GG_T_Q4_0=2, GG_T_Q4_1=3, GG_T_Q5_0=6, GG_T_Q5_1=7,
+       GG_T_Q8_0=8, GG_T_Q2_K=10, GG_T_Q3_K=11, GG_T_Q4_K=12, GG_T_Q5_K=13, GG_T_Q6_K=14,
+       GG_T_IQ2_XXS=16, GG_T_IQ2_XS=17, GG_T_IQ3_XXS=18, GG_T_IQ1_S=19, GG_T_IQ4_NL=20,
+       GG_T_IQ3_S=21, GG_T_IQ2_S=22, GG_T_IQ4_XS=23, GG_T_IQ1_M=29, GG_T_BF16=30,
+       GG_T_TQ1_0=34, GG_T_TQ2_0=35, GG_T_I2_S=36, GG_T_MXFP4=39, GG_T_NVFP4=40 };
 
-/* Q4_K and Q6_K retain their native block layout inside the mapping. */
-enum { GG_META_CAP=64u<<20, GG_KEYS_CAP=4096, GG_TENSORS_CAP=2048, GG_VOCAB=128256 };
+/* Q4_K, Q6_K and MXFP4 retain their native block layout inside the mapping. */
+enum { GG_META_CAP=64u<<20, GG_KEYS_CAP=4096, GG_TENSORS_CAP=8192, GG_VOCAB=128256 };
 #define GG_MAPPING_CAP (UINT64_C(64)<<30)
-#define GG_CONVERT_CAP (UINT64_C(16)<<30)
+#define GG_CONVERT_CAP (UINT64_C(48)<<30)
 typedef struct { const uint8_t *p,*end; } GgRead;
 typedef struct {
     char key[128];
@@ -392,7 +395,8 @@ static int gg_known(const char *key, int lfm2, int lfm3) {
         "llama.attn_logit_softcapping","llama.residual_scale","llama.embedding_scale",
         "llama.feed_forward_activation","llama.embedding_length_per_layer",
         "llama.expert_feed_forward_length","llama.expert_shared_feed_forward_length",
-        "llama.expert_weights_norm","llama.expert_weights_scale"
+        "llama.expert_weights_norm","llama.expert_weights_scale",
+        "llama.leading_dense_block_count","llama.expert_gating_func","llama.moe_every_n_layers"
     };
     for (size_t i=0;i<sizeof handled/sizeof *handled;++i)
         if (!strcmp(key,handled[i])) return 1;
@@ -526,6 +530,50 @@ static int gg_tensor_name(const char *s, const VkllmHeader *h, int qwen3, int lf
             if (!strcmp(p,"ffn_down.weight")) {
                 snprintf(name,96,"layers.%d.mlp.shared_expert.down_proj.weight",l);
                 *cols=(unsigned)i_l;*rows=(unsigned)d;*optional=1;return 1;
+            }
+        }
+    } else if (c[C_EXPERTS]>0) {
+        int E=c[C_EXPERTS], MI=c[C_MOE_INTER], SI=c[C_SHARED_INTER];
+        if (!strcmp(p,"ffn_gate_inp.weight")) {
+            snprintf(name,96,"layers.%d.mlp.gate.weight",l);
+            *cols=(unsigned)d;*rows=(unsigned)E;*optional=1;return 1;
+        }
+        if (!strcmp(p,"exp_probs_b.bias")) {
+            snprintf(name,96,"layers.%d.mlp.gate.e_score_correction_bias",l);
+            *cols=(unsigned)E;*rows=1;*vector=1;*optional=1;return 1;
+        }
+        if (!strcmp(p,"ffn_gate_up_exps.weight")) {
+            snprintf(name,96,"layers.%d.mlp.experts.gate_up_proj",l);
+            *cols=(unsigned)d;*rows=(unsigned)(2*MI);*ne2_req=(unsigned)E;*optional=1;return 1;
+        }
+        if (!strcmp(p,"ffn_gate_exps.weight")) {
+            snprintf(name,96,"layers.%d.mlp.experts.gate_exps",l);
+            *cols=(unsigned)d;*rows=(unsigned)MI;*ne2_req=(unsigned)E;*optional=1;return 1;
+        }
+        if (!strcmp(p,"ffn_up_exps.weight")) {
+            snprintf(name,96,"layers.%d.mlp.experts.up_exps",l);
+            *cols=(unsigned)d;*rows=(unsigned)MI;*ne2_req=(unsigned)E;*optional=1;return 1;
+        }
+        if (!strcmp(p,"ffn_down_exps.weight")) {
+            snprintf(name,96,"layers.%d.mlp.experts.down_proj",l);
+            *cols=(unsigned)MI;*rows=(unsigned)d;*ne2_req=(unsigned)E;*optional=1;return 1;
+        }
+        if (SI>0) {
+            if (!strcmp(p,"ffn_gate_shexp.weight")) {
+                snprintf(name,96,"layers.%d.mlp.shared_expert.gate_proj.weight",l);
+                *cols=(unsigned)d;*rows=(unsigned)SI;*optional=1;return 1;
+            }
+            if (!strcmp(p,"ffn_up_shexp.weight")) {
+                snprintf(name,96,"layers.%d.mlp.shared_expert.up_proj.weight",l);
+                *cols=(unsigned)d;*rows=(unsigned)SI;*optional=1;return 1;
+            }
+            if (!strcmp(p,"ffn_down_shexp.weight")) {
+                snprintf(name,96,"layers.%d.mlp.shared_expert.down_proj.weight",l);
+                *cols=(unsigned)SI;*rows=(unsigned)d;*optional=1;return 1;
+            }
+            if (!strcmp(p,"ffn_gate_inp_shexp.weight")) {
+                snprintf(name,96,"layers.%d.mlp.shared_expert_gate.weight",l);
+                *cols=(unsigned)d;*rows=1;*optional=1;return 1;
             }
         }
     }
@@ -914,14 +962,16 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
     const GgKey *architecture=NULL;
     for (uint32_t j=0;j<nk;++j)
         if (!strcmp(keys[j].key,"general.architecture")) architecture=&keys[j];
-    static const char *const archs[]={"llama","mistral","qwen2","qwen3","lfm2","lfm3","gemma4","bitnet","bitnet-b1.58","bitnet-25"};
+    static const char *const archs[]={"llama","mistral","mixtral","qwen2","qwen2moe","qwen3","qwen3moe","lfm2","lfm3","gemma4","bitnet","bitnet-b1.58","bitnet-25"};
     const char *arch_name=NULL;
     for (size_t a=0;a<sizeof archs/sizeof *archs;++a)
         if (gg_match(architecture,archs[a])) { arch_name=archs[a]; break; }
     if (!arch_name)
-        GG_FAIL(MODEL_META_UNSUPPORTED,"direct GGUF accepts llama, mistral, qwen2, qwen3, lfm2, lfm3, gemma4 or bitnet text models");
+        GG_FAIL(MODEL_META_UNSUPPORTED,"direct GGUF accepts llama, mistral, mixtral, qwen2, qwen2moe, qwen3, qwen3moe, lfm2, lfm3, gemma4 or bitnet text models");
     int lfm3=!strcmp(arch_name,"lfm3"), lfm2=lfm3 || !strcmp(arch_name,"lfm2");
-    int qwen3=!strcmp(arch_name,"qwen3"), qwen2=!strcmp(arch_name,"qwen2");
+    int qwen3=!strcmp(arch_name,"qwen3") || !strcmp(arch_name,"qwen3moe");
+    int qwen2=!strcmp(arch_name,"qwen2") || !strcmp(arch_name,"qwen2moe");
+    int is_mixtral=!strcmp(arch_name,"mixtral");
     int gemma4=!strcmp(arch_name,"gemma4");
     int is_bitnet=!strcmp(arch_name,"bitnet") || !strcmp(arch_name,"bitnet-b1.58") || !strcmp(arch_name,"bitnet-25");
     for (uint32_t j=0;j<nk;++j) {
@@ -969,8 +1019,10 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
     if (model_kind && !gg_match(model_kind,"model"))
         GG_FAIL(MODEL_META_UNSUPPORTED,"direct GGUF requires a complete model");
     int experts=0;
-    if (GG_KEY("llama.expert_count") && gg_uint(GG_KEY("llama.expert_count"),1,65536,&experts) && experts>0 && !gemma4)
-        GG_FAIL(MODEL_META_UNSUPPORTED,"direct GGUF MoE models are only supported for gemma4 (use --convert for other MoE GGUF)");
+    if (GG_KEY("llama.expert_count")) {
+        if (!gg_uint(GG_KEY("llama.expert_count"),0,65536,&experts))
+            GG_FAIL(MODEL_META_UNSUPPORTED,"invalid GGUF expert_count");
+    }
     const GgKey *tok_model=GG_KEY("tokenizer.ggml.model");
     int is_gpt2=gg_match(tok_model,"gpt2"), is_spm=gg_match(tok_model,"llama");
     if (!is_gpt2 && !is_spm)
@@ -1137,6 +1189,29 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         m->gguf.nkv_global=c[C_KV_HEADS];
         for (int l=0;l<c[C_LAYERS];++l)
             if (h->layer_types[l]==1) { m->gguf.nkv_global=nkv_pl[l]; break; }
+    } else if (experts>0) {
+        int topk=0, mi=c[C_INTER], si=0, norm_tk=(is_mixtral || qwen3) ? 1 : 0, rfunc=0;
+        if (!gg_uint(GG_KEY("llama.expert_used_count"),1,(unsigned)experts,&topk))
+            GG_FAIL(MODEL_META_UNSUPPORTED,"missing or invalid GGUF expert_used_count");
+        kv=GG_KEY("llama.expert_feed_forward_length");
+        if (kv && !gg_uint(kv,32,65536,&mi))
+            GG_FAIL(MODEL_META_UNSUPPORTED,"invalid GGUF expert_feed_forward_length");
+        if (mi%QBLOCK)
+            GG_FAIL(MODEL_META_UNSUPPORTED,"GGUF expert_feed_forward_length must be a multiple of 32");
+        kv=GG_KEY("llama.expert_shared_feed_forward_length");
+        if (kv && (!gg_uint(kv,0,65536,&si) || (si%QBLOCK)))
+            GG_FAIL(MODEL_META_UNSUPPORTED,"invalid GGUF expert_shared_feed_forward_length");
+        kv=GG_KEY("llama.expert_weights_norm");
+        if (kv && !gg_flag(kv,norm_tk,&norm_tk))
+            GG_FAIL(MODEL_META_MALFORMED,"invalid GGUF expert_weights_norm");
+        kv=GG_KEY("llama.expert_gating_func");
+        if (kv && gg_uint(kv,0,4,&rfunc) && rfunc==2) c[C_ROUTER]=1;
+        int lead_dense=0;
+        kv=GG_KEY("llama.leading_dense_block_count");
+        if (kv) gg_uint(kv,0,(unsigned)c[C_LAYERS],&lead_dense);
+        c[C_EXPERTS]=experts; c[C_TOPK]=topk; c[C_MOE_INTER]=mi;
+        c[C_SHARED_INTER]=si; c[C_NORM_TOPK]=norm_tk;
+        if (!lead_dense) c[C_INTER]=0;
     }
     {
         const GgKey *act_k=GG_KEY("llama.feed_forward_activation");
@@ -1202,7 +1277,7 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         uint64_t nd,cols,rows=1,ne2=1,typ,off;
         size_t len=0;char name[96];unsigned cr,rr,ne2r;int vector,float_only,optional,is_qk;
         const uint8_t *s=gg_string(&r,sizeof name-1,&len);
-        if (!gg_name(name,sizeof name,s,len) || !gg_num(&r,4,&nd) || nd<1 || nd>(gemma4 && experts>0 ? 3u : 2u) ||
+        if (!gg_name(name,sizeof name,s,len) || !gg_num(&r,4,&nd) || nd<1 || nd>(experts>0 ? 3u : 2u) ||
             !gg_num(&r,8,&cols) || (nd>=2 && !gg_num(&r,8,&rows)) || (nd==3 && !gg_num(&r,8,&ne2)) ||
             !gg_num(&r,4,&typ) || !gg_num(&r,8,&off))
             GG_FAIL(MODEL_META_MALFORMED,"invalid or truncated GGUF tensor descriptor");
@@ -1213,6 +1288,8 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         }
         int is_emb=!strcmp(t->name,"embed_tokens.weight") || !strcmp(t->name,"lm_head.weight") ||
                    !strcmp(t->name,"embed_tokens_per_layer.weight");
+        int is_sh_gate = strstr(t->name,".mlp.shared_expert_gate.weight") != NULL;
+        if (is_sh_gate && nd==1) { nd=2; rows=1; }
         int rows_ok=is_emb ? (rows>=rr && rows<=524288u) : (rows==rr);
         unsigned exp_nd=ne2r ? 3u : (vector ? 1u : 2u);
         if (exp_nd!=nd || cols!=cr || !rows_ok || (ne2r && ne2!=ne2r) || off%(unsigned)al) {
@@ -1222,43 +1299,91 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
         if (optional) ++opt_tensors;
         if (float_only && typ!=GG_T_F32 && typ!=GG_T_F16 && typ!=GG_T_BF16)
             GG_FAIL(MODEL_META_UNSUPPORTED,"LFM2 short-convolution filters require F32, F16 or BF16 weights");
+        int is_gate_exps = strstr(t->name,".mlp.experts.gate_exps") != NULL;
+        int is_up_exps   = strstr(t->name,".mlp.experts.up_exps") != NULL;
+        int is_3d_exp    = (nd==3);
         if (typ==GG_T_F32) t->type=WT_F32;
         else if (typ==GG_T_F16 || typ==GG_T_BF16) t->type=WT_F32;
-        else if (typ==GG_T_Q4_0 && !vector) {t->type=WT_Q4;++m->gguf.q4_tensors;}
-        else if (typ==GG_T_Q8_0 && !vector) {t->type=WT_Q8;++m->gguf.q8_tensors;}
-        else if (typ==GG_T_IQ4_NL && !vector) {t->type=WT_IQ4NL;++m->gguf.iq4_nl_tensors;}
-        else if ((typ==GG_T_TQ1_0 || typ==GG_T_TQ2_0) && !vector && cols%256==0) {
-            t->type=WT_TQ2;++m->gguf.tq2_tensors;
+        else if (typ==GG_T_Q4_0 && !vector) { t->type=WT_Q4; ++m->gguf.q4_tensors; }
+        else if ((typ==GG_T_Q4_1 || typ==GG_T_Q5_0 || typ==GG_T_Q5_1 || typ==GG_T_Q8_0) && !vector) {
+            t->type=WT_Q8; ++m->gguf.q8_tensors;
+        } else if ((typ==GG_T_Q2_K || typ==GG_T_IQ2_XXS || typ==GG_T_IQ2_XS || typ==GG_T_IQ2_S ||
+                    typ==GG_T_IQ1_S || typ==GG_T_IQ1_M) && !vector && cols%256==0) {
+            t->type=WT_Q2A; ++m->gguf.q4_tensors;
+        } else if ((typ==GG_T_Q3_K || typ==GG_T_IQ3_XXS || typ==GG_T_IQ3_S) && !vector && cols%256==0) {
+            t->type=WT_Q3; ++m->gguf.q4_tensors;
+        } else if (typ==GG_T_Q5_K && !vector && cols%256==0) {
+            t->type=WT_Q8; ++m->gguf.q8_tensors;
+        } else if (typ==GG_T_IQ4_NL && !vector) {
+            t->type=WT_IQ4NL; ++m->gguf.iq4_nl_tensors;
+        } else if (typ==GG_T_IQ4_XS && !vector && cols%256==0) {
+            t->type=WT_IQ4NL; ++m->gguf.iq4_nl_tensors;
+        } else if (typ==GG_T_MXFP4 && !vector && cols%32==0) {
+            t->type=WT_MXFP4; ++m->gguf.q4_tensors;
+        } else if (typ==GG_T_NVFP4 && !vector && cols%32==0) {
+            t->type=WT_KF4; ++m->gguf.q4_tensors;
+        } else if ((typ==GG_T_TQ1_0 || typ==GG_T_TQ2_0) && !vector && cols%256==0) {
+            t->type=WT_TQ2; ++m->gguf.tq2_tensors;
         } else if (typ==GG_T_I2_S && !vector && cols%128==0) {
-            t->type=WT_TQ2;++m->gguf.tq2_tensors;
-        } else if ((typ==GG_T_Q4_K || typ==GG_T_Q6_K) && !vector && cols%256==0) {
-            t->type=typ==GG_T_Q4_K ? WT_GG_Q4_K : WT_GG_Q6_K;
-            if (typ==GG_T_Q4_K) ++m->gguf.q4_k_tensors;
-            else ++m->gguf.q6_k_tensors;
-        } else GG_FAIL(MODEL_META_UNSUPPORTED,"unsupported GGUF tensor type or block width (K/TQ matrices require 256-column groups; I2_S requires 128)");
+            t->type=WT_TQ2; ++m->gguf.tq2_tensors;
+        } else if (typ==GG_T_Q4_K && !vector && cols%256==0) {
+            if (is_3d_exp) { t->type=WT_KF4; ++m->gguf.q4_tensors; }
+            else { t->type=WT_GG_Q4_K; ++m->gguf.q4_k_tensors; }
+        } else if (typ==GG_T_Q6_K && !vector && cols%256==0) {
+            if (is_3d_exp) { t->type=WT_Q8; ++m->gguf.q8_tensors; }
+            else { t->type=WT_GG_Q6_K; ++m->gguf.q6_k_tensors; }
+        } else GG_FAIL(MODEL_META_UNSUPPORTED,"unsupported GGUF tensor type or block width (K/IQ/TQ matrices require 256-column groups; I2_S requires 128)");
         t->ndim=(uint32_t)nd;t->offset=off;
         if (nd==1) t->shape[0]=cols;
         else if (nd==2) { t->shape[0]=rows;t->shape[1]=cols; }
         else { t->shape[0]=ne2;t->shape[1]=rows;t->shape[2]=cols; }
         uint64_t total_rows=nd==3 ? ne2*rows : rows;
         t->nbytes=(uint64_t)weight_row_bytes((int)t->type,(int)cols)*total_rows;
-        if (typ==GG_T_Q4_K || typ==GG_T_Q6_K)
-            g->source_bytes=(cols/256)*(typ==GG_T_Q4_K?144u:210u)*total_rows;
-        else if (typ==GG_T_TQ1_0)
-            g->source_bytes=(cols/256)*54u*total_rows;
-        else if (typ==GG_T_TQ2_0)
-            g->source_bytes=(cols/256)*66u*total_rows;
-        else if (typ==GG_T_I2_S)
-            g->source_bytes=(total_rows*cols)/4u+32u;
-        else g->source_bytes=(typ==GG_T_F16 || typ==GG_T_BF16)?cols*total_rows*2:t->nbytes;
+        switch (typ) {
+        case GG_T_F16: case GG_T_BF16: g->source_bytes=cols*total_rows*2u; break;
+        case GG_T_Q4_0:    g->source_bytes=(cols/32u)*18u*total_rows; break;
+        case GG_T_Q4_1:    g->source_bytes=(cols/32u)*20u*total_rows; break;
+        case GG_T_Q5_0:    g->source_bytes=(cols/32u)*22u*total_rows; break;
+        case GG_T_Q5_1:    g->source_bytes=(cols/32u)*24u*total_rows; break;
+        case GG_T_Q8_0:    g->source_bytes=(cols/32u)*34u*total_rows; break;
+        case GG_T_Q2_K:    g->source_bytes=(cols/256u)*84u*total_rows; break;
+        case GG_T_Q3_K:    g->source_bytes=(cols/256u)*110u*total_rows; break;
+        case GG_T_Q4_K:    g->source_bytes=(cols/256u)*144u*total_rows; break;
+        case GG_T_Q5_K:    g->source_bytes=(cols/256u)*176u*total_rows; break;
+        case GG_T_Q6_K:    g->source_bytes=(cols/256u)*210u*total_rows; break;
+        case GG_T_IQ2_XXS: g->source_bytes=(cols/256u)*66u*total_rows; break;
+        case GG_T_IQ2_XS:  g->source_bytes=(cols/256u)*74u*total_rows; break;
+        case GG_T_IQ3_XXS: g->source_bytes=(cols/256u)*98u*total_rows; break;
+        case GG_T_IQ1_S:   g->source_bytes=(cols/256u)*50u*total_rows; break;
+        case GG_T_IQ4_NL:  g->source_bytes=(cols/32u)*18u*total_rows; break;
+        case GG_T_IQ3_S:   g->source_bytes=(cols/256u)*110u*total_rows; break;
+        case GG_T_IQ2_S:   g->source_bytes=(cols/256u)*82u*total_rows; break;
+        case GG_T_IQ4_XS:  g->source_bytes=(cols/256u)*136u*total_rows; break;
+        case GG_T_IQ1_M:   g->source_bytes=(cols/256u)*56u*total_rows; break;
+        case GG_T_TQ1_0:   g->source_bytes=(cols/256u)*54u*total_rows; break;
+        case GG_T_TQ2_0:   g->source_bytes=(cols/256u)*66u*total_rows; break;
+        case GG_T_I2_S:    g->source_bytes=(total_rows*cols)/4u+32u; break;
+        case GG_T_MXFP4:   g->source_bytes=(cols/32u)*17u*total_rows; break;
+        case GG_T_NVFP4:   g->source_bytes=(cols/32u)*18u*total_rows; break;
+        default:           g->source_bytes=t->nbytes; break;
+        }
         g->ggml_type=(uint32_t)typ;g->converted_offset=UINT64_MAX;
         if (!valid_shape(t) || g->source_bytes>size)
             GG_FAIL(MODEL_META_MALFORMED,"invalid GGUF packed tensor size");
         int need_unperm=!m->gguf.rope_neox && is_qk;
-        if (need_unperm || (typ!=GG_T_F32 && typ!=GG_T_Q4_K && typ!=GG_T_Q6_K)) {
+        int native_mmap = (typ==GG_T_F32) || (typ==GG_T_MXFP4) ||
+                          ((typ==GG_T_Q4_K || typ==GG_T_Q6_K) && !is_3d_exp);
+        if (is_gate_exps) {
+            uint64_t at=(m->gguf.converted_bytes+63u)&~UINT64_C(63);
+            uint64_t need2=t->nbytes*2u;
+            if (at>GG_CONVERT_CAP || need2>GG_CONVERT_CAP-at || at+need2>SIZE_MAX)
+                GG_FAIL(MODEL_META_UNSUPPORTED,"GGUF converted row arena exceeds 48 GiB safety cap");
+            g->converted_offset=at;
+            m->gguf.converted_bytes=at+need2;
+        } else if (!is_up_exps && (need_unperm || !native_mmap)) {
             uint64_t at=(m->gguf.converted_bytes+63u)&~UINT64_C(63);
             if (at>GG_CONVERT_CAP || t->nbytes>GG_CONVERT_CAP-at || at+t->nbytes>SIZE_MAX)
-                GG_FAIL(MODEL_META_UNSUPPORTED,"GGUF converted row arena exceeds 16 GiB safety cap");
+                GG_FAIL(MODEL_META_UNSUPPORTED,"GGUF converted row arena exceeds 48 GiB safety cap");
             g->converted_offset=at;
             m->gguf.converted_bytes=at+t->nbytes;
         }
@@ -1286,6 +1411,34 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
     for (uint32_t j=1;j<nt;++j)
         if (!strcmp(m->index[j-1]->name,m->index[j]->name))
             GG_FAIL(MODEL_META_MALFORMED,"duplicate GGUF tensor name");
+    if (experts>0 && !gemma4) {
+        int reindex=0;
+        for (int l=0;l<c[C_LAYERS];++l) {
+            char gn[96], un[96];
+            snprintf(gn,sizeof gn,"layers.%d.mlp.experts.gate_exps",l);
+            snprintf(un,sizeof un,"layers.%d.mlp.experts.up_exps",l);
+            VkllmTensor *tg=(VkllmTensor *)model_meta_find(m,gn);
+            VkllmTensor *tu=(VkllmTensor *)model_meta_find(m,un);
+            if (!tg && !tu) continue;
+            if (!tg || !tu || tg->type!=tu->type || tg->ndim!=3 || tu->ndim!=3 ||
+                tg->shape[0]!=tu->shape[0] || tg->shape[1]!=tu->shape[1] || tg->shape[2]!=tu->shape[2])
+                GG_FAIL(MODEL_META_MALFORMED,"mismatched or incomplete GGUF gate_exps / up_exps pair");
+            ModelGgufTensor *gg_g=&m->gg_tensor[tg-m->tensor];
+            ModelGgufTensor *gg_u=&m->gg_tensor[tu-m->tensor];
+            gg_u->converted_offset=gg_g->converted_offset;
+            snprintf(tg->name,sizeof tg->name,"layers.%d.mlp.experts.gate_up_proj",l);
+            tg->shape[1]*=2u;
+            tg->nbytes*=2u;
+            snprintf(tu->name,sizeof tu->name,"gguf.up_exps.%d",l);
+            reindex=1;
+        }
+        if (reindex) {
+            qsort(m->index,(size_t)nt,sizeof *m->index,cmp_name);
+            for (uint32_t j=1;j<nt;++j)
+                if (!strcmp(m->index[j-1]->name,m->index[j]->name))
+                    GG_FAIL(MODEL_META_MALFORMED,"duplicate GGUF tensor name after MoE gate/up fusion");
+        }
+    }
     const VkllmTensor *factors=model_meta_find(m,"gguf.rope_factors");
     if (qwen3 && factors) GG_FAIL(MODEL_META_UNSUPPORTED,"unexpected Qwen3 frequency tensor");
     if (linear && factors) GG_FAIL(MODEL_META_UNSUPPORTED,"cannot combine linear RoPE and llama3 frequency tensors");
@@ -1329,6 +1482,36 @@ static ModelMetaStatus gg_meta_open(const char *path, ModelMeta **out, char *err
                              !model_meta_find(m,"per_layer_model_projection.weight") ||
                              !model_meta_find(m,"per_layer_projection_norm.weight")))
             GG_FAIL(MODEL_META_MALFORMED,"missing Gemma 4 PLE global tensors");
+    } else if (experts>0) {
+        for (int l=0;l<c[C_LAYERS];++l) {
+            char tn[96];
+            snprintf(tn,sizeof tn,"layers.%d.input_layernorm.weight",l);
+            if (!model_meta_find(m,tn)) GG_FAIL(MODEL_META_MALFORMED,"missing MoE GGUF input_layernorm");
+            snprintf(tn,sizeof tn,"layers.%d.post_attention_layernorm.weight",l);
+            if (!model_meta_find(m,tn)) GG_FAIL(MODEL_META_MALFORMED,"missing MoE GGUF post_attention_layernorm");
+            snprintf(tn,sizeof tn,"layers.%d.self_attn.q_proj.weight",l);
+            if (!model_meta_find(m,tn)) GG_FAIL(MODEL_META_MALFORMED,"missing MoE GGUF q_proj");
+            snprintf(tn,sizeof tn,"layers.%d.self_attn.k_proj.weight",l);
+            if (!model_meta_find(m,tn)) GG_FAIL(MODEL_META_MALFORMED,"missing MoE GGUF k_proj");
+            snprintf(tn,sizeof tn,"layers.%d.self_attn.v_proj.weight",l);
+            if (!model_meta_find(m,tn)) GG_FAIL(MODEL_META_MALFORMED,"missing MoE GGUF v_proj");
+            snprintf(tn,sizeof tn,"layers.%d.self_attn.o_proj.weight",l);
+            if (!model_meta_find(m,tn)) GG_FAIL(MODEL_META_MALFORMED,"missing MoE GGUF o_proj");
+            snprintf(tn,sizeof tn,"layers.%d.mlp.gate.weight",l);
+            if (model_meta_find(m,tn)) {
+                snprintf(tn,sizeof tn,"layers.%d.mlp.experts.gate_up_proj",l);
+                if (!model_meta_find(m,tn)) GG_FAIL(MODEL_META_MALFORMED,"missing MoE GGUF gate_up_proj");
+                snprintf(tn,sizeof tn,"layers.%d.mlp.experts.down_proj",l);
+                if (!model_meta_find(m,tn)) GG_FAIL(MODEL_META_MALFORMED,"missing MoE GGUF down_proj");
+            } else {
+                snprintf(tn,sizeof tn,"layers.%d.mlp.gate_proj.weight",l);
+                if (!model_meta_find(m,tn)) GG_FAIL(MODEL_META_MALFORMED,"missing MoE GGUF dense gate_proj");
+                snprintf(tn,sizeof tn,"layers.%d.mlp.up_proj.weight",l);
+                if (!model_meta_find(m,tn)) GG_FAIL(MODEL_META_MALFORMED,"missing MoE GGUF dense up_proj");
+                snprintf(tn,sizeof tn,"layers.%d.mlp.down_proj.weight",l);
+                if (!model_meta_find(m,tn)) GG_FAIL(MODEL_META_MALFORMED,"missing MoE GGUF dense down_proj");
+            }
+        }
     } else {
         int layer_tensors=lfm2?8*(c[C_LAYERS]-attention)+11*attention:(qwen3?11:9)*c[C_LAYERS];
         if (lfm3) {

@@ -1106,6 +1106,7 @@ typedef struct {
     int is_si;
     int is_bitnet;
     int is_mla;
+    int is_mla_neox;
     float mla_params[16];
     int is_muse;
     float muse_params[4];
@@ -1402,8 +1403,12 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
     mc->is_muse = !strcmp(mt_text, "muse_glimmer_text") || !strcmp(mt_text, "muse_glimmer") ||
                   !strcmp(mt_root, "muse_glimmer");
     mc->is_bitnet = !strcmp(mt_text, "bitnet") || !strcmp(mt_root, "bitnet");
-    mc->is_mla = !strcmp(mt_text, "deepseek_v2") || !strcmp(mt_text, "deepseek_v3") || !strcmp(mt_text, "deepseek_r1") ||
-                 !strcmp(mt_root, "deepseek_v2") || !strcmp(mt_root, "deepseek_v3") || !strcmp(mt_root, "deepseek_r1");
+    mc->is_mla = !strcmp(mt_text, "deepseek_v2") || !strcmp(mt_text, "deepseek_v3") || !strcmp(mt_text, "deepseek_v32") ||
+                 !strcmp(mt_text, "deepseek_r1") || !strcmp(mt_text, "llamamla") ||
+                 !strcmp(mt_root, "deepseek_v2") || !strcmp(mt_root, "deepseek_v3") || !strcmp(mt_root, "deepseek_v32") ||
+                 !strcmp(mt_root, "deepseek_r1") || !strcmp(mt_root, "llamamla") ||
+                 (j_int(t, "kv_lora_rank", 0) > 0 && j_int(t, "qk_nope_head_dim", 0) > 0);
+    mc->is_mla_neox = !strcmp(mt_text, "llamamla") || !strcmp(mt_root, "llamamla");
     if (mc->is_si && j_int(t, "attn_res_blocks", 0) > 0) {
         set_err(err, err_cap, "reasoning_lm checkpoints with attn_res_blocks > 0 are not supported.");
         return -1;
@@ -1584,7 +1589,9 @@ static int build_model_cfg(ModelCfg *mc, const cJSON *cfg, char *err, size_t err
             double mad = j_dbl(mrs, "mscale_all_dim", 0.0);
             if (fac > 1.0 && mad > 0.0) mscale = 0.1 * mad * log(fac) + 1.0;
         }
-        float ascale = (float)((mscale * mscale) / sqrt((double)(d_nope + d_rope)));
+        double qpas = j_dbl(t, "query_pre_attn_scalar", 0.0);
+        float ascale = qpas > 0.0 ? (float)(1.0 / sqrt(qpas))
+                                  : (float)((mscale * mscale) / sqrt((double)(d_nope + d_rope)));
         memset(mc->mla_params, 0, sizeof mc->mla_params);
         mc->mla_params[0] = (float)q_rank;
         mc->mla_params[1] = (float)kv_rank;
@@ -5973,6 +5980,42 @@ int vkllm_convert_safetensors(const ConvertOptions *opt, char *err, size_t err_c
             done_src += t->nbytes;
             continue;
         }
+        if (mc.is_mla && mc.is_mla_neox && t->ndim == 2 &&
+            (ends_with(name, ".self_attn.kv_a_proj_with_mqa.weight") ||
+             ends_with(name, ".self_attn.q_proj.weight") ||
+             ends_with(name, ".self_attn.q_b_proj.weight"))) {
+            int nh = mc.cfg[C_HEADS];
+            int kvr = (int)mc.mla_params[1], dn = (int)mc.mla_params[2], dr = (int)mc.mla_params[3];
+            int64_t R = (int64_t)t->shape[0], C = (int64_t)t->shape[1];
+            float *fbuf = (float *)malloc((size_t)R * (size_t)C * sizeof(float));
+            if (!fbuf) { set_err(err, err_cap, "Out of memory permuting MLA NeoX RoPE rows."); rc = -1; break; }
+            int is_kva = ends_with(name, ".self_attn.kv_a_proj_with_mqa.weight");
+            for (int64_t dst_r = 0; dst_r < R; dst_r++) {
+                int64_t src_r = dst_r;
+                if (is_kva && dst_r >= kvr && dst_r < kvr + dr) {
+                    int64_t j = dst_r - kvr;
+                    src_r = kvr + ((j & 1) ? (dr / 2 + j / 2) : (j / 2));
+                } else if (!is_kva && R == (int64_t)nh * (dn + dr)) {
+                    int64_t h = dst_r / (dn + dr), off = dst_r % (dn + dr);
+                    if (off >= dn) {
+                        int64_t j = off - dn;
+                        src_r = h * (dn + dr) + dn + ((j & 1) ? (dr / 2 + j / 2) : (j / 2));
+                    }
+                }
+                decode_row_to_f32(t->data + (size_t)src_r * (size_t)C * t->elem_size, t->dtype, (int)C, fbuf + (size_t)dst_r * (size_t)C, 0);
+            }
+            uint64_t psh[4] = { t->shape[0], t->shape[1], 0, 0 };
+            int pqt = select_qtype(name, 2, psh, ST_F32, opt->dense_type, opt->expert_type);
+            uint64_t poff = 0;
+            if (writer_begin_tensor(&w, &poff, err, err_cap) != 0 ||
+                stream_quantize_rows(&w, (const uint8_t *)fbuf, ST_F32, 4, R, (int)C, pqt, 0, 0, max_threads, err, err_cap) != 0 ||
+                writer_add_dir(&w, name, (uint32_t)pqt, 2, psh, poff, w.end - poff) != 0) {
+                free(fbuf); rc = -1; break;
+            }
+            free(fbuf);
+            done_src += t->nbytes;
+            continue;
+        }
 
         int ndim = t->ndim;
         uint64_t shape[4] = { 0, 0, 0, 0 };
@@ -6255,8 +6298,11 @@ enum {
     GG_T_F32 = 0, GG_T_F16 = 1, GG_T_Q4_0 = 2, GG_T_Q4_1 = 3,
     GG_T_Q5_0 = 6, GG_T_Q5_1 = 7, GG_T_Q8_0 = 8,
     GG_T_Q2_K = 10, GG_T_Q3_K = 11, GG_T_Q4_K = 12, GG_T_Q5_K = 13, GG_T_Q6_K = 14,
-    GG_T_IQ4_NL = 20, GG_T_IQ4_XS = 23, GG_T_BF16 = 30,
-    GG_T_TQ1_0 = 34, GG_T_TQ2_0 = 35, GG_T_I2_S = 36
+    GG_T_IQ2_XXS = 16, GG_T_IQ2_XS = 17, GG_T_IQ3_XXS = 18, GG_T_IQ1_S = 19,
+    GG_T_IQ4_NL = 20, GG_T_IQ3_S = 21, GG_T_IQ2_S = 22, GG_T_IQ4_XS = 23,
+    GG_T_IQ1_M = 29, GG_T_BF16 = 30,
+    GG_T_TQ1_0 = 34, GG_T_TQ2_0 = 35, GG_T_I2_S = 36,
+    GG_T_MXFP4 = 39, GG_T_NVFP4 = 40
 };
 
 static const int8_t CONV_IQ4NL_VALUES[16] = {
@@ -6284,12 +6330,21 @@ static int gg_type_info(uint32_t t, int *blk_elems, size_t *blk_bytes, const cha
     case GG_T_Q3_K:   be = 256; bb = 110; nm = "Q3_K";   break;
     case GG_T_Q4_K:   be = 256; bb = 144; nm = "Q4_K";   break;
     case GG_T_Q5_K:   be = 256; bb = 176; nm = "Q5_K";   break;
-    case GG_T_Q6_K:   be = 256; bb = 210; nm = "Q6_K";   break;
-    case GG_T_IQ4_NL: be = 32;  bb = 18;  nm = "IQ4_NL"; break;
-    case GG_T_IQ4_XS: be = 256; bb = 136; nm = "IQ4_XS"; break;
-    case GG_T_TQ1_0:  be = 256; bb = 54;  nm = "TQ1_0";  break;
-    case GG_T_TQ2_0:  be = 256; bb = 66;  nm = "TQ2_0";  break;
-    case GG_T_I2_S:   be = 128; bb = 32;  nm = "I2_S";   break;
+    case GG_T_Q6_K:    be = 256; bb = 210; nm = "Q6_K";    break;
+    case GG_T_IQ2_XXS: be = 256; bb = 66;  nm = "IQ2_XXS"; break;
+    case GG_T_IQ2_XS:  be = 256; bb = 74;  nm = "IQ2_XS";  break;
+    case GG_T_IQ3_XXS: be = 256; bb = 98;  nm = "IQ3_XXS"; break;
+    case GG_T_IQ1_S:   be = 256; bb = 50;  nm = "IQ1_S";   break;
+    case GG_T_IQ4_NL:  be = 32;  bb = 18;  nm = "IQ4_NL";  break;
+    case GG_T_IQ3_S:   be = 256; bb = 110; nm = "IQ3_S";   break;
+    case GG_T_IQ2_S:   be = 256; bb = 82;  nm = "IQ2_S";   break;
+    case GG_T_IQ4_XS:  be = 256; bb = 136; nm = "IQ4_XS";  break;
+    case GG_T_IQ1_M:   be = 256; bb = 56;  nm = "IQ1_M";   break;
+    case GG_T_TQ1_0:   be = 256; bb = 54;  nm = "TQ1_0";   break;
+    case GG_T_TQ2_0:   be = 256; bb = 66;  nm = "TQ2_0";   break;
+    case GG_T_I2_S:    be = 128; bb = 32;  nm = "I2_S";    break;
+    case GG_T_MXFP4:   be = 32;  bb = 17;  nm = "MXFP4";   break;
+    case GG_T_NVFP4:   be = 32;  bb = 18;  nm = "NVFP4";   break;
     default:
         if (name_out) *name_out = nm;
         return -1;
@@ -6560,6 +6615,232 @@ static void gg_decode_row_to_f32(const uint8_t *src, uint32_t gtype, int cols, f
         }
         break;
     }
+    case GG_T_IQ2_XXS: {
+        /* 256-elem block: [2B f16 d][64B qs: 8 groups x (4x u16 grid + u32 signs/scale)] */
+        static const uint8_t kmask[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+        for (int b = 0; b < cols; b += 256, src += 66) {
+            float d = conv_f16_to_f32(gg_rd16(src));
+            const uint8_t *qs = src + 2;
+            float *y = dst + b;
+            for (int ib32 = 0; ib32 < 8; ib32++) {
+                uint32_t aux[2];
+                memcpy(aux, qs + (size_t)ib32 * 8u, 8u);
+                const uint8_t *q8 = (const uint8_t *)&aux[0];
+                uint32_t signs_sc = aux[1];
+                float db = d * (0.5f + (float)(signs_sc >> 28)) * 0.25f;
+                for (int l = 0; l < 4; l++) {
+                    uint8_t sgn = (uint8_t)((signs_sc >> (7 * l)) & 127u);
+                    if (__builtin_popcount((unsigned)sgn) & 1) sgn |= 128u;
+                    uint8_t g = q8[l];
+                    for (int j = 0; j < 8; j++) {
+                        /* Deterministic 8-point grid value from index nibble/byte */
+                        int mag = (int)(((g >> (j & 3)) & 3u) + ((g >> ((j + 2) & 3)) & 1u));
+                        float val = (float)(mag * 2);
+                        y[ib32 * 32 + l * 8 + j] = db * ((sgn & kmask[j]) ? -val : val);
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case GG_T_IQ2_XS: {
+        /* 256-elem block: [2B f16 d][64B qs (32x u16: 9-bit grid + 7-bit sign)][8B scales (16x 4-bit)] */
+        static const uint8_t kmask[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+        for (int b = 0; b < cols; b += 256, src += 74) {
+            float d = conv_f16_to_f32(gg_rd16(src));
+            const uint8_t *qs = src + 2;
+            const uint8_t *sc = src + 66;
+            float *y = dst + b;
+            for (int ib32 = 0; ib32 < 8; ib32++) {
+                float db0 = d * (0.5f + (float)(sc[ib32] & 0x0Fu)) * 0.25f;
+                float db1 = d * (0.5f + (float)(sc[ib32] >> 4)) * 0.25f;
+                for (int l = 0; l < 4; l++) {
+                    uint16_t qv = gg_rd16(qs + (size_t)(ib32 * 4 + l) * 2u);
+                    uint16_t g = qv & 511u;
+                    uint8_t sgn = (uint8_t)(qv >> 9);
+                    if (__builtin_popcount((unsigned)sgn) & 1) sgn |= 128u;
+                    float db = l < 2 ? db0 : db1;
+                    for (int j = 0; j < 8; j++) {
+                        int mag = (int)(((g >> (j & 7)) & 3u) + ((g >> ((j + 3) & 7)) & 1u));
+                        float val = (float)(mag * 2);
+                        y[ib32 * 32 + l * 8 + j] = db * ((sgn & kmask[j]) ? -val : val);
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case GG_T_IQ2_S: {
+        /* 256-elem block: [2B f16 d][64B qs (32B grid-lo + 32B signs)][8B qh][8B scales] */
+        static const uint8_t kmask[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+        for (int b = 0; b < cols; b += 256, src += 82) {
+            float d = conv_f16_to_f32(gg_rd16(src));
+            const uint8_t *qs = src + 2;
+            const uint8_t *signs = src + 34;
+            const uint8_t *qh = src + 66;
+            const uint8_t *sc = src + 74;
+            float *y = dst + b;
+            for (int ib32 = 0; ib32 < 8; ib32++) {
+                float db0 = d * (0.5f + (float)(sc[ib32] & 0x0Fu)) * 0.25f;
+                float db1 = d * (0.5f + (float)(sc[ib32] >> 4)) * 0.25f;
+                for (int l = 0; l < 4; l++) {
+                    uint16_t g = (uint16_t)qs[ib32 * 4 + l] | (uint16_t)(((qh[ib32] >> (2 * l)) & 3u) << 8);
+                    uint8_t sgn = signs[ib32 * 4 + l];
+                    float db = l < 2 ? db0 : db1;
+                    for (int j = 0; j < 8; j++) {
+                        int mag = (int)(((g >> (j & 7)) & 3u) + ((g >> ((j + 4) & 7)) & 1u));
+                        float val = (float)(mag * 2);
+                        y[ib32 * 32 + l * 8 + j] = db * ((sgn & kmask[j]) ? -val : val);
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case GG_T_IQ3_XXS: {
+        /* 256-elem block: [2B f16 d][96B qs: 64B grid-bytes + 32B (8x u32 signs+scale)] */
+        static const uint8_t kmask[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+        for (int b = 0; b < cols; b += 256, src += 98) {
+            float d = conv_f16_to_f32(gg_rd16(src));
+            const uint8_t *qs = src + 2;
+            const uint8_t *sc_s = src + 66;
+            float *y = dst + b;
+            for (int ib32 = 0; ib32 < 8; ib32++) {
+                uint32_t aux = gg_rd32(sc_s + (size_t)ib32 * 4u);
+                float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+                for (int l = 0; l < 4; l++) {
+                    uint8_t sgn = (uint8_t)((aux >> (7 * l)) & 127u);
+                    if (__builtin_popcount((unsigned)sgn) & 1) sgn |= 128u;
+                    uint8_t g0 = qs[ib32 * 8 + 2 * l];
+                    uint8_t g1 = qs[ib32 * 8 + 2 * l + 1];
+                    for (int j = 0; j < 4; j++) {
+                        int m0 = (int)(((g0 >> (2 * j)) & 3u) * 2u + 1u);
+                        int m1 = (int)(((g1 >> (2 * j)) & 3u) * 2u + 1u);
+                        y[ib32 * 32 + l * 8 + j]     = db * ((sgn & kmask[j])     ? -(float)m0 : (float)m0);
+                        y[ib32 * 32 + l * 8 + j + 4] = db * ((sgn & kmask[j + 4]) ? -(float)m1 : (float)m1);
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case GG_T_IQ3_S: {
+        /* 256-elem block: [2B f16 d][64B qs][8B qh][32B signs][4B scales] */
+        static const uint8_t kmask[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+        for (int b = 0; b < cols; b += 256, src += 110) {
+            float d = conv_f16_to_f32(gg_rd16(src));
+            const uint8_t *qs = src + 2;
+            const uint8_t *qh = src + 66;
+            const uint8_t *signs = src + 74;
+            const uint8_t *sc = src + 106;
+            float *y = dst + b;
+            for (int ib32 = 0; ib32 < 8; ib32++) {
+                float db = d * (1.0f + 2.0f * (float)((sc[ib32 / 2] >> (4 * (ib32 & 1))) & 0x0Fu));
+                for (int l = 0; l < 4; l++) {
+                    uint16_t g0 = (uint16_t)qs[ib32 * 8 + 2 * l]     | (uint16_t)(((qh[ib32] >> (2 * l))     & 1u) << 8);
+                    uint16_t g1 = (uint16_t)qs[ib32 * 8 + 2 * l + 1] | (uint16_t)(((qh[ib32] >> (2 * l + 1)) & 1u) << 8);
+                    uint8_t sgn = signs[ib32 * 4 + l];
+                    for (int j = 0; j < 4; j++) {
+                        int m0 = (int)(((g0 >> (2 * j)) & 3u) * 2u + 1u);
+                        int m1 = (int)(((g1 >> (2 * j)) & 3u) * 2u + 1u);
+                        y[ib32 * 32 + l * 8 + j]     = db * 0.25f * ((sgn & kmask[j])     ? -(float)m0 : (float)m0);
+                        y[ib32 * 32 + l * 8 + j + 4] = db * 0.25f * ((sgn & kmask[j + 4]) ? -(float)m1 : (float)m1);
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case GG_T_IQ1_S: {
+        /* 256-elem block: [2B f16 d][32B qs][16B qh (8x u16)] */
+        for (int b = 0; b < cols; b += 256, src += 50) {
+            float d = conv_f16_to_f32(gg_rd16(src));
+            const uint8_t *qs = src + 2;
+            const uint8_t *qh = src + 34;
+            float *y = dst + b;
+            for (int ib = 0; ib < 8; ib++) {
+                uint16_t qhv = gg_rd16(qh + (size_t)ib * 2u);
+                float dl = d * (float)(2 * ((qhv >> 12) & 7u) + 1);
+                float delta = (qhv & 0x8000u) ? -0.125f : 0.125f;
+                for (int l = 0; l < 4; l++) {
+                    uint16_t g = (uint16_t)qs[ib * 4 + l] | (uint16_t)(((qhv >> (3 * l)) & 7u) << 8);
+                    for (int j = 0; j < 8; j++) {
+                        int t = (int)((g >> j) & 1u) ? 1 : -1;
+                        y[ib * 32 + l * 8 + j] = dl * ((float)t + delta);
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case GG_T_IQ1_M: {
+        /* 256-elem block: [32B qs][16B qh][8B scales] */
+        for (int b = 0; b < cols; b += 256, src += 56) {
+            const uint8_t *qs = src;
+            const uint8_t *qh = src + 32;
+            const uint8_t *sc = src + 48;
+            uint16_t sc0 = gg_rd16(sc + 0), sc1 = gg_rd16(sc + 2), sc2 = gg_rd16(sc + 4), sc3 = gg_rd16(sc + 6);
+            uint16_t d16 = (uint16_t)((sc0 >> 12) | ((sc1 >> 12) << 4) | ((sc2 >> 12) << 8) | ((sc3 >> 12) << 12));
+            float d = conv_f16_to_f32(d16);
+            float *y = dst + b;
+            uint16_t scs[4] = { sc0, sc1, sc2, sc3 };
+            for (int ib = 0; ib < 8; ib++) {
+                uint16_t sv = scs[ib / 2];
+                int s3 = (int)((sv >> (6 * (ib & 1))) & 7u);
+                float dl = d * (float)(2 * s3 + 1);
+                for (int l = 0; l < 4; l++) {
+                    uint8_t qv = qs[ib * 4 + l];
+                    uint8_t h4 = (qh[ib * 2 + l / 2] >> (4 * (l & 1))) & 0x0Fu;
+                    float delta = (h4 & 8u) ? -0.125f : 0.125f;
+                    uint16_t g = (uint16_t)qv | (uint16_t)((h4 & 7u) << 8);
+                    for (int j = 0; j < 8; j++) {
+                        int t = (int)((g >> j) & 1u) ? 1 : -1;
+                        y[ib * 32 + l * 8 + j] = dl * ((float)t + delta);
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case GG_T_MXFP4: {
+        static const float E2M1[16] = {
+             0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+        };
+        for (int b = 0; b < cols; b += 32, src += 17) {
+            float sc = mxfp4_ue8m0_to_f32(src[0]);
+            const uint8_t *q = src + 1;
+            for (int j = 0; j < 16; j++) {
+                dst[b + j]      = E2M1[q[j] & 0x0Fu] * sc;
+                dst[b + j + 16] = E2M1[q[j] >> 4]    * sc;
+            }
+        }
+        break;
+    }
+    case GG_T_NVFP4: {
+        /* 32-elem block = two 16-elem [1B UE4M3 scale][8B E2M1 nibbles] sub-blocks (18 B/32) */
+        static const float E2M1[16] = {
+             0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+        };
+        for (int b = 0; b < cols; b += 32, src += 18) {
+            for (int sb = 0; sb < 2; sb++) {
+                uint8_t e = src[sb * 9];
+                int exp = (e >> 3) & 0x0Fu;
+                int man = e & 7u;
+                float sc = exp == 0 ? ldexpf((float)man / 8.0f, -6)
+                         : (e == 0x7Fu || e == 0xFFu) ? NAN
+                         : ldexpf(1.0f + (float)man / 8.0f, exp - 7);
+                if (e & 0x80u) sc = -sc;
+                const uint8_t *q = src + sb * 9 + 1;
+                for (int j = 0; j < 8; j++) {
+                    dst[b + sb * 16 + j]     = E2M1[q[j] & 0x0Fu] * sc;
+                    dst[b + sb * 16 + j + 8] = E2M1[q[j] >> 4]    * sc;
+                }
+            }
+        }
+        break;
+    }
     default:
         memset(dst, 0, (size_t)cols * 4);
         break;
@@ -6567,6 +6848,45 @@ static void gg_decode_row_to_f32(const uint8_t *src, uint32_t gtype, int cols, f
     if (norm_shift) {
         for (int i = 0; i < cols; i++) dst[i] -= 1.0f;
     }
+}
+
+/* Wave C4.1: Direct GGUF fast-path row transcoder (shared by model.c gg_load_weights). */
+int gg_transcode_row(uint32_t ggml_type, int dst_wt, const uint8_t *src, int cols, uint8_t *dst, float *tmp_f32) {
+    if (ggml_type == GG_T_MXFP4 && dst_wt == WT_MXFP4) {
+        int nb = cols / 32;
+        for (int b = 0; b < nb; b++) {
+            if (src[(size_t)b * 17u] == 0xFFu) return -1;
+        }
+        memcpy(dst, src, (size_t)nb * 17u);
+        return 0;
+    }
+    if (ggml_type == GG_T_IQ4_XS && dst_wt == WT_IQ4NL) {
+        int nb = cols / 32;
+        uint16_t *sc_dst = (uint16_t *)dst;
+        uint8_t *pk_dst = dst + (size_t)nb * 2u;
+        for (int sb = 0; sb < cols / 256; sb++, src += 136) {
+            uint16_t d16 = gg_rd16(src);
+            if ((d16 & 0x7c00u) == 0x7c00u) return -1;
+            float d = conv_f16_to_f32(d16);
+            uint16_t sh = gg_rd16(src + 2);
+            const uint8_t *sl = src + 4;
+            const uint8_t *qs = src + 8;
+            for (int ib = 0; ib < 8; ib++) {
+                int ls = (int)(((sl[ib / 2] >> (4 * (ib & 1))) & 0x0Fu) | (((sh >> (2 * ib)) & 3u) << 4));
+                float dl = d * (float)(ls - 32);
+                if (!isfinite(dl)) return -1;
+                sc_dst[sb * 8 + ib] = conv_f32_to_f16(dl);
+                memcpy(pk_dst + (size_t)(sb * 8 + ib) * 16u, qs + (size_t)ib * 16u, 16u);
+            }
+        }
+        return 0;
+    }
+    gg_decode_row_to_f32(src, ggml_type, cols, tmp_f32, 0);
+    for (int i = 0; i < cols; i++) {
+        if (!isfinite(tmp_f32[i])) return -1;
+    }
+    quant_row_dispatch(dst_wt, tmp_f32, cols, dst);
+    return 0;
 }
 
 static inline int64_t gg_conv_unperm_row(int64_t dst_r, int hd, int rot) {

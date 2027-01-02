@@ -61,6 +61,8 @@
 extern void model_set_fmoe(int on);
 extern void model_expert_stats(const Model *m, uint64_t *hits, uint64_t *uses, uint64_t *promos, int *used_slots, int *cap_slots);
 extern void model_set_kv_ram_mb(int ram_mb);
+extern void model_set_gpu_split(const char *spec);
+extern int  gpu_live_alloc_stats(uint64_t *live_allocs, uint64_t *live_bytes, uint64_t *driver_usage_bytes, int device_idx);
 extern void model_vkv_stats(const Model *m, uint64_t *spills, uint64_t *ram_hits, uint64_t *nvme_hits, uint64_t *async_writes, uint64_t *ram_bytes);
 extern int  model_copy_seq_prefix(Model *m, int src_kv_base, int dst_kv_base, int n_tokens);
 
@@ -78,7 +80,7 @@ extern int  model_copy_seq_prefix(Model *m, int src_kv_base, int dst_kv_base, in
 typedef struct {
     char model[1024], embed_model[1024], system[4096], effort[16], prompt_file[1024], tools[1024], tool_approval[16], tool_log[1024], draft_model[1024], solospec[1024];
     char models_dir[1024];
-    char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16], kv_ssd[1024], lut[16];
+    char control_vector[1024], control_vector_mode[16], control_vector_layers[32], kv_type[16], kv_ssd[1024], lut[16], gpu_split[64];
     char lora[2048];
     int threads, context, batch, max_tokens, top_k, preload, repack, repack_experts, repack_cache, lut_precision, lut_compile, lut_cache_max_mb, engram_cache, quiet, profile, fast_scores;
     int tool_max_calls, tool_result_max, tool_timeout, tool_filter, tool_cache, latency_history, sustained_policy, grammar_head, shared_prefix_pages, server_queue;
@@ -166,6 +168,7 @@ static const Opt OPTS[] = {
     {"kv_initial", S_INT(kv_initial), "GPU: the key/value cache starts with this many positions and grows with the conversation; until then the memory serves the hot-expert cache (0 = the whole context from the start)"},
     {"gpu_kv_max", S_INT(gpu_kv_max), "GPU long-context O(1) 3-tier virtual KV cap in tokens (0 = off, -1 = auto 4096 for >8K context, >=256 = fixed VRAM cap paged via Tier-2 RAM -> async NVMe)"},
     {"kv_ram_mb", S_INT(kv_ram_mb), "3-tier virtual KV host RAM block cache in MB between VRAM and async NVMe (default 1024; 0 = direct NVMe, VKLLM_KV_RAM_MB overrides)"},
+    {"gpu_split", S_STR(gpu_split), "split GPU layers across 2 Vulkan devices: R0,R1 (e.g. 50,50) or DEV0:R0,DEV1:R1 (e.g. 0:20,1:20; VKLLM_GPU_SPLIT overrides)"},
     {"vision", S_BOOL(vision), "load the image encoder (if the model has one)"},
     {"image_max_pixels", S_INT(image_max_pixels), "bigger pictures are scaled down to this"},
     {"control_vector", S_STR(control_vector), "control vector file (.gguf) that steers the model, e.g. one that removes refusals; empty = none"},
@@ -503,6 +506,7 @@ static void usage(void) {
         "  --merge RECIPE.json -o OUT.vklm stream-merge models (linear, slerp, task, ties, dare-ties, passthrough Franken-models)\n"
         "  --bench         run reproducible pp/tg benchmark (options: --pp N, --tg N, --reps N, --warmup N, --bench-json, --bench-out FILE)\n"
         "  --vram-limit N  cap usable Vulkan GPU VRAM to N MiB (sets VKLLM_VRAM_LIMIT_MIB) for reproducible low-VRAM testing\n"
+        "  --vram-leak-check [--cycles N]  run N full load/prefill/decode/unload cycles and verify 0 leaked VRAM allocations (default 5)\n"
         "  --bench-ram     measure how fast this computer reads RAM (the speed limit for writing)\n"
         "  --profile       after each answer, show where the time went\n"
         "  --decide FILE   JEV decision model: answer the typed questions in FILE.json (- = stdin) in one pass each and print\n"
@@ -6978,6 +6982,7 @@ static int srv_chat_core(void *user, const ChatRequest *rq, const ChatSink *sk, 
             ImgSpan sp = im.s[k];
             sp.at -= from;
             suffix_im.s[suffix_im.n++] = sp;
+            im.s[k].emb = NULL; /* ownership transferred to suffix_im (freed by generate) */
         }
     }
     SustainTurn turn_sustain;
@@ -8252,6 +8257,7 @@ static ModelOptions loader_options(const Settings *s,int serve,int logits_test,
     mo.prompt_refill=s->prompt_refill; mo.kv_initial=s->kv_initial; mo.ink_passes=s->ink_passes;
     model_set_gpu_kv_max(s->gpu_kv_max);
     model_set_kv_ram_mb(s->kv_ram_mb);
+    model_set_gpu_split(s->gpu_split);
     model_set_multi_slot(serve ? s->max_slots : 1);
     int lut_mode = settings_lut_mode(s);
     int lut_prec = settings_lut_prec(s);
@@ -16613,6 +16619,90 @@ static int native_run(Settings *s,int family,const NativeRun *run) {
     return rc;
 }
 
+static int run_vram_leak_check(const Settings *s, const ModelOptions *mo_in, int cycles, ModelMeta *initial_gguf) {
+    if (cycles < 1) cycles = 5;
+    if (initial_gguf) model_meta_free(initial_gguf);
+    if (!s->model[0] || !file_exists(s->model)) {
+        fputs("error: --vram-leak-check requires -m MODEL\n", stderr);
+        return 1;
+    }
+    int is_gguf = model_path_has_gguf_magic(s->model);
+    uint64_t base_allocs = 0, base_bytes = 0, base_drv = 0;
+    gpu_live_alloc_stats(&base_allocs, &base_bytes, &base_drv, s->gpu_device);
+    uint64_t drv_after_c1 = 0, drv_after_last = 0;
+    double peak_mib = 0.0;
+    int leaked = 0;
+    fprintf(stderr, "vram-leak-check: running %d load/prefill/decode/unload cycles on %s\n", cycles, s->model);
+    for (int c = 0; c < cycles; c++) {
+        ModelOptions mo = *mo_in;
+        Model *m = NULL;
+        if (is_gguf) {
+            ModelMeta *meta = NULL;
+            char err[256] = "";
+            if (model_meta_open_local(s->model, &meta, err, sizeof err) != MODEL_META_OK || !meta) {
+                fprintf(stderr, "vram-leak-check: cycle %d GGUF open failed: %s\n", c + 1, err);
+                return 1;
+            }
+            m = model_load_gguf(meta, &mo);
+        } else {
+            m = model_load(s->model, &mo);
+        }
+        if (!m) {
+            fprintf(stderr, "vram-leak-check: cycle %d model_load failed\n", c + 1);
+            return 1;
+        }
+        uint64_t active_allocs = 0, active_bytes = 0;
+        gpu_live_alloc_stats(&active_allocs, &active_bytes, NULL, s->gpu_device);
+        /* Run a short prefill + 8-token decode to exercise KV, workspace, and head paths */
+        int vocab = model_vocab(m);
+        float *logits = (float *)malloc((size_t)vocab * sizeof(float));
+        if (!logits) { model_free(m); return 1; }
+        int prompt_toks[16];
+        for (int i = 0; i < 16; i++) prompt_toks[i] = (i + 10) % vocab;
+        int ok_fwd = (model_forward(m, prompt_toks, 16, logits, 0) == 0);
+        int tok = 0;
+        if (ok_fwd) {
+            for (int v = 1; v < vocab; v++) if (logits[v] > logits[tok]) tok = v;
+            for (int step = 0; step < 8 && ok_fwd; step++) {
+                int next_id = tok;
+                ok_fwd = (model_forward(m, &next_id, 1, logits, 0) == 0);
+                if (ok_fwd) {
+                    tok = 0;
+                    for (int v = 1; v < vocab; v++) if (logits[v] > logits[tok]) tok = v;
+                }
+            }
+        }
+        free(logits);
+        if (!ok_fwd) {
+            fprintf(stderr, "vram-leak-check: cycle %d forward failed\n", c + 1);
+            model_free(m);
+            return 1;
+        }
+        uint64_t peak_allocs = 0, peak_bytes = 0;
+        gpu_live_alloc_stats(&peak_allocs, &peak_bytes, NULL, s->gpu_device);
+        double cur_mib = (double)peak_bytes / (1024.0 * 1024.0);
+        if (cur_mib > peak_mib) peak_mib = cur_mib;
+        model_free(m);
+        uint64_t after_allocs = 0, after_bytes = 0, after_drv = 0;
+        gpu_live_alloc_stats(&after_allocs, &after_bytes, &after_drv, s->gpu_device);
+        if (c == 0) drv_after_c1 = after_drv;
+        drv_after_last = after_drv;
+        fprintf(stderr, "  cycle %d/%d: peak=%.2f MiB (%llu allocs) -> after_free: allocs=%llu bytes=%llu driver_usage=%.2f MiB\n",
+                c + 1, cycles, cur_mib, (unsigned long long)peak_allocs,
+                (unsigned long long)after_allocs, (unsigned long long)after_bytes,
+                (double)after_drv / (1024.0 * 1024.0));
+        if (after_allocs != base_allocs || after_bytes != base_bytes) leaked = 1;
+    }
+    double steady_delta_mib = (cycles >= 2) ? ((double)((int64_t)drv_after_last - (int64_t)drv_after_c1) / (1024.0 * 1024.0)) : 0.0;
+    uint64_t final_allocs = 0, final_bytes = 0;
+    gpu_live_alloc_stats(&final_allocs, &final_bytes, NULL, s->gpu_device);
+    int pass = !leaked && final_allocs == 0 && final_bytes == 0;
+    printf("VRAM_LEAK_CHECK status=%s cycles=%d peak_mib=%.2f live_allocs_after=%llu live_bytes_after=%llu steady_driver_delta_mib=%+.2f\n",
+           pass ? "PASS" : "FAIL", cycles, peak_mib,
+           (unsigned long long)final_allocs, (unsigned long long)final_bytes, steady_delta_mib);
+    return pass ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     argv = utf8_argv(argc, argv);
     if (argc > 1 && !strcmp(argv[1], GPU_HELPER_ARG)) return gpu_helper_child(argc, argv);
@@ -16719,7 +16809,7 @@ int main(int argc, char **argv) {
     const char *prompt = NULL, *prompt_file = NULL, *cfg_arg = NULL;
     ModelConfig model_cfg_file={0};
     const char *images[16]; int n_images = 0;
-    int raw = 0, loopres = 0, list_gpus = 0, show_cfg = 0, gpu_check = 0, bench_ram = 0, bench_mode = 0, bench_pp = 512, bench_tg = 128, bench_reps = 3, bench_warmup = 1, bench_json = 0, fast_always = 0, list_columns = 0, skip_all = 0;
+    int raw = 0, loopres = 0, list_gpus = 0, show_cfg = 0, gpu_check = 0, vram_leak_check = 0, vram_leak_cycles = 5, bench_ram = 0, bench_mode = 0, bench_pp = 512, bench_tg = 128, bench_reps = 3, bench_warmup = 1, bench_json = 0, fast_always = 0, list_columns = 0, skip_all = 0;
     const char *bench_out = NULL;
     const char *cli_grammar = NULL, *cli_grammar_file = NULL, *cli_json_schema = NULL;
     const char *logits_test = NULL, *logits_out = NULL, *tokenize_file = NULL, *mtp_out = NULL, *prompt_ids = NULL, *tools_dump = NULL, *prompt_dump = NULL, *dflash_out = NULL, *hidden_dump = NULL;
@@ -16857,6 +16947,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--grammar-file")) cli_grammar_file = NEXT;
         else if (!strcmp(a, "--json-schema")) cli_json_schema = NEXT;
         else if (!strcmp(a, "--grammar-check")) return gbnf_selftest();
+        else if (!strcmp(a, "--vram-leak-check")) vram_leak_check = 1;
+        else if (!strcmp(a, "--cycles")) vram_leak_cycles = atoi(NEXT);
         else if (!strcmp(a, "--vram-limit")) { (void)NEXT; }
         else if (!strcmp(a, "--show-config")) show_cfg = 1;
         else if (!strcmp(a, "--logits-test")) { logits_test = NEXT; logits_out = NEXT; }
@@ -17668,6 +17760,7 @@ int main(int argc, char **argv) {
     }
     double tl = now_sec();
     if (gpu_check) return run_gpu_check(&s, &mo,gguf_plan);
+    if (vram_leak_check) return run_vram_leak_check(&s, &mo, vram_leak_cycles, gguf_plan);
     if (bench_ram) return run_bench_ram(s.model[0] && file_exists(s.model) ? s.model : NULL);
     if (memory_live) pressure_sample();
     Model *m = gguf_plan ? model_load_gguf_admitted(gguf_plan,&mo,managed ? &admission : NULL,require_target) : managed ? model_load_admitted(s.model, &mo, &admission,

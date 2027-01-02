@@ -1743,6 +1743,52 @@ static int scope_text_chat(const cJSON *j, int anthropic) {
     }
     return 1;
 }
+/* Wave C1.1 & C1.3 bridges implemented in src/main.c (zero edits to protected src/server.h). */
+extern void vkllm_srv_set_req_grammar(const char *gbnf_src, const char *schema_json, int json_obj);
+extern int vkllm_srv_validate_grammar(const char *gbnf_src, const char *schema_json, int json_obj, char *err, size_t err_cap);
+extern char *vkllm_srv_embeddings(void *user, const cJSON *body, int (*alive)(void *), void *client, int *status);
+
+static int extract_req_grammar(const cJSON *j, int dialect, char **out_gbnf, char **out_schema, int *out_jobj,
+                               char *err, size_t err_cap) {
+    *out_gbnf = NULL; *out_schema = NULL; *out_jobj = 0;
+    const cJSON *jg = cJSON_GetObjectItemCaseSensitive(j, "grammar");
+    if (cJSON_IsString(jg) && jg->valuestring && jg->valuestring[0]) {
+        size_t n = strlen(jg->valuestring);
+        *out_gbnf = (char *)malloc(n + 1);
+        if (*out_gbnf) memcpy(*out_gbnf, jg->valuestring, n + 1);
+    } else {
+        const cJSON *fmt = NULL;
+        if (dialect == 0) fmt = cJSON_GetObjectItemCaseSensitive(j, "response_format");
+        else if (dialect == 1) {
+            fmt = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(j, "output_config"), "format");
+            if (!fmt) fmt = cJSON_GetObjectItemCaseSensitive(j, "output_format");
+        } else if (dialect == 2) {
+            fmt = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(j, "text"), "format");
+        }
+        const char *ty = jstr(fmt, "type");
+        if (ty && !strcmp(ty, "json_object")) {
+            *out_jobj = 1;
+        } else if (ty && !strcmp(ty, "json_schema")) {
+            const cJSON *sc = cJSON_GetObjectItemCaseSensitive(fmt, "schema");
+            if (!sc) sc = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(fmt, "json_schema"), "schema");
+            if (!sc) {
+                snprintf(err, err_cap, "json_schema format requires a 'schema' object");
+                return -1;
+            }
+            *out_schema = cJSON_PrintUnformatted(sc);
+        }
+    }
+    if (*out_gbnf || *out_schema || *out_jobj) {
+        if (vkllm_srv_validate_grammar(*out_gbnf, *out_schema, *out_jobj, err, err_cap) != 0) {
+            free(*out_gbnf); *out_gbnf = NULL;
+            free(*out_schema); *out_schema = NULL;
+            *out_jobj = 0;
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static void do_chat(sock_t s, const ServerEngine *eng, Req *rq, int anthropic, int scope_auth, long n) {
     double t0 = now_sec();
     char cur_model[1100]; int cur_jev = 0;
@@ -1751,9 +1797,11 @@ static void do_chat(sock_t s, const ServerEngine *eng, Req *rq, int anthropic, i
     cJSON *j = parse_request_json(rq);
     char err[256] = "";
     ChatRequest req;
+    char *req_gbnf = NULL, *req_schema = NULL; int req_jobj = 0;
     if (!j) { respond_error(s, 400, anthropic, "the request body is not valid JSON"); log_request(n, rq, 400, NULL, now_sec() - t0); return; }
-    if ((anthropic ? parse_anthropic(j, &req, err, sizeof err) : parse_openai(j, &req, err, sizeof err))) {
-        respond_error(s, 400, anthropic, err); free_rq(&req); cJSON_Delete(j); log_request(n, rq, 400, NULL, now_sec() - t0); return;
+    if ((anthropic ? parse_anthropic(j, &req, err, sizeof err) : parse_openai(j, &req, err, sizeof err)) ||
+        extract_req_grammar(j, anthropic ? 1 : 0, &req_gbnf, &req_schema, &req_jobj, err, sizeof err)) {
+        respond_error(s, 400, anthropic, err); free(req_gbnf); free(req_schema); free_rq(&req); cJSON_Delete(j); log_request(n, rq, 400, NULL, now_sec() - t0); return;
     }
     AutoLatencyBook *book = NULL;
     req.latency_anthropic = anthropic;
@@ -1789,7 +1837,7 @@ static void do_chat(sock_t s, const ServerEngine *eng, Req *rq, int anthropic, i
     int used_parallel = 0;
     int rc = 2;
     double engine_start = 0;
-    if (eng->chat_parallel && eng->max_slots >= 2) {
+    if (eng->chat_parallel && eng->max_slots >= 2 && !req_gbnf && !req_schema && !req_jobj) {
         int lim = eng->max_slots > 8 ? 8 : eng->max_slots;
         Admission ap = engine_enter_chat_parallel(s, lim, &queue_s);
         if (ap == ADMIT_GONE) { stage = "during or after parallel wait"; goto abandoned; }
@@ -1826,7 +1874,9 @@ static void do_chat(sock_t s, const ServerEngine *eng, Req *rq, int anthropic, i
             goto cleanup;
         }
         engine_start = now_sec();
+        vkllm_srv_set_req_grammar(req_gbnf, req_schema, req_jobj);
         rc = eng->chat(eng->user, &req, &sk, &res);
+        vkllm_srv_set_req_grammar(NULL, NULL, 0);
         if (!rc && !res.status) engine_leave_chat(pfx_chain, pfx_depth);
         else engine_leave();
     }
@@ -1882,6 +1932,8 @@ abandoned:
     fprintf(stderr, "[#%ld] %s %s cancelled %s (%.0f ms); engine not invoked\n",
             n, rq->method, rq->path, stage, (now_sec() - t0) * 1e3);
 cleanup:
+    vkllm_srv_set_req_grammar(NULL, NULL, 0);
+    free(req_gbnf); free(req_schema);
     request_history_release(book);
     free(o.text.s); free(o.reasoning.s); cJSON_Delete(o.calls);
     free_rq(&req); cJSON_Delete(j);
@@ -1937,6 +1989,598 @@ static void imp_leave_compute(void *u) {
     engine_leave();
     c->holding_engine = 0;
 }
+
+/* ------------------------------------------------------------------ Wave C1.3: OpenAI /v1/responses API */
+#define RESP_STORE_CAP 64
+typedef struct {
+    char id[64];
+    long created;
+    cJSON *messages;      /* accumulated normalized ChatRequest messages (including assistant reply) */
+    char *response_json;  /* serialized final response object for GET /v1/responses/<id> */
+} RespEntry;
+static RespEntry g_resp_store[RESP_STORE_CAP];
+static int g_resp_next = 0;
+
+static cJSON *resp_store_clone_msgs(const char *id) {
+    if (!id || !id[0]) return NULL;
+    cJSON *cp = NULL;
+    eng_lock();
+    for (int i = 0; i < RESP_STORE_CAP; i++) {
+        if (g_resp_store[i].id[0] && !strcmp(g_resp_store[i].id, id) && g_resp_store[i].messages) {
+            cp = cJSON_Duplicate(g_resp_store[i].messages, 1);
+            break;
+        }
+    }
+    eng_unlock();
+    return cp;
+}
+
+static char *resp_store_get_json(const char *id) {
+    if (!id || !id[0]) return NULL;
+    char *out = NULL;
+    eng_lock();
+    for (int i = 0; i < RESP_STORE_CAP; i++) {
+        if (g_resp_store[i].id[0] && !strcmp(g_resp_store[i].id, id) && g_resp_store[i].response_json) {
+            size_t len = strlen(g_resp_store[i].response_json);
+            out = (char *)malloc(len + 1);
+            if (out) memcpy(out, g_resp_store[i].response_json, len + 1);
+            break;
+        }
+    }
+    eng_unlock();
+    return out;
+}
+
+static int resp_store_delete(const char *id) {
+    int found = 0;
+    eng_lock();
+    for (int i = 0; i < RESP_STORE_CAP; i++) {
+        if (g_resp_store[i].id[0] && !strcmp(g_resp_store[i].id, id)) {
+            g_resp_store[i].id[0] = 0;
+            cJSON_Delete(g_resp_store[i].messages); g_resp_store[i].messages = NULL;
+            free(g_resp_store[i].response_json); g_resp_store[i].response_json = NULL;
+            found = 1;
+            break;
+        }
+    }
+    eng_unlock();
+    return found;
+}
+
+static void resp_store_put(const char *id, long created, const cJSON *messages, const char *response_json) {
+    if (!id || !id[0] || !messages || !response_json) return;
+    cJSON *mcp = cJSON_Duplicate(messages, 1);
+    size_t len = strlen(response_json);
+    char *jcp = (char *)malloc(len + 1);
+    if (!mcp || !jcp) { cJSON_Delete(mcp); free(jcp); return; }
+    memcpy(jcp, response_json, len + 1);
+    eng_lock();
+    int slot = g_resp_next % RESP_STORE_CAP;
+    g_resp_next++;
+    cJSON_Delete(g_resp_store[slot].messages);
+    free(g_resp_store[slot].response_json);
+    snprintf(g_resp_store[slot].id, sizeof g_resp_store[slot].id, "%s", id);
+    g_resp_store[slot].created = created;
+    g_resp_store[slot].messages = mcp;
+    g_resp_store[slot].response_json = jcp;
+    eng_unlock();
+}
+
+static int parse_responses_api(const cJSON *j, ChatRequest *rq, int *out_not_found, char *err, size_t en) {
+    init_rq(rq);
+    *out_not_found = 0;
+    const char *prev_id = jstr(j, "previous_response_id");
+    if (prev_id && prev_id[0]) {
+        cJSON *hist = resp_store_clone_msgs(prev_id);
+        if (!hist) {
+            *out_not_found = 1;
+            snprintf(err, en, "previous_response_id '%s' not found", prev_id);
+            return -1;
+        }
+        cJSON_Delete(rq->messages);
+        rq->messages = hist;
+    }
+    const char *instr = jstr(j, "instructions");
+    if (instr && instr[0]) {
+        /* Prepend or replace leading system message */
+        cJSON *sysm = cJSON_CreateObject();
+        cJSON_AddStringToObject(sysm, "role", "system");
+        cJSON_AddStringToObject(sysm, "content", instr);
+        if (rq->messages && rq->messages->child && jstr(rq->messages->child, "role") &&
+            !strcmp(jstr(rq->messages->child, "role"), "system")) {
+            cJSON_ReplaceItemInArray(rq->messages, 0, sysm);
+        } else {
+            cJSON_InsertItemInArray(rq->messages, 0, sysm);
+        }
+    }
+    const cJSON *inp = cJSON_GetObjectItemCaseSensitive(j, "input");
+    int img_count = 0;
+    if (cJSON_IsString(inp)) {
+        add_msg(rq, "user", inp->valuestring, NULL, NULL);
+    } else if (cJSON_IsArray(inp)) {
+        for (const cJSON *it = inp->child; it; it = it->next) {
+            if (cJSON_IsString(it)) { add_msg(rq, "user", it->valuestring, NULL, NULL); continue; }
+            if (!cJSON_IsObject(it)) continue;
+            const char *ty = jstr(it, "type");
+            if (ty && !strcmp(ty, "function_call_output")) {
+                const char *cid = jstr(it, "call_id");
+                const cJSON *outv = cJSON_GetObjectItemCaseSensitive(it, "output");
+                char *os = cJSON_IsString(outv) ? NULL : (outv ? cJSON_PrintUnformatted(outv) : NULL);
+                add_msg(rq, "tool", cJSON_IsString(outv) ? outv->valuestring : (os ? os : ""), NULL, cid);
+                free(os);
+                continue;
+            }
+            if (ty && !strcmp(ty, "function_call")) {
+                cJSON *calls = cJSON_CreateArray();
+                cJSON *o = cJSON_CreateObject();
+                const char *cid = jstr(it, "call_id"); if (!cid) cid = jstr(it, "id");
+                const char *nm = jstr(it, "name");
+                const cJSON *ar = cJSON_GetObjectItemCaseSensitive(it, "arguments");
+                cJSON_AddStringToObject(o, "id", cid ? cid : "");
+                cJSON_AddStringToObject(o, "name", nm ? nm : "");
+                if (cJSON_IsString(ar)) cJSON_AddStringToObject(o, "arguments", ar->valuestring);
+                else if (ar) { char *p = cJSON_PrintUnformatted(ar); cJSON_AddStringToObject(o, "arguments", p ? p : "{}"); free(p); }
+                else cJSON_AddStringToObject(o, "arguments", "{}");
+                cJSON_AddItemToArray(calls, o);
+                add_msg(rq, "assistant", "", calls, NULL);
+                continue;
+            }
+            const char *role = jstr(it, "role");
+            if (!role) role = "user";
+            if (!strcmp(role, "developer")) role = "system";
+            Buf t = {0}; cJSON *parts = NULL;
+            const cJSON *cont = cJSON_GetObjectItemCaseSensitive(it, "content");
+            if (cJSON_IsArray(cont)) {
+                for (const cJSON *pt = cont->child; pt; pt = pt->next) {
+                    const char *pt_ty = jstr(pt, "type");
+                    if (!pt_ty || !strcmp(pt_ty, "input_text") || !strcmp(pt_ty, "output_text") || !strcmp(pt_ty, "text")) {
+                        const char *tx = jstr(pt, "text");
+                        if (tx) {
+                            buf_str(&t, tx);
+                            if (parts) {
+                                cJSON *tp = cJSON_CreateObject();
+                                cJSON_AddStringToObject(tp, "type", "text");
+                                cJSON_AddStringToObject(tp, "text", tx);
+                                cJSON_AddItemToArray(parts, tp);
+                            }
+                        }
+                    } else if (!strcmp(pt_ty, "input_image") && !strcmp(role, "user")) {
+                        /* Normalize input_image to standard content_parts format */
+                        cJSON *wrap = cJSON_CreateObject();
+                        cJSON_AddStringToObject(wrap, "type", "image_url");
+                        const char *iu = jstr(pt, "image_url");
+                        if (iu) cJSON_AddStringToObject(wrap, "image_url", iu);
+                        else {
+                            const cJSON *iuo = cJSON_GetObjectItemCaseSensitive(pt, "image_url");
+                            if (iuo) cJSON_AddItemToObject(wrap, "image_url", cJSON_Duplicate(iuo, 1));
+                        }
+                        cJSON *arr = cJSON_CreateArray(); cJSON_AddItemToArray(arr, wrap);
+                        int bad = content_parts(arr, 1, &t, &parts, &img_count, err, en);
+                        cJSON_Delete(arr);
+                        if (bad) { free(t.s); cJSON_Delete(parts); return -1; }
+                    }
+                }
+            } else if (cJSON_IsString(cont)) {
+                buf_str(&t, cont->valuestring);
+            }
+            add_msg_parts(rq, role, t.s ? t.s : "", parts, NULL, NULL);
+            free(t.s);
+        }
+    } else if (!prev_id) {
+        snprintf(err, en, "'input' must be a string or an array of items");
+        return -1;
+    }
+    if (!rq->messages || !cJSON_GetArraySize(rq->messages)) {
+        snprintf(err, en, "'input' produced no messages");
+        return -1;
+    }
+    const cJSON *ts = cJSON_GetObjectItemCaseSensitive(j, "tools");
+    const cJSON *tcho = cJSON_GetObjectItemCaseSensitive(j, "tool_choice");
+    if (parse_tool_choice(tcho, 0, rq, err, en)) return -1;
+    if (cJSON_IsArray(ts) && cJSON_GetArraySize(ts) && rq->tool_choice != -1) {
+        rq->tools = cJSON_CreateArray();
+        for (const cJSON *t = ts->child; t; t = t->next) {
+            const cJSON *f = cJSON_GetObjectItemCaseSensitive(t, "function");
+            if (!f) f = t;
+            const char *nm = jstr(f, "name");
+            if (!nm) continue;
+            cJSON *o = cJSON_CreateObject();
+            cJSON_AddStringToObject(o, "name", nm);
+            cJSON_AddStringToObject(o, "description", jstr(f, "description") ? jstr(f, "description") : "");
+            const cJSON *p = cJSON_GetObjectItemCaseSensitive(f, "parameters");
+            cJSON_AddItemToObject(o, "parameters", p ? cJSON_Duplicate(p, 1) : cJSON_CreateObject());
+            cJSON_AddItemToArray(rq->tools, o);
+        }
+    }
+    if (apply_tool_choice(rq, err, en)) return -1;
+    rq->temperature = jnum(j, "temperature", -1);
+    rq->top_p = jnum(j, "top_p", -1);
+    rq->top_k = (int)jnum(j, "top_k", -1);
+    rq->max_tokens = (int)jnum(j, "max_output_tokens", jnum(j, "max_tokens", 0));
+    rq->seed = (long long)jnum(j, "seed", -1);
+    rq->stream = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j, "stream"));
+    const cJSON *rs = cJSON_GetObjectItemCaseSensitive(j, "reasoning");
+    if (rs) set_effort(rq, jstr(rs, "effort"));
+    finish_effort(rq);
+    const cJSON *tf = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(j, "text"), "format");
+    const char *rf = jstr(tf, "type");
+    rq->observe_json = rf && (!strcmp(rf, "json_object") || !strcmp(rf, "json_schema"));
+    return 0;
+}
+
+typedef struct {
+    Out base;
+    char msg_id[64];
+    int seq;
+    int msg_opened;
+    int msg_closed;
+    int out_index;
+} RespOut;
+
+static void resp_sse_event(RespOut *ro, const char *ev_type, cJSON *payload) {
+    if (!ro->base.headers) {
+        static const char h[] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\n" CORS "Connection: close\r\n\r\n";
+        ro->base.headers = 1;
+        write_raw(&ro->base, h, sizeof h - 1);
+    }
+    cJSON_AddStringToObject(payload, "type", ev_type);
+    cJSON_AddNumberToObject(payload, "sequence_number", ro->seq++);
+    sse(&ro->base, ev_type, payload);
+}
+
+static cJSON *resp_build_object(const RespOut *ro, const char *status_str, const ChatResult *r) {
+    cJSON *resp = cJSON_CreateObject();
+    cJSON_AddStringToObject(resp, "id", ro->base.id);
+    cJSON_AddStringToObject(resp, "object", "response");
+    cJSON_AddNumberToObject(resp, "created_at", ro->base.created);
+    cJSON_AddStringToObject(resp, "status", status_str);
+    cJSON_AddStringToObject(resp, "model", ro->base.model);
+    cJSON *output = cJSON_CreateArray();
+    if (ro->base.reasoning.n > 0) {
+        cJSON *ri = cJSON_CreateObject();
+        cJSON_AddStringToObject(ri, "type", "reasoning");
+        cJSON_AddStringToObject(ri, "id", "rs_0");
+        cJSON *sum = cJSON_CreateArray();
+        cJSON *sp = cJSON_CreateObject();
+        cJSON_AddStringToObject(sp, "type", "summary_text");
+        cJSON_AddStringToObject(sp, "text", ro->base.reasoning.s ? ro->base.reasoning.s : "");
+        cJSON_AddItemToArray(sum, sp);
+        cJSON_AddItemToObject(ri, "summary", sum);
+        cJSON_AddItemToArray(output, ri);
+    }
+    if (ro->base.text.n > 0 || !ro->base.calls || !cJSON_GetArraySize(ro->base.calls)) {
+        cJSON *mi = cJSON_CreateObject();
+        cJSON_AddStringToObject(mi, "type", "message");
+        cJSON_AddStringToObject(mi, "id", ro->msg_id);
+        cJSON_AddStringToObject(mi, "status", status_str);
+        cJSON_AddStringToObject(mi, "role", "assistant");
+        cJSON *cont = cJSON_CreateArray();
+        cJSON *pt = cJSON_CreateObject();
+        cJSON_AddStringToObject(pt, "type", "output_text");
+        cJSON_AddStringToObject(pt, "text", ro->base.text.s ? ro->base.text.s : "");
+        cJSON_AddItemToObject(pt, "annotations", cJSON_CreateArray());
+        cJSON_AddItemToArray(cont, pt);
+        cJSON_AddItemToObject(mi, "content", cont);
+        cJSON_AddItemToArray(output, mi);
+    }
+    if (ro->base.calls) {
+        int idx = 0;
+        for (const cJSON *c = ro->base.calls->child; c; c = c->next, idx++) {
+            const cJSON *f = cJSON_GetObjectItemCaseSensitive(c, "function");
+            cJSON *fc = cJSON_CreateObject();
+            char fcid[48]; snprintf(fcid, sizeof fcid, "fc_%d", idx);
+            cJSON_AddStringToObject(fc, "type", "function_call");
+            cJSON_AddStringToObject(fc, "id", fcid);
+            cJSON_AddStringToObject(fc, "call_id", jstr(c, "id") ? jstr(c, "id") : fcid);
+            cJSON_AddStringToObject(fc, "name", jstr(f, "name") ? jstr(f, "name") : "");
+            cJSON_AddStringToObject(fc, "arguments", jstr(f, "arguments") ? jstr(f, "arguments") : "{}");
+            cJSON_AddStringToObject(fc, "status", "completed");
+            cJSON_AddItemToArray(output, fc);
+        }
+    }
+    cJSON_AddItemToObject(resp, "output", output);
+    cJSON_AddStringToObject(resp, "output_text", ro->base.text.s ? ro->base.text.s : "");
+    if (r) {
+        cJSON *u = cJSON_CreateObject();
+        cJSON_AddNumberToObject(u, "input_tokens", r->prompt_tokens);
+        cJSON *idets = cJSON_CreateObject();
+        cJSON_AddNumberToObject(idets, "cached_tokens", r->cached_tokens);
+        cJSON_AddItemToObject(u, "input_tokens_details", idets);
+        cJSON_AddNumberToObject(u, "output_tokens", r->completion_tokens);
+        cJSON_AddNumberToObject(u, "total_tokens", r->prompt_tokens + r->completion_tokens);
+        cJSON_AddItemToObject(resp, "usage", u);
+    }
+    return resp;
+}
+
+static void resp_ensure_started(RespOut *ro) {
+    if (ro->base.headers) return;
+    cJSON *ev1 = cJSON_CreateObject();
+    cJSON_AddItemToObject(ev1, "response", resp_build_object(ro, "in_progress", NULL));
+    resp_sse_event(ro, "response.created", ev1);
+    cJSON *ev2 = cJSON_CreateObject();
+    cJSON_AddItemToObject(ev2, "response", resp_build_object(ro, "in_progress", NULL));
+    resp_sse_event(ro, "response.in_progress", ev2);
+}
+
+static void resp_ensure_msg(RespOut *ro) {
+    if (ro->msg_opened) return;
+    resp_ensure_started(ro);
+    ro->msg_opened = 1;
+    cJSON *ev1 = cJSON_CreateObject(), *item = cJSON_CreateObject();
+    cJSON_AddStringToObject(item, "type", "message");
+    cJSON_AddStringToObject(item, "id", ro->msg_id);
+    cJSON_AddStringToObject(item, "status", "in_progress");
+    cJSON_AddStringToObject(item, "role", "assistant");
+    cJSON_AddItemToObject(item, "content", cJSON_CreateArray());
+    cJSON_AddNumberToObject(ev1, "output_index", ro->out_index);
+    cJSON_AddItemToObject(ev1, "item", item);
+    resp_sse_event(ro, "response.output_item.added", ev1);
+
+    cJSON *ev2 = cJSON_CreateObject(), *part = cJSON_CreateObject();
+    cJSON_AddStringToObject(part, "type", "output_text");
+    cJSON_AddStringToObject(part, "text", "");
+    cJSON_AddItemToObject(part, "annotations", cJSON_CreateArray());
+    cJSON_AddStringToObject(ev2, "item_id", ro->msg_id);
+    cJSON_AddNumberToObject(ev2, "output_index", ro->out_index);
+    cJSON_AddNumberToObject(ev2, "content_index", 0);
+    cJSON_AddItemToObject(ev2, "part", part);
+    resp_sse_event(ro, "response.content_part.added", ev2);
+}
+
+static void resp_close_msg(RespOut *ro) {
+    if (!ro->msg_opened || ro->msg_closed) return;
+    ro->msg_closed = 1;
+    const char *txt = ro->base.text.s ? ro->base.text.s : "";
+    cJSON *ev1 = cJSON_CreateObject();
+    cJSON_AddStringToObject(ev1, "item_id", ro->msg_id);
+    cJSON_AddNumberToObject(ev1, "output_index", ro->out_index);
+    cJSON_AddNumberToObject(ev1, "content_index", 0);
+    cJSON_AddStringToObject(ev1, "text", txt);
+    resp_sse_event(ro, "response.output_text.done", ev1);
+
+    cJSON *ev2 = cJSON_CreateObject(), *part = cJSON_CreateObject();
+    cJSON_AddStringToObject(part, "type", "output_text");
+    cJSON_AddStringToObject(part, "text", txt);
+    cJSON_AddItemToObject(part, "annotations", cJSON_CreateArray());
+    cJSON_AddStringToObject(ev2, "item_id", ro->msg_id);
+    cJSON_AddNumberToObject(ev2, "output_index", ro->out_index);
+    cJSON_AddNumberToObject(ev2, "content_index", 0);
+    cJSON_AddItemToObject(ev2, "part", part);
+    resp_sse_event(ro, "response.content_part.done", ev2);
+
+    cJSON *ev3 = cJSON_CreateObject(), *item = cJSON_CreateObject(), *cont = cJSON_CreateArray(), *pt = cJSON_CreateObject();
+    cJSON_AddStringToObject(pt, "type", "output_text");
+    cJSON_AddStringToObject(pt, "text", txt);
+    cJSON_AddItemToObject(pt, "annotations", cJSON_CreateArray());
+    cJSON_AddItemToArray(cont, pt);
+    cJSON_AddStringToObject(item, "type", "message");
+    cJSON_AddStringToObject(item, "id", ro->msg_id);
+    cJSON_AddStringToObject(item, "status", "completed");
+    cJSON_AddStringToObject(item, "role", "assistant");
+    cJSON_AddItemToObject(item, "content", cont);
+    cJSON_AddNumberToObject(ev3, "output_index", ro->out_index);
+    cJSON_AddItemToObject(ev3, "item", item);
+    resp_sse_event(ro, "response.output_item.done", ev3);
+    ro->out_index++;
+}
+
+static void resp_cb_text(void *u, const char *s, size_t n) {
+    RespOut *ro = (RespOut *)u;
+    if (ro->base.dead || !n) return;
+    buf_add(&ro->base.text, s, n);
+    if (!ro->base.stream) return;
+    resp_ensure_msg(ro);
+    char *piece = (char *)malloc(n + 1);
+    if (!piece) return;
+    memcpy(piece, s, n); piece[n] = 0;
+    cJSON *ev = cJSON_CreateObject();
+    cJSON_AddStringToObject(ev, "item_id", ro->msg_id);
+    cJSON_AddNumberToObject(ev, "output_index", ro->out_index);
+    cJSON_AddNumberToObject(ev, "content_index", 0);
+    cJSON_AddStringToObject(ev, "delta", piece);
+    free(piece);
+    resp_sse_event(ro, "response.output_text.delta", ev);
+}
+
+static void resp_cb_reasoning(void *u, const char *s, size_t n) {
+    RespOut *ro = (RespOut *)u;
+    if (ro->base.dead || !n) return;
+    buf_add(&ro->base.reasoning, s, n);
+    if (!ro->base.stream) return;
+    resp_ensure_started(ro);
+    char *piece = (char *)malloc(n + 1);
+    if (!piece) return;
+    memcpy(piece, s, n); piece[n] = 0;
+    cJSON *ev = cJSON_CreateObject();
+    cJSON_AddStringToObject(ev, "item_id", "rs_0");
+    cJSON_AddNumberToObject(ev, "output_index", 0);
+    cJSON_AddNumberToObject(ev, "summary_index", 0);
+    cJSON_AddStringToObject(ev, "delta", piece);
+    free(piece);
+    resp_sse_event(ro, "response.reasoning_summary_text.delta", ev);
+}
+
+static void resp_cb_tool_call(void *u, int idx, const char *id, const char *name, const char *args) {
+    RespOut *ro = (RespOut *)u;
+    if (ro->base.dead) return;
+    if (!ro->base.calls) ro->base.calls = cJSON_CreateArray();
+    cJSON *c = cJSON_CreateObject(), *f = cJSON_CreateObject();
+    cJSON_AddStringToObject(c, "id", id); cJSON_AddStringToObject(c, "type", "function");
+    cJSON_AddStringToObject(f, "name", name); cJSON_AddStringToObject(f, "arguments", args);
+    cJSON_AddItemToObject(c, "function", f);
+    cJSON_AddItemToArray(ro->base.calls, c);
+    if (!ro->base.stream) return;
+    resp_close_msg(ro);
+    resp_ensure_started(ro);
+    char fcid[48]; snprintf(fcid, sizeof fcid, "fc_%d", idx);
+    cJSON *ev1 = cJSON_CreateObject(), *it = cJSON_CreateObject();
+    cJSON_AddStringToObject(it, "type", "function_call");
+    cJSON_AddStringToObject(it, "id", fcid);
+    cJSON_AddStringToObject(it, "call_id", id);
+    cJSON_AddStringToObject(it, "name", name);
+    cJSON_AddStringToObject(it, "arguments", "");
+    cJSON_AddStringToObject(it, "status", "in_progress");
+    cJSON_AddNumberToObject(ev1, "output_index", ro->out_index);
+    cJSON_AddItemToObject(ev1, "item", it);
+    resp_sse_event(ro, "response.output_item.added", ev1);
+
+    cJSON *ev2 = cJSON_CreateObject();
+    cJSON_AddStringToObject(ev2, "item_id", fcid);
+    cJSON_AddNumberToObject(ev2, "output_index", ro->out_index);
+    cJSON_AddStringToObject(ev2, "delta", args);
+    resp_sse_event(ro, "response.function_call_arguments.delta", ev2);
+
+    cJSON *ev3 = cJSON_CreateObject();
+    cJSON_AddStringToObject(ev3, "item_id", fcid);
+    cJSON_AddNumberToObject(ev3, "output_index", ro->out_index);
+    cJSON_AddStringToObject(ev3, "arguments", args);
+    resp_sse_event(ro, "response.function_call_arguments.done", ev3);
+
+    cJSON *ev4 = cJSON_CreateObject(), *it2 = cJSON_CreateObject();
+    cJSON_AddStringToObject(it2, "type", "function_call");
+    cJSON_AddStringToObject(it2, "id", fcid);
+    cJSON_AddStringToObject(it2, "call_id", id);
+    cJSON_AddStringToObject(it2, "name", name);
+    cJSON_AddStringToObject(it2, "arguments", args);
+    cJSON_AddStringToObject(it2, "status", "completed");
+    cJSON_AddNumberToObject(ev4, "output_index", ro->out_index);
+    cJSON_AddItemToObject(ev4, "item", it2);
+    resp_sse_event(ro, "response.output_item.done", ev4);
+    ro->out_index++;
+}
+
+static int resp_cb_alive(void *u) {
+    RespOut *ro = (RespOut *)u;
+    if (ro->base.dead) return 0;
+    double t = now_sec();
+    if (ro->base.stream && !ro->base.headers) {
+        resp_ensure_started(ro);
+        ro->base.last_ping = t;
+        if (ro->base.dead) return 0;
+    }
+    if (t - ro->base.last_check < 0.25) return 1;
+    ro->base.last_check = t;
+    if (peer_failed(ro->base.s)) { ro->base.dead = 1; return 0; }
+    if (ro->base.stream && ro->base.headers && t - ro->base.last_ping >= 2.0) {
+        ro->base.last_ping = t;
+        write_raw(&ro->base, ": prefill\n\n", 11);
+    }
+    return !ro->base.dead;
+}
+
+static void do_responses(sock_t s, const ServerEngine *eng, Req *rq, long n) {
+    double t0 = now_sec();
+    char cur_model[1100]; int cur_jev = 0;
+    model_state_get(cur_model, sizeof cur_model, &cur_jev);
+    if (cur_jev) { respond_error(s, 400, 0, "this server runs a JEV decision model: use POST /v1/decide"); log_request(n, rq, 400, NULL, now_sec() - t0); return; }
+    cJSON *j = parse_request_json(rq);
+    if (!j) { respond_error(s, 400, 0, "the request body is not valid JSON"); log_request(n, rq, 400, NULL, now_sec() - t0); return; }
+    ChatRequest req;
+    int not_found = 0;
+    char err[256] = "";
+    char *req_gbnf = NULL, *req_schema = NULL; int req_jobj = 0;
+    if (parse_responses_api(j, &req, &not_found, err, sizeof err) ||
+        extract_req_grammar(j, 2, &req_gbnf, &req_schema, &req_jobj, err, sizeof err)) {
+        int st = not_found ? 404 : 400;
+        respond_error(s, st, 0, err);
+        free(req_gbnf); free(req_schema); free_rq(&req); cJSON_Delete(j);
+        log_request(n, rq, st, NULL, now_sec() - t0);
+        return;
+    }
+    int do_store = !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(j, "store"));
+    RespOut ro; memset(&ro, 0, sizeof ro);
+    ro.base.request_start = t0;
+    ro.base.s = s; ro.base.stream = req.stream; ro.base.model = cur_model; ro.base.created = (long)time(NULL);
+    eng_lock();
+    unsigned suffix = (unsigned)(rand() & 0xffff);
+    eng_unlock();
+    snprintf(ro.base.id, sizeof ro.base.id, "resp_%08lx%04x", (unsigned long)n * 2654435761ul + (unsigned long)time(NULL), suffix);
+    snprintf(ro.msg_id, sizeof ro.msg_id, "msg_%08lx%04x", (unsigned long)n * 2654435761ul + (unsigned long)time(NULL), suffix);
+
+    ChatSink sk = { &ro, resp_cb_text, resp_cb_reasoning, resp_cb_tool_call, resp_cb_alive };
+    ChatResult res; memset(&res, 0, sizeof res);
+    uint64_t pfx_chain[LPM_DEPTH];
+    int pfx_depth = chat_req_prefix_chain(&req, pfx_chain);
+    double queue_s = 0;
+    Admission a = engine_enter_chat(s, &queue_s, pfx_chain, pfx_depth);
+    if (a != ADMIT_OK) {
+        int st = admission_error(s, a, 0);
+        free(req_gbnf); free(req_schema); free_rq(&req); cJSON_Delete(j);
+        log_request(n, rq, st, NULL, now_sec() - t0);
+        return;
+    }
+    model_state_get(cur_model, sizeof cur_model, &cur_jev);
+    int rc = 0;
+    if (cur_jev) {
+        engine_leave();
+        respond_error(s, 400, 0, "this server runs a JEV decision model: use POST /v1/decide");
+        log_request(n, rq, 400, NULL, now_sec() - t0);
+        goto resp_cleanup;
+    }
+    vkllm_srv_set_req_grammar(req_gbnf, req_schema, req_jobj);
+    rc = eng->chat(eng->user, &req, &sk, &res);
+    vkllm_srv_set_req_grammar(NULL, NULL, 0);
+    if (!rc && !res.status) engine_leave_chat(pfx_chain, pfx_depth);
+    else engine_leave();
+
+    int status = 200;
+    if (res.status == 499) {
+        status = 499;
+    } else if (rc || res.status) {
+        status = res.status ? res.status : 500;
+        if (!ro.base.headers) respond_error(s, status, 0, res.error[0] ? res.error : "the request failed");
+        else {
+            cJSON *ev = cJSON_CreateObject();
+            cJSON_AddStringToObject(ev, "message", res.error[0] ? res.error : "generation failed");
+            resp_sse_event(&ro, "error", ev);
+        }
+    } else {
+        const char *st_str = !strcmp(res.finish, "length") ? "incomplete" : "completed";
+        cJSON *resp_obj = resp_build_object(&ro, st_str, &res);
+        char *resp_str = cJSON_PrintUnformatted(resp_obj);
+        if (do_store && resp_str) {
+            /* Append assistant reply to stored transcript for previous_response_id continuation */
+            cJSON *hist = cJSON_Duplicate(req.messages, 1);
+            if (hist) {
+                cJSON *am = cJSON_CreateObject();
+                cJSON_AddStringToObject(am, "role", "assistant");
+                cJSON_AddStringToObject(am, "content", ro.base.text.s ? ro.base.text.s : "");
+                if (ro.base.calls && cJSON_GetArraySize(ro.base.calls)) {
+                    cJSON *ncalls = cJSON_CreateArray();
+                    for (const cJSON *c = ro.base.calls->child; c; c = c->next) {
+                        const cJSON *f = cJSON_GetObjectItemCaseSensitive(c, "function");
+                        cJSON *nc = cJSON_CreateObject();
+                        cJSON_AddStringToObject(nc, "id", jstr(c, "id") ? jstr(c, "id") : "");
+                        cJSON_AddStringToObject(nc, "name", jstr(f, "name") ? jstr(f, "name") : "");
+                        cJSON_AddStringToObject(nc, "arguments", jstr(f, "arguments") ? jstr(f, "arguments") : "{}");
+                        cJSON_AddItemToArray(ncalls, nc);
+                    }
+                    cJSON_AddItemToObject(am, "tool_calls", ncalls);
+                }
+                cJSON_AddItemToArray(hist, am);
+                resp_store_put(ro.base.id, ro.base.created, hist, resp_str);
+                cJSON_Delete(hist);
+            }
+        }
+        if (ro.base.stream) {
+            resp_close_msg(&ro);
+            cJSON *ev = cJSON_CreateObject();
+            cJSON_AddItemToObject(ev, "response", resp_obj);
+            resp_sse_event(&ro, "response.completed", ev);
+        } else {
+            respond_json(s, 200, resp_obj);
+        }
+        free(resp_str);
+    }
+    log_request(n, rq, status, &res, now_sec() - t0);
+resp_cleanup:
+    vkllm_srv_set_req_grammar(NULL, NULL, 0);
+    free(req_gbnf); free(req_schema);
+    free(ro.base.text.s); free(ro.base.reasoning.s); cJSON_Delete(ro.base.calls);
+    free_rq(&req); cJSON_Delete(j);
+}
+
 
 static void handle(sock_t s, const ServerEngine *eng, Req *rq, long n) {
     double t0 = now_sec();
@@ -2242,7 +2886,48 @@ static void handle(sock_t s, const ServerEngine *eng, Req *rq, long n) {
         log_request(n, rq, status, NULL, now_sec() - t0);
     } else if (!strcmp(p, "/v1/chat/completions") && is_post) do_chat(s, eng, rq, 0, scope_auth, n);
     else if (!strcmp(p, "/v1/messages") && is_post) do_chat(s, eng, rq, 1, scope_auth, n);
-    else if (!strcmp(p, "/v1/messages/count_tokens") && is_post) {
+    else if (!strcmp(p, "/v1/responses") && is_post) do_responses(s, eng, rq, n);
+    else if (!strncmp(p, "/v1/responses/", 14) && (is_get || !strcmp(rq->method, "DELETE"))) {
+        const char *rid = p + 14;
+        if (is_get) {
+            char *out = resp_store_get_json(rid);
+            if (out) { respond(s, 200, "application/json", out, strlen(out)); free(out); log_request(n, rq, 200, NULL, now_sec() - t0); }
+            else { respond_error(s, 404, 0, "response id not found"); log_request(n, rq, 404, NULL, now_sec() - t0); }
+        } else {
+            int ok = resp_store_delete(rid);
+            if (ok) {
+                cJSON *r = cJSON_CreateObject();
+                cJSON_AddStringToObject(r, "id", rid);
+                cJSON_AddStringToObject(r, "object", "response.deleted");
+                cJSON_AddTrueToObject(r, "deleted");
+                respond_json(s, 200, r);
+                log_request(n, rq, 200, NULL, now_sec() - t0);
+            } else {
+                respond_error(s, 404, 0, "response id not found");
+                log_request(n, rq, 404, NULL, now_sec() - t0);
+            }
+        }
+    } else if (!strcmp(p, "/v1/embeddings") && is_post) {
+        cJSON *j = parse_request_json(rq);
+        int status = 200;
+        if (!j) { status = 400; respond_error(s, status, 0, "the request body is not valid JSON"); }
+        else {
+            Admission a = engine_enter(s, NULL);
+            if (a != ADMIT_OK) status = admission_error(s, a, 0);
+            else {
+                Out probe = {0}; probe.s = s;
+                char *out = vkllm_srv_embeddings(eng->user, j, cb_alive, &probe, &status);
+                engine_leave();
+                if (status != 499) {
+                    if (out) respond(s, status, "application/json", out, strlen(out));
+                    else { status = status >= 400 ? status : 500; respond_error(s, status, 0, "embedding request failed"); }
+                }
+                free(out);
+            }
+        }
+        cJSON_Delete(j);
+        log_request(n, rq, status, NULL, now_sec() - t0);
+    } else if (!strcmp(p, "/v1/messages/count_tokens") && is_post) {
         cJSON *j = parse_request_json(rq); char err[256] = ""; ChatRequest req; int cnt = -1, status = 200;
         int cur_jev = 0; model_state_get(NULL, 0, &cur_jev);
         if (cur_jev) { status = 400; respond_error(s, status, 1, "this server runs a JEV decision model: use POST /v1/decide"); }
@@ -2411,7 +3096,7 @@ static void handle(sock_t s, const ServerEngine *eng, Req *rq, long n) {
         cJSON_Delete(j);
         log_request(n, rq, status, NULL, now_sec() - t0);
     } else {
-        respond_error(s, strcmp(rq->method, "GET") && !is_post ? 405 : 404, 0, "not found: GET /health, GET /v1/models, GET /v1/library, POST /v1/models/load|convert|pull, GET/POST /v1/settings, GET /v1/sessions, POST /v1/sessions/save|load|delete, POST /v1/chat/prefill, POST /v1/chat/completions, POST /v1/messages, POST /v1/decide, POST /v1/audio/transcriptions, POST /v1/audio/speech");
+        respond_error(s, strcmp(rq->method, "GET") && !is_post ? 405 : 404, 0, "not found: GET /health, GET /v1/models, GET /v1/library, POST /v1/models/load|convert|pull, GET/POST /v1/settings, GET /v1/sessions, POST /v1/sessions/save|load|delete, POST /v1/chat/prefill, POST /v1/chat/completions, POST /v1/responses, POST /v1/embeddings, POST /v1/messages, POST /v1/decide, POST /v1/audio/transcriptions, POST /v1/audio/speech");
         log_request(n, rq, 404, NULL, now_sec() - t0);
     }
 }

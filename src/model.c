@@ -9832,7 +9832,7 @@ static int forward_chunk(Model *m, const int *tokens, const float *embeds, const
         } else if (!m->picked) {
             if (need_hid && !P->hc) memcpy(m->X, hid + (size_t)t0 * D, sizeof(float) * (size_t)n * D);
             else final_mix(m, t0, n);
-            if (flags & FWD_HIDDEN) memcpy(logits, m->X + (size_t)(n - 1) * D, sizeof(float) * D);
+            if (flags & FWD_HIDDEN) memcpy(logits, m->X, sizeof(float) * (size_t)n * D);
             else if (score_n) {
                 MP_BEGIN; lm_head_grammar(m, m->X, logits, score_ids, score_n); MP_END(MP_TARGET_HEAD);
             } else {

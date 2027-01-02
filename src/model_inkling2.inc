@@ -636,7 +636,7 @@ static void ink_head(Model *m, int n, float *logits, int flags) {
     Ink *k = m->ink; int D = k->D;
     const char *dump = getenv("VKLLM_INK_HIDDEN");   /* debugging: append the final hidden rows (n x D floats) to this file */
     if (dump) { FILE *df = fopen(dump, "ab"); if (df) { fwrite(m->X, sizeof(float), (size_t)n * D, df); fclose(df); } }
-    if (flags & FWD_HIDDEN) memcpy(logits, m->X + (size_t)(n - 1) * D, sizeof(float) * D);
+    if (flags & FWD_HIDDEN) memcpy(logits, m->X, sizeof(float) * (size_t)n * D);
     else if (k->stop_after) memset(logits, 0, sizeof(float) * (size_t)n * m->c[C_VOCAB]);   /* VKLLM_INK_STOP: no scores, only the dump */
     else {
         { PROF_START; head_scores(m, m->X, n, logits, m->head_c); PROF_END(1); }

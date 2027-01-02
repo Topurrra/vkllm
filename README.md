@@ -78,6 +78,8 @@ See [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md) for the full matrix. Native 75-la
 | `vkllm -m FILE --lora ADAPTER:1.0` / `--merge-lora` | Universal PEFT `.safetensors` & GGUF runtime LoRA (CPU & Vulkan GPU, live `--serve` hot-swap) and streaming bake (`ML2`) |
 | `vkllm --merge --method slerp\|ties\|dare-ties\|passthrough ... -o OUT.vklm` | Low-RAM streaming C23 model merging, Franken-layer stacking, and MoE expert splicing (`ML3`) |
 | `vkllm --requant IN.vklm OUT.vklm --vram-target 8G` | Sensitivity-guided auto mixed-bit quantization (`Q8`/`KF4`/`Q3`/`Q2` + `HAD64`) for a target VRAM or file budget (`ML4`) |
+| `vkllm -m FILE --json-schema SCHEMA -p "..."` | Strict C23 GBNF / JSON-Schema token masking (`--grammar`, `--grammar-file`, OpenAI `response_format`, Anthropic `output_config.format`, `--grammar-check`) (`C1.1`) |
+| `vkllm -m FILE --serve --embed-model EMB.vklm` | Serve OpenAI `/v1/chat/completions`, `/v1/responses` (stateful `previous_response_id` + SSE), `/v1/embeddings` (`float` & `base64`), and Anthropic `/v1/messages` (`C1.3`) |
 | `vkllm -m FILE --rollout PROMPTS.jsonl -o OUT.jsonl --n 8 --format grpo\|dpo\|sft` | Batched local rollout & verifier engine paired with [tools/colab/vkllm_model_lab.ipynb](tools/colab/vkllm_model_lab.ipynb) (`ML5`) |
 | `vkllm -m FILE --kv-type biphasic -c 131072` | Biphasic Working-Memory KV (`FP16` frontier + `2-bit` Hadamard archive): `6.1×` smaller KV for 128K–512K+ in 8 GB VRAM |
 | `vkllm --bench -m FILE [--pp 512 --tg 128 --reps 3]` | Run reproducible `pp`/`tg` benchmark (`median ± std`, effective `GB/s`, draft accept `%`, optional `--bench-json` / `--vram-limit MiB`) |

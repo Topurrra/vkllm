@@ -2150,7 +2150,8 @@ static int detect_chat_kind(const char *tmpl) {
     if (strstr(tmpl, "<|turn>") && strstr(tmpl, "<turn|>")) return CHAT_KIND_GEMMA4;
     if (strstr(tmpl, "<|start|>") && strstr(tmpl, "<|message|>") && strstr(tmpl, "<|eot|>")) return CHAT_KIND_MUSE;
     if (strstr(tmpl, "<<SYS>>")) return CHAT_KIND_LLAMA2;
-    if (strstr(tmpl, "[INST]")) {
+    if (strstr(tmpl, "[INST]") || (strstr(tmpl, "[AVAILABLE_TOOLS]") && strstr(tmpl, "[TOOL_CALLS]"))) {
+        if (strstr(tmpl, "[SYSTEM_PROMPT]")) return CHAT_KIND_TEKKEN;
         return (strstr(tmpl, "' [/INST]") || strstr(tmpl, "\" [/INST]")) ? CHAT_KIND_MISTRAL1 : CHAT_KIND_MISTRAL3;
     }
     if (strstr(tmpl, "<|user|>") && strstr(tmpl, "<|assistant|>") && strstr(tmpl, "<|end|>")) return CHAT_KIND_PHI3;
